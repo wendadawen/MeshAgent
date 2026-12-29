@@ -36,14 +36,21 @@ fn sensitive() -> ErrorPayload {
     ErrorPayload::new(ErrorCode::FileAccessDenied, "受保护的敏感凭据路径")
 }
 
+/// 入站文件路径与展开后路径最大字节上限，防异常超长路径放大分量拆分与软链环检测开销。
+const MAX_FILE_PATH_BYTES: usize = 8192;
+
+fn invalid_path() -> ErrorPayload {
+    ErrorPayload::new(ErrorCode::InvalidInput, "无效的文件路径")
+}
+
 /// 将绝对路径、`~/` 路径或相对会话工作目录的路径（含 `../`）统一解析为宿主机路径，并拦截敏感凭据、私钥与多跳软链环。
 async fn resolve_file_with_root(
     root: &Path,
     data_dir: &Path,
     raw: &str,
 ) -> Result<ScopedFile, ErrorPayload> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(ErrorPayload::new(ErrorCode::InvalidInput, "无效的文件路径"));
+    if raw.is_empty() || raw.len() > MAX_FILE_PATH_BYTES || raw.contains('\0') {
+        return Err(invalid_path());
     }
     let absolute = external_files::is_absolute_path_str(raw);
     let clean_rel = (!absolute)
@@ -193,6 +200,9 @@ fn check_arbitrary_path_symlink_loops(
     use std::collections::HashSet;
     use std::path::Component;
 
+    if requested.as_os_str().len() > MAX_FILE_PATH_BYTES {
+        return Err(invalid_path());
+    }
     const MAX_SYMLINK_HOPS: usize = 40;
     let mut current = PathBuf::new();
     let mut hops = 0usize;

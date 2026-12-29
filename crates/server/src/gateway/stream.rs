@@ -12,6 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
+use crate::gateway::focus::LINK_MAX_HEAVY_INFLIGHT_RPCS;
 use crate::gateway::router;
 use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake};
 use crate::gateway::stream_sync::{
@@ -42,7 +43,7 @@ pub(crate) async fn handle_connection_with_cancel(
 ) {
     let channel: Arc<dyn Channel> = Arc::from(channel);
     let peer = channel.peer_label();
-    let hs = match handshake(channel.as_ref(), &peer, &state).await {
+    let hs = match handshake(channel.as_ref(), &peer, &state, extra_cancel.clone()).await {
         Ok(hs) => hs,
         Err(Some(err)) => {
             reject(channel.as_ref(), err).await;
@@ -54,24 +55,26 @@ pub(crate) async fn handle_connection_with_cancel(
         }
     };
     let conn_id = uuid::Uuid::new_v4();
-    let (inflight, emergency_inflight) = if let Some(principal) = hs.principal.as_ref() {
-        match state.focus.register_conn(conn_id, &principal.link_id) {
-            Some(reg) => (reg.inflight, reg.emergency_inflight),
-            None => {
-                reject(
-                    channel.as_ref(),
-                    ErrorPayload::new(ErrorCode::RateLimited, "同一设备并发连接数已达上限"),
-                )
-                .await;
-                return;
+    let (inflight, emergency_inflight, heavy_inflight) =
+        if let Some(principal) = hs.principal.as_ref() {
+            match state.focus.register_conn(conn_id, &principal.link_id) {
+                Some(reg) => (reg.inflight, reg.emergency_inflight, reg.heavy_inflight),
+                None => {
+                    reject(
+                        channel.as_ref(),
+                        ErrorPayload::new(ErrorCode::RateLimited, "同一设备并发连接数已达上限"),
+                    )
+                    .await;
+                    return;
+                }
             }
-        }
-    } else {
-        (
-            Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
-            Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS)),
-        )
-    };
+        } else {
+            (
+                Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
+                Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS)),
+                Arc::new(Semaphore::new(LINK_MAX_HEAVY_INFLIGHT_RPCS)),
+            )
+        };
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
     if !writer.send_and_wait(true, hs.welcome).await {
         state.focus.remove(conn_id);
@@ -100,17 +103,16 @@ pub(crate) async fn handle_connection_with_cancel(
         child_cache: hs.child_cache,
         sync: hs.sync,
         emergency_inflight,
+        heavy_inflight,
         extra_cancel,
     };
-    run_loop(conn, loop_ctx).await;
+    let immediate_unregister = run_loop(conn, loop_ctx).await;
     drop(hs.unauth_permit);
     state.focus.remove(conn_id);
     let _ = cancel_tx.send(true);
-    // 等全部附着请求退出后回收，并注销仍归属该连接的桌面端浏览器注册。
+    // 等全部附着请求退出后回收；普通闪断给予桌面浏览器宽限期以免清空 AI 会话配额。
     cancel_tx.closed().await;
-    state
-        .web_preview
-        .unregister_desktop_browser_for_conn(conn_id);
+    router::schedule_desktop_browser_unregister(&state, conn_id, immediate_unregister);
     drop(writer);
     let mut writer_task = writer_task;
     if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
@@ -140,10 +142,11 @@ struct LoopContext {
     child_cache: ChildSessionCache,
     sync: SyncCursor,
     emergency_inflight: Arc<Semaphore>,
+    heavy_inflight: Arc<Semaphore>,
     extra_cancel: Option<watch::Receiver<bool>>,
 }
 
-async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
+async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
     let LoopContext {
         mut events,
         mut ephemeral,
@@ -151,6 +154,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         mut child_cache,
         mut sync,
         emergency_inflight,
+        heavy_inflight,
         mut extra_cancel,
     } = ctx;
     let (channel, writer, state, peer, principal) = (
@@ -161,11 +165,9 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         &conn.principal,
     );
     let mut shutdown_rx = state.shutdown_rx.clone();
-    // 补齐和实时阶段轮询同一个撤销监听器，避免切换阶段丢失滞后后的重新核验。
     let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
     tokio::pin!(revoked);
     let mut unauth = UnauthGuard::new(principal.is_some());
-    // 显式读空闲截止时刻：仅收到对端入站帧时顺延，防止高频出站事件掩盖半开僵尸连接。
     let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
     let mut prefer_sync = false;
     let mut catchup = CatchupPage::default();
@@ -174,8 +176,10 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         sync.force_resync = false;
     }
 
+    let mut immediate_unregister = false;
     loop {
         if *shutdown_rx.borrow() || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+            immediate_unregister = *shutdown_rx.borrow();
             writer.abort();
             break;
         }
@@ -190,6 +194,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
+                immediate_unregister = true;
                 writer.abort();
                 break;
             }
@@ -198,6 +203,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
                 break;
             }
             _ = &mut revoked => {
+                immediate_unregister = true;
                 // 先移除焦点再有界等待拒绝帧写出，杜绝写阻塞撤销连接误压制移动端通知。
                 state.focus.remove(conn.conn_id);
                 tokio::select! {
@@ -227,7 +233,9 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
                 };
                 match unauth.decode_frame(&bytes, writer).await {
                     Ok(Some(frame)) => {
-                        if !handle_client_with_emergency(&conn, &emergency_inflight, frame).await {
+                        if !handle_client_inner(&conn, &emergency_inflight, &heavy_inflight, frame)
+                            .await
+                        {
                             break;
                         }
                     }
@@ -324,6 +332,35 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) {
             }
         }
     }
+    immediate_unregister
+}
+
+fn apply_focus(
+    conn: &Connection<'_>,
+    principal: &Principal,
+    session_id: Option<String>,
+    active: bool,
+    desktop: bool,
+    stream: StreamFilter,
+) -> RpcResult {
+    crate::gateway::stream_handshake::validate_focus_args(session_id.as_deref(), &stream)
+        .map_or_else(router::fail, |()| {
+            if conn.state.focus.set_for_link(
+                conn.conn_id,
+                &principal.link_id,
+                session_id,
+                active,
+                desktop,
+                stream,
+            ) {
+                router::ok(Reply::Ok)
+            } else {
+                router::fail(ErrorPayload::new(
+                    ErrorCode::Disconnected,
+                    "当前连接已被同设备的新连接取代",
+                ))
+            }
+        })
 }
 
 fn is_emergency_command(command: &Command) -> bool {
@@ -339,14 +376,45 @@ async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     handle_client_with_emergency(conn, &emergency_inflight, frame).await
 }
 
+#[cfg(test)]
 pub(super) async fn handle_client_with_emergency(
     conn: &Connection<'_>,
     emergency_inflight: &Arc<Semaphore>,
     frame: ClientFrame,
 ) -> bool {
+    let heavy_inflight = Arc::new(Semaphore::new(LINK_MAX_HEAVY_INFLIGHT_RPCS));
+    handle_client_inner(conn, emergency_inflight, &heavy_inflight, frame).await
+}
+
+fn send_rate_limited(writer: &OutboundWriter, id: u64, detail: &'static str) -> bool {
+    let result = RpcResult::Err(ErrorPayload::new(ErrorCode::RateLimited, detail));
+    matches!(
+        writer.try_send_control(ServerFrame::Response { id, result }),
+        SendState::Sent
+    )
+}
+
+pub(super) async fn handle_client_inner(
+    conn: &Connection<'_>,
+    emergency_inflight: &Arc<Semaphore>,
+    heavy_inflight: &Arc<Semaphore>,
+    frame: ClientFrame,
+) -> bool {
     match frame {
         ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts),
         ClientFrame::Request { id, command } => {
+            // 重型读取在占用常规 `inflight` 槽位前快速 `try_acquire_owned`，超限立即拒回，
+            // 防止慢重读排满 64 槽位饿死同连接的审批、提问与焦点等控制面请求。
+            let heavy_permit = if crate::gateway::stream_budget::is_heavy_read_command(&command) {
+                match Arc::clone(heavy_inflight).try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        return send_rate_limited(conn.writer, id, "重型读取并发过多，请稍后重试");
+                    }
+                }
+            } else {
+                None
+            };
             let emergency = is_emergency_command(&command);
             let permits = if emergency {
                 emergency_inflight
@@ -354,18 +422,8 @@ pub(super) async fn handle_client_with_emergency(
                 &conn.inflight
             };
             let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
-                let result = RpcResult::Err(ErrorPayload::new(
-                    ErrorCode::RateLimited,
-                    "在途并发请求过多，请稍后重试",
-                ));
-                return matches!(
-                    conn.writer
-                        .try_send_control(ServerFrame::Response { id, result }),
-                    SendState::Sent
-                );
+                return send_rate_limited(conn.writer, id, "在途并发请求过多，请稍后重试");
             };
-            // `SetFocus` 仅在限流与未撤销校验通过后，由连接主循环按序生效并回包，
-            // 彻底消除异步并发乱序覆写与限流/撤销请求的预污染。
             if let Command::SetFocus {
                 session_id,
                 active,
@@ -375,25 +433,7 @@ pub(super) async fn handle_client_with_emergency(
             {
                 let result = match conn.principal.as_ref() {
                     Some(principal) => match conn.state.auth.link(&principal.link_id).await {
-                        Ok(_) => {
-                            if let Err(err) = validate_focus_args(session_id.as_deref(), &stream) {
-                                router::fail(err)
-                            } else if conn.state.focus.set_for_link(
-                                conn.conn_id,
-                                &principal.link_id,
-                                session_id,
-                                active,
-                                desktop,
-                                stream,
-                            ) {
-                                router::ok(Reply::Ok)
-                            } else {
-                                router::fail(ErrorPayload::new(
-                                    ErrorCode::Disconnected,
-                                    "当前连接已被同设备的新连接取代",
-                                ))
-                            }
-                        }
+                        Ok(_) => apply_focus(conn, principal, session_id, active, desktop, stream),
                         Err(err) => router::fail(err),
                     },
                     None => router::fail(ErrorCode::Unauthorized),
@@ -407,7 +447,7 @@ pub(super) async fn handle_client_with_emergency(
             let principal = conn.principal.clone();
             let mut cancel = conn.cancel_rx.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let (_permit, _heavy_permit) = (permit, heavy_permit);
                 if *cancel.borrow() {
                     return;
                 }
@@ -538,23 +578,6 @@ async fn wait_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
             return std::future::pending().await;
         }
     }
-}
-
-fn validate_focus_args(
-    session_id: Option<&str>,
-    stream: &StreamFilter,
-) -> Result<(), ErrorPayload> {
-    if let Some(sid) = session_id
-        && !sid.is_empty()
-    {
-        router::validate_id(sid, "会话 ID")?;
-    }
-    if let StreamFilter::Session { session_id: sid } = stream
-        && !sid.is_empty()
-    {
-        router::validate_id(sid, "会话 ID")?;
-    }
-    Ok(())
 }
 
 async fn next_broadcast<T: Clone>(

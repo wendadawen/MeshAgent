@@ -15,12 +15,15 @@ use uuid::Uuid;
 pub(super) const LINK_MAX_INFLIGHT_RPCS: usize = 64;
 /// 同一 Link 共享的紧急控制指令在途上限。
 pub(super) const LINK_MAX_EMERGENCY_INFLIGHT_RPCS: usize = 16;
+/// 同一 Link 共享的重型只读指令在途上限，防止多连接放大并发内存峰值。
+pub(super) const LINK_MAX_HEAVY_INFLIGHT_RPCS: usize = 4;
 /// 同一 Link 允许同时存活（含平滑切链排空中旧连接）的最大连接数上限。
 pub(super) const MAX_CONNS_PER_LINK: usize = 4;
 
 struct LinkQuota {
     inflight: Arc<Semaphore>,
     emergency_inflight: Arc<Semaphore>,
+    heavy_inflight: Arc<Semaphore>,
     active_conns: usize,
 }
 
@@ -42,6 +45,7 @@ struct ConnMeta {
 pub(super) struct RegisteredConn {
     pub(super) inflight: Arc<Semaphore>,
     pub(super) emergency_inflight: Arc<Semaphore>,
+    pub(super) heavy_inflight: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -118,6 +122,7 @@ impl FocusRegistry {
             .or_insert_with(|| LinkQuota {
                 inflight: Arc::new(Semaphore::new(LINK_MAX_INFLIGHT_RPCS)),
                 emergency_inflight: Arc::new(Semaphore::new(LINK_MAX_EMERGENCY_INFLIGHT_RPCS)),
+                heavy_inflight: Arc::new(Semaphore::new(LINK_MAX_HEAVY_INFLIGHT_RPCS)),
                 active_conns: 0,
             });
         if quota.active_conns >= MAX_CONNS_PER_LINK {
@@ -126,10 +131,12 @@ impl FocusRegistry {
         quota.active_conns += 1;
         let inflight = Arc::clone(&quota.inflight);
         let emergency_inflight = Arc::clone(&quota.emergency_inflight);
+        let heavy_inflight = Arc::clone(&quota.heavy_inflight);
         inner.activate_conn(conn_id, link_id);
         Some(RegisteredConn {
             inflight,
             emergency_inflight,
+            heavy_inflight,
         })
     }
 
@@ -475,6 +482,11 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&r1.inflight, &r2.inflight));
         assert!(Arc::ptr_eq(&r1.emergency_inflight, &r2.emergency_inflight));
+        assert!(Arc::ptr_eq(&r1.heavy_inflight, &r2.heavy_inflight));
+        let r_other = reg
+            .register_conn(Uuid::new_v4(), "link-b")
+            .expect("link-b registered");
+        assert!(!Arc::ptr_eq(&r1.heavy_inflight, &r_other.heavy_inflight));
         let mut extra = vec![c1, c2];
         while extra.len() < MAX_CONNS_PER_LINK {
             let cid = Uuid::new_v4();

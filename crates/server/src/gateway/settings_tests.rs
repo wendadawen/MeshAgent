@@ -405,6 +405,8 @@ async fn disabling_browser_mcp_immediately_revokes_cdp_proxy_tokens() -> TestRes
         detached_tasks: Arc::clone(&base.detached_tasks),
         archive_locks: crate::util::KeyedLocks::default(),
         focus: crate::gateway::focus::FocusRegistry::default(),
+        desktop_browser_conn: std::sync::Mutex::new(None),
+        visible_latest_cache: tokio::sync::Mutex::new(None),
     });
 
     let data_path = std::path::Path::new(&state.meta.data_dir);
@@ -516,5 +518,72 @@ async fn settings_validate_names_relay_base_model_lists_and_clamp_loaded_idle() 
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_update_does_not_freeze_untouched_default_hub_name() -> TestResult {
+    let store = memory_store().await?;
+    let service = SettingsService::load(Arc::clone(&store), "OldMac".into()).await?;
+    let updated = service
+        .update(SettingsPatch {
+            idle_minutes: Some(45),
+            ..Default::default()
+        })
+        .await?
+        .settings;
+    assert_eq!(updated.name, "OldMac");
+    assert_eq!(updated.idle_minutes, 45);
+    assert_eq!(store.get_meta(NAME_KEY).await?, None);
+    assert_eq!(store.get_meta(DELEGATED_MODELS_KEY).await?, None);
+    assert_eq!(store.get_meta(RELAY_URL_KEY).await?, None);
+    assert_eq!(store.get_meta(AUTO_COMPACT_KEY).await?, None);
+    assert_eq!(store.get_meta(BROWSER_MCP_KEY).await?, None);
+    assert_eq!(store.get_meta(IDLE_KEY).await?.as_deref(), Some("45"));
+
+    let reloaded = SettingsService::load(Arc::clone(&store), "NewMac".into()).await?;
+    assert_eq!(reloaded.get().await.name, "NewMac");
+    assert_eq!(reloaded.get().await.idle_minutes, 45);
+
+    // 显式传 name（即便与默认电脑名相同）时应落盘锁定。
+    let _ = reloaded
+        .update(SettingsPatch {
+            name: Some("NewMac".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(store.get_meta(NAME_KEY).await?.as_deref(), Some("NewMac"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_as_preserves_unauthorized_and_strips_raw_sqlite_errors() -> TestResult {
+    use mesh_protocol::{ErrorCode, ErrorPayload};
+    let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+    let err = apply_as(
+        &state,
+        Some("revoked-link-id"),
+        SettingsPatch {
+            idle_minutes: Some(15),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .ok_or("已撤销 Link 必须被拒")?;
+    let payload = ErrorPayload::from(err);
+    assert_eq!(payload.code, ErrorCode::Unauthorized);
+
+    let auth_db_err = SettingsError::Auth(AuthError::Storage("sqlite locked: links".into()));
+    assert!(!auth_db_err.to_string().contains("sqlite"));
+    let auth_payload = ErrorPayload::from(auth_db_err);
+    assert_eq!(auth_payload.code, ErrorCode::Storage);
+    assert!(auth_payload.detail.is_empty());
+
+    let store_err = SettingsError::Storage(StoreError::Query("database is locked".into()));
+    assert!(!store_err.to_string().contains("database"));
+    let store_payload = ErrorPayload::from(store_err);
+    assert_eq!(store_payload.code, ErrorCode::Storage);
+    assert!(store_payload.detail.is_empty());
     Ok(())
 }

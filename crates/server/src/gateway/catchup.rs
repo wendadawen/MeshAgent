@@ -7,7 +7,8 @@ use mesh_protocol::{EventEnvelope, ServerFrame};
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::{
-    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, is_stream_body_event,
+    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, estimate_frame_bytes,
+    is_stream_body_event,
 };
 use crate::storage::StoreError;
 use crate::util::json_serialized_len;
@@ -202,8 +203,14 @@ impl<'a> CatchupPage<'a> {
                 self.skipped_tail = true;
                 continue;
             }
-            // 先预留发送槽位再记账，通道满时直接让出而不重复扣减补齐预算。
-            let permit = match writer.data_tx.try_reserve() {
+            // 先按估算字节预留发送槽位再记账，通道满或字节预算满时直接让出而不重复扣减补齐预算。
+            let est = estimate_frame_bytes(
+                &ServerFrame::Event {
+                    envelope: env.clone(),
+                },
+                usize::MAX,
+            );
+            let permit = match writer.try_reserve_data(est) {
                 Ok(permit) => permit,
                 Err(TrySendError::Full(_)) => return (cursor, true, false),
                 Err(TrySendError::Closed(_)) => return (cursor, false, true),
@@ -221,7 +228,7 @@ impl<'a> CatchupPage<'a> {
             if let Some(id) = conn_id {
                 state.focus.apply_suppress_notify(id, &mut envelope);
             }
-            permit.send((ServerFrame::Event { envelope }, None));
+            permit.send(ServerFrame::Event { envelope });
         }
         // 补齐到达 target_seq 但末尾事件被过滤跳过时，补发 StreamResync 锚点确保客户端收敛补齐窗口。
         if let Some(target) = target_seq
@@ -269,13 +276,13 @@ impl<'a> CatchupPage<'a> {
         let Some(latest_seq) = self.pending_resync else {
             return (cursor, true, true);
         };
-        let permit = match writer.data_tx.try_reserve() {
+        let permit = match writer.try_reserve_data(64) {
             Ok(permit) => permit,
             Err(TrySendError::Full(_)) => return (cursor, true, false),
             Err(TrySendError::Closed(_)) => return (cursor, false, true),
         };
         self.pending_resync = None;
-        permit.send((ServerFrame::StreamResync { latest_seq }, None));
+        permit.send(ServerFrame::StreamResync { latest_seq });
         (latest_seq.max(cursor), true, true)
     }
 }
@@ -290,7 +297,7 @@ mod filter_tail_tests {
     use std::time::Duration;
 
     use mesh_protocol::{ApprovalRequest, Event, StreamFilter};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::gateway::tests::{TestChannel, new_test_session, test_app_state};
@@ -343,8 +350,8 @@ mod filter_tail_tests {
 
         let (ch, _, _) = TestChannel::pair(None, None);
         let (mut writer, task) = OutboundWriter::spawn(Arc::from(ch));
-        let (tx, mut rx) = mpsc::channel::<(ServerFrame, Option<oneshot::Sender<bool>>)>(1);
-        writer.data_tx = tx;
+        let (tx, mut rx) = mpsc::channel(1);
+        writer.replace_data_tx_for_test(tx);
         let mut cache = ChildSessionCache::default();
         let mut page = CatchupPage::default();
 
@@ -363,7 +370,7 @@ mod filter_tail_tests {
         assert_eq!((c1, alive1, done1), (tail_seq, true, false));
         assert!(page.has_pending_resync());
         assert!(matches!(
-            rx.try_recv()?.0,
+            rx.try_recv()?.frame,
             ServerFrame::Event { envelope } if envelope.seq == ap_seq
         ));
 
@@ -380,7 +387,7 @@ mod filter_tail_tests {
         assert_eq!((c2, alive2, done2), (tail_seq, true, true));
         assert!(!page.has_pending_resync());
         assert_eq!(
-            rx.try_recv()?.0,
+            rx.try_recv()?.frame,
             ServerFrame::StreamResync {
                 latest_seq: tail_seq
             }

@@ -489,3 +489,95 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reorder_pinned_caps_length_deduplicates_and_detached_writes_recheck_link() -> TestResult {
+    let (_dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal {
+        link_id: link.id.clone(),
+    };
+    let s1 = seed_session("pin-1", None, PermissionMode::Ask, false);
+    let s2 = seed_session("pin-2", None, PermissionMode::Ask, false);
+    state.store.save_session(&s1).await?;
+    state.store.save_session(&s2).await?;
+    let _ = state.sessions.pin_session(&s1.id, true).await?;
+    let _ = state.sessions.pin_session(&s2.id, true).await?;
+
+    // 超过 1024 条直接拒绝，不在路由层放大校验与内存分配。
+    let too_many = vec![s1.id.clone(); 1025];
+    assert_eq!(
+        err_code(
+            dispatch(
+                &state,
+                uuid::Uuid::nil(),
+                Some(&principal),
+                "local",
+                Command::ReorderPinnedSessions {
+                    session_ids: too_many,
+                },
+            )
+            .await
+        ),
+        Some(ErrorCode::InvalidInput)
+    );
+
+    // 重复 ID（含前后空白差异）在路由层去重后正常重排。
+    let reordered = dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::ReorderPinnedSessions {
+            session_ids: vec![
+                s2.id.clone(),
+                s2.id.clone(),
+                format!(" {} ", s2.id),
+                s1.id.clone(),
+            ],
+        },
+    )
+    .await;
+    let RpcResult::Ok(reply) = reordered else {
+        return Err("去重后的置顶重排应成功".into());
+    };
+    let mesh_protocol::Reply::Sessions { sessions } = *reply else {
+        return Err("预期 Reply::Sessions".into());
+    };
+    let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec![s2.id.as_str(), s1.id.as_str()]);
+
+    // 撤销 Link 后，脱钩写操作在执行落盘前必须复核并拒绝，不修改会话状态。
+    let (admin, _) = pair_link(&state, "管理端").await;
+    state.auth.revoke_link(&admin.id, &link.id).await?;
+    assert_eq!(
+        super::session::run_op(
+            &state,
+            &link.id,
+            s1.id.clone(),
+            super::SessionOp::Rename("不应该生效".into()),
+        )
+        .await
+        .err()
+        .map(|e| e.code),
+        Some(ErrorCode::Unauthorized)
+    );
+    assert_eq!(
+        super::session::reorder_pinned_sessions(&state, &link.id, vec![s1.id.clone()])
+            .await
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::Unauthorized)
+    );
+    assert_eq!(
+        super::spawn_archive(state.clone(), Some(link.id.clone()), s1.id.clone(), true)
+            .await?
+            .err()
+            .map(|e| e.code),
+        Some(ErrorCode::Unauthorized)
+    );
+    let stored = state.sessions.get_session(&s1.id).await?;
+    assert_ne!(stored.title, "不应该生效");
+    assert!(!stored.archived);
+    Ok(())
+}

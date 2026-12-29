@@ -100,6 +100,8 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             detached_tasks: Arc::new(DetachedTasks::default()),
             archive_locks: crate::util::KeyedLocks::default(),
             focus: crate::gateway::focus::FocusRegistry::default(),
+            desktop_browser_conn: std::sync::Mutex::new(None),
+            visible_latest_cache: tokio::sync::Mutex::new(None),
         }),
     ))
 }

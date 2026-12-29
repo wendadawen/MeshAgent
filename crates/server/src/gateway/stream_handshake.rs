@@ -7,7 +7,7 @@ use mesh_protocol::{
     ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, PROTOCOL_VERSION, ServerFrame, ServerInfo,
 };
 use mesh_transport::Channel;
-use tokio::sync::{OwnedSemaphorePermit, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
@@ -16,6 +16,8 @@ use crate::gateway::stream_sync::{ChildSessionCache, VisibleLatest, visible_late
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
 const UNAUTH_CONN_TTL: Duration = Duration::from_secs(8);
 const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
+/// 含 `read_hello` 与鉴权/查库在内的整段握手总超时。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 未认证连接的帧数、请求数与存活截止守卫（仅允许单次配对兑换与建连探活）。
 pub(super) struct UnauthGuard {
@@ -47,7 +49,7 @@ impl UnauthGuard {
         bytes: &[u8],
         writer: &crate::gateway::stream_sync::OutboundWriter,
     ) -> Result<Option<ClientFrame>, ()> {
-        use crate::gateway::stream_sync::{SendState, request_id};
+        use crate::gateway::stream_sync::{SendState, parse_malformed_request};
         use mesh_protocol::RpcResult;
 
         let authenticated = self.deadline.is_none();
@@ -67,10 +69,10 @@ impl UnauthGuard {
         let frame = match serde_json::from_slice::<ClientFrame>(bytes) {
             Ok(frame) => frame,
             Err(err) => {
-                if authenticated && let Some(id) = request_id(bytes) {
-                    let err_msg = err.to_string();
-                    let (code, detail) =
-                        crate::gateway::stream_sync::classify_decode_error(bytes, &err_msg);
+                let err_msg = err.to_string();
+                if authenticated
+                    && let Some((id, code, detail)) = parse_malformed_request(bytes, &err_msg)
+                {
                     tracing::warn!(?code, "请求帧解析失败: {err}");
                     let result = RpcResult::Err(ErrorPayload::new(code, detail));
                     if matches!(
@@ -124,7 +126,48 @@ pub(super) struct Handshake {
     pub(super) child_cache: ChildSessionCache,
 }
 
+async fn wait_watch_true_local(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+async fn wait_opt_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx.as_mut() {
+        Some(receiver) => wait_watch_true_local(receiver).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) async fn handshake(
+    channel: &dyn Channel,
+    peer: &str,
+    state: &Arc<AppState>,
+    mut extra_cancel: Option<watch::Receiver<bool>>,
+) -> Result<Handshake, Option<ErrorPayload>> {
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    if *shutdown_rx.borrow() || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(None);
+    }
+    tokio::select! {
+        biased;
+        _ = wait_watch_true_local(&mut shutdown_rx) => Err(None),
+        _ = wait_opt_watch_true(&mut extra_cancel) => Err(None),
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake_inner(channel, peer, state)) => {
+            match res {
+                Ok(out) => out,
+                Err(_) => Err(Some(ErrorCode::Timeout.into())),
+            }
+        }
+    }
+}
+
+async fn handshake_inner(
     channel: &dyn Channel,
     peer: &str,
     state: &Arc<AppState>,
@@ -328,6 +371,23 @@ async fn read_hello(
     }
 }
 
+pub(super) fn validate_focus_args(
+    session_id: Option<&str>,
+    stream: &mesh_protocol::StreamFilter,
+) -> Result<(), ErrorPayload> {
+    if let Some(sid) = session_id
+        && !sid.is_empty()
+    {
+        crate::gateway::router::validate_id(sid, "会话 ID")?;
+    }
+    if let mesh_protocol::StreamFilter::Session { session_id: sid } = stream
+        && !sid.is_empty()
+    {
+        crate::gateway::router::validate_id(sid, "会话 ID")?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +450,23 @@ mod tests {
             classify_decode_error(bad_arg.as_bytes(), &bad_err).0,
             ErrorCode::InvalidInput
         );
+
+        let bad_cmd_shape = br#"{"frame":"request","id":45,"command":123}"#;
+        let parsed = crate::gateway::stream_sync::parse_malformed_request(bad_cmd_shape, "");
+        assert_eq!(
+            parsed.map(|(id, code, _)| (id, code)),
+            Some((45, ErrorCode::Unsupported))
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_returns_immediately_when_extra_cancel_is_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+        let (ch, _in_tx, _out_rx) = crate::gateway::tests::TestChannel::pair(None, None);
+        let (_tx, rx) = watch::channel(true);
+        let res = handshake(ch.as_ref(), "127.0.0.1:0", &state, Some(rx)).await;
+        assert!(matches!(res, Err(None)));
+        Ok(())
     }
 }

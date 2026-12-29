@@ -17,13 +17,15 @@ use crate::gateway::idempotency::{
 use crate::gateway::{AppState, workspace};
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
 use validate::{
-    MAX_MESSAGE_TEXT_BYTES, MAX_QUEUE_TOTAL_BYTES, validate_and_normalize_images,
-    validate_child_delegated_model, validate_session_title,
+    MAX_MESSAGE_TEXT_BYTES, validate_and_normalize_images, validate_child_delegated_model,
+    validate_session_title,
 };
 
 const DEFAULT_COLLAB_TURN_EVENTS_LIMIT: u32 = 200;
 /// 严格小于会话层单页上限（500），保证 `page_limit + 1` 探针能准确计算 `has_more`。
 const MAX_COLLAB_TURN_EVENTS_PAGE_LIMIT: u32 = 499;
+/// `ReorderPinnedSessions` 入站数组上限，防海量重复短 ID 触发内存与校验放大。
+const MAX_REORDER_PINNED_SESSIONS: usize = 1024;
 
 pub(super) type CreateExtras = (
     Option<String>,
@@ -89,11 +91,13 @@ pub(super) async fn create_session(
     }
     let key = idem_key(idempotency_key.as_deref(), &format!("create:{link_id}"))?;
     let fp = if key.is_some() {
-        idem_fingerprint(&("create", provider, &selection, &cwd, &title, permission))
+        idem_fingerprint(&("create", provider, &selection, &cwd, &title, permission))?
     } else {
         String::new()
     };
+    let link_id = link_id.to_owned();
     run_detached_idempotent(state, key, fp, |s| async move {
+        s.auth.link(&link_id).await?;
         let session = s
             .sessions
             .create_session(CreateSessionParams {
@@ -116,6 +120,7 @@ pub(super) async fn create_session(
 
 pub(super) async fn switch_session_agent(
     state: &Arc<AppState>,
+    link_id: &str,
     session_id: String,
     provider: ProviderKind,
     selection: ModelSelection,
@@ -123,7 +128,9 @@ pub(super) async fn switch_session_agent(
     let session_id = validate_id(&session_id, "会话 ID")?.to_owned();
     let existing = state.sessions.get_session(&session_id).await?;
     validate_child_delegated_model(state, &existing, provider, selection.model.as_deref()).await?;
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
+        s.auth.link(&link_id).await?;
         let session = s
             .sessions
             .switch_session_agent(SwitchAgentParams {
@@ -226,11 +233,13 @@ pub(super) async fn send_message(
         &format!("send:{link_id}:{session_id}"),
     )?;
     let fp = if key.is_some() {
-        idem_fingerprint(&("send", &session_id, &text, &images, steer))
+        idem_fingerprint(&("send", &session_id, &text, &images, steer))?
     } else {
         String::new()
     };
+    let link_id = link_id.to_owned();
     run_detached_idempotent(state, key, fp, |s| async move {
+        s.auth.link(&link_id).await?;
         let (queued, queue_id) = s
             .sessions
             .send_message(&session_id, &text, images, steer)
@@ -242,6 +251,7 @@ pub(super) async fn send_message(
 
 pub(super) async fn run_op(
     state: &Arc<AppState>,
+    link_id: &str,
     session_id: String,
     op: SessionOp,
 ) -> Result<Reply, ErrorPayload> {
@@ -291,7 +301,9 @@ pub(super) async fn run_op(
     ) {
         let _ = require_active_session(state, &session_id).await?;
     }
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
+        s.auth.link(&link_id).await?;
         let reply = match op {
             SessionOp::PromoteQueue(qid) => {
                 let (queued, queue_id) =
@@ -305,27 +317,7 @@ pub(super) async fn run_op(
                 }
             }
             SessionOp::UpdateQueue(qid, text) => {
-                // 校验更新后的排队消息总字节数，防止绕过 `MAX_QUEUE_TOTAL_BYTES` 并打穿 `GetSession` 单帧上限。
-                let detail = s.sessions.get_session_detail(&session_id, Some(1)).await?;
-                if detail.queue.iter().any(|item| item.id == qid) {
-                    let next_total = detail
-                        .queue
-                        .iter()
-                        .map(|item| {
-                            if item.id == qid {
-                                text.len()
-                            } else {
-                                item.text.len()
-                            }
-                        })
-                        .fold(0usize, usize::saturating_add);
-                    if next_total > MAX_QUEUE_TOTAL_BYTES {
-                        return Err(ErrorPayload::new(
-                            ErrorCode::InvalidInput,
-                            "排队消息总大小超过上限",
-                        ));
-                    }
-                }
+                // `sessions.update_queued_message` 在队列锁内原子校验 `MAX_QUEUE_TOTAL_BYTES`。
                 s.sessions
                     .update_queued_message(&session_id, &qid, &text)
                     .await?;
@@ -416,6 +408,7 @@ pub(super) async fn get_collab_turn_events(
 
 pub(super) async fn set_session_model(
     state: &Arc<AppState>,
+    link_id: &str,
     session_id: String,
     model: String,
     opts: ModelOpts,
@@ -424,7 +417,9 @@ pub(super) async fn set_session_model(
     let existing = state.sessions.get_session(&session_id).await?;
     validate_child_delegated_model(state, &existing, existing.provider, Some(&model)).await?;
     let (effort, fast, thinking, context_tier) = opts;
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
+        s.auth.link(&link_id).await?;
         let session = s
             .sessions
             .set_model(&session_id, &model, effort, fast, thinking, context_tier)
@@ -439,22 +434,47 @@ pub(super) async fn set_session_model(
 
 pub(super) async fn archive_session(
     state: &Arc<AppState>,
+    link_id: &str,
     session_id: String,
     archived: bool,
 ) -> Result<Reply, ErrorPayload> {
     let session_id = validate_id(&session_id, "会话 ID")?.to_owned();
-    join_detached(spawn_archive(Arc::clone(state), session_id, archived)).await
+    join_detached(spawn_archive(
+        Arc::clone(state),
+        Some(link_id.to_owned()),
+        session_id,
+        archived,
+    ))
+    .await
 }
 
 pub(super) async fn reorder_pinned_sessions(
     state: &Arc<AppState>,
+    link_id: &str,
     session_ids: Vec<String>,
 ) -> Result<Reply, ErrorPayload> {
+    if session_ids.len() > MAX_REORDER_PINNED_SESSIONS {
+        return Err(ErrorPayload::new(
+            ErrorCode::InvalidInput,
+            format!("置顶重排数量不能超过 {MAX_REORDER_PINNED_SESSIONS} 条"),
+        ));
+    }
+    let mut seen_raw = std::collections::HashSet::with_capacity(session_ids.len());
+    let mut seen_trimmed = std::collections::HashSet::with_capacity(session_ids.len());
     let mut validated = Vec::with_capacity(session_ids.len());
     for raw in &session_ids {
-        validated.push(validate_id(raw, "会话 ID")?.to_owned());
+        // 先按原始串去重再校验，随后按规范化 ID 去重避免重复写入排序。
+        if !seen_raw.insert(raw.as_str()) {
+            continue;
+        }
+        let id = validate_id(raw, "会话 ID")?;
+        if seen_trimmed.insert(id) {
+            validated.push(id.to_owned());
+        }
     }
+    let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
+        s.auth.link(&link_id).await?;
         let sessions = s.sessions.reorder_pinned_sessions(&validated).await?;
         Ok(Reply::Sessions { sessions })
     })
@@ -470,6 +490,7 @@ pub(super) async fn list_processes(state: &AppState) -> Result<Reply, ErrorPaylo
 /// 独立任务一经启动即负责提交和清理；按会话串行化归档提交与资源收尾/重开，防止并发交错。
 pub(in crate::gateway) fn spawn_archive(
     state: Arc<AppState>,
+    link_id: Option<String>,
     session_id: String,
     archived: bool,
 ) -> tokio::task::JoinHandle<Result<Reply, ErrorPayload>> {
@@ -479,13 +500,26 @@ pub(in crate::gateway) fn spawn_archive(
         let lock = state.archive_locks.get_or_create(&session_id);
         let result = {
             let _guard = lock.lock().await;
-            let res = state.sessions.archive_session(&session_id, archived).await;
-            if archived {
-                workspace::cleanup_if_archived(&state, &session_id).await;
-            } else {
-                workspace::reopen_if_active(&state, &session_id).await;
+            let auth_res = match link_id.as_deref() {
+                Some(lid) => state.auth.link(lid).await.map(|_| ()),
+                None => Ok(()),
+            };
+            match auth_res {
+                Ok(()) => {
+                    let res = state
+                        .sessions
+                        .archive_session(&session_id, archived)
+                        .await
+                        .map_err(ErrorPayload::from);
+                    if archived {
+                        workspace::cleanup_if_archived(&state, &session_id).await;
+                    } else {
+                        workspace::reopen_if_active(&state, &session_id).await;
+                    }
+                    res
+                }
+                Err(err) => Err(ErrorPayload::from(err)),
             }
-            res
         };
         drop(lock);
         state.archive_locks.prune(&session_id);

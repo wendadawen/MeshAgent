@@ -1,5 +1,6 @@
 //! 本机服务发现文件 `server.json` 的原子落盘与归属校验清理。
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 
 use crate::ServerError;
+
+const MAX_DISCOVERY_BYTES: u64 = 16 * 1024;
 
 /// 判断当前 `mesh-server` 是否由桌面端应用包内嵌拉起（用于区分外部独立 Hub）。
 pub(crate) fn is_embedded_hub() -> bool {
@@ -53,8 +56,19 @@ impl Discovery {
         }
     }
 
-    pub(crate) async fn write(&self, name: &str) -> Result<(), ServerError> {
+    pub(crate) async fn write(
+        &self,
+        name: &str,
+        detached: &Arc<super::DetachedTasks>,
+        stop_rx: &tokio::sync::watch::Receiver<bool>,
+        cancel_flag: Option<&Arc<AtomicBool>>,
+    ) -> Result<(), ServerError> {
         let _guard = self.write_lock.lock().await;
+        if *stop_rx.borrow() || cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(ServerError::Runtime(
+                "Hub 正在停机，已跳过发现文件写入".into(),
+            ));
+        }
         let value = serde_json::json!({
             "ws_url": &self.ws_url,
             "listen_addr": &self.listen_addr,
@@ -69,8 +83,19 @@ impl Discovery {
         let bytes = serde_json::to_vec_pretty(&value)
             .map_err(|err| ServerError::Runtime(err.to_string()))?;
         let path = self.path.clone();
+        let stop_check = stop_rx.clone();
+        let cancel_check = cancel_flag.map(Arc::clone);
+        // 纳入 `detached_tasks` 跟踪并在原子写盘/rename 前二次复核取消标志，杜绝死 PID 覆盖新实例。
+        let permit = detached.track();
         tokio::task::spawn_blocking(move || {
-            crate::fs_util::write_private_atomic_mkdir(&path, &bytes)
+            let _permit = permit;
+            let is_cancelled = || {
+                *stop_check.borrow()
+                    || cancel_check
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+            };
+            crate::fs_util::write_private_atomic_mkdir_cancellable(&path, &bytes, &is_cancelled)
         })
         .await
         .map_err(|err| ServerError::Runtime(err.to_string()))?
@@ -92,16 +117,29 @@ impl Drop for DiscoveryFile {
     }
 }
 
-/// 仅当 `server.json` 中的 `pid` 仍属于本进程时才清理，防止旧实例误删新实例的发现文件。
+/// 仅当 `server.json` / `activity.json` 为常规单链接文件、大小有界且 `pid` 属于本进程时才清理。
 pub(crate) fn remove_discovery_if_owned(path: &Path, pid: u32) {
-    // 必须明确读出合法 JSON 且 `pid` 与当前进程一致才删除，避免误删他进程损坏或缺失 pid 的发现文件。
-    let owned = std::fs::read(path)
+    let Ok(file) = crate::fs_util::open_regular_readonly(path) else {
+        return;
+    };
+    if file.metadata().is_ok_and(|m| m.len() > MAX_DISCOVERY_BYTES) {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_DISCOVERY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_DISCOVERY_BYTES
+    {
+        return;
+    }
+    let owned = serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|val| val.get("pid").and_then(serde_json::Value::as_u64))
         == Some(u64::from(pid));
     if owned {
-        let _ = std::fs::remove_file(path);
+        let _ = crate::fs_util::remove_verified_file(path);
     }
 }
 
@@ -124,7 +162,11 @@ mod tests {
             version: "0.10.5".into(),
             embedded: true,
         });
-        discovery.write("演示主机").await?;
+        let detached = Arc::new(super::super::DetachedTasks::default());
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        discovery
+            .write("演示主机", &detached, &stop_rx, None)
+            .await?;
         let raw = std::fs::read_to_string(&path)?;
         let val: serde_json::Value = serde_json::from_str(&raw)?;
         assert_eq!(val["node_name"], "演示主机");
@@ -166,6 +208,37 @@ mod tests {
         std::fs::write(&own, r#"{"pid":42}"#)?;
         remove_discovery_if_owned(&own, 42);
         assert!(!own.exists(), "同 pid 发现文件应被清理");
+
+        let big = dir.join("big.json");
+        std::fs::write(
+            &big,
+            format!(
+                r#"{{"pid":42,"pad":"{}"}}"#,
+                "a".repeat(MAX_DISCOVERY_BYTES as usize)
+            ),
+        )?;
+        remove_discovery_if_owned(&big, 42);
+        assert!(big.exists(), "超限文件不得被读取删除");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.json");
+            std::fs::write(&target, r#"{"pid":42}"#)?;
+            let link = dir.join("sym.json");
+            std::os::unix::fs::symlink(&target, &link)?;
+            remove_discovery_if_owned(&link, 42);
+            assert!(link.exists() && target.exists(), "软链不得被删除");
+
+            let fifo = dir.join("pipe.json");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()?
+                    .success()
+            );
+            remove_discovery_if_owned(&fifo, 42);
+            assert!(fifo.exists(), "FIFO 不得阻塞或被删除");
+        }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

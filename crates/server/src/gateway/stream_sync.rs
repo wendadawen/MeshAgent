@@ -1,11 +1,10 @@
 //! 配对撤销、断线补齐与帧发送辅助。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{ErrorPayload, Event, EventEnvelope, ServerFrame};
 use mesh_transport::Channel;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::broadcast;
 
 use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
@@ -17,12 +16,14 @@ const CATCHUP_CHUNK_LIMIT: u32 = 16;
 const VISIBLE_SEQ_SCAN_PAGE: u32 = 64;
 const MAX_VISIBLE_SEQ_SCAN_PAGES: usize = 32;
 const CHILD_CACHE_CAP: usize = 512;
-const CONTROL_QUEUE_CAP: usize = 64;
-const DATA_QUEUE_CAP: usize = 64;
 
 #[path = "frame_fit.rs"]
 mod frame_fit;
-use frame_fit::{FRAME_BUDGET, fit_frame, send_frame};
+#[cfg(test)]
+pub(super) use crate::gateway::stream_budget::QueuedDataItem;
+pub(super) use crate::gateway::stream_budget::{OutboundWriter, SendState, estimate_frame_bytes};
+pub(in crate::gateway) use frame_fit::send_frame;
+use frame_fit::{FRAME_BUDGET, fit_frame};
 
 /// 精确可见水位查询结果：区分“精确可见序号”“尾部超单帧上限父事件”与“扫描页耗尽”。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,231 +121,6 @@ pub(super) async fn reject(channel: &dyn Channel, error: ErrorPayload) {
     let _ = channel.close().await;
 }
 
-enum Terminal {
-    Reject(ErrorPayload, oneshot::Sender<bool>),
-    Abort,
-}
-
-type OutboundItem = (ServerFrame, Option<oneshot::Sender<bool>>);
-
-/// 连接独占出站写句柄：控制通道优先但心跳过滤合并为单槽最新时间戳，杜绝心跳洪泛饿死数据帧。
-#[derive(Clone)]
-pub(super) struct OutboundWriter {
-    control_tx: mpsc::Sender<OutboundItem>,
-    data_tx: mpsc::Sender<OutboundItem>,
-    heartbeat_ack: Arc<StdMutex<Option<i64>>>,
-    heartbeat_notify: Arc<tokio::sync::Notify>,
-    terminal_tx: Arc<StdMutex<Option<oneshot::Sender<Terminal>>>>,
-}
-
-pub(super) enum SendState {
-    Sent,
-    Full,
-    Closed,
-}
-
-impl OutboundWriter {
-    pub(super) fn spawn(channel: Arc<dyn Channel>) -> (Self, tokio::task::JoinHandle<()>) {
-        let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAP);
-        let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE_CAP);
-        let (terminal_tx, terminal_rx) = oneshot::channel();
-        let heartbeat_ack = Arc::new(StdMutex::new(None));
-        let heartbeat_notify = Arc::new(tokio::sync::Notify::new());
-        let handle = tokio::spawn(run_writer(
-            channel,
-            control_rx,
-            data_rx,
-            Arc::clone(&heartbeat_ack),
-            Arc::clone(&heartbeat_notify),
-            terminal_rx,
-        ));
-        let writer = Self {
-            control_tx,
-            data_tx,
-            heartbeat_ack,
-            heartbeat_notify,
-            terminal_tx: Arc::new(StdMutex::new(Some(terminal_tx))),
-        };
-        (writer, handle)
-    }
-
-    pub(super) async fn send_and_wait(&self, control: bool, frame: ServerFrame) -> bool {
-        let tx = if control {
-            &self.control_tx
-        } else {
-            &self.data_tx
-        };
-        let (done_tx, done_rx) = oneshot::channel();
-        tx.send((frame, Some(done_tx))).await.is_ok() && done_rx.await.unwrap_or(false)
-    }
-
-    /// 仅保留最新一次心跳响应时间戳，防止对端无节流刷心跳塞满控制队列饿死数据帧。
-    pub(super) fn try_send_heartbeat_ack(&self, ts: i64) -> bool {
-        if self.control_tx.is_closed() {
-            return false;
-        }
-        *crate::util::lock_unpoisoned(&self.heartbeat_ack) = Some(ts);
-        self.heartbeat_notify.notify_one();
-        true
-    }
-
-    pub(super) async fn send_control(&self, frame: ServerFrame) -> bool {
-        self.control_tx.send((frame, None)).await.is_ok()
-    }
-
-    pub(super) async fn send_data(&self, frame: ServerFrame) -> bool {
-        self.data_tx.send((frame, None)).await.is_ok()
-    }
-
-    pub(super) fn try_send_control(&self, frame: ServerFrame) -> SendState {
-        match self.control_tx.try_send((frame, None)) {
-            Ok(()) => SendState::Sent,
-            Err(mpsc::error::TrySendError::Full(_)) => SendState::Full,
-            Err(mpsc::error::TrySendError::Closed(_)) => SendState::Closed,
-        }
-    }
-
-    pub(super) fn try_send_data(&self, frame: ServerFrame) -> SendState {
-        match self.data_tx.try_send((frame, None)) {
-            Ok(()) => SendState::Sent,
-            Err(mpsc::error::TrySendError::Full(_)) => SendState::Full,
-            Err(mpsc::error::TrySendError::Closed(_)) => SendState::Closed,
-        }
-    }
-
-    pub(super) fn has_data_capacity(&self) -> bool {
-        self.data_tx.capacity() > 0
-    }
-
-    pub(super) async fn wait_data_capacity(&self) -> bool {
-        self.data_tx.reserve().await.is_ok()
-    }
-
-    pub(super) async fn closed(&self) {
-        self.control_tx.closed().await;
-    }
-
-    fn take_terminal(&self) -> Option<oneshot::Sender<Terminal>> {
-        crate::util::lock_unpoisoned(&self.terminal_tx).take()
-    }
-
-    /// 以最高优先级插队写出 `Rejected` 后终止写任务，保证撤销通知不被在途写取消置毒。
-    pub(super) async fn reject_and_close(&self, error: ErrorPayload) -> bool {
-        let Some(tx) = self.take_terminal() else {
-            return false;
-        };
-        let (done_tx, done_rx) = oneshot::channel();
-        tx.send(Terminal::Reject(error, done_tx)).is_ok() && done_rx.await.unwrap_or(false)
-    }
-
-    pub(super) fn abort(&self) {
-        if let Some(tx) = self.take_terminal() {
-            let _ = tx.send(Terminal::Abort);
-        }
-    }
-}
-
-async fn run_writer(
-    channel: Arc<dyn Channel>,
-    mut control_rx: mpsc::Receiver<OutboundItem>,
-    mut data_rx: mpsc::Receiver<OutboundItem>,
-    heartbeat_ack: Arc<StdMutex<Option<i64>>>,
-    heartbeat_notify: Arc<tokio::sync::Notify>,
-    mut terminal_rx: oneshot::Receiver<Terminal>,
-) {
-    let mut terminal_closed = false;
-    let mut control_closed = false;
-    let mut data_closed = false;
-    let mut prefer_data = false;
-    loop {
-        let pending_hb = crate::util::lock_unpoisoned(&heartbeat_ack).take();
-        let (frame, done) = if let Some(ts) = pending_hb {
-            if !terminal_closed {
-                match terminal_rx.try_recv() {
-                    Ok(Terminal::Reject(error, done)) => {
-                        let ok =
-                            send_frame(channel.as_ref(), ServerFrame::Rejected { error }).await;
-                        let _ = done.send(ok);
-                        break;
-                    }
-                    Ok(Terminal::Abort) => break,
-                    Err(oneshot::error::TryRecvError::Empty) => {}
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        terminal_closed = true;
-                    }
-                }
-            }
-            // 控制帧优先于心跳与数据帧，防止持续心跳 + 数据队列满载饿死 InterruptSession/StopHub/RateLimited 回包。
-            if let Ok(item) = control_rx.try_recv() {
-                let mut slot = crate::util::lock_unpoisoned(&heartbeat_ack);
-                if slot.is_none() {
-                    *slot = Some(ts);
-                }
-                item
-            } else if prefer_data && let Ok(item) = data_rx.try_recv() {
-                // 心跳与数据轮流让出，防止连续心跳饿死响应与事件帧；回填仅在槽仍空时放回，绝不覆盖更新的探活时间戳。
-                let mut slot = crate::util::lock_unpoisoned(&heartbeat_ack);
-                if slot.is_none() {
-                    *slot = Some(ts);
-                }
-                prefer_data = false;
-                item
-            } else {
-                prefer_data = true;
-                (ServerFrame::HeartbeatAck { ts }, None)
-            }
-        } else {
-            if control_closed && data_closed {
-                break;
-            }
-            let notified = heartbeat_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            tokio::select! {
-                biased;
-                term = &mut terminal_rx, if !terminal_closed => match term {
-                    Ok(Terminal::Reject(error, done)) => {
-                        let ok = send_frame(channel.as_ref(), ServerFrame::Rejected { error }).await;
-                        let _ = done.send(ok);
-                        break;
-                    }
-                    Ok(Terminal::Abort) => break,
-                    Err(_) => {
-                        terminal_closed = true;
-                        continue;
-                    }
-                },
-                item = control_rx.recv(), if !control_closed => match item {
-                    Some(item) => item,
-                    None => {
-                        control_closed = true;
-                        continue;
-                    }
-                },
-                _ = notified => continue,
-                item = data_rx.recv(), if !data_closed => match item {
-                    Some(item) => {
-                        prefer_data = false;
-                        item
-                    }
-                    None => {
-                        data_closed = true;
-                        continue;
-                    }
-                },
-            }
-        };
-        let ok = send_frame(channel.as_ref(), frame).await;
-        if let Some(done) = done {
-            let _ = done.send(ok);
-        }
-        if !ok {
-            let _ = channel.close().await;
-            break;
-        }
-    }
-}
-
 /// 从 `raw_latest_seq` 倒序跳过对 Link 不可见的子会话正文（SQL 层直接过滤）与超预算帧，算出精确可见水位。
 pub(super) async fn visible_latest_seq(
     state: &AppState,
@@ -360,23 +136,44 @@ async fn visible_latest_seq_with_budget(
     raw_latest_seq: u64,
     budget: usize,
 ) -> Result<VisibleLatest, StoreError> {
+    if raw_latest_seq == 0 {
+        return Ok(VisibleLatest::Seq(0));
+    }
+    // 先仅查单条可见序号索引：若顶层可见序号未变则复用缓存，避免每次建连重复水合 16 MiB 图片。
+    let top_probe = state
+        .store
+        .recent_visible_event_seqs(raw_latest_seq, 1)
+        .await?;
+    let Some(&top_seq) = top_probe.first() else {
+        return Ok(VisibleLatest::Seq(0));
+    };
+    if let Some((cached_top, cached_budget, cached)) = *state.visible_latest_cache.lock().await
+        && cached_top == top_seq
+        && cached_budget == budget
+    {
+        return Ok(cached);
+    }
     let mut through = raw_latest_seq;
-    for _ in 0..MAX_VISIBLE_SEQ_SCAN_PAGES {
+    let mut resolved = None;
+    'scan: for _ in 0..MAX_VISIBLE_SEQ_SCAN_PAGES {
         if through == 0 {
-            return Ok(VisibleLatest::Seq(0));
+            resolved = Some(VisibleLatest::Seq(0));
+            break;
         }
         let page = state
             .store
             .recent_visible_event_seqs(through, VISIBLE_SEQ_SCAN_PAGE)
             .await?;
         let Some(&lowest) = page.last() else {
-            return Ok(VisibleLatest::Seq(0));
+            resolved = Some(VisibleLatest::Seq(0));
+            break;
         };
         through = lowest.saturating_sub(1);
         for seq in page {
             let before = (seq < i64::MAX as u64).then_some(seq + 1);
             let Some(envelope) = state.store.list_recent_events(before, 1).await?.pop() else {
-                return Ok(VisibleLatest::Seq(0));
+                resolved = Some(VisibleLatest::Seq(0));
+                break 'scan;
             };
             if envelope.seq != seq {
                 continue;
@@ -389,7 +186,7 @@ async fn visible_latest_seq_with_budget(
                 continue;
             }
             // 可见父事件超出单帧上限时绝不静默跳回旧序号，显式返回 `Oversized(seq)` 触发 `StreamResync`。
-            return Ok(
+            resolved = Some(
                 if fit_frame(ServerFrame::Event { envelope }, budget, false)
                     .is_ok_and(|out| out.is_some())
                 {
@@ -398,13 +195,16 @@ async fn visible_latest_seq_with_budget(
                     VisibleLatest::Oversized(seq)
                 },
             );
+            break 'scan;
         }
     }
-    Ok(if through == 0 {
+    let result = resolved.unwrap_or(if through == 0 {
         VisibleLatest::Seq(0)
     } else {
         VisibleLatest::Exhausted
-    })
+    });
+    *state.visible_latest_cache.lock().await = Some((top_seq, budget, result));
+    Ok(result)
 }
 
 #[path = "catchup.rs"]
@@ -435,44 +235,33 @@ pub(super) async fn wait_revoked(
 }
 
 #[derive(serde::Deserialize)]
-struct RequestHeader<'a> {
+struct MalformedRequestHeader<'a> {
     frame: std::borrow::Cow<'a, str>,
     id: u64,
-}
-
-#[derive(serde::Deserialize)]
-struct RequestCommandHeader<'a> {
     #[serde(default)]
-    command: Option<CommandTag<'a>>,
+    command: Option<MaybeCommandTag<'a>>,
 }
 
 #[derive(serde::Deserialize)]
-struct CommandTag<'a> {
-    #[serde(rename = "type")]
-    kind: Option<std::borrow::Cow<'a, str>>,
+#[serde(untagged)]
+enum MaybeCommandTag<'a> {
+    Tagged {
+        #[serde(rename = "type")]
+        kind: Option<std::borrow::Cow<'a, str>>,
+    },
+    Other(serde::de::IgnoredAny),
 }
 
-/// 轻量提取请求帧的 `id`（不分配 `serde_json::Value` 树，且不对 > 64 KiB 帧直接失明断开连接）。
-pub(super) fn request_id(bytes: &[u8]) -> Option<u64> {
-    let header: RequestHeader<'_> = serde_json::from_slice(bytes).ok()?;
-    (header.frame == "request").then_some(header.id)
-}
-
-/// 区分已知指令的参数错误（`InvalidInput`）与未知指令/已退役字段（`Unsupported`）。
-pub(super) fn classify_decode_error(
-    bytes: &[u8],
+fn classify_command_kind(
+    kind: Option<std::borrow::Cow<'_, str>>,
     err_msg: &str,
 ) -> (mesh_protocol::ErrorCode, &'static str) {
     if err_msg.contains("unknown variant") || err_msg.contains("unknown field") {
         return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
     }
-    let Ok(header) = serde_json::from_slice::<RequestCommandHeader<'_>>(bytes) else {
+    let Some(kind) = kind else {
         return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
     };
-    let Some(kind) = header.command.and_then(|cmd| cmd.kind) else {
-        return (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式");
-    };
-    // 复用协议枚举自身反序列化校验 tag 是否已知，保持单一真源。
     let probe = serde_json::json!({ "type": kind.as_ref() });
     match serde_json::from_value::<mesh_protocol::Command>(probe) {
         Ok(_) => (mesh_protocol::ErrorCode::InvalidInput, "指令参数无效"),
@@ -481,6 +270,39 @@ pub(super) fn classify_decode_error(
         }
         Err(_) => (mesh_protocol::ErrorCode::InvalidInput, "指令参数无效"),
     }
+}
+
+/// 单次解析畸形请求帧，同时提取请求 `id` 并区分 `InvalidInput` 与 `Unsupported`。
+pub(super) fn parse_malformed_request(
+    bytes: &[u8],
+    err_msg: &str,
+) -> Option<(u64, mesh_protocol::ErrorCode, &'static str)> {
+    let header: MalformedRequestHeader<'_> = serde_json::from_slice(bytes).ok()?;
+    if header.frame != "request" {
+        return None;
+    }
+    let kind = match header.command {
+        Some(MaybeCommandTag::Tagged { kind }) => kind,
+        Some(MaybeCommandTag::Other(_)) | None => None,
+    };
+    let (code, detail) = classify_command_kind(kind, err_msg);
+    Some((header.id, code, detail))
+}
+
+#[cfg(test)]
+pub(super) fn request_id(bytes: &[u8]) -> Option<u64> {
+    parse_malformed_request(bytes, "").map(|(id, _, _)| id)
+}
+
+#[cfg(test)]
+pub(super) fn classify_decode_error(
+    bytes: &[u8],
+    err_msg: &str,
+) -> (mesh_protocol::ErrorCode, &'static str) {
+    parse_malformed_request(bytes, err_msg).map_or(
+        (mesh_protocol::ErrorCode::Unsupported, "不支持的指令格式"),
+        |(_, c, d)| (c, d),
+    )
 }
 
 #[cfg(test)]

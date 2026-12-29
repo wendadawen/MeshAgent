@@ -280,6 +280,13 @@ impl<K: Eq + Hash + Clone, V: Clone> IdempotencyCache<K, V> {
         }
     }
 
+    /// 清理已过期条目后返回当前完成缓存真实占用的总字节数。
+    pub(crate) fn total_bytes(&self) -> usize {
+        let mut st = crate::util::lock_unpoisoned(&self.state);
+        st.purge_expired(Instant::now());
+        st.total_bytes
+    }
+
     /// 仅保留满足 `keep` 的键：清理已完成缓存并吊销不满足条件的在途占位（立即唤醒等待者并阻断陈旧回写）。
     pub(crate) fn retain_keys(&self, keep: impl Fn(&K) -> bool) {
         let mut st = crate::util::lock_unpoisoned(&self.state);

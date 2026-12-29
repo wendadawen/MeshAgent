@@ -11,14 +11,15 @@ mod router;
 mod settings;
 mod storage_hygiene;
 mod stream;
+mod stream_budget;
 mod stream_handshake;
 mod stream_sync;
 mod supervisor;
 pub(crate) mod workspace;
 
-pub(crate) use self::discovery::{
-    Discovery, DiscoveryFile, DiscoveryMeta, remove_discovery_if_owned,
-};
+#[cfg(test)]
+pub(crate) use self::discovery::remove_discovery_if_owned;
+pub(crate) use self::discovery::{Discovery, DiscoveryFile, DiscoveryMeta};
 use self::idempotency::IdempotencyCache;
 use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor};
 use std::path::PathBuf;
@@ -40,6 +41,17 @@ use crate::workspace::{
 };
 use crate::{ServerError, ServerHandle};
 
+/// 停机与启动回滚阶段等待脱钩后台任务收敛上限（严格收敛于外层 30s 预算内）。
+pub(crate) const DETACHED_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 停机阶段等待中继与活跃快照协作任务退出的上限。
+const COMPONENT_TASK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 按本进程 PID 归属兜底清理 `server.json` 与 `runtime/activity.json`。
+pub(crate) fn remove_owned_runtime_files(data_dir: &std::path::Path, pid: u32) {
+    discovery::remove_discovery_if_owned(&data_dir.join("server.json"), pid);
+    discovery::remove_discovery_if_owned(&data_dir.join(activity::ACTIVITY_REL_PATH), pid);
+}
+
 /// 网关启动配置。
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -60,6 +72,10 @@ pub struct GatewayDeps {
     pub web_proxy: Option<Arc<WebCdpProxy>>,
     pub bg_tasks: Arc<BackgroundTaskManager>,
     pub bg_mcp: Arc<BgMcpServer>,
+    /// 与 `StartupRollback` 共享的脱钩任务计数器，确保启动期取消回滚也会等在途写盘收敛。
+    pub(crate) detached_tasks: Arc<DetachedTasks>,
+    /// 与 `StartupRollback` 共享的取消标志，用于在 `spawn_blocking` 写盘/清扫间隙尽早中止。
+    pub(crate) cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     /// 停机时需一并广播关闭的后台组件通知句柄（总控、后台任务、CDP 代理等）。
     pub shutdown_notifiers: Vec<Arc<Notify>>,
     /// 停机时需同步执行的本地清理钩子（如回收 `team-*.token` 与 `bg-tokens` 凭据）。
@@ -147,6 +163,11 @@ pub(crate) struct AppState {
     pub archive_locks: crate::util::KeyedLocks,
     /// 在线连接聚焦会话与桌面端存在感注册表。
     pub focus: focus::FocusRegistry,
+    /// 当前持有桌面端内置浏览器注册的连接与其 `link_id`（用于瞬态重连宽限注销）。
+    pub desktop_browser_conn: std::sync::Mutex<Option<(uuid::Uuid, String)>>,
+    /// 缓存最新可见水位 `(top_visible_seq, budget, result)`，避免每次建连重复水合 16 MiB 图片。
+    pub(in crate::gateway) visible_latest_cache:
+        tokio::sync::Mutex<Option<(u64, usize, stream_sync::VisibleLatest)>>,
 }
 
 impl AppState {
@@ -221,6 +242,8 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         web_proxy,
         bg_tasks,
         bg_mcp,
+        detached_tasks,
+        cancel_flag,
         shutdown_notifiers,
         on_shutdown,
     } = deps;
@@ -241,10 +264,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         .map(|s| s.id)
         .collect();
     bg_tasks.restore(&active_sessions).await;
-    let sweep_dir = data_dir.clone();
-    drop(tokio::task::spawn_blocking(move || {
-        storage_hygiene::startup_sweep(&sweep_dir);
-    }));
 
     let relay_rx = settings.subscribe_relay();
     let current = settings.get().await;
@@ -268,10 +287,24 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
     let lan_addrs = detect_lan_addrs(&listen_addr);
     auth.issue_first_code(&current.name, &lan_addrs, current.relay_url.as_deref())
         .await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = watch::channel(false);
     let pid = std::process::id();
     let discovery_path = data_dir.join("server.json");
-    let discovery = Discovery::new(DiscoveryMeta {
+    let discovery_guard = DiscoveryFile {
         path: discovery_path.clone(),
+        pid,
+        done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let activity_path = data_dir.join(activity::ACTIVITY_REL_PATH);
+    let activity_guard = activity::ActivityFile {
+        path: activity_path.clone(),
+        pid,
+        done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let discovery = Discovery::new(DiscoveryMeta {
+        path: discovery_path,
         ws_url: ws_url.clone(),
         listen_addr: listen_addr.clone(),
         node_id: info.node_id.clone(),
@@ -280,12 +313,10 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         version: info.version.clone(),
         embedded: discovery::is_embedded_hub(),
     });
-    discovery.write(&current.name).await?;
-    let activity_path = data_dir.join(activity::ACTIVITY_REL_PATH);
+    discovery
+        .write(&current.name, &detached_tasks, &stop_rx, Some(&cancel_flag))
+        .await?;
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let (done_tx, done_rx) = oneshot::channel();
-    let (stop_tx, stop_rx) = watch::channel(false);
     let stop_request = Arc::new(Notify::new());
     let bg_shutdown = Arc::clone(&bg_tasks);
     let state = Arc::new(AppState {
@@ -309,36 +340,41 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         unauth_conns: Arc::new(Semaphore::new(16)),
         shutdown_rx: stop_rx.clone(),
         idempotency: Arc::new(IdempotencyCache::new()),
-        detached_tasks: Arc::new(DetachedTasks::default()),
+        detached_tasks,
         archive_locks: crate::util::KeyedLocks::default(),
         focus: focus::FocusRegistry::default(),
+        desktop_browser_conn: std::sync::Mutex::new(None),
+        visible_latest_cache: tokio::sync::Mutex::new(None),
     });
-    let handle_discovery = discovery_path.clone();
-    let discovery_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let task_discovery_done = Arc::clone(&discovery_done);
-    let activity_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let activity_task = activity::spawn_activity_tracker(
-        activity_path.clone(),
-        pid,
+    let mut activity_task = activity::spawn_activity_tracker(
+        activity::ActivityTarget {
+            path: activity_path,
+            pid,
+            detached: Some(Arc::clone(&state.detached_tasks)),
+            cancel_flag: Some(Arc::clone(&cancel_flag)),
+        },
         Arc::clone(&state.sessions),
         Arc::clone(&state.bg_tasks),
         state.ephemeral_tx.clone(),
         stop_rx.clone(),
     )
     .await;
+    // 启动期陈旧产物清扫置于 `spawn_activity_tracker` 之后并纳入 `detached_tasks` 跟踪与取消协作。
+    let sweep_dir = data_dir.clone();
+    let sweep_permit = state.detached_tasks.track();
+    let sweep_stop = stop_rx.clone();
+    let sweep_cancel = Arc::clone(&cancel_flag);
+    drop(tokio::task::spawn_blocking(move || {
+        let _permit = sweep_permit;
+        storage_hygiene::startup_sweep_cancellable(&sweep_dir, &|| {
+            *sweep_stop.borrow() || sweep_cancel.load(std::sync::atomic::Ordering::Acquire)
+        });
+    }));
     let relay_node_id = info.node_id.clone();
     tokio::spawn(async move {
-        let _discovery = DiscoveryFile {
-            path: discovery_path,
-            pid,
-            done: task_discovery_done,
-        };
-        let _activity = activity::ActivityFile {
-            path: activity_path,
-            pid,
-            done: activity_done,
-        };
-        let relay_task = tokio::spawn(relay_supervisor(
+        let _discovery = discovery_guard;
+        let _activity = activity_guard;
+        let mut relay_task = tokio::spawn(relay_supervisor(
             relay_rx,
             relay_node_id,
             keypair,
@@ -346,22 +382,34 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
             stop_rx,
         ));
         accept_loop(&listener, shutdown_rx, Arc::clone(&state)).await;
-        // 先广播停机取消在途连接并封锁新子进程，释放监听端口并有界等待已脱钩写任务，再并发回收各组件，最后删 `server.json`。
+        // 停机严格顺序：广播取消 -> 并发收束 relay/activity/bg_tasks/web_preview/sessions
+        // -> 等全部 detached_tasks 写盘收敛 -> 最后删本 PID `activity.json` 与 `server.json`。
+        cancel_flag.store(true, std::sync::atomic::Ordering::Release);
         let _ = stop_tx.send(true);
         drop(listener);
-        let _ =
-            tokio::time::timeout(Duration::from_secs(3), state.detached_tasks.wait_empty()).await;
         tokio::join!(
             async {
-                let _ = relay_task.await;
+                if tokio::time::timeout(COMPONENT_TASK_WAIT_TIMEOUT, &mut relay_task)
+                    .await
+                    .is_err()
+                {
+                    relay_task.abort();
+                }
             },
             async {
-                let _ = activity_task.await;
+                if tokio::time::timeout(COMPONENT_TASK_WAIT_TIMEOUT, &mut activity_task)
+                    .await
+                    .is_err()
+                {
+                    activity_task.abort();
+                }
             },
             state.bg_tasks.shutdown(),
             state.web_preview.shutdown(),
             state.sessions.shutdown_all(),
         );
+        let _ =
+            tokio::time::timeout(DETACHED_WAIT_TIMEOUT, state.detached_tasks.wait_empty()).await;
         drop(_activity);
         drop(_discovery);
         drop(state);
@@ -378,9 +426,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         on_shutdown,
         shutdown_tx: Some(shutdown_tx),
         done_rx: Some(done_rx),
-        discovery_path: Some(handle_discovery),
-        discovery_done,
-        pid,
     })
 }
 

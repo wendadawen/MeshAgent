@@ -1,7 +1,6 @@
 //! 一次性配对码（含首次配对码）、Link 凭证签发与配对校验。所有 Link 一律平等，没有本机特权身份。
 
-use std::collections::{HashMap, VecDeque};
-use std::io::Read as _;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,26 +15,28 @@ use uuid::Uuid;
 mod cache;
 #[path = "auth_local.rs"]
 mod local_pair;
+#[path = "auth_pending.rs"]
+mod pending;
 #[cfg(test)]
 use cache::AUTH_FAIL_LIMIT;
 use cache::{FailureLimiter, TokenHashIndex, rate_limit_bucket};
+#[cfg(test)]
+use pending::NOISE_KEY_REL_PATH;
+use pending::{
+    PAIRING_LIMIT, PendingCode, PendingCodes, fs_err, load_or_create_keypair, remove_quietly,
+};
 
 use crate::ServerError;
-use crate::fs_util::{
-    ensure_private_dir, open_regular_readonly, tighten_open_file, write_private_atomic_mkdir,
-};
+use crate::fs_util::{ensure_private_dir, write_private_atomic_mkdir};
 use crate::storage::{SqliteStore, StoreError, StoredLink};
 use crate::util::{now_ms, random_token, sha256_hex};
 
 const PAIRING_TTL_SECS: i64 = 600;
-const PAIRING_LIMIT: usize = 16;
 const LINK_NAME_MAX_CHARS: usize = 32;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
 /// 本机运行期直连配对密钥文件（仅 `0o700` 私有目录下的本机同用户可读）。
 pub const LOCAL_PAIR_SECRET_REL_PATH: &str = "runtime/local-pair.secret";
-const NOISE_KEY_REL_PATH: &str = "secrets/noise.key";
-const MAX_NOISE_KEY_BYTES: u64 = 4096;
 
 /// 当前连接的已认证身份。
 #[derive(Debug, Clone)]
@@ -70,11 +71,6 @@ impl From<StoreError> for AuthError {
     }
 }
 
-struct PendingCode {
-    secret: String,
-    expires_at: i64,
-}
-
 /// 节点身份、静态 Noise 密钥对、一次性配对码与 Link 凭证。
 pub struct AuthService {
     store: Arc<SqliteStore>,
@@ -82,10 +78,9 @@ pub struct AuthService {
     keypair: NoiseKeypair,
     first_code_path: PathBuf,
     local_pair_secret: String,
-    pending: Mutex<VecDeque<PendingCode>>,
+    pending: Mutex<PendingCodes>,
     auth_failures: Mutex<FailureLimiter>,
     valid_token_hashes: RwLock<TokenHashIndex>,
-    /// 已配对 Link 内存缓存与失活代次，避免每条 RPC 回表查 SQLite 并防并发撤销/改名回填脏数据。
     links_cache: RwLock<(u64, HashMap<String, LinkInfo>)>,
     write_lock: Mutex<()>,
     revoked_tx: broadcast::Sender<String>,
@@ -103,8 +98,7 @@ impl AuthService {
                 id
             }
         };
-        let key_path = data_dir.join(NOISE_KEY_REL_PATH);
-        let keypair = load_or_create_keypair(&key_path)?;
+        let keypair = load_or_create_keypair(data_dir)?;
         let local_pair_secret = random_token();
         local_pair::write_local_pair_secret(data_dir, &local_pair_secret)?;
         let existing_links: HashMap<String, LinkInfo> = store
@@ -126,7 +120,7 @@ impl AuthService {
             keypair,
             first_code_path: data_dir.join(FIRST_PAIRING_FILE),
             local_pair_secret,
-            pending: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(PendingCodes::default()),
             auth_failures: Mutex::new(FailureLimiter::default()),
             valid_token_hashes: RwLock::new(valid_token_hashes),
             links_cache: RwLock::new((0, existing_links)),
@@ -155,10 +149,7 @@ impl AuthService {
         relay_url: Option<&str>,
     ) -> Result<(), ServerError> {
         if !self.store.list_links().await.map_err(store_err)?.is_empty() {
-            self.pending
-                .lock()
-                .await
-                .retain(|item| item.expires_at != i64::MAX);
+            self.pending.lock().await.void_first_codes();
             remove_quietly(&self.first_code_path);
             return Ok(());
         }
@@ -174,16 +165,28 @@ impl AuthService {
         Ok(())
     }
 
-    /// 生成 10 分钟有效、最多 16 个待用的一次性配对码。
+    /// 生成 10 分钟有效、最多 16 个待用的一次性配对码；传入 `caller_link_id` 时与撤销串行复核有效。
+    #[cfg(test)]
     pub async fn create_pairing_code(
         &self,
         hub_name: &str,
         lan_addrs: &[String],
         relay_url: Option<&str>,
     ) -> Result<(String, i64), AuthError> {
+        self.create_pairing_code_as(None, hub_name, lan_addrs, relay_url)
+            .await
+    }
+
+    pub async fn create_pairing_code_as(
+        &self,
+        caller_link_id: Option<&str>,
+        hub_name: &str,
+        lan_addrs: &[String],
+        relay_url: Option<&str>,
+    ) -> Result<(String, i64), AuthError> {
         let expires_at = now_secs() + PAIRING_TTL_SECS;
         let code = self
-            .issue(hub_name, lan_addrs, relay_url, expires_at)
+            .issue_checked(caller_link_id, hub_name, lan_addrs, relay_url, expires_at)
             .await?;
         Ok((code, expires_at))
     }
@@ -195,15 +198,39 @@ impl AuthService {
         relay_url: Option<&str>,
         expires_at: i64,
     ) -> Result<String, AuthError> {
+        self.issue_checked(None, hub_name, lan_addrs, relay_url, expires_at)
+            .await
+    }
+
+    async fn issue_checked(
+        &self,
+        caller_link_id: Option<&str>,
+        hub_name: &str,
+        lan_addrs: &[String],
+        relay_url: Option<&str>,
+        expires_at: i64,
+    ) -> Result<String, AuthError> {
         if has_forbidden_name_char(hub_name) {
             return Err(AuthError::Invalid(
                 "Hub 名称不能包含控制字符或双向文本控制符".into(),
             ));
         }
-        let now = now_secs();
+        // 严格遵循 `write_lock -> links_cache -> pending` 锁序，防死锁且与 `revoke_link` 串行。
+        let _write_guard = if caller_link_id.is_some() {
+            Some(self.write_lock.lock().await)
+        } else {
+            None
+        };
+        if let Some(link_id) = caller_link_id {
+            self.link(link_id).await?;
+        }
+        let now_wall = now_secs();
+        let now_mono = tokio::time::Instant::now();
         let mut pending = self.pending.lock().await;
-        pending.retain(|item| item.expires_at > now);
-        if pending.len() >= PAIRING_LIMIT {
+        pending
+            .queue
+            .retain(|item| !item.is_expired(now_wall, now_mono));
+        if pending.queue.len() >= PAIRING_LIMIT {
             return Err(AuthError::PairingLimit);
         }
         let secret = random_token();
@@ -222,14 +249,19 @@ impl AuthService {
         }
         .encode()
         .map_err(|err| AuthError::Invalid(err.to_string()))?;
-        pending.push_back(PendingCode { secret, expires_at });
+        let first_code_epoch = pending.first_code_epoch;
+        let monotonic_deadline = (expires_at != i64::MAX)
+            .then(|| now_mono + std::time::Duration::from_secs(PAIRING_TTL_SECS as u64));
+        pending.queue.push_back(PendingCode {
+            secret,
+            expires_at,
+            monotonic_deadline,
+            first_code_epoch,
+        });
         Ok(code)
     }
 
-    /// 核销配对码并签发 Link 凭证。明文凭证只返回这一次，库中仅存哈希。
-    ///
-    /// 超限时无睡眠快拒非法请求，但仍允许核销内存中合法 244-bit 一次性配对码，
-    /// 防止共享 `"pair:relay"` 桶被恶意探测永久锁死远端正常配对。
+    /// 核销配对码并签发 Link 凭证（明文仅返回一次，库中仅存哈希；共享中继桶超限时仍允许核销合法一次性码）。
     pub async fn redeem_pairing_code(
         &self,
         peer: &str,
@@ -261,13 +293,15 @@ impl AuthService {
                 });
             }
         };
-        let now = now_secs();
+        let now_wall = now_secs();
+        let now_mono = tokio::time::Instant::now();
         let consumed = {
             let mut pending = self.pending.lock().await;
             let index = pending
+                .queue
                 .iter()
                 .position(|item| ct_eq(&item.secret, &payload.secret));
-            let Some(item) = index.and_then(|i| pending.remove(i)) else {
+            let Some(item) = index.and_then(|i| pending.queue.remove(i)) else {
                 drop(pending);
                 self.record_auth_failure(&bucket).await;
                 return Err(if limited {
@@ -276,7 +310,7 @@ impl AuthService {
                     AuthError::PairingInvalid
                 });
             };
-            if item.expires_at <= now {
+            if item.is_expired(now_wall, now_mono) {
                 drop(pending);
                 self.record_auth_failure(&bucket).await;
                 return Err(if limited {
@@ -287,11 +321,30 @@ impl AuthService {
             }
             item
         };
-        match self.persist_new_link(link_name).await {
+        let persisted = self.persist_new_link(link_name).await;
+        self.finish_redeem(consumed, persisted).await
+    }
+
+    async fn finish_redeem(
+        &self,
+        consumed: PendingCode,
+        persisted: Result<(LinkInfo, String), StoreError>,
+    ) -> Result<(LinkInfo, String), AuthError> {
+        match persisted {
             Ok(pair) => Ok(pair),
             Err(err) => {
-                // 落盘失败时回滚待用配对码，避免一次性配对码被静默消耗。
-                self.pending.lock().await.push_front(consumed);
+                // 首次永久配对码回滚前按 fail-closed 复核数据库无 Link 且代次未作废，绝不复活已作废配对码。
+                let has_links = if consumed.expires_at == i64::MAX {
+                    !matches!(self.store.list_links().await, Ok(list) if list.is_empty())
+                } else {
+                    false
+                };
+                self.pending.lock().await.rollback(
+                    consumed,
+                    now_secs(),
+                    tokio::time::Instant::now(),
+                    has_links,
+                );
                 Err(err.into())
             }
         }
@@ -325,20 +378,14 @@ impl AuthService {
             .await
             .1
             .insert(info.id.clone(), info.clone());
+        // 在 `write_lock` 内推进首次配对码代次并清空，消除并发写库失败回滚复活 `i64::MAX` 的窗口。
+        self.pending.lock().await.void_first_codes();
         drop(_write_guard);
-        // 已有首个 Link 落盘后，同时清除内存中永不过期的首次配对码与磁盘文件，防其继续兑出幽灵 Link。
-        self.pending
-            .lock()
-            .await
-            .retain(|item| item.expires_at != i64::MAX);
         remove_quietly(&self.first_code_path);
         Ok((info, token))
     }
 
-    /// 按凭证哈希查找已配对 Link：
-    /// - 先做 64 位十六进制格式校验（零 SHA-256 / 零 SQLite 拦截任意畸形大串）；
-    /// - 命中内存有效哈希集合的合法设备永远直通；
-    /// - 未命中且限流桶已满时无睡眠快速拒绝，避免 SQLite 洪水或阻塞握手并发槽。
+    /// 按凭证哈希查找已配对 Link：校验格式、命中缓存直通、未命中受来源限流保护。
     pub async fn authenticate(&self, peer: &str, token: &str) -> Result<Principal, AuthError> {
         let bucket = format!("auth:{}", rate_limit_bucket(peer));
         let valid_shape = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
@@ -480,29 +527,7 @@ impl AuthService {
     }
 }
 
-pub(crate) fn has_forbidden_name_char(name: &str) -> bool {
-    name.chars().any(|ch| {
-        ch.is_control()
-            || matches!(
-                ch,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{115F}'
-                    | '\u{1160}'
-                    | '\u{17B4}'
-                    | '\u{17B5}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{3164}'
-                    | '\u{FEFF}'
-                    | '\u{FFA0}'
-            )
-    })
-}
+pub(crate) use pending::has_forbidden_name_char;
 
 fn valid_name(name: &str) -> Result<String, AuthError> {
     let name = name.trim();
@@ -517,10 +542,6 @@ fn valid_name(name: &str) -> Result<String, AuthError> {
         ));
     }
     Ok(name.to_owned())
-}
-
-fn fs_err(err: std::io::Error) -> ServerError {
-    ServerError::Storage(format!("私有文件读写失败: {err}"))
 }
 
 fn store_err(err: StoreError) -> ServerError {
@@ -539,57 +560,9 @@ fn ct_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
-/// 从 `secrets/noise.key` (`0o600`) 读取或首次生成静态 Noise 私钥。
-fn load_or_create_keypair(key_path: &Path) -> Result<NoiseKeypair, ServerError> {
-    if let Some(parent) = key_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        ensure_private_dir(parent).map_err(fs_err)?;
-    }
-    match open_regular_readonly(key_path) {
-        Ok(file) => {
-            let meta = file.metadata().map_err(fs_err)?;
-            if meta.len() > MAX_NOISE_KEY_BYTES {
-                return Err(ServerError::Runtime(
-                    "Hub Noise 私钥文件超出大小上限".into(),
-                ));
-            }
-            tighten_open_file(&file).map_err(fs_err)?;
-            let mut raw = String::new();
-            file.take(MAX_NOISE_KEY_BYTES + 1)
-                .read_to_string(&mut raw)
-                .map_err(fs_err)?;
-            if raw.len() as u64 > MAX_NOISE_KEY_BYTES {
-                return Err(ServerError::Runtime(
-                    "Hub Noise 私钥文件超出大小上限".into(),
-                ));
-            }
-            if raw.trim().is_empty() {
-                return Err(ServerError::Runtime("Hub Noise 私钥文件为空".into()));
-            }
-            NoiseKeypair::from_private_base64(&raw)
-                .map_err(|err| ServerError::Runtime(err.to_string()))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let kp = NoiseKeypair::generate().map_err(|e| ServerError::Runtime(e.to_string()))?;
-            write_private_atomic_mkdir(key_path, kp.private_base64().as_bytes()).map_err(fs_err)?;
-            Ok(kp)
-        }
-        Err(err) => Err(ServerError::Runtime(format!(
-            "读取 Hub Noise 私钥失败: {err}"
-        ))),
-    }
-}
-
-/// 安静清理首次配对码文件（不存在时视为成功）。
-fn remove_quietly(path: &Path) {
-    if let Err(err) = std::fs::remove_file(path)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("清理首次配对码文件失败: {err}");
-    }
-}
-
+#[cfg(test)]
+#[path = "auth_rollback_tests.rs"]
+mod rollback_tests;
 #[cfg(test)]
 #[path = "auth_tests.rs"]
 mod tests;

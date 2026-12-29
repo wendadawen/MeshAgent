@@ -174,8 +174,11 @@ pub(super) fn rate_limit_bucket(peer: &str) -> String {
     if let Some(ip) = parse_ip_ignoring_scope(trimmed) {
         return canonical_ip(ip);
     }
-    // 中继每次建连都会分配新的 `relay:<uuid>`，必须大小写不敏感地归一到固定中继桶。
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("relay:") {
+    // 中继每次建连都会分配新的 `relay:<uuid>`，使用 `get(..6)` 避免非 ASCII 字节边界切片 panic。
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("relay:"))
+    {
         return "relay".to_owned();
     }
     if trimmed.is_empty() {
@@ -200,6 +203,8 @@ mod tests {
         assert_eq!(rate_limit_bucket("fe80::2%lo0"), "fe80::/64");
         assert_eq!(rate_limit_bucket("RELAY:abc-123"), "relay");
         assert_eq!(rate_limit_bucket("Relay:xyz-999"), "relay");
+        assert_eq!(rate_limit_bucket("中继:abc"), "中继:abc");
+        assert_eq!(rate_limit_bucket("ééé:1"), "ééé:1");
     }
 
     #[test]

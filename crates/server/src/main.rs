@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use mesh_server::{DriverSet, ServerConfig, fs_util, logging, start_server};
+use mesh_server::{DriverSet, ServerConfig, fs_util, logging, start_server_with_cancel};
 
 const MAX_TOKEN_FILE_BYTES: u64 = 16 * 1024;
 const SERVER_FLAGS: &[&str] = &[
@@ -67,25 +67,41 @@ async fn main() {
     // 防止双实例启动失败时踩坏在运 Hub 的日志文件与轮转备份。
     logging::init_stderr_logging();
 
-    match start_server(config).await {
-        Ok(handle) => {
-            tracing::info!(
-                ws_url = %handle.ws_url,
-                node_id = %handle.info.node_id,
-                "MeshAgent 后台服务已启动"
-            );
-            tokio::select! {
-                _ = wait_shutdown_signal() => tracing::info!("收到退出信号"),
-                _ = handle.stop_requested() => tracing::info!("已配对 Link 请求停止 Hub"),
-            }
-            tracing::info!("正在优雅关闭后台服务与活跃会话进程");
-            handle.shutdown_async().await;
+    // 在启动服务前先注册 SIGINT/SIGTERM 处理器并透传取消通道，确保启动期被终止时完整执行异步回滚。
+    let mut shutdown_sig = register_shutdown_signal();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let sig_task = tokio::spawn(async move {
+        shutdown_sig.wait().await;
+        let _ = cancel_tx.send(true);
+    });
+    let handle = match start_server_with_cancel(config, Some(cancel_rx.clone())).await {
+        Ok(Some(handle)) => handle,
+        Ok(None) => {
+            tracing::info!("启动期间收到退出信号，已完成异步回滚并退出");
+            return;
         }
         Err(err) => {
             tracing::error!("MeshAgent 后台服务启动失败: {err}");
             std::process::exit(1);
         }
+    };
+    tracing::info!(
+        ws_url = %handle.ws_url,
+        node_id = %handle.info.node_id,
+        "MeshAgent 后台服务已启动"
+    );
+    let mut runtime_cancel = cancel_rx;
+    tokio::select! {
+        res = runtime_cancel.wait_for(|v| *v) => {
+            if res.is_ok() {
+                tracing::info!("收到退出信号");
+            }
+        }
+        _ = handle.stop_requested() => tracing::info!("已配对 Link 请求停止 Hub"),
     }
+    sig_task.abort();
+    tracing::info!("正在优雅关闭后台服务与活跃会话进程");
+    handle.shutdown_async().await;
 }
 
 fn os_to_utf8(arg: &OsStr) -> Result<&str, String> {
@@ -261,20 +277,55 @@ fn computer_name() -> Option<String> {
     std::fs::read_to_string("/etc/hostname").ok()
 }
 
-/// 同时监听 `SIGINT`（Ctrl-C）与 Unix `SIGTERM`（桌面端停止按钮），保证优雅退场与清理发现文件。
-async fn wait_shutdown_signal() {
+/// 在启动前同步注册 `SIGINT` 与 Unix `SIGTERM` 处理器，避免启动窗口丢失终止信号。
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+fn register_shutdown_signal() -> ShutdownSignal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-            return;
+        ShutdownSignal {
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigterm: signal(SignalKind::terminate()).ok(),
         }
     }
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(not(unix))]
+    ShutdownSignal {}
+}
+
+impl ShutdownSignal {
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            match (self.sigint.as_mut(), self.sigterm.as_mut()) {
+                (Some(sigint), Some(sigterm)) => {
+                    tokio::select! {
+                        _ = sigint.recv() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                    return;
+                }
+                (None, Some(sigterm)) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                    return;
+                }
+                (Some(sigint), None) => {
+                    let _ = sigint.recv().await;
+                    return;
+                }
+                (None, None) => {}
+            }
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn read_token_file(path: &Path, label: &str) -> Result<String, String> {

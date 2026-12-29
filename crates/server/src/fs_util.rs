@@ -14,40 +14,72 @@ pub use mesh_protocol::HUB_LOCK_FILE;
 
 #[cfg(unix)]
 fn unix_open_flags(nonblock: bool) -> Option<i32> {
-    let pair = if cfg!(any(
+    open_flags_for(std::env::consts::OS, std::env::consts::ARCH, nonblock)
+}
+
+#[cfg(any(unix, test))]
+fn open_flags_for(os: &str, arch: &str, nonblock: bool) -> Option<i32> {
+    // 核对自 `libc-0.2.191`，未知架构返回 `None` 避免误设错误标志位（如 MIPS 的 `0o4000` 是 `O_NOCTTY`）。
+    let (nf, nb) = match (os, arch) {
+        ("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly", _) => (0x0100, 0x0004),
+        ("linux" | "android", "arm" | "aarch64" | "powerpc" | "powerpc64" | "m68k") => {
+            (0o100_000, 0o4000)
+        }
+        ("linux" | "android", "mips" | "mips32r6" | "mips64" | "mips64r6") => (0o400_000, 0o200),
+        ("linux" | "android", "sparc" | "sparc64") => (0o400_000, 0o40_000),
+        (
+            "linux" | "android",
+            "x86" | "x86_64" | "riscv32" | "riscv64" | "loongarch64" | "s390x" | "csky",
+        ) => (0o400_000, 0o4000),
+        _ => return None,
+    };
+    Some(if nonblock { nf | nb } else { nf })
+}
+
+#[cfg(unix)]
+fn apply_open_flags(options: &mut OpenOptions, nonblock: bool) {
+    #[cfg(not(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
-        target_os = "dragonfly"
-    )) {
-        Some((0x0100, 0x0004))
-    } else if cfg!(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "mips",
+                target_arch = "mips32r6",
+                target_arch = "mips64",
+                target_arch = "mips64r6",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "csky",
+            )
         )
-    )) {
-        Some((0o100_000, 0o4000))
-    } else if cfg!(any(target_os = "linux", target_os = "android")) {
-        Some((0o400_000, 0o4000))
-    } else {
-        None
-    };
-    pair.map(|(nf, nb)| if nonblock { nf | nb } else { nf })
+    )))]
+    compile_error!("未列举的 Unix 平台：拒绝静默省略 O_NOFOLLOW / O_NONBLOCK");
+    if let Some(flags) = unix_open_flags(nonblock) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(flags);
+    }
 }
 
 /// 在 Unix 上为 `OpenOptions` 附加 `O_NOFOLLOW`，从内核打开阶段阻断末级符号链接跟随。
 pub(crate) fn apply_no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
-    if let Some(flags) = unix_open_flags(false) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(flags);
-    }
+    apply_open_flags(options, false);
     #[cfg(not(unix))]
     let _ = options;
 }
@@ -55,10 +87,7 @@ pub(crate) fn apply_no_follow(options: &mut OpenOptions) {
 /// 在 Unix 上同时附加 `O_NOFOLLOW | O_NONBLOCK`，防止常规文件被原子替换为 FIFO 后永久阻塞。
 pub(crate) fn apply_no_follow_nonblock(options: &mut OpenOptions) {
     #[cfg(unix)]
-    if let Some(flags) = unix_open_flags(true) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(flags);
-    }
+    apply_open_flags(options, true);
     #[cfg(not(unix))]
     let _ = options;
 }
@@ -93,44 +122,36 @@ pub(crate) fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// 拒绝 Unix 多硬链接文件（`nlink > 1`），防止经硬链接越权读取、篡改权限或污染宿主受害文件。
 pub(crate) fn verify_single_hardlink(meta: &fs::Metadata, path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.nlink() > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("拒绝访问多硬链接文件: {}", path.display()),
-            ));
-        }
+    if std::os::unix::fs::MetadataExt::nlink(meta) > 1 {
+        return Err(invalid_data("拒绝访问多硬链接文件", path));
     }
     #[cfg(not(unix))]
     let _ = (meta, path);
     Ok(())
 }
 
-/// 校验目标路径若存在则必须为非软链且无多硬链接（`nlink <= 1`）的普通文件；存在返回 `Ok(true)`，不存在返回 `Ok(false)`。
-pub(crate) fn verify_single_link_regular_or_missing(path: &Path) -> io::Result<bool> {
+fn verify_single_link_regular_meta(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
             verify_single_hardlink(&meta, path)?;
-            Ok(true)
+            Ok(Some(meta))
         }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("路径为符号链接或非普通文件: {}", path.display()),
-        )),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(invalid_data("路径为符号链接或非普通文件", path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
+}
+
+/// 校验目标路径若存在则必须为非软链且无多硬链接（`nlink <= 1`）的普通文件；存在返回 `Ok(true)`。
+pub(crate) fn verify_single_link_regular_or_missing(path: &Path) -> io::Result<bool> {
+    verify_single_link_regular_meta(path).map(|meta| meta.is_some())
 }
 
 /// 以只读且禁止跟随末级符号链接的方式打开单链接普通文件，并复核已打开句柄的普通文件类型、`nlink <= 1` 与 `(dev, ino)` 一致性。
 pub fn open_regular_readonly(path: &Path) -> io::Result<File> {
     let before = fs::symlink_metadata(path)?;
     if before.file_type().is_symlink() || !before.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("路径为符号链接或非普通文件: {}", path.display()),
-        ));
+        return Err(invalid_data("路径为符号链接或非普通文件", path));
     }
     verify_single_hardlink(&before, path)?;
     let mut options = OpenOptions::new();
@@ -139,17 +160,11 @@ pub fn open_regular_readonly(path: &Path) -> io::Result<File> {
     let file = options.open(path)?;
     let after = file.metadata()?;
     if !after.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("路径不是普通文件: {}", path.display()),
-        ));
+        return Err(invalid_data("路径不是普通文件", path));
     }
     verify_single_hardlink(&after, path)?;
     if !same_file_identity(&before, &after) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("打开期间文件身份发生变化: {}", path.display()),
-        ));
+        return Err(invalid_data("打开期间文件身份发生变化", path));
     }
     Ok(file)
 }
@@ -169,36 +184,33 @@ impl Drop for DataDirLock {
 pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, String> {
     ensure_private_dir(data_dir).map_err(|err| format!("创建私有数据目录失败: {err}"))?;
     let lock_path = data_dir.join(HUB_LOCK_FILE);
-    verify_single_link_regular_or_missing(&lock_path)
-        .map_err(|err| format!("校验数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
+    let disp = lock_path.display();
+    let lock_err = |msg: &str, err: io::Error| format!("{msg}（{disp}）: {err}");
+    let before = verify_single_link_regular_meta(&lock_path)
+        .map_err(|e| lock_err("校验数据目录实例锁失败", e))?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    apply_no_follow(&mut options);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    apply_no_follow_nonblock(&mut options);
     let mut file = options
         .open(&lock_path)
-        .map_err(|err| format!("打开数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
-    let meta = file.metadata().map_err(|err| {
-        format!(
-            "读取数据目录实例锁元数据失败（{}）: {err}",
-            lock_path.display()
-        )
-    })?;
+        .map_err(|e| lock_err("打开数据目录实例锁失败", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| lock_err("读取数据目录实例锁元数据失败", e))?;
     if !meta.is_file() {
-        return Err(format!(
-            "数据目录实例锁不是普通文件（{}）",
-            lock_path.display()
-        ));
+        return Err(format!("数据目录实例锁不是普通文件（{disp}）"));
     }
-    verify_single_hardlink(&meta, &lock_path)
-        .map_err(|err| format!("校验数据目录实例锁失败（{}）: {err}", lock_path.display()))?;
+    verify_single_hardlink(&meta, &lock_path).map_err(|e| lock_err("校验数据目录实例锁失败", e))?;
+    if let Some(ref before_meta) = before
+        && !same_file_identity(before_meta, &meta)
+    {
+        return Err(format!("打开期间数据目录实例锁身份发生变化（{disp}）"));
+    }
     match file.try_lock() {
         Ok(()) => {
-            let _ = tighten_open_file(&file);
+            tighten_open_file(&file).map_err(|e| lock_err("收紧数据目录实例锁权限失败", e))?;
             let _ = file.set_len(0);
             let _ = file.seek(SeekFrom::Start(0));
             let _ = writeln!(file, "{}", std::process::id());
@@ -206,13 +218,9 @@ pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, Stri
             Ok(DataDirLock { file })
         }
         Err(TryLockError::WouldBlock) => Err(format!(
-            "数据目录已被另一个 Hub 实例占用（{}），请勿在同一目录重复启动",
-            lock_path.display()
+            "数据目录已被另一个 Hub 实例占用（{disp}），请勿在同一目录重复启动"
         )),
-        Err(TryLockError::Error(err)) => Err(format!(
-            "获取数据目录实例锁失败（{}）: {err}",
-            lock_path.display()
-        )),
+        Err(TryLockError::Error(e)) => Err(lock_err("获取数据目录实例锁失败", e)),
     }
 }
 
@@ -240,10 +248,7 @@ pub fn ensure_real_dir(dir: &Path, private: bool) -> io::Result<()> {
             }
             Ok(())
         }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("路径为符号链接或非目录: {}", dir.display()),
-        )),
+        Ok(_) => Err(invalid_data("路径为符号链接或非目录", dir)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => create_dir_atomic(dir, private),
         Err(err) => Err(err),
     }
@@ -260,31 +265,64 @@ fn is_os_root_symlink_alias(_path: &Path) -> bool {
     false
 }
 
-/// 逐级校验缺失父目录链路无攻击软链，并以 `0o700` 创建每一级缺失目录（仅容忍系统顶层固定软链别名）。
+fn is_real_or_os_alias_dir(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        is_os_root_symlink_alias(path) && path.is_dir()
+    } else {
+        meta.is_dir()
+    }
+}
+
+fn invalid_data(label: &str, path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{label}: {}", path.display()),
+    )
+}
+
+fn reject_parent_dir(path: &Path) -> io::Result<()> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid_data("路径不得包含父目录跳转(..)", path));
+    }
+    Ok(())
+}
+
+fn verify_existing_ancestors(start: &Path) -> io::Result<()> {
+    let mut anc = Some(start);
+    while let Some(p) = anc {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) if !is_real_or_os_alias_dir(p, &meta) => {
+                return Err(invalid_data("祖先路径包含符号链接目录或非目录", p));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        anc = p.parent();
+    }
+    Ok(())
+}
+
+/// 校验路径不含 `..` 且全部已存在祖先无攻击软链或非目录，并以 `0o700` 创建缺失目录。
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    reject_parent_dir(dir)?;
     let mut missing = Vec::new();
     let mut cursor = dir.to_path_buf();
+    let mut existing = None;
     loop {
         match fs::symlink_metadata(&cursor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if !is_os_root_symlink_alias(&cursor) || !cursor.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("路径包含符号链接目录或非目录: {}", cursor.display()),
-                    ));
-                }
-                break;
+            Ok(meta) if !is_real_or_os_alias_dir(&cursor, &meta) => {
+                return Err(invalid_data("路径包含符号链接目录或非目录", &cursor));
             }
-            Ok(meta) if !meta.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("路径为非目录: {}", cursor.display()),
-                ));
-            }
+            Ok(meta) if meta.file_type().is_symlink() => break,
             Ok(_) => {
-                if missing.is_empty() {
-                    return restrict_verified_dir_mode(&cursor);
-                }
+                existing = Some(cursor.clone());
                 break;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -299,6 +337,12 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
             Err(err) => return Err(err),
         }
     }
+    if let Some(ref base) = existing {
+        verify_existing_ancestors(base)?;
+        if missing.is_empty() {
+            return restrict_verified_dir_mode(base);
+        }
+    }
     for name in missing.into_iter().rev() {
         cursor.push(name);
         create_dir_atomic(&cursor, true)?;
@@ -306,22 +350,10 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 若普通文件存在则将其权限收紧为 `0o600`（拒绝跟随符号链接或修改多硬链接文件权限）。
+/// 若普通文件存在则打开句柄后以 `fchmod` 收紧为 `0o600`（拒绝软链、多硬链接与路径竞态）。
 pub fn tighten_private_file(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-            verify_single_hardlink(&meta, path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-            }
-            Ok(())
-        }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("拒绝修改符号链接或非普通文件权限: {}", path.display()),
-        )),
+    match open_regular_readonly(path) {
+        Ok(file) => tighten_open_file(&file),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
@@ -346,22 +378,25 @@ pub fn precreate_private_file(path: &Path) -> io::Result<()> {
 
 /// 以 `0600` 唯一临时文件写入并原子 `rename` 覆盖目标文件（绝不覆盖软链或非普通文件）。
 pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
+    write_private_atomic_cancellable(target, payload, &|| false)
+}
+
+/// 在临时文件写入与 `sync_all` 完成、执行 `fs::rename` 前一刻复核 `cancel`；若已取消则删临时文件并跳过覆盖。
+fn write_private_atomic_cancellable(
+    target: &Path,
+    payload: &[u8],
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    if cancel() {
+        return Ok(());
+    }
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "目标文件缺少父目录"))?;
-    if !parent.as_os_str().is_empty() {
-        let pmeta = fs::symlink_metadata(parent)?;
-        let bad = if pmeta.file_type().is_symlink() {
-            !is_os_root_symlink_alias(parent) || !parent.is_dir()
-        } else {
-            !pmeta.is_dir()
-        };
-        if bad {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("父目录为符号链接或非目录: {}", parent.display()),
-            ));
-        }
+    if !parent.as_os_str().is_empty()
+        && !is_real_or_os_alias_dir(parent, &fs::symlink_metadata(parent)?)
+    {
+        return Err(invalid_data("父目录为符号链接或非目录", parent));
     }
     verify_regular_file_or_missing(target)?;
     let stem = target
@@ -382,6 +417,11 @@ pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
         file.write_all(payload)?;
         file.flush()?;
         file.sync_all()?;
+        // 在真正原子 rename 前一刻复核取消标志，防止写盘/sync 卡顿苏醒后覆盖新实例文件。
+        if cancel() {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(());
+        }
         // 仅允许原子 rename 替换；失败时绝不删除原文件重试，保住旧数据。
         fs::rename(&tmp_path, target)?;
         sync_parent_dir(parent);
@@ -395,35 +435,45 @@ pub fn write_private_atomic(target: &Path, payload: &[u8]) -> io::Result<()> {
 
 /// 先确保父目录存在且为 `0o700` 真实目录，再以 `0600` 唯一临时文件原子落盘。
 pub fn write_private_atomic_mkdir(target: &Path, payload: &[u8]) -> io::Result<()> {
+    write_private_atomic_mkdir_cancellable(target, payload, &|| false)
+}
+
+/// 支持取消复核的私有原子写盘：目录创建前与 `fs::rename` 前一刻均检查 `cancel`。
+pub fn write_private_atomic_mkdir_cancellable(
+    target: &Path,
+    payload: &[u8],
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    if cancel() {
+        return Ok(());
+    }
     if let Some(dir) = target.parent()
         && !dir.as_os_str().is_empty()
     {
         ensure_private_dir(dir)?;
     }
-    write_private_atomic(target, payload)
+    write_private_atomic_cancellable(target, payload, cancel)
 }
 
 /// 仅当目标为已核实的普通文件时删除；不存在视为成功，拒绝删除软链或目录。
 pub fn remove_verified_file(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => fs::remove_file(path),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "拒绝删除符号链接或非普通文件",
-        )),
+        Ok(_) => Err(invalid_data("拒绝删除符号链接或非普通文件", path)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
 }
 
-/// 校验目标路径若存在则必须为非软链的普通文件；存在返回 `Ok(true)`，不存在返回 `Ok(false)`。
+/// 逐级校验目标路径（不含 `..`、无祖先软链）若存在则必须为非软链的普通文件。
 pub fn verify_regular_file_or_missing(path: &Path) -> io::Result<bool> {
+    reject_parent_dir(path)?;
+    if let Some(parent) = path.parent() {
+        verify_existing_ancestors(parent)?;
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("路径为符号链接或非普通文件: {}", path.display()),
-        )),
+        Ok(_) => Err(invalid_data("路径为符号链接或非普通文件", path)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
     }
@@ -453,10 +503,7 @@ fn create_dir_atomic(dir: &Path, private: bool) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(dir)?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("路径为符号链接或非目录: {}", dir.display()),
-                ));
+                return Err(invalid_data("路径为符号链接或非目录", dir));
             }
             if private {
                 restrict_verified_dir_mode(dir)?;
@@ -472,13 +519,9 @@ fn restrict_verified_dir_mode(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let meta = fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "拒绝修改符号链接或非目录权限",
-        ));
+        return Err(invalid_data("拒绝修改符号链接或非目录权限", dir));
     }
     let mode = meta.permissions().mode() & 0o777;
-    // 只读目录（如 `0o555`）直接报 PermissionDenied，绝不在拿锁失败前篡改为 `0o500`。
     if mode & 0o200 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -511,88 +554,32 @@ fn open_private_new(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+#[path = "fs_util_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+mod cancel_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn data_dir_lock_is_exclusive_and_reacquirable_after_drop() {
-        let dir = std::env::temp_dir().join(format!("mesh-lock-test-{}", Uuid::new_v4()));
-        let first = acquire_data_dir_lock(&dir).unwrap();
-        let err = acquire_data_dir_lock(&dir)
-            .err()
-            .expect("重复加锁必须被拒绝");
-        assert!(err.contains("占用"), "错误应提示占用: {err}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(dir.join(HUB_LOCK_FILE))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        drop(first);
-        let second = acquire_data_dir_lock(&dir).unwrap();
-        drop(second);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_symlink_targets_for_private_write_and_tighten() {
-        let dir = std::env::temp_dir().join(format!("mesh-fsutil-sym-{}", Uuid::new_v4()));
+    fn write_private_atomic_mkdir_cancellable_skips_rename_and_removes_tmp() {
+        let dir = std::env::temp_dir().join(format!("mesh-fsutil-cancel-{}", Uuid::new_v4()));
         ensure_private_dir(&dir).unwrap();
-        let victim = dir.join("victim.txt");
-        fs::write(&victim, b"orig").unwrap();
-        let link = dir.join("link.txt");
-        std::os::unix::fs::symlink(&victim, &link).unwrap();
-        assert!(write_private_atomic(&link, b"bad").is_err());
-        assert!(tighten_private_file(&link).is_err());
-        assert!(remove_verified_file(&link).is_err());
-        assert!(open_regular_readonly(&link).is_err());
-        assert_eq!(fs::read(&victim).unwrap(), b"orig");
-        let _ = fs::remove_dir_all(&dir);
-    }
+        let target = dir.join("target.json");
+        fs::write(&target, b"old-content").unwrap();
 
-    #[cfg(unix)]
-    #[test]
-    fn create_dir_atomic_tightens_preexisting_loose_private_dir() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = std::env::temp_dir().join(format!("mesh-fsutil-mode-{}", Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        create_dir_atomic(&dir, true).unwrap();
-        let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_hardlink_targets_for_readonly_tighten_and_lock() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = std::env::temp_dir().join(format!("mesh-fsutil-hl-{}", Uuid::new_v4()));
-        ensure_private_dir(&dir).unwrap();
-        let victim = dir.join("victim.txt");
-        fs::write(&victim, b"keep-untouched").unwrap();
-        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
-
-        let link = dir.join("hardlink.txt");
-        fs::hard_link(&victim, &link).unwrap();
-        assert!(open_regular_readonly(&link).is_err());
-        assert!(tighten_private_file(&link).is_err());
-
-        let lock_dir = dir.join("data");
-        ensure_private_dir(&lock_dir).unwrap();
-        fs::hard_link(&victim, lock_dir.join(HUB_LOCK_FILE)).unwrap();
-        assert!(acquire_data_dir_lock(&lock_dir).is_err());
-
-        assert_eq!(fs::read(&victim).unwrap(), b"keep-untouched");
-        let mode = fs::symlink_metadata(&victim).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
+        // 1. 入口即已取消：保留原文件且不产生临时文件。
+        write_private_atomic_mkdir_cancellable(&target, b"new-a", &|| true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"old-content");
+        // 2. 写盘与 sync_all 后、`fs::rename` 前一刻取消：删除临时文件且不覆盖目标。
+        let checks = AtomicUsize::new(0);
+        let cancel = || checks.fetch_add(1, Ordering::SeqCst) >= 2;
+        write_private_atomic_mkdir_cancellable(&target, b"new-b", &cancel).unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert_eq!(fs::read(&target).unwrap(), b"old-content");
+        let names = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name());
+        assert_eq!(names.count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

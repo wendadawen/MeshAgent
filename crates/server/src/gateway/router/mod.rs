@@ -62,6 +62,7 @@ pub(super) async fn require_active_session(
 
 #[cfg(test)]
 pub(in crate::gateway) use session::{remember_session_model, spawn_archive};
+pub(in crate::gateway) use web::schedule_desktop_browser_unregister;
 
 /// 按身份分发一条指令。未配对连接只能兑换配对码。
 pub(crate) async fn dispatch(
@@ -153,7 +154,7 @@ async fn dispatch_inner(
         C::DeleteExternalMcp { name } => hub::delete_external_mcp(state, link_id, name).await,
         C::ReadServerLog { tail_lines } => hub::read_server_log(state, tail_lines).await,
         C::GetHubStorage => hub_storage::get_hub_storage(state).await,
-        C::CleanupHubStorage => hub_storage::cleanup_hub_storage(state).await,
+        C::CleanupHubStorage => hub_storage::cleanup_hub_storage(state, link_id).await,
 
         // `SetFocus` 仅允许由连接主循环按序更新 `FocusRegistry`，禁止经异步 `dispatch` 静默返回 `Ok`。
         C::SetFocus { .. } => Err(ErrorPayload::new(
@@ -190,7 +191,7 @@ async fn dispatch_inner(
             session_id,
             provider,
             selection,
-        } => session::switch_session_agent(state, session_id, provider, selection).await,
+        } => session::switch_session_agent(state, link_id, session_id, provider, selection).await,
         C::ListPending => session::list_pending(state).await,
         C::GetCollabSnapshot { parent_id } => session::get_collab_snapshot(state, parent_id).await,
         C::GetSession { session_id, limit } => session::get_session(state, session_id, limit).await,
@@ -219,24 +220,40 @@ async fn dispatch_inner(
         C::PromoteQueuedMessage {
             session_id,
             queue_id,
-        } => session::run_op(state, session_id, SessionOp::PromoteQueue(queue_id)).await,
+        } => {
+            session::run_op(
+                state,
+                link_id,
+                session_id,
+                SessionOp::PromoteQueue(queue_id),
+            )
+            .await
+        }
         C::CancelQueuedMessage {
             session_id,
             queue_id,
-        } => session::run_op(state, session_id, SessionOp::CancelQueue(queue_id)).await,
+        } => session::run_op(state, link_id, session_id, SessionOp::CancelQueue(queue_id)).await,
         C::UpdateQueuedMessage {
             session_id,
             queue_id,
             text,
-        } => session::run_op(state, session_id, SessionOp::UpdateQueue(queue_id, text)).await,
+        } => {
+            session::run_op(
+                state,
+                link_id,
+                session_id,
+                SessionOp::UpdateQueue(queue_id, text),
+            )
+            .await
+        }
         C::ResumeQueue { session_id } => {
-            session::run_op(state, session_id, SessionOp::ResumeQueue).await
+            session::run_op(state, link_id, session_id, SessionOp::ResumeQueue).await
         }
         C::InterruptSession { session_id } => {
-            session::run_op(state, session_id, SessionOp::Interrupt(false)).await
+            session::run_op(state, link_id, session_id, SessionOp::Interrupt(false)).await
         }
         C::InterruptSessionAll { session_id } => {
-            session::run_op(state, session_id, SessionOp::Interrupt(true)).await
+            session::run_op(state, link_id, session_id, SessionOp::Interrupt(true)).await
         }
         C::GetCollabTurnEvents {
             parent_id,
@@ -255,7 +272,7 @@ async fn dispatch_inner(
             reason,
         } => {
             let op = SessionOp::RespondApproval(approval_id, decision, reason);
-            session::run_op(state, session_id, op).await
+            session::run_op(state, link_id, session_id, op).await
         }
         C::RespondQuestion {
             session_id,
@@ -263,7 +280,7 @@ async fn dispatch_inner(
             answer,
         } => {
             let op = SessionOp::RespondQuestion(question_id, answer);
-            session::run_op(state, session_id, op).await
+            session::run_op(state, link_id, session_id, op).await
         }
         C::SetSessionModel {
             session_id,
@@ -275,6 +292,7 @@ async fn dispatch_inner(
         } => {
             session::set_session_model(
                 state,
+                link_id,
                 session_id,
                 model,
                 (effort, fast, thinking, context_tier),
@@ -284,34 +302,44 @@ async fn dispatch_inner(
         C::SetSessionPermission {
             session_id,
             permission,
-        } => session::run_op(state, session_id, SessionOp::SetPermission(permission)).await,
+        } => {
+            session::run_op(
+                state,
+                link_id,
+                session_id,
+                SessionOp::SetPermission(permission),
+            )
+            .await
+        }
         C::RenameSession { session_id, title } => {
-            session::run_op(state, session_id, SessionOp::Rename(title)).await
+            session::run_op(state, link_id, session_id, SessionOp::Rename(title)).await
         }
         C::ArchiveSession {
             session_id,
             archived,
-        } => session::archive_session(state, session_id, archived).await,
+        } => session::archive_session(state, link_id, session_id, archived).await,
         C::PinSession { session_id, pinned } => {
-            session::run_op(state, session_id, SessionOp::Pin(pinned)).await
+            session::run_op(state, link_id, session_id, SessionOp::Pin(pinned)).await
         }
         C::ReorderPinnedSessions { session_ids } => {
-            session::reorder_pinned_sessions(state, session_ids).await
+            session::reorder_pinned_sessions(state, link_id, session_ids).await
         }
         C::MarkSessionRead { session_id } => {
-            session::run_op(state, session_id, SessionOp::MarkRead).await
+            session::run_op(state, link_id, session_id, SessionOp::MarkRead).await
         }
         C::CompactSession { session_id } => {
-            session::run_op(state, session_id, SessionOp::Compact).await
+            session::run_op(state, link_id, session_id, SessionOp::Compact).await
         }
         C::ListProcesses => session::list_processes(state).await,
-        C::WakeSession { session_id } => session::run_op(state, session_id, SessionOp::Wake).await,
+        C::WakeSession { session_id } => {
+            session::run_op(state, link_id, session_id, SessionOp::Wake).await
+        }
         C::SleepSession { session_id } => {
-            session::run_op(state, session_id, SessionOp::Sleep).await
+            session::run_op(state, link_id, session_id, SessionOp::Sleep).await
         }
 
         C::RegisterDesktopBrowser { port, token } => {
-            web::register_desktop_browser(state, conn_id, peer, port, token).await
+            web::register_desktop_browser(state, conn_id, link_id, peer, port, token).await
         }
         C::WebRemoteSnapshot {
             session_id,

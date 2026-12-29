@@ -48,6 +48,7 @@ impl From<SettingsError> for ErrorPayload {
     fn from(error: SettingsError) -> Self {
         match error {
             SettingsError::Invalid(detail) => Self::new(ErrorCode::InvalidInput, detail),
+            SettingsError::Auth(error) => error.into(),
             SettingsError::Storage(error) => error.into(),
         }
     }

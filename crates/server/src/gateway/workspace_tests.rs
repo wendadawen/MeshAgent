@@ -89,7 +89,8 @@ async fn resolve_file_allows_relative_parent_external_and_symlink_but_blocks_sec
         .ok_or("Hub 内部路径必须被拦截")?;
     assert_eq!(hub_err.code, ErrorCode::FileAccessDenied);
 
-    for invalid in ["", "a\0b"] {
+    let oversized = "a".repeat(MAX_FILE_PATH_BYTES + 1);
+    for invalid in ["", "a\0b", oversized.as_str()] {
         let err = resolve_file_with_root(&project, &data_dir, invalid)
             .await
             .err()

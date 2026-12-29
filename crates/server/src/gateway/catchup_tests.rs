@@ -11,13 +11,13 @@ use crate::gateway::tests::{
     TestChannel, connect, new_test_child, new_test_session, next_frame, pair_link, test_app_state,
 };
 
-type OutRx = mpsc::Receiver<(ServerFrame, Option<oneshot::Sender<bool>>)>;
+type OutRx = mpsc::Receiver<crate::gateway::stream_sync::QueuedDataItem>;
 
 fn test_catchup_writer(cap: usize) -> (OutboundWriter, OutRx, tokio::task::JoinHandle<()>) {
     let (ch, _, _) = TestChannel::pair(None, None);
     let (mut writer, task) = OutboundWriter::spawn(Arc::from(ch));
     let (tx, rx) = mpsc::channel(cap);
-    writer.data_tx = tx;
+    writer.replace_data_tx_for_test(tx);
     (writer, rx, task)
 }
 
@@ -82,7 +82,7 @@ async fn interrupted_read_resumes_the_same_page() -> Result<(), Box<dyn std::err
     .await?;
     assert_eq!(result, (expected, true, true));
     assert!(
-        matches!(rx.try_recv()?, (ServerFrame::Event { envelope }, _) if envelope.seq == expected)
+        matches!(rx.try_recv()?.frame, ServerFrame::Event { envelope } if envelope.seq == expected)
     );
     assert!(page.loading.is_none());
     drop(writer);
@@ -126,7 +126,7 @@ async fn one_free_slot_consumes_a_whole_page_without_rereads()
             );
             assert_eq!(page.reads, 1);
         }
-        let (frame, _) = rx.try_recv()?;
+        let frame = rx.try_recv()?.frame;
         assert!(matches!(frame, ServerFrame::Event { envelope } if envelope.seq == *seq));
         cursor = next;
     }
@@ -167,8 +167,8 @@ async fn catchup_exceeding_cap_emits_explicit_stream_resync()
     assert_eq!(next, target);
 
     let (mut deltas, mut resyncs) = (0usize, Vec::new());
-    while let Ok((frame, _)) = rx.try_recv() {
-        match frame {
+    while let Ok(item) = rx.try_recv() {
+        match item.frame {
             ServerFrame::Event { envelope }
                 if matches!(envelope.event, Event::TextDelta { .. }) =>
             {
@@ -218,8 +218,8 @@ async fn catchup_exceeding_scanned_cap_on_skipped_events_emits_stream_resync()
     assert_eq!((next, alive, done), (target, true, true));
 
     let mut frames = Vec::new();
-    while let Ok((frame, _)) = rx.try_recv() {
-        frames.push(frame);
+    while let Ok(item) = rx.try_recv() {
+        frames.push(item.frame);
     }
     assert_eq!(
         frames,
@@ -283,8 +283,8 @@ async fn step_to_respects_target_seq_without_spurious_resync_on_oversized_tail()
     assert!(page.rows.is_empty());
 
     let mut seqs = Vec::new();
-    while let Ok((frame, _)) = rx.try_recv() {
-        match frame {
+    while let Ok(item) = rx.try_recv() {
+        match item.frame {
             ServerFrame::Event { envelope } => seqs.push(envelope.seq),
             ServerFrame::StreamResync { .. } => {
                 return Err("越过 target_seq 的后续大事件不得触发虚假 StreamResync".into());
@@ -414,14 +414,14 @@ async fn catchup_queries_focus_live_preserves_budget_on_full_and_applies_suppres
             .await,
         (e3, true, false)
     );
-    assert!(matches!(rx.try_recv()?.0, ServerFrame::Event { envelope } if envelope.seq == e3));
+    assert!(matches!(rx.try_recv()?.frame, ServerFrame::Event { envelope } if envelope.seq == e3));
 
     assert_eq!(
         page.step_to(&writer, &state, &mut cache, Some(mobile), e3, Some(e4))
             .await,
         (e4, true, true)
     );
-    let (f4, _) = rx.try_recv()?;
+    let f4 = rx.try_recv()?.frame;
     assert!(matches!(
         f4,
         ServerFrame::Event { envelope }

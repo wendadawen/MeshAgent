@@ -33,8 +33,8 @@ use crate::workspace::{
     WebPreviewManager, is_safe_bg_tool,
 };
 
-/// 优雅停机外层等待预算：覆盖 `detached_tasks`（3s）+ `web_preview/sessions`（最长约 8s）+ `shutdown_search`（约 3s）全链路及余量。
-const SHUTDOWN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(16);
+/// 优雅停机外层等待预算：严格大于最坏串行阶段累加（`max(relay 2s, activity 2s, 组件 ~8s) + detached_tasks 10s + store.close`）。
+const SHUTDOWN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 服务端启动与运行错误。
 #[derive(Debug, Error)]
@@ -79,9 +79,6 @@ pub struct ServerHandle {
     on_shutdown: Vec<Box<dyn FnOnce() + Send>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
-    discovery_path: Option<PathBuf>,
-    discovery_done: Arc<std::sync::atomic::AtomicBool>,
-    pid: u32,
 }
 
 impl Drop for ServerHandle {
@@ -114,34 +111,26 @@ impl ServerHandle {
         }
     }
 
-    fn cleanup_discovery(&mut self) {
-        if !self
-            .discovery_done
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-            && let Some(path) = self.discovery_path.take()
-        {
-            gateway::remove_discovery_if_owned(&path, self.pid);
-        }
-    }
-
-    /// 同步触发后台服务停止与任务快照落盘；异步资源回收、`server.json` 清理与数据目录独占锁释放
+    /// 同步触发后台服务停止与任务快照落盘；异步资源回收、`server.json`/`activity.json` 清理与数据目录独占锁释放
     /// 由后台停机链路接管（需等待停机彻底收敛后再复用数据目录时请调用 [`Self::shutdown_async`]）。
     pub fn shutdown(mut self) {
         self.begin_shutdown();
         self.bg_shutdown.drain_snapshot_writes();
     }
 
-    /// 异步等待监听关闭、全部组件并发优雅回收、搜索索引落库与数据目录独占锁释放（最多 16 秒）。
+    /// 异步等待监听关闭、全部组件并发优雅回收、搜索索引落库与数据目录独占锁释放（最多 30 秒）。
+    /// 超时后绝不在 `DataDirLock` 释放前单方面提前删 `server.json`，由后台停机任务收尾统一清理。
     pub async fn shutdown_async(mut self) {
         self.begin_shutdown();
         if let Some(done) = self.done_rx.take()
-            && !matches!(
-                tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, done).await,
-                Ok(Ok(()))
-            )
+            && tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, done)
+                .await
+                .is_err()
         {
             self.bg_shutdown.drain_snapshot_writes();
-            self.cleanup_discovery();
+            tracing::warn!(
+                "优雅停机等待超时，保留 server.json 与 activity.json 直至后台停机收尾并释放 hub.lock"
+            );
         }
     }
 }
@@ -150,8 +139,11 @@ impl ServerHandle {
 /// 必先关闭搜索索引并摘除当前目录的日志文件句柄，最后才释放数据目录独占锁。
 struct StartupRollback {
     armed: bool,
+    pid: u32,
     data_dir: PathBuf,
     data_lock: Option<DataDirLock>,
+    detached_tasks: Arc<gateway::DetachedTasks>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     store: Option<Arc<SqliteStore>>,
     sessions: Option<Arc<SessionManager>>,
     team: Option<Arc<TeamCoordinator>>,
@@ -165,8 +157,11 @@ impl StartupRollback {
     fn new(data_dir: PathBuf, data_lock: DataDirLock) -> Self {
         Self {
             armed: true,
+            pid: std::process::id(),
             data_dir,
             data_lock: Some(data_lock),
+            detached_tasks: Arc::new(gateway::DetachedTasks::default()),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             store: None,
             sessions: None,
             team: None,
@@ -184,9 +179,13 @@ impl StartupRollback {
     }
 
     async fn rollback(mut self) {
-        self.armed = false;
+        self.cancel_flag
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(team) = &self.team {
             team.begin_shutdown();
+        }
+        if let Some(bg) = &self.bg_tasks {
+            bg.begin_shutdown();
         }
         if let Some(proxy) = &self.web_proxy {
             proxy.shutdown_handle().notify_waiters();
@@ -220,13 +219,23 @@ impl StartupRollback {
         if let Some(proxy) = self.web_proxy.take() {
             proxy.cleanup_all_tokens();
         }
+        // 等在途 `discovery.write` / 初始 `write_activity` / `startup_sweep` 收敛后再删死 PID 文件与释放 `hub.lock`。
+        let _ = tokio::time::timeout(
+            gateway::DETACHED_WAIT_TIMEOUT,
+            self.detached_tasks.wait_empty(),
+        )
+        .await;
+        gateway::remove_owned_runtime_files(&self.data_dir, self.pid);
         if let Some(store) = self.store.take() {
             store.close().await;
             drop(store);
         }
         if let Some(lock) = self.data_lock.take() {
             logging::detach_log_file(&self.data_dir);
+            self.armed = false;
             drop(lock);
+        } else {
+            self.armed = false;
         }
     }
 }
@@ -236,6 +245,8 @@ impl Drop for StartupRollback {
         if !self.armed {
             return;
         }
+        self.cancel_flag
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(team) = self.team.take() {
             team.begin_shutdown();
         }
@@ -249,6 +260,7 @@ impl Drop for StartupRollback {
         if let Some(bg) = self.bg_tasks.take() {
             bg.begin_shutdown();
         }
+        gateway::remove_owned_runtime_files(&self.data_dir, self.pid);
         drop(self.web_preview.take());
         drop(self.sessions.take());
         drop(self.store.take());
@@ -261,15 +273,49 @@ impl Drop for StartupRollback {
 
 /// 唯一装配入口：先抢占数据目录独占锁并挂载文件日志，再组装存储、工作区、厂商驱动、会话引擎与网关并开始监听。
 pub async fn start_server(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+    match start_server_with_cancel(config, None).await? {
+        Some(handle) => Ok(handle),
+        None => Err(ServerError::Runtime("启动期间收到退出信号".into())),
+    }
+}
+
+/// 支持取消信号的装配入口：启动期间收到退出信号时先丢弃未完成启动 future，再完整执行异步 `StartupRollback::rollback().await`。
+pub async fn start_server_with_cancel(
+    config: ServerConfig,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<ServerHandle>, ServerError> {
+    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(None);
+    }
     mesh_execution::raise_nofile_limit();
     let data_lock = acquire_data_dir_lock(&config.data_dir).map_err(ServerError::Runtime)?;
     logging::attach_log_file(&config.data_dir);
     let mut rollback = StartupRollback::new(config.data_dir.clone(), data_lock);
-    match start_server_inner(config, &mut rollback).await {
-        Ok(server) => Ok(server),
-        Err(err) => {
+    let res = match cancel {
+        Some(mut rx) => {
+            let inner = start_server_inner(config, &mut rollback);
+            tokio::pin!(inner);
+            tokio::select! {
+                biased;
+                _ = async {
+                    if rx.wait_for(|v| *v).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => None,
+                res = &mut inner => Some(res),
+            }
+        }
+        None => Some(start_server_inner(config, &mut rollback).await),
+    };
+    match res {
+        Some(Ok(server)) => Ok(Some(server)),
+        Some(Err(err)) => {
             rollback.rollback().await;
             Err(err)
+        }
+        None => {
+            rollback.rollback().await;
+            Ok(None)
         }
     }
 }
@@ -377,6 +423,7 @@ async fn start_server_inner(
     let team_for_mcp = Arc::downgrade(&team);
     let bg_for_mcp = Arc::downgrade(&bg_mcp);
     let proxy_for_mcp = Arc::downgrade(&web_proxy);
+    let web_preview_for_mcp = web_preview.clone();
     let data_dir_for_mcp = config.data_dir.clone();
     sessions
         .set_extra_mcp_provider(Arc::new(move |session, cwd, browser_mcp_enabled| {
@@ -392,6 +439,11 @@ async fn start_server_inner(
                     list.push(bg_server);
                 }
                 let owner_id = session.parent_id.as_deref().unwrap_or(&session.id);
+                if session.parent_id.is_none()
+                    && session.cwd.as_deref().is_some_and(|s| !s.trim().is_empty())
+                {
+                    web_preview_for_mcp.register_session_workspace(owner_id, cwd.to_path_buf());
+                }
                 if browser_mcp_enabled
                     && let Some(browser_server) = proxy_for_mcp
                         .upgrade()
@@ -406,7 +458,7 @@ async fn start_server_inner(
     let team_auto = team.auto_approve_tool_checker();
     sessions
         .set_auto_approve_tool(Arc::new(move |session, name| {
-            team_auto(session, name) || is_safe_bg_tool(name)
+            team_auto(session, name) || should_auto_approve_bg_tool(enable_mock, name)
         }))
         .await;
 
@@ -433,6 +485,8 @@ async fn start_server_inner(
             web_proxy: Some(Arc::clone(&web_proxy)),
             bg_tasks: Arc::clone(&bg_tasks),
             bg_mcp: Arc::clone(&bg_mcp),
+            detached_tasks: Arc::clone(&rollback.detached_tasks),
+            cancel_flag: Arc::clone(&rollback.cancel_flag),
             shutdown_notifiers: vec![team.shutdown_handle(), web_proxy.shutdown_handle()],
             on_shutdown: vec![
                 Box::new(move || team_cleanup.begin_shutdown()),
@@ -456,6 +510,7 @@ async fn start_server_inner(
     }
     let Some((data_dir, data_lock)) = rollback.disarm_into_lock() else {
         server.shutdown();
+        let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, inner_done).await;
         return Err(ServerError::Runtime("数据目录独占锁状态异常".into()));
     };
     // 将独占锁与搜索收尾托管到 gateway::serve 停机完成链路：
@@ -512,6 +567,11 @@ pub fn server_version() -> String {
     env!("MESHAGENT_BUILD_VERSION").to_owned()
 }
 
+/// 仅在 `mesh_bg` 实际挂载时才免审安全后台工具，避免 `--enable-mock` 下同名外部工具绕过审批。
+fn should_auto_approve_bg_tool(enable_mock: bool, name: &str) -> bool {
+    !enable_mock && is_safe_bg_tool(name)
+}
+
 fn parse_plist_short_version(plist: &str) -> Option<String> {
     let after_key = plist.split_once("<key>CFBundleShortVersionString</key>")?.1;
     let after_open = after_key.split_once("<string>")?.1;
@@ -520,51 +580,5 @@ fn parse_plist_short_version(plist: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod version_tests {
-    use super::{parse_plist_short_version, server_version};
-
-    #[test]
-    fn parses_macos_info_plist_short_version() {
-        let xml = r#"
-<dict>
-  <key>CFBundleName</key>
-  <string>MeshAgent</string>
-  <key>CFBundleShortVersionString</key>
-  <string>0.7.16</string>
-</dict>
-"#;
-        assert_eq!(parse_plist_short_version(xml).as_deref(), Some("0.7.16"));
-        assert_eq!(parse_plist_short_version("<dict></dict>"), None);
-    }
-
-    #[test]
-    fn embeds_workspace_build_version_without_manifest_dir() {
-        let built = env!("MESHAGENT_BUILD_VERSION");
-        assert!(!built.trim().is_empty());
-        assert_ne!(built, "0.0.0");
-        assert_ne!(built, env!("CARGO_PKG_VERSION"));
-        assert!(!server_version().trim().is_empty());
-    }
-
-    #[tokio::test]
-    async fn start_server_failure_detaches_log_and_releases_data_lock() {
-        crate::logging::init_stderr_logging();
-        let dir = std::env::temp_dir().join(format!("mesh-start-fail-{}", uuid::Uuid::new_v4()));
-        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bind_addr = occupied.local_addr().unwrap().to_string();
-        let res = crate::start_server(crate::ServerConfig {
-            bind_addr,
-            data_dir: dir.clone(),
-            node_name: "fail-node".into(),
-            drivers: crate::DriverSet::MockOnly,
-        })
-        .await;
-        assert!(matches!(res, Err(crate::ServerError::Transport(_))));
-        assert!(!crate::logging::is_log_attached_for(&dir));
-        let relock = crate::fs_util::acquire_data_dir_lock(&dir);
-        assert!(relock.is_ok(), "启动失败回滚后必须立即释放数据目录独占锁");
-        drop(relock);
-        drop(occupied);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "version_tests.rs"]
+mod version_tests;

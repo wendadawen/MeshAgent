@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::gateway::AppState;
+use crate::gateway::auth::AuthError;
 use crate::sessions::{
     DEFAULT_IDLE_MINUTES, DELEGATED_MODELS_KEY, SessionManager, clean_delegated_models,
 };
@@ -24,17 +25,22 @@ const MODEL_PREFS_KEY: &str = "model_prefs";
 const NAME_MAX_CHARS: usize = 32;
 const IDLE_MAX_MINUTES: u32 = 24 * 60;
 const MAX_MODELS_PER_PROVIDER: usize = 256;
+const MAX_RAW_MODEL_LIST_LEN: usize = 1024;
 const MAX_MODEL_NAME_CHARS: usize = 128;
 
 impl crate::ServerConfig {
     /// 启动参数与运行时改名共用同一套名称规则。
     pub fn normalize_node_name(raw: &str) -> Result<String, String> {
+        // 在 `.trim()` 之前限制原始字节长度并拒绝控制/零宽/BiDi 字符，防止首尾 `\t`/`\r`/`\n`/`\u{0085}` 绕过。
+        if raw.len() > NAME_MAX_CHARS * 4 + 64 {
+            return Err(format!("名称需为 1–{NAME_MAX_CHARS} 个字符"));
+        }
+        if crate::gateway::auth::has_forbidden_name_char(raw) {
+            return Err("名称不能包含控制字符、零宽字符或双向文本控制符".into());
+        }
         let name = raw.trim();
         if name.is_empty() || name.chars().count() > NAME_MAX_CHARS {
             return Err(format!("名称需为 1–{NAME_MAX_CHARS} 个字符"));
-        }
-        if crate::gateway::auth::has_forbidden_name_char(name) {
-            return Err("名称不能包含控制字符、零宽字符或双向文本控制符".into());
         }
         Ok(name.to_owned())
     }
@@ -44,7 +50,9 @@ impl crate::ServerConfig {
 pub(crate) enum SettingsError {
     #[error("{0}")]
     Invalid(String),
-    #[error("存储读写失败: {0}")]
+    #[error("鉴权失败")]
+    Auth(#[from] AuthError),
+    #[error("存储读写失败")]
     Storage(#[from] StoreError),
 }
 
@@ -163,23 +171,27 @@ impl SettingsService {
         Ok(true)
     }
 
-    /// 运行时由 apply 持有 update_lock，current 的写锁只保护提交后的快照替换。
+    /// 运行时由 apply 持有 update_lock，current 的写锁只保护提交后的快照替换；仅落盘补丁显式涉及的字段。
     async fn update(&self, patch: SettingsPatch) -> Result<UpdateOutcome, SettingsError> {
         let prev = self.current.read().await.clone();
         let mut next = prev.clone();
+        let write_name = patch.name.is_some();
         if let Some(name) = patch.name {
             next.name =
                 crate::ServerConfig::normalize_node_name(&name).map_err(SettingsError::Invalid)?;
         }
+        let write_idle = patch.idle_minutes.is_some();
         if let Some(minutes) = patch.idle_minutes {
             if minutes > IDLE_MAX_MINUTES {
                 return Err(SettingsError::Invalid("空闲休眠最长 24 小时".into()));
             }
             next.idle_minutes = minutes;
         }
+        let write_delegated = patch.delegated_models.is_some();
         if let Some(map) = patch.delegated_models {
             next.delegated_models = validate_model_list_map("派工授权模型", map)?;
         }
+        let write_relay = patch.relay_url.is_some();
         if let Some(raw_relay) = patch.relay_url {
             let trimmed = raw_relay.trim();
             next.relay_url = if trimmed.is_empty() {
@@ -200,9 +212,11 @@ impl SettingsService {
                 }
             };
         }
+        let write_auto_compact = patch.auto_compact.is_some();
         if let Some(map) = patch.auto_compact {
             next.auto_compact = clean_auto_compact(map)?;
         }
+        let write_browser = patch.browser_mcp_enabled.is_some();
         if let Some(enabled) = patch.browser_mcp_enabled {
             next.browser_mcp_enabled = enabled;
         }
@@ -213,25 +227,46 @@ impl SettingsService {
         )?;
         let changed_auto_compact = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
         let browser_mcp_changed = prev.browser_mcp_enabled != next.browser_mcp_enabled;
-        let idle_str = next.idle_minutes.to_string();
-        let encoded_delegated = serde_json::to_string(&next.delegated_models)
-            .map_err(|err| SettingsError::Invalid(format!("派工授权列表序列化失败: {err}")))?;
-        let encoded_auto_compact = serde_json::to_string(&next.auto_compact)
-            .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
+        let idle_str = write_idle.then(|| next.idle_minutes.to_string());
+        let encoded_delegated = write_delegated
+            .then(|| {
+                serde_json::to_string(&next.delegated_models)
+                    .map_err(|err| SettingsError::Invalid(format!("派工授权列表序列化失败: {err}")))
+            })
+            .transpose()?;
+        let encoded_auto_compact = write_auto_compact
+            .then(|| {
+                serde_json::to_string(&next.auto_compact)
+                    .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))
+            })
+            .transpose()?;
         let relay_str = next.relay_url.as_deref().unwrap_or("");
         let browser_str = if next.browser_mcp_enabled { "1" } else { "0" };
-        let mut batch = vec![
-            (NAME_KEY, next.name.as_str()),
-            (IDLE_KEY, idle_str.as_str()),
-            (DELEGATED_MODELS_KEY, encoded_delegated.as_str()),
-            (RELAY_URL_KEY, relay_str),
-            (AUTO_COMPACT_KEY, encoded_auto_compact.as_str()),
-            (BROWSER_MCP_KEY, browser_str),
-        ];
+        let mut batch: Vec<(&str, &str)> = Vec::new();
+        if write_name {
+            batch.push((NAME_KEY, next.name.as_str()));
+        }
+        if let Some(ref idle) = idle_str {
+            batch.push((IDLE_KEY, idle.as_str()));
+        }
+        if let Some(ref delegated) = encoded_delegated {
+            batch.push((DELEGATED_MODELS_KEY, delegated.as_str()));
+        }
+        if write_relay {
+            batch.push((RELAY_URL_KEY, relay_str));
+        }
+        if let Some(ref compact) = encoded_auto_compact {
+            batch.push((AUTO_COMPACT_KEY, compact.as_str()));
+        }
+        if write_browser {
+            batch.push((BROWSER_MCP_KEY, browser_str));
+        }
         if let Some(ref encoded) = encoded_model_prefs {
             batch.push((MODEL_PREFS_KEY, encoded.as_str()));
         }
-        self.store.set_meta_batch(&batch).await?;
+        if !batch.is_empty() {
+            self.store.set_meta_batch(&batch).await?;
+        }
         let relay_changed = {
             let mut current = self.current.write().await;
             let changed = current.relay_url != next.relay_url;
@@ -277,10 +312,8 @@ pub(crate) async fn apply_as(
     patch: SettingsPatch,
 ) -> Result<HubSettings, SettingsError> {
     let publish = state.settings.update_lock.lock().await;
-    if let Some(link_id) = caller_link_id
-        && let Err(err) = state.auth.link(link_id).await
-    {
-        return Err(SettingsError::Invalid(err.to_string()));
+    if let Some(link_id) = caller_link_id {
+        state.auth.link(link_id).await?;
     }
     let renamed = patch.name.is_some();
     let UpdateOutcome {
@@ -294,7 +327,15 @@ pub(crate) async fn apply_as(
     }
     if renamed
         && !*state.shutdown_rx.borrow()
-        && let Err(err) = state.discovery.write(&settings.name).await
+        && let Err(err) = state
+            .discovery
+            .write(
+                &settings.name,
+                &state.detached_tasks,
+                &state.shutdown_rx,
+                None,
+            )
+            .await
     {
         tracing::warn!("改名后更新服务发现文件失败: {err}");
     }
@@ -321,21 +362,35 @@ fn load_model_prefs(raw: Option<String>) -> ModelPrefs {
         .unwrap_or_default()
 }
 
-fn clean_model_pref(pref: ModelPref) -> Option<ModelPref> {
-    let model = pref.model.trim();
-    if model.is_empty() {
+fn clean_pref_field(raw: &str, lowercase: bool) -> Option<String> {
+    if raw.len() > MAX_MODEL_NAME_CHARS * 4 + 64
+        || crate::gateway::auth::has_forbidden_name_char(raw)
+    {
         return None;
     }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_MODEL_NAME_CHARS {
+        return None;
+    }
+    Some(if lowercase {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    })
+}
+
+fn clean_model_pref(pref: ModelPref) -> Option<ModelPref> {
+    let model = clean_pref_field(&pref.model, false)?;
     let effort = pref
         .effort
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+        .as_deref()
+        .and_then(|v| clean_pref_field(v, false));
     let context_tier = pref
         .context_tier
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty());
+        .as_deref()
+        .and_then(|v| clean_pref_field(v, true));
     Some(ModelPref {
-        model: model.to_owned(),
+        model,
         effort,
         fast: pref.fast,
         thinking: pref.thinking,
@@ -393,7 +448,24 @@ fn validate_model_list_map(
     map: BTreeMap<ProviderKind, Vec<String>>,
 ) -> Result<BTreeMap<ProviderKind, Vec<String>>, SettingsError> {
     for list in map.values() {
+        // 先拦截异常超长原始列表，防止在剥空与去重前放大遍历与内存分配。
+        if list.len() > MAX_RAW_MODEL_LIST_LEN {
+            return Err(SettingsError::Invalid(format!(
+                "单个 Agent 的{label}原始列表不能超过 {MAX_RAW_MODEL_LIST_LEN} 条"
+            )));
+        }
         for raw in list {
+            // 在 `.trim()` 之前限制原始字节长度并拒绝控制/零宽/BiDi 字符（含首尾 `\t`/`\r`/`\n`/`\u{0085}`）。
+            if raw.len() > MAX_MODEL_NAME_CHARS * 4 + 64 {
+                return Err(SettingsError::Invalid(format!(
+                    "{label}名称长度不能超过 {MAX_MODEL_NAME_CHARS} 个字符"
+                )));
+            }
+            if crate::gateway::auth::has_forbidden_name_char(raw) {
+                return Err(SettingsError::Invalid(format!(
+                    "{label}名称不能包含控制字符、零宽字符或双向文本控制符"
+                )));
+            }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -401,11 +473,6 @@ fn validate_model_list_map(
             if trimmed.chars().count() > MAX_MODEL_NAME_CHARS {
                 return Err(SettingsError::Invalid(format!(
                     "{label}名称长度不能超过 {MAX_MODEL_NAME_CHARS} 个字符"
-                )));
-            }
-            if crate::gateway::auth::has_forbidden_name_char(trimmed) {
-                return Err(SettingsError::Invalid(format!(
-                    "{label}名称不能包含控制字符、零宽字符或双向文本控制符"
                 )));
             }
         }
@@ -428,7 +495,7 @@ fn has_nonempty_query(url: &str) -> bool {
         .is_some_and(|(_, query)| !query.is_empty())
 }
 
-/// 比较脱敏中继基址时统一大小写、空查询与默认端口（`:443` / `:80`）。
+/// 比较脱敏中继基址时统一大小写、空查询、IPv6 压缩格式与数值端口（去除前导零及 `:443` / `:80` 默认端口）。
 fn normalize_relay_base_for_compare(raw: &str) -> String {
     let sanitized = sanitize_relay_url_for_pairing(raw);
     let Some((scheme_raw, rest)) = sanitized.split_once("://") else {
@@ -436,8 +503,8 @@ fn normalize_relay_base_for_compare(raw: &str) -> String {
     };
     let scheme = scheme_raw.to_ascii_lowercase();
     let default_port = match scheme.as_str() {
-        "wss" => Some("443"),
-        "ws" => Some("80"),
+        "wss" => Some(443u16),
+        "ws" => Some(80u16),
         _ => None,
     };
     let (authority, path) = match rest.find('/') {
@@ -445,24 +512,37 @@ fn normalize_relay_base_for_compare(raw: &str) -> String {
         None => (rest, ""),
     };
     let normalized_authority = if let Some(host_end) = authority.rfind(']') {
-        let host = authority[..=host_end].to_ascii_lowercase();
-        let tail = &authority[host_end + 1..];
-        match (tail.strip_prefix(':'), default_port) {
-            (Some(port), Some(def)) if port == def => host,
-            _ => format!("{host}{tail}"),
-        }
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        let host_lower = host.to_ascii_lowercase();
-        if default_port == Some(port) {
-            host_lower
+        let host = if authority.starts_with('[')
+            && let Ok(ipv6) = authority[1..host_end].parse::<std::net::Ipv6Addr>()
+        {
+            format!("[{ipv6}]")
         } else {
-            format!("{host_lower}:{port}")
+            authority[..=host_end].to_ascii_lowercase()
+        };
+        let tail = &authority[host_end + 1..];
+        match tail.strip_prefix(':') {
+            Some(port_str) => format!("{host}{}", format_relay_port_suffix(port_str, default_port)),
+            None => format!("{host}{tail}"),
         }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        format!(
+            "{}{}",
+            host.to_ascii_lowercase(),
+            format_relay_port_suffix(port_str, default_port)
+        )
     } else {
         authority.to_ascii_lowercase()
     };
     let trimmed_path = path.trim_end_matches('/');
     format!("{scheme}://{normalized_authority}{trimmed_path}")
+}
+
+fn format_relay_port_suffix(port_str: &str, default_port: Option<u16>) -> String {
+    match port_str.parse::<u16>() {
+        Ok(port) if default_port == Some(port) => String::new(),
+        Ok(port) => format!(":{port}"),
+        Err(_) => format!(":{port_str}"),
+    }
 }
 
 fn clean_auto_compact(
@@ -495,3 +575,7 @@ fn diff_auto_compact(
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "settings_limits_tests.rs"]
+mod limits_tests;

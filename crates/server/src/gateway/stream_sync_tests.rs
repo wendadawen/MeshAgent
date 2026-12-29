@@ -149,4 +149,15 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
         .await
         .unwrap();
     assert_eq!(got, VisibleLatest::Oversized(huge.seq));
+    // 缓存命中时返回同一结果，且与 `(top_seq, budget)` 对齐。
+    assert_eq!(
+        *state.visible_latest_cache.lock().await,
+        Some((huge.seq, 256, VisibleLatest::Oversized(huge.seq)))
+    );
+    assert_eq!(
+        visible_latest_seq_with_budget(&state, &mut cache, after_child.seq, 256)
+            .await
+            .unwrap(),
+        VisibleLatest::Oversized(huge.seq)
+    );
 }

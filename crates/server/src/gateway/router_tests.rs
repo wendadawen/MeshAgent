@@ -232,7 +232,7 @@ async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
     );
     let mut events = state.ephemeral_tx.subscribe();
     // 模拟连接的取消分支丢弃正在等待的归档任务句柄。
-    drop(super::spawn_archive(state.clone(), sid.clone(), true));
+    drop(super::spawn_archive(state.clone(), None, sid.clone(), true));
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let env = events.recv().await.unwrap();

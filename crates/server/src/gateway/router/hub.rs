@@ -66,12 +66,16 @@ pub(super) async fn create_pairing_code(
     state: &AppState,
     link_id: &str,
 ) -> Result<Reply, ErrorPayload> {
-    state.auth.link(link_id).await?;
     let current = state.settings.get().await;
     let lan_addrs = state.lan_addrs();
     let (code, expires_at) = state
         .auth
-        .create_pairing_code(&current.name, &lan_addrs, current.relay_url.as_deref())
+        .create_pairing_code_as(
+            Some(link_id),
+            &current.name,
+            &lan_addrs,
+            current.relay_url.as_deref(),
+        )
         .await?;
     Ok(Reply::PairingCode { code, expires_at })
 }

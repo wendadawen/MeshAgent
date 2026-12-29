@@ -3,17 +3,14 @@
 //! 所有目录遍历与删除均使用 `symlink_metadata` 严格跳过符号链接，
 //! 严禁触碰 `mesh.db`、`secrets/`、活跃会话、`runtime/bg-tokens/` 与浏览器登录态。
 
-use std::ffi::OsStr;
-use std::fs;
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs::{self, DirEntry, Metadata};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use mesh_protocol::HubStorageStats;
 
-/// `browser-output/` 下快照与下载产物的自动保留时长（7 天）。
 const BROWSER_OUTPUT_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
-
-/// `browser-profile/` 顶层安全可清缓存目录（严禁包含 Cookies / Local Storage / IndexedDB / Login Data / Preferences / Session Storage）。
 const PROFILE_CACHE_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -23,8 +20,6 @@ const PROFILE_CACHE_DIRS: &[&str] = &[
     "GrShaderCache",
     "ShaderCache",
 ];
-
-/// `browser-profile/Partitions/<partition>/` 下安全可清缓存目录。
 const PARTITION_CACHE_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -32,7 +27,8 @@ const PARTITION_CACHE_DIRS: &[&str] = &[
     "DawnGraphiteCache",
     "DawnWebGPUCache",
 ];
-
+/// Electron `userData/Partitions/` 下实际持久化分区目录名（兼容带/不带 `persist:` 前缀）。
+const ELECTRON_PARTITIONS: &[&str] = &["meshagent-browser", "persist:meshagent-browser"];
 const SERVICE_WORKER_DIR: &str = "Service Worker";
 const CACHE_STORAGE_DIR: &str = "CacheStorage";
 const BROWSER_PROFILE_DIR: &str = "browser-profile";
@@ -46,257 +42,366 @@ pub(crate) struct SweepReport {
     pub removed_legacy_bg_tokens: bool,
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-        .unwrap_or(false)
+fn is_real_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
 
-fn is_db_file(name: &OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some("mesh.db" | "mesh.db-wal" | "mesh.db-shm")
-    )
-}
-
-fn is_log_file(name: &OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|s| s == "server.log" || s.starts_with("server.log."))
-}
-
-fn is_cache_dir_name(name: &OsStr, allowlist: &[&str]) -> bool {
-    name.to_str().is_some_and(|s| allowlist.contains(&s))
-}
-
-/// 仅返回非软链条目的 `(is_dir, len)`；软链或不可读取条目一律返回 `None`。
-fn non_symlink_entry(path: &Path) -> Option<(bool, u64)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    let ft = meta.file_type();
-    if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
-        return None;
-    }
-    Some((ft.is_dir(), meta.len()))
-}
-
-/// 递归累加真实目录下所有普通文件体积（严格跳过软链与特殊文件）。
-fn dir_size_no_follow(dir: &Path) -> u64 {
-    if !is_real_dir(dir) {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+#[cfg(target_os = "macos")]
+fn is_os_root_alias(p: &Path) -> bool {
+    let expected = match p.to_str() {
+        Some("/tmp") => "/private/tmp",
+        Some("/var") => "/private/var",
+        Some("/etc") => "/private/etc",
+        _ => return false,
     };
-    entries.flatten().fold(0u64, |acc, entry| {
-        let path = entry.path();
-        match non_symlink_entry(&path) {
-            Some((true, _)) => acc.saturating_add(dir_size_no_follow(&path)),
-            Some((false, len)) => acc.saturating_add(len),
-            None => acc,
-        }
-    })
+    fs::read_link(p).is_ok_and(|t| t == Path::new(expected) || t == Path::new(&expected[1..]))
 }
 
-/// 统计 `Service Worker/` 目录：仅将 `CacheStorage/` 计入浏览器缓存，其余计入 `other`。
-fn walk_service_worker(dir: &Path, cache_bytes: &mut u64, other_bytes: &mut u64) {
-    if !is_real_dir(dir) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match non_symlink_entry(&path) {
-            Some((false, len)) => *other_bytes = other_bytes.saturating_add(len),
-            Some((true, _)) if entry.file_name() == CACHE_STORAGE_DIR => {
-                *cache_bytes = cache_bytes.saturating_add(dir_size_no_follow(&path));
-            }
-            Some((true, _)) => {
-                *other_bytes = other_bytes.saturating_add(dir_size_no_follow(&path));
-            }
-            None => {}
-        }
-    }
+#[cfg(not(target_os = "macos"))]
+fn is_os_root_alias(_: &Path) -> bool {
+    false
 }
 
-/// 统计单个浏览器 profile 或分区目录：仅白名单缓存目录计入 `cache_bytes`，其余（登录态、存储等）计入 `other_bytes`。
-fn walk_profile_scope(
-    dir: &Path,
-    allowlist: &[&str],
-    allow_partitions: bool,
-    cache_bytes: &mut u64,
-    other_bytes: &mut u64,
-) {
-    if !is_real_dir(dir) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some((is_dir, len)) = non_symlink_entry(&path) else {
-            continue;
-        };
-        if !is_dir {
-            *other_bytes = other_bytes.saturating_add(len);
-            continue;
-        }
-        let name = entry.file_name();
-        if is_cache_dir_name(&name, allowlist) {
-            *cache_bytes = cache_bytes.saturating_add(dir_size_no_follow(&path));
-        } else if name == SERVICE_WORKER_DIR {
-            walk_service_worker(&path, cache_bytes, other_bytes);
-        } else if allow_partitions && name == PARTITIONS_DIR {
-            walk_partitions(&path, cache_bytes, other_bytes);
-        } else {
-            *other_bytes = other_bytes.saturating_add(dir_size_no_follow(&path));
-        }
-    }
-}
-
-fn walk_partitions(dir: &Path, cache_bytes: &mut u64, other_bytes: &mut u64) {
-    if !is_real_dir(dir) {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match non_symlink_entry(&path) {
-            Some((false, len)) => *other_bytes = other_bytes.saturating_add(len),
-            Some((true, _)) => {
-                walk_profile_scope(&path, PARTITION_CACHE_DIRS, false, cache_bytes, other_bytes);
-            }
-            None => {}
-        }
-    }
-}
-
-/// 递归删除目录内普通文件与空子目录（严格跳过软链，不跟随也不触碰软链目标）。
-fn remove_dir_contents_safe(dir: &Path) -> u64 {
-    if !is_real_dir(dir) {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed: u64 = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match non_symlink_entry(&path) {
-            Some((false, _)) if fs::remove_file(&path).is_ok() => {
-                removed = removed.saturating_add(1);
-            }
-            Some((true, _)) => {
-                removed = removed.saturating_add(remove_dir_contents_safe(&path));
-                let _ = fs::remove_dir(&path);
-            }
-            _ => {}
-        }
-    }
-    removed
-}
-
-/// 若目标为真实目录（非软链），则安全清空并删除目录自身；若因内含软链仍非空则保留壳目录。
-fn remove_dir_tree_safe(dir: &Path) -> bool {
-    if !is_real_dir(dir) {
+/// 拒绝相对路径与 `..`，按 `components()` 逐级拼接（不含尾随 `/`）并对含末级在内每一级做 `symlink_metadata` 校验。
+fn is_safe_root_dir(dir: &Path) -> bool {
+    use std::path::Component;
+    if !dir.is_absolute() {
         return false;
     }
-    remove_dir_contents_safe(dir);
-    fs::remove_dir(dir).is_ok()
-}
-
-/// 清理 `browser-output/` 下超过 `ttl` 未修改的普通文件并回收因此变空的子目录（保留根自身，跳过软链）。
-fn sweep_expired_dir(dir: &Path, now: SystemTime, ttl: Duration) -> u64 {
-    if !is_real_dir(dir) {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed: u64 = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_file() {
-            let expired = meta
-                .modified()
-                .ok()
-                .and_then(|mtime| now.duration_since(mtime).ok())
-                .is_some_and(|age| age >= ttl);
-            if expired && fs::remove_file(&path).is_ok() {
-                removed = removed.saturating_add(1);
-            }
-        } else if ft.is_dir() {
-            removed = removed.saturating_add(sweep_expired_dir(&path, now, ttl));
-            let _ = fs::remove_dir(&path);
-        }
-    }
-    removed
-}
-
-/// 仅删除单个浏览器 profile/分区作用域内白名单缓存目录（严格跳过软链）。
-fn clean_profile_scope(dir: &Path, allowlist: &[&str], allow_partitions: bool) -> u64 {
-    if !is_real_dir(dir) {
-        return 0;
-    }
-    let mut removed: u64 = 0;
-    for name in allowlist {
-        let target = dir.join(name);
-        if is_real_dir(&target) {
-            removed = removed.saturating_add(remove_dir_contents_safe(&target));
-            let _ = fs::remove_dir(&target);
-        }
-    }
-    let sw_dir = dir.join(SERVICE_WORKER_DIR);
-    if is_real_dir(&sw_dir) {
-        let cache_storage = sw_dir.join(CACHE_STORAGE_DIR);
-        if is_real_dir(&cache_storage) {
-            removed = removed.saturating_add(remove_dir_contents_safe(&cache_storage));
-            let _ = fs::remove_dir(&cache_storage);
-        }
-    }
-    if allow_partitions {
-        let partitions = dir.join(PARTITIONS_DIR);
-        if is_real_dir(&partitions)
-            && let Ok(entries) = fs::read_dir(&partitions)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if is_real_dir(&path) {
-                    removed = removed.saturating_add(clean_profile_scope(
-                        &path,
-                        PARTITION_CACHE_DIRS,
-                        false,
-                    ));
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return false,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let Ok(m) = fs::symlink_metadata(&cur) else {
+                    return false;
+                };
+                let ok = if m.file_type().is_symlink() {
+                    is_os_root_alias(&cur) && cur.is_dir()
+                } else {
+                    m.is_dir()
+                };
+                if !ok {
+                    return false;
                 }
             }
         }
     }
-    removed
+    cur.is_dir()
 }
 
-/// Hub 启动数据目录自动卫生清理（零配置，仅在产生实际删除时记录一条 info 日志）。
-pub(crate) fn startup_sweep(data_dir: &Path) -> SweepReport {
-    startup_sweep_at(data_dir, SystemTime::now())
+fn canon_or_self(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn startup_sweep_at(data_dir: &Path, now: SystemTime) -> SweepReport {
-    if !is_real_dir(data_dir) {
+fn real_entries(dir: &Path) -> impl Iterator<Item = (DirEntry, PathBuf, Metadata)> {
+    let it = is_real_dir(dir).then(|| fs::read_dir(dir).ok()).flatten();
+    it.into_iter().flatten().flatten().filter_map(|e| {
+        let p = e.path();
+        let m = fs::symlink_metadata(&p).ok()?;
+        let ft = m.file_type();
+        (!ft.is_symlink() && (ft.is_file() || ft.is_dir())).then_some((e, p, m))
+    })
+}
+
+fn is_expired(m: &Metadata, now: SystemTime, ttl: Duration) -> bool {
+    m.modified()
+        .ok()
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age >= ttl)
+}
+
+fn dir_size(dir: &Path, cancel: &(dyn Fn() -> bool + Sync)) -> u64 {
+    if cancel() {
+        return 0;
+    }
+    let mut acc = 0u64;
+    for (_, p, m) in real_entries(dir) {
+        if cancel() {
+            break;
+        }
+        acc = acc.saturating_add(if m.is_dir() {
+            dir_size(&p, cancel)
+        } else {
+            m.len()
+        });
+    }
+    acc
+}
+
+fn walk_scope(
+    dir: &Path,
+    allow: &[&str],
+    parts: bool,
+    cache: &mut u64,
+    other: &mut u64,
+    cancel: &(dyn Fn() -> bool + Sync),
+) {
+    if cancel() {
+        return;
+    }
+    for (e, p, m) in real_entries(dir) {
+        if cancel() {
+            return;
+        }
+        if !m.is_dir() {
+            *other = other.saturating_add(m.len());
+            continue;
+        }
+        let name = e.file_name();
+        if name.to_str().is_some_and(|s| allow.contains(&s)) {
+            *cache = cache.saturating_add(dir_size(&p, cancel));
+        } else if name == SERVICE_WORKER_DIR {
+            for (sw, sp, sm) in real_entries(&p) {
+                if cancel() {
+                    return;
+                }
+                let sz = if sm.is_dir() {
+                    dir_size(&sp, cancel)
+                } else {
+                    sm.len()
+                };
+                let dst = if sm.is_dir() && sw.file_name() == CACHE_STORAGE_DIR {
+                    &mut *cache
+                } else {
+                    &mut *other
+                };
+                *dst = dst.saturating_add(sz);
+            }
+        } else if parts && name == PARTITIONS_DIR {
+            for (_, pp, pm) in real_entries(&p) {
+                if cancel() {
+                    return;
+                }
+                if pm.is_dir() {
+                    walk_scope(&pp, PARTITION_CACHE_DIRS, false, cache, other, cancel);
+                } else {
+                    *other = other.saturating_add(pm.len());
+                }
+            }
+        } else {
+            *other = other.saturating_add(dir_size(&p, cancel));
+        }
+    }
+}
+
+/// 递归删除真实目录下文件；`ttl` 为 `Some((now, dur))` 时仅删除过期文件并回收空目录；收到取消时立即停止。
+fn prune_dir(
+    dir: &Path,
+    ttl: Option<(SystemTime, Duration)>,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> (bool, u64) {
+    if cancel() || !is_real_dir(dir) {
+        return (false, 0);
+    }
+    let mut n = 0u64;
+    for (_, p, m) in real_entries(dir) {
+        if cancel() {
+            return (false, n);
+        }
+        let k = if m.is_dir() {
+            prune_dir(&p, ttl, cancel).1
+        } else if ttl.is_none_or(|(now, dur)| is_expired(&m, now, dur)) {
+            u64::from(fs::remove_file(&p).is_ok())
+        } else {
+            0
+        };
+        n = n.saturating_add(k);
+    }
+    if cancel() {
+        return (false, n);
+    }
+    (fs::remove_dir(dir).is_ok(), n)
+}
+
+fn clean_scope(dir: &Path, allow: &[&str], parts: bool, cancel: &(dyn Fn() -> bool + Sync)) -> u64 {
+    if cancel() || !is_real_dir(dir) {
+        return 0;
+    }
+    let mut n = 0u64;
+    for k in allow {
+        if cancel() {
+            return n;
+        }
+        n = n.saturating_add(prune_dir(&dir.join(k), None, cancel).1);
+    }
+    if cancel() {
+        return n;
+    }
+    let sw_dir = dir.join(SERVICE_WORKER_DIR);
+    if is_real_dir(&sw_dir) {
+        n = n.saturating_add(prune_dir(&sw_dir.join(CACHE_STORAGE_DIR), None, cancel).1);
+    }
+    if parts && !cancel() {
+        for (_, pp, pm) in real_entries(&dir.join(PARTITIONS_DIR)) {
+            if cancel() {
+                break;
+            }
+            if pm.is_dir() {
+                n = n.saturating_add(clean_scope(&pp, PARTITION_CACHE_DIRS, false, cancel));
+            }
+        }
+    }
+    n
+}
+
+#[cfg(not(test))]
+fn env_dir(key: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(key)?;
+    let trimmed = raw.to_str()?.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn platform_user_data() -> Option<PathBuf> {
+    crate::util::home_dir().map(|h| h.join("Library/Application Support/MeshAgent"))
+}
+
+#[cfg(all(not(test), unix, not(target_os = "macos")))]
+fn platform_user_data() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|r| !r.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| crate::util::home_dir().map(|h| h.join(".config")))
+        .map(|b| b.join("MeshAgent"))
+}
+
+#[cfg(all(not(test), target_os = "windows"))]
+fn platform_user_data() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|r| !r.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::util::home_dir().map(|h| h.join("AppData").join("Roaming")))
+        .map(|b| b.join("MeshAgent"))
+}
+
+/// 解析真实 Electron `userData/Partitions/` 浏览器分区目录（拒 `..` 与祖先软链、去重并避开遗留 `browser-profile/`）。
+fn resolve_electron_partitions(
+    data_dir: &Path,
+    env: Option<&Path>,
+    default: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(user_data) = env.or(default) else {
+        return Vec::new();
+    };
+    let root = user_data.join(PARTITIONS_DIR);
+    if !is_safe_root_dir(user_data) || !is_real_dir(&root) {
+        return Vec::new();
+    }
+    let legacy = is_safe_root_dir(data_dir)
+        .then(|| fs::canonicalize(data_dir.join(BROWSER_PROFILE_DIR).join(PARTITIONS_DIR)).ok())
+        .flatten();
+    let mut seen = HashSet::new();
+    ELECTRON_PARTITIONS
+        .iter()
+        .filter_map(|name| {
+            let p = root.join(name);
+            let c = is_real_dir(&p).then(|| canon_or_self(&p))?;
+            (!legacy.as_ref().is_some_and(|lp| c.starts_with(lp)) && seen.insert(c)).then_some(p)
+        })
+        .collect()
+}
+
+fn host_electron_partitions(data_dir: &Path) -> Vec<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = data_dir;
+        Vec::new()
+    }
+    #[cfg(not(test))]
+    resolve_electron_partitions(
+        data_dir,
+        env_dir(crate::workspace::external_files::ELECTRON_USER_DATA_ENV).as_deref(),
+        platform_user_data().as_deref(),
+    )
+}
+
+/// 只读查询 `mesh.db` 中未归档的活跃会话 ID；库缺失、含软链或查询失败返回 `None` 以触发保守清理。
+fn read_active_sessions(data_dir: &Path) -> Option<HashSet<String>> {
+    if !is_safe_root_dir(data_dir) {
+        return None;
+    }
+    let dir = data_dir.to_path_buf();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .ok()?;
+        rt.block_on(crate::storage::read_active_session_ids_readonly(&dir))
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+/// 清理 `browser-output/`：仅删除不属于任何活跃会话的陈旧子目录；DB 状态未知时仅按 TTL 清理过期文件。
+fn clean_browser_output(
+    dir: &Path,
+    active: Option<&HashSet<String>>,
+    now: SystemTime,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> u64 {
+    if cancel() {
+        return 0;
+    }
+    let Some(ids) = active else {
+        return prune_dir(dir, Some((now, BROWSER_OUTPUT_TTL)), cancel).1;
+    };
+    let mut keep = HashSet::with_capacity(ids.len().saturating_mul(2));
+    for id in ids {
+        keep.insert(id.clone());
+        keep.insert(crate::util::sha256_hex(id.as_bytes())[..16].to_owned());
+    }
+    let mut acc = 0u64;
+    for (e, p, m) in real_entries(dir) {
+        if cancel() {
+            break;
+        }
+        if m.is_dir() {
+            if !e.file_name().to_str().is_some_and(|n| keep.contains(n)) {
+                acc = acc.saturating_add(prune_dir(&p, None, cancel).1);
+            }
+        } else {
+            acc = acc.saturating_add(u64::from(
+                is_expired(&m, now, BROWSER_OUTPUT_TTL) && fs::remove_file(&p).is_ok(),
+            ));
+        }
+    }
+    acc
+}
+
+/// Hub 启动数据目录自动卫生清理（支持取消回调，避免停机期间继续遍历删除文件）。
+pub(crate) fn startup_sweep_cancellable(
+    data_dir: &Path,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> SweepReport {
+    startup_sweep_at(data_dir, SystemTime::now(), cancel)
+}
+
+fn startup_sweep_at(
+    data_dir: &Path,
+    now: SystemTime,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> SweepReport {
+    if cancel() || !is_safe_root_dir(data_dir) {
         return SweepReport::default();
     }
-    let removed_output_files =
-        sweep_expired_dir(&data_dir.join(BROWSER_OUTPUT_DIR), now, BROWSER_OUTPUT_TTL);
-    let legacy_dir = data_dir.join(LEGACY_BG_TOKENS_DIR);
-    let removed_legacy_bg_tokens = remove_dir_tree_safe(&legacy_dir);
+    let removed_output_files = prune_dir(
+        &data_dir.join(BROWSER_OUTPUT_DIR),
+        Some((now, BROWSER_OUTPUT_TTL)),
+        cancel,
+    )
+    .1;
+    let removed_legacy_bg_tokens = if cancel() {
+        false
+    } else {
+        prune_dir(&data_dir.join(LEGACY_BG_TOKENS_DIR), None, cancel).0
+    };
     if removed_output_files > 0 || removed_legacy_bg_tokens {
         tracing::info!(
             removed_output_files,
@@ -310,278 +415,158 @@ fn startup_sweep_at(data_dir: &Path, now: SystemTime) -> SweepReport {
     }
 }
 
-/// 按分类统计 `data_dir` 真实磁盘占用（严格跳过软链，`total_bytes` 等于各分项之和）。
-pub(crate) fn inspect_storage(data_dir: &Path) -> HubStorageStats {
-    let mut db_bytes: u64 = 0;
-    let mut browser_cache_bytes: u64 = 0;
-    let mut browser_output_bytes: u64 = 0;
-    let mut logs_bytes: u64 = 0;
-    let mut other_bytes: u64 = 0;
-
-    if !is_real_dir(data_dir) {
+/// 按分类统计 `data_dir` 与真实 Electron 浏览器分区缓存的磁盘占用（支持取消早退）。
+pub(crate) fn inspect_storage_cancellable(
+    data_dir: &Path,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> HubStorageStats {
+    if cancel() {
         return HubStorageStats {
-            db_bytes,
-            browser_cache_bytes,
-            browser_output_bytes,
-            logs_bytes,
-            other_bytes,
+            db_bytes: 0,
+            browser_cache_bytes: 0,
+            browser_output_bytes: 0,
+            logs_bytes: 0,
+            other_bytes: 0,
             total_bytes: 0,
         };
     }
+    inspect_with_partitions(data_dir, &host_electron_partitions(data_dir), cancel)
+}
 
-    if let Ok(entries) = fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
+fn inspect_with_partitions(
+    data_dir: &Path,
+    parts: &[PathBuf],
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> HubStorageStats {
+    let (mut db, mut cache, mut output, mut logs, mut other) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let part_canons: HashSet<PathBuf> = parts.iter().map(|p| canon_or_self(p)).collect();
+    let mut visited = HashSet::new();
+    if !cancel() && is_safe_root_dir(data_dir) {
+        for (e, p, m) in real_entries(data_dir) {
+            if cancel() {
+                break;
             }
-            let name = entry.file_name();
-            if ft.is_file() {
-                if is_db_file(&name) {
-                    db_bytes = db_bytes.saturating_add(meta.len());
-                } else if is_log_file(&name) {
-                    logs_bytes = logs_bytes.saturating_add(meta.len());
-                } else {
-                    other_bytes = other_bytes.saturating_add(meta.len());
+            let name = e.file_name();
+            if !m.is_dir() {
+                let dst = match name.to_str() {
+                    Some("mesh.db" | "mesh.db-wal" | "mesh.db-shm") => &mut db,
+                    Some(s) if s == "server.log" || s.starts_with("server.log.") => &mut logs,
+                    _ => &mut other,
+                };
+                *dst = dst.saturating_add(m.len());
+            } else if name == BROWSER_PROFILE_DIR {
+                walk_scope(&p, PROFILE_CACHE_DIRS, true, &mut cache, &mut other, cancel);
+            } else if name == BROWSER_OUTPUT_DIR {
+                output = output.saturating_add(dir_size(&p, cancel));
+            } else if name == PARTITIONS_DIR && !part_canons.is_empty() {
+                for (_, sp, sm) in real_entries(&p) {
+                    if cancel() {
+                        break;
+                    }
+                    let c = canon_or_self(&sp);
+                    if sm.is_dir() && part_canons.contains(&c) {
+                        visited.insert(c);
+                        walk_scope(
+                            &sp,
+                            PARTITION_CACHE_DIRS,
+                            false,
+                            &mut cache,
+                            &mut other,
+                            cancel,
+                        );
+                    } else {
+                        let sz = if sm.is_dir() {
+                            dir_size(&sp, cancel)
+                        } else {
+                            sm.len()
+                        };
+                        other = other.saturating_add(sz);
+                    }
                 }
-            } else if ft.is_dir() {
-                if name == BROWSER_PROFILE_DIR {
-                    walk_profile_scope(
-                        &path,
-                        PROFILE_CACHE_DIRS,
-                        true,
-                        &mut browser_cache_bytes,
-                        &mut other_bytes,
-                    );
-                } else if name == BROWSER_OUTPUT_DIR {
-                    browser_output_bytes =
-                        browser_output_bytes.saturating_add(dir_size_no_follow(&path));
-                } else {
-                    other_bytes = other_bytes.saturating_add(dir_size_no_follow(&path));
-                }
+            } else {
+                other = other.saturating_add(dir_size(&p, cancel));
             }
         }
     }
-
-    let total_bytes = db_bytes
-        .saturating_add(browser_cache_bytes)
-        .saturating_add(browser_output_bytes)
-        .saturating_add(logs_bytes)
-        .saturating_add(other_bytes);
-
+    for part in parts {
+        if cancel() {
+            break;
+        }
+        if visited.insert(canon_or_self(part)) {
+            let mut ignored = 0u64;
+            walk_scope(
+                part,
+                PARTITION_CACHE_DIRS,
+                false,
+                &mut cache,
+                &mut ignored,
+                cancel,
+            );
+        }
+    }
+    let total = [db, cache, output, logs, other]
+        .into_iter()
+        .fold(0, u64::saturating_add);
     HubStorageStats {
-        db_bytes,
-        browser_cache_bytes,
-        browser_output_bytes,
-        logs_bytes,
-        other_bytes,
-        total_bytes,
+        db_bytes: db,
+        browser_cache_bytes: cache,
+        browser_output_bytes: output,
+        logs_bytes: logs,
+        other_bytes: other,
+        total_bytes: total,
     }
 }
 
-/// 一键瘦身的文件清理步骤：删除浏览器安全缓存、清空 `browser-output/` 并移除顶层残留 `bg-tokens/`。
-pub(crate) fn cleanup_files(data_dir: &Path) -> u64 {
-    if !is_real_dir(data_dir) {
+/// 一键瘦身的文件清理步骤：支持取消早退，防止停机超时后仍继续删除文件。
+pub(crate) fn cleanup_files_cancellable(
+    data_dir: &Path,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> u64 {
+    if cancel() {
         return 0;
     }
-    let mut removed: u64 = 0;
-    let profile_dir = data_dir.join(BROWSER_PROFILE_DIR);
-    removed = removed.saturating_add(clean_profile_scope(&profile_dir, PROFILE_CACHE_DIRS, true));
-    let output_dir = data_dir.join(BROWSER_OUTPUT_DIR);
-    if is_real_dir(&output_dir) {
-        removed = removed.saturating_add(remove_dir_contents_safe(&output_dir));
+    let parts = host_electron_partitions(data_dir);
+    if cancel() {
+        return 0;
     }
-    let legacy_tokens = data_dir.join(LEGACY_BG_TOKENS_DIR);
-    if remove_dir_tree_safe(&legacy_tokens) {
-        removed = removed.saturating_add(1);
+    let active = read_active_sessions(data_dir);
+    if cancel() {
+        return 0;
     }
-    removed
+    cleanup_with_options(data_dir, &parts, active.as_ref(), SystemTime::now(), cancel)
+}
+
+fn cleanup_with_options(
+    d: &Path,
+    parts: &[PathBuf],
+    active: Option<&HashSet<String>>,
+    now: SystemTime,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> u64 {
+    if cancel() || !is_safe_root_dir(d) {
+        return 0;
+    }
+    let mut n = clean_scope(
+        &d.join(BROWSER_PROFILE_DIR),
+        PROFILE_CACHE_DIRS,
+        true,
+        cancel,
+    );
+    for p in parts {
+        if cancel() {
+            return n;
+        }
+        n = n.saturating_add(clean_scope(p, PARTITION_CACHE_DIRS, false, cancel));
+    }
+    let out = clean_browser_output(&d.join(BROWSER_OUTPUT_DIR), active, now, cancel);
+    let bg = if cancel() {
+        0
+    } else {
+        u64::from(prune_dir(&d.join(LEGACY_BG_TOKENS_DIR), None, cancel).0)
+    };
+    n.saturating_add(out).saturating_add(bg)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("mesh-hygiene-{tag}-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn write_sized(path: &Path, len: usize) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, vec![b'x'; len]).unwrap();
-    }
-
-    #[test]
-    fn inspect_and_cleanup_preserve_browser_login_state_and_secrets() {
-        let dir = TempDir::new("inspect-clean");
-        let root = &dir.0;
-
-        write_sized(&root.join("mesh.db"), 100);
-        write_sized(&root.join("mesh.db-wal"), 40);
-        write_sized(&root.join("mesh.db-shm"), 10);
-        write_sized(&root.join("server.log"), 20);
-        write_sized(&root.join("server.log.1"), 30);
-        write_sized(&root.join("secrets/key.bin"), 15);
-        write_sized(&root.join("runtime/bg-tokens/live.token"), 12);
-        write_sized(&root.join("bg-tokens/old.token"), 18);
-        write_sized(&root.join("browser-output/s1/snap.png"), 50);
-
-        // 安全可清缓存
-        let cache_paths = [
-            "browser-profile/Cache/a",
-            "browser-profile/Code Cache/b",
-            "browser-profile/GPUCache/c",
-            "browser-profile/DawnGraphiteCache/d",
-            "browser-profile/DawnWebGPUCache/e",
-            "browser-profile/GrShaderCache/f",
-            "browser-profile/ShaderCache/g",
-            "browser-profile/Service Worker/CacheStorage/h",
-            "browser-profile/Partitions/p1/Cache/i",
-            "browser-profile/Partitions/p1/Code Cache/j",
-            "browser-profile/Partitions/p1/GPUCache/k",
-            "browser-profile/Partitions/p1/DawnGraphiteCache/l",
-            "browser-profile/Partitions/p1/DawnWebGPUCache/m",
-            "browser-profile/Partitions/p1/Service Worker/CacheStorage/n",
-        ];
-        for (idx, rel) in cache_paths.iter().enumerate() {
-            write_sized(&root.join(rel), 11 + idx);
-        }
-
-        // 必须保留的登录态与存储
-        let preserved_paths = [
-            "browser-profile/Cookies",
-            "browser-profile/Local Storage/leveldb/0001",
-            "browser-profile/IndexedDB/db",
-            "browser-profile/Login Data",
-            "browser-profile/Preferences",
-            "browser-profile/Session Storage/s",
-            "browser-profile/Service Worker/ScriptCache/sc",
-            "browser-profile/Partitions/p1/Cookies",
-        ];
-        for (idx, rel) in preserved_paths.iter().enumerate() {
-            write_sized(&root.join(rel), 7 + idx);
-        }
-
-        let before = inspect_storage(root);
-        let expected_cache: u64 = (11..=24).sum();
-        let expected_other: u64 = 15 + 12 + 18 + (7..=14).sum::<u64>();
-        assert_eq!(before.db_bytes, 150);
-        assert_eq!(before.logs_bytes, 50);
-        assert_eq!(before.browser_output_bytes, 50);
-        assert_eq!(before.browser_cache_bytes, expected_cache);
-        assert_eq!(before.other_bytes, expected_other);
-        assert_eq!(
-            before.total_bytes,
-            before.db_bytes
-                + before.browser_cache_bytes
-                + before.browser_output_bytes
-                + before.logs_bytes
-                + before.other_bytes
-        );
-
-        cleanup_files(root);
-        let after = inspect_storage(root);
-        assert_eq!(after.browser_cache_bytes, 0);
-        assert_eq!(after.browser_output_bytes, 0);
-        assert!(root.join("browser-output").is_dir());
-        assert!(!root.join("bg-tokens").exists());
-        assert!(root.join("runtime/bg-tokens/live.token").exists());
-        assert!(root.join("secrets/key.bin").exists());
-        assert!(root.join("mesh.db").exists());
-        for rel in preserved_paths {
-            assert!(root.join(rel).exists(), "必须保留 {rel}");
-        }
-    }
-
-    #[test]
-    fn startup_sweep_only_removes_expired_output_and_legacy_bg_tokens() {
-        let dir = TempDir::new("sweep");
-        let root = &dir.0;
-        let fresh = root.join("browser-output/s1/fresh.png");
-        let old = root.join("browser-output/s2/old.png");
-        let empty_dir = root.join("browser-output/empty");
-        write_sized(&fresh, 10);
-        write_sized(&old, 10);
-        fs::create_dir_all(&empty_dir).unwrap();
-        write_sized(&root.join("bg-tokens/stale.token"), 10);
-        write_sized(&root.join("runtime/bg-tokens/active.token"), 10);
-        write_sized(&root.join("mesh.db"), 10);
-        write_sized(&root.join("secrets/s.key"), 10);
-
-        // 将当前时间推进 8 天，再把 fresh 文件的 mtime 视为 8 天前之后的“未来”，模拟仅 old 过期。
-        let now = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
-        let fresh_file = fs::OpenOptions::new().write(true).open(&fresh).unwrap();
-        fresh_file
-            .set_modified(now - Duration::from_secs(60))
-            .unwrap();
-
-        let report = startup_sweep_at(root, now);
-        assert_eq!(report.removed_output_files, 1);
-        assert!(report.removed_legacy_bg_tokens);
-        assert!(!old.exists());
-        assert!(!root.join("browser-output/s2").exists());
-        assert!(!empty_dir.exists());
-        assert!(fresh.exists());
-        assert!(root.join("browser-output").is_dir());
-        assert!(!root.join("bg-tokens").exists());
-        assert!(root.join("runtime/bg-tokens/active.token").exists());
-        assert!(root.join("mesh.db").exists());
-        assert!(root.join("secrets/s.key").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn skips_symlinks_during_inspect_sweep_and_cleanup() {
-        use std::os::unix::fs::symlink;
-
-        let dir = TempDir::new("symlinks");
-        let outside = TempDir::new("outside");
-        let root = &dir.0;
-        let victim = outside.0.join("secret.dat");
-        write_sized(&victim, 999);
-
-        fs::create_dir_all(root.join("browser-profile")).unwrap();
-        fs::create_dir_all(root.join("browser-output")).unwrap();
-        symlink(&outside.0, root.join("browser-profile/Cache")).unwrap();
-        symlink(&outside.0, root.join("bg-tokens")).unwrap();
-        symlink(&victim, root.join("browser-output/link.png")).unwrap();
-
-        let stats = inspect_storage(root);
-        assert_eq!(stats.total_bytes, 0);
-
-        let report = startup_sweep_at(root, SystemTime::now() + Duration::from_secs(30 * 86_400));
-        assert_eq!(report.removed_output_files, 0);
-        assert!(!report.removed_legacy_bg_tokens);
-
-        cleanup_files(root);
-        assert!(victim.exists());
-        assert_eq!(fs::metadata(&victim).unwrap().len(), 999);
-        assert!(
-            root.join("bg-tokens")
-                .symlink_metadata()
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-    }
-}
+#[path = "storage_hygiene_tests.rs"]
+mod tests;

@@ -107,9 +107,12 @@ pub(super) fn idem_key(raw: Option<&str>, prefix: &str) -> Result<Option<String>
     Ok(Some(format!("{prefix}:{trimmed}")))
 }
 
-pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> String {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    crate::util::sha256_hex(&bytes)
+pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> Result<String, ErrorPayload> {
+    let bytes = serde_json::to_vec(value).map_err(|err| {
+        tracing::warn!("幂等指纹序列化失败: {err}");
+        ErrorPayload::new(ErrorCode::InvalidInput, "请求参数序列化失败")
+    })?;
+    Ok(crate::util::sha256_hex(&bytes))
 }
 
 pub(super) enum ReserveOutcome {
@@ -366,5 +369,20 @@ mod tests {
             .expect("吊销占位后必须立即唤醒，不可死循环");
         assert!(matches!(outcome, Err(ReserveOutcome::Revoked)));
         drop(first);
+    }
+
+    #[test]
+    fn idem_fingerprint_rejects_serialization_failure_instead_of_empty_hash() {
+        struct FailSerialize;
+        impl serde::Serialize for FailSerialize {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("serialize failed"))
+            }
+        }
+        let err = idem_fingerprint(&FailSerialize).expect_err("序列化失败必须显式报错");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        let ok = idem_fingerprint(&("send", "s1")).expect("正常参数应成功生成指纹");
+        assert_ne!(ok, crate::util::sha256_hex(b""));
+        assert_eq!(ok.len(), 64);
     }
 }

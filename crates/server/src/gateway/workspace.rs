@@ -20,36 +20,82 @@ async fn session_root_dir(state: &AppState, session_id: &str) -> Result<PathBuf,
         .map_err(ErrorPayload::from)
 }
 
-/// 回收单个归档子会话的后台凭据、后台任务与托管浏览器标签页（绝不触碰父会话的 `web_proxy`）。
+/// 回收单个归档子会话的后台任务、后台凭据与托管浏览器标签页（绝不触碰父会话的 `web_proxy`）。
 pub(crate) async fn cleanup_child_resources(
     bg_mcp: &crate::workspace::BgMcpServer,
     bg_tasks: &crate::workspace::BackgroundTaskManager,
     web_preview: &crate::workspace::WebPreviewManager,
     child_id: &str,
 ) {
-    bg_mcp.revoke_session(child_id);
+    // 先置位 `closed_sessions` 再吊销令牌，封堵与并发 `ensure_driver` 重签令牌的竞态窗。
     bg_tasks.stop_for_session(child_id).await;
+    bg_mcp.revoke_session(child_id);
     web_preview.cleanup_session_owner(child_id).await;
 }
 
-/// 取消归档收尾：无论整体是否部分报错，均按当前已落盘状态恢复未归档父会话与全部未归档子会话的后台任务闸门。
-pub(super) async fn reopen_if_active(state: &AppState, session_id: &str) {
-    match state.sessions.get_stored_session(session_id).await {
-        Ok(Some(session)) if !session.archived => state.bg_tasks.reopen_session(session_id),
-        Ok(_) => {}
-        Err(err) => tracing::warn!(session_id, %err, "核实取消归档提交状态失败"),
-    }
-    match state.sessions.list_child_sessions(session_id, false).await {
-        Ok(children) => {
-            for child in children {
-                state.bg_tasks.reopen_session(&child.id);
+async fn collect_descendants(
+    state: &AppState,
+    root_id: &str,
+    include_archived: bool,
+) -> Vec<mesh_protocol::Session> {
+    let mut seen = std::collections::HashSet::from([root_id.to_owned()]);
+    let mut queue = std::collections::VecDeque::from([root_id.to_owned()]);
+    let mut out = Vec::new();
+    while let Some(parent_id) = queue.pop_front() {
+        match state
+            .sessions
+            .list_child_sessions(&parent_id, include_archived)
+            .await
+        {
+            Ok(children) => {
+                for child in children {
+                    if seen.insert(child.id.clone()) {
+                        queue.push_back(child.id.clone());
+                        out.push(child);
+                    }
+                }
             }
+            Err(err) => tracing::warn!(parent_id, %err, "遍历子孙会话失败"),
         }
-        Err(err) => tracing::warn!(session_id, %err, "取消归档后查询活跃子会话失败"),
+    }
+    out
+}
+
+async fn is_session_active(state: &AppState, session_id: &str) -> bool {
+    match state.sessions.get_stored_session(session_id).await {
+        Ok(Some(session)) => !session.archived,
+        Ok(None) => false,
+        Err(err) => {
+            tracing::warn!(session_id, %err, "核实会话活跃状态失败");
+            false
+        }
     }
 }
 
-/// 根会话归档时释放托管后台任务、凭据、CDP 代理归属与在途网页推流。
+/// 取消归档收尾：按已落盘状态 BFS 恢复未归档父会话与多级活跃子孙的后台任务、`bg_mcp` 与代理令牌签发资格。
+pub(super) async fn reopen_if_active(state: &AppState, session_id: &str) {
+    if !is_session_active(state, session_id).await {
+        return;
+    }
+    state.bg_tasks.reopen_session(session_id);
+    state.bg_mcp.reopen_session(session_id);
+    if let Some(proxy) = &state.web_proxy {
+        proxy.reopen_owner(session_id);
+    }
+    let descendants = collect_descendants(state, session_id, false).await;
+    for child in descendants {
+        // 逐个重开前复核 `!archived`，防止并发归档后被反向复活。
+        if !is_session_active(state, session_id).await {
+            return;
+        }
+        if is_session_active(state, &child.id).await {
+            state.bg_tasks.reopen_session(&child.id);
+            state.bg_mcp.reopen_session(&child.id);
+        }
+    }
+}
+
+/// 根会话归档时 BFS 释放自身与全部多级子孙的托管后台任务、凭据、CDP 代理归属与在途网页推流。
 pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
     match state.sessions.get_stored_session(session_id).await {
         Ok(Some(session)) if session.archived => {}
@@ -59,25 +105,22 @@ pub(super) async fn cleanup_if_archived(state: &AppState, session_id: &str) {
             return;
         }
     }
-    state.bg_mcp.revoke_session(session_id);
     if let Some(proxy) = &state.web_proxy {
         proxy.revoke_owner(session_id);
     }
     tokio::join!(state.web_preview.cleanup_session_owner(session_id), async {
+        // 先置位 `closed_sessions` 再吊销 `bg_mcp` 令牌，避免与并发 `ensure_driver` 竞态重签。
         state.bg_tasks.stop_for_session(session_id).await;
-        match state.sessions.list_child_sessions(session_id, true).await {
-            Ok(children) => {
-                for child in children {
-                    cleanup_child_resources(
-                        &state.bg_mcp,
-                        &state.bg_tasks,
-                        &state.web_preview,
-                        &child.id,
-                    )
-                    .await;
-                }
-            }
-            Err(err) => tracing::warn!(session_id, %err, "归档后查询子会话资源失败"),
+        state.bg_mcp.revoke_session(session_id);
+        let descendants = collect_descendants(state, session_id, true).await;
+        for child in descendants {
+            cleanup_child_resources(
+                &state.bg_mcp,
+                &state.bg_tasks,
+                &state.web_preview,
+                &child.id,
+            )
+            .await;
         }
     });
 }
@@ -250,22 +293,113 @@ mod tests {
     use mesh_protocol::PermissionMode;
 
     #[tokio::test]
-    async fn reopen_if_active_restores_parent_and_unarchived_children_only() {
-        let (_dir, state) = test_app_state().await.unwrap();
+    async fn reopen_if_active_restores_parent_and_unarchived_children_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, base) = test_app_state().await?;
+        let proxy = crate::workspace::WebCdpProxy::start(base.web_preview.clone()).await?;
+        let state = std::sync::Arc::new(AppState {
+            sessions: std::sync::Arc::clone(&base.sessions),
+            fs: std::sync::Arc::clone(&base.fs),
+            git: std::sync::Arc::clone(&base.git),
+            web_preview: base.web_preview.clone(),
+            web_proxy: Some(std::sync::Arc::clone(&proxy)),
+            bg_tasks: std::sync::Arc::clone(&base.bg_tasks),
+            bg_mcp: std::sync::Arc::clone(&base.bg_mcp),
+            ephemeral_tx: base.ephemeral_tx.clone(),
+            providers: std::sync::Arc::clone(&base.providers),
+            auth: std::sync::Arc::clone(&base.auth),
+            store: std::sync::Arc::clone(&base.store),
+            settings: crate::gateway::settings::SettingsService::load(
+                std::sync::Arc::clone(&base.store),
+                "TestHub".into(),
+            )
+            .await?,
+            discovery: crate::gateway::Discovery::new(crate::gateway::DiscoveryMeta {
+                path: base.discovery.path.clone(),
+                ws_url: "ws://127.0.0.1:0".into(),
+                listen_addr: "127.0.0.1:0".into(),
+                node_id: base.meta.node_id.clone(),
+                pub_key: base.auth.pub_key_base64(),
+                pid: std::process::id(),
+                version: base.meta.version.clone(),
+                embedded: false,
+            }),
+            meta: crate::gateway::ServerMeta {
+                node_id: base.meta.node_id.clone(),
+                version: base.meta.version.clone(),
+                platform: base.meta.platform.clone(),
+                data_dir: base.meta.data_dir.clone(),
+                log_path: base.meta.log_path.clone(),
+            },
+            listen_addr: base.listen_addr.clone(),
+            stop_request: std::sync::Arc::clone(&base.stop_request),
+            pre_hello_conns: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
+            unauth_conns: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
+            shutdown_rx: base.shutdown_rx.clone(),
+            idempotency: std::sync::Arc::clone(&base.idempotency),
+            detached_tasks: std::sync::Arc::clone(&base.detached_tasks),
+            archive_locks: crate::util::KeyedLocks::default(),
+            focus: crate::gateway::focus::FocusRegistry::default(),
+            desktop_browser_conn: std::sync::Mutex::new(None),
+            visible_latest_cache: tokio::sync::Mutex::new(None),
+        });
         let parent = seed_session("p-reopen", None, PermissionMode::Auto, false);
         let child_ok = seed_session("c-ok", Some("p-reopen"), PermissionMode::Auto, false);
+        let grand_ok = seed_session("gc-ok", Some("c-ok"), PermissionMode::Auto, false);
         let child_still_archived =
             seed_session("c-arch", Some("p-reopen"), PermissionMode::Auto, true);
-        for s in [&parent, &child_ok, &child_still_archived] {
-            state.store.save_session(s).await.unwrap();
+        let grand_under_arch = seed_session("gc-arch", Some("c-arch"), PermissionMode::Auto, false);
+        for s in [
+            &parent,
+            &child_ok,
+            &grand_ok,
+            &child_still_archived,
+            &grand_under_arch,
+        ] {
+            state.store.save_session(s).await?;
             state.bg_tasks.stop_for_session(&s.id).await;
+            state.bg_mcp.revoke_session(&s.id);
             assert!(state.bg_tasks.is_session_closed(&s.id));
+            assert!(
+                state
+                    .bg_mcp
+                    .mcp_for_session(&s.id, dir.path.clone())
+                    .is_none()
+            );
         }
+        proxy.revoke_owner("p-reopen");
+        assert!(proxy.mcp_for_owner("p-reopen", &dir.path).is_none());
 
+        // 父会话归档时 reopen_if_active 必须直接返回，不得误恢复活跃子孙。
+        let archived_parent = seed_session("p-reopen", None, PermissionMode::Auto, true);
+        state.store.save_session(&archived_parent).await?;
         reopen_if_active(&state, "p-reopen").await;
-        assert!(!state.bg_tasks.is_session_closed("p-reopen"));
-        assert!(!state.bg_tasks.is_session_closed("c-ok"));
-        assert!(state.bg_tasks.is_session_closed("c-arch"));
+        assert!(state.bg_tasks.is_session_closed("c-ok"));
+        assert!(state.bg_tasks.is_session_closed("gc-ok"));
+
+        // 恢复父会话后 BFS 应一并恢复活跃子会话与活跃孙会话，跳过已归档中间节点及其子孙。
+        state.store.save_session(&parent).await?;
+        reopen_if_active(&state, "p-reopen").await;
+        for id in ["p-reopen", "c-ok", "gc-ok"] {
+            assert!(!state.bg_tasks.is_session_closed(id));
+            assert!(state.bg_mcp.mcp_for_session(id, dir.path.clone()).is_some());
+        }
+        for id in ["c-arch", "gc-arch"] {
+            assert!(state.bg_tasks.is_session_closed(id));
+            assert!(state.bg_mcp.mcp_for_session(id, dir.path.clone()).is_none());
+        }
+        assert!(proxy.mcp_for_owner("p-reopen", &dir.path).is_some());
+
+        // 归档父会话后 cleanup_if_archived 应 BFS 清理全部多级子孙（含 gc-ok 与 gc-arch）。
+        state.store.save_session(&archived_parent).await?;
+        cleanup_if_archived(&state, "p-reopen").await;
+        for id in ["p-reopen", "c-ok", "gc-ok", "c-arch", "gc-arch"] {
+            assert!(state.bg_tasks.is_session_closed(id));
+            assert!(state.bg_mcp.mcp_for_session(id, dir.path.clone()).is_none());
+        }
+        assert!(proxy.mcp_for_owner("p-reopen", &dir.path).is_none());
+        proxy.shutdown_handle().notify_waiters();
+        Ok(())
     }
 
     #[tokio::test]
@@ -290,6 +424,7 @@ mod tests {
         for i in 0..8 {
             handles.push(crate::gateway::router::spawn_archive(
                 state.clone(),
+                None,
                 parent.id.clone(),
                 i % 2 == 0,
             ));
@@ -305,9 +440,10 @@ mod tests {
         assert_eq!(state.bg_tasks.is_session_closed(&child.id), stored.archived);
 
         // 最终解档后，父子会话均可正常调度后台定时任务，且 cleanup_if_archived 绝不误封活跃会话。
-        let _ = crate::gateway::router::spawn_archive(state.clone(), parent.id.clone(), false)
-            .await
-            .unwrap();
+        let _ =
+            crate::gateway::router::spawn_archive(state.clone(), None, parent.id.clone(), false)
+                .await
+                .unwrap();
         cleanup_if_archived(&state, &parent.id).await;
         assert!(
             state

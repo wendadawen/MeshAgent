@@ -4,17 +4,19 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::fs_util::{
-    apply_no_follow_nonblock, ensure_private_dir, open_regular_readonly, remove_verified_file,
-    same_file_identity, tighten_open_file, verify_single_hardlink,
-    verify_single_link_regular_or_missing,
+    apply_no_follow_nonblock, ensure_private_dir, open_regular_readonly, same_file_identity,
+    tighten_open_file, verify_single_hardlink, verify_single_link_regular_or_missing,
 };
 
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const WRITE_ERROR_COOLDOWN: Duration = Duration::from_secs(5);
+const WRITE_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 static LOG_SINK: OnceLock<Arc<Mutex<Option<FileSink>>>> = OnceLock::new();
 
@@ -24,29 +26,59 @@ struct FileSink {
     backup: PathBuf,
     file: Option<File>,
     written: u64,
+    retry_after: Option<Instant>,
+    last_warn_at: Option<Instant>,
 }
 
 impl FileSink {
     fn open(dir: &Path) -> Self {
         let path = dir.join("server.log");
         let backup = dir.join("server.log.1");
-        let (file, written) = match ensure_private_dir(dir).and_then(|()| open_append(&path)) {
-            Ok(opened) => opened,
-            Err(err) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "mesh-server 警告：无法打开日志文件 {}（后续日志仅输出到 stderr）: {err}",
-                    path.display()
-                );
-                (None, 0)
-            }
-        };
+        let now = Instant::now();
+        let (file, written, retry_after, last_warn_at) =
+            match ensure_private_dir(dir).and_then(|()| open_append(&path)) {
+                Ok((file, written)) => (file, written, None, None),
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "mesh-server 警告：无法打开日志文件 {}（后续日志仅输出到 stderr）: {err}",
+                        path.display()
+                    );
+                    (None, 0, Some(now + WRITE_ERROR_COOLDOWN), Some(now))
+                }
+            };
         Self {
             dir: dir.to_path_buf(),
             path,
             backup,
             file,
             written,
+            retry_after,
+            last_warn_at,
+        }
+    }
+
+    fn note_error(&mut self, err: io::Error) -> io::Error {
+        self.retry_after = Some(Instant::now() + WRITE_ERROR_COOLDOWN);
+        err
+    }
+
+    fn warn_write_error_rate_limited(&mut self, err: &io::Error) {
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_warn_at
+            .is_none_or(|prev| now.duration_since(prev) >= WRITE_WARN_INTERVAL)
+        {
+            self.last_warn_at = Some(now);
+            let _ = writeln!(
+                io::stderr(),
+                "mesh-server 警告：写入日志文件 {} 失败（将在 {} 秒后重试）: {err}",
+                self.path.display(),
+                WRITE_ERROR_COOLDOWN.as_secs()
+            );
         }
     }
 
@@ -65,18 +97,25 @@ impl FileSink {
         };
         let len = (body.len() + suffix.len()) as u64;
         if self.file.is_none() {
-            ensure_private_dir(&self.dir)?;
-            (self.file, self.written) = open_append(&self.path)?;
+            if self.retry_after.is_some_and(|at| Instant::now() < at) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "日志写入处于退避冷却期",
+                ));
+            }
+            ensure_private_dir(&self.dir).map_err(|e| self.note_error(e))?;
+            (self.file, self.written) = open_append(&self.path).map_err(|e| self.note_error(e))?;
         }
         if self.written.saturating_add(len) > MAX_LOG_BYTES {
-            self.rotate()?;
+            self.rotate().map_err(|e| self.note_error(e))?;
         }
         if let Some(file) = self.file.as_mut() {
             if let Err(err) = file.write_all(body).and_then(|()| file.write_all(suffix)) {
                 self.file = None;
-                return Err(err);
+                return Err(self.note_error(err));
             }
             self.written += len;
+            self.retry_after = None;
         }
         Ok(())
     }
@@ -90,11 +129,13 @@ impl FileSink {
     fn rotate(&mut self) -> io::Result<()> {
         self.file = None;
         ensure_private_dir(&self.dir)?;
-        remove_verified_file(&self.backup)?;
+        // 先同时校验备份与当前文件均非软链/目录/多硬链，再直接原子 rename 替换，绝不先删旧备份。
+        verify_single_link_regular_or_missing(&self.backup)?;
         if verify_single_link_regular_or_missing(&self.path)? {
             fs::rename(&self.path, &self.backup)?;
         }
         (self.file, self.written) = open_append(&self.path)?;
+        self.retry_after = None;
         Ok(())
     }
 }
@@ -166,8 +207,10 @@ impl<'a> MakeWriter<'a> for RotatingLogMakeWriter {
 impl Write for RotatingLogGuard {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut guard = crate::util::lock_unpoisoned(&self.sink);
-        if let Some(sink) = guard.as_mut() {
-            let _ = sink.write_bytes(buf);
+        if let Some(sink) = guard.as_mut()
+            && let Err(err) = sink.write_bytes(buf)
+        {
+            sink.warn_write_error_rate_limited(&err);
         }
         drop(guard);
         let _ = io::stderr().write_all(buf);
@@ -324,20 +367,18 @@ pub fn read_server_log_tail(
         return Ok((path_str, String::new(), size_bytes > 0, size_bytes));
     }
     let max_lines = tail_lines.clamp(1, 2000) as usize;
-    let (current_text, mut truncated, size_bytes) = read_tail_chunk(&path, MAX_LOG_TAIL_BYTES)?;
+    let (current_text, mut truncated, current_size) = read_tail_chunk(&path, MAX_LOG_TAIL_BYTES)?;
     let mut current_lines: Vec<&str> = current_text.lines().collect();
-    let backup_text = if !truncated && current_lines.len() < max_lines {
+    // `read_tail_chunk` 已将 `NotFound` 归为空结果，其余错误均为真实 IO 或安全异常，必须显式上抛。
+    let (backup_text, backup_size) = if !truncated && current_lines.len() < max_lines {
         let remaining_budget = MAX_LOG_TAIL_BYTES.saturating_sub(current_text.len() as u64);
-        match read_tail_chunk(&backup, remaining_budget) {
-            Ok((text, backup_trunc, _)) => {
-                truncated |= backup_trunc;
-                text
-            }
-            Err(_) => String::new(),
-        }
+        let (text, backup_trunc, size) = read_tail_chunk(&backup, remaining_budget)?;
+        truncated |= backup_trunc;
+        (text, size)
     } else {
-        String::new()
+        (String::new(), 0)
     };
+    let size_bytes = current_size.saturating_add(backup_size);
     if !backup_text.is_empty() {
         let mut combined: Vec<&str> = backup_text.lines().collect();
         combined.append(&mut current_lines);
@@ -509,6 +550,39 @@ mod tests {
         assert!(truncated);
         assert!(!tail.is_empty());
         assert!(!tail.contains('\u{FFFD}'));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotate_preserves_backup_on_bad_path_cooldowns_errors_and_tail_counts_backup() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("mesh-log-hard-{}", uuid::Uuid::new_v4()));
+        ensure_private_dir(&dir).unwrap();
+        let backup = dir.join("server.log.1");
+        fs::write(&backup, b"old-backup\n").unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"secret\n").unwrap();
+        symlink(&victim, dir.join("server.log")).unwrap();
+
+        let mut sink = FileSink::open(&dir);
+        assert!(sink.retry_after.is_some());
+        assert_eq!(
+            sink.write_bytes(b"cooldown\n").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // 当前日志为软链时，轮转不得先删旧备份。
+        assert!(sink.rotate().is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"old-backup\n");
+        // 读取日志尾遇软链备份（非 NotFound）必须显式报错。
+        fs::remove_file(dir.join("server.log")).unwrap();
+        fs::write(dir.join("server.log"), b"cur\n").unwrap();
+        let (_, _, _, total) = read_server_log_tail(&dir, 10).unwrap();
+        assert_eq!(total, 4 + 11);
+        fs::remove_file(&backup).unwrap();
+        symlink(&victim, &backup).unwrap();
+        assert!(read_server_log_tail(&dir, 10).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
