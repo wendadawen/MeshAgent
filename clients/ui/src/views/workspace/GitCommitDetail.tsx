@@ -150,61 +150,63 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
           onChange={props.onFilterChange}
         />
       ) : null}
-      {files.map((f, i) => {
-        const { name, dir } = splitDisplayPath(f.path);
-        const safePath = sanitizeBidiDisplay(f.path);
-        const safeName = sanitizeBidiDisplay(name);
-        const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
-        const isSelected =
-          selectedPath !== null &&
-          selectedPath !== undefined &&
-          selectedPath === f.path &&
-          Boolean(selectedStaged) === Boolean(f.staged);
-        return (
-          <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
-            <button
-              type="button"
-              className={isSelected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
-              title={safePath}
-              onClick={() => props.onOpenDiff(f)}
-            >
-              <span
-                className={styles.fileStatus}
-                data-st={f.status}
-                title={gitStatusLabel(f.status, f.staged)}
-                aria-label={gitStatusLabel(f.status, f.staged)}
+      <div className={styles.fileList}>
+        {files.map((f, i) => {
+          const { name, dir } = splitDisplayPath(f.path);
+          const safePath = sanitizeBidiDisplay(f.path);
+          const safeName = sanitizeBidiDisplay(name);
+          const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
+          const isSelected =
+            selectedPath !== null &&
+            selectedPath !== undefined &&
+            selectedPath === f.path &&
+            Boolean(selectedStaged) === Boolean(f.staged);
+          return (
+            <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
+              <button
+                type="button"
+                className={isSelected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
+                title={safePath}
+                onClick={() => props.onOpenDiff(f)}
               >
-                {f.status}
-              </span>
-              <span className={styles.fileNameWrap}>
-                <span className={styles.fileName}>
-                  <bdi>{safeName}</bdi>
+                <span
+                  className={styles.fileStatus}
+                  data-st={f.status}
+                  title={gitStatusLabel(f.status, f.staged)}
+                  aria-label={gitStatusLabel(f.status, f.staged)}
+                >
+                  {f.status}
                 </span>
-                {safeDir ? (
-                  <span className={styles.fileDir}>
-                    <bdi>{safeDir}</bdi>
+                <span className={styles.fileNameWrap}>
+                  <span className={styles.fileName}>
+                    <bdi>{safeName}</bdi>
                   </span>
-                ) : null}
+                  {safeDir ? (
+                    <span className={styles.fileDir}>
+                      <bdi>{safeDir}</bdi>
+                    </span>
+                  ) : null}
+                </span>
+                {f.staged ? <Tag accent>暂存</Tag> : null}
+              </button>
+              <span className={styles.rowActions}>
+                <IconButton
+                  size="sm"
+                  title="在文件面板打开"
+                  onClick={() =>
+                    openWorkspaceFile(
+                      sessionId,
+                      repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
+                    )
+                  }
+                >
+                  <Icon name="external" size={12} />
+                </IconButton>
               </span>
-              {f.staged ? <Tag accent>暂存</Tag> : null}
-            </button>
-            <span className={styles.rowActions}>
-              <IconButton
-                size="sm"
-                title="在文件面板打开"
-                onClick={() =>
-                  openWorkspaceFile(
-                    sessionId,
-                    repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
-                  )
-                }
-              >
-                <Icon name="external" size={12} />
-              </IconButton>
-            </span>
-          </div>
-        );
-      })}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 });
