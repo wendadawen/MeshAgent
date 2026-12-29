@@ -4,9 +4,25 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use super::{
-    PidTerminateOps, TerminateOutcome, equal_paths, parse_lsof_txt_path, parse_tasklist_pid_alive,
-    paths_match_executable_inner, terminate_pid_with,
+    PidTerminateOps, TerminateOutcome, equal_paths, parse_lsof_txt_entry, parse_tasklist_pid_alive,
+    paths_match_canonical_inner, terminate_pid_with,
 };
+
+fn parse_lsof_txt_path(raw: &str) -> Option<PathBuf> {
+    parse_lsof_txt_entry(raw).map(|entry| entry.path)
+}
+
+fn paths_match_executable_inner(
+    observed: &Path,
+    expected: &Path,
+    strip_deleted: bool,
+    ignore_case: bool,
+) -> bool {
+    let Ok(expected_canon) = std::fs::canonicalize(expected) else {
+        return false;
+    };
+    paths_match_canonical_inner(observed, &expected_canon, strip_deleted, ignore_case)
+}
 
 #[test]
 fn terminate_pid_reports_accurate_outcome_across_mismatch_exit_and_timeout() {
@@ -285,6 +301,68 @@ fn matches_expected_executable_strictly_and_handles_deleted_suffix() -> Result<(
     assert!(!equal_paths(
         Path::new("/tmp/MESH-SERVER"),
         Path::new("/tmp/mesh-server"),
+        false
+    ));
+    Ok(())
+}
+
+#[test]
+fn backup_bundle_path_matches_only_sibling_backup_with_numeric_pid() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let other_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let expected_bin = dir
+        .path()
+        .join("MeshAgent.app/Contents/Resources/bin/mesh-server");
+    std::fs::create_dir_all(expected_bin.parent().ok_or("missing parent")?)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(&expected_bin, b"bin").map_err(|e| e.to_string())?;
+    let expected_canon = std::fs::canonicalize(&expected_bin).map_err(|e| e.to_string())?;
+
+    let backup_same = dir
+        .path()
+        .join(".meshagent-backup-4242.app/Contents/Resources/bin/mesh-server");
+    assert!(paths_match_canonical_inner(
+        &backup_same,
+        &expected_canon,
+        false,
+        false
+    ));
+    let backup_with_nonce = dir
+        .path()
+        .join(".meshagent-backup-4242-98765.app/Contents/Resources/bin/mesh-server");
+    assert!(paths_match_canonical_inner(
+        &backup_with_nonce,
+        &expected_canon,
+        false,
+        false
+    ));
+    let backup_deleted = PathBuf::from(format!("{} (deleted)", backup_same.display()));
+    assert!(paths_match_canonical_inner(
+        &backup_deleted,
+        &expected_canon,
+        true,
+        false
+    ));
+    assert!(!paths_match_canonical_inner(
+        &dir.path()
+            .join(".meshagent-backup-evil.app/Contents/Resources/bin/mesh-server"),
+        &expected_canon,
+        false,
+        false
+    ));
+    assert!(!paths_match_canonical_inner(
+        &dir.path()
+            .join(".meshagent-backup-4242.app/Contents/MacOS/other"),
+        &expected_canon,
+        false,
+        false
+    ));
+    assert!(!paths_match_canonical_inner(
+        &other_dir
+            .path()
+            .join(".meshagent-backup-4242.app/Contents/Resources/bin/mesh-server"),
+        &expected_canon,
+        false,
         false
     ));
     Ok(())

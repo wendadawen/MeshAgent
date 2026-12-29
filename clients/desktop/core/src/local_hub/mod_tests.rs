@@ -461,7 +461,7 @@ async fn start_waits_for_hub_lock_release_and_preserves_server_json_on_timeout()
         .open(&lock_path)
         .map_err(|err| err.to_string())?;
     lock_file.try_lock().map_err(|err| err.to_string())?;
-    assert!(activity::is_hub_lock_held(dir.path()).await);
+    assert!(activity::is_hub_lock_held(dir.path()).await?);
 
     let server_json = dir.path().join("server.json");
     std::fs::write(
@@ -486,7 +486,7 @@ async fn start_waits_for_hub_lock_release_and_preserves_server_json_on_timeout()
     // 释放独占锁后，start() 立即通过等待阶段、清理旧 server.json 并继续执行拉起。
     let _ = lock_file.unlock();
     drop(lock_file);
-    assert!(!activity::is_hub_lock_held(dir.path()).await);
+    assert!(!activity::is_hub_lock_held(dir.path()).await?);
     let next_err = hub
         .start()
         .await
@@ -496,5 +496,90 @@ async fn start_waits_for_hub_lock_release_and_preserves_server_json_on_timeout()
         "unexpected next_err: {next_err}"
     );
     assert!(!server_json.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_outdated_embedded_refuses_unknown_activity_and_keeps_unrelated_child()
+-> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| err.to_string())?;
+    let addr = listener.local_addr().map_err(|err| err.to_string())?;
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let current_exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    std::fs::write(
+        dir.path().join("server.json"),
+        format!(
+            r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{},"version":"0.10.4","embedded":true}}"#,
+            std::process::id()
+        ),
+    )
+    .map_err(|err| err.to_string())?;
+
+    let other_child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let other_pid = other_child.id();
+
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(current_exe),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    });
+    *lock_child(&hub.child)? = Some(other_child);
+
+    // 缺少 runtime/activity.json（活跃状态未知）时必须返回 Ok(false)，且不得丢失其他托管 Child。
+    assert!(!hub.restart_outdated_embedded_if_idle("0.10.5").await?);
+    assert_eq!(hub.peek_managed_pid(), Some(other_pid));
+    hub.stop_managed();
+    drop(listener);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preserve_hub_update_gate_blocks_spawn_without_killing_running_child() -> Result<(), String>
+{
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    });
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let pid = child.id();
+    *lock_child(&hub.child)? = Some(child);
+
+    let gate = hub.enter_update_gate_for(true);
+    assert!(hub.is_updating() && !hub.is_stopping_for_update());
+    assert!(hub.start().await.is_err_and(|e| e.contains("更新")));
+    assert!(
+        hub.check_updating_abort()
+            .await
+            .is_err_and(|e| e.contains("更新"))
+    );
+    assert!(stop::is_pid_alive(pid), "保活模式不得杀死既有托管 Hub");
+    assert_eq!(hub.peek_managed_pid(), Some(pid));
+
+    // commit() 后仍保持阻止新拉但不得强杀既有托管 Hub。
+    gate.commit();
+    assert!(hub.is_updating() && !hub.is_stopping_for_update());
+    assert!(hub.check_updating_abort().await.is_err());
+    assert!(stop::is_pid_alive(pid));
+
+    // 若叠加停服替换闸门，则严格升级为停服模式。
+    let stop_gate = hub.enter_update_gate();
+    assert!(hub.is_stopping_for_update());
+    drop(stop_gate);
+    assert!(!hub.is_stopping_for_update());
+    hub.stop_managed();
     Ok(())
 }

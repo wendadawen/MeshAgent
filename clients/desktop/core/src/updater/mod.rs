@@ -1,6 +1,7 @@
 //! 桌面端应用内自动更新管理器：完全复用 `mesh-updater` 流式 minisign 验签与镜像路由，零 Tauri 依赖。
 
 mod install;
+mod prefetch;
 mod schedule;
 
 use std::path::PathBuf;
@@ -11,18 +12,25 @@ use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
     EMBEDDED_PUBKEY, ProbeOutcome, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateStateDto,
     UpdaterConfig, UpdaterCore, VerifiedDesktopRelease, apply_config_in_dir, check_desktop_update,
-    download_verified_desktop_archive, format_suppressed_message, github_repo, is_same_version,
-    is_version_suppressed, load_config_in_dir, load_install_record_in_dir, now_unix_ms,
-    verify_cached_desktop_archive,
+    format_suppressed_message, github_repo, is_same_version, is_version_suppressed,
+    load_config_in_dir, load_install_record_in_dir, now_unix_ms, verify_cached_desktop_archive,
 };
 use serde::Deserialize;
-use tokio::sync::watch;
 
 use crate::commands::{CoreConfig, HostEvent, HostEventSink};
 use crate::local_hub::{LocalHub, LocalHubRuntimeSummary};
 use install::{check_install_location_writable, execute_archive_install};
+use prefetch::PrefetchSlot;
+use schedule::DeferredSlot;
 
 pub(crate) const MANUAL_UPDATE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 后台检查执行结果：用于区分「实际完成网络探测（应更新冷却时间戳）」与「因忙/禁用/已预约跳过」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BgCheckOutcome {
+    Skipped,
+    Ran,
+}
 
 /// 前端发起安装更新时的策略参数（空对象走默认智能分流）。
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
@@ -56,13 +64,17 @@ pub(crate) fn decide_install_strategy(
         return InstallStrategy::StopAndRestartHub;
     }
     let active_work = summary.active_work().max(opts.local_sessions_busy);
-    if active_work == 0 {
+    // 活跃状态未知（activity.json 缺失/损坏/PID 失配）时保守视为忙碌，严禁自动停服。
+    let activity_unknown = !summary.activity_known;
+    if !activity_unknown && active_work == 0 {
         return InstallStrategy::StopAndRestartHub;
     }
     let hub_proto = summary.protocol_version.unwrap_or(PROTOCOL_VERSION);
     let release_proto = target_protocol_version.unwrap_or(PROTOCOL_VERSION);
     if opts.defer_if_busy || release_proto != hub_proto {
-        InstallStrategy::DeferUntilIdle { active_work }
+        InstallStrategy::DeferUntilIdle {
+            active_work: active_work.max(1),
+        }
     } else {
         InstallStrategy::PreserveRunningHub
     }
@@ -78,7 +90,8 @@ pub struct UpdaterManager {
     pub(crate) local_hub: Arc<LocalHub>,
     pub(crate) sink: HostEventSink,
     pub(crate) core: UpdaterCore<PendingDesktopUpdate>,
-    deferred_cancel: Mutex<Option<watch::Sender<bool>>>,
+    deferred: Mutex<DeferredSlot>,
+    prefetch: PrefetchSlot,
 }
 
 impl UpdaterManager {
@@ -88,7 +101,8 @@ impl UpdaterManager {
             local_hub,
             sink,
             core: UpdaterCore::default(),
-            deferred_cancel: Mutex::new(None),
+            deferred: Mutex::new(DeferredSlot::default()),
+            prefetch: PrefetchSlot::default(),
         });
         schedule::start_background_scheduler(Arc::clone(&mgr));
         mgr
@@ -108,6 +122,16 @@ impl UpdaterManager {
 
     pub(crate) fn publish(&self, next: UpdateStateDto) -> UpdateStateDto {
         self.core.publish(next, |event| {
+            self.sink.emit_bridge(event);
+        })
+    }
+
+    pub(crate) fn publish_if(
+        &self,
+        pred: impl FnOnce(Option<&UpdateStateDto>) -> bool,
+        next: UpdateStateDto,
+    ) -> Option<UpdateStateDto> {
+        self.core.publish_if(pred, next, |event| {
             self.sink.emit_bridge(event);
         })
     }
@@ -150,16 +174,28 @@ impl UpdaterManager {
                 "正在执行其他更新操作，请稍候重试",
             ));
         };
+        // 手动检查切换状态前必须先撤掉旧预约守望，杜绝界面已离开等待态但后台仍暗中重启。
+        self.clear_deferred_watcher();
         let current = self.config.app_version.clone();
         self.publish(UpdateStateDto::Checking {
             current: current.clone(),
         });
         let cfg = self.get_config().await;
-        match check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await {
+        let outcome = check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await;
+        self.apply_manual_check_outcome(&current, outcome).await
+    }
+
+    async fn apply_manual_check_outcome(
+        &self,
+        current: &str,
+        outcome: Result<ProbeOutcome<VerifiedDesktopRelease>, String>,
+    ) -> Result<UpdateStateDto, ErrorPayload> {
+        match outcome {
             Ok(ProbeOutcome::Found { release, .. }) => {
                 let notes = release.notes.clone();
                 let version = release.version.clone();
                 let protocol_version = release.protocol_version;
+                self.prefetch.cancel_if_different(&version);
                 let cached = self.find_verified_cache(&release).await;
                 let ready = cached.is_some();
                 self.replace_pending(Some(PendingDesktopUpdate {
@@ -168,14 +204,14 @@ impl UpdaterManager {
                 }));
                 let next = if ready {
                     UpdateStateDto::Ready {
-                        current,
+                        current: current.to_owned(),
                         version,
                         notes,
                         protocol_version,
                     }
                 } else {
                     UpdateStateDto::Available {
-                        current,
+                        current: current.to_owned(),
                         version,
                         notes,
                         protocol_version,
@@ -184,59 +220,48 @@ impl UpdaterManager {
                 Ok(self.publish(next))
             }
             Ok(ProbeOutcome::UpToDate { official_error }) => {
-                if official_error.is_none() {
-                    self.replace_pending(None);
+                if let Some(err) = official_error {
+                    if self.core.with_pending(|p| p.is_some()) {
+                        tracing::warn!(
+                            error = %err,
+                            "镜像报告已是最新但官方源未确认，保留既有待安装更新提示"
+                        );
+                        return Ok(self.publish_restored_pending(current));
+                    }
+                    return Err(self.fail(
+                        ErrorCode::Unknown,
+                        format!("无法向官方源确认更新状态: {err}"),
+                    ));
                 }
-                Ok(self.publish(UpdateStateDto::UpToDate { current }))
+                self.prefetch.cancel_all();
+                self.replace_pending(None);
+                Ok(self.publish(UpdateStateDto::UpToDate {
+                    current: current.to_owned(),
+                }))
             }
             Err(err) => Err(self.fail(ErrorCode::Unknown, format!("检查更新失败: {err}"))),
-        }
-    }
-
-    /// 取消已预约的「空闲后自动安装」，并恢复展示已就绪的待安装状态。
-    pub fn cancel_deferred_install(&self) {
-        self.clear_deferred_watcher();
-        let current = self.config.app_version.clone();
-        let restored = self.core.with_pending(|p| {
-            p.as_ref().map(|item| {
-                let version = item.release.version.clone();
-                let notes = item.release.notes.clone();
-                let protocol_version = item.release.protocol_version;
-                if item.cached_path.as_ref().is_some_and(|f| f.is_file()) {
-                    UpdateStateDto::Ready {
-                        current: current.clone(),
-                        version,
-                        notes,
-                        protocol_version,
-                    }
-                } else {
-                    UpdateStateDto::Available {
-                        current: current.clone(),
-                        version,
-                        notes,
-                        protocol_version,
-                    }
-                }
-            })
-        });
-        if let Some(next) = restored {
-            self.publish(next);
-        } else {
-            self.publish(UpdateStateDto::Idle { current });
-        }
-    }
-
-    fn clear_deferred_watcher(&self) {
-        if let Ok(mut guard) = self.deferred_cancel.lock()
-            && let Some(tx) = guard.take()
-        {
-            let _ = tx.send(true);
         }
     }
 
     pub async fn install_manual(
         self: &Arc<Self>,
         opts: InstallOptions,
+    ) -> Result<(), ErrorPayload> {
+        self.install_inner(opts, None).await
+    }
+
+    pub(super) async fn install_from_watcher(
+        self: &Arc<Self>,
+        generation: u64,
+        opts: InstallOptions,
+    ) -> Result<(), ErrorPayload> {
+        self.install_inner(opts, Some(generation)).await
+    }
+
+    async fn install_inner(
+        self: &Arc<Self>,
+        opts: InstallOptions,
+        from_watcher_gen: Option<u64>,
     ) -> Result<(), ErrorPayload> {
         let Some(_guard) = self
             .core
@@ -248,7 +273,15 @@ impl UpdaterManager {
                 "正在执行其他更新操作，请稍候重试",
             ));
         };
-        self.clear_deferred_watcher();
+        let from_watcher = from_watcher_gen.is_some();
+        match from_watcher_gen {
+            Some(generation) => {
+                if !self.take_deferred_for_install(generation) {
+                    return Ok(());
+                }
+            }
+            None => self.clear_deferred_watcher(),
+        }
         let current = self.config.app_version.clone();
         let app_bundle = check_install_location_writable(self.config.app_bundle_path.as_deref())
             .map_err(|msg| self.fail(ErrorCode::InvalidInput, msg))?;
@@ -262,7 +295,13 @@ impl UpdaterManager {
                         release,
                         cached_path: None,
                     },
-                    Ok(ProbeOutcome::UpToDate { .. }) => {
+                    Ok(ProbeOutcome::UpToDate { official_error }) => {
+                        if let Some(err) = official_error {
+                            return Err(self.fail(
+                                ErrorCode::Unknown,
+                                format!("无法向官方源确认更新状态: {err}"),
+                            ));
+                        }
                         self.publish(UpdateStateDto::UpToDate { current });
                         return Ok(());
                     }
@@ -277,62 +316,50 @@ impl UpdaterManager {
         let notes = pending.release.notes.clone();
         let protocol_version = pending.release.protocol_version;
         let cfg = self.get_config().await;
-
-        let archive_path = if let Some(cached) = pending.cached_path.as_ref()
-            && verify_cached_desktop_archive(cached, EMBEDDED_PUBKEY, &pending.release.signature)
-                .await
-        {
-            cached.clone()
-        } else {
-            self.publish(UpdateStateDto::Downloading {
-                current: current.clone(),
-                version: version.clone(),
-                percent: 0,
-            });
-            match download_verified_desktop_archive(
-                &pending.release,
-                EMBEDDED_PUBKEY,
-                &current,
-                &cfg,
-                &self.cache_dir(),
-                |percent| {
-                    self.publish(UpdateStateDto::Downloading {
-                        current: current.clone(),
-                        version: version.clone(),
-                        percent,
-                    });
-                },
-            )
+        let archive_path = match self
+            .ensure_verified_archive(&current, &mut pending, &cfg)
             .await
-            {
-                Ok(path) => {
-                    pending.cached_path = Some(path.clone());
-                    path
-                }
-                Err(err) => {
-                    self.core.set_pending(Some(pending));
-                    return Err(self.fail(ErrorCode::Unknown, format!("下载更新失败: {err}")));
-                }
+        {
+            Ok(path) => path,
+            Err(err) => {
+                self.core.set_pending(Some(pending));
+                return Err(self.fail(ErrorCode::Unknown, format!("下载更新失败: {err}")));
             }
         };
 
         let summary = self.local_hub.runtime_summary().await;
-        let strategy = decide_install_strategy(&summary, protocol_version, opts);
+        let effective_opts = if from_watcher {
+            InstallOptions {
+                force_hub_restart: false,
+                defer_if_busy: true,
+                // 活跃状态未知时保留前端传入的活跃会话数，严禁默认当 0 误杀任务。
+                local_sessions_busy: if summary.running && !summary.activity_known {
+                    opts.local_sessions_busy
+                } else {
+                    0
+                },
+            }
+        } else {
+            opts
+        };
+        let strategy = decide_install_strategy(&summary, protocol_version, effective_opts);
         if let InstallStrategy::DeferUntilIdle { active_work } = strategy {
             self.core.set_pending(Some(PendingDesktopUpdate {
                 release: pending.release,
                 cached_path: Some(archive_path),
             }));
+            let (generation, rx) = self.arm_deferred_watcher();
             self.publish(UpdateStateDto::WaitingIdle {
                 current,
                 version,
                 active_work,
             });
-            let (tx, rx) = watch::channel(false);
-            if let Ok(mut guard) = self.deferred_cancel.lock() {
-                *guard = Some(tx);
-            }
-            schedule::spawn_deferred_install_watcher(Arc::clone(self), rx);
+            let watch_opts = InstallOptions {
+                force_hub_restart: false,
+                defer_if_busy: true,
+                local_sessions_busy: opts.local_sessions_busy,
+            };
+            schedule::spawn_deferred_install_watcher(Arc::clone(self), generation, rx, watch_opts);
             return Ok(());
         }
 
@@ -373,75 +400,90 @@ impl UpdaterManager {
         Ok(())
     }
 
-    pub(crate) async fn check_and_prefetch_background(&self) -> bool {
-        let Some(_guard) = self.core.try_lock_operation() else {
-            return false;
-        };
-        let cfg = self.get_config().await;
-        if !cfg.auto_check {
-            return false;
-        }
-        let current = self.config.app_version.clone();
-        let Ok(ProbeOutcome::Found { release, .. }) =
-            check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await
-        else {
-            return false;
-        };
-        let suppressed = load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
-            .await
-            .is_some_and(|rec| {
-                is_version_suppressed(&rec, &current, &release.version, now_unix_ms())
-            });
-        if suppressed {
-            self.publish(UpdateStateDto::Error {
+    /// 后台检查元数据并在释放 `core.operation` 后再发起静默预下载，不阻塞用户手动检查或立即更新。
+    pub(super) async fn check_and_prefetch_background(self: &Arc<Self>) -> BgCheckOutcome {
+        let prefetch_job = {
+            let Some(_guard) = self.core.try_lock_operation() else {
+                return BgCheckOutcome::Skipped;
+            };
+            if self.has_active_deferred_watcher() {
+                return BgCheckOutcome::Skipped;
+            }
+            let cfg = self.get_config().await;
+            if !cfg.auto_check {
+                return BgCheckOutcome::Skipped;
+            }
+            let current = self.config.app_version.clone();
+            let release =
+                match check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await {
+                    Ok(ProbeOutcome::Found { release, .. }) => release,
+                    Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => return BgCheckOutcome::Ran,
+                };
+            let suppressed = load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
+                .await
+                .is_some_and(|rec| {
+                    is_version_suppressed(&rec, &current, &release.version, now_unix_ms())
+                });
+            if suppressed {
+                self.publish(UpdateStateDto::Error {
+                    current,
+                    message: format_suppressed_message(&release.version),
+                });
+                return BgCheckOutcome::Ran;
+            }
+            let version = release.version.clone();
+            if self.has_ready_for(&version) || self.prefetch.is_downloading_version(&version) {
+                return BgCheckOutcome::Ran;
+            }
+            let notes = release.notes.clone();
+            let protocol_version = release.protocol_version;
+            self.replace_pending(Some(PendingDesktopUpdate {
+                release: release.clone(),
+                cached_path: None,
+            }));
+            self.publish(UpdateStateDto::Available {
                 current,
-                message: format_suppressed_message(&release.version),
+                version,
+                notes,
+                protocol_version,
             });
-            return true;
-        }
-        let version = release.version.clone();
-        let notes = release.notes.clone();
-        let protocol_version = release.protocol_version;
-        if self.has_ready_for(&version) {
-            return true;
-        }
-        match download_verified_desktop_archive(
-            &release,
-            EMBEDDED_PUBKEY,
-            &current,
-            &cfg,
-            &self.cache_dir(),
-            |_| {},
-        )
-        .await
-        {
-            Ok(path) => {
-                self.replace_pending(Some(PendingDesktopUpdate {
-                    release,
-                    cached_path: Some(path),
-                }));
-                self.publish(UpdateStateDto::Ready {
-                    current,
-                    version,
-                    notes,
-                    protocol_version,
-                });
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "后台预下载更新失败，保留可更新提示");
-                self.replace_pending(Some(PendingDesktopUpdate {
-                    release,
-                    cached_path: None,
-                }));
-                self.publish(UpdateStateDto::Available {
-                    current,
-                    version,
-                    notes,
-                    protocol_version,
-                });
-            }
-        }
-        true
+            (release, cfg)
+        };
+        PrefetchSlot::spawn_background(Arc::clone(self), prefetch_job.0, prefetch_job.1);
+        BgCheckOutcome::Ran
+    }
+
+    fn restored_pending_state(&self, current: &str) -> UpdateStateDto {
+        self.core
+            .with_pending(|p| {
+                p.as_ref().map(|item| {
+                    let version = item.release.version.clone();
+                    let notes = item.release.notes.clone();
+                    let protocol_version = item.release.protocol_version;
+                    if item.cached_path.as_ref().is_some_and(|f| f.is_file()) {
+                        UpdateStateDto::Ready {
+                            current: current.to_owned(),
+                            version,
+                            notes,
+                            protocol_version,
+                        }
+                    } else {
+                        UpdateStateDto::Available {
+                            current: current.to_owned(),
+                            version,
+                            notes,
+                            protocol_version,
+                        }
+                    }
+                })
+            })
+            .unwrap_or_else(|| UpdateStateDto::Idle {
+                current: current.to_owned(),
+            })
+    }
+
+    fn publish_restored_pending(&self, current: &str) -> UpdateStateDto {
+        self.publish(self.restored_pending_state(current))
     }
 
     async fn find_verified_cache(&self, release: &VerifiedDesktopRelease) -> Option<PathBuf> {
@@ -481,81 +523,5 @@ impl UpdaterManager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn busy_summary(
-        protocol_version: Option<u16>,
-        sessions: usize,
-        bg: usize,
-    ) -> LocalHubRuntimeSummary {
-        LocalHubRuntimeSummary {
-            running: true,
-            pid: Some(4242),
-            target: "127.0.0.1:39771".into(),
-            version: Some("0.10.4".into()),
-            protocol_version,
-            embedded: true,
-            active_sessions: sessions,
-            active_bg_tasks: bg,
-        }
-    }
-
-    #[test]
-    fn install_strategy_preserves_busy_hub_when_protocol_matches() {
-        let busy = busy_summary(Some(PROTOCOL_VERSION), 1, 1);
-        assert_eq!(
-            decide_install_strategy(&busy, Some(PROTOCOL_VERSION), InstallOptions::default()),
-            InstallStrategy::PreserveRunningHub
-        );
-        // 旧版 Hub（无 protocol_version / activity.json）但前端报告有活跃会话，协议兼容时同样保留运行中 Hub。
-        let legacy_busy = busy_summary(None, 0, 0);
-        assert_eq!(
-            decide_install_strategy(
-                &legacy_busy,
-                Some(PROTOCOL_VERSION),
-                InstallOptions {
-                    local_sessions_busy: 2,
-                    ..Default::default()
-                }
-            ),
-            InstallStrategy::PreserveRunningHub
-        );
-    }
-
-    #[test]
-    fn install_strategy_defers_on_protocol_mismatch_and_stops_when_idle_or_forced() {
-        let busy = busy_summary(Some(PROTOCOL_VERSION), 2, 1);
-        assert_eq!(
-            decide_install_strategy(&busy, Some(PROTOCOL_VERSION + 1), InstallOptions::default()),
-            InstallStrategy::DeferUntilIdle { active_work: 3 }
-        );
-        assert_eq!(
-            decide_install_strategy(
-                &busy,
-                Some(PROTOCOL_VERSION),
-                InstallOptions {
-                    defer_if_busy: true,
-                    ..Default::default()
-                }
-            ),
-            InstallStrategy::DeferUntilIdle { active_work: 3 }
-        );
-        assert_eq!(
-            decide_install_strategy(
-                &busy,
-                Some(PROTOCOL_VERSION + 1),
-                InstallOptions {
-                    force_hub_restart: true,
-                    ..Default::default()
-                }
-            ),
-            InstallStrategy::StopAndRestartHub
-        );
-        let idle = busy_summary(Some(PROTOCOL_VERSION), 0, 0);
-        assert_eq!(
-            decide_install_strategy(&idle, Some(PROTOCOL_VERSION + 1), InstallOptions::default()),
-            InstallStrategy::StopAndRestartHub
-        );
-    }
-}
+#[path = "mod_tests.rs"]
+mod tests;

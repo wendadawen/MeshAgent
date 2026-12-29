@@ -1,8 +1,6 @@
 //! 本机 VS Code 打开工作区或本机文件：仅接受已配对同机 Hub 的会话，支持项目目录、项目内相对路径与已存在的本机外部绝对/`~/`路径。
 
-#[cfg(any(target_os = "macos", test))]
-use std::ffi::OsStr;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use mesh_connector::ConnectionState;
@@ -29,25 +27,46 @@ fn build_vscode_cli_args(target: &Path, is_file: bool, line: Option<u32>) -> Vec
     vec![target.as_os_str().to_os_string()]
 }
 
+#[cfg(any(unix, test))]
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+#[cfg(any(unix, test))]
+fn resolve_vscode_in_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let paths = path_env?;
+    for dir in std::env::split_paths(paths) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(VSCODE_CLI);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn resolve_macos_vscode_cli_in(
     app_candidates: &[PathBuf],
     path_env: Option<&OsStr>,
 ) -> Option<PathBuf> {
     for candidate in app_candidates {
-        if candidate.is_file() {
+        if is_executable_file(candidate) {
             return Some(candidate.clone());
         }
     }
-    if let Some(paths) = path_env {
-        for dir in std::env::split_paths(paths) {
-            let candidate = dir.join(VSCODE_CLI);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    resolve_vscode_in_path(path_env)
 }
 
 #[cfg(target_os = "macos")]
@@ -61,45 +80,49 @@ fn resolve_macos_vscode_cli() -> Option<PathBuf> {
 
 #[cfg(any(windows, test))]
 fn resolve_vscode_exe_from_cmd(cmd_path: &Path) -> Option<PathBuf> {
-    let mut dir = cmd_path.parent()?;
-    for _ in 0..4 {
-        let candidate = dir.join(VSCODE_WINDOWS_EXE);
-        if candidate.is_file() {
-            return Some(candidate);
+    let bin_dir = cmd_path.parent()?;
+    // 仅匹配标准 VS Code `bin/code.cmd` -> `<install>/Code.exe`，且拒绝攀升至盘根。
+    if !bin_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+    {
+        return None;
+    }
+    let install_dir = bin_dir.parent()?;
+    install_dir.parent()?;
+    let candidate = install_dir.join(VSCODE_WINDOWS_EXE);
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_vscode_in(path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let cmd_name = format!("{VSCODE_CLI}.cmd");
+    let paths = path_env?;
+    for dir in std::env::split_paths(paths) {
+        if !dir.is_absolute()
+            || crate::commands::is_windows_unc_or_device_path(&dir.to_string_lossy())
+        {
+            continue;
         }
-        let Some(parent) = dir.parent() else {
-            break;
-        };
-        dir = parent;
+        let direct_exe = dir.join(VSCODE_WINDOWS_EXE);
+        if direct_exe.is_file() {
+            return Some(direct_exe);
+        }
+        // 仅借 .cmd 定位真实 Code.exe，严禁回退直接执行 .cmd（防 cmd.exe 展开路径中的 %VAR%）。
+        let cmd_path = dir.join(&cmd_name);
+        if cmd_path.is_file()
+            && let Some(exe) = resolve_vscode_exe_from_cmd(&cmd_path)
+        {
+            return Some(exe);
+        }
     }
     None
 }
 
 #[cfg(windows)]
-fn resolve_windows_vscode() -> PathBuf {
-    let cmd_name = format!("{VSCODE_CLI}.cmd");
-    if let Some(paths) = std::env::var_os("PATH") {
-        let mut fallback_cmd = None;
-        for dir in std::env::split_paths(&paths) {
-            let direct_exe = dir.join(VSCODE_WINDOWS_EXE);
-            if direct_exe.is_file() {
-                return direct_exe;
-            }
-            let cmd_path = dir.join(&cmd_name);
-            if cmd_path.is_file() {
-                if let Some(exe) = resolve_vscode_exe_from_cmd(&cmd_path) {
-                    return exe;
-                }
-                if fallback_cmd.is_none() {
-                    fallback_cmd = Some(cmd_path);
-                }
-            }
-        }
-        if let Some(cmd_path) = fallback_cmd {
-            return cmd_path;
-        }
-    }
-    PathBuf::from(VSCODE_WINDOWS_EXE)
+fn resolve_windows_vscode() -> Option<PathBuf> {
+    resolve_windows_vscode_in(std::env::var_os("PATH").as_deref())
 }
 
 #[derive(Deserialize)]
@@ -184,7 +207,19 @@ fn resolve_target(root: Option<&Path>, file_path: Option<&str>) -> Result<PathBu
                 "路径包含非法字符",
             ));
         }
+        if crate::commands::is_windows_unc_or_device_path(raw) {
+            return Err(ErrorPayload::new(
+                ErrorCode::Forbidden,
+                "不允许打开网络或设备路径",
+            ));
+        }
         if let Some(abs) = expand_external_path(raw)? {
+            if crate::commands::is_windows_unc_or_device_path(&abs.to_string_lossy()) {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Forbidden,
+                    "不允许打开网络或设备路径",
+                ));
+            }
             if abs
                 .components()
                 .any(|part| matches!(part, Component::ParentDir))
@@ -280,7 +315,7 @@ pub async fn mesh_open_workspace_editor(
     }
     let root = session.cwd;
     let valid_line = line.filter(|&n| n > 0);
-    let (target, is_file, macos_cli) = tokio::task::spawn_blocking(move || {
+    let (target, is_file, resolved_cli) = tokio::task::spawn_blocking(move || {
         let target = resolve_target(root.as_deref().map(Path::new), file_path.as_deref())?;
         let is_file = target.is_file();
         #[cfg(target_os = "macos")]
@@ -289,8 +324,10 @@ pub async fn mesh_open_workspace_editor(
         } else {
             None
         };
-        #[cfg(not(target_os = "macos"))]
-        let cli: Option<PathBuf> = None;
+        #[cfg(windows)]
+        let cli = resolve_windows_vscode();
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        let cli = resolve_vscode_in_path(std::env::var_os("PATH").as_deref());
         Ok::<_, ErrorPayload>((target, is_file, cli))
     })
     .await
@@ -298,7 +335,7 @@ pub async fn mesh_open_workspace_editor(
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(cli) = macos_cli {
+        if let Some(cli) = resolved_cli {
             let mut cmd = tokio::process::Command::new(cli);
             cmd.args(build_vscode_cli_args(&target, is_file, valid_line));
             crate::commands::spawn_detached(
@@ -311,6 +348,9 @@ pub async fn mesh_open_workspace_editor(
         let status = tokio::process::Command::new("/usr/bin/open")
             .args(["-a", VSCODE_NAME])
             .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .await
             .map_err(|err| {
@@ -325,10 +365,15 @@ pub async fn mesh_open_workspace_editor(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = macos_cli;
         #[cfg(windows)]
         let cmd = {
-            let mut c = tokio::process::Command::new(resolve_windows_vscode());
+            let exe = resolved_cli.ok_or_else(|| {
+                ErrorPayload::new(
+                    ErrorCode::Workspace,
+                    format!("未找到 {VSCODE_NAME} 可执行文件（{VSCODE_WINDOWS_EXE}）"),
+                )
+            })?;
+            let mut c = tokio::process::Command::new(exe);
             c.creation_flags(crate::local_hub::CREATE_NO_WINDOW);
             let stripped = crate::commands::strip_windows_verbatim(&target);
             c.args(build_vscode_cli_args(&stripped, is_file, valid_line));
@@ -336,7 +381,10 @@ pub async fn mesh_open_workspace_editor(
         };
         #[cfg(not(windows))]
         let cmd = {
-            let mut c = tokio::process::Command::new(VSCODE_CLI);
+            let cli = resolved_cli.ok_or_else(|| {
+                ErrorPayload::new(ErrorCode::Workspace, format!("未找到 {VSCODE_NAME} CLI"))
+            })?;
+            let mut c = tokio::process::Command::new(cli);
             c.args(build_vscode_cli_args(&target, is_file, valid_line));
             c
         };
@@ -367,6 +415,17 @@ mod tests {
         );
         assert!(resolve_target(Some(root), Some("../package.json")).is_err());
         assert!(resolve_target(None, None).is_err());
+        for bad in [
+            r"\\server\share\a.rs",
+            "//server/share/a.rs",
+            r"\\.\pipe\mesh",
+        ] {
+            assert_eq!(
+                resolve_target(Some(root), Some(bad)).unwrap_err().code,
+                ErrorCode::Forbidden,
+                "bad={bad}"
+            );
+        }
 
         let ext_dir = tempfile::tempdir()?;
         let ext_file = ext_dir.path().join("notes.md");
@@ -399,12 +458,45 @@ mod tests {
     fn resolves_windows_vscode_exe_from_cmd_ancestors() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let vscode_root = dir.path().join("Microsoft VS Code");
-        let vscode_cmd = vscode_root.join("bin").join("code.cmd");
+        let vscode_bin = vscode_root.join("bin");
+        let vscode_cmd = vscode_bin.join("code.cmd");
         let vscode_exe = vscode_root.join(VSCODE_WINDOWS_EXE);
-        std::fs::create_dir_all(vscode_cmd.parent().unwrap())?;
+        std::fs::create_dir_all(&vscode_bin)?;
         std::fs::write(&vscode_cmd, b"@echo off")?;
         std::fs::write(&vscode_exe, b"exe")?;
-        assert_eq!(resolve_vscode_exe_from_cmd(&vscode_cmd), Some(vscode_exe));
+        assert_eq!(
+            resolve_vscode_exe_from_cmd(&vscode_cmd),
+            Some(vscode_exe.clone())
+        );
+        // 非 `bin/` 父目录不得向上乱爬定位 Code.exe。
+        let non_bin = vscode_root.join("other");
+        std::fs::create_dir_all(&non_bin)?;
+        let non_bin_cmd = non_bin.join("code.cmd");
+        std::fs::write(&non_bin_cmd, b"@echo off")?;
+        assert_eq!(resolve_vscode_exe_from_cmd(&non_bin_cmd), None);
+
+        // 仅含孤立 code.cmd（无对应 Code.exe）时必须返回 None，严禁回退执行 .cmd。
+        let orphan_bin = dir.path().join("orphan-bin");
+        std::fs::create_dir_all(&orphan_bin)?;
+        std::fs::write(orphan_bin.join("code.cmd"), b"@echo off")?;
+        let orphan_path = std::env::join_paths([
+            Path::new("rel-bin"),
+            Path::new(r"\\server\share\bin"),
+            orphan_bin.as_path(),
+        ])
+        .map_err(std::io::Error::other)?;
+        assert_eq!(
+            resolve_windows_vscode_in(Some(orphan_path.as_os_str())),
+            None
+        );
+
+        let mixed_path =
+            std::env::join_paths([Path::new(""), Path::new("rel-bin"), vscode_bin.as_path()])
+                .map_err(std::io::Error::other)?;
+        assert_eq!(
+            resolve_windows_vscode_in(Some(mixed_path.as_os_str())),
+            Some(vscode_exe)
+        );
         Ok(())
     }
 
@@ -438,22 +530,49 @@ mod tests {
         std::fs::create_dir_all(app_cli.parent().unwrap())?;
         std::fs::create_dir_all(&path_dir)?;
         std::fs::write(&path_cli, b"#!/bin/sh")?;
-        let path_env = std::env::join_paths([&path_dir]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 无执行位的 code 必须被忽略。
+            std::fs::set_permissions(&path_cli, std::fs::Permissions::from_mode(0o644))?;
+            let path_env = std::env::join_paths([&path_dir]).map_err(std::io::Error::other)?;
+            assert_eq!(
+                resolve_macos_vscode_cli_in(
+                    std::slice::from_ref(&app_cli),
+                    Some(path_env.as_os_str()),
+                ),
+                None
+            );
+            std::fs::set_permissions(&path_cli, std::fs::Permissions::from_mode(0o755))?;
+        }
+        // 空或相对 PATH 项必须被忽略。
+        let bad_path = std::env::join_paths([Path::new(""), Path::new("relative/bin")])
+            .map_err(std::io::Error::other)?;
+        assert_eq!(
+            resolve_macos_vscode_cli_in(std::slice::from_ref(&app_cli), Some(bad_path.as_os_str())),
+            None
+        );
+        let path_env = std::env::join_paths([&path_dir]).map_err(std::io::Error::other)?;
 
-        // App bundle 缺失时回退 PATH 中的 code
+        // App bundle 缺失时回退 PATH 中的可执行 code。
         assert_eq!(
             resolve_macos_vscode_cli_in(std::slice::from_ref(&app_cli), Some(path_env.as_os_str())),
             Some(path_cli.clone())
         );
 
-        // App bundle 存在时优先命中 App bundle CLI
+        // App bundle 存在且可执行时优先命中 App bundle CLI。
         std::fs::write(&app_cli, b"#!/bin/sh")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&app_cli, std::fs::Permissions::from_mode(0o755))?;
+        }
         assert_eq!(
             resolve_macos_vscode_cli_in(std::slice::from_ref(&app_cli), Some(path_env.as_os_str())),
             Some(app_cli)
         );
 
-        // 均不存在时返回 None，触发上层回退 /usr/bin/open -a
+        // 均不存在时返回 None，触发上层回退 /usr/bin/open -a。
         let missing = dir.path().join("missing-code");
         assert_eq!(
             resolve_macos_vscode_cli_in(&[missing], Some(OsStr::new(""))),

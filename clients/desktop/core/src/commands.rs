@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mesh_connector::{FileHubStore, HtmlPreviewStore, HubClient, build_http_preview_response};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use url::Url;
 
 use crate::file_saves::FileSaves;
@@ -36,19 +36,25 @@ pub enum HostEvent {
     },
 }
 
-/// 宿主事件发送器（线程安全、非阻塞投递到 stdout 写任务）。
+/// 宿主事件发送器（线程安全、非阻塞投递到 stdout 写任务，满载触发关闭自愈防控制事件静默丢失）。
 #[derive(Clone)]
 pub struct HostEventSink {
-    tx: mpsc::UnboundedSender<HostEvent>,
+    tx: mpsc::Sender<HostEvent>,
+    closed_tx: watch::Sender<bool>,
 }
 
 impl HostEventSink {
-    pub fn new(tx: mpsc::UnboundedSender<HostEvent>) -> Self {
-        Self { tx }
+    pub fn bounded(tx: mpsc::Sender<HostEvent>, closed_tx: watch::Sender<bool>) -> Self {
+        Self { tx, closed_tx }
     }
 
     pub fn send(&self, event: HostEvent) {
-        let _ = self.tx.send(event);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(event)
+            && !*self.closed_tx.borrow()
+        {
+            tracing::warn!("宿主事件有界通道已满，触发关闭自愈防控制事件静默丢失");
+            let _ = self.closed_tx.send(true);
+        }
     }
 
     pub fn emit_bridge<T: Serialize>(&self, payload: T) {
@@ -79,6 +85,8 @@ pub struct DesktopState {
     pub file_saves: FileSaves,
     pub updater: Arc<UpdaterManager>,
     pub sink: HostEventSink,
+    /// 窗口生命周期（重置 / 就绪认领 / 预览增删）同步代际锁，严禁跨 `.await` 持有。
+    pub window_guard: std::sync::Mutex<u64>,
 }
 
 pub type CommandResult<T> = Result<T, ErrorPayload>;
@@ -95,6 +103,7 @@ pub fn device_name() -> String {
 fn computer_name() -> Option<String> {
     let out = std::process::Command::new("/usr/sbin/scutil")
         .args(["--get", "ComputerName"])
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     out.status
@@ -126,7 +135,105 @@ pub(crate) fn is_bidi_or_invisible_format(ch: char) -> bool {
     )
 }
 
-/// 规范化根目录与可选目标路径，并严格校验根目录为目录且目标位于根目录内部（防符号链接与 `..` 越界）。
+/// 判断是否为 Windows UNC、非磁盘设备命名空间或双斜杠网络路径（放行本机 `\\?\C:\...` 与 POSIX `///...`）。
+pub(crate) fn is_windows_unc_or_device_path(raw: &str) -> bool {
+    let s = raw.trim_start();
+    let bytes = s.as_bytes();
+    // POSIX 规范中三个及以上前导 `/` 等价于根目录 `/`。
+    if bytes.starts_with(b"///") {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
+        return !is_windows_drive_path(rest);
+    }
+    matches!(
+        bytes.get(..2),
+        Some([b'\\', b'\\'] | [b'/', b'/'] | [b'\\', b'/'] | [b'/', b'\\'])
+    )
+}
+
+fn is_windows_drive_path(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn strip_verbatim_disk_prefix(raw: &str) -> &str {
+    for prefix in [r"\\?\", "//?/"] {
+        if let Some(rest) = raw.strip_prefix(prefix)
+            && is_windows_drive_path(rest)
+        {
+            return rest;
+        }
+    }
+    raw
+}
+
+fn normalize_lexical_segments(
+    raw: &str,
+    case_insensitive: bool,
+) -> (Option<String>, Vec<String>, bool) {
+    let stripped = strip_verbatim_disk_prefix(raw);
+    let (root_prefix, rest) = if is_windows_drive_path(stripped) {
+        (Some(stripped[..2].to_ascii_lowercase()), &stripped[3..])
+    } else if stripped.starts_with('/') {
+        (Some("/".to_owned()), stripped.trim_start_matches('/'))
+    } else {
+        (None, stripped)
+    };
+    let mut segs: Vec<String> = Vec::new();
+    for part in rest.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." if segs.pop().is_none() => return (root_prefix, segs, true),
+            ".." => {}
+            other => segs.push(if case_insensitive {
+                other.to_lowercase()
+            } else {
+                other.to_owned()
+            }),
+        }
+    }
+    (root_prefix, segs, false)
+}
+
+fn normalized_abs_within(root: &str, target: &str, case_insensitive: bool) -> bool {
+    let (rr, rsegs, resc) = normalize_lexical_segments(root, case_insensitive);
+    let (tr, tsegs, tesc) = normalize_lexical_segments(target, case_insensitive);
+    if resc || tesc || rr.is_none() || rr != tr {
+        return false;
+    }
+    tsegs.len() >= rsegs.len() && tsegs[..rsegs.len()] == rsegs[..]
+}
+
+fn is_windows_drive_relative(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
+pub(crate) fn escapes_root_lexically(root: &Path, canon_root: &Path, target: &Path) -> bool {
+    let raw_target = target.to_string_lossy();
+    let trimmed = raw_target.trim_start();
+    let stripped = strip_verbatim_disk_prefix(trimmed);
+    if is_windows_unc_or_device_path(trimmed)
+        || is_windows_drive_relative(trimmed)
+        || stripped.starts_with('\\')
+    {
+        return true;
+    }
+    let ci = cfg!(windows);
+    if target.is_absolute() || is_windows_drive_path(stripped) || stripped.starts_with('/') {
+        let raw_root = root.to_string_lossy();
+        let raw_canon = canon_root.to_string_lossy();
+        return !normalized_abs_within(raw_canon.trim_start(), stripped, ci)
+            && !normalized_abs_within(raw_root.trim_start(), stripped, ci);
+    }
+    normalize_lexical_segments(trimmed, ci).2
+}
+
+/// 规范化根目录与可选目标路径，并严格校验根目录为目录且目标位于根目录内部（前置拦截 UNC/设备与词法越界）。
 pub(crate) fn canonicalize_within(
     root: &Path,
     target: Option<&Path>,
@@ -146,6 +253,9 @@ pub(crate) fn canonicalize_within(
     let Some(target) = target else {
         return Ok((canon_root.clone(), canon_root));
     };
+    if escapes_root_lexically(root, &canon_root, target) {
+        return Err(ErrorPayload::new(ErrorCode::Forbidden, forbidden_msg));
+    }
     let resolved_target = if target.is_relative() {
         canon_root.join(target)
     } else {
@@ -159,23 +269,57 @@ pub(crate) fn canonicalize_within(
     Ok((canon_root, canon_target))
 }
 
-/// 剥离 Windows `std::fs::canonicalize` 或设备路径前缀。
+fn can_strip_verbatim_tail(tail: &str) -> bool {
+    if tail.encode_utf16().count() >= 260 {
+        return false;
+    }
+    tail.split(['\\', '/'])
+        .filter(|seg| !seg.is_empty())
+        .all(|seg| seg == "." || seg == ".." || (!seg.ends_with(' ') && !seg.ends_with('.')))
+}
+
+/// 剥离 Windows `std::fs::canonicalize` 或设备路径前缀；
+/// 若剥离后长度达到 `MAX_PATH(260)` 或包含尾随空格/点号段，则保留 `\\?\` 语义不剥离。
 pub(crate) fn strip_windows_verbatim_str(raw: &str) -> String {
-    for prefix in [r"\\?\UNC\", "//?/UNC/"] {
-        if raw
-            .get(..prefix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-            && let Some(rest) = raw.get(prefix.len()..)
-        {
-            return format!(r"\\{rest}");
-        }
+    let unc = [r"\\?\UNC\", "//?/UNC/"].into_iter().find_map(|p| {
+        let head = raw.get(..p.len())?;
+        head.eq_ignore_ascii_case(p)
+            .then(|| format!(r"\\{}", &raw[p.len()..]))
+    });
+    let cand = unc.or_else(|| {
+        [r"\\?\", "//?/", r"\\.\", "//./"]
+            .into_iter()
+            .find_map(|p| raw.strip_prefix(p).map(str::to_owned))
+    });
+    match cand {
+        Some(c) if can_strip_verbatim_tail(&c) => c,
+        _ => raw.to_owned(),
     }
-    for prefix in [r"\\?\", "//?/", r"\\.\", "//./"] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            return rest.to_owned();
-        }
+}
+
+#[cfg(any(windows, test))]
+fn format_windows_explorer_arg(raw_path: &str, is_file: bool) -> Option<String> {
+    let display = strip_windows_verbatim_str(raw_path);
+    if display.is_empty() || display.contains('"') || display.chars().any(char::is_control) {
+        return None;
     }
-    raw.to_owned()
+    if is_file {
+        return Some(format!("/select,\"{display}\""));
+    }
+    // 防止根盘符（如 C:\）尾部反斜杠转义闭合双引号。
+    let trailing_bs = display.bytes().rev().take_while(|&b| b == b'\\').count();
+    Some(format!("\"{display}{}\"", "\\".repeat(trailing_bs)))
+}
+
+#[cfg(any(windows, test))]
+fn windows_system_binary_path(system_root: Option<&str>, relative: &str) -> String {
+    let valid_root = system_root
+        .map(str::trim)
+        .filter(|s| is_windows_drive_path(s) && !s.chars().any(char::is_control))
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(['\\', '/']);
+    let rel = relative.trim_start_matches(['\\', '/']);
+    format!(r"{valid_root}\{rel}")
 }
 
 #[cfg(windows)]
@@ -184,33 +328,17 @@ pub(crate) fn strip_windows_verbatim(path: &Path) -> PathBuf {
 }
 
 #[cfg(any(target_os = "macos", test))]
-const MACOS_REVEAL_BUNDLE_EXTS: &[&str] = &[
-    "app",
-    "pkg",
-    "mpkg",
-    "workflow",
-    "scptd",
-    "action",
-    "prefpane",
-    "saver",
-    "appex",
-    "plugin",
-    "bundle",
-    "xpc",
-    "kext",
-    "qlgenerator",
-    "mdimporter",
-];
+const MACOS_REVEAL_BUNDLE_EXTS: &str = "app pkg mpkg workflow scptd action prefpane saver appex plugin bundle xpc kext qlgenerator mdimporter";
 
 #[cfg(any(target_os = "macos", test))]
 fn should_reveal_in_finder(target: &Path, is_file: bool) -> bool {
     is_file
         || target
             .extension()
-            .and_then(|ext| ext.to_str())
+            .and_then(|e| e.to_str())
             .is_some_and(|ext| {
                 MACOS_REVEAL_BUNDLE_EXTS
-                    .iter()
+                    .split(' ')
                     .any(|b| ext.eq_ignore_ascii_case(b))
             })
 }
@@ -228,6 +356,9 @@ pub(crate) fn spawn_detached(
     err_prefix: &str,
 ) -> CommandResult<()> {
     let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|err| ErrorPayload::new(err_code, format!("{err_prefix}: {err}")))?;
     tokio::spawn(async move {
@@ -307,7 +438,11 @@ pub async fn mesh_open_external(url: String) -> CommandResult<()> {
     };
     #[cfg(windows)]
     let cmd = {
-        let mut c = tokio::process::Command::new("rundll32.exe");
+        let exe = windows_system_binary_path(
+            std::env::var("SystemRoot").ok().as_deref(),
+            r"System32\rundll32.exe",
+        );
+        let mut c = tokio::process::Command::new(exe);
         c.args(["url.dll,FileProtocolHandler", safe_url]);
         c
     };
@@ -358,14 +493,15 @@ pub async fn mesh_open_local_path(state: &DesktopState, path: String) -> Command
     };
     #[cfg(windows)]
     let cmd = {
+        use std::os::windows::process::CommandExt;
         let _ = canon_root;
-        let mut c = tokio::process::Command::new("explorer.exe");
+        let exe =
+            windows_system_binary_path(std::env::var("SystemRoot").ok().as_deref(), "explorer.exe");
+        let mut c = tokio::process::Command::new(exe);
         let display_path = strip_windows_verbatim(&canon_target);
-        if is_file {
-            c.arg("/select,").arg(&display_path);
-        } else {
-            c.arg(&display_path);
-        }
+        let arg = format_windows_explorer_arg(&display_path.to_string_lossy(), is_file)
+            .ok_or_else(|| ErrorPayload::new(ErrorCode::InvalidInput, "目标路径包含非法字符"))?;
+        c.raw_arg(arg);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -411,65 +547,5 @@ pub fn mesh_fetch_html_preview(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        canonicalize_within, should_reveal_in_finder, strip_windows_verbatim_str,
-        validate_external_url,
-    };
-    use mesh_protocol::ErrorCode;
-    use std::path::Path;
-
-    #[test]
-    fn macos_open_reveals_files_and_executable_bundles() {
-        assert!(should_reveal_in_finder(Path::new("/tmp/a.log"), true));
-        for ext in [
-            "app", "APP", "pkg", "mpkg", "workflow", "scptd", "action", "prefPane", "saver",
-            "appex", "plugin", "bundle",
-        ] {
-            let p = format!("/tmp/Evil.{ext}");
-            assert!(should_reveal_in_finder(Path::new(&p), false), "{p}");
-        }
-        assert!(!should_reveal_in_finder(Path::new("/tmp/logs"), false));
-    }
-
-    #[test]
-    fn strips_windows_verbatim_and_device_prefixes() {
-        for (raw, expected) in [
-            (
-                r"\\?\UNC\server\share\dir\file.rs",
-                r"\\server\share\dir\file.rs",
-            ),
-            (r"\\?\C:\Users\dev\project", r"C:\Users\dev\project"),
-            ("/tmp/a/b", "/tmp/a/b"),
-        ] {
-            assert_eq!(strip_windows_verbatim_str(raw), expected, "raw={raw}");
-        }
-    }
-
-    #[test]
-    fn validate_external_url_blocks_bidi_and_bare_at() {
-        assert!(validate_external_url("https://example.com/docs").is_ok());
-        assert!(validate_external_url("http://127.0.0.1:8080/a").is_ok());
-        assert!(validate_external_url("https://example.com/\u{202e}fdp.exe").is_err());
-        assert!(validate_external_url("https://@example.com/").is_err());
-        assert!(validate_external_url("file:///etc/passwd").is_err());
-    }
-
-    #[test]
-    fn canonicalize_within_resolves_relative_target_against_root() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let spaced = dir.path().join("foo ");
-        std::fs::write(&spaced, b"ok")?;
-        let (canon_root, canon_target) = canonicalize_within(
-            dir.path(),
-            Some(Path::new("foo ")),
-            ErrorCode::Workspace,
-            "root",
-            ErrorCode::PathNotFound,
-            "forbidden",
-        )
-        .map_err(|err| std::io::Error::other(err.detail))?;
-        assert_eq!(canon_target, canon_root.join("foo "));
-        Ok(())
-    }
-}
+#[path = "commands_tests.rs"]
+mod tests;

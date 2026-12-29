@@ -19,14 +19,16 @@ use mesh_connector::{
     BridgeEventDto, ConnectionProfile, FileHubStore, HtmlPreviewStore, HubClient, HubPool,
     run_event_forwarder,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::commands::{CoreConfig, DesktopState, HostEvent, HostEventSink};
 use crate::file_saves::FileSaves;
 use crate::local_hub::{LocalHub, LocalHubOptions};
 use crate::notify::{DesktopNotifier, NotificationRelay};
-use crate::rpc::{OutboundFrame, RpcRequest, dispatch};
+use crate::rpc::{
+    OutboundFrame, PreparedRpc, RpcRequest, dispatch, dispatch_begin_save, finish_window_reset,
+    prepare_rpc,
+};
 use crate::updater::UpdaterManager;
 
 /// 从环境变量读取 Electron 注入的运行时目录与应用元数据。
@@ -35,7 +37,7 @@ pub fn config_from_env() -> CoreConfig {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        .unwrap_or_else(|| env!("MESHAGENT_BUILD_VERSION").to_owned());
 
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -93,34 +95,41 @@ pub async fn run_stdio_server(config: CoreConfig) {
         )
         .try_init();
 
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<OutboundFrame>();
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<HostEvent>();
-    let sink = HostEventSink::new(event_tx);
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<WriterMsg>(FRAME_CHANNEL_CAPACITY);
+    let (writer_closed_tx, writer_closed_rx) = watch::channel(false);
+    let (event_tx, mut event_rx) = mpsc::channel::<HostEvent>(EVENT_CHANNEL_CAPACITY);
+    let sink = HostEventSink::bounded(event_tx, writer_closed_tx.clone());
 
+    let (drain_tx, drain_rx) = watch::channel(false);
+    let mut event_drain_rx = drain_rx;
     let event_frame_tx = frame_tx.clone();
-    tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
-            if event_frame_tx.send(OutboundFrame::Event { event }).is_err() {
-                break;
+    let event_closed_tx = writer_closed_tx.clone();
+    let event_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                changed = event_drain_rx.changed() => {
+                    if changed.is_err() || *event_drain_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_event = event_rx.recv() => {
+                    let Some(event) = maybe_event else {
+                        break;
+                    };
+                    if !try_send_frame(
+                        &event_frame_tx,
+                        WriterMsg::Frame(OutboundFrame::Event { event }),
+                        &event_closed_tx,
+                    ) {
+                        break;
+                    }
+                }
             }
         }
     });
 
-    let writer_task = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(frame) = frame_rx.recv().await {
-            let Ok(mut line) = serde_json::to_string(&frame) else {
-                continue;
-            };
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() {
-                break;
-            }
-            if stdout.flush().await.is_err() {
-                break;
-            }
-        }
-    });
+    let writer_done = spawn_writer_thread(std::io::stdout(), frame_rx, writer_closed_tx.clone());
 
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
     let hubs = Arc::new(FileHubStore::in_app_dir(&config.app_data_dir));
@@ -132,6 +141,7 @@ pub async fn run_stdio_server(config: CoreConfig) {
     }));
     let html_preview = Arc::new(HtmlPreviewStore::new());
     let file_saves = FileSaves::default();
+    file_saves.spawn_cleanup_stale_parts(config.downloads_dir.clone());
     let updater = UpdaterManager::new(config.clone(), Arc::clone(&local_hub), sink.clone());
 
     let state = Arc::new(DesktopState {
@@ -145,10 +155,12 @@ pub async fn run_stdio_server(config: CoreConfig) {
         file_saves: file_saves.clone(),
         updater,
         sink: sink.clone(),
+        window_guard: std::sync::Mutex::new(0),
     });
 
     let forward_notifier = Arc::clone(&notifier);
     let forward_sink = sink.clone();
+    let forward_pool = Arc::clone(&pool);
     tokio::spawn(run_event_forwarder(pool, hubs, move |event| {
         match &event {
             BridgeEventDto::Envelope { hub_id, envelope } => {
@@ -157,34 +169,381 @@ pub async fn run_stdio_server(config: CoreConfig) {
             BridgeEventDto::EnvelopeBatch { hub_id, envelopes } => {
                 forward_notifier.handle_events(hub_id, envelopes);
             }
+            BridgeEventDto::StreamLagged { hub_id, latest_seq } => {
+                forward_notifier.handle_stream_lagged(
+                    hub_id.as_deref(),
+                    *latest_seq,
+                    Arc::clone(&forward_pool),
+                );
+            }
             _ => {}
         }
         forward_sink.emit_bridge(event);
     }));
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let state_loop = Arc::clone(&state);
+    let tx_loop = frame_tx.clone();
+    let closed_loop = writer_closed_tx.clone();
+    let line_rx = spawn_stdin_reader_thread();
+    run_stdin_loop(line_rx, writer_closed_rx, move |line| {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            continue;
+            return;
         }
         let req = match serde_json::from_str::<RpcRequest>(trimmed) {
             Ok(req) => req,
             Err(err) => {
                 tracing::warn!(error = %err, "忽略无法解析的桌面核心 RPC 行");
-                continue;
+                return;
             }
         };
-        let state_ref = Arc::clone(&state);
-        let tx_ref = frame_tx.clone();
-        tokio::spawn(async move {
-            let reply = dispatch(state_ref, req).await;
-            let _ = tx_ref.send(reply);
+        match prepare_rpc(&state_loop, req) {
+            PreparedRpc::Immediate(reply) => {
+                let _ = try_send_frame(&tx_loop, WriterMsg::Frame(reply), &closed_loop);
+            }
+            PreparedRpc::ResetFileSaves { id, reset_gen } => {
+                let state_ref = Arc::clone(&state_loop);
+                let tx_ref = tx_loop.clone();
+                let closed_ref = closed_loop.clone();
+                tokio::spawn(async move {
+                    finish_window_reset(&state_ref, reset_gen).await;
+                    let _ = try_send_frame(
+                        &tx_ref,
+                        WriterMsg::Frame(OutboundFrame::ok(id, serde_json::Value::Null)),
+                        &closed_ref,
+                    );
+                });
+            }
+            PreparedRpc::BeginSave { req, save_epoch } => {
+                let state_ref = Arc::clone(&state_loop);
+                let tx_ref = tx_loop.clone();
+                let closed_ref = closed_loop.clone();
+                tokio::spawn(async move {
+                    let reply = dispatch_begin_save(state_ref, req, save_epoch).await;
+                    let _ = try_send_frame(&tx_ref, WriterMsg::Frame(reply), &closed_ref);
+                });
+            }
+            PreparedRpc::Spawn(req) => {
+                let state_ref = Arc::clone(&state_loop);
+                let tx_ref = tx_loop.clone();
+                let closed_ref = closed_loop.clone();
+                tokio::spawn(async move {
+                    let reply = dispatch(state_ref, req).await;
+                    let _ = try_send_frame(&tx_ref, WriterMsg::Frame(reply), &closed_ref);
+                });
+            }
+        }
+    })
+    .await;
+
+    // 宿主关闭 stdin 或写管道断开/满载：先停止并等待事件转发收敛，再非阻塞投递 Drain（总预算 <= 2.5s < 3.1s）。
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        file_saves.abort_all(),
+    )
+    .await;
+    drop(state);
+    drop(notifier);
+    drop(sink);
+    let _ = drain_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), event_task).await;
+    let drained_sent = frame_tx.try_send(WriterMsg::Drain).is_ok();
+    drop(frame_tx);
+    if drained_sent {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), writer_done).await;
+    }
+}
+
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
+const FRAME_CHANNEL_CAPACITY: usize = 1024;
+
+enum WriterMsg {
+    Frame(OutboundFrame),
+    Drain,
+}
+
+/// 异步上下文严禁调用会阻塞 OS 线程的 `SyncSender::send`；通道满或断开时立即触发关闭防 OOM 与死锁。
+fn try_send_frame(
+    tx: &std::sync::mpsc::SyncSender<WriterMsg>,
+    msg: WriterMsg,
+    closed_tx: &watch::Sender<bool>,
+) -> bool {
+    match tx.try_send(msg) {
+        Ok(()) => true,
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            tracing::warn!("stdout 有界写通道已满，触发背压关闭主循环防 OOM");
+            let _ = closed_tx.send(true);
+            false
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            let _ = closed_tx.send(true);
+            false
+        }
+    }
+}
+
+/// 独立 detached 线程读取 `stdin`，避免 `stdout` 提前关闭时 Tokio `BlockingPool` 永久挂死 `Runtime::drop`。
+fn spawn_stdin_reader_thread() -> mpsc::Receiver<String> {
+    let (line_tx, line_rx) = mpsc::channel::<String>(64);
+    let _ = std::thread::Builder::new()
+        .name("mesh-desktop-stdin".into())
+        .spawn(move || {
+            use std::io::BufRead as _;
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line_tx.blocking_send(std::mem::take(&mut line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
         });
+    line_rx
+}
+
+fn write_frame_blocking<W: std::io::Write>(writer: &mut W, frame: &OutboundFrame) -> bool {
+    let Ok(mut line) = serde_json::to_string(frame) else {
+        return true;
+    };
+    line.push('\n');
+    writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
+}
+
+/// 独立 detached 线程写入 `stdout`，避免对端暂停消费且内核管道满时阻塞 Tokio `BlockingPool` 与 `Runtime::drop`。
+fn spawn_writer_thread<W: std::io::Write + Send + 'static>(
+    mut writer: W,
+    frame_rx: std::sync::mpsc::Receiver<WriterMsg>,
+    closed_tx: watch::Sender<bool>,
+) -> oneshot::Receiver<()> {
+    let (done_tx, done_rx) = oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("mesh-desktop-stdout".into())
+        .spawn(move || {
+            let mut broken = false;
+            while let Ok(msg) = frame_rx.recv() {
+                match msg {
+                    WriterMsg::Frame(frame) => {
+                        if !write_frame_blocking(&mut writer, &frame) {
+                            broken = true;
+                            break;
+                        }
+                    }
+                    WriterMsg::Drain => break,
+                }
+            }
+            if !broken {
+                while let Ok(WriterMsg::Frame(frame)) = frame_rx.try_recv() {
+                    if !write_frame_blocking(&mut writer, &frame) {
+                        break;
+                    }
+                }
+            }
+            let _ = closed_tx.send(true);
+            let _ = done_tx.send(());
+        });
+    done_rx
+}
+
+async fn run_stdin_loop(
+    mut line_rx: mpsc::Receiver<String>,
+    mut writer_closed_rx: watch::Receiver<bool>,
+    mut on_line: impl FnMut(String),
+) {
+    loop {
+        if *writer_closed_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = writer_closed_rx.changed() => {
+                if changed.is_err() || *writer_closed_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_line = line_rx.recv() => match maybe_line {
+                Some(line) => on_line(line),
+                None => break,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct BrokenWriter;
+    impl std::io::Write for BrokenWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
     }
 
-    // 宿主关闭 stdin：清理未完成下载临时文件并等待输出刷尽。
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), file_saves.abort_all()).await;
-    drop(frame_tx);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), writer_task).await;
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut guard) = self.0.lock() {
+                guard.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct GatedWriter(std::sync::mpsc::Receiver<()>);
+    impl std::io::Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_exit_terminates_stdin_loop_even_when_stdin_stays_open() -> Result<(), String> {
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(4);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (_line_tx, line_rx) = mpsc::channel::<String>(4);
+
+        let writer_done = spawn_writer_thread(BrokenWriter, frame_rx, closed_tx);
+        let stdin_task = tokio::spawn(run_stdin_loop(line_rx, closed_rx, |_| {}));
+        frame_tx
+            .try_send(WriterMsg::Frame(OutboundFrame::ok(
+                1,
+                serde_json::Value::Null,
+            )))
+            .map_err(|e| e.to_string())?;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), writer_done)
+            .await
+            .map_err(|_| "writer 线程未在写管道断开后退出")?
+            .map_err(|e| e.to_string())?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), stdin_task)
+            .await
+            .map_err(|_| "stdin 读取循环未在写线程退出后同步终止")?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drain_signal_flushes_and_exits_writer_even_with_live_tx_clone() -> Result<(), String> {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(4);
+        let _live_clone = frame_tx.clone();
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (line_tx, line_rx) = mpsc::channel::<String>(4);
+
+        let writer_done = spawn_writer_thread(SharedWriter(Arc::clone(&buf)), frame_rx, closed_tx);
+        let stdin_task = tokio::spawn(run_stdin_loop(line_rx, closed_rx, |_| {}));
+        frame_tx
+            .try_send(WriterMsg::Frame(OutboundFrame::ok(
+                7,
+                serde_json::Value::Null,
+            )))
+            .map_err(|e| e.to_string())?;
+        frame_tx
+            .try_send(WriterMsg::Drain)
+            .map_err(|e| e.to_string())?;
+        drop(line_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), stdin_task)
+            .await
+            .map_err(|_| "stdin EOF 未结束循环")?
+            .map_err(|e| e.to_string())?;
+        drop(frame_tx);
+        tokio::time::timeout(std::time::Duration::from_millis(500), writer_done)
+            .await
+            .map_err(|_| "收到 Drain 消息后写线程未立即排空退出")?
+            .map_err(|e| e.to_string())?;
+        let out = String::from_utf8_lossy(&buf.lock().map_err(|_| "lock")?.clone()).into_owned();
+        assert!(out.contains(r#""id":7"#), "排空退出前应刷出已入队帧: {out}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_bounded_channels_apply_backpressure_without_blocking() -> Result<(), String> {
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let (event_closed_tx, event_closed_rx) = watch::channel(false);
+        let sink = HostEventSink::bounded(event_tx, event_closed_tx);
+        sink.send(HostEvent::NotifyDismiss {
+            ids: vec!["1".into()],
+        });
+        assert!(!*event_closed_rx.borrow());
+        sink.send(HostEvent::NotifyDismiss {
+            ids: vec!["2".into()],
+        });
+        assert!(
+            *event_closed_rx.borrow(),
+            "event_tx 满载必须置位 closed_tx 触发重连自愈"
+        );
+        assert!(event_rx.recv().await.is_some());
+        assert!(event_rx.try_recv().is_err());
+
+        let (frame_tx, _frame_rx) = std::sync::mpsc::sync_channel(2);
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (_line_tx, line_rx) = mpsc::channel::<String>(4);
+        let stdin_task = tokio::spawn(run_stdin_loop(line_rx, closed_rx.clone(), |_| {}));
+        assert!(try_send_frame(
+            &frame_tx,
+            WriterMsg::Frame(OutboundFrame::ok(1, serde_json::Value::Null)),
+            &closed_tx
+        ));
+        assert!(try_send_frame(
+            &frame_tx,
+            WriterMsg::Frame(OutboundFrame::ok(2, serde_json::Value::Null)),
+            &closed_tx
+        ));
+        assert!(!*closed_rx.borrow());
+        // 满载第 3 帧立即返回 false 并触发关闭信号，绝不阻塞 worker。
+        assert!(!try_send_frame(
+            &frame_tx,
+            WriterMsg::Frame(OutboundFrame::ok(3, serde_json::Value::Null)),
+            &closed_tx
+        ));
+        assert!(*closed_rx.borrow());
+        tokio::time::timeout(std::time::Duration::from_millis(500), stdin_task)
+            .await
+            .map_err(|_| "满通道背压未唤醒终止 stdin 循环")?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_writer_thread_does_not_hang_runtime_drop() -> Result<(), String> {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(4);
+            let (closed_tx, _closed_rx) = watch::channel(false);
+            let writer_done = spawn_writer_thread(GatedWriter(release_rx), frame_rx, closed_tx);
+            let _ = frame_tx.try_send(WriterMsg::Frame(OutboundFrame::ok(
+                9,
+                serde_json::Value::Null,
+            )));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), writer_done)
+                    .await
+                    .is_err()
+            );
+        });
+        drop(rt);
+        let _ = release_tx.send(());
+        Ok(())
+    }
 }

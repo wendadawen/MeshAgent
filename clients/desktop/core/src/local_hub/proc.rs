@@ -127,35 +127,35 @@ pub(super) async fn is_ready(
         .is_some()
 }
 
-/// 读取并核验属于指定 PID 的 `runtime/activity.json`（缺失、损坏、软链或 PID 失配时回落 0）。
-pub(super) async fn read_activity(dir: &Path, expected_pid: u32) -> HubActivity {
+/// 读取并核验属于指定 PID 的 `runtime/activity.json`（缺失、损坏、软链或 PID 失配时返回 `None`，由调用方保守处理）。
+pub(super) async fn read_activity(dir: &Path, expected_pid: u32) -> Option<HubActivity> {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         if dir_is_symlink(&dir) {
-            return HubActivity::default();
+            return None;
         }
         let runtime_dir = dir.join("runtime");
         if dir_is_symlink(&runtime_dir) {
-            return HubActivity::default();
+            return None;
         }
-        let Ok(text) =
-            read_regular_file_capped(&dir.join(ACTIVITY_REL_PATH), MAX_ACTIVITY_JSON_BYTES)
-        else {
-            return HubActivity::default();
-        };
-        let Ok(dto) = serde_json::from_str::<ActivityFileDto>(&text) else {
-            return HubActivity::default();
-        };
+        let text =
+            read_regular_file_capped(&dir.join(ACTIVITY_REL_PATH), MAX_ACTIVITY_JSON_BYTES).ok()?;
+        let dto = serde_json::from_str::<ActivityFileDto>(&text).ok()?;
         if dto.pid != expected_pid {
-            return HubActivity::default();
+            return None;
         }
-        HubActivity {
+        Some(HubActivity {
             active_sessions: dto.active_sessions,
             active_bg_tasks: dto.active_bg_tasks,
-        }
+        })
     })
     .await
-    .unwrap_or_default()
+    .ok()
+    .flatten()
+}
+
+fn invalid_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, err)
 }
 
 pub(super) fn read_regular_file_capped(
@@ -165,44 +165,29 @@ pub(super) fn read_regular_file_capped(
     use std::io::Read;
     let link_meta = std::fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "目标不是普通文件",
-        ));
+        return Err(invalid_data("目标不是普通文件"));
     }
     if link_meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "文件超出大小上限",
-        ));
+        return Err(invalid_data("文件超出大小上限"));
     }
     let file = std::fs::File::open(path)?;
     let open_meta = file.metadata()?;
     if !open_meta.file_type().is_file() || open_meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "文件状态异常或超出大小上限",
-        ));
+        return Err(invalid_data("文件状态异常或超出大小上限"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "文件在打开期间被替换",
-            ));
+            return Err(invalid_data("文件在打开期间被替换"));
         }
     }
     let mut buf = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "文件超出大小上限",
-        ));
+        return Err(invalid_data("文件超出大小上限"));
     }
-    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    String::from_utf8(buf).map_err(invalid_data)
 }
 
 pub(super) fn dir_is_symlink(dir: &Path) -> bool {
@@ -255,6 +240,7 @@ pub(super) fn locate_server() -> Result<PathBuf, String> {
     if let Some(path) = beside_current_exe() {
         return Ok(path);
     }
+    #[cfg(debug_assertions)]
     if let Some(path) = cargo_debug_binary() {
         return Ok(path);
     }
@@ -360,13 +346,25 @@ pub(super) async fn wait_port_released(addr: &str, timeout: Duration) -> bool {
 pub(super) fn beside_current_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let path = exe.parent()?.join(server_file_name());
-    path.is_file().then_some(path)
+    is_executable_file(&path).then_some(path)
 }
 
+#[cfg(any(debug_assertions, test))]
+fn cargo_debug_binary_in(target_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let root = target_dir.filter(|v| !v.is_empty())?;
+    let root_path = Path::new(root);
+    if !root_path.is_absolute()
+        || crate::commands::is_windows_unc_or_device_path(&root_path.to_string_lossy())
+    {
+        return None;
+    }
+    let path = root_path.join("debug").join(server_file_name());
+    is_executable_file(&path).then_some(path)
+}
+
+#[cfg(debug_assertions)]
 fn cargo_debug_binary() -> Option<PathBuf> {
-    let root = std::env::var_os("CARGO_TARGET_DIR")?;
-    let path = PathBuf::from(root).join("debug").join(server_file_name());
-    path.is_file().then_some(path)
+    cargo_debug_binary_in(std::env::var_os("CARGO_TARGET_DIR").as_deref())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -382,15 +380,24 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn path_binary() -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
+fn path_binary_in(paths: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let paths = paths?;
+    for dir in std::env::split_paths(paths) {
+        if !dir.is_absolute()
+            || crate::commands::is_windows_unc_or_device_path(&dir.to_string_lossy())
+        {
+            continue;
+        }
         let path = dir.join(server_file_name());
         if is_executable_file(&path) {
             return Some(path);
         }
     }
     None
+}
+
+fn path_binary() -> Option<PathBuf> {
+    path_binary_in(std::env::var_os("PATH").as_deref())
 }
 
 pub(super) fn server_file_name() -> &'static str {
@@ -518,6 +525,27 @@ mod tests {
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
         assert!(super::is_executable_file(&plain));
+        // path_binary_in 必须忽略空项与相对路径，仅命中绝对路径目录。
+        let bin = dir.path().join(super::server_file_name());
+        std::fs::write(&bin, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        let bad = std::env::join_paths([
+            std::path::Path::new(""),
+            std::path::Path::new("rel/bin"),
+            std::path::Path::new(r"\\server\share\bin"),
+        ])
+        .map_err(|e| e.to_string())?;
+        assert_eq!(super::path_binary_in(Some(bad.as_os_str())), None);
+        let good = std::env::join_paths([std::path::Path::new("rel/bin"), dir.path()])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(super::path_binary_in(Some(good.as_os_str())), Some(bin));
+        for bad_target in ["", "rel/target", r"\\server\target"] {
+            assert_eq!(
+                super::cargo_debug_binary_in(Some(std::ffi::OsStr::new(bad_target))),
+                None
+            );
+        }
         Ok(())
     }
 

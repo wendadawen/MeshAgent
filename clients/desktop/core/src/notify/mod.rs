@@ -3,11 +3,12 @@
 
 mod slots;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub use mesh_connector::notify::{NotificationRelay, NotifyTarget};
-use mesh_connector::{BridgeEventDto, FileHubStore};
-use mesh_protocol::EventEnvelope;
+use mesh_connector::{BridgeEventDto, FileHubStore, HubPool};
+use mesh_protocol::{Command, EventEnvelope, Reply};
 
 use crate::commands::{HostEvent, HostEventSink};
 
@@ -38,11 +39,15 @@ impl DesktopNotifier {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 校验已配对 Hub 白名单并占用槽位后，向 Electron 发送系统通知展示指令。
+    /// 校验已配对 Hub 白名单并占用槽位后，向 Electron 发送系统通知展示指令；
+    /// 在槽位锁域内核验 Hub 代际、会话未归档且请求未解决，杜绝幽灵弹窗。
     pub fn show(self: &Arc<Self>, title: String, body: String, target: Option<NotifyTarget>) {
         let clean_target = target.and_then(NotifyTarget::sanitize);
         let notifier = Arc::clone(self);
         tokio::spawn(async move {
+            let captured_epoch = clean_target
+                .as_ref()
+                .map(|t| notifier.slots().hub_epoch(&t.hub_id));
             if let Some(target) = &clean_target {
                 let hubs = Arc::clone(&notifier.hubs);
                 let hub_id = target.hub_id.clone();
@@ -53,8 +58,17 @@ impl DesktopNotifier {
                     return;
                 }
             }
-            let Some((id, evicted)) = notifier.slots().allocate(clean_target.as_ref()) else {
-                return;
+            let (id, evicted) = {
+                let mut slots = notifier.slots();
+                if let (Some(target), Some(epoch)) = (&clean_target, captured_epoch)
+                    && slots.hub_epoch(&target.hub_id) != epoch
+                {
+                    return;
+                }
+                let Some(pair) = slots.allocate(clean_target.as_ref()) else {
+                    return;
+                };
+                pair
             };
             if let Some(evicted_id) = evicted {
                 notifier.sink.send(HostEvent::NotifyDismiss {
@@ -116,6 +130,70 @@ impl DesktopNotifier {
         if !ids.is_empty() {
             self.sink.send(HostEvent::NotifyDismiss { ids });
         }
+    }
+
+    /// 处理事件流滞后（`StreamLagged`）：推进水位并向 Hub 拉取 `ListPending` 对账清理滞留桌面通知。
+    pub fn handle_stream_lagged(
+        self: &Arc<Self>,
+        hub_id: Option<&str>,
+        latest_seq: Option<u64>,
+        pool: Arc<HubPool>,
+    ) {
+        let targets = match hub_id {
+            Some(id) => vec![id.to_owned()],
+            None => self.slots().active_hub_ids(),
+        };
+        let seq = latest_seq.unwrap_or(0);
+        for target_hub in targets {
+            self.reconcile_hub_lagged(&target_hub, seq, Arc::clone(&pool));
+        }
+    }
+
+    fn reconcile_hub_lagged(self: &Arc<Self>, hub_id: &str, latest_seq: u64, pool: Arc<HubPool>) {
+        let snapshot = self.slots().begin_stream_lag(hub_id, latest_seq);
+        let notifier = Arc::clone(self);
+        let hub_id = hub_id.to_owned();
+        tokio::spawn(async move {
+            let reply = match pool.send_command(&hub_id, Command::ListPending).await {
+                Ok(reply) => reply,
+                Err(err) => {
+                    tracing::debug!(hub_id = %hub_id, error = %err, "断流后对账桌面通知失败");
+                    return;
+                }
+            };
+            let Reply::Pending {
+                approvals,
+                questions,
+            } = reply
+            else {
+                return;
+            };
+            let live_approvals: HashSet<(Option<String>, String)> = approvals
+                .into_iter()
+                .map(|a| {
+                    let sid =
+                        (!a.session_id.trim().is_empty()).then(|| a.session_id.trim().to_owned());
+                    (sid, a.id.trim().to_owned())
+                })
+                .collect();
+            let live_questions: HashSet<(Option<String>, String)> = questions
+                .into_iter()
+                .map(|q| {
+                    let sid =
+                        (!q.session_id.trim().is_empty()).then(|| q.session_id.trim().to_owned());
+                    (sid, q.id.trim().to_owned())
+                })
+                .collect();
+            let ids = notifier.slots().reconcile_pending(
+                &hub_id,
+                &snapshot,
+                &live_approvals,
+                &live_questions,
+            );
+            if !ids.is_empty() {
+                notifier.sink.send(HostEvent::NotifyDismiss { ids });
+            }
+        });
     }
 
     /// 主窗口重新获焦时撤回信息类通知（done / failed），保留待审批与待回答提醒。

@@ -17,6 +17,114 @@ use crate::local_pair::mesh_pair_local_hub;
 use crate::notify::NotifyTarget;
 use crate::updater::InstallOptions;
 
+fn lock_window_guard(state: &DesktopState) -> std::sync::MutexGuard<'_, u64> {
+    state
+        .window_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 按接收顺序预处理的 RPC：窗口就绪/重置/预览与保存代际捕获同步落地，避免 `tokio::spawn` 乱序覆盖新页面状态。
+pub enum PreparedRpc {
+    Immediate(OutboundFrame),
+    ResetFileSaves { id: u64, reset_gen: u64 },
+    BeginSave { req: RpcRequest, save_epoch: u64 },
+    Spawn(RpcRequest),
+}
+
+pub fn begin_window_reset(state: &DesktopState) -> u64 {
+    let mut epoch = lock_window_guard(state);
+    *epoch = epoch.wrapping_add(1);
+    state.notify.mark_not_ready();
+    state.html_preview.clear();
+    state.file_saves.bump_generation()
+}
+
+pub async fn finish_window_reset(state: &DesktopState, reset_gen: u64) {
+    state.file_saves.abort_before_generation(reset_gen).await;
+}
+
+pub async fn dispatch_begin_save(
+    state: Arc<DesktopState>,
+    req: RpcRequest,
+    save_epoch: u64,
+) -> OutboundFrame {
+    let id = req.id;
+    let res = parse_params::<BeginSaveParams>(req.params).map(|p| p.file_name);
+    let out = match res {
+        Ok(file_name) => state
+            .file_saves
+            .begin_save_in_dir_with_epoch(state.config.downloads_dir.clone(), file_name, save_epoch)
+            .await
+            .and_then(to_json),
+        Err(err) => Err(err),
+    };
+    match out {
+        Ok(value) => OutboundFrame::ok(id, value),
+        Err(error) => OutboundFrame::err(id, error),
+    }
+}
+
+fn take_pending_notification_sync(state: &DesktopState) -> Option<NotifyTarget> {
+    let _epoch = lock_window_guard(state);
+    state.notify.take_pending()
+}
+
+fn register_html_preview_sync(state: &DesktopState, html: String) -> Result<Value, ErrorPayload> {
+    let _epoch = lock_window_guard(state);
+    let handle = state
+        .html_preview
+        .register(html)
+        .map_err(|detail| ErrorPayload::new(ErrorCode::InvalidInput, detail))?;
+    to_json(handle)
+}
+
+fn revoke_html_preview_sync(state: &DesktopState, id: &str) {
+    let _epoch = lock_window_guard(state);
+    state.html_preview.revoke(id);
+}
+
+/// 在读取 `stdin` 后立即按到达顺序完成窗口生命周期状态切换，仅把慢 I/O 与普通 RPC 交给并发任务。
+pub fn prepare_rpc(state: &DesktopState, req: RpcRequest) -> PreparedRpc {
+    let id = req.id;
+    match req.method.as_str() {
+        "mesh_window_reset" => {
+            let reset_gen = begin_window_reset(state);
+            PreparedRpc::ResetFileSaves { id, reset_gen }
+        }
+        "mesh_begin_save_file" => {
+            let save_epoch = state.file_saves.current_generation();
+            PreparedRpc::BeginSave { req, save_epoch }
+        }
+        "mesh_take_pending_notification" => {
+            let frame = match to_json(take_pending_notification_sync(state)) {
+                Ok(value) => OutboundFrame::ok(id, value),
+                Err(err) => OutboundFrame::err(id, err),
+            };
+            PreparedRpc::Immediate(frame)
+        }
+        "mesh_register_html_preview" => {
+            let res = parse_params::<HtmlParams>(req.params)
+                .and_then(|p| register_html_preview_sync(state, p.html));
+            PreparedRpc::Immediate(match res {
+                Ok(value) => OutboundFrame::ok(id, value),
+                Err(err) => OutboundFrame::err(id, err),
+            })
+        }
+        "mesh_revoke_html_preview" => {
+            let res = parse_params::<IdParams>(req.params).map(|p| {
+                revoke_html_preview_sync(state, &p.id);
+                Value::Null
+            });
+            PreparedRpc::Immediate(match res {
+                Ok(value) => OutboundFrame::ok(id, value),
+                Err(err) => OutboundFrame::err(id, err),
+            })
+        }
+        _ => PreparedRpc::Spawn(req),
+    }
+}
+
 /// Electron → Core 单行请求帧。
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
@@ -286,7 +394,7 @@ async fn dispatch_inner(
             state.notifier.dismiss_session(&p.hub_id, &p.session_id);
             Ok(Value::Null)
         }
-        "mesh_take_pending_notification" => to_json(state.notify.take_pending()),
+        "mesh_take_pending_notification" => to_json(take_pending_notification_sync(state)),
         "mesh_open_external" => {
             let p: UrlParams = parse_params(params)?;
             mesh_open_external(p.url).await?;
@@ -304,15 +412,11 @@ async fn dispatch_inner(
         }
         "mesh_register_html_preview" => {
             let p: HtmlParams = parse_params(params)?;
-            let handle = state
-                .html_preview
-                .register(p.html)
-                .map_err(|detail| ErrorPayload::new(ErrorCode::InvalidInput, detail))?;
-            to_json(handle)
+            register_html_preview_sync(state, p.html)
         }
         "mesh_revoke_html_preview" => {
             let p: IdParams = parse_params(params)?;
-            state.html_preview.revoke(&p.id);
+            revoke_html_preview_sync(state, &p.id);
             Ok(Value::Null)
         }
         "mesh_fetch_html_preview" => {
@@ -379,8 +483,7 @@ async fn dispatch_inner(
             Ok(Value::Null)
         }
         "mesh_window_reset" => {
-            state.notify.mark_not_ready();
-            state.file_saves.abort_all().await;
+            reset_window_state(state).await;
             Ok(Value::Null)
         }
         _ => Err(ErrorPayload::new(
@@ -389,3 +492,12 @@ async fn dispatch_inner(
         )),
     }
 }
+
+async fn reset_window_state(state: &DesktopState) {
+    let reset_gen = begin_window_reset(state);
+    finish_window_reset(state, reset_gen).await;
+}
+
+#[cfg(test)]
+#[path = "rpc_tests.rs"]
+mod tests;
