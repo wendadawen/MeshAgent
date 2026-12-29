@@ -1,10 +1,13 @@
 //! 同机 Hub 运行态快照（版本、协议号、内嵌归属、实时活跃负载）与旧版内嵌 Hub 空闲平滑重启。
 
+use std::fs::TryLockError;
 use std::path::Path;
+use std::time::Duration;
 
+use mesh_protocol::HUB_LOCK_FILE;
 use mesh_updater::is_newer_version;
 
-use super::{LocalHub, proc, stop};
+use super::{LocalHub, POLL_STEP, proc, stop};
 
 pub(super) fn reject_symlink_data_dir(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
@@ -71,7 +74,73 @@ impl LocalHubRuntimeSummary {
     }
 }
 
+const LOCK_RELEASE_WAIT: Duration = Duration::from_secs(18);
+
+/// 启动等待数据目录独占锁释放的结果。
+pub(super) enum DataLockWait {
+    Released,
+    BecameReady,
+}
+
+/// 非阻塞探测 `<dir>/hub.lock` 是否正被另一个 Hub 实例独占持有（绝不创建文件或跟随软链）。
+pub(super) async fn is_hub_lock_held(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if proc::dir_is_symlink(&dir) {
+            return false;
+        }
+        let lock_path = dir.join(HUB_LOCK_FILE);
+        let Ok(meta) = std::fs::symlink_metadata(&lock_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        else {
+            return false;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(_)) => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 impl LocalHub {
+    /// 等待正在优雅停机的旧 Hub 释放 `hub.lock`（期间若服务恢复就绪则直接复用，进入更新闸门立即中止）。
+    pub(super) async fn wait_data_lock_released(&self, dir: &Path) -> Result<DataLockWait, String> {
+        let timeout = self
+            .options
+            .lock_release_timeout
+            .unwrap_or(LOCK_RELEASE_WAIT);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut poll = tokio::time::interval(POLL_STEP);
+        loop {
+            self.check_updating_abort().await?;
+            if !is_hub_lock_held(dir).await {
+                return Ok(DataLockWait::Released);
+            }
+            if self.is_ready(dir).await {
+                self.check_updating_abort().await?;
+                return Ok(DataLockWait::BecameReady);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("旧版同机 Hub 仍在退出中，请稍后重试".into());
+            }
+            poll.tick().await;
+        }
+    }
+
     /// 读取本机 Hub 当前运行态与实时活跃任务数（不触碰正在运行的进程）。
     pub async fn runtime_summary(&self) -> LocalHubRuntimeSummary {
         let managed_pid = if let Ok(_guard) = self.start_lock.try_lock() {

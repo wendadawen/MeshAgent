@@ -101,7 +101,9 @@ describe("第 4 轮前端守卫", () => {
         },
         (err: unknown) => err,
       );
-      await vi.advanceTimersByTimeAsync(5_200);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(useMesh.getState().localHubBusy).toBe(true);
+      await vi.advanceTimersByTimeAsync(12_200);
       await expect(settled).resolves.toMatchObject({ code: "local_hub_start_failed" });
       expect(start).not.toHaveBeenCalled();
       expect(useMesh.getState().localHubBusy).toBe(false);

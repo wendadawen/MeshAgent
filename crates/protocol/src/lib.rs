@@ -5,6 +5,8 @@
 
 /// Hub 与本机启动器共用的默认相对目录。显式指定的数据目录不拼接此路径。
 pub const DEFAULT_HUB_SUBDIR: &str = ".meshagent/v4";
+/// Hub 与本机启动器共用的数据目录单实例独占锁文件名。
+pub const HUB_LOCK_FILE: &str = "hub.lock";
 
 mod collab;
 mod command;

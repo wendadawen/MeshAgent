@@ -8,7 +8,9 @@ mod proc;
 mod stop;
 
 pub use activity::LocalHubRuntimeSummary;
-use activity::{ensure_private_data_dir, reject_symlink_data_dir, remove_server_file_if_safe};
+use activity::{
+    DataLockWait, ensure_private_data_dir, reject_symlink_data_dir, remove_server_file_if_safe,
+};
 pub use pair::LocalPairBundle;
 
 #[cfg(windows)]
@@ -24,7 +26,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 const READY_WAIT: Duration = Duration::from_secs(15);
-const POLL_STEP: Duration = Duration::from_millis(50);
+pub(super) const POLL_STEP: Duration = Duration::from_millis(50);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const PORT_RELEASE_WAIT: Duration = Duration::from_secs(2);
 
@@ -59,6 +61,8 @@ pub struct LocalHubOptions {
     pub graceful_stop_timeout: Option<Duration>,
     /// 停旧后等待监听端口释放的超时（默认 `PORT_RELEASE_WAIT`，测试可注入短超时）。
     pub port_release_timeout: Option<Duration>,
+    /// 停旧后等待数据目录独占锁释放的超时（默认 `LOCK_RELEASE_WAIT`，测试可注入短超时）。
+    pub lock_release_timeout: Option<Duration>,
 }
 
 /// 已预核验的复用态内嵌 Hub 目标（Unix 附带 inode 标识以兼容 macOS `.app` 整体目录交换）。
@@ -163,7 +167,7 @@ impl LocalHub {
             || self.update_gate_count.load(Ordering::Acquire) > 0
     }
 
-    async fn check_updating_abort(&self) -> Result<(), String> {
+    pub(super) async fn check_updating_abort(&self) -> Result<(), String> {
         if self.is_updating() {
             self.stop_managed_async().await;
             return Err("正在安装更新，暂不启动同机 Hub".into());
@@ -294,6 +298,12 @@ impl LocalHub {
                         ));
                     }
                 }
+            }
+            if matches!(
+                self.wait_data_lock_released(&dir).await?,
+                DataLockWait::BecameReady
+            ) {
+                return Ok(());
             }
             if self.is_updating() {
                 return Err("正在安装更新，暂不启动同机 Hub".into());
@@ -503,7 +513,7 @@ impl LocalHub {
         Ok(stopped)
     }
 
-    async fn is_ready(&self, dir: &Path) -> bool {
+    pub(super) async fn is_ready(&self, dir: &Path) -> bool {
         proc::is_ready(
             dir,
             self.options.server_bin.as_deref(),

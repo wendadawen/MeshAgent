@@ -99,6 +99,9 @@ export function startLocalHubWith(
   return runLocalHubLifecycle(b, connectHub, isCurrent, undefined, true);
 }
 
+/** 等待旧 Hub 优雅停服的预算（对齐服务端 16s 停机上限并留出余量）。 */
+const STOP_WAIT_MS = 18_000;
+
 /** 优雅停止旧版同机 Hub，确认进程退出后以最新内嵌版本重新拉起，仅当仍停留原 Hub 时重连。 */
 export function restartLocalHubWith(
   b: ClientBridge,
@@ -109,7 +112,7 @@ export function restartLocalHubWith(
   return runLocalHubLifecycle(b, connectHub, isCurrent, async () => {
     await stopHub();
     if (!isCurrent()) return;
-    const deadline = Date.now() + 5_000;
+    const deadline = Date.now() + STOP_WAIT_MS;
     while (Date.now() < deadline && isCurrent()) {
       const status = await b.localHubStatus();
       if (!isCurrent()) return;

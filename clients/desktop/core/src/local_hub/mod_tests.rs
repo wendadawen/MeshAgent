@@ -447,3 +447,54 @@ async fn start_reuse_branch_respects_update_gate_entered_during_probe() -> Resul
     drop(gate);
     Ok(())
 }
+
+#[tokio::test]
+async fn start_waits_for_hub_lock_release_and_preserves_server_json_on_timeout()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let lock_path = dir.path().join(mesh_protocol::HUB_LOCK_FILE);
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|err| err.to_string())?;
+    lock_file.try_lock().map_err(|err| err.to_string())?;
+    assert!(activity::is_hub_lock_held(dir.path()).await);
+
+    let server_json = dir.path().join("server.json");
+    std::fs::write(
+        &server_json,
+        r#"{"ws_url":"ws://127.0.0.1:1/ws","listen_addr":"127.0.0.1:1","pid":99999999}"#,
+    )
+    .map_err(|err| err.to_string())?;
+
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        server_bin: Some(dir.path().join("missing-server")),
+        lock_release_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    });
+    let err = hub
+        .start()
+        .await
+        .expect_err("旧 Hub 仍持有 hub.lock 时不得强删发现文件并抢跑拉新");
+    assert!(err.contains("退出中"), "unexpected err: {err}");
+    assert!(server_json.exists(), "等待锁超时时必须保留 server.json");
+
+    // 释放独占锁后，start() 立即通过等待阶段、清理旧 server.json 并继续执行拉起。
+    let _ = lock_file.unlock();
+    drop(lock_file);
+    assert!(!activity::is_hub_lock_held(dir.path()).await);
+    let next_err = hub
+        .start()
+        .await
+        .expect_err("锁释放后应进入拉起并命中缺失测试二进制错误");
+    assert!(
+        next_err.contains("无法启动同机 Hub"),
+        "unexpected next_err: {next_err}"
+    );
+    assert!(!server_json.exists());
+    Ok(())
+}

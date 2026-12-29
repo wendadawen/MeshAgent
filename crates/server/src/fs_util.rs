@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 
-/// 数据目录单实例独占锁文件名（禁止多个 Hub 实例并发读写同一数据库与会话状态）。
-pub const HUB_LOCK_FILE: &str = "hub.lock";
+/// 数据目录单实例独占锁文件名（与桌面端同机启动器共享协议单一真源）。
+pub use mesh_protocol::HUB_LOCK_FILE;
 
 #[cfg(unix)]
 fn unix_open_flags(nonblock: bool) -> Option<i32> {
