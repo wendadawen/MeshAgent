@@ -190,3 +190,12 @@ it("新建会话页支持直接切换 Agent 分段栏与一键点击最近项目
   expect(useMesh.getState().newChat?.dir).toBe("/repo/DemoApp");
   expect(useMesh.getState().newChat?.noDir).toBe(false);
 });
+
+it("显式以无目录创建会话时清空 lastByHub.dir，不回写旧目录", async () => {
+  usePrefs.getState().setLastForHub("hub", { permission: "auto", dir: "/repo/old" });
+  openNewChat({ noDir: true });
+  const key = useMesh.getState().newChat!.key;
+  vi.mocked(connection.invoke).mockResolvedValueOnce({ type: "session", ...created, cwd: null });
+  expect(await startChat(key, { ...input, dir: null }, draft)).toBe(true);
+  expect(usePrefs.getState().lastByHub["hub"]).toEqual({ permission: "auto", dir: null });
+});

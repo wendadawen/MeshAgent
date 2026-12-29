@@ -1,9 +1,11 @@
 // 思考块折叠与流式尾窗渲染：支持搜索命中全量展开与收起不锁死内部展开态。
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { Markdown } from "../../components/Markdown";
 import { tick } from "../../lib/format";
+import { handleMarkdownLink } from "../../state/linkRouter";
+import { useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
 import { useNow, useSmoothText } from "../hooks";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
@@ -25,6 +27,7 @@ export const Thinking = memo(function Thinking(props: {
   partId: string;
   text: string;
   live: boolean;
+  sessionId?: string;
   startTs?: number;
   active?: boolean;
   forceOpen?: boolean;
@@ -32,6 +35,13 @@ export const Thinking = memo(function Thinking(props: {
   controlledOpen?: boolean;
   onToggleOpen?: (id: string) => void;
 }) {
+  const openLink = useCallback(
+    (url: string) => {
+      const sid = props.sessionId ?? useMesh.getState().activeId;
+      if (sid) handleMarkdownLink(sid, url);
+    },
+    [props.sessionId],
+  );
   const [localOpen, setLocalOpen] = useState(false);
   const [searchCollapsed, setSearchCollapsed] = useState(false);
   const thinkRef = useRef<HTMLDivElement>(null);
@@ -62,7 +72,12 @@ export const Thinking = memo(function Thinking(props: {
           <div className={styles.thinkLiveWrap}>
             <div className={`${styles.thinkBody} ${styles.thinkLive}`}>
               <div className={styles.thinkMd}>
-                <Markdown text={liveBody} streaming={!props.searchHit} onCopy={writeClipboard} />
+                <Markdown
+                  text={liveBody}
+                  streaming={!props.searchHit}
+                  onOpenLink={openLink}
+                  onCopy={writeClipboard}
+                />
               </div>
             </div>
           </div>
@@ -97,7 +112,7 @@ export const Thinking = memo(function Thinking(props: {
       {isOpen ? (
         <div className={styles.thinkBody}>
           <div className={styles.thinkMd}>
-            <Markdown text={props.text} onCopy={writeClipboard} />
+            <Markdown text={props.text} onOpenLink={openLink} onCopy={writeClipboard} />
           </div>
         </div>
       ) : null}

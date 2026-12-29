@@ -118,7 +118,9 @@ describe("搜索与筛选能力", () => {
   });
 
   it("历史目录失效自动回退无项目可立即发送；弹窗禁止选中受保护目录且取消不破坏已选项目", async () => {
-    const listing = vi.spyOn(hub, "listDirs").mockRejectedValueOnce(new Error("目录已删除"));
+    const listing = vi
+      .spyOn(hub, "listDirs")
+      .mockRejectedValueOnce({ code: "path_not_found", detail: "目录已删除" });
     openNewChat({ dir: "/gone" });
     const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
     fireEvent.change(view.getByPlaceholderText(/发消息给/), { target: { value: "检查目录" } });

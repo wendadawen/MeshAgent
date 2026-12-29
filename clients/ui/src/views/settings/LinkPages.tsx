@@ -11,6 +11,7 @@ import {
   requestIgnoreBatteryOptimizations,
   subscribeHostResume,
 } from "../../state/connection";
+import { reportError } from "../../state/errors";
 import { forgetHub, renameCurrentLink, switchHub } from "../../state/hubActions";
 import { usePrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
@@ -133,7 +134,7 @@ export function NotifyPage() {
   const [batteryState, setBatteryState] = useState<"loading" | "ignored" | "restricted" | "error">(
     "loading",
   );
-  const batteryLock = useSubmitLock();
+  const batteryLock = useSubmitLock(reportError);
 
   useEffect(() => {
     if (!caps.canManageBatteryOptimization) return;

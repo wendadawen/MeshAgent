@@ -5,8 +5,10 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
-import type { NewChatDraft } from "../../state/drafts";
+import { getNewChatProviderSelection, type NewChatDraft } from "../../state/drafts";
 import { baseName, homePath, VENDOR_NAME } from "../../lib/format";
+import type { ErrorCode } from "../../protocol";
+import { toError } from "../../state/errors";
 import { listDirs } from "../../state/hubActions";
 import {
   filterVisibleModels,
@@ -23,6 +25,15 @@ import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
 import { useModalBack } from "../hooks";
 import styles from "./NewChat.module.css";
+
+const PERMANENT_PATH_ERRORS: ReadonlySet<ErrorCode> = new Set([
+  "path_not_found",
+  "file_access_denied",
+  "forbidden",
+  "not_found",
+  "invalid_input",
+]);
+const INITIAL_DIR_RETRY_DELAYS_MS = [1200, 3000] as const;
 
 export function NewChat(props: {
   draft: NewChatDraft;
@@ -49,26 +60,51 @@ export function NewChat(props: {
   const [pickerInitial, setPickerInitial] = useState<string | null>(props.draft.dir);
   const [dir, setDir] = useState<string | null>(null);
   const [pickerDir, setPickerDir] = useState<string | null>(null);
+  const [initialResolved, setInitialResolved] = useState(false);
   const [validatingDir, setValidatingDir] = useState<string | null>(() =>
     !noDir && connected && props.draft.dir ? props.draft.dir : null,
   );
+  const [dirCheckError, setDirCheckError] = useState<string | null>(null);
+  const [dirCheckNonce, setDirCheckNonce] = useState(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const dirRef = useRef<string | null>(dir);
   dirRef.current = dir;
   const dirReqRef = useRef(0);
   const initialCheckedRef = useRef(false);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryCountRef = useRef(0);
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
 
   const commitDir = useCallback(
     (path: string) => {
+      clearRetryTimer();
+      retryCountRef.current = 0;
       dirReqRef.current += 1;
       initialCheckedRef.current = true;
+      setInitialResolved(true);
+      setDirCheckError(null);
       setValidatingDir(null);
       setPickerInitial(path);
       setDir(path);
       updateNewChat(key, { noDir: false, dir: path });
     },
-    [key],
+    [clearRetryTimer, key],
   );
+
+  // 断线时清理挂起的退避重试并重置计数与错误态，重连后自动重新校验初始目录。
+  useEffect(() => {
+    if (!connected) {
+      clearRetryTimer();
+      retryCountRef.current = 0;
+      setDirCheckError(null);
+    }
+  }, [connected, clearRetryTimer]);
 
   // 未打开目录弹窗时，静默向 Hub 校验草稿初始目录有效性；一旦已校验/已操作，关闭目录框不再用陈旧 initial 覆盖。
   useEffect(() => {
@@ -78,7 +114,8 @@ export function NewChat(props: {
       !connected ||
       !initial ||
       pickerOpen ||
-      dirRef.current !== null
+      dirRef.current !== null ||
+      dirCheckError !== null
     ) {
       setValidatingDir(null);
       return;
@@ -89,32 +126,76 @@ export function NewChat(props: {
     listDirs(initial)
       .then((next) => {
         if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
+        clearRetryTimer();
+        retryCountRef.current = 0;
         initialCheckedRef.current = true;
+        setDirCheckError(null);
         setValidatingDir(null);
         if (!next.selection_error) {
           commitDir(next.current);
         } else {
+          setInitialResolved(true);
           setPickerInitial(null);
           updateNewChat(key, { noDir: true, dir: null });
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (dirReqRef.current !== reqId || useMesh.getState().hubId !== expectedHub) return;
-        initialCheckedRef.current = true;
-        setValidatingDir(null);
-        setPickerInitial(null);
-        updateNewChat(key, { noDir: true, dir: null });
+        const parsed = toError(err);
+        // 仅明确路径不存在/无权/非法时落盘无项目；瞬时错误有限退避重试，耗尽后展示显式重试入口且不误建 cwd: null。
+        if (PERMANENT_PATH_ERRORS.has(parsed.code)) {
+          clearRetryTimer();
+          retryCountRef.current = 0;
+          initialCheckedRef.current = true;
+          setInitialResolved(true);
+          setDirCheckError(null);
+          setValidatingDir(null);
+          setPickerInitial(null);
+          updateNewChat(key, { noDir: true, dir: null });
+          return;
+        }
+        const delay = INITIAL_DIR_RETRY_DELAYS_MS[retryCountRef.current];
+        if (delay !== undefined) {
+          retryCountRef.current += 1;
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            if (
+              !initialCheckedRef.current &&
+              dirRef.current === null &&
+              useMesh.getState().hubId === expectedHub &&
+              useMesh.getState().connection.state === "connected"
+            ) {
+              setDirCheckNonce((n) => n + 1);
+            }
+          }, delay);
+        } else {
+          setValidatingDir(null);
+          setDirCheckError(parsed.detail || "项目目录校验失败，请重试或重新选择");
+        }
       });
     return () => {
+      clearRetryTimer();
       if (dirReqRef.current === reqId) dirReqRef.current += 1;
     };
-  }, [noDir, connected, hubId, initial, pickerOpen, commitDir, key]);
+  }, [
+    noDir,
+    connected,
+    hubId,
+    initial,
+    pickerOpen,
+    dirCheckError,
+    dirCheckNonce,
+    commitDir,
+    clearRetryTimer,
+    key,
+  ]);
 
   useEffect(
     () => () => {
+      clearRetryTimer();
       dirReqRef.current += 1;
     },
-    [],
+    [clearRetryTimer],
   );
 
   useModalBack(() => setPickerOpen(false), pickerOpen);
@@ -146,39 +227,35 @@ export function NewChat(props: {
   const resolved = resolveNewChatChoice(providers, modelPrefs, selected ?? null);
   const choice = resolved?.choice ?? null;
   const mode = permission ?? last.permission;
-  // 校验中或已确认有效目录时解除「无项目」态（避免 props.draft.noDir 陈旧帧误发无项目）；两者皆空时自动可发。
-  const effectiveNoDir = !validatingDir && !dir;
-  const activeDir = dir ?? validatingDir;
+  const awaitingInitialCheck = !noDir && !initialResolved && Boolean(initial) && dir === null;
+  // 校验中、待校验或已确认有效目录时均禁止视作「无项目」（避免 3s 静默重连期间误建 cwd: null）。
+  const effectiveNoDir = !validatingDir && !dir && !awaitingInitialCheck;
+  const activeDir = dir ?? validatingDir ?? (awaitingInitialCheck ? initial : null);
   const projectLabel = effectiveNoDir || !activeDir ? "未挂载项目" : baseName(activeDir);
 
   const handleSelectProvider = useCallback(
     (kind: ProviderKind) => {
       const target = availableProviders.find((entry) => entry.provider.kind === kind);
       if (!target) return;
+      const draftPrior = getNewChatProviderSelection(props.draft, kind);
       const saved = modelPrefs.by_provider[kind];
-      const prior =
-        selected && selected.provider === kind
-          ? selected
-          : saved
-            ? prefToSelection(saved)
-            : undefined;
+      const prior = draftPrior ?? (saved ? prefToSelection(saved) : undefined);
       const next = resolveProviderModel(target.provider, target.models, prior);
       if (!next.model) return;
       updateNewChat(key, { selected: { provider: kind, ...next.selection } });
     },
-    [availableProviders, modelPrefs, selected, key],
+    [availableProviders, modelPrefs, props.draft, key],
   );
 
   const handleQuickDir = useCallback(
     async (targetPath: string) => {
       if (!connected) return;
+      clearRetryTimer();
       const reqId = ++dirReqRef.current;
       const expectedHub = hubId;
-      initialCheckedRef.current = true;
-      // 校验期间先清空旧目录与无项目标记，锁住发送按钮避免误建在旧目录或「无项目」。
-      setDir(null);
-      updateNewChat(key, { noDir: false });
-      setPickerInitial(targetPath);
+      const prevDir = dirRef.current;
+      const fallbackInitial = prevDir ?? (initialResolved ? null : initial);
+      // 校验期间仅标记 validatingDir 锁住发送，不提前置位 initialCheckedRef 且不清空原已确认目录，失败取消可无损恢复。
       setValidatingDir(targetPath);
       try {
         const next = await listDirs(targetPath);
@@ -193,7 +270,7 @@ export function NewChat(props: {
         if (!next.selection_error) {
           commitDir(next.current);
         } else {
-          updateNewChat(key, { noDir: true, dir: null });
+          setPickerInitial(fallbackInitial);
           setPickerDir(null);
           setPickerOpen(true);
         }
@@ -201,30 +278,38 @@ export function NewChat(props: {
         if (dirReqRef.current !== reqId) return;
         const cur = useMesh.getState();
         if (cur.connection.state !== "connected" || cur.hubId !== expectedHub) return;
-        updateNewChat(key, { noDir: true, dir: null });
-        setPickerInitial(null);
+        setPickerInitial(fallbackInitial);
         setPickerDir(null);
         setPickerOpen(true);
       } finally {
         if (dirReqRef.current === reqId) setValidatingDir(null);
       }
     },
-    [connected, hubId, key, commitDir],
+    [connected, hubId, initial, initialResolved, commitDir, clearRetryTimer],
   );
+
+  const retryInitialCheck = useCallback(() => {
+    clearRetryTimer();
+    retryCountRef.current = 0;
+    setDirCheckError(null);
+    setDirCheckNonce((n) => n + 1);
+  }, [clearRetryTimer]);
 
   const subtitle = choice
     ? effectiveNoDir
       ? `自由对话 · ${VENDOR_NAME[choice.provider]}`
       : dir
         ? `将在「${baseName(dir)}」中使用 ${VENDOR_NAME[choice.provider]}`
-        : `正在校验项目目录…`
+        : dirCheckError
+          ? `无法校验「${baseName(activeDir ?? "")}」，请重试或重新选择`
+          : `正在校验项目目录…`
     : "请先在设置中配置可用 Agent";
 
   const composerNode = choice ? (
     <Composer
       start={{
         choice: { ...choice, id: key, permission: mode },
-        ready: effectiveNoDir || Boolean(dir),
+        ready: !validatingDir && (effectiveNoDir || Boolean(dir)),
         onChoose: (next) => updateNewChat(key, { selected: next }),
         onPermission: (next) => updateNewChat(key, { permission: next }),
         onSend: (draft) =>
@@ -345,8 +430,8 @@ export function NewChat(props: {
                 title={dir ?? "选择项目目录"}
                 aria-expanded={pickerOpen}
                 onClick={() => {
+                  clearRetryTimer();
                   dirReqRef.current += 1;
-                  initialCheckedRef.current = true;
                   setValidatingDir(null);
                   setPickerDir(dir);
                   setPickerOpen((v) => !v);
@@ -367,9 +452,11 @@ export function NewChat(props: {
                   <span className={styles.dirPath}>
                     {validatingDir
                       ? `正在校验 ${baseName(validatingDir)}…`
-                      : !effectiveNoDir && dir
-                        ? homePath(dir)
-                        : "不挂载工作区，自由发起对话"}
+                      : dirCheckError && awaitingInitialCheck
+                        ? dirCheckError
+                        : !effectiveNoDir && dir
+                          ? homePath(dir)
+                          : "不挂载工作区，自由发起对话"}
                   </span>
                 </span>
                 <span className={styles.dirAction}>
@@ -379,6 +466,16 @@ export function NewChat(props: {
               </button>
 
               <div className={styles.quickBar}>
+                {dirCheckError && awaitingInitialCheck && connected ? (
+                  <button
+                    type="button"
+                    disabled={!choice}
+                    className={styles.quickChip}
+                    onClick={retryInitialCheck}
+                  >
+                    重试校验
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   disabled={!choice}
@@ -387,11 +484,17 @@ export function NewChat(props: {
                   }
                   aria-pressed={effectiveNoDir}
                   onClick={() => {
+                    clearRetryTimer();
+                    retryCountRef.current = 0;
                     dirReqRef.current += 1;
                     initialCheckedRef.current = true;
+                    setInitialResolved(true);
+                    setDirCheckError(null);
                     setValidatingDir(null);
                     updateNewChat(key, { noDir: true, dir: null });
                     setDir(null);
+                    setPickerInitial(null);
+                    setPickerDir(null);
                     setPickerOpen(false);
                   }}
                 >

@@ -299,7 +299,7 @@
     min-width: 0;
     margin-left: 0;
     padding: 2px var(--space-1);
-    font-size: var(--fs-lg);
+    font-size: var(--fs-input-touch);
     font-weight: 600;
   }
 

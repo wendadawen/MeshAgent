@@ -1,6 +1,7 @@
 // 「扩展与 MCP」设置页：内置浏览器开关与外部 stdio MCP 增删改校验管理。
 
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useMountedRef } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { Button, Switch, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
@@ -21,6 +22,7 @@ import styles from "./Settings.module.css";
 
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const RESERVED_MCP_PREFIXES = ["mesh_team", "mesh_bg", "browser"] as const;
+const RELOAD_RETRY_DELAYS_MS = [1500, 4000] as const;
 
 export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   const { onDirtyChange } = props;
@@ -34,6 +36,7 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const browserMcpEnabled = useMesh((s) => s.browserMcpEnabled);
   const servers = useMesh((s) => s.externalMcps);
+  const mcpsSyncedRev = useMesh((s) => s.mcpsSyncedRev);
   const [editingName, setEditingName] = useState<string | null>(null);
   const [editingBase, setEditingBase] = useState<{
     name: string;
@@ -50,6 +53,17 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   const [formError, setFormError] = useState<string | null>(null);
   const [overwriteArmed, setOverwriteArmed] = useState<string | null>(null);
   const [expandedNames, setExpandedNames] = useState<string[]>([]);
+  const [awaitingReload, setAwaitingReload] = useState(false);
+  const [reloadFailed, setReloadFailed] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const awaitingReloadRef = useRef(awaitingReload);
+  awaitingReloadRef.current = awaitingReload;
+  const mountedRef = useMountedRef();
+  const reloadSeqRef = useRef(0);
+  const reloadBaselineRevRef = useRef(useMesh.getState().mcpsSyncedRev);
+  const reloadAttemptsRef = useRef(0);
+  const reloadTimerRef = useRef<number | null>(null);
+  const prevConnectedRef = useRef(connected);
   const actionLock = useHubActionLock<string>();
   const ime = useCompositionGuard();
   const { armed: delArmed, trigger: triggerDel, disarm: disarmDel } = useConfirmAction();
@@ -105,26 +119,70 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
     disarmDel();
   }, [hubId, connected, interactive, disarmDel]);
 
+  const clearReloadTimer = () => {
+    if (reloadTimerRef.current !== null) {
+      window.clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
+    }
+  };
+
+  const retryReload = () => {
+    clearReloadTimer();
+    reloadAttemptsRef.current = 0;
+    setReloadFailed(false);
+    setReloadNonce((n) => n + 1);
+  };
+
+  // 断线时记住 mcpsSyncedRev 基线并暂缓校验，避免连接清空 externalMcps 把正在编辑的配置踢回新增模式。
+  useEffect(() => {
+    if (prevConnectedRef.current && !connected) {
+      clearReloadTimer();
+      reloadBaselineRevRef.current = useMesh.getState().mcpsSyncedRev;
+      reloadAttemptsRef.current = 0;
+      setReloadFailed(false);
+      setAwaitingReload(true);
+    }
+    prevConnectedRef.current = connected;
+  }, [connected]);
+
+  // 并发 refreshHub 抢先完成同步推进 mcpsSyncedRev 时，立即释放 awaitingReload 防止永久卡死。
+  useEffect(() => {
+    if (connected && awaitingReload && mcpsSyncedRev > reloadBaselineRevRef.current) {
+      clearReloadTimer();
+      reloadAttemptsRef.current = 0;
+      setReloadFailed(false);
+      setAwaitingReload(false);
+    }
+  }, [connected, awaitingReload, mcpsSyncedRev]);
+
   // 目标 MCP 被删除或外部移除后，自动清除残留的“确认覆盖”与重名错误提示。
   useEffect(() => {
+    if (!connected || awaitingReload) return;
     if (overwriteArmed && !servers.some((s) => s.name === overwriteArmed)) {
       setOverwriteArmed(null);
       setFormError(null);
     }
-  }, [overwriteArmed, servers]);
+  }, [overwriteArmed, servers, connected, awaitingReload]);
 
   // 正在编辑的 MCP 被外部删除时退出编辑态，避免改名保存误向已删旧名发删除请求。
   useEffect(() => {
-    if (!editingName || saving || revoked) return;
+    if (!editingName || saving || revoked || !connected || awaitingReload) return;
     if (!servers.some((s) => s.name === editingName)) {
       setEditingName(null);
       setEditingBase(null);
       setOverwriteArmed(null);
       setFormError(`原配置「${editingName}」已被移除，已切换为新增模式`);
     }
-  }, [editingName, servers, saving, revoked]);
+  }, [editingName, servers, saving, revoked, connected, awaitingReload]);
 
   useEffect(() => {
+    reloadSeqRef.current += 1;
+    clearReloadTimer();
+    reloadBaselineRevRef.current = useMesh.getState().mcpsSyncedRev;
+    reloadAttemptsRef.current = 0;
+    prevConnectedRef.current = useMesh.getState().connection.state === "connected";
+    setAwaitingReload(false);
+    setReloadFailed(false);
     setEditingName(null);
     setEditingBase(null);
     setName("");
@@ -137,10 +195,45 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   }, [hubId]);
 
   useEffect(() => {
-    if (connected) {
-      void loadExternalMcps();
+    if (!connected) {
+      clearReloadTimer();
+      return;
     }
-  }, [hubId, connected]);
+    const seq = (reloadSeqRef.current += 1);
+    const isStale = () =>
+      !mountedRef.current ||
+      reloadSeqRef.current !== seq ||
+      useMesh.getState().hubId !== hubId ||
+      useMesh.getState().connection.state !== "connected";
+    const attemptLoad = () => {
+      void Promise.resolve(loadExternalMcps())
+        .catch(() => false)
+        .then((loaded) => {
+          if (isStale()) return;
+          if (loaded || useMesh.getState().mcpsSyncedRev > reloadBaselineRevRef.current) {
+            clearReloadTimer();
+            reloadAttemptsRef.current = 0;
+            setReloadFailed(false);
+            setAwaitingReload(false);
+            return;
+          }
+          // 仍处于 awaitingReload 时按有界退避重试；耗尽后展示显式错误与手动重试入口。
+          if (!awaitingReloadRef.current) return;
+          const delay = RELOAD_RETRY_DELAYS_MS[reloadAttemptsRef.current];
+          if (delay !== undefined) {
+            reloadAttemptsRef.current += 1;
+            reloadTimerRef.current = window.setTimeout(() => {
+              reloadTimerRef.current = null;
+              if (!isStale() && awaitingReloadRef.current) attemptLoad();
+            }, delay);
+          } else {
+            setReloadFailed(true);
+          }
+        });
+    };
+    attemptLoad();
+    return clearReloadTimer;
+  }, [hubId, connected, reloadNonce, mountedRef]);
 
   // 宽限期到期仍处于 reconnecting 或有未保存草稿（非撤销断线）时保留表单以免销毁编辑内容。
   if (!interactive && (revoked || (!reconnecting && !dirty))) {
@@ -218,6 +311,10 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
       setFormError(parsedEnv.error);
       return;
     }
+    if (awaitingReload && editingName && cleanName !== editingName) {
+      setFormError("外部 MCP 清单尚未同步完成，请等待或点击「重试同步」后再改名保存");
+      return;
+    }
     const willOverwriteOther =
       servers.some((s) => s.name === cleanName) && editingName !== cleanName;
     if (willOverwriteOther && overwriteArmed !== cleanName) {
@@ -269,6 +366,18 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
       {!connected ? (
         <Card>
           <EmptyRow>连接已断开，重连后可继续保存或修改</EmptyRow>
+        </Card>
+      ) : reloadFailed && awaitingReload ? (
+        <Card>
+          <div className={styles.row}>
+            <span className={mcpStyles.mcpErr} role="alert">
+              外部 MCP 清单同步失败，暂缓校验编辑状态
+            </span>
+            <span className={styles.spacer} />
+            <Button size="xs" onClick={retryReload}>
+              重试同步
+            </Button>
+          </div>
         </Card>
       ) : null}
       <Group title="内置能力" />
@@ -387,6 +496,10 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
             className={mcpStyles.mcpEnv}
             rows={2}
             disabled={formLocked}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
             placeholder="每行一条 KEY=VALUE"
             value={envText}
             onChange={(e) => {

@@ -401,7 +401,7 @@ it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与�
   first.resolve({ type: "ok" });
 });
 
-it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时弹出中文提示", async () => {
+it("图片附件上限对齐后端为 16 张且受 16 MB Base64 总大小保护，超限时弹出中文提示", async () => {
   vi.spyOn(ComposerParts, "readImage").mockImplementation(async (f, mime) => ({
     name: f.name,
     mime_type: mime || "image/png",
@@ -411,25 +411,26 @@ it("图片附件上限放宽至 20 张且受 20 MB 总大小保护，超限时�
   render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
 
-  const smallFiles = Array.from({ length: 21 }, (_, i) => imageFile(`img-${i}.png`));
+  const smallFiles = Array.from({ length: 17 }, (_, i) => imageFile(`img-${i}.png`));
   fireEvent.paste(input, { clipboardData: { files: smallFiles } });
-  await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(20));
-  expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 20 张图片"))).toBe(true);
+  await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(16));
+  expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 16 张图片"))).toBe(true);
 
   act(() => useMesh.setState({ drafts: {}, toasts: [] }));
-  const largeFiles = [0, 1, 2].map((i) => imageFile(`big-${i}.png`, 8 * 1024 * 1024));
+  // 5 MB raw 对应约 6.67 MiB Base64：2 张合计 13.33 MiB 通过，第 3 张 20 MiB 触发 16 MiB Base64 上限。
+  const largeFiles = [0, 1, 2].map((i) => imageFile(`big-${i}.png`, 5 * 1024 * 1024));
   fireEvent.paste(input, { clipboardData: { files: largeFiles } });
   await waitFor(() => expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(2));
-  expect(useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB"))).toBe(
-    true,
-  );
+  expect(
+    useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 16 MB（编码后）")),
+  ).toBe(true);
 });
 
 const until = async (ready: () => boolean) => {
   for (let i = 0; i < 20 && !ready(); i += 1) await Promise.resolve();
 };
 
-it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数与 20 MB", async () => {
+it("并行粘贴按会话串行合并，后一批基于最新草稿校验 16 张与 16 MB Base64", async () => {
   const pending: Array<() => void> = [];
   vi.spyOn(ComposerParts, "readImage").mockImplementation(
     (file, mime) =>
@@ -446,33 +447,33 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
   useMesh.setState({ toasts: [] });
   const view = render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
-  const drain = async (expectedTotal: number) => {
+  const drain = async (expectedTotal: number, maxConcurrency = 2) => {
     for (let done = 0; done < expectedTotal;) {
       await until(() => pending.length > 0);
-      expect(pending.length).toBeLessThanOrEqual(2);
+      expect(pending.length).toBeLessThanOrEqual(maxConcurrency);
       const batch = pending.splice(0);
       done += batch.length;
       batch.forEach((finish) => finish());
     }
   };
   fireEvent.paste(input, {
-    clipboardData: { files: Array.from({ length: 18 }, (_, i) => imageFile(`a-${i}.png`, 32)) },
+    clipboardData: { files: Array.from({ length: 14 }, (_, i) => imageFile(`a-${i}.png`, 32)) },
   });
   fireEvent.paste(input, {
     clipboardData: { files: Array.from({ length: 5 }, (_, i) => imageFile(`b-${i}.png`, 32)) },
   });
-  // 单批内部并发解码上限为 2，且第二批排队等待第一批落盘后才校验剩余张数。
+  // 单批小图并发解码上限为 2，且第二批排队等待第一批落盘后才校验剩余张数。
   expect(pending).toHaveLength(2);
-  await drain(18);
+  await drain(14, 2);
   await until(() => pending.length === 2);
   expect(pending).toHaveLength(2);
-  await drain(2);
-  await until(() => (useMesh.getState().drafts[session.id]?.images.length ?? 0) === 20);
-  expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(20);
-  expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 20 张图片"))).toBe(true);
+  await drain(2, 2);
+  await until(() => (useMesh.getState().drafts[session.id]?.images.length ?? 0) === 16);
+  expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(16);
+  expect(useMesh.getState().toasts.some((t) => t.text.includes("一次最多 16 张图片"))).toBe(true);
 
-  const mb6 = 6 * 1024 * 1024;
-  const big = "A".repeat((mb6 * 4) / 3);
+  const mb5 = 5 * 1024 * 1024;
+  const big = "A".repeat(Math.ceil(mb5 / 3) * 4);
   pending.length = 0;
   vi.spyOn(ComposerParts, "readImage").mockImplementation(
     (file) =>
@@ -484,22 +485,21 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验张数�
   );
   act(() => useMesh.setState({ drafts: {}, toasts: [] }));
   fireEvent.paste(input, {
-    clipboardData: { files: [0, 1, 2].map((i) => imageFile(`big-${i}.png`, mb6)) },
+    clipboardData: { files: [0, 1, 2].map((i) => imageFile(`big-${i}.png`, mb5)) },
   });
-  fireEvent.paste(input, { clipboardData: { files: [imageFile("overflow.png", mb6)] } });
-  await until(() => pending.length === 2);
-  expect(pending).toHaveLength(2);
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("overflow.png", mb5)] } });
+  // 大图（>350 KB）降为并发 1 串行解码；big-2（累计 20 MiB Base64 > 16 MiB）在预检阶段即拦截，仅前 2 张进入 readImage。
+  await until(() => pending.length === 1);
+  expect(pending).toHaveLength(1);
   view.unmount();
 
-  await drain(3);
-  await until(() =>
-    useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB")),
-  );
+  await drain(2, 1);
+  await until(() => (useMesh.getState().drafts[session.id]?.images.length ?? 0) === 2);
   expect(pending).toHaveLength(0);
-  expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(3);
-  expect(useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 20 MB"))).toBe(
-    true,
-  );
+  expect(useMesh.getState().drafts[session.id]?.images).toHaveLength(2);
+  expect(
+    useMesh.getState().toasts.some((t) => t.text.includes("图片总大小不能超过 16 MB（编码后）")),
+  ).toBe(true);
 });
 
 it("连续同行打字不反复写全局草稿也不先缩成 0px 强制回流，Enter 发送仍立刻清空", () => {

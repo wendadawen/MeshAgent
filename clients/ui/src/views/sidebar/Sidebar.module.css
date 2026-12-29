@@ -281,6 +281,6 @@
 
 @media (max-width: 959px), (pointer: coarse) {
   .search input {
-    font-size: var(--fs-body);
+    font-size: var(--fs-input-touch);
   }
 }

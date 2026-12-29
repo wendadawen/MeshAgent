@@ -123,6 +123,22 @@
   fill: var(--color-qr-fg);
 }
 
+.qrFallback {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 132px;
+  height: 132px;
+  padding: var(--space-3);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sub);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  color: var(--color-text-3);
+  text-align: center;
+}
+
 @media (max-width: 959px) {
   .hstat {
     flex-wrap: wrap;

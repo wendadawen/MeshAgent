@@ -153,8 +153,8 @@
 @media (max-width: 959px) {
   .mpop {
     width: 100%;
-    min-height: 46dvh;
-    max-height: 76dvh;
+    min-height: min(46%, calc(var(--ovl-h, 100dvh) - var(--space-4)));
+    max-height: min(76%, calc(var(--ovl-h, 100dvh) - var(--space-4)));
   }
 
   .mpanel {

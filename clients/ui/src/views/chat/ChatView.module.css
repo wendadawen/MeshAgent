@@ -162,26 +162,33 @@
   margin: 0 auto;
 }
 
-/* 停靠决策区与排队托盘优先收缩并内部滚动，确保输入舱按钮行始终完整留在视口内。 */
-.dockIn > [data-decision-dock] {
-  flex: 0 1 auto;
-  min-height: 0;
-}
-
-.dockIn > [data-decision-dock] > :last-child {
+/* 短视口滚动容器与回底胶囊分离，保证 .jump 始终浮在滚动区上方不被裁切。 */
+.dockScroll {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
 }
 
-.dockIn > [data-decision-dock-collapsed],
-.dockIn > [data-empty] {
+/* 停靠决策区与排队托盘优先收缩并内部滚动，确保输入舱按钮行始终完整留在视口内。 */
+.dockScroll > [data-decision-dock] {
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.dockScroll > [data-decision-dock] > :last-child {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dockScroll > [data-decision-dock-collapsed],
+.dockScroll > [data-empty] {
   flex: none;
 }
 
-.dockIn
-  > :not(.jump):not([data-decision-dock]):not([data-decision-dock-collapsed]):not([data-empty]) {
+.dockScroll > :not([data-decision-dock]):not([data-decision-dock-collapsed]):not([data-empty]) {
   flex: 0 1 auto;
   min-height: 0;
 }
@@ -247,14 +254,14 @@
 }
 
 @media (max-height: 620px) {
-  .dockIn > [data-decision-dock] {
+  .dockScroll > [data-decision-dock] {
     max-height: 48dvh;
     overflow-y: auto;
     overscroll-behavior-y: contain;
   }
 }
 
-/* 软键盘或短视口保护：为消息流与回底胶囊保留顶栏下方净空，顶部留白防止输入舱外描边被滚动容器裁切。 */
+/* 软键盘或短视口保护：滚动由内层 .dockScroll 承担，确保回底胶囊与输入舱外描边均不被裁切。 */
 @media (max-height: 560px) {
   .dock {
     max-height: calc(100% - 48px);
@@ -262,18 +269,19 @@
     padding-bottom: var(--space-2);
   }
 
-  .dock:not(:has(.jump)):not(:has([data-file-mention="true"])) {
+  .dockScroll:not(:has([data-file-mention="true"])) {
+    padding-top: var(--space-1);
     overflow-y: auto;
     overscroll-behavior-y: contain;
   }
 
-  .dockIn > [data-decision-dock] {
+  .dockScroll > [data-decision-dock] {
     max-height: 45dvh;
     overflow-y: auto;
     overscroll-behavior-y: contain;
   }
 
-  .dockIn > [data-empty] textarea {
+  .dockScroll > [data-empty] textarea {
     max-height: min(calc(var(--lh-input) * 3 + 14px), 20dvh);
   }
 
@@ -283,23 +291,27 @@
   }
 }
 
-/* 横屏软键盘超短视口：允许整个 dock 内部滚动，拒绝将排队托盘或审批卡压扁至不可操作高度。 */
+/* 横屏软键盘超短视口：由内层 .dockScroll 承担滚动（底部安全区已由 AppShell 统一留白，避免双重叠加），@ 提及打开时放开裁剪。 */
 @media (max-height: 360px) {
   .dock {
+    padding-top: var(--space-2);
+    padding-bottom: var(--space-2);
+  }
+
+  .dockScroll:not(:has([data-file-mention="true"])) {
     overflow-y: auto;
     overscroll-behavior-y: contain;
-    padding-top: var(--space-2);
-    padding-bottom: max(var(--space-2), env(safe-area-inset-bottom, 0px));
   }
 
-  .dockIn {
-    flex: 0 0 auto;
-    min-height: auto;
+  .dock:has([data-file-mention="true"]) .dockScroll > [data-decision-dock] {
+    max-height: 40dvh;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
-  .dockIn > [data-decision-dock],
-  .dockIn > [data-queue-tray],
-  .dockIn > :not(.jump) {
+  .dockScroll > [data-decision-dock],
+  .dockScroll > [data-queue-tray],
+  .dockScroll > * {
     flex: 0 0 auto;
     min-height: auto;
     max-height: none;

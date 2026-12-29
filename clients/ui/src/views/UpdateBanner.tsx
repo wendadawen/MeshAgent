@@ -198,14 +198,30 @@ export function UpdateBanner() {
           {confirming ? (
             <>
               <span className={styles.confirmNote}>{confirmNote}</span>
-              <Button
-                size="xs"
-                variant="primary"
-                disabled={installing || checking}
-                onClick={confirmInstall}
-              >
-                {installing ? "准备中…" : "确认重启更新"}
-              </Button>
+              {canDeferUntilIdle ? (
+                <>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={installing || checking}
+                    onClick={deferInstall}
+                  >
+                    {installing ? "准备中…" : "空闲后自动更新"}
+                  </Button>
+                  <Button size="xs" disabled={installing || checking} onClick={confirmInstall}>
+                    强制重启
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={installing || checking}
+                  onClick={confirmInstall}
+                >
+                  {installing ? "准备中…" : "确认重启更新"}
+                </Button>
+              )}
               <Button size="xs" disabled={installing || checking} onClick={cancelConfirm}>
                 取消
               </Button>

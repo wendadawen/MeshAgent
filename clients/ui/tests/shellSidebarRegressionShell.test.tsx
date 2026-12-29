@@ -171,19 +171,44 @@ describe("AppShell 快捷键守卫、焦点管理、窄屏防死锁与旋屏恢�
     }
   });
 
-  it("放行 Windows AltGr+E、设置页禁最大化、忽略 repeat、Mod+, 打开设置，且切 Hub 关闭 QuickSwitcher", () => {
+  it("放行 Windows AltGr+E 与 € 字符输入，正常响应 Ctrl+Alt+E 最大化，设置页禁最大化、忽略 repeat、Mod+, 打开设置，且切 Hub 关闭 QuickSwitcher", () => {
     vi.spyOn(connectionMod, "capabilities").mockReturnValue(testCaps({ platform: "windows" }));
     render(<AppShell />);
 
-    const ev = new KeyboardEvent("keydown", {
+    const altGrEv = new KeyboardEvent("keydown", {
+      key: "€",
+      code: "KeyE",
+      ctrlKey: true,
+      altKey: true,
+      modifierAltGraph: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(altGrEv);
+    expect(altGrEv.defaultPrevented).toBe(false);
+    expect(usePrefs.getState().panelMaximized).toBe(false);
+
+    const euroEv = new KeyboardEvent("keydown", {
+      key: "€",
+      code: "KeyE",
+      ctrlKey: true,
+      altKey: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(euroEv);
+    expect(euroEv.defaultPrevented).toBe(false);
+    expect(usePrefs.getState().panelMaximized).toBe(false);
+
+    const winMaxEv = new KeyboardEvent("keydown", {
       key: "e",
       code: "KeyE",
       ctrlKey: true,
       altKey: true,
       cancelable: true,
     });
-    window.dispatchEvent(ev);
-    expect(ev.defaultPrevented).toBe(false);
+    window.dispatchEvent(winMaxEv);
+    expect(winMaxEv.defaultPrevented).toBe(true);
+    expect(usePrefs.getState().panelMaximized).toBe(true);
+    fireEvent.keyDown(window, { key: "e", code: "KeyE", ctrlKey: true, altKey: true });
     expect(usePrefs.getState().panelMaximized).toBe(false);
 
     fireEvent.keyDown(window, { key: "b", ctrlKey: true, repeat: true });
@@ -411,6 +436,8 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         status: "error",
         current: "0.8.46",
         message: "socket closed",
+        version: "0.9.0",
+        protocolVersion: null,
       }),
     );
     expect(useUpdater.getState().actionPhase).toBe("download");
@@ -423,6 +450,8 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         status: "error",
         current: "0.8.46",
         message: "write denied",
+        version: "0.9.0",
+        protocolVersion: null,
       }),
     );
     expect(useUpdater.getState().actionPhase).toBe("install");

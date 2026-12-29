@@ -79,8 +79,8 @@
   display: block;
   width: 100%;
   height: var(--ta-h, auto);
-  min-height: max(calc(var(--lh-input) + 6px), var(--input-min));
-  max-height: max(calc(var(--lh-input) * 8 + 9px), var(--input-min));
+  min-height: max(calc(var(--lh-input) + 6px), min(var(--input-min), 50dvh));
+  max-height: min(max(calc(var(--lh-input) * 8 + 9px), var(--input-min)), 50dvh);
   padding: 3px 16px 4px;
   scroll-padding-top: 4px;
   overflow-y: auto;
@@ -93,7 +93,7 @@
 }
 
 .box[data-empty="true"] .grow > textarea {
-  min-height: max(calc(var(--lh-input) + 4px), var(--input-min));
+  min-height: max(calc(var(--lh-input) + 4px), min(var(--input-min), 50dvh));
   padding-top: 2px;
 }
 

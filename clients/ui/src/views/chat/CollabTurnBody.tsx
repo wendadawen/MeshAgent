@@ -1,6 +1,7 @@
 // 协作轮次只读回放正文：从 Collaboration.tsx 拆出以保持单文件精简并隔离重渲染。
 
 import { memo, useCallback } from "react";
+import { ImageAttachments } from "../../components/controls";
 import { Markdown } from "../../components/Markdown";
 import { ToolCard } from "../../components/ToolCard";
 import { errorLine } from "../../state/errors";
@@ -8,7 +9,7 @@ import { toolDuration } from "../../lib/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part } from "../../state/types";
-import { writeClipboard } from "../../state/ui";
+import { openLightbox, writeClipboard } from "../../state/ui";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
@@ -19,7 +20,16 @@ export const ReadOnlyEntry = memo(function ReadOnlyEntry({
   parentId: string;
   entry: Entry;
 }) {
-  if (entry.kind === "user") return <div className={styles.prompt}>{entry.text}</div>;
+  if (entry.kind === "user") {
+    return (
+      <div className={styles.prompt}>
+        {entry.images.length > 0 ? (
+          <ImageAttachments images={entry.images} onOpen={openLightbox} />
+        ) : null}
+        {entry.text}
+      </div>
+    );
+  }
   if (entry.kind === "error") return <div className={styles.error}>{errorLine(entry.error)}</div>;
   if (entry.kind === "note") return <div className={styles.note}>{entry.text}</div>;
   return (
@@ -40,7 +50,16 @@ const ReadOnlyPart = memo(function ReadOnlyPart({
   part: Part;
 }) {
   const openLink = useCallback((url: string) => handleMarkdownLink(parentId, url), [parentId]);
-  if (part.kind === "steer") return <div className={styles.prompt}>补充：{part.text}</div>;
+  if (part.kind === "steer") {
+    return (
+      <div className={styles.prompt}>
+        {part.images.length > 0 ? (
+          <ImageAttachments images={part.images} onOpen={openLightbox} />
+        ) : null}
+        {part.text ? `补充：${part.text}` : "补充图片"}
+      </div>
+    );
+  }
   if (part.kind === "think") {
     return (
       <details
@@ -66,7 +85,13 @@ const ReadOnlyPart = memo(function ReadOnlyPart({
         input={part.input}
         output={part.output}
         ok={part.ok}
-        duration={part.durationMs === null ? null : toolDuration(part.durationMs)}
+        duration={
+          typeof part.durationMs === "number" &&
+          Number.isFinite(part.durationMs) &&
+          part.durationMs >= 0
+            ? toolDuration(part.durationMs)
+            : null
+        }
         onCopy={writeClipboard}
       />
     );

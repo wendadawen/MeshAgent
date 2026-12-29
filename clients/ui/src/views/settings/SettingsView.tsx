@@ -10,6 +10,7 @@ import { useHubStatus } from "../../state/selectors";
 import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import { useUpdater } from "../../state/updater";
+import { useModalBack } from "../hooks";
 import { AboutPage } from "./AboutPage";
 import { AgentDetail, AgentsPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
@@ -75,6 +76,8 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
     }
     action();
   }, []);
+
+  useModalBack(() => setPendingNav(null), pendingNav !== null);
 
   useEffect(() => {
     setAgent(null);

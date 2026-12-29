@@ -20,7 +20,7 @@ import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
 import { PinnedList } from "./PinnedList";
-import { SessionGroupCard, type SessionGroup } from "./SessionGroupCard";
+import { buildGroupShownAndOffsets, SessionGroupCard, type SessionGroup } from "./SessionGroupCard";
 import { SessionRow, sessionRowHeight } from "./SessionRow";
 import { collectShiftGuardEntries, createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
@@ -30,6 +30,8 @@ import {
   useSessionContentSearch,
 } from "./useSessionContentSearch";
 import styles from "./SessionList.module.css";
+
+const CONTENT_SEARCH_LIMIT = 16;
 
 function projectNameOf(s: Session): string {
   return s.cwd ? baseName(s.cwd) : "无项目";
@@ -292,7 +294,7 @@ export function SessionList(props: {
     const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
     return (
       note ??
-      (!s.archived && s.status === "waiting_approval" && s.pending_summary
+      (!s.archived && s.pending_summary
         ? s.pending_summary
         : waitingCollab
           ? (waitingCollabNotes.get(s.id) ?? "协作等待审批或回答")
@@ -377,21 +379,67 @@ export function SessionList(props: {
     const target = root
       ? root.querySelector<HTMLElement>(selector)
       : document.querySelector<HTMLElement>(selector);
-    if (!target) return;
+    if (target) {
+      lastScrolledActiveRef.current = effectiveActiveId;
+      target.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    if (!root) return;
+    const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
+    if (!ownerGroup || closed[ownerGroup.key]) return;
+    const escKey =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(ownerGroup.key)
+        : ownerGroup.key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const rowsEl = root.querySelector<HTMLElement>(
+      `[data-group-key="${escKey}"] [data-group-rows]`,
+    );
+    if (!rowsEl) return;
+    const { shown, rowOffsets } = buildGroupShownAndOffsets(
+      ownerGroup,
+      Boolean(expanded[ownerGroup.key]),
+      props.narrow,
+      effectiveActiveId,
+      waitingCollabParents,
+      busyCollabParents,
+    );
+    const idx = shown.findIndex((s) => s.id === effectiveActiveId);
+    if (idx < 0) return;
+    const padTop = Number.parseFloat(window.getComputedStyle(rowsEl).paddingTop) || 0;
+    const baseTop =
+      rowsEl.getBoundingClientRect().top -
+      root.getBoundingClientRect().top +
+      root.scrollTop +
+      padTop;
+    const rowTop = rowOffsets[idx] ?? 0;
+    const rowBottom = rowOffsets[idx + 1] ?? rowTop;
+    root.scrollTop = Math.max(0, baseTop + (rowTop + rowBottom) / 2 - root.clientHeight / 2);
     lastScrolledActiveRef.current = effectiveActiveId;
-    target.scrollIntoView?.({ block: "nearest" });
-  }, [effectiveActiveId, q, closed, groups, pins, scrollRef, markUserLayoutChange]);
+  }, [
+    effectiveActiveId,
+    q,
+    closed,
+    expanded,
+    groups,
+    pins,
+    props.narrow,
+    waitingCollabParents,
+    busyCollabParents,
+    scrollRef,
+    markUserLayoutChange,
+  ]);
   const hits = useMemo(() => (q ? searchMainSessions(sessions, q) : []), [q, sessions]);
   const {
     hits: ftsHits,
     loading: ftsLoading,
-    resultQuery,
-  } = useSessionContentSearch(props.query, Boolean(q), true, 16);
+    settledQuery,
+    truncated: ftsTruncated,
+  } = useSessionContentSearch(props.query, Boolean(q), true, CONTENT_SEARCH_LIMIT);
   const contentHits = useMemo(() => {
-    if (!q || resultQuery !== trimmedQuery || ftsHits.length === 0) return [];
+    if (!q || settledQuery !== trimmedQuery || ftsHits.length === 0) return [];
     const seen = new Set(hits.map((h) => h.session.id));
     return mergeContentSearchHits(sessions, ftsHits, seen);
-  }, [q, trimmedQuery, resultQuery, ftsHits, hits, sessions]);
+  }, [q, trimmedQuery, settledQuery, ftsHits, hits, sessions]);
 
   if (q) {
     const empty = hits.length === 0 && contentHits.length === 0 && !ftsLoading;
@@ -418,6 +466,11 @@ export function SessionList(props: {
             {contentHits.length > 0 ? (
               <div className={styles.cardGroup}>
                 {contentHits.map((h) => row(h.session, h.note, true, projectNameOf(h.session)))}
+              </div>
+            ) : null}
+            {ftsTruncated ? (
+              <div className={styles.sec}>
+                仅显示前 {CONTENT_SEARCH_LIMIT} 条对话命中，请输入更精确的关键词
               </div>
             ) : null}
           </>

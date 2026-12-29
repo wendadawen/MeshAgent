@@ -38,6 +38,34 @@ const Workspace = lazy(() =>
 );
 
 const MAIN_SAFE_MIN_WIDTH = 300;
+const IMAGE_DATA_URL_RE = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;[^,;]+)*;base64,([\s\S]+)$/i;
+const IMAGE_MIME_EXTENSIONS: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "image/avif": "avif",
+  "image/bmp": "bmp",
+  "image/svg+xml": "svg",
+  "image/x-icon": "ico",
+  "image/vnd.microsoft.icon": "ico",
+  "image/tiff": "tiff",
+};
+
+/** 解析 base64 图片 data URL（支持可选 MIME 参数）并按显式映射表给出安全扩展名。 */
+export function parseImageDataUrl(
+  src: string,
+): { mimeType: string; ext: string; base64: string } | null {
+  const match = IMAGE_DATA_URL_RE.exec(src);
+  const rawMime = match?.[1];
+  const base64 = match?.[2]?.trim();
+  if (!rawMime || !base64) return null;
+  const mimeType = rawMime.toLowerCase();
+  const ext = IMAGE_MIME_EXTENSIONS[mimeType] ?? "bin";
+  return { mimeType, ext, base64 };
+}
+
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]):not([tabindex="-1"]), a[href], input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -91,6 +119,7 @@ export function AppShell() {
     Boolean(s.activeId && sessionById(s.sessions, s.activeId)),
   );
   const mode = useMesh((s) => s.mode);
+  const settingsPage = useMesh((s) => s.settingsPage);
   const view = useMesh((s) => s.narrowView);
   const dialog = useMesh((s) => s.dialog);
   const panelOpen = useMesh((s) => (s.activeId ? (s.panels[s.activeId]?.open ?? false) : false));
@@ -375,6 +404,13 @@ export function AppShell() {
 
   const closeQuickSwitcher = useCallback(() => setQuickOpen(false), []);
   const closeQuickFileOpen = useCallback(() => setQuickFileOpen(false), []);
+  const prevLightboxRef = useRef<string | null>(null);
+  const lightboxSeqRef = useRef(0);
+  if (prevLightboxRef.current !== lightbox) {
+    prevLightboxRef.current = lightbox;
+    if (lightbox) lightboxSeqRef.current += 1;
+  }
+  const lightboxDownload = lightbox ? parseImageDataUrl(lightbox) : null;
   return (
     <div
       ref={appRef}
@@ -396,7 +432,9 @@ export function AppShell() {
       <div className={styles.stage}>
         <aside ref={sideRef} tabIndex={-1} className={styles.side} inert={!sideShown}>
           <div className={styles.sideIn}>
-            <Sidebar narrow={narrow} active={sideShown} onCollapse={handleCollapse} />
+            <ErrorBoundary key={`side:${hubId ?? "none"}`}>
+              <Sidebar narrow={narrow} active={sideShown} onCollapse={handleCollapse} />
+            </ErrorBoundary>
           </div>
         </aside>
         <div
@@ -415,6 +453,7 @@ export function AppShell() {
           <div key={mode} className={styles.stageEnter}>
             {mode === "settings" ? (
               <ErrorBoundary
+                key={`settings:${hubId ?? "none"}:${settingsPage ?? "none"}`}
                 onReset={() =>
                   useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
                 }
@@ -459,6 +498,7 @@ export function AppShell() {
         >
           <div className={styles.panelIn}>
             <ErrorBoundary
+              key={`ws:${hubId ?? "none"}:${activeId ?? "none"}`}
               onReset={() => {
                 setNarrowView("chat");
                 useMesh.setState((s) => {
@@ -480,39 +520,51 @@ export function AppShell() {
           </div>
         </aside>
       </div>
-      <QuickSwitcher open={quickOpen} onClose={closeQuickSwitcher} />
-      <QuickFileOpen
-        open={quickFileOpen}
-        sessionId={activeId}
-        hubId={hubId}
-        onClose={closeQuickFileOpen}
-      />
-      <ErrorBoundary onReset={closeDialog}>
+      <ErrorBoundary
+        key={`quick-switch:${hubId ?? "none"}:${quickOpen ? "1" : "0"}`}
+        onReset={closeQuickSwitcher}
+      >
+        <QuickSwitcher open={quickOpen} onClose={closeQuickSwitcher} />
+      </ErrorBoundary>
+      <ErrorBoundary
+        key={`quick-file:${hubId ?? "none"}:${activeId ?? "none"}:${quickFileOpen ? "1" : "0"}`}
+        onReset={closeQuickFileOpen}
+      >
+        <QuickFileOpen
+          open={quickFileOpen}
+          sessionId={activeId}
+          hubId={hubId}
+          onClose={closeQuickFileOpen}
+        />
+      </ErrorBoundary>
+      <ErrorBoundary
+        key={`dialog:${dialog ? `${dialog.kind}:${Boolean(dialog.scan)}` : "none"}`}
+        onReset={closeDialog}
+      >
         <Dialogs />
       </ErrorBoundary>
       <StoreToasts />
       {lightbox ? (
-        <Lightbox
-          src={lightbox}
-          onClose={() => openLightbox(null)}
-          onDownload={
-            lightbox.startsWith("data:image/")
-              ? () => {
-                  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(lightbox);
-                  if (!match?.[1] || !match[2]) return;
-                  const mimeType = match[1];
-                  const ext =
-                    mimeType.split("/")[1]?.replace("jpeg", "jpg").replace("svg+xml", "svg") ||
-                    "png";
-                  void downloadFile({
-                    fileName: `image-${Date.now()}.${ext}`,
-                    mimeType,
-                    base64: match[2],
-                  });
-                }
-              : undefined
-          }
-        />
+        <ErrorBoundary
+          key={`lightbox:${lightboxSeqRef.current}`}
+          onReset={() => openLightbox(null)}
+        >
+          <Lightbox
+            src={lightbox}
+            onClose={() => openLightbox(null)}
+            onDownload={
+              lightboxDownload
+                ? () => {
+                    void downloadFile({
+                      fileName: `image-${Date.now()}.${lightboxDownload.ext}`,
+                      mimeType: lightboxDownload.mimeType,
+                      base64: lightboxDownload.base64,
+                    });
+                  }
+                : undefined
+            }
+          />
+        </ErrorBoundary>
       ) : null}
     </div>
   );

@@ -305,7 +305,7 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
 
   it("McpPage 保存期间锁定表单与编辑按钮，切 Hub 复位删除二次确认", async () => {
     const saveGate = deferred<boolean>();
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(undefined);
+    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
     vi.spyOn(hubActions, "saveExternalMcp").mockImplementation(() => saveGate.promise);
 
     useMesh.setState({

@@ -9,15 +9,17 @@ const OVERSCAN_ROWS = 12;
 export function SidebarVirtualList<T>(props: {
   items: readonly T[];
   rowHeight: number;
+  offsets?: readonly number[];
   scrollRef: RefObject<HTMLDivElement | null>;
   renderItem: (item: T) => ReactNode;
 }) {
-  const { items, rowHeight, scrollRef, renderItem } = props;
+  const { items, rowHeight, offsets, scrollRef, renderItem } = props;
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
     useVirtualWindow({
       count: items.length,
       rowHeight,
+      offsets,
       threshold: VIRTUAL_THRESHOLD,
       overscan: OVERSCAN_ROWS,
       resolveScroller: () => scrollRef.current,

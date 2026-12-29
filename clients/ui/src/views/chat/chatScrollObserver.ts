@@ -437,9 +437,8 @@ export function bindChatScrollRuntime(deps: {
       const box = scrollRef.current;
       if (!box) return;
       // 同帧 paint 前直接执行贴底追平，消除流式增高一帧延迟；仅将触发 React setWin 的测量保留 rAF 节流。
+      // 未触发跟底时不提前覆写 lastClientH / lastScrollH，避免收起长块后 handleScroll 丢失折叠前高度误判主动上滑而跳屏。
       if (!deps.followBottom(box)) {
-        s.lastClientH = box.clientHeight;
-        s.lastScrollH = box.scrollHeight;
         hidePillIfNearBottom(box);
       }
       if (s.resizeRaf !== null) return;

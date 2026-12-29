@@ -143,7 +143,7 @@ describe("中继草稿与 MCP 环境变量", () => {
       error: null,
     });
 
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(undefined);
+    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
     const save = vi.spyOn(hubActions, "saveExternalMcp").mockResolvedValue(true);
     useMesh.setState({
       hubId: "h1",
@@ -163,7 +163,7 @@ describe("中继草稿与 MCP 环境变量", () => {
   });
 
   it("McpPage 同 Hub 断线重连保留表单草稿但复位删除确认态，切 Hub 时清空草稿", () => {
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(undefined);
+    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
     useMesh.setState({
       hubId: "h1",
       connection: connected("h1"),

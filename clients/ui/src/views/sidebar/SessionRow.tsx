@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -21,6 +22,7 @@ import { safeBidiText } from "./bidiDisplay";
 import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
+const ROW_ACTION_FOCUS_TTL_MS = 1_500;
 
 /** 侧栏会话行固定盒高单一真源（与 SessionRow.module.css 1:1 严格对齐，零外边距折叠）。 */
 export const DESKTOP_ROW_HEIGHT = 36;
@@ -31,6 +33,62 @@ export const MOBILE_SUB_ROW_HEIGHT = 56;
 export function sessionRowHeight(narrow: boolean, twoLine = false): number {
   if (twoLine) return narrow ? MOBILE_SUB_ROW_HEIGHT : DESKTOP_SUB_ROW_HEIGHT;
   return narrow ? MOBILE_ROW_HEIGHT : DESKTOP_ROW_HEIGHT;
+}
+
+function escapeSessionId(id: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(id)
+    : id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+interface PendingRowFocus {
+  sessionId: string;
+  scope: ParentNode;
+  siblingIds: string[];
+}
+
+function capturePendingRowFocus(sessionId: string, anchor: Element | null): PendingRowFocus {
+  const scope: ParentNode = anchor?.closest("aside") ?? document;
+  const rows = Array.from(scope.querySelectorAll<HTMLElement>("[data-session-id]"));
+  const idx = rows.findIndex((el) => el.dataset.sessionId === sessionId);
+  const siblingIds: string[] = [];
+  if (idx >= 0) {
+    const nextId = rows[idx + 1]?.dataset.sessionId;
+    const prevId = rows[idx - 1]?.dataset.sessionId;
+    if (nextId && nextId !== sessionId) siblingIds.push(nextId);
+    if (prevId && prevId !== sessionId) siblingIds.push(prevId);
+  }
+  return { sessionId, scope, siblingIds };
+}
+
+function focusAfterRowAction(pending: PendingRowFocus): void {
+  if (!pending.scope.isConnected) return;
+  if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement) return;
+  const findMain = (id: string) =>
+    pending.scope.querySelector<HTMLElement>(
+      `[data-session-id="${escapeSessionId(id)}"] [data-row-main]`,
+    ) ??
+    document.querySelector<HTMLElement>(
+      `[data-session-id="${escapeSessionId(id)}"] [data-row-main]`,
+    );
+  const same = findMain(pending.sessionId);
+  if (same) {
+    same.focus({ preventScroll: true });
+    return;
+  }
+  for (const sibId of pending.siblingIds) {
+    const sib = findMain(sibId);
+    if (sib) {
+      sib.focus({ preventScroll: true });
+      return;
+    }
+  }
+  const searchInput =
+    pending.scope.querySelector<HTMLElement>('input[type="search"], input[placeholder*="搜索"]') ??
+    document.querySelector<HTMLElement>('input[type="search"], input[placeholder*="搜索"]');
+  searchInput?.focus({ preventScroll: true });
 }
 
 function canHoverPrefetch(): boolean {
@@ -127,25 +185,80 @@ export const SessionRow = memo(function SessionRow(props: {
         ? `协作进行中（${busyChildCount}）`
         : TONE_TITLE[tone];
   const [menuOpen, setMenuOpen] = useState(false);
+  const rowRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLSpanElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const prevMenuOpenRef = useRef(false);
+  const actsDisabled = Boolean(props.actionsDisabled);
+  const pendingFocusRef = useRef<PendingRowFocus | null>(null);
+  const lastActionFocusRef = useRef<PendingRowFocus | null>(null);
+  const lastActionTimerRef = useRef<number | null>(null);
+  const prevActsDisabledRef = useRef(actsDisabled);
   const menuId = useId();
   const prefetchTimerRef = useRef<number | null>(null);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   useDismiss(moreRef, menuOpen, closeMenu, popRef);
 
+  const clearLastActionFocus = useCallback(() => {
+    lastActionFocusRef.current = null;
+    if (lastActionTimerRef.current !== null) {
+      window.clearTimeout(lastActionTimerRef.current);
+      lastActionTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    const wasDisabled = prevActsDisabledRef.current;
+    prevActsDisabledRef.current = actsDisabled;
+    if (wasDisabled && !actsDisabled) clearLastActionFocus();
+  }, [actsDisabled, clearLastActionFocus]);
+
   useEffect(() => {
     const wasOpen = prevMenuOpenRef.current;
     prevMenuOpenRef.current = menuOpen;
     if (wasOpen && !menuOpen) {
+      const pending = pendingFocusRef.current;
+      if (pending) {
+        pendingFocusRef.current = null;
+        clearLastActionFocus();
+        lastActionFocusRef.current = pending;
+        lastActionTimerRef.current = window.setTimeout(
+          clearLastActionFocus,
+          ROW_ACTION_FOCUS_TTL_MS,
+        );
+        window.requestAnimationFrame(() => focusAfterRowAction(pending));
+        return;
+      }
       const active = document.activeElement;
       if (!active || active === document.body) {
         moreBtnRef.current?.focus({ preventScroll: true });
       }
     }
-  }, [menuOpen]);
+  }, [menuOpen, clearLastActionFocus]);
+
+  // 置顶/归档同步或异步重排、卸载当前行时，将焦点迁移至新位置同会话、相邻行或搜索框。
+  useLayoutEffect(
+    () => () => {
+      if (lastActionTimerRef.current !== null) {
+        window.clearTimeout(lastActionTimerRef.current);
+        lastActionTimerRef.current = null;
+      }
+      const pending = pendingFocusRef.current;
+      if (pending) {
+        pendingFocusRef.current = null;
+        lastActionFocusRef.current = null;
+        window.requestAnimationFrame(() => focusAfterRowAction(pending));
+        return;
+      }
+      const last = lastActionFocusRef.current;
+      if (last && rowRef.current?.contains(document.activeElement)) {
+        lastActionFocusRef.current = null;
+        window.requestAnimationFrame(() => focusAfterRowAction(last));
+      }
+    },
+    [],
+  );
 
   // Popover 初始聚焦外层容器，必须在容器本身监听方向键导航（V50-004 / S2-102）。
   useEffect(() => {
@@ -195,7 +308,6 @@ export const SessionRow = memo(function SessionRow(props: {
   const canPin = !session.archived && Boolean(props.onPin);
   const canArchive = Boolean(props.onArchive);
   const hasActions = canPin || canArchive;
-  const actsDisabled = Boolean(props.actionsDisabled);
   const hasSub = Boolean(props.project || props.note);
   const cls = [
     styles.row,
@@ -213,6 +325,7 @@ export const SessionRow = memo(function SessionRow(props: {
 
   return (
     <div
+      ref={rowRef}
       className={cls}
       title={safeBidiText(session.title)}
       data-session-id={session.id}
@@ -220,6 +333,11 @@ export const SessionRow = memo(function SessionRow(props: {
       data-menu-open={menuOpen ? "true" : undefined}
       onPointerEnter={schedulePrefetch}
       onPointerLeave={clearPrefetch}
+      onBlur={(e) => {
+        if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) {
+          clearLastActionFocus();
+        }
+      }}
     >
       <button
         type="button"
@@ -334,6 +452,10 @@ export const SessionRow = memo(function SessionRow(props: {
                       disabled={actsDisabled}
                       label={props.pinned ? "取消置顶" : "置顶"}
                       onClick={() => {
+                        pendingFocusRef.current = capturePendingRowFocus(
+                          session.id,
+                          moreRef.current,
+                        );
                         setMenuOpen(false);
                         props.onPin?.(session.id);
                       }}
@@ -345,6 +467,10 @@ export const SessionRow = memo(function SessionRow(props: {
                       disabled={actsDisabled}
                       label={session.archived ? "恢复" : "归档"}
                       onClick={() => {
+                        pendingFocusRef.current = capturePendingRowFocus(
+                          session.id,
+                          moreRef.current,
+                        );
                         setMenuOpen(false);
                         props.onArchive?.(session.id);
                       }}

@@ -27,9 +27,9 @@ import {
 } from "./chatViewportAnchor";
 import { canFollowBottom, needsWindowShift } from "./chatScrollObserver";
 import {
-  AUTO_FILL_MARGIN,
   canAutoFillTimeline,
   cancelScrollRafs,
+  consumeAutoFillSlot,
   getPillThresholds,
   NEAR_BOTTOM,
   prefersReducedMotion,
@@ -209,7 +209,8 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     syncWindowTop(box, { force: true });
   };
 
-  const triggerLoadEarlier = () => {
+  const triggerLoadEarlier = (opts?: { auto?: boolean }) => {
+    if (!opts?.auto) s.autoFillPages = 0;
     const cur = optsRef.current;
     if (!scrollRef.current || !cur.hasMore || cur.loadingMore || cur.connected === false) return;
     if (s.stick) {
@@ -223,15 +224,10 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     cur.onLoadEarlier();
   };
 
-  /** 内容不足一屏（含回合折叠收缩后）自动续拉更早历史；按首条序列与条数防重入避免连环空拉。 */
+  /** 内容不足一屏（含回合折叠收缩后）自动续拉更早历史；按首条序列与条数防重入并限制连续自动补页上限。 */
   const maybeAutoFill = (box: HTMLDivElement): boolean => {
-    const cur = optsRef.current;
-    if (!canAutoFillTimeline(cur) || box.clientHeight <= 0) return false;
-    if (box.scrollHeight > box.clientHeight + AUTO_FILL_MARGIN) return false;
-    const fillKey = `${cur.firstSeq}:${cur.entries.length}`;
-    if (s.lastAutoFillKey === fillKey) return false;
-    s.lastAutoFillKey = fillKey;
-    triggerLoadEarlier();
+    if (!consumeAutoFillSlot(s, box, optsRef.current)) return false;
+    triggerLoadEarlier({ auto: true });
     return true;
   };
 
@@ -303,6 +299,7 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
       });
     }
     const clampedByShrink = prevScrollH > 0 && sh < prevScrollH && dist <= 1;
+    if (st !== prevTop && !clampedByShrink) s.autoFillPages = 0;
     if (clampedByShrink && st < prevTop) {
       preClampTop = preClampTop !== null ? Math.max(preClampTop, prevTop) : prevTop;
     } else if (dist > 2 || (st < prevTop && !clampedByShrink)) {

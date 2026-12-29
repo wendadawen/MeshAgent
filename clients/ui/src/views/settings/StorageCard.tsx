@@ -20,6 +20,7 @@ function formatBreakdown(stats: HubStorageStats): string {
     `浏览器缓存 ${formatBytes(stats.browser_cache_bytes)}`,
     `网页快照 ${formatBytes(stats.browser_output_bytes)}`,
     `日志 ${formatBytes(stats.logs_bytes)}`,
+    `附件及其他 ${formatBytes(stats.other_bytes)}`,
   ].join(" · ");
 }
 
@@ -67,15 +68,18 @@ export function StorageCard(props: { online: boolean }) {
   }, [online, mountedRef]);
 
   useEffect(() => {
-    reqSeqRef.current += 1;
     cleanupLock.reset();
+  }, [hubId, cleanupLock.reset]);
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
     setStats(null);
     setLoadFailed(false);
     setLoading(false);
     if (online) {
       fetchStats();
     }
-  }, [hubId, online, fetchStats, cleanupLock.reset]);
+  }, [hubId, online, fetchStats]);
 
   const handleCleanup = () => {
     if (!online || loading) return;

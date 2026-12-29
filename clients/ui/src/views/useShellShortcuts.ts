@@ -24,7 +24,7 @@ export function useShellShortcuts(opts: {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || isNativeImeEvent(e)) return;
       const isMacPlatform = capabilities().platform === "macos";
-      const mod = isMacPlatform ? e.metaKey && !e.ctrlKey : e.ctrlKey;
+      const mod = isMacPlatform ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       const key = e.key.toLowerCase();
       const s = useMesh.getState();
       const hasFullscreenOverlay = () =>
@@ -68,8 +68,8 @@ export function useShellShortcuts(opts: {
         return;
       }
 
-      // Mod+P 唤出 / 关闭全局快开文件弹层（与会话快切互斥，非聊天态/未连接/无工作区时阻断）。
-      if (!e.shiftKey && !e.altKey && (e.metaKey || e.ctrlKey) && key === "p") {
+      // Mod+P 唤出 / 关闭全局快开文件弹层（按平台取 mod，避免 macOS 上劫持 Ctrl+P 光标上移）。
+      if (mod && !e.shiftKey && !e.altKey && key === "p") {
         if (
           s.dialog ||
           s.lightbox ||
@@ -108,15 +108,15 @@ export function useShellShortcuts(opts: {
       }
 
       // Mod+Alt+E 切换桌面端右侧工作区最大化 / 还原（优先匹配物理键位 KeyE，兼容 macOS Option+E 死键）。
-      // Windows/Linux 的 AltGr+E 会同时置 ctrlKey + altKey（或 AltGraph），必须放行给欧洲键盘输入 €。
-      const isAltGraph =
-        (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) ||
-        (!isMacPlatform && e.ctrlKey && e.altKey);
+      // Windows/Linux 的 AltGr+E 会触发 AltGraph 修饰态或产出 € 等非 e 字符，仅放行真实 AltGraph/字符输入，避免误杀 Ctrl+Alt+E。
+      const isAltGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
+      const producesAltChar = !isMacPlatform && e.key.length === 1 && key !== "e";
       const isKeyE = e.code === "KeyE" || key === "e";
       if (
         mod &&
         e.altKey &&
         !isAltGraph &&
+        !producesAltChar &&
         !e.shiftKey &&
         isKeyE &&
         !narrow &&
@@ -132,7 +132,13 @@ export function useShellShortcuts(opts: {
       if (key === "n" && s.hubId && isInteractive(s) && !s.dialog && !s.lightbox) {
         e.preventDefault();
         openNewChat();
-      } else if (key === "b" && !narrow && !isEditableTarget(e.target)) {
+      } else if (
+        key === "b" &&
+        !narrow &&
+        !isEditableTarget(e.target) &&
+        !s.dialog &&
+        !s.lightbox
+      ) {
         e.preventDefault();
         setCollapsed((v) => !v);
       } else if (key === "," && !s.dialog && !s.lightbox) {

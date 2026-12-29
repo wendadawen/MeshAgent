@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import * as conn from "../../state/connection";
-import { reportError } from "../../state/errors";
+import { errorLine, reportError, toError } from "../../state/errors";
 import { formatBytes } from "../../lib/format";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
@@ -25,6 +25,7 @@ export function ServerLogModal(props: {
   const [content, setContent] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [sizeBytes, setSizeBytes] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
   const preRef = useRef<HTMLPreElement>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
@@ -54,6 +55,7 @@ export function ServerLogModal(props: {
     if (!onlineRef.current || useMesh.getState().hubId !== initialHubRef.current) return;
     const alive = guard.begin("log");
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await readServerLog(500);
       if (!alive()) return;
@@ -68,7 +70,10 @@ export function ServerLogModal(props: {
         }
       });
     } catch (err) {
-      if (alive()) reportError(err);
+      if (alive()) {
+        setLoadError(errorLine(toError(err)));
+        reportError(err);
+      }
     } finally {
       if (alive()) setLoading(false);
     }
@@ -85,23 +90,25 @@ export function ServerLogModal(props: {
   const displayContent =
     loading && !content
       ? "正在读取日志…"
-      : !content
-        ? "暂无日志"
-        : filterResult.active && filterResult.matched === 0
-          ? "无匹配日志行"
-          : filterResult.text;
+      : loadError && !content
+        ? `读取日志失败：${loadError}`
+        : !content
+          ? "暂无日志"
+          : filterResult.active && filterResult.matched === 0
+            ? "无匹配日志行"
+            : filterResult.text;
 
   return (
     <Dialog title="Hub 服务日志" onClose={props.onClose}>
       <div className={styles.logBar}>
         <span className={styles.logMeta}>
           {formatBytes(sizeBytes)}
-          {truncated ? " · 仅显示末尾 500 行" : ""}
+          {truncated ? " · 已截断，仅显示末尾片段" : ""}
           {filterResult.active ? ` · 匹配 ${filterResult.matched} / ${filterResult.total} 行` : ""}
         </span>
         <div className={styles.logActs}>
           <Button size="xs" disabled={loading} onClick={() => void load()}>
-            {loading ? "读取中…" : "刷新"}
+            {loading ? "读取中…" : loadError ? "重试" : "刷新"}
           </Button>
           <Button
             size="xs"
@@ -126,7 +133,16 @@ export function ServerLogModal(props: {
         clearLabel="清空筛选"
         onChange={setFilter}
       />
-      <pre ref={preRef} className={styles.logPre}>
+      {loadError && content ? (
+        <div className={styles.logMeta} role="alert">
+          刷新日志失败：{loadError}
+        </div>
+      ) : null}
+      <pre
+        ref={preRef}
+        className={styles.logPre}
+        role={loadError && !content ? "alert" : undefined}
+      >
         {displayContent}
       </pre>
     </Dialog>

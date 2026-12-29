@@ -233,16 +233,20 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
     act(() => vi.advanceTimersByTime(20_000));
     expect(tInput.disabled).toBe(false);
     expect(screen.getByRole("alert").textContent).toContain("配对超时");
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(closeSpy).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    expect((screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(closeSpy).toHaveBeenCalledTimes(1);
     timeoutView.unmount();
     vi.useRealTimers();
 
-    // 重配对已有 Hub 首连失败也关窗；已连 A 添加新 Hub D 弹提示
+    // 后台刷新 hubs 或连接 epoch 变化但本次配对返回 false 时，不得误关弹窗，须保留错误提示。
     useMesh.setState({ hubId: "h1", hubs: [testHub("h1", "Hub A")] });
     vi.spyOn(hubActions, "addHub").mockImplementationOnce(async () => {
       bumpHubEpoch();
+      useMesh.setState({ hubs: [testHub("h1", "Hub A Rename")] });
       return false;
     });
     const repairView = render(<AddHubDialog />);
@@ -250,7 +254,8 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
       target: { value: "ma1-repair" },
     });
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
-    await waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(closeSpy).toHaveBeenCalledTimes(1);
     repairView.unmount();
 
     useMesh.setState({ hubId: "h1", hubs: [testHub("h1", "Hub A")], toasts: [] });
@@ -263,7 +268,7 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
       target: { value: "ma1-new-d" },
     });
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
-    await waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(closeSpy).toHaveBeenCalledTimes(2));
     expect(useMesh.getState().toasts.some((t) => t.text.includes("Hub D"))).toBe(true);
   });
 

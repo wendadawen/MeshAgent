@@ -4,7 +4,7 @@ import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } 
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
-import { MenuItem, MenuSep, MenuTitle, Popover } from "../../components/overlays";
+import { MenuItem, MenuSep, MenuTitle, Popover, useNarrowSheet } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
@@ -155,10 +155,17 @@ export function HubMenu() {
   );
 }
 
+const PENDING_DEBOUNCE_MS = 150;
+
 export function InboxMenu() {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<PendingItem[]>([]);
   const ref = useRef<HTMLDivElement>(null);
+  const lastTriggerRef = useRef<{
+    hubId: string | null;
+    online: boolean;
+    waitingVersion: string;
+  } | null>(null);
   const inboxId = useId();
   const hubId = useMesh((s) => s.hubId);
   const online = useMesh((s) => s.connection.state === "connected");
@@ -166,13 +173,14 @@ export function InboxMenu() {
   const sessions = useMesh((s) => s.sessions);
   const pendingVersion = useMesh((s) => s.pendingVersion);
   const waitingVersion = useMemo(() => {
-    const ids: string[] = [];
+    const parts: string[] = [];
     for (const s of sessions) {
-      if (s.status === "waiting_approval" && !s.archived) ids.push(s.id);
+      if (!s.archived && (s.status === "waiting_approval" || Boolean(s.pending_summary))) {
+        parts.push(`${s.id}:${s.status}:${s.pending_summary ?? ""}`);
+      }
     }
-    return ids.join(",");
+    return parts.join("\x1e");
   }, [sessions]);
-  const hasWaiting = waitingVersion.length > 0;
   const version = `${hubId ?? ""}|${pendingVersion}|${waitingVersion}`;
   const close = useCallback(() => setOpen(false), []);
   useDismiss(ref, open, close);
@@ -184,28 +192,47 @@ export function InboxMenu() {
   }, [hubId]);
 
   useEffect(() => {
-    if (!hasWaiting) {
+    if (!hubId) {
+      lastTriggerRef.current = null;
       setItems([]);
       setOpen(false);
       return;
     }
-    if (!online) return;
+    if (!online) {
+      lastTriggerRef.current = { hubId, online: false, waitingVersion };
+      return;
+    }
+    const prev = lastTriggerRef.current;
+    const immediate =
+      !prev || prev.hubId !== hubId || !prev.online || prev.waitingVersion !== waitingVersion;
+    lastTriggerRef.current = { hubId, online, waitingVersion };
     const epoch = currentHubEpoch();
     let stale = false;
-    loadPending()
-      .then((list) => {
-        if (!stale && isHubEpoch(epoch)) {
-          setItems(list);
-          if (list.length === 0) setOpen(false);
-        }
-      })
-      .catch((err) => {
-        if (!stale && isHubEpoch(epoch)) reportError(err);
-      });
+    const runFetch = () => {
+      loadPending()
+        .then((list) => {
+          if (!stale && isHubEpoch(epoch)) {
+            setItems(list);
+            if (list.length === 0) setOpen(false);
+          }
+        })
+        .catch((err) => {
+          if (!stale && isHubEpoch(epoch)) reportError(err);
+        });
+    };
+    if (immediate) {
+      runFetch();
+      return () => {
+        stale = true;
+      };
+    }
+    // 仅由高频 pendingVersion 变化触发时防抖合并，避免密集回合完成引发服务端扫盘风暴。
+    const timer = window.setTimeout(runFetch, PENDING_DEBOUNCE_MS);
     return () => {
       stale = true;
+      window.clearTimeout(timer);
     };
-  }, [version, hasWaiting, online]);
+  }, [hubId, version, online, waitingVersion]);
 
   useEffect(() => {
     if (items.length === 0 && open) setOpen(false);
@@ -254,6 +281,7 @@ function InboxPopover(props: {
 }) {
   const sessions = useMesh((s) => s.sessions);
   const active = useContext(SidebarActiveCtx);
+  const asSheet = useNarrowSheet(true);
   const now = useNow(active ? 20_000 : null);
   const { busyKeys: busyIds, run } = useKeyedLock(reportError);
   const [optimisticResolved, setOptimisticResolved] = useState<ReadonlySet<string>>(
@@ -275,12 +303,12 @@ function InboxPopover(props: {
     });
   }, [props.items]);
 
-  const submitItem = (key: string, task: () => Promise<unknown>) => {
+  const submitItem = (key: string, task: () => Promise<boolean>) => {
     if (!props.online || optimisticResolved.has(key)) return;
     const epoch = currentHubEpoch();
     run(key, async () => {
-      await task();
-      if (isHubEpoch(epoch)) {
+      const ok = await task();
+      if (ok && isHubEpoch(epoch)) {
         setOptimisticResolved((prev) => {
           if (prev.has(key)) return prev;
           const next = new Set(prev);
@@ -300,7 +328,11 @@ function InboxPopover(props: {
       onDismiss={props.onDismiss}
       className={styles.ibx}
     >
-      <div id={props.id}>
+      <div
+        id={props.id}
+        role={asSheet ? undefined : "dialog"}
+        aria-label={asSheet ? undefined : `待处理 · ${list.length}`}
+      >
         <div className={styles.desktopOnly}>
           <MenuTitle>待处理 · {list.length}</MenuTitle>
         </div>

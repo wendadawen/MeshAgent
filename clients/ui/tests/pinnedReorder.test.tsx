@@ -3,6 +3,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as connection from "../src/state/connection";
+import { clearPinnedTop } from "../src/state/sessionIndex";
+import { reorderPinned } from "../src/state/sessionOps";
 import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import { moveItem, resolveDropIndex } from "../src/views/sidebar/PinnedList";
@@ -164,5 +166,34 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
     // 项目分组内普通会话不重复渲染项目副标题，保持紧凑单行。
     const normalRow = view.container.querySelector('[data-session-id="n1"]') as HTMLElement;
     expect(normalRow.className).not.toContain("rowSub");
+  });
+
+  it("reorderPinned 的单调水位按 hubId 隔离，超前时钟 Hub 不污染其他 Hub", async () => {
+    vi.spyOn(connection, "invoke").mockResolvedValue({ type: "sessions", sessions: [] });
+    const farFuture = Date.now() + 86_400_000;
+    useMesh.setState({
+      hubId: "hub-fast",
+      sessions: [makePinned("a1", "A1", farFuture), makePinned("a2", "A2", farFuture - 1)],
+    });
+    await reorderPinned(["a2", "a1"]);
+    const fastTop = useMesh.getState().sessions.find((s) => s.id === "a2")?.pinned_at ?? 0;
+    expect(fastTop).toBeGreaterThanOrEqual(farFuture);
+
+    useMesh.setState({
+      hubId: "hub-normal",
+      sessions: [makePinned("b1", "B1", 2_000), makePinned("b2", "B2", 1_000)],
+    });
+    await reorderPinned(["b2", "b1"]);
+    const normalTop = useMesh.getState().sessions.find((s) => s.id === "b2")?.pinned_at ?? 0;
+    expect(normalTop).toBeLessThan(farFuture);
+
+    clearPinnedTop("hub-fast");
+    useMesh.setState({
+      hubId: "hub-fast",
+      sessions: [makePinned("a1", "A1", 2_000), makePinned("a2", "A2", 1_000)],
+    });
+    await reorderPinned(["a2", "a1"]);
+    const resetTop = useMesh.getState().sessions.find((s) => s.id === "a2")?.pinned_at ?? 0;
+    expect(resetTop).toBeLessThan(farFuture);
   });
 });

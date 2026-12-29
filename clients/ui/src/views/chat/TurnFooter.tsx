@@ -7,6 +7,7 @@ import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
 import { compactDuration, fullTime, tick } from "../../lib/format";
 import { isInteractive } from "../../state/reconnectGrace";
+import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { calcTurnInferences } from "../../state/timing";
@@ -138,8 +139,10 @@ export const TurnFooter = memo(function TurnFooter(props: {
     };
   }, [props.sessionId, props.isLast, turn.key]);
 
-  const canRetryOnline = useMesh((s) =>
-    turn.state === "error" && props.isLast ? isInteractive(s) : true,
+  const canRetry = useMesh((s) =>
+    turn.state === "error" && props.isLast
+      ? isInteractive(s) && !sessionById(s.sessions, props.sessionId)?.archived
+      : true,
   );
   const hasCopyText = useMemo(
     () =>
@@ -260,9 +263,9 @@ export const TurnFooter = memo(function TurnFooter(props: {
             <Button
               size="xs"
               className={styles.footAct}
-              disabled={!canRetryOnline || retrying}
+              disabled={!canRetry || retrying}
               onClick={() => {
-                if (retryingRef.current) return;
+                if (retryingRef.current || !canRetry) return;
                 retryingRef.current = true;
                 setRetrying(true);
                 const token = retryTokenRef.current;

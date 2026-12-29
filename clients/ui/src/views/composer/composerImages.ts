@@ -20,20 +20,20 @@ import {
   insertToComposer,
   updateDraftImages,
 } from "../../state/ui";
-import { readImage, resolveImageMime } from "./ComposerParts";
-import { canCompressImage } from "./imageCompress";
+import {
+  estimatedBase64Bytes,
+  imageBase64Bytes,
+  imageByteSize,
+  insertClipboardTextAndImages,
+  MAX_IMAGE_BYTES,
+  readImage,
+  resolveImageMime,
+} from "./ComposerParts";
+import { canCompressImage, COMPRESS_MIN_BYTES } from "./imageCompress";
 
-const MAX_IMAGES = 20;
+const MAX_IMAGES = 16; // 与 session_validate.rs 对齐
 const MAX_RAW_IMAGE_BYTES = 50 * 1024 * 1024;
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
-
-function imageByteSize(img: ImageAttachment): number {
-  const len = img.data_base64.length;
-  if (len === 0) return 0;
-  const pad = img.data_base64.endsWith("==") ? 2 : img.data_base64.endsWith("=") ? 1 : 0;
-  return Math.max(0, Math.floor((len * 3) / 4) - pad);
-}
+const MAX_TOTAL_IMAGE_BASE64_BYTES = 16 * 1024 * 1024;
 
 /** 计算图片内容指纹（MIME + base64 长度 + 首尾全量与中段采样的双哈希），用于粘贴/拖拽去重。 */
 export function imageFingerprint(img: ImageAttachment): string {
@@ -78,49 +78,6 @@ function enqueueImageAdd(sessionId: string, task: () => Promise<void>): void {
 
 function isSessionArchived(sessionId: string): boolean {
   return useMesh.getState().sessions.some((s) => s.id === sessionId && s.archived);
-}
-
-/** 处理混合剪贴板（富文本/文字 + 图片）：保留纯文本插入光标处并附加图片，兼容仅提供 items 的 WebView。 */
-function extractClipboardFiles(clipboardData: DataTransfer): File[] {
-  const direct = Array.from(clipboardData.files ?? []);
-  if (direct.some((f) => resolveImageMime(f).kind !== "ignore")) return direct;
-  const items = clipboardData.items ? Array.from(clipboardData.items) : [];
-  const fromItems: File[] = [];
-  for (const item of items) {
-    if (item.kind !== "file") continue;
-    const f = item.getAsFile();
-    if (f) fromItems.push(f);
-  }
-  return fromItems.length > 0 ? fromItems : direct;
-}
-
-function insertClipboardTextAndImages(opts: {
-  clipboardData: DataTransfer;
-  target: HTMLTextAreaElement;
-  onText: (value: string) => void;
-  onTextReplaced?: () => void;
-  onFiles: (files: File[]) => void;
-  preventDefault: () => void;
-}): void {
-  const files = extractClipboardFiles(opts.clipboardData);
-  if (!files.some((f) => resolveImageMime(f).kind !== "ignore")) return;
-  const plainText =
-    typeof opts.clipboardData.getData === "function"
-      ? opts.clipboardData.getData("text/plain")
-      : "";
-  opts.preventDefault();
-  if (plainText) {
-    const { target } = opts;
-    const start = target.selectionStart ?? target.value.length;
-    const end = target.selectionEnd ?? start;
-    const nextVal = target.value.slice(0, start) + plainText + target.value.slice(end);
-    target.value = nextVal;
-    const nextCursor = start + plainText.length;
-    target.setSelectionRange(nextCursor, nextCursor);
-    opts.onText(nextVal);
-    opts.onTextReplaced?.();
-  }
-  opts.onFiles(files);
 }
 
 function addComposerImages(opts: {
@@ -187,7 +144,7 @@ function addComposerImages(opts: {
     const remainingSlots = MAX_IMAGES - existingImages.length;
     const seen = new Set(existingImages.map(imageFingerprint));
     const added: ImageAttachment[] = [];
-    const existingBytes = existingImages.reduce((sum, img) => sum + imageByteSize(img), 0);
+    const existingBytes = existingImages.reduce((sum, img) => sum + imageBase64Bytes(img), 0);
     let preBytes = existingBytes;
     let usedBytes = existingBytes;
     let totalExceeded = false;
@@ -198,16 +155,17 @@ function addComposerImages(opts: {
     const seenIncompMeta = new Set<string>();
     const candidates: typeof valid = [];
     for (const item of valid) {
-      // GIF 与同名同尺寸的不可压缩重复图推迟到指纹去重后再判 20 MB，避免重复 8 MB GIF 误报超限。
+      // GIF 与同名同尺寸的不可压缩重复图推迟到指纹去重后再判 16 MiB Base64 上限，避免重复图误报超限。
       if (!canCompressImage(item.info.mime) && item.info.mime !== "image/gif") {
         const metaKey = `${item.info.mime}:${item.file.size}:${item.file.name}:${item.file.lastModified}`;
         if (!seenIncompMeta.has(metaKey)) {
-          if (preBytes + item.file.size > MAX_TOTAL_IMAGE_BYTES) {
+          const estB64 = estimatedBase64Bytes(item.file.size);
+          if (preBytes + estB64 > MAX_TOTAL_IMAGE_BASE64_BYTES) {
             totalExceeded = true;
             continue;
           }
           seenIncompMeta.add(metaKey);
-          preBytes += item.file.size;
+          preBytes += estB64;
         }
       }
       candidates.push(item);
@@ -215,12 +173,13 @@ function addComposerImages(opts: {
     let totalExceededToasted = false;
     if (totalExceeded) {
       totalExceededToasted = true;
-      notify("图片总大小不能超过 20 MB");
+      notify("图片总大小不能超过 16 MB（编码后）");
     }
     if (candidates.length === 0) return;
 
-    // 按并发上限 2 分批解码并即时去重：混含重复图时继续顺延读取有效新图，一旦填满剩余槽位立即停止。
-    for (let cursor = 0; cursor < candidates.length; cursor += 2) {
+    // 大图（>350 KB）按并发 1 串行读取与解码防位图/Base64 峰值 OOM；小图维持并发 2。
+    const isLarge = (item: (typeof candidates)[number]) => item.file.size > COMPRESS_MIN_BYTES;
+    for (let cursor = 0; cursor < candidates.length;) {
       if (!stillValid()) return;
       if (!getAllowImages()) {
         notify("已切换至不支持图片的模型，已取消添加图片");
@@ -230,11 +189,19 @@ function addComposerImages(opts: {
         countOverflow = true;
         break;
       }
-      const wave = candidates.slice(cursor, cursor + 2);
-      const waveResults: Array<ImageAttachment | null> = new Array(wave.length).fill(null);
+      const step =
+        isLarge(candidates[cursor]!) ||
+        (candidates[cursor + 1] !== undefined && isLarge(candidates[cursor + 1]!))
+          ? 1
+          : 2;
+      const wave = candidates.slice(cursor, cursor + step);
+      cursor += wave.length;
+      const waveResults: Array<ImageAttachment | "oversize" | null> = new Array(wave.length).fill(
+        null,
+      );
       await runWithConcurrency(
         wave.map((item, idx) => ({ item, idx })),
-        2,
+        wave.length,
         async ({ item, idx }) => {
           waveResults[idx] = await readImage(item.file, item.info.mime);
         },
@@ -242,6 +209,10 @@ function addComposerImages(opts: {
       );
       if (!stillValid()) return;
       for (const img of waveResults) {
+        if (img === "oversize") {
+          postSingleExceeded = true;
+          continue;
+        }
         if (img === null || imageByteSize(img) === 0) {
           failedCount += 1;
           continue;
@@ -260,25 +231,27 @@ function addComposerImages(opts: {
           countOverflow = true;
           continue;
         }
-        if (usedBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+        const b64Bytes = imageBase64Bytes(img);
+        if (usedBytes + b64Bytes > MAX_TOTAL_IMAGE_BASE64_BYTES) {
           totalExceeded = true;
           continue;
         }
         seen.add(fp);
-        usedBytes += size;
+        usedBytes += b64Bytes;
         added.push(img);
       }
     }
+    if (!stillValid()) return;
     if (!getAllowImages()) {
       notify("已切换至不支持图片的模型，已取消添加图片");
       return;
     }
     if (failedCount > 0) notify("部分图片读取失败或已损坏，请重试");
     if (postSingleExceeded && !singleExceeded) notify("单张图片不能超过 10 MB");
-    if (added.length === 0 || !stillValid()) {
+    if (added.length === 0) {
       if (duplicateCount > 0) notify(`已跳过 ${duplicateCount} 张重复图片`);
       if (countOverflow) notify(`一次最多 ${MAX_IMAGES} 张图片`);
-      if (totalExceeded && !totalExceededToasted) notify("图片总大小不能超过 20 MB");
+      if (totalExceeded && !totalExceededToasted) notify("图片总大小不能超过 16 MB（编码后）");
       return;
     }
     let latestOverflow = false;
@@ -286,7 +259,7 @@ function addComposerImages(opts: {
     let latestCountOverflow = false;
     updateDraftImages(sessionId, (currentImages) => {
       const seenFingerprints = new Set(currentImages.map(imageFingerprint));
-      let latestBytes = currentImages.reduce((sum, img) => sum + imageByteSize(img), 0);
+      let latestBytes = currentImages.reduce((sum, img) => sum + imageBase64Bytes(img), 0);
       const merged = [...currentImages];
       latestOverflow = false;
       latestDup = 0;
@@ -301,13 +274,13 @@ function addComposerImages(opts: {
           latestCountOverflow = true;
           continue;
         }
-        const size = imageByteSize(img);
-        if (latestBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+        const b64Bytes = imageBase64Bytes(img);
+        if (latestBytes + b64Bytes > MAX_TOTAL_IMAGE_BASE64_BYTES) {
           latestOverflow = true;
           continue;
         }
         seenFingerprints.add(fp);
-        latestBytes += size;
+        latestBytes += b64Bytes;
         merged.push(img);
       }
       return merged.length !== currentImages.length ? merged : currentImages;
@@ -316,7 +289,7 @@ function addComposerImages(opts: {
     if (totalDup > 0) notify(`已跳过 ${totalDup} 张重复图片`);
     if (countOverflow || latestCountOverflow) notify(`一次最多 ${MAX_IMAGES} 张图片`);
     if ((totalExceeded || latestOverflow) && !totalExceededToasted) {
-      notify("图片总大小不能超过 20 MB");
+      notify("图片总大小不能超过 16 MB（编码后）");
     }
   });
 }

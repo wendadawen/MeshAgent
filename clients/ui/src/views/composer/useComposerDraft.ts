@@ -320,7 +320,8 @@ export function useComposerDraft(opts: {
     return () => ro.disconnect();
   }, [inputRef, scheduleResize]);
 
-  // 仅在真正卸载时冲洗未落盘脏草稿（并跳过已提交/已销毁的 NewChat 孤儿 draftKey）。
+  // 仅在真正卸载时冲洗未落盘脏草稿；NewChat 仅在已提交/销毁（既非活跃也未暂存且无实时草稿）时跳过，
+  // 切会话、切 Hub、快捷键、点击通知等离页动作仍同步落盘最后 200ms 防抖输入。
   useEffect(
     () => () => {
       if (draftTimerRef.current !== null) {
@@ -330,8 +331,19 @@ export function useComposerDraft(opts: {
       if (dirtyRef.current) {
         dirtyRef.current = false;
         const scope = prevScopeRef.current;
-        if (isNewChatRef.current && useMesh.getState().newChat?.key !== scope.sid) {
-          return;
+        if (isNewChatRef.current) {
+          const state = useMesh.getState();
+          const stillActive = state.newChat?.key === scope.sid;
+          const stashedInHub =
+            scope.hubId !== null &&
+            Object.prototype.hasOwnProperty.call(state.hubDrafts, scope.hubId) &&
+            state.hubDrafts[scope.hubId]?.newChat?.key === scope.sid;
+          const hasLiveDraft =
+            state.hubId === scope.hubId &&
+            Object.prototype.hasOwnProperty.call(state.drafts, scope.sid);
+          if (!stillActive && !stashedInHub && !hasLiveDraft) {
+            return;
+          }
         }
         syncDraftTextForHub(scope.hubId, scope.sid, textRef.current);
       }

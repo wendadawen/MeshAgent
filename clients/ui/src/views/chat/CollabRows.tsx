@@ -1,6 +1,6 @@
 // 协作子会话行与按轮只读回放行：将计时叶节点下沉、静态映射状态样式并隔离翻页加载与出错重试。
 
-import { memo, useEffect, useMemo, useRef } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
@@ -12,6 +12,7 @@ import {
   type ChildState,
 } from "../../state/collabModel";
 import { loadCollabTurnEvents } from "../../state/collaboration";
+import { refreshCollabIfDirty } from "../../state/collabRefresh";
 import { compactDuration, modelLabel } from "../../lib/format";
 import { sessionById } from "../../state/sessionIndex";
 import { useModels } from "../../state/selectors";
@@ -121,6 +122,31 @@ export const ChildRow = memo(function ChildRow(props: {
   const titleText = child.title || "未命名协作";
   const preview = childPreview(child);
   const canStop = canInterruptChild(parent, child);
+  const isLive =
+    !child.archived && (state === "running" || state === "waiting" || state === "preparing");
+  const refreshedForExpandRef = useRef(false);
+
+  // 展开仍在运行的子会话时若轮次为空、已标脏或含进行中轮次，主动补拉一次最新快照避免停在旧快照。
+  useEffect(() => {
+    if (!props.open) {
+      refreshedForExpandRef.current = false;
+      return;
+    }
+    if (refreshedForExpandRef.current || !props.connected || !props.pageActive || !isLive) return;
+    refreshedForExpandRef.current = true;
+    const hasRunningTurn = child.turns.some((t) => t.status === "running");
+    const isStale =
+      Boolean(useMesh.getState().collabDirty[parent.id]) ||
+      child.turns.length === 0 ||
+      hasRunningTurn;
+    if (!isStale) return;
+    if (!useMesh.getState().collabDirty[parent.id]) {
+      useMesh.setState((s) =>
+        s.collabDirty[parent.id] ? s : { collabDirty: { ...s.collabDirty, [parent.id]: true } },
+      );
+    }
+    void refreshCollabIfDirty(parent.id);
+  }, [props.open, props.connected, props.pageActive, isLive, parent.id, child.turns]);
 
   return (
     <li
@@ -243,12 +269,81 @@ const TurnRow = memo(function TurnRow(props: {
   const [statusText, statusTone] = resolveStateView(turn.status);
   const preview = turn.summary?.trim() || turn.error?.trim() || "";
 
-  // 取消 !state?.error 永锁：依赖展开/重连/失效边沿触发拉取，不依赖 error/loading 防止失败死循环。
+  // 取消 !state?.error 永锁：依赖展开/重连/失效边沿触发拉取；仅在真正 error（非重开/重连）或达有界上限时截停，
+  // 对 error === null && !loaded 的 stream_lagged 恢复与 loading 期间标 stale 均正常补拉，切换 key 时重置全部 ref。
+  const MAX_AUTO_REFRESH_RETRIES = 3;
+  const prevKeyRef = useRef<string | null>(key);
+  const prevTurnOpenRef = useRef(false);
+  const prevConnectedRef = useRef(props.connected);
+  const pendingForceRefreshRef = useRef(false);
+  const autoRefreshCountRef = useRef(0);
+  const [autoRetryExhausted, setAutoRetryExhausted] = useState(false);
+  const isLoading = Boolean(state?.loading);
+  const prevLoadingRef = useRef(isLoading);
   useEffect(() => {
-    if (!props.open || !props.connected || !hubId || state?.loaded) return;
+    const keyChanged = prevKeyRef.current !== key;
+    if (keyChanged) {
+      prevKeyRef.current = key;
+      prevTurnOpenRef.current = false;
+      prevConnectedRef.current = props.connected;
+      pendingForceRefreshRef.current = false;
+      autoRefreshCountRef.current = 0;
+      setAutoRetryExhausted(false);
+      prevLoadingRef.current = isLoading;
+    }
+    const reconnected = !keyChanged && !prevConnectedRef.current && props.connected;
+    prevConnectedRef.current = props.connected;
+    const finishedLoading = !keyChanged && prevLoadingRef.current && !isLoading;
+    prevLoadingRef.current = isLoading;
+    if (!props.open) {
+      prevTurnOpenRef.current = false;
+      pendingForceRefreshRef.current = false;
+      autoRefreshCountRef.current = 0;
+      setAutoRetryExhausted(false);
+      return;
+    }
+    if (reconnected) {
+      autoRefreshCountRef.current = 0;
+      setAutoRetryExhausted(false);
+    }
+    const justOpened = !prevTurnOpenRef.current;
+    prevTurnOpenRef.current = true;
+    if (turn.status !== "running") {
+      pendingForceRefreshRef.current = false;
+    } else if (justOpened) {
+      pendingForceRefreshRef.current = true;
+    }
+    if (state?.loaded && !state?.stale && !state?.error) {
+      autoRefreshCountRef.current = 0;
+      setAutoRetryExhausted(false);
+    }
+    if (!props.connected || !hubId) return;
     const cur = key ? useMesh.getState().collabTurnEvents[key] : undefined;
     if (cur?.loading) return;
-    void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id);
+    if (!state?.loaded) {
+      if (state?.error && !justOpened && !reconnected) {
+        pendingForceRefreshRef.current = false;
+        return;
+      }
+      if (finishedLoading && !justOpened) {
+        if (autoRefreshCountRef.current >= MAX_AUTO_REFRESH_RETRIES) {
+          pendingForceRefreshRef.current = false;
+          setAutoRetryExhausted(true);
+          return;
+        }
+        autoRefreshCountRef.current += 1;
+      }
+      pendingForceRefreshRef.current = false;
+      void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id);
+    } else if (pendingForceRefreshRef.current && turn.status === "running") {
+      pendingForceRefreshRef.current = false;
+      void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { force: true });
+    } else if (state.stale && !state.error) {
+      if (autoRefreshCountRef.current >= MAX_AUTO_REFRESH_RETRIES) return;
+      autoRefreshCountRef.current += 1;
+      pendingForceRefreshRef.current = false;
+      void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { force: true });
+    }
   }, [
     props.open,
     props.connected,
@@ -257,7 +352,11 @@ const TurnRow = memo(function TurnRow(props: {
     parentId,
     child.child_id,
     turn.turn_id,
+    turn.status,
     state?.loaded,
+    state?.stale,
+    state?.error,
+    isLoading,
   ]);
 
   // 展开且仍在等待加载/回放落位时监听用户手动滚走；已 loaded 且非 loading 时不常驻 window 监听器。
@@ -293,6 +392,8 @@ const TurnRow = memo(function TurnRow(props: {
   const folded = useMemo(() => (props.open ? foldEvents(events) : null), [props.open, events]);
   const hasEntries = Boolean(folded && folded.entries.length > 0);
   const retryMore = events.length > 0 && Boolean(state?.hasMore);
+  const showSyncRetry =
+    props.connected && !state?.loaded && !state?.loading && !state?.error && autoRetryExhausted;
 
   return (
     <li ref={rowRef} className={styles.turn}>
@@ -329,9 +430,28 @@ const TurnRow = memo(function TurnRow(props: {
             ))
           ) : state?.loading ? (
             <div className={styles.note}>加载中…</div>
-          ) : !state?.error ? (
+          ) : !state?.error && !showSyncRetry ? (
             <div className={styles.note}>
               {preview || (state?.loaded ? "暂无明细" : "连接后查看")}
+            </div>
+          ) : null}
+          {showSyncRetry ? (
+            <div className={styles.errRow}>
+              <span className={styles.error}>同步中断，请重试</span>
+              <Button
+                size="xs"
+                onClick={(e) => {
+                  autoRefreshCountRef.current = 0;
+                  setAutoRetryExhausted(false);
+                  awaitRevealRef.current = true;
+                  releaseChatStick(e.currentTarget, rowRef.current);
+                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, {
+                    force: true,
+                  });
+                }}
+              >
+                重试
+              </Button>
             </div>
           ) : null}
           {state?.error ? (

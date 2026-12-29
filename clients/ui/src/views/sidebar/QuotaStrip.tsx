@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { VendorMark } from "../../components/Icon";
 import { ProgressBar } from "../../components/controls";
-import { Popover } from "../../components/overlays";
+import { Popover, useNarrowSheet } from "../../components/overlays";
 import { normalizeQuotaPercent, VENDOR_NAME } from "../../lib/format";
 import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -95,6 +95,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
   const { online } = useQuotaLoader({ onlyWhenEmpty: true });
   const visible = online || quotas.length > 0;
   const [open, setOpen] = useState(false);
+  const asSheet = useNarrowSheet(open);
   const popId = useId();
   const anchorRef = useRef<HTMLDivElement>(null);
   const close = useCallback(() => setOpen(false), []);
@@ -174,7 +175,11 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
           onDismiss={close}
           className={styles.pop}
         >
-          <div id={popId}>
+          <div
+            id={popId}
+            role={asSheet ? undefined : "dialog"}
+            aria-label={asSheet ? undefined : "官方额度"}
+          >
             <QuotaStripPopoverBody />
           </div>
         </Popover>

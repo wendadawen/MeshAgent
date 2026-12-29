@@ -15,6 +15,7 @@ import { dispatchBack } from "../src/state/back";
 import * as connectionMod from "../src/state/connection";
 import * as errorsMod from "../src/state/errors";
 import * as hubActionsMod from "../src/state/hubActions";
+import * as rpcMod from "../src/state/rpc";
 import * as sessionOpsMod from "../src/state/sessionOps";
 import { useMesh } from "../src/state/store";
 import * as workspaceMod from "../src/state/workspace";
@@ -26,7 +27,10 @@ import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow } from "../src/views/sidebar/SessionRow";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { HubMenu, InboxMenu } from "../src/views/sidebar/SidebarMenus";
-import { useSessionContentSearch } from "../src/views/sidebar/useSessionContentSearch";
+import {
+  isSearchableContentQuery,
+  useSessionContentSearch,
+} from "../src/views/sidebar/useSessionContentSearch";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
@@ -395,5 +399,184 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(reportSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("SessionList 搜索首帧无空态闪烁、放行单字 CJK 检索并显示上限提示", async () => {
+    vi.useFakeTimers();
+    const s1 = testSession({ id: "cjk-1", title: "普通会话" });
+    useMesh.setState({ sessions: [s1], activeId: s1.id });
+    const searchSpy = vi
+      .spyOn(sessionOpsMod, "searchSessionsFullText")
+      .mockImplementation(async () =>
+        Array.from({ length: 16 }, (_, i) => ({
+          session_id: i === 0 ? "cjk-1" : `hit-${i}`,
+          title: i === 0 ? "普通会话" : `无关标题${i}`,
+          cwd: null,
+          archived: false,
+          snippet: `命中 ${i}`,
+          updated_at: 1000 - i,
+        })),
+      );
+    useMesh.setState({
+      sessions: [
+        s1,
+        ...Array.from({ length: 15 }, (_, i) =>
+          testSession({ id: `hit-${i + 1}`, title: `无关标题${i + 1}` }),
+        ),
+      ],
+    });
+
+    const view = render(<SessionList query="" narrow={false} />);
+    // 输入单个中文字符首帧即显示「正在检索对话内容…」，不得闪现「没有匹配的会话」。
+    view.rerender(<SessionList query="龙" narrow={false} />);
+    expect(screen.queryByText("没有匹配的会话")).toBeNull();
+    expect(screen.getByText("正在检索对话内容…")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(searchSpy).toHaveBeenCalledWith("龙", true, 16);
+    expect(screen.getByText("仅显示前 16 条对话命中，请输入更精确的关键词")).toBeTruthy();
+
+    // 查询变为无结果新词时同样首帧无空态闪烁，落定后再展示空态。
+    searchSpy.mockResolvedValueOnce([]);
+    view.rerender(<SessionList query="凤" narrow={false} />);
+    expect(screen.queryByText("没有匹配的会话")).toBeNull();
+    expect(screen.getByText("正在检索对话内容…")).toBeTruthy();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(screen.getByText("没有匹配的会话")).toBeTruthy();
+  });
+
+  it("Sidebar 归档抽屉在 reconnectGrace 期间与主列表一致禁用变更操作", () => {
+    const active = testSession({ id: "act-1", title: "活跃会话" });
+    const arch = testSession({ id: "arch-1", title: "归档会话", archived: true });
+    useMesh.setState({
+      sessions: [active, arch],
+      activeId: active.id,
+      connection: { state: "reconnecting", attempt: 1 },
+      reconnectGrace: { via: "lan", meta: "局域网 · 4ms" },
+    });
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    render(<Sidebar narrow={false} onCollapse={() => {}} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /已归档/ }));
+    const restoreBtn = screen.getByTitle("恢复") as HTMLButtonElement;
+    expect(restoreBtn.disabled).toBe(true);
+    fireEvent.click(restoreBtn);
+    expect(archiveSpy).not.toHaveBeenCalled();
+
+    // 恢复 connected 后立即可还原。
+    act(() => {
+      useMesh.setState({
+        connection: testConnectedState("hub-a", "Hub A"),
+        reconnectGrace: null,
+      });
+    });
+    expect(restoreBtn.disabled).toBe(false);
+  });
+
+  it("useSessionContentSearch 过滤零宽/组合音标、按参数区分 settled，并在同 Hub seqRolledBack 后重发不卡死", async () => {
+    vi.useFakeTimers();
+    expect(isSearchableContentQuery("\u200b\u200b")).toBe(false);
+    expect(isSearchableContentQuery("e\u0301")).toBe(false);
+    expect(isSearchableContentQuery("e\u0301\u0302")).toBe(false);
+    expect(isSearchableContentQuery(" a ")).toBe(false);
+    expect(isSearchableContentQuery("ab")).toBe(true);
+    expect(isSearchableContentQuery(" \u200b龙\u200b ")).toBe(true);
+    expect(isSearchableContentQuery("か\u3099")).toBe(true);
+    // 与后端 search_tokens.rs 精确对齐：放行印地/泰短词、is_emoji 范围 Emoji、中点/长音/半角浊音与 ß/ẞ；拦截 VS/IVS、⭐ 与康熙部首。
+    const allowed = [
+      ...["का", "कि", "है", "ดี", "นี้"],
+      ...["🚀", "❤", "❤️", "☀", "☀️", "・", "ー", "ｰ", "ﾞ", "ﾟ", "ß", "ẞ"],
+    ];
+    for (const word of allowed) {
+      expect(isSearchableContentQuery(word), word).toBe(true);
+    }
+    for (const blocked of ["a\uFE0F", "1\uFE0F", "⭐", "⺀", "\u{E0100}\u{E0101}"]) {
+      expect(isSearchableContentQuery(blocked), blocked).toBe(false);
+    }
+
+    let resolveFirst!: (
+      hits: {
+        session_id: string;
+        title: string;
+        cwd: null;
+        archived: boolean;
+        snippet: string;
+        updated_at: number;
+      }[],
+    ) => void;
+    const searchSpy = vi
+      .spyOn(sessionOpsMod, "searchSessionsFullText")
+      .mockImplementationOnce(() => new Promise((r) => (resolveFirst = r)))
+      .mockResolvedValueOnce([
+        {
+          session_id: "s-fresh",
+          title: "新库",
+          cwd: null,
+          archived: false,
+          snippet: "新命中",
+          updated_at: 2,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          session_id: "s-lim",
+          title: "限额",
+          cwd: null,
+          archived: false,
+          snippet: "限额命中",
+          updated_at: 3,
+        },
+      ]);
+
+    const { result, rerender } = renderHook(
+      (p: { q: string; inc: boolean; lim: number }) =>
+        useSessionContentSearch(p.q, true, p.inc, p.lim),
+      { initialProps: { q: "alpha", inc: true, lim: 1 } },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(searchSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.loading).toBe(true);
+
+    // 模拟同 Hub seqRolledBack 递增 hubEpoch：旧响应被丢弃并自动按新代际重发，绝不卡死 loading。
+    act(() => {
+      rpcMod.bumpHubEpoch();
+    });
+    expect(result.current.loading).toBe(true);
+    await act(async () => {
+      resolveFirst([
+        {
+          session_id: "s-old",
+          title: "旧库",
+          cwd: null,
+          archived: false,
+          snippet: "旧命中",
+          updated_at: 1,
+        },
+      ]);
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(searchSpy).toHaveBeenCalledTimes(2);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.hits.map((h) => h.session_id)).toEqual(["s-fresh"]);
+    expect(result.current.truncated).toBe(true);
+
+    // 切换 includeArchived / limit 时立即失效旧结果并重算 truncated。
+    rerender({ q: "alpha", inc: false, lim: 10 });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.hits).toHaveLength(0);
+    expect(result.current.truncated).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(searchSpy).toHaveBeenCalledWith("alpha", false, 10);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.hits.map((h) => h.session_id)).toEqual(["s-lim"]);
+    expect(result.current.truncated).toBe(false);
   });
 });

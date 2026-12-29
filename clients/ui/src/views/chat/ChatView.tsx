@@ -1,6 +1,7 @@
 // 对话页：顶栏 + 消息流 + 底部悬浮输入舱；不在底部时显示「回到底部 / 新消息」胶囊。
 
 import {
+  type CompositionEvent as ReactCompositionEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useDeferredValue,
@@ -131,6 +132,7 @@ function ActiveChatView(props: {
   const narrowRef = useRef(props.narrow);
   narrowRef.current = props.narrow;
   const lastFocusRef = useRef<HTMLElement | null>(null);
+  const compEndAtRef = useRef<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
@@ -296,15 +298,29 @@ function ActiveChatView(props: {
     };
   }, [searchOpen, closeSearch, canCloseSearchOnEsc]);
 
+  const onSearchCompositionStart = useCallback(() => {
+    compEndAtRef.current = null;
+  }, []);
+
+  const onSearchCompositionEnd = useCallback((e: ReactCompositionEvent<HTMLElement>) => {
+    compEndAtRef.current = e.timeStamp;
+  }, []);
+
   const onSearchEscCapture = useCallback(
     (e: ReactKeyboardEvent<HTMLElement>) => {
-      if (
-        !searchOpen ||
-        e.key !== "Escape" ||
-        e.defaultPrevented ||
-        isNativeImeEvent(e.nativeEvent)
-      )
+      if (e.key !== "Escape") {
+        compEndAtRef.current = null;
         return;
+      }
+      if (!searchOpen || e.defaultPrevented || isNativeImeEvent(e.nativeEvent)) {
+        compEndAtRef.current = null;
+        return;
+      }
+      if (compEndAtRef.current !== null) {
+        const delta = e.timeStamp - compEndAtRef.current;
+        compEndAtRef.current = null;
+        if (delta >= 0 && delta <= 24) return;
+      }
       const target = e.target;
       if (
         target instanceof Element &&
@@ -332,7 +348,13 @@ function ActiveChatView(props: {
   }, [searchOpen, closeSearch, openAndFocusSearch]);
 
   return (
-    <section ref={sectionRef} className={styles.chat} onKeyDownCapture={onSearchEscCapture}>
+    <section
+      ref={sectionRef}
+      className={styles.chat}
+      onCompositionStartCapture={onSearchCompositionStart}
+      onCompositionEndCapture={onSearchCompositionEnd}
+      onKeyDownCapture={onSearchEscCapture}
+    >
       <TopBar
         session={session}
         narrow={props.narrow}
@@ -529,8 +551,10 @@ function ChatScroll(props: {
               {fresh ? "新消息" : null}
             </button>
           ) : null}
-          <DecisionDock session={props.session} />
-          <Composer session={props.session} onSent={followOnSend} />
+          <div className={styles.dockScroll}>
+            <DecisionDock session={props.session} />
+            <Composer session={props.session} onSent={followOnSend} />
+          </div>
         </div>
       </div>
     </div>

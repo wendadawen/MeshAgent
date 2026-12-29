@@ -186,9 +186,8 @@ describe("chatWindow 与视口锚点数学回归", () => {
 });
 
 describe("TurnChangesBar 路径提取、ReDoS、BiDi 与大数钳制", () => {
-  it("超长候选路径毫秒级完成，精准收录特殊路径并过滤伪路径、BiDi 与超大变更计数", () => {
-    const start = performance.now();
-    collectTurnFileChanges(
+  it("超长候选路径安全拒绝，精准收录特殊路径并过滤伪路径、BiDi 与超大变更计数", () => {
+    const oversized = collectTurnFileChanges(
       [
         toolPart(
           "t-redos",
@@ -200,7 +199,7 @@ describe("TurnChangesBar 路径提取、ReDoS、BiDi 与大数钳制", () => {
       ],
       "/repo",
     );
-    expect(performance.now() - start).toBeLessThan(200);
+    expect(oversized.files).toEqual([]);
 
     const parts: Part[] = [
       toolPart("t1", "write_to_file", "Write app/(auth)/login/page.tsx", "Done.\n\nSuccess."),

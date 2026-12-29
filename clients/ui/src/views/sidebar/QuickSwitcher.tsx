@@ -5,7 +5,11 @@ import { createPortal } from "react-dom";
 import { Icon, VendorMark } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { registerEscapeHandler, useFocusTrap } from "../../components/overlays";
+import {
+  registerEscapeHandler,
+  useFocusTrap,
+  useOverlayVisualViewport,
+} from "../../components/overlays";
 import { selectSession } from "../../state/actions";
 import { baseName, titleOf } from "../../lib/format";
 import { sessionGroups } from "../../state/sessionIndex";
@@ -55,6 +59,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const ovlRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const backdropDownRef = useRef(false);
   const listboxId = useId();
@@ -162,6 +167,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
     };
   }, [open]);
 
+  useOverlayVisualViewport(ovlRef, open);
   useFocusTrap(panelRef, open, () => !switchedRef.current);
   useModalBack(finishClose, open);
 
@@ -175,6 +181,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
 
   return createPortal(
     <div
+      ref={ovlRef}
       className={styles.ovl}
       onPointerDown={(e) => {
         backdropDownRef.current = e.target === e.currentTarget;
@@ -263,9 +270,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
               const tag = ATTENTION_TAG[attention];
               const sub =
                 note ??
-                (!session.archived &&
-                session.status === "waiting_approval" &&
-                session.pending_summary
+                (!session.archived && session.pending_summary
                   ? session.pending_summary
                   : session.cwd
                     ? baseName(session.cwd)

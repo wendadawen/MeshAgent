@@ -77,3 +77,9 @@
     flex: 1 1 100%;
   }
 }
+
+@media (max-width: 959px), (pointer: coarse) {
+  .mcpEnv {
+    font-size: var(--fs-input-touch);
+  }
+}

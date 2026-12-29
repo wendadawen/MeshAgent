@@ -7,12 +7,7 @@ import { Button, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import { toast, useMesh } from "../../state/store";
-import {
-  capabilities,
-  currentHubEpoch,
-  refreshLocalHub,
-  requestCamera,
-} from "../../state/connection";
+import { capabilities, refreshLocalHub, requestCamera } from "../../state/connection";
 import { addHub, connectLocalHub } from "../../state/hubActions";
 import { closeDialog } from "../../state/ui";
 import { useModalBack } from "../hooks";
@@ -77,6 +72,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   );
 
   const abortAndClose = () => {
+    if (busyRef.current) return;
     attemptSeqRef.current += 1;
     busyRef.current = false;
     clearPairTimer();
@@ -86,17 +82,15 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
 
   useModalBack(() => {
     if (scanning) setScanning(false);
-    else abortAndClose();
+    else if (!busyRef.current) abortAndClose();
   });
 
   const runPairAttempt = (task: () => Promise<boolean>, fallbackError: string) => {
     setError("");
     const prevState = useMesh.getState();
     const prevHubId = prevState.hubId;
-    const prevHubs = prevState.hubs;
-    const prevHubIds = new Set(prevHubs.map((h) => h.hubId));
+    const prevHubIds = new Set(prevState.hubs.map((h) => h.hubId));
     const prevToastIds = new Set(prevState.toasts.map((t) => t.id));
-    const prevEpoch = currentHubEpoch();
     const seq = (attemptSeqRef.current += 1);
     busyRef.current = true;
     setBusy(true);
@@ -117,12 +111,8 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         busyRef.current = false;
         setBusy(false);
         const nextState = useMesh.getState();
-        const pairedNewHub = nextState.hubs.find((h) => !prevHubIds.has(h.hubId));
-        const hubListUpdated =
-          nextState.hubs !== prevHubs && nextState.hubs.some((h) => prevHubIds.has(h.hubId));
-        const enteredConnect = currentHubEpoch() !== prevEpoch;
-        if (added || pairedNewHub || hubListUpdated || enteredConnect) {
-          // 配对已落盘（一次性配对码已作废），重配对或首次连接失败也关闭弹窗避免停留在废码上。
+        if (added) {
+          const pairedNewHub = nextState.hubs.find((h) => !prevHubIds.has(h.hubId));
           if (pairedNewHub && prevHubId && nextState.hubId === prevHubId) {
             toast(`已添加「${pairedNewHub.name}」，可在 Hub 列表中切换`);
           }
@@ -191,6 +181,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     <Dialog
       title="添加 Hub"
       narrow
+      closeDisabled={busy}
       onClose={abortAndClose}
       footer={
         <>

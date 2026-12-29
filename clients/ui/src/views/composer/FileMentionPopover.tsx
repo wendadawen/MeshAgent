@@ -323,7 +323,7 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
       );
       const fallbackTopBar = Number.isFinite(topBarVar) && topBarVar > 0 ? topBarVar : 52;
       const safeTop = Math.max(vpTop, measuredTop > 0 ? measuredTop : vpTop + fallbackTopBar);
-      const availAbove = Math.max(64, Math.floor(parentRect.top - safeTop - 12));
+      const availAbove = Math.max(0, Math.floor(parentRect.top - safeTop - 12));
       const maxH = `${Math.min(260, availAbove)}px`;
       pop.style.setProperty("--mention-max-h", maxH);
       listRef.current?.style.setProperty("--mention-max-h", maxH);

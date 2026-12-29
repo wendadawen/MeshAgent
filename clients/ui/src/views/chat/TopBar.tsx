@@ -147,6 +147,7 @@ export const TopBar = memo(
     const infoRef = useRef<HTMLDivElement>(null);
     const narrowRef = useRef(props.narrow);
     narrowRef.current = props.narrow;
+    const hubId = useMesh((s) => s.hubId);
     const connected = useMesh((s) => s.connection.state === "connected");
     const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
     const narrowView = useMesh((s) => s.narrowView);
@@ -211,7 +212,9 @@ export const TopBar = memo(
     const hasParent = Boolean(parent);
     const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
     const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
-    const safeSessionTitle = safeBidiText(titleOf(session));
+    const commitHubId = hubId;
+    const rawSessionTitle = titleOf(session);
+    const safeSessionTitle = safeBidiText(rawSessionTitle);
     const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
     const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
     const navigateBack = () => {
@@ -250,12 +253,13 @@ export const TopBar = memo(
 
         <div className={styles.titleWrap}>
           <EditableText
-            key={session.id}
-            value={safeSessionTitle}
+            key={`${commitHubId ?? "none"}:${session.id}`}
+            value={rawSessionTitle}
+            displayValue={safeSessionTitle}
             disabled={!connected || session.archived}
             onCommit={(next) => {
               const s = useMesh.getState();
-              if (s.connection.state !== "connected") return;
+              if (s.hubId !== commitHubId || s.connection.state !== "connected") return;
               if (sessionById(s.sessions, session.id)?.archived) return;
               void rename(session.id, next);
             }}

@@ -110,7 +110,9 @@ describe("StorageCard", () => {
     render(<StorageCard online={true} />);
     await screen.findByText("17.5 MB");
     expect(
-      screen.getByText("数据库 2.0 MB · 浏览器缓存 12.0 MB · 网页快照 3.0 MB · 日志 512.0 KB"),
+      screen.getByText(
+        "数据库 2.0 MB · 浏览器缓存 12.0 MB · 网页快照 3.0 MB · 日志 512.0 KB · 附件及其他 1.0 KB",
+      ),
     ).toBeTruthy();
     expect(screen.getByText("仅清理缓存与网页快照并压缩数据库，保留对话与网页登录态")).toBeTruthy();
 
@@ -118,7 +120,9 @@ describe("StorageCard", () => {
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledTimes(1));
     await screen.findByText("1.5 MB");
     expect(
-      screen.getByText("数据库 1.0 MB · 浏览器缓存 0 B · 网页快照 0 B · 日志 512.0 KB"),
+      screen.getByText(
+        "数据库 1.0 MB · 浏览器缓存 0 B · 网页快照 0 B · 日志 512.0 KB · 附件及其他 1.0 KB",
+      ),
     ).toBeTruthy();
     expect(
       useMesh.getState().toasts.some((t) => t.text === "已释放 16.0 MB · 清理 3 条无效会话"),

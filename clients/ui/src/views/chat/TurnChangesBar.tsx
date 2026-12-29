@@ -22,10 +22,10 @@ const DIFF_GIT_RE = /^diff --git /m;
 const INPUT_VERB_RE =
   /^(?:Edit|Edited|Editing|Write|Wrote|Writing|Create|Created|Creating|Update|Updated|Modify|Modified|MultiEdit|NotebookEdit|Delete|Deleted|Move|Moved|Patch|Patched|编辑|写入|新建|创建|修改|删除)\s+/i;
 const APPLY_PATCH_FILE_RE = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/gm;
-const EDIT_STATS_PAIR_RE = /\(\+(\d+)\/-(\d+)/;
-const STATS_PREFIX_RE = /(?:in|to|file)\s+`?([^`'";\r\n]+)`?$/i;
+const EDIT_STATS_PAIR_RE = /\(\+(\d+)\/-(\d+)/g;
+const STATS_PREFIX_GLOBAL_RE = /\b(?:in|to|file)\s+/gi;
 const OUTPUT_PATH_RE =
-  /(?:Made\s+\d+\s+replacement\w*\s+in|Applied\s+\d+\s+edit\w*[^/\n]*\bin|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited)\s+`?([^\s`'";]+)`?/i;
+  /(?:Made\s+\d+\s+replacement\w*\s+in|Applied\s+\d+\s+edits?(?:(?:\s*\([^)\r\n]{0,80}\)|\s+[^\s/\r\n()]{1,40})?\s+(?:in|to)|:(?:\s+(?:in|to))?)|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated\s+file|Edited)\s+(?:`([^`'";\r\n]+)`|([^\s`'";]+))/i;
 const KNOWN_EXTENSIONLESS_FILES = new Set([
   "dockerfile",
   "makefile",
@@ -52,7 +52,7 @@ const LINE_NOTE_RE = /\s+(?:starting at line|at line|lines?|第\s*\d+).*$/i;
 const OUTPUT_PROSE_PREFIX_RE =
   /^(?:Made\s+\d+|Applied\s+\d+|Created\s+file|Wrote(?:\s+\d+\s+lines?)?\s+to|Updated(?:\s+file)?|Edited|Modified|Deleted|Saved)\s+/i;
 const FILE_EXT_RE = /\.[a-zA-Z0-9_-]{1,12}$/;
-const SENTENCE_END_RE = /[。.!?]$/;
+const SENTENCE_END_RE = /[!?]$/;
 const BAD_PATH_CHAR_RE = /[|;&<>`"'*?]/;
 const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const MAX_STAT_COUNT = 999_999_999;
@@ -120,6 +120,32 @@ interface TurnChangesSummary {
   totalRemoved: number;
 }
 
+/** 线性剥离句末标点与不成对的外围括号，保留 `src/app/(group)/page.tsx` 这类路径内合法括号。 */
+function stripOuterPathPunctuation(input: string): string {
+  let s = input.trim();
+  while (s.length > 0 && /[,。.]/.test(s[s.length - 1]!)) {
+    s = s.slice(0, -1).trimEnd();
+  }
+  let openCount = 0;
+  let closeCount = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === "(") openCount += 1;
+    else if (s[i] === ")") closeCount += 1;
+  }
+  while (closeCount > openCount && s.endsWith(")")) {
+    s = s.slice(0, -1).trimEnd();
+    closeCount -= 1;
+  }
+  while (openCount > closeCount && s.startsWith("(")) {
+    s = s.slice(1).trimStart();
+    openCount -= 1;
+  }
+  while (s.length > 0 && /[,。.]/.test(s[s.length - 1]!)) {
+    s = s.slice(0, -1).trimEnd();
+  }
+  return s;
+}
+
 /** 归一化候选路径：先做长度上限防护杜绝正则回溯，支持 `$` / `(route)` / 单空格与常见无后缀根文件。 */
 function normalizeCandidatePath(raw: string, sessionCwd?: string | null): string | null {
   if (!raw || raw.length > 1024) return null;
@@ -135,10 +161,11 @@ function normalizeCandidatePath(raw: string, sessionCwd?: string | null): string
   }
   const bulletIdx = s.indexOf(" · ");
   if (bulletIdx >= 0) s = s.slice(0, bulletIdx).trimEnd();
-  s = stripTrailingNote(s)
-    .replace(/:L?\d+(?::\d+|-L?\d+)?$/i, "")
-    .replace(/\\/g, "/")
-    .trim();
+  s = stripOuterPathPunctuation(
+    stripTrailingNote(s)
+      .replace(/:L?\d+(?::\d+|-L?\d+)?$/i, "")
+      .replace(/\\/g, "/"),
+  );
   if (!s || s.length > 260) return null;
   if (/^https?:\/\//i.test(s) || /[\r\n\t]/.test(s)) return null;
   if (BAD_PATH_CHAR_RE.test(s) || s.includes("$(")) return null;
@@ -239,27 +266,40 @@ function extractOutputHint(
       ? [safeSlice(output, 32_768), safeSliceFromEnd(output, 32_768)]
       : [output];
   for (const chunk of chunks) {
-    const pairMatch = EDIT_STATS_PAIR_RE.exec(chunk);
-    if (pairMatch) {
-      const sliceStart = Math.max(0, pairMatch.index - 160);
-      const before = chunk.slice(sliceStart, pairMatch.index).trimEnd();
-      const prefixMatch = STATS_PREFIX_RE.exec(before);
-      const rawCandidate = prefixMatch?.[1]?.replace(LINE_NOTE_RE, "").trim() ?? "";
+    let prevPairEnd = 0;
+    for (const pairMatch of chunk.matchAll(EDIT_STATS_PAIR_RE)) {
+      const idx = pairMatch.index ?? 0;
+      const sliceStart = Math.max(prevPairEnd, idx - 160);
+      prevPairEnd = idx + pairMatch[0].length;
+      const before = chunk.slice(sliceStart, idx).trimEnd();
+      let lastEnd = -1;
+      for (const prefixMatch of before.matchAll(STATS_PREFIX_GLOBAL_RE)) {
+        lastEnd = (prefixMatch.index ?? 0) + prefixMatch[0].length;
+      }
+      const rawCandidate =
+        lastEnd >= 0 ? before.slice(lastEnd).replace(LINE_NOTE_RE, "").trim() : "";
       const p = rawCandidate ? normalizeCandidatePath(rawCandidate, sessionCwd) : null;
       if (p) {
         addResult(p, parseLineStat(pairMatch[1]), parseLineStat(pairMatch[2]));
       }
     }
     for (const pathMatch of chunk.matchAll(OUTPUT_PATH_GLOBAL_RE)) {
-      if (!pathMatch[1]) continue;
-      const p = normalizeCandidatePath(pathMatch[1], sessionCwd);
+      const rawPath = pathMatch[1] ?? pathMatch[2];
+      if (!rawPath) continue;
+      const p = normalizeCandidatePath(rawPath, sessionCwd);
       if (p) addResult(p, 0, 0);
     }
-    // 兼容 Codex `file_change_output` 在无 diff 文件处直接输出的独立路径段落（跳过状态短句与已匹配正文句子）。
+    // 兼容 Codex `file_change_output` 在无 diff 文件处直接输出的独立路径段落（未加引号且含空白视为正文说明跳过）。
     for (const seg of chunk.split(/\n{2,}/)) {
       const trimmed = seg.trim();
       if (!trimmed || trimmed.includes("\n")) continue;
       if (OUTPUT_PROSE_PREFIX_RE.test(trimmed)) continue;
+      const quoted =
+        trimmed.length >= 2 &&
+        ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
+          (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+          (trimmed.startsWith('"') && trimmed.endsWith('"')));
+      if (!quoted && /\s/.test(trimmed)) continue;
       const p = normalizeCandidatePath(trimmed, sessionCwd);
       if (p) addResult(p, 0, 0);
     }

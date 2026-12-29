@@ -1,6 +1,6 @@
 // 侧栏项目分组卡片：承载分组折叠头、待处理优先级计数、整组归档与 PREVIEW=3 展开收起。
 
-import type { ReactNode, RefObject } from "react";
+import { useMemo, type ReactNode, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { openNewChat } from "../../state/actions";
@@ -17,6 +17,38 @@ export interface SessionGroup {
   name: string;
   dir: string | null;
   sessions: Session[];
+}
+
+/** 计算项目分组当前可见会话列表与每行前缀和偏移（供分组渲染与离屏滚动共用）。 */
+export function buildGroupShownAndOffsets(
+  group: SessionGroup,
+  expanded: boolean,
+  narrow: boolean,
+  activeId: string | null,
+  waitingCollabParents: ReadonlySet<string>,
+  busyCollabParents: ReadonlySet<string>,
+): { shown: Session[]; rowOffsets: number[] } {
+  const mustKeep = (s: Session) =>
+    s.status === "waiting_approval" ||
+    (!s.archived && Boolean(s.pending_summary)) ||
+    waitingCollabParents.has(s.id) ||
+    s.status === "running" ||
+    busyCollabParents.has(s.id) ||
+    s.unread ||
+    s.id === activeId;
+  const shown = expanded
+    ? group.sessions
+    : group.sessions.filter((s, idx) => idx < PREVIEW || mustKeep(s));
+  const rowOffsets = new Array<number>(shown.length + 1);
+  let total = 0;
+  rowOffsets[0] = 0;
+  for (let i = 0; i < shown.length; i += 1) {
+    const s = shown[i]!;
+    const twoLine = !s.archived && (Boolean(s.pending_summary) || waitingCollabParents.has(s.id));
+    total += sessionRowHeight(narrow, twoLine);
+    rowOffsets[i + 1] = total;
+  }
+  return { shown, rowOffsets };
 }
 
 function summarizeGroupAttention(
@@ -72,29 +104,25 @@ export function SessionGroupCard(props: {
     waitingCollabParents,
     busyCollabParents,
   } = props;
-  const mustKeep = (s: Session) =>
-    s.status === "waiting_approval" ||
-    waitingCollabParents.has(s.id) ||
-    s.status === "running" ||
-    busyCollabParents.has(s.id) ||
-    s.unread ||
-    s.id === props.activeId;
-  const shown = isExpanded
-    ? g.sessions
-    : g.sessions.filter((s, idx) => idx < PREVIEW || mustKeep(s));
-  const hasToggle = isExpanded ? g.sessions.length > PREVIEW : shown.length < g.sessions.length;
-  const hasTwoLine = shown.some(
-    (s) =>
-      !s.archived &&
-      ((s.status === "waiting_approval" && Boolean(s.pending_summary)) ||
-        waitingCollabParents.has(s.id)),
+  const { shown, rowOffsets } = useMemo(
+    () =>
+      buildGroupShownAndOffsets(
+        g,
+        isExpanded,
+        props.narrow,
+        props.activeId,
+        waitingCollabParents,
+        busyCollabParents,
+      ),
+    [g, isExpanded, props.narrow, props.activeId, waitingCollabParents, busyCollabParents],
   );
+  const hasToggle = isExpanded ? g.sessions.length > PREVIEW : shown.length < g.sessions.length;
   const groupAttention = isClosed
     ? summarizeGroupAttention(g.sessions, waitingCollabParents, busyCollabParents)
     : { tone: null as DotTone | null, count: 0, title: "" };
 
   return (
-    <div className={styles.groupCard}>
+    <div className={styles.groupCard} data-group-key={g.key}>
       <div className={isClosed ? styles.group : `${styles.group} ${styles.groupOpen}`}>
         <button
           type="button"
@@ -147,11 +175,12 @@ export function SessionGroupCard(props: {
         </span>
       </div>
       {isClosed ? null : (
-        <div className={styles.groupRows}>
+        <div className={styles.groupRows} data-group-rows="">
           {props.scrollRef ? (
             <SidebarVirtualList
               items={shown}
-              rowHeight={sessionRowHeight(props.narrow, hasTwoLine)}
+              rowHeight={sessionRowHeight(props.narrow, false)}
+              offsets={rowOffsets}
               scrollRef={props.scrollRef}
               renderItem={(s) => props.renderRow(s)}
             />

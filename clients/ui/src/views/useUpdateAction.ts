@@ -69,6 +69,33 @@ export function triggerCancelDeferredUpdate(): Promise<void> {
   return cancelDeferredUpdate();
 }
 
+/** 按活跃会话数与后台任务数生成准确的中断提示，避免后台任务运行时误报「0 个会话」。 */
+export function formatActiveWorkNote(
+  sessionWork: number,
+  bgTasks: number,
+  actionLabel = "重启",
+): string {
+  if (sessionWork > 0 && bgTasks > 0) {
+    return `当前有 ${sessionWork} 个会话与 ${bgTasks} 个后台任务正在运行，${actionLabel}将中断当前工作`;
+  }
+  if (bgTasks > 0) {
+    return `当前有 ${bgTasks} 个后台任务正在运行，${actionLabel}将中断当前任务`;
+  }
+  return `当前有 ${sessionWork} 个会话正在运行，${actionLabel}将中断当前轮次`;
+}
+
+/** 从更新状态中安全读取可选协议版本号（兼容 error 态后续携带 protocolVersion 字段）。 */
+function readUpdateProtocolVersion(update: UpdateState): number | null {
+  if (update.status === "ready" || update.status === "available") {
+    return update.protocolVersion ?? null;
+  }
+  if (update.status === "error" && "protocolVersion" in update) {
+    const proto = (update as { protocolVersion?: unknown }).protocolVersion;
+    return typeof proto === "number" && Number.isFinite(proto) ? proto : null;
+  }
+  return null;
+}
+
 /** 统一管理活跃会话二次确认、无断流热更新分流、协议不兼容空闲预约、更新说明展开与分阶段错误重试。 */
 export function useUpdateAction() {
   const update = useUpdater((s) => s.state);
@@ -84,15 +111,17 @@ export function useUpdateAction() {
   const [notesOpenFor, setNotesOpenFor] = useState<string | null>(null);
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
 
-  const hubActiveWork = localHub.running
-    ? (localHub.activeSessions ?? 0) + (localHub.activeBgTasks ?? 0)
-    : 0;
+  const bgTasks = localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
+  const hubActiveWork = localHub.running ? (localHub.activeSessions ?? 0) + bgTasks : 0;
+  const sessionWork = Math.max(activeCount, localHub.running ? (localHub.activeSessions ?? 0) : 0);
   const localSessionsBusy = isLocalHubActive ? activeCount : 0;
   const activeWork = Math.max(activeCount, hubActiveWork);
-  const releaseProto =
-    update.status === "ready" || update.status === "available"
-      ? (update.protocolVersion ?? null)
-      : null;
+
+  const errorPhase: UpdateErrorPhase | null =
+    update.status === "error" ? classifyUpdateError(update, actionPhase) : null;
+  const errorMessage =
+    update.status === "error" && errorPhase ? formatUpdateError(update, errorPhase) : null;
+  const releaseProto = readUpdateProtocolVersion(update);
   const hubProto = localHub.protocolVersion ?? null;
   const protocolMismatch = Boolean(
     releaseProto !== null && hubProto !== null && releaseProto !== hubProto,
@@ -100,11 +129,6 @@ export function useUpdateAction() {
   // 桌面端本机 Hub 正在运行且协议兼容时，安装仅重启前端窗口、保留后台任务不断流。
   const canPreserveLocalHub = Boolean(localHub.supported && localHub.running && !protocolMismatch);
   const canDeferUntilIdle = Boolean(localHub.supported && localHub.running && protocolMismatch);
-
-  const errorPhase: UpdateErrorPhase | null =
-    update.status === "error" ? classifyUpdateError(update, actionPhase) : null;
-  const errorMessage =
-    update.status === "error" && errorPhase ? formatUpdateError(update, errorPhase) : null;
   const canRetryInstall =
     update.status === "error" &&
     errorPhase === "download" &&
@@ -196,7 +220,7 @@ export function useUpdateAction() {
   const primaryLabel = update.status === "ready" ? "立即重启更新" : "立即更新";
   const confirmNote = canDeferUntilIdle
     ? `本次更新需重启后台，当前有 ${activeWork} 个任务运行中`
-    : `当前有 ${activeCount} 个会话正在运行，重启将中断当前轮次`;
+    : formatActiveWorkNote(sessionWork, bgTasks, "重启");
 
   return {
     update,

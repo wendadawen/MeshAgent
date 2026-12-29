@@ -14,6 +14,8 @@ export const SHOW_JUMP = 280;
 export const TOP_LOAD_THRESHOLD = 180;
 export const TOP_LOAD_COOLDOWN_MS = 250;
 export const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;
+/** 内容不足一屏时连续自动续拉历史页的上限（滚动、手动拉取或满屏时重置）。 */
+export const MAX_AUTO_FILL_PAGES = 8;
 
 export const prefersReducedMotion = () =>
   typeof window !== "undefined" &&
@@ -38,6 +40,24 @@ export function canAutoFillTimeline(opts: ChatScrollOptions): boolean {
     opts.hasMore &&
     !opts.loadingMore,
   );
+}
+
+/** 校验并占用一次不足一屏自动补页额度；满屏时重置计数，超限或同键重入时返回 false。 */
+export function consumeAutoFillSlot(
+  s: ChatScrollState,
+  box: HTMLDivElement,
+  cur: ChatScrollOptions,
+): boolean {
+  if (!canAutoFillTimeline(cur) || box.clientHeight <= 0) return false;
+  if (box.scrollHeight > box.clientHeight + AUTO_FILL_MARGIN) {
+    s.autoFillPages = 0;
+    return false;
+  }
+  const fillKey = `${cur.firstSeq}:${cur.entries.length}`;
+  if (s.lastAutoFillKey === fillKey || s.autoFillPages >= MAX_AUTO_FILL_PAGES) return false;
+  s.lastAutoFillKey = fillKey;
+  s.autoFillPages += 1;
+  return true;
 }
 
 /** 取消所有挂起的滚动/抑制 rAF 与跳底/冷却超时句柄，确保组件卸载零泄漏。 */

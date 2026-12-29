@@ -52,6 +52,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   }, []);
 
   const handleRestore = useCallback((sessionId: string) => {
+    if (useMesh.getState().connection.state !== "connected") return;
     void archive(sessionId, false);
   }, []);
   const { archived, kidsByParent, archTwoLine } = useMemo(() => {
@@ -124,6 +125,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
     return () => window.cancelAnimationFrame(raf);
   }, [archOpen, activeArchivedIndex, effectiveActiveId, query, props.narrow, archTwoLine]);
   const online = useMesh(isInteractive);
+  const connected = useMesh((s) => s.connection.state === "connected");
   const canScan = capabilities().canScanQr;
 
   return (
@@ -240,7 +242,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
                             runStartedAt={null}
                             twoLine={archTwoLine}
                             note={count > 0 ? `含 ${count} 条归档协作` : undefined}
-                            actionsDisabled={!online}
+                            actionsDisabled={!connected}
                             onSelect={handleSelect}
                             onArchive={handleRestore}
                           />

@@ -54,11 +54,12 @@ export const QueueTray = memo(function QueueTray(props: {
   sessionIdRef.current = sessionId;
   const editingIdRef = useRef<string | null>(editingId);
   editingIdRef.current = editingId;
-  const savingIdRef = useRef<string | null>(savingId);
-  savingIdRef.current = savingId;
+  const savingIdRef = useRef<string | null>(null);
+  const saveSeqRef = useRef(0);
   const ime = useCompositionGuard();
 
   useEffect(() => {
+    saveSeqRef.current += 1;
     savingIdRef.current = null;
     setEditingId(null);
     setDraftText("");
@@ -67,12 +68,20 @@ export const QueueTray = memo(function QueueTray(props: {
     setMobileExpanded(false);
   }, [sessionId]);
 
-  // 正在编辑的条目已出队或被删除时自动退出编辑态。
+  // 正在编辑或保存的条目已出队或被删除时自动退出编辑态并释放保存锁。
   useEffect(() => {
     if (editingId && !queue.some((it) => it.id === editingId)) {
+      if (savingIdRef.current === editingId) {
+        saveSeqRef.current += 1;
+        savingIdRef.current = null;
+      }
       setEditingId(null);
       setDraftText("");
       setSavingId((prev) => (prev === editingId ? null : prev));
+    } else if (savingIdRef.current && !queue.some((it) => it.id === savingIdRef.current)) {
+      saveSeqRef.current += 1;
+      savingIdRef.current = null;
+      setSavingId(null);
     }
   }, [editingId, queue]);
 
@@ -164,6 +173,7 @@ export const QueueTray = memo(function QueueTray(props: {
   };
 
   const cancelEdit = () => {
+    saveSeqRef.current += 1;
     savingIdRef.current = null;
     setEditingId(null);
     setDraftText("");
@@ -180,6 +190,7 @@ export const QueueTray = memo(function QueueTray(props: {
     }
     const expectedSid = sessionId;
     const expectedEditId = item.id;
+    const seq = (saveSeqRef.current += 1);
     // 同步武装 ref 守卫，防止同 tick 双击保存并发触发两次 onEdit。
     savingIdRef.current = expectedEditId;
     setSavingId(expectedEditId);
@@ -187,6 +198,7 @@ export const QueueTray = memo(function QueueTray(props: {
       const ok = await onEdit(item.id, trimmed);
       if (
         !mountedRef.current ||
+        saveSeqRef.current !== seq ||
         sessionIdRef.current !== expectedSid ||
         editingIdRef.current !== expectedEditId
       ) {
@@ -194,11 +206,11 @@ export const QueueTray = memo(function QueueTray(props: {
       }
       if (ok) cancelEdit();
     } finally {
-      if (savingIdRef.current === expectedEditId) {
+      if (saveSeqRef.current === seq) {
         savingIdRef.current = null;
-      }
-      if (mountedRef.current && sessionIdRef.current === expectedSid) {
-        setSavingId((prev) => (prev === expectedEditId ? null : prev));
+        if (mountedRef.current && sessionIdRef.current === expectedSid) {
+          setSavingId((prev) => (prev === expectedEditId ? null : prev));
+        }
       }
     }
   };

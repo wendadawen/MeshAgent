@@ -18,6 +18,7 @@ import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connectio
 import { reportError } from "../../state/errors";
 import { loadPending } from "../../state/hubActions";
 import { useQuestionDraft } from "../../state/questionDrafts";
+import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { PendingItem, QuestionPart, Session } from "../../state/types";
@@ -95,6 +96,7 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
 export const DecisionDock = memo(function DecisionDock({ session }: { session: Session }) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
+  const interactive = useMesh(isInteractive);
   // 仅订阅本会话待决摘要原始串，避免流式文本增量每帧触发 DecisionDock 重渲染。
   const ownPendingDigest = useMesh(
     (s) => inspectTimelineDecisions(s.timelines[session.id]).pendingDigest,
@@ -222,7 +224,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       isChildSource: boolean,
       action: () => Promise<boolean>,
     ): Promise<boolean> => {
-      if (useMesh.getState().connection.state !== "connected") return false;
+      if (!isInteractive(useMesh.getState())) return false;
       const key = `${sid}:${requestId}`;
       if (submittingKeysRef.current.has(key) || optimisticResolvedRef.current.has(key)) {
         return false;
@@ -268,12 +270,13 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     [submitDecision],
   );
 
-  // 子会话待决冒泡以服务端 list_pending 为唯一真源，仅随等待态与 pendingVersion 增量刷新（子会话改名不触发 RPC）。
+  // 子会话待决冒泡以服务端 list_pending 为唯一真源；静默重连宽限期内保留已挂卡片避免清空拒绝理由，重连恢复后再增量刷新。
   useEffect(() => {
-    if (session.parent_id || !hasWaitingChild || !connected) {
+    if (session.parent_id || !hasWaitingChild || !interactive) {
       setChildPending([]);
       return;
     }
+    if (!connected) return;
     const expectedHubId = hubId;
     const expectedSessionId = session.id;
     const epoch = currentHubEpoch();
@@ -303,7 +306,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     return () => {
       stale = true;
     };
-  }, [refreshKey, hubId, session.id, session.parent_id, hasWaitingChild, connected]);
+  }, [refreshKey, hubId, session.id, session.parent_id, hasWaitingChild, interactive, connected]);
 
   const items = useMemo<DockedDecisionItem[]>(() => {
     const own: DockedDecisionItem[] = [];
@@ -558,7 +561,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             by={active.part.by}
             isChild={active.isChild}
             cancelled={active.part.cancelled}
-            disabled={!connected || submittingKeys.has(active.key)}
+            disabled={!interactive || submittingKeys.has(active.key)}
             sourceTitle={active.sourceTitle}
             onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             docked
@@ -574,8 +577,8 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
             key={active.key}
             hubId={hubId}
             item={active as DockedDecisionItem & { part: QuestionPart }}
-            disabled={!connected || submittingKeys.has(active.key)}
-            enableHotkeys={connected && !submittingKeys.has(active.key)}
+            disabled={!interactive || submittingKeys.has(active.key)}
+            enableHotkeys={interactive && !submittingKeys.has(active.key)}
             altKeyLabel={altKeyLabel}
             onOpenSource={active.sourceTitle ? () => openSource(active) : undefined}
             onCollapse={() => setCollapsed(true)}

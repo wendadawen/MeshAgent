@@ -13,8 +13,9 @@ import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { TopBar } from "../src/views/chat/TopBar";
 import { Composer } from "../src/views/composer/Composer";
-import { sameComposerSession } from "../src/views/composer/ComposerActions";
+import { ComposerActions, sameComposerSession } from "../src/views/composer/ComposerActions";
 import { readImage } from "../src/views/composer/ComposerParts";
+import { readImageDimensions } from "../src/views/composer/imageCompress";
 import {
   FileMentionPopover,
   applyAtMention,
@@ -459,5 +460,119 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
     expect((screen.getByRole("button", { name: "厂商不可用" }) as HTMLButtonElement).disabled).toBe(
       true,
     );
+  });
+
+  it("readImageDimensions 拒绝 segLen < 7 畸形 SOF 并支持超过 64 个正常 APP 段", async () => {
+    const malformedSof = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x04, 0x08, 0x01, 0x2c, 0x02, 0x58,
+    ]);
+    expect(await readImageDimensions(new Blob([malformedSof]))).toBeNull();
+
+    const makeApp = () => new Uint8Array([0xff, 0xe1, 0x00, 0x04, 0x00, 0x00]);
+    const apps = Array.from({ length: 70 }, makeApp);
+    const validSof = new Uint8Array([
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0xe0, 0x02, 0x80, 0x01, 0x00,
+    ]);
+    expect(
+      await readImageDimensions(new Blob([new Uint8Array([0xff, 0xd8]), ...apps, validSof])),
+    ).toEqual({
+      width: 640,
+      height: 480,
+    });
+  });
+
+  it("QueueTray 远端删除保存中条目即刻解锁；S1→S2→S1 重保同 id 时旧 RPC 不误清保存锁", async () => {
+    const q1 = { id: "q1", text: "第一条", images: [], queued_at: 1 };
+    const q2 = { id: "q2", text: "第二条", images: [], queued_at: 2 };
+    let resolveOld!: (ok: boolean) => void;
+    let resolveNew!: (ok: boolean) => void;
+    const onEdit = vi
+      .fn<(id: string, text: string) => Promise<boolean>>()
+      .mockImplementationOnce(() => new Promise((r) => (resolveOld = r)))
+      .mockImplementationOnce(() => new Promise((r) => (resolveNew = r)));
+    const renderTray = (sid: string, list: (typeof q1)[]) => (
+      <QueueTray
+        sessionId={sid}
+        queue={list}
+        held={false}
+        interactive
+        archived={false}
+        onEdit={onEdit}
+        onDelete={vi.fn()}
+        onResume={async () => true}
+      />
+    );
+
+    const view = render(renderTray("s1", [q1, q2]));
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑排队消息" })[0]!);
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑排队消息" }), {
+      target: { value: "旧保存" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onEdit).toHaveBeenCalledTimes(1);
+
+    // 切会话 S1 -> S2 -> S1 并再次保存 q1：旧 RPC 先返回不得误清新保存锁。
+    view.rerender(renderTray("s2", [q1, q2]));
+    view.rerender(renderTray("s1", [q1, q2]));
+    fireEvent.click(screen.getAllByRole("button", { name: "编辑排队消息" })[0]!);
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑排队消息" }), {
+      target: { value: "新保存" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onEdit).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveOld(false);
+      await flushMicrotasks();
+    });
+    expect((screen.getByRole("button", { name: "保存" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onEdit).toHaveBeenCalledTimes(2);
+
+    // 正在保存的 q1 被远端出队删除后，保存锁立即释放，可直接编辑并保存 q2。
+    view.rerender(renderTray("s1", [q2]));
+    fireEvent.click(screen.getByRole("button", { name: "编辑排队消息" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "编辑排队消息" }), {
+      target: { value: "改第二条" },
+    });
+    onEdit.mockResolvedValueOnce(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      await flushMicrotasks();
+    });
+    expect(onEdit).toHaveBeenCalledTimes(3);
+    expect(onEdit).toHaveBeenLastCalledWith("q2", "改第二条");
+    await act(async () => {
+      resolveNew(false);
+      await flushMicrotasks();
+    });
+  });
+
+  it("ComposerActions 非 macOS 显示 Ctrl+Shift+Enter，macOS 显示 ⇧⌘Enter", () => {
+    const baseCaps = connectionMod.capabilities();
+    const capSpy = vi.spyOn(connectionMod, "capabilities");
+    const base = {
+      busy: true,
+      archived: false,
+      interactive: true,
+      hasInput: true,
+      canSend: true,
+      sending: false,
+      stopCooling: false,
+      sendCooling: false,
+      canSteer: true,
+      sendKey: "mod" as const,
+      hasKeyboard: true,
+      onStop: vi.fn(),
+      onSend: vi.fn(),
+    };
+    capSpy.mockReturnValue({ ...baseCaps, platform: "windows" });
+    const view = render(<ComposerActions {...base} />);
+    expect(screen.getByText("Ctrl+Enter 插话 · Ctrl+Shift+Enter 排队")).toBeTruthy();
+    view.unmount();
+
+    capSpy.mockReturnValue({ ...baseCaps, platform: "macos" });
+    render(<ComposerActions {...base} />);
+    expect(screen.getByText("⌘Enter 插话 · ⇧⌘Enter 排队")).toBeTruthy();
   });
 });

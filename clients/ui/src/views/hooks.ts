@@ -286,11 +286,13 @@ export function useScheduledText(
 /** 高危操作的二次点击内联确认钩子：首次点击进入待确认态并在 timeoutMs 后自动复位。 */
 export function useConfirmAction(timeoutMs = 4000) {
   const [armed, setArmed] = useState<string | null>(null);
+  const armedRef = useRef<string | null>(null);
   const timerRef = useRef(0);
   useEffect(
     () => () => {
       window.clearTimeout(timerRef.current);
       timerRef.current = 0;
+      armedRef.current = null;
       setArmed(null);
     },
     [],
@@ -299,12 +301,13 @@ export function useConfirmAction(timeoutMs = 4000) {
   const disarm = useCallback(() => {
     window.clearTimeout(timerRef.current);
     timerRef.current = 0;
+    armedRef.current = null;
     setArmed(null);
   }, []);
 
   const trigger = useCallback(
     (key: string, action: () => void | Promise<unknown>) => {
-      if (armed === key) {
+      if (armedRef.current === key) {
         disarm();
         try {
           void Promise.resolve(action()).catch(reportError);
@@ -313,14 +316,16 @@ export function useConfirmAction(timeoutMs = 4000) {
         }
         return;
       }
+      armedRef.current = key;
       setArmed(key);
       window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => {
         timerRef.current = 0;
+        armedRef.current = null;
         setArmed(null);
       }, timeoutMs);
     },
-    [armed, disarm, timeoutMs],
+    [disarm, timeoutMs],
   );
 
   return { armed, trigger, disarm };
@@ -450,10 +455,12 @@ function avoidSplitSurrogate(text: string, index: number): number {
   return code >= 0xd800 && code <= 0xdbff ? index + 1 : index;
 }
 
-// 12ms 节拍：120Hz 屏限至 ~60fps，同时避免 60Hz 屏偶发 14.8ms 抖动误跳帧掉到 30fps。
-const SMOOTH_MIN_FRAME_MS = 12;
+// 流式打字机节拍收敛（常规 32ms≈30fps，长文本 48ms≈20fps），减少 LiveMarkdown 全量重解析造成的掉帧。
+const SMOOTH_BASE_FRAME_MS = 32;
+const SMOOTH_LONG_FRAME_MS = 48;
+const SMOOTH_LONG_TEXT_CHARS = 4_000;
 
-/** 流式回复时按 ~60fps 节拍平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
+/** 流式回复时按节流节拍平滑追赶新增文本；挂载时直接展示已有内容，持续流式批次下不取消在途 rAF。 */
 export function useSmoothText(target: string, live: boolean): string {
   const [shown, setShown] = useState(() => target.length);
   const shownRef = useRef(shown);
@@ -489,16 +496,18 @@ export function useSmoothText(target: string, live: boolean): string {
     if (shownRef.current === target.length || rafRef.current !== null) return;
     const step = (ts: number) => {
       rafRef.current = null;
-      if (lastFrameAtRef.current !== null && ts - lastFrameAtRef.current < SMOOTH_MIN_FRAME_MS) {
+      const latest = targetRef.current;
+      const minFrameMs =
+        latest.length >= SMOOTH_LONG_TEXT_CHARS ? SMOOTH_LONG_FRAME_MS : SMOOTH_BASE_FRAME_MS;
+      if (lastFrameAtRef.current !== null && ts - lastFrameAtRef.current < minFrameMs) {
         rafRef.current = window.requestAnimationFrame(step);
         return;
       }
       const dt =
         lastFrameAtRef.current === null
           ? 16
-          : Math.min(64, Math.max(12, ts - lastFrameAtRef.current));
+          : Math.min(96, Math.max(minFrameMs, ts - lastFrameAtRef.current));
       lastFrameAtRef.current = ts;
-      const latest = targetRef.current;
       const cur = shownRef.current;
       if (cur >= latest.length) {
         if (cur !== latest.length) {

@@ -390,6 +390,7 @@ export function useChatScroll(options: ChatScrollOptions) {
     if (!loadingMore) s.pendingAnchor = null;
     if (!loaded || options.connected === false || options.loadEarlierFailed) {
       s.lastAutoFillKey = null;
+      s.autoFillPages = 0;
     }
     const el = scroll.current;
     if (el && canAutoFill) act.maybeAutoFill(el);
@@ -418,6 +419,7 @@ export function useChatScroll(options: ChatScrollOptions) {
       s.lastScrollTop = 0;
       s.programmaticTop = null;
       s.lastAutoFillKey = null;
+      s.autoFillPages = 0;
       s.reconcileStreak = 0;
       s.reconcileLastSig = null;
       s.offsetCache.length = -1;

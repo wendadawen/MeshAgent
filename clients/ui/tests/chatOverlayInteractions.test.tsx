@@ -430,7 +430,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
   });
 
   it("McpPage 删除正在编辑的项后清空表单；AutoCompactSection 不被远端回写冲掉草稿", async () => {
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(undefined);
+    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
     vi.spyOn(hubActions, "deleteExternalMcp").mockResolvedValue(true);
     useMesh.setState({
       externalMcps: [{ name: "fs", command: "npx", args: [], env: [] }],

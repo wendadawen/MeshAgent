@@ -1,54 +1,51 @@
-// 「Hub」设置：Hub 服务、Link 管理、网络与中继。
+// 「Hub」设置：Link 管理、网络与中继（Hub 服务页由 HubServicePage.tsx 承载）。
 
 import { create as createQr } from "qrcode";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EditableText } from "../../components/EditableText";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import {
-  Button,
-  IconButton,
-  Segmented,
-  Select,
-  StatusDot,
-  Tag,
-  TextInput,
-} from "../../components/controls";
+import { Button, IconButton, Segmented, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import * as conn from "../../state/connection";
 import { normalizeRelayUrl, relAgo } from "../../lib/format";
 import * as hubActions from "../../state/hubActions";
-import { isOnThisMachine } from "../../state/localHub";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { useConfirmAction, useHubActionLock, useNow } from "../hooks";
-import { useMountedRef } from "../../components/asyncHooks";
 import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
-import { ProcessCard } from "./ProcessCard";
 import { validateRelayUrl } from "./relayUrl";
-import { ServerLogModal } from "./ServerLogModal";
-import { StorageCard } from "./StorageCard";
 import hubStyles from "./HubPages.module.css";
 import styles from "./Settings.module.css";
+
+export { HubServicePage } from "./HubServicePage";
 
 function QrCode(props: { value: string; label?: string }) {
   const qr = useMemo(() => {
     if (!props.value) return null;
-    try {
-      const m = createQr(props.value, { errorCorrectionLevel: "M" }).modules;
-      const cmds: string[] = [];
-      for (let y = 0; y < m.size; y += 1) {
-        for (let x = 0; x < m.size; x += 1) {
-          if (m.data[y * m.size + x]) cmds.push(`M${x} ${y}h1v1h-1z`);
+    for (const errorCorrectionLevel of ["M", "L"] as const) {
+      try {
+        const m = createQr(props.value, { errorCorrectionLevel }).modules;
+        const cmds: string[] = [];
+        for (let y = 0; y < m.size; y += 1) {
+          for (let x = 0; x < m.size; x += 1) {
+            if (m.data[y * m.size + x]) cmds.push(`M${x} ${y}h1v1h-1z`);
+          }
         }
+        return { size: m.size, path: cmds.join("") };
+      } catch {
+        // 超容量时降级为较低纠错等级 L 重试；仍超限则交由下方文字占位提示。
       }
-      return { size: m.size, path: cmds.join("") };
-    } catch {
-      return null;
     }
+    return null;
   }, [props.value]);
-  if (!qr) return null;
+  if (!props.value) return null;
+  if (!qr) {
+    return (
+      <div className={hubStyles.qrFallback} role="note">
+        配对码过长，请直接复制
+      </div>
+    );
+  }
   return (
     <div className={hubStyles.qrBox} role="img" aria-label={props.label ?? "二维码"}>
       <svg
@@ -59,196 +56,6 @@ function QrCode(props: { value: string; label?: string }) {
         <path className={hubStyles.qrFg} d={qr.path} />
       </svg>
     </div>
-  );
-}
-
-/** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
-function idleOptions(current: number | null) {
-  const minutes = [...new Set([5, 15, 30, 60, ...(current ? [current] : [])])].sort(
-    (a, b) => a - b,
-  );
-  return [...minutes, 0].map((m) => ({
-    value: String(m),
-    label: m === 0 ? "不休眠" : `${m} 分钟`,
-  }));
-}
-
-export function HubServicePage() {
-  const hubId = useMesh((s) => s.hubId);
-  const connection = useMesh((s) => s.connection);
-  const busy = useMesh((s) => s.localHubBusy);
-  const hubName = useMesh((s) => s.hubName);
-  const idleMinutes = useMesh((s) => s.idleMinutes);
-  const { current, online, localStopped, localOutdated, meta, tone: dotTone } = useHubStatus();
-  const { armed: stopArmed, trigger: triggerStop, disarm: disarmStop } = useConfirmAction();
-  const server = connection.state === "connected" ? connection.server : null;
-  const isLocal = isOnThisMachine(current);
-  const canLocalStart = conn.capabilities().canStartLocalHub;
-  const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
-  const canRestartLocal = isLocal && canLocalStart;
-  const canStartHere = localStopped && canLocalStart;
-  const [editingName, setEditingName] = useState(false);
-  const [logOpen, setLogOpen] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const stoppingRef = useRef(false);
-  const mountedRef = useMountedRef();
-  const actionBusy = busy || stopping;
-  const closeLog = useCallback(() => setLogOpen(false), []);
-
-  useEffect(() => {
-    disarmStop();
-    setLogOpen(false);
-    stoppingRef.current = false;
-    setStopping(false);
-  }, [hubId, online, disarmStop]);
-  const copyPath = (p: string | undefined, notice: string) => (
-    <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>
-      复制路径
-    </Button>
-  );
-  return (
-    <>
-      <Card>
-        <div className={hubStyles.hstat}>
-          <StatusDot tone={dotTone} large />
-          <div className={styles.rowText}>
-            <b className={hubStyles.hubNameRow}>
-              <EditableText
-                key={hubId ?? "none"}
-                value={hubName}
-                onCommit={(name) => {
-                  if (useMesh.getState().hubId !== hubId) return;
-                  void hubActions.updateHubSettings({ name });
-                }}
-                disabled={!online}
-                onEditingChange={setEditingName}
-                title={online ? "点击改名" : undefined}
-                className={online ? `${hubStyles.hubName} ${styles.editable}` : hubStyles.hubName}
-                inputClassName={hubStyles.hubNameInput}
-              />
-              {online && !editingName ? (
-                <button
-                  type="button"
-                  className={styles.editCue}
-                  aria-label="修改名称"
-                  onClick={(e) => {
-                    const target = e.currentTarget.previousElementSibling;
-                    if (target instanceof HTMLElement) target.click();
-                  }}
-                >
-                  <Icon name="compose" size={13} />
-                </button>
-              ) : null}
-            </b>
-            <small>
-              {connection.state === "connected"
-                ? `${meta} · ${connection.server.platform} · v${connection.server.version}`
-                : meta}
-            </small>
-            {stopArmed === "stop_hub" ? (
-              <small role="alert" className={canRestartLocal ? undefined : hubStyles.warnText}>
-                {canRestartLocal
-                  ? "停止后将断开所有已连接 Link，可在当前机器重新启动。"
-                  : "停止后将断开所有 Link，无法远程重新启动，只能在 Hub 所在机器重新启动。"}
-              </small>
-            ) : null}
-          </div>
-          {localOutdated || online || canStartHere ? (
-            <div className={hubStyles.linkActs}>
-              {localOutdated ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={actionBusy}
-                  onClick={() => {
-                    if (stoppingRef.current) return;
-                    void hubActions.upgradeLocalHub();
-                  }}
-                >
-                  <Icon name="restore" size={14} />
-                  {busy ? "重启中…" : "重启换新"}
-                </Button>
-              ) : null}
-              {online ? (
-                <Button
-                  variant="danger"
-                  size="sm"
-                  disabled={actionBusy}
-                  onClick={() =>
-                    triggerStop("stop_hub", async () => {
-                      if (stoppingRef.current) return;
-                      stoppingRef.current = true;
-                      setStopping(true);
-                      try {
-                        await hubActions.stopHub();
-                      } finally {
-                        stoppingRef.current = false;
-                        if (mountedRef.current) setStopping(false);
-                      }
-                    })
-                  }
-                >
-                  <Icon name="power" size={14} />
-                  {stopping ? "停止中…" : stopArmed === "stop_hub" ? "确认停止" : "停止"}
-                </Button>
-              ) : null}
-              {canStartHere ? (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={actionBusy}
-                  onClick={() => {
-                    if (stoppingRef.current) return;
-                    void hubActions.startHub();
-                  }}
-                >
-                  <Icon name="power" size={14} />
-                  启动
-                </Button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      </Card>
-      <Group title="运行" />
-      <Card>
-        <Row label="地址">
-          <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
-        </Row>
-        <Row label="空闲休眠" hint="超时自动休眠后台进程，下次发消息时恢复。">
-          <Select
-            title="空闲休眠"
-            value={String(idleMinutes ?? "")}
-            disabled={!online || idleMinutes === null}
-            groups={[{ options: idleOptions(idleMinutes) }]}
-            onChange={(v) => void hubActions.updateHubSettings({ idleMinutes: Number(v) })}
-          />
-        </Row>
-        <Row label="数据目录">
-          {canOpenLocal && server?.data_dir ? (
-            <Button size="xs" onClick={() => conn.openLocalPath(server.data_dir)}>
-              打开
-            </Button>
-          ) : (
-            copyPath(server?.data_dir, "已复制数据目录路径")
-          )}
-        </Row>
-        <Row label="日志">
-          <Button size="xs" disabled={!online} onClick={() => setLogOpen(true)}>
-            查看
-          </Button>
-        </Row>
-      </Card>
-      <ProcessCard online={online} />
-      <StorageCard online={online} />
-      {logOpen ? (
-        <ServerLogModal
-          logPath={server?.log_path ?? null}
-          canOpenLocal={canOpenLocal}
-          onClose={closeLog}
-        />
-      ) : null}
-    </>
   );
 }
 
@@ -408,6 +215,20 @@ export function LinksPage() {
   );
 }
 
+function hasRelayToken(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    for (const key of new URL(trimmed).searchParams.keys()) {
+      if (key.toLowerCase() === "token") return true;
+    }
+    return false;
+  } catch {
+    const withoutHash = trimmed.split("#", 1)[0] ?? "";
+    return /[?&]token(?:=|&|$)/i.test(withoutHash);
+  }
+}
+
 export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   const { onDirtyChange } = props;
   const { current, online, meta } = useHubStatus();
@@ -416,21 +237,26 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
   const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
   // null 表示用户尚未编辑，输入框实时跟随服务端/本机最新保存值，避免异步同步后误进入脏态。
   const [draftRelay, setDraftRelay] = useState<string | null>(null);
+  const draftRelayRef = useRef<string | null>(null);
+  draftRelayRef.current = draftRelay;
   const [relayError, setRelayError] = useState<string | null>(null);
+  const [offlineTokenNotice, setOfflineTokenNotice] = useState(false);
   const saveLock = useHubActionLock<"save" | "mode">();
   const ime = useCompositionGuard();
 
-  // 只在切换 Hub 时重置草稿。连接抖动与远端回写不覆盖未保存内容，也不作废在途保存序号。
+  // 只在切换 Hub 时重置草稿与提示。连接抖动与远端回写不覆盖未保存内容，重连也不自动抹掉离线 ?token= 警示。
   useEffect(() => {
     saveLock.reset();
     ime.reset();
     setDraftRelay(null);
     setRelayError(null);
+    setOfflineTokenNotice(false);
   }, [hubId, saveLock.reset, ime.reset]);
 
   const saving = saveLock.busy;
   const inputValue = draftRelay ?? savedRelay;
   const dirty = draftRelay !== null && draftRelay.trim() !== savedRelay;
+  const draftHasToken = !online && draftRelay !== null && hasRelayToken(draftRelay);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -445,16 +271,22 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
 
   const saveRelay = async () => {
     if (!dirty || draftRelay === null) return;
-    const next = draftRelay.trim();
+    const submittedDraft = draftRelay;
+    const next = submittedDraft.trim();
     const invalid = validateRelayUrl(next);
     if (invalid) {
       setRelayError(invalid);
       return;
     }
     setRelayError(null);
+    const hadToken = hasRelayToken(next);
     const normalized = normalizeRelayUrl(next);
     const targetHubId = hubId;
-    const settleSavedDraft = () => {
+    const settleSavedDraft = (offlineSave: boolean) => {
+      if (offlineSave && hadToken) setOfflineTokenNotice(true);
+      else if (!offlineSave) setOfflineTokenNotice(false);
+      // 等待保存期间若用户继续修改了草稿，绝不用旧保存结果覆盖新输入。
+      if (draftRelayRef.current !== submittedDraft) return;
       const s = useMesh.getState();
       const hub = s.hubs.find((h) => h.hubId === s.hubId);
       const latestSaved =
@@ -470,7 +302,7 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
         "save",
         () => hubActions.updateHubSettings({ relayUrl: next }),
         (ok) => {
-          if (ok) settleSavedDraft();
+          if (ok) settleSavedDraft(false);
         },
       );
     } else {
@@ -485,11 +317,11 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
           return (
             hub !== undefined &&
             storedNormalized === normalized &&
-            storedNormalized !== normalizeRelayUrl(savedRelay)
+            (hadToken || storedNormalized !== normalizeRelayUrl(savedRelay))
           );
         },
         (ok) => {
-          if (ok && useMesh.getState().hubId === targetHubId) settleSavedDraft();
+          if (ok && useMesh.getState().hubId === targetHubId) settleSavedDraft(true);
         },
         { guardEpoch: false },
       );
@@ -546,6 +378,7 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
                 onChange={(e) => {
                   setDraftRelay(e.target.value);
                   if (relayError) setRelayError(null);
+                  if (offlineTokenNotice) setOfflineTokenNotice(false);
                 }}
                 onCompositionStart={ime.onCompositionStart}
                 onCompositionEnd={ime.onCompositionEnd}
@@ -567,6 +400,20 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
                 {saving ? "保存中…" : "保存"}
               </Button>
             </div>
+            {draftHasToken ? (
+              <div className={styles.row}>
+                <span role="note" className={hubStyles.warnText}>
+                  离线保存仅更新本机地址，?token= 口令不会同步至 Hub，请连接后再保存。
+                </span>
+              </div>
+            ) : null}
+            {!draftHasToken && offlineTokenNotice ? (
+              <div className={styles.row}>
+                <span role="note" className={hubStyles.warnText}>
+                  已仅更新本机连接地址，?token= 口令未同步至 Hub，连接后请重新保存。
+                </span>
+              </div>
+            ) : null}
             {relayError ? (
               <div className={styles.row}>
                 <span role="alert" className={hubStyles.relayErr}>
