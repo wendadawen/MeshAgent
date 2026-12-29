@@ -149,7 +149,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: 还原源码提交时间戳以复用工作区缓存
-        run: python3 .github/scripts/restore-git-mtime.py
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 .github/scripts/restore-git-mtime.py
       - uses: actions/cache@v4
         with:
           path: |
@@ -161,6 +164,7 @@ jobs:
             rust-ci-v3-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
             rust-ci-v3-
       - name: 后端全工作区格式、静态检查、并发测试与协议同步
+        shell: bash
         env:
           MESH_E2E_QUICK_DOWNLOAD: "0"
         run: |
