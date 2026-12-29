@@ -1,6 +1,4 @@
-// 纯展示宽屏左右分栏（Side-by-Side）Diff 视图：
-// - 不换行模式：整文件仅左右两列各自拥有统一横向滚动区并双向同步横滚，彻底消除行内滚动条与文本裁切；
-// - 自动换行模式：逐行 Grid 等高对齐，天然零横向滚动条。
+// 纯展示宽屏左右分栏（Side-by-Side）Diff 视图：整文件左右两列各自拥有统一横向滚动区并双向同步横滚，彻底消除行内滚动条与文本裁切。
 
 import { memo, useCallback, useRef, type MouseEvent } from "react";
 import {
@@ -26,11 +24,8 @@ function splitCellClass(
   line: ParsedDiffLine | null,
   selected: boolean,
   clickable: boolean,
-  isLeft: boolean,
-  inGrid: boolean,
 ): string {
   const parts = [styles.splitCell];
-  if (inGrid && isLeft) parts.push(styles.splitCellLeft);
   if (!line) {
     parts.push(styles.splitEmpty);
     return parts.join(" ");
@@ -61,7 +56,6 @@ const SplitCell = memo(function SplitCell(props: {
   wordSegments?: readonly WordDiffSegment[] | null;
   searchRanges?: readonly LineSearchRange[];
   isLeft: boolean;
-  inGrid: boolean;
   selectable: boolean;
   selected: boolean;
   keyPrefix: string;
@@ -73,7 +67,6 @@ const SplitCell = memo(function SplitCell(props: {
     wordSegments,
     searchRanges,
     isLeft,
-    inGrid,
     selectable,
     selected,
     keyPrefix,
@@ -81,9 +74,7 @@ const SplitCell = memo(function SplitCell(props: {
   } = props;
 
   if (!line) {
-    return (
-      <div className={splitCellClass(null, false, false, isLeft, inGrid)} aria-hidden="true" />
-    );
+    return <div className={splitCellClass(null, false, false)} aria-hidden="true" />;
   }
 
   const lineNo = isLeft ? line.oldLine : line.newLine;
@@ -126,7 +117,7 @@ const SplitCell = memo(function SplitCell(props: {
 
   return (
     <div
-      className={splitCellClass(line, selected, clickable, isLeft, inGrid)}
+      className={splitCellClass(line, selected, clickable)}
       data-diff-kind={line.kind}
       data-diff-row-key={keyPrefix}
       data-selected={selected ? "true" : undefined}
@@ -158,7 +149,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
   rows: readonly ExpandedSideBySideRow[];
   searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
   loadingGapId?: string | null;
-  wordWrap: boolean;
   selectable: boolean;
   selectedRange?: DiffSelectedRange | null;
   onExpandGap?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
@@ -169,7 +159,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
     rows,
     searchRangeMap,
     loadingGapId,
-    wordWrap,
     selectable,
     selectedRange,
     onExpandGap,
@@ -194,66 +183,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
       to.scrollLeft = next;
     }
   }, []);
-
-  if (wordWrap) {
-    return (
-      <div className={`${styles.splitBody} ${styles.wrap}`}>
-        {rows.map((row) => {
-          if (row.kind === "gap") {
-            return (
-              <div key={row.key} className={styles.splitSpanRow}>
-                <DiffGapRow
-                  gap={row.gap}
-                  loading={loadingGapId === row.gap.id}
-                  onExpand={onExpandGap}
-                />
-              </div>
-            );
-          }
-          if (row.kind === "span") {
-            const spanCls =
-              row.line.kind === "hunk"
-                ? `${styles.splitSpanRow} ${styles.hunk}`
-                : `${styles.splitSpanRow} ${styles.meta}`;
-            return (
-              <div key={row.key} className={spanCls} data-diff-kind={row.line.kind}>
-                <span className={styles.code}>{row.line.text || " "}</span>
-              </div>
-            );
-          }
-
-          return (
-            <div key={row.key} className={styles.splitRow}>
-              <SplitCell
-                filePath={filePath}
-                line={row.left}
-                wordSegments={row.wordDiff?.oldSegments}
-                searchRanges={searchRangeMap?.get(`${row.key}:l`)}
-                isLeft
-                inGrid
-                selectable={selectable}
-                selected={isSplitSideSelected(filePath, row.left, selectedRange, true)}
-                keyPrefix={`${row.key}:l`}
-                onLineClick={onLineClick}
-              />
-              <SplitCell
-                filePath={filePath}
-                line={row.right}
-                wordSegments={row.wordDiff?.newSegments}
-                searchRanges={searchRangeMap?.get(`${row.key}:r`)}
-                isLeft={false}
-                inGrid
-                selectable={selectable}
-                selected={isSplitSideSelected(filePath, row.right, selectedRange, false)}
-                keyPrefix={`${row.key}:r`}
-                onLineClick={onLineClick}
-              />
-            </div>
-          );
-        })}
-      </div>
-    );
-  }
 
   return (
     <div className={styles.splitColumns}>
@@ -298,7 +227,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 wordSegments={row.wordDiff?.oldSegments}
                 searchRanges={searchRangeMap?.get(`${row.key}:l`)}
                 isLeft
-                inGrid={false}
                 selectable={selectable}
                 selected={isSplitSideSelected(filePath, row.left, selectedRange, true)}
                 keyPrefix={`${row.key}:l`}
@@ -346,7 +274,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 wordSegments={row.wordDiff?.newSegments}
                 searchRanges={searchRangeMap?.get(`${row.key}:r`)}
                 isLeft={false}
-                inGrid={false}
                 selectable={selectable}
                 selected={isSplitSideSelected(filePath, row.right, selectedRange, false)}
                 keyPrefix={`${row.key}:r`}

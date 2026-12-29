@@ -35,7 +35,7 @@ function makeDetail(sha: string, files: GitCommitDetail["files"], diff = ""): Gi
 beforeEach(() => {
   vi.useRealTimers();
   resetMeshState({ hubId: "hub-1", connection: testConnectedState("hub-1", "Hub 1") });
-  usePrefs.setState({ codeWrap: null, diffLayout: "split" });
+  usePrefs.setState({ diffLayout: "split" });
   useDesktopBrowser.setState({ overlayCount: 0 });
   pruneCodeReaderHubs("__none__");
 });
@@ -134,15 +134,15 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     expect(prevBtn.disabled).toBe(true);
     expect(nextBtn.disabled).toBe(false);
 
-    // 顶栏极简：不再外露自动换行/打开文件/引用/批注，自动换行通过「更多操作」菜单写入 prefs
+    // 顶栏极简：不外露打开文件/引用/批注，且不提供自动换行开关
     expect(screen.queryByRole("button", { name: "自动换行" })).toBeNull();
     expect(screen.queryByRole("button", { name: "打开文件" })).toBeNull();
     expect(screen.queryByRole("button", { name: "引用" })).toBeNull();
     expect(screen.queryByRole("button", { name: "直接引用" })).toBeNull();
     expect(screen.queryByRole("button", { name: "添加批注" })).toBeNull();
     fireEvent.click(screen.getByTitle("更多操作"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "自动换行" }));
-    expect(usePrefs.getState().codeWrap).toBe(true);
+    expect(screen.queryByRole("menuitem", { name: /自动换行/ })).toBeNull();
+    fireEvent.keyDown(window, { key: "Escape" });
 
     // 下一个 -> 第 2 个（暂存文件）
     fireEvent.click(nextBtn);

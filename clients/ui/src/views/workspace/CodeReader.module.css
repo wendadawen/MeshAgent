@@ -1,4 +1,4 @@
-/* 源码阅读器增强样式：粘性行号、自动换行、符号大纲弹层与标识符全仓搜引用提示条。 */
+/* 源码阅读器增强样式：粘性行号、符号大纲弹层与标识符全仓搜引用提示条。 */
 
 .lineNoSticky {
   position: sticky;
@@ -17,46 +17,6 @@
 .lineNoMatch {
   background-color: var(--color-bg);
   background-image: linear-gradient(var(--color-warn-soft), var(--color-warn-soft));
-}
-
-.codeWrapOn {
-  overflow-x: hidden;
-}
-
-.codeLineWrap {
-  min-width: 0;
-  width: 100%;
-  box-sizing: border-box;
-  align-items: stretch;
-}
-
-.lineNoStatic {
-  position: static;
-  flex-shrink: 0;
-}
-
-.lineTextWrap {
-  flex: 1;
-  min-width: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.loadMoreWrap {
-  display: flex;
-  justify-content: center;
-  padding: var(--space-3) var(--space-4) var(--space-4);
-}
-
-.loadMoreBtn {
-  padding: var(--space-1) var(--space-4);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1px var(--color-line);
-  font-family: var(--font-sans);
-  font-size: var(--fs-sm);
-  color: var(--color-accent);
 }
 
 .symbolBar {
@@ -207,7 +167,6 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .loadMoreBtn:hover,
   .outlineItem:hover {
     background: var(--color-hover);
   }
@@ -229,11 +188,6 @@
 }
 
 @media (max-width: 959px), (pointer: coarse) {
-  .loadMoreBtn {
-    min-height: 34px;
-    padding: var(--space-1) var(--space-5);
-  }
-
   .symbolBar {
     padding: var(--space-1) var(--space-2);
   }

@@ -46,8 +46,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   embeddedInSplit?: boolean;
   treePinned?: boolean;
   onToggleTree?: () => void;
-  wordWrap?: boolean;
-  onToggleWrap?: () => void;
   canSplitDiff?: boolean;
   diffLayout?: "unified" | "split";
   onToggleDiffLayout?: () => void;
@@ -144,11 +142,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   );
   const review = props.review;
   const showReviewNav = Boolean(review && review.files.length >= 2 && props.onStepReview);
-  const showWrap = Boolean(
-    !props.binary &&
-    (props.viewMode === "source" || props.viewMode === "diff") &&
-    props.onToggleWrap,
-  );
   const showSplit = Boolean(
     props.viewMode === "diff" && props.canSplitDiff && props.onToggleDiffLayout,
   );
@@ -302,16 +295,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     onClick={() => {
                       closeMore(true);
                       props.onTogglePrettyJson();
-                    }}
-                  />
-                ) : null}
-                {showWrap ? (
-                  <MenuItem
-                    icon="wrap"
-                    label={props.wordWrap ? "关闭自动换行" : "自动换行"}
-                    onClick={() => {
-                      closeMore(true);
-                      props.onToggleWrap?.();
                     }}
                   />
                 ) : null}

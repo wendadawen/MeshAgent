@@ -275,7 +275,7 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
   it("GitDirtyDiffPane 首次点击展开上下文时复用 readWorkspaceFile 懒加载源码，并支持顶部搜索按钮", async () => {
     const boot = await bootMockBridge();
     try {
-      usePrefs.setState({ codeWrap: false, diffLayout: "unified" });
+      usePrefs.setState({ diffLayout: "unified" });
       const src = makeSourceLines(40).join("\n") + "\n";
       expect(splitSourceLines(src)).toHaveLength(40);
       const readSpy = vi

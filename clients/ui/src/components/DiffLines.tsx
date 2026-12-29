@@ -1,4 +1,4 @@
-// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、自动换行、横滑贴左、左右对照、Diff 内搜索与上下文展开。
+// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、横滑贴左、左右对照、Diff 内搜索与上下文展开。
 
 import {
   memo,
@@ -49,7 +49,7 @@ export type { DiffLineClickInfo } from "./DiffFileSection";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
-const WRAP_BATCH_SIZE = 400;
+const SPLIT_BATCH_SIZE = 400;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
 const HEADER_ROW_H = 32;
@@ -105,7 +105,6 @@ export const DiffLines = memo(function DiffLines(props: {
   collapsibleFiles?: boolean;
   selectable?: boolean;
   selectedRange?: DiffSelectedRange | null;
-  wordWrap?: boolean;
   layout?: "unified" | "split";
   /** 可选完整源码行（用于 Diff Hunk 按需展开上下文）。 */
   sourceLines?: readonly string[] | null;
@@ -126,7 +125,6 @@ export const DiffLines = memo(function DiffLines(props: {
     collapsibleFiles = true,
     selectable = false,
     selectedRange = null,
-    wordWrap = false,
     layout = "unified",
     sourceLines = null,
     loadSourceLines,
@@ -151,7 +149,7 @@ export const DiffLines = memo(function DiffLines(props: {
   const showFileHeaders = collapsibleFiles && hasStructuredHeaders(blocks);
   const isSplit = isPane && layout === "split";
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
-  const [wrapLimit, setWrapLimit] = useState(WRAP_BATCH_SIZE);
+  const [splitLimit, setSplitLimit] = useState(SPLIT_BATCH_SIZE);
   const collapsedRef = useRef(collapsedMap);
   collapsedRef.current = collapsedMap;
 
@@ -166,7 +164,7 @@ export const DiffLines = memo(function DiffLines(props: {
 
   useEffect(() => {
     setCollapsedMap({});
-    setWrapLimit(WRAP_BATCH_SIZE);
+    setSplitLimit(SPLIT_BATCH_SIZE);
     sourceGenRef.current += 1;
     sourcePromiseRef.current = null;
     setExpansions({});
@@ -289,7 +287,7 @@ export const DiffLines = memo(function DiffLines(props: {
     () => blockItems.reduce((acc, items) => acc + (showFileHeaders ? 1 : 0) + items.length, 0),
     [blockItems, showFileHeaders],
   );
-  const useUnifiedLayout = !wordWrap && !isSplit && totalUncollapsedRows > VIRTUAL_THRESHOLD;
+  const useUnifiedLayout = !isSplit && totalUncollapsedRows > VIRTUAL_THRESHOLD;
 
   const flatRows = useMemo<FlatDiffRow[]>(() => {
     if (!useUnifiedLayout) return [];
@@ -359,7 +357,6 @@ export const DiffLines = memo(function DiffLines(props: {
     enabled: isPane,
     hasBlocks,
     isSplit,
-    wordWrap,
     useUnifiedLayout,
     blocks,
     blockItems,
@@ -368,9 +365,9 @@ export const DiffLines = memo(function DiffLines(props: {
     collapsedMap,
     offsets,
     rowHeight,
-    wrapLimit,
-    wrapBatchSize: WRAP_BATCH_SIZE,
-    setWrapLimit,
+    splitLimit,
+    splitBatchSize: SPLIT_BATCH_SIZE,
+    setSplitLimit,
     controlledOpen: controlledSearchOpen,
     onOpenChange: onSearchOpenChange,
     externalFocusTick: searchFocusTick,
@@ -463,8 +460,7 @@ export const DiffLines = memo(function DiffLines(props: {
       </pre>
     );
   } else {
-    const useBatchedRows = wordWrap || isSplit;
-    let remainingWrap = useBatchedRows ? wrapLimit : Number.POSITIVE_INFINITY;
+    let remainingSplit = isSplit ? splitLimit : Number.POSITIVE_INFINITY;
     let totalRemainingLines = 0;
 
     content = (
@@ -477,12 +473,12 @@ export const DiffLines = memo(function DiffLines(props: {
           if (isSplit) {
             const allRows = sideBySideBlocks[bi] ?? model.sideBySideRows;
             const visibleRows =
-              !collapsed && allRows.length > remainingWrap
-                ? allRows.slice(0, Math.max(0, remainingWrap))
+              !collapsed && allRows.length > remainingSplit
+                ? allRows.slice(0, Math.max(0, remainingSplit))
                 : allRows;
             if (!collapsed) {
               totalRemainingLines += Math.max(0, allRows.length - visibleRows.length);
-              remainingWrap = Math.max(0, remainingWrap - visibleRows.length);
+              remainingSplit = Math.max(0, remainingSplit - visibleRows.length);
             }
             return (
               <section key={block.key} className={styles.fileSection} data-diff-file={block.path}>
@@ -500,7 +496,6 @@ export const DiffLines = memo(function DiffLines(props: {
                     rows={visibleRows}
                     searchRangeMap={search.rangeMap}
                     loadingGapId={loadingGapId}
-                    wordWrap={wordWrap}
                     selectable={selectable}
                     selectedRange={selectedRange}
                     onExpandGap={allowContextExpand && bi === 0 ? handleExpandGap : undefined}
@@ -511,15 +506,6 @@ export const DiffLines = memo(function DiffLines(props: {
             );
           }
 
-          const blockLimit =
-            !collapsed && wordWrap && items.length > remainingWrap
-              ? Math.max(0, remainingWrap)
-              : items.length;
-          if (!collapsed && wordWrap) {
-            totalRemainingLines += Math.max(0, items.length - blockLimit);
-            remainingWrap = Math.max(0, remainingWrap - blockLimit);
-          }
-
           return (
             <DiffFileSection
               key={block.key}
@@ -528,8 +514,6 @@ export const DiffLines = memo(function DiffLines(props: {
               wordDiffByIndex={model.wordDiffByIndex}
               searchRangeMap={search.rangeMap}
               loadingGapId={loadingGapId}
-              wordWrap={wordWrap}
-              maxLines={wordWrap ? blockLimit : undefined}
               collapsed={collapsed}
               showHeader={showFileHeaders}
               selectable={selectable}
@@ -541,13 +525,13 @@ export const DiffLines = memo(function DiffLines(props: {
             />
           );
         })}
-        {useBatchedRows && totalRemainingLines > 0 ? (
+        {isSplit && totalRemainingLines > 0 ? (
           <button
             type="button"
             className={styles.loadMoreBtn}
-            onClick={() => setWrapLimit((prev) => prev + WRAP_BATCH_SIZE)}
+            onClick={() => setSplitLimit((prev) => prev + SPLIT_BATCH_SIZE)}
           >
-            继续加载后续 {Math.min(WRAP_BATCH_SIZE, totalRemainingLines)} 行（剩余{" "}
+            继续加载后续 {Math.min(SPLIT_BATCH_SIZE, totalRemainingLines)} 行（剩余{" "}
             {totalRemainingLines} 行）
           </button>
         ) : null}

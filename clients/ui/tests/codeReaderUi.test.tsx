@@ -1,4 +1,4 @@
-// 源码阅读器全面升级回归测试：自动换行切换与分批渲染、滚动位置记忆与恢复、符号大纲跳行、标识符全仓搜引用、Diff 宽屏分栏与双栏顶栏开关。
+// 源码阅读器全面升级回归测试：单行横滑与虚拟滚动、滚动位置记忆与恢复、符号大纲跳行、标识符全仓搜引用、Diff 宽屏分栏与双栏顶栏开关。
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -40,7 +40,7 @@ describe("源码阅读器全面升级 UI 回归", () => {
   beforeEach(() => {
     resetMeshState();
     useCodeReader.setState({ scopes: Object.create(null), scopeOrder: [] });
-    usePrefs.setState({ codeWrap: null, diffLayout: "split" });
+    usePrefs.setState({ diffLayout: "split" });
     mockMatchMedia(false);
     const s1 = testSession({ id: "s1", cwd: "/repo" });
     useMesh.setState({
@@ -57,7 +57,8 @@ describe("源码阅读器全面升级 UI 回归", () => {
     vi.restoreAllMocks();
   });
 
-  it("自动换行开关同步持久化 prefs 并在大文件下启用分批渲染且覆盖目标行", () => {
+  it("源码阅读器始终保持不换行横滑且不暴露自动换行开关，窄屏亦如此", () => {
+    mockMatchMedia(true);
     const manyLines = Array.from(
       { length: 750 },
       (_, i) => `const line_${i + 1} = "long content";`,
@@ -70,33 +71,9 @@ describe("源码阅读器全面升级 UI 回归", () => {
 
     expect(view.queryByRole("button", { name: "自动换行" })).toBeNull();
     expect(view.container.querySelector('[data-word-wrap="true"]')).toBeNull();
-
-    // 通过「更多操作」开启自动换行：持久化 codeWrap = true，首屏分批仅渲染前 600 行并提供「继续加载更多行」
     fireEvent.click(view.getByTitle("更多操作"));
-    fireEvent.click(view.getByRole("menuitem", { name: "自动换行" }));
-    expect(usePrefs.getState().codeWrap).toBe(true);
-    fireEvent.click(view.getByTitle("更多操作"));
-    expect(view.getByRole("menuitem", { name: "关闭自动换行" })).toBeTruthy();
+    expect(view.queryByRole("menuitem", { name: /自动换行/ })).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(view.container.querySelector('[data-word-wrap="true"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-code-line="600"]')).not.toBeNull();
-    expect(view.container.querySelector('[data-code-line="601"]')).toBeNull();
-
-    fireEvent.click(view.getByRole("button", { name: /继续加载更多行/ }));
-    expect(view.container.querySelector('[data-code-line="750"]')).not.toBeNull();
-    expect(view.queryByRole("button", { name: /继续加载更多行/ })).toBeNull();
-
-    // 传入靠后的目标行时自动扩展渲染批次覆盖目标行
-    view.rerender(
-      <FilePreviewPane
-        sessionId="s1"
-        file={file}
-        highlightLine={720}
-        onBack={() => {}}
-        onRefresh={() => {}}
-      />,
-    );
-    expect(view.container.querySelector('[data-code-line="720"]')).not.toBeNull();
   });
 
   it("VirtualCodeLines 按作用域与文件记忆并恢复滚动位置，有显式 targetLine 时让位定位", () => {
@@ -282,7 +259,7 @@ describe("源码阅读器全面升级 UI 回归", () => {
     });
   });
 
-  it("FileDiffView 正确透传 wordWrap 与 split 布局到 DiffLines，且不在正文中冗余绘制第二行开关条", async () => {
+  it("FileDiffView 正确透传 split 布局到 DiffLines，且不在正文中冗余绘制第二行开关条", async () => {
     vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
       diff: "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const a = 1;\n+const a = 2;\n",
       truncated: false,
@@ -292,16 +269,17 @@ describe("源码阅读器全面升级 UI 回归", () => {
     });
 
     const view = render(
-      <FileDiffView sessionId="s1" path="src/a.ts" wordWrap layout="split" refreshTick={0} />,
+      <FileDiffView sessionId="s1" path="src/a.ts" layout="split" refreshTick={0} />,
     );
 
-    await waitFor(() => expect(view.container.querySelector('[class*="splitRow"]')).not.toBeNull());
-    expect(view.container.querySelector('[class*="wrap"]')).not.toBeNull();
+    await waitFor(() =>
+      expect(view.container.querySelector('[class*="splitColumns"]')).not.toBeNull(),
+    );
     expect(view.queryByRole("button", { name: "自动换行" })).toBeNull();
     expect(view.queryByRole("button", { name: "单栏视图" })).toBeNull();
   });
 
-  it("FilePreviewPane 在宽屏 Diff 模式下于单行顶栏提供换行与左右对照图标开关", async () => {
+  it("FilePreviewPane 在宽屏 Diff 模式下于更多菜单提供左右对照切换且不提供自动换行", async () => {
     const rectSpy = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(() => ({
@@ -339,10 +317,8 @@ describe("源码阅读器全面升级 UI 回归", () => {
       expect(view.queryByRole("button", { name: "单栏视图" })).toBeNull();
 
       fireEvent.click(await view.findByTitle("更多操作"));
-      fireEvent.click(view.getByRole("menuitem", { name: "自动换行" }));
-      fireEvent.click(view.getByTitle("更多操作"));
+      expect(view.queryByRole("menuitem", { name: /自动换行/ })).toBeNull();
       fireEvent.click(view.getByRole("menuitem", { name: "单栏视图" }));
-      expect(usePrefs.getState().codeWrap).toBe(true);
       expect(usePrefs.getState().diffLayout).toBe("unified");
     } finally {
       rectSpy.mockRestore();

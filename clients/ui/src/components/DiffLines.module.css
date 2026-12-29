@@ -45,8 +45,7 @@
 }
 
 .paneFlat .fileBody,
-.paneFlat .splitColumns,
-.paneFlat .splitBody {
+.paneFlat .splitColumns {
   padding: 0;
 }
 
@@ -381,39 +380,7 @@
   box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
-/* 自动换行模式：取消固定行高并允许长行折行，防止高度裁切或重叠。 */
-.wrap {
-  overflow-x: hidden;
-}
-
-.wrap .row {
-  height: auto;
-  min-height: var(--diff-row-h);
-  min-width: 0;
-  align-items: stretch;
-}
-
-.wrap .gutter,
-.wrap .gutterBtn {
-  position: static;
-  height: auto;
-  align-items: flex-start;
-}
-
-.wrap .code {
-  min-width: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-/* 宽屏左右分栏（Side-by-Side）视图：不换行时左右两列各自整块横滚且双向同步，彻底杜绝行内滚动条。 */
-.splitBody {
-  display: flex;
-  flex-direction: column;
-  padding: var(--space-1) 0;
-}
-
+/* 宽屏左右分栏（Side-by-Side）视图：左右两列各自整块横滚且双向同步，彻底杜绝行内滚动条。 */
 .splitColumns {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -441,23 +408,6 @@
   min-width: max-content;
 }
 
-.splitRow {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  align-items: stretch;
-  min-width: 0;
-}
-
-.splitSpanRow {
-  grid-column: 1 / -1;
-  display: flex;
-  align-items: center;
-  min-height: var(--diff-row-h);
-  line-height: var(--diff-row-h);
-  min-width: 0;
-  overflow: hidden;
-}
-
 .splitSpanCell {
   display: flex;
   align-items: center;
@@ -475,24 +425,8 @@
   color: var(--color-text);
 }
 
-.splitCellLeft {
-  border-right: 1px solid var(--color-line);
-}
-
 .splitEmpty {
   background: var(--color-bg-grouped);
-}
-
-.wrap .splitCell {
-  min-width: 0;
-  height: auto;
-  min-height: var(--diff-row-h);
-  align-items: stretch;
-  overflow-x: hidden;
-}
-
-.wrap .splitSpanRow {
-  overflow-x: hidden;
 }
 
 .loadMoreBtn {

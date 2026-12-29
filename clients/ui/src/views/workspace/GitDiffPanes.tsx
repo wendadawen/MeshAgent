@@ -7,10 +7,10 @@ import { splitSourceLines } from "../../components/diffContext";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Tag } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
-import { resolveCodeWrap, usePrefs } from "../../state/prefs";
+import { usePrefs } from "../../state/prefs";
 import { copyText, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
-import { useDismiss, useNarrow } from "../hooks";
+import { useDismiss } from "../hooks";
 import { isSafeRepoRelativePath, repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import styles from "./GitCommitDetail.module.css";
@@ -19,25 +19,18 @@ import chrome from "./workspaceChrome.module.css";
 const SPLIT_MIN_WIDTH = 620;
 
 function useGitDiffViewPrefs(containerRef: RefObject<HTMLDivElement | null>) {
-  const narrow = useNarrow();
-  const codeWrapPref = usePrefs((s) => s.codeWrap);
   const diffLayout = usePrefs((s) => s.diffLayout);
   const setPrefs = usePrefs((s) => s.set);
   const width = useElementWidth(containerRef);
 
-  const wordWrap = resolveCodeWrap(codeWrapPref, narrow);
   const canSplit = width >= SPLIT_MIN_WIDTH;
   const layout = canSplit ? diffLayout : "unified";
-
-  const onToggleWrap = useCallback(() => {
-    setPrefs({ codeWrap: !wordWrap });
-  }, [setPrefs, wordWrap]);
 
   const onToggleLayout = useCallback(() => {
     setPrefs({ diffLayout: layout === "split" ? "unified" : "split" });
   }, [layout, setPrefs]);
 
-  return { wordWrap, layout, canSplit, onToggleWrap, onToggleLayout };
+  return { layout, canSplit, onToggleLayout };
 }
 
 function DiffFileStepper(props: {
@@ -78,11 +71,9 @@ function DiffFileStepper(props: {
 }
 
 function GitDiffMoreMenu(props: {
-  wordWrap: boolean;
   layout: "unified" | "split";
   canSplit: boolean;
   filePath?: string | null;
-  onToggleWrap: () => void;
   onToggleLayout: () => void;
   onOpenFile?: () => void;
   onCopyPath?: () => void;
@@ -91,6 +82,7 @@ function GitDiffMoreMenu(props: {
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(anchorRef, open, close);
+  if (!props.canSplit && !(props.filePath && (props.onOpenFile || props.onCopyPath))) return null;
 
   return (
     <div className={styles.moreAnchor} ref={anchorRef}>
@@ -108,14 +100,6 @@ function GitDiffMoreMenu(props: {
       {open ? (
         <Popover placement="below-end" mobileSheet sheetTitle="差异操作" onDismiss={close}>
           <div role="menu" aria-label="差异操作">
-            <MenuItem
-              icon="wrap"
-              label={props.wordWrap ? "关闭自动换行" : "自动换行"}
-              onClick={() => {
-                close();
-                props.onToggleWrap();
-              }}
-            />
             {props.canSplit ? (
               <MenuItem
                 icon="split"
@@ -257,11 +241,9 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
           </IconButton>
         ) : null}
         <GitDiffMoreMenu
-          wordWrap={diffView.wordWrap}
           layout={diffView.layout}
           canSplit={diffView.canSplit}
           filePath={path}
-          onToggleWrap={diffView.onToggleWrap}
           onToggleLayout={diffView.onToggleLayout}
           onOpenFile={path ? () => handleOpenFile(path) : undefined}
           onCopyPath={
@@ -282,7 +264,6 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             variant="pane"
             filePath={path ?? ""}
             collapsibleFiles={path === null}
-            wordWrap={diffView.wordWrap}
             layout={diffView.layout}
             loadSourceLines={path && !staged ? loadSourceLines : undefined}
             searchOpen={searchOpen}
@@ -400,11 +381,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
           </IconButton>
         ) : null}
         <GitDiffMoreMenu
-          wordWrap={diffView.wordWrap}
           layout={diffView.layout}
           canSplit={diffView.canSplit}
           filePath={filePath}
-          onToggleWrap={diffView.onToggleWrap}
           onToggleLayout={diffView.onToggleLayout}
           onOpenFile={() => handleOpenFile(filePath)}
           onCopyPath={() =>
@@ -438,7 +417,6 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
             variant="pane"
             filePath={filePath}
             collapsibleFiles={false}
-            wordWrap={diffView.wordWrap}
             layout={diffView.layout}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}

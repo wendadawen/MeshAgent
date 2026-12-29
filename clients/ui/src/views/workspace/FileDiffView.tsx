@@ -65,7 +65,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
   gitHeadSha?: string;
   fallbackDiff?: string;
   autoOpened?: boolean;
-  wordWrap?: boolean;
   layout?: "unified" | "split";
   sourceContent?: string | null;
   searchOpen?: boolean;
@@ -86,7 +85,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     gitHeadSha,
     fallbackDiff,
     autoOpened = false,
-    wordWrap,
     layout,
     sourceContent = null,
     searchOpen,
@@ -384,7 +382,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
           variant="pane"
           filePath={workspacePath}
           collapsibleFiles={false}
-          wordWrap={wordWrap}
           layout={layout}
           sourceLines={inlineSourceLines}
           loadSourceLines={canExpandFromWorkingTree ? loadSourceLines : undefined}

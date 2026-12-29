@@ -286,7 +286,7 @@ describe("buildBlockDiffModel Side-by-Side 配对与补位", () => {
   });
 });
 
-describe("DiffLines 视图增强（语法高亮、自动换行、整列横滚左右对照）", () => {
+describe("DiffLines 视图增强（语法高亮、整列横滚左右对照与大文件分批展开）", () => {
   const sampleDiff = [
     "diff --git a/src/sample.ts b/src/sample.ts",
     "--- a/src/sample.ts",
@@ -366,7 +366,7 @@ describe("DiffLines 视图增强（语法高亮、自动换行、整列横滚左
     );
   });
 
-  it("wordWrap 模式对超大文件分批展开且可点击加载后续行", () => {
+  it("左右对照模式对超大文件分批展开且可点击加载后续行", () => {
     const bigDiff = [
       "--- a/big.ts",
       "+++ b/big.ts",
@@ -378,13 +378,13 @@ describe("DiffLines 视图增强（语法高亮、自动换行、整列横滚左
       createElement(DiffLines, {
         diff: bigDiff,
         variant: "pane",
-        wordWrap: true,
+        layout: "split",
       }),
     );
 
-    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(399);
+    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(399 * 2);
     const moreBtn = screen.getByRole("button", { name: /继续加载后续 51 行/ });
     fireEvent.click(moreBtn);
-    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(450);
+    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(450 * 2);
   });
 });

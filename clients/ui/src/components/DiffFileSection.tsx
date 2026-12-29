@@ -260,8 +260,6 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
   wordDiffByIndex?: ReadonlyMap<number, WordDiffSegment[]>;
   searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
   loadingGapId?: string | null;
-  wordWrap?: boolean;
-  maxLines?: number;
   collapsed: boolean;
   showHeader: boolean;
   selectable: boolean;
@@ -277,8 +275,6 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
     wordDiffByIndex,
     searchRangeMap,
     loadingGapId,
-    wordWrap = false,
-    maxLines,
     collapsed,
     showHeader,
     selectable,
@@ -291,11 +287,6 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
 
   const sourceItems: readonly DiffDisplayItem[] =
     items ?? block.lines.map((line, origIndex) => ({ kind: "line" as const, line, origIndex }));
-  const visibleItems =
-    maxLines !== undefined && maxLines < sourceItems.length
-      ? sourceItems.slice(0, maxLines)
-      : sourceItems;
-  const bodyCls = wordWrap ? `${styles.fileBody} ${styles.wrap}` : styles.fileBody;
 
   return (
     <section className={styles.fileSection} data-diff-file={block.path}>
@@ -308,14 +299,14 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
         />
       ) : null}
       {!collapsed ? (
-        <div className={bodyCls}>
-          {visibleItems.map((item, idx) => {
+        <div className={styles.fileBody}>
+          {sourceItems.map((item, idx) => {
             if (item.kind === "gap") {
               return (
                 <DiffGapRow
                   key={item.gap.id}
                   gap={item.gap}
-                  sticky={!wordWrap}
+                  sticky
                   loading={loadingGapId === item.gap.id}
                   onExpand={onExpandGap}
                 />

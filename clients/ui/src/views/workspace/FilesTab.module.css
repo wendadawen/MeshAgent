@@ -422,10 +422,12 @@
 
 .codeWrap[data-indent-step="2"] {
   --indent-step: 2;
+  tab-size: 2;
 }
 
 .codeWrap[data-indent-step="4"] {
   --indent-step: 4;
+  tab-size: 4;
 }
 
 .codeLine {
@@ -471,7 +473,8 @@
   );
   background-repeat: no-repeat;
   background-position: 12px 0;
-  background-size: calc(var(--indent-n, 0) * var(--indent-step, 4) * 1ch) 100%;
+  /* 减去 1px 避免子像素舍入在缩进终点（首个代码字符处）多绘出一条贴字竖线。 */
+  background-size: calc(var(--indent-n, 0) * var(--indent-step, 4) * 1ch - 1px) 100%;
 }
 
 .lineText[data-indent="1"] {

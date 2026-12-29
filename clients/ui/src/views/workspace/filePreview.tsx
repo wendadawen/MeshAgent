@@ -15,11 +15,10 @@ import {
   isAbsoluteFilePath,
   openHtmlPreviewLocalLink,
 } from "../../state/linkRouter";
-import { resolveCodeWrap, usePrefs } from "../../state/prefs";
+import { usePrefs } from "../../state/prefs";
 import { toast, useMesh } from "../../state/store";
 import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
-import { useNarrow } from "../hooks";
 import { FileDiffView } from "./FileDiffView";
 import { FilePreviewHeader } from "./FilePreviewHeader";
 import { fileExt, fileName, parseDelimitedWithMeta } from "./filePreviewHelpers";
@@ -147,11 +146,8 @@ export function FilePreviewPane(props: {
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
-  const narrow = useNarrow();
-  const codeWrapPref = usePrefs((s) => s.codeWrap);
   const diffLayout = usePrefs((s) => s.diffLayout);
   const setPrefs = usePrefs((s) => s.set);
-  const wordWrap = resolveCodeWrap(codeWrapPref, narrow);
   const canSplitDiff = containerWidth >= 620;
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
@@ -298,10 +294,6 @@ export function FilePreviewPane(props: {
         : [],
     [isBinary, props.deleted, effectiveViewMode, isMarkdown, lines, lang, file.path],
   );
-  const handleToggleWrap = useCallback(
-    () => setPrefs({ codeWrap: !wordWrap }),
-    [setPrefs, wordWrap],
-  );
   const handleToggleDiffLayout = useCallback(
     () => setPrefs({ diffLayout: diffLayout === "split" ? "unified" : "split" }),
     [setPrefs, diffLayout],
@@ -420,8 +412,6 @@ export function FilePreviewPane(props: {
         embeddedInSplit={props.embeddedInSplit}
         treePinned={props.treePinned}
         onToggleTree={props.onToggleTree}
-        wordWrap={wordWrap}
-        onToggleWrap={handleToggleWrap}
         canSplitDiff={canSplitDiff}
         diffLayout={canSplitDiff ? diffLayout : "unified"}
         onToggleDiffLayout={handleToggleDiffLayout}
@@ -488,7 +478,6 @@ export function FilePreviewPane(props: {
           gitHeadSha={props.gitHeadSha}
           fallbackDiff={props.fallbackDiff}
           autoOpened={diffAutoOpened}
-          wordWrap={wordWrap}
           layout={canSplitDiff ? diffLayout : "unified"}
           sourceContent={!props.deleted && !isBinary && !file.truncated ? file.content : null}
           searchOpen={ctrl.searchOpen}
@@ -578,7 +567,6 @@ export function FilePreviewPane(props: {
         <VirtualCodeLines
           sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
           scopeKey={props.scopeKey}
-          wordWrap={wordWrap}
           onSearchSymbol={props.onSearchSymbol}
           filePath={file.path}
           lines={lines}

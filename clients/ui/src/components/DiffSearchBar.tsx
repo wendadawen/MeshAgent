@@ -56,12 +56,11 @@ export interface SearchableFlatLine {
   line?: ParsedDiffLine;
 }
 
-/** 管理 Diff 面板内搜索状态、⌘F/Ctrl+F 监听、匹配扫描、自动换行批次放开与命中平滑居中滚动。 */
+/** 管理 Diff 面板内搜索状态、⌘F/Ctrl+F 监听、匹配扫描、分栏批次放开与命中平滑居中滚动。 */
 export function useDiffPaneSearch(opts: {
   enabled: boolean;
   hasBlocks: boolean;
   isSplit: boolean;
-  wordWrap: boolean;
   useUnifiedLayout: boolean;
   blocks: readonly DiffFileBlock[];
   blockItems: readonly (readonly DiffDisplayItem[])[];
@@ -70,9 +69,9 @@ export function useDiffPaneSearch(opts: {
   collapsedMap: Readonly<Record<string, boolean>>;
   offsets: readonly number[] | undefined;
   rowHeight: number;
-  wrapLimit: number;
-  wrapBatchSize: number;
-  setWrapLimit: (next: number) => void;
+  splitLimit: number;
+  splitBatchSize: number;
+  setSplitLimit: (next: number) => void;
   controlledOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   externalFocusTick?: number;
@@ -83,7 +82,6 @@ export function useDiffPaneSearch(opts: {
     enabled,
     hasBlocks,
     isSplit,
-    wordWrap,
     useUnifiedLayout,
     blocks,
     blockItems,
@@ -92,9 +90,9 @@ export function useDiffPaneSearch(opts: {
     collapsedMap,
     offsets,
     rowHeight,
-    wrapLimit,
-    wrapBatchSize,
-    setWrapLimit,
+    splitLimit,
+    splitBatchSize,
+    setSplitLimit,
     controlledOpen,
     onOpenChange,
     externalFocusTick = 0,
@@ -244,44 +242,28 @@ export function useDiffPaneSearch(opts: {
   );
 
   useEffect(() => {
-    if ((!wordWrap && !isSplit) || !activeMatch) return;
+    if (!isSplit || !activeMatch) return;
     let rowIdx = 0;
-    if (isSplit) {
-      for (let bi = 0; bi < blocks.length; bi += 1) {
-        if (collapsedMap[blocks[bi]!.key]) continue;
-        for (const row of sideBySideBlocks[bi] ?? []) {
-          rowIdx += 1;
-          if (`${row.key}:l` === activeMatch.rowKey || `${row.key}:r` === activeMatch.rowKey) {
-            if (rowIdx > wrapLimit) setWrapLimit(Math.ceil(rowIdx / wrapBatchSize) * wrapBatchSize);
-            return;
-          }
-        }
-      }
-      return;
-    }
     for (let bi = 0; bi < blocks.length; bi += 1) {
-      const block = blocks[bi]!;
-      if (collapsedMap[block.key]) continue;
-      const items = blockItems[bi]!;
-      for (let i = 0; i < items.length; i += 1) {
+      if (collapsedMap[blocks[bi]!.key]) continue;
+      for (const row of sideBySideBlocks[bi] ?? []) {
         rowIdx += 1;
-        if (`${block.key}:${i}` === activeMatch.rowKey) {
-          if (rowIdx > wrapLimit) setWrapLimit(Math.ceil(rowIdx / wrapBatchSize) * wrapBatchSize);
+        if (`${row.key}:l` === activeMatch.rowKey || `${row.key}:r` === activeMatch.rowKey) {
+          if (rowIdx > splitLimit)
+            setSplitLimit(Math.ceil(rowIdx / splitBatchSize) * splitBatchSize);
           return;
         }
       }
     }
   }, [
-    wordWrap,
     activeMatch,
     isSplit,
     blocks,
     collapsedMap,
     sideBySideBlocks,
-    blockItems,
-    wrapLimit,
-    wrapBatchSize,
-    setWrapLimit,
+    splitLimit,
+    splitBatchSize,
+    setSplitLimit,
   ]);
 
   useLayoutEffect(() => {
@@ -318,7 +300,7 @@ export function useDiffPaneSearch(opts: {
     useUnifiedLayout,
     offsets,
     rowHeight,
-    wrapLimit,
+    splitLimit,
     scrollerRef,
   ]);
 

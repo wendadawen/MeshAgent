@@ -121,9 +121,7 @@ describe("核心渲染、公式与 URL 安全回归", () => {
       "@@ -1,500 +1,500 @@",
       ...Array.from({ length: 500 }, (_, i) => `+const v${i} = ${i};`),
     ].join("\n");
-    const { container } = render(
-      <DiffLines diff={bigDiff} variant="pane" layout="split" wordWrap={false} />,
-    );
+    const { container } = render(<DiffLines diff={bigDiff} variant="pane" layout="split" />);
     expect(container.querySelectorAll('[data-diff-kind="add"]')).toHaveLength(399);
     fireEvent.click(screen.getByRole("button", { name: /继续加载后续/ }));
     expect(container.querySelectorAll('[data-diff-kind="add"]')).toHaveLength(500);

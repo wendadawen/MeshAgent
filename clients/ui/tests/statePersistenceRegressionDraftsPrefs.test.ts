@@ -17,7 +17,7 @@ import {
   syncHubDraftText,
 } from "../src/state/drafts";
 import { normalizeModelPrefs } from "../src/state/modelPrefs";
-import { resolveCodeWrap, SIZE, usePrefs } from "../src/state/prefs";
+import { SIZE, usePrefs } from "../src/state/prefs";
 import {
   flushQuestionDrafts,
   getQuestionDraft,
@@ -506,29 +506,23 @@ describe("prefs 与 modelPrefs 校验、增量合并与代码阅读偏好回归"
     });
   });
 
-  it("代码阅读偏好默认值/resolveCodeWrap/清洗落盘，以及 normalizeModelPrefs 保留大小写与严格布尔校验", () => {
+  it("代码阅读偏好默认值/清洗落盘，以及 normalizeModelPrefs 保留大小写与严格布尔校验", () => {
     expect(SIZE.panel.def).toBe(520);
     expect(SIZE.panel.min).toBe(280);
-    expect(resolveCodeWrap(null, true)).toBe(true);
-    expect(resolveCodeWrap(null, false)).toBe(false);
-    expect(resolveCodeWrap(true, false)).toBe(true);
-    expect(resolveCodeWrap(false, true)).toBe(false);
 
     window.localStorage.setItem(
       "meshagent.v4.prefs",
       JSON.stringify({
-        state: { codeWrap: "bad", diffLayout: "invalid", filesTreePinned: 1 },
+        state: { diffLayout: "invalid", filesTreePinned: 1 },
         version: 0,
       }),
     );
     usePrefs.persist.rehydrate();
-    expect(usePrefs.getState().codeWrap).toBeNull();
     expect(usePrefs.getState().diffLayout).toBe("split");
     expect(usePrefs.getState().filesTreePinned).toBe(true);
 
-    usePrefs.getState().set({ codeWrap: true, diffLayout: "unified", filesTreePinned: false });
+    usePrefs.getState().set({ diffLayout: "unified", filesTreePinned: false });
     expect(JSON.parse(window.localStorage.getItem("meshagent.v4.prefs")!).state).toMatchObject({
-      codeWrap: true,
       diffLayout: "unified",
       filesTreePinned: false,
     });
