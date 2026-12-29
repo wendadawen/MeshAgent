@@ -206,7 +206,7 @@ export const useMesh = create<MeshState>()(() => ({
 }));
 
 const TOAST_MS = 2000;
-const ERROR_TOAST_MS = 4000;
+const ERROR_TOAST_MS = 2800;
 let toastSeq = 0;
 const toastTimers = new Map<number, number>();
 
@@ -218,7 +218,7 @@ function clearToastTimer(id: number) {
   }
 }
 
-/** 弹出提示；全局最多同屏显示 3 条（普通 + 通知合并封顶），带原始说明的错误不自动消失需手动关闭。 */
+/** 弹出轻提示；全局最多同屏显示 3 条，普通与错误提示均短时自动消失，仅带操作按钮的提示保留至手动关闭。 */
 export function toast(
   text: string,
   icon: ToastIcon = "check",
@@ -247,7 +247,7 @@ export function toast(
     }
     return { toasts: next };
   });
-  if (!cleanDetail && !action) {
+  if (!action) {
     const timer = window.setTimeout(
       () => {
         toastTimers.delete(id);

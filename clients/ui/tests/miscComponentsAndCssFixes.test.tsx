@@ -446,8 +446,8 @@ describe("基础 CSS 安全区、溢出钳位与焦点环守卫 (BUG-152 / BUG-1
   it("overlays / Select / SearchableSelect / reset 样式包含全部关键规则", () => {
     const overlaysCss = readCss("components/overlays.module.css");
     expect(overlaysCss).toMatch(/\.pop\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/);
-    expect(overlaysCss).toMatch(/\.toast\s*\{[^}]*max-width:\s*100%;/);
-    expect(overlaysCss).toMatch(/\.toastSticky\s*\{[^}]*max-width:\s*min\(480px,\s*100%\);/);
+    expect(overlaysCss).toMatch(/\.toast\s*\{[^}]*max-width:\s*min\(380px,\s*100%\);/);
+    expect(overlaysCss).toMatch(/\.toastInteractive\s*\{[^}]*pointer-events:\s*auto;/);
     expect(overlaysCss).toMatch(/\.toastBody\s*\{[^}]*overflow-wrap:\s*anywhere;/);
     expect(overlaysCss).toMatch(/\.lightbox\s*\{[^}]*env\(safe-area-inset-top/);
     expect(overlaysCss).toMatch(/\.lightbox\s*\{[^}]*env\(safe-area-inset-left/);

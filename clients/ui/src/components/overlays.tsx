@@ -426,7 +426,7 @@ export function Dialog(props: {
   );
 }
 
-/** 全局轻提示与独立错误提示条：与主题同色系的通透浮卡，按语义柔色区分完成、提醒与错误，带 `detail` 可展开查看。 */
+/** 全局轻提示：与主题同色系的极简通透浮条；普通与错误提示均短时自动消失，仅带操作按钮的提示保留常驻。 */
 export function Toasts(props: {
   items: {
     id: number;
@@ -443,37 +443,26 @@ export function Toasts(props: {
     <div className={styles.toasts}>
       {props.items.map((t) => {
         const isError = t.tone === "error";
-        const hasDetail = Boolean(t.detail);
-        const interactive = Boolean(t.detail || t.action) || isError;
-        const badgeCls = isError
-          ? styles.toastBadgeErr
+        const interactive = Boolean(t.action) || isError;
+        const sub = t.detail.trim();
+        const showSub = Boolean(sub) && sub !== t.text.trim();
+        const iconCls = isError
+          ? styles.toastIcoErr
           : t.icon === "check"
-            ? styles.toastBadgeOk
+            ? styles.toastIcoOk
             : t.icon === "alert"
-              ? styles.toastBadgeWarn
-              : undefined;
+              ? styles.toastIcoWarn
+              : styles.toastIcoMuted;
         return (
           <div
             key={t.id}
             role={isError ? "alert" : "status"}
-            className={cx(
-              styles.toast,
-              isError && styles.toastError,
-              interactive && styles.toastSticky,
-              hasDetail && styles.toastWithDetail,
-            )}
+            className={cx(styles.toast, interactive && styles.toastInteractive)}
           >
-            <span className={cx(styles.toastBadge, badgeCls)} aria-hidden="true">
-              <Icon name={t.icon} size={13} className={styles.toastIco} />
-            </span>
+            <Icon name={t.icon} size={14} className={cx(styles.toastIco, iconCls)} />
             <div className={styles.toastBody}>
               <span className={styles.toastText}>{t.text}</span>
-              {t.detail ? (
-                <details className={styles.toastDetail}>
-                  <summary>详情</summary>
-                  <pre>{t.detail}</pre>
-                </details>
-              ) : null}
+              {showSub ? <span className={styles.toastSub}>{sub}</span> : null}
             </div>
             {t.action ? (
               <Button size="xs" className={styles.toastAction} onClick={t.action.onClick}>
@@ -487,7 +476,7 @@ export function Toasts(props: {
                 aria-label="关闭"
                 onClick={() => props.onClose(t.id)}
               >
-                <Icon name="x" size={13} />
+                <Icon name="x" size={12} />
               </button>
             ) : null}
           </div>

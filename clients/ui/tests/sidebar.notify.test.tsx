@@ -244,21 +244,35 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     }
   });
 
-  it("错误提示具备独立 error 语义与关闭按钮，配对码空值走弹窗内联提示", () => {
-    alertError(fail("forbidden", "无权执行该操作"));
-    const toasts = useMesh.getState().toasts;
-    expect(toasts).toHaveLength(1);
-    expect(toasts[0]?.tone).toBe("error");
+  it("错误提示具备独立 error 语义、无折叠详情且短时自动消失，配对码空值走弹窗内联提示", () => {
+    vi.useFakeTimers();
+    try {
+      alertError(fail("forbidden", "无权执行该操作"));
+      const toasts = useMesh.getState().toasts;
+      expect(toasts).toHaveLength(1);
+      expect(toasts[0]?.tone).toBe("error");
 
-    const onClose = vi.fn();
-    const toastView = render(<Toasts items={toasts} onClose={onClose} />);
-    const alertEl = toastView.container.querySelector('[role="alert"]');
-    expect(alertEl).not.toBeNull();
-    const closeBtn = toastView.container.querySelector('button[aria-label="关闭"]');
-    expect(closeBtn).not.toBeNull();
-    if (closeBtn) fireEvent.click(closeBtn);
-    expect(onClose).toHaveBeenCalledWith(toasts[0]?.id);
-    toastView.unmount();
+      const onClose = vi.fn();
+      const toastView = render(<Toasts items={toasts} onClose={onClose} />);
+      const alertEl = toastView.container.querySelector('[role="alert"]');
+      expect(alertEl).not.toBeNull();
+      expect(toastView.container.querySelector("details")).toBeNull();
+      expect(alertEl?.textContent).toContain("无权执行该操作");
+      const closeBtn = toastView.container.querySelector('button[aria-label="关闭"]');
+      expect(closeBtn).not.toBeNull();
+      if (closeBtn) fireEvent.click(closeBtn);
+      expect(onClose).toHaveBeenCalledWith(toasts[0]?.id);
+      toastView.unmount();
+
+      // 带原始 detail 的错误提示同样在 2.8s 后自动消失，不再永久挂屏。
+      useMesh.setState({ toasts: [] });
+      alertError(fail("path_not_found", "路径不存在: /tmp/missing.ts"));
+      expect(useMesh.getState().toasts).toHaveLength(1);
+      vi.advanceTimersByTime(2_900);
+      expect(useMesh.getState().toasts).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
 
     // AddHubDialog 空提交就地报错且不弹 Toast
     useMesh.setState({ toasts: [] });

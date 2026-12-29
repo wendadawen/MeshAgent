@@ -127,7 +127,7 @@ export function errorLine(err: unknown): string {
   return error.detail ? `${title}：${error.detail}` : title;
 }
 
-/** 弹出错误提示（独立错误视觉样式），有原始说明时可展开查看。 */
+/** 弹出短时错误轻提示（自动消失，不再常驻挡屏）。 */
 export function alertError(err: unknown) {
   const error = toError(err);
   toast(errorText(err), "alert", error.detail, "error");
