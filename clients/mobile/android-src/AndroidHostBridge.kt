@@ -8,16 +8,33 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Looper
+import android.os.Message
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import android.view.View
+import android.webkit.ConsoleMessage
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -71,10 +88,20 @@ class AndroidHostBridge(
         private const val REQ_CAMERA = 4101
         private const val REQ_NOTIFICATIONS = 4102
         private const val COPY_TIMEOUT_MS = 500L
+        private const val PERM_PREFS = "mesh_permissions"
+        private const val KEY_NOTIF_PROMPTED_ONCE = "notif_prompted_once"
     }
 
     private val fileSaver = AndroidFileSaver(activity)
     private val networkMonitorHeld = AtomicBoolean(false)
+    private val permPrefs by lazy {
+        activity.getSharedPreferences(PERM_PREFS, Context.MODE_PRIVATE)
+    }
+    private var activePermissionReq: Int? = null
+    private var pendingCameraPermission = false
+    private var pendingNotifPermission = false
+    private var jsCameraPending = false
+    private var chooserCameraCallback: ((Boolean) -> Unit)? = null
 
     /** 绑定当前 WebView 并获取进程级单实例网络切换监听。 */
     fun startNetworkMonitor() {
@@ -86,40 +113,120 @@ class AndroidHostBridge(
         }
     }
 
-    /** Android 13+ 启动时按需申请一次通知权限，避免 Agent 审批/完工通知被系统静默拦截。 */
+    /** Android 13+ 仅自动询问一次通知权限（拒绝后持久化记录不再反复打扰），并与相机授权严格串行。 */
     fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (activity.isFinishing || activity.isDestroyed) return
-        val granted = ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted && !activity.isFinishing && !activity.isDestroyed) {
-            ActivityCompat.requestPermissions(
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            val granted = ContextCompat.checkSelfPermission(
                 activity,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                REQ_NOTIFICATIONS,
-            )
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted || permPrefs.getBoolean(KEY_NOTIF_PROMPTED_ONCE, false)) return@runOnUiThread
+            if (activePermissionReq != null) {
+                pendingNotifPermission = true
+                return@runOnUiThread
+            }
+            permPrefs.edit().putBoolean(KEY_NOTIF_PROMPTED_ONCE, true).apply()
+            activePermissionReq = REQ_NOTIFICATIONS
+            try {
+                ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+            } catch (err: Exception) {
+                Log.w(TAG, "发起通知权限请求失败: ${err.message}")
+                activePermissionReq = null
+                drainPendingPermissions()
+            }
+        }
+    }
+
+    private fun hasCameraPermission(): Boolean = ContextCompat.checkSelfPermission(
+        activity,
+        Manifest.permission.CAMERA,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    private fun launchCameraPermissionIfIdle() {
+        if (activePermissionReq == REQ_CAMERA) return
+        if (activePermissionReq != null) {
+            pendingCameraPermission = true
+            return
+        }
+        activePermissionReq = REQ_CAMERA
+        try {
+            ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+        } catch (err: Exception) {
+            Log.w(TAG, "发起相机权限请求失败: ${err.message}")
+            activePermissionReq = null
+            val notifyJs = jsCameraPending
+            jsCameraPending = false
+            val chooserCb = chooserCameraCallback
+            chooserCameraCallback = null
+            if (notifyJs) notifyCameraResult(false)
+            chooserCb?.invoke(false)
+            drainPendingPermissions()
         }
     }
 
     fun requestCameraPermission() {
-        val granted = ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.CAMERA,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
+        if (hasCameraPermission()) {
             notifyCameraResult(true)
             return
         }
-        if (activity.isFinishing || activity.isDestroyed) return
+        if (activity.isFinishing || activity.isDestroyed) {
+            notifyCameraResult(false)
+            return
+        }
         activity.runOnUiThread {
-            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-            ActivityCompat.requestPermissions(
-                activity,
-                arrayOf(Manifest.permission.CAMERA),
-                REQ_CAMERA,
-            )
+            if (activity.isFinishing || activity.isDestroyed) {
+                notifyCameraResult(false)
+                return@runOnUiThread
+            }
+            if (hasCameraPermission()) {
+                notifyCameraResult(true)
+                return@runOnUiThread
+            }
+            jsCameraPending = true
+            launchCameraPermissionIfIdle()
+        }
+    }
+
+    /** 文件选择器拍照/录像复用同一串行权限队列，防止与通知或 JS 扫码请求并发互踩。 */
+    internal fun requestCameraPermissionForChooser(onResult: (Boolean) -> Unit) {
+        if (hasCameraPermission()) {
+            onResult(true)
+            return
+        }
+        if (activity.isFinishing || activity.isDestroyed) {
+            onResult(false)
+            return
+        }
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) {
+                onResult(false)
+                return@runOnUiThread
+            }
+            if (hasCameraPermission()) {
+                onResult(true)
+                return@runOnUiThread
+            }
+            chooserCameraCallback?.invoke(false)
+            chooserCameraCallback = onResult
+            launchCameraPermissionIfIdle()
+        }
+    }
+
+    /** 取消文件选择器挂起的相机授权回调，防止切回普通选图后仍误弹相机权限框。 */
+    internal fun cancelChooserCameraPermission() {
+        val clear = {
+            val cb = chooserCameraCallback
+            chooserCameraCallback = null
+            if (!jsCameraPending) pendingCameraPermission = false
+            cb?.invoke(false)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            clear()
+        } else {
+            activity.runOnUiThread { clear() }
         }
     }
 
@@ -249,6 +356,12 @@ class AndroidHostBridge(
         }
         KeepAliveService.unbindWebView(webView)
         fileSaver.destroy()
+        activePermissionReq = null
+        pendingCameraPermission = false
+        pendingNotifPermission = false
+        jsCameraPending = false
+        chooserCameraCallback?.invoke(false)
+        chooserCameraCallback = null
     }
 
     fun setSystemTheme(dark: Boolean) {
@@ -265,9 +378,31 @@ class AndroidHostBridge(
     }
 
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray) {
-        if (requestCode != REQ_CAMERA) return
-        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-        notifyCameraResult(granted)
+        if (activePermissionReq == requestCode) {
+            activePermissionReq = null
+        }
+        if (requestCode == REQ_CAMERA) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED && hasCameraPermission()
+            val notifyJs = jsCameraPending
+            jsCameraPending = false
+            val chooserCb = chooserCameraCallback
+            chooserCameraCallback = null
+            if (notifyJs) notifyCameraResult(granted)
+            chooserCb?.invoke(granted)
+        }
+        if (requestCode == REQ_CAMERA || requestCode == REQ_NOTIFICATIONS) {
+            drainPendingPermissions()
+        }
+    }
+
+    private fun drainPendingPermissions() {
+        if (pendingCameraPermission) {
+            pendingCameraPermission = false
+            if (jsCameraPending || chooserCameraCallback != null) launchCameraPermissionIfIdle()
+        } else if (pendingNotifPermission) {
+            pendingNotifPermission = false
+            ensureNotificationPermission()
+        }
     }
 
     private fun notifyCameraResult(granted: Boolean) {
@@ -280,4 +415,184 @@ class AndroidHostBridge(
             )
         }
     }
+}
+
+/**
+ * 代理包裹 Wry `RustWebChromeClient`：保留原有弹窗/权限/控制台/标题回调，
+ * 并接管 `onShowFileChooser` 维护单槽 `pendingFileCallback` 且消除所有非空断言 NPE。
+ */
+internal class MeshWebChromeClient(
+    private val delegate: WebChromeClient,
+    private val activity: TauriActivity,
+    private val host: AndroidHostBridge,
+) : WebChromeClient() {
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+    fun cancelPending() {
+        host.cancelChooserCameraPermission()
+        val cb = pendingFileCallback ?: return
+        pendingFileCallback = null
+        try { cb.onReceiveValue(null) } catch (_: Exception) { }
+    }
+
+    private fun resolvePending(target: ValueCallback<Array<Uri>>, value: Array<Uri>?) {
+        if (pendingFileCallback !== target) return
+        pendingFileCallback = null
+        try { target.onReceiveValue(value) } catch (_: Exception) { }
+    }
+
+    override fun onShowFileChooser(
+        webView: WebView?,
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: FileChooserParams?,
+    ): Boolean {
+        cancelPending()
+        if (filePathCallback == null || fileChooserParams == null || activity.isFinishing || activity.isDestroyed) {
+            try { filePathCallback?.onReceiveValue(null) } catch (_: Exception) { }
+            return true
+        }
+        pendingFileCallback = filePathCallback
+        val acceptTypes = fileChooserParams.acceptTypes ?: emptyArray()
+        val captureEnabled = fileChooserParams.isCaptureEnabled
+        val capturePhoto = captureEnabled && acceptTypes.any { it.equals("image/*", ignoreCase = true) }
+        val captureVideo = captureEnabled && acceptTypes.any { it.equals("video/*", ignoreCase = true) }
+        if (!(capturePhoto || captureVideo)) {
+            launchFilePicker(filePathCallback, fileChooserParams)
+            return true
+        }
+        val hasCamera = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasCamera) {
+            launchCaptureOrPicker(filePathCallback, fileChooserParams, captureVideo)
+            return true
+        }
+        host.requestCameraPermissionForChooser { granted ->
+            if (pendingFileCallback !== filePathCallback) return@requestCameraPermissionForChooser
+            val confirmed = granted &&
+                ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            if (confirmed && !activity.isFinishing && !activity.isDestroyed) {
+                launchCaptureOrPicker(filePathCallback, fileChooserParams, captureVideo)
+            } else {
+                resolvePending(filePathCallback, null)
+            }
+        }
+        return true
+    }
+
+    private fun launchCaptureOrPicker(callback: ValueCallback<Array<Uri>>, params: FileChooserParams, isVideo: Boolean) {
+        val launched = if (isVideo) launchVideoCapture(callback) else launchImageCapture(callback)
+        if (!launched) launchFilePicker(callback, params)
+    }
+
+    private fun launchImageCapture(callback: ValueCallback<Array<Uri>>): Boolean {
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        if (intent.resolveActivity(activity.packageManager) == null) return false
+        val uri = try {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val dir = activity.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: return false
+            val file = File.createTempFile("JPEG_${stamp}_", ".jpg", dir)
+            FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+        } catch (_: Exception) {
+            return false
+        }
+        intent.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+        return try {
+            activity.launchActivityForResult(intent) { result ->
+                resolvePending(callback, if (result?.resultCode == Activity.RESULT_OK) arrayOf(uri) else null)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchVideoCapture(callback: ValueCallback<Array<Uri>>): Boolean {
+        val intent = Intent(MediaStore.ACTION_VIDEO_CAPTURE)
+        if (intent.resolveActivity(activity.packageManager) == null) return false
+        return try {
+            activity.launchActivityForResult(intent) { result ->
+                val uri = result?.data?.data
+                resolvePending(callback, if (result?.resultCode == Activity.RESULT_OK && uri != null) arrayOf(uri) else null)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchFilePicker(callback: ValueCallback<Array<Uri>>, params: FileChooserParams) {
+        val intent = try { params.createIntent() } catch (_: Exception) { resolvePending(callback, null); return }
+        if (params.mode == FileChooserParams.MODE_OPEN_MULTIPLE) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        val acceptTypes = params.acceptTypes ?: emptyArray()
+        val intentType = intent.type
+        if (acceptTypes.size > 1 || intentType?.startsWith(".") == true) {
+            val validTypes = resolveValidMimeTypes(acceptTypes)
+            if (validTypes.isNotEmpty()) {
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, validTypes)
+                if (intentType?.startsWith(".") == true) intent.type = validTypes[0]
+            } else if (intentType?.startsWith(".") == true) {
+                intent.type = "*/*"
+            }
+        }
+        try {
+            activity.launchActivityForResult(intent) { result ->
+                val out = if (result?.resultCode == Activity.RESULT_OK) {
+                    val resultIntent = result.data
+                    val clip = resultIntent?.clipData
+                    if (clip != null && clip.itemCount > 0) {
+                        val list = ArrayList<Uri>(clip.itemCount)
+                        for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let { list.add(it) }
+                        list.toTypedArray()
+                    } else {
+                        FileChooserParams.parseResult(Activity.RESULT_OK, resultIntent)?.filterNotNull()?.toTypedArray()
+                    }
+                } else {
+                    null
+                }
+                resolvePending(callback, out?.takeIf { it.isNotEmpty() })
+            }
+        } catch (_: Exception) {
+            resolvePending(callback, null)
+        }
+    }
+
+    private fun resolveValidMimeTypes(rawTypes: Array<String>): Array<String> {
+        val valid = ArrayList<String>()
+        val mtm = MimeTypeMap.getSingleton()
+        for (raw in rawTypes) {
+            val mime = raw.trim()
+            if (mime.isEmpty()) continue
+            val resolved = if (mime.startsWith(".")) mtm.getMimeTypeFromExtension(mime.substring(1).lowercase(Locale.ROOT)) else mime
+            if (!resolved.isNullOrBlank() && !valid.contains(resolved)) valid.add(resolved)
+        }
+        return valid.toTypedArray()
+    }
+
+    override fun onProgressChanged(view: WebView?, newProgress: Int) = delegate.onProgressChanged(view, newProgress)
+    override fun onReceivedTitle(view: WebView?, title: String?) { if (view != null && title != null) delegate.onReceivedTitle(view, title) }
+    override fun onReceivedIcon(view: WebView?, icon: Bitmap?) = delegate.onReceivedIcon(view, icon)
+    override fun onReceivedTouchIconUrl(view: WebView?, url: String?, precomposed: Boolean) = delegate.onReceivedTouchIconUrl(view, url, precomposed)
+    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) { if (view != null && callback != null) delegate.onShowCustomView(view, callback) }
+    override fun onHideCustomView() = delegate.onHideCustomView()
+    override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message?): Boolean =
+        delegate.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
+    override fun onRequestFocus(view: WebView?) = delegate.onRequestFocus(view)
+    override fun onCloseWindow(window: WebView?) = delegate.onCloseWindow(window)
+    override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean =
+        if (view != null && url != null && message != null && result != null) delegate.onJsAlert(view, url, message, result) else { result?.cancel(); true }
+    override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean =
+        if (view != null && url != null && message != null && result != null) delegate.onJsConfirm(view, url, message, result) else { result?.cancel(); true }
+    override fun onJsPrompt(view: WebView?, url: String?, message: String?, defaultValue: String?, result: JsPromptResult?): Boolean =
+        if (view != null && url != null && message != null && result != null) delegate.onJsPrompt(view, url, message, defaultValue.orEmpty(), result) else { result?.cancel(); true }
+    override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean =
+        delegate.onJsBeforeUnload(view, url, message, result)
+    override fun onGeolocationPermissionsShowPrompt(origin: String?, callback: GeolocationPermissions.Callback?) {
+        if (origin != null && callback != null) delegate.onGeolocationPermissionsShowPrompt(origin, callback)
+    }
+    override fun onGeolocationPermissionsHidePrompt() = delegate.onGeolocationPermissionsHidePrompt()
+    override fun onPermissionRequest(request: PermissionRequest?) { if (request != null) delegate.onPermissionRequest(request) }
+    override fun onPermissionRequestCanceled(request: PermissionRequest?) { if (request != null) delegate.onPermissionRequestCanceled(request) }
+    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = if (consoleMessage != null) delegate.onConsoleMessage(consoleMessage) else false
+    override fun getDefaultVideoPoster(): Bitmap? = delegate.defaultVideoPoster
+    override fun getVideoLoadingProgressView(): View? = delegate.videoLoadingProgressView
+    override fun getVisitedHistory(callback: ValueCallback<Array<String>>?) = delegate.getVisitedHistory(callback)
 }

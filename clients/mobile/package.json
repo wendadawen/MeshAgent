@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "tauri": "tauri",
-    "android:init": "tauri android init",
+    "android:init": "node scripts/run-tauri.mjs android init",
     "android:icons": "tauri icon src-tauri/icons/icon-manifest.json",
-    "android:dev": "tauri android dev",
-    "android:build": "tauri android build --apk"
+    "android:dev": "node scripts/run-tauri.mjs android dev",
+    "android:build": "node scripts/run-tauri.mjs android build --apk"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

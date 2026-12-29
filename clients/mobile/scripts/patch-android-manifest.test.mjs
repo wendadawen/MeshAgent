@@ -100,7 +100,7 @@ function setupFakeGenRoot(
   return root;
 }
 
-test("patchManifestXml 注入权限、adjustResize、singleTop 与 FileProvider 且幂等", () => {
+test("patchManifestXml 注入权限、adjustResize、singleTask 与 FileProvider 且幂等", () => {
   const once = patchManifestXml(SAMPLE_MANIFEST);
   assert.match(once, /android\.permission\.ACCESS_NETWORK_STATE/);
   assert.match(once, /android\.permission\.CAMERA/);
@@ -113,7 +113,7 @@ test("patchManifestXml 注入权限、adjustResize、singleTop 与 FileProvider 
   assert.equal(once.match(/android:allowBackup=/g)?.length, 1);
   assert.equal(once.match(/android:fullBackupContent=/g)?.length, 1);
   assert.match(once, /android:windowSoftInputMode="adjustResize"/);
-  assert.match(once, /android:launchMode="singleTop"/);
+  assert.match(once, /android:launchMode="singleTask"/);
   assert.match(once, /android:name="\.ApkUpdateFileProvider"/);
   assert.match(once, /android:name="\.KeepAliveService"/);
   assert.equal(patchManifestXml(once), once);
@@ -129,7 +129,7 @@ test("patchManifestXml 注入权限、adjustResize、singleTop 与 FileProvider 
   assert.match(replaced, /android:allowBackup="false"/);
   assert.doesNotMatch(replaced, /android:allowBackup="true"/);
   assert.equal(replaced.match(/android:allowBackup=/g)?.length, 1);
-  assert.match(replaced, /android:launchMode="singleTop"/);
+  assert.match(replaced, /android:launchMode="singleTask"/);
   assert.doesNotMatch(replaced, /android:launchMode="standard"/);
   assert.equal(patchManifestXml(replaced), replaced);
 });
@@ -187,7 +187,7 @@ test("patchManifestXml 跳过 XML 注释、兼容单引号与无空格自闭合�
   assert.equal(noComment.match(/android:allowBackup="false"/g)?.length, 1);
   assert.doesNotMatch(noComment, /android:allowBackup\s*=\s*'true'/);
   assert.match(noComment, /android:label='android:allowBackup="true"'/);
-  assert.equal(noComment.match(/android:launchMode="singleTop"/g)?.length, 1);
+  assert.equal(noComment.match(/android:launchMode="singleTask"/g)?.length, 1);
   assert.equal(noComment.match(/android:windowSoftInputMode="adjustResize"/g)?.length, 1);
   assert.match(noComment, /android:name="\.ApkUpdateFileProvider"/);
   assert.match(noComment, /android:name="\.KeepAliveService"/);
@@ -259,7 +259,7 @@ test("applyAndroidPatches 自动扫描复制全部 8 个 .kt 与资源文件，�
 
     const manifestAfter = readFileSync(res.manifestPath, "utf8");
     const gradleAfter = readFileSync(res.buildGradlePath, "utf8");
-    assert.match(manifestAfter, /android:launchMode="singleTop"/);
+    assert.match(manifestAfter, /android:launchMode="singleTask"/);
     assert.match(gradleAfter, /MESH_SKIP_GRADLE_RUST_BUILD/);
 
     // 二次执行完全幂等。
@@ -381,8 +381,8 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.doesNotMatch(keepAlive, /ACTION_STOP/);
   assert.doesNotMatch(keepAlive, /Build\.VERSION_CODES\.N/);
   assert.doesNotMatch(keepAlive, /internal object DefaultNetworkMonitor/);
-  assert.match(keepAlive, /File\(ctx\.cacheDir, NET_WAKE_SOCK_NAME\)/);
-  assert.doesNotMatch(keepAlive, /ctx\.filesDir/);
+  assert.match(keepAlive, /File\(ctx\.dataDir, NET_WAKE_SOCK_NAME\)/);
+  assert.doesNotMatch(keepAlive, /ctx\.cacheDir|ctx\.filesDir/);
   assert.match(keepAlive, /Log\.w\(TAG,/);
   assert.match(keepAlive, /ServiceCompat\.STOP_FOREGROUND_REMOVE/);
   assert.match(keepAlive, /stopSelf\(/);

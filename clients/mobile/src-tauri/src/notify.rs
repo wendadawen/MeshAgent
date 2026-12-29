@@ -6,8 +6,12 @@ use mesh_connector::notify::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::{ActionPerformed, ActiveNotification, NotificationExt};
+
+#[path = "notify_queue.rs"]
+mod queue;
+pub use queue::MobileNotifyQueue;
 
 const ALERT_GROUP_ID: &str = "meshagent_alerts";
 
@@ -113,15 +117,27 @@ pub fn cancel_ids(app: &AppHandle, ids: Vec<i32>) {
     if ids.is_empty() {
         return;
     }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(err) = app.notification().remove_active(ids) {
-                tracing::debug!("撤回移动端通知失败: {err}");
-            }
-        })
-        .await;
-    });
+    if let Some(queue) = app.try_state::<MobileNotifyQueue>() {
+        queue.enqueue_remove(ids);
+        return;
+    }
+    tracing::warn!("移动端通知串行队列尚未初始化，跳过撤回请求");
+}
+
+/// 原地刷新剩余待决数量变化的 `hub_summary` 通知卡片（仅放行 `>= FIRST_NOTIFICATION_ID`）。
+pub fn refresh_summaries(app: &AppHandle, updates: Vec<(i32, NotificationPayload)>) {
+    let updates: Vec<(i32, NotificationPayload)> = updates
+        .into_iter()
+        .filter(|(id, _)| *id >= FIRST_NOTIFICATION_ID)
+        .collect();
+    if updates.is_empty() {
+        return;
+    }
+    if let Some(queue) = app.try_state::<MobileNotifyQueue>() {
+        queue.enqueue_refresh(updates);
+        return;
+    }
+    tracing::warn!("移动端通知串行队列尚未初始化，跳过汇总刷新");
 }
 
 /// 应用冷启动时清理上一次进程遗留的旧提醒通知（仅清 `id >= FIRST_NOTIFICATION_ID`，绝不触碰前台保活条）。
@@ -142,9 +158,7 @@ pub fn purge_stale_alerts(app: &AppHandle) {
                 if stale.is_empty() {
                     return;
                 }
-                if let Err(err) = app.notification().remove_active(stale) {
-                    tracing::debug!("清理移动端遗留提醒通知失败: {err}");
-                }
+                cancel_ids(&app, stale);
             })
             .await;
         });
@@ -160,7 +174,7 @@ pub fn purge_stale_alerts(app: &AppHandle) {
     let _ = app;
 }
 
-/// 插件同步等待原生回执。消费者串行等待阻塞池，保持发送顺序且只保留一个在途任务。
+/// 将展示请求直接交由有界串行队列执行（异步直入队，消除外层 `spawn_blocking` 跳板与超车竞态）。
 pub async fn deliver(
     app: AppHandle,
     engine: Arc<NotifyEngine>,
@@ -168,57 +182,80 @@ pub async fn deliver(
     payload: NotificationPayload,
     context: &'static str,
 ) {
-    let cancel_app = app.clone();
-    deliver_if_not_active(
-        &engine,
-        &active_session,
-        payload,
-        move |evicted| cancel_ids(&cancel_app, evicted),
-        move |id, payload| show_notification(&app, id, payload, context),
-    )
-    .await;
+    if active_session.is_active(payload.target.as_ref()) {
+        tracing::debug!("命中前台正在查看的会话，已静默移动端系统通知");
+        return;
+    }
+    let Some(queue) = app.try_state::<MobileNotifyQueue>() else {
+        tracing::warn!("移动端通知串行队列尚未初始化，跳过通知弹窗");
+        return;
+    };
+    let _ = queue.inner().deliver_async(&engine, payload, context).await;
 }
 
-async fn deliver_if_not_active(
+#[cfg(test)]
+async fn deliver_if_not_active<F, Fut>(
     engine: &NotifyEngine,
     active_session: &ActiveSessionTracker,
     payload: NotificationPayload,
     on_evict: impl FnOnce(Vec<i32>),
-    show: impl FnOnce(Option<i32>, NotificationPayload) -> bool + Send + 'static,
-) -> bool {
+    show: F,
+) -> bool
+where
+    F: FnOnce(Option<i32>, NotificationPayload) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     if active_session.is_active(payload.target.as_ref()) {
         tracing::debug!("命中前台正在查看的会话，已静默移动端系统通知");
         return false;
     }
-    deliver_with(engine, payload, on_evict, show).await;
-    true
+    deliver_with(engine, payload, on_evict, show).await
 }
 
-async fn deliver_with(
-    engine: &NotifyEngine,
-    mut payload: NotificationPayload,
+#[cfg(test)]
+fn filter_registered_target(
+    registered: Option<(i32, Vec<i32>)>,
     on_evict: impl FnOnce(Vec<i32>),
-    show: impl FnOnce(Option<i32>, NotificationPayload) -> bool + Send + 'static,
-) {
-    let (id, evicted) = match payload.target.take() {
-        Some(target) => {
-            let (id, evicted) = engine.register_sent_target(target);
-            (Some(id), evicted)
-        }
-        None => (None, Vec::new()),
-    };
+) -> Option<i32> {
+    let (id, evicted) = registered?;
     if !evicted.is_empty() {
         on_evict(evicted);
     }
-    let result = tokio::task::spawn_blocking(move || show(id, payload)).await;
-    if !matches!(result, Ok(true))
-        && let Some(id) = id
-    {
+    if id < FIRST_NOTIFICATION_ID {
+        tracing::debug!(id, "跳过非法移动端通知 ID");
+        return None;
+    }
+    Some(id)
+}
+
+#[cfg(test)]
+async fn deliver_with<F, Fut>(
+    engine: &NotifyEngine,
+    mut payload: NotificationPayload,
+    on_evict: impl FnOnce(Vec<i32>),
+    show: F,
+) -> bool
+where
+    F: FnOnce(Option<i32>, NotificationPayload) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let id = match payload.target.take() {
+        Some(target) => {
+            match filter_registered_target(engine.register_sent_target(target), on_evict) {
+                Some(id) => Some(id),
+                None => {
+                    tracing::debug!("汇总目标关联请求已清空或通知 ID 非法，跳过移动端通知弹窗");
+                    return false;
+                }
+            }
+        }
+        None => None,
+    };
+    let ok = show(id, payload).await;
+    if !ok && let Some(id) = id {
         engine.unregister_sent_target(id);
     }
-    if let Err(err) = result {
-        tracing::warn!("移动端通知任务异常: {err}");
-    }
+    ok
 }
 
 /// 将 Tauri 插件上报的点击动作交由共享通知引擎按进程内登记表核验与路由。
@@ -248,6 +285,10 @@ fn show_notification(
         .group(ALERT_GROUP_ID)
         .auto_cancel();
     if let Some(id) = notif_id {
+        if id < FIRST_NOTIFICATION_ID {
+            tracing::debug!(id, "跳过非法移动端通知 ID");
+            return false;
+        }
         builder = builder.id(id);
     }
     match builder.show() {
@@ -284,9 +325,14 @@ mod tests {
                 &engine,
                 payload,
                 |_| {},
-                move |id, payload| {
-                    let _ = tx.send((std::thread::current().id(), id, payload.target));
-                    success
+                move |id, payload| async move {
+                    let id_tx = tx;
+                    tokio::task::spawn_blocking(move || {
+                        let _ = id_tx.send((std::thread::current().id(), id, payload.target));
+                        success
+                    })
+                    .await
+                    .unwrap_or(false)
                 },
             );
             tokio::time::timeout(Duration::from_secs(2), deliver).await?;
@@ -313,7 +359,8 @@ mod tests {
             body: String::new(),
             target: NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None),
         };
-        let shown = deliver_if_not_active(&engine, &active, same, |_| {}, |_, _| true).await;
+        let shown =
+            deliver_if_not_active(&engine, &active, same, |_| {}, |_, _| async { true }).await;
         assert!(!shown, "同 Hub 同会话前台查看时应静默系统通知");
 
         // 其他会话或跨 Hub 同名会话仍须正常弹出。
@@ -328,14 +375,19 @@ mod tests {
                 Some("ap-1"),
             ),
         };
-        assert!(deliver_if_not_active(&engine, &active, other_sess, |_| {}, |_, _| true).await);
+        assert!(
+            deliver_if_not_active(&engine, &active, other_sess, |_| {}, |_, _| async { true })
+                .await
+        );
 
         let other_hub = NotificationPayload {
             title: "完成".into(),
             body: String::new(),
             target: NotifyTarget::new("hub-2", Some("sess-a"), NotifyTargetKind::Done, None, None),
         };
-        assert!(deliver_if_not_active(&engine, &active, other_hub, |_| {}, |_, _| true).await);
+        assert!(
+            deliver_if_not_active(&engine, &active, other_hub, |_| {}, |_, _| async { true }).await
+        );
 
         // Hub 级汇总通知没有 session_id，不被单会话聚焦静默。
         let summary = NotificationPayload {
@@ -343,7 +395,9 @@ mod tests {
             body: String::new(),
             target: NotifyTarget::hub_summary("hub-1", NotifyTargetKind::Done),
         };
-        assert!(deliver_if_not_active(&engine, &active, summary, |_| {}, |_, _| true).await);
+        assert!(
+            deliver_if_not_active(&engine, &active, summary, |_| {}, |_, _| async { true }).await
+        );
 
         // 切到后台或清空后恢复弹出。
         active.set(None, None);
@@ -352,7 +406,9 @@ mod tests {
             body: String::new(),
             target: NotifyTarget::new("hub-1", Some("sess-a"), NotifyTargetKind::Done, None, None),
         };
-        assert!(deliver_if_not_active(&engine, &active, resumed, |_| {}, |_, _| true).await);
+        assert!(
+            deliver_if_not_active(&engine, &active, resumed, |_| {}, |_, _| async { true }).await
+        );
 
         // clear_hub 仅清除对应 Hub 的聚焦状态。
         active.set(Some("hub-1"), Some("sess-a"));
@@ -380,7 +436,8 @@ mod tests {
             ),
         };
         assert!(
-            deliver_if_not_active(&engine, &active, bg_payload, |_| {}, |_, _| true).await,
+            deliver_if_not_active(&engine, &active, bg_payload, |_| {}, |_, _| async { true })
+                .await,
             "失焦或挂起后不得静默系统通知"
         );
         // 分屏/弹窗场景下 Resumed 晚于 Focused(false) 到达，不得覆盖失焦标记造成假沉默。
@@ -453,5 +510,33 @@ mod tests {
             vec![FIRST_NOTIFICATION_ID, FIRST_NOTIFICATION_ID + 2]
         );
         assert!(filter_alert_ids([1, 41_001, FIRST_NOTIFICATION_ID - 1]).is_empty());
+    }
+
+    #[test]
+    fn filter_registered_target_skips_empty_summary_and_invalid_ids() {
+        let mut evicted_seen = Vec::new();
+        assert_eq!(filter_registered_target(None, |e| evicted_seen = e), None);
+        assert!(evicted_seen.is_empty());
+        assert_eq!(
+            filter_registered_target(Some((0, Vec::new())), |e| evicted_seen = e),
+            None
+        );
+        assert_eq!(
+            filter_registered_target(
+                Some((FIRST_NOTIFICATION_ID - 1, vec![FIRST_NOTIFICATION_ID])),
+                |e| evicted_seen = e,
+            ),
+            None
+        );
+        assert_eq!(evicted_seen, vec![FIRST_NOTIFICATION_ID]);
+        evicted_seen.clear();
+        assert_eq!(
+            filter_registered_target(
+                Some((FIRST_NOTIFICATION_ID, vec![FIRST_NOTIFICATION_ID + 1])),
+                |e| evicted_seen = e,
+            ),
+            Some(FIRST_NOTIFICATION_ID)
+        );
+        assert_eq!(evicted_seen, vec![FIRST_NOTIFICATION_ID + 1]);
     }
 }

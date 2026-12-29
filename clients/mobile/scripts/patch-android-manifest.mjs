@@ -285,7 +285,7 @@ export function patchManifestXml(rawXml) {
     nextActivity,
     "activity",
     "android:launchMode",
-    "singleTop",
+    "singleTask",
     "            ",
   );
   xml = `${xml.slice(0, mainActivity.start)}${nextActivity}${xml.slice(mainActivity.end)}`;

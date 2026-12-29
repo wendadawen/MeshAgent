@@ -139,14 +139,6 @@ pub fn updater_busy_error() -> mesh_protocol::ErrorPayload {
     )
 }
 
-/// 读取当前更新状态快照（默认回落为带当前版本号的 `Idle`）。
-pub fn update_state_snapshot<T>(
-    app: &tauri::AppHandle,
-    state: &mesh_updater::UpdaterCore<T>,
-) -> mesh_updater::UpdateStateDto {
-    state.snapshot(&app_version(app))
-}
-
 /// 读取应用数据目录中的更新配置（目录或文件缺失时回落默认值）。
 pub async fn load_update_config(app: &tauri::AppHandle) -> mesh_updater::UpdaterConfig {
     use tauri::Manager;
@@ -418,22 +410,26 @@ macro_rules! define_shared_hub_commands {
     };
 }
 
-/// 在调用模块生成双端同名的更新状态与配置读取/保存 Tauri 指令。
+/// 在调用模块生成双端同名的更新状态与配置读取/保存 Tauri 指令（支持自定义版本号解析函数）。
 macro_rules! define_shared_updater_commands {
     ($state:ty) => {
+        crate::tauri_shared::define_shared_updater_commands!(
+            $state,
+            crate::tauri_shared::app_version
+        );
+    };
+    ($state:ty, $version_fn:path) => {
         #[tauri::command]
         pub fn mesh_update_state(
             app: tauri::AppHandle,
             state: tauri::State<'_, $state>,
         ) -> mesh_updater::UpdateStateDto {
-            crate::tauri_shared::update_state_snapshot(&app, &state)
+            state.snapshot(&$version_fn(&app))
         }
-
         #[tauri::command]
         pub async fn mesh_update_config(app: tauri::AppHandle) -> mesh_updater::UpdaterConfig {
             crate::tauri_shared::load_update_config(&app).await
         }
-
         #[tauri::command]
         pub async fn mesh_set_update_config(
             app: tauri::AppHandle,

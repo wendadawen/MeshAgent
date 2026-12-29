@@ -3,11 +3,27 @@ package dev.meshagent.mobile
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.ViewGroup
+import android.webkit.ClientCertRequest
+import android.webkit.HttpAuthHandler
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SafeBrowsingResponse
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
@@ -27,25 +43,67 @@ class MainActivity : TauriActivity() {
         private const val NOTIF_REMOTE_INPUT_EXTRA = "NotificationRemoteInput"
         // 与 crates/connector/src/notify/target.rs 的 FIRST_NOTIFICATION_ID 对齐，绝不触碰 41001 保活条。
         private const val FIRST_ALERT_NOTIFICATION_ID = 50_000
+        private const val STATE_PENDING_NOTIFY_ID = "meshPendingNotifyId"
+        private const val BACK_PRESS_TIMEOUT_MS = 700L
+        private const val RENDERER_CRASH_WINDOW_MS = 10_000L
         private val meshStalePurgedOnce = AtomicBoolean(false)
         @Volatile private var meshPluginLoadedOnce = false
+        @Volatile private var meshLastRendererCrashAtMs = 0L
     }
 
     private var meshUpdater: ApkUpdater? = null
     private var meshHost: AndroidHostBridge? = null
     private var meshBridgeDispatcher: AndroidBridgeDispatcher? = null
     private var meshBackCallback: OnBackPressedCallback? = null
+    private var meshWebChromeClient: MeshWebChromeClient? = null
     private var meshWebView: WebView? = null
     private var meshWebViewCreated = false
     private var meshPluginsReady = false
     private var meshPendingNotifyIntent: Intent? = null
+    private var meshPendingBackTimeout: Runnable? = null
+    private var meshRendererRecoveryScheduled = false
+    private val meshMainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (meshStalePurgedOnce.compareAndSet(false, true)) {
             purgeStaleAlertNotifications()
         }
+        val savedNotifyId = savedInstanceState?.getInt(STATE_PENDING_NOTIFY_ID, Int.MIN_VALUE) ?: Int.MIN_VALUE
+        if (savedNotifyId >= FIRST_ALERT_NOTIFICATION_ID) {
+            meshPendingNotifyIntent = buildSyntheticTapIntent(savedNotifyId)
+        }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        val pendingId = extractPendingNotifyId()
+        if (pendingId != null && pendingId >= FIRST_ALERT_NOTIFICATION_ID) {
+            outState.putInt(STATE_PENDING_NOTIFY_ID, pendingId)
+        }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun buildSyntheticTapIntent(notifId: Int): Intent = Intent(Intent.ACTION_MAIN).apply {
+        putExtra(NOTIF_ID_EXTRA, notifId)
+        putExtra(NOTIF_ACTION_EXTRA, "tap")
+        putExtra(NOTIF_OBJ_EXTRA, "{\"id\":$notifId}")
+    }
+
+    private fun extractTapNotifyId(candidate: Intent?): Int? = try {
+        if (candidate != null && Intent.ACTION_MAIN == candidate.action && candidate.getStringExtra(NOTIF_ACTION_EXTRA) == "tap") {
+            candidate.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE).takeIf { it >= FIRST_ALERT_NOTIFICATION_ID }
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun extractPendingNotifyId(): Int? {
+        val pending = meshPendingNotifyIntent
+        if (pending != null) return pending.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE).takeIf { it >= FIRST_ALERT_NOTIFICATION_ID }
+        return if (meshPluginsReady) null else extractTapNotifyId(intent)
     }
 
     // Android 端 tauri-plugin-notification 的 getActive() 会将非字符串 extra 序列化为 null，
@@ -70,14 +128,32 @@ class MainActivity : TauriActivity() {
 
     override fun onNewIntent(intent: Intent) {
         val isTap = captureNotificationIntent(intent)
-        setIntent(intent)
+        val previousIntent = this.intent
         if (!meshPluginsReady) {
-            // 插件尚未完成 load()：onWebViewCreate 前由 load() 直接读 activity.intent；之后到达的点击暂存单槽补派。
-            if (isTap && meshWebViewCreated) {
-                meshPendingNotifyIntent = intent
+            if (isTap) {
+                if (previousIntent !== intent) {
+                    clearNotificationExtras(previousIntent)
+                }
+                if (meshPendingNotifyIntent !== intent) {
+                    clearNotificationExtras(meshPendingNotifyIntent)
+                }
+                // 插件尚未完成 load()：onWebViewCreate 前仅在已有暂存意图时覆盖，之后到达的点击暂存单槽补派。
+                meshPendingNotifyIntent = if (meshWebViewCreated || meshPendingNotifyIntent != null) Intent(intent) else null
+            } else if (!meshWebViewCreated && meshPendingNotifyIntent == null && previousIntent !== intent) {
+                // 非 tap 新 intent（如保活条/桌面图标）到达时，保留尚未消费的启动通知点击。
+                val prevId = extractTapNotifyId(previousIntent)
+                if (prevId != null) {
+                    meshPendingNotifyIntent = buildSyntheticTapIntent(prevId)
+                    clearNotificationExtras(previousIntent)
+                }
             }
+            setIntent(intent)
             return
         }
+        if (isTap && previousIntent !== intent) {
+            clearNotificationExtras(previousIntent)
+        }
+        setIntent(intent)
         super.onNewIntent(intent)
         if (isTap) {
             clearNotificationExtras(intent)
@@ -94,16 +170,91 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    private fun cancelPendingBackTimeout() {
+        meshPendingBackTimeout?.let { meshMainHandler.removeCallbacks(it) }
+        meshPendingBackTimeout = null
+    }
+
+    private fun wrapWebViewClients(webView: WebView) {
+        val origClient = if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_VIEW_CLIENT)) {
+            try { WebViewCompat.getWebViewClient(webView) } catch (_: Exception) { null }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.webViewClient
+        } else {
+            null
+        }
+        if (origClient != null && origClient !is MeshWebViewClient) {
+            webView.webViewClient = MeshWebViewClient(origClient) { deadView ->
+                handleRendererProcessGone(deadView)
+            }
+        }
+        val origChrome = if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_CHROME_CLIENT)) {
+            try { WebViewCompat.getWebChromeClient(webView) } catch (_: Exception) { null }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.webChromeClient
+        } else {
+            null
+        }
+        if (origChrome != null && origChrome !is MeshWebChromeClient) {
+            val host = meshHost ?: return
+            val wrapped = MeshWebChromeClient(origChrome, this, host)
+            meshWebChromeClient = wrapped
+            webView.webChromeClient = wrapped
+        }
+    }
+
+    private fun handleRendererProcessGone(deadView: WebView) {
+        if (meshWebView !== deadView || meshRendererRecoveryScheduled) return
+        meshRendererRecoveryScheduled = true
+        val now = SystemClock.elapsedRealtime()
+        val recentCrash = meshLastRendererCrashAtMs != 0L && now - meshLastRendererCrashAtMs < RENDERER_CRASH_WINDOW_MS
+        meshLastRendererCrashAtMs = now
+        Log.w(TAG, "WebView 渲染进程已终止，阻止宿主进程连带退出 (recentCrash=$recentCrash)")
+        meshMainHandler.post {
+            cancelPendingBackTimeout()
+            meshWebChromeClient?.cancelPending()
+            meshWebChromeClient = null
+            removeBridgeListener(deadView)
+            if (meshWebView === deadView) {
+                meshWebView = null
+            }
+            meshBackCallback?.remove()
+            meshBackCallback = null
+            val oldDispatcher = meshBridgeDispatcher
+            val oldUpdater = meshUpdater
+            val oldHost = meshHost
+            meshBridgeDispatcher = null
+            meshUpdater = null
+            meshHost = null
+            oldDispatcher?.destroy()
+            oldUpdater?.destroy()
+            oldHost?.destroy()
+            try {
+                (deadView.parent as? ViewGroup)?.removeView(deadView)
+                deadView.destroy()
+            } catch (_: Exception) {
+                // 渲染进程已崩溃，忽略销毁过程中的异常
+            }
+            if (!isFinishing && !isDestroyed && !recentCrash) {
+                recreate()
+            }
+        }
+    }
+
     override fun onWebViewCreate(webView: WebView) {
         removeBridgeListener(meshWebView)
         if (meshWebView !== webView) {
             removeBridgeListener(webView)
         }
+        cancelPendingBackTimeout()
+        meshWebChromeClient?.cancelPending()
+        meshWebChromeClient = null
         meshBackCallback?.remove()
         meshBackCallback = null
         meshBridgeDispatcher?.destroy()
         meshUpdater?.destroy()
         meshHost?.destroy()
+        meshRendererRecoveryScheduled = false
         meshWebView = webView
         meshWebViewCreated = true
         applyRendererPriority(webView, WebView.RENDERER_PRIORITY_IMPORTANT)
@@ -140,6 +291,7 @@ class MainActivity : TauriActivity() {
         }
         val launchIntent = intent
         val hasLaunchTap = captureNotificationIntent(launchIntent)
+        val launchTapId = if (hasLaunchTap) launchIntent?.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE) ?: Int.MIN_VALUE else Int.MIN_VALUE
         super.onWebViewCreate(webView)
         // Wry 仅在首次进程启动 setWebView 后同步执行 NotificationPlugin.load(webView)；
         // 进程保活期间重建 Activity 时 PluginManager 单例不会再次 load，需补派 launchIntent 后再清理 extra。
@@ -147,20 +299,28 @@ class MainActivity : TauriActivity() {
             val wasPluginLoaded = meshPluginLoadedOnce
             meshPluginLoadedOnce = true
             if (isFinishing || isDestroyed) return@post
+            if (meshWebView === webView) {
+                wrapWebViewClients(webView)
+            }
             meshPluginsReady = true
             val deferred = meshPendingNotifyIntent
             meshPendingNotifyIntent = null
-            if (hasLaunchTap && launchIntent !== deferred) {
-                if (wasPluginLoaded && launchIntent != null) {
+            val deferredTapId = deferred?.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE) ?: Int.MIN_VALUE
+            if (deferred != null && captureNotificationIntent(deferred)) {
+                if (hasLaunchTap && launchIntent !== deferred) {
+                    clearNotificationExtras(launchIntent)
+                }
+                if (wasPluginLoaded || !hasLaunchTap || deferredTapId != launchTapId) {
+                    setIntent(deferred)
+                    super.onNewIntent(deferred)
+                }
+                clearNotificationExtras(deferred)
+            } else if (hasLaunchTap && launchIntent != null) {
+                if (wasPluginLoaded) {
                     setIntent(launchIntent)
                     super.onNewIntent(launchIntent)
                 }
                 clearNotificationExtras(launchIntent)
-            }
-            if (deferred != null && captureNotificationIntent(deferred)) {
-                setIntent(deferred)
-                super.onNewIntent(deferred)
-                clearNotificationExtras(deferred)
             }
         }
         fitPageToVisibleArea()
@@ -168,9 +328,23 @@ class MainActivity : TauriActivity() {
         host.startNetworkMonitor()
         val backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                val settled = AtomicBoolean(false)
+                val timeoutTask = Runnable {
+                    if (settled.compareAndSet(false, true) && !isFinishing && !isDestroyed && meshWebView === webView) {
+                        moveTaskToBack(true)
+                    }
+                }
+                cancelPendingBackTimeout()
+                meshPendingBackTimeout = timeoutTask
+                meshMainHandler.postDelayed(timeoutTask, BACK_PRESS_TIMEOUT_MS)
                 webView.evaluateJavascript(
                     "(function(){try{return Boolean(window.__meshHandleBack&&window.__meshHandleBack())}catch(e){return false}})()",
                 ) { result ->
+                    meshMainHandler.removeCallbacks(timeoutTask)
+                    if (meshPendingBackTimeout === timeoutTask) {
+                        meshPendingBackTimeout = null
+                    }
+                    if (!settled.compareAndSet(false, true)) return@evaluateJavascript
                     if (isFinishing || isDestroyed || meshWebView !== webView) return@evaluateJavascript
                     if (result?.trim() != "true") {
                         moveTaskToBack(true)
@@ -277,6 +451,9 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        cancelPendingBackTimeout()
+        meshWebChromeClient?.cancelPending()
+        meshWebChromeClient = null
         removeBridgeListener(meshWebView)
         meshBackCallback?.remove()
         meshBackCallback = null
@@ -290,6 +467,109 @@ class MainActivity : TauriActivity() {
         meshWebViewCreated = false
         meshPluginsReady = false
         meshPendingNotifyIntent = null
+        meshRendererRecoveryScheduled = false
         super.onDestroy()
+    }
+}
+
+/** 代理包裹 Wry `RustWebViewClient`：完整转发原有回调，并接管 `onRenderProcessGone` 阻止宿主进程被系统强杀。 */
+private class MeshWebViewClient(
+    private val delegate: WebViewClient,
+    private val onRendererGone: (WebView) -> Unit,
+) : WebViewClient() {
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+        if (view != null) onRendererGone(view)
+        return true
+    }
+
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
+        if (view == null || request == null) false else delegate.shouldOverrideUrlLoading(view, request)
+
+    @Deprecated("Deprecated in Java")
+    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean =
+        if (view == null || url == null) false else delegate.shouldOverrideUrlLoading(view, url)
+
+    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? =
+        if (view == null || request == null) null else delegate.shouldInterceptRequest(view, request)
+
+    @Deprecated("Deprecated in Java")
+    override fun shouldInterceptRequest(view: WebView?, url: String?): WebResourceResponse? =
+        if (view == null || url == null) null else delegate.shouldInterceptRequest(view, url)
+
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        if (view != null && url != null) delegate.onPageStarted(view, url, favicon)
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+        if (view != null && url != null) delegate.onPageFinished(view, url)
+    }
+
+    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        if (view != null && url != null) delegate.doUpdateVisitedHistory(view, url, isReload)
+    }
+
+    override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+        if (view != null && request != null && error != null) delegate.onReceivedError(view, request, error)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
+        if (view != null) delegate.onReceivedError(view, errorCode, description, failingUrl)
+    }
+
+    override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+        if (view != null && request != null && errorResponse != null) {
+            delegate.onReceivedHttpError(view, request, errorResponse)
+        }
+    }
+
+    override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+        if (view != null && handler != null && error != null) delegate.onReceivedSslError(view, handler, error)
+    }
+
+    override fun onReceivedHttpAuthRequest(view: WebView?, handler: HttpAuthHandler?, host: String?, realm: String?) {
+        if (view != null && handler != null) delegate.onReceivedHttpAuthRequest(view, handler, host, realm)
+    }
+
+    override fun onReceivedClientCertRequest(view: WebView?, request: ClientCertRequest?) {
+        if (view != null && request != null) delegate.onReceivedClientCertRequest(view, request)
+    }
+
+    override fun onReceivedLoginRequest(view: WebView?, realm: String?, account: String?, args: String?) {
+        if (view != null) delegate.onReceivedLoginRequest(view, realm, account, args)
+    }
+
+    override fun onFormResubmission(view: WebView?, dontResend: Message?, resend: Message?) {
+        if (view != null) delegate.onFormResubmission(view, dontResend, resend)
+    }
+
+    override fun onLoadResource(view: WebView?, url: String?) {
+        if (view != null) delegate.onLoadResource(view, url)
+    }
+
+    override fun onPageCommitVisible(view: WebView?, url: String?) {
+        if (view != null) delegate.onPageCommitVisible(view, url)
+    }
+
+    override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+        if (view != null) delegate.onScaleChanged(view, oldScale, newScale)
+    }
+
+    override fun shouldOverrideKeyEvent(view: WebView?, event: KeyEvent?): Boolean =
+        if (view == null || event == null) false else delegate.shouldOverrideKeyEvent(view, event)
+
+    override fun onUnhandledKeyEvent(view: WebView?, event: KeyEvent?) {
+        if (view != null) delegate.onUnhandledKeyEvent(view, event)
+    }
+
+    override fun onSafeBrowsingHit(
+        view: WebView?,
+        request: WebResourceRequest?,
+        threatType: Int,
+        callback: SafeBrowsingResponse?,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && view != null && request != null && callback != null) {
+            delegate.onSafeBrowsingHit(view, request, threatType, callback)
+        }
     }
 }

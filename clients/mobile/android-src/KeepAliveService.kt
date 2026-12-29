@@ -86,7 +86,8 @@ class KeepAliveService : Service() {
         private fun signalNativeNetworkWake(retryIfMissing: Boolean = true) {
             val ctx = appContext ?: return
             networkWakeExecutor.execute {
-                val sockFile = File(ctx.cacheDir, NET_WAKE_SOCK_NAME)
+                // 与 Rust app_data_dir()（Tauri PathPlugin.getDataDir -> dataDir）保持严格一致，避免“清理缓存”删掉唤醒套接字。
+                val sockFile = File(ctx.dataDir, NET_WAKE_SOCK_NAME)
                 if (!sockFile.exists()) {
                     Log.w(TAG, "原生切网唤醒套接字不存在: ${sockFile.absolutePath}")
                     if (retryIfMissing) {
