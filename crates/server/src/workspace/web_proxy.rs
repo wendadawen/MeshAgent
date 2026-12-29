@@ -25,9 +25,7 @@ use crate::fs_util::ensure_runtime_subdir;
 use crate::workspace::browser_mcp::{
     BROWSER_OWNER_ID_ENV, BROWSER_TOKEN_FILE_ENV, sweep_orphan_configs,
 };
-use crate::workspace::loopback_mcp::{
-    TokenBook, arm_shutdown, run_bounded_accept, sweep_orphan_tokens,
-};
+use crate::workspace::loopback_mcp::{arm_shutdown, run_bounded_accept, sweep_orphan_tokens};
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_http::{read_http_head, validate_target_id};
@@ -38,50 +36,26 @@ mod guard;
 mod http_route;
 #[path = "web_proxy_io.rs"]
 mod io_util;
-pub use guard::UpstreamAction;
-use guard::{ProxyGuardState, filter_upstream_cdp_message, inspect_client_cdp_command};
+pub use guard::{CdpGuardSession, UpstreamAction};
+use guard::{
+    PendingReservations, ProxyGuardState, filter_upstream_cdp_message_with_res,
+    inspect_client_cdp_command_with_res,
+};
 use http_route::handle_http;
 use io_util::{
-    PrefixedStream, cdp_error_response, send_all_json, send_ws_timed, split_token_path,
-    wait_revoked, ws_err,
+    PrefixedStream, ProxyTokens, cdp_error_response, send_all_json, send_ws_timed,
+    split_token_path, wait_revoked, ws_err,
 };
 
-/// 单条 CDP 连接的指令鉴权与上游事件过滤状态句柄。
-pub struct CdpGuardSession {
-    page_target_id: String,
-    state: ProxyGuardState,
+struct WsReservationDrop<'a> {
+    web: &'a WebPreviewManager,
+    owner_id: &'a str,
+    reservations: PendingReservations,
 }
 
-impl CdpGuardSession {
-    pub fn new(page_target_id: &str, blocked_ports: &[u16]) -> Self {
-        Self {
-            page_target_id: page_target_id.to_owned(),
-            state: ProxyGuardState::for_connection(page_target_id, blocked_ports),
-        }
-    }
-
-    pub async fn inspect_client_command(
-        &mut self,
-        web: &WebPreviewManager,
-        owner_id: &str,
-        val: &mut Value,
-    ) -> Option<Value> {
-        let method = val.get("method").and_then(Value::as_str)?.to_owned();
-        let state = &mut self.state;
-        inspect_client_cdp_command(web, owner_id, &method, val, &self.page_target_id, state).await
-    }
-
-    pub fn filter_upstream(
-        &mut self,
-        web: &WebPreviewManager,
-        owner_id: &str,
-        val: Value,
-    ) -> UpstreamAction {
-        filter_upstream_cdp_message(web, owner_id, val, &mut self.state)
-    }
-
-    pub fn has_session(&self, sid: &str) -> bool {
-        self.state.session_targets.contains_key(sid)
+impl Drop for WsReservationDrop<'_> {
+    fn drop(&mut self) {
+        self.reservations.release_all(self.web, self.owner_id);
     }
 }
 
@@ -92,12 +66,6 @@ const MAX_HTTP_REQ_BYTES: usize = 8192;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_CONNS_PER_OWNER: usize = 8;
 const BROWSER_TOKEN_PREFIX: &str = "browser-";
-
-/// 令牌簿与启用开关共用同一把锁，彻底消除关闭 `browser_mcp_enabled` 时的 TOCTOU 签发窗口。
-struct ProxyTokens {
-    enabled: bool,
-    book: TokenBook<watch::Sender<bool>>,
-}
 
 struct OwnerConnGuard {
     inner: Arc<ProxyInner>,
@@ -140,12 +108,7 @@ impl ProxyInner {
     }
 
     fn resolve_token(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
-        let state = crate::util::lock_unpoisoned(&self.tokens);
-        state
-            .enabled
-            .then(|| state.book.resolve(token))
-            .flatten()
-            .map(|(o, tx)| (o.to_owned(), tx.subscribe()))
+        crate::util::lock_unpoisoned(&self.tokens).resolve(token)
     }
 }
 
@@ -182,10 +145,7 @@ impl WebCdpProxy {
         let inner = Arc::new(ProxyInner {
             addr,
             web,
-            tokens: StdMutex::new(ProxyTokens {
-                enabled: true,
-                book: TokenBook::default(),
-            }),
+            tokens: StdMutex::new(ProxyTokens::new()),
             owner_conns: StdMutex::new(HashMap::new()),
         });
         let bg = Arc::clone(&inner);
@@ -255,10 +215,10 @@ impl WebCdpProxy {
         self.set_enabled(false);
     }
 
-    /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址（禁用态返回空串且不写入令牌簿）。
+    /// 为指定会话签发或复用回环 `--cdp-endpoint` 地址（禁用或已吊销态返回空串且不写入令牌簿）。
     pub fn endpoint_for_owner(&self, owner_id: &str) -> String {
         let mut state = crate::util::lock_unpoisoned(&self.inner.tokens);
-        if !state.enabled {
+        if !state.is_owner_allowed(owner_id) {
             return String::new();
         }
         let tok = state
@@ -267,9 +227,9 @@ impl WebCdpProxy {
         format!("http://127.0.0.1:{}/{tok}", self.addr.port())
     }
 
-    /// 生成挂载给当前会话的专属 `browser` MCP 配置（禁用态直接返回 `None`，不落盘任何令牌文件）。
+    /// 生成挂载给当前会话的专属 `browser` MCP 配置（禁用或已吊销态直接返回 `None`，不落盘任何令牌文件）。
     pub fn mcp_for_owner(&self, owner_id: &str, data_dir: &Path) -> Option<ExternalMcpServer> {
-        if !self.is_enabled() {
+        if !crate::util::lock_unpoisoned(&self.inner.tokens).is_owner_allowed(owner_id) {
             return None;
         }
         let command = std::env::current_exe().ok()?.to_string_lossy().into_owned();
@@ -277,7 +237,7 @@ impl WebCdpProxy {
         let token_dir = ensure_runtime_subdir(data_dir, Some("browser-tokens")).ok()?;
         let token_file = {
             let mut state = crate::util::lock_unpoisoned(&self.inner.tokens);
-            if !state.enabled {
+            if !state.is_owner_allowed(owner_id) {
                 return None;
             }
             state
@@ -311,14 +271,17 @@ impl WebCdpProxy {
         })
     }
 
-    /// 归档根会话时吊销其 CDP 代理令牌并即时踢断该会话全部活跃 WebSocket 连接。
+    /// 归档根会话时置位吊销封禁、回收其 CDP 代理令牌并即时踢断该会话全部活跃 WebSocket 连接。
     pub fn revoke_owner(&self, owner_id: &str) {
-        let cancel = crate::util::lock_unpoisoned(&self.inner.tokens)
-            .book
-            .revoke_returning_meta(owner_id);
+        let cancel = crate::util::lock_unpoisoned(&self.inner.tokens).revoke_owner(owner_id);
         if let Some(tx) = cancel {
             tx.send_replace(true);
         }
+    }
+
+    /// 取消归档根会话时显式解除 CDP 代理令牌签发封禁。
+    pub fn reopen_owner(&self, owner_id: &str) {
+        crate::util::lock_unpoisoned(&self.inner.tokens).reopen_owner(owner_id);
     }
 }
 
@@ -419,6 +382,12 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
     let (mut c_sink, mut c_rx) = client_ws.split();
     let (mut u_sink, mut u_rx) = up_ws.split();
     let mut guard = ProxyGuardState::for_connection(&page_target_id, &[up_port, proxy.addr.port()]);
+    // RAII 守卫确保连接正常退出、报错或被 tokio::select! 取消时均同步按代际释放预占。
+    let mut res_guard = WsReservationDrop {
+        web: &proxy.web,
+        owner_id: &owner_id,
+        reservations: PendingReservations::default(),
+    };
     let mut idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
     loop {
         tokio::select! {
@@ -435,15 +404,22 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                 Some(Ok(m)) => {
                     idle_deadline = tokio::time::Instant::now() + WS_IDLE_TIMEOUT;
                     let closing = matches!(m, Message::Close(_));
-                    match prepare_client_ws_msg(
-                        &proxy.web,
-                        &owner_id,
-                        &page_target_id,
-                        &mut guard,
-                        m,
-                    )
-                    .await
-                    {
+                    let prep = tokio::select! {
+                        biased;
+                        _ = wait_revoked(&mut revoked_rx) => {
+                            let _ = send_ws_timed(&mut c_sink, Message::Close(None)).await;
+                            break;
+                        }
+                        res = prepare_client_ws_msg(
+                            &proxy.web,
+                            &owner_id,
+                            &page_target_id,
+                            &mut guard,
+                            &mut res_guard.reservations,
+                            m,
+                        ) => res,
+                    };
+                    match prep {
                         Ok(outbound) => {
                             if !send_ws_timed(&mut u_sink, outbound).await || closing {
                                 break;
@@ -469,11 +445,12 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                             if !val.is_object() {
                                 continue;
                             }
-                            match filter_upstream_cdp_message(
+                            match filter_upstream_cdp_message_with_res(
                                 &proxy.web,
                                 &owner_id,
                                 val,
                                 &mut guard,
+                                &mut res_guard.reservations,
                             ) {
                                 UpstreamAction::Forward => Some(m),
                                 UpstreamAction::Rewrite(rewritten) => {
@@ -513,9 +490,6 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
             },
         }
     }
-    for _ in 0..guard.pending_create_ids.len() {
-        proxy.web.release_owner_quota(&owner_id);
-    }
 }
 
 async fn prepare_client_ws_msg(
@@ -523,6 +497,7 @@ async fn prepare_client_ws_msg(
     owner_id: &str,
     page_target_id: &str,
     guard: &mut ProxyGuardState,
+    reservations: &mut PendingReservations,
     msg: Message,
 ) -> Result<Message, Value> {
     match msg {
@@ -546,9 +521,16 @@ async fn prepare_client_ws_msg(
                     "invalid_cdp_message",
                 ));
             };
-            if let Some(err) =
-                inspect_client_cdp_command(web, owner_id, &method, &mut val, page_target_id, guard)
-                    .await
+            if let Some(err) = inspect_client_cdp_command_with_res(
+                web,
+                owner_id,
+                &method,
+                &mut val,
+                page_target_id,
+                guard,
+                reservations,
+            )
+            .await
             {
                 return Err(err);
             }

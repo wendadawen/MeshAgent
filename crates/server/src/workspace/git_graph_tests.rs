@@ -225,12 +225,13 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
         stderr: String::new(),
     };
     // 1) 仓库不与 data_dir 重叠：回退无 -M 单路径 diff 正常返回，同时仍拦截指向 Hub secrets 的软链。
-    let res = load_commit_single_file_diff_from_status(
+    let res = load_commit_single_file_diff_inner(
         root,
         separate_data.path(),
         sha,
         truncated_status(),
         vec!["tail.rs".to_owned()],
+        true,
     )
     .await?
     .ok_or_else(|| WorkspaceError::Git("回退单路径 diff 应命中 tail.rs".into()))?;
@@ -238,12 +239,13 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
 
     #[cfg(unix)]
     assert!(matches!(
-        load_commit_single_file_diff_from_status(
+        load_commit_single_file_diff_inner(
             root,
             separate_data.path(),
             sha,
             truncated_status(),
             vec!["leak.link".to_owned()],
+            true,
         )
         .await,
         Err(WorkspaceError::FileAccessDenied(_))
@@ -251,12 +253,13 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
 
     // 2) 仓库与 data_dir 重叠且 --name-status 截断未命中前缀：必须 fail-closed 拒绝，防止尾部敏感重命名漏过。
     assert!(matches!(
-        load_commit_single_file_diff_from_status(
+        load_commit_single_file_diff_inner(
             root,
             root,
             sha,
             truncated_status(),
             vec!["tail.rs".to_owned()],
+            true,
         )
         .await,
         Err(WorkspaceError::FileAccessDenied(_))
@@ -371,5 +374,148 @@ async fn git_graph_hardens_refs_stash_search_unborn_comma_and_conflicts()
     let conflict = parse_status_files_z("UU a.txt\0AA b.txt\0DU c.txt\0UD d.txt\0", &paths);
     assert_eq!(conflict.len(), 4);
     assert!(conflict.iter().all(|f| f.status == "C" && !f.staged));
+    Ok(())
+}
+
+#[tokio::test]
+async fn monorepo_same_name_nested_subdir_commit_detail_resolves_without_false_short_circuit()
+-> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-monorepo-nested", Some("main"));
+    let root = dir.path();
+    let pkg = root.join("packages/app");
+    let nested = pkg.join("packages/app");
+    std::fs::create_dir_all(&nested).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(pkg.join("same.rs"), "pub fn outer() -> i32 { 1 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(nested.join("same.rs"), "pub fn inner() -> i32 { 1 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "seed nested same.rs");
+
+    // 提交 1：仅修改 outer (packages/app/same.rs)，nested (packages/app/packages/app/same.rs) 未修改。
+    std::fs::write(pkg.join("same.rs"), "pub fn outer() -> i32 { 2 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "edit outer same.rs");
+    let sha1 = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let sha1 = sha1.trim();
+
+    let outer_repo =
+        load_git_commit_detail(&pkg, Path::new(""), sha1, Some("packages/app/same.rs")).await?;
+    assert!(outer_repo.diff.contains("+pub fn outer() -> i32 { 2 }"));
+    let outer_ws = load_git_commit_detail(&pkg, Path::new(""), sha1, Some("same.rs")).await?;
+    assert!(outer_ws.diff.contains("+pub fn outer() -> i32 { 2 }"));
+
+    // 提交 2：仅修改 inner (packages/app/packages/app/same.rs)，outer 未修改。
+    std::fs::write(nested.join("same.rs"), "pub fn inner() -> i32 { 2 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "edit inner same.rs");
+    let sha2 = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let sha2 = sha2.trim();
+
+    let inner_ws =
+        load_git_commit_detail(&pkg, Path::new(""), sha2, Some("packages/app/same.rs")).await?;
+    assert!(inner_ws.diff.contains("+pub fn inner() -> i32 { 2 }"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_graph_status_out_falls_back_on_truncation_without_failing_graph() {
+    // 1) 主查询未截断：直接使用主结果，不触发降级。
+    let direct = resolve_graph_status_out(Ok(("M  a.rs\0".to_owned(), false)), async {
+        Ok(("?? fallback/\0".to_owned(), false))
+    })
+    .await;
+    assert_eq!(direct, "M  a.rs\0");
+
+    // 2) -uall 截断：降级到 --untracked-files=normal。
+    let downgraded = resolve_graph_status_out(Ok(("?? partial1\0".to_owned(), true)), async {
+        Ok(("?? dir/\0".to_owned(), false))
+    })
+    .await;
+    assert_eq!(downgraded, "?? dir/\0");
+
+    // 3) -uall 截断且降级仍超上限：保留降级完整前缀。
+    let double_capped = resolve_graph_status_out(Ok(("?? partial1\0".to_owned(), true)), async {
+        Ok(("?? partial2\0".to_owned(), true))
+    })
+    .await;
+    assert_eq!(double_capped, "?? partial2\0");
+
+    // 4) -uall 截断且降级报错：保留主查询已完整读取的前缀。
+    let fallback_err = resolve_graph_status_out(Ok(("?? partial1\0".to_owned(), true)), async {
+        Err(WorkspaceError::Git("boom".into()))
+    })
+    .await;
+    assert_eq!(fallback_err, "?? partial1\0");
+
+    // 5) 主查询失败：返回空串，避免击穿 branches/commits。
+    let primary_err = resolve_graph_status_out(Err(WorkspaceError::Git("boom".into())), async {
+        Ok(("?? unused/\0".to_owned(), false))
+    })
+    .await;
+    assert_eq!(primary_err, "");
+}
+
+#[tokio::test]
+async fn load_git_graph_rejects_overlong_search_query() {
+    let dir = init_git_repo("git-search-cap", Some("main"));
+    let over = "x".repeat(513);
+    assert!(matches!(
+        load_git_graph(dir.path(), Path::new(""), 10, None, Some(&over)).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+}
+
+#[tokio::test]
+async fn truncated_commit_fallback_respects_first_cand_in_commit() -> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-trunc-first-cand", Some("main"));
+    let root = dir.path();
+    let separate_data = crate::workspace::test_support::TestDir::new("git-trunc-fc-data");
+    std::fs::create_dir_all(root.join("packages/app"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("packages/app/same.rs"), "pub fn sub() { 1 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::write(root.join("same.rs"), "pub fn root() { 1 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "seed");
+
+    // 仅修改根目录 same.rs，packages/app/same.rs 仍存在于提交中但未变更。
+    std::fs::write(root.join("same.rs"), "pub fn root() { 2 }\n")
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "edit root only");
+    let sha = run_git(root, &["rev-parse", "HEAD"]).await?;
+    let sha = sha.trim();
+
+    let truncated_status = || GitOut {
+        ok: true,
+        truncated: true,
+        stdout: "A\0a.txt\0".to_owned(),
+        stderr: String::new(),
+    };
+    let res = load_commit_single_file_diff_inner(
+        root,
+        separate_data.path(),
+        sha,
+        truncated_status(),
+        vec!["packages/app/same.rs".to_owned(), "same.rs".to_owned()],
+        true,
+    )
+    .await?;
+    assert!(
+        res.is_none(),
+        "首候选存在于提交中时截断回退不得误退根目录同名文件"
+    );
+
+    // 首候选不存在于提交中时，截断回退仍可正常命中第二候选。
+    let fallback_ok = load_commit_single_file_diff_inner(
+        root,
+        separate_data.path(),
+        sha,
+        truncated_status(),
+        vec!["packages/app/missing.rs".to_owned(), "same.rs".to_owned()],
+        true,
+    )
+    .await?
+    .ok_or_else(|| WorkspaceError::Git("首候选不存在时应回退命中根目录 same.rs".into()))?;
+    assert!(fallback_ok.0.contains("+pub fn root() { 2 }"));
     Ok(())
 }

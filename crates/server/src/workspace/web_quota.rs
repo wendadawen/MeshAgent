@@ -17,6 +17,13 @@ struct TabMeta {
     last_used_ms: u64,
 }
 
+/// 预占双维度代际号：同时隔离全局 `clear()` 与按 `owner_id` 的 `clear_pending_ai_create`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservationGen {
+    pub global: u64,
+    pub owner: u64,
+}
+
 /// 会话级标签归属、隔离上下文归属与 LRU 配额回收器。
 #[derive(Debug, Default)]
 pub struct SessionTabQuota {
@@ -25,6 +32,12 @@ pub struct SessionTabQuota {
     browser_contexts: HashMap<String, String>,
     /// 并发在途尚未收到响应的 AI `Target.createTarget` 预占计数（按根会话记账）。
     pending_ai_creates: HashMap<String, usize>,
+    /// 跨连接全局在途尚未收到响应的 `Target.createBrowserContext` 预占计数。
+    pending_browser_contexts: usize,
+    /// 全局代际号：每次 `clear()` 递增，旧代际释放在新代际中一律忽略。
+    generation: u64,
+    /// 按根会话维度的预占代际号：每次 `clear_pending_ai_create(owner_id)` 递增，防止归档+取消归档跨代际误扣。
+    owner_generations: HashMap<String, u64>,
 }
 
 impl SessionTabQuota {
@@ -55,6 +68,20 @@ impl SessionTabQuota {
         true
     }
 
+    pub fn pending_ai_create_count(&self, owner_session_id: &str) -> usize {
+        self.pending_ai_creates
+            .get(owner_session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn total_pending_ai_creates(&self) -> usize {
+        self.pending_ai_creates
+            .values()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+    }
+
     pub fn reserve_pending_ai_create(&mut self, owner_session_id: &str) -> usize {
         let entry = self
             .pending_ai_creates
@@ -64,22 +91,168 @@ impl SessionTabQuota {
         *entry
     }
 
-    pub fn release_pending_ai_create(&mut self, owner_session_id: &str) {
-        if let Some(count) = self.pending_ai_creates.get_mut(owner_session_id) {
-            if *count <= 1 {
-                self.pending_ai_creates.remove(owner_session_id);
-            } else {
-                *count -= 1;
-            }
+    fn owner_gen(&self, owner_session_id: &str) -> u64 {
+        self.owner_generations
+            .get(owner_session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn current_reservation_gen(&self, owner_session_id: &str) -> ReservationGen {
+        ReservationGen {
+            global: self.generation,
+            owner: self.owner_gen(owner_session_id),
         }
+    }
+
+    /// 校验将本次在途建页计入 8/32 配额后是否允许预占（返回双维度代际号）。
+    pub fn try_reserve_pending_ai_create(
+        &mut self,
+        owner_session_id: &str,
+        live_targets: &[CdpTargetInfo],
+        planned_evictions: &[String],
+        incoming: usize,
+    ) -> Result<ReservationGen, &'static str> {
+        let evict_set: HashSet<&str> = planned_evictions.iter().map(String::as_str).collect();
+        let remaining_session = live_targets
+            .iter()
+            .filter(|t| {
+                !evict_set.contains(t.id.as_str())
+                    && self
+                        .tabs
+                        .get(&t.id)
+                        .is_some_and(|m| m.owner_session_id == owner_session_id)
+            })
+            .count();
+        let remaining_global = live_targets
+            .iter()
+            .filter(|t| !evict_set.contains(t.id.as_str()))
+            .count();
+        let session_projected = remaining_session
+            .saturating_add(self.pending_ai_create_count(owner_session_id))
+            .saturating_add(incoming);
+        if session_projected > MAX_TABS_PER_SESSION {
+            return Err("当前会话并发创建标签页达到上限，请等待现有创建完成");
+        }
+        let global_projected = remaining_global
+            .saturating_add(self.total_pending_ai_creates())
+            .saturating_add(incoming);
+        if global_projected > MAX_TABS_GLOBAL {
+            return Err("全局浏览器标签页并发创建达到上限，请稍后重试");
+        }
+        self.reserve_pending_ai_create(owner_session_id);
+        Ok(self.current_reservation_gen(owner_session_id))
+    }
+
+    /// 上游目标列表暂不可用时，仍按本地账本与 `pending_ai_creates` 强制守住 8/32 配额上限。
+    pub fn try_reserve_pending_ai_create_offline(
+        &mut self,
+        owner_session_id: &str,
+        incoming: usize,
+    ) -> Result<ReservationGen, &'static str> {
+        let session_tabs = self.session_tab_ids(owner_session_id).len();
+        let session_projected = session_tabs
+            .saturating_add(self.pending_ai_create_count(owner_session_id))
+            .saturating_add(incoming);
+        if session_projected > MAX_TABS_PER_SESSION {
+            return Err("当前会话并发创建标签页达到上限，请等待现有创建完成");
+        }
+        let global_projected = self
+            .tabs
+            .len()
+            .saturating_add(self.total_pending_ai_creates())
+            .saturating_add(incoming);
+        if global_projected > MAX_TABS_GLOBAL {
+            return Err("全局浏览器标签页并发创建达到上限，请稍后重试");
+        }
+        self.reserve_pending_ai_create(owner_session_id);
+        Ok(self.current_reservation_gen(owner_session_id))
+    }
+
+    pub fn release_pending_ai_create(
+        &mut self,
+        owner_session_id: &str,
+        reservation: ReservationGen,
+    ) -> bool {
+        if reservation.global != self.generation
+            || reservation.owner != self.owner_gen(owner_session_id)
+        {
+            return false;
+        }
+        let Some(count) = self.pending_ai_creates.get_mut(owner_session_id) else {
+            tracing::warn!(
+                owner = owner_session_id,
+                "pending_ai_creates 重复释放，已忽略"
+            );
+            return false;
+        };
+        let Some(next) = count.checked_sub(1) else {
+            tracing::warn!(owner = owner_session_id, "pending_ai_creates 下溢，已忽略");
+            self.pending_ai_creates.remove(owner_session_id);
+            return false;
+        };
+        if next == 0 {
+            self.pending_ai_creates.remove(owner_session_id);
+        } else {
+            *count = next;
+        }
+        true
     }
 
     pub fn clear_pending_ai_create(&mut self, owner_session_id: &str) {
         self.pending_ai_creates.remove(owner_session_id);
+        let entry = self
+            .owner_generations
+            .entry(owner_session_id.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
-    pub fn total_browser_contexts(&self) -> usize {
-        self.browser_contexts.len()
+    pub fn try_reserve_browser_context(
+        &mut self,
+        owner_session_id: &str,
+    ) -> Option<ReservationGen> {
+        if self
+            .browser_contexts
+            .len()
+            .saturating_add(self.pending_browser_contexts)
+            >= MAX_TRACKED_BROWSER_CONTEXTS
+        {
+            return None;
+        }
+        self.pending_browser_contexts = self.pending_browser_contexts.saturating_add(1);
+        Some(self.current_reservation_gen(owner_session_id))
+    }
+
+    pub fn release_pending_browser_context(&mut self, reservation: ReservationGen) -> bool {
+        if reservation.global != self.generation {
+            return false;
+        }
+        let Some(next) = self.pending_browser_contexts.checked_sub(1) else {
+            tracing::warn!("pending_browser_contexts 重复释放或下溢，已忽略");
+            return false;
+        };
+        self.pending_browser_contexts = next;
+        true
+    }
+
+    /// 原子完成 `Target.createBrowserContext` 预占收尾：同一把锁内扣减全局预占，
+    /// 仅当全局与该 `owner_id` 代际均匹配时才写入 `browser_contexts`（防归档后迟到响应复活上下文）。
+    pub fn finish_browser_context_reservation(
+        &mut self,
+        reservation: ReservationGen,
+        context_id: Option<&str>,
+        owner_id: &str,
+    ) -> bool {
+        if !self.release_pending_browser_context(reservation) {
+            return false;
+        }
+        if reservation.owner == self.owner_gen(owner_id)
+            && let Some(ctx_id) = context_id
+        {
+            self.record_browser_context(ctx_id, owner_id);
+        }
+        true
     }
 
     pub fn remove_tab(&mut self, target_id: &str) {
@@ -158,10 +331,14 @@ impl SessionTabQuota {
         }
     }
 
-    /// 浏览器退出或注册重置时清空全部归属与上下文账本。
+    /// 浏览器退出或注册重置时清空全部归属、在途预占与上下文账本，并递增代际号隔离旧连接释放。
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.owner_generations.clear();
         self.tabs.clear();
         self.browser_contexts.clear();
+        self.pending_ai_creates.clear();
+        self.pending_browser_contexts = 0;
     }
 
     pub fn owner_of(&self, target_id: &str) -> Option<&str> {
@@ -238,8 +415,10 @@ impl SessionTabQuota {
             })
             .collect();
         let mut to_evict = Vec::new();
+        let owner_pending = self.pending_ai_create_count(owner_session_id);
         let session_over = session_tabs
             .len()
+            .saturating_add(owner_pending)
             .saturating_add(incoming)
             .saturating_sub(MAX_TABS_PER_SESSION);
         if session_over > 0 {
@@ -257,7 +436,9 @@ impl SessionTabQuota {
             }
         }
         let remaining_global = live_targets.len().saturating_sub(to_evict.len());
+        let total_pending = self.total_pending_ai_creates();
         let global_over = remaining_global
+            .saturating_add(total_pending)
             .saturating_add(incoming)
             .saturating_sub(MAX_TABS_GLOBAL);
         if global_over > 0 {
@@ -283,20 +464,5 @@ impl SessionTabQuota {
 }
 
 #[cfg(test)]
-mod bug_tests {
-    use super::*;
-
-    #[test]
-    fn records_257th_browser_context_instead_of_dropping() {
-        let mut quota = SessionTabQuota::default();
-        for i in 0..=MAX_TRACKED_BROWSER_CONTEXTS {
-            quota.record_browser_context(&format!("ctx-{i}"), "sess-a");
-        }
-        let last = format!("ctx-{MAX_TRACKED_BROWSER_CONTEXTS}");
-        assert!(quota.is_browser_context_owned_by(&last, "sess-a"));
-        assert_eq!(
-            quota.session_context_ids("sess-a").len(),
-            MAX_TRACKED_BROWSER_CONTEXTS + 1
-        );
-    }
-}
+#[path = "web_quota_tests.rs"]
+mod bug_tests;

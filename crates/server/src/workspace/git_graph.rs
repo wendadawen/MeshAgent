@@ -17,11 +17,15 @@ use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 #[path = "git_graph_parse.rs"]
 mod parse;
-pub(super) use parse::parse_status_files_z;
-use parse::{parse_commits, parse_track_counts};
+use parse::{
+    MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, build_commit_file_candidates, parse_commits,
+    parse_track_counts, resolve_graph_status_out,
+};
+pub(super) use parse::{parse_status_files_z, truncate_diff, validate_ref_name, validate_sha};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
-pub(super) const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MAX_GRAPH_SEARCH_BYTES: usize = 512;
+pub(super) const MAX_DIFF_BYTES: usize = PARSED_MAX_DIFF_BYTES;
 
 /// 固定 7 行单提交记录格式（`%(decorate:...,separator=%x1f)` 避免含逗号分支/标签名被截断）。
 const GRAPH_LOG_FORMAT: &str =
@@ -42,51 +46,6 @@ pub(super) async fn resolve_commit_sha(
         return Err(WorkspaceError::Git(format!("未找到对应的提交对象: {rev}")));
     }
     Ok(resolved.to_owned())
-}
-
-pub(super) fn validate_sha(sha: &str) -> Result<&str, WorkspaceError> {
-    let trimmed = sha.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.len() > 64
-        || !trimmed.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "无效的提交哈希: {sha}"
-        )));
-    }
-    Ok(trimmed)
-}
-
-pub(super) fn validate_ref_name(name: &str) -> Result<&str, WorkspaceError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.contains("..")
-        || trimmed.contains('\0')
-        || trimmed.contains("@{")
-        || trimmed.contains("^@")
-        || trimmed.contains("^!")
-        || trimmed.contains("^-")
-        || trimmed
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b':' | b'?' | b'*' | b'[' | b'\\'))
-        || trimmed == "refs/stash"
-        || trimmed.starts_with("refs/stash/")
-        || trimmed == "stash"
-    {
-        return Err(WorkspaceError::InvalidPath(format!("无效的分支名: {name}")));
-    }
-    Ok(trimmed)
-}
-
-pub(super) fn truncate_diff(raw: String) -> (String, bool) {
-    let (prefix, cut) = crate::util::truncate_utf8_prefix(&raw, MAX_DIFF_BYTES);
-    if cut {
-        (prefix.to_owned(), true)
-    } else {
-        (raw, false)
-    }
 }
 
 async fn is_commit_reachable_non_stash(repo_root: &Path, commit_sha: &str) -> bool {
@@ -135,12 +94,17 @@ pub(super) async fn load_git_graph(
         Some(b) => Some(validate_ref_name(b)?),
         None => None,
     };
-    if let Some(q) = search
-        && q.contains('\0')
-    {
-        return Err(WorkspaceError::InvalidPath(
-            "搜索关键词包含非法空字符".into(),
-        ));
+    if let Some(q) = search {
+        if q.contains('\0') {
+            return Err(WorkspaceError::InvalidPath(
+                "搜索关键词包含非法空字符".into(),
+            ));
+        }
+        if q.len() > MAX_GRAPH_SEARCH_BYTES {
+            return Err(WorkspaceError::InvalidPath(
+                "搜索关键词超出长度上限（512 字节）".into(),
+            ));
+        }
     }
     let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
 
@@ -165,7 +129,7 @@ pub(super) async fn load_git_graph(
 
     // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
     let (status_res, branch_res, log_res) = tokio::join!(
-        run_git(&repo_root, &["status", "--porcelain", "-z", "-uall"]),
+        run_git_bounded(&repo_root, &["status", "--porcelain", "-z", "-uall"]),
         run_git(
             &repo_root,
             &[
@@ -176,7 +140,14 @@ pub(super) async fn load_git_graph(
         ),
         run_git(&repo_root, &arg_refs),
     );
-    let status_out = status_res?;
+    let status_out = resolve_graph_status_out(
+        status_res,
+        run_git_bounded(
+            &repo_root,
+            &["status", "--porcelain", "-z", "--untracked-files=normal"],
+        ),
+    )
+    .await;
     let repo_prefix = repo_relative_prefix_async(&repo_root, dir)
         .await
         .map(|(_, prefix)| prefix)
@@ -380,21 +351,29 @@ pub(super) fn push_single_file_args<'a>(
     }
 }
 
-async fn load_commit_single_file_diff_from_status(
+async fn load_commit_single_file_diff_inner(
     repo_root: &Path,
     data_dir: &Path,
     sha: &str,
     status_out: GitOut,
     candidates: Vec<String>,
+    check_first_in_commit: bool,
 ) -> Result<Option<(String, bool)>, WorkspaceError> {
     if !status_out.ok {
         return Err(WorkspaceError::Git(status_out.message()));
     }
-    let first_cand_in_commit = if candidates.len() > 1 {
+    let first_cand_in_commit = if check_first_in_commit && candidates.len() > 1 {
         let spec = format!("{sha}:{}", candidates[0]);
-        run_git_raw(repo_root, &["cat-file", "-e", &spec])
-            .await
-            .is_ok_and(|out| out.ok)
+        let out = run_git_raw(repo_root, &["cat-file", "-e", &spec]).await?;
+        if out.ok {
+            true
+        } else if out.stderr.contains("does not exist in")
+            || out.stderr.contains("exists on disk, but not in")
+        {
+            false
+        } else {
+            return Err(WorkspaceError::Git(out.message()));
+        }
     } else {
         false
     };
@@ -424,9 +403,14 @@ async fn load_commit_single_file_diff_from_status(
     if !status_out.truncated {
         return Ok(None);
     }
-    // 大提交 `--name-status` 超限截断且未命中前缀时：重叠 data_dir 直接 fail-closed，非重叠复核敏感路径后回退无 `-M` 单路径 diff。
-    ensure_truncated_fallback_safe(repo_root, data_dir, &candidates).await?;
-    for cand in &candidates {
+    // 大提交 `--name-status` 超限截断且未命中前缀时：收窄候选至首项（若存在），防误退回根目录同名文件。
+    let fallback_cands = if first_cand_in_commit {
+        &candidates[..1]
+    } else {
+        &candidates[..]
+    };
+    ensure_truncated_fallback_safe(repo_root, data_dir, fallback_cands).await?;
+    for cand in fallback_cands {
         let fallback_args = [
             "--literal-pathspecs",
             "show",
@@ -456,6 +440,16 @@ pub(super) async fn load_commit_single_file_diff(
     sha: &str,
     candidates: Vec<String>,
 ) -> Result<Option<(String, bool)>, WorkspaceError> {
+    load_commit_single_file_diff_checked(repo_root, data_dir, sha, candidates, true).await
+}
+
+async fn load_commit_single_file_diff_checked(
+    repo_root: &Path,
+    data_dir: &Path,
+    sha: &str,
+    candidates: Vec<String>,
+    check_first_in_commit: bool,
+) -> Result<Option<(String, bool)>, WorkspaceError> {
     let status_out = run_git_raw(
         repo_root,
         &[
@@ -471,7 +465,15 @@ pub(super) async fn load_commit_single_file_diff(
         ],
     )
     .await?;
-    load_commit_single_file_diff_from_status(repo_root, data_dir, sha, status_out, candidates).await
+    load_commit_single_file_diff_inner(
+        repo_root,
+        data_dir,
+        sha,
+        status_out,
+        candidates,
+        check_first_in_commit,
+    )
+    .await
 }
 
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
@@ -498,21 +500,21 @@ pub(super) async fn load_git_commit_detail(
     // 严格解引用为真实 commit（拒绝敏感 blob/tree，剥离附注标签防污染 detail.sha 与 -z 流）。
     let commit_sha = resolve_commit_sha(&repo_root, sha).await?;
     if let Some(p) = clean_path {
-        let mut candidates = Vec::with_capacity(2);
-        if let Some((_, prefix)) = repo_relative_prefix_async(&repo_root, dir)
+        let prefix = repo_relative_prefix_async(&repo_root, dir)
             .await
-            .filter(|(_, s)| !s.is_empty())
-        {
-            let prefixed = format!("{prefix}/{p}");
-            if prefixed != p {
-                candidates.push(prefixed);
-            }
-        }
-        candidates.push(p.to_owned());
-        let (diff, truncated) =
-            load_commit_single_file_diff(&repo_root, data_dir, &commit_sha, candidates)
-                .await?
-                .unwrap_or_default();
+            .map(|(_, s)| s);
+        // 传入路径已带 `<prefix>/` 时优先按仓根相对路径匹配，并在未命中时回退同名嵌套子目录。
+        let (candidates, check_first_in_commit) =
+            build_commit_file_candidates(prefix.as_deref(), &p);
+        let (diff, truncated) = load_commit_single_file_diff_checked(
+            &repo_root,
+            data_dir,
+            &commit_sha,
+            candidates,
+            check_first_in_commit,
+        )
+        .await?
+        .unwrap_or_default();
         return Ok(GitCommitDetail {
             sha: commit_sha,
             author: String::new(),

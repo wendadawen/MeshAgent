@@ -183,6 +183,7 @@ async fn restore_session(
         mgr.spawn_timer_driver(
             session_id.to_owned(),
             task,
+            None,
             Arc::clone(&wake_gate),
             cancel_rx,
             stopping,

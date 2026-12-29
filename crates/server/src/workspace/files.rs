@@ -20,6 +20,20 @@ pub struct LocalFileSystem {
     data_dir: PathBuf,
 }
 
+/// 提取 Unix 多硬链接文件 `(dev, ino)` 供批量移出异步运行时核查（`nlink <= 1` 或非 Unix 返回 `None`）。
+fn multi_hardlink_inode(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.is_file() && meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
 impl LocalFileSystem {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self { data_dir }
@@ -46,6 +60,71 @@ pub(crate) fn to_slash_path(path: &Path) -> Option<String> {
 
 /// 单次目录列表返回的最大条目数（避免超大目录全量加载序列化并灌入 `git check-ignore --stdin`）。
 const MAX_LIST_ENTRIES: usize = 2_000;
+const MAX_DIR_SCAN_ENTRIES: usize = 50_000;
+const MAX_SEARCH_QUERY_CHARS: usize = 256;
+const MAX_SEARCH_QUERY_BYTES: usize = 1024;
+
+#[derive(Eq, PartialEq)]
+struct DirHeapItem(DirEntryInfo);
+
+impl Ord for DirHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.name.cmp(&other.0.name)
+    }
+}
+
+impl PartialOrd for DirHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Eq, PartialEq)]
+struct FileHeapItem {
+    entry: FileEntry,
+    name_lower: String,
+}
+
+impl FileHeapItem {
+    fn new(entry: FileEntry) -> Self {
+        let name_lower = entry.name.to_lowercase();
+        Self { entry, name_lower }
+    }
+}
+
+impl Ord for FileHeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .entry
+            .is_dir
+            .cmp(&self.entry.is_dir)
+            .then_with(|| self.name_lower.cmp(&other.name_lower))
+            .then_with(|| self.entry.name.cmp(&other.entry.name))
+    }
+}
+
+impl PartialOrd for FileHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn push_bounded<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, item: T, limit: usize) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    if heap.len() < limit {
+        heap.push(item);
+        return false;
+    }
+    if let Some(top) = heap.peek()
+        && item < *top
+    {
+        heap.pop();
+        heap.push(item);
+    }
+    true
+}
 
 fn map_fs_io_err(err: std::io::Error) -> WorkspaceError {
     if err.kind() == std::io::ErrorKind::PermissionDenied {
@@ -237,12 +316,20 @@ impl LocalFileSystem {
             return Err(WorkspaceError::InvalidPath("目录路径不是 UTF-8".into()));
         }
         let mut reader = tokio::fs::read_dir(&current).await.map_err(map_fs_io_err)?;
-        let mut entries = Vec::new();
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut scanned = 0usize;
+        let mut truncated = false;
+        let mut scan_capped = false;
         loop {
             let next = reader.next_entry().await.map_err(map_fs_io_err)?;
             let Some(entry) = next else {
                 break;
             };
+            scanned += 1;
+            if scanned > MAX_DIR_SCAN_ENTRIES {
+                scan_capped = true;
+                break;
+            }
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
@@ -272,12 +359,24 @@ impl LocalFileSystem {
             if !is_dir {
                 continue;
             }
-            entries.push(DirEntryInfo {
+            let info = DirEntryInfo {
                 name,
                 path: display_path(&child),
-            });
+            };
+            if push_bounded(&mut heap, DirHeapItem(info), MAX_LIST_ENTRIES) {
+                truncated = true;
+            }
         }
-        entries.sort_by(|left, right| left.name.cmp(&right.name));
+        if truncated || scan_capped {
+            tracing::warn!(
+                dir = %display_path(&current),
+                limit = MAX_LIST_ENTRIES,
+                scan_limit = MAX_DIR_SCAN_ENTRIES,
+                scan_capped,
+                "子目录数超过上限，已按确定性字典序截断返回"
+            );
+        }
+        let entries = heap.into_sorted_vec().into_iter().map(|i| i.0).collect();
         Ok(DirListing {
             current: display_path(&current),
             parent: current.parent().map(display_path),
@@ -291,6 +390,18 @@ impl LocalFileSystem {
         root: &Path,
         rel_path: Option<&str>,
     ) -> Result<Vec<FileEntry>, WorkspaceError> {
+        let (entries, _) = self
+            .list_files_with_limit(root, rel_path, MAX_LIST_ENTRIES)
+            .await?;
+        Ok(entries)
+    }
+
+    async fn list_files_with_limit(
+        &self,
+        root: &Path,
+        rel_path: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<FileEntry>, bool), WorkspaceError> {
         let policy = self.load_path_policy().await?;
         let (canon_root, target, visited_ancestors) =
             resolve_browse_path_with_policy(root, rel_path, &policy).await?;
@@ -299,14 +410,15 @@ impl LocalFileSystem {
             return Err(WorkspaceError::InvalidPath("目标不是目录".into()));
         }
         let mut reader = tokio::fs::read_dir(&target).await.map_err(map_fs_io_err)?;
-        let mut entries = Vec::new();
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut hardlinks: Vec<(FileEntry, (u64, u64))> = Vec::new();
+        let mut scanned = 0usize;
+        let mut truncated = false;
+        let mut scan_capped = false;
         while let Some(entry) = reader.next_entry().await.map_err(map_fs_io_err)? {
-            if entries.len() >= MAX_LIST_ENTRIES {
-                tracing::warn!(
-                    dir = %display_path(&target),
-                    limit = MAX_LIST_ENTRIES,
-                    "目录条目数达到单次列表上限，已截断返回"
-                );
+            scanned += 1;
+            if scanned > MAX_DIR_SCAN_ENTRIES {
+                scan_capped = true;
                 break;
             }
             let Ok(name) = entry.file_name().into_string() else {
@@ -341,16 +453,13 @@ impl LocalFileSystem {
             } else {
                 sym_meta
             };
-            // 同步拦截指向 Hub 敏感文件的硬链接，避免暴露其存在与精确大小。
-            if child_meta.is_file() && policy.is_sensitive_inode(&child_meta) {
-                continue;
-            }
+            let hl_inode = multi_hardlink_inode(&child_meta);
             // 展示路径保留用户访问的软链别名，实际读取和越界检查使用规范路径。
             let logical = Path::new(rel_path.unwrap_or_default()).join(&name);
             let Some(rel) = to_slash_path(&logical) else {
                 continue;
             };
-            entries.push(FileEntry {
+            let item = FileEntry {
                 name,
                 path: rel,
                 is_dir: child_meta.is_dir(),
@@ -363,14 +472,51 @@ impl LocalFileSystem {
                 git_ignored: false,
                 git_staged: false,
                 git_path: None,
-            });
+            };
+            if let Some(inode) = hl_inode {
+                hardlinks.push((item, inode));
+            } else if push_bounded(&mut heap, FileHeapItem::new(item), limit) {
+                truncated = true;
+            }
         }
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        files_git::annotate_entries(&canon_root, &target, &self.data_dir, entries).await
+        // 将全部 `nlink > 1` 文件合并为单次 `spawn_blocking` 遍历核查，过滤后再合入有界堆定最终前 `limit` 条。
+        if !hardlinks.is_empty() {
+            let hardlink_inodes: Vec<(u64, u64)> = hardlinks.iter().map(|(_, id)| *id).collect();
+            #[cfg(unix)]
+            let blocked_inodes =
+                tokio::task::spawn_blocking(move || policy.find_sensitive_inodes(&hardlink_inodes))
+                    .await
+                    .map_err(|err| WorkspaceError::Io(err.to_string()))?;
+            #[cfg(not(unix))]
+            let blocked_inodes: std::collections::HashSet<(u64, u64)> = {
+                let _ = hardlink_inodes;
+                std::collections::HashSet::new()
+            };
+            for (entry, inode) in hardlinks {
+                if !blocked_inodes.contains(&inode)
+                    && push_bounded(&mut heap, FileHeapItem::new(entry), limit)
+                {
+                    truncated = true;
+                }
+            }
+        }
+        if truncated || scan_capped {
+            tracing::warn!(
+                dir = %display_path(&target),
+                limit,
+                scan_limit = MAX_DIR_SCAN_ENTRIES,
+                scan_capped,
+                "目录条目数超过上限，已按确定性排序截断返回"
+            );
+        }
+        let entries: Vec<FileEntry> = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|i| i.entry)
+            .collect();
+        let annotated =
+            files_git::annotate_entries(&canon_root, &target, &self.data_dir, entries).await?;
+        Ok((annotated, truncated || scan_capped))
     }
 
     /// 预览已通过鉴权的规范化路径（自动截断大文本，图片与 PDF 按预览上限返回）。
@@ -408,10 +554,21 @@ impl LocalFileSystem {
         root: &Path,
         query: &str,
     ) -> Result<Vec<FileSearchMatch>, WorkspaceError> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
+        if query.len() > MAX_SEARCH_QUERY_BYTES * 2 {
+            return Err(WorkspaceError::InvalidPath("搜索关键词超出长度上限".into()));
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        if trimmed.len() > MAX_SEARCH_QUERY_BYTES
+            || trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS
+        {
+            return Err(WorkspaceError::InvalidPath(
+                "搜索关键词超出长度上限（256 字符 / 1024 字节）".into(),
+            ));
+        }
+        let needle = trimmed.to_lowercase();
         let canon_root = tokio::fs::canonicalize(root)
             .await
             .map_err(|err| WorkspaceError::NotFound(format!("{}: {err}", display_path(root))))?;

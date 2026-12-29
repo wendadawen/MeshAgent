@@ -383,15 +383,78 @@ async fn list_files_hides_sensitive_hardlinks_and_rejects_nul_list_dirs()
     std::fs::write(&secret, "SECRET_KEY_BYTES").map_err(|e| WorkspaceError::Io(e.to_string()))?;
     std::fs::hard_link(&secret, ws.join("decoy.txt"))
         .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    let benign = base.path().join("benign.txt");
+    std::fs::write(&benign, "BENIGN_SHARED").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::hard_link(&benign, ws.join("shared_ok.txt"))
+        .map_err(|e| WorkspaceError::Io(e.to_string()))?;
     std::fs::write(ws.join("normal.txt"), "ok").map_err(|e| WorkspaceError::Io(e.to_string()))?;
 
     let fs = LocalFileSystem::with_data_dir(data);
-    let entries = fs.list_files(&ws, None).await?;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "normal.txt");
+    let names: Vec<String> = fs
+        .list_files(&ws, None)
+        .await?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec!["normal.txt".to_owned(), "shared_ok.txt".to_owned()]
+    );
     assert!(matches!(
         fs.list_dirs(Some("/tmp/a\0b")).await,
         Err(WorkspaceError::InvalidPath(_))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_dirs_truncates_at_max_list_entries() -> Result<(), WorkspaceError> {
+    let base = TestDir::new("files-list-dirs-cap");
+    let data = base.path().join("data");
+    let root = base.path().join("dirs");
+    std::fs::create_dir_all(&data).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::create_dir_all(&root).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    for i in 0..(MAX_LIST_ENTRIES + 5) {
+        std::fs::create_dir(root.join(format!("d{i:04}")))
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    }
+    let fs = LocalFileSystem::with_data_dir(data);
+    let listing = fs.list_dirs(Some(&root.to_string_lossy())).await?;
+    assert_eq!(listing.entries.len(), MAX_LIST_ENTRIES);
+    assert_eq!(listing.entries[0].name, "d0000");
+    assert_eq!(listing.entries[MAX_LIST_ENTRIES - 1].name, "d1999");
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_files_keeps_sorted_top_k_and_excludes_sensitive_hardlinks_before_truncating()
+-> Result<(), WorkspaceError> {
+    let base = TestDir::new("files-list-topk");
+    let data = base.path().join("data");
+    let ws = base.path().join("ws");
+    std::fs::create_dir_all(data.join("secrets")).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    std::fs::create_dir_all(&ws).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+
+    let secret = data.join("secrets/k.pem");
+    std::fs::write(&secret, "SECRET").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    for i in 0..4 {
+        std::fs::hard_link(&secret, ws.join(format!("aaa_hl_{i}.txt")))
+            .map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    }
+    for name in ["zzz_1.txt", "mmm_2.txt", "bbb_3.txt"] {
+        std::fs::write(ws.join(name), "ok").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    }
+    let fs = LocalFileSystem::with_data_dir(data);
+    // 恰好等于 limit 且敏感硬链接先过滤，不得误报截断且保留全部 3 个合法文件。
+    let (exact, exact_trunc) = fs.list_files_with_limit(&ws, None, 3).await?;
+    assert!(!exact_trunc, "恰好达到上限不应误报截断");
+    let exact_names: Vec<&str> = exact.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(exact_names, vec!["bbb_3.txt", "mmm_2.txt", "zzz_1.txt"]);
+
+    // 超出 limit 时返回确定性的字典序前 2 项并准确标记截断。
+    let (capped, capped_trunc) = fs.list_files_with_limit(&ws, None, 2).await?;
+    assert!(capped_trunc);
+    let capped_names: Vec<&str> = capped.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(capped_names, vec!["bbb_3.txt", "mmm_2.txt"]);
     Ok(())
 }

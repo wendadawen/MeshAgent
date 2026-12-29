@@ -233,3 +233,23 @@ fn glob_match_supports_char_classes_and_fast_rule_matching() {
     }
     assert!(start.elapsed() < std::time::Duration::from_millis(200));
 }
+
+#[tokio::test]
+async fn search_files_rejects_overlong_query_chars_and_bytes() -> TestRes {
+    let dir = TestDir::new("fuzzy-overlong");
+    let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    let too_many_chars = "a".repeat(257);
+    let too_many_bytes = "中".repeat(256); // 768 bytes, ok
+    assert!(fs.search_files(dir.path(), &too_many_bytes).await.is_ok());
+    assert!(matches!(
+        fs.search_files(dir.path(), &too_many_chars).await,
+        Err(crate::workspace::traits::WorkspaceError::InvalidPath(_))
+    ));
+    let over_bytes = format!("{}{}", "中".repeat(256), "a".repeat(300));
+    assert!(over_bytes.len() > 1024);
+    assert!(matches!(
+        fs.search_files(dir.path(), &over_bytes).await,
+        Err(crate::workspace::traits::WorkspaceError::InvalidPath(_))
+    ));
+    Ok(())
+}

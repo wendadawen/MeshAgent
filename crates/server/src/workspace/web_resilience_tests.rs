@@ -12,7 +12,8 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-use super::WebPreviewManager;
+use super::{WebPreviewManager, validate_upstream_token};
+use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web_proxy::WebCdpProxy;
 
 pub(in crate::workspace) async fn write_json(socket: &mut TcpStream, body: &str) {
@@ -402,8 +403,10 @@ async fn cdp_proxy_forwards_bearer_token_and_enforces_isolation_and_revocation()
     assert!(!mgr.is_target_owned("t-lock", "sess-a"));
     assert_eq!(closed_tabs.lock().expect("closed").as_slice(), ["t-lock"]);
 
-    // revoke_owner 与 revoke_all 即时断开活跃 WS 连接。
+    // revoke_owner 后未 reopen 前禁止重签令牌与落盘 .token，显式 reopen_owner 后恢复。
     proxy.revoke_owner("sess-a");
+    assert!(proxy.endpoint_for_owner("sess-a").is_empty());
+    assert!(proxy.mcp_for_owner("sess-a", &dir).is_none());
     let closed_a = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(item) = ws_a.next().await {
             if matches!(item, Ok(Message::Close(_)) | Err(_)) {
@@ -415,6 +418,9 @@ async fn cdp_proxy_forwards_bearer_token_and_enforces_isolation_and_revocation()
     .await
     .expect("revoke_owner timeout");
     assert!(closed_a);
+    proxy.reopen_owner("sess-a");
+    assert!(!proxy.endpoint_for_owner("sess-a").is_empty());
+    assert!(proxy.mcp_for_owner("sess-a", &dir).is_some());
 
     proxy.revoke_all();
     let closed_b = tokio::time::timeout(Duration::from_secs(2), async {
@@ -429,6 +435,153 @@ async fn cdp_proxy_forwards_bearer_token_and_enforces_isolation_and_revocation()
     .expect("revoke_all timeout");
     assert!(closed_b);
 
+    proxy.cleanup_all_tokens();
+    proxy.shutdown_handle().notify_waiters();
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_upstream_token_enforces_length_limit() {
+    assert!(validate_upstream_token(Some("a".repeat(4096))).is_ok());
+    assert!(matches!(
+        validate_upstream_token(Some("a".repeat(4097))),
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+}
+
+#[tokio::test]
+async fn create_browser_context_reserves_globally_across_conns_and_releases_on_disconnect() {
+    use crate::workspace::web_quota::MAX_TRACKED_BROWSER_CONTEXTS;
+    use tokio::sync::{Notify, mpsc};
+
+    let (seen_tx, mut seen_rx) = mpsc::channel::<i64>(4);
+    let stop_up = Arc::new(Notify::new());
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.expect("up bind");
+    let up_port = up_listener.local_addr().expect("up addr").port();
+    let stop_up_srv = Arc::clone(&stop_up);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_up_srv.notified() => break,
+                accepted = up_listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break };
+                    let seen_tx = seen_tx.clone();
+                    let stop_conn = Arc::clone(&stop_up_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let Ok(n) = sock.peek(&mut buf).await else { return };
+                        if n == 0 { return; }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("GET /json/version") {
+                            let _ = sock.read(&mut buf[..n]).await;
+                            write_json(&mut sock, &format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{up_port}/devtools/browser/b1"}}"#)).await;
+                            return;
+                        }
+                        if let Ok(ws) = tokio_tungstenite::accept_async(sock).await {
+                            let (_, mut rx) = ws.split();
+                            loop {
+                                tokio::select! {
+                                    _ = stop_conn.notified() => break,
+                                    msg = rx.next() => match msg {
+                                        Some(Ok(Message::Text(t))) => {
+                                            if let Ok(v) = serde_json::from_str::<Value>(&t)
+                                                && let Some(id) = v.get("id").and_then(Value::as_i64)
+                                            {
+                                                let _ = seen_tx.send(id).await;
+                                            }
+                                        }
+                                        Some(Ok(_)) => {}
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("mesh-ctx-r8-{}", uuid::Uuid::new_v4()));
+    let mgr = WebPreviewManager::new(dir.clone());
+    mgr.register_desktop_browser(uuid::Uuid::new_v4(), up_port, None)
+        .expect("register");
+    for i in 0..(MAX_TRACKED_BROWSER_CONTEXTS - 1) {
+        mgr.record_browser_context_owner(&format!("ctx-{i}"), "seed");
+    }
+    let proxy = WebCdpProxy::start(mgr.clone()).await.expect("proxy");
+    let ep_a = proxy.endpoint_for_owner("sess-a");
+    let ep_b = proxy.endpoint_for_owner("sess-b");
+    let uri_a: tokio_tungstenite::tungstenite::http::Uri = ep_a.parse().expect("uri a");
+    let uri_b: tokio_tungstenite::tungstenite::http::Uri = ep_b.parse().expect("uri b");
+    let port = uri_a.port_u16().expect("port");
+    let tok_a = uri_a.path().trim_matches('/');
+    let tok_b = uri_b.path().trim_matches('/');
+
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/{tok_a}/devtools/browser/b1"
+    ))
+    .await
+    .expect("ws a");
+    ws_a.send(Message::Text(
+        json!({"id": 1, "method": "Target.createBrowserContext", "params": {}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send a");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
+            .await
+            .expect("recv timeout"),
+        Some(1)
+    );
+
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/{tok_b}/devtools/browser/b1"
+    ))
+    .await
+    .expect("ws b");
+    ws_b.send(Message::Text(
+        json!({"id": 2, "method": "Target.createBrowserContext", "params": {}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send b blocked");
+    assert_eq!(
+        recv_ws_json(&mut ws_b).await["error"]["data"]["reason"],
+        "cdp_context_limit"
+    );
+
+    // 断开连接 A 后全局预占必须回收，连接 B 重试可成功转发到上游。
+    let _ = ws_a.close(None).await;
+    drop(ws_a);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(generation) = mgr.try_reserve_browser_context("sess-b") {
+            mgr.release_pending_browser_context(generation);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "断连未回收预占");
+        tokio::task::yield_now().await;
+    }
+    ws_b.send(Message::Text(
+        json!({"id": 3, "method": "Target.createBrowserContext", "params": {}})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send b retry");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
+            .await
+            .expect("recv retry timeout"),
+        Some(3)
+    );
+
+    stop_up.notify_waiters();
     proxy.cleanup_all_tokens();
     proxy.shutdown_handle().notify_waiters();
     mgr.shutdown().await;

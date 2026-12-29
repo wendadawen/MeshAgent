@@ -549,5 +549,20 @@ async fn active_task_session_ids_tracks_running_timers_and_pending_wakes() -> Re
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_returns_after_bounded_timeout_when_driver_is_stuck() -> Result<(), String> {
+    let h = Harness::new();
+    let _stuck_rx = h.mgr.subscribe_shutdown();
+    tokio::time::timeout(
+        SHUTDOWN_DRAIN_TIMEOUT + Duration::from_secs(1),
+        h.mgr.shutdown(),
+    )
+    .await
+    .map_err(|_| "bg_tasks.shutdown() 必须在有界超时内返回".to_owned())?;
+    assert!(*h.mgr.stopping.borrow());
+    assert!(!h.mgr.stopping.is_closed());
+    Ok(())
+}
+
 #[path = "bg_tasks/archive_persist_tests.rs"]
 mod archive_persist_tests;

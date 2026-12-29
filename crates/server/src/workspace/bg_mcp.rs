@@ -1,5 +1,6 @@
 //! `mesh_bg` 内置后台任务 MCP 桥接与环回 RPC 服务（跨 4 家 CLI 通用，零外部重进程）。
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -27,25 +28,29 @@ pub const BG_MCP_NAME: &str = "mesh_bg";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const BG_MCP_INSTRUCTIONS: &str = "MeshAgent Hub-managed background tasks and timers. Prefer mesh_bg_run for long builds, tests, or dev servers, and mesh_bg_timer for delayed checks instead of shell sleep. Tasks appear in the Tasks panel and automatically wake this session on completion.";
 
-/// 仅对只读查询、定时唤醒与停止取消免审；`mesh_bg_run` 执行 Shell 命令，在 Ask 模式下照常弹审批卡。
+/// 仅对带显式 `mesh_bg` 服务前缀的只读查询、定时唤醒与停止取消免审；
+/// 拒绝裸工具名回退（防止外部 MCP 注册同名工具绕过 `Ask` 审批）；`mesh_bg_run` 执行 Shell 命令始终需审批。
 pub fn is_safe_bg_tool(tool_name: &str) -> bool {
     let low = tool_name.trim().to_ascii_lowercase();
-    let short = low
+    let Some(short) = low
         .strip_prefix("mcp__mesh_bg__")
         .or_else(|| low.strip_prefix("mcp_mesh_bg_"))
         .or_else(|| low.strip_prefix("mesh_bg:"))
         .or_else(|| low.strip_prefix("mesh_bg/"))
         .or_else(|| low.strip_prefix("mesh_bg."))
-        .unwrap_or(&low);
+    else {
+        return false;
+    };
     matches!(
         short,
         "mesh_bg_list" | "mesh_bg_logs" | "mesh_bg_timer" | "mesh_bg_stop"
     )
 }
 
-/// 令牌簿与停机封禁闩锁共用同一把锁，彻底消除 `cleanup_all_tokens()` 后重签 `.token` 的竞态。
+/// 令牌簿、已吊销会话集与停机封禁闩锁共用同一把锁，彻底消除归档吊销与并发重签 `.token` 的竞态。
 struct BgTokenState {
     closed: bool,
+    revoked_sessions: HashSet<String>,
     book: TokenBook<PathBuf>,
 }
 
@@ -89,6 +94,7 @@ impl BgMcpServer {
             rpc_addr,
             tokens: StdMutex::new(BgTokenState {
                 closed: false,
+                revoked_sessions: HashSet::new(),
                 book: TokenBook::default(),
             }),
             dedup: IdempotencyCache::default(),
@@ -161,12 +167,20 @@ impl BgMcpServer {
         })
     }
 
-    /// 吊销并回收指定会话的私有令牌文件与幂等缓存（供会话归档清理调用）。
+    /// 吊销并回收指定会话的私有令牌文件与幂等缓存，同时置位会话封禁防止并发 `ensure_driver` 重签。
     pub fn revoke_session(&self, session_id: &str) {
-        crate::util::lock_unpoisoned(&self.tokens)
-            .book
-            .revoke(session_id);
+        let mut state = crate::util::lock_unpoisoned(&self.tokens);
+        state.revoked_sessions.insert(session_id.to_owned());
+        state.book.revoke(session_id);
+        drop(state);
         self.dedup.remove_session(session_id);
+    }
+
+    /// 取消归档会话时显式解除令牌签发封禁。
+    pub fn reopen_session(&self, session_id: &str) {
+        crate::util::lock_unpoisoned(&self.tokens)
+            .revoked_sessions
+            .remove(session_id);
     }
 
     /// 停机或析构时关闭签发闩锁并回收全部由本实例签发的私有令牌文件与幂等缓存。
@@ -185,7 +199,10 @@ impl BgMcpServer {
         run_blocking_io(|| {
             let dir = ensure_runtime_subdir(&self.data_dir, Some("bg-tokens")).ok()?;
             let mut state = crate::util::lock_unpoisoned(&self.tokens);
-            if state.closed {
+            if state.closed
+                || state.revoked_sessions.contains(session_id)
+                || self.bg.is_session_closed(session_id)
+            {
                 return None;
             }
             state.book.ensure(session_id, &dir, "", cwd)
@@ -197,10 +214,11 @@ impl BgMcpServer {
         if state.closed {
             return None;
         }
-        state
-            .book
-            .resolve(token)
-            .map(|(sid, cwd)| (sid.to_owned(), cwd.clone()))
+        let (sid, cwd) = state.book.resolve(token)?;
+        if state.revoked_sessions.contains(sid) {
+            return None;
+        }
+        Some((sid.to_owned(), cwd.clone()))
     }
 
     async fn run_idempotent<T, F, Fut>(

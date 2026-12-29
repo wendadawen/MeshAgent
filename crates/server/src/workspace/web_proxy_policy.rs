@@ -6,15 +6,13 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::workspace::external_files::{
-    expand_tilde_path, is_absolute_path_str, strip_verbatim_prefix,
-};
+use crate::workspace::external_files::strip_verbatim_prefix;
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_upload::{check_path_allowed_for_owner, owner_download_subdir};
+use crate::workspace::web_upload::{owner_download_subdir, resolve_owner_download_path};
 
 pub(in crate::workspace::web_proxy) const MAX_TRACKED_CDP_SESSIONS: usize = 256;
 pub(in crate::workspace::web_proxy) const MAX_PENDING_CREATE_IDS: usize = 64;
@@ -291,6 +289,7 @@ pub(super) const FORBIDDEN_METHODS: &[&str] = &[
     "Browser.close",
     "Browser.crash",
     "Browser.crashGpuProcess",
+    "Page.setDownloadBehavior",
 ];
 
 /// 页级会话（直连页面 WS 与 flattened 会话）禁止调用的跨上下文 Cookie、缓存清除与已废弃请求改写方法。
@@ -394,8 +393,13 @@ pub(super) fn sanitize_download_behavior(
             };
             let safe_path = match explicit {
                 None => owner_download_subdir(data_dir, owner_id)?,
-                Some(raw) => validate_explicit_download_path(data_dir, owner_id, &raw)?,
+                Some(raw) => resolve_owner_download_path(data_dir, owner_id, &raw)?,
             };
+            // 强制将 "allow" 重写为 "allowAndName"，禁止保留不受控原始文件名或点文件直写宿主机。
+            params.insert(
+                "behavior".to_owned(),
+                Value::String("allowAndName".to_owned()),
+            );
             params.insert(
                 "downloadPath".to_owned(),
                 Value::String(strip_verbatim_prefix(&safe_path.to_string_lossy())),
@@ -411,7 +415,10 @@ pub(super) fn extract_browser_context_id<'a>(
     val: &'a Value,
 ) -> Result<Option<&'a str>, &'static str> {
     let raw = val.pointer("/params/browserContextId");
-    if method == "Target.disposeBrowserContext" {
+    if matches!(
+        method,
+        "Target.disposeBrowserContext" | "Browser.setDownloadBehavior"
+    ) {
         return raw
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
@@ -440,25 +447,6 @@ pub(super) fn extract_file_input_paths(val: &Value) -> Result<Vec<String>, &'sta
                 .ok_or("DOM.setFileInputFiles 的 files 元素必须为字符串")
         })
         .collect()
-}
-
-fn validate_explicit_download_path(
-    data_dir: &Path,
-    owner_id: &str,
-    raw: &str,
-) -> Result<PathBuf, &'static str> {
-    if raw.bytes().any(|b| b == 0) || !is_absolute_path_str(raw) {
-        return Err("安全限制：downloadPath 必须为有效的绝对路径");
-    }
-    let expanded = expand_tilde_path(raw).map_err(|_| "安全限制：无法解析下载目录路径")?;
-    let resolved = check_path_allowed_for_owner(&expanded, data_dir, Some(owner_id), true)
-        .map_err(
-            |_| "安全限制：禁止将浏览器下载目录指向悬空符号链接、Hub 内部运行态或他会话输出路径",
-        )?;
-    if std::fs::metadata(&resolved).is_ok_and(|meta| !meta.is_dir()) {
-        return Err("安全限制：downloadPath 不能指向已存在的非目录文件");
-    }
-    Ok(resolved)
 }
 
 fn lookup_session<'a>(sessions: &'a HashMap<String, String>, sid: &str) -> ResolvedTarget<'a> {

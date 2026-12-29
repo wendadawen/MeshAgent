@@ -1,5 +1,6 @@
 //! 全机只读文件预览路径工具：已配对用户可自由浏览宿主机任意用户文件，仅屏蔽 Hub 自身内部运行态与密钥目录。
 
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -9,16 +10,24 @@ use std::path::{Component, Path, PathBuf};
 use crate::fs_util::same_file_identity;
 use crate::workspace::traits::WorkspaceError;
 
+#[path = "external_inode_scan.rs"]
+mod inode_scan;
 #[path = "external_path_norm.rs"]
 mod path_norm;
-pub(in crate::workspace) use path_norm::apply_no_follow_nonblock;
-pub(in crate::workspace) use path_norm::path_starts_with_safe;
+#[cfg(unix)]
+use inode_scan::scan_sensitive_inodes;
+use inode_scan::{collect_electron_user_data_roots, push_root_variants};
+pub(in crate::workspace) use path_norm::{
+    apply_no_follow_nonblock, is_windows_parent_dir_segment, path_starts_with_safe,
+};
 pub use path_norm::{is_absolute_path_str, normalize_display_path, strip_verbatim_prefix};
 #[cfg(test)]
-use path_norm::{lexical_normalize_for_policy, path_starts_with_mode};
+use path_norm::{
+    is_absolute_path_str_for_platform, lexical_normalize_for_policy, path_starts_with_mode,
+};
 
-/// 硬链接敏感 inode 扫描单次遍历上限（超出后按 fail-closed 拦截，避免深层目录放大延迟或漏检）。
-const MAX_SENSITIVE_INODE_SCAN: usize = 20_000;
+/// 桌面端 Electron `userData` 目录环境变量覆盖键（与 Electron 主进程及 `storage_hygiene` 保持单一真源）。
+pub const ELECTRON_USER_DATA_ENV: &str = "MESHAGENT_APP_DATA_DIR";
 
 /// Hub 数据目录下受整体保护的内部子目录清单（路径策略与硬链接 inode 扫描共用单一真源）。
 const SENSITIVE_SUBDIRS: &[&str] = &[
@@ -29,14 +38,17 @@ const SENSITIVE_SUBDIRS: &[&str] = &[
     "browser-profile",
 ];
 
-/// 展开 `~` / `~/` 前缀为宿主机用户主目录。
+/// 展开 `~` / `~/` 前缀为宿主机用户主目录（`~\` 仅在 Windows 下展开，避免误伤 Unix 合法相对文件名）。
 pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, WorkspaceError> {
     if raw == "~" {
         return home_dir();
     }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+    let rest = raw
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| raw.strip_prefix("~\\")).flatten());
+    if let Some(rel) = rest {
         let home = home_dir()?;
-        return Ok(join_slash_segments(&home, rest));
+        return Ok(join_slash_segments(&home, rel));
     }
     Ok(PathBuf::from(strip_verbatim_prefix(raw)))
 }
@@ -46,7 +58,13 @@ pub(super) fn home_dir() -> Result<PathBuf, WorkspaceError> {
 }
 
 fn join_slash_segments(base: &Path, rel: &str) -> PathBuf {
-    rel.split(['/', '\\'])
+    let parts = if cfg!(windows) {
+        rel.split(['/', '\\']).collect::<Vec<_>>()
+    } else {
+        rel.split('/').collect::<Vec<_>>()
+    };
+    parts
+        .into_iter()
         .filter(|seg| !seg.is_empty())
         .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
 }
@@ -73,25 +91,46 @@ fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
     !subdir.is_some_and(|part| is_workspace_segment(part.as_os_str()))
 }
 
-/// Hub 内部状态路径过滤：完全放开已配对用户宿主机上的全部业务文件（含 `.env`、点目录与外部路径），
-/// 仅屏蔽 MeshAgent Hub 自身 `data_dir` 下的运行态锁文件、数据库与令牌目录。
+/// Hub 内部状态与桌面端 Electron `userData` 路径过滤：完全放开宿主机普通业务文件（含 `.env`、点目录与外部路径），
+/// 仅屏蔽 MeshAgent Hub 自身 `data_dir` 运行态/数据库/令牌目录及 Electron `userData`（含 `hubs-v4.json`、`DevToolsActivePort`、浏览器 Cookie）。
 pub struct PathPolicy {
     data_roots: Vec<PathBuf>,
+    electron_user_data_roots: Vec<PathBuf>,
 }
 
 impl PathPolicy {
     pub fn new(data_dir: &Path) -> Self {
         let mut data_roots = Vec::new();
-        if !data_dir.as_os_str().is_empty() {
-            if let Ok(canon) = std::fs::canonicalize(data_dir) {
-                data_roots.push(lexical_normalize(&canon));
-            }
-            let raw = lexical_normalize(data_dir);
-            if !data_roots.iter().any(|existing| existing == &raw) {
-                data_roots.push(raw);
-            }
+        push_root_variants(&mut data_roots, data_dir);
+        let env_override = std::env::var_os(ELECTRON_USER_DATA_ENV);
+        let home = crate::util::home_dir();
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let appdata = std::env::var_os("APPDATA");
+        let electron_user_data_roots = collect_electron_user_data_roots(
+            env_override.as_deref(),
+            home.as_deref(),
+            xdg.as_deref(),
+            appdata.as_deref(),
+            std::env::consts::OS,
+        );
+        Self {
+            data_roots,
+            electron_user_data_roots,
         }
-        Self { data_roots }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_electron_roots(data_dir: &Path, electron_roots: &[PathBuf]) -> Self {
+        let mut data_roots = Vec::new();
+        push_root_variants(&mut data_roots, data_dir);
+        let mut electron_user_data_roots = Vec::new();
+        for root in electron_roots {
+            push_root_variants(&mut electron_user_data_roots, root);
+        }
+        Self {
+            data_roots,
+            electron_user_data_roots,
+        }
     }
 
     /// 判断给定目录是否与 Hub `data_dir` 重叠（互为前缀或相同目录）。
@@ -122,22 +161,36 @@ impl PathPolicy {
         self.data_roots
             .iter()
             .any(|root| is_hub_internal_under(&normalized, root))
+            || self
+                .electron_user_data_roots
+                .iter()
+                .any(|root| path_starts_with_safe(&normalized, root))
     }
 
-    /// 校验已获取元数据的普通文件是否通过 Unix 硬链接（`nlink > 1`）指向 Hub 数据目录内的受保护敏感文件。
+    /// 批量校验一批 Unix `(dev, ino)` 是否指向 Hub 数据目录敏感文件或 Electron `userData` 文件；
+    /// 仅遍历受保护目录一遍，超预算或读取失败时 fail-closed 返回全部候选。
+    #[cfg(unix)]
+    pub(in crate::workspace) fn find_sensitive_inodes(
+        &self,
+        targets: &[(u64, u64)],
+    ) -> HashSet<(u64, u64)> {
+        scan_sensitive_inodes(&self.data_roots, &self.electron_user_data_roots, targets)
+    }
+
+    /// 校验已获取元数据的普通文件是否通过 Unix 硬链接（`nlink > 1`）指向 Hub 数据目录或 Electron `userData` 敏感文件。
     pub fn is_sensitive_inode(&self, meta: &Metadata) -> bool {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            if self.data_roots.is_empty() || !meta.is_file() || meta.nlink() <= 1 {
+            if (self.data_roots.is_empty() && self.electron_user_data_roots.is_empty())
+                || !meta.is_file()
+                || meta.nlink() <= 1
+            {
                 return false;
             }
-            let target = (meta.dev(), meta.ino());
-            let mut seen_dirs = HashSet::new();
-            let mut budget = MAX_SENSITIVE_INODE_SCAN;
-            self.data_roots.iter().any(|root| {
-                matches_sensitive_inode_under(root, target, &mut seen_dirs, &mut budget)
-            })
+            !self
+                .find_sensitive_inodes(&[(meta.dev(), meta.ino())])
+                .is_empty()
         }
         #[cfg(not(unix))]
         {
@@ -146,12 +199,12 @@ impl PathPolicy {
         }
     }
 
-    /// 结合路径规则与底层 inode 身份校验目标文件是否属于受保护的 Hub 内部状态（同步拦截硬链接窃密）。
+    /// 结合路径规则与底层 inode 身份校验目标文件是否属于受保护的 Hub 内部状态或 Electron `userData`（同步拦截硬链接窃密）。
     pub fn is_sensitive_file(&self, target_path: &Path) -> bool {
         if self.is_sensitive(target_path) {
             return true;
         }
-        if self.data_roots.is_empty() {
+        if self.data_roots.is_empty() && self.electron_user_data_roots.is_empty() {
             return false;
         }
         let Ok(meta) = fs::symlink_metadata(target_path) else {
@@ -297,147 +350,6 @@ fn parse_confined_rel_segments(rel: &str) -> io::Result<Vec<OsString>> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效相对路径"));
     }
     Ok(segments)
-}
-
-#[cfg(unix)]
-fn matches_sensitive_inode_under(
-    data_root: &Path,
-    target: (u64, u64),
-    seen_dirs: &mut HashSet<(u64, u64)>,
-    budget: &mut usize,
-) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let root_meta = match fs::metadata(data_root) {
-        Ok(m) if m.is_dir() => m,
-        Ok(_) => return false,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    if !seen_dirs.insert((root_meta.dev(), root_meta.ino())) {
-        return false;
-    }
-    let mut stack = Vec::new();
-    let Ok(root_entries) = fs::read_dir(data_root) else {
-        return true;
-    };
-    for entry in root_entries {
-        let Ok(entry) = entry else { return true };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_file() {
-            if is_hub_internal_under(&path, data_root) && (meta.dev(), meta.ino()) == target {
-                return true;
-            }
-        } else if meta.is_dir() {
-            // `sessions` 目录单独处理以跳过用户工作区 `sessions/<sid>/workspace`；
-            // 其余子目录（含 `backups/`、`archive/` 与 `SENSITIVE_SUBDIRS`）统一入栈扫描，与 `is_hub_internal_under` 保持单一真源。
-            if entry.file_name().eq_ignore_ascii_case("sessions") {
-                if collect_sensitive_session_entries(&path, target, &mut stack) {
-                    return true;
-                }
-            } else {
-                stack.push(path);
-            }
-        }
-    }
-
-    stack.reverse();
-    while let Some(dir) = stack.pop() {
-        let Ok(dm) = fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if dm.file_type().is_symlink() || !dm.is_dir() || !seen_dirs.insert((dm.dev(), dm.ino())) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return true;
-        };
-        for entry in entries {
-            if *budget == 0 {
-                return true;
-            }
-            *budget -= 1;
-            let Ok(entry) = entry else { return true };
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && !meta.file_type().is_symlink()
-            {
-                if meta.is_file()
-                    && (meta.dev(), meta.ino()) == target
-                    && is_hub_internal_under(&path, data_root)
-                {
-                    return true;
-                } else if meta.is_dir() {
-                    stack.push(path);
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-fn collect_sensitive_session_entries(
-    sessions_dir: &Path,
-    target: (u64, u64),
-    stack: &mut Vec<PathBuf>,
-) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-
-    match fs::symlink_metadata(sessions_dir) {
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        Ok(_) => return false,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    }
-    let Ok(sess_entries) = fs::read_dir(sessions_dir) else {
-        return true;
-    };
-    for entry in sess_entries {
-        let Ok(entry) = entry else { return true };
-        let sess_path = entry.path();
-        let Ok(sm) = fs::symlink_metadata(&sess_path) else {
-            continue;
-        };
-        if sm.file_type().is_symlink() {
-            continue;
-        }
-        if sm.is_file() {
-            if (sm.dev(), sm.ino()) == target {
-                return true;
-            }
-            continue;
-        }
-        if !sm.is_dir() {
-            continue;
-        }
-        let Ok(children) = fs::read_dir(&sess_path) else {
-            return true;
-        };
-        for child in children {
-            let Ok(child) = child else { return true };
-            if is_workspace_segment(&child.file_name()) {
-                continue;
-            }
-            let child_path = child.path();
-            if let Ok(cm) = fs::symlink_metadata(&child_path)
-                && !cm.file_type().is_symlink()
-            {
-                if cm.is_file() && (cm.dev(), cm.ino()) == target {
-                    return true;
-                } else if cm.is_dir() {
-                    stack.push(child_path);
-                }
-            }
-        }
-    }
-    false
 }
 
 fn is_hub_internal_under(target_path: &Path, data_root: &Path) -> bool {

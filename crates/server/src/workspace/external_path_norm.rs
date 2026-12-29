@@ -3,21 +3,75 @@
 use std::fs::OpenOptions;
 use std::path::{Component, Path, PathBuf};
 
-/// 在 Unix 上为 `OpenOptions` 同时附加 `O_NOFOLLOW | O_NONBLOCK`，阻断软链跟随与 FIFO TOCTOU 永久阻塞。
-pub(in crate::workspace) fn apply_no_follow_nonblock(options: &mut OpenOptions) {
-    #[cfg(unix)]
+#[cfg(unix)]
+const fn unix_no_follow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        let flags: i32 = 0x0100 | 0x0004;
-        #[cfg(all(
+        0x0100 | 0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "csky"
+        )
+    ))]
+    {
+        0o400_000 | 0o4_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0o100_000 | 0o4_000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0o400_000 | 0o200
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0o400_000 | 0o40_000
+    }
+    // 注：rustc 内置 target_arch 不含 alpha/parisc；未知 Unix 目标直接编译报错，拒绝静默回退 0。
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(
             any(target_os = "linux", target_os = "android"),
             any(
                 target_arch = "x86",
@@ -25,47 +79,33 @@ pub(in crate::workspace) fn apply_no_follow_nonblock(options: &mut OpenOptions) 
                 target_arch = "riscv32",
                 target_arch = "riscv64",
                 target_arch = "loongarch64",
-                target_arch = "s390x"
-            )
-        ))]
-        let flags: i32 = 0o400_000 | 0o4_000;
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            any(
+                target_arch = "s390x",
+                target_arch = "csky",
                 target_arch = "arm",
                 target_arch = "aarch64",
                 target_arch = "powerpc",
-                target_arch = "powerpc64"
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "mips32r6",
+                target_arch = "mips64r6",
+                target_arch = "sparc",
+                target_arch = "sparc64"
             )
-        ))]
-        let flags: i32 = 0o100_000 | 0o4_000;
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                any(
-                    target_arch = "x86",
-                    target_arch = "x86_64",
-                    target_arch = "riscv32",
-                    target_arch = "riscv64",
-                    target_arch = "loongarch64",
-                    target_arch = "s390x",
-                    target_arch = "arm",
-                    target_arch = "aarch64",
-                    target_arch = "powerpc",
-                    target_arch = "powerpc64"
-                )
-            )
-        )))]
-        let flags: i32 = 0;
-        if flags != 0 {
-            options.custom_flags(flags);
-        }
+        )
+    )))]
+    {
+        compile_error!("未配置当前 Unix 平台的 O_NOFOLLOW | O_NONBLOCK 常量，拒绝静默回退 0")
+    }
+}
+
+/// 在 Unix 上为 `OpenOptions` 同时附加 `O_NOFOLLOW | O_NONBLOCK`，阻断软链跟随与 FIFO TOCTOU 永久阻塞。
+pub(in crate::workspace) fn apply_no_follow_nonblock(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_no_follow_nonblock_flags());
     }
     #[cfg(not(unix))]
     let _ = options;
@@ -99,9 +139,14 @@ pub fn strip_verbatim_prefix(raw: &str) -> String {
     raw.to_owned()
 }
 
-/// 判断请求路径是否为宿主机绝对路径（含 Windows `\\?\`/`\\.\` 前缀、盘符相对路径 `C:foo`）或 `~/` 主目录路径。
-pub fn is_absolute_path_str(s: &str) -> bool {
-    if s.starts_with('/') || s.starts_with('\\') || s.starts_with("~/") || s.starts_with("~\\") {
+pub(in crate::workspace) fn is_absolute_path_str_for_platform(s: &str, windows: bool) -> bool {
+    if s.starts_with('/') || s.starts_with("~/") {
+        return true;
+    }
+    if !windows {
+        return false;
+    }
+    if s.starts_with('\\') || s.starts_with("~\\") {
         return true;
     }
     let clean = strip_verbatim_prefix(s);
@@ -109,10 +154,21 @@ pub fn is_absolute_path_str(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// 判断请求路径是否为宿主机绝对路径（Windows 下额外识别 `\`、`~\`、`\\?\`/`\\.\` 与盘符）或 `~/` 主目录路径。
+pub fn is_absolute_path_str(s: &str) -> bool {
+    is_absolute_path_str_for_platform(s, cfg!(windows))
+}
+
 /// 将宿主机路径统一转换为 `/` 分隔并剥离 Windows 扩展长度/设备前缀。
 pub fn normalize_display_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     strip_verbatim_prefix(&raw)
+}
+
+/// 判定 Windows 路径段（剥离 NTFS ADS `:stream` 后）是否为仅由 `.` 与空格组成的穿越/异常段（如 `..`、`.. `、`.. .`、`. `、`...`）。
+pub(in crate::workspace) fn is_windows_parent_dir_segment(seg: &str) -> bool {
+    let base = seg.split(':').next().unwrap_or(seg);
+    !base.is_empty() && base != "." && base.bytes().all(|b| b == b'.' || b == b' ')
 }
 
 /// 词法归一化路径：剥离扩展长度/设备前缀并折叠 `.`、多余分隔符与 `..`（绝不触碰文件系统）；
@@ -282,20 +338,72 @@ pub(in crate::workspace) fn fold_path_case_and_nfd(input: &str) -> String {
     out
 }
 
+/// 折叠重复 `/` 与多余 `/./` 段，保留根 `/`、Windows UNC 前导 `//` 与盘符根 `C:/`。
+fn collapse_slashes(raw: &str) -> String {
+    let has_unc_prefix = raw.starts_with("//") && !raw.starts_with("///");
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    let rest = if has_unc_prefix {
+        collapsed.strip_prefix('/').unwrap_or(&collapsed)
+    } else {
+        collapsed.as_str()
+    };
+    let leading_slash = rest.starts_with('/');
+    let segs: Vec<&str> = rest
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let mut res = if has_unc_prefix {
+        "//".to_owned()
+    } else if leading_slash {
+        "/".to_owned()
+    } else {
+        String::new()
+    };
+    res.push_str(&segs.join("/"));
+    let rb = res.as_bytes();
+    if rb.len() == 2
+        && rb[0].is_ascii_alphabetic()
+        && rb[1] == b':'
+        && raw.as_bytes().get(2) == Some(&b'/')
+    {
+        res.push('/');
+    } else if res.is_empty() {
+        res.push(if leading_slash { '/' } else { '.' });
+    }
+    res
+}
+
+fn is_prefix_boundary(hay: &str, prefix: &str) -> bool {
+    if prefix == "/" || (prefix.len() == 3 && prefix.ends_with(":/")) {
+        hay.starts_with(prefix)
+    } else {
+        hay == prefix || hay.starts_with(&format!("{prefix}/"))
+    }
+}
+
 pub(in crate::workspace) fn path_starts_with_mode(
     path: &Path,
     prefix: &Path,
     case_and_nfd_insensitive: bool,
 ) -> bool {
-    let p = normalize_display_path(path);
-    let pre = normalize_display_path(prefix);
-    let pre = pre.trim_end_matches('/');
+    let p = collapse_slashes(&normalize_display_path(path));
+    let pre = collapse_slashes(&normalize_display_path(prefix));
     if case_and_nfd_insensitive {
-        let pl = fold_path_case_and_nfd(&p);
-        let prel = fold_path_case_and_nfd(pre);
-        pl == prel || pl.starts_with(&format!("{prel}/"))
+        is_prefix_boundary(&fold_path_case_and_nfd(&p), &fold_path_case_and_nfd(&pre))
     } else {
-        p == pre || p.starts_with(&format!("{pre}/"))
+        is_prefix_boundary(&p, &pre)
     }
 }
 
@@ -306,4 +414,56 @@ pub(in crate::workspace) fn path_starts_with_safe(path: &Path, prefix: &Path) ->
         prefix,
         cfg!(any(target_os = "macos", target_os = "windows")),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_starts_with_collapses_duplicate_slashes() {
+        assert!(path_starts_with_mode(
+            Path::new("/tmp/data//browser-output/abc/sub"),
+            Path::new("/tmp/data/browser-output/abc"),
+            false
+        ));
+        assert!(path_starts_with_mode(
+            Path::new("/tmp/data///sub"),
+            Path::new("/tmp/data//"),
+            true
+        ));
+        assert!(path_starts_with_mode(
+            Path::new("/a/b"),
+            Path::new("/"),
+            false
+        ));
+        assert!(path_starts_with_mode(
+            Path::new("/tmp/data/./browser-output/abc/sub"),
+            Path::new("/tmp/data//./browser-output/abc"),
+            false
+        ));
+        assert_eq!(collapse_slashes("//srv/share/./a/"), "//srv/share/a");
+        assert_eq!(collapse_slashes("C:///"), "C:/");
+        assert_eq!(collapse_slashes("C://./foo/"), "C:/foo");
+        assert!(path_starts_with_mode(
+            Path::new("C:/work/a"),
+            Path::new("C:/"),
+            true
+        ));
+        assert!(path_starts_with_mode(
+            Path::new("//srv/share/a"),
+            Path::new("//srv/share"),
+            true
+        ));
+        assert!(!path_starts_with_mode(
+            Path::new("/srv/share/a"),
+            Path::new("//srv/share"),
+            true
+        ));
+        assert!(is_windows_parent_dir_segment(".. ."));
+        assert!(is_windows_parent_dir_segment(". "));
+        assert!(is_windows_parent_dir_segment("..."));
+        assert!(!is_windows_parent_dir_segment("."));
+        assert!(!is_windows_parent_dir_segment("sub "));
+    }
 }

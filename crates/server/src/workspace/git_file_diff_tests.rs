@@ -556,3 +556,24 @@ async fn worktree_truncated_status_fallback_and_turn_commit_base_none_fallback_w
     assert!(fallback.diff.contains("+let v = 1;"));
     Ok(())
 }
+
+#[test]
+fn untracked_synthetic_diff_keeps_hunk_count_exact_when_truncated() {
+    let multi = (0..50)
+        .map(|i| format!("line-{i:02}-abcdefghij"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (diff, truncated) = super::format_untracked_synthetic_diff("big.txt", &multi, 180);
+    assert!(truncated && diff.len() <= 180);
+    let body_plus = diff.lines().filter(|l| l.starts_with('+')).count();
+    let header_plus = body_plus.saturating_sub(1);
+    assert!(
+        diff.contains(&format!("@@ -0,0 +1,{header_plus} @@\n")),
+        "hunk 行数必须与实际正文行数严格一致: {diff}"
+    );
+
+    let one_huge = "中".repeat(200);
+    let (single, single_trunc) = super::format_untracked_synthetic_diff("one.txt", &one_huge, 120);
+    assert!(single_trunc && single.len() <= 120);
+    assert!(single.contains("@@ -0,0 +1,1 @@\n"));
+}

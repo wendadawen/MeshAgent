@@ -41,19 +41,16 @@ fn forbidden_methods_and_browser_global_allowlist_enforce_strict_boundary() {
         assert!(is_globally_forbidden_method(method), "应禁止 {method}");
         assert!(!is_browser_global_allowed_method(method));
     }
-    for allowed_on_page in [
+    for m in [
         "Network.getCookies",
         "Fetch.enable",
         "IO.read",
-        "Page.setDownloadBehavior",
         "Browser.grantPermissions",
     ] {
-        assert!(
-            !is_globally_forbidden_method(allowed_on_page),
-            "页级应放行 {allowed_on_page}"
-        );
+        assert!(!is_globally_forbidden_method(m));
     }
-    for allowed_global in [
+    assert!(is_globally_forbidden_method("Page.setDownloadBehavior"));
+    for m in [
         "Browser.getVersion",
         "Browser.setDownloadBehavior",
         "Browser.grantPermissions",
@@ -63,12 +60,9 @@ fn forbidden_methods_and_browser_global_allowlist_enforce_strict_boundary() {
         "Target.getBrowserContexts",
         "Storage.getCookies",
     ] {
-        assert!(
-            is_browser_global_allowed_method(allowed_global),
-            "全局白名单应放行 {allowed_global}"
-        );
+        assert!(is_browser_global_allowed_method(m));
     }
-    for denied_global in [
+    for m in [
         "SystemInfo.getProcessInfo",
         "Tracing.start",
         "Browser.getBrowserCommandLine",
@@ -81,10 +75,7 @@ fn forbidden_methods_and_browser_global_allowlist_enforce_strict_boundary() {
         "Page.setDownloadBehavior",
         "Target.closeTarget",
     ] {
-        assert!(
-            !is_browser_global_allowed_method(denied_global),
-            "全局白名单应拒绝 {denied_global}"
-        );
+        assert!(!is_browser_global_allowed_method(m));
     }
 }
 
@@ -99,14 +90,8 @@ fn download_behavior_enforces_path_policy_and_defaults_missing_path_to_owner_dir
     sanitize_download_behavior(&dir, "sess-a", &mut def).expect("default ok");
     assert_eq!(def["params"]["behavior"], "default");
 
-    let mut explicit = json!({"id": 2, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName", "downloadPath": "/tmp/custom-downloads"}});
-    sanitize_download_behavior(&dir, "sess-a", &mut explicit).expect("explicit ok");
-    assert!(
-        explicit["params"]["downloadPath"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("/custom-downloads"))
-    );
     for bad_path in [
+        "/tmp/custom-downloads".to_owned(),
         dir.to_string_lossy().into_owned(),
         dir.join("secrets").to_string_lossy().into_owned(),
         dir.join("browser-profile").to_string_lossy().into_owned(),
@@ -129,6 +114,7 @@ fn download_behavior_enforces_path_policy_and_defaults_missing_path_to_owner_dir
         json!({"id": 5, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allow"}});
     sanitize_download_behavior(&dir, "sess-a", &mut allow_a).expect("allow a");
     sanitize_download_behavior(&dir, "sess-b", &mut allow_b).expect("allow b");
+    assert_eq!(allow_b["params"]["behavior"], "allowAndName");
     let path_a = allow_a["params"]["downloadPath"].as_str().expect("path a");
     let path_b = allow_b["params"]["downloadPath"].as_str().expect("path b");
     let root = crate::workspace::external_files::strip_verbatim_prefix(
@@ -479,11 +465,14 @@ async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
         _ => panic!("丢弃非空 sessionId 附着事件须补发 Target.detachFromTarget"),
     }
 
-    // 4) DOM.setFileInputFiles、Page.setDownloadBehavior 与 file:// 导航统一受 PathPolicy 约束。
-    let ok_file = dir.join("upload.txt");
+    // 4) DOM.setFileInputFiles、Page.setDownloadBehavior 与 file:// 导航统一受白名单与 PathPolicy 约束。
+    let ok_dir = crate::workspace::web_upload::owner_download_subdir(&dir, "sess-a").expect("out");
+    let ok_file = ok_dir.join("upload.txt");
+    let host_file = dir.join("upload-outside.txt");
     std::fs::create_dir_all(dir.join("secrets")).expect("mkdir secrets");
     let secret_file = dir.join("secrets/hub.token");
     std::fs::write(&ok_file, "ok").expect("write ok");
+    std::fs::write(&host_file, "outside").expect("write outside");
     std::fs::write(&secret_file, "sec").expect("write sec");
     for mut allowed in [
         json!({"id": 20, "method": "DOM.setFileInputFiles", "params": {"files": []}}),
@@ -504,6 +493,10 @@ async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
     for (mut denied, expected) in [
         (
             json!({"id": 22, "method": "DOM.setFileInputFiles", "params": {"files": [secret_file.to_string_lossy()]}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 26, "method": "DOM.setFileInputFiles", "params": {"files": [host_file.to_string_lossy()]}}),
             "browser_method_denied",
         ),
         (
@@ -561,6 +554,44 @@ async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
         ),
         UpstreamAction::Drop
     ));
+
+    // 6) Target.createBrowserContext 严格白名单（仅允许省略/null/空对象/布尔 disposeOnDetach）。
+    for (i, ok) in [
+        None,
+        Some(Value::Null),
+        Some(json!({})),
+        Some(json!({"disposeOnDetach": true})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut msg = json!({"id": 40 + i, "method": "Target.createBrowserContext"});
+        if let Some(p) = ok {
+            msg["params"] = p;
+        }
+        assert!(
+            inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut msg)
+                .await
+                .is_none()
+        );
+    }
+    for (i, bad) in [
+        json!({"proxyServer": "http://127.0.0.1:9222"}),
+        json!({"proxyBypassList": "*"}),
+        json!({"originsWithUniversalNetworkAccess": ["*"]}),
+        json!({"disposeOnDetach": "yes"}),
+        json!({"unknownField": true}),
+        json!([]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut msg = json!({"id": 50 + i, "method": "Target.createBrowserContext", "params": bad});
+        let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut msg)
+            .await
+            .expect("必须被拒");
+        assert_eq!(err["error"]["data"]["reason"], "invalid_cdp_message");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

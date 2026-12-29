@@ -2,11 +2,16 @@
 //! 严格校验会话归属与参数边界、携带 Bearer 令牌调用本机 Electron CDP 隔离代理 `/mesh/snapshot`，
 //! 桌面端离线或代理不可达时优雅降级返回 `available: false`。
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use mesh_protocol::RemoteBrowserSnapshot;
+use tokio::sync::{Semaphore, watch};
 
+use crate::util::lock_unpoisoned;
 use crate::workspace::traits::WorkspaceError;
 use crate::workspace::web::WebPreviewManager;
 use crate::workspace::web_http::cdp_http_request;
@@ -19,9 +24,73 @@ const DEFAULT_QUALITY: u8 = 65;
 const MIN_QUALITY: u8 = 30;
 const MAX_QUALITY: u8 = 85;
 
-const REMOTE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+// Electron 侧截屏单步超时 3s（回退路径合计约 3.5s+），服务端放宽至 6s 避免过早截断，
+// 同时单次瞬态超时仅降级本次快照，绝不注销桌面端浏览器连接。
+const REMOTE_SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(6000);
+const MAX_CONCURRENT_SNAPSHOTS: usize = 2;
 const MAX_IMAGE_BASE64_BYTES: usize = 512 * 1024;
 const MAX_QUERY_ID_LEN: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SnapshotKey {
+    owner: String,
+    tab_id: Option<String>,
+    max_width: u32,
+    quality: u8,
+}
+
+#[derive(Debug, Clone)]
+enum SnapshotOutcome {
+    Ok(RemoteBrowserSnapshot),
+    Unavailable,
+    Io(String),
+}
+
+type SnapshotSlot = (u64, watch::Receiver<Option<SnapshotOutcome>>);
+
+/// 远程网页快照并发防重状态：同一时刻相同参数的请求合并为单次上游抓取，
+/// 并通过信号量限制不同标签并发抓取上限，避免压垮桌面端 Chromium。
+pub(super) struct RemoteSnapshotState {
+    inflight: StdMutex<HashMap<SnapshotKey, SnapshotSlot>>,
+    next_id: AtomicU64,
+    permits: Arc<Semaphore>,
+}
+
+impl Default for RemoteSnapshotState {
+    fn default() -> Self {
+        Self {
+            inflight: StdMutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOTS)),
+        }
+    }
+}
+
+struct InflightGuard<'a> {
+    state: &'a RemoteSnapshotState,
+    key: SnapshotKey,
+    id: u64,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = lock_unpoisoned(&self.state.inflight);
+        if map
+            .get(&self.key)
+            .is_some_and(|(cur_id, _)| *cur_id == self.id)
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn outcome_to_result(outcome: SnapshotOutcome) -> Result<RemoteBrowserSnapshot, WorkspaceError> {
+    match outcome {
+        SnapshotOutcome::Ok(snap) => Ok(snap),
+        SnapshotOutcome::Unavailable => Ok(unavailable_snapshot()),
+        SnapshotOutcome::Io(msg) => Err(WorkspaceError::Io(msg)),
+    }
+}
 
 fn now_millis_i64() -> i64 {
     Utc::now().timestamp_millis()
@@ -96,218 +165,137 @@ pub(super) async fn fetch_remote_snapshot(
     let Ok((port, token)) = manager.desktop_browser_upstream() else {
         return Ok(unavailable_snapshot());
     };
+    fetch_with_dedup(
+        manager.remote_snapshot_state(),
+        port,
+        token,
+        SnapshotKey {
+            owner: owner.to_owned(),
+            tab_id: tab.map(str::to_owned),
+            max_width: clamped_width,
+            quality: clamped_quality,
+        },
+        REMOTE_SNAPSHOT_TIMEOUT,
+    )
+    .await
+}
+
+async fn fetch_with_dedup(
+    state: &RemoteSnapshotState,
+    port: u16,
+    token: Option<String>,
+    key: SnapshotKey,
+    timeout: Duration,
+) -> Result<RemoteBrowserSnapshot, WorkspaceError> {
+    for _ in 0..2 {
+        let role = {
+            let mut map = lock_unpoisoned(&state.inflight);
+            if let Some((_, rx)) = map.get(&key) {
+                Err(rx.clone())
+            } else {
+                let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), (id, rx));
+                Ok((id, tx))
+            }
+        };
+        match role {
+            Err(mut rx) => {
+                match tokio::time::timeout(timeout, rx.wait_for(Option::is_some)).await {
+                    Ok(Ok(guard)) => {
+                        if let Some(outcome) = guard.clone() {
+                            return outcome_to_result(outcome);
+                        }
+                        return Ok(unavailable_snapshot());
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(_) => return Ok(unavailable_snapshot()),
+                }
+            }
+            Ok((id, tx)) => {
+                let guard = InflightGuard {
+                    state,
+                    key: key.clone(),
+                    id,
+                };
+                let outcome =
+                    run_single_snapshot_fetch(state, port, token.as_deref(), &key, timeout).await;
+                let _ = tx.send(Some(outcome.clone()));
+                drop(guard);
+                return outcome_to_result(outcome);
+            }
+        }
+    }
+    Ok(unavailable_snapshot())
+}
+
+async fn run_single_snapshot_fetch(
+    state: &RemoteSnapshotState,
+    port: u16,
+    token: Option<&str>,
+    key: &SnapshotKey,
+    timeout: Duration,
+) -> SnapshotOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout_at(deadline, Arc::clone(&state.permits).acquire_owned()).await
+    else {
+        return SnapshotOutcome::Unavailable;
+    };
+    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remain.is_zero() {
+        return SnapshotOutcome::Unavailable;
+    }
 
     let mut path = format!(
-        "/mesh/snapshot?owner={}&maxWidth={clamped_width}&quality={clamped_quality}",
-        percent_encode_query(owner)
+        "/mesh/snapshot?owner={}&maxWidth={}&quality={}",
+        percent_encode_query(&key.owner),
+        key.max_width,
+        key.quality
     );
-    if let Some(tid) = tab {
+    if let Some(tid) = key.tab_id.as_deref() {
         path.push_str("&tabId=");
         path.push_str(&percent_encode_query(tid));
     }
 
-    let (status, body) = match cdp_http_request(
-        "GET",
-        port,
-        token.as_deref(),
-        &path,
-        REMOTE_SNAPSHOT_TIMEOUT,
-    )
-    .await
-    {
+    let (status, body) = match cdp_http_request("GET", port, token, &path, remain).await {
         Ok(resp) => resp,
         Err(WorkspaceError::Io(err)) => {
             tracing::debug!(
-                owner_id = owner,
-                "拉取桌面端远程网页快照失败，降级为离线: {err}"
+                owner_id = %key.owner,
+                "拉取桌面端远程网页快照失败，降级本次快照（保留桌面端注册）: {err}"
             );
-            return Ok(unavailable_snapshot());
+            return SnapshotOutcome::Unavailable;
         }
-        Err(err) => return Err(err),
+        Err(err) => return SnapshotOutcome::Io(err.to_string()),
     };
 
     if status != 200 {
         tracing::debug!(
-            owner_id = owner,
+            owner_id = %key.owner,
             status,
-            "桌面端远程网页快照接口返回非 200，降级为离线"
+            "桌面端远程网页快照接口返回非 200，降级本次快照"
         );
-        return Ok(unavailable_snapshot());
+        return SnapshotOutcome::Unavailable;
     }
 
-    let snapshot: RemoteBrowserSnapshot = serde_json::from_slice(&body)
-        .map_err(|err| WorkspaceError::Io(format!("解析远程网页快照失败: {err}")))?;
+    let snapshot: RemoteBrowserSnapshot = match serde_json::from_slice(&body) {
+        Ok(snap) => snap,
+        Err(err) => return SnapshotOutcome::Io(format!("解析远程网页快照失败: {err}")),
+    };
 
     if snapshot.image_base64.len() > MAX_IMAGE_BASE64_BYTES {
-        return Err(WorkspaceError::Io(format!(
+        return SnapshotOutcome::Io(format!(
             "远程网页快照体积超过 {MAX_IMAGE_BASE64_BYTES} 字节上限"
-        )));
-    }
-    if !snapshot.image_base64.is_empty() && !is_allowed_image_mime(&snapshot.mime_type) {
-        return Err(WorkspaceError::Io(
-            "远程网页快照返回不受支持的图片类型".into(),
         ));
     }
+    if !snapshot.image_base64.is_empty() && !is_allowed_image_mime(&snapshot.mime_type) {
+        return SnapshotOutcome::Io("远程网页快照返回不受支持的图片类型".into());
+    }
 
-    Ok(snapshot)
+    SnapshotOutcome::Ok(snapshot)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use mesh_protocol::RemoteBrowserTab;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use uuid::Uuid;
-
-    use super::*;
-
-    fn test_manager() -> WebPreviewManager {
-        WebPreviewManager::new(PathBuf::from("/tmp/meshagent-web-remote-test"))
-    }
-
-    #[tokio::test]
-    async fn returns_unavailable_when_desktop_not_connected() {
-        let mgr = test_manager();
-        let snap = fetch_remote_snapshot(&mgr, "sess-1", None, None, None)
-            .await
-            .expect("未连接不应报错");
-        assert!(!snap.available);
-        assert!(snap.tabs.is_empty());
-        assert!(snap.active_tab_id.is_none());
-        assert!(snap.image_base64.is_empty());
-    }
-
-    #[tokio::test]
-    async fn forwards_auth_query_clamps_and_parses_snapshot() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let expected_token = "secret-token-256";
-        let mgr = test_manager();
-        mgr.register_desktop_browser(Uuid::new_v4(), port, Some(expected_token.into()))
-            .expect("register");
-
-        let payload = RemoteBrowserSnapshot {
-            available: true,
-            tabs: vec![RemoteBrowserTab {
-                id: "tab-2".into(),
-                title: "控制台".into(),
-                url: "https://example.com/app".into(),
-                active: true,
-            }],
-            active_tab_id: Some("tab-2".into()),
-            title: "控制台".into(),
-            url: "https://example.com/app".into(),
-            mime_type: "image/jpeg".into(),
-            image_base64: "AQID".into(),
-            width: 800,
-            height: 600,
-            captured_at: 1_700_000_000_000,
-        };
-        let body = serde_json::to_vec(&payload).expect("serialize");
-        let body_clone = body.clone();
-
-        let serve = async move {
-            let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut req_buf = vec![0u8; 2048];
-            let n = sock.read(&mut req_buf).await.expect("read");
-            let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body_clone.len()
-            );
-            sock.write_all(head.as_bytes()).await.expect("write head");
-            sock.write_all(&body_clone).await.expect("write body");
-            req
-        };
-
-        // 传入越界 max_width=4096 和 quality=10，校验自动钳制到 1280 与 30。
-        let (res, raw_req) = tokio::join!(
-            fetch_remote_snapshot(&mgr, "owner_1", Some("tab-2"), Some(4096), Some(10)),
-            serve
-        );
-        let snap = res.expect("snapshot");
-        assert!(raw_req.starts_with(
-            "GET /mesh/snapshot?owner=owner_1&maxWidth=1280&quality=30&tabId=tab-2 HTTP/1.1\r\n"
-        ));
-        assert!(raw_req.contains(&format!("Authorization: Bearer {expected_token}\r\n")));
-        assert_eq!(snap, payload);
-    }
-
-    #[tokio::test]
-    async fn rejects_oversized_base64_and_invalid_mime() {
-        for (mime, b64) in [
-            ("image/jpeg", "A".repeat(MAX_IMAGE_BASE64_BYTES + 1)),
-            ("image/svg+xml", "PHN2Zz48L3N2Zz4=".into()),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let port = listener.local_addr().expect("addr").port();
-            let mgr = test_manager();
-            mgr.register_desktop_browser(Uuid::new_v4(), port, None)
-                .expect("register");
-
-            let body = serde_json::to_vec(&RemoteBrowserSnapshot {
-                available: true,
-                tabs: vec![],
-                active_tab_id: None,
-                title: String::new(),
-                url: String::new(),
-                mime_type: mime.into(),
-                image_base64: b64,
-                width: 100,
-                height: 100,
-                captured_at: 1,
-            })
-            .expect("serialize");
-
-            let serve = async move {
-                let (mut sock, _) = listener.accept().await.expect("accept");
-                let _ = sock.read(&mut [0u8; 1024]).await;
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                sock.write_all(head.as_bytes()).await.expect("write head");
-                sock.write_all(&body).await.expect("write body");
-            };
-
-            let (res, ()) =
-                tokio::join!(fetch_remote_snapshot(&mgr, "s1", None, None, None), serve);
-            assert!(res.is_err(), "应拦截非法或超限快照: mime={mime}");
-        }
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_owner_and_tab_id_params() {
-        let mgr = test_manager();
-        for bad_owner in ["", "bad\r\nX-Inject: 1", "../etc", "a b", &"x".repeat(129)] {
-            let err = fetch_remote_snapshot(&mgr, bad_owner, None, None, None)
-                .await
-                .expect_err("非法 owner 必须报错");
-            assert!(matches!(err, WorkspaceError::InvalidPath(_)));
-        }
-        for bad_tab in ["", "tab\r\n", "tab&owner=other", "../x", &"t".repeat(129)] {
-            let err = fetch_remote_snapshot(&mgr, "sess-1", Some(bad_tab), None, None)
-                .await
-                .expect_err("非法 tab_id 必须报错");
-            assert!(matches!(err, WorkspaceError::InvalidPath(_)));
-        }
-    }
-
-    #[tokio::test]
-    async fn degrades_gracefully_when_upstream_port_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-        let mgr = test_manager();
-        mgr.register_desktop_browser(Uuid::new_v4(), port, None)
-            .expect("register");
-
-        let snap = fetch_remote_snapshot(&mgr, "sess-1", None, None, None)
-            .await
-            .expect("上游不可达应优雅降级而非报错");
-        assert!(!snap.available);
-        assert!(snap.tabs.is_empty());
-    }
-}
+#[path = "web_remote_tests.rs"]
+mod tests;

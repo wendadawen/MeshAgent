@@ -174,7 +174,11 @@ pub(super) fn parse_porcelain_z<'a>(
             let y = bytes[1] as char;
             let raw_path = &rec[3..];
             let orig_path = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-                records.next()
+                // 与 git.rs::decode_nul_records 统一：残缺或空源路径的 R/C 记录直接丢弃，严禁 fail-open。
+                let Some(orig) = records.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                Some(orig)
             } else {
                 None
             };
@@ -559,5 +563,14 @@ mod tests {
         assert!(filtered.contains("+++ b/secrets/hub.key"));
         assert!(!filtered.contains("hub_secret"));
         assert!(!filtered.contains("invalid"));
+    }
+
+    #[test]
+    fn parse_porcelain_z_drops_truncated_or_empty_rename_and_copy_pairs() {
+        let data = Path::new("/tmp/mesh-porcelain-trunc");
+        let paths = RepoPaths::new(data, data);
+        let input = "R  new1.txt\0\0C  copy1.txt\0\0R  new2.txt\0secrets/hub.key\0R  ok_new.txt\0ok_old.txt\0R  trunc.txt";
+        let kept: Vec<_> = parse_porcelain_z(input, &paths).map(|e| e.path).collect();
+        assert_eq!(kept, vec!["ok_new.txt"]);
     }
 }

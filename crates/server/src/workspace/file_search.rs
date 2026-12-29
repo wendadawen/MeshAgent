@@ -48,12 +48,12 @@ fn build_lower_aligned(raw: &str) -> (String, Vec<(char, char)>) {
 
 /// 计算查询串对相对路径的模糊匹配得分（越大越靠前；`None` 表示未命中）。
 /// 支持完整子串加权与跨段子序列匹配（如 `gittab` 命中 `GitTab.tsx`）。
-pub(super) fn fuzzy_score(rel_path: &str, needle_lower: &str) -> Option<i32> {
-    if needle_lower.is_empty() {
-        return None;
-    }
-    let needle_chars: Vec<char> = needle_lower.chars().collect();
-    if needle_chars.is_empty() {
+fn fuzzy_score_with_chars(
+    rel_path: &str,
+    needle_lower: &str,
+    needle_chars: &[char],
+) -> Option<i32> {
+    if needle_lower.is_empty() || needle_chars.is_empty() {
         return None;
     }
     let base_raw = rel_path.rsplit('/').next().unwrap_or(rel_path);
@@ -83,10 +83,16 @@ pub(super) fn fuzzy_score(rel_path: &str, needle_lower: &str) -> Option<i32> {
             4_500 + if boundary { 300 } else { 0 } - (char_pos as i32) * 2 - length_penalty,
         );
     }
-    if let Some(score) = subsequence_score(&base_pairs, &needle_chars) {
+    if let Some(score) = subsequence_score(&base_pairs, needle_chars) {
         return Some(2_500 + score - length_penalty);
     }
-    subsequence_score(&path_pairs, &needle_chars).map(|score| 1_000 + score - length_penalty)
+    subsequence_score(&path_pairs, needle_chars).map(|score| 1_000 + score - length_penalty)
+}
+
+#[cfg(test)]
+pub(super) fn fuzzy_score(rel_path: &str, needle_lower: &str) -> Option<i32> {
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    fuzzy_score_with_chars(rel_path, needle_lower, &needle_chars)
 }
 
 fn is_word_boundary(pairs: &[(char, char)], char_idx: usize) -> bool {
@@ -383,9 +389,10 @@ fn rank_and_search(
 ) -> Vec<FileSearchMatch> {
     // 先在纯内存中对全量候选路径打分排序，再截断并执行磁盘 canonicalize/metadata/正文扫描，
     // 消除超过 6000 文件的大仓库按字母序截断导致 src/、tests/、views/ 丢失的问题。
+    let needle_chars: Vec<char> = needle.chars().collect();
     let mut ranked: Vec<(Option<i32>, String)> = files
         .into_iter()
-        .map(|rel| (fuzzy_score(&rel, needle), rel))
+        .map(|rel| (fuzzy_score_with_chars(&rel, needle, &needle_chars), rel))
         .collect();
     ranked.sort_by(|a, b| match (a.0, b.0) {
         (Some(sa), Some(sb)) => sb.cmp(&sa).then_with(|| a.1.cmp(&b.1)),

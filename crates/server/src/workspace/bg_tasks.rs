@@ -34,6 +34,9 @@ use self::task::{
     prune_finished_locked, spawn_log_pump, take_and_cancel_session, wait_cancelled,
 };
 
+/// 停机时等待在途后台任务驱动收尾的上限（须显著低于外层 16s 停机总预算）。
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 后台任务完成或定时器触发后发往会话层的唤醒负载。
 #[derive(Debug, Clone)]
 pub struct BgWakeNotice {
@@ -79,15 +82,6 @@ impl BackgroundTaskManager {
             on_wake: Arc::new(StdMutex::new(None)),
             stopping: watch::channel(false).0,
         })
-    }
-
-    /// 取消归档会话时解除后台任务封禁。
-    pub fn reopen_session(&self, session_id: &str) {
-        lock_unpoisoned(&self.closed_sessions).remove(session_id);
-    }
-
-    pub(crate) fn is_session_closed(&self, session_id: &str) -> bool {
-        lock_unpoisoned(&self.closed_sessions).contains(session_id)
     }
 
     /// 启动恢复：仅恢复有效未归档会话的持久化命令与定时器，并清理失效快照。
@@ -275,21 +269,30 @@ impl BackgroundTaskManager {
         }
 
         let stopping = self.stopping.subscribe();
+        let boot_deadline = clock::boot_deadline_for(delay).await;
         let (task, cancel_rx) =
             ManagedTask::new(BgTaskKind::Timer, name, text, None, None, Some(delay));
         let (info, wake_gate) = self
             .persist_and_insert_with_slot(session_id, Arc::clone(&task), None)
             .await?;
         self.emit_changed(session_id);
-        self.spawn_timer_driver(session_id.to_owned(), task, wake_gate, cancel_rx, stopping);
+        self.spawn_timer_driver(
+            session_id.to_owned(),
+            task,
+            boot_deadline,
+            wake_gate,
+            cancel_rx,
+            stopping,
+        );
         Ok(info)
     }
 
-    /// 定时器驱动：进程内新建任务使用单调截止点，重启恢复任务回退墙钟 `fire_at`，到点、取消、停机三者互斥收尾。
+    /// 定时器驱动：进程内新建任务优先使用含休眠单调截止点 `boot_deadline`，重启恢复任务回退墙钟 `fire_at`。
     fn spawn_timer_driver(
         self: &Arc<Self>,
         sid: String,
         task_run: Arc<ManagedTask>,
+        boot_deadline: Option<u64>,
         wake_gate: Arc<Mutex<()>>,
         mut cancel_rx: watch::Receiver<bool>,
         mut stopping: watch::Receiver<bool>,
@@ -301,7 +304,7 @@ impl BackgroundTaskManager {
                 biased;
                 _ = wait_cancelled(&mut cancel_rx) => TimerOutcome::Cancelled,
                 _ = wait_cancelled(&mut stopping) => TimerOutcome::Shutdown,
-                _ = clock::wait_timer(mono_deadline, fire_at) => TimerOutcome::Fired,
+                _ = clock::wait_timer(boot_deadline, mono_deadline, fire_at) => TimerOutcome::Fired,
             };
             let ctx = TaskCtx {
                 session_id: &sid,
@@ -414,114 +417,6 @@ impl BackgroundTaskManager {
         self.wake_gates.prune(session_id);
     }
 
-    async fn remove_session_snapshot(&self, session_id: &str) {
-        if let Err(err) = self
-            .store
-            .write_or_remove(session_id.to_owned(), None)
-            .await
-        {
-            tracing::warn!(session_id, error = %err, "归档清理后台任务快照失败");
-        }
-    }
-
-    fn ensure_accepting(&self, session_id: &str) -> Result<(), WorkspaceError> {
-        if *self.stopping.borrow() {
-            return Err(WorkspaceError::Io("Hub 正在停机，无法启动后台任务".into()));
-        }
-        if self.is_session_closed(session_id) {
-            return Err(WorkspaceError::Io("会话已归档，无法启动后台任务".into()));
-        }
-        Ok(())
-    }
-
-    async fn reserve_spawn_slot(&self, session_id: &str) -> Result<SpawnSlotGuard, WorkspaceError> {
-        let guard = self.tasks.lock().await;
-        self.ensure_accepting(session_id)?;
-        check_capacity_locked(&guard, session_id, self.reserved_spawns.count(session_id))?;
-        Ok(self.reserved_spawns.reserve(session_id))
-    }
-
-    async fn persist_and_insert_with_slot(
-        &self,
-        session_id: &str,
-        task: Arc<ManagedTask>,
-        slot: Option<SpawnSlotGuard>,
-    ) -> Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError> {
-        let io_lock = self.io_locks.get_or_create(session_id);
-        let io_guard = io_lock.lock_owned().await;
-
-        let (prospective, rollback_snap) = {
-            self.ensure_accepting(session_id)?;
-            let guard = self.tasks.lock().await;
-            let other_reserved = self
-                .reserved_spawns
-                .count(session_id)
-                .saturating_sub(usize::from(slot.is_some()));
-            check_capacity_locked(&guard, session_id, other_reserved)?;
-            let mut prev: Vec<PersistedTask> = guard
-                .get(session_id)
-                .map(|b| b.items.iter().map(|t| t.to_persisted()).collect())
-                .unwrap_or_default();
-            let mut tasks = prev.clone();
-            tasks.push(task.to_persisted());
-            compact_timer_wakes_if_oversized(&mut tasks);
-            let prev_snap = (!prev.is_empty()).then(|| {
-                compact_timer_wakes_if_oversized(&mut prev);
-                SessionSnapshot {
-                    version: SNAPSHOT_VERSION,
-                    session_id: session_id.to_owned(),
-                    tasks: prev,
-                }
-            });
-            (
-                SessionSnapshot {
-                    version: SNAPSHOT_VERSION,
-                    session_id: session_id.to_owned(),
-                    tasks,
-                },
-                prev_snap,
-            )
-        };
-
-        // V50-708/V50-122: 将 write_or_remove 与取消回滚/内存入表绑定在同一独立任务且全程持有 io_guard，
-        // 确保 spawn_blocking 写盘完成前绝不释放 io_guard，彻底消除与回滚覆写之间的竞态窗口。
-        let store = self.store.clone();
-        let tasks_map = Arc::clone(&self.tasks);
-        let new_wake_gate = self.wake_gates.get_or_create(session_id);
-        let sid = session_id.to_owned();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _io_guard = io_guard;
-            if let Err(err) = store.write_or_remove(sid.clone(), Some(prospective)).await {
-                let _ = tx.send(Err(WorkspaceError::Io(format!(
-                    "持久化后台任务失败: {err}"
-                ))));
-                return;
-            }
-            if tx.is_closed() {
-                if let Err(err) = store.write_or_remove(sid.clone(), rollback_snap).await {
-                    tracing::warn!(session_id = %sid, error = %err, "取消回滚清理后台任务快照失败");
-                }
-                return;
-            }
-            let mut guard = tasks_map.lock().await;
-            task.arm_keep_awake();
-            let info = task.snapshot();
-            let bucket = guard
-                .entry(sid)
-                .or_insert_with(|| SessionTasks::new(new_wake_gate));
-            bucket.items.push(task);
-            if let Some(s) = slot {
-                s.release();
-            }
-            let gate = Arc::clone(&bucket.wake_gate);
-            drop(guard);
-            let _ = tx.send(Ok((info, gate)));
-        });
-        rx.await
-            .map_err(|_| WorkspaceError::Io("持久化后台任务协程异常中断".into()))?
-    }
-
     #[cfg(test)]
     async fn ensure_capacity(&self, session_id: &str) -> Result<(), WorkspaceError> {
         let guard = self.tasks.lock().await;
@@ -558,10 +453,18 @@ impl BackgroundTaskManager {
         self.store.close_writes();
     }
 
-    /// 先停止任务驱动，再等待已交给阻塞线程的快照写入真正结束。
+    /// 先停止任务驱动（有界超时防单任务阻塞整个停机预算），再等待已交给阻塞线程的快照写入真正结束。
     pub async fn shutdown(&self) {
         self.begin_shutdown();
-        self.stopping.closed().await;
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.stopping.closed())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "等待后台任务驱动停机收尾超时"
+            );
+        }
         let store = self.store.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || store.close_writes()).await {
             tracing::warn!(%err, "后台任务快照停机等待失败");
@@ -584,6 +487,9 @@ mod recovery_tests;
 #[cfg(test)]
 #[path = "bg_tasks/retention_tests.rs"]
 mod retention_tests;
+#[cfg(test)]
+#[path = "bg_tasks/rollback_tests.rs"]
+mod rollback_tests;
 #[cfg(test)]
 #[path = "bg_tasks_tests.rs"]
 mod tests;

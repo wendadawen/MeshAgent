@@ -7,7 +7,6 @@ use serde_json::Value;
 
 use super::io_util::cdp_error_response;
 use crate::workspace::web::WebPreviewManager;
-use crate::workspace::web_http::parse_cdp_navigate_url;
 use crate::workspace::web_upload::validate_absolute_file_input_paths;
 
 #[path = "web_proxy_policy.rs"]
@@ -25,9 +24,11 @@ use policy::{
     is_globally_forbidden_method, is_page_allowed_method, is_reserved_client_id,
     is_target_scoped_method, json_str, maybe_defer_create_event, sanitize_download_behavior,
 };
+pub use redirect::CdpGuardSession;
+pub(super) use redirect::PendingReservations;
 #[cfg(test)]
 use redirect::extract_refresh_url;
-use redirect::validate_fetch_response_headers;
+use redirect::{is_valid_client_cdp_id, rewrite_checked_url, validate_fetch_response_headers};
 
 type DenyErr = (&'static str, Cow<'static, str>);
 const BAD_MSG: &str = "invalid_cdp_message";
@@ -44,6 +45,30 @@ fn map_fail(reason: &'static str, res: Result<(), &'static str>) -> Result<(), D
     res.map_err(|m| (reason, Cow::Borrowed(m)))
 }
 
+pub(super) async fn inspect_client_cdp_command_with_res(
+    web: &WebPreviewManager,
+    owner_id: &str,
+    method: &str,
+    val: &mut Value,
+    page_target_id: &str,
+    guard: &mut ProxyGuardState,
+    reservations: &mut PendingReservations,
+) -> Option<Value> {
+    check_client_cdp_command(
+        web,
+        owner_id,
+        method,
+        val,
+        page_target_id,
+        guard,
+        reservations,
+    )
+    .await
+    .err()
+    .map(|(reason, msg)| cdp_error_response(val.get("id"), val.get("sessionId"), &msg, reason))
+}
+
+#[cfg(test)]
 pub(super) async fn inspect_client_cdp_command(
     web: &WebPreviewManager,
     owner_id: &str,
@@ -52,10 +77,17 @@ pub(super) async fn inspect_client_cdp_command(
     page_target_id: &str,
     guard: &mut ProxyGuardState,
 ) -> Option<Value> {
-    check_client_cdp_command(web, owner_id, method, val, page_target_id, guard)
-        .await
-        .err()
-        .map(|(reason, msg)| cdp_error_response(val.get("id"), val.get("sessionId"), &msg, reason))
+    let mut dummy = PendingReservations::default();
+    inspect_client_cdp_command_with_res(
+        web,
+        owner_id,
+        method,
+        val,
+        page_target_id,
+        guard,
+        &mut dummy,
+    )
+    .await
 }
 
 async fn check_client_cdp_command(
@@ -65,10 +97,11 @@ async fn check_client_cdp_command(
     val: &mut Value,
     page_target_id: &str,
     guard: &mut ProxyGuardState,
+    reservations: &mut PendingReservations,
 ) -> Result<(), DenyErr> {
-    // 0. 拒绝客户端保留负值 id 或与在途追踪请求冲突的重复 id。
-    if is_reserved_client_id(val) {
-        return fail(BAD_MSG, "安全限制：CDP 请求 id 禁止使用保留负值区间");
+    // 0. 强制请求 id 为 0..=(2^53 - 1) 的 IEEE-754 安全整数，拒绝保留负值、小数、字符串与重复在途 id。
+    if !is_valid_client_cdp_id(val) || is_reserved_client_id(val) {
+        return fail(BAD_MSG, "安全限制：CDP 请求 id 必须为 0..=2^53-1 的整数");
     }
     if let Some(id_key) = cdp_id_key(val)
         && guard.has_pending_request_id(&id_key)
@@ -133,7 +166,7 @@ async fn check_client_cdp_command(
                 params.insert("waitForDebuggerOnStart".to_owned(), Value::Bool(false));
             }
         }
-        "Browser.setDownloadBehavior" | "Page.setDownloadBehavior" => {
+        "Browser.setDownloadBehavior" => {
             let dir = web.data_dir().to_path_buf();
             let owner = owner_id.to_owned();
             let mut cloned = val.clone();
@@ -149,8 +182,14 @@ async fn check_client_cdp_command(
                 extract_file_input_paths(val).map_err(|m| (BAD_MSG, Cow::Borrowed(m)))?;
             if !raw_files.is_empty() {
                 let (dir, owner) = (web.data_dir().to_path_buf(), owner_id.to_owned());
+                let workspace_dir = web.session_workspace_dir(owner_id);
                 let safe_files = tokio::task::spawn_blocking(move || {
-                    validate_absolute_file_input_paths(&dir, &owner, &raw_files)
+                    validate_absolute_file_input_paths(
+                        &dir,
+                        &owner,
+                        workspace_dir.as_deref(),
+                        &raw_files,
+                    )
                 })
                 .await
                 .map_err(|_| (DENY_METHOD, Cow::Borrowed("安全限制：校验上传文件路径失败")))?
@@ -189,13 +228,36 @@ async fn check_client_cdp_command(
             let Some(req_id) = cdp_id_key(val) else {
                 return fail(BAD_MSG, "安全限制：createBrowserContext 缺少请求 id");
             };
+            match val.get("params") {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(map)) => {
+                    for (k, v) in map {
+                        if k != "disposeOnDetach" || !v.is_boolean() {
+                            return fail(
+                                BAD_MSG,
+                                "安全限制：createBrowserContext 仅允许可选布尔字段 disposeOnDetach",
+                            );
+                        }
+                    }
+                }
+                Some(_) => {
+                    return fail(
+                        BAD_MSG,
+                        "安全限制：createBrowserContext 的 params 必须为对象或 null",
+                    );
+                }
+            }
             if guard.pending_create_context_ids.len() >= MAX_PENDING_CREATE_IDS {
                 return fail("cdp_pending_create_limit", "并发创建上下文请求过多");
             }
-            if !web.can_create_browser_context(guard.pending_create_context_ids.len()) {
+            let Some(generation) = web.try_reserve_browser_context(owner_id) else {
                 return fail("cdp_context_limit", "隔离浏览器上下文数量达到上限");
+            };
+            if !guard.pending_create_context_ids.insert(req_id.clone()) {
+                web.release_pending_browser_context(generation);
+                return fail(BAD_MSG, "安全限制：重复的 createBrowserContext 请求 id");
             }
-            guard.pending_create_context_ids.insert(req_id);
+            reservations.record_context(req_id, generation);
         }
         "Target.disposeBrowserContext" => {
             let Some(req_id) = cdp_id_key(val) else {
@@ -223,8 +285,15 @@ async fn check_client_cdp_command(
             if guard.pending_create_ids.len() >= MAX_PENDING_CREATE_IDS {
                 return fail("cdp_pending_create_limit", "并发创建标签页请求过多");
             }
-            web.reserve_ai_tab_quota(owner_id).await;
-            guard.pending_create_ids.insert(req_id);
+            let generation = match web.reserve_ai_tab_quota(owner_id).await {
+                Ok(g) => g,
+                Err(msg) => return fail("cdp_tab_limit", msg),
+            };
+            if !guard.pending_create_ids.insert(req_id.clone()) {
+                web.release_owner_quota(owner_id, generation);
+                return fail(BAD_MSG, "安全限制：重复的 createTarget 请求 id");
+            }
+            reservations.record_tab(req_id, generation);
         }
         _ => {}
     }
@@ -239,34 +308,6 @@ fn collect_blocked_ports(web: &WebPreviewManager, guard: &ProxyGuardState) -> Ve
         }
     }
     ports
-}
-
-fn rewrite_checked_url(
-    val: &mut Value,
-    blocked_ports: &[u16],
-    allow_missing_or_null: bool,
-    allow_empty_as_blank: bool,
-) -> Result<(), &'static str> {
-    let Some(url_val) = val.pointer("/params/url").filter(|v| !v.is_null()) else {
-        return if allow_missing_or_null {
-            Ok(())
-        } else {
-            Err("导航地址无效（仅支持 http://、https:// 与 about:blank）")
-        };
-    };
-    let trimmed = url_val
-        .as_str()
-        .ok_or("导航地址无效（仅支持 http://、https:// 与 about:blank）")?
-        .trim();
-    if allow_empty_as_blank && (trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank")) {
-        return Ok(());
-    }
-    let safe = parse_cdp_navigate_url(trimmed, blocked_ports)
-        .map_err(|_| "导航地址无效或命中协议/SSRF 安全限制")?;
-    if let Some(params) = val.get_mut("params").and_then(Value::as_object_mut) {
-        params.insert("url".to_owned(), Value::String(safe));
-    }
-    Ok(())
 }
 
 fn is_owned_tid(web: &WebPreviewManager, owner_id: &str, tid: Option<&str>) -> bool {
@@ -284,11 +325,12 @@ fn ensure_owned_or_inherited(web: &WebPreviewManager, owner_id: &str, info: &Val
             .is_some_and(|ctx| web.try_inherit_tab_owner_by_context(tid, ctx, owner_id))
 }
 
-pub(super) fn filter_upstream_cdp_message(
+pub(super) fn filter_upstream_cdp_message_with_res(
     web: &WebPreviewManager,
     owner_id: &str,
     mut val: Value,
     guard: &mut ProxyGuardState,
+    reservations: &mut PendingReservations,
 ) -> UpstreamAction {
     if val.get("method").is_none() {
         if val
@@ -300,11 +342,13 @@ pub(super) fn filter_upstream_cdp_message(
         }
         if let Some(id_key) = cdp_id_key(&val) {
             if guard.pending_create_ids.remove(&id_key) {
-                return handle_create_target_response(web, owner_id, val, guard);
+                let generation = reservations.take_tab(&id_key);
+                return handle_create_target_response(web, owner_id, generation, val, guard);
             }
             if guard.pending_create_context_ids.remove(&id_key) {
-                if let Some(ctx_id) = json_str(&val, "/result/browserContextId") {
-                    web.record_browser_context_owner(ctx_id, owner_id);
+                if let Some(generation) = reservations.take_context(&id_key) {
+                    let ctx_id = json_str(&val, "/result/browserContextId");
+                    web.finish_browser_context_reservation(generation, ctx_id, owner_id);
                 }
                 return UpstreamAction::Forward;
             }
@@ -409,10 +453,13 @@ pub(super) fn filter_upstream_cdp_message(
 fn handle_create_target_response(
     web: &WebPreviewManager,
     owner_id: &str,
+    generation: Option<crate::workspace::web_quota::ReservationGen>,
     val: Value,
     guard: &mut ProxyGuardState,
 ) -> UpstreamAction {
-    web.release_owner_quota(owner_id);
+    if let Some(g) = generation {
+        web.release_owner_quota(owner_id, g);
+    }
     let created_tid = json_str(&val, "/result/targetId").map(str::to_owned);
     let (was_dead, destroyed_ev) = created_tid
         .as_deref()
@@ -514,6 +561,17 @@ fn filter_attached_to_target(
     } else {
         drop_attached_target(val, sid, guard)
     }
+}
+
+#[cfg(test)]
+pub(super) fn filter_upstream_cdp_message(
+    web: &WebPreviewManager,
+    owner_id: &str,
+    val: Value,
+    guard: &mut ProxyGuardState,
+) -> UpstreamAction {
+    let mut dummy = PendingReservations::default();
+    filter_upstream_cdp_message_with_res(web, owner_id, val, guard, &mut dummy)
 }
 
 #[cfg(test)]

@@ -307,6 +307,13 @@ impl ManagedTask {
     }
 }
 
+#[cfg(test)]
+pub(super) fn task_holds_awake_guard(task: &ManagedTask) -> bool {
+    crate::util::lock_unpoisoned(&task.state)
+        .awake_guard
+        .is_some()
+}
+
 pub(super) struct SessionTasks {
     pub(super) items: Vec<Arc<ManagedTask>>,
     /// 按会话隔离的唤醒闸门：避免在全局任务表锁下执行外部回调，同时保证归档等待在途唤醒完成。

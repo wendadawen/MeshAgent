@@ -1,10 +1,12 @@
 //! `web_proxy` 底层 HTTP/WebSocket 传输辅助：预读头回放流、升级判定、路径切分与 JSON 响应写出。
 
+use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-
 use std::time::Duration;
+
+use crate::workspace::loopback_mcp::TokenBook;
 
 use futures_util::{Sink, SinkExt};
 use serde_json::{Value, json};
@@ -12,6 +14,47 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{Message, handshake::server::ErrorResponse, http::StatusCode};
+
+/// 令牌簿、已吊销会话集与启用开关共用同一把锁，彻底消除归档吊销或禁用开关时的 TOCTOU 重签窗口。
+pub(super) struct ProxyTokens {
+    pub(super) enabled: bool,
+    revoked_owners: HashSet<String>,
+    pub(super) book: TokenBook<watch::Sender<bool>>,
+}
+
+impl ProxyTokens {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: true,
+            revoked_owners: HashSet::new(),
+            book: TokenBook::default(),
+        }
+    }
+
+    pub(super) fn is_owner_allowed(&self, owner_id: &str) -> bool {
+        self.enabled && !self.revoked_owners.contains(owner_id)
+    }
+
+    pub(super) fn resolve(&self, token: &str) -> Option<(String, watch::Receiver<bool>)> {
+        if !self.enabled {
+            return None;
+        }
+        let (owner, tx) = self.book.resolve(token)?;
+        if self.revoked_owners.contains(owner) {
+            return None;
+        }
+        Some((owner.to_owned(), tx.subscribe()))
+    }
+
+    pub(super) fn revoke_owner(&mut self, owner_id: &str) -> Option<watch::Sender<bool>> {
+        self.revoked_owners.insert(owner_id.to_owned());
+        self.book.revoke_returning_meta(owner_id)
+    }
+
+    pub(super) fn reopen_owner(&mut self, owner_id: &str) {
+        self.revoked_owners.remove(owner_id);
+    }
+}
 
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 

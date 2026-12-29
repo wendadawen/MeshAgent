@@ -3,7 +3,7 @@
 //! 零外部 Chrome 扫描、零截图推流：仅接受桌面端 Electron Chromium 经 `RegisterDesktopBrowser`
 //! 注册的本机回环调试端口与可选 bearer 令牌，并维护跨会话标签页/上下文归属与配额账本。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,7 +17,7 @@ use crate::workspace::web_http::{
     CdpTargetInfo, cdp_browser_endpoint, cdp_close_target, cdp_list_targets, cdp_version_json,
     collect_blocked_ports,
 };
-use crate::workspace::web_quota::{MAX_TRACKED_BROWSER_CONTEXTS, SessionTabQuota};
+use crate::workspace::web_quota::{ReservationGen, SessionTabQuota};
 
 const DESKTOP_BROWSER_NOT_CONNECTED: &str =
     "桌面端内置浏览器未连接，请先打开 MeshAgent 桌面端后重试";
@@ -26,10 +26,17 @@ fn now_millis() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
 }
 
+const MAX_UPSTREAM_TOKEN_BYTES: usize = 4096;
+
 fn validate_upstream_token(token: Option<String>) -> Result<Option<String>, WorkspaceError> {
     let Some(raw) = token else {
         return Ok(None);
     };
+    if raw.len() > MAX_UPSTREAM_TOKEN_BYTES {
+        return Err(WorkspaceError::InvalidPath(
+            "桌面端浏览器令牌超出长度上限（4096 字节）".into(),
+        ));
+    }
     if raw.is_empty() || raw.trim().is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(WorkspaceError::InvalidPath(
             "桌面端浏览器令牌不能包含空白或控制字符".into(),
@@ -54,6 +61,8 @@ pub struct WebPreviewManager {
     proxy_port: Arc<AtomicU16>,
     extra_blocked_ports: Arc<StdMutex<Vec<u16>>>,
     quota: Arc<StdMutex<SessionTabQuota>>,
+    session_workspaces: Arc<StdMutex<HashMap<String, PathBuf>>>,
+    remote_snapshot_state: Arc<crate::workspace::web_remote::RemoteSnapshotState>,
 }
 
 impl WebPreviewManager {
@@ -65,7 +74,29 @@ impl WebPreviewManager {
             proxy_port: Arc::new(AtomicU16::new(0)),
             extra_blocked_ports: Arc::new(StdMutex::new(Vec::new())),
             quota: Arc::default(),
+            session_workspaces: Arc::default(),
+            remote_snapshot_state: Arc::default(),
         }
+    }
+
+    /// 登记会话绑定的工作区根目录，供 AI `DOM.setFileInputFiles` 白名单校验复用。
+    pub fn register_session_workspace(&self, owner_id: &str, workspace_dir: PathBuf) {
+        if owner_id.trim().is_empty() || workspace_dir.as_os_str().is_empty() {
+            return;
+        }
+        lock_unpoisoned(&self.session_workspaces).insert(owner_id.to_owned(), workspace_dir);
+    }
+
+    pub(super) fn session_workspace_dir(&self, owner_id: &str) -> Option<PathBuf> {
+        lock_unpoisoned(&self.session_workspaces)
+            .get(owner_id)
+            .cloned()
+    }
+
+    pub(super) fn remote_snapshot_state(
+        &self,
+    ) -> &crate::workspace::web_remote::RemoteSnapshotState {
+        &self.remote_snapshot_state
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -206,10 +237,11 @@ impl WebPreviewManager {
         Ok((port, targets))
     }
 
-    /// 优雅清空桌面端浏览器注册与会话归属账本。
+    /// 优雅清空桌面端浏览器注册、会话工作区映射与会话归属账本。
     pub async fn shutdown(&self) {
         *lock_unpoisoned(&self.desktop_browser) = None;
         *lock_unpoisoned(&self.browser_ws_path) = None;
+        lock_unpoisoned(&self.session_workspaces).clear();
         lock_unpoisoned(&self.quota).clear();
     }
 
@@ -268,6 +300,7 @@ impl WebPreviewManager {
             == Some(owner_id)
     }
 
+    #[cfg(test)]
     pub(super) fn record_browser_context_owner(&self, context_id: &str, owner_id: &str) {
         lock_unpoisoned(&self.quota).record_browser_context(context_id, owner_id);
     }
@@ -280,28 +313,68 @@ impl WebPreviewManager {
         lock_unpoisoned(&self.quota).remove_browser_context(context_id);
     }
 
-    pub(super) fn can_create_browser_context(&self, pending_creates: usize) -> bool {
-        lock_unpoisoned(&self.quota)
-            .total_browser_contexts()
-            .saturating_add(pending_creates)
-            < MAX_TRACKED_BROWSER_CONTEXTS
+    pub(super) fn try_reserve_browser_context(&self, owner_id: &str) -> Option<ReservationGen> {
+        lock_unpoisoned(&self.quota).try_reserve_browser_context(owner_id)
     }
 
-    /// 为 AI 即将创建的标签页预占配额；超限时优先按 LRU 关闭最久未用的本会话空闲标签。
-    pub(super) async fn reserve_ai_tab_quota(&self, owner_id: &str) {
-        let evict_ids = match self.fetch_cdp_targets().await {
+    pub(super) fn release_pending_browser_context(&self, reservation: ReservationGen) {
+        lock_unpoisoned(&self.quota).release_pending_browser_context(reservation);
+    }
+
+    pub(super) fn finish_browser_context_reservation(
+        &self,
+        reservation: ReservationGen,
+        context_id: Option<&str>,
+        owner_id: &str,
+    ) {
+        lock_unpoisoned(&self.quota).finish_browser_context_reservation(
+            reservation,
+            context_id,
+            owner_id,
+        );
+    }
+
+    /// 为 AI 即将创建的标签页预占配额（计入 `pending_ai_creates`）；返回双维度代际号供对称释放。
+    pub(super) async fn reserve_ai_tab_quota(
+        &self,
+        owner_id: &str,
+    ) -> Result<ReservationGen, &'static str> {
+        struct PendingGuard<'a> {
+            quota: &'a StdMutex<SessionTabQuota>,
+            owner: &'a str,
+            reservation: ReservationGen,
+            armed: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    lock_unpoisoned(self.quota)
+                        .release_pending_ai_create(self.owner, self.reservation);
+                }
+            }
+        }
+
+        let (reservation, evict_ids) = match self.fetch_cdp_targets().await {
             Ok((_, live)) => {
                 self.prune_session_targets(&live);
                 let mut quota = lock_unpoisoned(&self.quota);
                 let protected = HashSet::new();
                 let evict = quota.eviction_candidates_for_add(owner_id, &live, &protected, 1);
-                quota.reserve_pending_ai_create(owner_id);
-                evict
+                let reservation =
+                    quota.try_reserve_pending_ai_create(owner_id, &live, &evict, 1)?;
+                (reservation, evict)
             }
             Err(_) => {
-                lock_unpoisoned(&self.quota).reserve_pending_ai_create(owner_id);
-                Vec::new()
+                let reservation = lock_unpoisoned(&self.quota)
+                    .try_reserve_pending_ai_create_offline(owner_id, 1)?;
+                (reservation, Vec::new())
             }
+        };
+        let mut guard = PendingGuard {
+            quota: &self.quota,
+            owner: owner_id,
+            reservation,
+            armed: true,
         };
         if let Ok((port, token)) = self.desktop_browser_upstream() {
             for tid in evict_ids {
@@ -310,11 +383,13 @@ impl WebPreviewManager {
                 }
             }
         }
+        guard.armed = false;
+        Ok(reservation)
     }
 
-    /// 释放一个在途 AI 建标签预占计数。
-    pub(super) fn release_owner_quota(&self, owner_id: &str) {
-        lock_unpoisoned(&self.quota).release_pending_ai_create(owner_id);
+    /// 释放一个指定双维度代际的在途 AI 建标签预占计数。
+    pub(super) fn release_owner_quota(&self, owner_id: &str, reservation: ReservationGen) {
+        lock_unpoisoned(&self.quota).release_pending_ai_create(owner_id, reservation);
     }
 
     /// 关闭指定会话名下的全部受管标签页（携带可选 bearer 令牌调用回环 `GET /json/close/{id}`）。
@@ -340,12 +415,21 @@ impl WebPreviewManager {
         }
     }
 
-    /// 归档或清理会话时关闭其全部标签页并释放上下文与预占配额记录。
+    /// 归档或清理会话时关闭其全部标签页并释放上下文、工作区映射、上传快照与预占配额记录。
     pub async fn cleanup_session_owner(&self, owner_id: &str) {
         self.close_session_targets(owner_id).await;
-        let mut quota = lock_unpoisoned(&self.quota);
-        let _ = quota.take_session_tabs(owner_id);
-        quota.clear_pending_ai_create(owner_id);
+        {
+            let mut quota = lock_unpoisoned(&self.quota);
+            let _ = quota.take_session_tabs(owner_id);
+            quota.clear_pending_ai_create(owner_id);
+        }
+        lock_unpoisoned(&self.session_workspaces).remove(owner_id);
+        let data_dir = self.data_dir.clone();
+        let owner = owner_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::workspace::web_upload::cleanup_owner_upload_snapshots(&data_dir, &owner);
+        })
+        .await;
     }
 
     /// 供移动端/远端只读拉取指定会话归属的桌面端浏览器实时快照。

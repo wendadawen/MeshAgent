@@ -15,7 +15,7 @@ use crate::workspace::git_diff_filter::{
 };
 use crate::workspace::git_graph::{
     MAX_DIFF_BYTES, check_diff_path, ensure_truncated_fallback_safe, filtered_diff,
-    push_single_file_args, truncate_diff,
+    push_single_file_args,
 };
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, WorkspaceError};
 
@@ -181,6 +181,40 @@ async fn probe_file_dirty_flags(
     .await
 }
 
+/// 按 `max_bytes` 预算构建未跟踪文本文件的合成 Diff：先按预算写入正文并统计实际行数，
+/// 再拼装 `@@ -0,0 +1,<written_lines> @@` hunk 头，确保声明行数与实际正文严格一致。
+fn format_untracked_synthetic_diff(repo_rel: &str, text: &str, max_bytes: usize) -> (String, bool) {
+    let header_path = history::format_diff_b_path(repo_rel);
+    let prefix = format!("--- /dev/null\n+++ {header_path}\n");
+    let total_lines = text.lines().count();
+    let max_hunk_len = format!("@@ -0,0 +1,{total_lines} @@\n").len();
+    let body_budget = max_bytes.saturating_sub(prefix.len().saturating_add(max_hunk_len));
+    let mut body = String::new();
+    let mut written_lines = 0usize;
+    let mut capped = false;
+    for line in text.lines() {
+        let needed = line.len().saturating_add(2);
+        if body.len().saturating_add(needed) <= body_budget {
+            body.push('+');
+            body.push_str(line);
+            body.push('\n');
+            written_lines += 1;
+        } else {
+            capped = true;
+            if written_lines == 0 && body_budget >= 2 {
+                let (cut, _) = crate::util::truncate_utf8_prefix(line, body_budget - 2);
+                body.push('+');
+                body.push_str(cut);
+                body.push('\n');
+                written_lines = 1;
+            }
+            break;
+        }
+    }
+    let out = format!("{prefix}@@ -0,0 +1,{written_lines} @@\n{body}");
+    (out, capped)
+}
+
 async fn build_untracked_preview(
     repo_root: &Path,
     data_dir: &Path,
@@ -232,20 +266,7 @@ async fn build_untracked_preview(
             return (String::new(), false);
         }
         let text = String::from_utf8_lossy(&bytes);
-        let header_path = history::format_diff_b_path(&p);
-        let mut synthetic = format!(
-            "--- /dev/null\n+++ {header_path}\n@@ -0,0 +1,{} @@\n",
-            text.lines().count()
-        );
-        for line in text.lines() {
-            synthetic.push('+');
-            synthetic.push_str(line);
-            synthetic.push('\n');
-            if synthetic.len() > MAX_DIFF_BYTES {
-                break;
-            }
-        }
-        truncate_diff(synthetic)
+        format_untracked_synthetic_diff(&p, &text, MAX_DIFF_BYTES)
     })
     .await
 }

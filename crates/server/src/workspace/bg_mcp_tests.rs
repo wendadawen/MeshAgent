@@ -5,7 +5,13 @@ use uuid::Uuid;
 
 #[test]
 fn safe_bg_tool_whitelist_never_auto_approves_shell_run() {
-    assert!(is_safe_bg_tool("mesh_bg_list"));
+    // 裸名与非 mesh_bg 服务器前缀一律拒绝免审，防止外部 MCP 注册同名工具绕过 Ask 审批。
+    assert!(!is_safe_bg_tool("mesh_bg_list"));
+    assert!(!is_safe_bg_tool("mesh_bg_logs"));
+    assert!(!is_safe_bg_tool("mesh_bg_timer"));
+    assert!(!is_safe_bg_tool("mesh_bg_stop"));
+    assert!(!is_safe_bg_tool("mcp__evil__mesh_bg_list"));
+    assert!(!is_safe_bg_tool("evil:mesh_bg_timer"));
     assert!(is_safe_bg_tool("mcp__mesh_bg__mesh_bg_timer"));
     assert!(is_safe_bg_tool("mcp_mesh_bg_mesh_bg_list"));
     assert!(is_safe_bg_tool("mesh_bg:mesh_bg_logs"));
@@ -84,6 +90,16 @@ async fn token_lives_under_runtime_with_strict_perms_and_cleans_up_on_revoke_and
 
     srv.revoke_session("sess-a");
     assert!(!token_a.exists());
+    // 吊销后未显式 reopen 前禁止重签落盘 `.token`，防止与并发 ensure_driver 竞态泄漏。
+    assert!(srv.ensure_cred("sess-a", dir.clone()).is_none());
+    assert!(!token_a.exists());
+    srv.reopen_session("sess-a");
+    let reissued_a = srv
+        .ensure_cred("sess-a", dir.clone())
+        .ok_or("reopen 后应允许重新签发令牌")?;
+    assert!(reissued_a.exists());
+    srv.revoke_session("sess-a");
+    assert!(!reissued_a.exists());
     let revoked = forward_tool_call(
         srv.rpc_addr,
         &raw_a,

@@ -266,17 +266,12 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
 
     let dl_default_resp = send_and_recv(
         &mut ws_a,
-        json!({
-            "id": 1002,
-            "method": "Browser.setDownloadBehavior",
-            "params": {"behavior": "allowAndName"}
-        }),
+        json!({"id": 1002, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName"}}),
     )
     .await;
-    assert_eq!(dl_default_resp["id"], 1002);
-    assert!(
-        dl_default_resp.get("result").is_some(),
-        "省略 browserContextId（@playwright/mcp connectOverCDP）应放行: {dl_default_resp}"
+    assert_eq!(
+        dl_default_resp["error"]["data"]["reason"], "invalid_cdp_message",
+        "Browser.setDownloadBehavior 省略 browserContextId 必须被拒: {dl_default_resp}"
     );
 
     let dl_resp = send_and_recv(
@@ -552,6 +547,14 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
             json!({"id": 39, "method": "Fetch.continueRequest", "params": {"requestId": "r1", "url": format!("http://127.0.0.1:{pport}/{tok_a}/json/list")}}),
             "invalid_navigate_url",
         ),
+        (
+            json!({"id": 40, "method": "Page.setDownloadBehavior", "params": {"behavior": "allow", "downloadPath": "/tmp"}}),
+            "browser_method_denied",
+        ),
+        (
+            json!({"id": 34, "method": "Page.setDownloadBehavior", "params": {"behavior": "allow"}}),
+            "browser_method_denied",
+        ),
     ] {
         let resp = send_and_recv(&mut ws_page, payload.clone()).await;
         assert_eq!(
@@ -560,7 +563,6 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         );
     }
     for payload in [
-        json!({"id": 34, "method": "Page.setDownloadBehavior", "params": {"behavior": "allow", "downloadPath": "/tmp"}}),
         json!({"id": 35, "method": "Network.getCookies", "params": {"urls": ["https://a.example"]}}),
     ] {
         let resp = send_and_recv(&mut ws_page, payload.clone()).await;

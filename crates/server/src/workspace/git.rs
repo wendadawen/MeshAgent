@@ -317,7 +317,12 @@ fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
     let is_porcelain = args.contains(&"--porcelain");
     let is_name_status = args.contains(&"--name-status");
     let is_numstat = args.contains(&"--numstat");
-    let mut parts = bytes.split(|&b| b == 0);
+    // 先剥离末尾单个 `\0` 再分片，避免截断或结尾分隔符产生伪空配对路径。
+    let trimmed = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut parts = trimmed.split(|&b| b == 0);
     let mut out = String::with_capacity(bytes.len());
     let push_valid = |out: &mut String, items: &[&[u8]]| {
         let mut strs = Vec::with_capacity(items.len());
@@ -338,7 +343,9 @@ fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
         }
         if is_porcelain && first.len() >= 4 && first[2] == b' ' {
             if matches!(first[0], b'R' | b'C') || matches!(first[1], b'R' | b'C') {
-                if let Some(orig) = parts.next() {
+                if let Some(orig) = parts.next()
+                    && !orig.is_empty()
+                {
                     push_valid(&mut out, &[first, orig]);
                 }
             } else {
@@ -348,8 +355,10 @@ fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
             let Some(path) = parts.next() else { break };
             if matches!(first.first(), Some(b'R' | b'C')) {
                 let Some(new_path) = parts.next() else { break };
-                push_valid(&mut out, &[first, path, new_path]);
-            } else {
+                if !path.is_empty() && !new_path.is_empty() {
+                    push_valid(&mut out, &[first, path, new_path]);
+                }
+            } else if !path.is_empty() {
                 push_valid(&mut out, &[first, path]);
             }
         } else if is_numstat {
@@ -357,7 +366,9 @@ fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
                 let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
                     break;
                 };
-                push_valid(&mut out, &[first, old, new]);
+                if !old.is_empty() && !new.is_empty() {
+                    push_valid(&mut out, &[first, old, new]);
+                }
             } else {
                 push_valid(&mut out, &[first]);
             }
@@ -410,6 +421,38 @@ mod edge_tests {
                 "3\t4\tbar.rs\0",
                 "1\t1\t\0old.rs\0new.rs\0"
             )
+        );
+    }
+
+    #[test]
+    fn decode_nul_records_drops_truncated_or_empty_paired_paths() {
+        assert_eq!(
+            decode_nul_records(
+                b" M ok.rs\x00\xff\x00R  new.rs\x00",
+                &["status", "--porcelain", "-z"]
+            ),
+            " M ok.rs\0"
+        );
+        assert_eq!(
+            decode_nul_records(
+                b" M ok.rs\x00\xff\x00R  new.rs\x00\x00",
+                &["status", "--porcelain", "-z"]
+            ),
+            " M ok.rs\0"
+        );
+        assert_eq!(
+            decode_nul_records(
+                b"M\x00a.rs\x00\xff\x00R100\x00old.rs\x00",
+                &["show", "--name-status", "-z"]
+            ),
+            "M\0a.rs\0"
+        );
+        assert_eq!(
+            decode_nul_records(
+                b"1\t1\t\x00old.rs\x00new.rs\x00\xff\x001\t1\t\x00half.rs\x00",
+                &["show", "--numstat", "-z"]
+            ),
+            "1\t1\t\0old.rs\0new.rs\0"
         );
     }
 

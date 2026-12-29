@@ -116,69 +116,63 @@ async fn enforces_owned_browser_context_on_global_methods_and_blocks_page_cookie
             json!({"permission": {"name": "clipboard-read"}, "setting": "granted"}),
         ),
         ("Browser.resetPermissions", json!({})),
-        (
-            "Browser.setDownloadBehavior",
-            json!({"behavior": "allowAndName"}),
-        ),
         ("Browser.cancelDownload", json!({"guid": "g1"})),
     ];
 
     for (method, base_params) in &ctx_methods {
-        // 1) 省略 browserContextId -> 走共享默认上下文放行（兼容 @playwright/mcp connectOverCDP）。
         let mut omitted = json!({"id": 1, "method": method, "params": base_params.clone()});
         assert!(
             inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut omitted)
                 .await
                 .is_none(),
-            "{method} 省略 browserContextId 应作为默认上下文放行"
+            "{method}"
         );
-
-        // 2) 显式传入空串、纯空白、null 或非字符串 browserContextId -> 拒绝。
         for bad_ctx in [json!(""), json!("   "), Value::Null, json!(123)] {
-            let mut bad_params = base_params.clone();
-            bad_params["browserContextId"] = bad_ctx;
-            let mut bad = json!({"id": 11, "method": method, "params": bad_params});
-            let err_bad = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad)
+            let mut p = base_params.clone();
+            p["browserContextId"] = bad_ctx;
+            let mut bad = json!({"id": 11, "method": method, "params": p});
+            let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad)
                 .await
-                .unwrap_or_else(|| panic!("{method} 显式非法 browserContextId 必须被拒"));
-            assert_eq!(err_bad["error"]["data"]["reason"], "invalid_cdp_message");
+                .expect("invalid ctx");
+            assert_eq!(err["error"]["data"]["reason"], "invalid_cdp_message");
         }
-
-        // 3) 他会话 browserContextId -> 拒绝。
-        let mut foreign_params = base_params.clone();
-        foreign_params["browserContextId"] = json!("ctx-b");
-        let mut foreign = json!({"id": 2, "method": method, "params": foreign_params});
-        let err_foreign = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut foreign)
+        let mut fp = base_params.clone();
+        fp["browserContextId"] = json!("ctx-b");
+        let mut foreign = json!({"id": 2, "method": method, "params": fp});
+        let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut foreign)
             .await
-            .unwrap_or_else(|| panic!("{method} 携带他会话 browserContextId 必须被拒"));
-        assert_eq!(
-            err_foreign["error"]["data"]["reason"],
-            "cross_session_denied"
-        );
-
-        // 4) 自有已登记 browserContextId -> 放行。
-        let mut own_params = base_params.clone();
-        own_params["browserContextId"] = json!("ctx-a");
-        let mut own = json!({"id": 3, "method": method, "params": own_params});
+            .expect("foreign ctx");
+        assert_eq!(err["error"]["data"]["reason"], "cross_session_denied");
+        let mut op = base_params.clone();
+        op["browserContextId"] = json!("ctx-a");
+        let mut own = json!({"id": 3, "method": method, "params": op});
         assert!(
             inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut own)
                 .await
-                .is_none(),
-            "{method} 携带自有 browserContextId 应放行"
+                .is_none()
         );
     }
 
-    // Target.disposeBrowserContext 仍强制要求非空且归属当前会话的 browserContextId。
-    for mut bad_dispose in [
+    // Target.disposeBrowserContext 与 Browser.setDownloadBehavior 均强制要求自有非空 browserContextId。
+    for mut bad_req in [
         json!({"id": 12, "method": "Target.disposeBrowserContext", "params": {}}),
         json!({"id": 13, "method": "Target.disposeBrowserContext", "params": {"browserContextId": ""}}),
         json!({"id": 14, "method": "Target.disposeBrowserContext", "params": {"browserContextId": "   "}}),
+        json!({"id": 15, "method": "Browser.setDownloadBehavior", "params": {"behavior": "deny"}}),
+        json!({"id": 16, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName", "browserContextId": "   "}}),
     ] {
-        let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad_dispose)
+        let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad_req)
             .await
-            .expect("disposeBrowserContext 缺少有效 browserContextId 必须被拒");
+            .expect("缺少有效 browserContextId 必须被拒");
         assert_eq!(err["error"]["data"]["reason"], "invalid_cdp_message");
     }
+    let mut foreign_dl = json!({"id": 17, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName", "browserContextId": "ctx-b"}});
+    assert_eq!(
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut foreign_dl)
+            .await
+            .expect("他会话 browserContextId 必须被拒")["error"]["data"]["reason"],
+        "cross_session_denied"
+    );
 
     // 5) 页级会话（直连 page WS 与 flattened sessionId）一律禁止全量 Cookie 及已废弃请求改写方法。
     for method in PAGE_FORBIDDEN_METHODS {
@@ -219,17 +213,31 @@ async fn enforces_owned_browser_context_on_global_methods_and_blocks_page_cookie
 #[tokio::test]
 async fn allows_playwright_mcp_connect_over_cdp_init_and_isolates_downloads() {
     let (dir, mgr) = make_mgr("pw-mcp-init");
+    mgr.record_browser_context_owner("ctx-a", "sess-a");
     mgr.record_browser_context_owner("ctx-b", "sess-b");
     let mut guard = ProxyGuardState::new();
 
     let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a dir");
     let out_b = owner_download_subdir(&dir, "sess-b").expect("owner b dir");
 
-    // 模拟 @playwright/mcp connectOverCDP() 初始化：省略 browserContextId，自动补齐或放行本会话 outputDir。
+    // Browser.setDownloadBehavior 省略 browserContextId 必须拒绝（防劫持共享默认上下文全局下载目录）。
+    let mut init_no_ctx = json!({
+        "id": 10,
+        "method": "Browser.setDownloadBehavior",
+        "params": {"behavior": "allowAndName", "eventsEnabled": true}
+    });
+    assert_eq!(
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut init_no_ctx)
+            .await
+            .expect("省略 browserContextId 必须被拒")["error"]["data"]["reason"],
+        "invalid_cdp_message"
+    );
+
+    // 携带自有隔离 browserContextId 时自动补齐或放行本会话 outputDir。
     let mut init_auto = json!({
         "id": 1,
         "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "allowAndName", "eventsEnabled": true}
+        "params": {"behavior": "allowAndName", "browserContextId": "ctx-a", "eventsEnabled": true}
     });
     assert!(
         inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut init_auto)
@@ -245,7 +253,7 @@ async fn allows_playwright_mcp_connect_over_cdp_init_and_isolates_downloads() {
     let mut init_own_dir = json!({
         "id": 2,
         "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "allowAndName", "downloadPath": own_sub.to_string_lossy(), "eventsEnabled": true}
+        "params": {"behavior": "allowAndName", "browserContextId": "ctx-a", "downloadPath": own_sub.to_string_lossy(), "eventsEnabled": true}
     });
     assert!(
         inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut init_own_dir)
@@ -264,7 +272,7 @@ async fn allows_playwright_mcp_connect_over_cdp_init_and_isolates_downloads() {
         .expect("他人 browserContextId 必须被拒");
     assert_eq!(err_ctx["error"]["data"]["reason"], "cross_session_denied");
 
-    // 省略 browserContextId 但指向他会话 outputDir 或 secrets 目录仍严格拒绝。
+    // 自有上下文但指向他会话 outputDir 或 secrets 目录仍严格拒绝。
     for bad_path in [
         out_b.to_string_lossy().into_owned(),
         dir.join("secrets").to_string_lossy().into_owned(),
@@ -272,7 +280,7 @@ async fn allows_playwright_mcp_connect_over_cdp_init_and_isolates_downloads() {
         let mut bad_dl = json!({
             "id": 4,
             "method": "Browser.setDownloadBehavior",
-            "params": {"behavior": "allowAndName", "downloadPath": bad_path}
+            "params": {"behavior": "allowAndName", "browserContextId": "ctx-a", "downloadPath": bad_path}
         });
         let err_dl = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad_dl)
             .await
@@ -290,6 +298,7 @@ async fn rejects_dangling_symlink_download_paths() {
 
     let (dir, mgr) = make_mgr("dangling-dl");
     mgr.register_session_target("t-a", "sess-a");
+    mgr.record_browser_context_owner("ctx-a", "sess-a");
     let mut guard = ProxyGuardState::new();
 
     let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a dir");
@@ -306,26 +315,14 @@ async fn rejects_dangling_symlink_download_paths() {
         link_other.join("leaf"),
     ] {
         let mut browser_dl = json!({
-            "id": 1,
-            "method": "Browser.setDownloadBehavior",
-            "params": {"behavior": "allow", "downloadPath": bad_path.to_string_lossy()}
+            "id": 1, "method": "Browser.setDownloadBehavior",
+            "params": {"behavior": "allow", "browserContextId": "ctx-a", "downloadPath": bad_path.to_string_lossy()}
         });
         let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut browser_dl)
             .await
             .expect("悬空符号链接下载目录必须被拒");
         assert_eq!(err["error"]["data"]["reason"], "browser_method_denied");
-
-        let mut page_dl = json!({
-            "id": 2,
-            "method": "Page.setDownloadBehavior",
-            "params": {"behavior": "allow", "downloadPath": bad_path.to_string_lossy()}
-        });
-        let err = inspect_cmd(&mgr, "sess-a", "t-a", &mut guard, &mut page_dl)
-            .await
-            .expect("悬空符号链接页级下载目录必须被拒");
-        assert_eq!(err["error"]["data"]["reason"], "browser_method_denied");
     }
-
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -333,6 +330,7 @@ async fn rejects_dangling_symlink_download_paths() {
 async fn isolates_browser_output_per_owner_and_preserves_space_filenames() {
     let (dir, mgr) = make_mgr("out-iso");
     mgr.register_session_target("t-a", "sess-a");
+    mgr.record_browser_context_owner("ctx-a", "sess-a");
     let mut guard = ProxyGuardState::new();
 
     let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a dir");
@@ -371,22 +369,31 @@ async fn isolates_browser_output_per_owner_and_preserves_space_filenames() {
         assert_eq!(err["error"]["data"]["reason"], "browser_method_denied");
     }
 
-    // 2) 下载：允许指向自己 hash16 子目录（含尾随空格子目录），拒绝他会话 hash16 与 browser-output 根。
+    // 2) 下载：强制走 Browser.setDownloadBehavior + 自有隔离 browserContextId，
+    //    并重写 allow -> allowAndName；Page.setDownloadBehavior 一律禁用。
     let own_sub = out_a.join("sub ");
     let mut ok_dl = json!({
         "id": 3,
-        "method": "Page.setDownloadBehavior",
-        "params": {"behavior": "allow", "downloadPath": own_sub.to_string_lossy()}
+        "method": "Browser.setDownloadBehavior",
+        "params": {"behavior": "allow", "browserContextId": "ctx-a", "downloadPath": own_sub.to_string_lossy()}
     });
     assert!(
-        inspect_cmd(&mgr, "sess-a", "t-a", &mut guard, &mut ok_dl)
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut ok_dl)
             .await
             .is_none()
     );
+    assert_eq!(ok_dl["params"]["behavior"], "allowAndName");
     assert!(
         ok_dl["params"]["downloadPath"]
             .as_str()
             .is_some_and(|p| p.ends_with("sub "))
+    );
+    let mut page_dl = json!({"id": 5, "method": "Page.setDownloadBehavior", "params": {"behavior": "allow", "downloadPath": own_sub.to_string_lossy()}});
+    assert_eq!(
+        inspect_cmd(&mgr, "sess-a", "t-a", &mut guard, &mut page_dl)
+            .await
+            .expect("Page.setDownloadBehavior 必须被禁用")["error"]["data"]["reason"],
+        "browser_method_denied"
     );
 
     for bad_dir in [
@@ -397,10 +404,10 @@ async fn isolates_browser_output_per_owner_and_preserves_space_filenames() {
     ] {
         let mut deny_dl = json!({
             "id": 4,
-            "method": "Page.setDownloadBehavior",
-            "params": {"behavior": "allow", "downloadPath": bad_dir}
+            "method": "Browser.setDownloadBehavior",
+            "params": {"behavior": "allow", "browserContextId": "ctx-a", "downloadPath": bad_dir}
         });
-        let err = inspect_cmd(&mgr, "sess-a", "t-a", &mut guard, &mut deny_dl)
+        let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut deny_dl)
             .await
             .expect("跨会话或根 browser-output 下载必须被拒");
         assert_eq!(err["error"]["data"]["reason"], "browser_method_denied");
@@ -484,23 +491,19 @@ async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
 
     // V50-132 + V50-137: UTF-8 边界无 panic 且支持前导 + / 多分号 / 前置参数。
     assert_eq!(extract_refresh_url("0;a中"), Some("a中"));
-    assert_eq!(
-        extract_refresh_url("+0;url=http://169.254.169.254/latest"),
-        Some("http://169.254.169.254/latest")
-    );
-    assert_eq!(
-        extract_refresh_url("0; ;url=http://169.254.169.254/latest"),
-        Some("http://169.254.169.254/latest")
-    );
-    assert_eq!(
-        extract_refresh_url("0;foo=1;url='http://169.254.169.254/latest'"),
-        Some("http://169.254.169.254/latest")
-    );
+    let expected_url = Some("http://169.254.169.254/latest");
+    for raw in [
+        "+0;url=http://169.254.169.254/latest",
+        "0; ;url=http://169.254.169.254/latest",
+        "0;foo=1;url='http://169.254.169.254/latest'",
+    ] {
+        assert_eq!(extract_refresh_url(raw), expected_url);
+    }
 
-    // V50-483: 浮点 2^63 不得与 i64::MAX 碰撞。
-    let k_int = cdp_id_key(&json!({"id": i64::MAX}));
-    let k_flt = cdp_id_key(&json!({"id": 9223372036854775808.0_f64}));
-    assert_ne!(k_int, k_flt);
+    // 超出 IEEE-754 安全整数范围（2^53 - 1）的 id 一律拒绝返回 None，绝不发生碰撞。
+    assert!(cdp_id_key(&json!({"id": i64::MAX})).is_none());
+    assert!(cdp_id_key(&json!({"id": 9223372036854775808.0_f64})).is_none());
+    assert!(cdp_id_key(&json!({"id": 1u64 << 53})).is_none());
     assert_eq!(
         cdp_id_key(&json!({"id": 42})),
         cdp_id_key(&json!({"id": 42.0}))
@@ -568,10 +571,8 @@ async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
     );
     for i in 0..80 {
         let tid = format!("churn-{i}");
-        guard.record_deferred_destroyed(
-            &tid,
-            json!({"method": "Target.targetDestroyed", "params": {"targetId": tid}}),
-        );
+        let ev = json!({"method": "Target.targetDestroyed", "params": {"targetId": tid}});
+        guard.record_deferred_destroyed(&tid, ev);
     }
     let res = filter_upstream_cdp_message(
         &mgr,

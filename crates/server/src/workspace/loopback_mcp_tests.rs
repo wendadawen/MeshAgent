@@ -363,3 +363,154 @@ async fn strict_jsonrpc_validation_and_exact_bounded_line_newline() {
         Err(BoundedLineError::TooLarge)
     ));
 }
+
+#[tokio::test]
+async fn read_bounded_line_excludes_cr_before_lf_for_crlf_limit() {
+    let mut buf = Vec::new();
+    // 1) 同块满额 CRLF 行：16 字节正文 + "\r\n" 应合法通过。
+    let exact_crlf = format!("{}\r\n", "a".repeat(16));
+    let mut r1 = tokio::io::BufReader::new(exact_crlf.as_bytes());
+    assert_eq!(
+        io_line::read_bounded_line(&mut r1, &mut buf, 16).await.ok(),
+        Some(Some(false))
+    );
+    assert_eq!(buf, exact_crlf.as_bytes());
+
+    // 2) 跨块切在 "\r" | "\n" 边界的满额 CRLF 行也应通过。
+    let part1 = format!("{}\r", "b".repeat(16));
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let task = tokio::spawn(async move {
+        let mut r = tokio::io::BufReader::new(reader);
+        let mut b = Vec::new();
+        let res = io_line::read_bounded_line(&mut r, &mut b, 16).await.ok();
+        (res, b)
+    });
+    let _ = writer.write_all(part1.as_bytes()).await;
+    let _ = writer.flush().await;
+    let _ = writer.write_all(b"\n").await;
+    let _ = writer.flush().await;
+    drop(writer);
+    let (res, split_buf) = task.await.expect("join");
+    assert_eq!(res, Some(Some(false)));
+    assert_eq!(split_buf.len(), 18);
+
+    // 3) 超出 1 字节的 CRLF 行必须标记 overflow。
+    let over_crlf = format!("{}\r\n", "c".repeat(17));
+    let mut r3 = tokio::io::BufReader::new(over_crlf.as_bytes());
+    assert_eq!(
+        io_line::read_bounded_line(&mut r3, &mut buf, 16).await.ok(),
+        Some(Some(true))
+    );
+
+    // 4) 无 "\n" 直接 EOF 且长度为 max_bytes + 1（含末尾 "\r"）必须标记 overflow。
+    let eof_over = "d".repeat(17);
+    let mut r4 = tokio::io::BufReader::new(eof_over.as_bytes());
+    assert_eq!(
+        io_line::read_bounded_line(&mut r4, &mut buf, 16).await.ok(),
+        Some(Some(true))
+    );
+    let eof_cr = format!("{}\r", "e".repeat(16));
+    let mut r5 = tokio::io::BufReader::new(eof_cr.as_bytes());
+    assert_eq!(
+        io_line::read_bounded_line(&mut r5, &mut buf, 16).await.ok(),
+        Some(Some(true))
+    );
+    let eof_exact = "f".repeat(16);
+    let mut r6 = tokio::io::BufReader::new(eof_exact.as_bytes());
+    assert_eq!(
+        io_line::read_bounded_line(&mut r6, &mut buf, 16).await.ok(),
+        Some(Some(false))
+    );
+}
+
+#[tokio::test]
+async fn quotas_return_error_frames_and_watchdog_reclaims_stuck_exec_permit()
+-> Result<(), std::io::Error> {
+    let (listener, addr) = bind().await?;
+    let shutdown = Arc::new(Notify::new());
+    let quota = Arc::new(LoopbackQuota::new(2, 1, 1));
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release_rx = Arc::new(StdMutex::new(Some(release_rx)));
+    let handler = Arc::new(move |req: BridgeRequest| {
+        let entered_tx = Arc::clone(&entered_tx);
+        let release_rx = Arc::clone(&release_rx);
+        async move {
+            if req.tool == "hang" {
+                if let Some(tx) = entered_tx.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = rx.await;
+                }
+            }
+            BridgeResponse {
+                ok: true,
+                text: req.tool,
+            }
+        }
+    });
+    tokio::spawn(serve_loopback_rpc_with_quota(
+        listener,
+        arm_shutdown(&shutdown),
+        Duration::from_millis(60),
+        Duration::from_millis(120),
+        Arc::clone(&quota),
+        handler,
+    ));
+
+    // 1) tok-a 启动一个 hang 请求占满单会话配额（1），同会话并发调用必须收到明确错误帧。
+    let hang_call = tokio::spawn(forward_tool_call(
+        addr,
+        "tok-a",
+        "hang".into(),
+        json!({}),
+        WAIT,
+        "测试",
+    ));
+    assert!(timeout(WAIT, entered_rx).await.is_ok_and(|r| r.is_ok()));
+
+    let same_sess_err =
+        forward_tool_call(addr, "tok-a", "fast".into(), json!({}), WAIT, "测试").await;
+    assert!(
+        !same_sess_err.ok && same_sess_err.text.contains("并发工具调用已达上限"),
+        "{same_sess_err:?}"
+    );
+
+    // 2) 不同会话 tok-b 不受 tok-a 影响，仍可正常执行。
+    let other_ok = forward_tool_call(addr, "tok-b", "fast".into(), json!({}), WAIT, "测试").await;
+    assert!(other_ok.ok && other_ok.text == "fast", "{other_ok:?}");
+
+    // 3) 占满未鉴权连接配额（1）后，新连接必须收到错误帧而非静默断连。
+    let unauth_hold = quota.try_acquire_unauth();
+    assert!(unauth_hold.is_some());
+    let unauth_err = forward_tool_call(addr, "tok-b", "fast".into(), json!({}), WAIT, "测试").await;
+    assert!(
+        !unauth_err.ok && unauth_err.text.contains("待鉴权连接已达上限"),
+        "{unauth_err:?}"
+    );
+    drop(unauth_hold);
+
+    // 4) hang 调用超过 conn_timeout + exec_abort_grace 后会被强制中止并回收许可。
+    let hang_resp = timeout(WAIT, hang_call)
+        .await
+        .map_err(|_| std::io::Error::other("hang call timeout"))?
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    assert!(!hang_resp.ok && hang_resp.text.contains("仍在 Hub 后台继续执行"));
+
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if quota.try_acquire_session("tok-a").is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        quota.try_acquire_session("tok-a").is_some(),
+        "超时宽限过后必须回收单会话与全局并发许可"
+    );
+    drop(release_tx);
+    shutdown.notify_waiters();
+    Ok(())
+}

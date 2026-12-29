@@ -18,18 +18,25 @@ use tracing::{debug, warn};
 
 #[path = "loopback_mcp_io.rs"]
 mod io_line;
+#[path = "loopback_mcp_quota.rs"]
+mod quota;
 #[path = "loopback_mcp_tokens.rs"]
 mod tokens;
-use self::io_line::{BoundedLineError, read_bounded_utf8_line, read_stdio_bounded_line};
+use self::io_line::{
+    BoundedLineError, StdioAction, jsonrpc_err, jsonrpc_ok, parse_stdio_message,
+    read_bounded_utf8_line, read_stdio_bounded_line,
+};
+use self::quota::{LoopbackQuota, MAX_CONCURRENT_CONNS};
 pub use self::tokens::TokenBook;
 use self::tokens::remove_token_file;
 
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CONCURRENT_CONNS: usize = 64;
 const READ_REQ_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_RESP_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
+/// 工具响应超时后仍保留后台执行与并发许可的最大宽限上限，到期强制中止并回收许可防永久饿死。
+const EXEC_ABORT_GRACE: Duration = Duration::from_secs(15);
 
 /// 桥接子进程发往 Hub 环回服务的单次工具调用请求。
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,7 +134,7 @@ pub(crate) async fn run_bounded_accept<S, T, F, A>(
     }
 }
 
-/// 启动本机环回 NDJSON 监听循环，限制并发连接数、请求体积与单连接超时。
+/// 启动本机环回 NDJSON 监听循环，实施全局/未鉴权/单会话分层并发配额、请求体积上限与超时许可回收。
 /// `shutdown` 为循环外一次性预注册的停机信号（见 [`arm_shutdown`]），循环内不会再出现丢通知窗口。
 pub async fn serve_loopback_rpc<F, Fut>(
     listener: TcpListener,
@@ -138,21 +145,65 @@ pub async fn serve_loopback_rpc<F, Fut>(
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = BridgeResponse> + Send + 'static,
 {
-    run_bounded_accept(
+    serve_loopback_rpc_with_quota(
+        listener,
         shutdown,
-        MAX_CONCURRENT_CONNS,
-        "环回 RPC",
-        || listener.accept(),
-        |(stream, _), permit| {
-            let handler = Arc::clone(&handler);
-            tokio::spawn(async move {
-                handle_conn(stream, conn_timeout, handler, permit).await;
-            });
-        },
+        conn_timeout,
+        EXEC_ABORT_GRACE,
+        Arc::new(LoopbackQuota::default_limits()),
+        handler,
     )
     .await;
 }
 
+async fn serve_loopback_rpc_with_quota<F, Fut>(
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send,
+    conn_timeout: Duration,
+    exec_abort_grace: Duration,
+    quota: Arc<LoopbackQuota>,
+    handler: Arc<F>,
+) where
+    F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = BridgeResponse> + Send + 'static,
+{
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            res = listener.accept() => match res {
+                Ok((stream, _)) => {
+                    let Some(permit) = quota.try_acquire_global() else {
+                        tokio::spawn(async move {
+                            let (_, mut writer) = stream.into_split();
+                            write_resp(
+                                &mut writer,
+                                BridgeResponse::err("环回 MCP 服务繁忙，并发连接已达上限，请稍后重试"),
+                            )
+                            .await;
+                        });
+                        continue;
+                    };
+                    let handler = Arc::clone(&handler);
+                    let q = Arc::clone(&quota);
+                    tokio::spawn(async move {
+                        handle_conn_with_quota(stream, conn_timeout, exec_abort_grace, handler, permit, q).await;
+                    });
+                }
+                Err(err) => {
+                    warn!("环回 RPC accept 失败，50ms 后重试: {err}");
+                    tokio::select! {
+                        _ = &mut shutdown => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 async fn handle_conn<F, Fut>(
     stream: TcpStream,
     conn_timeout: Duration,
@@ -162,13 +213,43 @@ async fn handle_conn<F, Fut>(
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = BridgeResponse> + Send + 'static,
 {
+    handle_conn_with_quota(
+        stream,
+        conn_timeout,
+        EXEC_ABORT_GRACE,
+        handler,
+        permit,
+        Arc::new(LoopbackQuota::default_limits()),
+    )
+    .await;
+}
+
+async fn handle_conn_with_quota<F, Fut>(
+    stream: TcpStream,
+    conn_timeout: Duration,
+    exec_abort_grace: Duration,
+    handler: Arc<F>,
+    permit: OwnedSemaphorePermit,
+    quota: Arc<LoopbackQuota>,
+) where
+    F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = BridgeResponse> + Send + 'static,
+{
     let deadline = tokio::time::Instant::now() + conn_timeout;
-    // 未鉴权连接读取首行使用短超时，防止半开连接占满全部 64 并发许可构成 DoS（BUG-462）。
-    let read_deadline = tokio::time::Instant::now() + conn_timeout.min(READ_REQ_TIMEOUT);
+    // 未鉴权连接独立限流 + 短首行超时，防止半开连接占满全部 64 并发许可构成 DoS（BUG-462）。
     let (reader, mut writer) = stream.into_split();
-    let Ok(read_res) =
-        tokio::time::timeout_at(read_deadline, read_bounded_utf8_line(reader, MAX_REQ_BYTES)).await
-    else {
+    let Some(unauth_permit) = quota.try_acquire_unauth() else {
+        return write_resp(
+            &mut writer,
+            BridgeResponse::err("环回 MCP 待鉴权连接已达上限，请稍后重试"),
+        )
+        .await;
+    };
+    let read_deadline = tokio::time::Instant::now() + conn_timeout.min(READ_REQ_TIMEOUT);
+    let read_res =
+        tokio::time::timeout_at(read_deadline, read_bounded_utf8_line(reader, MAX_REQ_BYTES)).await;
+    drop(unauth_permit);
+    let Ok(read_res) = read_res else {
         return;
     };
     let line = match read_res {
@@ -184,16 +265,38 @@ async fn handle_conn<F, Fut>(
     };
 
     let resp = match serde_json::from_str::<BridgeRequest>(&line) {
-        // 工具执行放入独立任务并转移并发 permit：超时仅放弃回包不强杀工具，同时守住 MAX_CONCURRENT_CONNS 上限。
         Ok(req) => {
+            let Some(session_permit) = quota.try_acquire_session(&req.token) else {
+                return write_resp(
+                    &mut writer,
+                    BridgeResponse::err("当前会话并发工具调用已达上限，请稍后重试"),
+                )
+                .await;
+            };
+            // 工具执行放入独立任务并转移双层许可；超时先保留宽限窗口，超宽限上限强制中止并回收许可防永久饿死。
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let mut exec = tokio::spawn(async move {
-                let _permit = permit;
-                handler(req).await
+                let _global_permit = permit;
+                let _session_permit = session_permit;
+                let out = handler(req).await;
+                let _ = done_tx.send(out);
             });
-            match tokio::time::timeout_at(deadline, &mut exec).await {
+            let abort_handle = exec.abort_handle();
+            let hard_deadline = deadline + exec_abort_grace;
+            tokio::spawn(async move {
+                if tokio::time::timeout_at(hard_deadline, &mut exec)
+                    .await
+                    .is_err()
+                {
+                    warn!("环回 MCP 超时工具超过宽限上限，强制中止并回收并发许可");
+                    abort_handle.abort();
+                    let _ = exec.await;
+                }
+            });
+            match tokio::time::timeout_at(deadline, done_rx).await {
                 Ok(Ok(resp)) => resp,
-                Ok(Err(err)) => {
-                    warn!("环回 MCP 工具执行异常中断: {err}");
+                Ok(Err(_)) => {
+                    warn!("环回 MCP 工具执行异常中断");
                     BridgeResponse::err("工具执行异常中断")
                 }
                 Err(_) => BridgeResponse::err(
@@ -395,83 +498,6 @@ pub async fn run_stdio_mcp_bridge(
     }
     let _ = writer_task.await;
     Ok(())
-}
-
-enum StdioAction {
-    Skip,
-    Reply(Value),
-    Call {
-        id: Value,
-        method: String,
-        msg: Value,
-    },
-}
-
-/// 容错解析单行 stdio JSON-RPC：非 UTF-8 返回 `-32700`，非对象/批量数组与显式 `id: null` 返回 `-32600`（BUG-467）。
-fn parse_stdio_message(buf: &[u8]) -> StdioAction {
-    let Ok(line) = std::str::from_utf8(buf) else {
-        return StdioAction::Reply(jsonrpc_err(
-            Value::Null,
-            -32700,
-            "Parse error: invalid UTF-8".into(),
-        ));
-    };
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return StdioAction::Skip;
-    }
-    let msg = match serde_json::from_str::<Value>(trimmed) {
-        Ok(v) => v,
-        Err(err) => {
-            return StdioAction::Reply(jsonrpc_err(
-                Value::Null,
-                -32700,
-                format!("Parse error: {err}"),
-            ));
-        }
-    };
-    if !msg.is_object() {
-        return StdioAction::Reply(jsonrpc_err(Value::Null, -32600, "Invalid Request".into()));
-    }
-    if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return StdioAction::Reply(jsonrpc_err(
-            Value::Null,
-            -32600,
-            "Invalid Request: jsonrpc must be \"2.0\"".into(),
-        ));
-    }
-    let id = match msg.get("id") {
-        None => return StdioAction::Skip,
-        Some(v) if v.is_string() || v.is_number() => v.clone(),
-        Some(_) => {
-            return StdioAction::Reply(jsonrpc_err(
-                Value::Null,
-                -32600,
-                "Invalid Request: id must be string or number".into(),
-            ));
-        }
-    };
-    let Some(method) = msg
-        .get("method")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
-        return StdioAction::Reply(jsonrpc_err(
-            id,
-            -32600,
-            "Invalid Request: method must be a non-empty string".into(),
-        ));
-    };
-    StdioAction::Call { id, method, msg }
-}
-
-fn jsonrpc_ok(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn jsonrpc_err(id: Value, code: i64, message: String) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 /// 向 Hub 本机环回 RPC 转发单次工具调用（显式限制响应体积与超时）。

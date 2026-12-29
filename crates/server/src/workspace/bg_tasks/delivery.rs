@@ -30,6 +30,116 @@ pub(super) async fn wait_commands(tasks: &[Arc<ManagedTask>]) {
 }
 
 impl BackgroundTaskManager {
+    /// 取消归档会话时解除后台任务封禁。
+    pub fn reopen_session(&self, session_id: &str) {
+        lock_unpoisoned(&self.closed_sessions).remove(session_id);
+    }
+
+    pub(crate) fn is_session_closed(&self, session_id: &str) -> bool {
+        lock_unpoisoned(&self.closed_sessions).contains(session_id)
+    }
+
+    pub(super) async fn remove_session_snapshot(&self, session_id: &str) {
+        if let Err(err) = self
+            .store
+            .write_or_remove(session_id.to_owned(), None)
+            .await
+        {
+            tracing::warn!(session_id, error = %err, "归档清理后台任务快照失败");
+        }
+    }
+
+    pub(super) fn ensure_accepting(&self, session_id: &str) -> Result<(), WorkspaceError> {
+        if *self.stopping.borrow() {
+            return Err(WorkspaceError::Io("Hub 正在停机，无法启动后台任务".into()));
+        }
+        if self.is_session_closed(session_id) {
+            return Err(WorkspaceError::Io("会话已归档，无法启动后台任务".into()));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reserve_spawn_slot(
+        &self,
+        session_id: &str,
+    ) -> Result<SpawnSlotGuard, WorkspaceError> {
+        let guard = self.tasks.lock().await;
+        self.ensure_accepting(session_id)?;
+        check_capacity_locked(&guard, session_id, self.reserved_spawns.count(session_id))?;
+        Ok(self.reserved_spawns.reserve(session_id))
+    }
+
+    /// 持久写入并原子入表（若等待期间调用方被取消，同步回滚任务、防休眠租约、槽位与落盘快照）。
+    pub(super) async fn persist_and_insert_with_slot(
+        &self,
+        session_id: &str,
+        task: Arc<ManagedTask>,
+        slot: Option<SpawnSlotGuard>,
+    ) -> Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError> {
+        let io_lock = self.io_locks.get_or_create(session_id);
+        let io_guard = io_lock.lock_owned().await;
+
+        let (prospective, rollback_snap) = {
+            self.ensure_accepting(session_id)?;
+            let guard = self.tasks.lock().await;
+            let other_reserved = self
+                .reserved_spawns
+                .count(session_id)
+                .saturating_sub(usize::from(slot.is_some()));
+            check_capacity_locked(&guard, session_id, other_reserved)?;
+            let mut prev: Vec<PersistedTask> = guard
+                .get(session_id)
+                .map(|b| b.items.iter().map(|t| t.to_persisted()).collect())
+                .unwrap_or_default();
+            let mut tasks = prev.clone();
+            tasks.push(task.to_persisted());
+            compact_timer_wakes_if_oversized(&mut tasks);
+            let prev_snap = (!prev.is_empty()).then(|| {
+                compact_timer_wakes_if_oversized(&mut prev);
+                SessionSnapshot {
+                    version: SNAPSHOT_VERSION,
+                    session_id: session_id.to_owned(),
+                    tasks: prev,
+                }
+            });
+            (
+                SessionSnapshot {
+                    version: SNAPSHOT_VERSION,
+                    session_id: session_id.to_owned(),
+                    tasks,
+                },
+                prev_snap,
+            )
+        };
+
+        let store = self.store.clone();
+        let tasks_map = Arc::clone(&self.tasks);
+        let new_wake_gate = self.wake_gates.get_or_create(session_id);
+        let sid = session_id.to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _io_guard = io_guard;
+            if let Err(err) = store.write_or_remove(sid.clone(), Some(prospective)).await {
+                let _ = tx.send(Err(WorkspaceError::Io(format!(
+                    "持久化后台任务失败: {err}"
+                ))));
+                return;
+            }
+            let ctx = PendingInsert {
+                store: &store,
+                tasks_map: &tasks_map,
+                sid,
+                task,
+                new_wake_gate,
+                slot,
+                rollback_snap,
+            };
+            finalize_insert_or_rollback(ctx, tx).await;
+        });
+        rx.await
+            .map_err(|_| WorkspaceError::Io("持久化后台任务协程异常中断".into()))?
+    }
+
     pub(super) async fn finish_and_notify(self: &Arc<Self>, ctx: TaskCtx<'_>, end: TaskEnd) {
         let TaskCtx {
             session_id,
@@ -302,7 +412,83 @@ pub(super) async fn stop_detached(
         .map_err(|_| WorkspaceError::Io("后台任务停止协程异常中断".into()))?
 }
 
-/// 进程组同步强杀守卫：在 `spawn` 与入表之间若 Future 被取消，确保连同孙进程组一并终止（BUG-942）。
+/// 持久化完成后的待入表事务上下文（打包参数以满足 `clippy::too_many_arguments`）。
+pub(super) struct PendingInsert<'a> {
+    pub(super) store: &'a SnapshotStore,
+    pub(super) tasks_map: &'a Mutex<HashMap<String, SessionTasks>>,
+    pub(super) sid: String,
+    pub(super) task: Arc<ManagedTask>,
+    pub(super) new_wake_gate: Arc<Mutex<()>>,
+    pub(super) slot: Option<SpawnSlotGuard>,
+    pub(super) rollback_snap: Option<SessionSnapshot>,
+}
+
+type InsertReplyTx =
+    tokio::sync::oneshot::Sender<Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError>>;
+
+/// 将持久化写入、内存入表与取消回滚绑定在同一原子协程内，全程持有 `io_guard`；
+/// 若 `tx.send(...)` 恰好在 `tx.is_closed()` 复核后因调用方取消而失败，立即摘除幽灵任务、释放防休眠租约并回滚快照。
+pub(super) async fn finalize_insert_or_rollback(ctx: PendingInsert<'_>, tx: InsertReplyTx) {
+    let PendingInsert {
+        store,
+        tasks_map,
+        sid,
+        task,
+        new_wake_gate,
+        slot,
+        rollback_snap,
+    } = ctx;
+    let mut guard = tasks_map.lock().await;
+    if tx.is_closed() {
+        drop(guard);
+        drop(slot);
+        if let Err(err) = store.write_or_remove(sid.clone(), rollback_snap).await {
+            tracing::warn!(session_id = %sid, error = %err, "取消回滚清理后台任务快照失败");
+        }
+        return;
+    }
+    task.arm_keep_awake();
+    let info = task.snapshot();
+    let inserted_id = task.id.clone();
+    let bucket = guard
+        .entry(sid.clone())
+        .or_insert_with(|| SessionTasks::new(new_wake_gate));
+    bucket.items.push(Arc::clone(&task));
+    let gate = Arc::clone(&bucket.wake_gate);
+    if tx.send(Ok((info, gate))).is_err() {
+        rollback_inserted_locked(guard, &sid, &inserted_id, task, slot, store, rollback_snap).await;
+        return;
+    }
+    if let Some(s) = slot {
+        s.release();
+    }
+}
+
+pub(super) async fn rollback_inserted_locked(
+    mut guard: tokio::sync::MutexGuard<'_, HashMap<String, SessionTasks>>,
+    sid: &str,
+    inserted_id: &str,
+    task: Arc<ManagedTask>,
+    slot: Option<SpawnSlotGuard>,
+    store: &SnapshotStore,
+    rollback_snap: Option<SessionSnapshot>,
+) {
+    // 极端取消窗口：调用方 rx 在 is_closed() 与 send() 之间析构，同步摘除任务、释放 KeepAwake 与槽位并回滚快照。
+    task.cancel_running(now_ms());
+    if let Some(b) = guard.get_mut(sid) {
+        b.items.retain(|t| t.id != inserted_id);
+        if b.items.is_empty() {
+            guard.remove(sid);
+        }
+    }
+    drop(guard);
+    drop(slot);
+    if let Err(err) = store.write_or_remove(sid.to_owned(), rollback_snap).await {
+        tracing::warn!(session_id = %sid, error = %err, "取消回滚清理后台任务快照失败");
+    }
+}
+
+/// 进程组同步强杀守卫：若入表前 Future 被取消，确保连同孙进程组一并终止（BUG-942）。
 pub(super) struct ProcessGroupDropGuard(Option<u32>);
 
 impl ProcessGroupDropGuard {

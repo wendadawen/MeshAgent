@@ -28,6 +28,7 @@ fn preview_mime_for_path(path: &Path) -> Option<&'static str> {
         "bmp" => Some("image/bmp"),
         "ico" => Some("image/x-icon"),
         "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
         "pdf" => Some("application/pdf"),
         _ => None,
     }
@@ -60,10 +61,67 @@ fn trim_incomplete_utf8_tail(buf: &[u8]) -> &[u8] {
     buf
 }
 
+/// 尝试按 UTF-16LE/BE BOM 安全解码文本（排除 UTF-32LE 前缀、截断半个码元/代理对与非法控制字符）。
+/// 未命中 BOM 返回 `None`；命中 BOM 但非合法文本返回 `Some(None)` 以回退二进制。
+fn try_decode_utf16_bom(buf: &[u8], truncated: bool) -> Option<Option<String>> {
+    let (big_endian, raw_payload) =
+        if buf.starts_with(&[0xFF, 0xFE]) && !buf.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+            (false, &buf[2..])
+        } else {
+            (true, buf.strip_prefix(&[0xFE, 0xFF])?)
+        };
+    let even_len = if truncated {
+        raw_payload.len() & !1
+    } else if raw_payload.len() % 2 != 0 {
+        return Some(None);
+    } else {
+        raw_payload.len()
+    };
+    let mut units: Vec<u16> = raw_payload[..even_len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if big_endian {
+                u16::from_be_bytes(*pair)
+            } else {
+                u16::from_le_bytes(*pair)
+            }
+        })
+        .collect();
+    // 截断恰落在代理对高代理处时回退最后一个码元，避免误判为非法 UTF-16。
+    if truncated
+        && let Some(&last) = units.last()
+        && (0xD800..=0xDBFF).contains(&last)
+    {
+        units.pop();
+    }
+    let mut out = String::with_capacity(units.len());
+    for decoded in char::decode_utf16(units) {
+        let Ok(ch) = decoded else {
+            return Some(None);
+        };
+        if ch.is_ascii_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            return Some(None);
+        }
+        out.push(ch);
+    }
+    if truncated && out.ends_with('\r') {
+        out.pop();
+    }
+    Some(Some(out))
+}
+
 fn decode_text_preview(mut buf: Vec<u8>, read_limit: usize, size: u64) -> (String, bool, bool) {
     let truncated = buf.len() > read_limit || size > read_limit as u64;
     if buf.len() > read_limit {
         buf.truncate(read_limit);
+    }
+    if let Some(decoded) = try_decode_utf16_bom(&buf, truncated) {
+        return match decoded {
+            Some(text) => (text, truncated, false),
+            None => (String::new(), false, true),
+        };
     }
     if is_probably_binary(&buf) {
         return (String::new(), false, true);
@@ -328,5 +386,50 @@ mod tests {
         let (decoded, truncated, binary) = decode_text_preview(crlf, 4, 8);
         assert!(truncated && !binary);
         assert_eq!(decoded, "abc");
+    }
+
+    #[test]
+    fn decodes_utf16_bom_text_rejects_invalid_utf16_and_supports_avif_mime() {
+        assert_eq!(
+            preview_mime_for_path(Path::new("/tmp/photo.AVIF")),
+            Some("image/avif")
+        );
+
+        let sample = "你好 UTF-16🚀\r\nline2";
+        let mut le = vec![0xFF, 0xFE];
+        let mut be = vec![0xFE, 0xFF];
+        for unit in sample.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let (txt_le, trunc_le, bin_le) =
+            decode_text_preview(le.clone(), MAX_CODE_READ_BYTES, le.len() as u64);
+        assert_eq!(txt_le, sample);
+        assert!(!trunc_le && !bin_le);
+        let (txt_be, trunc_be, bin_be) =
+            decode_text_preview(be.clone(), MAX_CODE_READ_BYTES, be.len() as u64);
+        assert_eq!(txt_be, sample);
+        assert!(!trunc_be && !bin_be);
+
+        // 截断落在奇数长度与代理对高代理处仍能安全解码为完整文本。
+        for cut in (3..le.len()).step_by(2) {
+            let (partial, truncated, binary) =
+                decode_text_preview(le.clone(), cut, le.len() as u64);
+            assert!(truncated && !binary, "cut={cut} 不应误判二进制");
+            assert!(sample.starts_with(&partial) || sample.starts_with(&format!("{partial}\r")));
+        }
+
+        // 含 NUL / 非法控制字符、孤立代理、奇数字节或 UTF-32LE 前缀仍判为二进制。
+        for bad in [
+            vec![0xFF, 0xFE, 0x00, 0x00, b'a', 0x00],
+            vec![0xFF, 0xFE, b'a', 0x00, 0x00, 0x00],
+            vec![0xFF, 0xFE, 0x01, 0x00],
+            vec![0xFF, 0xFE, b'a'],
+            vec![0xFE, 0xFF, 0xD8, 0x00],
+        ] {
+            let (_, _, binary) =
+                decode_text_preview(bad.clone(), MAX_CODE_READ_BYTES, bad.len() as u64);
+            assert!(binary, "非法 UTF-16 负载必须判为二进制: {bad:?}");
+        }
     }
 }
