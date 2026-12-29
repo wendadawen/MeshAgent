@@ -95,17 +95,28 @@ function invokeLocal<T>(promise: Promise<T>, fallbackMessage: string): Promise<T
 }
 
 async function saveDesktopFile(input: SaveFileInput): Promise<string> {
+  const { signal } = input;
+  signal?.throwIfAborted();
   const token = await invokeLocal(
     invoke<number>("mesh_begin_save_file", { fileName: input.fileName }),
     "保存文件失败",
   );
   try {
+    signal?.throwIfAborted();
     for await (const base64 of input.chunks) {
+      signal?.throwIfAborted();
       await invokeLocal(invoke("mesh_write_save_file_chunk", { token, base64 }), "保存文件失败");
+      signal?.throwIfAborted();
     }
-    return await invokeLocal(invoke<string>("mesh_finish_save_file", { token }), "保存文件失败");
+    signal?.throwIfAborted();
+    const saved = await invokeLocal(
+      invoke<string>("mesh_finish_save_file", { token }),
+      "保存文件失败",
+    );
+    return saved;
   } catch (err) {
     await invoke("mesh_abort_save_file", { token }).catch(() => undefined);
+    if (signal?.aborted) throw err;
     throw wrapLocalHostError(err, "保存文件失败");
   }
 }
@@ -116,7 +127,56 @@ export function createTauriBridge(): ClientBridge {
   let sharedListenPromise: Promise<void> | null = null;
   let lastListenError: LocalHostErrorPayload | null = null;
   let listenGen = 0;
+  let reconcileSeq = 0;
+  let initialKeepAliveReconciled = false;
+  const ensureSharedListener = () => {
+    if (sharedListenPromise || sharedUnlisten) return;
+    const gen = ++listenGen;
+    lastListenError = null;
+    const ready = listen<BridgeEvent>(BRIDGE_EVENT_CHANNEL, (event) => {
+      if (gen !== listenGen || listeners.size === 0) return;
+      if (event.payload.kind === "stream_lagged") {
+        void reconcileKeepAlive();
+      } else if (event.payload.kind === "state_changed") {
+        bumpHubStateRev(event.payload.hubId);
+        keepAlive.onState(event.payload.hubId, event.payload.connection);
+      }
+      for (const fn of [...listeners]) {
+        if (!listeners.has(fn)) continue;
+        try {
+          fn(event.payload);
+        } catch (err) {
+          console.error("[MeshAgent] 桥接事件监听器异常", err);
+        }
+      }
+    })
+      .then((unlistenFn) => {
+        if (gen === listenGen && listeners.size > 0) {
+          sharedUnlisten = unlistenFn;
+          sharedListenPromise = null;
+          lastListenError = null;
+          if (!initialKeepAliveReconciled) {
+            void reconcileKeepAlive();
+          }
+        } else {
+          if (gen === listenGen) sharedListenPromise = null;
+          unlistenFn();
+        }
+      })
+      .catch((err) => {
+        // 监听注册失败时记录错误，阻断本次就绪放行并允许下次 awaitListenerReady 主动重试。
+        if (gen === listenGen) {
+          sharedListenPromise = null;
+          lastListenError = wrapLocalHostError(err, "订阅客户端事件失败");
+        }
+        console.error("[MeshAgent] 桥接事件监听注册失败", err);
+      });
+    sharedListenPromise = ready;
+  };
   const awaitListenerReady = async (): Promise<void> => {
+    if (listeners.size > 0 && !sharedUnlisten && !sharedListenPromise) {
+      ensureSharedListener();
+    }
     while (sharedListenPromise) {
       const pending = sharedListenPromise;
       await pending;
@@ -145,8 +205,6 @@ export function createTauriBridge(): ClientBridge {
   const isHubConnectionState = (value: unknown): value is HubConnectionState =>
     typeof value === "object" && value !== null && "state" in value;
 
-  let reconcileSeq = 0;
-  let initialKeepAliveReconciled = false;
   const reconcileKeepAlive = async (): Promise<void> => {
     if (!hasAndroidBridge()) return;
     const seq = ++reconcileSeq;
@@ -252,51 +310,7 @@ export function createTauriBridge(): ClientBridge {
     invoke: (hubId, command: Command) => invoke<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       listeners.add(listener);
-      if (!sharedListenPromise && !sharedUnlisten) {
-        const gen = ++listenGen;
-        lastListenError = null;
-        const ready = listen<BridgeEvent>(BRIDGE_EVENT_CHANNEL, (event) => {
-          if (gen !== listenGen || listeners.size === 0) return;
-          if (event.payload.kind === "stream_lagged") {
-            void reconcileKeepAlive();
-          } else if (event.payload.kind === "state_changed") {
-            bumpHubStateRev(event.payload.hubId);
-            keepAlive.onState(event.payload.hubId, event.payload.connection);
-          }
-          for (const fn of [...listeners]) {
-            if (!listeners.has(fn)) continue;
-            try {
-              fn(event.payload);
-            } catch (err) {
-              console.error("[MeshAgent] 桥接事件监听器异常", err);
-            }
-          }
-        })
-          .then((unlistenFn) => {
-            if (gen === listenGen && listeners.size > 0) {
-              sharedUnlisten = unlistenFn;
-              sharedListenPromise = null;
-              lastListenError = null;
-              if (!initialKeepAliveReconciled) {
-                void reconcileKeepAlive();
-              }
-            } else {
-              if (gen === listenGen) {
-                sharedListenPromise = null;
-              }
-              unlistenFn();
-            }
-          })
-          .catch((err) => {
-            // 监听注册失败时记录错误，阻断 connect/takePendingNotification/checkUpdate 静默放行并允许下次重试。
-            if (gen === listenGen) {
-              sharedListenPromise = null;
-              lastListenError = wrapLocalHostError(err, "订阅客户端事件失败");
-            }
-            console.error("[MeshAgent] 桥接事件监听注册失败", err);
-          });
-        sharedListenPromise = ready;
-      }
+      ensureSharedListener();
       let unsubscribed = false;
       return () => {
         if (unsubscribed) return;
@@ -304,6 +318,8 @@ export function createTauriBridge(): ClientBridge {
         listeners.delete(listener);
         if (listeners.size === 0) {
           listenGen += 1;
+          reconcileSeq += 1;
+          initialKeepAliveReconciled = false;
           sharedListenPromise = null;
           lastListenError = null;
           const fn = sharedUnlisten;
@@ -386,9 +402,19 @@ export function createTauriBridge(): ClientBridge {
       : {
           openLocalPath: (path: string) =>
             invokeLocal(invoke("mesh_open_local_path", { path }), "无法打开本地路径"),
-          openWorkspaceEditor: (hubId, sessionId, filePath) =>
+          openWorkspaceEditor: (hubId, sessionId, filePath, line) =>
             invokeLocal(
-              invoke("mesh_open_workspace_editor", { hubId, sessionId, filePath }),
+              invoke("mesh_open_workspace_editor", {
+                hubId,
+                sessionId,
+                filePath,
+                ...(typeof line === "number" &&
+                Number.isInteger(line) &&
+                line > 0 &&
+                line <= 0xffff_ffff
+                  ? { line }
+                  : {}),
+              }),
               "无法打开编辑器",
             ),
           saveFile: saveDesktopFile,

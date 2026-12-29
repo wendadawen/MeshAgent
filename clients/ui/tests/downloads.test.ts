@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SaveFileInput } from "../src/bridge/interface";
 import type { Reply } from "../src/protocol";
 import { downloadWorkspaceFile } from "../src/state/downloads";
-import { useMesh } from "../src/state/store";
+import { appendCappedToast } from "../src/state/sessionIndex";
+import { toast, useMesh } from "../src/state/store";
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn(), saveNativeFile: vi.fn() }));
 
@@ -93,5 +94,49 @@ describe("完整文件下载", () => {
     }
     expect(aborted).toHaveBeenCalledTimes(2);
     expect(finished).not.toHaveBeenCalled();
+  });
+
+  it("保存未 settle 前去重防并发双写，透传 signal 且活跃下载 Toast 不被驱逐", async () => {
+    let releaseSave!: () => void;
+    let seenSignal: AbortSignal | undefined;
+    bridge.invoke.mockResolvedValue(chunk(0, "AAEC/w=="));
+    bridge.saveNativeFile.mockImplementation(
+      ({ signal }: SaveFileInput) =>
+        new Promise<string>((_, reject) => {
+          seenSignal = signal;
+          releaseSave = () => reject(new Error("aborted"));
+        }),
+    );
+
+    const p1 = downloadWorkspaceFile("session", "big.bin", "big.bin");
+    await waitFor(() => expect(bridge.saveNativeFile).toHaveBeenCalledTimes(1));
+    expect(seenSignal).toBeInstanceOf(AbortSignal);
+    const dlToast = useMesh.getState().toasts.find((item) => item.action?.label === "取消下载");
+    expect(dlToast?.pinned).toBe(true);
+
+    // 即使已塞满其他动作/错误 Toast，活跃下载的取消入口仍不被驱逐。
+    toast("错误1", "alert", "详情", "error");
+    toast("通知1", "alert", "", "info", { label: "看", onClick: () => undefined });
+    toast("通知2", "alert", "", "info", { label: "看", onClick: () => undefined });
+    expect(useMesh.getState().toasts.some((item) => item.id === dlToast?.id)).toBe(true);
+    const capped = appendCappedToast(
+      [dlToast!, ...useMesh.getState().toasts.filter((t) => t.id !== dlToast!.id)],
+      { id: 999, text: "新", icon: "check", tone: "info", detail: "" },
+    );
+    expect(capped.some((item) => item.id === dlToast!.id)).toBe(true);
+
+    // 用户取消但旧 saveNativeFile 尚未 settle：再次下载被去重，不并发双写。
+    dlToast!.action!.onClick();
+    expect(seenSignal?.aborted).toBe(true);
+    await downloadWorkspaceFile("session", "big.bin", "big.bin");
+    expect(bridge.saveNativeFile).toHaveBeenCalledTimes(1);
+
+    releaseSave();
+    await p1;
+
+    // 旧保存真正 settle 后允许重新下载。
+    bridge.saveNativeFile.mockResolvedValueOnce("big.bin");
+    await downloadWorkspaceFile("session", "big.bin", "big.bin");
+    expect(bridge.saveNativeFile).toHaveBeenCalledTimes(2);
   });
 });

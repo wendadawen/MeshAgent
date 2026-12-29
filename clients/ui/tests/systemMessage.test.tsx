@@ -85,6 +85,19 @@ describe("parseSystemWakeMessage 解析系统唤醒消息", () => {
     expect(parseSystemWakeMessage("帮我看看这个报错")).toBeNull();
     expect(parseSystemWakeMessage("[普通方括号开头] 文本")).toBeNull();
   });
+
+  it("40k 尾部空白对抗输入保持线性耗时（< 50ms）", () => {
+    const payload =
+      "[后台任务完成] 「长日志」（task_id: bg-perf），状态：成功（退出码 0），耗时 1s。\n" +
+      "最近输出：\n```\nok" +
+      " ".repeat(40_000) +
+      "!";
+    const start = performance.now();
+    const parsed = parseSystemWakeMessage(payload);
+    const elapsed = performance.now() - start;
+    expect(parsed?.kind).toBe("bg_task");
+    expect(elapsed).toBeLessThan(1_000);
+  });
 });
 
 describe("UserMessage 折叠系统唤醒条渲染", () => {

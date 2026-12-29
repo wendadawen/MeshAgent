@@ -37,6 +37,7 @@ import { isStatusBusy } from "./types";
 import { ensureLoaded } from "./sessionLoad";
 import { recordLocalSessionCreated, upsertFreshSession } from "./sessionIndex";
 import { useMesh } from "./store";
+import { resetComposerInserts } from "./ui";
 import type { Draft, QueuedMessage } from "./types";
 
 /** 仅在断线/超时/传输异常等不确定失败时保留幂等键，明确业务拒绝则下次重发生成新键。 */
@@ -98,6 +99,7 @@ export function openNewChat(
     null;
   const noDir = options.noDir ?? !candidate;
   const dir = noDir ? null : candidate;
+  resetComposerInserts();
   useMesh.setState((s) => ({
     activeId: null,
     mode: "chat",
@@ -188,6 +190,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
         recordLocalSessionCreated(session.id);
         const prefs = usePrefs.getState();
         if (prefs.panelMaximized) prefs.set({ panelMaximized: false });
+        if (useMesh.getState().newChat?.key === key) resetComposerInserts();
         useMesh.setState((s) => ({
           ...commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, false, cleared),
           sessions: upsertFreshSession(s.sessions, session),
@@ -206,13 +209,9 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
         if (afterCreate.hubId === targetHubId && afterCreate.sessions.length > 0) {
           scheduleShellCacheWrite(afterCreate.hubId, afterCreate.sessions, afterCreate.activeId);
         }
-        const prev = resolveLastChoice(
-          targetHubId ? prefs.lastByHub[targetHubId] : undefined,
-          prefs.last,
-        );
         prefs.setLastForHub(targetHubId, {
           permission: input.permission,
-          dir: input.dir ?? prev.dir,
+          dir: input.dir,
         });
         const firstKey = readDraftSendKey(draft) || makeIdempotencyKey();
         const res = await sendMessageWithKey(
@@ -341,6 +340,9 @@ export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
           true,
         ),
       undefined,
+      (err, epoch) => {
+        if (isHubEpoch(epoch)) reportActionError(err);
+      },
     ),
   );
 }
@@ -348,20 +350,26 @@ export function sendQueuedNow(sessionId: string, item: QueuedMessage) {
 /** 撤回一条排队消息：返回服务端下发的完整消息（含原始图片附件），失败或重复点击返回 `null`。 */
 export function cancelQueued(sessionId: string, queueId: string): Promise<QueuedMessage | null> {
   return withLock(inFlightQueueOps, `${currentHubEpoch()}:${sessionId}:${queueId}`, null, () =>
-    runEpoch<QueuedMessage | null>(async () => {
-      const reply = expectReply(
-        await invokeWithQuietWait(
-          {
-            type: "cancel_queued_message",
-            session_id: sessionId,
-            queue_id: queueId,
-          },
-          true,
-          invoke,
-        ),
-        "queued_message",
-      );
-      return reply.message;
-    }, null),
+    runEpoch<QueuedMessage | null>(
+      async () => {
+        const reply = expectReply(
+          await invokeWithQuietWait(
+            {
+              type: "cancel_queued_message",
+              session_id: sessionId,
+              queue_id: queueId,
+            },
+            true,
+            invoke,
+          ),
+          "queued_message",
+        );
+        return reply.message;
+      },
+      null,
+      (err, epoch) => {
+        if (isHubEpoch(epoch)) reportActionError(err);
+      },
+    ),
   );
 }

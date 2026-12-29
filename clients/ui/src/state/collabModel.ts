@@ -15,6 +15,12 @@ export interface CollabTurnEventsState {
 
 export type ChildState = "waiting" | "running" | "preparing" | "error" | "interrupted" | "done";
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+const ownGet = <T>(record: Record<string, T>, key: string): T | undefined =>
+  !UNSAFE_KEYS.has(key) && hasOwn(record, key) ? record[key] : undefined;
+
 export const EMPTY_COLLAB: CollabChild[] = [];
 export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
 
@@ -145,7 +151,7 @@ export function applyCollabTurnUpdated(
 ) {
   const { parent_id: parentId, child_id: childId, turn_id: turnId } = turn;
   if (!parentId || !childId || !turnId || (envSessionId && envSessionId !== parentId)) return state;
-  const list = state.collabs[parentId];
+  const list = ownGet(state.collabs, parentId);
   const idx = list?.findIndex((c) => c.child_id === childId) ?? -1;
   let child = idx !== -1 ? list![idx]! : null;
   if (!child) {
@@ -153,7 +159,7 @@ export function applyCollabTurnUpdated(
       ? state.findSession(childId)
       : state.sessions.find((x) => x.id === childId);
     if (!s || s.parent_id !== parentId) {
-      return state.collabDirty[parentId]
+      return ownGet(state.collabDirty, parentId) || UNSAFE_KEYS.has(parentId)
         ? state
         : { ...state, collabDirty: { ...state.collabDirty, [parentId]: true as const } };
     }
@@ -196,9 +202,19 @@ export function applyCollabTurnUpdated(
     child,
     nextChild,
   );
+  // 终态协作事件落到 waiting_approval 时保留当前状态但标脏，等待快照权威对账待审批是否已解除。
+  const needsWaitingSync =
+    !child.archived &&
+    child.status === "waiting_approval" &&
+    turn.status !== "running" &&
+    turns.every((t) => t.status !== "running");
+  const collabDirty =
+    needsWaitingSync && !ownGet(state.collabDirty, parentId) && !UNSAFE_KEYS.has(parentId)
+      ? { ...state.collabDirty, [parentId]: true as const }
+      : state.collabDirty;
   return {
     collabs: { ...state.collabs, [parentId]: nextList },
-    collabDirty: state.collabDirty,
+    collabDirty,
     collabTurnEvents,
   };
 }
@@ -242,7 +258,7 @@ function invalidateTurnChanges(
     )
       continue;
     const key = collabTurnKey(hubId, turn.parent_id, child.child_id, turn.turn_id);
-    const cached = events[key];
+    const cached = ownGet(events, key);
     if (!cached || (!cached.loaded && !cached.loading)) continue;
     if (next === events) next = { ...events };
     next[key] = staleTurnCache(cached);
@@ -265,7 +281,7 @@ export function commitCollabSnapshot(
     if (kept.has(prev.child_id)) continue;
     for (const turn of prev.turns) {
       const key = collabTurnKey(hubId, turn.parent_id, prev.child_id, turn.turn_id);
-      if (!(key in collabTurnEvents)) continue;
+      if (!hasOwn(collabTurnEvents, key)) continue;
       if (collabTurnEvents === events) collabTurnEvents = { ...events };
       delete collabTurnEvents[key];
     }
@@ -295,10 +311,10 @@ export function patchCollabOnSessionUpdated(
 } {
   const same = { collabs, collabTurnEvents };
   const pid = session.parent_id;
-  if (!pid) return same;
+  if (!pid || UNSAFE_KEYS.has(pid)) return same;
   if (prevUpdatedAt !== undefined && session.updated_at < prevUpdatedAt) return same;
-  const list = collabs[pid];
-  if (!list && !timelines[pid]?.loaded) return same;
+  const list = ownGet(collabs, pid);
+  if (!list && !ownGet(timelines, pid)?.loaded) return same;
   const base = list ?? [];
   const idx = base.findIndex((c) => c.child_id === session.id);
   if (idx === -1) {

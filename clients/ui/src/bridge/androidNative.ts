@@ -247,16 +247,25 @@ interface AndroidKeepAliveTracker {
   ): void;
 }
 
-/** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；取消对空表和 lastNotice 的停服短路抑制，避免 Activity 重建后留下僵尸前台服务。 */
+/** 根据连接状态事件与主动断连/移除同步 Android 前台保活服务；connecting/reconnecting 视为活跃态，防止重建期间误停服务。 */
 export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
   const connectedHubs = new Map<string, string>();
+  const pendingHubs = new Set<string>();
   let lastNotice: string | null = null;
   const sync = (forceStop = false) => {
     if (!hasAndroidBridge()) return;
-    if (connectedHubs.size === 0) {
+    if (connectedHubs.size === 0 && pendingHubs.size === 0) {
       if (forceStop || lastNotice !== null) {
         postBridgeNotice("stopKeepAlive");
         lastNotice = null;
+      }
+      return;
+    }
+    if (connectedHubs.size === 0) {
+      const text = "正在连接 Hub…";
+      if (lastNotice === text) return;
+      if (postBridgeNotice("startKeepAlive", { title: "MeshAgent", text })) {
+        lastNotice = text;
       }
       return;
     }
@@ -268,31 +277,35 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
       lastNotice = text;
     }
   };
-  const onState = (hubId: string, connection: HubConnectionState) => {
+  const applyState = (hubId: string, connection: HubConnectionState) => {
     if (connection.state === "connected") {
       connectedHubs.set(hubId, connection.server.name);
-      sync();
-    } else if (connection.state === "disconnected") {
+      pendingHubs.delete(hubId);
+    } else if (connection.state === "connecting" || connection.state === "reconnecting") {
       connectedHubs.delete(hubId);
-      sync(true);
+      pendingHubs.add(hubId);
+    } else {
+      connectedHubs.delete(hubId);
+      pendingHubs.delete(hubId);
     }
   };
   return {
-    onState,
+    onState(hubId: string, connection: HubConnectionState) {
+      applyState(hubId, connection);
+      sync(connection.state === "disconnected");
+    },
     removeHub(hubId: string) {
       connectedHubs.delete(hubId);
+      pendingHubs.delete(hubId);
       sync(true);
     },
     hasHub(hubId: string) {
-      return connectedHubs.has(hubId);
+      return connectedHubs.has(hubId) || pendingHubs.has(hubId);
     },
     syncSnapshot(entries: ReadonlyArray<readonly [string, HubConnectionState]>) {
       connectedHubs.clear();
-      for (const [hubId, connection] of entries) {
-        if (connection.state === "connected") {
-          connectedHubs.set(hubId, connection.server.name);
-        }
-      }
+      pendingHubs.clear();
+      for (const [hubId, connection] of entries) applyState(hubId, connection);
       sync(true);
     },
     reconcile(
@@ -301,17 +314,12 @@ export function createAndroidKeepAliveTracker(): AndroidKeepAliveTracker {
       skipEvictIds: ReadonlySet<string>,
     ) {
       for (const id of [...connectedHubs.keys()]) {
-        if (!knownHubIds.has(id) && !skipEvictIds.has(id)) {
-          connectedHubs.delete(id);
-        }
+        if (!knownHubIds.has(id) && !skipEvictIds.has(id)) connectedHubs.delete(id);
       }
-      for (const [hubId, connection] of updates) {
-        if (connection.state === "connected") {
-          connectedHubs.set(hubId, connection.server.name);
-        } else if (connection.state === "disconnected") {
-          connectedHubs.delete(hubId);
-        }
+      for (const id of [...pendingHubs]) {
+        if (!knownHubIds.has(id) && !skipEvictIds.has(id)) pendingHubs.delete(id);
       }
+      for (const [hubId, connection] of updates) applyState(hubId, connection);
       sync(true);
     },
   };
@@ -399,6 +407,8 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
   if (!hasAndroidBridge()) {
     throw localHostError("当前宿主未提供原生文件保存能力", "保存文件失败");
   }
+  const { signal } = input;
+  signal?.throwIfAborted();
   const startedRaw = await callBridge<unknown>(
     "beginSaveFile",
     { fileName: input.fileName, mimeType: input.mimeType },
@@ -421,7 +431,9 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
     throw localHostError("创建下载文件返回空令牌", "保存文件失败");
   }
   try {
+    signal?.throwIfAborted();
     for await (const chunk of input.chunks) {
+      signal?.throwIfAborted();
       const writeRaw = await callBridge<unknown>(
         "writeSaveFileChunk",
         { token, base64Chunk: chunk },
@@ -434,13 +446,16 @@ export async function saveAndroidFile(input: SaveFileInput): Promise<string> {
       if (err) {
         throw localHostError(err, "保存文件失败");
       }
+      signal?.throwIfAborted();
     }
+    signal?.throwIfAborted();
     const doneRaw = await callBridge<unknown>("finishSaveFile", { token }, HEAVY_BRIDGE_TIMEOUT_MS);
     const done = typeof doneRaw === "string" ? doneRaw : "";
     if (!done.startsWith("ok:")) {
       const detail = done.startsWith("err:") ? done.slice(4) : done || "保存文件失败";
       throw localHostError(detail, "保存文件失败");
     }
+    // 原子落盘已完成不可撤回：不再检查取消信号或补发无效 abortSaveFile，如实返回保存文件名。
     return done.slice(3).trim() || input.fileName;
   } catch (err) {
     postBridgeNotice("abortSaveFile", { token });

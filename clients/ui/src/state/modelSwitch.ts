@@ -1,7 +1,7 @@
 // 同 Agent 模型切换乐观态与连点合并：点击立即反馈，在途仅保留最新选择，失败自动无损回退。
 
 import { create } from "zustand";
-import { reportError } from "./errors";
+import { reportActionError } from "./errors";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
@@ -165,7 +165,7 @@ async function drainSlot(sessionId: string, slot: ModelSwitchSlot): Promise<void
         // 已被更新选择覆盖的失败静默跳过，由最新选择决定最终结果；末次失败自动回退并提示。
         if (slot.seq !== sentSeq) continue;
         dropPendingEntry(sessionId);
-        reportError(err);
+        reportActionError(err);
       }
     }
   } finally {

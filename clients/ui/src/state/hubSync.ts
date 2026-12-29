@@ -41,7 +41,7 @@ export function claimSyncSeq(scope: SyncScope, seq: number): boolean {
 }
 
 /** 读操作序号认领：受最新已应用读/写序号双重限制，且不抬高写操作屏障。 */
-function claimReadSyncSeq(scope: SyncScope, seq: number): boolean {
+export function claimReadSyncSeq(scope: SyncScope, seq: number): boolean {
   if (seq < appliedReadSync[scope] || seq < appliedSync[scope]) return false;
   appliedReadSync[scope] = seq;
   return true;
@@ -65,10 +65,23 @@ export function applyHubName(hubId: string | null, name: string) {
   });
 }
 
+let hubNetworkSeq = 0;
+export const currentHubNetworkSeq = () => hubNetworkSeq;
+export const bumpHubNetworkSeq = () => (hubNetworkSeq += 1);
+
+/** 按 ASCII 空白判定远端 relay_url 是否非空（防止纯 `\uFEFF` 等不可见字符被 JS `.trim()` 误判为空）。 */
+export function hasNonEmptyRawRelay(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, "").length > 0;
+}
+
 /** 将 Hub 下发的脱敏中继地址同步到本 Link 列表，确保手机离开局域网后可直接走中继。 */
 function syncHubRelay(hubId: string | null, rawRelay: string | null) {
   if (!hubId) return;
-  const clean = normalizeRelayUrl(rawRelay);
+  const nonEmpty = hasNonEmptyRawRelay(rawRelay);
+  const clean = nonEmpty ? normalizeRelayUrl(rawRelay) : "";
+  // 远端地址非空（含纯 \uFEFF / 畸形串）但前端归一化为空时，绝不盲目传 "" 清空本机已保存的中继地址。
+  if (nonEmpty && !clean) return;
   const saved = useMesh.getState().hubs.find((h) => h.hubId === hubId)?.relayUrl ?? "";
   if (clean === saved) return;
   void updateHubNetwork(hubId, { relayUrl: clean }).catch(() => undefined);
@@ -80,12 +93,16 @@ export function applyHubSettingsReply(
   reply: Extract<Reply, { type: "hub_settings" }>,
   syncRelay = false,
   reqSeq?: number,
+  isRead = syncRelay,
+  netSeq?: number,
 ): boolean {
   if (!hubId || useMesh.getState().hubId !== hubId) return false;
-  const claim = syncRelay ? claimReadSyncSeq : claimSyncSeq;
+  const claim = isRead ? claimReadSyncSeq : claimSyncSeq;
   if (reqSeq !== undefined && !claim("settings", reqSeq)) return false;
   applyHubName(hubId, reply.name);
-  if (syncRelay) syncHubRelay(hubId, reply.relay_url ?? null);
+  if (syncRelay && (netSeq === undefined || netSeq === hubNetworkSeq)) {
+    syncHubRelay(hubId, reply.relay_url ?? null);
+  }
   const applyPrefs = reqSeq === undefined || claim("modelPrefs", reqSeq);
   useMesh.setState((s) => {
     if (s.hubId !== hubId) return s;
@@ -203,6 +220,11 @@ export function isSessionsScopeSynced(epoch: number): boolean {
   return syncedEpoch === epoch && syncedScopes.has("sessions");
 }
 
+/** 标记指定代际已完成外部 MCP 清单同步。 */
+export function markMcpsScopeSynced(epoch: number) {
+  markScopeSynced("mcps", epoch);
+}
+
 function applyPendingNotificationIfReady(epoch: number) {
   const opened = notifyNav.applyNotificationOnSessionsReady(
     useMesh.getState().hubId,
@@ -314,11 +336,12 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
     return;
   }
   if (scope === "settings") {
+    const netSeq = currentHubNetworkSeq();
     const reply = await invoke({ type: "get_hub_settings" });
     if (
       current() &&
       reply.type === "hub_settings" &&
-      applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq)
+      applyHubSettingsReply(useMesh.getState().hubId, reply, true, seq, true, netSeq)
     ) {
       markScopeSynced("settings", epoch);
     }
@@ -345,7 +368,10 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
       });
       markScopeSynced("links", epoch);
     } else if (reply.type === "external_mcps") {
-      useMesh.setState({ externalMcps: reply.servers });
+      useMesh.setState((s) => ({
+        externalMcps: reply.servers,
+        mcpsSyncedRev: s.mcpsSyncedRev + 1,
+      }));
       markScopeSynced("mcps", epoch);
     }
   } catch (err) {

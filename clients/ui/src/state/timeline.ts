@@ -7,6 +7,7 @@ import {
   addUsage,
   appendStream,
   applyDecision,
+  isSyntheticPendingTurn,
   pushContextPoint,
   rollbackTurn,
   emptyTurn,
@@ -131,9 +132,10 @@ export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMEL
   let draft = base;
   for (const env of ordered) {
     if (env.seq <= draft.lastSeq) continue;
+    const type = env.event.type;
+    if (type === "collab_turn_updated") continue;
     // 仅首次写入复制 entries；历史回合与外部快照永远不就地修改。
     if (draft === base) draft = { ...base, firstSeq: base.firstSeq ?? env.seq };
-    const type = env.event.type;
     if (
       draft.entries === base.entries &&
       type !== "session_updated" &&
@@ -452,7 +454,14 @@ function withOpenStream(
 
 function resolveOrStash(t: Timeline, id: string, decision: OrphanDecision): Timeline {
   const key = `${decision.kind === "approval" ? "approval" : "question"}:${id}`;
-  if (!applyDecision(t.entries, key, decision) && (!t.loaded || t.hasMore)) {
+  if (applyDecision(t.entries, key, decision)) {
+    if (t.open !== null) {
+      const cur = t.entries[t.open];
+      if (cur && isSyntheticPendingTurn(cur) && cur.kind === "turn" && cur.state !== "live") {
+        t.open = null;
+      }
+    }
+  } else if (!t.loaded || t.hasMore) {
     const prev = t.orphanDecisions?.[key];
     if (!prev || decision.kind !== "escalated")
       t.orphanDecisions = { ...t.orphanDecisions, [key]: decision };

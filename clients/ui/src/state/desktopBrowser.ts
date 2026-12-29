@@ -1,15 +1,16 @@
-// Electron 桌面端原生 Chromium 浏览器面板状态与桥接代理（视图层唯一合法入口）。
+// Electron 桌面端原生 Chromium 浏览器面板状态与桥接代理（保持裸 sessionId 与主进程/Hub/AI/手机端一致）。
 
 import { create } from "zustand";
 import type {
+  BridgeCapabilities,
   ClientBridge,
   DesktopBrowserBounds,
   DesktopBrowserState,
   DesktopBrowserTab,
 } from "../bridge/interface";
-import { reportError } from "./errors";
-import { getBridge } from "./rpc";
-import { sessionById } from "./sessionIndex";
+import { reportActionError } from "./errors";
+import { capabilities, getBridge } from "./rpc";
+import { onSessionsDropped, sessionById } from "./sessionIndex";
 import { useMesh } from "./store";
 import { openWorkspaceTab } from "./ui";
 
@@ -18,12 +19,16 @@ export interface DesktopBrowserStoreState extends DesktopBrowserState {
   overlayCount: number;
 }
 
-const EMPTY_STATE: DesktopBrowserStoreState = {
+const EMPTY_RAW_STATE: DesktopBrowserState = {
   tabs: [],
   activeId: null,
   activeSessionId: null,
   activeBySession: {},
   visible: false,
+};
+
+const EMPTY_STATE: DesktopBrowserStoreState = {
+  ...EMPTY_RAW_STATE,
   overlayCount: 0,
 };
 
@@ -36,19 +41,50 @@ const HOST_WITH_PORT_RE = /^(?:[a-zA-Z0-9.-]+|\[::1\]):\d+(?:[/?#]|$)/;
 const LOCAL_HOST_RE = /^(localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
 
 let bindSeq = 0;
+let rawBrowserState: DesktopBrowserState = { ...EMPTY_RAW_STATE };
+
+const nativeBrowserAvailable = (caps: BridgeCapabilities = capabilities()) => caps.canNativeBrowser;
+const browserApi = () => (nativeBrowserAvailable() ? (getBridge()?.browser ?? null) : null);
+const runTask = (task: Promise<unknown> | undefined) =>
+  task?.catch((err) => reportActionError(err));
+
+/** 仅当当前活跃 Hub 为本机 Hub（capabilities().canNativeBrowser 为真）时暴露原生标签，远端 Hub 隐藏。 */
+function projectBrowserState(raw: DesktopBrowserState): DesktopBrowserState {
+  if (!nativeBrowserAvailable()) return { ...EMPTY_RAW_STATE };
+  return {
+    tabs: Array.isArray(raw.tabs) ? raw.tabs : [],
+    activeId: raw.activeId ?? null,
+    activeSessionId: raw.activeSessionId ?? null,
+    activeBySession: raw.activeBySession ?? {},
+    visible: Boolean(raw.visible),
+  };
+}
 
 function applyBrowserState(next: DesktopBrowserState) {
-  useDesktopBrowser.setState({
+  rawBrowserState = {
     tabs: Array.isArray(next.tabs) ? next.tabs : [],
     activeId: next.activeId ?? null,
     activeSessionId: next.activeSessionId ?? null,
     activeBySession: next.activeBySession ?? {},
     visible: Boolean(next.visible),
-  });
+  };
+  useDesktopBrowser.setState(projectBrowserState(rawBrowserState));
 }
 
-const browserApi = () => getBridge()?.browser ?? null;
-const runTask = (task: Promise<unknown> | undefined) => task?.catch((err) => reportError(err));
+function closeTabsForSessions(
+  api: NonNullable<ClientBridge["browser"]>,
+  sessionIds: ReadonlySet<string>,
+) {
+  if (sessionIds.size === 0) return;
+  const targets = new Set<string>();
+  for (const tab of rawBrowserState.tabs) {
+    const owner = tab.sessionId?.trim() || null;
+    if (owner && sessionIds.has(owner)) targets.add(owner);
+  }
+  for (const target of targets) {
+    void api.closeAllTabs(target).catch(() => undefined);
+  }
+}
 
 /** 统一解析浏览器归属根会话 ID（子代理与父会话共享同一份任务网页，与后端 CDP 代理 owner_id 对齐）。 */
 export function resolveBrowserOwnerSessionId(sessionId: string): string {
@@ -96,9 +132,10 @@ export function normalizeDesktopBrowserUrl(raw: string): string | null {
   }
 }
 
-/** 绑定通信桥中的原生浏览器订阅；在连接启动时挂载、停止时回收并隐藏原生视图。 */
+/** 绑定通信桥中的原生浏览器订阅；远端 Hub 隐藏原生标签，本机 Hub 会话归档/删除时按裸 sessionId 回收标签。 */
 export function bindDesktopBrowser(bridge: ClientBridge): () => void {
   const token = (bindSeq += 1);
+  rawBrowserState = { ...EMPTY_RAW_STATE };
   useDesktopBrowser.setState((s) => ({ ...EMPTY_STATE, overlayCount: s.overlayCount }));
   const api = bridge.browser;
   if (!api) return () => undefined;
@@ -108,6 +145,35 @@ export function bindDesktopBrowser(bridge: ClientBridge): () => void {
     if (token !== bindSeq) return;
     receivedPush = true;
     applyBrowserState(state);
+  });
+  const offMesh = useMesh.subscribe((s, prev) => {
+    if (token !== bindSeq) return;
+    if (s.hubId !== prev.hubId || s.hubs !== prev.hubs) {
+      if (!nativeBrowserAvailable()) api.setVisible(false);
+      useDesktopBrowser.setState(projectBrowserState(rawBrowserState));
+    }
+    if (
+      nativeBrowserAvailable() &&
+      s.sessions !== prev.sessions &&
+      rawBrowserState.tabs.length > 0
+    ) {
+      // 直接回收所有已归档且仍存在于 rawBrowserState.tabs 的会话标签，防止跨远端切换或同 tick 更新漏关。
+      const archivedIds = new Set<string>();
+      for (const next of s.sessions) {
+        if (next.archived) archivedIds.add(next.id);
+      }
+      closeTabsForSessions(api, archivedIds);
+    }
+  });
+  const offDropped = onSessionsDropped((droppedHubId, droppedIds) => {
+    if (
+      token !== bindSeq ||
+      !nativeBrowserAvailable() ||
+      droppedHubId !== useMesh.getState().hubId
+    ) {
+      return;
+    }
+    closeTabsForSessions(api, new Set(droppedIds));
   });
   void api
     .getState()
@@ -119,7 +185,10 @@ export function bindDesktopBrowser(bridge: ClientBridge): () => void {
   return () => {
     if (token === bindSeq) bindSeq += 1;
     off();
+    offMesh();
+    offDropped();
     api.setVisible(false);
+    rawBrowserState = { ...EMPTY_RAW_STATE };
     useDesktopBrowser.setState((s) => ({ ...EMPTY_STATE, overlayCount: s.overlayCount }));
   };
 }
@@ -127,7 +196,7 @@ export function bindDesktopBrowser(bridge: ClientBridge): () => void {
 /** 递增原生视图遮罩计数（弹窗/设置页/灯箱/全屏预览/抽屉打开时调用），立即隐藏原生 Chromium。 */
 export function pushNativeBrowserOverlay() {
   useDesktopBrowser.setState((s) => ({ overlayCount: s.overlayCount + 1 }));
-  browserApi()?.setVisible(false);
+  getBridge()?.browser?.setVisible(false);
 }
 
 /** 递减原生视图遮罩计数（不低于 0）。 */
@@ -149,7 +218,11 @@ export function setDesktopBrowserBounds(bounds: DesktopBrowserBounds) {
 }
 
 export function setDesktopBrowserVisible(visible: boolean) {
-  browserApi()?.setVisible(visible && useDesktopBrowser.getState().overlayCount === 0);
+  const api = getBridge()?.browser;
+  if (!api) return;
+  api.setVisible(
+    nativeBrowserAvailable() && visible && useDesktopBrowser.getState().overlayCount === 0,
+  );
 }
 
 export async function createDesktopBrowserTab(
@@ -161,7 +234,7 @@ export async function createDesktopBrowserTab(
   try {
     return await api.createTab(url, sessionId);
   } catch (err) {
-    reportError(err);
+    reportActionError(err);
     return null;
   }
 }

@@ -174,7 +174,7 @@ describe("Tauri 桥接错误处理、订阅就绪与平台适配", () => {
 
   it("listen() 瞬时失败拒放行；StrictMode 双订阅等待 Pass-2；list_hubs 首次失败不锁定保活对账", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    tauriMocks.listen.mockRejectedValueOnce(new Error("listen failed"));
+    tauriMocks.listen.mockRejectedValue(new Error("listen failed"));
     const failBridge = createTauriBridge();
     failBridge.subscribe(() => undefined);
     await expect(failBridge.connect("h1")).rejects.toMatchObject({ localHost: true });
@@ -182,6 +182,13 @@ describe("Tauri 桥接错误处理、订阅就绪与平台适配", () => {
     await expect(failBridge.checkUpdate()).rejects.toMatchObject({ localHost: true });
     expect(tauriMocks.invoke).not.toHaveBeenCalled();
     expect(errSpy).toHaveBeenCalled();
+
+    // 首次 listen() 失败后恢复正常，awaitListenerReady 主动重试成功不再重抛旧错误
+    tauriMocks.listen.mockReset();
+    tauriMocks.listen.mockResolvedValueOnce(() => undefined);
+    tauriMocks.invoke.mockResolvedValueOnce(null);
+    await expect(failBridge.takePendingNotification()).resolves.toBeNull();
+    expect(tauriMocks.listen).toHaveBeenCalledTimes(1);
 
     // StrictMode 双订阅下 connect 等待活跃 Pass-2 listen 就绪
     const l1 = deferred<() => void>();

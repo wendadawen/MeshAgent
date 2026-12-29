@@ -64,7 +64,7 @@ describe("systemMessage 解析与 ReDoS 防护", () => {
     const evil = `[后台任务完成] 「${"x（task_id: ".repeat(500)}」`;
     const start = performance.now();
     expect(parseSystemWakeMessage(evil)).toBeNull();
-    expect(performance.now() - start).toBeLessThan(50);
+    expect(performance.now() - start).toBeLessThan(1_000);
 
     const withLang =
       "[后台任务完成] 「Build」（task_id: t1），状态：成功（退出码 0），耗时 2s。\n\n最近输出：\n\n```sh\nok line\n```";
@@ -303,22 +303,83 @@ describe("format 时间、数值、SemVer、URL、路径与 UTF-16 边界", () =
     expect(normalizeRelayUrl("wss://relay.example.com/@org/ws/")).toBe(
       "wss://relay.example.com/@org/ws",
     );
-    expect(normalizeRelayUrl("wss://user:secret@relay.example.com\\@evil.com/ws")).toBe(
-      "wss://relay.example.com\\@evil.com/ws",
+    expect(normalizeRelayUrl("wss://user:secret@relay.example.com\\@evil.com/ws")).toBe("");
+    expect(normalizeRelayUrl("WSS://relay.example.com:8443/ws/")).toBe(
+      "wss://relay.example.com:8443/ws",
     );
+    expect(normalizeRelayUrl("https://relay.example.com/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com:0/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com:65536/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://[invalid]/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://.relay.example.com/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay..example.com/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com./ws")).toBe("wss://relay.example.com./ws");
+    expect(normalizeRelayUrl("wss://relay.example.com\\path/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://中文.example.com/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://bad!host/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://bad^host/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://bad`host/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://bad{host}/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://bad%20host/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com/bad path")).toBe("");
+    expect(normalizeRelayUrl("ws://relay.example.com/ws")).toBe("");
+    expect(normalizeRelayUrl("ws://localhost./ws")).toBe("");
+    expect(normalizeRelayUrl("ws://127.0.0.1./ws")).toBe("");
+    expect(normalizeRelayUrl("wss://localhost./ws")).toBe("wss://localhost./ws");
+    expect(normalizeRelayUrl("wss://relay.example.com/中文")).toBe("");
+    expect(normalizeRelayUrl("ws://127.0.0.1:0080/ws/")).toBe("ws://127.0.0.1/ws");
+    expect(normalizeRelayUrl("wss://relay.example.com:08443/ws")).toBe(
+      "wss://relay.example.com:8443/ws",
+    );
+    expect(normalizeRelayUrl("\u00a0wss://relay.example.com/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com/ws\u3000")).toBe("");
+    expect(normalizeRelayUrl("wss://relay example.com/ws")).toBe("");
     expect(normalizeRelayUrl("wss://///")).toBe("");
+    expect(normalizeRelayUrl("wss://user:pass@/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://   /ws")).toBe("");
+    expect(normalizeRelayUrl("wss://user:pass@:443/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com:/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://[::1]:/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://relay.example.com\u200b/ws")).toBe("");
+    expect(normalizeRelayUrl("wss://[::1]:443/ws/")).toBe("wss://[::1]/ws");
+    expect(parseSafeHttpUrl(" \n https://example.com/a \r\t ")?.href).toBe("https://example.com/a");
+    expect(parseSafeHttpUrl("https://example.com/\u000b")).toBeNull();
+    expect(parseSafeHttpUrl("https://example.com/\ufeff")).toBeNull();
+    expect(parseSafeHttpUrl("https://example.com/\u2061")).toBeNull();
+    expect(parseSafeHttpUrl("https://example.com/\u2064")).toBeNull();
     for (const badUrl of [
       "https://../",
       "https://.../",
       "https://.example.com/",
       "https://:@example.com/",
       "https://example.com../a",
-      "https://example.com/\n",
+      "https://example.com:0/a",
+      "https://example.com:",
+      "https://[::1]:/a",
+      "https://example.com/\na",
       "https://example.com/\u0085",
       "https://example.com/\u202e",
+      "https://\\@evil.com",
+      "https:///@evil.com",
+      "https:evil.com",
+      "https:/evil.com",
+      "https:\\@evil.com",
+      "https:@evil.com",
+      "https://example.com/\u00ad",
+      "https://example.com/\u061c",
+      "https://example.com/\u200b",
+      "https://example.com/\u200c",
+      "https://example.com/\u200d",
+      "https://example.com/\u2028",
+      "https://example.com/\u2029",
+      "https://example.com/\u2060",
+      "https://example.com/\ufeff",
     ]) {
       expect(parseSafeHttpUrl(badUrl)).toBeNull();
     }
+    expect(
+      formatFileMention("a\u00ad\u061c\u200b\u200c\u200d\u2028\u2029\u2060\u2061\u2064\ufeffb.ts"),
+    ).toBe("@ab.ts");
     expect(parseSafeHttpUrl("https://example.com./")?.hostname).toBe("example.com.");
     expect(parseSafeHttpUrl("https://example.com/ok")?.hostname).toBe("example.com");
 

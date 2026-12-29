@@ -272,32 +272,17 @@ export function baseName(path: string): string {
   return parts[parts.length - 1] || trimmed;
 }
 
-const BIDI_DISPLAY_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-const BIDI_STRIP_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g;
-
-/** 将 BiDi 方向控制字符转义为 `[U+XXXX]` 可见标记，配合 `<bdi>` 隔离渲染（V50-720）。 */
-export function safeBidiText(text: string): string {
-  return text.replace(
-    BIDI_DISPLAY_RE,
-    (ch) => `[U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}]`,
-  );
-}
+export {
+  formatFileMention,
+  normalizeRelayUrl,
+  parseSafeHttpUrl,
+  safeBidiText,
+} from "./urlValidate";
 
 /** 归一化官方额度百分比：非有限值转为 null，其余钳位到 [0, 100]（V50-514）。 */
 export function normalizeQuotaPercent(value: number | null | undefined): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   return Math.min(100, Math.max(0, value));
-}
-
-/** 构造插入聊天输入框的工作区文件引用（剥离 BiDi 与换行，含可选行号范围）。 */
-export function formatFileMention(path: string, line?: number, endLine?: number): string {
-  const safePath = path.replace(BIDI_STRIP_RE, "").replace(/[\r\n]+/g, " ");
-  const start = line !== undefined && Number.isFinite(line) ? Math.floor(line) : 0;
-  if (start <= 0) return `@${safePath}`;
-  if (endLine !== undefined && Number.isFinite(endLine) && Math.floor(endLine) > start) {
-    return `@${safePath}:L${start}-L${Math.floor(endLine)}`;
-  }
-  return `@${safePath}:L${start}`;
 }
 
 const SEMVER_RE =
@@ -341,32 +326,6 @@ export function compareSemver(a: string, b: string): number {
     return ai < bi ? -1 : 1;
   }
   return 0;
-}
-
-const UNSAFE_URL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
-
-/** 校验并解析安全的外部 HTTP(S) URL（阻断控制/BiDi 字符、首尾空白控制符、空/实凭证与非法主机名）。 */
-export function parseSafeHttpUrl(raw: string): URL | null {
-  if (!raw || UNSAFE_URL_CHAR_RE.test(raw)) return null;
-  const clean = raw.trim();
-  if (!clean) return null;
-  const schemeEnd = clean.indexOf("://");
-  if (schemeEnd !== -1) {
-    const after = clean.slice(schemeEnd + 3);
-    const pathIdx = after.search(/[/?#\\]/);
-    const authority = pathIdx === -1 ? after : after.slice(0, pathIdx);
-    if (authority.includes("@")) return null;
-  }
-  try {
-    const u = new URL(clean);
-    if (!/^https?:$/.test(u.protocol) || u.username || u.password) return null;
-    if (u.hostname.endsWith("..")) return null;
-    const host = u.hostname.replace(/\.$/, "").trim();
-    if (!host || host.startsWith(".") || host.includes("..")) return null;
-    return u;
-  } catch {
-    return null;
-  }
 }
 
 /** 格式化缓存读写摘要（长格式用于会话信息，短格式用于回合详情，step 用于逐次推理单元格）。 */
@@ -456,28 +415,6 @@ export const NARROW_MEDIA_QUERY = "(max-width: 959px)";
 /** 当前视口是否处于窄屏布局。 */
 export function isNarrowViewport(): boolean {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.(NARROW_MEDIA_QUERY)?.matches);
-}
-
-/** 规范化中继地址展示与同步值：去首尾空白、剥离内嵌凭证/查询口令/#fragment（反斜杠亦终止 authority）并收掉末尾斜杠。 */
-export function normalizeRelayUrl(raw: string | null | undefined): string {
-  const trimmed = (raw ?? "").trim();
-  if (!trimmed) return "";
-  const noQueryHash = trimmed.split(/[?#]/)[0] ?? "";
-  const schemeEnd = noQueryHash.indexOf("://");
-  let cleaned = noQueryHash;
-  if (schemeEnd !== -1) {
-    const afterScheme = schemeEnd + 3;
-    const after = noQueryHash.slice(afterScheme);
-    const pathStart = after.search(/[/\\]/);
-    const authority = pathStart === -1 ? after : after.slice(0, pathStart);
-    if (!authority) return "";
-    const atIdx = authority.lastIndexOf("@");
-    if (atIdx !== -1) {
-      const rest = pathStart === -1 ? "" : after.slice(pathStart);
-      cleaned = `${noQueryHash.slice(0, afterScheme)}${authority.slice(atIdx + 1)}${rest}`;
-    }
-  }
-  return cleaned.replace(/\/+$/, "");
 }
 
 /** 归一化非空标识字符串，非字符串或纯空白返回 undefined。 */

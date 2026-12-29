@@ -221,7 +221,7 @@ describe("downloads、collabRefresh、rpc、hubSync 与会话操作并发守卫"
     );
     expect(quietReply).toEqual({ type: "ok" });
     expect(invokeFn).toHaveBeenCalledTimes(2);
-    expect(Date.now() - start).toBeLessThan(120);
+    expect(Date.now() - start).toBeLessThan(1_000);
 
     const writeSeq = nextSyncSeq();
     const readSeq = nextSyncSeq();

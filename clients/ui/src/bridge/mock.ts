@@ -510,7 +510,10 @@ export function createMockBridge(
 
   return {
     capabilities: {
-      platform: /macintosh|mac os x/i.test(navigator.userAgent) ? "macos" : "web",
+      platform:
+        /macintosh|mac os x/i.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1)
+          ? "macos"
+          : "web",
       canStartLocalHub: true,
       canNativeNotify: false,
       nativeBackgroundNotify: false,

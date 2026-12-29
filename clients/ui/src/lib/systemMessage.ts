@@ -49,7 +49,7 @@ function parseBgTailDetail(rest: string): string {
     if (/^```[ \t]*```[ \t]*\r?\n?$/.test(afterHeader)) return "";
     return afterHeader.trim();
   }
-  const inner = afterHeader.slice(fenceOpen[0].length).replace(/[ \t\r\n]+$/, "");
+  const inner = afterHeader.slice(fenceOpen[0].length).trimEnd();
   if (!inner || inner === "```") return "";
   const lines = inner.split(/\r?\n/);
   if (lines.length > 0 && lines[lines.length - 1]!.trim() === "```") {

@@ -1,20 +1,26 @@
 // 零状态代码大纲与标识符提取工具：纯线性行扫描，支持主流编程语言符号提取与双击/选中词校验。
 
-export type OutlineSymbolKind = "fn" | "class" | "type" | "const" | "heading" | "module";
+import {
+  addSym,
+  CONTROL_KEYWORDS,
+  extractBash,
+  extractMakefile,
+  extractMarkdown,
+  MAX_LINE_SCAN_LEN,
+  MAX_SYMBOLS,
+  type OutlineSymbol,
+  type OutlineSymbolKind,
+} from "./codeOutlineText";
 
-export interface OutlineSymbol {
-  name: string;
-  kind: OutlineSymbolKind;
-  line: number; // 1-based
-  depth: number; // 0-2 缩进层级
-  detail?: string;
-}
+export {
+  extractIdentifierAt,
+  extractIdentifierFromSelection,
+  type OutlineSymbol,
+  type OutlineSymbolKind,
+} from "./codeOutlineText";
 
 const MAX_SCAN_LINES = 20_000;
-const MAX_SYMBOLS = 400;
 const MAX_JSON_SYMBOLS = 200;
-const MAX_LINE_SCAN_LEN = 4096;
-const MAX_IDENT_LEN = 120;
 
 type OutlineLang =
   | "rust"
@@ -55,18 +61,11 @@ const LANG_ALIASES: Record<string, OutlineLang> = (() => {
   return map;
 })();
 
-const CONTROL_KEYWORDS = new Set(
-  "if else for while do switch case catch try finally return throw new delete sizeof decltype alignof typeof await yield super function class get set static async export import using typedef namespace operator assert".split(
-    " ",
-  ),
-);
 const C_FN_QUALIFIERS = new Set(
   "static inline constexpr consteval virtual explicit extern friend __global__ __device__ __host__ __forceinline__ __noinline__".split(
     " ",
   ),
 );
-
-const clampDepth = (d: number): number => (d <= 0 ? 0 : d >= 2 ? 2 : 1);
 
 function resolveLang(lang: string | null, filePath: string): OutlineLang | null {
   if (lang) {
@@ -82,19 +81,6 @@ function resolveLang(lang: string | null, filePath: string): OutlineLang | null 
     if (ext in LANG_ALIASES) return LANG_ALIASES[ext]!;
   }
   return null;
-}
-
-function addSym(
-  out: OutlineSymbol[],
-  name: string,
-  kind: OutlineSymbolKind,
-  line: number,
-  depth: number,
-  detail?: string,
-  cap = MAX_SYMBOLS,
-): void {
-  if (out.length >= cap) return;
-  out.push({ name, kind, line, depth: clampDepth(depth), ...(detail ? { detail } : {}) });
 }
 
 /** 剥离单行中的字符串与注释并跨行跟踪块注释；保留 Rust 生命周期（如 'a）。 */
@@ -293,9 +279,17 @@ const C_TYPE_RE =
   /^(?:typedef\s+)?(?:final\s+)?(class|struct|enum(?:\s+class)?|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)/;
 const OBJC_TYPE_RE = /^@(interface|implementation|protocol)\s+([A-Za-z_][A-Za-z0-9_]*)/;
 const OBJC_METHOD_RE = /^([+-])\s*\([^)]*\)\s*([A-Za-z_][A-Za-z0-9_]*)/;
-const C_FN_TAIL_RE = /([A-Za-z_][A-Za-z0-9_:~]*)\s*$/;
 
-/** 线性解析 C/C++/CUDA 函数定义名（规避嵌套量词正则回溯，并排除控制流语句）。 */
+const isCFnIdentStart = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+};
+const isCFnIdentChar = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return isCFnIdentStart(ch) || (c >= 48 && c <= 57) || c === 58 || c === 126;
+};
+
+/** 线性解析 C/C++/CUDA 函数定义名（逆向指针扫描规避回溯，并排除控制流语句）。 */
 function matchCFuncName(trimmed: string): string | null {
   const openIdx = trimmed.indexOf("(");
   const closeIdx = trimmed.lastIndexOf(")");
@@ -308,10 +302,12 @@ function matchCFuncName(trimmed: string): string | null {
     return null;
   const head = trimmed.slice(0, openIdx).trimEnd();
   if (!head || head.includes("=")) return null;
-  const tailM = C_FN_TAIL_RE.exec(head);
-  if (!tailM) return null;
-  const rawName = tailM[1]!;
-  const prefixTokens = head.slice(0, tailM.index).trim().split(/\s+/).filter(Boolean);
+  let start = head.length;
+  while (start > 0 && isCFnIdentChar(head[start - 1]!)) start -= 1;
+  while (start < head.length && !isCFnIdentStart(head[start]!)) start += 1;
+  if (start >= head.length) return null;
+  const rawName = head.slice(start);
+  const prefixTokens = head.slice(0, start).trim().split(/\s+/).filter(Boolean);
   const leaf = rawName.includes("::") ? rawName.slice(rawName.lastIndexOf("::") + 2) : rawName;
   if (prefixTokens.length === 0 || CONTROL_KEYWORDS.has(leaf) || CONTROL_KEYWORDS.has(rawName))
     return null;
@@ -421,42 +417,6 @@ function extractVerilog(lines: readonly string[], limit: number): OutlineSymbol[
   return out;
 }
 
-const MD_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
-const MD_HEADING_RE = /^ {0,3}(#{1,4})\s+(.+?)\s*$/;
-
-function extractMarkdown(lines: readonly string[], limit: number): OutlineSymbol[] {
-  const out: OutlineSymbol[] = [];
-  let fenceChar = "";
-  let fenceLen = 0;
-  for (let i = 0; i < limit && out.length < MAX_SYMBOLS; i += 1) {
-    const line = lines[i]!;
-    const fm = MD_FENCE_RE.exec(line);
-    if (fm) {
-      const marker = fm[1]!;
-      if (!fenceChar) {
-        fenceChar = marker[0]!;
-        fenceLen = marker.length;
-      } else if (
-        marker[0] === fenceChar &&
-        marker.length >= fenceLen &&
-        !line.slice(fm[0].length).trim()
-      ) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
-      continue;
-    }
-    if (fenceChar) continue;
-    const hm = MD_HEADING_RE.exec(line);
-    if (hm) {
-      const level = hm[1]!.length;
-      const text = hm[2]!.replace(/\s+#+\s*$/, "").trim();
-      if (text) addSym(out, text, "heading", i + 1, level - 1, `H${level}`);
-    }
-  }
-  return out;
-}
-
 const JSON_KEY_RE = /^(\s*)"((?:\\.|[^"\\])*)"\s*:/;
 
 function extractJson(lines: readonly string[], limit: number): OutlineSymbol[] {
@@ -494,33 +454,6 @@ function extractJson(lines: readonly string[], limit: number): OutlineSymbol[] {
   return out;
 }
 
-const MAKE_TARGET_RE = /^([A-Za-z0-9_./%-]+)\s*:(?![=:])/;
-const SHELL_FN_RE =
-  /^(?:function\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\))/;
-
-function extractMakefile(lines: readonly string[], limit: number): OutlineSymbol[] {
-  const out: OutlineSymbol[] = [];
-  for (let i = 0; i < limit && out.length < MAX_SYMBOLS; i += 1) {
-    const raw = lines[i]!.slice(0, MAX_LINE_SCAN_LEN);
-    if (!raw || raw[0] === "\t" || raw.startsWith("#")) continue;
-    const m = MAKE_TARGET_RE.exec(raw);
-    if (m && m[1] !== ".PHONY" && !m[1]!.includes("$")) addSym(out, m[1]!, "module", i + 1, 0);
-  }
-  return out;
-}
-
-function extractBash(lines: readonly string[], limit: number): OutlineSymbol[] {
-  const out: OutlineSymbol[] = [];
-  for (let i = 0; i < limit && out.length < MAX_SYMBOLS; i += 1) {
-    const trimmed = lines[i]!.slice(0, MAX_LINE_SCAN_LEN).trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const m = SHELL_FN_RE.exec(trimmed);
-    const name = m?.[1] ?? m?.[2];
-    if (name && !CONTROL_KEYWORDS.has(name)) addSym(out, name, "fn", i + 1, 0);
-  }
-  return out;
-}
-
 /** 从代码行数组提取符号大纲（纯函数，上限 20,000 行 / 400 条符号，JSON 200 条）。 */
 export function extractCodeOutline(
   lines: readonly string[],
@@ -546,29 +479,4 @@ export function extractCodeOutline(
     bash: () => extractBash(lines, limit),
   };
   return dispatch[resolved]();
-}
-
-const IDENT_CHAR_RE = /[A-Za-z0-9_]/;
-const VALID_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const validateIdent = (raw: string): string | null =>
-  raw.length >= 2 && raw.length <= MAX_IDENT_LEN && VALID_IDENT_RE.test(raw) ? raw : null;
-
-/** 从双击/光标偏移位置提取合法编程标识符（拒绝纯数字、单字符与超长串）。 */
-export function extractIdentifierAt(lineText: string, charOffset: number): string | null {
-  if (!lineText || !Number.isFinite(charOffset)) return null;
-  let anchor = Math.max(0, Math.min(lineText.length, Math.floor(charOffset)));
-  if (anchor >= lineText.length || !IDENT_CHAR_RE.test(lineText[anchor]!)) {
-    if (anchor > 0 && IDENT_CHAR_RE.test(lineText[anchor - 1]!)) anchor -= 1;
-    else return null;
-  }
-  let start = anchor;
-  let end = anchor + 1;
-  while (start > 0 && IDENT_CHAR_RE.test(lineText[start - 1]!)) start -= 1;
-  while (end < lineText.length && IDENT_CHAR_RE.test(lineText[end]!)) end += 1;
-  return end - start > MAX_IDENT_LEN ? null : validateIdent(lineText.slice(start, end));
-}
-
-/** 从选中文本中提取合法编程标识符（拒绝纯数字、单字符、空白及超长串）。 */
-export function extractIdentifierFromSelection(selectedText: string): string | null {
-  return selectedText ? validateIdent(selectedText.trim()) : null;
 }

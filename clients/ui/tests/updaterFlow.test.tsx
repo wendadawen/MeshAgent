@@ -490,4 +490,97 @@ describe("updaterFlow", () => {
       stopConn();
     }
   });
+
+  it("initUpdater skipAutoCheck 同步跳过 available/downloading/installing 且离线重开不误清待装横幅", async () => {
+    for (const status of ["available", "downloading", "installing"] as const) {
+      const checkUpdate = vi.fn(async () => ({ status: "up_to_date" as const, current: "0.7.0" }));
+      const initial =
+        status === "available"
+          ? { status, current: "0.7.0", version: "0.8.0", notes: "new" }
+          : status === "downloading"
+            ? { status, current: "0.7.0", version: "0.8.0", percent: 55 }
+            : { status, current: "0.7.0", version: "0.8.0" };
+      const { bridge } = createTestBridge({
+        capabilities: { canAutoUpdate: true },
+        getUpdateState: async () => initial,
+        getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: true }),
+        checkUpdate,
+      });
+      await initUpdater(bridge);
+      expect(checkUpdate).not.toHaveBeenCalled();
+      expect(useUpdater.getState().state.status).toBe(status);
+    }
+
+    // 同桥 Android 离线重开：getUpdateState 返回 idle/error 时保留已有 ready 待装横幅
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
+      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: true }),
+      checkUpdate: async () => ({ status: "error", current: "0.7.0", message: "offline" }),
+    });
+    await initUpdater(bridge);
+    onUpdateEvent({ status: "ready", current: "0.7.0", version: "0.8.0", notes: "apk" });
+    await initUpdater(bridge);
+    expect(useUpdater.getState().state).toEqual({
+      status: "ready",
+      current: "0.7.0",
+      version: "0.8.0",
+      notes: "apk",
+    });
+
+    // 手动 checkForUpdates 在 available 态仍可刷新最新版本并清除撤回标记
+    const { bridge: availBridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true },
+      getUpdateState: async () => ({
+        status: "available",
+        current: "0.7.0",
+        version: "0.8.0",
+        notes: "old",
+      }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      checkUpdate: async () => ({
+        status: "available",
+        current: "0.7.0",
+        version: "0.8.1",
+        notes: "latest",
+      }),
+    });
+    await initUpdater(availBridge);
+    useUpdater.setState({ dismissedVersion: "0.8.0" });
+    await triggerCheckForUpdates();
+    expect(useUpdater.getState().dismissedVersion).toBeNull();
+    expect(useUpdater.getState().state).toEqual({
+      status: "available",
+      current: "0.7.0",
+      version: "0.8.1",
+      notes: "latest",
+    });
+
+    // 下载失败落入 error 态时保留原有 version 与 protocolVersion
+    onUpdateEvent({
+      status: "available",
+      current: "0.7.0",
+      version: "0.9.0",
+      notes: "breaking",
+      protocolVersion: 3,
+    });
+    onUpdateEvent({
+      status: "downloading",
+      current: "0.7.0",
+      version: "0.9.0",
+      percent: 40,
+    });
+    onUpdateEvent({
+      status: "error",
+      current: "0.7.0",
+      message: "连接中断",
+    });
+    expect(useUpdater.getState().state).toEqual({
+      status: "error",
+      current: "0.7.0",
+      message: "连接中断",
+      version: "0.9.0",
+      protocolVersion: 3,
+    });
+  });
 });

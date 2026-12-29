@@ -22,6 +22,7 @@ import { cancelQueued, openNewChat, send, sendQueuedNow, startChat } from "./ses
 import { toast, useMesh } from "./store";
 import { upsertFreshSession } from "./sessionIndex";
 import { touchTimeline } from "./timelineCache";
+import { takePendingComposerInsert } from "./ui";
 
 export {
   cancelQueued,
@@ -65,6 +66,10 @@ export function selectSession(sessionId: string) {
     usePrefs.getState().set({ panelMaximized: false });
   }
   dismissNotifyToastsForSession(prev.hubId, sessionId);
+  const nextInsert =
+    prev.activeId !== sessionId && prev.composerInsert?.sessionId !== sessionId
+      ? takePendingComposerInsert(sessionId)
+      : undefined;
   useMesh.setState((s) => {
     const switching = s.activeId !== sessionId;
     return {
@@ -78,7 +83,7 @@ export function selectSession(sessionId: string) {
       ...(switching && s.gitCommitRequest?.sessionId !== sessionId
         ? { gitCommitRequest: null }
         : {}),
-      ...(switching && s.composerInsert?.sessionId !== sessionId ? { composerInsert: null } : {}),
+      ...(nextInsert !== undefined ? { composerInsert: nextInsert } : {}),
     };
   });
   const next = useMesh.getState();
@@ -101,41 +106,47 @@ interface SwitchAgentInput {
 /** 会话中途无损切换执行 Agent（仅空闲/出错态可用）。 */
 export function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
   const switchSeq = beginModelAction(input.sessionId);
-  return runEpoch(async (epoch) => {
-    const reply = expectReply(
-      await invoke({
-        type: "switch_session_agent",
-        session_id: input.sessionId,
-        provider: input.provider,
-        model: input.model,
-        effort: input.effort,
-        fast: input.fast,
-        thinking: input.thinking,
-        ...(input.contextTier ? { context_tier: input.contextTier } : {}),
-      }),
-      "session",
-    );
-    if (!isHubEpoch(epoch) || !isModelActionCurrent(input.sessionId, switchSeq)) return false;
-    const { type: _t, ...session } = reply;
-    clearPendingModel(input.sessionId, switchSeq);
-    const existing = useMesh.getState().sessions.find((s) => s.id === input.sessionId);
-    const isFresh = !existing || session.updated_at >= existing.updated_at;
-    if (isFresh) claimSyncSeq("modelPrefs", nextSyncSeq());
-    useMesh.setState((s) => {
-      const nextSessions = upsertFreshSession(s.sessions, session);
-      if (nextSessions === s.sessions) return s;
-      return {
-        sessions: nextSessions,
-        modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
-      };
-    });
-    const afterSwitch = useMesh.getState();
-    if (afterSwitch.hubId && afterSwitch.sessions.length > 0) {
-      scheduleShellCacheWrite(afterSwitch.hubId, afterSwitch.sessions, afterSwitch.activeId);
-    }
-    toast("已切换，下一轮自动延续上下文", "check");
-    return true;
-  }, false);
+  return runEpoch(
+    async (epoch) => {
+      const reply = expectReply(
+        await invoke({
+          type: "switch_session_agent",
+          session_id: input.sessionId,
+          provider: input.provider,
+          model: input.model,
+          effort: input.effort,
+          fast: input.fast,
+          thinking: input.thinking,
+          ...(input.contextTier ? { context_tier: input.contextTier } : {}),
+        }),
+        "session",
+      );
+      if (!isHubEpoch(epoch) || !isModelActionCurrent(input.sessionId, switchSeq)) return false;
+      const { type: _t, ...session } = reply;
+      clearPendingModel(input.sessionId, switchSeq);
+      const existing = useMesh.getState().sessions.find((s) => s.id === input.sessionId);
+      const isFresh = !existing || session.updated_at >= existing.updated_at;
+      if (isFresh) claimSyncSeq("modelPrefs", nextSyncSeq());
+      useMesh.setState((s) => {
+        const nextSessions = upsertFreshSession(s.sessions, session);
+        if (nextSessions === s.sessions) return s;
+        return {
+          sessions: nextSessions,
+          modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
+        };
+      });
+      const afterSwitch = useMesh.getState();
+      if (afterSwitch.hubId && afterSwitch.sessions.length > 0) {
+        scheduleShellCacheWrite(afterSwitch.hubId, afterSwitch.sessions, afterSwitch.activeId);
+      }
+      toast("已切换，下一轮自动延续上下文", "check");
+      return true;
+    },
+    false,
+    (err, epoch) => {
+      if (isHubEpoch(epoch)) reportActionError(err);
+    },
+  );
 }
 
 export const interrupt = (sessionId: string) =>

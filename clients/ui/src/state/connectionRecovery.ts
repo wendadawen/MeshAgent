@@ -14,7 +14,9 @@ import {
   hasPendingDecisionNotifyToasts,
   reconcileNotifyToastsForPending,
   rememberDeferredRequest,
+  snapshotPendingDecisionToasts,
 } from "./notifyToast";
+import * as localHub from "./localHub";
 import * as rpc from "./rpc";
 import { cancelHubCacheWrites } from "./offlineCache";
 import { clearAllPendingSends } from "./pendingSends";
@@ -31,6 +33,7 @@ import {
   type ReconnectGrace,
 } from "./store";
 import { forgetTimelines } from "./timelineCache";
+import { resetComposerInserts } from "./ui";
 import type { Alert, Timeline } from "./types";
 
 const CATCHUP_QUIET_MS = 1200;
@@ -249,6 +252,7 @@ export function invalidateLiveState(
   loadingBuffers.clear();
   forgetTimelines();
   clearQueueHeld();
+  if (options.resetSessions) resetComposerInserts();
   useMesh.setState((s) => {
     const targetHub = options.hubId ?? s.hubId;
     return {
@@ -291,6 +295,7 @@ export function clearHubState(
   loadingBuffers.clear();
   clearSessionMergeState();
   clearQueueHeld();
+  resetComposerInserts();
   if (prevHubId) {
     alertBatch.leaveHub(prevHubId);
     cancelHubCacheWrites(prevHubId);
@@ -298,6 +303,7 @@ export function clearHubState(
   }
   useMesh.setState((s) => ({
     ...createEmptyHubState(),
+    mcpsSyncedRev: s.mcpsSyncedRev + 1,
     ...(dropHubId
       ? {
           hubs: s.hubs.filter((h) => h.hubId !== dropHubId),
@@ -314,37 +320,140 @@ export function clearHubState(
   }));
 }
 
-/** 重连后若仍存在活跃审批/提问通知 Toast，向服务端权威 `list_pending` 对账并撤回已他端解决的僵尸 Toast。 */
+/** 重连后若仍存在活跃审批/提问通知 Toast，发起前锁存实例快照再向 `list_pending` 对账，不误撤在途新 Toast。 */
 export function reconcilePendingToastsOnReconnect(hubId: string | null, epoch: number) {
   if (!hubId || !hasPendingDecisionNotifyToasts(hubId)) return;
+  const snapshot = snapshotPendingDecisionToasts(hubId);
+  if (snapshot.size === 0) return;
   void rpc
     .invoke({ type: "list_pending" })
     .then((reply) => {
-      if (!rpc.isHubEpoch(epoch) || reply.type !== "pending") return;
+      if (!rpc.isHubEpoch(epoch) || useMesh.getState().hubId !== hubId || reply.type !== "pending")
+        return;
       const live = new Set<string>();
       for (const a of reply.approvals) live.add(`${a.session_id}\0${a.id}`);
       for (const q of reply.questions) {
         live.add(`${q.session_id}\0${q.id}`);
         if (q.deferred) rememberDeferredRequest(hubId, q.session_id, q.id);
       }
-      reconcileNotifyToastsForPending(hubId, live);
+      reconcileNotifyToastsForPending(hubId, live, snapshot);
     })
     .catch(() => undefined);
 }
 
-/** 漏帧时同步查询服务端最新 `latestSeq`，补齐客户端尚未感知的序号上限避免旧事件回放成实时弹窗。 */
-export function syncLagSeqWatermark(hubId: string, epoch: number) {
+/** 漏帧时同步查询服务端最新 `latestSeq`，推进水位前先刷空 16ms 待发队列以免吞掉在途新提醒。 */
+export function syncLagSeqWatermark(hubId: string, epoch: number, flushPending?: () => void) {
   void rpc
     .getBridge()
     ?.getHubState(hubId)
     .then((st) => {
       if (!rpc.isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return;
       if (st.state === "connected" && st.latestSeq > 0) {
+        flushPending?.();
         alertBatch.advanceLastSeenSeq(hubId, st.latestSeq);
         useMesh.setState((s) => (st.latestSeq > s.lastSeq ? { lastSeq: st.latestSeq } : s));
       }
     })
     .catch(() => undefined);
+}
+
+const LOCAL_HUB_REFRESH_COOLDOWN_MS = 1000;
+
+/** 按 Hub 维护单调递增的 state_changed 序号，用于丢弃晚到的旧 getHubState 快照。 */
+export function createStateChangedTracker() {
+  const seqByHub = new Map<string, number>();
+  return {
+    get: (hubId: string) => seqByHub.get(hubId) ?? 0,
+    bump: (hubId: string | null | undefined) => {
+      if (hubId) seqByHub.set(hubId, (seqByHub.get(hubId) ?? 0) + 1);
+    },
+    clear: () => seqByHub.clear(),
+  };
+}
+
+/** 建连成功时去重防抖刷新本机 Hub 状态（首连立即执行，震荡期合并为单次尾缘补刷）。 */
+export function createLocalHubRefreshScheduler(isGen: (gen: number) => boolean) {
+  let inFlight: Promise<void> | null = null;
+  let pendingGen: number | null = null;
+  let lastStartedAt = 0;
+  let timer = 0;
+  let token = 0;
+  const run = (gen: number) => {
+    if (!isGen(gen)) return;
+    if (inFlight) {
+      pendingGen = gen;
+      return;
+    }
+    const elapsed = Date.now() - lastStartedAt;
+    if (lastStartedAt > 0 && elapsed < LOCAL_HUB_REFRESH_COOLDOWN_MS) {
+      pendingGen = gen;
+      if (!timer) {
+        timer = window.setTimeout(() => {
+          timer = 0;
+          const nextGen = pendingGen;
+          pendingGen = null;
+          if (nextGen !== null) run(nextGen);
+        }, LOCAL_HUB_REFRESH_COOLDOWN_MS - elapsed);
+      }
+      return;
+    }
+    const myToken = (token += 1);
+    lastStartedAt = Date.now();
+    inFlight = localHub
+      .refreshLocalHubStatus(rpc.getBridge(), () => isGen(gen))
+      .finally(() => {
+        if (token !== myToken) return;
+        inFlight = null;
+        const nextGen = pendingGen;
+        pendingGen = null;
+        if (nextGen !== null && isGen(nextGen)) run(nextGen);
+      });
+  };
+  const reset = () => {
+    token += 1;
+    inFlight = null;
+    lastStartedAt = 0;
+    pendingGen = null;
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+  };
+  return { schedule: run, cancel: reset };
+}
+
+/** 漏帧恢复协调：优先以事件自带 latestSeq 立即密封水位并抬高游标，缺失时回查并在推进前刷空 pending。 */
+export function applyStreamLaggedRecovery(
+  laggedHubId: string | undefined,
+  latestSeq: number | undefined,
+  hooks: {
+    cancelCatchup: () => void;
+    clearDispatched: () => void;
+    drain: (mode: "flush" | "discard") => void;
+    refresh: () => void;
+  },
+) {
+  const cur = useMesh.getState();
+  const hubId = cur.hubId;
+  if (!hubId || (laggedHubId && laggedHubId !== hubId)) return;
+  const eventSeq =
+    typeof latestSeq === "number" && Number.isFinite(latestSeq) && latestSeq > 0 ? latestSeq : 0;
+  const knownSeq = Math.max(
+    cur.lastSeq,
+    cur.connection.state === "connected" ? cur.connection.latestSeq : 0,
+    eventSeq,
+  );
+  hooks.cancelCatchup();
+  dismissNotifyToastsForHub(hubId);
+  hooks.clearDispatched();
+  alertBatch.discardCatchup(hubId, false, knownSeq);
+  markLiveStateStaleForRecovery(() => hooks.drain("discard"));
+  if (eventSeq > cur.lastSeq) {
+    useMesh.setState((s) => (eventSeq > s.lastSeq ? { lastSeq: eventSeq } : s));
+  } else if (eventSeq === 0) {
+    syncLagSeqWatermark(hubId, rpc.currentHubEpoch(), () => hooks.drain("flush"));
+  }
+  hooks.refresh();
 }
 
 const pendingDisconnects = new Map<string, Promise<void>>();

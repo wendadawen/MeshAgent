@@ -130,6 +130,8 @@ export interface MeshState extends HubScopedState {
   focusTick: number;
   /** 每次审批/提问/上报/解决事件递增，驱动全局「待处理」实时刷新。 */
   pendingVersion: number;
+  /** 全局单调递增的外部 MCP 同步代际（线上拉取/写入/切 Hub 重置时推进，供 McpPage 结束等待）。 */
+  mcpsSyncedRev: number;
   toasts: Toast[];
 }
 
@@ -202,6 +204,7 @@ export const useMesh = create<MeshState>()(() => ({
   lightbox: null,
   focusTick: 0,
   pendingVersion: 0,
+  mcpsSyncedRev: 0,
   toasts: [],
 }));
 
@@ -218,25 +221,54 @@ function clearToastTimer(id: number) {
   }
 }
 
-/** 弹出轻提示；全局最多同屏显示 3 条，普通与错误提示均短时自动消失，仅带操作按钮的提示保留至手动关闭。 */
+function scheduleToastDismiss(id: number, tone: ToastTone) {
+  clearToastTimer(id);
+  const timer = window.setTimeout(
+    () => {
+      toastTimers.delete(id);
+      dismissToast(id);
+    },
+    tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
+  );
+  toastTimers.set(id, timer);
+}
+
+/** 弹出轻提示；全局最多同屏显示 3 条，相同提示再次触发时续期定时器，不隐藏不同错误详情。 */
 export function toast(
   text: string,
   icon: ToastIcon = "check",
   detail = "",
   tone: ToastTone = "info",
   action?: Toast["action"],
+  pinned = false,
 ) {
   const cleanDetail = detail.trim() ? detail : "";
   if (!action) {
     const existing = useMesh
       .getState()
       .toasts.find(
-        (t) => !t.action && t.text === text && t.detail === cleanDetail && t.tone === tone,
+        (t) =>
+          !t.action &&
+          t.text === text &&
+          t.detail === cleanDetail &&
+          t.tone === tone &&
+          t.icon === icon,
       );
-    if (existing) return existing.id;
+    if (existing) {
+      scheduleToastDismiss(existing.id, tone);
+      return existing.id;
+    }
   }
   const id = (toastSeq += 1);
-  const item = { id, text, icon, tone, detail: cleanDetail, action };
+  const item: Toast = {
+    id,
+    text,
+    icon,
+    tone,
+    detail: cleanDetail,
+    action,
+    ...(pinned ? { pinned: true } : {}),
+  };
   useMesh.setState((s) => {
     const next = appendCappedToast(s.toasts, item);
     if (toastTimers.size > 0) {
@@ -247,16 +279,7 @@ export function toast(
     }
     return { toasts: next };
   });
-  if (!action) {
-    const timer = window.setTimeout(
-      () => {
-        toastTimers.delete(id);
-        dismissToast(id);
-      },
-      tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
-    );
-    toastTimers.set(id, timer);
-  }
+  if (!action) scheduleToastDismiss(id, tone);
   return id;
 }
 

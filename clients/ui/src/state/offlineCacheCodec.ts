@@ -319,6 +319,26 @@ function isValidOrphanDecisions(v: unknown): boolean {
   return Object.entries(v).every(([k, item]) => !UNSAFE_KEYS.has(k) && isValidOrphanDecision(item));
 }
 
+const PERMISSION_MODES = new Set(["ask", "auto"]);
+const ROLLBACK_KINDS = new Set(["text", "think"]);
+const isSafeNullOrId = (v: unknown) => v === null || v === undefined || (isStr(v) && isSafeId(v));
+
+const isValidModelPref = (v: unknown) =>
+  isRecord(v) &&
+  isNullOrStr(v.model) &&
+  isNullOrStr(v.effort) &&
+  (v.fast === undefined || isBool(v.fast)) &&
+  (v.thinking === undefined || isBool(v.thinking)) &&
+  isNullOrStr(v.context_tier);
+
+const isValidAgentModels = (v: unknown) =>
+  v === undefined ||
+  v === null ||
+  (isRecord(v) &&
+    Object.entries(v).every(
+      ([k, item]) => !UNSAFE_KEYS.has(k) && PROVIDER_KINDS.has(k) && isValidModelPref(item),
+    ));
+
 function isValidSessionItem(v: unknown): boolean {
   return (
     isRecord(v) &&
@@ -327,14 +347,29 @@ function isValidSessionItem(v: unknown): boolean {
     isStr(v.title) &&
     isStr(v.provider) &&
     PROVIDER_KINDS.has(v.provider) &&
+    isStr(v.model) &&
+    isNullOrStr(v.effort) &&
+    isBool(v.fast) &&
+    isBool(v.thinking) &&
+    isNullOrStr(v.context_tier) &&
+    isValidAgentModels(v.agent_models) &&
+    isNullOrStr(v.cwd) &&
+    isStr(v.permission) &&
+    PERMISSION_MODES.has(v.permission) &&
     isStr(v.status) &&
     SESSION_STATUSES.has(v.status) &&
+    isNullOrStr(v.external_id) &&
+    isSafeNullOrId(v.parent_id) &&
     isBool(v.archived) &&
     isBool(v.unread) &&
+    isNullOrFiniteNum(v.pinned_at) &&
+    isNullOrFiniteNum(v.context_used) &&
+    isFiniteNum(v.context_limit) &&
+    isNullOrFiniteNum(v.auto_compact_threshold) &&
+    isBool(v.process_alive) &&
+    isNullOrStr(v.pending_summary) &&
     isFiniteNum(v.created_at) &&
-    isFiniteNum(v.updated_at) &&
-    isNullOrStr(v.parent_id) &&
-    isNullOrFiniteNum(v.pinned_at)
+    isFiniteNum(v.updated_at)
   );
 }
 
@@ -391,6 +426,23 @@ function isValidStreamSample(v: unknown): boolean {
   return isRecord(v) && isFiniteNum(v.ts) && isFiniteNum(v.tokens);
 }
 
+const isValidRollbackStep = (v: unknown) =>
+  isRecord(v) &&
+  isStr(v.kind) &&
+  ROLLBACK_KINDS.has(v.kind) &&
+  isFiniteNum(v.chars) &&
+  v.chars >= 0;
+
+const isValidPendingRollback = (v: unknown) =>
+  isRecord(v) && isFiniteNum(v.text) && v.text >= 0 && isFiniteNum(v.think) && v.think >= 0;
+
+const isValidTiming = (v: unknown) =>
+  isRecord(v) &&
+  (v.firstOutputAt === null || isFiniteNum(v.firstOutputAt)) &&
+  isFiniteNum(v.firstEstTokens) &&
+  isBool(v.preBlocked) &&
+  isFiniteNum(v.streamChunks);
+
 function isValidEntry(v: unknown): boolean {
   if (!isRecord(v) || !isStr(v.key) || !isFiniteNum(v.ts) || !isStr(v.kind)) return false;
   switch (v.kind) {
@@ -412,6 +464,11 @@ function isValidEntry(v: unknown): boolean {
       return (
         isStr(v.state) &&
         TURN_STATES.has(v.state) &&
+        (v.endSeq === undefined || isFiniteNum(v.endSeq)) &&
+        (v.turnId === undefined || isStr(v.turnId)) &&
+        (v.hasStart === undefined || isBool(v.hasStart)) &&
+        (v.gitBaseSha === undefined || isStr(v.gitBaseSha)) &&
+        (v.gitHeadSha === undefined || isStr(v.gitHeadSha)) &&
         (v.error === null || v.error === undefined || isValidErrorPayload(v.error)) &&
         (v.finishedAt === null || v.finishedAt === undefined || isFiniteNum(v.finishedAt)) &&
         (v.provider === null ||
@@ -420,6 +477,12 @@ function isValidEntry(v: unknown): boolean {
         (v.model === null || v.model === undefined || isStr(v.model)) &&
         (v.usage === null || v.usage === undefined || isValidUsage(v.usage)) &&
         (v.compactFrom === null || v.compactFrom === undefined || isFiniteNum(v.compactFrom)) &&
+        (v.timing === undefined || isValidTiming(v.timing)) &&
+        (v.rollbackSteps === undefined ||
+          (Array.isArray(v.rollbackSteps) && v.rollbackSteps.every(isValidRollbackStep))) &&
+        (v.measuredContext === undefined || isFiniteNum(v.measuredContext)) &&
+        (v.compactBoundary === undefined || isBool(v.compactBoundary)) &&
+        (v.pendingRollback === undefined || isValidPendingRollback(v.pendingRollback)) &&
         Array.isArray(v.parts) &&
         v.parts.every(isValidPart) &&
         Array.isArray(v.streamSamples) &&

@@ -219,17 +219,25 @@ export function resolveLastChoice(
     : { ...mergeChoice(fallback, DEFAULT_LAST), dir: null };
 }
 
-function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
-  if (!persisted || typeof persisted !== "object" || Array.isArray(persisted)) return current;
+function extractPersisted(current: Prefs): PersistedPrefs {
   const {
-    panelMaximized,
+    panelMaximized: _panelMaximized,
     set: _set,
     setNotify: _setNotify,
     setLastForHub: _setLastForHub,
     clearHubPrefs: _clearHubPrefs,
     ...base
   } = current;
-  return { ...current, ...sanitizePersistedFields(persisted, base), panelMaximized };
+  return base;
+}
+
+function mergePersistedPrefs(persisted: unknown, current: Prefs): Prefs {
+  if (!persisted || typeof persisted !== "object" || Array.isArray(persisted)) return current;
+  return {
+    ...current,
+    ...sanitizePersistedFields(persisted, extractPersisted(current)),
+    panelMaximized: current.panelMaximized,
+  };
 }
 
 function parseEnvelope(raw: string | null): { state: PersistedPrefs; version: number } | null {
@@ -371,35 +379,20 @@ export const usePrefs = create<Prefs>()(
       lastByHub: nullRecord<LastChoice>(),
       set: (patch) =>
         set((s) => {
-          const safePatch = { ...patch };
-          if (hasOwn(patch, "codeWrap")) {
-            safePatch.codeWrap = typeof patch.codeWrap === "boolean" ? patch.codeWrap : null;
+          const base = extractPersisted(s);
+          const merged: Record<string, unknown> = { ...base };
+          const src = patch as Record<string, unknown>;
+          for (const key of Object.keys(base)) {
+            if (hasOwn(src, key)) merged[key] = src[key];
           }
-          if (hasOwn(patch, "diffLayout")) {
-            safePatch.diffLayout = patch.diffLayout === "unified" ? "unified" : "split";
-          }
-          if (hasOwn(patch, "filesTreePinned")) {
-            safePatch.filesTreePinned =
-              typeof patch.filesTreePinned === "boolean" ? patch.filesTreePinned : true;
-          }
-          if (hasOwn(patch, "filesTreeWidth")) {
-            safePatch.filesTreeWidth = clampSize(patch.filesTreeWidth, SIZE.filesTree);
-          }
-          if (hasOwn(patch, "gitSidebarWidth")) {
-            safePatch.gitSidebarWidth = clampSize(patch.gitSidebarWidth, SIZE.gitSidebar);
-          }
-          if (hasOwn(patch, "lastHubId")) {
-            safePatch.lastHubId =
-              typeof patch.lastHubId === "string" &&
-              patch.lastHubId.trim() &&
-              isSafeKey(patch.lastHubId)
-                ? patch.lastHubId
-                : null;
-          }
-          if (hasOwn(patch, "lastByHub")) {
-            safePatch.lastByHub = toSafeLastByHub(patch.lastByHub);
-          }
-          return { ...s, ...safePatch };
+          const sanitized = sanitizePersistedFields(merged, base);
+          return {
+            ...sanitized,
+            panelMaximized:
+              hasOwn(patch, "panelMaximized") && typeof patch.panelMaximized === "boolean"
+                ? patch.panelMaximized
+                : s.panelMaximized,
+          };
         }),
       setNotify: (patch) =>
         set((s) => ({ notify: sanitizeNotify({ ...s.notify, ...patch }, s.notify) })),

@@ -103,7 +103,8 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
       !isHubEpoch(epoch) ||
       cur.connection.state !== "connected" ||
       cur.timelines[sessionId]?.loaded ||
-      loadingBuffers.has(sessionId)
+      loadingBuffers.has(sessionId) ||
+      (!pendingStreamWatchPromise(sessionId) && !isSessionStreamWatched(sessionId))
     ) {
       return;
     }
@@ -130,7 +131,10 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
       }
     } else {
       const detail = expectReply(reply, "session_detail");
-      const base = seedSessionStats(foldEvents(detail.events, EMPTY_TIMELINE), detail.stats);
+      const visibleDetailEvents = detail.events.filter(
+        (e) => e.event.type !== "collab_turn_updated",
+      );
+      const base = seedSessionStats(foldEvents(visibleDetailEvents, EMPTY_TIMELINE), detail.stats);
       const detailSeq = Math.max(base.lastSeq, detail.stats?.as_of_seq ?? 0);
       const reconciled = reconcilePending(base, detail.pending_approvals, detail.pending_questions);
       const liveBufferEvents = buffer.events.filter((e) => e.event.type !== "collab_turn_updated");
@@ -171,10 +175,22 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           (detailQueueSeq > 0
             ? isFreshQueueSeq(sessionId, detailQueueSeq)
             : getQueueSeq(sessionId) === 0);
+        // 首屏仅含不可见协作事件且服务端仍有更早历史时，以最小协作 seq 兜底作为翻页游标，避免永久截断历史。
+        let resolvedFirstSeq = folded.firstSeq;
+        if (detail.has_more && resolvedFirstSeq === null) {
+          let minCollabSeq = Infinity;
+          for (const e of detail.events) {
+            if (e.event.type === "collab_turn_updated" && e.seq > 0 && e.seq < minCollabSeq) {
+              minCollabSeq = e.seq;
+            }
+          }
+          if (Number.isFinite(minCollabSeq)) resolvedFirstSeq = minCollabSeq;
+        }
         const timeline: Timeline = {
           ...folded,
+          firstSeq: resolvedFirstSeq,
           loaded: true,
-          hasMore: detail.has_more && detail.events.length > 0 && folded.firstSeq !== null,
+          hasMore: detail.has_more && detail.events.length > 0 && resolvedFirstSeq !== null,
           loadingMore: false,
           loadEarlierFailed: false,
         };
@@ -343,14 +359,24 @@ export async function loadEarlier(sessionId: string) {
     if (latest && latest.loaded && latest.loadingMore && latest.firstSeq === beforeSeq) {
       applied = true;
       const olderEvents = detail.events.filter(
-        (e) => e.event.type !== "collab_turn_updated" && e.seq < beforeSeq,
+        (e) => e.event.type !== "collab_turn_updated" && e.seq > 0 && e.seq < beforeSeq,
       );
-      const foldedOlder = prependOlderEvents(detail.events, detail.has_more, latest);
+      const foldedOlder = prependOlderEvents(olderEvents, detail.has_more, latest);
       const madeProgress =
         olderEvents.length > 0 && (foldedOlder.firstSeq ?? beforeSeq) < beforeSeq;
-      // 空页或全重叠页时强制收敛 hasMore，防止无限向上翻页请求死循环。
+      let minOlderCollabSeq = beforeSeq;
+      for (const e of detail.events) {
+        if (e.event.type === "collab_turn_updated" && e.seq > 0 && e.seq < minOlderCollabSeq) {
+          minOlderCollabSeq = e.seq;
+        }
+      }
+      // 整页仅含不可见协作事件时推进 firstSeq 并保留 hasMore，避免误截断更早历史且防止死循环。
       const next =
-        detail.has_more && !madeProgress ? { ...foldedOlder, hasMore: false } : foldedOlder;
+        !detail.has_more || madeProgress
+          ? foldedOlder
+          : olderEvents.length === 0 && minOlderCollabSeq < beforeSeq
+            ? { ...foldedOlder, firstSeq: minOlderCollabSeq, hasMore: true }
+            : { ...foldedOlder, hasMore: false };
       touchTimeline(sessionId);
       trackPage(sessionId, olderEvents);
       useMesh.setState((s) => {

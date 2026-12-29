@@ -300,6 +300,9 @@ export function resumeTimeline(
     entry.pendingBytes = 0;
     return tl;
   }
+  if (fresh.some((e, i) => i > 0 && e.seq < fresh[i - 1]!.seq)) {
+    fresh.sort((a, b) => a.seq - b.seq);
+  }
   if (!isSessionStreamWatched(id) && hasUnwatchedBodyGapRisk(tl, fresh, allowInitialTurnControl)) {
     return markEntryStale(entry, tl);
   }
@@ -371,8 +374,12 @@ export function applyTimelineBatch(
     return next;
   }
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
+  // 后台挂起与前台同口径：以 tl.lastSeq 为下界并按 seq 去重排序，杜绝乱序事件被 pending.at(-1).seq 吞掉。
+  const pendingSeqs = new Set(entry.pending.map((env) => env.seq));
+  let maxPendingSeq = entry.pending.reduce((m, e) => (e.seq > m ? e.seq : m), tl.lastSeq);
+  let sawOutOfOrder = entry.pending.some((e, i) => i > 0 && e.seq < entry.pending[i - 1]!.seq);
   for (const env of events) {
-    if (env.seq <= (entry.pending.at(-1)?.seq ?? tl.lastSeq)) continue;
+    if (env.seq <= tl.lastSeq || pendingSeqs.has(env.seq)) continue;
     const bytes = estimate(env);
     if (entry.pending.length >= MAX_PENDING || entry.pendingBytes + bytes > MAX_PENDING_BYTES) {
       entry.pending = [];
@@ -380,10 +387,18 @@ export function applyTimelineBatch(
       entry.stale = true;
       break;
     }
+    if (env.seq < maxPendingSeq) sawOutOfOrder = true;
+    else maxPendingSeq = env.seq;
+    pendingSeqs.add(env.seq);
     entry.pendingBytes += bytes;
     entry.pending.push(env);
   }
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
+  if (sawOutOfOrder) {
+    entry.pending.sort((a, b) => a.seq - b.seq);
+    // 观测到更低乱序事件时暂不推进 tl.lastSeq，留待切回前台统一按序折叠防越过未决间隙。
+    return tl;
+  }
   if (events.some(decision) && entry.pending.every(controlOnly)) {
     if (watched || !hasUnwatchedBodyGapRisk(tl, entry.pending, true)) {
       return resumeTimeline(id, tl, true);

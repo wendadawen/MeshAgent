@@ -547,4 +547,31 @@ describe("prefs 与 modelPrefs 校验、增量合并与代码阅读偏好回归"
     expect(prefs.by_provider.claude?.fast).toBe(false);
     expect(prefs.by_provider.claude?.thinking).toBe(false);
   });
+
+  it("usePrefs.set 复用 sanitizePersistedFields 统一校验非法枚举、越界数值与异常嵌套字段", () => {
+    usePrefs.getState().set({ panelMaximized: false });
+    usePrefs.getState().set({
+      theme: "bogus" as "dark",
+      fontScale: 99,
+      sendKey: "ctrl" as "enter",
+      sideWidth: 10,
+      panelWidth: 99999,
+      inputMin: -20,
+      sideCollapsed: "yes" as unknown as boolean,
+      panelMaximized: "bad" as unknown as boolean,
+      notify: { approval: "nope" as unknown as boolean, done: false, failed: true, sound: true },
+      last: { permission: "root" as "auto", dir: 123 as unknown as string },
+    });
+    const st = usePrefs.getState();
+    expect(st.theme).toBe("system");
+    expect(st.fontScale).toBe(1.5);
+    expect(st.sendKey).toBe("enter");
+    expect(st.sideWidth).toBe(SIZE.side.min);
+    expect(st.panelWidth).toBe(1600);
+    expect(st.inputMin).toBe(0);
+    expect(st.sideCollapsed).toBe(false);
+    expect(st.panelMaximized).toBe(false);
+    expect(st.notify).toEqual({ approval: true, done: false, failed: true, sound: true });
+    expect(st.last).toEqual({ permission: "auto", dir: null });
+  });
 });

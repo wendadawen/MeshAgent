@@ -10,6 +10,7 @@ import {
 import type { Command, Reply } from "../protocol";
 import { fail, reportError, toError, unexpected } from "./errors";
 import { parseSafeHttpUrl } from "../lib/format";
+import { isOnThisMachine } from "./localHub";
 import {
   awaitQuietReconnectAfterDisconnect,
   isQuietReconnecting,
@@ -135,8 +136,22 @@ export const resetHubGens = () => {
   hubGen.clear();
 };
 
+const remoteCapsCache = new WeakMap<ClientBridge["capabilities"], ClientBridge["capabilities"]>();
+
 export function capabilities() {
-  return bridge?.capabilities ?? DEFAULT_CAPABILITIES;
+  const caps = bridge?.capabilities ?? DEFAULT_CAPABILITIES;
+  if (!caps.canNativeBrowser) return caps;
+  const { hubId, hubs } = useMesh.getState();
+  if (hubId) {
+    const current = hubs.find((item) => item.hubId === hubId);
+    if (current && isOnThisMachine(current)) return caps;
+  }
+  let remoteCaps = remoteCapsCache.get(caps);
+  if (!remoteCaps) {
+    remoteCaps = { ...caps, canNativeBrowser: false };
+    remoteCapsCache.set(caps, remoteCaps);
+  }
+  return remoteCaps;
 }
 
 /** 发送指令到当前 Hub。 */

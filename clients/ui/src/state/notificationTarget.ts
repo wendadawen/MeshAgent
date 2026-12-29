@@ -10,6 +10,7 @@ import { ensureLoaded } from "./sessionLoad";
 import { markSessionRead } from "./sessionRead";
 import { toast, useMesh } from "./store";
 import { touchTimeline } from "./timelineCache";
+import { takePendingComposerInsert } from "./ui";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
 const PERMANENT_CONNECT_ERRORS = new Set([
@@ -353,6 +354,11 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
   if (usePrefs.getState().panelMaximized) {
     usePrefs.getState().set({ panelMaximized: false });
   }
+  const prev = useMesh.getState();
+  const nextInsert =
+    prev.activeId !== session.id && prev.composerInsert?.sessionId !== session.id
+      ? takePendingComposerInsert(session.id)
+      : undefined;
   useMesh.setState((s) => {
     const switching = s.activeId !== session.id;
     return {
@@ -370,7 +376,7 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
       ...(switching && s.gitCommitRequest?.sessionId !== session.id
         ? { gitCommitRequest: null }
         : {}),
-      ...(switching && s.composerInsert?.sessionId !== session.id ? { composerInsert: null } : {}),
+      ...(nextInsert !== undefined ? { composerInsert: nextInsert } : {}),
       notificationTarget: { ...target, id, sessionId: session.id },
     };
   });

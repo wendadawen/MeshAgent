@@ -2,13 +2,15 @@
 
 import { clearPersistedDraftsForHub, persistHubDraft } from "./draftPersistence";
 import type { AgentModelSelection } from "./modelPrefs";
-import type { Draft, PermissionMode } from "./types";
+import type { Draft, PermissionMode, ProviderKind } from "./types";
 
 export interface NewChatDraft {
   key: string;
   dir: string | null;
   noDir: boolean;
   selected?: AgentModelSelection;
+  /** 按 provider 维度缓存本草稿页选过的模型与参数，切回原 provider 不丢失。 */
+  selectedByProvider?: Partial<Record<ProviderKind, AgentModelSelection>>;
   permission?: PermissionMode;
 }
 
@@ -39,6 +41,55 @@ const ownGet = <T>(
   record && key && isSafeKey(key) && hasOwn(record, key) ? record[key] : undefined;
 
 export const EMPTY_DRAFT: Draft = { text: "", images: [] };
+
+/** 读取新建草稿在指定 provider 下缓存的模型选择。 */
+export function getNewChatProviderSelection(
+  draft: NewChatDraft,
+  provider: ProviderKind,
+): AgentModelSelection | undefined {
+  if (draft.selected?.provider === provider) return draft.selected;
+  return ownGet(
+    draft.selectedByProvider as Record<string, AgentModelSelection> | undefined,
+    provider,
+  );
+}
+
+/** 更新新建草稿并同步写入按 provider 维度的模型选择缓存，切回原 provider 不丢选项。 */
+export function patchNewChatDraft(
+  cur: NewChatDraft,
+  patch: Partial<Omit<NewChatDraft, "key">>,
+): NewChatDraft {
+  const copySafe = (src: Partial<Record<ProviderKind, AgentModelSelection>> | undefined) => {
+    const map = Object.create(null) as Partial<Record<ProviderKind, AgentModelSelection>>;
+    if (!src) return map;
+    for (const [k, v] of Object.entries(src)) {
+      if (isSafeKey(k) && v) map[k as ProviderKind] = v;
+    }
+    return map;
+  };
+  let selectedByProvider = cur.selectedByProvider ? copySafe(cur.selectedByProvider) : undefined;
+  if (patch.selectedByProvider) {
+    selectedByProvider = Object.assign(
+      copySafe(selectedByProvider),
+      copySafe(patch.selectedByProvider),
+    );
+  }
+  if (cur.selected && isSafeKey(cur.selected.provider)) {
+    selectedByProvider = selectedByProvider ?? copySafe(undefined);
+    if (!ownGet(selectedByProvider as Record<string, AgentModelSelection>, cur.selected.provider)) {
+      selectedByProvider[cur.selected.provider] = cur.selected;
+    }
+  }
+  if (patch.selected && isSafeKey(patch.selected.provider)) {
+    selectedByProvider = selectedByProvider ?? copySafe(undefined);
+    selectedByProvider[patch.selected.provider] = patch.selected;
+  }
+  return {
+    ...cur,
+    ...patch,
+    ...(selectedByProvider ? { selectedByProvider } : {}),
+  };
+}
 
 const draftSendKeys = new WeakMap<Draft, string>();
 
@@ -75,9 +126,9 @@ function mergeDrafts(first: Draft, second: Draft | undefined, maxImages?: number
 }
 
 function pruneDrafts(drafts: Record<string, Draft>): Record<string, Draft> {
-  const next: Record<string, Draft> = {};
+  const next = Object.create(null) as Record<string, Draft>;
   for (const [id, draft] of Object.entries(drafts)) {
-    if (hasDraft(draft)) next[id] = draft;
+    if (isSafeKey(id) && hasDraft(draft)) next[id] = draft;
   }
   return next;
 }
@@ -290,8 +341,9 @@ export function commitCreatedNewChatDraft(
   keepUnsentDraft: boolean,
   wasCleared = false,
 ): DraftPatch {
+  if (!isSafeKey(key) || !isSafeKey(sessionId)) return {};
   return patchTargetHub(s, targetHubId, (drafts, isCurrent, cache) => {
-    const latest = drafts[key];
+    const latest = ownGet(drafts, key);
     const hasKey =
       wasCleared ||
       hasDraft(latest) ||
@@ -307,13 +359,13 @@ export function commitCreatedNewChatDraft(
         : hasDraft(latest)
           ? latest
           : sentDraft;
-      const merged = mergeDrafts(unsent, next[sessionId]);
+      const merged = mergeDrafts(unsent, ownGet(next, sessionId));
       next[sessionId] = merged;
       persistHubDraft(targetHubId, sessionId, merged.text);
     } else if (latest && latest !== sentDraft) {
       const remaining = wasCleared ? latest : stripSentDraftPrefix(latest, sentDraft);
       if (hasDraft(remaining)) {
-        const merged = mergeDrafts(remaining, next[sessionId]);
+        const merged = mergeDrafts(remaining, ownGet(next, sessionId));
         next[sessionId] = merged;
         persistHubDraft(targetHubId, sessionId, merged.text);
       }

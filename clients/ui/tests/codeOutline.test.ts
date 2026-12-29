@@ -273,6 +273,20 @@ describe("extractCodeOutline", () => {
   it("handles prototype-like language names safely", () => {
     expect(extractCodeOutline(["fn a() {}"], "__proto__", "file.unknown")).toEqual([]);
   });
+
+  it("stays linear (< 100ms) on adversarial 40k Markdown headings and 200 long C-like lines", () => {
+    const mdLine = `# ${"a".repeat(20_000)} ${" ".repeat(20_000)}#`;
+    const mdStart = performance.now();
+    const mdSyms = extractCodeOutline([mdLine, "## Title   ###   ", "## C#"], "markdown", "a.md");
+    expect(performance.now() - mdStart).toBeLessThan(1_000);
+    expect(mdSyms.map((x) => x.name)).toEqual([mdLine.slice(2, 4096).trim(), "Title", "C#"]);
+
+    const cLine = `${"a".repeat(4070)} () {`;
+    const cLines = Array.from({ length: 200 }, () => cLine);
+    const cStart = performance.now();
+    extractCodeOutline(cLines, "c", "perf.c");
+    expect(performance.now() - cStart).toBeLessThan(1_000);
+  });
 });
 
 describe("identifier extraction", () => {

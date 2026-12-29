@@ -13,12 +13,16 @@ export function appendCappedToast(list: Toast[], item: Toast): Toast[] {
   while (next.length > TOAST_MAX) {
     const candidates = next.slice(0, -1);
     let dropIdx = candidates.findIndex(
-      (entry) => !entry.action && !entry.detail && entry.tone !== "error",
+      (entry) => !entry.pinned && !entry.action && !entry.detail && entry.tone !== "error",
     );
-    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.action && !entry.detail);
-    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.action);
-    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.detail);
-    next.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+    if (dropIdx < 0) {
+      dropIdx = candidates.findIndex((entry) => !entry.pinned && !entry.action && !entry.detail);
+    }
+    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.pinned && !entry.action);
+    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.pinned && !entry.detail);
+    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.pinned);
+    if (dropIdx < 0) break;
+    next.splice(dropIdx, 1);
   }
   return next;
 }
@@ -197,6 +201,20 @@ export class SessionBatch {
 
 let sessionMutationSeq = 0;
 const localCreatedSeq = new Map<string, number>();
+const lastPinnedTopByHub = new Map<string, number>();
+
+/** 按 Hub 独立推进置顶重排单调时间戳，防超前时钟 Hub 污染其他 Hub 排序。 */
+export function takeNextPinnedTop(hubId: string, minBase: number, count: number): number {
+  const prevTop = lastPinnedTopByHub.get(hubId) ?? 0;
+  const top = Math.max(Date.now(), minBase, prevTop + count, count);
+  lastPinnedTopByHub.set(hubId, top);
+  return top;
+}
+
+/** 移除 Hub 时清理该 Hub 的置顶重排单调时钟水位。 */
+export function clearPinnedTop(hubId: string) {
+  lastPinnedTopByHub.delete(hubId);
+}
 
 type DroppedSessionsListener = (hubId: string | null, droppedIds: readonly string[]) => void;
 type ReconciledSessionsListener = (hubId: string | null, keepIds: ReadonlySet<string>) => void;

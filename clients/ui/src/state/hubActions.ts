@@ -14,9 +14,19 @@ import {
   startLocalHub,
   updateHubNetwork,
 } from "./connection";
-import { alertError, fail, reportError } from "./errors";
+import { alertError, fail, reportActionError } from "./errors";
 import { normalizeRelayUrl } from "../lib/format";
-import { applyHubSettingsReply, claimSyncSeq, probeQuotas, nextSyncSeq } from "./hubSync";
+import {
+  applyHubSettingsReply,
+  bumpHubNetworkSeq,
+  claimReadSyncSeq,
+  claimSyncSeq,
+  currentHubNetworkSeq,
+  hasNonEmptyRawRelay,
+  markMcpsScopeSynced,
+  nextSyncSeq,
+  probeQuotas,
+} from "./hubSync";
 import { cleanIdMap, normalizeModelPrefs } from "./modelPrefs";
 import { expectReply, runEpoch } from "./rpc";
 import { useMesh } from "./store";
@@ -24,11 +34,16 @@ import type { PendingItem } from "./types";
 
 const isConnected = () => useMesh.getState().connection.state === "connected";
 
+const runAction = <T>(task: (epoch: number) => Promise<T>, fallback: T) =>
+  runEpoch(task, fallback, (err, epoch) => {
+    if (isHubEpoch(epoch)) reportActionError(err);
+  });
+
 async function runSafe(task: () => Promise<unknown>) {
   try {
     await task();
   } catch (err) {
-    reportError(err);
+    reportActionError(err);
   }
 }
 
@@ -37,7 +52,7 @@ export const startHub = () => runSafe(startLocalHub);
 
 /** 停止当前 Hub（所有已配对 Link 完全平等，在线即可操作，服务端校验兜底）。 */
 export const stopHub = () =>
-  isConnected() ? runEpoch(() => invoke({ type: "stop_hub" }), undefined) : Promise.resolve();
+  isConnected() ? runAction(() => invoke({ type: "stop_hub" }), undefined) : Promise.resolve();
 
 /** 重启同机 Hub 以切换到最新内嵌版本（停服或重拉超时/异常一律显式告警，不被连接静默集吞掉）。 */
 export async function upgradeLocalHub() {
@@ -79,28 +94,18 @@ export async function switchHub(hubId: string) {
   }
 }
 
-/** 更新当前 Hub 在本 Link 保存的网络偏好并立即按新策略重连。 */
+/** 更新当前 Hub 在本 Link 保存的网络偏好（底层已触发热重连，不再冗余重拨 connectHub）。 */
 export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
   const hubId = useMesh.getState().hubId;
   if (!hubId) {
     alertError(fail("disconnected"));
     return false;
   }
-  let epoch = currentHubEpoch();
+  const epoch = currentHubEpoch();
+  bumpHubNetworkSeq();
   try {
     await updateHubNetwork(hubId, patch);
-    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
-    if (patch.networkMode !== undefined || patch.relayUrl !== undefined) {
-      const connecting = connectHub(hubId);
-      // 同 Hub 主动重连会同步推进代际，错误也应归属新一代。
-      epoch = currentHubEpoch();
-      await connecting;
-      const state = useMesh.getState();
-      if (!isHubEpoch(epoch) || state.hubId !== hubId) return false;
-      if (state.connection.state === "disconnected")
-        throw state.connection.reason ?? fail("disconnected");
-    }
-    return true;
+    return isHubEpoch(epoch) && useMesh.getState().hubId === hubId;
   } catch (err) {
     if (isHubEpoch(epoch) && useMesh.getState().hubId === hubId) alertError(err);
     return false;
@@ -111,7 +116,7 @@ export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
 export async function renameCurrentLink(name: string) {
   if (!isConnected()) return;
   const seq = nextSyncSeq();
-  await runEpoch(async (epoch) => {
+  await runAction(async (epoch) => {
     const reply = await invoke({ type: "rename_current_link", name });
     if (isHubEpoch(epoch) && reply.type === "link" && claimSyncSeq("links", seq)) {
       const { type: _, ...currentLink } = reply;
@@ -185,15 +190,19 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
       });
       if (reply.type !== "hub_settings") return false;
       if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return false;
-      applyHubSettingsReply(targetHubId, reply, false, reqSeq);
+      applyHubSettingsReply(targetHubId, reply, false, reqSeq, false);
       if (patch.relayUrl !== undefined && targetHubId) {
-        // 同步剥离查询口令后的中继地址到目标 Hub；本机持久化失败时必须如实返回 false 避免前端误清空草稿。
-        const clean = normalizeRelayUrl(reply.relay_url);
-        try {
-          await updateHubNetwork(targetHubId, { relayUrl: clean });
-        } catch (err) {
-          if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
-          return false;
+        // 同步剥离查询口令后的中继地址到目标 Hub；远端非空（含纯 \uFEFF）但归一化为空时不盲目清空本机配置。
+        const nonEmpty = hasNonEmptyRawRelay(reply.relay_url);
+        const clean = nonEmpty ? normalizeRelayUrl(reply.relay_url) : "";
+        if (!nonEmpty || clean) {
+          bumpHubNetworkSeq();
+          try {
+            await updateHubNetwork(targetHubId, { relayUrl: clean });
+          } catch (err) {
+            if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
+            return false;
+          }
         }
       }
       return true;
@@ -224,9 +233,10 @@ function editSettings(build: (latest: HubSettingsSnapshot) => HubSettingsPatch):
         const { hubId, idleMinutes } = useMesh.getState();
         if (!hubId || idleMinutes === null || !isConnected()) return false;
         const seq = nextSyncSeq();
+        const netSeq = currentHubNetworkSeq();
         const reply = expectReply(await invoke({ type: "get_hub_settings" }), "hub_settings");
         if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
-        applyHubSettingsReply(hubId, reply, false, seq);
+        if (!applyHubSettingsReply(hubId, reply, true, seq, true, netSeq)) return false;
         if (!isHubEpoch(epoch)) return false;
         const latest: HubSettingsSnapshot = {
           delegatedModels: reply.delegated_models ?? {},
@@ -266,7 +276,7 @@ export async function refreshQuotas(provider?: ProviderKind, silent = false) {
     (epoch) => probeQuotas(epoch, provider),
     undefined,
     (err, epoch) => {
-      if (!silent && isHubEpoch(epoch)) reportError(err);
+      if (!silent && isHubEpoch(epoch)) reportActionError(err);
     },
   );
 }
@@ -358,7 +368,7 @@ export function setProviderAutoCompact(provider: ProviderKind, value: string): P
 
 export async function refreshProviders() {
   const seq = nextSyncSeq();
-  await runEpoch(async (epoch) => {
+  await runAction(async (epoch) => {
     const reply = await invoke({ type: "list_providers", force_refresh: true });
     if (isHubEpoch(epoch) && reply.type === "providers" && claimSyncSeq("providers", seq)) {
       useMesh.setState({ providers: reply.providers });
@@ -369,7 +379,7 @@ export async function refreshProviders() {
 export async function refreshLinks() {
   if (!isConnected()) return;
   const seq = nextSyncSeq();
-  await runEpoch(async (epoch) => {
+  await runAction(async (epoch) => {
     const reply = await invoke({ type: "list_links" });
     if (isHubEpoch(epoch) && reply.type === "links" && claimSyncSeq("links", seq)) {
       useMesh.setState({ links: reply.links });
@@ -382,7 +392,7 @@ let processListSeq = 0;
 /** 拉取后台进程列表。只采纳最后一次发出的回包，慢响应不能覆盖更新的快照。 */
 export async function refreshProcesses() {
   const seq = (processListSeq += 1);
-  await runEpoch(async (epoch) => {
+  await runAction(async (epoch) => {
     const reply = await invoke({ type: "list_processes" });
     if (isHubEpoch(epoch) && reply.type === "processes" && seq === processListSeq) {
       useMesh.setState({ processes: reply.processes });
@@ -391,7 +401,7 @@ export async function refreshProcesses() {
 }
 
 async function toggleSessionProcess(type: "wake_session" | "sleep_session", sessionId: string) {
-  await runEpoch(async (epoch) => {
+  await runAction(async (epoch) => {
     expectReply(await invoke({ type, session_id: sessionId }), "session");
     if (isHubEpoch(epoch)) await refreshProcesses();
   }, undefined);
@@ -406,7 +416,7 @@ export const sleepSession = (sessionId: string) => toggleSessionProcess("sleep_s
 /** 生成新的一次性配对码（所有配对端完全平等，不区分设备等级）。 */
 export async function createPairingCode(): Promise<{ code: string; expiresAt: number } | null> {
   if (!isConnected()) return null;
-  return runEpoch(async (epoch) => {
+  return runAction(async (epoch) => {
     const reply = expectReply(await invoke({ type: "create_pairing_code" }), "pairing_code");
     return isHubEpoch(epoch) ? { code: reply.code, expiresAt: reply.expires_at * 1000 } : null;
   }, null);
@@ -415,7 +425,7 @@ export async function createPairingCode(): Promise<{ code: string; expiresAt: nu
 export async function revokeLink(linkId: string): Promise<boolean> {
   const current = useMesh.getState().currentLink;
   if (!isConnected() || !current || current.id === linkId) return false;
-  return runEpoch(async (epoch) => {
+  return runAction(async (epoch) => {
     await invoke({ type: "revoke_link", link_id: linkId });
     if (!isHubEpoch(epoch)) return false;
     await refreshLinks();
@@ -467,16 +477,23 @@ export async function loadPending(): Promise<PendingItem[]> {
   return items.sort((a, b) => b.ts - a.ts);
 }
 
-/** 刷新 Hub 通用外部 MCP 清单。 */
-export async function loadExternalMcps() {
-  if (!isConnected()) return;
+/** 刷新 Hub 通用外部 MCP 清单；仅在拿到最新 external_mcps 回包并通过序号守卫时返回 true，同步推进 mcpsSyncedRev。 */
+export async function loadExternalMcps(): Promise<boolean> {
+  if (!isConnected()) return false;
   const seq = nextSyncSeq();
-  await runEpoch(async (epoch) => {
+  return runEpoch(async (epoch) => {
     const reply = await invoke({ type: "list_external_mcps" });
-    if (isHubEpoch(epoch) && reply.type === "external_mcps" && claimSyncSeq("mcps", seq)) {
-      useMesh.setState({ externalMcps: reply.servers });
+    if (!isHubEpoch(epoch) || reply.type !== "external_mcps") return false;
+    if (claimReadSyncSeq("mcps", seq)) {
+      useMesh.setState((s) => ({
+        externalMcps: reply.servers,
+        mcpsSyncedRev: s.mcpsSyncedRev + 1,
+      }));
+      markMcpsScopeSynced(epoch);
+      return true;
     }
-  }, undefined);
+    return false;
+  }, false);
 }
 
 async function mutateExternalMcps(
@@ -486,10 +503,16 @@ async function mutateExternalMcps(
 ): Promise<boolean> {
   if (!isConnected()) return false;
   const seq = nextSyncSeq();
-  return runEpoch(async (epoch) => {
+  return runAction(async (epoch) => {
     const reply = expectReply(await invoke(cmd), "external_mcps");
     if (!isHubEpoch(epoch)) return false;
-    if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
+    if (claimSyncSeq("mcps", seq)) {
+      useMesh.setState((s) => ({
+        externalMcps: reply.servers,
+        mcpsSyncedRev: s.mcpsSyncedRev + 1,
+      }));
+      markMcpsScopeSynced(epoch);
+    }
     return true;
   }, false);
 }

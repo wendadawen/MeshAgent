@@ -82,6 +82,12 @@ function isBridgeEvent(value: unknown): value is BridgeEvent {
   return typeof value === "object" && value !== null && "kind" in value;
 }
 
+let hostResumeRefs = 0;
+let offHostResumeIpc: (() => void) | null = null;
+const dispatchHostResume = () => {
+  window.dispatchEvent(new Event("mesh-host-resume"));
+};
+
 export function createElectronBridge(): ClientBridge {
   const host = window.__MESH_ELECTRON__;
   if (!host) {
@@ -98,18 +104,26 @@ export function createElectronBridge(): ClientBridge {
   ): Promise<T> => invokeLocal(call<T>(method, params), fallbackMessage);
 
   const saveDesktopFile = async (input: SaveFileInput): Promise<string> => {
+    const { signal } = input;
+    signal?.throwIfAborted();
     const token = await callLocal<number>(
       "mesh_begin_save_file",
       { fileName: input.fileName },
       "保存文件失败",
     );
     try {
+      signal?.throwIfAborted();
       for await (const base64 of input.chunks) {
+        signal?.throwIfAborted();
         await callLocal("mesh_write_save_file_chunk", { token, base64 }, "保存文件失败");
+        signal?.throwIfAborted();
       }
-      return await callLocal<string>("mesh_finish_save_file", { token }, "保存文件失败");
+      signal?.throwIfAborted();
+      const saved = await callLocal<string>("mesh_finish_save_file", { token }, "保存文件失败");
+      return saved;
     } catch (err) {
       await call("mesh_abort_save_file", { token }).catch(() => undefined);
+      if (signal?.aborted) throw err;
       throw wrapLocalHostError(err, "保存文件失败");
     }
   };
@@ -121,7 +135,7 @@ export function createElectronBridge(): ClientBridge {
       canNativeNotify: true,
       nativeBackgroundNotify: false,
       canManageBatteryOptimization: false,
-      canAutoUpdate: true,
+      canAutoUpdate: host.platform === "macos",
       canScanQr: false,
       hasHardwareKeyboard: true,
       canNativeBrowser: true,
@@ -150,11 +164,22 @@ export function createElectronBridge(): ClientBridge {
     },
     onBackRequest: () => () => undefined,
     onHostResume(handler: () => void): () => void {
-      const offHost = host.onHostResume(handler);
+      if (hostResumeRefs === 0) {
+        offHostResumeIpc = host.onHostResume(dispatchHostResume);
+      }
+      hostResumeRefs += 1;
       const offDom = registerHostResume(handler);
+      let disposed = false;
       return () => {
-        offHost();
+        if (disposed) return;
+        disposed = true;
         offDom();
+        hostResumeRefs = Math.max(0, hostResumeRefs - 1);
+        if (hostResumeRefs === 0 && offHostResumeIpc) {
+          const off = offHostResumeIpc;
+          offHostResumeIpc = null;
+          off();
+        }
       };
     },
     isFullScreen: () => host.window.isFullScreen(),
@@ -178,7 +203,14 @@ export function createElectronBridge(): ClientBridge {
     openWorkspaceEditor: (hubId: string, sessionId: string, filePath?: string, line?: number) =>
       callLocal<void>(
         "mesh_open_workspace_editor",
-        { hubId, sessionId, filePath, ...(line && line > 0 ? { line } : {}) },
+        {
+          hubId,
+          sessionId,
+          filePath,
+          ...(typeof line === "number" && Number.isInteger(line) && line > 0 && line <= 0xffff_ffff
+            ? { line }
+            : {}),
+        },
         "无法打开编辑器",
       ),
     saveFile: saveDesktopFile,

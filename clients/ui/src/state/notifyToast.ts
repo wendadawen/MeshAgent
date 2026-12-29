@@ -297,16 +297,32 @@ export function clearAllNotifyToasts() {
   ensureToastWatcher();
 }
 
-/** 依据服务端权威 `list_pending` 快照撤回已在他端解决但离线漏收事件导致的僵尸审批/提问 Toast。 */
+/** 锁存当前归属指定 Hub 的活跃待决审批/提问 Toast 实例（key -> toastId），防止对账误撤在途新弹出项。 */
+export function snapshotPendingDecisionToasts(hubId: string | null): Map<string, number> {
+  const snapshot = new Map<string, number>();
+  const cleanHub = cleanId(hubId);
+  if (!cleanHub) return snapshot;
+  syncTracked();
+  for (const [key, entry] of tracked) {
+    if (entry.hubId !== cleanHub) continue;
+    if (entry.kind !== "approval" && entry.kind !== "question") continue;
+    if (cleanId(entry.requestId)) snapshot.set(key, entry.toastId);
+  }
+  return snapshot;
+}
+
+/** 依据服务端权威 `list_pending` 快照撤回已在他端解决的僵尸 Toast；传入快照时仅撤回发起前已存在的实例。 */
 export function reconcileNotifyToastsForPending(
   hubId: string | null,
   liveKeys: ReadonlySet<string>,
+  onlySnapshot?: ReadonlyMap<string, number>,
 ) {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
   for (const [key, entry] of Array.from(tracked.entries())) {
     if (entry.hubId !== cleanHub) continue;
     if (entry.kind !== "approval" && entry.kind !== "question") continue;
+    if (onlySnapshot && onlySnapshot.get(key) !== entry.toastId) continue;
     const reqId = cleanId(entry.requestId);
     if (!reqId) continue;
     if (!liveKeys.has(`${entry.sessionId}\0${reqId}`)) {

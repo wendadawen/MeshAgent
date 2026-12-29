@@ -1,7 +1,7 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { writeClipboardText } from "../lib/clipboard";
-import { EMPTY_DRAFT, syncHubDraftText, type NewChatDraft } from "./drafts";
+import { EMPTY_DRAFT, patchNewChatDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
 import { persistHubDraft } from "./draftPersistence";
 import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
@@ -29,7 +29,9 @@ export function draftOf(sessionId: string): Draft {
 
 /** 只更新同一份新建草稿，切换后迟到的目录回包不应覆盖新页面。 */
 export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "key">>) {
-  useMesh.setState((s) => (s.newChat?.key === key ? { newChat: { ...s.newChat, ...patch } } : s));
+  useMesh.setState((s) =>
+    s.newChat?.key === key ? { newChat: patchNewChatDraft(s.newChat, patch) } : s,
+  );
 }
 
 export function setDraft(sessionId: string, draft: Draft) {
@@ -272,6 +274,33 @@ export function clearComposerInsert(tick: number) {
   });
 }
 
+/** 清理待消费的跨会话输入框插入队列（省略 sessionIds 时全量清空）。 */
+export function resetComposerInserts(sessionIds?: ReadonlySet<string>) {
+  if (!sessionIds) {
+    pendingComposerInserts.length = 0;
+    return;
+  }
+  for (let i = pendingComposerInserts.length - 1; i >= 0; i -= 1) {
+    if (sessionIds.has(pendingComposerInserts[i]!.sessionId)) {
+      pendingComposerInserts.splice(i, 1);
+    }
+  }
+}
+
+/** 切会话时剔除非目标会话的待插入队列，并返回目标会话待接续的首条引用。 */
+export function takePendingComposerInsert(sessionId: string) {
+  let picked: { sessionId: string; text: string; tick: number } | null = null;
+  const kept: Array<{ sessionId: string; text: string; tick: number }> = [];
+  for (const item of pendingComposerInserts) {
+    if (item.sessionId !== sessionId) continue;
+    if (!picked) picked = item;
+    else kept.push(item);
+  }
+  pendingComposerInserts.length = 0;
+  pendingComposerInserts.push(...kept);
+  return picked;
+}
+
 let workspaceReqTick = 0;
 
 /** 在 MeshAgent 内部「文件」标签页打开工作区文件（支持直达 Diff 审阅视图、回合提交锚点与多文件连续翻阅）。 */
@@ -290,8 +319,7 @@ export function openWorkspaceFile(
   },
 ) {
   if (!isSafeKey(sessionId)) return;
-  const clean = path.trim();
-  if (!clean) return;
+  if (!path || !path.trim()) return;
   const tick = (workspaceReqTick += 1);
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
@@ -304,7 +332,7 @@ export function openWorkspaceFile(
       narrowView: narrow ? "panel" : s.narrowView,
       fileOpenRequest: {
         sessionId,
-        path: clean,
+        path,
         line,
         endLine,
         initialDiff: opts?.initialDiff,

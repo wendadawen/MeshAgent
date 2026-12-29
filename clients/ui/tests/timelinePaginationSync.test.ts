@@ -15,6 +15,7 @@ import {
   toggleDelegatedModel,
 } from "../src/state/hubActions";
 import { getBridge, setBridge, bumpHubEpoch } from "../src/state/rpc";
+import { ensureLoaded, loadEarlier } from "../src/state/sessionLoad";
 import { useMesh } from "../src/state/store";
 import {
   EMPTY_TIMELINE,
@@ -513,4 +514,84 @@ it("Mock 压缩边界、配置校验、K/M 规范化和 UTF-8 文件大小对齐
     chunk.size,
     chunk.size,
   ]);
+});
+
+it("foldEvents 跳过协作事件且 loadEarlier 遇纯协作页推进游标保留 hasMore", async () => {
+  const collab = (seq: number) =>
+    env(seq, {
+      type: "collab_turn_updated",
+      turn: {
+        parent_id: "s",
+        child_id: "c",
+        turn_id: `ct-${seq}`,
+        round: 1,
+        status: "done",
+        start_seq: 1,
+        end_seq: 2,
+        created_at: seq * 500,
+        summary: null,
+        error: null,
+        handled_at: null,
+        finished_at: seq * 500,
+      },
+    });
+  const user = (seq: number, body: string) =>
+    env(seq, { type: "user_message", text: body, images: [] });
+  expect(foldEvents([collab(5)])).toBe(EMPTY_TIMELINE);
+  const mixed = foldEvents([collab(1), user(2, "hi"), collab(3)]);
+  expect(mixed).toMatchObject({ firstSeq: 2, lastSeq: 2 });
+  expect(mixed.entries).toHaveLength(1);
+  let call = 0;
+  connect({
+    invoke: async (_, cmd) => {
+      if (cmd.type !== "get_session_history") throw new Error("预期历史分页请求");
+      call += 1;
+      return call === 1
+        ? { type: "session_history_page", events: [collab(15), collab(12)], has_more: true }
+        : {
+            type: "session_history_page",
+            events: [user(0, "bad"), user(25, "dup"), collab(10), user(8, "old")],
+            has_more: false,
+          };
+    },
+  });
+  useMesh.setState({
+    timelines: { s: { ...foldEvents([user(20, "now")]), loaded: true, hasMore: true } },
+  });
+  await loadEarlier("s");
+  expect(useMesh.getState().timelines.s).toMatchObject({
+    firstSeq: 12,
+    hasMore: true,
+    loadingMore: false,
+  });
+  await loadEarlier("s");
+  const finalTl = useMesh.getState().timelines.s!;
+  expect(finalTl).toMatchObject({ firstSeq: 8, hasMore: false, loadingMore: false });
+  expect(finalTl.entries.map((e) => (e.kind === "user" ? e.text : ""))).toEqual(["old", "now"]);
+  // 首屏纯协作事件且 has_more=true 时以最小协作 seq 兜底，不永久截断历史
+  connect({
+    invoke: async () => ({
+      type: "session_detail",
+      session: makeSession({ id: "s2", title: "s2", provider: "codex", model: "m" }),
+      events: [collab(18), collab(12)],
+      has_more: true,
+      pending_approvals: [],
+      pending_questions: [],
+      queue: [],
+      queue_held: false,
+      stats: {
+        turn_count: 0,
+        as_of_seq: 18,
+        has_usage: false,
+        total_usage: EMPTY_TIMELINE.totalUsage,
+        context_history: [],
+      },
+    }),
+  });
+  await ensureLoaded("s2");
+  expect(useMesh.getState().timelines.s2).toMatchObject({
+    firstSeq: 12,
+    hasMore: true,
+    entries: [],
+  });
 });

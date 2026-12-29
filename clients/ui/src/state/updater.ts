@@ -8,7 +8,7 @@ import type {
   UpdateConfig,
   UpdateState,
 } from "../bridge/interface";
-import { errorText, reportError, toError } from "./errors";
+import { errorText, reportActionError, toError } from "./errors";
 import { toast } from "./store";
 import { isStatusBusy, type SessionStatus } from "./types";
 
@@ -42,13 +42,17 @@ function clearsDismissedOnEvent(update: UpdateState): boolean {
   );
 }
 
-function isActiveOrReadyInstallState(status: UpdateState["status"]): boolean {
+function isActiveUpdateOperation(status: UpdateState["status"]): boolean {
   return (
     status === "downloading" ||
     status === "installing" ||
     status === "ready" ||
     status === "waiting_idle"
   );
+}
+
+function isProtectedFromAutoCheck(status: UpdateState["status"]): boolean {
+  return status === "available" || isActiveUpdateOperation(status);
 }
 
 function nextActionPhase(
@@ -93,6 +97,77 @@ let eventSeq = 0;
 let checkBusy = false;
 let installBusy = false;
 let configQueue: Promise<void> = Promise.resolve();
+let lastReleaseMeta: { version: string; protocolVersion: number | null } | null = null;
+
+function trackReleaseMeta(update: UpdateState) {
+  if (update.status === "available" || update.status === "ready") {
+    lastReleaseMeta = {
+      version: update.version,
+      protocolVersion: update.protocolVersion ?? null,
+    };
+  } else if (
+    update.status === "idle" ||
+    update.status === "checking" ||
+    update.status === "up_to_date" ||
+    isInstallNotAppliedError(update)
+  ) {
+    lastReleaseMeta = null;
+  } else if (update.status === "error") {
+    if (update.version !== undefined && update.protocolVersion !== undefined) {
+      lastReleaseMeta = {
+        version: update.version,
+        protocolVersion: update.protocolVersion,
+      };
+    } else if (update.version === undefined && update.protocolVersion !== undefined) {
+      lastReleaseMeta = null;
+    } else if (
+      lastReleaseMeta &&
+      update.version !== undefined &&
+      update.version !== lastReleaseMeta.version
+    ) {
+      lastReleaseMeta = null;
+    }
+  } else if (
+    (update.status === "downloading" ||
+      update.status === "installing" ||
+      update.status === "waiting_idle") &&
+    lastReleaseMeta &&
+    update.version !== lastReleaseMeta.version
+  ) {
+    lastReleaseMeta = null;
+  }
+}
+
+/** 失败落入 error 态时仅在同版本活跃流程中保留目标版本与 protocolVersion，显式 null 不被旧数字覆写。 */
+function withPreservedErrorMeta(prev: UpdateState, next: UpdateState): UpdateState {
+  if (next.status !== "error" || isInstallNotAppliedError(next)) return next;
+  if (prev.status === "idle" || prev.status === "up_to_date" || prev.status === "checking") {
+    return next;
+  }
+  if (next.version === undefined && next.protocolVersion !== undefined) {
+    return next;
+  }
+  const prevVersion = "version" in prev ? prev.version : undefined;
+  const version = next.version ?? prevVersion ?? lastReleaseMeta?.version;
+  const matchesPrev = prevVersion !== undefined && prevVersion === version;
+  const matchesMeta =
+    lastReleaseMeta !== null && (version === undefined || version === lastReleaseMeta.version);
+  const prevProto = matchesPrev && "protocolVersion" in prev ? prev.protocolVersion : undefined;
+  const protocolVersion =
+    next.protocolVersion !== undefined
+      ? next.protocolVersion
+      : prevProto !== undefined
+        ? prevProto
+        : matchesMeta
+          ? lastReleaseMeta!.protocolVersion
+          : undefined;
+  if (version === next.version && protocolVersion === next.protocolVersion) return next;
+  return {
+    ...next,
+    ...(version !== undefined ? { version } : {}),
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+  };
+}
 
 export const useUpdater = create<UpdaterStore>(() => ({
   supported: false,
@@ -106,17 +181,25 @@ export const useUpdater = create<UpdaterStore>(() => ({
 
 export function onUpdateEvent(update: UpdateState) {
   eventSeq += 1;
-  // 静默启动检查失败时不覆盖成错误横幅，但保留防循环「未生效」提示。
+  // 静默启动检查失败时不覆盖成错误横幅，并保留既有待装横幅及防循环「未生效」提示。
   if (silentCheckRunning && update.status === "error" && !isInstallNotAppliedError(update)) {
-    useUpdater.setState({ state: { status: "idle", current: update.current }, actionPhase: null });
+    useUpdater.setState((s) => {
+      if (isProtectedFromAutoCheck(s.state.status)) return s;
+      lastReleaseMeta = null;
+      return { state: { status: "idle", current: update.current }, actionPhase: null };
+    });
     return;
   }
   const clearDismissed = !silentCheckRunning && clearsDismissedOnEvent(update);
-  useUpdater.setState((s) => ({
-    state: update,
-    ...(clearDismissed ? { dismissedVersion: null } : {}),
-    actionPhase: nextActionPhase(s.actionPhase, update, s.installing),
-  }));
+  useUpdater.setState((s) => {
+    const nextState = withPreservedErrorMeta(s.state, update);
+    trackReleaseMeta(nextState);
+    return {
+      state: nextState,
+      ...(clearDismissed ? { dismissedVersion: null } : {}),
+      actionPhase: nextActionPhase(s.actionPhase, nextState, s.installing),
+    };
+  });
 }
 
 /** 停止连接或切换桥接实例时取消在途更新初始化与检查并清空桥接引用，避免停机后旧回包触发检查。 */
@@ -128,6 +211,7 @@ export function stopUpdater(bridge?: ClientBridge) {
   configReady = false;
   checkBusy = false;
   installBusy = false;
+  lastReleaseMeta = null;
   configQueue = Promise.resolve();
   const cur = useUpdater.getState();
   if (cur.checking || cur.installing) {
@@ -146,6 +230,7 @@ export async function initUpdater(bridge: ClientBridge) {
   if (switched) {
     configReady = false;
     installBusy = false;
+    lastReleaseMeta = null;
     configQueue = Promise.resolve();
     useUpdater.setState({
       config: DEFAULT_CONFIG,
@@ -175,13 +260,26 @@ export async function initUpdater(bridge: ClientBridge) {
     await configQueue;
     if (activeBridge !== bridge || seq !== checkSeq) return;
     if (eventSeq === seenEvents) {
-      useUpdater.setState({ state, actionPhase: nextActionPhase(null, state, false) });
+      const prevState = useUpdater.getState().state;
+      const keepPendingBanner =
+        !switched &&
+        isProtectedFromAutoCheck(prevState.status) &&
+        (state.status === "idle" || (state.status === "error" && !isInstallNotAppliedError(state)));
+      if (!keepPendingBanner) {
+        const isFreshUnversionedError = state.status === "error" && state.version === undefined;
+        if (isFreshUnversionedError) lastReleaseMeta = null;
+        const nextState =
+          switched || isFreshUnversionedError ? state : withPreservedErrorMeta(prevState, state);
+        trackReleaseMeta(nextState);
+        useUpdater.setState({
+          state: nextState,
+          actionPhase: nextActionPhase(null, nextState, false),
+        });
+      }
     }
     const latestState: UpdateState = useUpdater.getState().state;
     const skipAutoCheck =
-      latestState.status === "ready" ||
-      latestState.status === "waiting_idle" ||
-      isInstallNotAppliedError(latestState);
+      isProtectedFromAutoCheck(latestState.status) || isInstallNotAppliedError(latestState);
     if (supported && configReady && useUpdater.getState().config.autoCheck && !skipAutoCheck) {
       silentCheckRunning = true;
       const silentSeenEvents = eventSeq;
@@ -195,25 +293,30 @@ export async function initUpdater(bridge: ClientBridge) {
         ) {
           return;
         }
-        if (isActiveOrReadyInstallState(useUpdater.getState().state.status)) return;
+        if (isProtectedFromAutoCheck(useUpdater.getState().state.status)) return;
         if (next.status === "error" && !isInstallNotAppliedError(next)) {
+          lastReleaseMeta = null;
           useUpdater.setState({
             state: { status: "idle", current: next.current },
             actionPhase: null,
           });
         } else {
-          useUpdater.setState((s) => ({
-            state: next,
-            actionPhase: nextActionPhase(s.actionPhase, next, s.installing),
-          }));
+          useUpdater.setState((s) => {
+            const merged = withPreservedErrorMeta(s.state, next);
+            trackReleaseMeta(merged);
+            return {
+              state: merged,
+              actionPhase: nextActionPhase(s.actionPhase, merged, s.installing),
+            };
+          });
         }
       } catch {
         if (activeBridge === bridge && seq === checkSeq) {
-          useUpdater.setState((s) =>
-            s.state.status === "checking"
-              ? { state: { status: "idle", current: s.state.current }, actionPhase: null }
-              : s,
-          );
+          useUpdater.setState((s) => {
+            if (s.state.status !== "checking") return s;
+            lastReleaseMeta = null;
+            return { state: { status: "idle", current: s.state.current }, actionPhase: null };
+          });
         }
       } finally {
         if (activeBridge === bridge && seq === checkSeq) silentCheckRunning = false;
@@ -235,30 +338,40 @@ export async function checkForUpdates() {
   try {
     const next = await b.checkUpdate();
     if (activeBridge !== b || seq !== checkSeq || eventSeq !== seenEvents || installBusy) return;
-    if (isActiveOrReadyInstallState(useUpdater.getState().state.status)) return;
-    useUpdater.setState((s) => ({
-      state: next,
-      actionPhase:
-        next.status === "error" && !isInstallNotAppliedError(next)
-          ? "check"
-          : nextActionPhase(s.actionPhase, next, s.installing),
-    }));
+    // 手动检查仅跳过下载/安装/待重启/等待空闲态，允许在 available 态主动刷新或清除撤回版本。
+    if (isActiveUpdateOperation(useUpdater.getState().state.status)) return;
+    if (next.status === "error") {
+      lastReleaseMeta = null;
+      useUpdater.setState({
+        state: next,
+        actionPhase: isInstallNotAppliedError(next) ? null : "check",
+      });
+      return;
+    }
+    useUpdater.setState((s) => {
+      const merged = withPreservedErrorMeta(s.state, next);
+      trackReleaseMeta(merged);
+      return {
+        state: merged,
+        actionPhase: nextActionPhase(s.actionPhase, merged, s.installing),
+      };
+    });
   } catch (err) {
     if (activeBridge === b && seq === checkSeq) {
-      reportError(err);
+      reportActionError(err);
       // 仅当本轮已进入 checking 忙态时才复位为 error；直接 reject 时不覆写既有下载错误归属。
-      useUpdater.setState((s) =>
-        s.state.status === "checking"
-          ? {
-              state: {
-                status: "error",
-                current: s.state.current,
-                message: resolveRejectMessage(err),
-              },
-              actionPhase: "check",
-            }
-          : s,
-      );
+      useUpdater.setState((s) => {
+        if (s.state.status !== "checking") return s;
+        lastReleaseMeta = null;
+        return {
+          state: {
+            status: "error",
+            current: s.state.current,
+            message: resolveRejectMessage(err),
+          },
+          actionPhase: "check",
+        };
+      });
     }
   } finally {
     if (activeBridge === b && seq === checkSeq) {
@@ -285,20 +398,21 @@ export async function installUpdate(options?: InstallUpdateOptions) {
     }
   } catch (err) {
     if (activeBridge === bridge) {
-      reportError(err);
+      reportActionError(err);
       // 下载/安装进入忙态后 reject 未发回终态事件时复位为 error，避免永久锁死进度条与镜像配置。
-      useUpdater.setState((s) =>
-        s.state.status === "downloading" || s.state.status === "installing"
-          ? {
-              state: {
-                status: "error",
-                current: s.state.current,
-                message: resolveRejectMessage(err),
-              },
-              actionPhase: s.state.status === "installing" ? "install" : "download",
-            }
-          : s,
-      );
+      useUpdater.setState((s) => {
+        if (s.state.status !== "downloading" && s.state.status !== "installing") return s;
+        const nextState = withPreservedErrorMeta(s.state, {
+          status: "error",
+          current: s.state.current,
+          message: resolveRejectMessage(err),
+        });
+        trackReleaseMeta(nextState);
+        return {
+          state: nextState,
+          actionPhase: s.state.status === "installing" ? "install" : "download",
+        };
+      });
     }
   } finally {
     if (activeBridge === bridge) {
@@ -317,7 +431,7 @@ export async function cancelDeferredUpdate() {
   try {
     await bridge.cancelDeferredUpdate();
   } catch (err) {
-    if (activeBridge === bridge) reportError(err);
+    if (activeBridge === bridge) reportActionError(err);
   }
 }
 
@@ -340,7 +454,7 @@ export function saveUpdateConfig(patch: Partial<SetUpdateConfigInput>): Promise<
       useUpdater.setState({ config });
       return true;
     } catch (err) {
-      if (activeBridge === bridge) reportError(err);
+      if (activeBridge === bridge) reportActionError(err);
       return false;
     }
   });

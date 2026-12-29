@@ -10,8 +10,12 @@ const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const BIDI_CHAR_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const DANGEROUS_SCHEME_RE = /^(javascript|vbscript|data|blob):/i;
 const EXTERNAL_NON_WEB_SCHEME_RE = /^(mailto|tel):/i;
+const LINE_FRAG_RE = /^L?(\d+)(?:-L?(\d+))?$/i;
+const QUERY_PARAM_RE = /^[a-zA-Z0-9_-]+=/;
 const BARE_FILE_LINE_RE =
-  /^(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?(?:#.*)?$/i;
+  /^(?:[^:/\\]+[\\/])*(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?(?:#.*)?$/i;
+const BARE_FILE_LINE_HASH_RE =
+  /^((?:[^:/\\]+[\\/])*(?:[^:/\\]+\.[a-zA-Z0-9]{1,12}|Makefile|Dockerfile|LICENSE|Containerfile|Justfile|Gemfile|Rakefile|Procfile|Vagrantfile):L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?)#.*$/i;
 const UTF8_PERCENT_UNIT_RE =
   /%[0-7][0-9a-fA-F]|%[cC][2-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[dD][0-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[eE][0-9a-fA-F]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]|%[fF][0-4]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]%[89aAbB][0-9a-fA-F]/g;
 
@@ -136,8 +140,7 @@ export function canOpenDownloadOnClient(raw: string): boolean {
 export function normalizeRelativePath(parts: string[]): string | null {
   const stack: string[] = [];
   for (const rawPart of parts) {
-    for (const raw of rawPart.split(/[\\/]/)) {
-      const seg = raw.trim();
+    for (const seg of rawPart.split(/[\\/]/)) {
       if (!seg || seg === ".") continue;
       if (seg === "..") {
         if (stack.length === 0) return null;
@@ -181,7 +184,7 @@ function splitAbsoluteBase(absNorm: string): { prefix: string; body: string } {
 
 /** 规范化绝对/主目录路径并拦截越出 `/`、`~/` 或盘符根的 `..` 逃逸。 */
 function normalizeAbsoluteFilePath(rawPath: string): string | null {
-  const norm = stripWinExtendedPrefix(rawPath.replace(/\\/g, "/").trim());
+  const norm = stripWinExtendedPrefix(rawPath.replace(/\\/g, "/"));
   if (!isAbsoluteFilePath(norm)) return null;
   const { prefix, body } = splitAbsoluteBase(norm);
   const resolved = normalizeRelativePath(body ? body.split("/") : []);
@@ -191,7 +194,7 @@ function normalizeAbsoluteFilePath(rawPath: string): string | null {
 /** 将相对路径（允许 `../` 向上跳出，拒绝绝对路径与 Windows 盘符相对路径）基于宿主机绝对目录解析为规范化绝对路径。 */
 export function resolveRelativeFromDir(relPath: string, absDir: string): string | null {
   const baseNorm = trimTrailingDirSlashes(absDir);
-  const cleaned = relPath.replace(/\\/g, "/").trim();
+  const cleaned = relPath.replace(/\\/g, "/");
   if (
     !cleaned ||
     cleaned.startsWith("//") ||
@@ -210,7 +213,7 @@ export function resolveRelativeFromDir(relPath: string, absDir: string): string 
 
 /** 解析已完成解码且已剥离查询/锚点的相对路径（不再二次拆 `[?#]`，保留字面 `#`/`?` 文件名）。 */
 function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string): string | null {
-  const cleaned = decodedPath.replace(/\\/g, "/").trim();
+  const cleaned = decodedPath.replace(/\\/g, "/");
   if (
     !cleaned ||
     cleaned.startsWith("//") ||
@@ -219,7 +222,7 @@ function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string):
   ) {
     return null;
   }
-  const baseNorm = baseFilePath?.replace(/\\/g, "/").trim() ?? "";
+  const baseNorm = baseFilePath?.replace(/\\/g, "/") ?? "";
   if (baseNorm && isAbsoluteFilePath(baseNorm)) {
     const { prefix, body } = splitAbsoluteBase(baseNorm);
     const dirParts = body.split("/").slice(0, -1);
@@ -230,7 +233,7 @@ function resolveDecodedRelativePath(decodedPath: string, baseFilePath?: string):
   return normalizeRelativePath([...baseParts, ...cleaned.split("/")]);
 }
 
-/** URL 的查询和片段必须在解码前剥离，保留文件名中的字面 #、? 与 %。 */
+/** URL 的查询和片段必须在解码前剥离，保留文件名中的字面 #、? 与 %；拦截编码伪造的 file:/ 等协议。 */
 function decodeLocalPath(text: string): string | null {
   if (!text || CONTROL_CHAR_RE.test(text)) return null;
   let isFileUrl = false;
@@ -245,6 +248,19 @@ function decodeLocalPath(text: string): string | null {
     const host = parsed.hostname.toLowerCase();
     if (host && host !== "localhost") return null;
     text = parsed.pathname;
+  } else {
+    const probe = safeDecode(text, 4);
+    if (probe === null) return null;
+    const trimmedProbe = probe.trim();
+    if (
+      /^file:/i.test(trimmedProbe) ||
+      DANGEROUS_SCHEME_RE.test(trimmedProbe) ||
+      (!BARE_FILE_LINE_RE.test(trimmedProbe) &&
+        /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedProbe) &&
+        !/^[a-zA-Z]:[\\/]/.test(trimmedProbe))
+    ) {
+      return null;
+    }
   }
 
   const decodedPath = safeDecode(text);
@@ -259,8 +275,54 @@ function decodeLocalPath(text: string): string | null {
   return normalized;
 }
 
+function splitUrlFragmentAndQuery(
+  raw: string,
+  allowBareLineHash = false,
+): {
+  path: string;
+  line?: number;
+  endLine?: number;
+} {
+  let text = raw;
+  const isUrlLike = /^file:/i.test(text);
+  let line: number | undefined;
+  let endLine: number | undefined;
+
+  const hashIdx = text.lastIndexOf("#");
+  if (hashIdx >= 0) {
+    const frag = text.slice(hashIdx + 1);
+    const lineMatch = LINE_FRAG_RE.exec(frag.trim());
+    if (lineMatch) {
+      text = text.slice(0, hashIdx);
+      const start = Number(lineMatch[1]);
+      if (Number.isFinite(start) && start > 0) {
+        line = start;
+        if (lineMatch[2]) {
+          const end = Number(lineMatch[2]);
+          if (Number.isFinite(end) && end >= start) endLine = end;
+        }
+      }
+    } else if (isUrlLike) {
+      text = text.slice(0, hashIdx);
+    } else if (allowBareLineHash) {
+      // 仅剥离位于 `:L?\d+...` 行号后缀之后的 `#片段`，保留 `C#.cs:10` / `src/foo#bar.ts:12` 等文件名内的 `#`。
+      const bareHashMatch = BARE_FILE_LINE_HASH_RE.exec(text);
+      if (bareHashMatch?.[1]) text = bareHashMatch[1];
+    }
+  }
+
+  const queryIdx = text.indexOf("?");
+  if (queryIdx >= 0) {
+    const query = text.slice(queryIdx + 1);
+    if (isUrlLike || QUERY_PARAM_RE.test(query)) {
+      text = text.slice(0, queryIdx);
+    }
+  }
+  return { path: text, line, endLine };
+}
+
 export function resolveWorkspaceImageRef(src: string, baseFilePath?: string): string | null {
-  const path = decodeLocalPath(src.trim().split(/[?#]/)[0] ?? "");
+  const path = decodeLocalPath(splitUrlFragmentAndQuery(src).path);
   if (!path) return null;
   return isAbsoluteFilePath(path)
     ? normalizeAbsoluteFilePath(path)
@@ -314,31 +376,9 @@ function parseFileTarget(rawHref: string): {
   line?: number;
   endLine?: number;
 } {
-  let text = rawHref.trim();
-  let line: number | undefined;
-  let endLine: number | undefined;
-
-  const hashIdx = text.indexOf("#");
-  if (hashIdx >= 0) {
-    const frag = text.slice(hashIdx + 1);
-    text = text.slice(0, hashIdx);
-    const lineMatch = /^L?(\d+)(?:-L?(\d+))?$/i.exec(frag.trim());
-    if (lineMatch) {
-      const start = Number(lineMatch[1]);
-      if (Number.isFinite(start) && start > 0) {
-        line = start;
-        if (lineMatch[2]) {
-          const end = Number(lineMatch[2]);
-          if (Number.isFinite(end) && end >= start) endLine = end;
-        }
-      }
-    }
-  }
-
-  const queryIdx = text.indexOf("?");
-  if (queryIdx >= 0) {
-    text = text.slice(0, queryIdx);
-  }
+  const split = splitUrlFragmentAndQuery(rawHref, BARE_FILE_LINE_HASH_RE.test(rawHref));
+  let text = split.path;
+  let { line, endLine } = split;
 
   const decodedPath = decodeLocalPath(text);
   if (!decodedPath) return { path: "", line, endLine };
@@ -360,7 +400,7 @@ function parseFileTarget(rawHref: string): {
     }
   }
 
-  return { path: text.trim(), line, endLine };
+  return { path: text, line, endLine };
 }
 
 /** 统一处理对话或 Markdown 文件预览中的任意链接点击。 */
@@ -375,9 +415,13 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   )
     return;
 
-  // 解码后复检危险协议与 BiDi 控制符，防止 javascript%3aalert(1) / %253a 落入本地文件分支。
+  // 解码后复检全部协议与 BiDi 控制符，防止 javascript%3a / file%3a/// / ftp%3a// 落入本地文件分支。
   const preDecoded = safeDecode(href, 4);
-  if (preDecoded === null || DANGEROUS_SCHEME_RE.test(preDecoded.trim())) return;
+  if (preDecoded === null) return;
+  const decodedTrim = preDecoded.trim();
+  if (DANGEROUS_SCHEME_RE.test(decodedTrim)) return;
+  if (/^file:/i.test(decodedTrim) && !/^file:/i.test(href)) return;
+  if (/^https?:/i.test(decodedTrim) && !/^https?:\/\//i.test(href)) return;
 
   // 纯页内锚点（例如 `#section-1`）暂不跳离当前视图。
   if (href.startsWith("#")) return;
@@ -393,18 +437,24 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
     return;
   }
 
-  if (EXTERNAL_NON_WEB_SCHEME_RE.test(href)) {
+  if (EXTERNAL_NON_WEB_SCHEME_RE.test(decodedTrim)) {
     copyText(href, "已复制链接");
     return;
   }
 
-  // 其余未知协议不按文件路径误解析，但允许 `README.md:42`、`Makefile:42`、`foo.rs:L10-L20` 这类无斜杠文件行号写法。
+  // 显式拒绝 Windows 盘符相对路径（如 `C:foo.rs`），不误当未知协议复制。
+  if (/^[a-zA-Z]:(?:[^\\/]|$)/.test(decodedTrim)) {
+    toast("文件路径无效", "alert", "", "error");
+    return;
+  }
+
+  // 其余未知协议（含编码协议）不按文件路径误解析，但允许 `README.md:42`、`src\main.rs:42`、`Makefile:42` 这类文件行号写法。
   const looksLikeFileLine = BARE_FILE_LINE_RE.test(href);
   if (
     !looksLikeFileLine &&
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) &&
-    !/^file:/i.test(href) &&
-    !/^[a-zA-Z]:[\\/]/.test(href)
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(decodedTrim) &&
+    !/^file:/i.test(decodedTrim) &&
+    !/^[a-zA-Z]:[\\/]/.test(decodedTrim)
   ) {
     copyText(href, "已复制链接");
     return;

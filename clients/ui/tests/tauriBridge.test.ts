@@ -17,6 +17,8 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: tauriMocks.listen,
 }));
 
+import { createElectronBridge } from "../src/bridge/electron";
+import { createMockBridge } from "../src/bridge/mock";
 import { createTauriBridge } from "../src/bridge/tauri";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
@@ -187,10 +189,19 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
       expect(stopKeepAlive).toHaveBeenCalledTimes(1);
     });
 
-    // 2. getHubState 返回已连接时，同步点亮保活通知。
+    // 2. getHubState 返回已连接时点亮保活；随后掉入 reconnecting 立即刷新为「正在连接 Hub…」而非残留「已连接」
     hubStateReply = connected("hub-a", "主机 A");
     await bridge.getHubState("hub-a");
     expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "已连接 主机 A");
+
+    emitEvent!({
+      payload: {
+        kind: "state_changed",
+        hubId: "hub-a",
+        connection: { state: "reconnecting", attempt: 1 },
+      },
+    });
+    expect(startKeepAlive).toHaveBeenLastCalledWith("MeshAgent", "正在连接 Hub…");
 
     // 3. 收到 stream_lagged 时全量对账，若所有 Hub 已断开则立刻停服。
     hubStateReply = { state: "disconnected", reason: null };
@@ -199,5 +210,243 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
       expect(stopKeepAlive).toHaveBeenCalledTimes(2);
     });
     off();
+  });
+
+  it("connecting/reconnecting 保留保活不杀前台服务，取消全部订阅后复位 initialKeepAliveReconciled", async () => {
+    const { bridge: androidBridge, startKeepAlive, stopKeepAlive } = createKeepAliveMockBridge();
+    win.MeshAndroidBridge = androidBridge;
+    tauriMocks.listen.mockImplementation(async () => () => undefined);
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "mesh_list_hubs") {
+        return [
+          { hubId: "hub-a", name: "主机 A", lanUrls: [], relayUrl: null, networkMode: "auto" },
+        ];
+      }
+      if (cmd === "mesh_hub_state") return { state: "reconnecting", attempt: 2 };
+      return undefined;
+    });
+
+    const bridge = createTauriBridge();
+    const off1 = bridge.subscribe(() => undefined);
+    await vi.waitFor(() => {
+      expect(startKeepAlive).toHaveBeenCalledWith("MeshAgent", "正在连接 Hub…");
+    });
+    expect(stopKeepAlive).not.toHaveBeenCalled();
+    off1();
+
+    // 重新订阅后再次触发初始化保活对账
+    const off2 = bridge.subscribe(() => undefined);
+    await vi.waitFor(() => {
+      expect(
+        tauriMocks.invoke.mock.calls.filter((c) => c[0] === "mesh_list_hubs").length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+    off2();
+  });
+
+  it("桌面 saveFile 在分片写入取消时主动调 mesh_abort_save_file；finish 已落盘后不再误抛或无效 abort", async () => {
+    const bridge = createTauriBridge();
+    const ctrl1 = new AbortController();
+    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "mesh_begin_save_file") return 7;
+      if (cmd === "mesh_write_save_file_chunk") {
+        ctrl1.abort();
+        return undefined;
+      }
+      return "done.bin";
+    });
+    async function* oneChunk() {
+      yield "AAEC";
+    }
+    await expect(
+      bridge.saveFile!({
+        fileName: "a.bin",
+        mimeType: "application/octet-stream",
+        chunks: oneChunk(),
+        signal: ctrl1.signal,
+      }),
+    ).rejects.toBeTruthy();
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("mesh_abort_save_file", { token: 7 });
+    expect(tauriMocks.invoke).not.toHaveBeenCalledWith("mesh_finish_save_file", { token: 7 });
+
+    const elInvoke = vi.fn(async (cmd: string) => {
+      if (cmd === "mesh_begin_save_file") return 9;
+      if (cmd === "mesh_finish_save_file") {
+        ctrl2.abort();
+        return "b.bin";
+      }
+      return undefined;
+    });
+    const ctrl2 = new AbortController();
+    const noopAsync = async () => undefined;
+    (window as unknown as { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__ = {
+      platform: "macos",
+      invoke: elInvoke,
+      onBridgeEvent: () => () => undefined,
+      onHostResume: () => () => undefined,
+      window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+      browser: {
+        getState: async () => ({ tabs: [], activeId: null, visible: false }),
+        subscribe: () => () => undefined,
+        setBounds: () => undefined,
+        setVisible: () => undefined,
+        createTab: async () => "",
+        closeTab: noopAsync,
+        activateTab: noopAsync,
+        navigate: noopAsync,
+        navAction: noopAsync,
+        toggleDevTools: noopAsync,
+        closeAllTabs: noopAsync,
+      },
+    };
+    const elBridge = createElectronBridge();
+    try {
+      await expect(
+        elBridge.saveFile!({
+          fileName: "b.bin",
+          mimeType: "application/octet-stream",
+          chunks: oneChunk(),
+          signal: ctrl2.signal,
+        }),
+      ).resolves.toBe("b.bin");
+      expect(elInvoke).not.toHaveBeenCalledWith("mesh_abort_save_file", { token: 9 });
+    } finally {
+      delete (window as unknown as { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__;
+    }
+  });
+
+  it("Electron canAutoUpdate 仅在 macOS 为 true；Mock 排除触控 iPadOS 误判为 macOS", async () => {
+    const noopAsync = async () => undefined;
+    const browser = {
+      getState: async () => ({ tabs: [], activeId: null, visible: false }),
+      subscribe: () => () => undefined,
+      setBounds: () => undefined,
+      setVisible: () => undefined,
+      createTab: async () => "",
+      closeTab: noopAsync,
+      activateTab: noopAsync,
+      navigate: noopAsync,
+      navAction: noopAsync,
+      toggleDevTools: noopAsync,
+      closeAllTabs: noopAsync,
+    };
+    const hostWin = window as unknown as { __MESH_ELECTRON__?: unknown };
+    try {
+      for (const [platform, expected] of [
+        ["macos", true],
+        ["windows", false],
+        ["linux", false],
+      ] as const) {
+        hostWin.__MESH_ELECTRON__ = {
+          platform,
+          invoke: noopAsync,
+          onBridgeEvent: () => () => undefined,
+          onHostResume: () => () => undefined,
+          window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+          browser,
+        };
+        expect(createElectronBridge().capabilities.canAutoUpdate).toBe(expected);
+      }
+
+      // Electron onHostResume 走统一 300ms 节流；saveFile 取消时保留原始取消异常；Tauri openWorkspaceEditor 透传 line
+      vi.useFakeTimers();
+      let fireHostResume: (() => void) | undefined;
+      const offHostSpy = vi.fn();
+      const onHostResumeSpy = vi.fn((cb: () => void) => {
+        fireHostResume = cb;
+        return offHostSpy;
+      });
+      const elInvoke = vi.fn(async (cmd: string) => {
+        if (cmd === "mesh_begin_save_file") return 12;
+        if (cmd === "mesh_write_save_file_chunk") {
+          ctrl.abort(cancelReason);
+          return undefined;
+        }
+        return undefined;
+      });
+      const cancelReason = new DOMException("user-cancel", "AbortError");
+      const ctrl = new AbortController();
+      hostWin.__MESH_ELECTRON__ = {
+        platform: "macos",
+        invoke: elInvoke,
+        onBridgeEvent: () => () => undefined,
+        onHostResume: onHostResumeSpy,
+        window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+        browser,
+      };
+      const el = createElectronBridge();
+      const resumedA = vi.fn();
+      const resumedB = vi.fn();
+      const offA = el.onHostResume(resumedA);
+      const offB = el.onHostResume(resumedB);
+      expect(onHostResumeSpy).toHaveBeenCalledTimes(1);
+      fireHostResume?.();
+      vi.advanceTimersByTime(350);
+      expect(resumedA).toHaveBeenCalledTimes(1);
+      expect(resumedB).toHaveBeenCalledTimes(1);
+      offA();
+      expect(offHostSpy).not.toHaveBeenCalled();
+      offA(); // 重复取消订阅不破坏引用计数
+      expect(offHostSpy).not.toHaveBeenCalled();
+      offB();
+      expect(offHostSpy).toHaveBeenCalledTimes(1);
+      async function* oneChunk() {
+        yield "AAEC";
+      }
+      await expect(
+        el.saveFile!({
+          fileName: "c.bin",
+          mimeType: "application/octet-stream",
+          chunks: oneChunk(),
+          signal: ctrl.signal,
+        }),
+      ).rejects.toBe(cancelReason);
+      vi.useRealTimers();
+
+      elInvoke.mockClear();
+      await el.openWorkspaceEditor?.("hub-a", "s1", "a.ts", 0);
+      await el.openWorkspaceEditor?.("hub-a", "s1", "a.ts", 1.5);
+      await el.openWorkspaceEditor?.("hub-a", "s1", "a.ts", 0x1_0000_0000);
+      expect(elInvoke).toHaveBeenLastCalledWith("mesh_open_workspace_editor", {
+        hubId: "hub-a",
+        sessionId: "s1",
+        filePath: "a.ts",
+      });
+
+      tauriMocks.invoke.mockClear();
+      tauriMocks.invoke.mockResolvedValue(undefined);
+      await createTauriBridge().openWorkspaceEditor?.("hub-a", "s1", "src/main.rs", 0);
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("mesh_open_workspace_editor", {
+        hubId: "hub-a",
+        sessionId: "s1",
+        filePath: "src/main.rs",
+      });
+      await createTauriBridge().openWorkspaceEditor?.("hub-a", "s1", "src/main.rs", 42);
+      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("mesh_open_workspace_editor", {
+        hubId: "hub-a",
+        sessionId: "s1",
+        filePath: "src/main.rs",
+        line: 42,
+      });
+    } finally {
+      vi.useRealTimers();
+      delete hostWin.__MESH_ELECTRON__;
+    }
+
+    const uaDesc = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    const tpDesc = Object.getOwnPropertyDescriptor(navigator, "maxTouchPoints");
+    try {
+      Object.defineProperty(navigator, "userAgent", {
+        configurable: true,
+        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      });
+      Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: 5 });
+      expect(createMockBridge().capabilities.platform).toBe("web");
+      Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: 0 });
+      expect(createMockBridge().capabilities.platform).toBe("macos");
+    } finally {
+      if (uaDesc) Object.defineProperty(navigator, "userAgent", uaDesc);
+      if (tpDesc) Object.defineProperty(navigator, "maxTouchPoints", tpDesc);
+    }
   });
 });

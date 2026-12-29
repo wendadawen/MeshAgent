@@ -173,7 +173,9 @@ describe("linkRouter", () => {
     );
 
     const fileLink = screen.getByText("router.py");
-    expect(fileLink.getAttribute("href")).toBe(
+    expect(fileLink.getAttribute("href")).toBeNull();
+    expect(fileLink.getAttribute("role")).toBe("link");
+    expect(fileLink.getAttribute("title")).toBe(
       "file:///Users/me/code/demo-app/src/core/router.py#L999-L1020",
     );
     fireEvent.click(fileLink);
@@ -184,6 +186,15 @@ describe("linkRouter", () => {
       endLine: 1020,
     });
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
+
+    useMesh.setState({ fileOpenRequest: null });
+    fireEvent.keyDown(fileLink, { key: "Enter" });
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s1",
+      path: "src/core/router.py",
+      line: 999,
+      endLine: 1020,
+    });
 
     const xssLink = screen.getByText("xss");
     expect(xssLink.getAttribute("href")).toBeNull();
@@ -318,5 +329,64 @@ describe("linkRouter", () => {
     handleMarkdownLink("s1", "../../../../etc/passwd", "/Users/me/reports/a.md");
     expect(useMesh.getState().fileOpenRequest).toBeNull();
     expect(useMesh.getState().toasts.some((t) => t.tone === "error")).toBe(true);
+  });
+
+  it("保留含字面 # / ? 的本地文件名与图片路径，并拦截 file%3a/// 与 ftp%3a// 编码协议绕过", () => {
+    const copy = vi.spyOn(ui, "copyText").mockResolvedValue(true);
+
+    useMesh.setState({ fileOpenRequest: null });
+    handleMarkdownLink("s1", "docs/C#.cs");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({ path: "docs/C#.cs" });
+
+    useMesh.setState({ fileOpenRequest: null });
+    handleMarkdownLink("s1", "docs/item #1.md#L10-L20");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      path: "docs/item #1.md",
+      line: 10,
+      endLine: 20,
+    });
+
+    useMesh.setState({ fileOpenRequest: null });
+    handleMarkdownLink("s1", "src/what?.ts");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({ path: "src/what?.ts" });
+
+    expect(resolveWorkspaceImageRef("assets/fig#1.png", "docs/a.md")).toBe("docs/assets/fig#1.png");
+    expect(resolveWorkspaceImageRef("assets/why?.png", "docs/a.md")).toBe("docs/assets/why?.png");
+    expect(resolveWorkspaceImageRef("file%3a///etc/passwd")).toBeNull();
+    expect(resolveWorkspaceImageRef("ftp%3a//example.com/a.png")).toBeNull();
+
+    useMesh.setState({ fileOpenRequest: null });
+    handleMarkdownLink("s1", "file%3a///etc/passwd");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+
+    handleMarkdownLink("s1", "ftp%3a//example.com/a");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    expect(copy).toHaveBeenCalledWith("ftp%3a//example.com/a", "已复制链接");
+  });
+
+  it("保留含 # 带行号文件名、路径空格与尾随空格，并拒绝盘符相对路径 C:foo.rs", () => {
+    const copy = vi.spyOn(ui, "copyText").mockResolvedValue(true);
+
+    for (const [input, expected] of [
+      ["C#.cs:10", { path: "C#.cs", line: 10 }],
+      ["src/foo#bar.ts:12", { path: "src/foo#bar.ts", line: 12 }],
+      ["src/foo#bar.ts:12#section", { path: "src/foo#bar.ts", line: 12 }],
+      ["/Users/me/dir /file.ts", { path: "/Users/me/dir /file.ts" }],
+      ["dir/foo%20", { path: "dir/foo " }],
+    ] as const) {
+      useMesh.setState({ fileOpenRequest: null });
+      handleMarkdownLink("s1", input);
+      expect(useMesh.getState().fileOpenRequest).toMatchObject(expected);
+    }
+
+    expect(normalizeRelativePath(["dir ", " .. ", "foo "])).toBe("dir / .. /foo ");
+
+    useMesh.setState({ fileOpenRequest: null, toasts: [] });
+    handleMarkdownLink("s1", "C:foo.rs");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+    expect(
+      useMesh.getState().toasts.some((t) => t.text === "文件路径无效" && t.tone === "error"),
+    ).toBe(true);
   });
 });

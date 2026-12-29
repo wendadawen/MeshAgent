@@ -42,14 +42,21 @@ const getHubGen = (hubId: string) => hubWriteGen.get(hubId) ?? 0;
 const getHubWriteSeq = (hubId: string) => hubWriteSeq.get(hubId) ?? 0;
 const getKeyWriteSeq = (key: string) => keyWriteSeq.get(key) ?? 0;
 
+interface WriteGenOpts {
+  bumpSeq?: boolean;
+  fixedGen?: number;
+  fixedAllGen?: number;
+  timelineKey?: string;
+}
+
 function trackHubWrite(
   hubId: string,
   run: (isCurrent: () => boolean) => Promise<void>,
-  opts: { bumpSeq?: boolean; fixedGen?: number; timelineKey?: string } = {},
+  opts: WriteGenOpts = {},
 ): Promise<void> {
-  const { bumpSeq = true, fixedGen, timelineKey: tlKey } = opts;
+  const { bumpSeq = true, fixedGen, fixedAllGen, timelineKey: tlKey } = opts;
   const gen = fixedGen ?? getHubGen(hubId);
-  const allGen = globalWriteGen;
+  const allGen = fixedAllGen ?? globalWriteGen;
   if (bumpSeq) hubWriteSeq.set(hubId, getHubWriteSeq(hubId) + 1);
   if (tlKey) {
     keyWriteSeq.set(tlKey, getKeyWriteSeq(tlKey) + 1);
@@ -222,6 +229,28 @@ export async function readTimelineCache(
   };
 }
 
+function writeShellCacheWithGen(
+  cleanHub: string,
+  sessions: Session[],
+  lastActiveId: string | null,
+  opts: WriteGenOpts = {},
+): Promise<void> {
+  return trackHubWrite(
+    cleanHub,
+    async (isCurrent) => {
+      if (!isCurrent()) return;
+      await backend().writeShell({
+        schemaVersion: CACHE_SCHEMA_VERSION,
+        hubId: cleanHub,
+        sessions: sessions.slice(0, MAX_SESSIONS_IN_SHELL),
+        lastActiveId: cleanId(lastActiveId) ?? null,
+        updatedAt: Date.now(),
+      });
+    },
+    opts,
+  );
+}
+
 export async function writeShellCacheNow(
   hubId: string | null,
   sessions: Session[],
@@ -229,29 +258,18 @@ export async function writeShellCacheNow(
 ): Promise<void> {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  await trackHubWrite(cleanHub, async (isCurrent) => {
-    if (!isCurrent()) return;
-    await backend().writeShell({
-      schemaVersion: CACHE_SCHEMA_VERSION,
-      hubId: cleanHub,
-      sessions: sessions.slice(0, MAX_SESSIONS_IN_SHELL),
-      lastActiveId: cleanId(lastActiveId) ?? null,
-      updatedAt: Date.now(),
-    });
-  });
+  await writeShellCacheWithGen(cleanHub, sessions, lastActiveId);
 }
 
-export async function writeTimelineCacheNow(
-  hubId: string | null,
-  sessionId: string | null,
+function writeTimelineCacheWithGen(
+  cleanHub: string,
+  cleanSid: string,
   timeline: Timeline,
+  opts: WriteGenOpts = {},
 ): Promise<void> {
-  const cleanHub = cleanId(hubId);
-  const cleanSid = cleanId(sessionId);
-  if (!cleanHub || !cleanSid || !timeline.loaded) return;
   const compact = compactTimelineForCache(timeline);
   const key = timelineKey(cleanHub, cleanSid);
-  await trackHubWrite(
+  return trackHubWrite(
     cleanHub,
     async (isCurrent) => {
       if (!isCurrent()) return;
@@ -270,13 +288,35 @@ export async function writeTimelineCacheNow(
       if (!isCurrent()) return;
       await evictOverflowTimelines(cleanHub, isCurrent);
     },
-    { timelineKey: key },
+    { ...opts, timelineKey: key },
   );
 }
 
-function scheduleDebounced(key: string, hubId: string, delayMs: number, task: () => Promise<void>) {
+export async function writeTimelineCacheNow(
+  hubId: string | null,
+  sessionId: string | null,
+  timeline: Timeline,
+): Promise<void> {
+  const cleanHub = cleanId(hubId);
+  const cleanSid = cleanId(sessionId);
+  if (!cleanHub || !cleanSid || !timeline.loaded) return;
+  await writeTimelineCacheWithGen(cleanHub, cleanSid, timeline);
+}
+
+function scheduleDebounced(
+  key: string,
+  hubId: string,
+  delayMs: number,
+  run: (gen: number, allGen: number) => Promise<void>,
+) {
   const prev = pendingWrites.get(key);
   if (prev) clearTimeout(prev.timer);
+  const gen = getHubGen(hubId);
+  const allGen = globalWriteGen;
+  const task = () => {
+    if (getHubGen(hubId) !== gen || globalWriteGen !== allGen) return Promise.resolve();
+    return run(gen, allGen);
+  };
   pendingWrites.set(key, {
     hubId,
     task,
@@ -295,8 +335,11 @@ export function scheduleShellCacheWrite(
 ) {
   const cleanHub = cleanId(hubId);
   if (!cleanHub) return;
-  scheduleDebounced(`shell:${cleanHub}`, cleanHub, SHELL_WRITE_DEBOUNCE_MS, () =>
-    writeShellCacheNow(cleanHub, sessions, lastActiveId),
+  scheduleDebounced(`shell:${cleanHub}`, cleanHub, SHELL_WRITE_DEBOUNCE_MS, (gen, allGen) =>
+    writeShellCacheWithGen(cleanHub, sessions, lastActiveId, {
+      fixedGen: gen,
+      fixedAllGen: allGen,
+    }),
   );
 }
 
@@ -313,7 +356,11 @@ export function scheduleTimelineCacheWrite(
     `tl:${timelineKey(cleanHub, cleanSid)}`,
     cleanHub,
     TIMELINE_WRITE_DEBOUNCE_MS,
-    () => writeTimelineCacheNow(cleanHub, cleanSid, timeline),
+    (gen, allGen) =>
+      writeTimelineCacheWithGen(cleanHub, cleanSid, timeline, {
+        fixedGen: gen,
+        fixedAllGen: allGen,
+      }),
   );
 }
 
@@ -334,12 +381,18 @@ export function cancelAllCacheWrites() {
   pendingWrites.clear();
 }
 
-/** 立即刷空全部在途防抖写入与已触发的异步落盘队列（单测或退出前无需固定 sleep）。 */
+/** 立即刷空全部在途防抖写入与已触发的异步落盘队列（同步启动入队，消除微任务延迟竞态窗）。 */
 export async function flushOfflineCacheWrites(): Promise<void> {
   const tasks = Array.from(pendingWrites.values(), (v) => v.task);
   cancelAllCacheWrites();
-  await Promise.allSettled(tasks.map((fn) => Promise.resolve().then(fn)));
-  const active = [...Array.from(hubWriteQueues.values()), globalEvictQueue];
+  const started = tasks.map((fn) => {
+    try {
+      return fn();
+    } catch {
+      return Promise.resolve();
+    }
+  });
+  const active = [...started, ...Array.from(hubWriteQueues.values()), globalEvictQueue];
   if (active.length) await Promise.allSettled(active);
 }
 

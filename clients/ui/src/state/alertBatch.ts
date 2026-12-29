@@ -31,6 +31,8 @@ interface HubAlertState {
   notifiedRequests: Set<string>;
   /** 已解决的审批/提问键 `sessionId\0requestId`（有界 FIFO）。 */
   resolvedRequests: Set<string>;
+  /** 已知已归档会话 ID 与对应时间戳（有界 FIFO），拦截同批与迟到提醒。 */
+  archivedSessions: Map<string, number>;
 }
 
 interface AlertBatcher {
@@ -57,6 +59,7 @@ const emptyHubState = (): HubAlertState => ({
   catchupAddedTurns: new Set(),
   notifiedRequests: new Set(),
   resolvedRequests: new Set(),
+  archivedSessions: new Map(),
 });
 
 const makeKey = (sid: string, id: string) => `${sid}\0${id}`;
@@ -214,6 +217,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             id: string | undefined,
             deferred: boolean,
           ) => {
+            if (state.archivedSessions.has(sid)) return;
             const alert = alertIndex.get(alertKey(sid, kind, id ?? ""));
             if (!alert) return;
             if (!id) {
@@ -234,11 +238,22 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             markResolved(cleanId(ev.approval_id));
           } else if (ev.type === "question_resolved") {
             markResolved(cleanId(ev.question_id));
-          } else if (ev.type === "session_updated" && ev.session.archived) {
-            dropSessionPending(state.catchupPending, sid, false);
-            dropSessionPending(livePending, sid, false);
-            dropSessionDeferred(state.deferredRequests, sid);
+          } else if (ev.type === "session_updated") {
+            const ts = Number.isFinite(ev.session.updated_at) ? ev.session.updated_at : 0;
+            const prevArchivedTs = state.archivedSessions.get(sid);
+            if (ev.session.archived) {
+              if (prevArchivedTs === undefined || ts >= prevArchivedTs) {
+                state.archivedSessions.delete(sid);
+                setBounded(state.archivedSessions, sid, ts, limit);
+              }
+              dropSessionPending(state.catchupPending, sid, false);
+              dropSessionPending(livePending, sid, false);
+              dropSessionDeferred(state.deferredRequests, sid);
+            } else if (prevArchivedTs !== undefined && ts >= prevArchivedTs) {
+              state.archivedSessions.delete(sid);
+            }
           } else if (ev.type === "question_requested") {
+            if (state.archivedSessions.has(sid)) continue;
             const id = cleanId(ev.request.id);
             if (id && ev.request.deferred)
               addBounded(state.deferredRequests, makeKey(sid, id), limit);
@@ -255,11 +270,11 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             const freshTurn = !turnKey || addBounded(state.handledTurns, turnKey, limit);
             if (freshTurn) {
               if (turnKey && inCatchup) state.catchupAddedTurns.add(turnKey);
-              const keepDeferred = ev.ok && !ev.interrupted;
+              const keepDeferred = ev.ok && !ev.interrupted && !state.archivedSessions.has(sid);
               dropSessionPending(state.catchupPending, sid, keepDeferred);
               dropSessionPending(livePending, sid, keepDeferred);
               if (!keepDeferred) dropSessionDeferred(state.deferredRequests, sid);
-              if (!inCatchup && !ev.interrupted) {
+              if (!inCatchup && !ev.interrupted && !state.archivedSessions.has(sid)) {
                 const alert = alertIndex.get(
                   alertKey(sid, ev.ok ? "done" : "failed", turnId ?? ""),
                 );

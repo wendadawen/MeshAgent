@@ -160,6 +160,7 @@ beforeEach(() => {
   useDesktopBrowser.setState({ tabs: [], activeId: null, visible: false, overlayCount: 0 });
   resetMeshState({
     hubId: "hub-1",
+    hubs: [testHub("hub-1", "Hub 1")],
     mode: "chat",
     connection: testConnectedState("hub-1", "Hub 1"),
   });
@@ -300,6 +301,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     const { bridge } = createTestBridge({
       capabilities: { canNativeBrowser: true },
       browser: fakeBrowser.api,
+      listHubs: async () => [testHub("hub-1", "Hub 1")],
     });
     stopConn = connection.startConnection(bridge);
 
@@ -350,7 +352,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     }
     await waitFor(() => expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true));
 
-    // 地址栏回车触发导航并透传当前会话 ID。
+    // 地址栏回车触发导航并透传裸会话 ID（与 Electron/Hub/AI/手机端统一契约）。
     const urlInput = screen.getByLabelText("网页地址") as HTMLInputElement;
     fireEvent.focus(urlInput);
     fireEvent.change(urlInput, { target: { value: "localhost:8080" } });
@@ -377,6 +379,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     const { bridge } = createTestBridge({
       capabilities: { canNativeBrowser: true },
       browser: fakeBrowser.api,
+      listHubs: async () => [testHub("hub-1", "Hub 1")],
     });
     stopConn = connection.startConnection(bridge);
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
@@ -452,5 +455,56 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     await waitFor(() =>
       expect(screen.getByTitle("在网页面板打开 http://127.0.0.1:3000")).toBeTruthy(),
     );
+  });
+
+  it("保持裸 sessionId 契约：远端 Hub 隐藏原生标签并降级远程实况，切回本机 Hub 恢复，归档按裸 sessionId 清理", async () => {
+    const remoteHub = testHub("hub-remote", "远端主机", {
+      lanUrls: ["ws://192.168.1.50:39771/ws"],
+    });
+    const localA = testHub("hub-a", "本机 A");
+    const fakeBrowser = createFakeBrowser();
+    const { bridge } = createTestBridge({
+      capabilities: { canNativeBrowser: true },
+      browser: fakeBrowser.api,
+      listHubs: async () => [localA, remoteHub],
+    });
+    stopConn = connection.startConnection(bridge);
+
+    const sA = testSession({ id: "s1", archived: false });
+    useMesh.setState({
+      hubId: "hub-a",
+      hubs: [localA, remoteHub],
+      sessions: [sA],
+    });
+    expect(connection.capabilities().canNativeBrowser).toBe(true);
+    await act(async () => {
+      await fakeBrowser.createTab("http://127.0.0.1:3000/", "s1");
+      await fakeBrowser.createTab("http://127.0.0.1:3001/", "s1");
+    });
+    expect(useDesktopBrowser.getState().tabs).toHaveLength(2);
+    expect(useDesktopBrowser.getState().tabs[0]?.sessionId).toBe("s1");
+
+    // 切到远端 Hub：canNativeBrowser 降级为 false 并隐藏原生标签
+    act(() => {
+      useMesh.setState({ hubId: "hub-remote" });
+    });
+    expect(connection.capabilities().canNativeBrowser).toBe(false);
+    expect(useDesktopBrowser.getState().tabs).toHaveLength(0);
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+
+    // 切回本机 hub-a 恢复展示，同 tick 变更 hubs + sessions（即便前态无未归档 s1）仍按裸 sessionId 清理已归档标签
+    act(() => {
+      useMesh.setState({ hubId: "hub-a", hubs: [localA], sessions: [{ ...sA, archived: true }] });
+    });
+    expect(connection.capabilities().canNativeBrowser).toBe(true);
+    expect(fakeBrowser.closeAllTabs).toHaveBeenCalledWith("s1");
+
+    // 移除最后一台 Hub 后 hubId=null：canNativeBrowser 降级为 false 且不再暴露隐藏的旧标签
+    act(() => {
+      useMesh.setState({ hubId: null, hubs: [] });
+    });
+    expect(connection.capabilities().canNativeBrowser).toBe(false);
+    expect(useDesktopBrowser.getState().tabs).toHaveLength(0);
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
   });
 });

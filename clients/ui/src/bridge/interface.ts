@@ -68,7 +68,7 @@ export type BridgeEvent =
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
   | { kind: "envelope_batch"; hubId: string; envelopes: EventEnvelope[] }
-  | { kind: "stream_lagged"; hubId?: string }
+  | { kind: "stream_lagged"; hubId?: string; latestSeq?: number }
   | { kind: "update_changed"; update: UpdateState }
   | { kind: "notification_clicked"; target: NotifyTarget };
 
@@ -118,7 +118,13 @@ export type UpdateState =
       protocolVersion?: number | null;
     }
   | { status: "waiting_idle"; current: string; version: string; activeWork: number }
-  | { status: "error"; current: string; message: string };
+  | {
+      status: "error";
+      current: string;
+      message: string;
+      version?: string;
+      protocolVersion?: number | null;
+    };
 
 /** 同机 Hub 状态（`pairingCode` 仅在该 Hub 还没有任何 Link 时存在）。 */
 export interface LocalHubStatus {
@@ -150,6 +156,7 @@ export interface SaveFileInput {
   fileName: string;
   mimeType: string;
   chunks: AsyncIterable<string>;
+  signal?: AbortSignal;
 }
 
 /** 原生 Chromium 浏览器单个标签页快照（由 Electron 桌面端主进程管理）。 */

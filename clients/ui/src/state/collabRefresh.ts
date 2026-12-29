@@ -10,6 +10,8 @@ interface Refresh {
   timer?: number;
 }
 const refreshes = new Map<string, Refresh>();
+const MAX_CONSECUTIVE_REFRESHES = 3;
+const TAIL_BACKOFF_MS = 500;
 
 export function clearCollabRefreshes() {
   for (const r of refreshes.values()) window.clearTimeout(r.timer);
@@ -44,14 +46,29 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
       return { collabDirty: rest };
     });
   };
+  const scheduleBackoff = (delay: number) => {
+    slot.timer = window.setTimeout(() => {
+      slot.timer = undefined;
+      if (
+        current() &&
+        useMesh.getState().activeId === parentId &&
+        useMesh.getState().collabDirty[parentId]
+      ) {
+        void refreshCollabIfDirty(parentId, epoch);
+      } else if (refreshes.get(key) === slot) refreshes.delete(key);
+    }, delay);
+    useMesh.setState((s) => ({ collabDirty: { ...s.collabDirty, [parentId]: true } }));
+  };
   claimDirty();
   if (slot.task) return slot.task;
   let committedVersion = 0;
   const sameHubSlot = () =>
     isHubEpoch(epoch) && useMesh.getState().hubId === hubId && refreshes.get(key) === slot;
   const run = async (version: number) => {
+    let consecutive = 0;
     try {
       while (current()) {
+        consecutive += 1;
         const reply = expectReply(
           await invoke({ type: "get_collab_snapshot", parent_id: parentId }),
           "collab_snapshot",
@@ -61,6 +78,10 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
         // 新一轮失效已发生：旧快照连临时展示都不做，避免过期子会话被合入且无法删除。
         claimDirty();
         if (slot.version !== version) {
+          if (consecutive >= MAX_CONSECUTIVE_REFRESHES) {
+            scheduleBackoff(TAIL_BACKOFF_MS);
+            return;
+          }
           version = slot.version;
           continue;
         }
@@ -79,22 +100,16 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
         committedVersion = version;
         claimDirty();
         if (version === slot.version) break;
+        if (consecutive >= MAX_CONSECUTIVE_REFRESHES) {
+          scheduleBackoff(TAIL_BACKOFF_MS);
+          return;
+        }
         version = slot.version;
       }
     } catch {
       if (!current()) return;
       const delay = Math.min(30_000, 500 * 2 ** Math.min(slot.failures++, 6));
-      slot.timer = window.setTimeout(() => {
-        slot.timer = undefined;
-        if (
-          current() &&
-          useMesh.getState().activeId === parentId &&
-          useMesh.getState().collabDirty[parentId]
-        ) {
-          void refreshCollabIfDirty(parentId, epoch);
-        } else if (refreshes.get(key) === slot) refreshes.delete(key);
-      }, delay);
-      useMesh.setState((s) => ({ collabDirty: { ...s.collabDirty, [parentId]: true } }));
+      scheduleBackoff(delay);
     } finally {
       // 同 Hub 闪断（reconnecting）导致中途退出但已认领的脏位尚未落盘时，恢复 collabDirty 待重连补取。
       if (sameHubSlot() && committedVersion < slot.version) {
