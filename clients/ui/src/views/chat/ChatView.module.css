@@ -261,16 +261,20 @@
   }
 }
 
-/* 软键盘或短视口保护：滚动由内层 .dockScroll 承担，确保回底胶囊与输入舱外描边均不被裁切。 */
+/* 软键盘或短视口保护：滚动由内层 .dockScroll 承担，四周保留外描边/聚焦环与底部阴影净空避免被裁剪。 */
 @media (max-height: 560px) {
   .dock {
     max-height: calc(100% - 48px);
-    padding-top: var(--space-2);
-    padding-bottom: var(--space-2);
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  .dockScroll {
+    margin-inline: calc(var(--space-2) * -1);
+    padding: var(--space-2) var(--space-2) var(--space-3);
   }
 
   .dockScroll:not(:has([data-file-mention="true"])) {
-    padding-top: var(--space-1);
     overflow-y: auto;
     overscroll-behavior-y: contain;
   }
@@ -294,8 +298,8 @@
 /* 横屏软键盘超短视口：由内层 .dockScroll 承担滚动（底部安全区已由 AppShell 统一留白，避免双重叠加），@ 提及打开时放开裁剪。 */
 @media (max-height: 360px) {
   .dock {
-    padding-top: var(--space-2);
-    padding-bottom: var(--space-2);
+    padding-top: 0;
+    padding-bottom: 0;
   }
 
   .dockScroll:not(:has([data-file-mention="true"])) {
