@@ -118,4 +118,37 @@ describe("Markdown 非 1. 开头续编有序列表渲染修复", () => {
     const mathBlock = "$$\n**第二段**\n6. a + b\n7. c + d\n$$";
     expect(normalizeOrderedLists(mathBlock)).toBe(mathBlock);
   });
+
+  it("列表内 4 空格缩进围栏代码块绝不插空行、紧密多行有序列表不变松散且跳过行内代码里的 <pre>/<!--", () => {
+    const indentedFenceInList = [
+      "10. 第一步：",
+      "    ```markdown",
+      "    **第二段**",
+      "    6. 围栏内不要动",
+      "    7. 围栏内也不要动",
+      "    ```",
+    ].join("\n");
+    expect(normalizeOrderedLists(indentedFenceInList)).toBe(indentedFenceInList);
+
+    const tightMultiLine = [
+      "1. 第一步：",
+      "   补充说明：",
+      "2. 第二步",
+      "   - 子项 A",
+      "3. 第三步",
+      "   **内部加粗**",
+      "4. 第四步",
+    ].join("\n");
+    expect(normalizeOrderedLists(tightMultiLine)).toBe(tightMultiLine);
+
+    const inlineHtmlCode = [
+      "使用 `<pre>` 和 `<!--` 仅作行内示例。",
+      "",
+      "**续编列表**",
+      "6. 仍应正常修复",
+      "7. 不会误关后续修复",
+    ].join("\n");
+    const fixed = normalizeOrderedLists(inlineHtmlCode);
+    expect(fixed).toContain("**续编列表**\n\n6. 仍应正常修复");
+  });
 });

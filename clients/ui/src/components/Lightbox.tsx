@@ -23,8 +23,8 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
     originX: number;
     originY: number;
   } | null>(null);
-  const [scale, setScale] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [view, setView] = useState({ scale: 1, pan: { x: 0, y: 0 } });
+  const { scale, pan } = view;
   const [imgError, setImgError] = useState(false);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -45,14 +45,21 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
     };
   }, []);
 
+  const setPan = useCallback((next: { x: number; y: number }) => {
+    setView((cur) => (cur.pan.x === next.x && cur.pan.y === next.y ? cur : { ...cur, pan: next }));
+  }, []);
+
   const setZoom = useCallback(
     (next: number | ((cur: number) => number)) => {
-      setScale((cur) => {
-        const raw = typeof next === "function" ? next(cur) : next;
+      setView((cur) => {
+        const raw = typeof next === "function" ? next(cur.scale) : next;
         const clamped = Math.min(LB_MAX_ZOOM, Math.max(LB_MIN_ZOOM, Math.round(raw * 100) / 100));
-        if (clamped <= LB_MIN_ZOOM) setPan({ x: 0, y: 0 });
-        else setPan((p) => clampPan(p.x, p.y, clamped));
-        return clamped;
+        const nextPan =
+          clamped <= LB_MIN_ZOOM ? { x: 0, y: 0 } : clampPan(cur.pan.x, cur.pan.y, clamped);
+        if (clamped === cur.scale && nextPan.x === cur.pan.x && nextPan.y === cur.pan.y) {
+          return cur;
+        }
+        return { scale: clamped, pan: nextPan };
       });
     },
     [clampPan],
@@ -60,8 +67,7 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
 
   useEffect(() => {
     dragRef.current = null;
-    setScale(1);
-    setPan({ x: 0, y: 0 });
+    setView({ scale: 1, pan: { x: 0, y: 0 } });
     setImgError(false);
   }, [props.src]);
 
@@ -118,8 +124,7 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
           setZoom((cur) => cur - LB_ZOOM_STEP);
         } else if (e.key === "0") {
           e.preventDefault();
-          setZoom(1);
-          setPan({ x: 0, y: 0 });
+          setView({ scale: 1, pan: { x: 0, y: 0 } });
         }
       }}
       onPointerDown={(e) => {
@@ -209,10 +214,7 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
           aria-label="重置缩放"
           title="重置缩放（0）"
           disabled={imgError || (scale === LB_MIN_ZOOM && pan.x === 0 && pan.y === 0)}
-          onClick={() => {
-            setZoom(1);
-            setPan({ x: 0, y: 0 });
-          }}
+          onClick={() => setView({ scale: 1, pan: { x: 0, y: 0 } })}
         >
           <Icon name="refresh" size={16} />
         </button>

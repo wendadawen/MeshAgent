@@ -5,6 +5,7 @@ import { isComposing, isPlainEnter, useCompositionGuard } from "./keys";
 
 export function EditableText(props: {
   value: string;
+  displayValue?: string;
   onCommit: (next: string) => void;
   className?: string;
   inputClassName?: string;
@@ -142,7 +143,7 @@ export function EditableText(props: {
             }
       }
     >
-      {props.value}
+      {props.displayValue ?? props.value}
     </span>
   );
 }

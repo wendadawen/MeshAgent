@@ -525,6 +525,12 @@
 }
 
 @media (max-width: 959px) {
+  .pane,
+  .paneFlat {
+    /* 窄屏下 AppShell[data-narrow] 已统一承载 env(safe-area-inset-bottom)，避免重复叠加。 */
+    padding-bottom: var(--space-4);
+  }
+
   .lineNo {
     min-width: 2ch;
     font-size: var(--fs-2xs);

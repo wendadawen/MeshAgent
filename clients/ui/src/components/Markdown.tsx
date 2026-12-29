@@ -74,10 +74,15 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
   const isSafe = clean !== null;
   const isFileUri = Boolean(clean && LOCAL_FILE_URI_RE.test(clean));
   const isHttp = Boolean(clean && /^https?:\/\//i.test(clean));
-  // 无 onOpenLink 处理器时不向 DOM 暴露裸 file:/// 链接，阻止 WebView 原生导航。
-  const domHref = isFileUri && !onOpenLink ? undefined : (clean ?? undefined);
+  const allowNativeHref = Boolean(
+    clean && (/^(?:https?:|mailto:|tel:)/i.test(clean) || clean.startsWith("#")),
+  );
+  const blockedRelative = isSafe && !allowNativeHref && !onOpenLink;
+  // 始终不向 DOM 暴露裸 file:/// href；无 onOpenLink 时亦屏蔽相对路径原生导航防 WebView 跳转。
+  const domHref = isFileUri || blockedRelative ? undefined : (clean ?? undefined);
+  const interactiveFile = isFileUri && Boolean(onOpenLink);
   const intercept = (e: { preventDefault: () => void }) => {
-    if (!isSafe || (isFileUri && !onOpenLink)) {
+    if (!isSafe || blockedRelative || (isFileUri && !onOpenLink)) {
       e.preventDefault();
     } else if (onOpenLink) {
       e.preventDefault();
@@ -87,11 +92,23 @@ function SafeLink(props: { href?: string; children?: ReactNode }) {
   return (
     <a
       href={domHref}
-      title={domHref}
+      title={isFileUri ? (onOpenLink ? (clean ?? undefined) : undefined) : domHref}
+      role={interactiveFile ? "link" : undefined}
+      tabIndex={interactiveFile ? 0 : undefined}
       target={isHttp && !onOpenLink ? "_blank" : undefined}
       rel={isHttp && !onOpenLink ? "noreferrer" : undefined}
       onClick={intercept}
       onAuxClick={(e) => e.button === 1 && intercept(e)}
+      onKeyDown={
+        interactiveFile
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onOpenLink?.(clean!);
+              }
+            }
+          : undefined
+      }
     >
       <InLinkCtx.Provider value={true}>{props.children}</InLinkCtx.Provider>
     </a>
@@ -124,7 +141,7 @@ function SafeImage(props: { src?: string; alt?: string }) {
     let alive = true;
     void onResolveImage(raw)
       .then((url) => {
-        if (alive) setResolved(isSafeImageUrl(url));
+        if (alive) setResolved(isSafeImageUrl(url, { allowBase64Svg: true }));
       })
       .catch(() => {
         if (alive) setResolved(null);
@@ -358,7 +375,7 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
 }) {
   const { source, light = false, allowCache = true, idPrefix } = props;
   const { remarkPlugins, rehypePlugins, cacheable } = useMemo(() => {
-    const hasStar = source.includes("*") || source.includes("~~");
+    const hasStar = source.includes("*") || source.includes("~~") || source.includes("_");
     const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
     const hasHtml = source.includes("<");
     const hasFence = source.includes("```") || source.includes("~~~");
@@ -444,13 +461,13 @@ export const Markdown = memo(function Markdown(props: {
   const runtime = useMemo<MarkdownRuntime>(
     () => ({
       ...slideRuntime,
-      renderSlide: (slide: string) => (
+      renderSlide: (slide: string, idx: number) => (
         <MarkdownCtx.Provider value={slideRuntime}>
           <MarkdownBlock
             source={normalizeMarkdownBlock(slide)}
             light={streaming}
             allowCache={!streaming}
-            idPrefix={`${idPrefix}-s`}
+            idPrefix={`${idPrefix}-s${idx}`}
           />
         </MarkdownCtx.Provider>
       ),

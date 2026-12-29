@@ -33,6 +33,7 @@ interface MicromarkEffects {
   enter(type: string): MicromarkToken;
   exit(type: string): MicromarkToken;
   consume(code: number | null): void;
+  check(construct: MicromarkConstruct, ok: MicromarkState, nok?: MicromarkState): MicromarkState;
 }
 
 type MicromarkState = (code: number | null) => MicromarkState | undefined;
@@ -61,8 +62,35 @@ interface RemarkProcessorLike {
 }
 
 const ASTERISK = 42;
+const DOT = 46;
+const SLASH = 47;
+const BACKSLASH = 92;
 const UNDERSCORE = 95;
 const TILDE = 126;
+
+function isAsciiPathExtStart(code: number | null): boolean {
+  if (code === null) return false;
+  return (
+    code === UNDERSCORE ||
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+const dotThenIdentCheck: MicromarkConstruct = {
+  tokenize(effects, ok, nok) {
+    return (code) => {
+      if (code !== DOT) return nok ? nok(code) : ok(code);
+      effects.enter("data");
+      effects.consume(code);
+      return (next) => {
+        effects.exit("data");
+        return isAsciiPathExtStart(next) ? ok(next) : nok ? nok(next) : ok(next);
+      };
+    };
+  },
+};
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const UNICODE_PUNCT_RE = /[\p{P}\p{S}]/u;
 
@@ -218,14 +246,82 @@ const cjkTildeStrikethrough: MicromarkConstruct = {
   },
 };
 
+/** 保护路径与代码魔术名中的 `_`/`__`（如 `pkg/__init__.py`、`__pycache__/`、`self.__dict__`），避免误解析成加粗/斜体。 */
+const pathSafeUnderscoreAttention: MicromarkConstruct = {
+  name: "pathSafeUnderscore",
+  add: "before",
+  tokenize(effects, ok) {
+    const attentionMarkers = this.parser.constructs.attentionMarkers.null;
+    const previous = this.previous;
+    const before = classify(previous);
+
+    const inside: MicromarkState = (code) => {
+      if (code === UNDERSCORE) {
+        effects.consume(code);
+        return inside;
+      }
+      const token = effects.exit("attentionSequence");
+      const after = classify(code);
+      const open =
+        after === 0 ||
+        (after === 2 && before !== 0) ||
+        (code !== null &&
+          attentionMarkers.includes(code) &&
+          code !== ASTERISK &&
+          code !== UNDERSCORE);
+      const close =
+        before === 0 ||
+        (before === 2 && after !== 0) ||
+        (previous !== null &&
+          attentionMarkers.includes(previous) &&
+          previous !== ASTERISK &&
+          previous !== UNDERSCORE);
+      token._open =
+        Boolean(open && (before !== 0 || !close)) &&
+        previous !== SLASH &&
+        previous !== BACKSLASH &&
+        previous !== DOT;
+      const canCloseBase =
+        Boolean(close && (after !== 0 || !open)) && code !== SLASH && code !== BACKSLASH;
+      if (canCloseBase && code === DOT) {
+        return effects.check(
+          dotThenIdentCheck,
+          (next) => {
+            token._close = false;
+            return ok(next);
+          },
+          (next) => {
+            token._close = true;
+            return ok(next);
+          },
+        )(code);
+      }
+      token._close = canCloseBase;
+      return ok(code);
+    };
+
+    return (code) => {
+      effects.enter("attentionSequence");
+      return inside(code);
+    };
+  },
+  resolveAll(events, context) {
+    const builtin = context.parser.constructs.insideSpan.null.find(
+      (item) => item.name === "attention" && typeof item.resolveAll === "function",
+    );
+    return builtin?.resolveAll ? builtin.resolveAll(events, context) : events;
+  },
+};
+
 const cjkAttentionExtension: MicromarkExtension = {
   text: {
     [ASTERISK]: cjkAsteriskAttention,
+    [UNDERSCORE]: pathSafeUnderscoreAttention,
     [TILDE]: cjkTildeStrikethrough,
   },
 };
 
-/** 挂载到 `remarkPlugins`，解决中文与全角标点紧邻 `**`/`*`/`~~` 时的加粗/斜体/删除线错配问题。 */
+/** 挂载到 `remarkPlugins`，修复中文紧邻 `**`/`*`/`~~` 错配并保护路径/魔术名中的 `_`/`__`。 */
 export function remarkCjkEmphasis(this: RemarkProcessorLike): void {
   const data = this.data() as RemarkDataBucket;
   const list = (data.micromarkExtensions ??= []);

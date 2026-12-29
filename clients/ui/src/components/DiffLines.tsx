@@ -158,7 +158,6 @@ export const DiffLines = memo(function DiffLines(props: {
   // 上下文按需展开状态（按 blocks 切换重置，首次点击才懒加载源码）
   const [expansions, setExpansions] = useState<GapExpansionMap>({});
   const [loadedSource, setLoadedSource] = useState<string[] | null>(null);
-  const [sourceFailed, setSourceFailed] = useState(false);
   const [loadingGapId, setLoadingGapId] = useState<string | null>(null);
   const sourceGenRef = useRef(0);
   const sourcePromiseRef = useRef<Promise<string[] | null> | null>(null);
@@ -172,16 +171,12 @@ export const DiffLines = memo(function DiffLines(props: {
     sourcePromiseRef.current = null;
     setExpansions({});
     setLoadedSource(null);
-    setSourceFailed(false);
     setLoadingGapId(null);
   }, [blocks]);
 
   const effectiveSourceLines = sourceLines ?? loadedSource;
   const allowContextExpand =
-    isPane &&
-    blocks.length === 1 &&
-    !sourceFailed &&
-    (effectiveSourceLines !== null || Boolean(loadSourceLines));
+    isPane && blocks.length === 1 && (effectiveSourceLines !== null || Boolean(loadSourceLines));
 
   const handleExpandGap = useCallback(
     (gap: DiffGapDescriptor, direction: ExpandDirection) => {
@@ -201,8 +196,8 @@ export const DiffLines = memo(function DiffLines(props: {
         if (sourceGenRef.current !== gen) return;
         setLoadingGapId((cur) => (cur === gap.id ? null : cur));
         if (!Array.isArray(lines)) {
+          // 临时读取失败时仅清空在途缓存，保持展开按钮可点击重试而非永久禁用。
           sourcePromiseRef.current = null;
-          setSourceFailed(true);
           return;
         }
         setLoadedSource(lines);
@@ -468,7 +463,8 @@ export const DiffLines = memo(function DiffLines(props: {
       </pre>
     );
   } else {
-    let remainingWrap = wordWrap ? wrapLimit : Number.POSITIVE_INFINITY;
+    const useBatchedRows = wordWrap || isSplit;
+    let remainingWrap = useBatchedRows ? wrapLimit : Number.POSITIVE_INFINITY;
     let totalRemainingLines = 0;
 
     content = (
@@ -481,10 +477,10 @@ export const DiffLines = memo(function DiffLines(props: {
           if (isSplit) {
             const allRows = sideBySideBlocks[bi] ?? model.sideBySideRows;
             const visibleRows =
-              !collapsed && wordWrap && allRows.length > remainingWrap
+              !collapsed && allRows.length > remainingWrap
                 ? allRows.slice(0, Math.max(0, remainingWrap))
                 : allRows;
-            if (!collapsed && wordWrap) {
+            if (!collapsed) {
               totalRemainingLines += Math.max(0, allRows.length - visibleRows.length);
               remainingWrap = Math.max(0, remainingWrap - visibleRows.length);
             }
@@ -545,7 +541,7 @@ export const DiffLines = memo(function DiffLines(props: {
             />
           );
         })}
-        {wordWrap && totalRemainingLines > 0 ? (
+        {useBatchedRows && totalRemainingLines > 0 ? (
           <button
             type="button"
             className={styles.loadMoreBtn}
@@ -567,6 +563,7 @@ export const DiffLines = memo(function DiffLines(props: {
         <DiffSearchBar
           query={search.query}
           total={search.total}
+          truncated={search.truncated}
           activeIndex={search.activeIndex}
           focusTick={search.focusTick}
           onChange={search.setQuery}

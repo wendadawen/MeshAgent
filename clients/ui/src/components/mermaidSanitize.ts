@@ -3,6 +3,8 @@
 import { parseSafeHttpUrl } from "../lib/format";
 
 export const SVG_NS = "http://www.w3.org/2000/svg";
+/** 单次清洗 SVG DOM 树允许遍历的最大节点数，防止超大/恶意 SVG 冻结主线程或 OOM。 */
+export const MAX_SVG_SANITIZE_NODES = 20_000;
 const MAX_CSS_NEST_DEPTH = 4;
 const MAX_CSS_FIXPOINT_PASSES = 4;
 const SVG_DROP_TAGS = new Set([
@@ -52,12 +54,12 @@ const CSS_DANGEROUS_TOKEN_RE =
   /[{}\\]|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]|@import|expression\s*\(|(?:-webkit-)?image-set\s*\(|(?:-moz-)?element\s*\(|:has\s*\(|(?:^|[^a-z0-9_-])(?:image|src)\s*\(|(?:javascript|vbscript|data)\s*:|(?:behavior|-moz-binding)\s*:|\/\*|\*\//i;
 const CSS_NESTED_AT_RE = /^@(?:media|supports|layer)\b/i;
 
-/** 校验 SVG 链接是否安全：允许本地 `#fragment` 或无内嵌凭证、无控制/BiDi 字符的 `https://` URL。 */
-export function isSafeSvgHref(raw: string): boolean {
+/** 校验 SVG 链接是否安全：仅 `<a>` 允许无内嵌凭证与控制/BiDi 字符的 `https://` URL，其余元素仅允许 `#fragment`。 */
+export function isSafeSvgHref(raw: string, allowExternal = true): boolean {
   const trimmed = raw.trim();
   if (!trimmed || UNSAFE_HREF_CHAR_RE.test(trimmed)) return false;
   if (SAFE_FRAGMENT_HREF_RE.test(trimmed)) return true;
-  if (!/^https:\/\//i.test(trimmed)) return false;
+  if (!allowExternal || !/^https:\/\//i.test(trimmed)) return false;
   const parsed = parseSafeHttpUrl(trimmed);
   return parsed !== null && parsed.protocol === "https:";
 }
@@ -295,15 +297,27 @@ function chooseSafeScopeId(rawId: string, preferredScopeId?: string): string {
   return `mmd-svg-${fallbackScopeSeq}`;
 }
 
-/** 清洗 SVG DOM 树并强制分配无冲突的 `mmd-` 根 ID 前缀，避免劫持 `#app`/`#root` 等宿主节点。 */
-export function sanitizeSvgTree(root: Element, preferredScopeId?: string) {
+/** 清洗 SVG DOM 树并强制分配无冲突的 `mmd-` 根 ID 前缀；超出节点数上限时 fail-closed 清空并返回 false。 */
+export function sanitizeSvgTree(root: Element, preferredScopeId?: string): boolean {
   const rawId = root.getAttribute("id")?.trim() ?? "";
   const scopeId = chooseSafeScopeId(rawId, preferredScopeId);
   if (rawId !== scopeId) root.setAttribute("id", scopeId);
 
+  const rejectOversized = () => {
+    root.replaceChildren();
+    for (const attr of [...root.attributes]) {
+      if (attr.name !== "id") removeSvgAttr(root, attr);
+    }
+    return false;
+  };
+
   const doomed: Element[] = [];
-  const nodes = [root, ...root.querySelectorAll("*")];
-  for (const el of nodes) {
+  const stack: Element[] = [root];
+  let visited = 0;
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    visited += 1;
+    if (visited > MAX_SVG_SANITIZE_NODES) return rejectOversized();
     if (el.namespaceURI !== SVG_NS) {
       doomed.push(el);
       continue;
@@ -325,7 +339,7 @@ export function sanitizeSvgTree(root: Element, preferredScopeId?: string) {
       if (name.startsWith("on")) {
         removeSvgAttr(el, attr);
       } else if (name === "href" || name === "xlink:href" || local === "href") {
-        if (!isSafeSvgHref(attr.value)) removeSvgAttr(el, attr);
+        if (!isSafeSvgHref(attr.value, tag === "a")) removeSvgAttr(el, attr);
       } else if (name === "style") {
         const cleaned = cleanCssDeclarations(attr.value);
         if (!cleaned) removeSvgAttr(el, attr);
@@ -340,6 +354,14 @@ export function sanitizeSvgTree(root: Element, preferredScopeId?: string) {
         removeSvgAttr(el, attr);
       }
     }
+    const children = el.children;
+    if (visited + stack.length + children.length > MAX_SVG_SANITIZE_NODES) {
+      return rejectOversized();
+    }
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      stack.push(children[i]!);
+    }
   }
   for (const el of doomed) el.remove();
+  return true;
 }

@@ -3,11 +3,12 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffLines } from "../src/components/DiffLines";
-import { splitSourceLines } from "../src/components/diffContext";
+import { expandBlockDisplayItems, splitSourceLines } from "../src/components/diffContext";
+import { parseUnifiedDiff } from "../src/components/diffParser";
 import { usePrefs } from "../src/state/prefs";
 import * as workspace from "../src/state/workspace";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
-import { GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
+import { GitCommitDetailPane, GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
 import { testFile } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
 
@@ -305,5 +306,105 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
     } finally {
       boot.stop();
     }
+  });
+
+  it("零长度 hunk 消除 off-by-1 行号错位，暂存/历史提交不误读磁盘，且临时报错后允许重试", async () => {
+    const src = makeSourceLines(10);
+    // 纯插入：在 old 第 5 行后插入 2 行（new 第 6..7 行），上方应完整露出 1..5 且旧新行号相等。
+    const insertBlock = parseUnifiedDiff(
+      "--- a/z.ts\n+++ b/z.ts\n@@ -5,0 +6,2 @@\n+const ins1 = 1;\n+const ins2 = 2;",
+      "z.ts",
+    )[0]!;
+    const insertItems = expandBlockDisplayItems(
+      insertBlock,
+      src,
+      { [`${insertBlock.key}:gap:top`]: { fromTop: 0, fromBottom: 5 } },
+      true,
+    );
+    const expandedInsert = insertItems.filter((it) => it.kind === "line" && it.expanded);
+    expect(expandedInsert).toHaveLength(5);
+    expect(
+      expandedInsert.map((it) => (it.kind === "line" ? [it.line.oldLine, it.line.newLine] : [])),
+    ).toEqual([
+      [1, 1],
+      [2, 2],
+      [3, 3],
+      [4, 4],
+      [5, 5],
+    ]);
+
+    // 纯删除：删除 old 第 6..7 行（new 锚点为 5），上方应同样露出 1..5 且旧新行号相等。
+    const delBlock = parseUnifiedDiff(
+      "--- a/z.ts\n+++ b/z.ts\n@@ -6,2 +5,0 @@\n-const d1 = 1;\n-const d2 = 2;",
+      "z.ts",
+    )[0]!;
+    const delItems = expandBlockDisplayItems(
+      delBlock,
+      src,
+      { [`${delBlock.key}:gap:top`]: { fromTop: 0, fromBottom: 5 } },
+      true,
+    );
+    const expandedDel = delItems.filter((it) => it.kind === "line" && it.expanded);
+    expect(
+      expandedDel.map((it) => (it.kind === "line" ? [it.line.oldLine, it.line.newLine] : [])),
+    ).toEqual([
+      [1, 1],
+      [2, 2],
+      [3, 3],
+      [4, 4],
+      [5, 5],
+    ]);
+
+    // 临时失败后允许再次点击重试成功
+    const flakeyLoad = vi
+      .fn<() => Promise<string[] | null>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(makeSourceLines(40));
+    render(
+      <DiffLines
+        diff={SAMPLE_DIFF}
+        variant="pane"
+        filePath="src/demo.ts"
+        collapsibleFiles={false}
+        loadSourceLines={flakeyLoad}
+      />,
+    );
+    const btn = screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!;
+    fireEvent.click(btn);
+    await waitFor(() => expect(flakeyLoad).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!);
+    await waitFor(() => expect(flakeyLoad).toHaveBeenCalledTimes(2));
+    await screen.findByText(/line_5/);
+
+    // 暂存区 Diff 与历史提交 Diff 禁用从磁盘读当前文件展开上下文
+    cleanup();
+    const readSpy = vi.spyOn(workspace, "readWorkspaceFile");
+    render(
+      <GitDirtyDiffPane
+        sessionId="s1"
+        title="src/demo.ts"
+        path="src/demo.ts"
+        staged
+        diff={SAMPLE_DIFF}
+        truncated={false}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /展开上方/ })).toBeNull();
+    cleanup();
+    render(
+      <GitCommitDetailPane
+        sessionId="s1"
+        sha="deadbeef"
+        filePath="src/demo.ts"
+        diff={SAMPLE_DIFF}
+        truncated={false}
+        loading={false}
+        error={null}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /展开上方/ })).toBeNull();
+    expect(readSpy).not.toHaveBeenCalled();
   });
 });

@@ -146,6 +146,42 @@ export function clampToViewport(
   return Math.max(origin + margin, Math.min(value, origin + extent - size - margin));
 }
 
+const LAYOUT_TRANSITION_PROPS = new Set([
+  "all",
+  "transform",
+  "translate",
+  "scale",
+  "width",
+  "height",
+  "min-width",
+  "max-width",
+  "min-height",
+  "max-height",
+  "top",
+  "right",
+  "bottom",
+  "left",
+  "inset",
+  "margin",
+  "margin-top",
+  "margin-right",
+  "margin-bottom",
+  "margin-left",
+  "padding",
+  "padding-top",
+  "padding-right",
+  "padding-bottom",
+  "padding-left",
+  "flex",
+  "flex-basis",
+  "flex-grow",
+  "flex-shrink",
+  "grid-template-columns",
+  "grid-template-rows",
+  "gap",
+  "font-size",
+]);
+
 /** 监听尺寸变化、锚点位移动画、窗口滚动与可视视口变化并在 rAF 内合并重定位浮层。 */
 export function useViewportReposition(
   targetRef: RefObject<HTMLElement | null>,
@@ -160,54 +196,81 @@ export function useViewportReposition(
     let rafId = 0;
     let transRafId = 0;
     let transDeadline = 0;
-    const schedulePlace = (ev?: Event) => {
-      if (
-        ev &&
-        targetRef.current &&
-        ev.target instanceof Node &&
-        targetRef.current.contains(ev.target)
-      ) {
-        return;
+    const activeTransitions = new Map<EventTarget, Set<string>>();
+    const isInsideTarget = (ev: Event) =>
+      Boolean(
+        targetRef.current && ev.target instanceof Node && targetRef.current.contains(ev.target),
+      );
+    const isRelevantTransition = (ev: TransitionEvent) =>
+      !isInsideTarget(ev) && LAYOUT_TRANSITION_PROPS.has(ev.propertyName);
+    const stopTransitionLoop = () => {
+      transDeadline = 0;
+      if (transRafId) {
+        window.cancelAnimationFrame(transRafId);
+        transRafId = 0;
       }
+    };
+    const schedulePlace = (ev?: Event) => {
+      if (ev && isInsideTarget(ev)) return;
       if (rafId) return;
       rafId = window.requestAnimationFrame(() => {
         rafId = 0;
         place();
       });
     };
-    const trackTransition = () => {
+    const trackTransition = (ev: TransitionEvent) => {
+      if (!isRelevantTransition(ev) || !ev.target) return;
+      let props = activeTransitions.get(ev.target);
+      if (!props) {
+        props = new Set();
+        activeTransitions.set(ev.target, props);
+      }
+      props.add(ev.propertyName);
       transDeadline = Math.max(transDeadline, performance.now() + 400);
       if (transRafId) return;
       const tick = () => {
         place();
-        if (performance.now() < transDeadline) {
+        if (activeTransitions.size > 0 && performance.now() < transDeadline) {
           transRafId = window.requestAnimationFrame(tick);
         } else {
-          transRafId = 0;
+          activeTransitions.clear();
+          stopTransitionLoop();
         }
       };
       transRafId = window.requestAnimationFrame(tick);
     };
-    const onTransitionEnd = () => {
-      transDeadline = 0;
-      schedulePlace();
+    const onTransitionFinish = (ev: TransitionEvent) => {
+      if (!isRelevantTransition(ev) || !ev.target) return;
+      const props = activeTransitions.get(ev.target);
+      if (props) {
+        props.delete(ev.propertyName);
+        if (props.size === 0) activeTransitions.delete(ev.target);
+      }
+      if (activeTransitions.size === 0) stopTransitionLoop();
+      schedulePlace(ev);
     };
     window.addEventListener("resize", schedulePlace);
     window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
     window.addEventListener("transitionrun", trackTransition, { capture: true, passive: true });
-    window.addEventListener("transitionend", onTransitionEnd, { capture: true, passive: true });
+    window.addEventListener("transitionend", onTransitionFinish, { capture: true, passive: true });
+    window.addEventListener("transitioncancel", onTransitionFinish, {
+      capture: true,
+      passive: true,
+    });
     const vv = window.visualViewport;
     vv?.addEventListener("resize", schedulePlace);
     vv?.addEventListener("scroll", schedulePlace);
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
-      if (transRafId) window.cancelAnimationFrame(transRafId);
+      activeTransitions.clear();
+      stopTransitionLoop();
       offResize();
       offAnchorResize();
       window.removeEventListener("resize", schedulePlace);
       window.removeEventListener("scroll", schedulePlace, true);
       window.removeEventListener("transitionrun", trackTransition, true);
-      window.removeEventListener("transitionend", onTransitionEnd, true);
+      window.removeEventListener("transitionend", onTransitionFinish, true);
+      window.removeEventListener("transitioncancel", onTransitionFinish, true);
       vv?.removeEventListener("resize", schedulePlace);
       vv?.removeEventListener("scroll", schedulePlace);
     };
@@ -265,9 +328,38 @@ export function useDismissOnObscured(
       closeRef.current();
       return;
     }
+    const hasAddedDialog = (nodes: NodeList) => {
+      for (const node of nodes) {
+        if (!(node instanceof Element)) continue;
+        if (node.getAttribute("role") === "dialog") return true;
+        if (node.firstElementChild && node.querySelector('[role="dialog"]')) return true;
+      }
+      return false;
+    };
     const initialDialogs = new Set(document.querySelectorAll('[role="dialog"]'));
-    const obs = new MutationObserver(() => {
-      if (isObscuredByAncestor() || isObscuredByNewDialog(initialDialogs)) {
+    const obs = new MutationObserver((records) => {
+      let checkAncestor = false;
+      let checkDialog = false;
+      for (const rec of records) {
+        if (rec.type === "attributes") {
+          if (rec.attributeName === "hidden" || rec.attributeName === "inert") {
+            checkAncestor = true;
+          } else if (
+            rec.attributeName === "role" &&
+            rec.target instanceof Element &&
+            rec.target.getAttribute("role") === "dialog"
+          ) {
+            checkDialog = true;
+          }
+        } else if (rec.type === "childList" && rec.addedNodes.length > 0) {
+          if (hasAddedDialog(rec.addedNodes)) checkDialog = true;
+        }
+        if (checkAncestor && checkDialog) break;
+      }
+      if (
+        (checkAncestor && isObscuredByAncestor()) ||
+        (checkDialog && isObscuredByNewDialog(initialDialogs))
+      ) {
         closeRef.current();
       }
     });
@@ -338,6 +430,20 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
+/** 判断当前焦点是否处于容器起始边界（container 本身、first、或文档序排在 first 之前的非 Tab 子节点）。 */
+export function isAtFocusStartEdge(
+  container: HTMLElement,
+  cur: Element | null,
+  first: HTMLElement,
+  nodes: readonly HTMLElement[],
+): boolean {
+  if (!cur || cur === first || cur === container || !container.contains(cur)) return true;
+  return (
+    !(cur instanceof HTMLElement && nodes.includes(cur)) &&
+    Boolean(first.compareDocumentPosition(cur) & Node.DOCUMENT_POSITION_PRECEDING)
+  );
+}
+
 function restoreFocus(el: Element | null) {
   if (el instanceof HTMLElement && el.isConnected) {
     el.focus({ preventScroll: true });
@@ -396,17 +502,21 @@ export function useFocusTrap(
       const first = nodes[0]!;
       const last = nodes[nodes.length - 1]!;
       const cur = document.activeElement;
-      // 焦点位于外部桌面 Portal 弹层内时：仅放行弹层内部 Tab 移动，到达边界则回收到当前模态框，严禁逃逸背景。
+      // 桌面端非 [data-ss-pop] 弹层已由 Popover 捕获监听在边界自闭环，其内部 Tab 直接放行禁止误抢回弹窗；
+      // 若为未阻止默认行为的外部 [data-ss-pop] 弹层，则在到达边界时回收焦点至当前模态框。
       const activePop =
         cur instanceof Element
           ? cur.closest<HTMLElement>("[data-mesh-popover], [data-ss-pop]")
           : null;
       if (activePop && !container.contains(cur) && !activePop.contains(container)) {
+        if (!activePop.hasAttribute("data-ss-pop") && !activePop.querySelector("[data-ss-pop]")) {
+          return;
+        }
         const popNodes = getFocusableElements(activePop);
         if (popNodes.length > 0) {
           const popFirst = popNodes[0]!;
           const popLast = popNodes[popNodes.length - 1]!;
-          if (e.shiftKey && cur !== popFirst && cur !== activePop) return;
+          if (e.shiftKey && !isAtFocusStartEdge(activePop, cur, popFirst, popNodes)) return;
           if (!e.shiftKey && cur !== popLast) return;
         }
         e.preventDefault();
@@ -414,7 +524,7 @@ export function useFocusTrap(
         return;
       }
       if (e.shiftKey) {
-        if (cur === first || !container.contains(cur) || cur === container) {
+        if (isAtFocusStartEdge(container, cur, first, nodes)) {
           e.preventDefault();
           last.focus({ preventScroll: true });
         }

@@ -14,6 +14,7 @@ import {
   buildSearchRangeMap,
   collectSplitSearchMatches,
   collectUnifiedSearchMatches,
+  MAX_DIFF_SEARCH_MATCHES,
   type DiffDisplayItem,
   type ExpandedSideBySideRow,
 } from "./diffContext";
@@ -176,15 +177,16 @@ export function useDiffPaneSearch(opts: {
     return () => window.removeEventListener("keydown", onKey);
   }, [enabled, hasBlocks, paneHostRef, openSearch]);
 
-  const matches = useMemo(() => {
-    if (!searchOpen || !query) return [];
+  const { matches, truncated } = useMemo(() => {
+    if (!searchOpen || !query) return { matches: [], truncated: false };
+    const cap = MAX_DIFF_SEARCH_MATCHES + 1;
+    let raw: ReturnType<typeof collectUnifiedSearchMatches>;
     if (isSplit) {
       const visibleBlocks = blocks
         .map((b, bi) => (collapsedMap[b.key] ? [] : (sideBySideBlocks[bi] ?? [])))
         .filter((rows) => rows.length > 0);
-      return collectSplitSearchMatches(visibleBlocks, query);
-    }
-    if (useUnifiedLayout) {
+      raw = collectSplitSearchMatches(visibleBlocks, query, cap);
+    } else if (useUnifiedLayout) {
       const entries: Array<{ rowKey: string; line: ParsedDiffLine; flatIndex: number }> = [];
       for (let i = 0; i < flatRows.length; i += 1) {
         const row = flatRows[i]!;
@@ -192,19 +194,25 @@ export function useDiffPaneSearch(opts: {
           entries.push({ rowKey: row.key, line: row.line, flatIndex: i });
         }
       }
-      return collectUnifiedSearchMatches(entries, query);
-    }
-    const entries: Array<{ rowKey: string; line: ParsedDiffLine }> = [];
-    for (let bi = 0; bi < blocks.length; bi += 1) {
-      const block = blocks[bi]!;
-      if (collapsedMap[block.key]) continue;
-      const items = blockItems[bi]!;
-      for (let i = 0; i < items.length; i += 1) {
-        const item = items[i]!;
-        if (item.kind === "line") entries.push({ rowKey: `${block.key}:${i}`, line: item.line });
+      raw = collectUnifiedSearchMatches(entries, query, cap);
+    } else {
+      const entries: Array<{ rowKey: string; line: ParsedDiffLine }> = [];
+      for (let bi = 0; bi < blocks.length; bi += 1) {
+        const block = blocks[bi]!;
+        if (collapsedMap[block.key]) continue;
+        const items = blockItems[bi]!;
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i]!;
+          if (item.kind === "line") entries.push({ rowKey: `${block.key}:${i}`, line: item.line });
+        }
       }
+      raw = collectUnifiedSearchMatches(entries, query, cap);
     }
-    return collectUnifiedSearchMatches(entries, query);
+    const isTruncated = raw.length > MAX_DIFF_SEARCH_MATCHES;
+    return {
+      matches: isTruncated ? raw.slice(0, MAX_DIFF_SEARCH_MATCHES) : raw,
+      truncated: isTruncated,
+    };
   }, [
     searchOpen,
     query,
@@ -236,7 +244,7 @@ export function useDiffPaneSearch(opts: {
   );
 
   useEffect(() => {
-    if (!wordWrap || !activeMatch) return;
+    if ((!wordWrap && !isSplit) || !activeMatch) return;
     let rowIdx = 0;
     if (isSplit) {
       for (let bi = 0; bi < blocks.length; bi += 1) {
@@ -319,6 +327,7 @@ export function useDiffPaneSearch(opts: {
     query,
     setQuery,
     total: matches.length,
+    truncated,
     activeIndex: safeHitIdx,
     focusTick: externalFocusTick + internalFocusTick,
     rangeMap,
@@ -330,6 +339,7 @@ export function useDiffPaneSearch(opts: {
 export const DiffSearchBar = memo(function DiffSearchBar(props: {
   query: string;
   total: number;
+  truncated?: boolean;
   activeIndex: number;
   focusTick?: number;
   onChange: (next: string) => void;
@@ -337,7 +347,17 @@ export const DiffSearchBar = memo(function DiffSearchBar(props: {
   onNext: () => void;
   onClose: () => void;
 }) {
-  const { query, total, activeIndex, focusTick = 0, onChange, onPrev, onNext, onClose } = props;
+  const {
+    query,
+    total,
+    truncated = false,
+    activeIndex,
+    focusTick = 0,
+    onChange,
+    onPrev,
+    onNext,
+    onClose,
+  } = props;
   const barRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const prevFocusRef = useRef<Element | null>(null);
@@ -398,7 +418,7 @@ export const DiffSearchBar = memo(function DiffSearchBar(props: {
     ? ""
     : safeTotal === 0
       ? "0 / 0"
-      : `${clampedActive + 1} / ${safeTotal}`;
+      : `${clampedActive + 1} / ${safeTotal}${truncated ? "+" : ""}`;
 
   return (
     <div
@@ -475,7 +495,10 @@ export const DiffSearchBar = memo(function DiffSearchBar(props: {
         ) : null}
       </div>
       {counter ? (
-        <span className={safeTotal === 0 ? `${styles.count} ${styles.countZero}` : styles.count}>
+        <span
+          className={safeTotal === 0 ? `${styles.count} ${styles.countZero}` : styles.count}
+          title={truncated ? `仅统计前 ${safeTotal} 处匹配` : undefined}
+        >
           {counter}
         </span>
       ) : null}

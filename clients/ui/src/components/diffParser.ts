@@ -134,16 +134,23 @@ export function parseDiffGitHeader(line: string): { oldPath: string; newPath: st
   }
 
   if (rest.endsWith('"')) {
-    let searchFrom = 0;
-    while (searchFrom < rest.length) {
-      const quoteStart = rest.indexOf(' "', searchFrom);
-      if (quoteStart === -1) break;
-      if (findClosingQuote(rest, quoteStart + 1) === rest.length - 1) {
-        const oldPath = stripPrefix(rest.slice(0, quoteStart), "a");
-        const newPath = stripPrefix(rest.slice(quoteStart + 1), "b");
-        return { oldPath, newPath };
+    const isEscaped = (idx: number) => {
+      let n = 0;
+      for (let j = idx - 1; j >= 0 && rest.charCodeAt(j) === 92; j -= 1) n += 1;
+      return (n & 1) === 1;
+    };
+    if (!isEscaped(rest.length - 1)) {
+      // 从右向左单遍定位首个未转义 `"`：其左若为空格即为唯一能闭合至行尾的起始引号，杜绝 O(N²)。
+      for (let i = rest.length - 2; i >= 1; i -= 1) {
+        if (rest.charCodeAt(i) !== 34 || isEscaped(i)) continue;
+        if (rest.charCodeAt(i - 1) === 32) {
+          return {
+            oldPath: stripPrefix(rest.slice(0, i - 1), "a"),
+            newPath: stripPrefix(rest.slice(i), "b"),
+          };
+        }
+        break;
       }
-      searchFrom = quoteStart + 2;
     }
   }
 
@@ -333,6 +340,8 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       inHunk = false;
     }
   };
+  const pushMeta = (b: DiffFileBlock, text: string) =>
+    b.lines.push({ kind: "meta", oldLine: null, newLine: null, text, targetLine: null });
 
   for (let i = 0; i < rawLines.length; i += 1) {
     const line = rawLines[i] ?? "";
@@ -444,13 +453,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
           const target = unquoteGitPath(line.slice(line.indexOf(" to ") + 4));
           if (target) b.path = target;
         }
-        b.lines.push({
-          kind: "meta",
-          oldLine: null,
-          newLine: null,
-          text: line,
-          targetLine: null,
-        });
+        pushMeta(b, line);
         continue;
       }
       if (line === "" && (!current || sawHunk)) continue;
@@ -458,13 +461,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
 
     const b = ensureBlock(fallbackPath, false);
     if (inHunk && line.startsWith("\\")) {
-      b.lines.push({
-        kind: "meta",
-        oldLine: null,
-        newLine: null,
-        text: line,
-        targetLine: null,
-      });
+      pushMeta(b, line);
       syncHunkEnd(i);
     } else if (inHunk && parentCols >= 2) {
       // Git 合并提交 `diff --cc` / `diff --combined` 的多父列前缀（每列为 ' ' / '+' / '-'）。
@@ -580,13 +577,7 @@ export function parseUnifiedDiff(raw: string, fallbackPath = ""): DiffFileBlock[
       });
       syncHunkEnd(i);
     } else {
-      b.lines.push({
-        kind: "meta",
-        oldLine: null,
-        newLine: null,
-        text: line,
-        targetLine: null,
-      });
+      pushMeta(b, line);
     }
   }
 

@@ -45,6 +45,12 @@ select {
   outline: 0;
 }
 
+/* 程序化聚焦容器（tabindex="-1"，如 <main>/<aside>/弹层壳）不显示浏览器默认橙/蓝焦点外框。 */
+[tabindex="-1"]:focus,
+[tabindex="-1"]:focus-visible {
+  outline: 0;
+}
+
 /* 统一内嵌键盘焦点环，避免清除默认 outline 后全站无焦点反馈；输入控件由各自容器或输入框样式独立呈现聚焦态。 */
 button:focus-visible,
 a:focus-visible,

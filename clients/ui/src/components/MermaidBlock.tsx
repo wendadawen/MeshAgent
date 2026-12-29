@@ -54,18 +54,57 @@ const MERMAID_SECURE_KEYS = [
   "class",
 ];
 
+const RENDER_TIMEOUT_MS = 8_000;
+/** 渲染超时或取消后最多额外等待底层 render() settle 的宽限期，防病理图表永久锁死全局队列。 */
+const QUEUE_DRAIN_GRACE_MS = 4_000;
+
 let mermaidLoader: Promise<MermaidApi> | null = null;
 let lastTheme: MermaidTheme | null = null;
 let renderSeq = 0;
 let renderQueue: Promise<void> = Promise.resolve();
 
-/** 串行化 Mermaid 全局初始化与渲染，防止多图并发污染全局状态或交错切主题。 */
-function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
-  const run = renderQueue.then(task, task);
-  renderQueue = run.then(
-    () => undefined,
-    () => undefined,
+function waitWithCap(promise: Promise<void>, capMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(finish, capMs);
+    promise.then(finish, finish);
+  });
+}
+
+/** 串行化 Mermaid 全局初始化与渲染，超时/取消后带上限等待底层 render() settle 防永久死锁。 */
+function enqueueMermaidRender<T>(
+  task: (holdQueueUntil: (promise: Promise<unknown>) => void) => Promise<T>,
+): Promise<T> {
+  let pending: Promise<void> = Promise.resolve();
+  let pendingCount = 0;
+  const holdQueueUntil = (promise: Promise<unknown>) => {
+    pendingCount += 1;
+    const settled = promise.then(
+      () => {
+        pendingCount -= 1;
+      },
+      () => {
+        pendingCount -= 1;
+      },
+    );
+    pending = pending.then(() => settled);
+  };
+  const run = renderQueue.then(
+    () => task(holdQueueUntil),
+    () => task(holdQueueUntil),
   );
+  renderQueue = run
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+    .then(() => (pendingCount > 0 ? waitWithCap(pending, QUEUE_DRAIN_GRACE_MS) : undefined));
   return run;
 }
 
@@ -167,7 +206,7 @@ function mountSvg(
   ) {
     return false;
   }
-  sanitizeSvgTree(svg, preferredScopeId);
+  if (!sanitizeSvgTree(svg, preferredScopeId)) return false;
   normalizeSvgViewport(svg);
   const imported = document.importNode(svg, true);
   container.replaceChildren(imported);
@@ -256,7 +295,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
     }
     const abortCtrl = new AbortController();
     let cancelled = false;
-    void enqueueMermaidRender(async () => {
+    void enqueueMermaidRender(async (holdQueueUntil) => {
       if (cancelled || abortCtrl.signal.aborted) return;
       const api = await loadMermaid();
       if (cancelled || abortCtrl.signal.aborted) return;
@@ -279,19 +318,27 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
       sandbox.setAttribute("aria-hidden", "true");
       sandbox.className = styles.sandbox ?? "";
       document.body.appendChild(sandbox);
+      const cleanupTemp = () => {
+        sandbox.remove();
+        document.getElementById(`d${id}`)?.remove();
+        document.getElementById(id)?.remove();
+      };
+      let renderTask: Promise<{ svg: string }>;
       try {
-        const { svg } = await withTimeoutAndAbort(
-          api.render(id, code, sandbox),
-          8_000,
-          abortCtrl.signal,
-        );
+        renderTask = api.render(id, code, sandbox);
+      } catch (err) {
+        cleanupTemp();
+        throw err;
+      }
+      // 即使超时或取消提前返回，仍带上限等待原始 render() settle；迟到 settle 时依旧兜底清理临时 DOM。
+      holdQueueUntil(renderTask.then(cleanupTemp, cleanupTemp));
+      try {
+        const { svg } = await withTimeoutAndAbort(renderTask, RENDER_TIMEOUT_MS, abortCtrl.signal);
         if (cancelled || abortCtrl.signal.aborted) return;
         setRendered({ markup: svg, theme, scopeId: id });
         setStatus("ready");
       } finally {
-        sandbox.remove();
-        document.getElementById(`d${id}`)?.remove();
-        document.getElementById(id)?.remove();
+        cleanupTemp();
       }
     }).catch(() => {
       if (!cancelled && !abortCtrl.signal.aborted) {

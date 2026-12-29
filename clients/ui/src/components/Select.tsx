@@ -1,15 +1,6 @@
 // 自定义下拉选择器：桌面端为锚定浮层菜单，窄屏手机端自动升起全宽底部抽屉，彻底告别系统原生丑弹窗。
 
-import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-} from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import {
   MenuTitle,
@@ -208,41 +199,6 @@ export function Select(props: {
     return () => pop.removeEventListener("keydown", onKey);
   }, [open]);
 
-  const handleOpenKeyDown = (e: ReactKeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      closeAndFocusTrigger();
-      return;
-    }
-    if (e.key === "Tab") {
-      if (rootRef.current?.closest('[role="dialog"]')) e.preventDefault();
-      triggerRef.current?.focus({ preventScroll: true });
-      setOpen(false);
-      return;
-    }
-    if (flatOptions.length === 0) return;
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      moveActive((currentIdx + 1) % flatOptions.length);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      moveActive((currentIdx - 1 + flatOptions.length) % flatOptions.length);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      moveActive(0);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      moveActive(flatOptions.length - 1);
-    } else if (e.key === "Enter" || e.key === " ") {
-      const target = flatOptions[currentIdx];
-      if (target) {
-        e.preventDefault();
-        commit(target.value);
-      }
-    }
-  };
-
   const currentLabel = selectedIndex >= 0 ? (flatOptions[selectedIndex]?.label ?? value) : value;
   let flatCursor = 0;
 
@@ -268,7 +224,7 @@ export function Select(props: {
         onKeyDown={(e) => {
           if (disabled) return;
           if (open) {
-            handleOpenKeyDown(e);
+            handleOpenKeyDownRef.current(e.nativeEvent);
             return;
           }
           if (e.key === "ArrowDown") {
@@ -298,13 +254,7 @@ export function Select(props: {
           contentRef={contentRef}
           className={styles.selMenu}
         >
-          <div
-            id={listId}
-            role="listbox"
-            data-ss-pop=""
-            aria-label={title || "选项列表"}
-            onKeyDown={handleOpenKeyDown}
-          >
+          <div id={listId} role="listbox" data-ss-pop="" aria-label={title || "选项列表"}>
             {groups.map((g, gi) => (
               <Fragment key={`${gi}-${g.label ?? ""}`}>
                 {g.label ? <MenuTitle>{g.label}</MenuTitle> : null}

@@ -71,7 +71,7 @@ export function ApprovalCard(props: {
 
   useEffect(() => {
     if (!denyOpen) return;
-    denyInputRef.current?.focus({ preventScroll: true });
+    denyInputRef.current?.focus();
   }, [denyOpen]);
 
   const submitDeny = () => {

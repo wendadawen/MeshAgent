@@ -8,6 +8,7 @@ import {
   sanitizeSvgStyle,
 } from "../src/components/MermaidBlock";
 import { fixMermaidDarkContrast } from "../src/components/mermaidContrast";
+import { MAX_SVG_SANITIZE_NODES, sanitizeSvgTree } from "../src/components/mermaidSanitize";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -269,5 +270,40 @@ describe("BUG-029: 暗色对比度修正优先取节点自身背景，不穿透�
     expect(svg.querySelector("#grandchild-light")?.getAttribute("fill")).toBe("rgb(24, 24, 27)");
     expect(svg.querySelector("#alpha-dark")?.getAttribute("fill")).toBe("#f4f4f5");
     expect(svg.querySelector("#alpha-light")?.getAttribute("fill")).toBe("rgb(24, 24, 27)");
+  });
+});
+
+describe("sanitizeSvgTree 节点数上限防护", () => {
+  it("超过 MAX_SVG_SANITIZE_NODES 时 fail-closed 清空子节点与危险根属性并返回 false", () => {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("id", "mmd-bomb");
+    svg.setAttribute("onload", "alert(1)");
+    svg.setAttribute("style", "position:fixed");
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < MAX_SVG_SANITIZE_NODES; i += 1) {
+      const rect = document.createElementNS(SVG_NS, "rect");
+      if (i === 0) rect.setAttribute("onclick", "alert(1)");
+      frag.appendChild(rect);
+    }
+    svg.appendChild(frag);
+
+    expect(sanitizeSvgTree(svg, "mmd-bomb")).toBe(false);
+    expect(svg.children).toHaveLength(0);
+    expect(svg.getAttribute("id")).toBe("mmd-bomb");
+    expect(svg.getAttribute("onload")).toBeNull();
+    expect(svg.getAttribute("style")).toBeNull();
+  });
+
+  it("节点数处于上限内时正常清洗并返回 true", () => {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("onclick", "alert(1)");
+    rect.setAttribute("fill", "#10b981");
+    svg.appendChild(rect);
+
+    expect(sanitizeSvgTree(svg, "mmd-ok")).toBe(true);
+    expect(svg.children).toHaveLength(1);
+    expect(svg.firstElementChild?.getAttribute("onclick")).toBeNull();
+    expect(svg.firstElementChild?.getAttribute("fill")).toBe("#10b981");
   });
 });

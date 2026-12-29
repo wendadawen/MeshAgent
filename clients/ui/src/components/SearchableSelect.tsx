@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
-import { useCompositionGuard } from "./keys";
+import { isNativeImeEvent, useCompositionGuard } from "./keys";
 import {
   MenuTitle,
   Popover,
@@ -64,9 +64,25 @@ export function SearchableSelect(props: {
   const contentRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const injectedTabIndexRef = useRef<{ el: HTMLElement; onBlur: () => void } | null>(null);
   const ime = useCompositionGuard();
 
+  const restoreInjectedTabIndex = () => {
+    const entry = injectedTabIndexRef.current;
+    if (!entry) return;
+    injectedTabIndexRef.current = null;
+    entry.el.removeEventListener("blur", entry.onBlur);
+    entry.el.removeAttribute("tabindex");
+  };
+
+  useEffect(() => restoreInjectedTabIndex, []);
+
   useEffect(() => {
+    if (open && injectedTabIndexRef.current) {
+      if (document.activeElement !== injectedTabIndexRef.current.el) {
+        restoreInjectedTabIndex();
+      }
+    }
     if (disabled && open) {
       const hadFocus = Boolean(contentRef.current?.contains(document.activeElement));
       setOpen(false);
@@ -75,8 +91,17 @@ export function SearchableSelect(props: {
           '[role="dialog"], main, [tabindex="-1"], section, form',
         );
         if (fallback) {
-          if (!fallback.hasAttribute("tabindex")) fallback.setAttribute("tabindex", "-1");
+          if (!fallback.hasAttribute("tabindex")) {
+            restoreInjectedTabIndex();
+            const onBlur = () => {
+              if (injectedTabIndexRef.current?.el === fallback) restoreInjectedTabIndex();
+            };
+            fallback.setAttribute("tabindex", "-1");
+            fallback.addEventListener("blur", onBlur, { once: true });
+            injectedTabIndexRef.current = { el: fallback, onBlur };
+          }
           fallback.focus({ preventScroll: true });
+          if (document.activeElement !== fallback) restoreInjectedTabIndex();
         }
       }
     }
@@ -102,6 +127,8 @@ export function SearchableSelect(props: {
   const flatOptions = useMemo(() => filteredGroups.flatMap((g) => g.options), [filteredGroups]);
   const currentIdx =
     flatOptions.length === 0 ? 0 : Math.max(0, Math.min(activeIdx, flatOptions.length - 1));
+  const currentIdxRef = useRef(currentIdx);
+  currentIdxRef.current = currentIdx;
   const activeOptionId = flatOptions.length > 0 ? `${baseId}-opt-${currentIdx}` : undefined;
 
   useEffect(() => {
@@ -120,9 +147,18 @@ export function SearchableSelect(props: {
     if (!open) return;
     const isCoarsePointer =
       typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+    const scrollSelectedIntoView = () => {
+      listRef.current
+        ?.querySelectorAll<HTMLElement>("[role='option']")
+        [currentIdxRef.current]?.scrollIntoView?.({ block: "nearest" });
+    };
     const raf = isCoarsePointer
       ? 0
-      : window.requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+      : window.requestAnimationFrame(() => {
+          inputRef.current?.focus({ preventScroll: true });
+          scrollSelectedIntoView();
+        });
+    if (isCoarsePointer) scrollSelectedIntoView();
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target;
       if (!(target instanceof Node)) return;
@@ -222,6 +258,54 @@ export function SearchableSelect(props: {
       }
     }
   };
+
+  const handlePopHostKeyRef = useRef<(e: globalThis.KeyboardEvent) => void>(() => undefined);
+  handlePopHostKeyRef.current = (e: globalThis.KeyboardEvent) => {
+    if (e.defaultPrevented || isNativeImeEvent(e)) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+    } else if (e.key === "Tab") {
+      if (wrapRef.current?.closest('[role="dialog"]')) e.preventDefault();
+      triggerRef.current?.focus({ preventScroll: true });
+      setOpen(false);
+    } else if (flatOptions.length > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const next =
+        (currentIdx + (e.key === "ArrowDown" ? 1 : -1) + flatOptions.length) % flatOptions.length;
+      setActiveIdx(next);
+      listRef.current
+        ?.querySelectorAll("[role='option']")
+        [next]?.scrollIntoView?.({ block: "nearest" });
+    } else if (flatOptions.length > 0 && (e.key === "Home" || e.key === "End")) {
+      e.preventDefault();
+      const next = e.key === "Home" ? 0 : flatOptions.length - 1;
+      setActiveIdx(next);
+      listRef.current
+        ?.querySelectorAll("[role='option']")
+        [next]?.scrollIntoView?.({ block: "nearest" });
+    } else if (flatOptions.length > 0 && e.key === "Enter") {
+      const target = flatOptions[currentIdx];
+      if (target) {
+        e.preventDefault();
+        commit(target.value);
+      }
+    }
+  };
+
+  // 粗指针宽屏（asSheet=false）打开时不自动聚焦输入框，焦点停在 popRef，需在宿主页监听键盘。
+  useEffect(() => {
+    if (!open) return;
+    const pop = contentRef.current;
+    if (!pop) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.target === pop) handlePopHostKeyRef.current(e);
+    };
+    pop.addEventListener("keydown", onKey);
+    return () => pop.removeEventListener("keydown", onKey);
+  }, [open]);
 
   let flatCursor = 0;
 

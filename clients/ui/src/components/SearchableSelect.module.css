@@ -94,6 +94,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: var(--space-1);
 }
 
@@ -178,6 +179,8 @@
   }
 
   .panel {
+    flex: 1;
+    min-height: 0;
     max-height: none;
   }
 }

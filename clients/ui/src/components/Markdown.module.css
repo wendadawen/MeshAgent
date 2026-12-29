@@ -115,6 +115,14 @@
   text-underline-offset: 2px;
 }
 
+.md a strong {
+  color: inherit;
+}
+
+.md a[role="link"] {
+  cursor: pointer;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .md a:hover {
     text-decoration: underline;

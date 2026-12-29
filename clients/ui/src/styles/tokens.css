@@ -15,7 +15,7 @@
   --fs-ui: calc(13px * var(--fz));
   --fs-body: calc(14px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
-  --fs-input-touch: var(--fs-body);
+  --fs-input-touch: max(16px, var(--fs-body));
   --fs-xl: calc(20px * var(--fz));
   --fs-2xl: calc(24px * var(--fz));
   --lh: 1.65;
@@ -57,10 +57,8 @@
   --z-base: 1;
   --z-pane: 2;
   --z-pane-top: 3;
-  --z-panel-inline: 4;
   --z-dock: 5;
   --z-top: 6;
-  --z-web-overlay: 7;
   --z-side: 8;
   --z-resize: 11;
   --z-drag: 12;

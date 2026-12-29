@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, type ReactNode, type RefObject } from "
 import { createPortal } from "react-dom";
 import { Button } from "./controls";
 import { Icon, type IconName } from "./Icon";
+import { isNativeImeEvent } from "./keys";
 import { Lightbox } from "./Lightbox";
 import {
   POP_MARGIN,
@@ -11,6 +12,7 @@ import {
   clampToViewport,
   getFocusableElements,
   getViewportRect,
+  isAtFocusStartEdge,
   registerEscapeHandler,
   suppressNextClick,
   useDismissOnObscured,
@@ -42,8 +44,25 @@ function isTextEditable(el: Element | null): boolean {
   );
 }
 
+export { useNarrowSheet } from "./overlayCore";
+
+/** WKWebView 中 compositionend 后同帧伴随 Escape 的拦截窗口（毫秒，与 keys.ts / overlayCore.ts 一致）。 */
+const POST_COMP_ESCAPE_MS = 24;
+
+function hasHiddenDisplayAncestor(el: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (window.getComputedStyle(cur).display === "none") return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 /** 同步可视视口（软键盘弹起后 visualViewport 收缩）到覆盖层 CSS 变量，避免底部抽屉/弹窗落入键盘区。 */
-function useOverlayVisualViewport(overlayRef: RefObject<HTMLElement | null>, active: boolean) {
+export function useOverlayVisualViewport(
+  overlayRef: RefObject<HTMLElement | null>,
+  active: boolean,
+) {
   useEffect(() => {
     if (!active || typeof window === "undefined") return;
     const vv = window.visualViewport;
@@ -141,18 +160,43 @@ export function Popover(props: {
           ? null
           : document.activeElement;
     let restoreOnEscape = false;
+    let lastCompositionEndAt: number | null = null;
     if (!pop.contains(document.activeElement)) {
       pop.focus({ preventScroll: true });
     }
+    const onCompositionStart = () => {
+      lastCompositionEndAt = null;
+    };
+    const onCompositionEnd = (e: CompositionEvent) => {
+      lastCompositionEndAt = e.timeStamp;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (isNativeImeEvent(e)) {
+        lastCompositionEndAt = null;
+        return;
+      }
       if (e.key === "Escape") {
+        // 输入法刚结束 24ms 内伴随的 Escape 不闩锁 restoreOnEscape，防误关后抢焦。
+        if (lastCompositionEndAt !== null) {
+          const delta = e.timeStamp - lastCompositionEndAt;
+          lastCompositionEndAt = null;
+          if (delta >= 0 && delta <= POST_COMP_ESCAPE_MS) return;
+        }
         const cur = document.activeElement;
         if (cur === prevFocus || pop.contains(cur)) restoreOnEscape = true;
         return;
       }
-      if (e.key === "Tab" && !e.defaultPrevented && pop.contains(document.activeElement)) {
-        // 若位于外层模态 Dialog 内部，由外层 Dialog 陷阱协调边缘回收；否则在当前弹层内闭环。
+      lastCompositionEndAt = null;
+      // 若此前 Escape 被内部控件消费未关弹层，后续非 Escape 按键解除 restoreOnEscape，防日后误拉回 prevFocus。
+      restoreOnEscape = false;
+      // 含 [data-ss-pop] 的下拉选择器在弹层层面自管 Tab/Shift+Tab（含空态或粗指针焦点在 popRef 时）；
+      // 其余桌面 Popover 一律在弹层内自闭环，避免焦点逃逸背景。
+      if (
+        e.key === "Tab" &&
+        !e.defaultPrevented &&
+        pop.contains(document.activeElement) &&
+        !pop.querySelector("[data-ss-pop]")
+      ) {
         const nodes = getFocusableElements(pop);
         if (nodes.length === 0) {
           e.preventDefault();
@@ -162,7 +206,7 @@ export function Popover(props: {
         const first = nodes[0]!;
         const last = nodes[nodes.length - 1]!;
         const cur = document.activeElement;
-        if (e.shiftKey && (cur === first || cur === pop)) {
+        if (e.shiftKey && isAtFocusStartEdge(pop, cur, first, nodes)) {
           e.preventDefault();
           last.focus({ preventScroll: true });
         } else if (!e.shiftKey && cur === last) {
@@ -176,9 +220,13 @@ export function Popover(props: {
         restoreOnEscape = false;
       }
     };
+    window.addEventListener("compositionstart", onCompositionStart, true);
+    window.addEventListener("compositionend", onCompositionEnd, true);
     window.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
+      window.removeEventListener("compositionstart", onCompositionStart, true);
+      window.removeEventListener("compositionend", onCompositionEnd, true);
       window.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
       if (pop.isConnected) return;
@@ -200,13 +248,13 @@ export function Popover(props: {
     if (!anchor || !pop) return;
     const rect = anchor.getBoundingClientRect();
     const { vx, vy, vw, vh } = getViewportRect();
-    // 锚点被隐藏（display:none）或完全滚出视口时直接收起，避免悬空贴边在 (8px, 8px)。
+    // 锚点或其祖先被隐藏（display:none）或完全滚出视口时直接收起，避免悬空贴边在 (8px, 8px)。
     const hasBox = rect.width > 0 || rect.height > 0;
     if (
       dismissRef.current &&
       ((hasBox &&
         (rect.bottom < vy || rect.top > vy + vh || rect.right < vx || rect.left > vx + vw)) ||
-        (!hasBox && window.getComputedStyle(anchor).display === "none"))
+        (!hasBox && hasHiddenDisplayAncestor(anchor)))
     ) {
       dismissRef.current();
       return;

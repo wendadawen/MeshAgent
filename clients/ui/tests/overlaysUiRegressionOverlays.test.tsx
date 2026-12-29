@@ -312,7 +312,7 @@ describe("Popover / Dialog / FocusTrap / 遮挡与返回栈回归", () => {
     expect([clicked.mock.calls.length, clickEv.defaultPrevented]).toEqual([1, false]);
   });
 
-  it("Dialog closeDisabled 禁用关闭按钮，AddHubDialog 提交中右上角可取消关闭", async () => {
+  it("Dialog closeDisabled 禁用关闭按钮，AddHubDialog 提交中禁用关闭并在完成后恢复", async () => {
     const lockedView = render(
       <Dialog title="锁定弹窗" closeDisabled onClose={noop}>
         <span>body</span>
@@ -329,10 +329,17 @@ describe("Popover / Dialog / FocusTrap / 遮挡与返回栈回归", () => {
       target: { value: "ma1-test" },
     });
     fireEvent.click(btn("连接"));
+    expect(btn("关闭").disabled).toBe(true);
+    expect(btn("取消").disabled).toBe(true);
+    fireEvent.click(btn("关闭"));
+    expect(useMesh.getState().dialog).not.toBeNull();
+    await act(async () => {
+      gate.resolve(false);
+      await Promise.resolve();
+    });
     expect(btn("关闭").disabled).toBe(false);
     fireEvent.click(btn("关闭"));
     expect(useMesh.getState().dialog).toBeNull();
-    await act(async () => (gate.resolve(false), await Promise.resolve()));
   });
 });
 

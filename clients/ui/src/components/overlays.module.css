@@ -111,6 +111,7 @@
   padding: var(--space-2) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 @media (hover: hover) {
@@ -276,7 +277,7 @@
 
 .toasts {
   position: fixed;
-  top: var(--toast-top, calc(var(--top-h, 48px) + var(--space-3) + env(safe-area-inset-top, 0px)));
+  top: calc(var(--top-h, 48px) + var(--space-3) + env(safe-area-inset-top, 0px));
   left: 50%;
   z-index: var(--z-toast);
   display: flex;
@@ -465,13 +466,6 @@
     padding: calc(var(--space-6) + env(safe-area-inset-top, 0px)) env(safe-area-inset-right, 0px) 0
       env(safe-area-inset-left, 0px);
     backdrop-filter: none;
-  }
-
-  .toasts {
-    top: var(
-      --toast-top,
-      calc(var(--top-h, 48px) + var(--space-3) + env(safe-area-inset-top, 0px))
-    );
   }
 
   .dlg,

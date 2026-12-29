@@ -1,5 +1,6 @@
 // Markdown 流式增量分块与跨块风险探测：单源行状态机 O(L) 扫描围栏、块级公式、HTML 注释与 `<details>`/`<pre>`，支持已定稿前缀缓存复用。
 
+import { findUnescapedBacktick } from "./markdownFences";
 import { normalizeMarkdownBlock } from "./markdownLists";
 import {
   advanceBlockFence,
@@ -162,20 +163,6 @@ function scanTrackedTag(
     }
   }
   return -1;
-}
-
-function isEscapedAt(text: string, idx: number): boolean {
-  let bs = 0;
-  for (let k = idx - 1; k >= 0 && text.charCodeAt(k) === 92; k -= 1) bs += 1;
-  return bs % 2 === 1;
-}
-
-function findUnescapedBacktick(lower: string, from: number): number {
-  let idx = lower.indexOf("`", from);
-  while (idx !== -1 && isEscapedAt(lower, idx)) {
-    idx = lower.indexOf("`", idx + 1);
-  }
-  return idx;
 }
 
 function scanHtmlBlockLine(line: string, html: HtmlBlockState): void {
@@ -482,10 +469,7 @@ export function createStreamingBlockCache(): StreamingBlockCache {
 
 function tailDeltaMayCloseFence(delta: string, fence: BlockFence): boolean {
   const ch = String.fromCharCode(fence.code);
-  return (
-    delta.includes(ch.repeat(Math.min(fence.len, 2))) ||
-    (fence.quoteDepth > 0 && delta.includes("\n"))
-  );
+  return delta.includes(ch) || (fence.quoteDepth > 0 && delta.includes("\n"));
 }
 
 /** 增量流式分块与公式预处理：仅对未定稿尾段重新切分和归一化（未闭合围栏 O(delta) 快路径）。 */
@@ -566,14 +550,18 @@ export function updateStreamingBlocks(cache: StreamingBlockCache, rawText: strin
 
   const tailRaw = buf.join("\n");
   const mergedStable = newlyStable.length > 0 ? [...stableBlocks, ...newlyStable] : stableBlocks;
-  const tailNorm =
-    tailRaw === cache.lastTailRaw && newlyStable.length === 0 && volatileBlocks.length === 0
+  const tailNorm = !tailRaw
+    ? ""
+    : tailRaw === cache.lastTailRaw && newlyStable.length === 0 && volatileBlocks.length === 0
       ? cache.lastTailNormalized
-      : tailRaw
-        ? endFence !== null && tailRaw.startsWith(cache.lastTailRaw) && volatileBlocks.length === 0
-          ? cache.lastTailNormalized + tailRaw.slice(cache.lastTailRaw.length)
-          : normalizeMarkdownBlock(tailRaw)
-        : "";
+      : newlyStable.length === 0 &&
+          volatileBlocks.length === 0 &&
+          cache.lastTailFence !== null &&
+          endFence !== null &&
+          tailRaw.startsWith(cache.lastTailRaw) &&
+          !tailDeltaMayCloseFence(tailRaw.slice(cache.lastTailRaw.length), cache.lastTailFence)
+        ? cache.lastTailNormalized + tailRaw.slice(cache.lastTailRaw.length)
+        : normalizeMarkdownBlock(tailRaw);
   const prefixBlocks =
     volatileBlocks.length > 0 ? [...mergedStable, ...volatileBlocks] : mergedStable;
   const nextBlocks = tailNorm

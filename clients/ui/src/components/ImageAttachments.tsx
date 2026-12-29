@@ -1,6 +1,6 @@
 // 图片附件缩略条（消息气泡内展示小卡，输入舱待发区为清爽方形缩略图，避免手机端展示无意义相册文件名）。
 
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import type { ImageAttachment } from "../protocol";
 import { Icon } from "./Icon";
 import styles from "./ImageAttachments.module.css";
@@ -28,14 +28,12 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
   onOpen?: (src: string) => void;
   onRemove?: (index: number) => void;
 }) {
-  const [failedSrcs, setFailedSrcs] = useState<Set<string>>(() => new Set());
-  const markFailed = useCallback((src: string) => {
-    setFailedSrcs((prev) => {
-      if (prev.has(src)) return prev;
-      const next = new Set(prev);
-      next.add(src);
-      return next;
-    });
+  const failedRef = useRef<WeakSet<ImageAttachment>>(new WeakSet());
+  const [, setFailedTick] = useState(0);
+  const markFailed = useCallback((img: ImageAttachment) => {
+    if (failedRef.current.has(img)) return;
+    failedRef.current.add(img);
+    setFailedTick((t) => t + 1);
   }, []);
 
   if (props.images.length === 0) return null;
@@ -45,7 +43,7 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
       {props.images.map((img, i) => {
         const src = isSafeBase64Image(img.mime_type, img.data_base64) ?? "";
         const safeName = sanitizeDisplayName(img.name);
-        const canShow = src.length > 0 && !failedSrcs.has(src);
+        const canShow = src.length > 0 && !failedRef.current.has(img);
         const canOpen = Boolean(props.onOpen && canShow);
         const itemKey = `${i}:${img.name}`;
         const thumb = canShow ? (
@@ -55,7 +53,7 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
             loading="lazy"
             decoding="async"
             alt=""
-            onError={() => markFailed(src)}
+            onError={() => markFailed(img)}
           />
         ) : (
           <span className={styles.attPlaceholder} aria-hidden="true">

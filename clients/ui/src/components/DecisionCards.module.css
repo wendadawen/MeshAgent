@@ -257,22 +257,39 @@
   }
 }
 
-/* 短视口 / 软键盘态：保持操作栏在文档流内避免吸底压盖标题与命令，同时紧凑化高度预算。 */
+/* 短视口 / 软键盘态：操作栏吸底并叠合不透明卡片底色，防止矮视口裁切底部按钮且避免透字。 */
 @media (max-height: 520px) {
   .docked {
     max-height: min(48dvh, 230px);
     padding: var(--space-3) var(--space-4);
   }
 
+  .docked .denyInput {
+    scroll-margin-bottom: 56px;
+  }
+
   .docked .actionsDocked {
-    position: static;
+    position: sticky;
+    bottom: calc(-1 * var(--space-3));
+    z-index: var(--z-base);
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
-    margin: var(--space-2) 0 0;
-    padding: var(--space-2) 0 0;
+    margin: var(--space-2) 0 calc(-1 * var(--space-3));
+    padding: var(--space-2) 0 var(--space-3);
     border-top: 1px solid var(--color-line);
+    background: var(--color-surface);
+  }
+
+  .docked.warn .actionsDocked {
+    background:
+      linear-gradient(var(--color-warn-soft), var(--color-warn-soft)), var(--color-surface);
+  }
+
+  .docked.ask .actionsDocked {
+    background:
+      linear-gradient(var(--color-accent-soft), var(--color-accent-soft)), var(--color-surface);
   }
 
   .docked .actionsDocked > button {

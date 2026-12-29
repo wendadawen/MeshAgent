@@ -145,4 +145,26 @@ describe("正文反引号文件路径识别与直达跳转", () => {
       endLine: 25,
     });
   });
+
+  it("保护路径与魔术名中的双下划线（如 __init__.py）不被误解析为加粗，同时保留正常 __加粗__ 语义", () => {
+    const onOpenLink = vi.fn();
+    const md = [
+      "且 [hy_v4_next_v2/__init__.py](file:///repo/hy_v4_next_v2/__init__.py) 与 [__init__.py](file:///repo/__init__.py) 以及 pkg/__pycache__/a.py、self.__init__() 只做导出。",
+      "",
+      "This is __important__. 以及 [__重要文档__](https://example.com) 仍保持加粗。",
+    ].join("\n");
+
+    const { container } = render(<Markdown text={md} onOpenLink={onOpenLink} />);
+    const links = Array.from(container.querySelectorAll("a"));
+    expect(links[0]?.textContent).toBe("hy_v4_next_v2/__init__.py");
+    expect(links[0]?.querySelector("strong")).toBeNull();
+    expect(links[1]?.textContent).toBe("__init__.py");
+    expect(links[1]?.querySelector("strong")).toBeNull();
+    expect(container.textContent).toContain("pkg/__pycache__/a.py");
+    expect(container.textContent).toContain("self.__init__()");
+
+    const strongs = Array.from(container.querySelectorAll("strong")).map((el) => el.textContent);
+    expect(strongs).toEqual(["important", "重要文档"]);
+    expect(links[2]?.querySelector("strong")?.textContent).toBe("重要文档");
+  });
 });

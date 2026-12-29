@@ -53,6 +53,9 @@ interface StandardHunkSpan {
   oldCount: number;
   newStart: number;
   newCount: number;
+  /** Hunk 起始处对应的首个未变行 1-based 锚点（count===0 时 Git start 指向前一行，故 +1 消除 off-by-1）。 */
+  oldAnchor: number;
+  newAnchor: number;
   oldEndExcl: number;
   newEndExcl: number;
   bodyEndIdx: number;
@@ -77,13 +80,17 @@ function parseStandardHunk(
   const oldCount = m[2] !== undefined ? Number.parseInt(m[2], 10) : 1;
   const newStart = Number.parseInt(m[3] ?? "0", 10);
   const newCount = m[4] !== undefined ? Number.parseInt(m[4], 10) : 1;
+  const oldAnchor = oldCount === 0 ? oldStart + 1 : oldStart;
+  const newAnchor = newCount === 0 ? newStart + 1 : newStart;
   return {
     oldStart,
     oldCount,
     newStart,
     newCount,
-    oldEndExcl: oldCount === 0 ? oldStart + 1 : oldStart + oldCount,
-    newEndExcl: newCount === 0 ? newStart + 1 : newStart + newCount,
+    oldAnchor,
+    newAnchor,
+    oldEndExcl: oldAnchor + oldCount,
+    newEndExcl: newAnchor + newCount,
   };
 }
 
@@ -152,10 +159,10 @@ export function expandBlockDisplayItems(
     out.push({ kind: "line", line: block.lines[i]!, origIndex: i });
   }
 
-  // 首 hunk 上方隐藏区间（oldStart > 1 || newStart > 1）
+  // 首 hunk 上方隐藏区间（oldAnchor > 1 && newAnchor > 1）
   let skipFirstHunkHeader = false;
-  if (firstHunk.oldStart > 1 && firstHunk.newStart > 1) {
-    const totalGap = Math.min(firstHunk.oldStart - 1, firstHunk.newStart - 1);
+  if (firstHunk.oldAnchor > 1 && firstHunk.newAnchor > 1) {
+    const totalGap = Math.min(firstHunk.oldAnchor - 1, firstHunk.newAnchor - 1);
     const gapId = `${block.key}:gap:top`;
     const shown = sourceLines ? Math.min(expansions[gapId]?.fromBottom ?? 0, totalGap) : 0;
     const remaining = totalGap - shown;
@@ -165,8 +172,8 @@ export function expandBlockDisplayItems(
         gap: {
           id: gapId,
           position: "top",
-          oldStart: firstHunk.oldStart - totalGap,
-          newStart: firstHunk.newStart - totalGap,
+          oldStart: firstHunk.oldAnchor - totalGap,
+          newStart: firstHunk.newAnchor - totalGap,
           hiddenCount: remaining,
         },
       });
@@ -175,8 +182,8 @@ export function expandBlockDisplayItems(
       emitExpandedSlice(
         out,
         sourceLines,
-        firstHunk.oldStart - shown,
-        firstHunk.newStart - shown,
+        firstHunk.oldAnchor - shown,
+        firstHunk.newAnchor - shown,
         shown,
       );
       skipFirstHunkHeader = true;
@@ -189,7 +196,7 @@ export function expandBlockDisplayItems(
 
     if (hi > 0) {
       const prev = hunks[hi - 1]!;
-      const totalGap = Math.min(cur.oldStart - prev.oldEndExcl, cur.newStart - prev.newEndExcl);
+      const totalGap = Math.min(cur.oldAnchor - prev.oldEndExcl, cur.newAnchor - prev.newEndExcl);
       if (totalGap > 0) {
         const gapId = `${block.key}:gap:between:${hi}`;
         const exp = expansions[gapId];
@@ -215,8 +222,8 @@ export function expandBlockDisplayItems(
           emitExpandedSlice(
             out,
             sourceLines,
-            cur.oldStart - fromBottom,
-            cur.newStart - fromBottom,
+            cur.oldAnchor - fromBottom,
+            cur.newAnchor - fromBottom,
             fromBottom,
           );
         }
@@ -364,16 +371,20 @@ export function buildExpandedSideBySideRows(
   return rows;
 }
 
+/** Diff 内单次搜索最大统计命中数，与 markdownHighlight.ts 对齐以防超长重复行冻结主线程。 */
+export const MAX_DIFF_SEARCH_MATCHES = 5_000;
+
 function findLineOccurrences(
   content: string,
   lowerQuery: string,
+  maxHits: number,
 ): Array<{ start: number; end: number }> {
-  if (!content || !lowerQuery) return [];
+  if (!content || !lowerQuery || maxHits <= 0) return [];
   const lower = content.toLowerCase();
   const len = lowerQuery.length;
   const hits: Array<{ start: number; end: number }> = [];
   let from = 0;
-  while (from <= lower.length - len) {
+  while (from <= lower.length - len && hits.length < maxHits) {
     const idx = lower.indexOf(lowerQuery, from);
     if (idx === -1) break;
     hits.push({ start: idx, end: idx + len });
@@ -382,19 +393,21 @@ function findLineOccurrences(
   return hits;
 }
 
-/** 扫描 unified 模式可见代码行，返回全部命中位置。 */
+/** 扫描 unified 模式可见代码行，返回最多 `maxMatches` 处命中位置。 */
 export function collectUnifiedSearchMatches(
   entries: ReadonlyArray<{ rowKey: string; line: ParsedDiffLine; flatIndex?: number }>,
   query: string,
+  maxMatches = MAX_DIFF_SEARCH_MATCHES,
 ): DiffSearchMatch[] {
   const lowerQuery = query.toLowerCase();
-  if (!lowerQuery) return [];
+  if (!lowerQuery || maxMatches <= 0) return [];
   const matches: DiffSearchMatch[] = [];
   for (const entry of entries) {
+    if (matches.length >= maxMatches) break;
     const { kind } = entry.line;
     if (kind !== "add" && kind !== "del" && kind !== "ctx") continue;
     const { content } = splitDiffLinePrefix(entry.line);
-    for (const hit of findLineOccurrences(content, lowerQuery)) {
+    for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
       matches.push({
         index: matches.length,
         rowKey: entry.rowKey,
@@ -406,20 +419,23 @@ export function collectUnifiedSearchMatches(
   return matches;
 }
 
-/** 扫描 split 模式可见配对行（ctx 仅计数一次并同步双侧高亮）。 */
+/** 扫描 split 模式可见配对行（ctx 仅计数一次并同步双侧高亮），返回最多 `maxMatches` 处命中。 */
 export function collectSplitSearchMatches(
   blocksRows: ReadonlyArray<readonly ExpandedSideBySideRow[]>,
   query: string,
+  maxMatches = MAX_DIFF_SEARCH_MATCHES,
 ): DiffSearchMatch[] {
   const lowerQuery = query.toLowerCase();
-  if (!lowerQuery) return [];
+  if (!lowerQuery || maxMatches <= 0) return [];
   const matches: DiffSearchMatch[] = [];
   for (const rows of blocksRows) {
+    if (matches.length >= maxMatches) break;
     for (const row of rows) {
+      if (matches.length >= maxMatches) break;
       if (row.kind !== "pair") continue;
       if (row.left && row.right && row.left.kind === "ctx" && row.right.kind === "ctx") {
         const { content } = splitDiffLinePrefix(row.right);
-        for (const hit of findLineOccurrences(content, lowerQuery)) {
+        for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
           matches.push({
             index: matches.length,
             rowKey: `${row.key}:r`,
@@ -431,13 +447,13 @@ export function collectSplitSearchMatches(
       }
       if (row.left) {
         const { content } = splitDiffLinePrefix(row.left);
-        for (const hit of findLineOccurrences(content, lowerQuery)) {
+        for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
           matches.push({ index: matches.length, rowKey: `${row.key}:l`, ...hit });
         }
       }
-      if (row.right) {
+      if (row.right && matches.length < maxMatches) {
         const { content } = splitDiffLinePrefix(row.right);
-        for (const hit of findLineOccurrences(content, lowerQuery)) {
+        for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
           matches.push({ index: matches.length, rowKey: `${row.key}:r`, ...hit });
         }
       }

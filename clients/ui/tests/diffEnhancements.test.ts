@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getCachedSyntaxNodes, highlightDiffLine } from "../src/components/diffHighlight";
 import { DiffLines } from "../src/components/DiffLines";
-import { parseUnifiedDiff } from "../src/components/diffParser";
+import { parseDiffGitHeader, parseUnifiedDiff } from "../src/components/diffParser";
 import {
   buildBlockDiffModel,
   computeWordDiff,
@@ -25,6 +25,41 @@ function joinSegments(segs: readonly { text: string }[]): string {
 function changedTexts(segs: readonly { text: string; changed: boolean }[]): string[] {
   return segs.filter((s) => s.changed).map((s) => s.text);
 }
+
+describe("parseDiffGitHeader 线性扫描与引号路径解析", () => {
+  it('50KB 对抗性重复 ` "` 长行保持确定性线性结果，且正确解析带引号/转义/空格路径', () => {
+    const evil = `diff --git a/${' "'.repeat(25_000)}b"`;
+    const parsedEvil = parseDiffGitHeader(evil);
+    expect(parsedEvil?.newPath).toBe("b");
+
+    // 即使行中存在未转义引号截断，也不得回溯错配更早的 ` "`（仅由后续 unquoteGitPath 截断首段引号）。
+    expect(parseDiffGitHeader('diff --git a/x "mid"end"')).toEqual({
+      oldPath: "x",
+      newPath: "mid",
+    });
+
+    const evilEscaped = `diff --git a/${' "'.repeat(25_000)}b\\"`;
+    const parsedEsc = parseDiffGitHeader(evilEscaped);
+    expect(parsedEsc).toEqual({ oldPath: "", newPath: " " });
+
+    expect(parseDiffGitHeader('diff --git a/src/my file.ts "b/src/新 文件.ts"')).toEqual({
+      oldPath: "src/my file.ts",
+      newPath: "src/新 文件.ts",
+    });
+    expect(parseDiffGitHeader('diff --git a/x "b/foo\\"bar"')).toEqual({
+      oldPath: "x",
+      newPath: 'foo"bar',
+    });
+    expect(parseDiffGitHeader('diff --git a/x "b/foo\\\\"')).toEqual({
+      oldPath: "x",
+      newPath: "foo\\",
+    });
+    expect(parseDiffGitHeader('diff --git "a/dir 1/old.ts" "b/dir 2/new.ts"')).toEqual({
+      oldPath: "dir 1/old.ts",
+      newPath: "dir 2/new.ts",
+    });
+  });
+});
 
 describe("splitDiffLinePrefix 前缀无损剥离", () => {
   it("仅剥离单字符 diff 行首标记，不误吞代码自身 ++/--/缩进", () => {

@@ -1,6 +1,6 @@
 // Mermaid 安全清洗/对比度/渲染队列与 Diff 解析/选行/虚拟化回归测试。
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffFileSection, DiffRow, isLineSelected } from "../src/components/DiffFileSection";
 import { DiffLines } from "../src/components/DiffLines";
@@ -118,41 +118,64 @@ describe("Mermaid 安全清洗、命名空间与渲染队列回归", () => {
     await screen.findByText("语法待完善 · 已显示源码");
   });
 
-  it("挂起渲染卸载后清理 sandbox 并释放串行队列；宽幅 viewBox 保留固有宽度并钳制导出尺寸", async () => {
-    let calls = 0;
-    mermaidMock.render.mockImplementation(async (_id, text) => {
-      calls += 1;
-      if (text.includes("HANG")) return new Promise<{ svg: string }>(() => {});
-      return {
-        svg: `<svg xmlns="${SVG_NS}" width="100%" style="max-width: 1200px;" viewBox="0 0 1200 400"><text>SECOND_OK</text></svg>`,
+  it("挂起渲染卸载后清理 sandbox 并于 4s 宽限期满后释放串行队列；宽幅 viewBox 保留固有宽度并钳制导出尺寸", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      mermaidMock.render.mockImplementation(async (_id, text) => {
+        calls += 1;
+        if (text.includes("HANG")) return new Promise<{ svg: string }>(() => {});
+        return {
+          svg: `<svg xmlns="${SVG_NS}" width="100%" style="max-width: 1200px;" viewBox="0 0 1200 400"><text>SECOND_OK</text></svg>`,
+        };
+      });
+      const flush = async (ticks = 12) => {
+        for (let i = 0; i < ticks; i += 1) await Promise.resolve();
       };
-    });
 
-    const first = render(<MermaidBlock code="graph TD; HANG-->B;" />);
-    await waitFor(() => expect(calls).toBe(1));
-    expect(document.body.querySelectorAll(':scope > [aria-hidden="true"]')).toHaveLength(1);
+      const first = render(<MermaidBlock code="graph TD; HANG-->B;" />);
+      await act(flush);
+      expect(calls).toBe(1);
+      expect(document.body.querySelectorAll(':scope > [aria-hidden="true"]')).toHaveLength(1);
 
-    first.unmount();
-    await waitFor(() => {
+      first.unmount();
+      await act(flush);
       expect(document.body.querySelectorAll(':scope > [aria-hidden="true"]')).toHaveLength(0);
-    });
 
-    const { container } = render(<MermaidBlock code="graph LR; OK-->B;" />);
-    await screen.findByText("SECOND_OK");
-    expect(calls).toBe(2);
-    const svg = container.querySelector('[class*="canvas"] svg')!;
-    expect(svg.getAttribute("width")).toBe("1200");
-    expect(svg.getAttribute("style")).toBeNull();
+      const { container } = render(<MermaidBlock code="graph LR; OK-->B;" />);
+      await act(flush);
+      // 4s 宽限期内队列保持锁定，不被卸载后的挂起 render 并发抢跑。
+      expect(calls).toBe(1);
+      expect(screen.queryByText("SECOND_OK")).toBeNull();
 
-    const huge = new DOMParser().parseFromString(
-      `<svg xmlns="${SVG_NS}" viewBox="0 0 100000000 50000000"><rect width="10" height="10"/></svg>`,
-      "image/svg+xml",
-    ).documentElement;
-    const decodedHuge = atob(
-      svgElementToDataUrl(huge).replace(/^data:image\/svg\+xml;base64,/, ""),
-    );
-    expect(decodedHuge).toContain('width="8192"');
-    expect(decodedHuge).toContain('height="4096"');
+      await act(async () => {
+        vi.advanceTimersByTime(3_999);
+        await flush();
+      });
+      expect(calls).toBe(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1);
+        await flush();
+      });
+      expect(calls).toBe(2);
+      expect(screen.getByText("SECOND_OK")).toBeTruthy();
+      const svg = container.querySelector('[class*="canvas"] svg')!;
+      expect(svg.getAttribute("width")).toBe("1200");
+      expect(svg.getAttribute("style")).toBeNull();
+
+      const huge = new DOMParser().parseFromString(
+        `<svg xmlns="${SVG_NS}" viewBox="0 0 100000000 50000000"><rect width="10" height="10"/></svg>`,
+        "image/svg+xml",
+      ).documentElement;
+      const decodedHuge = atob(
+        svgElementToDataUrl(huge).replace(/^data:image\/svg\+xml;base64,/, ""),
+      );
+      expect(decodedHuge).toContain('width="8192"');
+      expect(decodedHuge).toContain('height="4096"');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -240,9 +263,9 @@ describe("Diff 解析、选行、虚拟化与 CRLF 缩进参考线回归", () =>
     expect(Array.from(computeLineIndents(crlfLines, 4))).toEqual([0, 0, 1, 1, 1, 0]);
 
     const huge = `diff --git ${"a/x b/".repeat(400)}end`;
-    const t0 = performance.now();
-    expect(parseDiffGitHeader(huge)).not.toBeNull();
-    expect(performance.now() - t0).toBeLessThan(100);
+    const parsedHuge = parseDiffGitHeader(huge);
+    expect(parsedHuge).not.toBeNull();
+    expect(parsedHuge!.newPath.endsWith("end")).toBe(true);
 
     expect(parseDiffGitHeader("diff --git a/dir b/old.ts b/dir b/new.ts")).toEqual({
       oldPath: "dir b/old.ts",

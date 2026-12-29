@@ -94,27 +94,44 @@ function findInlineDoubleDollarClose(text: string, from: number, lineEnd: number
   return -1;
 }
 
-/** 扫描 Markdown `[text](url)` / `[text][ref]` 结束索引（不跨空行，无候选 `](`/`][` 时 O(1) 短路）。 */
-function scanMarkdownLinkEnd(
+interface LinkCache {
+  paraStart: number;
+  limit: number;
+  lastLinkClose: number;
+  pairs: Map<number, number>;
+  parenPairs: Map<number, number>;
+}
+
+/** 在 `[from, endExclusive - 2]` 区间内倒序查找双字符序列，消除多段落无匹配时倒扫至索引 0 的 Θ(N²) 退化。 */
+function findLastTwoChar(
   text: string,
-  start: number,
-  cache: { limit: number; lastLinkClose: number },
+  c0: number,
+  c1: number,
+  from: number,
+  endExclusive: number,
 ): number {
-  if (start >= cache.limit) {
-    cache.limit = findParagraphEnd(text, start + 1);
-    const last = Math.max(
-      text.lastIndexOf("](", cache.limit - 1),
-      text.lastIndexOf("][", cache.limit - 1),
-    );
-    cache.lastLinkClose = last >= start ? last : -1;
+  for (let i = endExclusive - 2; i >= from; i -= 1) {
+    if (text.charCodeAt(i) === c0 && text.charCodeAt(i + 1) === c1) return i;
   }
-  const lastClose = cache.lastLinkClose;
-  if (lastClose === -1 || start > lastClose) return -1;
-  const limit = cache.limit;
-  let depth = 1;
+  return -1;
+}
+
+/** 单遍 O(N) 预计算段落内 `[`→`]` 与各行 `(`→`)` 配对表，杜绝 LIFO 反向查找击穿缓存退化为 Θ(N²)。 */
+function ensureParagraphLinkCache(text: string, start: number, cache: LinkCache): void {
+  if (start >= cache.paraStart && start < cache.limit) return;
+  const limit = findParagraphEnd(text, start + 1);
+  cache.paraStart = start;
+  cache.limit = limit;
+  const lastParen = findLastTwoChar(text, 93, 40, start, limit);
+  const lastRef = findLastTwoChar(text, 93, 91, start, limit);
+  const last = Math.max(lastParen, lastRef);
+  cache.lastLinkClose = last >= start ? last : -1;
+  cache.pairs.clear();
+  cache.parenPairs.clear();
+  if (cache.lastLinkClose === -1) return;
+  const stack: number[] = [];
   let esc = false;
-  let i = start + 1;
-  for (; i <= lastClose && i < limit; i += 1) {
+  for (let i = start; i <= cache.lastLinkClose && i < limit; i += 1) {
     const ch = text.charCodeAt(i);
     if (ch === 92) {
       esc = !esc;
@@ -123,31 +140,51 @@ function scanMarkdownLinkEnd(
     if (!esc && ch === 96) {
       const { ticks, closeEnd } = scanInlineCodeSpan(text, i);
       i = (closeEnd !== -1 && closeEnd <= limit ? closeEnd : i + ticks) - 1;
-    } else if (!esc && ch === 91) depth += 1;
-    else if (!esc && ch === 93 && --depth === 0) break;
+      esc = false;
+      continue;
+    }
+    if (!esc && ch === 91) stack.push(i);
+    else if (!esc && ch === 93 && stack.length > 0) cache.pairs.set(stack.pop()!, i);
     esc = false;
   }
-  if (depth !== 0) return -1;
-  const nl = text.indexOf("\n", i + 2);
-  const lineEnd = nl === -1 ? text.length : nl;
-  const next = text.charCodeAt(i + 1);
+  if (lastParen < start) return;
+  const parenStack: number[] = [];
+  esc = false;
+  for (let i = start; i < limit; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 10) {
+      parenStack.length = 0;
+      esc = false;
+      continue;
+    }
+    if (ch === 92) {
+      esc = !esc;
+      continue;
+    }
+    if (!esc && ch === 40) parenStack.push(i);
+    else if (!esc && ch === 41 && parenStack.length > 0) {
+      cache.parenPairs.set(parenStack.pop()!, i);
+    }
+    esc = false;
+  }
+}
+
+/** 扫描 Markdown `[text](url)` / `[text][ref]` 结束索引（不跨空行，方括号与圆括号均段落级单遍预配严格 O(N)）。 */
+function scanMarkdownLinkEnd(text: string, start: number, cache: LinkCache): number {
+  ensureParagraphLinkCache(text, start, cache);
+  if (cache.lastLinkClose === -1 || start > cache.lastLinkClose) return -1;
+  const closeBracket = cache.pairs.get(start);
+  if (closeBracket === undefined) return -1;
+  const next = text.charCodeAt(closeBracket + 1);
   if (next === 91) {
-    const closeRef = text.indexOf("]", i + 2);
+    const nl = text.indexOf("\n", closeBracket + 2);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const closeRef = text.indexOf("]", closeBracket + 2);
     return closeRef !== -1 && closeRef < lineEnd ? closeRef + 1 : -1;
   }
   if (next !== 40) return -1;
-  let pDepth = 1;
-  esc = false;
-  for (let j = i + 2; j < lineEnd; j += 1) {
-    const c = text.charCodeAt(j);
-    if (c === 92) esc = !esc;
-    else {
-      if (!esc && c === 40) pDepth += 1;
-      else if (!esc && c === 41 && --pDepth === 0) return j + 1;
-      esc = false;
-    }
-  }
-  return -1;
+  const closeParen = cache.parenPairs.get(closeBracket + 1);
+  return closeParen !== undefined ? closeParen + 1 : -1;
 }
 
 function trySkipDollarSpan(
@@ -202,7 +239,13 @@ function transformOutsideInlineCode(text: string, fn: (plain: string) => string)
   let plainStart = 0;
   let i = 0;
   let esc = false;
-  const linkCache = { limit: -1, lastLinkClose: -1 };
+  const linkCache: LinkCache = {
+    paraStart: -1,
+    limit: -1,
+    lastLinkClose: -1,
+    pairs: new Map(),
+    parenPairs: new Map(),
+  };
   const skip = (segStart: number, segEnd: number, raw?: string) => {
     if (segStart > plainStart) out += fn(text.slice(plainStart, segStart));
     out += raw ?? text.slice(segStart, segEnd);

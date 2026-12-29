@@ -29,15 +29,16 @@ function hasValidFileStem(seg: string): boolean {
   return /[\p{L}\p{N}_]/u.test(seg.slice(0, dot));
 }
 
+// 与 lib/format.ts 中 UNSAFE_URL_CHAR_RE 保持字符集一致。
+const HAS_CONTROL_OR_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/;
+const CONTROL_CHAR_RE = new RegExp(HAS_CONTROL_OR_BIDI_RE.source, "g");
+
 /** 识别行内反引号中的工作区文件路径（可选行号/范围），拦截命令行、版本号、零宽与 BiDi 控制符。 */
 export function looksLikeWorkspaceFileRef(raw: string): boolean {
   const text = raw.trim();
   if (text.length < 3 || text.length > 260) return false;
-  if (
-    /[\s\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff<>|`"'?*\\()[\]{};,=@]/.test(
-      text,
-    )
-  ) {
+  if (HAS_CONTROL_OR_BIDI_RE.test(text) || /[\s<>|`"'?*\\()[\]{};,=@]/.test(text)) {
     return false;
   }
   if (/^(?:https?:|mailto:|tel:|javascript:|vbscript:|data:|blob:|[-$@#~])/.test(text)) {
@@ -64,15 +65,13 @@ export function looksLikeWorkspaceFileRef(raw: string): boolean {
   return BARE_SAFE_EXT_RE.test(base) || BARE_COMPOUND_EXT_RE.test(base);
 }
 
-const CONTROL_CHAR_RE =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
-const HAS_CONTROL_OR_BIDI_RE =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
 export const UNSAFE_HREF_RE = /^(javascript|vbscript|data|blob):/i;
 const MAIL_TEL_SCHEME_RE = /^(?:mailto:|tel:)/i;
 export const SAFE_DATA_IMAGE_RE =
   /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)(?:;[a-z0-9=+-]+)*,/i;
-export const LOCAL_FILE_URI_RE = /^file:\/\/(?:localhost)?\//i;
+const SAFE_SVG_BASE64_DATA_IMAGE_RE =
+  /^data:image\/svg\+xml(?:;charset=(?:utf-8|us-ascii))?;base64,[A-Za-z0-9+/=]{4,}$/i;
+export const LOCAL_FILE_URI_RE = /^file:\/\/(?!mesh-data-img\/|mesh-local\/)(?:localhost)?\//i;
 const HAS_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 export const PROTOCOL_RELATIVE_RE = /^[/\\]{2}/;
 const LOCAL_HREF_PREFIX = "file://mesh-local/";
@@ -82,7 +81,7 @@ export const LOCAL_DATA_IMG_PREFIX_RE = /^file:\/\/mesh-data-img\//i;
 const ENCODED_WIN_DRIVE_RE = /^[a-zA-Z]:(?:%5[cC]|%2[fF]|[\\/])/;
 const WINDOWS_PATH_RE = /^[a-zA-Z]:[\\/][^<>|"'?*]+$/;
 const BARE_FILE_HREF_RE = new RegExp(
-  `^(?:${BARE_KNOWN_NAME_SRC}|[^:/\\\\<>|"'?*]*[\\p{L}\\p{N}_+]\\.[A-Za-z0-9]{1,12})${COLON_LINE_SRC}$`,
+  `^(?:[^:/\\\\<>|"'?*]+\\\\)*(?:${BARE_KNOWN_NAME_SRC}|[^:/\\\\<>|"'?*]*[\\p{L}\\p{N}_+]\\.[A-Za-z0-9]{1,12})${COLON_LINE_SRC}$`,
   "iu",
 );
 
@@ -122,18 +121,20 @@ function isProtectedLocalHref(value: string): boolean {
 export function unwrapProtectedLocal(raw: string): string | null {
   const local = stripControlAndTrim(raw.replace(LOCAL_HREF_PREFIX_RE, ""));
   if (!isProtectedLocalHref(local)) return null;
-  return ENCODED_WIN_DRIVE_RE.test(local) ? (safeDecodeHref(local) ?? local) : local;
+  if (ENCODED_WIN_DRIVE_RE.test(local) || /%5[cC]/.test(local)) {
+    return safeDecodeHref(local) ?? local;
+  }
+  return local;
 }
 
-/** 校验并还原安全链接目标：二次解码防混淆绕过，拦截伪协议、畸形 HTTP、内嵌凭证与 BiDi 欺骗。 */
+const ASCII_EDGE_WS_RE = /^[ \t\n\r\f]+|[ \t\n\r\f]+$/g;
+const trimEdgeAsciiWs = (value: string) => value.replace(ASCII_EDGE_WS_RE, "");
+
+/** 校验并还原安全链接目标：仅剥离首尾 ASCII 空白后拦截控制/BiDi 字符、伪协议、畸形 HTTP 与内嵌凭证。 */
 export function resolveSafeHref(rawHref: string | undefined): string | null {
   if (!rawHref) return null;
-  if (HAS_CONTROL_OR_BIDI_RE.test(rawHref)) {
-    // 含 BiDi 覆写符直接拒绝对链接放行；常规 ASCII 空白/换行按原逻辑容忍
-    if (/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(rawHref)) return null;
-  }
-  const raw = stripControlAndTrim(rawHref);
-  if (!raw) return null;
+  const raw = trimEdgeAsciiWs(rawHref);
+  if (!raw || HAS_CONTROL_OR_BIDI_RE.test(raw)) return null;
   if (LOCAL_HREF_PREFIX_RE.test(raw)) return unwrapProtectedLocal(raw);
   const decoded = safeDecodeHref(raw);
   if (
@@ -150,25 +151,35 @@ export function resolveSafeHref(rawHref: string | undefined): string | null {
     const parsed = parseSafeHttpUrl(raw);
     return parsed ? raw : null;
   }
+  if (LOCAL_DATA_IMG_PREFIX_RE.test(raw)) return null;
   if (MAIL_TEL_SCHEME_RE.test(raw) || LOCAL_FILE_URI_RE.test(raw)) return raw;
   if (isProtectedLocalHref(raw)) {
-    return ENCODED_WIN_DRIVE_RE.test(raw) ? decoded : raw;
+    return ENCODED_WIN_DRIVE_RE.test(raw) || /%5[cC]/.test(raw) ? decoded : raw;
   }
   return HAS_SCHEME_RE.test(raw) || HAS_SCHEME_RE.test(decoded) ? null : raw;
 }
 
-/** 严格校验图片最终 src（覆盖异步 onResolveImage 返回值）：仅放行安全 HTTP(S) 或白名单栅格 data URL。 */
-export function isSafeImageUrl(rawUrl: string | null | undefined): string | null {
-  if (!rawUrl || HAS_CONTROL_OR_BIDI_RE.test(rawUrl)) return null;
-  const cleaned = stripControlAndTrim(rawUrl);
+/** 严格校验图片最终 src：正文仅放行 HTTP(S) 或栅格 data URL；受控本地解析额外允许 base64 SVG。 */
+export function isSafeImageUrl(
+  rawUrl: string | null | undefined,
+  options?: { allowBase64Svg?: boolean },
+): string | null {
+  if (!rawUrl) return null;
+  const cleaned = trimEdgeAsciiWs(rawUrl);
+  if (!cleaned || HAS_CONTROL_OR_BIDI_RE.test(cleaned)) return null;
   if (!cleaned || UNSAFE_HREF_RE.test(cleaned)) {
-    return cleaned && SAFE_DATA_IMAGE_RE.test(cleaned) ? cleaned : null;
+    if (cleaned && SAFE_DATA_IMAGE_RE.test(cleaned)) return cleaned;
+    if (cleaned && options?.allowBase64Svg && SAFE_SVG_BASE64_DATA_IMAGE_RE.test(cleaned)) {
+      return cleaned;
+    }
+    return null;
   }
   if (PROTOCOL_RELATIVE_RE.test(cleaned)) return null;
   if (/^https?:/i.test(cleaned)) {
     return /^https?:\/\//i.test(cleaned) && parseSafeHttpUrl(cleaned) ? cleaned : null;
   }
-  return SAFE_DATA_IMAGE_RE.test(cleaned) ? cleaned : null;
+  if (SAFE_DATA_IMAGE_RE.test(cleaned)) return cleaned;
+  return options?.allowBase64Svg && SAFE_SVG_BASE64_DATA_IMAGE_RE.test(cleaned) ? cleaned : null;
 }
 
 /** 在 rehypeSanitize 之前临时保护本地路径与安全栅格 data:image/，避免被误判为未知协议剥离。 */
@@ -178,14 +189,17 @@ export function rehypeProtectLocalLinks() {
       const attr = node.tagName === "a" ? "href" : "src";
       const val = node.properties?.[attr];
       if (typeof val === "string") {
-        const trimmed = stripControlAndTrim(val);
-        const prefix =
-          node.tagName === "img" && SAFE_DATA_IMAGE_RE.test(trimmed)
-            ? LOCAL_DATA_IMG_PREFIX
-            : isProtectedLocalHref(trimmed)
-              ? LOCAL_HREF_PREFIX
-              : "";
-        if (prefix) node.properties = { ...node.properties, [attr]: `${prefix}${trimmed}` };
+        // 含控制/零宽/BiDi 字符时严禁剥离后包装放行，原样保留交由下游 fail-closed 拒收。
+        const trimmed = trimEdgeAsciiWs(val);
+        if (trimmed && !HAS_CONTROL_OR_BIDI_RE.test(trimmed)) {
+          const prefix =
+            node.tagName === "img" && SAFE_DATA_IMAGE_RE.test(trimmed)
+              ? LOCAL_DATA_IMG_PREFIX
+              : isProtectedLocalHref(trimmed)
+                ? LOCAL_HREF_PREFIX
+                : "";
+          if (prefix) node.properties = { ...node.properties, [attr]: `${prefix}${trimmed}` };
+        }
       }
     }
     node.children?.forEach(visit);
@@ -229,8 +243,8 @@ export function rehypePrefixIds(prefix: string) {
 
 /** 覆盖 react-markdown 默认 URL 清洗：保留本地文件链接与图片安全 data:image/，同时阻断反斜杠协议相对 URL 与危险协议。 */
 export function safeUrlTransform(url: string, key?: string): string {
-  if (/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/.test(url)) return "";
-  const cleaned = stripControlAndTrim(url);
+  const cleaned = trimEdgeAsciiWs(url);
+  if (!cleaned || HAS_CONTROL_OR_BIDI_RE.test(cleaned)) return "";
   const decoded = cleaned ? safeDecodeHref(cleaned) : null;
   if (!cleaned || !decoded || PROTOCOL_RELATIVE_RE.test(rawOrDecoded(cleaned, decoded))) return "";
   if (key === "src") {
@@ -248,6 +262,7 @@ export function safeUrlTransform(url: string, key?: string): string {
   if (/^https?:/i.test(cleaned) || /^https?:/i.test(decoded)) {
     return /^https?:\/\//i.test(cleaned) && parseSafeHttpUrl(cleaned) ? cleaned : "";
   }
+  if (LOCAL_DATA_IMG_PREFIX_RE.test(cleaned)) return "";
   if (LOCAL_FILE_URI_RE.test(cleaned) || isProtectedLocalHref(cleaned) || /^tel:/i.test(cleaned)) {
     return cleaned;
   }

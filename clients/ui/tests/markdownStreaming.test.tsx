@@ -124,4 +124,38 @@ describe("Markdown 流式分块与跨行公式", () => {
     }
     expect(cache.blocks).toEqual(expected);
   });
+
+  it("流式尾部快路径同帧新开代码围栏时，仍对围栏前文执行 normalizeMarkdownBlock", () => {
+    const cache = createStreamingBlockCache();
+    updateStreamingBlocks(cache, "公式 \\(x + y");
+    const next = updateStreamingBlocks(
+      cache,
+      "公式 \\(x + y\\)\n```ts\nconst raw = '\\\\(keep\\\\)';\n",
+    );
+    expect(next).toHaveLength(1);
+    expect(next[0]).toContain("$$x + y$$");
+    expect(next[0]).toContain("const raw = '\\\\(keep\\\\)';");
+
+    const cacheList = createStreamingBlockCache();
+    updateStreamingBlocks(cacheList, "**第二段**\n6. 项六");
+    const nextList = updateStreamingBlocks(
+      cacheList,
+      "**第二段**\n6. 项六\n7. 项七\n```md\n**标题**\n8. 不动\n",
+    );
+    expect(nextList[0]).toContain("**第二段**\n\n6. 项六\n7. 项七");
+    expect(nextList[0]).toContain("```md\n**标题**\n8. 不动");
+  });
+
+  it("跨 chunk 逐字拆分闭合围栏时回退完整扫描，不永久粘连在未闭合快路径", () => {
+    const cache = createStreamingBlockCache();
+    let acc = "```ts\nconst a = 1;\n";
+    updateStreamingBlocks(cache, acc);
+    for (const ch of ["`", "`", "`", "\n", "\n", "后续正文 \\(x\\)"]) {
+      acc += ch;
+      updateStreamingBlocks(cache, acc);
+    }
+    expect(cache.lastTailFence).toBeNull();
+    expect(cache.blocks).toHaveLength(2);
+    expect(cache.blocks[1]).toBe("后续正文 $$x$$");
+  });
 });

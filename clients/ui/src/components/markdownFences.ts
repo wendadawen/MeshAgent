@@ -72,6 +72,20 @@ export function inspectContainerLine(clean: string, listIndent = 0) {
   };
 }
 
+/** 判断索引位置是否被奇数个连续反斜杠转义。 */
+export function isEscapedAt(text: string, idx: number): boolean {
+  let bs = 0;
+  for (let k = idx - 1; k >= 0 && text.charCodeAt(k) === 92; k -= 1) bs += 1;
+  return bs % 2 === 1;
+}
+
+/** 从指定偏移起查找下一个未被反斜杠转义的反引号位置。 */
+export function findUnescapedBacktick(text: string, from: number): number {
+  let idx = text.indexOf("`", from);
+  while (idx !== -1 && isEscapedAt(text, idx)) idx = text.indexOf("`", idx + 1);
+  return idx;
+}
+
 /** CommonMark 行内代码反引号扫描器（遇空行中止，保证流式分块与整段一致）。 */
 export function scanInlineCodeSpan(text: string, start: number) {
   let ticks = 1;

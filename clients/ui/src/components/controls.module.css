@@ -540,7 +540,7 @@
 
   .inp {
     height: 38px;
-    font-size: var(--fs-body);
+    font-size: var(--fs-input-touch);
   }
 
   .sw::before {

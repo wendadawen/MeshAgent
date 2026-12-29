@@ -31,7 +31,7 @@ export interface MarkdownRuntime {
   onResolveImage?: (src: string) => Promise<string | null>;
   onPreviewImage?: (src: string) => void;
   onCopy?: (text: string) => Promise<boolean>;
-  renderSlide?: (markdown: string) => ReactNode;
+  renderSlide?: (markdown: string, idx: number) => ReactNode;
 }
 
 const SLIDE_SPLIT_RE = /^\s*<!--\s*slide\s*-->\s*$/im;
@@ -219,7 +219,7 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
                   {idx + 1} / {slides.length}
                 </div>
               ) : null}
-              <div className={styles.carouselBody}>{renderSlide(slide)}</div>
+              <div className={styles.carouselBody}>{renderSlide(slide, idx)}</div>
             </div>
           ))}
         </div>
