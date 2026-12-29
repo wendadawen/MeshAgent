@@ -284,7 +284,7 @@ jobs:
             echo "::error::正式发版缺少 TAURI_SIGNING_PRIVATE_KEY"
             exit 1
           }
-          npm --prefix clients ci
+          npm --prefix clients ci --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
           work_dir=$(mktemp -d)
           trap 'rm -rf "$work_dir"' EXIT
           asset_version="${VERSION//+/.}"
@@ -339,7 +339,6 @@ jobs:
           fetch-depth: 0
       - name: 还原源码提交时间戳以复用工作区缓存
         run: python3 .github/scripts/restore-git-mtime.py
-      - run: rustup target add x86_64-unknown-linux-musl
       - uses: actions/cache@v4
         with:
           path: |
@@ -356,9 +355,13 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          { sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -0 -r sudo rm -f
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl & p_rustup=$!
+          (
+            { sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -0 -r sudo rm -f
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 update -y
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y --no-install-recommends musl-tools
+          ) & p_apt=$!
+          s=0; wait "$p_rustup" || s=1; wait "$p_apt" || s=1; [ "$s" -eq 0 ] || exit "$s"
           cargo build --release --locked --target x86_64-unknown-linux-musl -p mesh-wss-relay
           bin="target/x86_64-unknown-linux-musl/release/mesh-wss-relay"
           test -x "$bin"
@@ -422,7 +425,6 @@ jobs:
             echo "NDK_HOME=$NDK_DIR"
             echo "ANDROID_BUILD_TOOLS=$BUILD_TOOLS_DIR"
           } >> "$GITHUB_ENV"
-      - run: rustup target add aarch64-linux-android
       - uses: actions/cache@v4
         with:
           path: |
@@ -439,9 +441,16 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
             clients/mobile/src-tauri/gen/android
-          key: ${{ runner.os }}-android-gradle-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'clients/package-lock.json', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
+          # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，tauri android build 会直接同步 tauri.properties，
+          # 保留 gen/android 避免删掉 wry/tauri 生成的 Kotlin 触发 40s+ 全量重编与 800MB 缓存重传。
+          key: ${{ runner.os }}-android-gradle-v8-${{ hashFiles('Cargo.lock', 'clients/package-lock.json', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**') }}
           restore-keys: |
-            ${{ runner.os }}-android-gradle-v7-
+            ${{ runner.os }}-android-gradle-v8-
+      - uses: actions/cache@v4
+        id: ui-dist-cache
+        with:
+          path: clients/ui/dist
+          key: ui-dist-v1-${{ hashFiles('clients/ui/**', 'clients/package-lock.json') }}
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -453,6 +462,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           MESHAGENT_GITHUB_REPO: ${{ github.repository }}
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
           MESH_SKIP_GRADLE_RUST_BUILD: "1"
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -465,7 +475,6 @@ jobs:
             echo "::error::正式发版缺少 ANDROID_KEYSTORE_BASE64、ANDROID_KEYSTORE_PASSWORD 或 TAURI_SIGNING_PRIVATE_KEY"
             exit 1
           }
-          npm --prefix clients ci
           mkdir -p "$HOME/.gradle"
           cat <<'EOF' > "$HOME/.gradle/gradle.properties"
           org.gradle.caching=true
@@ -478,9 +487,13 @@ jobs:
           org.gradle.workers.max=4
           EOF
 
-          # 并发构建前端与准备 Android 原生工程；仅当缓存未命中或配置/权限/图标变化时重新 init（跳过 3 个无用架构）与生成图标
+          # 并发拉取 Android Rust target、安装移动端/前端依赖（跳过 desktop/electron）、增量补丁原生工程与按需构建前端
+          rustup target add aarch64-linux-android & p_rustup=$!
+          npm --prefix clients ci --workspace=@meshagent/ui --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund & p_npm=$!
+          s=0; wait "$p_npm" || s=1; [ "$s" -eq 0 ] || { wait "$p_rustup" || true; exit "$s"; }
+
           GEN_DIR="clients/mobile/src-tauri/gen/android"
-          CONF_HASH=$(find Cargo.toml clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml clients/mobile/android-src clients/mobile/scripts/patch-android-manifest.mjs Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
+          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
           (
             if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
               rm -rf "$GEN_DIR"
@@ -490,8 +503,14 @@ jobs:
             fi
             node clients/mobile/scripts/patch-android-manifest.mjs
           ) & p1=$!
-          npm --prefix clients/ui run bundle & p2=$!
-          s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
+          (
+            if [ ! -f "clients/ui/dist/index.html" ]; then
+              npm --prefix clients/ui run bundle
+            else
+              echo "命中 ui-dist 缓存，跳过前端重新打包"
+            fi
+          ) & p2=$!
+          s=0; wait "$p_rustup" || s=1; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
 
           for attempt in 1 2; do
             if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}" -- --locked; then
@@ -531,6 +550,12 @@ jobs:
             --out "$SIGNED" dist-apk/aligned.apk
           rm -f dist-apk/release.keystore
           "$BUILD_TOOLS/apksigner" verify "$SIGNED"
+          if [ -x "$BUILD_TOOLS/aapt2" ]; then
+            "$BUILD_TOOLS/aapt2" dump badging "$SIGNED" | grep -Fq "versionName='$VERSION'" || {
+              echo "::error::APK 清单 versionName 与目标版本 $VERSION 不一致"
+              exit 1
+            }
+          fi
           unzip -l "$SIGNED" | grep -q "lib/arm64-v8a/libmesh_mobile_lib.so" || {
             echo "::error::APK 内缺少 lib/arm64-v8a/libmesh_mobile_lib.so"
             exit 1
@@ -551,7 +576,7 @@ jobs:
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
           gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
-          rm -rf dist-apk "$GEN_DIR/app/build" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental
+          rm -rf dist-apk "$GEN_DIR/app/build/outputs" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental
 
   publish:
     name: 正式发布 Release

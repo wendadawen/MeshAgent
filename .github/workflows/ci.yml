@@ -30,8 +30,10 @@ jobs:
           cache: npm
           cache-dependency-path: clients/package-lock.json
       - name: 架构守卫与前端全检
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: |
-          npm --prefix clients ci
+          npm --prefix clients ci --no-audit --no-fund
           node --test tests/arch/*.test.mjs
           node tests/arch/check.mjs
           node --test clients/mobile/scripts/*.test.mjs
