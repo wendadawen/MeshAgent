@@ -344,3 +344,43 @@ async fn superseded_conn_drops_event_and_stream_resync() {
         );
     }
 }
+
+#[tokio::test]
+async fn handshake_rejects_mismatched_protocol_version() {
+    use crate::conn::test_harness::mock_pair;
+
+    let (ch, peer) = mock_pair("proto-mismatch");
+    let mut io = ConnIo::start(ch);
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    peer.send(&ServerFrame::Welcome {
+        protocol_version: PROTOCOL_VERSION.wrapping_add(1),
+        server: mesh_protocol::ServerInfo {
+            node_id: "hub-bad".into(),
+            name: "Hub".into(),
+            version: "0.1.0".into(),
+            platform: "test".into(),
+            data_dir: "/tmp".into(),
+            log_path: String::new(),
+        },
+        latest_seq: 0,
+        link: None,
+    });
+    let err = match handshake_conn_io(
+        &mut io,
+        Some("tok".into()),
+        None,
+        ConnectionVia::Lan,
+        Duration::from_secs(1),
+        &mut cancel_rx,
+    )
+    .await
+    {
+        Ok(_) => panic!("协议版本不一致必须拒绝握手"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err,
+        SessionEnd::Rejected(ref payload) if payload.code == ErrorCode::ProtocolMismatch
+    ));
+    io.shutdown(&err, Pending::new(), "hub-bad").await;
+}

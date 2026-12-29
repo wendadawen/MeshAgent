@@ -31,16 +31,18 @@ fn catchup_frames_below_reconciled_seq_never_kill_reconciled_notifications_or_de
     let (summary_id, _) = n
         .register_summary_target(summary_target, summary_keys)
         .expect("应登记可见汇总槽");
-    let (direct_ap_id, _) = n.register_sent_target(
-        super::NotifyTarget::new(
-            "h1",
-            Some("s1"),
-            NotifyTargetKind::Approval,
-            None,
-            Some("a-hi"),
+    let (direct_ap_id, _) = n
+        .register_sent_target(
+            super::NotifyTarget::new(
+                "h1",
+                Some("s1"),
+                NotifyTargetKind::Approval,
+                None,
+                Some("a-hi"),
+            )
+            .expect("target"),
         )
-        .expect("target"),
-    );
+        .expect("id");
 
     // 历史补齐帧（seq <= 50）携带旧回合失败、归档与已读，绝不得反杀高水位通知或清除 q-hi 异步提问。
     let old_fail = env(20, Some(" s1 "), finish("t-old", false, false, None));
@@ -141,7 +143,9 @@ fn hub_summary_auto_dismisses_when_tracked_keys_resolve_or_vanish_in_reconcile()
         Some("a-no-sid"),
     )
     .expect("target");
-    let (unknown_id, _) = n.register_sent_target(unknown_session_ap);
+    let (unknown_id, _) = n
+        .register_sent_target(unknown_session_ap)
+        .expect("unknown_id");
     assert_ne!(
         unknown_id, summary_id,
         "空 session_id 单条决策绝不得与 hub_summary 槽冲突"
@@ -330,7 +334,7 @@ async fn list_pending_uses_completed_seq_watermark_and_lagged_tracks_reconnectin
             let id = payload
                 .target
                 .clone()
-                .map(|target| engine_for_deliver.register_sent_target(target).0);
+                .and_then(|target| engine_for_deliver.register_sent_target(target).map(|r| r.0));
             let _ = seen_tx.send((payload, id));
             std::future::ready(())
         },
@@ -361,24 +365,36 @@ async fn list_pending_uses_completed_seq_watermark_and_lagged_tracks_reconnectin
         .expect("payload");
     assert_eq!(ap_note.body, "等待审批：Bash");
     let ap_id = ap_id.expect("审批 ID");
-    pool.send_test_envelope("h-race", 25, Some("s1"), finish("t-old", false, true, None));
+    pool.send_test_envelope("h-race", 15, Some("s1"), finish("t-old", false, true, None));
     pool.send_test_envelope(
         "h-race",
-        31,
+        21,
         Some("s2"),
-        finish("t-fence", true, false, None),
+        finish("t-fence-1", true, false, None),
     );
     let _ = tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
         .await
-        .expect("栅栏完工事件");
+        .expect("栅栏完工事件 1");
     assert!(
         dismiss_rx.try_recv().is_err(),
-        "seq=25 <= completed_seq(30) 不得反杀刚对账出的 a-new 审批通知"
+        "seq=15 <= snapshot_seq(20) 不得反杀刚对账出的 a-new 审批通知"
     );
-    assert_eq!(engine.dismiss_session("h-race", "s1"), vec![ap_id]);
+    // 异步完成时刻 latest_seq=30 不得豁免晚于 snapshot_seq(20) 的真实结束/归档撤回。
+    pool.send_test_envelope(
+        "h-race",
+        25,
+        Some("s1"),
+        finish("t-post", false, true, None),
+    );
+    let dismissed = tokio::time::timeout(Duration::from_secs(2), dismiss_rx.recv())
+        .await
+        .expect("seq=25 > snapshot_seq(20) 必须撤回")
+        .expect("ids");
+    assert_eq!(dismissed, vec![ap_id]);
 
     // 2. P1-5: RecvError::Lagged 发生时 h-recon 处于 Reconnecting，不立即发 ListPending；恢复 Connected 后自动补拉。
     pool.broadcast_test_lag("h-race");
+    pool.broadcast_test_lag("h-recon");
     let lag_rpc = tokio::time::timeout(Duration::from_secs(2), rpc_rx.recv())
         .await
         .expect("在线 Hub 应立即补拉")
@@ -427,7 +443,7 @@ async fn db_reset_dismisses_old_cards_and_clears_relay_while_keeping_new_catchup
             let id = payload
                 .target
                 .clone()
-                .map(|target| engine_for_deliver.register_sent_target(target).0);
+                .and_then(|target| engine_for_deliver.register_sent_target(target).map(|r| r.0));
             let _ = seen_tx.send((payload, id));
             std::future::ready(())
         },

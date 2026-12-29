@@ -1,7 +1,8 @@
 //! 本机回环一键直连配对：复用公钥钉扎的加密传输向本机 Hub 发送 `Command::PairLocalHost`。
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use mesh_protocol::{
@@ -14,6 +15,43 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig, NetworkMode};
 use super::HubPool;
 
 const LOCAL_PAIR_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 本机一键配对按 `hub_id` 防重入守卫：退出或取消时自动释放。
+pub(crate) struct LocalPairGuard {
+    in_flight: Arc<StdMutex<HashSet<String>>>,
+    hub_id: String,
+}
+
+impl LocalPairGuard {
+    fn acquire(
+        in_flight: &Arc<StdMutex<HashSet<String>>>,
+        hub_id: &str,
+    ) -> Result<Self, ConnectorError> {
+        let inserted = in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hub_id.to_owned());
+        if !inserted {
+            return Err(ConnectorError::Remote(ErrorPayload::new(
+                ErrorCode::RateLimited,
+                "正在配对该 Hub，请稍候",
+            )));
+        }
+        Ok(Self {
+            in_flight: Arc::clone(in_flight),
+            hub_id: hub_id.to_owned(),
+        })
+    }
+}
+
+impl Drop for LocalPairGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.hub_id);
+    }
+}
 
 /// 校验地址严格为 `ws://<loopback>:<port>[/path]`，防止本机私钥误发往非回环主机。
 pub(crate) fn is_loopback_ws_url(raw: &str) -> bool {
@@ -42,8 +80,8 @@ pub(crate) fn is_loopback_ws_url(raw: &str) -> bool {
 }
 
 impl HubPool {
-    /// 凭同机私有目录密钥向本机回环 Hub 发起公钥钉扎握手并换取平等的 Link 凭证。
-    pub async fn pair_local(
+    /// 凭同机私有目录密钥向本机回环 Hub 发起公钥钉扎握手并换取平等的 Link 凭证（持防重入守卫直至调用方完成落盘）。
+    pub(crate) async fn pair_local_guarded(
         &self,
         name: &str,
         node_id: &str,
@@ -51,7 +89,7 @@ impl HubPool {
         lan_url: &str,
         secret: &str,
         link_name: &str,
-    ) -> Result<HubConfig, ConnectorError> {
+    ) -> Result<(HubConfig, LocalPairGuard), ConnectorError> {
         let node_id = node_id.trim().to_owned();
         if node_id.is_empty() {
             return Err(ConnectorError::InvalidPairingCode("缺少本机 Hub ID".into()));
@@ -74,14 +112,21 @@ impl HubPool {
                 "缺少本机配对密钥".into(),
             ));
         }
-        if matches!(
-            self.state(&node_id).await,
-            Some(ConnectionState::Connected { .. })
-        ) {
-            return Err(ConnectorError::Remote(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "已连接该 Hub，无需重复配对",
-            )));
+        let guard = LocalPairGuard::acquire(&self.local_pairing, &node_id)?;
+        match self.state(&node_id).await {
+            Some(ConnectionState::Connected { .. }) => {
+                return Err(ConnectorError::Remote(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "已连接该 Hub，无需重复配对",
+                )));
+            }
+            Some(ConnectionState::Connecting) => {
+                return Err(ConnectorError::Remote(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "正在连接该 Hub，请稍候",
+                )));
+            }
+            _ => {}
         }
         let token = pair_local_once(
             Arc::clone(&self.dialer),
@@ -93,19 +138,45 @@ impl HubPool {
         )
         .await?;
         let display_name = name.trim();
-        Ok(HubConfig {
-            hub_id: node_id,
-            name: if display_name.is_empty() {
-                "本机 Hub".to_owned()
-            } else {
-                display_name.to_owned()
+        Ok((
+            HubConfig {
+                hub_id: node_id,
+                name: if display_name.is_empty() {
+                    "本机 Hub".to_owned()
+                } else {
+                    display_name.to_owned()
+                },
+                lan_urls: vec![url],
+                relay_url: None,
+                hub_pub_key: Some(pub_key),
+                token: Some(token),
+                network_mode: NetworkMode::default(),
             },
-            lan_urls: vec![url],
-            relay_url: None,
-            hub_pub_key: Some(pub_key),
-            token: Some(token),
-            network_mode: NetworkMode::default(),
-        })
+            guard,
+        ))
+    }
+
+    /// 凭同机私有目录密钥向本机回环 Hub 发起公钥钉扎握手并换取平等的 Link 凭证。
+    pub async fn pair_local(
+        &self,
+        name: &str,
+        node_id: &str,
+        hub_pub_key: &str,
+        lan_url: &str,
+        secret: &str,
+        link_name: &str,
+    ) -> Result<HubConfig, ConnectorError> {
+        self.pair_local_guarded(name, node_id, hub_pub_key, lan_url, secret, link_name)
+            .await
+            .map(|(hub, _guard)| hub)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire_local_pair_for_test(
+        &self,
+        hub_id: &str,
+    ) -> Result<LocalPairGuard, ConnectorError> {
+        LocalPairGuard::acquire(&self.local_pairing, hub_id)
     }
 }
 
@@ -148,7 +219,10 @@ async fn exchange_local_pair(
     };
     send_json(channel, &hello, handshake_timeout).await?;
     match recv_frame(channel, handshake_timeout).await? {
-        ServerFrame::Welcome { .. } => {}
+        ServerFrame::Welcome {
+            protocol_version, ..
+        } => crate::conn::verify_protocol_version(protocol_version)
+            .map_err(ConnectorError::Remote)?,
         ServerFrame::Rejected { error } => return Err(ConnectorError::Remote(error)),
         _ => return Err(ConnectorError::Transport("本机配对握手响应无效".into())),
     }
@@ -207,171 +281,5 @@ async fn recv_frame(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use mesh_protocol::ServerInfo;
-    use mesh_transport::TransportError;
-    use tokio::sync::{Mutex as AsyncMutex, mpsc};
-
-    struct MemChannel {
-        tx: mpsc::UnboundedSender<Vec<u8>>,
-        rx: AsyncMutex<mpsc::UnboundedReceiver<Vec<u8>>>,
-    }
-
-    #[async_trait]
-    impl Channel for MemChannel {
-        async fn send(&self, frame: Vec<u8>) -> Result<(), TransportError> {
-            self.tx.send(frame).map_err(|_| TransportError::Closed)
-        }
-        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            Ok(self.rx.lock().await.recv().await)
-        }
-        async fn close(&self) -> Result<(), TransportError> {
-            Ok(())
-        }
-        fn peer_label(&self) -> String {
-            "local-pair-test".into()
-        }
-    }
-
-    fn mem_pair() -> (MemChannel, MemChannel) {
-        let (a_tx, a_rx) = mpsc::unbounded_channel();
-        let (b_tx, b_rx) = mpsc::unbounded_channel();
-        (
-            MemChannel {
-                tx: a_tx,
-                rx: AsyncMutex::new(b_rx),
-            },
-            MemChannel {
-                tx: b_tx,
-                rx: AsyncMutex::new(a_rx),
-            },
-        )
-    }
-
-    struct SingleDialer(
-        std::sync::Mutex<Option<Box<dyn Channel>>>,
-        std::sync::Mutex<Option<Endpoint>>,
-    );
-
-    #[async_trait]
-    impl Dialer for SingleDialer {
-        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
-            *self.1.lock().unwrap() = Some(endpoint.clone());
-            self.0
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or_else(|| TransportError::Connect("used".into()))
-        }
-    }
-
-    #[test]
-    fn loopback_ws_url_rejects_non_loopback_and_wss() {
-        for ok in [
-            "ws://127.0.0.1:39771/ws",
-            "WS://127.0.0.2:8080/ws",
-            "ws://[::1]:39771/ws",
-            "ws://[::ffff:127.0.0.1]:39771/ws",
-            "ws://localhost:39771/ws",
-        ] {
-            assert!(is_loopback_ws_url(ok), "应允许 {ok}");
-        }
-        for bad in [
-            "wss://127.0.0.1:39771/ws",
-            "ws://10.0.0.2:39771/ws",
-            "ws://192.168.1.5:39771/ws",
-            "ws://user@127.0.0.1:39771/ws",
-            "ws://127.0.0.1:0/ws",
-            "ws://example.com:39771/ws",
-            "http://127.0.0.1:39771/ws",
-        ] {
-            assert!(!is_loopback_ws_url(bad), "应拒绝 {bad}");
-        }
-    }
-
-    #[tokio::test]
-    async fn pair_local_pins_pub_key_and_returns_hub_config() {
-        let (client_ch, server_ch) = mem_pair();
-        let dialer = Arc::new(SingleDialer(
-            std::sync::Mutex::new(Some(Box::new(client_ch))),
-            std::sync::Mutex::new(None),
-        ));
-        let pool = HubPool::new(dialer.clone());
-
-        let server = tokio::spawn(async move {
-            let hello: ClientFrame =
-                serde_json::from_slice(&server_ch.recv().await.unwrap().unwrap()).unwrap();
-            assert!(matches!(hello, ClientFrame::Hello { token: None, .. }));
-            let welcome = ServerFrame::Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                server: ServerInfo {
-                    node_id: "node-1".into(),
-                    name: "本机".into(),
-                    version: "0.1.0".into(),
-                    platform: "macos".into(),
-                    data_dir: "/tmp".into(),
-                    log_path: String::new(),
-                },
-                link: None,
-                latest_seq: 0,
-            };
-            server_ch
-                .send(serde_json::to_vec(&welcome).unwrap())
-                .await
-                .unwrap();
-
-            let req: ClientFrame =
-                serde_json::from_slice(&server_ch.recv().await.unwrap().unwrap()).unwrap();
-            match req {
-                ClientFrame::Request {
-                    id: 1,
-                    command: Command::PairLocalHost { secret, link_name },
-                } => {
-                    assert_eq!(secret, "sec-123");
-                    assert_eq!(link_name, "MacBook");
-                }
-                other => panic!("unexpected frame: {other:?}"),
-            }
-            let resp = ServerFrame::Response {
-                id: 1,
-                result: RpcResult::Ok(Box::new(Reply::Paired {
-                    token: "tok-abc".into(),
-                })),
-            };
-            server_ch
-                .send(serde_json::to_vec(&resp).unwrap())
-                .await
-                .unwrap();
-        });
-
-        let cfg = pool
-            .pair_local(
-                "演示 Hub",
-                "node-1",
-                "pub-key-b64",
-                "ws://127.0.0.1:39771/ws",
-                "sec-123",
-                "MacBook",
-            )
-            .await
-            .expect("本机配对应成功");
-        server.await.unwrap();
-
-        assert_eq!(cfg.hub_id, "node-1");
-        assert_eq!(cfg.name, "演示 Hub");
-        assert_eq!(cfg.lan_urls, vec!["ws://127.0.0.1:39771/ws"]);
-        assert_eq!(cfg.relay_url, None);
-        assert_eq!(cfg.hub_pub_key.as_deref(), Some("pub-key-b64"));
-        assert_eq!(cfg.token.as_deref(), Some("tok-abc"));
-        let dialed = dialer.1.lock().unwrap().take().unwrap();
-        assert!(matches!(
-            dialed,
-            Endpoint::LanWs {
-                expected_pub_key: Some(pk),
-                ..
-            } if pk == "pub-key-b64"
-        ));
-    }
-}
+#[path = "local_pair_tests.rs"]
+mod tests;

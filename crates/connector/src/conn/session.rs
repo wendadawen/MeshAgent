@@ -45,6 +45,17 @@ pub(super) enum InboundEffect {
     HeartbeatAcked,
 }
 
+/// 校验握手 `Welcome` 携带的协议版本与本地 `PROTOCOL_VERSION` 严格一致。
+pub(crate) fn verify_protocol_version(server_version: u16) -> Result<(), ErrorPayload> {
+    if server_version == PROTOCOL_VERSION {
+        return Ok(());
+    }
+    Err(ErrorPayload::new(
+        ErrorCode::ProtocolMismatch,
+        format!("协议版本不匹配（服务端 {server_version}，本地 {PROTOCOL_VERSION}）"),
+    ))
+}
+
 /// 在已建链的 `ConnIo` 上发送 `Hello` 并等待 `Welcome`，返回初始视图、需对齐的游标与握手 RTT（毫秒）。
 pub(super) async fn handshake_conn_io(
     io: &mut ConnIo,
@@ -72,11 +83,12 @@ pub(super) async fn handshake_conn_io(
         incoming = io.incoming.recv() => match incoming {
             Some(Ok(IncomingItem { frame, .. })) => match *frame {
                 ServerFrame::Welcome {
+                    protocol_version,
                     server,
                     latest_seq,
                     link,
-                    ..
                 } => {
+                    verify_protocol_version(protocol_version).map_err(SessionEnd::Rejected)?;
                     let aligned_last_seq = since_seq
                         .is_none_or(|seq| seq > latest_seq)
                         .then_some(latest_seq);

@@ -90,7 +90,11 @@ pub(super) fn dismissals_in_ring(
         }
         Event::SessionUpdated { session } if session.archived => {
             let (ids, refreshed) = ring.dismiss_session_at(hub_id, session.id.trim(), event_seq);
-            (ids, Vec::new(), refreshed)
+            (
+                ids,
+                Vec::new(),
+                refreshed.into_iter().map(|(_, notice)| notice).collect(),
+            )
         }
         Event::SessionUpdated { session } if !session.unread => (
             ring.dismiss_session_informational(hub_id, session.id.trim()),

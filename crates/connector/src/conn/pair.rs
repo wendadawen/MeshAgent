@@ -91,7 +91,9 @@ async fn handshake_pairing(
     send_json(channel, &hello, handshake_timeout).await?;
     let welcome = recv_frame(channel, handshake_timeout).await?;
     match welcome {
-        ServerFrame::Welcome { .. } => Ok(()),
+        ServerFrame::Welcome {
+            protocol_version, ..
+        } => super::verify_protocol_version(protocol_version).map_err(ConnectorError::Remote),
         ServerFrame::Rejected { error } => Err(ConnectorError::Remote(error)),
         _ => Err(ConnectorError::Transport("配对握手响应无效".into())),
     }
@@ -216,5 +218,35 @@ mod tests {
         .await
         .expect_err("发送挂起应触发 send_json 超时");
         assert!(matches!(send_err, ConnectorError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn pairing_handshake_rejects_protocol_version_mismatch() {
+        let (client_ch, mut server_ch) = mock_pair("pair-proto-mismatch");
+        let server = tokio::spawn(async move {
+            let _ = server_ch.next_frame().await;
+            let welcome = ServerFrame::Welcome {
+                protocol_version: PROTOCOL_VERSION.wrapping_add(1),
+                server: mesh_protocol::ServerInfo {
+                    node_id: "node-1".into(),
+                    name: "Hub".into(),
+                    version: "0.1.0".into(),
+                    platform: "macos".into(),
+                    data_dir: "/tmp".into(),
+                    log_path: String::new(),
+                },
+                latest_seq: 0,
+                link: None,
+            };
+            server_ch.send(&welcome);
+        });
+        let err = handshake_pairing(client_ch.as_ref(), Duration::from_secs(1))
+            .await
+            .expect_err("协议版本不一致应立即拒绝");
+        assert!(matches!(
+            err,
+            ConnectorError::Remote(ref payload) if payload.code == ErrorCode::ProtocolMismatch
+        ));
+        server.await.unwrap();
     }
 }

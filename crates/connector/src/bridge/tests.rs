@@ -144,6 +144,10 @@ impl TempHubEnv {
         }
     }
 
+    pub(super) fn dir(&self) -> &std::path::Path {
+        &self._dir.0
+    }
+
     pub(super) fn save_hub(&self, id: &str, name: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.store.save(&HubConfig {
             hub_id: id.into(),
@@ -297,11 +301,13 @@ async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
         BridgeEventDto::StateChanged { ref hub_id, .. } if hub_id == "hub-gone"
     ));
 
-    // 同一轮同步移槽并灌满广播通道，必然让 forwarder 收到真实 RecvError::Lagged。
+    // 同一轮同步移槽并灌满两个溢出 Hub 的通道，仅对真实溢出的 Hub 逐个重推 StreamLagged 与快照。
+    env.pool.broadcast_test_lag("hub-gone");
     env.pool.remove_test_slot("hub-gone");
     env.pool.broadcast_test_lag("hub-live");
 
-    let mut saw_lag = false;
+    let mut saw_live_lag = false;
+    let mut saw_gone_lag = false;
     let mut live_replayed = false;
     let mut gone_replayed = false;
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -310,28 +316,42 @@ async fn run_event_forwarder_replays_snapshots_and_vanished_hubs_after_lag()
                 BridgeEventDto::StreamLagged {
                     hub_id: None,
                     latest_seq: None,
-                } => saw_lag = true,
+                } => panic!("不得广播全局 StreamLagged"),
+                BridgeEventDto::StreamLagged {
+                    hub_id: Some(ref id),
+                    latest_seq: Some(9),
+                } if id == "hub-live" => saw_live_lag = true,
+                BridgeEventDto::StreamLagged {
+                    hub_id: Some(ref id),
+                    latest_seq: None,
+                } if id == "hub-gone" => saw_gone_lag = true,
                 BridgeEventDto::StateChanged {
                     hub_id,
                     connection: ConnectionState::Connected { latest_seq: 9, .. },
-                } if saw_lag && hub_id == "hub-live" => live_replayed = true,
+                } if saw_live_lag && hub_id == "hub-live" => live_replayed = true,
                 BridgeEventDto::StateChanged {
                     hub_id,
                     connection: ConnectionState::Disconnected { reason: None },
-                } if saw_lag && hub_id == "hub-gone" => gone_replayed = true,
+                } if saw_gone_lag && hub_id == "hub-gone" => gone_replayed = true,
                 _ => {}
             }
-            if saw_lag && live_replayed && gone_replayed {
+            if saw_live_lag && saw_gone_lag && live_replayed && gone_replayed {
                 break;
             }
         }
     })
     .await?;
-    assert!(saw_lag, "滞后后必须发出 StreamLagged");
-    assert!(live_replayed, "StreamLagged 后必须重推在线 Hub 的最新快照");
+    assert!(
+        saw_live_lag && saw_gone_lag,
+        "滞后后必须逐 Hub 发出 StreamLagged"
+    );
+    assert!(
+        live_replayed,
+        "StreamLagged 后必须重推溢出在线 Hub 的最新快照"
+    );
     assert!(
         gone_replayed,
-        "StreamLagged 后必须为已消失 Hub 补发 Disconnected"
+        "StreamLagged 后必须为已消失的溢出 Hub 补发 Disconnected"
     );
 
     env.pool.remove_test_slot("hub-live");

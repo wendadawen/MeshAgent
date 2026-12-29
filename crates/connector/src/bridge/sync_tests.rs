@@ -181,3 +181,265 @@ async fn forwarder_invalidates_synced_names_on_slot_gen_change_and_connecting()
     env.pool.remove_test_slot("h1");
     env.close_and_join(task).await
 }
+
+#[tokio::test]
+async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::traits::{HubConfig, NetworkMode};
+    use mesh_protocol::{ClientFrame, RpcResult, ServerFrame, ServerInfo};
+    use mesh_transport::{LanListener, Listener, NoiseKeypair, PairingPayload};
+
+    let env = TempHubEnv::new("pair-merge");
+    let keys = Arc::new(NoiseKeypair::generate()?);
+    let key_b64 = keys.public_base64();
+    let listener = LanListener::bind("127.0.0.1:0", keys).await?;
+    let new_addr = listener.local_addr().to_string();
+    let new_url = format!("ws://{new_addr}/ws");
+    env.store.save(&HubConfig {
+        hub_id: "h-merge".into(),
+        name: "旧主机".into(),
+        lan_urls: vec!["ws://192.168.1.9:39771/ws".into()],
+        relay_url: Some("wss://relay.keep.example.com".into()),
+        hub_pub_key: Some(key_b64.clone()),
+        token: Some("old-tok".into()),
+        network_mode: NetworkMode::RelayOnly,
+    })?;
+    let code = PairingPayload {
+        version: 1,
+        node_id: "h-merge".into(),
+        name: "重配主机".into(),
+        hub_pub_key: key_b64,
+        lan_addrs: vec![new_addr],
+        relay_url: None,
+        secret: "sec".into(),
+        expires_at: i64::MAX,
+    }
+    .encode()?;
+    let server_task = tokio::spawn(async move {
+        let Ok(ch) = listener.accept().await else {
+            return;
+        };
+        let Ok(Some(_)) = ch.recv().await else {
+            return;
+        };
+        let welcome = ServerFrame::Welcome {
+            protocol_version: mesh_protocol::PROTOCOL_VERSION,
+            server: ServerInfo {
+                node_id: "h-merge".into(),
+                name: "重配主机".into(),
+                version: "0.7.5".into(),
+                platform: "macos".into(),
+                data_dir: "/tmp".into(),
+                log_path: "/tmp/s.log".into(),
+            },
+            latest_seq: 0,
+            link: None,
+        };
+        let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
+        if let Ok(Some(bytes)) = ch.recv().await
+            && let Ok(ClientFrame::Request { id, .. }) = serde_json::from_slice(&bytes)
+        {
+            let resp = ServerFrame::Response {
+                id,
+                result: RpcResult::Ok(Box::new(Reply::Paired {
+                    token: "new-tok".into(),
+                })),
+            };
+            let _ = ch.send(serde_json::to_vec(&resp).unwrap()).await;
+        }
+    });
+    let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
+    let entry = client
+        .pair_hub(&code, Some("Mac"), || "fallback".into())
+        .await?;
+    assert_eq!(
+        entry.relay_url.as_deref(),
+        Some("wss://relay.keep.example.com")
+    );
+    assert_eq!(entry.network_mode, NetworkMode::RelayOnly);
+    assert_eq!(
+        entry.lan_urls,
+        vec![new_url, "ws://192.168.1.9:39771/ws".to_owned()]
+    );
+    let _ = server_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn persist_paired_hub_rejects_connecting_slot_for_local_pair()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::traits::{HubConfig, NetworkMode};
+    use mesh_protocol::ErrorCode;
+
+    let env = TempHubEnv::new("persist-connecting");
+    let _rx = env
+        .pool
+        .insert_test_slot("h-conn", ConnectionState::Connecting);
+    let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
+    let err = client
+        .persist_paired_hub(
+            HubConfig {
+                hub_id: "h-conn".into(),
+                name: "本机".into(),
+                lan_urls: vec!["ws://127.0.0.1:39771/ws".into()],
+                relay_url: None,
+                hub_pub_key: Some("pk".into()),
+                token: Some("tok".into()),
+                network_mode: NetworkMode::Auto,
+            },
+            true,
+            None,
+        )
+        .await
+        .expect_err("local_pair 落盘不得踢断 Connecting 槽位");
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(matches!(
+        env.pool.state("h-conn").await,
+        Some(ConnectionState::Connecting)
+    ));
+    env.pool.remove_test_slot("h-conn");
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwarder_single_hub_lag_never_emits_global_lag_or_touches_healthy_hub()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = TempHubEnv::new("bridge-lag-iso");
+    let _ = env
+        .pool
+        .insert_test_slot("hub-noisy", connected_state("hub-noisy", "吵闹", 50, 2));
+    let _ = env
+        .pool
+        .insert_test_slot("hub-quiet", connected_state("hub-quiet", "健康", 5, 2));
+    let (mut out_rx, task) = spawn_forwarder(&env).await;
+    env.pool
+        .send_test_state("hub-quiet", connected_state("hub-quiet", "健康", 5, 2));
+    let init = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+        .await?
+        .ok_or("初始上线事件")?;
+    assert!(matches!(
+        init,
+        BridgeEventDto::StateChanged { ref hub_id, .. } if hub_id == "hub-quiet"
+    ));
+
+    // 先给健康 Hub 发送可靠事件，再让 hub-noisy 溢出。
+    env.pool.send_test_envelope(
+        "hub-quiet",
+        6,
+        Some("s-q"),
+        Event::TextDelta {
+            text: "健康事件".into(),
+        },
+    );
+    env.pool.broadcast_test_lag("hub-noisy");
+
+    let mut saw_noisy_lag = false;
+    let mut saw_noisy_state = false;
+    let mut saw_quiet_event = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = out_rx.recv().await {
+            match ev {
+                BridgeEventDto::StreamLagged { hub_id: None, .. } => {
+                    panic!("单 Hub 溢出不得广播全局 StreamLagged")
+                }
+                BridgeEventDto::StreamLagged {
+                    hub_id: Some(ref id),
+                    ..
+                } if id == "hub-quiet" => panic!("不得误给健康 Hub 发送 StreamLagged"),
+                BridgeEventDto::StateChanged { ref hub_id, .. } if hub_id == "hub-quiet" => {
+                    panic!("不得误给健康 Hub 重推 StateChanged 快照")
+                }
+                BridgeEventDto::StreamLagged {
+                    hub_id: Some(ref id),
+                    latest_seq: Some(50),
+                } if id == "hub-noisy" => saw_noisy_lag = true,
+                BridgeEventDto::StateChanged { ref hub_id, .. } if hub_id == "hub-noisy" => {
+                    saw_noisy_state = true
+                }
+                BridgeEventDto::EnvelopeBatch {
+                    ref hub_id,
+                    ref envelopes,
+                } if hub_id == "hub-quiet" && envelopes.iter().any(|e| e.seq == 6) => {
+                    saw_quiet_event = true
+                }
+                _ => {}
+            }
+            if saw_noisy_lag && saw_noisy_state && saw_quiet_event {
+                break;
+            }
+        }
+    })
+    .await?;
+    assert!(saw_noisy_lag && saw_noisy_state && saw_quiet_event);
+    env.pool.remove_test_slot("hub-noisy");
+    env.pool.remove_test_slot("hub-quiet");
+    env.close_and_join(task).await
+}
+
+#[tokio::test]
+async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::traits::{HubConfig, NetworkMode};
+    use mesh_protocol::ErrorCode;
+
+    let env = TempHubEnv::new("persist-cancel-guard");
+    let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
+    let pair_guard = env.pool.acquire_local_pair_for_test("h-cancel")?;
+
+    // 先独占持有存储锁，确保 store.save 在阻塞线程内挂起直至显式放锁。
+    let store_path = env.dir().join("hubs-v4.json");
+    let file_lock = crate::store_fs::lock_store_exclusive(&store_path)?;
+
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .persist_paired_hub(
+                    HubConfig {
+                        hub_id: "h-cancel".into(),
+                        name: "本机取消测试".into(),
+                        lan_urls: vec!["ws://127.0.0.1:39771/ws".into()],
+                        relay_url: None,
+                        hub_pub_key: Some("pk".into()),
+                        token: Some("tok".into()),
+                        network_mode: NetworkMode::Auto,
+                    },
+                    true,
+                    Some(pair_guard),
+                )
+                .await
+        }
+    });
+
+    // current_thread 下 yield 一次后 task 必已穿过无让出点的 state/stop_hub_locked 并挂起在 run_store 的 JoinHandle 上。
+    tokio::task::yield_now().await;
+    assert!(env.pool.is_hub_locked_for_test("h-cancel"));
+
+    // 取消调用方 Future 后，阻塞线程仍应持有 LocalPairGuard 直至落盘完成。
+    task.abort();
+    let _ = task.await;
+    let err = env
+        .pool
+        .acquire_local_pair_for_test("h-cancel")
+        .err()
+        .ok_or("取消 Future 后落盘未结束前必须仍持有 LocalPairGuard")?;
+    assert!(matches!(
+        err,
+        crate::traits::ConnectorError::Remote(ref e) if e.code == ErrorCode::RateLimited
+    ));
+
+    // 放开文件锁后，落盘完成并自动释放 LocalPairGuard。
+    drop(file_lock);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match env.pool.acquire_local_pair_for_test("h-cancel") {
+                Ok(g) => break g,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await?;
+    assert_eq!(env.store.list()?.len(), 1);
+    assert_eq!(env.store.list()?[0].hub_id, "h-cancel");
+    Ok(())
+}

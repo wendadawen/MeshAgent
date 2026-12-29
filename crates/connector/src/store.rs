@@ -104,18 +104,23 @@ impl FileHubStore {
     }
 
     /// 跨实例独占锁保护下读改写整份列表，同一时刻只允许一个写入者。
-    fn update(
+    fn update<R>(
         &self,
-        change: impl FnOnce(&mut StoreState, &mut Vec<HubConfig>),
-    ) -> Result<(), ConnectorError> {
+        change: impl FnOnce(&mut StoreState, &mut Vec<HubConfig>) -> R,
+    ) -> Result<R, ConnectorError> {
         let mut state = self
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
         let _flock = lock_store_exclusive(&self.path)?;
-        let mut hubs = self.read_locked(&mut state.cache)?;
-        change(&mut state, &mut hubs);
-        self.commit_locked(&mut state.cache, hubs)
+        #[cfg(not(unix))]
+        {
+            state.cache = None;
+        }
+        let mut hubs = self.read_locked(&mut state.cache, true)?;
+        let out = change(&mut state, &mut hubs);
+        self.commit_locked(&mut state.cache, hubs)?;
+        Ok(out)
     }
 
     /// 两端共用一个更新入口，避免校验、口令脱敏和本机偏好写入出现差异。
@@ -159,7 +164,7 @@ impl FileHubStore {
             .write_lock
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
-        self.read_locked(&mut state.cache)
+        self.read_locked(&mut state.cache, false)
     }
 
     /// 判断指定 `hub_id` 是否在已配对列表中（命中内存缓存时无需读盘）。
@@ -182,11 +187,11 @@ impl FileHubStore {
             .is_some_and(|hub| hub.hub_pub_key.as_deref() == Some(hub_pub_key)))
     }
 
-    /// 新增或更新（同一 `hub_id` 原位替换并清除重复项），推进名称修订号屏蔽在途旧改名任务。
-    pub(crate) fn save(&self, hub: &HubConfig) -> Result<(), ConnectorError> {
+    /// 新增或更新（同一 `hub_id` 保留已配置中继/网络模式并去重合并局域网地址，推进名称修订号屏蔽在途旧改名任务）。
+    pub(crate) fn save(&self, hub: &HubConfig) -> Result<HubConfig, ConnectorError> {
         self.update(|state, hubs| {
             state.name_revs.insert(hub.hub_id.clone(), next_name_rev());
-            upsert_hub(hubs, hub.clone());
+            upsert_hub(hubs, hub.clone())
         })
     }
 
@@ -222,7 +227,11 @@ impl FileHubStore {
         if state.name_revs.get(hub_id).is_some_and(|&prev| rev < prev) {
             return Ok(false);
         }
-        let mut hubs = self.read_locked(&mut state.cache)?;
+        #[cfg(not(unix))]
+        {
+            state.cache = None;
+        }
+        let mut hubs = self.read_locked(&mut state.cache, true)?;
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
             state.name_revs.insert(hub_id.to_owned(), rev);
             return Ok(false);
@@ -248,7 +257,11 @@ impl FileHubStore {
             .lock()
             .map_err(|_| ConnectorError::Store("Hub 列表锁异常".into()))?;
         let _flock = lock_store_exclusive(&self.path)?;
-        let mut hubs = self.read_locked(&mut state.cache)?;
+        #[cfg(not(unix))]
+        {
+            state.cache = None;
+        }
+        let mut hubs = self.read_locked(&mut state.cache, true)?;
         let Some(target) = hubs.iter_mut().find(|item| item.hub_id == hub_id) else {
             return Ok(None);
         };
@@ -277,77 +290,130 @@ impl FileHubStore {
     fn read_locked(
         &self,
         cache: &mut Option<CachedHubs>,
+        flock_held: bool,
     ) -> Result<Vec<HubConfig>, ConnectorError> {
-        let stamp = self.file_stamp()?;
-        if let Some(hit) = cache.as_ref()
-            && hit.stamp == stamp
-        {
-            return Ok(hit.hubs.clone());
-        }
-        let Some(expected) = stamp else {
-            *cache = Some(CachedHubs {
-                stamp: None,
-                hubs: Vec::new(),
-            });
-            return Ok(Vec::new());
-        };
-        let file = match open_read_no_follow(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        for attempt in 0..2 {
+            let stamp = self.file_stamp()?;
+            if let Some(hit) = cache.as_ref()
+                && hit.stamp == stamp
+            {
+                return Ok(hit.hubs.clone());
+            }
+            let Some(expected) = stamp else {
                 *cache = Some(CachedHubs {
                     stamp: None,
                     hubs: Vec::new(),
                 });
                 return Ok(Vec::new());
+            };
+            let file = match open_read_no_follow(&self.path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    *cache = Some(CachedHubs {
+                        stamp: None,
+                        hubs: Vec::new(),
+                    });
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(store_err(err)),
+            };
+            let opened_meta = file.metadata().map_err(store_err)?;
+            ensure_regular_single_link(&opened_meta)?;
+            if opened_meta.len() > MAX_STORE_BYTES {
+                return Err(store_err("Hub 列表文件超出大小上限"));
             }
-            Err(err) => return Err(store_err(err)),
-        };
-        let opened_meta = file.metadata().map_err(store_err)?;
-        ensure_regular_single_link(&opened_meta)?;
-        if opened_meta.len() > MAX_STORE_BYTES {
-            return Err(store_err("Hub 列表文件超出大小上限"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if opened_meta.dev() != expected.dev || opened_meta.ino() != expected.ino {
-                return Err(store_err("Hub 列表文件在读取期间被替换"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if opened_meta.dev() != expected.dev || opened_meta.ino() != expected.ino {
+                    if attempt == 0 {
+                        *cache = None;
+                        continue;
+                    }
+                    return Err(store_err("Hub 列表文件在读取期间被替换"));
+                }
+                // 使用 0o7777 掩码自愈剥离 setuid/setgid/sticky 等特殊权限位。
+                if (opened_meta.mode() & 0o7777) != 0o600 {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(store_err)?;
+                }
             }
-            // 使用 0o7777 掩码自愈剥离 setuid/setgid/sticky 等特殊权限位。
-            if (opened_meta.mode() & 0o7777) != 0o600 {
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(store_err)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_STORE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(store_err)?;
+            if bytes.len() as u64 > MAX_STORE_BYTES {
+                return Err(store_err("Hub 列表文件超出大小上限"));
             }
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_STORE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(store_err)?;
-        if bytes.len() as u64 > MAX_STORE_BYTES {
-            return Err(store_err("Hub 列表文件超出大小上限"));
-        }
-        let parsed: Vec<HubConfig> = match serde_json::from_slice(&bytes) {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!("Hub 列表文件已损坏，已隔离备份并恢复为空列表: {err}");
-                quarantine_corrupt_file(&self.path);
+            let parsed: Vec<HubConfig> = match serde_json::from_slice(&bytes) {
+                Ok(list) => list,
+                Err(err) => {
+                    // 仅在持有跨实例独占锁且复核仍为原 (dev, ino) 时才允许隔离，防误删并发写入的新文件。
+                    let _guard = if flock_held {
+                        None
+                    } else {
+                        Some(lock_store_exclusive(&self.path)?)
+                    };
+                    let still_same =
+                        std::fs::symlink_metadata(&self.path)
+                            .ok()
+                            .is_some_and(|cur| {
+                                if ensure_regular_single_link(&cur).is_err() {
+                                    return false;
+                                }
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::MetadataExt as _;
+                                    cur.dev() == opened_meta.dev()
+                                        && cur.ino() == opened_meta.ino()
+                                        && cur.len() == opened_meta.len()
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    cur.len() == opened_meta.len()
+                                        && cur.modified().ok() == opened_meta.modified().ok()
+                                }
+                            });
+                    if !still_same {
+                        *cache = None;
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(store_err("Hub 列表文件在读取期间被替换"));
+                    }
+                    tracing::warn!("Hub 列表文件已损坏，已隔离备份并恢复为空列表: {err}");
+                    quarantine_corrupt_file(&self.path, &opened_meta);
+                    *cache = Some(CachedHubs {
+                        stamp: None,
+                        hubs: Vec::new(),
+                    });
+                    return Ok(Vec::new());
+                }
+            };
+            let hubs = dedup_hubs(parsed);
+            // 仅当落盘后 metadata 指纹仍与 opened_meta 一致时才写入缓存，彻底消除并发替换导致缓存投毒。
+            let opened_stamp = stamp_from_metadata(&opened_meta);
+            let final_matches =
+                std::fs::symlink_metadata(&self.path)
+                    .ok()
+                    .is_some_and(|final_meta| {
+                        ensure_regular_single_link(&final_meta).is_ok()
+                            && stamp_from_metadata(&final_meta) == opened_stamp
+                    });
+            if final_matches {
                 *cache = Some(CachedHubs {
-                    stamp: None,
-                    hubs: Vec::new(),
+                    stamp: Some(opened_stamp),
+                    hubs: hubs.clone(),
                 });
-                return Ok(Vec::new());
+                return Ok(hubs);
             }
-        };
-        let hubs = dedup_hubs(parsed);
-        let final_stamp = std::fs::symlink_metadata(&self.path)
-            .ok()
-            .map(|meta| stamp_from_metadata(&meta))
-            .or(Some(expected));
-        *cache = Some(CachedHubs {
-            stamp: final_stamp,
-            hubs: hubs.clone(),
-        });
-        Ok(hubs)
+            *cache = None;
+            if attempt == 0 {
+                continue;
+            }
+            return Ok(hubs);
+        }
+        Err(store_err("Hub 列表文件在读取期间被替换"))
     }
 }
 
@@ -372,10 +438,26 @@ fn dedup_hubs(hubs: Vec<HubConfig>) -> Vec<HubConfig> {
         .collect()
 }
 
-fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
+fn merge_lan_urls(primary: Vec<String>, existing: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(primary.len() + existing.len());
+    let mut merged = Vec::with_capacity(primary.len() + existing.len());
+    for url in primary.into_iter().chain(existing.iter().cloned()) {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            merged.push(trimmed.to_owned());
+        }
+    }
+    merged
+}
+
+fn upsert_hub(hubs: &mut Vec<HubConfig>, mut hub: HubConfig) -> HubConfig {
     let id = hub.hub_id.clone();
     if let Some(pos) = hubs.iter().position(|item| item.hub_id == id) {
-        hubs[pos] = hub;
+        let prev = &hubs[pos];
+        hub.lan_urls = merge_lan_urls(hub.lan_urls, &prev.lan_urls);
+        hub.relay_url = hub.relay_url.or_else(|| prev.relay_url.clone());
+        hub.network_mode = prev.network_mode;
+        hubs[pos] = hub.clone();
         let mut idx = 0;
         hubs.retain(|item| {
             let keep = idx == pos || item.hub_id != id;
@@ -383,8 +465,10 @@ fn upsert_hub(hubs: &mut Vec<HubConfig>, hub: HubConfig) {
             keep
         });
     } else {
-        hubs.push(hub);
+        hub.lan_urls = merge_lan_urls(hub.lan_urls, &[]);
+        hubs.push(hub.clone());
     }
+    hub
 }
 
 #[cfg(test)]

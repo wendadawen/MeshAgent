@@ -179,7 +179,7 @@ fn sess(
         "id": id, "title": title, "provider": "codex", "model": "gpt-5.4",
         "permission": "auto", "status": st, "parent_id": pid,
         "archived": false, "unread": false,
-        "context_limit": 0, "created_at": 0, "updated_at": ts,
+        "context_used": null, "context_limit": 0, "created_at": 0, "updated_at": ts,
     }))?)
 }
 

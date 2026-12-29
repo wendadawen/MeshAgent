@@ -240,3 +240,133 @@ fn v50_399_577_578_and_s107_s3_s5_s6_fs_security_and_cross_instance_lock()
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn re_saving_same_hub_preserves_relay_mode_and_merges_lan_urls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("mesh-store-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = FileHubStore::in_app_dir(&dir);
+
+    let initial = HubConfig {
+        hub_id: "h-merge".into(),
+        name: "旧名称".into(),
+        lan_urls: vec![
+            "ws://192.168.1.10:39771/ws".into(),
+            "ws://127.0.0.1:39771/ws".into(),
+        ],
+        relay_url: Some("wss://user-relay.example.com".into()),
+        hub_pub_key: Some("pk-old".into()),
+        token: Some("tok-old".into()),
+        network_mode: crate::traits::NetworkMode::RelayOnly,
+    };
+    store.save(&initial)?;
+
+    let repaired = HubConfig {
+        hub_id: "h-merge".into(),
+        name: "新名称".into(),
+        lan_urls: vec![
+            "ws://127.0.0.1:39771/ws".into(),
+            "ws://10.0.0.5:39771/ws".into(),
+        ],
+        relay_url: None,
+        hub_pub_key: Some("pk-new".into()),
+        token: Some("tok-new".into()),
+        network_mode: crate::traits::NetworkMode::Auto,
+    };
+    let merged = store.save(&repaired)?;
+    assert_eq!(merged.name, "新名称");
+    assert_eq!(merged.hub_pub_key.as_deref(), Some("pk-new"));
+    assert_eq!(merged.token.as_deref(), Some("tok-new"));
+    assert_eq!(
+        merged.relay_url.as_deref(),
+        Some("wss://user-relay.example.com")
+    );
+    assert_eq!(merged.network_mode, crate::traits::NetworkMode::RelayOnly);
+    assert_eq!(
+        merged.lan_urls,
+        vec![
+            "ws://127.0.0.1:39771/ws",
+            "ws://10.0.0.5:39771/ws",
+            "ws://192.168.1.10:39771/ws",
+        ]
+    );
+    assert_eq!(store.list()?, vec![merged]);
+
+    // 携带新配对码显式 relay_url 重配时，必须更新为新中继而非被旧值覆盖。
+    let with_new_relay = HubConfig {
+        hub_id: "h-merge".into(),
+        name: "换中继".into(),
+        lan_urls: vec!["ws://10.0.0.5:39771/ws".into()],
+        relay_url: Some("wss://new-relay.example.com".into()),
+        hub_pub_key: Some("pk-new2".into()),
+        token: Some("tok-new2".into()),
+        network_mode: crate::traits::NetworkMode::Auto,
+    };
+    let updated = store.save(&with_new_relay)?;
+    assert_eq!(
+        updated.relay_url.as_deref(),
+        Some("wss://new-relay.example.com")
+    );
+    assert_eq!(updated.network_mode, crate::traits::NetworkMode::RelayOnly);
+    assert_eq!(store.list()?, vec![updated]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantine_skips_replaced_file_and_open_rejects_fifo_without_blocking()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-store-hardening-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("hubs-v4.json");
+    let stale_other = dir.join("old-other.json");
+    std::fs::write(&stale_other, br#"{"bad":true}"#)?;
+    let stale_meta = std::fs::symlink_metadata(&stale_other)?;
+    std::fs::write(&path, serde_json::to_vec(&vec![hub("keep", "tok")])?)?;
+    // dev/ino 不匹配时 quarantine_corrupt_file 必须放弃隔离且不碰新文件。
+    quarantine_corrupt_file(&path, &stale_meta);
+    assert!(path.exists());
+    let store = FileHubStore::in_app_dir(&dir);
+    assert_eq!(store.list()?.len(), 1);
+    assert_ne!(
+        std::fs::symlink_metadata(&path)?.ino(),
+        stale_meta.ino(),
+        "新文件 inode 必须保持完好"
+    );
+
+    // 坏文件在持有锁且匹配原 inode 时正常隔离并产生 0o600 备份。
+    let bad_path = dir.join("corrupt.json");
+    std::fs::write(&bad_path, br#"{"broken":true}"#)?;
+    let bad_meta = std::fs::symlink_metadata(&bad_path)?;
+    quarantine_corrupt_file(&bad_path, &bad_meta);
+    assert!(!bad_path.exists());
+    let backup = std::fs::read_dir(&dir)?
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+        .ok_or("缺少隔离备份")?;
+    assert_eq!(backup.metadata()?.mode() & 0o7777, 0o600);
+
+    // 验证 O_NONBLOCK 读 FIFO 不会挂死且立即被普通文件校验拒绝。
+    let fifo_dir = dir.join("fifo");
+    std::fs::create_dir_all(&fifo_dir)?;
+    let fifo_path = fifo_dir.join("hubs-v4.json");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()?;
+    assert!(status.success());
+    let fifo_store = FileHubStore::in_app_dir(&fifo_dir);
+    assert!(fifo_store.list().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

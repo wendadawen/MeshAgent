@@ -51,8 +51,8 @@ impl BridgeInput {
     pub fn new(rx: StampedReceiver) -> Self {
         Self { rx, staged: None }
     }
-    pub fn clear_overflowed_hubs(&mut self) {
-        self.rx.clear_overflowed_hubs();
+    pub fn clear_overflowed_hubs(&mut self) -> std::collections::HashSet<String> {
+        self.rx.clear_overflowed_hubs()
     }
     pub async fn recv(&mut self) -> Result<StampedHubEvent, RecvError> {
         if let Some(next) = self.staged.take() {

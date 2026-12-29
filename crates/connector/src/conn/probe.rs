@@ -241,6 +241,12 @@ fn sync_drained_settings_name(ctx: &DrainContext, raw_name: &str, base_name_rev:
     if names.get(&ctx.hub_id).map(|(rev, _)| *rev) != *base_name_rev {
         return;
     }
+    if names
+        .get(&ctx.hub_id)
+        .is_some_and(|(_, cur)| cur == trimmed)
+    {
+        return;
+    }
     let rev = crate::store::next_name_rev();
     names.insert(ctx.hub_id.clone(), (rev, trimmed.to_owned()));
     *base_name_rev = Some(rev);
@@ -256,3 +262,7 @@ fn sync_drained_settings_name(ctx: &DrainContext, raw_name: &str, base_name_rev:
 #[cfg(test)]
 #[path = "probe_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "probe_cutover_tests.rs"]
+mod cutover_tests;

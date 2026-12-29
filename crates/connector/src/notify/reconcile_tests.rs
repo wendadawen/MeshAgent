@@ -212,7 +212,7 @@ fn deferred_question_suppresses_done_and_ring_protects_decision_slots() {
     assert_eq!(q_notes.len(), 1);
     assert_eq!(q_notes[0].body, "等待回答");
     let q_target = q_notes[0].target.clone().expect("提问定位目标");
-    let (q_id, _) = engine.register_sent_target(q_target.clone());
+    let (q_id, _) = engine.register_sent_target(q_target.clone()).expect("q_id");
 
     let (done_while_pending, _) =
         engine.process_envelope("h1", &env(2, Some("s1"), finish("t1", true, false, None)));
@@ -227,9 +227,11 @@ fn deferred_question_suppresses_done_and_ring_protects_decision_slots() {
     let failed_target =
         NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Failed, Some("t2"), None)
             .expect("failed");
-    let (done_id, _) = engine.register_sent_target(done_target);
+    let (done_id, _) = engine.register_sent_target(done_target).expect("done_id");
     assert_ne!(done_id, q_id, "Done 不得复用覆写未决 Question 槽位");
-    let (failed_id, _) = engine.register_sent_target(failed_target);
+    let (failed_id, _) = engine
+        .register_sent_target(failed_target)
+        .expect("failed_id");
     assert_eq!(failed_id, done_id, "信息类通知应复用同会话信息槽位");
     assert_ne!(failed_id, q_id, "Failed 不得复用覆写未决 Question 槽位");
     assert_eq!(
@@ -276,7 +278,7 @@ async fn stream_lagged_reconcile_marks_vanished_requests_resolved_and_dismisses(
             let id = payload
                 .target
                 .clone()
-                .map(|target| engine_for_deliver.register_sent_target(target).0);
+                .and_then(|target| engine_for_deliver.register_sent_target(target).map(|r| r.0));
             let _ = seen_tx.send((payload, id));
             std::future::ready(())
         },
@@ -403,6 +405,7 @@ fn reconcile_pending_guards_resolved_deferred_and_protects_post_snapshot_live_re
     );
     let ap_id = engine
         .register_sent_target(ap_notes[0].target.clone().expect("ap target"))
+        .expect("ap_id")
         .0;
     let (q_notes, _) = engine.process_envelope(
         "h1",
@@ -410,6 +413,7 @@ fn reconcile_pending_guards_resolved_deferred_and_protects_post_snapshot_live_re
     );
     let q_id = engine
         .register_sent_target(q_notes[0].target.clone().expect("q target"))
+        .expect("q_id")
         .0;
 
     // 迟到的 ListPending 快照仍含已解决的 q-resolved，且不含快照后新到的 a-fresh / q-fresh。
@@ -505,16 +509,18 @@ fn preserves_pending_across_interrupted_catchup_lag_and_watermark_guards_dismiss
     );
 
     // 历史低序号或 seq=0 的撤回事件绝不能误撤新展示的通知。
-    let (fresh_id, _) = n.register_sent_target(
-        NotifyTarget::new(
-            "h1",
-            Some("s3"),
-            NotifyTargetKind::Approval,
-            None,
-            Some("a-new"),
+    let (fresh_id, _) = n
+        .register_sent_target(
+            NotifyTarget::new(
+                "h1",
+                Some("s3"),
+                NotifyTargetKind::Approval,
+                None,
+                Some("a-new"),
+            )
+            .expect("target"),
         )
-        .expect("target"),
-    );
+        .expect("fresh_id");
     let stale_turn = env(41, Some("s3"), finish("t-old", false, false, None));
     assert!(n.process_envelope("h1", &stale_turn).1.is_empty());
     let zero_seq = env(
@@ -526,7 +532,7 @@ fn preserves_pending_across_interrupted_catchup_lag_and_watermark_guards_dismiss
         },
     );
     assert!(n.process_envelope("h1", &zero_seq).1.is_empty());
-    assert_eq!(n.dismiss_session("h1", "s3"), vec![fresh_id]);
+    assert_eq!(n.dismiss_session("h1", "s3").0, vec![fresh_id]);
 
     // 首次连接有历史 latest_seq 但无回放，直接收到 seq > target_seq 时实时事件正常触发。
     n.on_connected("h2", 50);

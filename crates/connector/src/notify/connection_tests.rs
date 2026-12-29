@@ -192,19 +192,23 @@ fn cross_device_read_dismisses_info_and_desktop_presence_suppresses_done() {
     assert!(send(&n, "h1", 1, Some("s1"), suppressed).is_empty());
 
     // 登记一条普通完成通知和一条审批通知；跨端已读仅撤回完成提醒，保留未决审批。
-    let (done_id, _) = n.register_sent_target(
-        NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t1"), None).unwrap(),
-    );
-    let (ap_id, _) = n.register_sent_target(
-        NotifyTarget::new(
-            "h1",
-            Some("s2"),
-            NotifyTargetKind::Approval,
-            None,
-            Some("a1"),
+    let (done_id, _) = n
+        .register_sent_target(
+            NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t1"), None).unwrap(),
         )
-        .unwrap(),
-    );
+        .unwrap();
+    let (ap_id, _) = n
+        .register_sent_target(
+            NotifyTarget::new(
+                "h1",
+                Some("s2"),
+                NotifyTargetKind::Approval,
+                None,
+                Some("a1"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
     let read_ev = |seq, sid, title| {
         let mut s = session(sid, title, None);
         s.unread = false;
@@ -226,16 +230,18 @@ fn cross_device_read_dismisses_info_and_desktop_presence_suppresses_done() {
             .is_empty()
     );
     // 历史低序号已读帧（seq <= last_seen_seq）不得误撤新展示的完成通知。
-    let (new_done_id, _) = n.register_sent_target(
-        NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t2"), None).unwrap(),
-    );
+    let (new_done_id, _) = n
+        .register_sent_target(
+            NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t2"), None).unwrap(),
+        )
+        .unwrap();
     assert!(
         n.process_envelope("h1", &read_ev(2, "s1", "主会话"))
             .1
             .is_empty()
     );
-    assert_eq!(n.dismiss_session("h1", "s1"), vec![new_done_id]);
-    assert_eq!(n.dismiss_session("h1", "s2"), vec![ap_id]);
+    assert_eq!(n.dismiss_session("h1", "s1").0, vec![new_done_id]);
+    assert_eq!(n.dismiss_session("h1", "s2").0, vec![ap_id]);
 }
 
 #[tokio::test]
@@ -263,7 +269,13 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
         1
     );
     // h1 经历清库重连后序号回退至 3，h2 已不在快照中。
-    reconcile_connection_states(&mut connected_hubs, &engine, &[("h1".into(), connected(3))]);
+    let overflowed = HashSet::from(["h1".to_owned(), "h2".to_owned()]);
+    reconcile_connection_states(
+        &mut connected_hubs,
+        &engine,
+        &[("h1".into(), connected(3))],
+        &overflowed,
+    );
     assert!(connected_hubs.contains("h1"));
     assert!(!connected_hubs.contains("h2"));
     assert_eq!(
@@ -301,6 +313,7 @@ async fn lagged_consumer_reconciles_db_reset_and_disconnected_hubs() {
     // 模拟清库重连（latest_seq 回退至 2）被 Lagged 跳过，且旧广播尾部夹带一条过期 Connected(100) 状态帧。
     let _ = pool.insert_test_slot("h-reset", connected(2));
     pool.broadcast_test_lag("h-reset");
+    pool.broadcast_test_lag("h-sync");
     pool.send_test_state("h-reset", connected(100));
     // 等待 Lagged 触发重订 + 对账 + 补齐汇总投递，证明订阅边界与对账已完成。
     let lag_summary = recv_note(&mut seen_rx, "等待 Lagged 汇总通知超时").await;

@@ -68,15 +68,18 @@ impl SubscriberInner {
         queue.push_back(item);
     }
 
-    fn clear_overflowed_hubs(&mut self) {
-        for hub_id in self.overflowed_hubs.drain() {
-            self.queues.remove(&hub_id);
-            self.round_robin.retain(|h| h != &hub_id);
+    fn clear_overflowed_hubs(&mut self) -> HashSet<String> {
+        let cleared = std::mem::take(&mut self.overflowed_hubs);
+        self.lagged_count = 0;
+        for hub_id in &cleared {
+            self.queues.remove(hub_id);
+            self.round_robin.retain(|h| h != hub_id);
             if self.current_hub.as_deref() == Some(hub_id.as_str()) {
                 self.current_hub = None;
                 self.current_budget = 0;
             }
         }
+        cleared
     }
 
     fn pop_next(&mut self) -> Option<Result<StampedHubEvent, broadcast::error::RecvError>> {
@@ -149,8 +152,8 @@ impl StampedReceiver {
         }
     }
 
-    pub(crate) fn clear_overflowed_hubs(&mut self) {
-        lock_unpoisoned(&self.state.inner).clear_overflowed_hubs();
+    pub(crate) fn clear_overflowed_hubs(&mut self) -> HashSet<String> {
+        lock_unpoisoned(&self.state.inner).clear_overflowed_hubs()
     }
 
     pub(crate) fn try_recv(&mut self) -> Result<StampedHubEvent, broadcast::error::TryRecvError> {

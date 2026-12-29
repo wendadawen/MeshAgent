@@ -9,6 +9,7 @@ pub(crate) mod pair;
 mod probe;
 mod routes;
 mod session;
+pub(crate) use session::verify_protocol_version;
 mod steady;
 mod switchback;
 #[cfg(test)]
@@ -352,12 +353,18 @@ impl ConnMachine {
         if gens.get(self.hub_id()).copied() != Some(self.args.conn_gen) {
             return;
         }
-        let rev = crate::store::next_name_rev();
         let mut map = self
             .args
             .hub_names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(self.hub_id())
+            .is_some_and(|(_, cur)| cur == trimmed)
+        {
+            return;
+        }
+        let rev = crate::store::next_name_rev();
         map.insert(self.hub_id().to_owned(), (rev, trimmed.to_owned()));
     }
 
@@ -382,6 +389,13 @@ impl ConnMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if map.get(self.hub_id()).map(|(rev, _)| *rev) != expected_rev {
             return false;
+        }
+        // 名称未变化时保持原修订号，避免切链新 Welcome 误推进 rev 后吞掉旧连接更晚抵达的改名响应。
+        if map
+            .get(self.hub_id())
+            .is_some_and(|(_, cur)| cur == trimmed)
+        {
+            return true;
         }
         let rev = crate::store::next_name_rev();
         map.insert(self.hub_id().to_owned(), (rev, trimmed.to_owned()));

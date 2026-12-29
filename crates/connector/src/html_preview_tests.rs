@@ -155,6 +155,8 @@ fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch(
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("closest(\"a,area\")"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("xlink:href"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("charAt(0)===\"#\""));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("if(isSameOriginAnchor(rawAttr))return;"));
+    assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("if(isSameOriginAnchor(raw))"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("if(!d)return;"));
     assert!(
         HTML_PREVIEW_BRIDGE_SCRIPT
@@ -168,8 +170,94 @@ fn bridge_script_and_csp_block_http_ssrf_shadow_dom_escape_and_dead_hash_branch(
     ));
     assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("replaceState"));
     assert!(!HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-theme"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("HAS_HIDDEN.test(rawAttr)"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("!HAS_HIDDEN.test(rawAttr)&&EXT.test(raw)"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-shortcut"));
+    assert!(
+        HTML_PREVIEW_BRIDGE_SCRIPT.contains("function forwardShortcut(e){if(!e.isTrusted)return;")
+    );
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("syncContrast"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("data-mesh-keep-light"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("syncMedia"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-init-port"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("if(port)return;handleHostMsg(d);"));
+    assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("m.type!==\"mesh-preview-local-link\""));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-theme"));
     assert!(HTML_PREVIEW_BRIDGE_SCRIPT.contains("mesh-preview-restore-scroll"));
+}
+
+#[test]
+fn bridge_script_ignores_window_messages_after_message_port_init() {
+    let script_start = HTML_PREVIEW_BRIDGE_SCRIPT
+        .find("<script data-mesh-preview-bridge>")
+        .expect("script start")
+        + "<script data-mesh-preview-bridge>".len();
+    let script_end = HTML_PREVIEW_BRIDGE_SCRIPT
+        .rfind("</script>")
+        .expect("script end");
+    let bridge_js = &HTML_PREVIEW_BRIDGE_SCRIPT[script_start..script_end];
+
+    let harness = r#"
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const code = process.env.BRIDGE_JS;
+const listeners = {};
+const attrs = new Map();
+const docEl = {
+  style: {},
+  scrollHeight: 200,
+  setAttribute(k, v) { attrs.set(k, v); },
+  getAttribute(k) { return attrs.get(k); },
+  hasAttribute(k) { return attrs.has(k); },
+  removeAttribute(k) { attrs.delete(k); },
+};
+const parent = { postMessage() {} };
+const win = {
+  parent,
+  scrollX: 0,
+  scrollY: 0,
+  addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+  requestAnimationFrame(fn) { fn(); return 1; },
+  scrollTo() {},
+};
+const ctx = vm.createContext({
+  window: win,
+  document: { readyState: "complete", styleSheets: [], documentElement: docEl, body: null, baseURI: "meshpreview://localhost/1" },
+  location: { href: "meshpreview://localhost/1" },
+  getComputedStyle() { return { backgroundColor: "", color: "" }; },
+  URL,
+});
+vm.runInContext(code, ctx);
+const dispatch = (e) => { for (const fn of listeners.message || []) fn(e); };
+const port = { onmessage: null, postMessage() {} };
+
+// 握手前允许 window message 初始化主题。
+dispatch({ source: parent, data: { type: "mesh-preview-theme", theme: "light" } });
+assert.equal(attrs.get("data-theme"), "light");
+
+// 建立 MessagePort 后，普通 window message 必须被静默忽略，仅 port.onmessage 生效。
+dispatch({ source: parent, data: { type: "mesh-preview-init-port", theme: "dark" }, ports: [port] });
+assert.equal(attrs.get("data-theme"), "dark");
+assert.equal(typeof port.onmessage, "function");
+
+dispatch({ source: parent, data: { type: "mesh-preview-theme", theme: "light" } });
+assert.equal(attrs.get("data-theme"), "dark", "握手后 window message 不得生效");
+
+port.onmessage({ data: { type: "mesh-preview-theme", theme: "light" } });
+assert.equal(attrs.get("data-theme"), "light", "port 消息应正常生效");
+"#;
+
+    let output = std::process::Command::new("node")
+        .args(["-e", harness])
+        .env("BRIDGE_JS", bridge_js)
+        .output()
+        .expect("运行 node 验证桥接脚本");
+    assert!(
+        output.status.success(),
+        "node 验证失败: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -209,11 +297,25 @@ fn build_http_preview_response_enforces_methods_headers_and_url_extraction() {
         assert_eq!(resp.csp, Some(HTML_PREVIEW_CSP));
     }
 
-    let win_url = format!("http://meshpreview.localhost/{}", handle.id);
+    // Android Tauri 默认协议形式仍应被接受。
+    let android_url = format!("http://meshpreview.localhost/{}", handle.id);
     assert_eq!(
-        build_http_preview_response(&store, "GET", &win_url).status,
+        build_http_preview_response(&store, "GET", &android_url).status,
         200
     );
+    // 桌面 Electron 全平台（含 Windows）与 iOS Tauri 使用 meshpreview://localhost/<id>；仅 Android 用 http://meshpreview.localhost/<id>。
+    assert_eq!(
+        preview_url_for_platform(&handle.id, false),
+        format!("meshpreview://localhost/{}", handle.id)
+    );
+    assert_eq!(
+        preview_url_for_platform(&handle.id, true),
+        format!("http://meshpreview.localhost/{}", handle.id)
+    );
+    #[cfg(target_os = "android")]
+    assert_eq!(handle.url, android_url);
+    #[cfg(not(target_os = "android"))]
+    assert_eq!(handle.url, format!("meshpreview://localhost/{}", handle.id));
 
     let full_url = format!("{}?v=1#section-1", handle.url);
     let ok = build_http_preview_response(&store, "GET", &full_url);
@@ -285,4 +387,14 @@ fn evicts_true_lru_respects_total_bytes_cap_and_rejects_invalid_or_oversize() {
     let dt_pos = injected_bogus.find("<!DOCTYPE html>").expect("doctype");
     let bridge_pos = injected_bogus.find(BRIDGE_MARKER).expect("bridge");
     assert!(bridge_pos > dt_pos, "桥接脚本不得插在 <!DOCTYPE html> 之前");
+
+    // clear() 彻底清空条目并归零字节配额。
+    let h1 = store.register("<p>1</p>".into()).expect("h1");
+    let h2 = store.register("<p>2</p>".into()).expect("h2");
+    store.clear();
+    assert!(store.get(&h1.id).is_none());
+    assert!(store.get(&h2.id).is_none());
+    assert_eq!(store.inner.lock().unwrap().total_bytes, 0);
+    let h3 = store.register("<p>3</p>".into()).expect("h3");
+    assert!(store.get(&h3.id).is_some());
 }

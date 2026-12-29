@@ -1,6 +1,6 @@
 //! 多 Hub 连接池。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -23,6 +23,7 @@ mod local_pair;
 pub(crate) use self::event_bus::{
     EVENTS_BROADCAST_CAP, EventBus, StampedHubEvent, StampedReceiver,
 };
+pub(crate) use self::local_pair::LocalPairGuard;
 
 #[cfg(test)]
 type TestStateTx = Arc<watch::Sender<(ConnectionState, u64)>>;
@@ -51,6 +52,8 @@ pub struct HubPool {
     /// 跨 `network_mode` 热切换保持严格单调递增的底层连接代际计数器。
     next_live_conn_gen: Arc<AtomicU64>,
     slot_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    /// 同 Hub 正在进行中的本机一键配对集合（防重入并发签发重复 Link）。
+    local_pairing: Arc<StdMutex<HashSet<String>>>,
     #[cfg(test)]
     test_state_txs: StdMutex<HashMap<String, TestStateTx>>,
     timing: ConnTiming,
@@ -77,6 +80,7 @@ impl HubPool {
             next_gen: AtomicU64::new(1),
             next_live_conn_gen: Arc::new(AtomicU64::new(1)),
             slot_locks: StdMutex::new(HashMap::new()),
+            local_pairing: Arc::new(StdMutex::new(HashSet::new())),
             #[cfg(test)]
             test_state_txs: StdMutex::new(HashMap::new()),
             timing,
@@ -165,6 +169,14 @@ impl HubPool {
             })
         };
         mutex.lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_hub_locked_for_test(&self, hub_id: &str) -> bool {
+        lock(&self.slot_locks)
+            .get(hub_id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|m| m.try_lock_owned().is_err())
     }
 
     /// 注册并启动对某个 Hub 的持久连接（含自动心跳与秒级重连）。

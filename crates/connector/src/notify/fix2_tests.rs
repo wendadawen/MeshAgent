@@ -123,7 +123,7 @@ fn v50_148_invalidated_summary_keys_never_fall_through_to_zombie_slot() {
     let _scope = n
         .scope_summary_keys("h1", target.kind, keys)
         .expect("scope");
-    // 并发全部解决后再登记：必须返回哨兵 0 且不占用 sent_targets 槽位。
+    // 并发全部解决后再登记：必须返回 None 且不占用 sent_targets 槽位，杜绝 id=0 僵尸通知。
     for (seq, sid, id) in [(6, "s1", "a1"), (7, "s2", "a2")] {
         let _ = send(
             &n,
@@ -136,17 +136,19 @@ fn v50_148_invalidated_summary_keys_never_fall_through_to_zombie_slot() {
             },
         );
     }
-    let (id, _) = n.register_sent_target(target);
-    assert_eq!(id, 0);
-    assert!(n.dismiss_session("h1", "s1").is_empty());
+    assert!(n.register_sent_target(target).is_none());
+    assert!(n.dismiss_session("h1", "s1").0.is_empty());
 }
 
 #[test]
 fn v50_326_completed_seq_does_not_block_old_informational_card_dismissal() {
     let n = NotifyEngine::new();
-    let (info_id, _) = n.register_sent_target(
-        NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t1"), None).expect("t"),
-    );
+    let (info_id, _) = n
+        .register_sent_target(
+            NotifyTarget::new("h1", Some("s1"), NotifyTargetKind::Done, Some("t1"), None)
+                .expect("t"),
+        )
+        .expect("id");
     let _ = n.reconcile_pending_notice("h1", Some(20), Some(30), &[], &[]);
     let mut archived = session("s1", "旧", None);
     archived.archived = true;
@@ -206,9 +208,11 @@ fn v50_840_summary_merge_keeps_approval_kind_total_count_and_refreshes_on_resolv
         .expect("scope");
     assert_eq!(total, 7);
     assert_eq!(kind, NotifyTargetKind::Approval);
-    let (reused, _) = n.register_sent_target(
-        NotifyTarget::hub_summary("h1", NotifyTargetKind::Question).expect("t"),
-    );
+    let (reused, _) = n
+        .register_sent_target(
+            NotifyTarget::hub_summary("h1", NotifyTargetKind::Question).expect("t"),
+        )
+        .expect("reused");
     assert_eq!(reused, sid);
     // 解决 1 条审批后应返回刷新后的 6 条汇总。
     let (refreshed, dismissed) = n.process_envelope(
@@ -306,27 +310,31 @@ fn v50_841_and_s107_n5_eviction_protects_summary_and_quiet_hub() {
             keys,
         )
         .expect("sum");
-    let (quiet_id, _) = n.register_sent_target(
-        NotifyTarget::new(
-            "hub-quiet",
-            Some("sq"),
-            NotifyTargetKind::Approval,
-            None,
-            Some("aq"),
-        )
-        .expect("t"),
-    );
-    for i in 0..4 {
-        let (_, ev) = n.register_sent_target(
+    let (quiet_id, _) = n
+        .register_sent_target(
             NotifyTarget::new(
-                "hub-noisy",
-                Some(&format!("sn{i}")),
+                "hub-quiet",
+                Some("sq"),
                 NotifyTargetKind::Approval,
                 None,
-                Some(&format!("an{i}")),
+                Some("aq"),
             )
             .expect("t"),
-        );
+        )
+        .expect("quiet");
+    for i in 0..4 {
+        let (_, ev) = n
+            .register_sent_target(
+                NotifyTarget::new(
+                    "hub-noisy",
+                    Some(&format!("sn{i}")),
+                    NotifyTargetKind::Approval,
+                    None,
+                    Some(&format!("an{i}")),
+                )
+                .expect("t"),
+            )
+            .expect("noisy");
         assert!(!ev.contains(&sum_id));
         assert!(!ev.contains(&quiet_id));
     }
@@ -377,16 +385,18 @@ fn v50_842_v50_844_v50_845_and_s107_n1_n2_n3_n7() {
     assert!(send(&n, "h1", 2, Some("s1"), approval("   ", "s1", "Bash", None)).is_empty());
 
     // V50-842 / N6: 缺失 session_id 的 ApprovalResolved 不得跨会话误撤或屏蔽
-    let (id_a, _) = n.register_sent_target(
-        NotifyTarget::new(
-            "h2",
-            Some("s1"),
-            NotifyTargetKind::Approval,
-            None,
-            Some("1"),
+    let (id_a, _) = n
+        .register_sent_target(
+            NotifyTarget::new(
+                "h2",
+                Some("s1"),
+                NotifyTargetKind::Approval,
+                None,
+                Some("1"),
+            )
+            .expect("t"),
         )
-        .expect("t"),
-    );
+        .expect("id_a");
     let _ = send(
         &n,
         "h2",
@@ -398,7 +408,7 @@ fn v50_842_v50_844_v50_845_and_s107_n1_n2_n3_n7() {
         },
     );
     assert_eq!(
-        n.dismiss_session("h2", "s1"),
+        n.dismiss_session("h2", "s1").0,
         vec![id_a],
         "不得跨会话误撤 s1"
     );
@@ -415,6 +425,7 @@ fn v50_842_v50_844_v50_845_and_s107_n1_n2_n3_n7() {
     );
     let q_id = n
         .register_sent_target(q_notes[0].target.clone().expect("t"))
+        .expect("q_id")
         .0;
     let dismissed = n
         .process_envelope("h3", &env(2, Some("s1"), finish("t1", true, false, None)))

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-/// Tauri 自定义协议名（macOS/Linux 为 `meshpreview://localhost/<id>`，Windows/Android 为 `http://meshpreview.localhost/<id>`）。
+/// 原生隔离预览协议名（桌面端 Electron 全平台与 iOS Tauri 为 `meshpreview://localhost/<id>`，Android Tauri 为 `http://meshpreview.localhost/<id>`）。
 pub const HTML_PREVIEW_SCHEME: &str = "meshpreview";
 
 /// 预览文档专用隔离安全策略：仅允许内联脚本/样式与本地 `data:`/`blob:` 静态资源，
@@ -31,35 +31,53 @@ const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const BRIDGE_MARKER: &str = "data-mesh-preview-bridge";
 
 /// 注入到 `meshpreview://` 沙箱 HTML 文档内的轻量桥接脚本：
-/// - 同步主应用深浅色 `data-theme` 与 `color-scheme`（零特异性 `:where(...)` 不覆盖文档自有背景）
-/// - 上报并恢复滚动位置，配合宿主双缓冲零白屏热重载
-/// - 白名单拦截 `click` 与中键 `auxclick` 导航（放行 `#` 页内锚点；`http://`/`https://` 交宿主确认；受信任点击下的站内相对链接交宿主校验后跳转；其余协议/绝对路径/脚本伪造点击与 `window.open` 全部阻断）
+/// - 同步主应用深浅色 `data-theme`、`color-scheme`、`prefers-color-scheme` 媒体查询与对比度兜底
+/// - 支持每帧专属 `MessageChannel`（`mesh-preview-init-port`）并兼容无端口回退（本地链接绝不走 `*` 广播）
+/// - 上报并按代次重试恢复滚动位置，配合宿主双缓冲零白屏热重载
+/// - 转发受信任的 `Escape` / `Mod+K` / `Mod+Alt+E` 快捷键给宿主
+/// - 白名单拦截 `click` 与中键 `auxclick` 导航：先检测 `HAS_HIDDEN` 阻断含 BiDi/零宽/控制符 URL，再剥离规范化并校验 `e.isTrusted` 与同源锚点
 /// - 以不可写不可配置的 `Object.defineProperty` 锁定 `window.open`
-/// - 说明：预览 iframe 运行于 `sandbox="allow-scripts"` 不透明源，无法指定精确 `targetOrigin`，
-///   因而使用 `postMessage(m, "*")`；但响应头强制 `frame-ancestors` 仅放行本应用 Tauri 宿主源，外泄面仅限于本应用宿主窗口。
 const HTML_PREVIEW_BRIDGE_SCRIPT: &str = concat!(
-    r##"<style data-mesh-preview-theme>:where(html[data-theme="dark"]){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}</style>"##,
+    r##"<style data-mesh-preview-theme>:where(html[data-theme="dark"]:not([data-mesh-keep-light])){color-scheme:dark;background:#141518;color:#e4e4e7}:where(html[data-theme="light"]){color-scheme:light}:where(html[data-mesh-keep-light]){color-scheme:light;background:#ffffff;color:#18181b}</style>"##,
     r##"<script data-mesh-preview-bridge>(function(){"use strict";"##,
-    r##"var p=window.parent,raf=0,lastX=-1,lastY=-1;"##,
+    r##"var p=window.parent,port=null,raf=0,lastX=-1,lastY=-1,restoring=false,restoreToken=0,curTheme=null;"##,
     r##"var EXT=/^https?:\/\//i;"##,
     r##"var BAD_LOCAL=/^(?:[a-z][a-z0-9+.-]*:|[/\\~])/i;"##,
-    r##"function clean(v){return String(v||"").replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g,"").trim();}"##,
-    r##"function isSameOriginAnchor(raw){return raw.charAt(0)==="#"&&raw.indexOf("\n")<0&&raw.indexOf("\r")<0;}"##,
-    r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;var d=document.documentElement;if(!d)return;d.setAttribute("data-theme",t);d.style.colorScheme=t;}"##,
-    r##"function post(m){try{if(p&&p!==window)p.postMessage(m,"*");}catch(_){}}"##,
-    r##"function reportScroll(){raf=0;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}"##,
-    r##"window.addEventListener("scroll",function(){if(!raf)raf=window.requestAnimationFrame(reportScroll);},{passive:true});"##,
-    r##"window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;"##,
+    r##"var HAS_HIDDEN=/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/;"##,
+    r##"var STRIP_HIDDEN=/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g;"##,
+    r##"var mediaBackup=typeof WeakMap==="function"?new WeakMap():null;"##,
+    r##"function clean(v){return String(v||"").replace(STRIP_HIDDEN,"").trim();}"##,
+    r##"function isSameOriginAnchor(raw){if(raw.indexOf("\n")>=0||raw.indexOf("\r")>=0)return false;try{var base=new URL(document.baseURI||location.href);return base.href===location.href;}catch(_){return false;}}"##,
+    r##"function parseRgb(c){var m=/rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)/i.exec(c||"");if(!m)return null;return{r:+m[1],g:+m[2],b:+m[3],a:m[4]===undefined?1:+m[4]};}"##,
+    r##"function lum(rgb){function ch(v){var s=v/255;return s<=0.03928?s/12.92:Math.pow((s+0.055)/1.055,2.4);}return 0.2126*ch(rgb.r)+0.7152*ch(rgb.g)+0.0722*ch(rgb.b);}"##,
+    r##"function walkMedia(list,t){if(!list||!mediaBackup)return;for(var i=0;i<list.length;i++){var r=list[i];if(r.cssRules){walkMedia(r.cssRules,t);}if(r.media){var orig=mediaBackup.get(r);if(orig===undefined){orig=r.media.mediaText;if(orig.indexOf("prefers-color-scheme")===-1)continue;mediaBackup.set(r,orig);}var next=orig.replace(/\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi,t==="dark"?"all":"not all").replace(/\(\s*prefers-color-scheme\s*:\s*light\s*\)/gi,t==="light"?"all":"not all");if(r.media.mediaText!==next)r.media.mediaText=next;}}}"##,
+    r##"function syncMedia(t){try{var ss=document.styleSheets;for(var i=0;i<ss.length;i++){try{walkMedia(ss[i].cssRules,t);}catch(_){}}}catch(_){}}"##,
+    r##"function hasAuthorColorRule(){try{var ss=document.styleSheets;for(var i=0;i<ss.length;i++){if(ss[i].ownerNode&&ss[i].ownerNode.hasAttribute&&ss[i].ownerNode.hasAttribute("data-mesh-preview-theme"))continue;var rs;try{rs=ss[i].cssRules;}catch(_){continue;}if(!rs)continue;for(var j=0;j<rs.length;j++){var st=rs[j].style;if(st&&st.color)return true;}}}catch(_){}return false;}"##,
+    r##"function syncContrast(t){var d=document.documentElement,b=document.body;if(!d)return;if(t!=="dark"||!b){d.removeAttribute("data-mesh-keep-light");return;}var had=d.hasAttribute("data-mesh-keep-light");d.setAttribute("data-mesh-keep-light","1");var hb=parseRgb(getComputedStyle(d).backgroundColor),bb=parseRgb(getComputedStyle(b).backgroundColor),hasBg=(hb&&hb.a>0.05)||(bb&&bb.a>0.05),bc=parseRgb(getComputedStyle(b).color),hasCol=!!(b.style&&b.style.color)||hasAuthorColorRule();if(!hasBg&&hasCol&&bc&&lum(bc)<0.4){d.style.colorScheme="light";return;}if(!had)d.removeAttribute("data-mesh-keep-light");d.style.colorScheme="dark";}"##,
+    r##"function applyTheme(t){if(t!=="dark"&&t!=="light")return;curTheme=t;var d=document.documentElement;if(!d)return;d.setAttribute("data-theme",t);d.style.colorScheme=t;syncMedia(t);syncContrast(t);}"##,
+    r##"if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",function(){if(curTheme){syncMedia(curTheme);syncContrast(curTheme);}},{once:true});}"##,
+    r##"function post(m){try{if(port){port.postMessage(m);return;}if(p&&p!==window&&m.type!=="mesh-preview-local-link")p.postMessage(m,"*");}catch(_){}}"##,
+    r##"function scrollToPos(x,y){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}}"##,
+    r##"function reportScroll(){raf=0;if(restoring)return;var x=window.scrollX||0,y=window.scrollY||0;if(x===lastX&&y===lastY)return;lastX=x;lastY=y;post({type:"mesh-preview-scroll",x:x,y:y});}"##,
+    r##"window.addEventListener("scroll",function(){if(!raf&&!restoring)raf=window.requestAnimationFrame(reportScroll);},{passive:true});"##,
+    r##"function handleHostMsg(d){if(!d||typeof d!=="object")return;"##,
     r##"if(d.type==="mesh-preview-theme"){applyTheme(d.theme);}"##,
-    r##"else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(isFinite(x)&&isFinite(y)){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}window.requestAnimationFrame(function(){try{window.scrollTo({left:x,top:y,behavior:"auto"});}catch(_){window.scrollTo(x,y);}lastX=window.scrollX||0;lastY=window.scrollY||0;post({type:"mesh-preview-scroll-restored"});});}}"##,
-    r##"});"##,
+    r##"else if(d.type==="mesh-preview-restore-scroll"){var x=Number(d.x),y=Number(d.y);if(!isFinite(x)||!isFinite(y))return;var tok=++restoreToken;restoring=true;var tries=0;function step(){if(tok!==restoreToken)return;tries+=1;scrollToPos(x,y);var sh=document.documentElement?document.documentElement.scrollHeight:0;if(tries<6&&sh<y+1){window.requestAnimationFrame(step);return;}lastX=window.scrollX||0;lastY=window.scrollY||0;restoring=false;post({type:"mesh-preview-scroll-restored"});}window.requestAnimationFrame(step);}"##,
+    r##"}"##,
+    r##"window.addEventListener("message",function(e){if(e.source!==p)return;var d=e.data;if(!d||typeof d!=="object")return;"##,
+    r##"if(d.type==="mesh-preview-init-port"){if(typeof e.stopImmediatePropagation==="function")e.stopImmediatePropagation();if(!port&&e.ports&&e.ports[0]){port=e.ports[0];port.onmessage=function(pe){handleHostMsg(pe.data);};if(d.theme)applyTheme(d.theme);}return;}"##,
+    r##"if(port)return;"##,
+    r##"handleHostMsg(d);"##,
+    r##"},true);"##,
     r##"function readHref(el){var v=el.getAttribute("href");if(v!==null)return v;v=el.getAttribute("xlink:href");if(v!==null)return v;return typeof el.getAttributeNS==="function"?el.getAttributeNS("http://www.w3.org/1999/xlink","href"):null;}"##,
     r##"function isNav(n){if(!n||n.nodeType!==1)return false;var t=String(n.localName||n.tagName||"").toLowerCase();return t==="a"||t==="area";}"##,
     r##"function findLink(e){if(typeof e.composedPath==="function"){var path=e.composedPath();for(var i=0;i<path.length;i++){if(isNav(path[i])&&readHref(path[i])!==null)return path[i];}}var el=e.target;if(el&&el.nodeType!==1)el=el.parentElement;return el&&typeof el.closest==="function"?el.closest("a,area"):null;}"##,
-    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(isSameOriginAnchor(raw))return;if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(e.isTrusted&&EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
+    r##"function interceptNav(e){var a=findLink(e);if(!a)return;var rawAttr=readHref(a);if(rawAttr===null)return;var raw=clean(rawAttr);if(HAS_HIDDEN.test(rawAttr)){e.preventDefault();e.stopPropagation();post({type:"mesh-preview-blocked-link",href:raw});return;}if(raw.charAt(0)==="#"){if(isSameOriginAnchor(rawAttr))return;e.preventDefault();e.stopPropagation();post({type:"mesh-preview-blocked-link",href:raw});return;}if(!raw){e.preventDefault();return;}e.preventDefault();e.stopPropagation();if(e.isTrusted&&EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else if(e.isTrusted&&!BAD_LOCAL.test(raw)){post({type:"mesh-preview-local-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}}"##,
     r##"window.addEventListener("click",interceptNav,true);"##,
     r##"window.addEventListener("auxclick",function(e){if(e.button===1)interceptNav(e);},true);"##,
-    r##"var openGuard=function(url){var raw=clean(url);if(EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};"##,
+    r##"function forwardShortcut(e){if(!e.isTrusted)return;var k=String(e.key||""),lo=k.toLowerCase(),mod=!!(e.metaKey||e.ctrlKey);var isEsc=k==="Escape"&&!mod&&!e.altKey&&!e.defaultPrevented;var isMod=mod&&!e.shiftKey&&((!e.altKey&&lo==="k")||(e.altKey&&lo==="e"));if(!isEsc&&!isMod)return;post({type:"mesh-preview-shortcut",key:k,code:String(e.code||""),metaKey:!!e.metaKey,ctrlKey:!!e.ctrlKey,altKey:!!e.altKey,shiftKey:!!e.shiftKey});}"##,
+    r##"window.addEventListener("keydown",forwardShortcut,false);"##,
+    r##"var openGuard=function(url){var rawAttr=String(url||""),raw=clean(rawAttr);if(!HAS_HIDDEN.test(rawAttr)&&EXT.test(raw)){post({type:"mesh-preview-external-link",href:raw});}else{post({type:"mesh-preview-blocked-link",href:raw});}return null;};"##,
     r##"try{Object.defineProperty(window,"open",{value:openGuard,writable:false,configurable:false});}catch(_){try{window.open=openGuard;}catch(__){}}"##,
     r##"})();</script>"##,
 );
@@ -142,15 +160,17 @@ fn extract_preview_path(raw: &str) -> Option<&str> {
 
 /// 将轻量预览桥接脚本注入 HTML 文档头部。
 ///
-/// 仅扫描文档最前缀的 BOM、空白/注释、`<!doctype ...>`、`<html ...>` 与 `<head ...>`，
+/// 先通过线性 HTML5 词法器剥离全部 `<meta http-equiv="refresh">`（防刷新吊销 `MessagePort` 与 IPC 风暴），
+/// 再仅扫描文档最前缀的 BOM、空白/注释、`<!doctype ...>`、`<html ...>` 与 `<head ...>`，
 /// 既保留标准模式与 `<html>` 属性，又天然免疫正文、注释与 `<script>` 内的伪标签干扰；
 /// 外部导航拦截由宿主 Tauri CSP 的 `frame-src` 与 `HTML_PREVIEW_CSP` 响应头原生兜底。
 fn inject_preview_bridge(html: &str) -> String {
-    let insert_at = find_bridge_insert_pos(html);
-    let mut out = String::with_capacity(html.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
-    out.push_str(&html[..insert_at]);
+    let cleaned = sanitize::strip_meta_refresh(html);
+    let insert_at = find_bridge_insert_pos(&cleaned);
+    let mut out = String::with_capacity(cleaned.len() + HTML_PREVIEW_BRIDGE_SCRIPT.len());
+    out.push_str(&cleaned[..insert_at]);
     out.push_str(HTML_PREVIEW_BRIDGE_SCRIPT);
-    out.push_str(&html[insert_at..]);
+    out.push_str(&cleaned[insert_at..]);
     out
 }
 
@@ -425,6 +445,17 @@ impl HtmlPreviewStore {
             guard.order.retain(|item| item != valid);
         }
     }
+
+    /// 清空全部已登记的预览文档（用于页面重载或窗口销毁时防内存泄漏）。
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.clear();
+        guard.order.clear();
+        guard.total_bytes = 0;
+    }
 }
 
 /// 从请求路径提取合法预览令牌（最多剥离单个前导 `/`，仅允许小写十六进制与连字符）。
@@ -439,14 +470,23 @@ fn parse_preview_id(raw_path: &str) -> Option<&str> {
         .then_some(trimmed)
 }
 
-/// 生成与 Tauri 平台规则一致的自定义协议 URL。
+/// 生成与当前运行宿主一致的自定义协议 URL：
+/// 桌面端 Electron 全平台（macOS/Windows/Linux）与 iOS Tauri 统一使用 `meshpreview://localhost/<id>`；
+/// 仅 Android Tauri 默认将自定义协议映射为 `http://meshpreview.localhost/<id>`。
 fn preview_url_for_id(id: &str) -> String {
-    if cfg!(windows) || cfg!(target_os = "android") {
+    preview_url_for_platform(id, cfg!(target_os = "android"))
+}
+
+fn preview_url_for_platform(id: &str, is_android: bool) -> String {
+    if is_android {
         format!("http://{HTML_PREVIEW_SCHEME}.localhost/{id}")
     } else {
         format!("{HTML_PREVIEW_SCHEME}://localhost/{id}")
     }
 }
+
+#[path = "html_preview_sanitize.rs"]
+mod sanitize;
 
 #[cfg(test)]
 #[path = "html_preview_tests.rs"]

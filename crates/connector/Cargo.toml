@@ -19,6 +19,7 @@ serde_json.workspace = true            # JSON 编解码
 thiserror.workspace = true             # 错误定义
 tokio.workspace = true                 # 异步任务与超时控制
 tracing.workspace = true               # 运行日志
+uuid.workspace = true                  # 临时文件与备份唯一后缀
 
 [dev-dependencies]
 async-trait.workspace = true           # 测试替身实现 Dialer

@@ -14,7 +14,7 @@ mod session_cache;
 mod state;
 mod target;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
@@ -135,10 +135,13 @@ impl NotifyEngine {
         }
     }
 
-    /// 广播 `Lagged` 时清空全部 Hub 的易脏排队与子会话运行态缓存，防止漏帧后永久静音。
-    fn reset_volatile_sessions(&self) {
-        for state in lock_unpoisoned(&self.hubs).values_mut() {
-            state.sessions.reset_volatile_state();
+    /// 广播 `Lagged` 时仅清空实际溢出 Hub 的易脏排队与子会话运行态缓存，绝不影响健康 Hub。
+    fn reset_volatile_sessions(&self, hub_ids: &HashSet<String>) {
+        let mut hubs = lock_unpoisoned(&self.hubs);
+        for hub_id in hub_ids {
+            if let Some(state) = hubs.get_mut(hub_id) {
+                state.sessions.reset_volatile_state();
+            }
         }
     }
 
@@ -330,8 +333,9 @@ impl NotifyEngine {
         res
     }
 
-    /// 发送带定位目标的系统通知前登记或复用同会话槽位，返回 `(通知 ID, 超限需撤回的旧 ID)`。
-    pub fn register_sent_target(&self, target: NotifyTarget) -> (i32, Vec<i32>) {
+    /// 发送带定位目标的系统通知前登记或复用同会话槽位，返回 `Some((通知 ID, 超限需撤回的旧 ID))`；
+    /// 若 `hub_summary` 关联请求在并发归档/解决后已为空，返回 `None` 跳过弹窗以防产生僵尸通知。
+    pub fn register_sent_target(&self, target: NotifyTarget) -> Option<(i32, Vec<i32>)> {
         let scoped = if target.session_id.is_none()
             && target.request_id.is_none()
             && matches!(
@@ -353,29 +357,32 @@ impl NotifyEngine {
             None
         };
         if let Some(keys) = scoped {
-            // 汇总目标在并发归档/解决后若无有效请求键，绝不能降级落入非汇总槽形成僵尸通知。
-            return self
-                .register_summary_target(target, keys)
-                .unwrap_or((0, Vec::new()));
+            // 汇总目标在并发归档/解决后若无有效请求键，绝不能降级落入非汇总槽或返回 id=0 僵尸通知。
+            return self.register_summary_target(target, keys);
         }
-        // 非汇总目标（含空 session_id 单条决策）绝不写入汇总槽或盗用汇总请求键。
-        let verified_seq = lock_unpoisoned(&self.hubs)
-            .get(&target.hub_id)
-            .and_then(|state| {
-                target
-                    .request_id
-                    .as_deref()
-                    .map(|rid| state.verified_seq_for(target.session_id.as_deref(), rid))
-            })
-            .unwrap_or(0);
+        // 非汇总目标（含空 session_id 单条决策）在 hubs -> sent_targets 原子锁序下复检归档与已解决状态，防幽灵弹窗。
+        let hubs = lock_unpoisoned(&self.hubs);
+        let verified_seq = if let Some(state) = hubs.get(&target.hub_id) {
+            if state.sessions.archived(target.session_id.as_deref()) {
+                return None;
+            }
+            if let Some(rid) = target.request_id.as_deref() {
+                if state.is_request_resolved(target.session_id.as_deref(), rid) {
+                    return None;
+                }
+                state.verified_seq_for(target.session_id.as_deref(), rid)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let mut ring = lock_unpoisoned(&self.sent_targets);
-        let res = ring
-            .register(target, None, |_| true)
-            .unwrap_or((FIRST_NOTIFICATION_ID, Vec::new()));
+        let res = ring.register(target, None, |_| true)?;
         if verified_seq > 0 {
             ring.set_verified_seq(res.0, verified_seq);
         }
-        res
+        Some(res)
     }
 
     /// 平台发送失败时回收已预登记的通知 ID，避免占用映射表槽位。
@@ -383,8 +390,12 @@ impl NotifyEngine {
         lock_unpoisoned(&self.sent_targets).remove(id);
     }
 
-    /// 撤回指定会话当前在通知栏展示的通知，返回需取消的 ID 列表。
-    pub fn dismiss_session(&self, hub_id: &str, session_id: &str) -> Vec<i32> {
+    /// 撤回指定会话当前在通知栏展示的通知，并返回 `(需取消的通知 ID, 需原地刷新的 (汇总通知 ID, 载荷))`。
+    pub fn dismiss_session(
+        &self,
+        hub_id: &str,
+        session_id: &str,
+    ) -> (Vec<i32>, Vec<(i32, NotificationPayload)>) {
         lock_unpoisoned(&self.sent_targets).dismiss_session(hub_id, session_id)
     }
 
@@ -559,6 +570,8 @@ mod click_tests;
 mod connection_tests;
 #[cfg(test)]
 mod fix2_tests;
+#[cfg(test)]
+mod isolation_tests;
 #[cfg(test)]
 mod reconcile_edge_tests;
 #[cfg(test)]

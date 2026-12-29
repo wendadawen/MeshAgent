@@ -92,8 +92,13 @@ impl SentTargetRing {
         }
     }
 
-    fn summary_refresh_notice(entry: &SentEntry) -> BuiltNotice {
+    fn summary_refresh_notice(entry: &mut SentEntry) -> BuiltNotice {
         let all_questions = entry.summary_keys.values().all(|&is_q| is_q);
+        entry.target.kind = if all_questions {
+            NotifyTargetKind::Question
+        } else {
+            NotifyTargetKind::Approval
+        };
         BuiltNotice {
             payload: build_summary_payload(
                 &entry.target.hub_id,
@@ -269,10 +274,21 @@ impl SentTargetRing {
         ids
     }
 
-    /// 撤回指定会话当前展示的通知并返回其 ID（保留短时点击映射防指尖竞态）；
+    /// 撤回指定会话当前展示的通知并返回 `(需取消的 ID, 需原地刷新的 (汇总 ID, 载荷))`（保留短时点击映射防指尖竞态）；
     /// 若某 `hub_summary` 汇总槽关联的请求部分移除则刷新文案，全部移除则自动撤回。
-    pub(super) fn dismiss_session(&mut self, hub_id: &str, session_id: &str) -> Vec<i32> {
-        self.dismiss_session_at(hub_id, session_id, u64::MAX).0
+    pub(super) fn dismiss_session(
+        &mut self,
+        hub_id: &str,
+        session_id: &str,
+    ) -> (Vec<i32>, Vec<(i32, super::NotificationPayload)>) {
+        let (ids, refreshed) = self.dismiss_session_at(hub_id, session_id, u64::MAX);
+        (
+            ids,
+            refreshed
+                .into_iter()
+                .map(|(id, notice)| (id, notice.payload))
+                .collect(),
+        )
     }
 
     pub(super) fn dismiss_session_at(
@@ -280,7 +296,7 @@ impl SentTargetRing {
         hub_id: &str,
         session_id: &str,
         event_seq: u64,
-    ) -> (Vec<i32>, Vec<BuiltNotice>) {
+    ) -> (Vec<i32>, Vec<(i32, BuiltNotice)>) {
         let mut ids = Vec::new();
         let mut refreshed = Vec::new();
         for entry in &mut self.entries {
@@ -299,7 +315,7 @@ impl SentTargetRing {
                     entry.visible = false;
                     ids.push(entry.id);
                 } else if entry.summary_keys.len() < before {
-                    refreshed.push(Self::summary_refresh_notice(entry));
+                    refreshed.push((entry.id, Self::summary_refresh_notice(entry)));
                 }
             }
         }

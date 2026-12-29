@@ -61,16 +61,19 @@ pub(super) fn apply_connection_state(
     }
 }
 
-/// 广播 `Lagged` 后用连接池最新快照对账 `connected_hubs` 与各 Hub 游标，并返回发生清库重置的 `hub_id` 列表。
+/// 广播 `Lagged` 后仅对真实溢出的 Hub 用最新快照对账 `connected_hubs` 与游标，并返回发生清库重置的 `hub_id` 列表。
 pub(super) fn reconcile_connection_states(
     connected_hubs: &mut HashSet<String>,
     engine: &NotifyEngine,
     snapshots: &[(String, ConnectionState)],
+    overflowed_hubs: &HashSet<String>,
 ) -> Vec<String> {
-    engine.reset_volatile_sessions();
-    let mut next_connected = HashSet::new();
+    engine.reset_volatile_sessions(overflowed_hubs);
     let mut reset_hubs = Vec::new();
     for (hub_id, state) in snapshots {
+        if !overflowed_hubs.contains(hub_id) {
+            continue;
+        }
         if let ConnectionState::Connected {
             latest_seq,
             via,
@@ -79,18 +82,26 @@ pub(super) fn reconcile_connection_states(
         } = state
         {
             let was_connected = connected_hubs.contains(hub_id);
-            next_connected.insert(hub_id.clone());
+            connected_hubs.insert(hub_id.clone());
             if engine.reconcile_connected(hub_id, *latest_seq, *via, *conn_gen, was_connected)
                 == ConnectedTransition::Reset
             {
                 reset_hubs.push(hub_id.clone());
             }
+        } else {
+            connected_hubs.remove(hub_id);
+            engine.on_disconnected(hub_id);
         }
     }
-    for vanished in connected_hubs.difference(&next_connected) {
-        engine.on_disconnected(vanished);
+    let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
+    for vanished in overflowed_hubs
+        .iter()
+        .filter(|id| !live_ids.contains(id.as_str()))
+    {
+        if connected_hubs.remove(vanished) {
+            engine.on_disconnected(vanished);
+        }
     }
-    *connected_hubs = next_connected;
     reset_hubs
 }
 
@@ -99,7 +110,6 @@ struct PendingReconcileResult {
     epoch: u64,
     slot_gen: u64,
     snapshot_seq: u64,
-    completed_seq: u64,
     pending: Option<(Vec<ApprovalRequest>, Vec<QuestionRequest>)>,
 }
 type ReconcileSlot = (u64, tokio::task::AbortHandle);
@@ -205,12 +215,8 @@ fn spawn_pending_reconcile(
             pool.send_command(&hub_for_task, Command::ListPending),
         )
         .await;
-        // 读取 RPC 完成时刻连接的最新水位，防止 biased 抢跑在 rx 积压旧 TurnFinished 前完成对账后被反杀。
-        let completed_seq = match pool.state(&hub_for_task).await {
-            Some(ConnectionState::Connected { latest_seq, .. }) => latest_seq,
-            _ => snapshot_seq,
-        };
-        // 查询完毕立刻释放强引用，避免拖延连接池关闭。
+        // 查询完毕立刻释放强引用，避免拖延连接池关闭；verified_seq 严格沿用发起前 snapshot_seq，
+        // 严禁用异步完成时刻的全局 latest_seq 豁免归档/回合结束撤回。
         drop(pool);
         let pending = match fetched {
             Ok(Ok(Reply::Pending {
@@ -232,7 +238,6 @@ fn spawn_pending_reconcile(
             epoch,
             slot_gen,
             snapshot_seq,
-            completed_seq,
             pending,
         }
     });
@@ -276,7 +281,6 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     epoch,
                     slot_gen,
                     snapshot_seq,
-                    completed_seq,
                     pending,
                 }) = done
                     && reconcile_gens.get(&hub_id).map(|(e, _)| *e) == Some(epoch)
@@ -292,7 +296,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                             let (notice, stale_ids) = engine.reconcile_pending_notice(
                                 &hub_id,
                                 Some(snapshot_seq),
-                                Some(completed_seq),
+                                None,
                                 &approvals,
                                 &questions,
                             );
@@ -361,13 +365,20 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                         "原生通知事件流滞后，先重建订阅边界并按快照对账连接态，再异步对账待决请求"
                     );
                     let Some(pool) = owner.upgrade() else { break };
-                    // 仅清理发生溢出的 Hub 旧积压帧再拍快照，确保其他健康 Hub 的可靠事件零丢失。
-                    rx.clear_overflowed_hubs();
+                    // 仅清理并重对账真实发生溢出的 Hub，绝不给健康 Hub 误开 catchup_until 吞掉通知。
+                    let overflowed = rx.clear_overflowed_hubs();
+                    if overflowed.is_empty() {
+                        continue;
+                    }
                     let snapshots = pool.snapshot_states();
                     drop(pool);
                     let prev_connected = connected_hubs.clone();
-                    let reset_hubs =
-                        reconcile_connection_states(&mut connected_hubs, &engine, &snapshots);
+                    let reset_hubs = reconcile_connection_states(
+                        &mut connected_hubs,
+                        &engine,
+                        &snapshots,
+                        &overflowed,
+                    );
                     for vanished in prev_connected.difference(&connected_hubs) {
                         cancel_reconcile(&mut reconcile_gens, vanished);
                     }
@@ -375,26 +386,31 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     for reset_id in &reset_set {
                         cancel_reconcile(&mut reconcile_gens, reset_id);
                         needs_reconcile.remove(reset_id);
+                        catchup_deadlines.remove(reset_id);
                         let stale_ids = engine.clear_hub_notifications(reset_id);
                         if !stale_ids.is_empty() {
                             dismiss(stale_ids).await;
                         }
                     }
                     needs_reconcile.retain(|id| hub_alive(&owner, id));
-                    // 对 snapshots 中所有非 Disconnected 且未清库重置的存活 Hub（含 Connecting/Reconnecting）置位待对账，
-                    // 仅对已在线 connected_hubs 立即发 ListPending，重连中 Hub 恢复在线后自动补拉。
+                    // 仅对真实溢出、非 Disconnected 且未清库重置的存活 Hub 置位待对账；
+                    // 仅对其中已在线的 Hub 立即发 ListPending，重连中 Hub 恢复在线后自动补拉。
                     for (hub_id, state) in &snapshots {
-                        if !reset_set.contains(hub_id)
+                        if overflowed.contains(hub_id)
+                            && !reset_set.contains(hub_id)
                             && !matches!(state, ConnectionState::Disconnected { .. })
                             && hub_alive(&owner, hub_id)
                         {
                             needs_reconcile.insert(hub_id.clone());
                         }
                     }
-                    // 在线待对账 Hub 跳过前置 drain_catchups_for（留待 ListPending 失败/超时再回退），避免重复弹窗。
+                    // 在线待对账的溢出 Hub 跳过前置 drain（留待 ListPending 失败/超时再回退）；健康 Hub 保持原状。
                     for (hub_id, notice) in engine.drain_catchups_for(
                         |id| hub_alive(&owner, id),
-                        |id| connected_hubs.contains(id) && !reset_set.contains(id),
+                        |id| {
+                            !overflowed.contains(id)
+                                || (connected_hubs.contains(id) && !reset_set.contains(id))
+                        },
                     ) {
                         if hub_alive(&owner, &hub_id) {
                             deliver_notice(
@@ -409,7 +425,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     }
                     for hub_id in connected_hubs
                         .iter()
-                        .filter(|id| !reset_set.contains(*id))
+                        .filter(|id| overflowed.contains(*id) && !reset_set.contains(*id))
                         .cloned()
                     {
                         spawn_pending_reconcile(
@@ -422,8 +438,10 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                         );
                     }
                     catchup_deadlines.retain(|id, _| connected_hubs.contains(id));
-                    for hub_id in &connected_hubs {
-                        sync_catchup_deadline(&engine, &mut catchup_deadlines, hub_id);
+                    for hub_id in &overflowed {
+                        if connected_hubs.contains(hub_id) {
+                            sync_catchup_deadline(&engine, &mut catchup_deadlines, hub_id);
+                        }
                     }
                     continue;
                 }

@@ -97,10 +97,10 @@ impl HubClient {
                 .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
         };
         let hub = self.pool.pair(code, &link_name).await?;
-        self.persist_paired_hub(hub).await
+        self.persist_paired_hub(hub, false, None).await
     }
 
-    /// 凭同机私有目录密钥一键直连配对本机 Hub，复用与 `pair_hub` 相同的槽位锁与落盘语义。
+    /// 凭同机私有目录密钥一键直连配对本机 Hub，持防重入守卫直至完成落盘，避免并发签发重复 Link 或踢断 `Connecting` 槽位。
     pub async fn pair_local_hub(
         &self,
         name: &str,
@@ -110,36 +110,45 @@ impl HubClient {
         secret: &str,
         link_name: &str,
     ) -> Result<HubEntry, ErrorPayload> {
-        let hub = self
+        let (hub, pair_guard) = self
             .pool
-            .pair_local(name, node_id, hub_pub_key, lan_url, secret, link_name)
+            .pair_local_guarded(name, node_id, hub_pub_key, lan_url, secret, link_name)
             .await?;
-        self.persist_paired_hub(hub).await
+        self.persist_paired_hub(hub, true, Some(pair_guard)).await
     }
 
     async fn persist_paired_hub(
         &self,
         hub: crate::traits::HubConfig,
+        reject_connecting: bool,
+        pair_guard: Option<crate::pool::LocalPairGuard>,
     ) -> Result<HubEntry, ErrorPayload> {
         let guard = self.pool.lock_hub(&hub.hub_id).await;
-        if matches!(
-            self.pool.state(&hub.hub_id).await,
-            Some(ConnectionState::Connected { .. })
-        ) {
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "已连接该 Hub，无需重复配对",
-            ));
+        match self.pool.state(&hub.hub_id).await {
+            Some(ConnectionState::Connected { .. }) => {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "已连接该 Hub，无需重复配对",
+                ));
+            }
+            Some(ConnectionState::Connecting) if reject_connecting => {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "正在连接该 Hub，请稍候",
+                ));
+            }
+            _ => {}
         }
         self.pool.stop_hub_locked(&hub.hub_id, true).await;
-        let entry = HubEntry::from(&hub);
-        // 即使调用方取消等待，也要持锁到阻塞线程完成落盘，防止并发 connect / remove / update 交错。
-        self.run_store(move |store| {
-            let _guard = guard;
-            store.save(&hub)
-        })
-        .await?;
-        Ok(entry)
+        // 即使调用方取消等待，也要将槽位锁与本机配对守卫移入阻塞任务直至完成落盘。
+        let saved = self
+            .run_store(move |store| {
+                let _guard = guard;
+                let _pair_guard = pair_guard;
+                store.save(&hub)
+            })
+            .await?;
+        Ok(HubEntry::from(&saved))
     }
 
     pub async fn remove_hub(&self, hub_id: &str) -> Result<(), ErrorPayload> {
@@ -398,45 +407,61 @@ where
             ev = input.recv() => match ev {
                 Ok(event) => event,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "桥接事件流滞后，通知前端重载并重推连接快照");
+                    tracing::warn!(skipped, "桥接事件流滞后，仅对溢出 Hub 重推滞后信号与最新快照");
                     let Some(pool) = owner.upgrade() else { break };
-                    // 仅清理发生溢出的 Hub 旧积压帧再拍快照，杜绝溢出 Hub 旧态晚到回滚同时完整保留其他健康 Hub 事件。
-                    input.clear_overflowed_hubs();
-                    emit(BridgeEventDto::StreamLagged {
-                        hub_id: None,
-                        latest_seq: None,
-                    });
-                    let snapshots = pool.snapshot_states();
-                    let live_ids: HashSet<&str> = snapshots.iter().map(|(id, _)| id.as_str()).collect();
-                    let vanished: Vec<String> = active_hubs
-                        .iter()
-                        .filter(|id| !live_ids.contains(id.as_str()))
-                        .cloned()
-                        .collect();
-                    for hub_id in vanished {
-                        sync_and_emit_state(
-                            hub_id,
-                            None,
-                            ConnectionState::Disconnected { reason: None },
-                            &mut name_sync,
-                            &mut synced_names,
-                            &mut seen_slot_gens,
-                            &mut active_hubs,
-                            &mut emit,
-                        );
+                    // 仅清理并重推真实发生溢出的 Hub，绝不广播全局 StreamLagged 或覆盖健康 Hub 状态。
+                    let overflowed = input.clear_overflowed_hubs();
+                    if overflowed.is_empty() {
+                        continue;
                     }
-                    for (hub_id, state) in snapshots {
-                        let slot_gen = pool.active_slot_gen(&hub_id);
-                        sync_and_emit_state(
-                            hub_id,
-                            slot_gen,
-                            state,
-                            &mut name_sync,
-                            &mut synced_names,
-                            &mut seen_slot_gens,
-                            &mut active_hubs,
-                            &mut emit,
-                        );
+                    let snapshots: HashMap<String, ConnectionState> =
+                        pool.snapshot_states().into_iter().collect();
+                    let mut sorted_overflowed: Vec<String> = overflowed.into_iter().collect();
+                    sorted_overflowed.sort();
+                    for hub_id in sorted_overflowed {
+                        match snapshots.get(&hub_id) {
+                            Some(state) => {
+                                let latest_seq = match state {
+                                    ConnectionState::Connected { latest_seq, .. } => {
+                                        Some(*latest_seq)
+                                    }
+                                    _ => None,
+                                };
+                                emit(BridgeEventDto::StreamLagged {
+                                    hub_id: Some(hub_id.clone()),
+                                    latest_seq,
+                                });
+                                let slot_gen = pool.active_slot_gen(&hub_id);
+                                sync_and_emit_state(
+                                    hub_id,
+                                    slot_gen,
+                                    state.clone(),
+                                    &mut name_sync,
+                                    &mut synced_names,
+                                    &mut seen_slot_gens,
+                                    &mut active_hubs,
+                                    &mut emit,
+                                );
+                            }
+                            None => {
+                                if active_hubs.contains(&hub_id) {
+                                    emit(BridgeEventDto::StreamLagged {
+                                        hub_id: Some(hub_id.clone()),
+                                        latest_seq: None,
+                                    });
+                                    sync_and_emit_state(
+                                        hub_id,
+                                        None,
+                                        ConnectionState::Disconnected { reason: None },
+                                        &mut name_sync,
+                                        &mut synced_names,
+                                        &mut seen_slot_gens,
+                                        &mut active_hubs,
+                                        &mut emit,
+                                    );
+                                }
+                            }
+                        }
                     }
                     continue;
                 }

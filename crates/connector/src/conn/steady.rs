@@ -46,7 +46,7 @@ impl ConnMachine {
     ) -> (SessionEnd, ConnectionVia, Duration) {
         // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发主动探活。
         let _ = self.wake_rx.borrow_and_update();
-        let connected_at = Instant::now();
+        let mut connected_at = Instant::now();
         if view.via == ConnectionVia::Relay {
             self.switchback
                 .on_entered_relay(connected_at, &self.args.timing);
@@ -154,11 +154,8 @@ impl ConnMachine {
                     if !switchback {
                         probe.switchback_task = None;
                     }
-                    let drain_timeout = if switchback {
-                        self.args.timing.request_timeout
-                    } else {
-                        probe_limit
-                    };
+                    // 排空旧连接统一使用完整 request_timeout，避免唤醒替换误杀在途慢写 RPC。
+                    let drain_timeout = self.args.timing.request_timeout;
                     last_inbound_at = self.swap_ready_conn(
                         ready,
                         SwapTarget {
@@ -166,6 +163,7 @@ impl ConnMachine {
                             pending,
                             view: &mut view,
                             probe: &mut probe,
+                            connected_at: &mut connected_at,
                         },
                         switchback,
                         drain_timeout,
@@ -429,6 +427,8 @@ impl ConnMachine {
             );
         }
         let swapped_at = Instant::now();
+        // 切链后重置建连计时起点，避免新链路秒断误用旧连接时长跳过降级与退避。
+        *target.connected_at = swapped_at;
         target.probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
         if switchback {
             self.lan_degraded_until = None;
@@ -451,6 +451,7 @@ struct SwapTarget<'a> {
     pending: &'a mut Pending,
     view: &'a mut LiveView,
     probe: &'a mut ProbeState,
+    connected_at: &'a mut Instant,
 }
 
 #[cfg(test)]
