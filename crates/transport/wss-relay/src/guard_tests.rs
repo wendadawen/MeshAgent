@@ -331,3 +331,87 @@ fn xff_trailing_nbsp_header_or_suffix_falls_back_to_peer_ip() {
         loopback
     );
 }
+
+#[test]
+fn parse_raw_auth_headers_rejects_bare_crlf_and_duplicate_authorization() {
+    let valid = b"GET /hub?node_id=n1 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cr3t\r\n\r\n";
+    let parsed = parse_raw_auth_headers(valid).expect("合法头应通过");
+    assert_eq!(parsed.bearer, Some("s3cr3t"));
+    assert!(!parsed.has_origin);
+
+    for bad in [
+        &b"GET /hub HTTP/1.1\nHost: x\r\n\r\n"[..],
+        &b"GET /hub HTTP/1.1\r\nHost: x\nAuthorization: Bearer s3cr3t\r\n\r\n"[..],
+        &b"GET /hub HTTP/1.1\r\nHost: x\rAuthorization: Bearer s3cr3t\r\n\r\n"[..],
+        &b"GET /hub HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"[..],
+        &b"GET /hub HTTP/1.1\r\nHost: x\r\nAuthorization: Basic abc\r\nAuthorization: Bearer s3cr3t\r\n\r\n"[..],
+        &b"GET /hub HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cr3t\r\n"[..],
+    ] {
+        assert!(
+            parse_raw_auth_headers(bad).is_err(),
+            "必须拒绝非法请求头: {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    let dup_req = build_request(&[
+        ("authorization", b"Bearer first"),
+        ("authorization", b"Bearer second"),
+    ]);
+    assert!(
+        bearer_token(&dup_req).is_none(),
+        "重复 Authorization 必须拒绝"
+    );
+}
+
+#[test]
+fn cap_buckets_prunes_expired_entries_before_evicting_banned_ip() {
+    let guard = Arc::new(IpGuard::default());
+    let now = Instant::now();
+    let expired_ts = now
+        .checked_sub(RATE_WINDOW + Duration::from_secs(1))
+        .expect("past");
+    let banned_ip: IpAddr = "203.0.113.250".parse().expect("banned");
+    {
+        let mut state = guard.inner.lock().expect("lock");
+        // 阻止 maybe_prune 自动触发，验证 cap_buckets 自身必须先清理过期桶。
+        state.last_prune = Some(now);
+        for i in 0..(MAX_TRACKED_IPS - 1) {
+            let ip = IpAddr::V4(Ipv4Addr::new(192, 0, (i / 256) as u8, (i % 256) as u8));
+            state.auth_fails.insert(ip, VecDeque::from([expired_ts]));
+        }
+        let banned_q: VecDeque<Instant> = (0..MAX_AUTH_FAILS_PER_IP).map(|_| now).collect();
+        state.auth_fails.insert(banned_ip, banned_q);
+        assert_eq!(state.auth_fails.len(), MAX_TRACKED_IPS);
+    }
+    guard.record_auth_fail("198.51.100.99".parse().expect("new ip"));
+    assert!(
+        guard.is_auth_blocked(banned_ip),
+        "过期桶应优先被清理，已封禁 IP 不得被挤出"
+    );
+    let len = guard.inner.lock().expect("lock").auth_fails.len();
+    assert_eq!(len, 2, "过期桶清理后仅应保留已封禁 IP 与新 IP");
+}
+
+#[test]
+fn sha256_and_ct_eq_match_nist_vectors_and_handle_length_differences() {
+    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        hex(sha256::sha256(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex(sha256::sha256(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex(sha256::sha256(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert!(ct_eq("super-secret-token", "super-secret-token"));
+    assert!(!ct_eq("super-secret-token", "super-secret-tokeN"));
+    assert!(!ct_eq("short", "much-longer-secret-token"));
+    assert!(!ct_eq("", "non-empty"));
+}

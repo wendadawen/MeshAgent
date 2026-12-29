@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt, stream};
-use mesh_transport::shared::{LimitedStream, send_fragmented};
+use mesh_transport::shared::{DeferCloseStream, LimitedStream, send_fragmented};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
@@ -22,8 +22,9 @@ pub(crate) use crate::quota::InflightQuota;
 pub(crate) use probe::BridgeTiming;
 use probe::on_ping_tick;
 use probe::{
-    Incoming, NotifyGuard, PauseGuard, PendingFrame, PumpContext, QuotaWait,
-    acquire_quota_with_ping, classify_incoming, is_graceful_read_end, is_multi_fragment, wait_stop,
+    Incoming, PauseGuard, PendingFrame, PumpContext, QuotaWait, WriteGuard,
+    acquire_quota_with_ping, classify_incoming, is_graceful_read_end, wait_after_defer_close,
+    wait_stop,
 };
 #[cfg(test)]
 use tokio_tungstenite::tungstenite::Bytes;
@@ -40,7 +41,8 @@ pub(crate) struct BridgeEnd {
     pub to_hub: u64,
 }
 
-pub(crate) type WsStream = WebSocketStream<FrameGate<PrefixedStream<LimitedStream<TcpStream>>>>;
+pub(crate) type WsStream =
+    WebSocketStream<DeferCloseStream<FrameGate<PrefixedStream<LimitedStream<TcpStream>>>>>;
 
 pub(crate) async fn close_ws(
     writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),
@@ -68,6 +70,31 @@ pub(crate) async fn pipe_bidirectional_gated<S: AsyncRead + AsyncWrite + Unpin>(
         early,
         PipeOptions {
             timing: BridgeTiming::default(),
+            quota,
+            shutdown: Some(shutdown),
+            link_gate: Some(link_gate),
+            hub_gate: Some(hub_gate),
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn pipe_bidirectional_gated_with_timing<S: AsyncRead + AsyncWrite + Unpin>(
+    link_ws: WebSocketStream<S>,
+    hub_ws: WebSocketStream<S>,
+    timing: BridgeTiming,
+    quota: InflightQuota,
+    shutdown: watch::Receiver<bool>,
+    link_gate: FrameQuotaHandle,
+    hub_gate: FrameQuotaHandle,
+) -> BridgeEnd {
+    pipe_bidirectional_inner(
+        link_ws,
+        hub_ws,
+        Vec::new(),
+        PipeOptions {
+            timing,
             quota,
             shutdown: Some(shutdown),
             link_gate: Some(link_gate),
@@ -151,14 +178,16 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
     let hub_read_paused = AtomicBool::new(false);
     let to_hub_writing = AtomicBool::new(false);
     let to_link_writing = AtomicBool::new(false);
-    let to_hub_multi = AtomicBool::new(false);
-    let to_link_multi = AtomicBool::new(false);
-    let to_hub_done = Notify::new();
-    let to_link_done = Notify::new();
+    let to_hub_write_notify = Notify::new();
+    let to_link_write_notify = Notify::new();
     let (hub_stop_tx, hub_stop_rx) = watch::channel(false);
     let (link_stop_tx, link_stop_rx) = watch::channel(false);
     let to_hub = AtomicU64::new(0);
     let to_link = AtomicU64::new(0);
+    let link_gate = opts.link_gate;
+    let hub_gate = opts.hub_gate;
+    let to_hub_defer = hub_gate.as_ref().map(FrameQuotaHandle::defer_close);
+    let to_link_defer = link_gate.as_ref().map(FrameQuotaHandle::defer_close);
     let to_hub_ctx = PumpContext {
         direction: "link→hub",
         src_seen: &link_seen,
@@ -166,14 +195,15 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
         src_read_paused: &link_read_paused,
         dst_read_paused: &hub_read_paused,
         writing: &to_hub_writing,
-        src_writing_multi: &to_hub_multi,
-        src_writing_done: &to_hub_done,
-        dst_writing_multi: &to_link_multi,
-        dst_writing_done: &to_link_done,
+        write_notify: &to_hub_write_notify,
+        peer_writing: &to_link_writing,
+        peer_write_notify: &to_link_write_notify,
         forwarded_bytes: &to_hub,
         timing: opts.timing.clone(),
         quota: opts.quota.clone(),
-        gate_handle: opts.link_gate,
+        gate_handle: link_gate.clone(),
+        dst_gate_handle: hub_gate.clone(),
+        dst_defer_close: to_hub_defer,
         shutdown: opts.shutdown.clone(),
         peer_closed: hub_stop_rx,
     };
@@ -184,14 +214,15 @@ async fn pipe_bidirectional_inner<S: AsyncRead + AsyncWrite + Unpin>(
         src_read_paused: &hub_read_paused,
         dst_read_paused: &link_read_paused,
         writing: &to_link_writing,
-        src_writing_multi: &to_link_multi,
-        src_writing_done: &to_link_done,
-        dst_writing_multi: &to_hub_multi,
-        dst_writing_done: &to_hub_done,
+        write_notify: &to_link_write_notify,
+        peer_writing: &to_hub_writing,
+        peer_write_notify: &to_hub_write_notify,
         forwarded_bytes: &to_link,
         timing: opts.timing,
         quota: opts.quota,
-        gate_handle: opts.hub_gate,
+        gate_handle: hub_gate,
+        dst_gate_handle: link_gate,
+        dst_defer_close: to_link_defer,
         shutdown: opts.shutdown,
         peer_closed: link_stop_rx,
     };
@@ -269,7 +300,7 @@ async fn pump(
     let to_link = direction == "hub→link";
 
     loop {
-        // 探活与停机信号优先于单向洪泛；若反向正在直写多片大帧，暂缓读本侧以免过早读入 Close 触发 SendAfterClosing。
+        // 探活与停机信号优先于单向洪泛；被动 `Close` 已由 `FrameGate` + `DeferCloseControl` 安全延迟，无需暂停反向读取。
         let next_frame = if pending.is_some() {
             tokio::select! {
                 biased;
@@ -282,31 +313,7 @@ async fn pump(
                 }
                 () = std::future::ready(()) => pending.take(),
             }
-        } else if ctx.dst_writing_multi.load(Ordering::Acquire) {
-            let notified = ctx.dst_writing_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !ctx.dst_writing_multi.load(Ordering::Acquire) {
-                continue;
-            }
-            tokio::select! {
-                biased;
-                stop = wait_stop(&mut shutdown, &mut peer_closed) => return stop,
-                _ = ticker.tick() => {
-                    if let Some(reason) = on_ping_tick(writer, &ctx, &mut missed_pongs).await {
-                        return reason;
-                    }
-                }
-                () = &mut notified => {}
-            }
-            continue;
         } else {
-            let started = ctx.dst_writing_done.notified();
-            tokio::pin!(started);
-            started.as_mut().enable();
-            if ctx.dst_writing_multi.load(Ordering::Acquire) {
-                continue;
-            }
             tokio::select! {
                 biased;
                 stop = wait_stop(&mut shutdown, &mut peer_closed) => return stop,
@@ -316,7 +323,6 @@ async fn pump(
                     }
                     continue;
                 }
-                () = &mut started => continue,
                 item = reader.next() => match classify_incoming(item, direction, ctx.src_seen) {
                     Incoming::Data(payload, opcode) => {
                         let permit = ctx
@@ -344,29 +350,50 @@ async fn pump(
         };
         let payload_len = payload.len();
         let bytes = payload_len as u64;
-        let inflight_permit = match permit.or_else(|| ctx.quota.try_acquire(payload_len)) {
-            Some(p) => p,
-            None => {
-                let cost = ctx.quota.permit_cost(payload_len);
-                match acquire_quota_with_ping(
-                    &mut reader,
-                    writer,
-                    &ctx,
-                    &mut ticker,
-                    &mut missed_pongs,
-                    &mut pending,
-                    cost,
-                )
-                .await
-                {
-                    QuotaWait::Acquired(p) => p,
-                    QuotaWait::Closed(reason) => return reason,
+        let inflight_permit = if payload_len == 0 {
+            permit
+        } else {
+            match permit.or_else(|| ctx.quota.try_acquire(payload_len)) {
+                Some(p) => Some(p),
+                None => {
+                    let cost = ctx.quota.permit_cost(payload_len);
+                    match acquire_quota_with_ping(
+                        &mut reader,
+                        writer,
+                        &ctx,
+                        &mut ticker,
+                        &mut missed_pongs,
+                        &mut pending,
+                        cost,
+                    )
+                    .await
+                    {
+                        QuotaWait::Acquired(p) => Some(p),
+                        QuotaWait::Closed(reason) => return reason,
+                    }
                 }
             }
         };
-        let _writing_guard = PauseGuard::enter(ctx.writing);
-        let _multi_guard = is_multi_fragment(payload_len)
-            .then(|| NotifyGuard::enter(ctx.src_writing_multi, ctx.src_writing_done));
+        let _send_defer = match ctx.dst_defer_close.as_ref() {
+            Some(ctrl) => match ctrl.try_enter_send() {
+                Some(guard) => Some(guard),
+                None => {
+                    drop(inflight_permit);
+                    // 对端已收到完整 Close 帧；若反向泵正在写尾帧，持续等待其完成冲刷后再收敛，
+                    // 避免 2s 后误以 peer_closed 截断反向尾帧。
+                    return wait_after_defer_close(
+                        &mut shutdown,
+                        &mut peer_closed,
+                        ctx.peer_writing,
+                        ctx.peer_write_notify,
+                        RELAY_CLOSE_TIMEOUT,
+                    )
+                    .await;
+                }
+            },
+            None => None,
+        };
+        let _writing_guard = WriteGuard::enter(ctx.writing, ctx.write_notify);
         let send_fut = send_fragmented(writer, payload, opcode);
         tokio::pin!(send_fut);
         let mut stop_after_send: Option<&'static str> = None;
@@ -376,7 +403,6 @@ async fn pump(
             if pending.is_some()
                 || payload_len >= ctx.quota.dir_limit()
                 || ctx.quota.available() < ctx.quota.dir_limit()
-                || ctx.dst_writing_multi.load(Ordering::Acquire)
             {
                 let _paused = PauseGuard::enter(ctx.src_read_paused);
                 break send_fut.await;
@@ -394,7 +420,13 @@ async fn pump(
                             .gate_handle
                             .as_ref()
                             .and_then(FrameQuotaHandle::pop_completed)
-                            .or_else(|| ctx.quota.try_acquire(p.len()));
+                            .or_else(|| {
+                                if p.is_empty() {
+                                    None
+                                } else {
+                                    ctx.quota.try_acquire(p.len())
+                                }
+                            });
                         pending = Some(PendingFrame {
                             payload: p,
                             opcode: op,
@@ -413,7 +445,7 @@ async fn pump(
                 }
             }
         };
-        drop(_multi_guard);
+        drop(_send_defer);
         drop(_writing_guard);
         drop(inflight_permit);
         match write_res {
@@ -438,6 +470,9 @@ async fn pump(
 #[cfg(test)]
 #[path = "pipe_resilience_tests.rs"]
 mod resilience_tests;
+#[cfg(test)]
+#[path = "pipe_slow_close_tests.rs"]
+mod slow_close_tests;
 #[cfg(test)]
 #[path = "pipe_tests.rs"]
 mod tests;

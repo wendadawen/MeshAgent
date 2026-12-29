@@ -2,6 +2,8 @@
 
 #[path = "guard_http.rs"]
 mod http;
+#[path = "guard_sha256.rs"]
+mod sha256;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -16,8 +18,8 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 pub(crate) use http::{
-    PrefixedStream, drain_request_headers, parse_raw_auth_headers, read_http_headers,
-    read_request_line,
+    PrefixedStream, parse_raw_auth_headers, read_http_headers, read_request_line,
+    reply_http_non_ws, try_acquire_or_503, wait_shutdown,
 };
 
 const RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -63,9 +65,11 @@ impl ClientIpHeader {
     }
 }
 
-/// 常量时间字节串比较（基于 `subtle::ConstantTimeEq`，避免编译器优化导致时序侧信道）。
+/// 定长摘要常量时间比较：双方先经 SHA-256 映射到 32 字节摘要再调用 `ConstantTimeEq`，消除口令长度时序泄漏。
 pub(crate) fn ct_eq(left: &str, right: &str) -> bool {
-    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
+    let lh = sha256::sha256(left.as_bytes());
+    let rh = sha256::sha256(right.as_bytes());
+    bool::from(lh.ct_eq(&rh))
 }
 
 fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpAddr]) -> bool {
@@ -297,8 +301,12 @@ fn cap_buckets(
     now: Instant,
     full_threshold: usize,
 ) {
-    if !map.contains_key(&ip)
-        && map.len() >= MAX_TRACKED_IPS
+    if map.contains_key(&ip) || map.len() < MAX_TRACKED_IPS {
+        return;
+    }
+    // 驱逐前先清理已过期桶，避免陈旧记录把未到期的已封禁桶提前挤出。
+    prune_map(map, now);
+    if map.len() >= MAX_TRACKED_IPS
         && let Some(oldest) = map
             .iter()
             .min_by_key(|(_, q)| (q.len() >= full_threshold, q.back().copied().unwrap_or(now)))
@@ -409,9 +417,14 @@ impl IpGuard {
 }
 
 pub(crate) fn bearer_token(req: &Request) -> Option<&str> {
-    req.headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
+    let mut values = req.headers().get_all(AUTHORIZATION).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    first
+        .to_str()
+        .ok()
         .and_then(|v| v.strip_prefix("Bearer "))
         .filter(|v| !v.is_empty())
 }

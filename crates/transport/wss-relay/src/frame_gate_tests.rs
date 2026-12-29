@@ -190,38 +190,103 @@ async fn large_reserve_prevents_small_pool_from_starving_large_message_holder() 
     let mut small_permits = Vec::new();
     for _ in 0..28 {
         let (p, promoted) = quota
-            .try_acquire_frame(1024 * 1024, 0, 0, false)
+            .try_acquire_frame(1024 * 1024, 0, 0, 0, false)
             .expect("小消息池未满时应允许申请");
-        assert!(!promoted);
+        assert_eq!(promoted, Promotion::None);
         small_permits.push(p);
     }
     assert_eq!(quota.available_global(), max_msg);
     assert!(
-        quota.try_acquire_frame(64 * 1024, 0, 0, false).is_none(),
+        quota.try_acquire_frame(64 * 1024, 0, 0, 0, false).is_none(),
         "小消息池已满时不得侵占 36 MiB 大消息预留区"
     );
 
-    // 此时独占大消息槽仍可完整申请 36 MiB，彻底消除死锁可能。
+    // 此时独占巨型槽仍可完整申请 36 MiB，彻底消除死锁可能。
     let (mut large, promoted) = quota
-        .try_acquire_frame(64 * 1024, 1024 * 1024, 0, false)
+        .try_acquire_frame(64 * 1024, 1024 * 1024, 0, 0, false)
         .expect("大消息预留区应保证首片晋升");
-    assert!(promoted);
+    assert_eq!(promoted, Promotion::ToJumbo);
     for _ in 0..((max_msg / (64 * 1024)) - 1) {
         let (p, prom) = quota
-            .try_acquire_frame(64 * 1024, large.bytes_len(), 0, true)
-            .expect("已持有大消息槽位时后续分片必须始终成功");
-        assert!(!prom);
+            .try_acquire_frame(64 * 1024, large.bytes_len(), 0, 0, true)
+            .expect("已持有巨型槽位时后续分片必须始终成功");
+        assert_eq!(prom, Promotion::None);
         large.merge(p);
     }
     assert!(
         quota
-            .try_acquire_frame(64 * 1024, 1024 * 1024, 0, false)
+            .try_acquire_frame(64 * 1024, 1024 * 1024, 0, 0, false)
             .is_none(),
-        "同时不得允许第二条大消息进入"
+        "同时不得允许第二条巨型消息进入"
     );
     drop(large);
     drop(small_permits);
     assert_eq!(quota.available_global(), small_cap + max_msg);
+}
+
+#[tokio::test]
+async fn frame_gate_tracks_waiting_quota_and_defers_close_during_active_send() {
+    let quota = InflightQuota::new(64 * 1024, 32 * 1024);
+    let held = quota.try_acquire(64 * 1024).expect("占满全局配额");
+
+    let (mut tx, rx) = duplex(128 * 1024);
+    let (mut gated, handle) =
+        FrameGate::data(rx, quota.clone(), MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES)
+            .skip_handshake_for_test_pair();
+    let data_frame = masked_frame(true, 0x02, &vec![0xAAu8; 32 * 1024]);
+    tx.write_all(&data_frame).await.expect("write data");
+    let mut buf = vec![0u8; 64 * 1024];
+    assert!(
+        timeout(Duration::from_millis(50), gated.read(&mut buf))
+            .await
+            .is_err()
+    );
+    assert!(
+        handle.is_waiting_quota(),
+        "等待配额时必须置位 waiting_quota 以避免探活误杀"
+    );
+    drop(held);
+    let mut drained = 0usize;
+    timeout(Duration::from_secs(1), async {
+        while drained < data_frame.len() {
+            let n = gated.read(&mut buf).await.expect("read ok");
+            assert!(n > 0);
+            drained += n;
+        }
+    })
+    .await
+    .expect("恢复并读完数据帧超时");
+    assert_eq!(drained, data_frame.len());
+    assert!(
+        !handle.is_waiting_quota(),
+        "取得配额后必须清除 waiting_quota"
+    );
+    drop(handle.pop_completed());
+
+    // 活跃发送守卫持有期间，叠加 DeferCloseStream 后被动 Close 必须暂存而不阻塞数据帧，释放守卫后立刻递交。
+    let mut wrapped =
+        mesh_transport::shared::DeferCloseStream::with_control(gated, handle.defer_close(), true);
+    let send_guard = handle.defer_close().try_enter_send().expect("enter send");
+    let close_wire = masked_frame(true, 0x08, &[0x03, 0xE8]);
+    tx.write_all(&close_wire).await.expect("write close");
+    let mut cbuf = [0u8; 32];
+    assert!(
+        timeout(Duration::from_millis(50), wrapped.read(&mut cbuf))
+            .await
+            .is_err(),
+        "活跃多片发送期间不得提前递交被动 Close"
+    );
+    assert!(handle.defer_close().is_peer_closing());
+    assert!(
+        handle.defer_close().try_enter_send().is_none(),
+        "已收到被动 Close 后不得启动新发送"
+    );
+    drop(send_guard);
+    let cn = timeout(Duration::from_secs(1), wrapped.read(&mut cbuf))
+        .await
+        .expect("发送结束后必须立即递交暂存 Close")
+        .expect("read close");
+    assert_eq!(&cbuf[..cn], close_wire.as_slice());
 }
 
 #[tokio::test]
@@ -253,6 +318,139 @@ async fn data_gate_with_real_ws_client_releases_all_permits_on_drop() {
     drop(server_ws);
     drop(handle);
     assert_eq!(quota.available_global(), initial, "析构后必须归还全部配额");
+}
+
+#[tokio::test]
+async fn small_to_medium_to_jumbo_promotion_releases_zero_leak_in_frame_gate() {
+    const KIB: usize = 1024;
+    const CHUNK: usize = 64 * KIB;
+    let quota = InflightQuota::default();
+    let initial = quota.available_global();
+    assert_eq!(quota.debug_state(), (initial, 0, 0, false));
+
+    let (mut tx, rx) = duplex(128 * KIB);
+    let (mut gated, handle) =
+        FrameGate::data(rx, quota.clone(), MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES)
+            .skip_handshake_for_test_pair();
+    let mut buf = vec![0u8; 128 * KIB];
+    let payload = vec![0x42u8; CHUNK];
+    // 发送 16 片 64 KiB（共 1 MiB，仍处小池）。
+    for idx in 0..16 {
+        let frame = masked_frame(false, if idx == 0 { 0x02 } else { 0x00 }, &payload);
+        let mut got = 0usize;
+        tokio::join!(
+            async { tx.write_all(&frame).await.expect("write") },
+            async {
+                while got < frame.len() {
+                    let n = gated.read(&mut buf).await.expect("read");
+                    assert!(n > 0);
+                    got += n;
+                }
+            }
+        );
+    }
+    assert_eq!(
+        quota.debug_state(),
+        (initial - 16 * CHUNK, 16 * CHUNK, 0, false)
+    );
+
+    // 第 17 片触发 ToMedium：small_used 必须清零，medium_used 必须精确为 1088 KiB。
+    let f17 = masked_frame(false, 0x00, &payload);
+    let mut got = 0usize;
+    tokio::join!(async { tx.write_all(&f17).await.expect("w17") }, async {
+        while got < f17.len() {
+            got += gated.read(&mut buf).await.expect("r17");
+        }
+    });
+    assert_eq!(
+        quota.debug_state(),
+        (initial - 17 * CHUNK, 0, 17 * CHUNK, false)
+    );
+
+    // 续发至 129 片（8 MiB + 64 KiB），第 129 片触发 ToJumbo：medium_used 必须归零且无任何泄漏。
+    for idx in 17..129 {
+        let frame = masked_frame(idx == 128, 0x00, &payload);
+        let mut n_got = 0usize;
+        tokio::join!(async { tx.write_all(&frame).await.expect("w") }, async {
+            while n_got < frame.len() {
+                n_got += gated.read(&mut buf).await.expect("r");
+            }
+        });
+    }
+    assert_eq!(quota.debug_state(), (initial - 129 * CHUNK, 0, 0, true));
+
+    let finished = handle.pop_completed().expect("completed jumbo permit");
+    drop(finished);
+    assert_eq!(
+        quota.debug_state(),
+        (initial, 0, 0, false),
+        "ToMedium -> ToJumbo -> Drop 后不得泄漏任何 small/medium/jumbo 配额"
+    );
+}
+
+#[tokio::test]
+async fn data_gate_rejects_empty_continuation_flood_and_excess_fragments() {
+    let quota = InflightQuota::default();
+
+    // 1. 连续 0 字节 FIN=0 Continuation 洪水必须被拒绝。
+    let (mut tx1, rx1) = duplex(64 * 1024);
+    let (mut g1, _h1) =
+        FrameGate::data(rx1, quota.clone(), MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES)
+            .skip_handshake_for_test_pair();
+    let mut flood = masked_frame(false, 0x02, &[]);
+    for _ in 0..(MAX_CONSECUTIVE_EMPTY_FRAGMENTS + 2) {
+        flood.extend_from_slice(&masked_frame(false, 0x00, &[]));
+    }
+    tx1.write_all(&flood).await.expect("write empty flood");
+    let mut buf = [0u8; 4096];
+    let err1 = timeout(Duration::from_secs(1), async {
+        loop {
+            match g1.read(&mut buf).await {
+                Ok(0) => panic!("应报 InvalidData 而非 EOF"),
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        }
+    })
+    .await
+    .expect("应立即拦截空分片洪水");
+    assert_eq!(err1.kind(), io::ErrorKind::InvalidData);
+    assert!(err1.to_string().contains("空分片"));
+
+    // 2. 非空 1 字节分片超过 MAX_DATA_MESSAGE_FRAGMENTS 同样必须被拒绝。
+    let (mut tx2, rx2) = duplex(128 * 1024);
+    let (mut g2, _h2) =
+        FrameGate::data(rx2, quota.clone(), MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES)
+            .skip_handshake_for_test_pair();
+    let writer = tokio::spawn(async move {
+        let _ = tx2.write_all(&masked_frame(false, 0x02, &[1])).await;
+        for _ in 0..(MAX_DATA_MESSAGE_FRAGMENTS + 4) {
+            if tx2
+                .write_all(&masked_frame(false, 0x00, &[1]))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let err2 = timeout(Duration::from_secs(3), async {
+        loop {
+            match g2.read(&mut buf).await {
+                Ok(0) => panic!("应报 InvalidData 而非 EOF"),
+                Ok(_) => continue,
+                Err(e) => break e,
+            }
+        }
+    })
+    .await
+    .expect("应立即拦截超限分片数");
+    assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+    assert!(err2.to_string().contains("分片数超出安全上限"));
+    drop(g2);
+    drop(_h2);
+    let _ = writer.await;
+    assert_eq!(quota.debug_state(), (quota.available_global(), 0, 0, false));
 }
 
 trait SkipPairExt<S> {

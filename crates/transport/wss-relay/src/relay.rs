@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use mesh_transport::shared::{
-    CONTROL_WS_MESSAGE_BYTES, LimitedStream, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, accept_tcp,
-    configure_tcp_keepalive, control_ws_config, unmap_ipv4, ws_config as relay_ws_config,
+    CONTROL_WS_MESSAGE_BYTES, DeferCloseStream, LimitedStream, MAX_WS_FRAME_BYTES,
+    MAX_WS_MESSAGE_BYTES, accept_tcp, configure_tcp_keepalive, control_ws_config, unmap_ipv4,
+    ws_config as relay_ws_config,
 };
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -33,8 +33,9 @@ use tracing::{debug, warn};
 use crate::frame_gate::{FrameGate, MAX_CONTROL_MESSAGE_FRAGMENTS};
 use crate::guard::{
     ClientIpHeader, IpConnPermit, IpGuard, PRE_BRIDGE_READ_LIMIT, PrefixedStream,
-    RawHandshakePermit, UnauthLease, bearer_token, check_token, drain_request_headers, http_reply,
-    parse_query, read_request_line, require_param, resolve_client_ip,
+    RawHandshakePermit, UnauthLease, bearer_token, check_token, http_reply, parse_query,
+    read_request_line, reply_http_non_ws, require_param, resolve_client_ip, try_acquire_or_503,
+    wait_shutdown,
 };
 use crate::pipe::InflightQuota;
 use handlers::{BridgeWaiterPayload, handle_bridge, handle_hub, handle_link, pre_auth_hub_family};
@@ -47,8 +48,9 @@ const HTTP_SHORT_REPLY_TIMEOUT: Duration = Duration::from_millis(200);
 const OVERLOAD_REPLY_TIMEOUT: Duration = Duration::from_millis(50);
 /// 优雅退出时等待活跃连接发送 WS Close 并收尾的硬超时（略高于单连接 2s 关闭预算）。
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(2500);
-/// 预握手配额分层隔离：首行快读（256）、`/hub`+`/bridge` 预握手（128）、`/link` 预握手（128）。
+/// 预握手配额分层隔离：首行快读（256）、`/hub`+`/bridge` 预鉴权读头（128）、预握手（各 128）。
 const MAX_REQUEST_LINE_CONNS: usize = 256;
+const MAX_HUB_PRE_AUTH_CONNS: usize = 128;
 const MAX_HUB_PRE_HANDSHAKE_CONNS: usize = 128;
 const MAX_LINK_PRE_HANDSHAKE_CONNS: usize = 128;
 const MAX_LINK_CONNS: usize = 640;
@@ -109,6 +111,7 @@ struct RelayState {
     /// 锁顺序铁律：同时需要两把锁时必须先锁 `hubs` 再锁 `active_links`，且严禁跨 `.await` 持锁。
     hubs: StdMutex<HashMap<String, HubEntry>>,
     active_links: StdMutex<HashMap<String, ActiveLink>>,
+    hub_pre_auth_slots: Arc<Semaphore>,
     hub_pre_handshake_slots: Arc<Semaphore>,
     link_pre_handshake_slots: Arc<Semaphore>,
     link_slots: Arc<Semaphore>,
@@ -149,6 +152,7 @@ impl RelayState {
             next_hub_gen: AtomicU64::new(1),
             hubs: StdMutex::new(HashMap::new()),
             active_links: StdMutex::new(HashMap::new()),
+            hub_pre_auth_slots: Arc::new(Semaphore::new(MAX_HUB_PRE_AUTH_CONNS)),
             hub_pre_handshake_slots: Arc::new(Semaphore::new(limits.hub)),
             link_pre_handshake_slots: Arc::new(Semaphore::new(limits.link)),
             link_slots: Arc::new(Semaphore::new(MAX_LINK_CONNS)),
@@ -175,14 +179,6 @@ impl RelayState {
             ClientIpHeader::default(),
             PreHandshakeLimits::default(),
         )
-    }
-}
-
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    while !*rx.borrow_and_update() {
-        if rx.changed().await.is_err() {
-            return;
-        }
     }
 }
 
@@ -309,35 +305,6 @@ async fn serve_inner(
     Ok(())
 }
 
-async fn write_http_and_close(stream: &mut TcpStream, resp: &[u8], deadline: Instant) {
-    let _ = tokio::time::timeout_at(deadline, async {
-        if stream.write_all(resp).await.is_ok() {
-            let _ = stream.shutdown().await;
-        }
-    })
-    .await;
-}
-
-/// 在紧凑超时内吸收剩余 HTTP 请求头并回写非 WS 短响应，同时即时响应优雅停机信号。
-async fn reply_http_non_ws(
-    stream: &mut TcpStream,
-    prefix: &[u8],
-    resp: &[u8],
-    budget: Duration,
-    handshake_deadline: Instant,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) {
-    let deadline = handshake_deadline.min(Instant::now() + budget);
-    tokio::select! {
-        biased;
-        () = wait_shutdown(shutdown_rx) => {}
-        () = async {
-            drain_request_headers(stream, prefix, deadline).await;
-            write_http_and_close(stream, resp, deadline).await;
-        } => {}
-    }
-}
-
 async fn handle_tcp(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -393,7 +360,19 @@ async fn handle_tcp(
     let is_hub_route = target == "/hub" || target.starts_with("/hub?");
     let is_bridge_route = target == "/bridge" || target.starts_with("/bridge?");
     let is_hub_family = is_hub_route || is_bridge_route;
-    if is_hub_family {
+    let (hub_pre_auth_permit, handshake_permit) = if is_hub_family {
+        let pre_auth = try_acquire_or_503(
+            &state.hub_pre_auth_slots,
+            &mut stream,
+            &prefix,
+            OVERLOAD_REPLY_TIMEOUT,
+            handshake_deadline,
+            &mut shutdown_rx,
+            "Hub/Bridge 预鉴权队列已满",
+        )
+        .await?;
+        // 立即归还首行快读槽，确保慢速 `/hub` 或 `/bridge` 请求头读取绝不占满 `/health` 可用配额。
+        drop(req_line_permit);
         pre_auth_hub_family(
             &mut stream,
             peer,
@@ -403,27 +382,32 @@ async fn handle_tcp(
             &mut shutdown_rx,
         )
         .await?;
-    }
-    let pre_pool = if is_hub_family {
-        &state.hub_pre_handshake_slots
-    } else {
-        &state.link_pre_handshake_slots
-    };
-    let Ok(handshake_permit) = Arc::clone(pre_pool).try_acquire_owned() else {
-        warn!(peer = %peer, hub_family = is_hub_family, "路由预握手配额池已满，拒绝新连接");
-        reply_http_non_ws(
+        let permit = try_acquire_or_503(
+            &state.hub_pre_handshake_slots,
             &mut stream,
             &prefix,
-            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
             OVERLOAD_REPLY_TIMEOUT,
             handshake_deadline,
             &mut shutdown_rx,
+            "路由预握手配额池已满",
         )
-        .await;
-        return Err("路由预握手配额池已满".to_owned());
+        .await?;
+        (Some(pre_auth), permit)
+    } else {
+        let permit = try_acquire_or_503(
+            &state.link_pre_handshake_slots,
+            &mut stream,
+            &prefix,
+            OVERLOAD_REPLY_TIMEOUT,
+            handshake_deadline,
+            &mut shutdown_rx,
+            "路由预握手配额池已满",
+        )
+        .await?;
+        drop(req_line_permit);
+        (None, permit)
     };
-    // 已安全交接至路由专属预握手配额池，立即归还首行快读槽。
-    drop(req_line_permit);
+    drop(hub_pre_auth_permit);
 
     let ws_cfg = if is_hub_route {
         control_ws_config()
@@ -435,11 +419,11 @@ async fn handle_tcp(
     let prefixed = PrefixedStream::new(prefix, limited);
     let (gated, gate_handle) = if is_hub_route {
         (
-            FrameGate::control(
+            DeferCloseStream::new(FrameGate::control(
                 prefixed,
                 CONTROL_WS_MESSAGE_BYTES,
                 MAX_CONTROL_MESSAGE_FRAGMENTS,
-            ),
+            )),
             None,
         )
     } else {
@@ -449,11 +433,15 @@ async fn handle_tcp(
             MAX_WS_FRAME_BYTES,
             MAX_WS_MESSAGE_BYTES,
         );
-        (gate, Some(handle))
+        let ctrl = handle.defer_close();
+        (
+            DeferCloseStream::with_control(gate, ctrl, false),
+            Some(handle),
+        )
     };
 
     let mut chosen_route = None;
-    let ws = tokio::select! {
+    let mut ws = tokio::select! {
         biased;
         () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
         res = tokio::time::timeout_at(
@@ -538,9 +526,10 @@ async fn handle_tcp(
             .map_err(|e| format!("WebSocket 握手失败: {e}"))?,
     };
 
-    // 握手与路由归类完成，立即释放预握手槽位，避免已建链连接占用预握手并发配额。
+    // 握手与路由归类完成，立即释放预握手槽位并启用被动 Close 延迟层。
     drop(handshake_permit);
     drop(raw_ip_permit);
+    ws.get_mut().activate();
 
     let route = chosen_route.ok_or("缺少中继路由")?;
     match route {

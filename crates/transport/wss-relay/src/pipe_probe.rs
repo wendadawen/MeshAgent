@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mesh_transport::shared::{MAX_WS_FRAME_BYTES, WS_WRITE_TIMEOUT};
+use mesh_transport::shared::{DeferCloseControl, WS_WRITE_TIMEOUT};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Bytes;
@@ -36,6 +36,27 @@ impl Drop for PauseGuard<'_> {
     }
 }
 
+/// 写端活跃守卫：进入与退出均广播唤醒反向泵，防止并发慢写期间 `try_enter_send() == None` 误超时截断尾帧。
+pub(super) struct WriteGuard<'a> {
+    flag: &'a AtomicBool,
+    notify: &'a Notify,
+}
+
+impl<'a> WriteGuard<'a> {
+    pub(super) fn enter(flag: &'a AtomicBool, notify: &'a Notify) -> Self {
+        flag.store(true, Ordering::Release);
+        notify.notify_waiters();
+        Self { flag, notify }
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BridgeTiming {
     pub(crate) ping_interval: Duration,
@@ -55,31 +76,6 @@ impl Default for BridgeTiming {
     }
 }
 
-pub(super) struct NotifyGuard<'a> {
-    flag: &'a AtomicBool,
-    notify: &'a Notify,
-}
-
-impl<'a> NotifyGuard<'a> {
-    pub(super) fn enter(flag: &'a AtomicBool, notify: &'a Notify) -> Self {
-        flag.store(true, Ordering::Release);
-        // 立即唤醒正在等待 reader.next() 的反向泵，避免其在多片直写期间过早读入 Close。
-        notify.notify_waiters();
-        Self { flag, notify }
-    }
-}
-
-impl Drop for NotifyGuard<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-}
-
-pub(super) fn is_multi_fragment(len: usize) -> bool {
-    len > MAX_WS_FRAME_BYTES
-}
-
 pub(super) struct PumpContext<'a> {
     pub(super) direction: &'static str,
     pub(super) src_seen: &'a AtomicBool,
@@ -87,17 +83,31 @@ pub(super) struct PumpContext<'a> {
     pub(super) src_read_paused: &'a AtomicBool,
     pub(super) dst_read_paused: &'a AtomicBool,
     pub(super) writing: &'a AtomicBool,
-    /// 本方向是否正在分片直写多片大消息（> 64 KiB），用于阻止反向过早读入 `Close` 触发 `SendAfterClosing`。
-    pub(super) src_writing_multi: &'a AtomicBool,
-    pub(super) src_writing_done: &'a Notify,
-    pub(super) dst_writing_multi: &'a AtomicBool,
-    pub(super) dst_writing_done: &'a Notify,
+    pub(super) write_notify: &'a Notify,
+    pub(super) peer_writing: &'a AtomicBool,
+    pub(super) peer_write_notify: &'a Notify,
     pub(super) forwarded_bytes: &'a AtomicU64,
     pub(super) timing: BridgeTiming,
     pub(super) quota: InflightQuota,
     pub(super) gate_handle: Option<FrameQuotaHandle>,
+    pub(super) dst_gate_handle: Option<FrameQuotaHandle>,
+    pub(super) dst_defer_close: Option<DeferCloseControl>,
     pub(super) shutdown: Option<watch::Receiver<bool>>,
     pub(super) peer_closed: watch::Receiver<bool>,
+}
+
+impl PumpContext<'_> {
+    pub(super) fn src_gate_waiting(&self) -> bool {
+        self.gate_handle
+            .as_ref()
+            .is_some_and(FrameQuotaHandle::is_waiting_quota)
+    }
+
+    pub(super) fn dst_gate_waiting(&self) -> bool {
+        self.dst_gate_handle
+            .as_ref()
+            .is_some_and(FrameQuotaHandle::is_waiting_quota)
+    }
 }
 
 pub(super) struct PendingFrame {
@@ -166,8 +176,8 @@ pub(super) async fn on_ping_tick(
         *missed_pongs = 0;
         return None;
     }
-    let dst_paused = ctx.dst_read_paused.load(Ordering::Acquire);
-    let src_paused = ctx.src_read_paused.load(Ordering::Acquire);
+    let dst_paused = ctx.dst_read_paused.load(Ordering::Acquire) || ctx.dst_gate_waiting();
+    let src_paused = ctx.src_read_paused.load(Ordering::Acquire) || ctx.src_gate_waiting();
     if dst_paused && !src_paused {
         // 仅单侧受背压暂停读取时免除对端探活误杀；双侧同时暂停时必须恢复探活，防止双黑洞死链永不回收。
         *missed_pongs = 0;
@@ -177,6 +187,14 @@ pub(super) async fn on_ping_tick(
         }
         return None;
     }
+    // 借用 DeferCloseGuard 原子阻断探活与被动 Close 递交竞态；若对端已进入 peer_closing，跳过发 Ping 等待正常收尾排空。
+    let _ping_defer = match ctx.dst_defer_close.as_ref() {
+        Some(ctrl) => match ctrl.try_enter_send() {
+            Some(guard) => Some(guard),
+            None => return None,
+        },
+        None => None,
+    };
     if *missed_pongs >= ctx.timing.max_missed_pongs {
         warn!(
             direction,
@@ -245,6 +263,40 @@ pub(super) async fn wait_stop(
         biased;
         () = wait_flag(shutdown) => "relay_shutdown",
         () = wait_peer => "peer_closed",
+    }
+}
+
+/// 收到被动 `Close` 后等待反向泵收尾：若反向泵正在写尾帧，持续等待其冲刷完成（其自身已受
+/// `WS_WRITE_TIMEOUT` / `WS_MESSAGE_TIMEOUT` 封顶）；仅在反向泵未写作时按 `close_timeout` 收敛。
+pub(super) async fn wait_after_defer_close(
+    shutdown: &mut Option<watch::Receiver<bool>>,
+    peer_closed: &mut watch::Receiver<bool>,
+    peer_writing: &AtomicBool,
+    peer_write_notify: &Notify,
+    close_timeout: Duration,
+) -> &'static str {
+    loop {
+        let notified = peer_write_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if peer_writing.load(Ordering::Acquire) {
+            tokio::select! {
+                stop = wait_stop(shutdown, peer_closed) => return stop,
+                () = &mut notified => continue,
+            }
+        }
+        match timeout(close_timeout, async {
+            tokio::select! {
+                stop = wait_stop(shutdown, peer_closed) => Some(stop),
+                () = &mut notified => None,
+            }
+        })
+        .await
+        {
+            Ok(Some(stop)) => return stop,
+            Ok(None) => continue,
+            Err(_) => return "peer_closed",
+        }
     }
 }
 

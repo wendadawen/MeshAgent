@@ -2,11 +2,14 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::Instant;
 
 const MAX_REQUEST_LINE_BYTES: usize = 2048;
 /// 非 WebSocket 响应与 `/hub`/`/bridge` 预鉴权阶段最多读取的 HTTP 请求头字节上限。
@@ -57,6 +60,9 @@ pub(crate) async fn read_request_line(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            if buf[..pos].iter().any(|&b| b == b'\r' || b == b'\n') {
+                return Err("HTTP 首行包含非法裸 CR/LF".to_owned());
+            }
             let line = std::str::from_utf8(&buf[..pos])
                 .map_err(|_| "HTTP 首行包含非法 UTF-8".to_owned())?
                 .to_owned();
@@ -115,40 +121,60 @@ pub(crate) struct RawAuthHeaders<'a> {
     pub(crate) x_real_ip: Vec<&'a [u8]>,
 }
 
-pub(crate) fn parse_raw_auth_headers(header_bytes: &[u8]) -> RawAuthHeaders<'_> {
+/// 严格按 `\r\n` 切分请求行与请求头（拒绝裸 `\r`/`\n` 与重复 `Authorization` 头），
+/// 与 `bearer_token` 的唯一头语义完全对齐。
+pub(crate) fn parse_raw_auth_headers(
+    header_bytes: &[u8],
+) -> Result<RawAuthHeaders<'_>, &'static str> {
     let mut out = RawAuthHeaders {
         has_origin: false,
         bearer: None,
         xff: Vec::new(),
         x_real_ip: Vec::new(),
     };
-    let body = header_bytes
-        .strip_suffix(b"\r\n\r\n")
-        .unwrap_or(header_bytes);
-    let mut lines = body.split(|&b| b == b'\n');
-    let _ = lines.next(); // 跳过请求首行
-    for raw_line in lines {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            continue;
+    let Some(body) = header_bytes.strip_suffix(b"\r\n\r\n") else {
+        return Err("HTTP 请求头缺少合法 CRLF 结束符");
+    };
+    let mut rest = body;
+    let mut first_line = true;
+    let mut seen_auth = false;
+    loop {
+        let (line, next) = match rest.windows(2).position(|w| w == b"\r\n") {
+            Some(pos) => (&rest[..pos], Some(&rest[pos + 2..])),
+            None => (rest, None),
         };
-        let name = line[..colon].trim_ascii();
-        let val = line[colon + 1..].trim_ascii();
-        if name.eq_ignore_ascii_case(b"origin") {
-            out.has_origin = true;
-        } else if name.eq_ignore_ascii_case(b"authorization") {
-            if let Ok(s) = std::str::from_utf8(val)
-                && let Some(tok) = s.strip_prefix("Bearer ").filter(|v| !v.is_empty())
-            {
-                out.bearer = Some(tok);
+        if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return Err("HTTP 请求头包含非法裸 CR/LF");
+        }
+        if first_line {
+            first_line = false;
+        } else if let Some(colon) = line.iter().position(|&b| b == b':') {
+            let name = line[..colon].trim_ascii();
+            let val = line[colon + 1..].trim_ascii();
+            if name.eq_ignore_ascii_case(b"origin") {
+                out.has_origin = true;
+            } else if name.eq_ignore_ascii_case(b"authorization") {
+                if seen_auth {
+                    return Err("HTTP 请求包含重复 Authorization 头");
+                }
+                seen_auth = true;
+                if let Ok(s) = std::str::from_utf8(val)
+                    && let Some(tok) = s.strip_prefix("Bearer ").filter(|v| !v.is_empty())
+                {
+                    out.bearer = Some(tok);
+                }
+            } else if name.eq_ignore_ascii_case(b"x-forwarded-for") {
+                out.xff.push(val);
+            } else if name.eq_ignore_ascii_case(b"x-real-ip") {
+                out.x_real_ip.push(val);
             }
-        } else if name.eq_ignore_ascii_case(b"x-forwarded-for") {
-            out.xff.push(val);
-        } else if name.eq_ignore_ascii_case(b"x-real-ip") {
-            out.x_real_ip.push(val);
+        }
+        match next {
+            Some(tail) => rest = tail,
+            None => break,
         }
     }
-    out
+    Ok(out)
 }
 
 /// 带预读前缀的异步流：用于先完整读出 HTTP 首行/请求头判断路由与鉴权，再无损交回 `tokio-tungstenite`。
@@ -208,5 +234,68 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn write_http_and_close(stream: &mut TcpStream, resp: &[u8], deadline: Instant) {
+    let _ = tokio::time::timeout_at(deadline, async {
+        if stream.write_all(resp).await.is_ok() {
+            let _ = stream.shutdown().await;
+        }
+    })
+    .await;
+}
+
+/// 在紧凑超时内吸收剩余 HTTP 请求头并回写非 WS 短响应，同时即时响应优雅停机信号。
+pub(crate) async fn reply_http_non_ws(
+    stream: &mut TcpStream,
+    prefix: &[u8],
+    resp: &[u8],
+    budget: Duration,
+    handshake_deadline: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let deadline = handshake_deadline.min(Instant::now() + budget);
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown_rx) => {}
+        () = async {
+            drain_request_headers(stream, prefix, deadline).await;
+            write_http_and_close(stream, resp, deadline).await;
+        } => {}
+    }
+}
+
+pub(crate) async fn try_acquire_or_503(
+    pool: &Arc<Semaphore>,
+    stream: &mut TcpStream,
+    prefix: &[u8],
+    budget: Duration,
+    deadline: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    err_msg: &'static str,
+) -> Result<OwnedSemaphorePermit, String> {
+    match Arc::clone(pool).try_acquire_owned() {
+        Ok(permit) => Ok(permit),
+        Err(_) => {
+            reply_http_non_ws(
+                stream,
+                prefix,
+                b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                budget,
+                deadline,
+                shutdown_rx,
+            )
+            .await;
+            Err(err_msg.to_owned())
+        }
     }
 }

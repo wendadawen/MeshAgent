@@ -406,6 +406,84 @@ async fn unlock_from_stale_hub_generation_is_rejected() {
 }
 
 #[tokio::test]
+async fn active_newer_hub_generation_can_unlock_already_bridged_link_only() {
+    use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+    let state = Arc::new(RelayState::new(RelayConfig::default()));
+    let (h2_io, h2_peer) = tokio::io::duplex(4096);
+    let h2_ws = WebSocketStream::from_raw_socket(h2_io, Role::Server, None).await;
+    let mut h2_client = WebSocketStream::from_raw_socket(h2_peer, Role::Client, None).await;
+    let h2_slot = Arc::clone(&state.hub_control_slots)
+        .try_acquire_owned()
+        .expect("slot");
+    let (_tx2, rx2) = mpsc::channel(4);
+    let h1_gen = state.next_hub_gen.fetch_add(1, Ordering::Relaxed);
+    let h2_gen = state.next_hub_gen.fetch_add(1, Ordering::Relaxed);
+    let (h2_tx, _h2_rx) = mpsc::channel(4);
+    let (h2_stop, _h2_stop_rx) = oneshot::channel();
+    state.lock_hubs().insert(
+        "reconn-hub".into(),
+        HubEntry {
+            generation: h2_gen,
+            slot: h2_slot,
+            stop: h2_stop,
+            tx: h2_tx,
+        },
+    );
+    let guard = Arc::new(IpGuard::default());
+    let (bridged_budget, pending_budget) = (
+        Arc::new(AtomicUsize::new(1024)),
+        Arc::new(AtomicUsize::new(1024)),
+    );
+    let (waiter_tx, _waiter_rx) = oneshot::channel();
+    for (cid, ip, waiter, budget) in [
+        ("bridged-on-h1", "198.51.100.21", None, &bridged_budget),
+        (
+            "pending-on-h1",
+            "198.51.100.22",
+            Some(waiter_tx),
+            &pending_budget,
+        ),
+    ] {
+        let permit = guard.try_enter_link(ip.parse().expect("ip")).expect("ip");
+        state.lock_links().insert(
+            cid.into(),
+            ActiveLink {
+                node_id: "reconn-hub".into(),
+                hub_gen: h1_gen,
+                waiter,
+                budget: Arc::clone(budget),
+                unauth: permit.unauth_lease(),
+            },
+        );
+    }
+    let ctrl_state = Arc::clone(&state);
+    let ctrl_task = tokio::spawn(async move {
+        handlers::hub_control(h2_ws, "reconn-hub", h2_gen, &ctrl_state, rx2).await;
+    });
+    for (cid, expect_ok) in [("bridged-on-h1", true), ("pending-on-h1", false)] {
+        let cmd = serde_json::json!({"type": "unlock", "conn_id": cid});
+        h2_client
+            .send(Message::Text(cmd.to_string().into()))
+            .await
+            .expect("send");
+        let ack = tokio::time::timeout(Duration::from_secs(2), h2_client.next())
+            .await
+            .expect("ack timeout")
+            .expect("ack frame")
+            .expect("ok");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(ack.to_text().expect("text")).expect("json"),
+            serde_json::json!({"type": "unlock_ack", "conn_id": cid, "ok": expect_ok})
+        );
+    }
+    assert_eq!(bridged_budget.load(Ordering::Acquire), usize::MAX);
+    assert_eq!(pending_budget.load(Ordering::Acquire), 1024);
+    drop(h2_client);
+    let _ = tokio::time::timeout(Duration::from_secs(1), ctrl_task).await;
+}
+
+#[tokio::test]
 async fn unauth_hub_requests_do_not_consume_hub_pre_handshake_slots() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -13,14 +13,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{Instrument, debug, debug_span, info, warn};
 use uuid::Uuid;
 
-use super::{
-    ActiveLink, HTTP_SHORT_REPLY_TIMEOUT, HubEntry, REQUEST_LINE_TIMEOUT, RelayState,
-    reply_http_non_ws, wait_shutdown,
-};
+use super::{ActiveLink, HTTP_SHORT_REPLY_TIMEOUT, HubEntry, REQUEST_LINE_TIMEOUT, RelayState};
 use crate::frame_gate::FrameQuotaHandle;
 use crate::guard::{
-    IpConnPermit, check_token, parse_raw_auth_headers, read_http_headers,
-    resolve_client_ip_from_headers,
+    IpConnPermit, check_token, parse_raw_auth_headers, read_http_headers, reply_http_non_ws,
+    resolve_client_ip_from_headers, wait_shutdown,
 };
 use crate::pipe::{WsStream, close_ws, pipe_bidirectional_gated};
 use std::net::SocketAddr;
@@ -78,7 +75,21 @@ pub(super) async fn pre_auth_hub_family(
         () = wait_shutdown(shutdown_rx) => return Err("中继正在关闭".to_owned()),
         res = read_http_headers(stream, prefix, auth_deadline) => res?,
     };
-    let raw_hdrs = parse_raw_auth_headers(&prefix[..hdr_end]);
+    let raw_hdrs = match parse_raw_auth_headers(&prefix[..hdr_end]) {
+        Ok(h) => h,
+        Err(reason) => {
+            reply_http_non_ws(
+                stream,
+                prefix,
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                HTTP_SHORT_REPLY_TIMEOUT,
+                handshake_deadline,
+                shutdown_rx,
+            )
+            .await;
+            return Err(reason.to_owned());
+        }
+    };
     let resp: &'static [u8] = if raw_hdrs.has_origin {
         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     } else if state.token.is_some() {
@@ -201,8 +212,12 @@ pub(super) async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut missed_pongs: u8 = 0;
     loop {
+        if *shutdown_rx.borrow_and_update() {
+            close_ws(&mut ws, "hub").await;
+            break;
+        }
+        // 仅保留停机信号高优检查；避免持续 `/link` Accept 通知通过 `biased;` 饿死 `Unlock` 与心跳检测。
         tokio::select! {
-            biased;
             () = wait_shutdown(&mut shutdown_rx) => {
                 close_ws(&mut ws, "hub").await;
                 break;
@@ -230,7 +245,8 @@ pub(super) async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                                 continue;
                             }
                             let ok = {
-                                // 严格按 hubs -> active_links 顺序加锁：仅允许当前活跃代际的 Hub 解锁已完成 /bridge 建桥的同代际 Link。
+                                // 严格按 hubs -> active_links 顺序加锁：仅允许当前活跃代际的 Hub 解锁已完成 /bridge 建桥
+                                // 且所属代际不晚于自身的 Link（兼容控制连接切代时仍存活的已鉴权桥接，仍拦截旧代际越权解锁）。
                                 let hubs = state.lock_hubs();
                                 let links = state.lock_links();
                                 if hubs
@@ -238,7 +254,7 @@ pub(super) async fn hub_control<S: AsyncRead + AsyncWrite + Unpin>(
                                     .is_some_and(|entry| entry.generation == generation)
                                     && let Some(active) = links.get(&conn_id)
                                     && active.node_id == node_id
-                                    && active.hub_gen == generation
+                                    && generation >= active.hub_gen
                                     && active.waiter.is_none()
                                 {
                                     active.budget.store(usize::MAX, Ordering::Release);
@@ -427,3 +443,90 @@ pub(super) async fn handle_bridge(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, timeout};
+
+    use super::super::{PreHandshakeLimits, RelayConfig, serve_inner};
+    use crate::guard::ClientIpHeader;
+
+    #[tokio::test]
+    async fn slow_hub_headers_do_not_starve_health_request_line_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let limits = PreHandshakeLimits {
+            request_line: 2,
+            hub: 2,
+            link: 2,
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(serve_inner(
+            listener,
+            RelayConfig::default(),
+            ClientIpHeader::Peer,
+            limits,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        // 发起 4 条（> request_line=2）已完成首行但卡在请求头的慢速 /hub 连接：
+        // 它们必须归还 req_line_permit 并迁入 hub_pre_auth_slots，不得饿死 /health。
+        let mut slow_hubs = Vec::new();
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(addr).await.expect("connect slow hub");
+            s.write_all(b"GET /hub?node_id=slow HTTP/1.1\r\nHost: localhost\r\n")
+                .await
+                .expect("write partial hub");
+            slow_hubs.push(s);
+        }
+        // 等待首行被读取完毕后，并发发起 /health 仍必须秒回 200 OK。
+        tokio::task::yield_now().await;
+        let mut health = TcpStream::connect(addr).await.expect("connect health");
+        health
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write health");
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(1), health.read_to_end(&mut resp))
+            .await
+            .expect("健康检查被慢 /hub 饿死")
+            .expect("read health");
+        assert!(
+            String::from_utf8_lossy(&resp).ends_with("\r\n\r\nok"),
+            "实际响应: {}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        // 重复 Authorization 头在预鉴权阶段即被 400 Bad Request 拒绝。
+        let mut dup = TcpStream::connect(addr).await.expect("connect dup auth");
+        dup.write_all(
+            b"GET /hub?node_id=dup HTTP/1.1\r\nHost: localhost\r\n\
+              Authorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n",
+        )
+        .await
+        .expect("write dup auth");
+        let mut dup_resp = Vec::new();
+        timeout(Duration::from_secs(1), dup.read_to_end(&mut dup_resp))
+            .await
+            .expect("dup auth timeout")
+            .expect("read dup resp");
+        assert!(
+            dup_resp.starts_with(b"HTTP/1.1 400"),
+            "重复 Authorization 必须返回 400，实际: {}",
+            String::from_utf8_lossy(&dup_resp)
+        );
+
+        drop(slow_hubs);
+        let _ = shutdown_tx.send(());
+        let _ = timeout(Duration::from_secs(2), server).await;
+    }
+}
+
+#[cfg(test)]
+#[path = "relay_handlers_tests.rs"]
+mod fair_tests;

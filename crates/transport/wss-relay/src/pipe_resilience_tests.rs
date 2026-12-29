@@ -69,6 +69,9 @@ async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
     let src_paused = AtomicBool::new(false);
     let dst_paused = AtomicBool::new(false);
     let writing = AtomicBool::new(false);
+    let write_notify = Notify::new();
+    let peer_writing = AtomicBool::new(false);
+    let peer_write_notify = Notify::new();
     let forwarded = AtomicU64::new(0);
     let (_peer_tx, peer_rx) = watch::channel(false);
     let ctx = PumpContext {
@@ -78,14 +81,15 @@ async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
         writing: &writing,
-        src_writing_multi: &AtomicBool::new(false),
-        src_writing_done: &Notify::new(),
-        dst_writing_multi: &AtomicBool::new(false),
-        dst_writing_done: &Notify::new(),
+        write_notify: &write_notify,
+        peer_writing: &peer_writing,
+        peer_write_notify: &peer_write_notify,
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
         gate_handle: None,
+        dst_gate_handle: None,
+        dst_defer_close: None,
         shutdown: None,
         peer_closed: peer_rx,
     };
@@ -131,6 +135,9 @@ async fn graceful_close_with_failed_tail_flush_reports_write_error() {
     let src_paused = AtomicBool::new(false);
     let dst_paused = AtomicBool::new(false);
     let writing = AtomicBool::new(false);
+    let write_notify = Notify::new();
+    let peer_writing = AtomicBool::new(false);
+    let peer_write_notify = Notify::new();
     let forwarded = AtomicU64::new(0);
     let (_peer_tx, peer_rx) = watch::channel(false);
     let ctx = PumpContext {
@@ -140,14 +147,15 @@ async fn graceful_close_with_failed_tail_flush_reports_write_error() {
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
         writing: &writing,
-        src_writing_multi: &AtomicBool::new(false),
-        src_writing_done: &Notify::new(),
-        dst_writing_multi: &AtomicBool::new(false),
-        dst_writing_done: &Notify::new(),
+        write_notify: &write_notify,
+        peer_writing: &peer_writing,
+        peer_write_notify: &peer_write_notify,
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
         gate_handle: None,
+        dst_gate_handle: None,
+        dst_defer_close: None,
         shutdown: None,
         peer_closed: peer_rx,
     };
@@ -218,6 +226,9 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
     let src_paused = AtomicBool::new(true);
     let dst_paused = AtomicBool::new(true);
     let writing = AtomicBool::new(false);
+    let write_notify = Notify::new();
+    let peer_writing = AtomicBool::new(false);
+    let peer_write_notify = Notify::new();
     let forwarded = AtomicU64::new(0);
     let (_peer_tx, peer_rx) = watch::channel(false);
     let timing = BridgeTiming {
@@ -232,14 +243,15 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
         writing: &writing,
-        src_writing_multi: &AtomicBool::new(false),
-        src_writing_done: &Notify::new(),
-        dst_writing_multi: &AtomicBool::new(false),
-        dst_writing_done: &Notify::new(),
+        write_notify: &write_notify,
+        peer_writing: &peer_writing,
+        peer_write_notify: &peer_write_notify,
         forwarded_bytes: &forwarded,
         timing,
         quota: InflightQuota::default(),
         gate_handle: None,
+        dst_gate_handle: None,
+        dst_defer_close: None,
         shutdown: None,
         peer_closed: peer_rx,
     };
@@ -300,28 +312,60 @@ async fn quota_wait_propagates_link_close_immediately_without_hanging() {
 
 #[tokio::test]
 async fn half_close_drains_reverse_in_flight_large_frame() {
-    use mesh_transport::shared::send_fragmented;
+    use mesh_transport::shared::{MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, send_fragmented};
     use tokio_tungstenite::tungstenite::Bytes;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::Data;
 
     let first_write = Arc::new(Notify::new());
     let (link_io, left_raw) = duplex(1024);
     let (hub_io, right_raw) = duplex(1024);
+    let quota = InflightQuota::default();
     let link = WebSocketStream::from_raw_socket(link_io, Role::Client, None).await;
     let left_wrapped = NotifyOnFirstWrite {
         inner: left_raw,
         notified: false,
         notify: Arc::clone(&first_write),
     };
-    let left = WebSocketStream::from_raw_socket(left_wrapped, Role::Server, None).await;
+    let (left_gate, link_handle) = FrameGate::data(
+        left_wrapped,
+        quota.clone(),
+        MAX_WS_FRAME_BYTES,
+        MAX_WS_MESSAGE_BYTES,
+    );
+    let left_defer = mesh_transport::shared::DeferCloseStream::with_control(
+        left_gate.skip_handshake_for_test(),
+        link_handle.defer_close(),
+        true,
+    );
+    let left = WebSocketStream::from_raw_socket(left_defer, Role::Server, None).await;
     let mut hub = WebSocketStream::from_raw_socket(hub_io, Role::Client, None).await;
     let right_wrapped = NotifyOnFirstWrite {
         inner: right_raw,
         notified: false,
         notify: Arc::new(Notify::new()),
     };
-    let right = WebSocketStream::from_raw_socket(right_wrapped, Role::Server, None).await;
-    let bridge = tokio::spawn(pipe_bidirectional(left, right, Vec::new()));
+    let (right_gate, hub_handle) = FrameGate::data(
+        right_wrapped,
+        quota.clone(),
+        MAX_WS_FRAME_BYTES,
+        MAX_WS_MESSAGE_BYTES,
+    );
+    let right_defer = mesh_transport::shared::DeferCloseStream::with_control(
+        right_gate.skip_handshake_for_test(),
+        hub_handle.defer_close(),
+        true,
+    );
+    let right = WebSocketStream::from_raw_socket(right_defer, Role::Server, None).await;
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bridge = tokio::spawn(pipe_bidirectional_gated(
+        left,
+        right,
+        Vec::new(),
+        quota,
+        shutdown_rx,
+        link_handle,
+        hub_handle,
+    ));
 
     let payload = Bytes::from(vec![0x7Du8; 512 * 1024]);
     let expected = payload.clone();
@@ -371,6 +415,9 @@ async fn shutdown_drains_in_flight_fragmented_message_without_truncation() {
     let src_paused = AtomicBool::new(false);
     let dst_paused = AtomicBool::new(false);
     let writing = AtomicBool::new(false);
+    let write_notify = Notify::new();
+    let peer_writing = AtomicBool::new(false);
+    let peer_write_notify = Notify::new();
     let forwarded = AtomicU64::new(0);
     let (_peer_tx, peer_rx) = watch::channel(false);
     let ctx = PumpContext {
@@ -380,14 +427,15 @@ async fn shutdown_drains_in_flight_fragmented_message_without_truncation() {
         src_read_paused: &src_paused,
         dst_read_paused: &dst_paused,
         writing: &writing,
-        src_writing_multi: &AtomicBool::new(false),
-        src_writing_done: &Notify::new(),
-        dst_writing_multi: &AtomicBool::new(false),
-        dst_writing_done: &Notify::new(),
+        write_notify: &write_notify,
+        peer_writing: &peer_writing,
+        peer_write_notify: &peer_write_notify,
         forwarded_bytes: &forwarded,
         timing: BridgeTiming::default(),
         quota: InflightQuota::default(),
         gate_handle: None,
+        dst_gate_handle: None,
+        dst_defer_close: None,
         shutdown: Some(shutdown_rx),
         peer_closed: peer_rx,
     };
@@ -430,4 +478,68 @@ async fn shutdown_drains_in_flight_fragmented_message_without_truncation() {
         "优雅停机不得在 FIN=0 分片中途强插 Close 截断消息"
     );
     assert_eq!(forwarded.load(Ordering::Relaxed), expected_bytes);
+}
+
+#[tokio::test]
+async fn ping_tick_skips_send_when_peer_is_already_closing() {
+    use mesh_transport::shared::DeferCloseControl;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+    let src_seen = AtomicBool::new(false);
+    let dst_seen = AtomicBool::new(false);
+    let src_paused = AtomicBool::new(true);
+    let dst_paused = AtomicBool::new(true);
+    let writing = AtomicBool::new(false);
+    let write_notify = Notify::new();
+    let peer_writing = AtomicBool::new(false);
+    let peer_write_notify = Notify::new();
+    let forwarded = AtomicU64::new(0);
+    let (_peer_tx, peer_rx) = watch::channel(false);
+    let defer_close = DeferCloseControl::default();
+    assert!(defer_close.try_begin_emit_close(std::task::Waker::noop()));
+    assert!(defer_close.is_peer_closing());
+
+    let ctx = PumpContext {
+        direction: "link→hub",
+        src_seen: &src_seen,
+        dst_seen: &dst_seen,
+        src_read_paused: &src_paused,
+        dst_read_paused: &dst_paused,
+        writing: &writing,
+        write_notify: &write_notify,
+        peer_writing: &peer_writing,
+        peer_write_notify: &peer_write_notify,
+        forwarded_bytes: &forwarded,
+        timing: BridgeTiming {
+            ping_interval: Duration::from_millis(10),
+            max_missed_pongs: 1,
+            paused_tick_tx: None,
+        },
+        quota: InflightQuota::default(),
+        gate_handle: None,
+        dst_gate_handle: None,
+        dst_defer_close: Some(defer_close),
+        shutdown: None,
+        peer_closed: peer_rx,
+    };
+
+    let mut pings = 0usize;
+    let mut writer = Box::pin(sink::unfold(&mut pings, |count, msg: Message| {
+        if matches!(msg, Message::Ping(_)) {
+            *count += 1;
+        }
+        std::future::ready(Err::<_, WsError>(WsError::Protocol(
+            ProtocolError::SendAfterClosing,
+        )))
+    }));
+    let mut missed = 0u8;
+    assert_eq!(on_ping_tick(&mut writer, &ctx, &mut missed).await, None);
+    assert_eq!(missed, 0);
+
+    // 即使 missed_pongs 已达上限，对端已进入 peer_closing 也应等待正常收尾排空而非误报 ping 超时。
+    missed = 1;
+    assert_eq!(on_ping_tick(&mut writer, &ctx, &mut missed).await, None);
+    drop(writer);
+    assert_eq!(pings, 0);
+    assert_eq!(missed, 1);
 }
