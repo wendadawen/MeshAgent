@@ -3,7 +3,7 @@
 // 并在 200ms 停顿、IME 结束、失焦、发送前与切会话时同步到全局 store，根治打字“慢半拍”。
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { loadPersistedHubDraft } from "../../state/draftPersistence";
+import { flushPersistedDrafts, loadPersistedHubDraft } from "../../state/draftPersistence";
 import { useMesh } from "../../state/store";
 import type { Draft } from "../../state/types";
 import { syncDraftText, syncDraftTextForHub } from "../../state/ui";
@@ -319,6 +319,26 @@ export function useComposerDraft(opts: {
     ro.observe(el);
     return () => ro.disconnect();
   }, [inputRef, scheduleResize]);
+
+  // 切后台或页面挂起前立即把防抖中的草稿落盘到 store 与 localStorage，避免移动端切 App 后未满 200ms 的输入丢失。
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const flushNow = () => {
+      if (dirtyRef.current) {
+        flushText(sid, textRef.current, hubId);
+      }
+      flushPersistedDrafts();
+    };
+    const onVisibility = () => {
+      if (document.hidden) flushNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", flushNow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", flushNow);
+    };
+  }, [sid, hubId, flushText]);
 
   // 仅在真正卸载时冲洗未落盘脏草稿；NewChat 仅在已提交/销毁（既非活跃也未暂存且无实时草稿）时跳过，
   // 切会话、切 Hub、快捷键、点击通知等离页动作仍同步落盘最后 200ms 防抖输入。
