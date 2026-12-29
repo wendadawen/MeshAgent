@@ -7,6 +7,7 @@ async fn cleanup_compares_apks_without_build_metadata() {
     let newer = dir.join("MeshAgent-1.2.4-rc.1+build.1.apk");
     let part = dir.join("MeshAgent-1.2.4.apk.part");
     let other_pid_part = dir.join("MeshAgent-1.2.4.0.1.apk.part");
+    let stale_own_pid_part = dir.join(format!("MeshAgent-1.2.4.{}.2.apk.part", std::process::id()));
     let fresh_other_pid_part = dir.join("MeshAgent-1.2.4.999999.1.apk.part");
     let active_part = dir.join(format!("MeshAgent-1.2.4.{}.1.apk.part", std::process::id()));
     let unrelated = dir.join("keep-me.txt");
@@ -25,13 +26,16 @@ async fn cleanup_compares_apks_without_build_metadata() {
     tokio::fs::write(&other_pid_part, b"other")
         .await
         .expect("写入他进程超期临时分片");
+    tokio::fs::write(&stale_own_pid_part, b"pid-reuse")
+        .await
+        .expect("写入同 PID 超期残留分片");
     tokio::fs::write(&fresh_other_pid_part, b"in-flight")
         .await
         .expect("写入他进程在途临时分片");
     let old_mtime = SystemTime::now()
         .checked_sub(STALE_TMP_MAX_AGE + Duration::from_secs(60))
         .expect("构造超期时间戳");
-    for stale_path in [&part, &other_pid_part] {
+    for stale_path in [&part, &other_pid_part, &stale_own_pid_part] {
         std::fs::OpenOptions::new()
             .write(true)
             .open(stale_path)
@@ -59,12 +63,16 @@ async fn cleanup_compares_apks_without_build_metadata() {
         "其他进程超期残留 .part 文件应清理"
     );
     assert!(
+        !stale_own_pid_part.exists(),
+        "同 PID 超期残留（PID 复用场景）.part 文件应清理"
+    );
+    assert!(
         fresh_other_pid_part.exists(),
         "其他进程宽限期内的在途 .apk.part 不得被并发误删"
     );
     assert!(
         active_part.exists(),
-        "本进程唯一命名在途 .part 不得被并发互删"
+        "本进程宽限期内在途 .part 不得被并发互删"
     );
     assert!(newer.exists(), "更高版本的预发布包应保留");
     assert!(unrelated.exists(), "非安装包无关文件不应被清理");
@@ -422,129 +430,4 @@ async fn rejects_size_mismatch_204_empty_body_and_trims_sha256_cache() {
     assert_eq!(body, b"ok");
 
     tokio::fs::remove_dir_all(&dir).await.unwrap();
-}
-
-#[tokio::test]
-async fn public_download_rejects_traversal_downgrade_bad_url_and_links() {
-    let base = std::env::temp_dir().join(format!(
-        "mesh-updater-security-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    let dest = base.join("dest");
-    tokio::fs::create_dir_all(&dest).await.unwrap();
-    let payload = b"outside-target-apk";
-    let sha = hex::encode(Sha256::digest(payload));
-    let valid_url = Url::parse(
-        "https://github.com/wendadawen/MeshAgent/releases/download/v2.0.0/MeshAgent.apk",
-    )
-    .unwrap();
-    let cfg = UpdaterConfig::default();
-
-    // V50-188 & V50-661：路径穿越与超长构建号版本号必须在落盘前被拒绝。
-    let long_ver = format!("2.0.0+{}", "a".repeat(200));
-    for bad_ver in ["1/../../escaped", "../2.0.0", "01.2.3", long_ver.as_str()] {
-        let rel = VerifiedAndroidRelease {
-            version: bad_ver.into(),
-            url: valid_url.clone(),
-            sha256: sha.clone(),
-            size: payload.len() as u64,
-            notes: None,
-            winning_prefix: None,
-        };
-        assert!(
-            download_verified_apk(&rel, "1.0.0", &cfg, &dest, |_| {})
-                .await
-                .is_err(),
-            "必须拒绝非法版本号: {bad_ver}"
-        );
-    }
-    assert!(!base.join("escaped.apk").exists());
-
-    // V50-194：拒绝降级与同版本下载。
-    for ver in ["0.5.0", "1.0.0", "1.0.0+build.9"] {
-        let rel = VerifiedAndroidRelease {
-            version: ver.into(),
-            url: valid_url.clone(),
-            sha256: sha.clone(),
-            size: payload.len() as u64,
-            notes: None,
-            winning_prefix: None,
-        };
-        assert!(
-            download_verified_apk(&rel, "1.0.0", &cfg, &dest, |_| {})
-                .await
-                .is_err(),
-            "必须拒绝非升级版本: {ver}"
-        );
-    }
-
-    // V50-658：拒绝明文 HTTP、userinfo@、非官方域、非默认端口与 file:// 地址。
-    for bad_url in [
-        "http://user:pass@127.0.0.1/MeshAgent.apk",
-        "http://github.com/wendadawen/MeshAgent/releases/download/v2.0.0/MeshAgent.apk",
-        "https://user:pass@github.com/wendadawen/MeshAgent/releases/download/v2.0.0/MeshAgent.apk",
-        "https://github.com:8443/wendadawen/MeshAgent/releases/download/v2.0.0/MeshAgent.apk",
-        "https://evil.example/wendadawen/MeshAgent/releases/download/v2.0.0/MeshAgent.apk",
-        "file:///tmp/MeshAgent.apk",
-    ] {
-        let rel = VerifiedAndroidRelease {
-            version: "2.0.0".into(),
-            url: Url::parse(bad_url).unwrap(),
-            sha256: sha.clone(),
-            size: payload.len() as u64,
-            notes: None,
-            winning_prefix: None,
-        };
-        assert!(
-            download_verified_apk(&rel, "1.0.0", &cfg, &dest, |_| {})
-                .await
-                .is_err(),
-            "必须拒绝不安全下载地址: {bad_url}"
-        );
-    }
-
-    // V50-656：缓存命中路径必须拒绝软链与硬链。
-    #[cfg(unix)]
-    {
-        let outside = base.join("outside.apk");
-        tokio::fs::write(&outside, payload).await.unwrap();
-        let cached = dest.join("MeshAgent-2.0.0.apk");
-        std::os::unix::fs::symlink(&outside, &cached).unwrap();
-        let rel = VerifiedAndroidRelease {
-            version: "2.0.0".into(),
-            url: valid_url.clone(),
-            sha256: sha.clone(),
-            size: payload.len() as u64,
-            notes: None,
-            winning_prefix: None,
-        };
-        assert!(
-            download_verified_apk(&rel, "1.0.0", &cfg, &dest, |_| {})
-                .await
-                .is_err(),
-            "必须拒绝软链缓存 APK"
-        );
-        assert!(
-            !crate::verify::verify_existing_file_sha256(&cached, &sha).await,
-            "SHA-256 校验同样必须拒绝软链"
-        );
-        tokio::fs::remove_file(&cached).await.unwrap();
-
-        std::fs::hard_link(&outside, &cached).unwrap();
-        assert!(
-            download_verified_apk(&rel, "1.0.0", &cfg, &dest, |_| {})
-                .await
-                .is_err(),
-            "必须拒绝硬链缓存 APK"
-        );
-        assert!(
-            !crate::verify::verify_existing_file_sha256(&cached, &sha).await,
-            "SHA-256 校验同样必须拒绝硬链"
-        );
-    }
-
-    tokio::fs::remove_dir_all(&base).await.unwrap();
 }

@@ -19,8 +19,7 @@ use crate::http::{
 };
 use crate::mirror::{
     ProbeOutcome, UpdaterConfig, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, is_allowed_any_repo_release_asset, probe_check_attempts,
-    system_proxy_url,
+    build_download_attempts, is_allowed_release_asset, probe_check_attempts, system_proxy_url,
 };
 use crate::util::{
     RegularFileError, STALE_TMP_MAX_AGE, download_progress_pct, is_metadata_stale,
@@ -141,6 +140,49 @@ impl Drop for PartFileGuard {
     }
 }
 
+/// 校验已落盘的 Android APK 缓存文件：
+/// 拦截目录逃逸、非 `.apk` 后缀、软链/硬链、空文件与大小不匹配（`expected_size == 0` 跳过定长比较），并流式校验 SHA-256。
+pub async fn verify_cached_apk(
+    path: &Path,
+    dest_dir: &Path,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> bool {
+    let expected_sha256 = expected_sha256.trim().to_owned();
+    if !is_valid_sha256_hex(&expected_sha256) || expected_size > MAX_APK_BYTES {
+        return false;
+    }
+    let path_owned = path.to_path_buf();
+    let dir_owned = dest_dir.to_path_buf();
+    let Ok(true) = tokio::task::spawn_blocking(move || {
+        let Ok(canon_dir) = std::fs::canonicalize(&dir_owned) else {
+            return false;
+        };
+        let Some(parent) = path_owned.parent() else {
+            return false;
+        };
+        let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+            return false;
+        };
+        if !canon_parent.starts_with(&canon_dir) {
+            return false;
+        }
+        path_owned
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
+    })
+    .await
+    else {
+        return false;
+    };
+    let Ok((mut file, meta)) = open_regular_single_link(path).await else {
+        return false;
+    };
+    let size_ok = meta.len() > 0 && (expected_size == 0 || meta.len() == expected_size);
+    size_ok && verify_file_sha256(&mut file, &expected_sha256).await
+}
+
 /// 下载并流式校验 APK SHA-256，返回已落盘可安装的本地 APK 路径。
 pub async fn download_verified_apk<F>(
     release: &VerifiedAndroidRelease,
@@ -152,8 +194,8 @@ pub async fn download_verified_apk<F>(
 where
     F: FnMut(u64),
 {
-    if !is_allowed_any_repo_release_asset(&release.url) {
-        return Err("安装包下载地址必须是受信任的 GitHub 官方 HTTPS 发布资产地址".into());
+    if !is_allowed_release_asset(crate::github_repo(), &release.url) {
+        return Err("安装包下载地址必须是受信任的官方 GitHub Release HTTPS 资产地址".into());
     }
     download_verified_apk_inner(release, current_version, cfg, dest_dir, on_progress).await
 }
@@ -280,25 +322,22 @@ where
     Err(last_error.unwrap_or_else(|| "下载安装包失败".into()))
 }
 
-/// 清理超期未完成的 `.part` 临时文件以及版本号不高于当前已装版本的旧 APK。
-/// 保留当前进程正在写入的唯一 `.{pid}.{seq}.apk.part` 以及尚未超过宽限期的他进程在途分片，避免并发下载互删。
+/// 清理超期未完成的 `.part` 临时文件（含旧格式与同 PID 复用残留）以及版本号不高于当前已装版本的旧 APK。
+/// 与 `util::cleanup_stale_tmps` 对齐，仅按 `STALE_TMP_MAX_AGE` 判断陈旧性，保留宽限期内的在途分片避免并发下载互删。
 pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
     let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await else {
         return;
     };
     let cur = parse_semver(current_version).ok();
-    let my_pid = std::process::id().to_string();
     let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
         if name.ends_with(".part") {
-            let is_stale = is_stale_part_file(&name, &my_pid)
-                && entry
-                    .metadata()
-                    .await
-                    .ok()
-                    .is_some_and(|meta| is_metadata_stale(&meta, now, STALE_TMP_MAX_AGE));
+            let is_stale = is_stale_part_file(&name)
+                && entry.metadata().await.ok().is_some_and(|meta| {
+                    meta.file_type().is_file() && is_metadata_stale(&meta, now, STALE_TMP_MAX_AGE)
+                });
             if is_stale {
                 let _ = tokio::fs::remove_file(&path).await;
             }
@@ -321,25 +360,11 @@ pub async fn cleanup_stale_apks(dest_dir: &Path, current_version: &str) {
     }
 }
 
-/// 判定 `.part` 临时包是否属于陈旧残留：仅匹配 `MeshAgent-*.apk.part`，保留本进程在途唯一命名分片，绝不误删无关 `.part` 文件。
-fn is_stale_part_file(name: &str, my_pid: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix("MeshAgent-")
+/// 判定 `.part` 临时包是否属于本组件命名范围（`MeshAgent-*.apk.part`），含旧格式与同 PID 复用残留；绝不误删无关 `.part` 文件。
+fn is_stale_part_file(name: &str) -> bool {
+    name.strip_prefix("MeshAgent-")
         .and_then(|rest| rest.strip_suffix(".apk.part"))
-    else {
-        return false;
-    };
-    let mut parts = stem.rsplitn(3, '.');
-    let (Some(seq), Some(pid), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
-        return true;
-    };
-    let is_my_active = parse_semver(ver).is_ok()
-        && !pid.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && !seq.is_empty()
-        && seq.bytes().all(|b| b.is_ascii_digit())
-        && pid == my_pid;
-    !is_my_active
+        .is_some()
 }
 
 async fn stream_download_and_hash<F>(
@@ -449,6 +474,10 @@ where
         .map_err(|err| format!("同步临时安装包失败: {err}"))?;
     Ok(hex::encode(hasher.finalize()))
 }
+
+#[cfg(test)]
+#[path = "android_guard_tests.rs"]
+mod guard_tests;
 
 #[cfg(test)]
 #[path = "android_tests.rs"]

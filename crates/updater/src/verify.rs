@@ -50,7 +50,7 @@ pub(crate) fn decode_minisign_pair(
 }
 
 /// 校验 minisign 签名：兼容 Tauri `.sig`（Base64 包装）与原始 minisign 多行文本。
-#[cfg(any(feature = "android", test))]
+#[cfg(any(feature = "http", test))]
 pub(crate) fn verify_minisign(
     pubkey_base64: &str,
     payload: &[u8],

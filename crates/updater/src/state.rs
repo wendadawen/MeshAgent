@@ -76,6 +76,26 @@ impl<P> UpdaterCore<P> {
         next
     }
 
+    /// 仅当当前状态满足 `predicate` 时才原子更新并回调通知，避免并发取消覆盖进行中的下载或安装态。
+    pub fn publish_if<Pred, F>(
+        &self,
+        predicate: Pred,
+        next: UpdateStateDto,
+        emit: F,
+    ) -> Option<UpdateStateDto>
+    where
+        Pred: FnOnce(Option<&UpdateStateDto>) -> bool,
+        F: FnOnce(UpdateBridgeEvent<'_>),
+    {
+        let mut current = lock_unpoisoned(&self.current);
+        if !predicate(current.as_ref()) {
+            return None;
+        }
+        *current = Some(next.clone());
+        emit(UpdateBridgeEvent::UpdateChanged { update: &next });
+        Some(next)
+    }
+
     /// 统一发布错误状态并原样返回错误消息，供桌面端与移动端构造协议错误载荷。
     pub fn publish_error<F>(&self, current: String, message: String, emit: F) -> String
     where
@@ -225,7 +245,37 @@ mod tests {
         );
         core.set_pending(Some("v0.7.0"));
         assert_eq!(core.take_pending(), Some("v0.7.0"));
-        assert_eq!(core.take_pending(), None);
+        assert!(core.take_pending().is_none());
+    }
+
+    #[test]
+    fn publish_if_updates_only_when_predicate_matches() {
+        let core: UpdaterCore<&'static str> = UpdaterCore::default();
+        let mut emitted = Vec::new();
+        core.publish(
+            UpdateStateDto::Installing {
+                current: "0.9.0".into(),
+                version: "0.9.1".into(),
+            },
+            |ev| {
+                if let Ok(v) = serde_json::to_value(ev) {
+                    emitted.push(v["update"]["status"].as_str().unwrap_or("").to_owned());
+                }
+            },
+        );
+        let skipped = core.publish_if(
+            |cur| matches!(cur, Some(UpdateStateDto::WaitingIdle { .. })),
+            UpdateStateDto::Idle {
+                current: "0.9.0".into(),
+            },
+            |_| emitted.push("idle".into()),
+        );
+        assert!(skipped.is_none());
+        assert_eq!(emitted, vec!["installing"]);
+        assert!(matches!(
+            core.snapshot("0.9.0"),
+            UpdateStateDto::Installing { .. }
+        ));
     }
 
     #[tokio::test]

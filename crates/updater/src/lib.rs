@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "android")]
 pub use android::{
     VerifiedAndroidRelease, check_android_update, cleanup_stale_apks, download_verified_apk,
+    verify_cached_apk,
 };
 #[cfg(feature = "desktop")]
 pub use desktop::{
@@ -46,7 +47,7 @@ pub use util::{download_progress_pct, is_same_version};
 /// 跨端统一的更新包缓存子目录名（桌面端与移动端共用，避免目录名漂移）。
 pub const UPDATES_CACHE_DIR: &str = "updates";
 
-/// 官方 Release 更新签名公钥（桌面端与移动端单一真源，与 `clients/desktop/src-tauri/tauri.conf.json` 保持完全一致）。
+/// 官方 Release 更新签名公钥（桌面端与移动端单一真源）。
 pub const EMBEDDED_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVCNTAyRkM3MTNEQjk4MjQKUldRa21Oc1R4eTlRNjB0WDFkbWFnL1VxL2JrUnhSQitiWGdHNytKQzY5bkRHcU8rR3cweFVWR2UK";
 
 /// 默认 GitHub 仓库路径（构建期可通过 `MESHAGENT_GITHUB_REPO` 覆盖，供 fork 自行发版）。

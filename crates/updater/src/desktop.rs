@@ -22,11 +22,12 @@ use crate::util::{
     RegularFileError, STALE_TMP_MAX_AGE, download_progress_pct, is_metadata_stale,
     is_newer_version, open_regular_single_link, parse_semver, strip_v_prefix, sync_parent_dir,
 };
-use crate::verify::{decode_minisign_pair, verify_file_minisign};
+use crate::verify::{decode_minisign_pair, verify_file_minisign, verify_minisign};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(18);
 const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(900);
 const MAX_MANIFEST_BYTES: usize = 128 * 1024;
+const MAX_SIG_BYTES: usize = 16 * 1024;
 /// 桌面端 Electron 更新归档上限（512 MiB，覆盖内置 Chromium 归档与未来增量空间）。
 const MAX_DESKTOP_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -57,6 +58,10 @@ pub fn current_desktop_platform() -> &'static str {
     #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
     {
         "windows-x86_64"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        "unsupported"
     }
 }
 
@@ -134,7 +139,42 @@ fn parse_desktop_manifest(
     }))
 }
 
-/// 检查桌面端是否有新版本：按镜像策略拉取 `latest.json` 并校验平台条目与签名元数据。
+fn verify_and_parse_desktop_manifest(
+    repo: &str,
+    platform: &str,
+    pubkey_base64: &str,
+    current_version: &str,
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    prefix: Option<&str>,
+) -> Result<Option<VerifiedDesktopRelease>, String> {
+    let sig_text = std::str::from_utf8(sig_bytes)
+        .map_err(|_| "桌面更新清单签名文件不是有效 UTF-8 文本".to_owned())?;
+    if let Err(err) = verify_minisign(pubkey_base64, manifest_bytes, sig_text) {
+        tracing::warn!(prefix = ?prefix, error = %err, "桌面更新清单签名校验失败，拒绝该源并切换下一个");
+        return Err(err);
+    }
+    parse_desktop_manifest(
+        repo,
+        platform,
+        pubkey_base64,
+        current_version,
+        manifest_bytes,
+        prefix,
+    )
+}
+
+struct DesktopCheckContext<'a> {
+    repo: &'a str,
+    platform: &'a str,
+    pubkey_base64: &'a str,
+    current_version: &'a str,
+    manifest_origin: &'a Url,
+    sig_origin: &'a Url,
+    proxy: Option<&'a Url>,
+}
+
+/// 检查桌面端是否有新版本：同步拉取 `latest.json` 与 `latest.json.sig`，先校验整份清单 minisign 签名再解析字段。
 pub async fn check_desktop_update(
     repo: &str,
     pubkey_base64: &str,
@@ -146,33 +186,54 @@ pub async fn check_desktop_update(
         "https://github.com/{repo}/releases/latest/download/latest.json"
     ))
     .map_err(|err| format!("构造更新清单地址失败: {err}"))?;
+    let sig_origin = Url::parse(&format!(
+        "https://github.com/{repo}/releases/latest/download/latest.json.sig"
+    ))
+    .map_err(|err| format!("构造更新清单签名地址失败: {err}"))?;
     let platform = current_desktop_platform();
     let proxy = system_proxy_url();
     let attempts = build_check_attempts(cfg, proxy.is_some());
+    let ctx = DesktopCheckContext {
+        repo,
+        platform,
+        pubkey_base64,
+        current_version,
+        manifest_origin: &manifest_origin,
+        sig_origin: &sig_origin,
+        proxy: proxy.as_ref(),
+    };
+    let ctx_ref = &ctx;
 
-    probe_check_attempts(attempts, |prefix, use_proxy| {
-        let origin = manifest_origin.clone();
-        let active_proxy = use_proxy.then(|| proxy.clone()).flatten();
-        async move {
-            let client = build_client(
-                prefix.as_deref(),
-                active_proxy.as_ref(),
-                Some(CHECK_TIMEOUT),
-                current_version,
-            )?;
-            let url = apply_mirror_prefix(prefix.as_deref(), &origin);
-            let bytes = fetch_bounded(&client, &url, MAX_MANIFEST_BYTES).await?;
-            parse_desktop_manifest(
-                repo,
-                platform,
-                pubkey_base64,
-                current_version,
-                &bytes,
-                prefix.as_deref(),
-            )
-        }
+    probe_check_attempts(attempts, |prefix, use_proxy| async move {
+        try_check_desktop_source(ctx_ref, prefix.as_deref(), use_proxy).await
     })
     .await
+}
+
+async fn try_check_desktop_source(
+    ctx: &DesktopCheckContext<'_>,
+    prefix: Option<&str>,
+    use_proxy: bool,
+) -> Result<Option<VerifiedDesktopRelease>, String> {
+    let client = build_client(
+        prefix,
+        use_proxy.then_some(ctx.proxy).flatten(),
+        Some(CHECK_TIMEOUT),
+        ctx.current_version,
+    )?;
+    let manifest_url = apply_mirror_prefix(prefix, ctx.manifest_origin);
+    let sig_url = apply_mirror_prefix(prefix, ctx.sig_origin);
+    let manifest_bytes = fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES).await?;
+    let sig_bytes = fetch_bounded(&client, &sig_url, MAX_SIG_BYTES).await?;
+    verify_and_parse_desktop_manifest(
+        ctx.repo,
+        ctx.platform,
+        ctx.pubkey_base64,
+        ctx.current_version,
+        &manifest_bytes,
+        &sig_bytes,
+        prefix,
+    )
 }
 
 /// 对缓存目录中已落盘的常规单链接桌面更新包执行流式 minisign 验签。
@@ -206,6 +267,45 @@ fn target_archive_path(dest_dir: &Path, version: &str) -> Result<PathBuf, String
     Ok(dest_dir.join(format!("MeshAgent-v{safe_ver}.app.tar.gz")))
 }
 
+/// 临时 `.desktop-*.part` RAII 清理守卫：下载 Future 被取消或异常退出时自动删除残片。
+struct PartFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 判定 `.desktop-{pid}-{nonce}.part` 是否属于本组件命名范围（含同 PID 复用残留）；陈旧性统一由 `STALE_TMP_MAX_AGE` 决定。
+fn is_stale_desktop_part_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix(".desktop-")
+        .and_then(|rest| rest.strip_suffix(".part"))
+    else {
+        return false;
+    };
+    let Some((pid, nonce)) = stem.split_once('-') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid) && digits(nonce)
+}
+
 async fn sweep_stale_parts(dest_dir: &Path) {
     let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await else {
         return;
@@ -214,13 +314,15 @@ async fn sweep_stale_parts(dest_dir: &Path) {
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.ends_with(".part") {
+        if !is_stale_desktop_part_name(&name) {
             continue;
         }
-        if let Ok(meta) = entry.metadata().await
+        let path = entry.path();
+        if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
+            && meta.file_type().is_file()
             && is_metadata_stale(&meta, now, STALE_TMP_MAX_AGE)
         {
-            let _ = tokio::fs::remove_file(entry.path()).await;
+            let _ = tokio::fs::remove_file(&path).await;
         }
     }
 }
@@ -237,6 +339,15 @@ pub async fn download_verified_desktop_archive<F>(
 where
     F: FnMut(u64),
 {
+    if !is_allowed_release_asset(crate::github_repo(), &release.url) {
+        return Err("安装包下载地址必须是受信任的官方 GitHub Release HTTPS 资产地址".into());
+    }
+    if !is_newer_version(current_version, &release.version)? {
+        return Err(format!(
+            "拒绝下载非升级版本安装包（当前 `{current_version}`，目标 `{}`）",
+            release.version
+        ));
+    }
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|err| format!("创建更新缓存目录失败: {err}"))?;
@@ -266,10 +377,12 @@ where
     for (url, prefix, use_proxy) in candidates {
         let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
         let part_path = dest_dir.join(format!(".desktop-{}-{nonce}.part", std::process::id()));
+        let mut part_guard = PartFileGuard::new(part_path.clone());
         let active_proxy = use_proxy.then_some(proxy.as_ref()).flatten();
         let client = match build_client(prefix.as_deref(), active_proxy, None, current_version) {
             Ok(c) => c,
             Err(err) => {
+                part_guard.disarm();
                 last_error = err;
                 continue;
             }
@@ -288,14 +401,17 @@ where
             Ok(()) => {
                 if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
                     let _ = tokio::fs::remove_file(&part_path).await;
+                    part_guard.disarm();
                     return Err(format!("原子落盘更新包失败: {err}"));
                 }
+                part_guard.disarm();
                 sync_parent_dir(&final_path).await;
                 on_progress(100);
                 return Ok(final_path);
             }
             Err(err) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
+                part_guard.disarm();
                 tracing::warn!(url = %url, error = %err, "桌面更新包下载或验签失败，切换下一个源");
                 last_error = err;
             }
@@ -393,76 +509,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEST_PUBKEY: &str = "untrusted comment: minisign public key E7620F1842B4E81F\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-    const TEST_SIG: &str = "untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
-
-    #[test]
-    fn parse_desktop_manifest_validates_repo_version_and_signature() {
-        let body = serde_json::json!({
-            "version": "0.9.0",
-            "protocol_version": 5,
-            "notes": "Electron 真浏览器升级",
-            "platforms": {
-                "darwin-aarch64": {
-                    "url": "https://github.com/wendadawen/MeshAgent/releases/download/v0.9.0/MeshAgent.app.tar.gz",
-                    "signature": TEST_SIG
-                }
-            }
-        });
-        let raw = serde_json::to_vec(&body).expect("json");
-        let parsed = parse_desktop_manifest(
-            "wendadawen/MeshAgent",
-            "darwin-aarch64",
-            TEST_PUBKEY,
-            "0.8.56",
-            &raw,
-            None,
-        )
-        .expect("parse ok")
-        .expect("found newer");
-        assert_eq!(parsed.version, "0.9.0");
-        assert_eq!(parsed.protocol_version, Some(5));
-        assert_eq!(parsed.notes.as_deref(), Some("Electron 真浏览器升级"));
-
-        // 非官方仓库下载链接必须被拒绝。
-        let evil = serde_json::json!({
-            "version": "0.9.0",
-            "platforms": {
-                "darwin-aarch64": {
-                    "url": "https://evil.example.com/MeshAgent.app.tar.gz",
-                    "signature": TEST_SIG
-                }
-            }
-        });
-        let evil_raw = serde_json::to_vec(&evil).expect("json");
-        assert!(
-            parse_desktop_manifest(
-                "wendadawen/MeshAgent",
-                "darwin-aarch64",
-                TEST_PUBKEY,
-                "0.8.56",
-                &evil_raw,
-                None,
-            )
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_cached_desktop_archive_checks_prehashed_minisign() {
-        let dir =
-            std::env::temp_dir().join(format!("mesh-updater-desktop-test-{}", std::process::id()));
-        let _ = tokio::fs::create_dir_all(&dir).await;
-        let good = dir.join("good.tar.gz");
-        tokio::fs::write(&good, b"test").await.expect("write");
-        assert!(verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG).await);
-
-        let bad = dir.join("bad.tar.gz");
-        tokio::fs::write(&bad, b"tampered").await.expect("write");
-        assert!(!verify_cached_desktop_archive(&bad, TEST_PUBKEY, TEST_SIG).await);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-}
+#[path = "desktop_tests.rs"]
+mod tests;

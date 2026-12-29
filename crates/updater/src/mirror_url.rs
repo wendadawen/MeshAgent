@@ -55,14 +55,31 @@ pub(crate) fn normalize_mirror_prefix(raw: &str) -> Option<String> {
 
 fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
     let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
-    ip.is_loopback()
-        || ip.is_unspecified()
+    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    let is_test_net_1 = octets[0] == 192 && octets[1] == 0 && octets[2] == 2;
+    let is_benchmarking = octets[0] == 198 && (18..=19).contains(&octets[1]);
+    let is_test_net_2 = octets[0] == 198 && octets[1] == 51 && octets[2] == 100;
+    let is_test_net_3 = octets[0] == 203 && octets[1] == 0 && octets[2] == 113;
+    let is_reserved = octets[0] >= 240;
+    is_this_network
+        || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_private()
         || ip.is_broadcast()
         || ip.is_multicast()
         || is_cgnat
+        || is_ietf_protocol
+        || is_test_net_1
+        || is_benchmarking
+        || is_test_net_2
+        || is_test_net_3
+        || is_reserved
+}
+
+fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo))
 }
 
 fn is_forbidden_mirror_host(host: Option<Host<&str>>) -> bool {
@@ -75,9 +92,44 @@ fn is_forbidden_mirror_host(host: Option<Host<&str>>) -> bool {
             {
                 return true;
             }
+            let s = ip.segments();
+            // RFC 2765 IPv4-translated（::ffff:0:0:0/96）内嵌 IPv4。
+            if s[..6] == [0, 0, 0, 0, 0xffff, 0]
+                && is_forbidden_ipv4(ipv4_from_u16_pair(s[6], s[7]))
+            {
+                return true;
+            }
+            // NAT64 熟知前缀（64:ff9b::/96）与本地前缀（64:ff9b:1::/48）。
+            if s[0] == 0x0064 && s[1] == 0xff9b {
+                if s[2] == 1 {
+                    return true;
+                }
+                if s[2..6] == [0, 0, 0, 0] && is_forbidden_ipv4(ipv4_from_u16_pair(s[6], s[7])) {
+                    return true;
+                }
+            }
+            // 6to4（2002::/16）内嵌 IPv4。
+            if s[0] == 0x2002 && is_forbidden_ipv4(ipv4_from_u16_pair(s[1], s[2])) {
+                return true;
+            }
+            // Teredo（2001:0000::/32）内嵌服务端与取反后的客户端 IPv4。
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                let server = ipv4_from_u16_pair(s[2], s[3]);
+                let client = Ipv4Addr::from(!((u32::from(s[6]) << 16) | u32::from(s[7])));
+                if is_forbidden_ipv4(server) || is_forbidden_ipv4(client) {
+                    return true;
+                }
+            }
+            // RFC 3849 文档地址（2001:db8::/32）。
+            if s[0] == 0x2001 && s[1] == 0x0db8 {
+                return true;
+            }
+            // 已废弃站点本地地址（fec0::/10）。
+            let is_site_local = (s[0] & 0xffc0) == 0xfec0;
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unicast_link_local()
+                || is_site_local
                 || ip.is_unique_local()
                 || ip.is_multicast()
         }
@@ -334,67 +386,9 @@ pub(crate) fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
     }
 }
 
-fn split_no_proxy_entry(entry: &str) -> (&str, Option<u16>) {
-    if let Some(rest) = entry.strip_prefix('[')
-        && let Some((host, tail)) = rest.split_once(']')
-    {
-        let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-        if tail.is_empty() || port.is_some() {
-            return (host, port);
-        }
-        return ("", None);
-    }
-    if entry.matches(':').count() == 1
-        && let Some((host, port_str)) = entry.rsplit_once(':')
-    {
-        if let Ok(port) = port_str.parse::<u16>() {
-            return (host, Some(port));
-        }
-        return ("", None);
-    }
-    (entry, None)
-}
-
-/// 判断 `NO_PROXY` 列表是否匹配给定目标主机与端口（支持 `*`、域名、`.域名`、`*.域名`、`host:port` 与 `[ipv6]:port`）。
-pub(crate) fn no_proxy_matches(no_proxy_raw: &str, target_host: &str, target_port: u16) -> bool {
-    let host_lower = target_host.trim_end_matches('.').to_ascii_lowercase();
-    for raw_item in no_proxy_raw.split(',') {
-        let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if item == "*" {
-            return true;
-        }
-        let (entry_host, entry_port) = split_no_proxy_entry(item);
-        if entry_host.is_empty() {
-            continue;
-        }
-        if let Some(port) = entry_port
-            && port != target_port
-        {
-            continue;
-        }
-        let pat = entry_host
-            .trim_start_matches("*.")
-            .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if !pat.is_empty() && (host_lower == pat || host_lower.ends_with(&format!(".{pat}"))) {
-            return true;
-        }
-    }
-    false
-}
-
 /// 按优先级解析系统代理候选（仅接受非 `:0` 端口的 `http` / `https` 代理；首个非空候选协议不受支持或非法时直接返回 `None`，避免静默降级至 `HTTP_PROXY`）。
-pub(crate) fn resolve_system_proxy(
-    no_proxy_raw: Option<&str>,
-    candidates: &[Option<&str>],
-) -> Option<Url> {
-    if no_proxy_raw.is_some_and(|raw| no_proxy_matches(raw, "github.com", 443)) {
-        return None;
-    }
+/// 不提前按 `github.com` 过滤 `NO_PROXY`，统一交由 `reqwest::Proxy::no_proxy` 按真实目标 URL 判定。
+pub(crate) fn resolve_system_proxy(candidates: &[Option<&str>]) -> Option<Url> {
     for candidate in candidates {
         let Some(raw) = candidate else {
             continue;
@@ -425,125 +419,5 @@ pub(crate) fn resolve_system_proxy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_valid_https_mirror_and_rejects_invalid() {
-        assert_eq!(
-            normalize_mirror_prefix(" https://mirror.example.com "),
-            Some("https://mirror.example.com/".into())
-        );
-        assert_eq!(normalize_mirror_prefix("http://insecure.example.com"), None);
-        assert_eq!(normalize_mirror_prefix("https://user:pw@example.com"), None);
-        assert_eq!(normalize_mirror_prefix("https://example.com?a=1"), None);
-        assert_eq!(
-            normalize_mirror_prefix("https://mirror.example.com:0/"),
-            None
-        );
-        assert_eq!(
-            normalize_mirror_prefix("https://mirror.example.com:0/prefix"),
-            None
-        );
-        assert_eq!(
-            normalize_mirror_prefix("https://mirror.example.com:8443"),
-            Some("https://mirror.example.com:8443/".into())
-        );
-        // V50-190 & V50-657：拒绝路径穿越、双层编码、控制字符、回环/内网/云元数据/IPv6 映射及超长 URL。
-        let huge_url = format!("https://mirror.example.com/{}", "a".repeat(256 * 1024));
-        for rejected in [
-            "https://mirror.example.com/%2e%2e/",
-            "https://mirror.example.com/%252e%252e/",
-            "https://mirror.example.com/a%252fb/",
-            "https://mirror.example.com/a%255cb/",
-            "https://mirror.example.com/a%0d%0ab/",
-            "https://mirror.example.com/a%00b/",
-            "https://mirror.example.com/a%3fb/",
-            "https://mirror.example.com/a%23b/",
-            "https://mirror.example.com/a%7fb/",
-            "https://mirror.example.com/a%e2%80%aeb/",
-            "https://mirror.example.com/a%c0%afb/",
-            "https://mirror.example.com/a//b/",
-            "https://mirror.example.com/CON/",
-            "https://mirror.example.com/foo./",
-            "https://127.0.0.1/",
-            "https://localhost/",
-            "https://sub.localhost/",
-            "https://[::1]/",
-            "https://2130706433/",
-            "https://0x7f000001/",
-            "https://0.0.0.0/",
-            "https://[::]/",
-            "https://[::ffff:127.0.0.1]/",
-            "https://[::127.0.0.1]/",
-            "https://[::ffff:169.254.169.254]/",
-            "https://169.254.169.254/",
-            "https://metadata.google.internal/",
-            "https://10.0.0.1/",
-            "https://192.168.1.1/",
-            "https://100.100.100.200/",
-            "https://[fe80::1]/",
-            "https://[fc00::1]/",
-            huge_url.as_str(),
-        ] {
-            assert_eq!(
-                normalize_mirror_prefix(rejected),
-                None,
-                "必须拒绝不安全镜像前缀: {}",
-                &rejected[..rejected.len().min(120)]
-            );
-        }
-    }
-
-    #[test]
-    fn system_proxy_respects_no_proxy_rejects_port_zero_and_refuses_socks_downgrade() {
-        assert!(no_proxy_matches("*", "github.com", 443));
-        assert!(no_proxy_matches("github.com", "github.com", 443));
-        assert!(no_proxy_matches(".github.com", "api.github.com", 443));
-        assert!(no_proxy_matches("*.github.com", "github.com", 443));
-        assert!(no_proxy_matches("github.com:443", "github.com", 443));
-        assert!(!no_proxy_matches("github.com:8443", "github.com", 443));
-        assert!(no_proxy_matches("127.0.0.1:8080", "127.0.0.1", 8080));
-        assert!(!no_proxy_matches("127.0.0.1:8080", "127.0.0.1", 9090));
-        assert!(no_proxy_matches("[::1]:8080", "::1", 8080));
-        assert!(!no_proxy_matches("localhost,127.0.0.1", "github.com", 443));
-
-        // NO_PROXY 列出 github.com 或 github.com:443 时停用代理；仅列本地回环时保留代理。
-        assert_eq!(
-            resolve_system_proxy(Some("github.com"), &[Some("http://127.0.0.1:7890")]),
-            None
-        );
-        assert_eq!(
-            resolve_system_proxy(Some("github.com:443"), &[Some("http://127.0.0.1:7890")]),
-            None
-        );
-        assert_eq!(
-            resolve_system_proxy(
-                Some("localhost,127.0.0.1"),
-                &[Some("http://127.0.0.1:7890")],
-            ),
-            Some(Url::parse("http://127.0.0.1:7890").unwrap())
-        );
-        // 拒绝 :0 端口代理。
-        assert_eq!(
-            resolve_system_proxy(None, &[Some("http://127.0.0.1:0")]),
-            None
-        );
-        // HTTPS_PROXY=socks5:// 时严禁静默降级至 HTTP_PROXY。
-        assert_eq!(
-            resolve_system_proxy(
-                None,
-                &[
-                    Some("socks5://127.0.0.1:1080"),
-                    Some("http://127.0.0.1:8080"),
-                ],
-            ),
-            None
-        );
-        // 高优先级为空时仍正常读取低优先级 HTTP_PROXY。
-        assert_eq!(
-            resolve_system_proxy(None, &[None, Some("   "), Some("http://127.0.0.1:8080")]),
-            Some(Url::parse("http://127.0.0.1:8080").unwrap())
-        );
-    }
-}
+#[path = "mirror_url_tests.rs"]
+mod tests;

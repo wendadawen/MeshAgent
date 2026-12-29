@@ -11,8 +11,6 @@ use url::Url;
 pub(crate) use self::url_guard::{github_repo_from_endpoint, normalize_mirror_prefix};
 #[cfg(feature = "http")]
 pub(crate) use self::url_guard::{has_unsafe_path_str, is_github_host};
-#[cfg(feature = "android")]
-use self::url_guard::{has_unsafe_release_path, is_clean_github_url};
 use self::url_guard::{
     is_allowed_repo_release_url, is_mirrorable_github_url, resolve_system_proxy,
 };
@@ -78,22 +76,6 @@ pub enum ProbeOutcome<T> {
 #[cfg(any(feature = "http", test))]
 pub(crate) fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
     is_allowed_repo_release_url(repo, url, false)
-}
-
-/// 校验发布资产 URL 必须为干净的 `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>`。
-#[cfg(feature = "android")]
-pub(crate) fn is_allowed_any_repo_release_asset(url: &Url) -> bool {
-    if !is_clean_github_url(url) || has_unsafe_release_path(url) {
-        return false;
-    }
-    let Some(segs) = url.path_segments() else {
-        return false;
-    };
-    let parts: Vec<&str> = segs.collect();
-    parts.len() == 6
-        && parts[2] == "releases"
-        && parts[3] == "download"
-        && parts.iter().all(|s| !s.is_empty())
 }
 
 /// 校验更新清单返回的下载地址是否严格归属已配置端点的官方 GitHub 发布仓库（含 `latest/download`）。
@@ -322,6 +304,7 @@ pub fn build_download_attempts(
 }
 
 /// 读取非空的 `NO_PROXY` / `no_proxy` 环境变量值（优先大写，空串继续回落小写）。
+#[cfg(feature = "http")]
 pub(crate) fn env_no_proxy() -> Option<String> {
     for key in ["NO_PROXY", "no_proxy"] {
         if let Ok(raw) = std::env::var(key) {
@@ -334,9 +317,9 @@ pub(crate) fn env_no_proxy() -> Option<String> {
     None
 }
 
-/// 读取常见代理环境变量（仅接受非 `:0` 端口的 `http` / `https` 代理，尊重 `NO_PROXY`，且高优先级协议不受支持时不静默降级）。
+/// 读取常见代理环境变量（仅接受非 `:0` 端口的 `http` / `https` 代理，且高优先级协议不受支持时不静默降级）。
+/// `NO_PROXY` 交由 `reqwest::Proxy::no_proxy` 按实际请求目标 URL 逐一判定，避免 `NO_PROXY=github.com` 误关 CDN 代理。
 pub fn system_proxy_url() -> Option<Url> {
-    let no_proxy = env_no_proxy();
     let keys = [
         "HTTPS_PROXY",
         "https_proxy",
@@ -347,7 +330,7 @@ pub fn system_proxy_url() -> Option<Url> {
     ];
     let values: Vec<Option<String>> = keys.iter().map(|k| std::env::var(k).ok()).collect();
     let refs: Vec<Option<&str>> = values.iter().map(|v| v.as_deref()).collect();
-    resolve_system_proxy(no_proxy.as_deref(), &refs)
+    resolve_system_proxy(&refs)
 }
 
 pub(crate) async fn load_config(path: &Path) -> UpdaterConfig {
