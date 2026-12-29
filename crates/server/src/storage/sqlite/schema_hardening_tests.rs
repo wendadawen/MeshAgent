@@ -265,3 +265,216 @@ async fn agent_models_profiles_meta_blob_and_seq_max_diagnostics() -> Result<(),
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn compact_handle_stays_locked_on_drop_and_closes_before_releasing_db_lock()
+-> Result<(), StoreError> {
+    let dir = TempDir::new("compact-close-track")?;
+    let store = std::sync::Arc::new(SqliteStore::open(dir.path()).await?);
+    let writer_pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("mesh.db")),
+    )
+    .await
+    .map_err(query_err)?;
+    let write_tx = writer_pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(query_err)?;
+    let s1 = std::sync::Arc::clone(&store);
+    let notified = store.compact_entered.notified();
+    let mut fut = Box::pin(async move { s1.compact().await });
+    tokio::select! {
+        _ = &mut fut => panic!("compact should block on write_tx"),
+        _ = notified => {}
+    }
+    drop(fut);
+    tokio::task::yield_now().await;
+    assert!(store.compact_lock.try_lock().is_err());
+    assert!(
+        crate::util::lock_unpoisoned(&store.compact_state)
+            .handle
+            .is_some()
+    );
+    write_tx.rollback().await.map_err(query_err)?;
+    writer_pool.close().await;
+    store.close().await;
+    {
+        let st = crate::util::lock_unpoisoned(&store.compact_state);
+        assert!(st.closing && st.handle.is_none());
+    }
+    // close() 后再调用 compact() 必须原子拒绝且不得遗留任何句柄。
+    assert!(store.compact().await.is_err());
+    assert!(
+        crate::util::lock_unpoisoned(&store.compact_state)
+            .handle
+            .is_none()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_and_open_readonly_reject_hardlinked_db_and_wal() -> Result<(), StoreError> {
+    let dir = TempDir::new("hardlink-db")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    store.close().await;
+    let alias_db = dir.path().join("alias.db");
+    std::fs::hard_link(dir.path().join("mesh.db"), &alias_db).map_err(fs_err)?;
+    assert!(SqliteStore::open(dir.path()).await.is_err());
+    assert!(SqliteStore::open_readonly(dir.path()).await.is_err());
+    std::fs::remove_file(&alias_db).map_err(fs_err)?;
+
+    let wal = dir.path().join("mesh.db-wal");
+    std::fs::write(&wal, b"stub").map_err(fs_err)?;
+    let alias_wal = dir.path().join("alias.wal");
+    std::fs::hard_link(&wal, &alias_wal).map_err(fs_err)?;
+    assert!(SqliteStore::open(dir.path()).await.is_err());
+    assert!(SqliteStore::open_readonly(dir.path()).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_rejects_composite_pk_and_partial_links_unique_index() -> Result<(), StoreError> {
+    let dir = TempDir::new("schema-pk-partial")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    store.close().await;
+    let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("mesh.db"));
+    let pool = sqlx::SqlitePool::connect_with(opts)
+        .await
+        .map_err(query_err)?;
+    sqlx::query("DROP TABLE meta")
+        .execute(&pool)
+        .await
+        .map_err(query_err)?;
+    sqlx::query(
+        "CREATE TABLE meta (key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (key, value))",
+    )
+    .execute(&pool)
+    .await
+    .map_err(query_err)?;
+    pool.close().await;
+    assert!(matches!(
+        SqliteStore::open(dir.path()).await,
+        Err(StoreError::Init(_))
+    ));
+
+    let dir2 = TempDir::new("schema-partial-uniq")?;
+    let store2 = SqliteStore::open(dir2.path()).await?;
+    store2.close().await;
+    let opts2 = sqlx::sqlite::SqliteConnectOptions::new().filename(dir2.path().join("mesh.db"));
+    let pool2 = sqlx::SqlitePool::connect_with(opts2)
+        .await
+        .map_err(query_err)?;
+    sqlx::query("DROP TABLE links")
+        .execute(&pool2)
+        .await
+        .map_err(query_err)?;
+    sqlx::query(
+        "CREATE TABLE links (id TEXT PRIMARY KEY, name TEXT NOT NULL, \
+         token_hash TEXT NOT NULL, paired_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL)",
+    )
+    .execute(&pool2)
+    .await
+    .map_err(query_err)?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX idx_links_partial ON links(token_hash) WHERE token_hash != ''",
+    )
+    .execute(&pool2)
+    .await
+    .map_err(query_err)?;
+    pool2.close().await;
+    assert!(matches!(
+        SqliteStore::open(dir2.path()).await,
+        Err(StoreError::Init(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn corrupt_agent_profiles_errors_and_over_64_types_sql_in_filters() -> Result<(), StoreError>
+{
+    let dir = TempDir::new("profiles-and-in")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let mut s = sample_session("s-prof", "档案", "/tmp", 1, false);
+    store.save_session(&s).await?;
+    sqlx::query("UPDATE sessions SET agent_profiles_json = '{bad-json' WHERE id = 's-prof'")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    s.agent_models.insert(
+        mesh_protocol::ProviderKind::Mock,
+        mesh_protocol::ModelPref {
+            model: "m".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+        },
+    );
+    assert!(matches!(
+        store.save_session(&s).await,
+        Err(StoreError::Codec(_))
+    ));
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT agent_profiles_json FROM sessions WHERE id = 's-prof'")
+            .fetch_one(&store.pool)
+            .await
+            .map_err(query_err)?;
+    assert_eq!(kept.as_deref(), Some("{bad-json"));
+
+    // > 64 种 event_type 时 SQL IN 子句仍精确过滤目标事件。
+    store
+        .append_event(
+            Some("s-prof"),
+            Event::TextDelta {
+                text: "keep".into(),
+            },
+        )
+        .await?;
+    let mut many: Vec<String> = (0..70).map(|i| format!("custom_{i}")).collect();
+    many.push("text_delta".into());
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let got = store
+        .list_session_events_range_by_types("s-prof", None, None, &refs, 10)
+        .await?;
+    assert_eq!(got.len(), 1);
+
+    // 取消附件批编码任务时，已落盘的 .bin 附件由前置 BlobCleanupGuard 自动清理。
+    let raw = b"cancel-mid-batch-blob-bytes";
+    let digest = crate::util::sha256_hex(raw);
+    let blob_file = dir
+        .attachments_dir()
+        .join(&digest[..2])
+        .join(format!("{digest}.bin"));
+    let (ev, _) = super::test_support::user_image_event("img", "a.png", raw);
+    let mut guard = super::attachments::BlobCleanupGuard::new(
+        store.pool.clone(),
+        store.blob_tracker.clone(),
+        Some(dir.attachments_dir()),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut prep = super::attachments::encode_for_storage(
+        &store.pool,
+        &store.blob_tracker,
+        Some(&dir.attachments_dir()),
+        ev,
+    )
+    .await?;
+    guard.extend(
+        std::mem::take(&mut prep.created_blobs),
+        std::mem::take(&mut prep.blob_guards),
+    );
+    assert!(blob_file.is_file());
+    drop(prep);
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while blob_file.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| StoreError::Query("取消后未及时清理附件".into()))?;
+    store.close().await;
+    Ok(())
+}

@@ -133,12 +133,13 @@ pub(super) fn extract_referenced_digests(payload: &str, out: &mut HashSet<String
         Err(_) => {
             let mut rest = payload;
             while let Some(pos) = rest.find(BLOB_REF_PREFIX) {
-                let after = &rest[pos + BLOB_REF_PREFIX.len()..];
-                if after.len() >= 64 {
-                    let cand = &after[..64];
-                    if is_hex_digest(cand) {
-                        out.insert(cand.to_owned());
-                    }
+                let Some(after) = rest.get(pos + BLOB_REF_PREFIX.len()..) else {
+                    break;
+                };
+                if let Some(cand) = after.get(..64)
+                    && is_hex_digest(cand)
+                {
+                    out.insert(cand.to_owned());
                 }
                 rest = after;
             }

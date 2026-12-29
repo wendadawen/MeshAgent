@@ -111,7 +111,8 @@ async fn unresolved_pending_ids(
                     resolved_approvals.insert(approval_id);
                 }
                 ("question_requested", Event::QuestionRequested { request }) => {
-                    if !pending_questions.contains(&request.id) {
+                    // deferred 异步提问在回合结束与 Hub 重启后均应保留卡片，仅终结依赖旧活进程句柄的提问。
+                    if !request.deferred && !pending_questions.contains(&request.id) {
                         pending_questions.push(request.id);
                     }
                 }

@@ -5,9 +5,7 @@ use mesh_protocol::{Event, EventEnvelope, Session};
 use sqlx::Row;
 
 use super::SqliteStore;
-use super::attachments::{
-    BlobCleanupGuard, PreparedEvent, cleanup_unreferenced_blobs, encode_for_storage,
-};
+use super::attachments::{BlobCleanupGuard, PreparedEvent, encode_for_storage};
 use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session_tx};
 use crate::storage::{AgentProfile, StoreError};
 
@@ -73,8 +71,14 @@ impl SqliteStore {
         extra: SessionTxExtra,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
-        let mut created_blobs = Vec::new();
-        let mut blob_guards = Vec::new();
+        // 进编码循环前即用 BlobCleanupGuard 逐条托管，确保任意 await 点取消都能自动回收已落盘附件。
+        let mut cleanup = BlobCleanupGuard::new(
+            self.pool.clone(),
+            self.blob_tracker.clone(),
+            self.attachments_dir.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
         for event in events {
             match encode_for_storage(
                 &self.pool,
@@ -85,32 +89,19 @@ impl SqliteStore {
             .await
             {
                 Ok(mut prepared) => {
-                    created_blobs.append(&mut prepared.created_blobs);
-                    blob_guards.append(&mut prepared.blob_guards);
+                    cleanup.extend(
+                        std::mem::take(&mut prepared.created_blobs),
+                        std::mem::take(&mut prepared.blob_guards),
+                    );
                     prepared_events.push(prepared);
                 }
                 Err(err) => {
-                    drop(blob_guards);
                     drop(prepared_events);
-                    cleanup_unreferenced_blobs(
-                        &self.pool,
-                        &self.blob_tracker,
-                        self.attachments_dir.as_deref(),
-                        &created_blobs,
-                    )
-                    .await;
+                    cleanup.rollback().await;
                     return Err(err);
                 }
             }
         }
-
-        let cleanup = BlobCleanupGuard::new(
-            self.pool.clone(),
-            self.blob_tracker.clone(),
-            self.attachments_dir.clone(),
-            created_blobs,
-            blob_guards,
-        );
         let tx_res: Result<Vec<EventEnvelope>, StoreError> = async {
             let mut tx = self
                 .pool

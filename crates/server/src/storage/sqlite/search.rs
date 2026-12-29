@@ -24,6 +24,8 @@ const MAX_SEARCH_LIMIT: u32 = 50;
 /// 单轮正文索引读取分批大小与极端异常安全上限。
 const TURN_SCAN_CHUNK: i64 = 1000;
 const TURN_SCAN_MAX_ROWS: usize = 500_000;
+/// 超过 32 子句后置过滤的最大扫描行数（单次流式查询，凑满即停）。
+const EXTRA_TERMS_MAX_SCAN: usize = 4_096;
 
 pub(super) const BACKFILL_DONE_KEY: &str = "fts_backfill_v2_done";
 pub(super) const BACKFILL_CURSOR_KEY: &str = "fts_backfill_v2_cursor";
@@ -124,71 +126,103 @@ pub(super) async fn search_sessions(
     let cap = limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT) as usize;
-    let sql_limit = if extra_terms.is_empty() {
-        cap as i64
-    } else {
-        i64::MAX
-    };
-    let rows = sqlx::query(
-        "WITH matched AS MATERIALIZED ( \
-             SELECT f.rowid AS doc_rowid, f.session_id, s.updated_at, bm25(session_search_fts) AS rank \
-             FROM session_search_fts f JOIN sessions s ON s.id = f.session_id \
-             WHERE session_search_fts MATCH ?1 AND s.parent_id IS NULL AND (?2 <> 0 OR s.archived = 0)), \
-         top_hits AS ( \
-             SELECT doc_rowid, session_id, updated_at, MIN(rank) AS best_rank \
-             FROM matched GROUP BY session_id ORDER BY best_rank ASC, updated_at DESC LIMIT ?3) \
-         SELECT top_hits.session_id, s.title, s.cwd, s.archived, f.raw_text, top_hits.updated_at \
-         FROM top_hits JOIN sessions s ON s.id = top_hits.session_id \
-         JOIN session_search_fts f ON f.rowid = top_hits.doc_rowid \
-         ORDER BY top_hits.best_rank ASC, top_hits.updated_at DESC",
+    let mut hits = Vec::with_capacity(cap);
+    if extra_terms.is_empty() {
+        let rows = sqlx::query(
+            "WITH matched AS MATERIALIZED ( \
+                 SELECT f.rowid AS doc_rowid, f.session_id, s.updated_at, bm25(session_search_fts) AS rank \
+                 FROM session_search_fts f JOIN sessions s ON s.id = f.session_id \
+                 WHERE session_search_fts MATCH ?1 AND s.parent_id IS NULL AND (?2 <> 0 OR s.archived = 0)), \
+             top_hits AS ( \
+                 SELECT doc_rowid, session_id, updated_at, MIN(rank) AS best_rank \
+                 FROM matched GROUP BY session_id ORDER BY best_rank ASC, updated_at DESC LIMIT ?3) \
+             SELECT top_hits.session_id, s.title, s.cwd, s.archived, f.raw_text, top_hits.updated_at \
+             FROM top_hits JOIN sessions s ON s.id = top_hits.session_id \
+             JOIN session_search_fts f ON f.rowid = top_hits.doc_rowid \
+             ORDER BY top_hits.best_rank ASC, top_hits.updated_at DESC",
+        )
+        .bind(&fts_query)
+        .bind(i64::from(include_archived))
+        .bind(cap as i64)
+        .fetch_all(pool)
+        .await
+        .map_err(query_err)?;
+        for row in rows {
+            if hits.len() >= cap {
+                break;
+            }
+            if let Some((hit, _)) = decode_search_row(&row, trimmed) {
+                hits.push(hit);
+            }
+        }
+        return Ok(hits);
+    }
+
+    // 超过 32 子句时改为单次有界流式查询（无 OFFSET 重排与跨批漂移），凑满 cap 个去重会话后立即终止。
+    use futures_util::TryStreamExt as _;
+    let mut seen_sessions = std::collections::HashSet::new();
+    let mut rows = sqlx::query(
+        "SELECT f.session_id, s.title, s.cwd, s.archived, f.raw_text, s.updated_at \
+         FROM session_search_fts f JOIN sessions s ON s.id = f.session_id \
+         WHERE session_search_fts MATCH ?1 AND s.parent_id IS NULL AND (?2 <> 0 OR s.archived = 0) \
+         ORDER BY bm25(session_search_fts) ASC, s.updated_at DESC, f.rowid ASC \
+         LIMIT ?3",
     )
     .bind(&fts_query)
     .bind(i64::from(include_archived))
-    .bind(sql_limit)
-    .fetch_all(pool)
-    .await
-    .map_err(query_err)?;
-
-    let mut hits = Vec::with_capacity(cap.min(rows.len()));
-    for row in rows {
-        if hits.len() >= cap {
-            break;
-        }
-        // 逐行容错解码，单条损坏会话记录不得拖垮健康会话检索（BUG-357）。
-        let decoded = (|| -> Result<(SessionSearchHit, String), sqlx::Error> {
-            let cwd_raw: String = row.try_get("cwd")?;
-            let raw_text: String = row.try_get("raw_text")?;
-            let title: String = row.try_get("title")?;
-            let hit = SessionSearchHit {
-                session_id: row.try_get("session_id")?,
-                title,
-                cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
-                archived: row.try_get::<i64, _>("archived")? != 0,
-                snippet: extract_snippet(&raw_text, trimmed),
-                updated_at: row.try_get("updated_at")?,
-            };
-            Ok((hit, raw_text))
-        })();
-        match decoded {
-            Ok((hit, raw_text)) => {
-                if !extra_terms.is_empty() {
-                    let hay = normalize_for_match(&raw_text);
-                    if !extra_terms.iter().all(|term| hay.contains(term.as_str())) {
-                        continue;
-                    }
-                }
-                hits.push(hit);
+    .bind(EXTRA_TERMS_MAX_SCAN as i64)
+    .fetch(pool);
+    while let Some(row) = rows.try_next().await.map_err(query_err)? {
+        if let Some((hit, raw_text)) = decode_search_row(&row, trimmed) {
+            if seen_sessions.contains(&hit.session_id) {
+                continue;
             }
-            Err(err) => tracing::warn!("跳过损坏的搜索命中行：{err}"),
+            let hay = normalize_for_match(&raw_text);
+            if extra_terms.iter().all(|term| hay.contains(term.as_str())) {
+                seen_sessions.insert(hit.session_id.clone());
+                hits.push(hit);
+                if hits.len() >= cap {
+                    break;
+                }
+            }
         }
     }
     Ok(hits)
+}
+
+fn decode_search_row(
+    row: &sqlx::sqlite::SqliteRow,
+    trimmed: &str,
+) -> Option<(SessionSearchHit, String)> {
+    // 逐行容错解码，单条损坏会话记录不得拖垮健康会话检索（BUG-357）。
+    let decoded = (|| -> Result<(SessionSearchHit, String), sqlx::Error> {
+        let cwd_raw: String = row.try_get("cwd")?;
+        let raw_text: String = row.try_get("raw_text")?;
+        let title: String = row.try_get("title")?;
+        let hit = SessionSearchHit {
+            session_id: row.try_get("session_id")?,
+            title,
+            cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
+            archived: row.try_get::<i64, _>("archived")? != 0,
+            snippet: extract_snippet(&raw_text, trimmed),
+            updated_at: row.try_get("updated_at")?,
+        };
+        Ok((hit, raw_text))
+    })();
+    match decoded {
+        Ok(pair) => Some(pair),
+        Err(err) => {
+            tracing::warn!("跳过损坏的搜索命中行：{err}");
+            None
+        }
+    }
 }
 
 pub(super) enum SessionScope {
     TopLevel,
     Child,
     Missing,
+    Error,
 }
 
 pub(super) async fn session_scope(pool: &SqlitePool, session_id: &str) -> SessionScope {
@@ -200,7 +234,14 @@ pub(super) async fn session_scope(pool: &SqlitePool, session_id: &str) -> Sessio
     match row {
         Ok(Some((None,))) => SessionScope::TopLevel,
         Ok(Some((Some(_),))) => SessionScope::Child,
-        Ok(None) | Err(_) => SessionScope::Missing,
+        Ok(None) => SessionScope::Missing,
+        Err(err) => {
+            tracing::warn!(
+                session_id,
+                "查询会话搜索作用域失败，将触发进程内补建: {err}"
+            );
+            SessionScope::Error
+        }
     }
 }
 
@@ -225,7 +266,7 @@ pub(super) async fn collect_turn_text(
     .await
     .map_err(query_err)?;
 
-    let mut cursor = start_seq.unwrap_or(0);
+    let mut cursor = start_seq.unwrap_or(-1);
     let mut combined = BoundedText::default();
     let mut scanned = 0usize;
     loop {
@@ -477,6 +518,42 @@ pub(super) async fn upsert_doc_tx(
     .await
     .map_err(query_err)?;
     Ok(())
+}
+
+pub(super) async fn set_meta_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    key: &str,
+    value: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(&mut **tx)
+    .await
+    .map_err(query_err)?;
+    Ok(())
+}
+
+pub(super) async fn clear_backfill_markers_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM meta WHERE key IN (?1, ?2)")
+        .bind(BACKFILL_DONE_KEY)
+        .bind(BACKFILL_CURSOR_KEY)
+        .execute(&mut **tx)
+        .await
+        .map_err(query_err)?;
+    Ok(())
+}
+
+pub(super) async fn mark_backfill_done_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<(), StoreError> {
+    clear_backfill_markers_tx(tx).await?;
+    set_meta_tx(tx, BACKFILL_DONE_KEY, "1").await
 }
 
 #[cfg(test)]

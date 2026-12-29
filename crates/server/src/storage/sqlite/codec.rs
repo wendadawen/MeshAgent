@@ -312,10 +312,10 @@ pub(super) async fn write_session_tx(
             .fetch_optional(&mut **tx)
             .await
             .map_err(query_err)?;
-    let mut profiles: Vec<AgentProfile> = existing_json
-        .and_then(|(raw,)| raw)
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut profiles: Vec<AgentProfile> = match existing_json.and_then(|(raw,)| raw) {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(codec_err)?,
+        _ => Vec::new(),
+    };
     for (&provider, pref) in &session.agent_models {
         if let Some(slot) = profiles.iter_mut().find(|p| p.provider == provider) {
             slot.model = pref.model.clone();

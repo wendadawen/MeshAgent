@@ -499,16 +499,12 @@ async fn collab_enforces_unique_round_done_error_replay_ownership_and_corrupt_ro
     let kept = store.upsert_collab_turn(&r1_upd).await?;
     assert_eq!(kept.error.as_deref(), Some("transient"));
 
-    // V50-963: 归档或换父后更新既有 Running 轮次必须被拒绝。
+    // 归档竞态下：Running -> Running 仍被拒绝，但受精确 turn_id 约束的 Running -> Done 允许正常落终态。
     let mut archived_parent = session("p1", None, true);
     archived_parent.archived = true;
     store.save_session(&archived_parent).await?;
-    let mut finish_after_archive = turn("t-r1", "p1", "c1", 1, Done);
-    finish_after_archive.finished_at = Some(200);
-    assert_conflict(store.upsert_collab_turn(&finish_after_archive).await);
-
-    // 恢复未归档后推进到 Done，并验证终态重放回填缺失的 finished_at / handled_at。
-    store.save_session(&session("p1", None, false)).await?;
+    let still_running = turn("t-r1", "p1", "c1", 1, Running);
+    assert_conflict(store.upsert_collab_turn(&still_running).await);
     let done_no_ts = turn("t-r1", "p1", "c1", 1, Done);
     store.upsert_collab_turn(&done_no_ts).await?;
     let mut replay = turn("t-r1", "p1", "c1", 1, Done);

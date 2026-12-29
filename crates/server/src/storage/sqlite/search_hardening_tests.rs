@@ -392,3 +392,191 @@ async fn fts_meta_write_failure_evicts_cache_and_retries_same_title() -> Result<
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn fts_backfill_preserves_dirty_flags_on_sqlite_busy_and_recovers() -> Result<(), StoreError>
+{
+    use super::search_backfill::step_backfill_chunk;
+    use super::search_flags::WorkerFlags;
+    use super::search_rescan::{RescanOutcome, run_inprocess_rescan_outcome};
+
+    let store = SqliteStore::open_in_memory().await?;
+    store
+        .save_session(&sample_session("s-busy", "BUSY_SESSION", "/tmp", 10, false))
+        .await?;
+    store
+        .append_event(
+            Some("s-busy"),
+            Event::UserMessage {
+                text: "DROPPED_EVENT_NEED_RESCAN".into(),
+                images: vec![],
+            },
+        )
+        .await?;
+    store.shutdown_search().await;
+    sqlx::query("DELETE FROM session_search_fts")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    sqlx::query("DELETE FROM session_search_docs")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    sqlx::query("DELETE FROM meta WHERE key IN (?1, ?2)")
+        .bind(BACKFILL_DONE_KEY)
+        .bind(BACKFILL_CURSOR_KEY)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+
+    // 模拟 step_backfill_chunk 写入 meta 完成标记时遭遇瞬态 SQLITE_BUSY / ABORT。
+    sqlx::query(
+        "CREATE TRIGGER fail_meta_done BEFORE INSERT ON meta \
+         WHEN NEW.key = 'fts_backfill_v2_done' \
+         BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY simulated'); END",
+    )
+    .execute(&store.pool)
+    .await
+    .map_err(query_err)?;
+
+    let flags = WorkerFlags::new(false);
+    flags.mark_events_dirty();
+    let RescanOutcome::Started(mut state) = run_inprocess_rescan_outcome(&store.pool, &flags).await
+    else {
+        panic!("expected rescan state");
+    };
+    assert!(flags.events_dropped());
+    assert!(flags.needs_inprocess_rescan());
+    assert!(flags.needs_backfill_reset());
+
+    // 第一次推进失败：绝不能清除三个脏标记，也不得写入 done=1，且游标不前移。
+    let err = step_backfill_chunk(&store.pool, &mut state, &flags).await;
+    assert!(err.is_err());
+    assert_eq!(state.cursor, -1);
+    assert!(flags.events_dropped());
+    assert!(flags.needs_inprocess_rescan());
+    assert!(flags.needs_backfill_reset());
+    assert_ne!(
+        store.get_meta(BACKFILL_DONE_KEY).await?.as_deref(),
+        Some("1")
+    );
+
+    // 模拟瞬态锁消失后重试：必须补齐丢失事件、写入 done=1 并在此之后清除三个脏标记。
+    sqlx::query("DROP TRIGGER fail_meta_done")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    let RescanOutcome::Started(mut retry_state) =
+        run_inprocess_rescan_outcome(&store.pool, &flags).await
+    else {
+        panic!("expected retry rescan state");
+    };
+    assert!(step_backfill_chunk(&store.pool, &mut retry_state, &flags).await?);
+    assert!(!flags.events_dropped());
+    assert!(!flags.needs_inprocess_rescan());
+    assert!(!flags.needs_backfill_reset());
+    assert_eq!(
+        store.get_meta(BACKFILL_DONE_KEY).await?.as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        store
+            .search_sessions("DROPPED_EVENT_NEED_RESCAN", false, Some(5))
+            .await?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fts_handles_seq_zero_delete_session_and_over_32_dedup_multidoc_kana()
+-> Result<(), StoreError> {
+    use super::search_backfill::{handle_job, init_backfill, step_backfill_chunk};
+    use super::search_flags::WorkerFlags;
+    use super::search_tokens::build_fts_query_parts;
+    use super::search_worker::SearchJob;
+
+    // 1. 截断 32 子句前先去重：35 个重复词后接新词不应挤进 extra_terms。
+    let mut dup_q = vec!["dup"; 35];
+    dup_q.push("tail");
+    let (_, extra) = build_fts_query_parts(&dup_q.join(" ")).expect("query parts");
+    assert!(extra.is_empty(), "去重后仅 2 子句不应溢出: {extra:?}");
+
+    // 2. seq=0 事件在回填中不得被游标 0 漏索，DeleteSession 同步从 top_ids 移除。
+    let store = SqliteStore::open_in_memory().await?;
+    for (id, title, ts) in [("s0", "SEQ_ZERO", 1), ("s-del", "DEL_ME", 2)] {
+        store
+            .save_session(&sample_session(id, title, "/tmp", ts, false))
+            .await?;
+    }
+    store.shutdown_search().await;
+    sqlx::query("DELETE FROM meta WHERE key IN (?1, ?2)")
+        .bind(BACKFILL_DONE_KEY)
+        .bind(BACKFILL_CURSOR_KEY)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    let ev_json = serde_json::to_string(&Event::UserMessage {
+        text: "AT_SEQ_ZERO_TOKEN".into(),
+        images: vec![],
+    })
+    .map_err(super::codec::codec_err)?;
+    sqlx::query("INSERT INTO events (seq, ts, session_id, event_type, payload_json) VALUES (0, 1, 's0', 'user_message', ?)")
+        .bind(ev_json)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    let (flags, mut pending, mut deferred) = (
+        WorkerFlags::new(false),
+        std::collections::HashSet::new(),
+        Vec::new(),
+    );
+    let cache = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut state_opt = init_backfill(&store.pool).await?;
+    let del_job = SearchJob::DeleteSession("s-del".into());
+    handle_job(
+        &store.pool,
+        del_job,
+        &mut state_opt,
+        &mut deferred,
+        &cache,
+        &mut pending,
+        &flags,
+    )
+    .await;
+    let mut state = state_opt.expect("backfill state");
+    assert!(!state.top_ids.contains("s-del"));
+    assert!(step_backfill_chunk(&store.pool, &mut state, &flags).await?);
+    assert_eq!(
+        store
+            .search_sessions("AT_SEQ_ZERO_TOKEN", false, Some(5))
+            .await?
+            .len(),
+        1
+    );
+
+    // 3. >32 子句跨文档检索：高分文档缺失第 33 词（含 NFD 假名/拉丁音标）时，低分完整文档仍须命中。
+    let partial_doc = (0..32)
+        .map(|i| format!("k{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (full_doc, query) = (
+        format!("{partial_doc} か\u{3099} café"),
+        format!("{partial_doc} が cafe\u{0301}"),
+    );
+    store
+        .save_session(&sample_session("s-multi", &partial_doc, "/tmp", 3, false))
+        .await?;
+    let mut tx = store
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(query_err)?;
+    upsert_doc_tx(&mut tx, "s-multi", "msg:1", &partial_doc).await?;
+    upsert_doc_tx(&mut tx, "s-multi", "msg:2", &full_doc).await?;
+    tx.commit().await.map_err(query_err)?;
+    let hits = store.search_sessions(&query, false, Some(5)).await?;
+    assert_eq!((hits.len(), hits[0].session_id.as_str()), (1, "s-multi"));
+    Ok(())
+}

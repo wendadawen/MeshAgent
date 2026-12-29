@@ -557,3 +557,17 @@ async fn cleanup_guard_drop_triggers_async_orphan_removal() -> TestResult {
     assert!(!path.exists());
     Ok(())
 }
+
+#[test]
+fn extract_referenced_digests_handles_non_ascii_utf8_boundaries_without_panic() {
+    let valid_digest = "f".repeat(64);
+    let zh_cut = format!("{}{}", "a".repeat(63), "中文损坏");
+    let emoji_cut = format!("{}{}", "b".repeat(62), "🚀🔥损坏");
+    let malformed = format!(
+        r#"{{"broken":"{BLOB_REF_PREFIX}{zh_cut}","e":"{BLOB_REF_PREFIX}{emoji_cut}","ok":"{BLOB_REF_PREFIX}{valid_digest}中文""#
+    );
+    let mut out = HashSet::new();
+    extract_referenced_digests(&malformed, &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(out.contains(&valid_digest));
+}

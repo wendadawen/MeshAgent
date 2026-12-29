@@ -246,9 +246,14 @@ impl SqliteStore {
                         ..existing
                     });
                 }
-                // 更新既有 Running 轮次时复核父子归属与归档态，防止归档或换父后继续写入（V50-963）；
-                // 仅允许归档/停机收尾链路把运行中轮次闭合为 Interrupted。
-                let allow_archived = turn.status == CollabTurnStatus::Interrupted;
+                // 更新既有 Running 轮次时复核父子归属（防止换父后错写），
+                // 受精确 turn_id 约束时允许在归档竞态下正常落终态（Interrupted/Done/Error）。
+                let allow_archived = matches!(
+                    turn.status,
+                    CollabTurnStatus::Interrupted
+                        | CollabTurnStatus::Done
+                        | CollabTurnStatus::Error
+                );
                 verify_collab_ownership(&mut tx, &turn.parent_id, &turn.child_id, allow_archived)
                     .await?;
                 if let (Some(prev), Some(next)) = (existing.start_seq, turn.start_seq)

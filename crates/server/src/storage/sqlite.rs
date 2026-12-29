@@ -10,19 +10,22 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::fs_util::{
     ensure_private_dir, precreate_private_file, tighten_private_file,
-    verify_regular_file_or_missing,
+    verify_single_link_regular_or_missing,
 };
-use crate::storage::StoreError;
+use crate::storage::sqlite::hygiene::CompactState;
 
 fn fs_err(err: impl std::fmt::Display) -> StoreError {
     StoreError::Query(format!("私有文件读写失败: {err}"))
 }
+
+use crate::storage::StoreError;
 
 mod attachments;
 mod attachments_io;
 mod codec;
 mod collab;
 mod hygiene;
+pub(crate) use hygiene::read_active_session_ids_readonly;
 mod links;
 mod pages;
 mod queries;
@@ -31,6 +34,8 @@ mod rows;
 mod schema;
 mod search;
 mod search_backfill;
+mod search_flags;
+mod search_rescan;
 mod search_tokens;
 mod search_worker;
 
@@ -52,19 +57,35 @@ pub struct SqliteStore {
     attachments_dir: Option<PathBuf>,
     blob_tracker: attachments::BlobTracker,
     search: search_worker::SearchIndexer,
+    compact_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    compact_state: std::sync::Mutex<CompactState>,
     db_lock: std::sync::Mutex<Option<DbLock>>,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_touch_link: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    compact_entered: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl SqliteStore {
     /// 获取数据库级非阻塞独占文件锁（独立于 `hub.lock`），防止双 `SqliteStore` 并发打开同一目录误删在途附件。
     fn acquire_db_lock(data_dir: &Path) -> Result<DbLock, StoreError> {
         let lock_path = data_dir.join("mesh.db.lock");
-        crate::fs_util::verify_single_link_regular_or_missing(&lock_path)
-            .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
+        let before = match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                crate::fs_util::verify_single_hardlink(&meta, &lock_path)
+                    .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
+                Some(meta)
+            }
+            Ok(_) => {
+                return Err(StoreError::Init(
+                    "校验数据库实例锁失败: 路径为符号链接或非普通文件".into(),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(StoreError::Init(format!("校验数据库实例锁失败: {err}"))),
+        };
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
@@ -72,7 +93,7 @@ impl SqliteStore {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        crate::fs_util::apply_no_follow(&mut options);
+        crate::fs_util::apply_no_follow_nonblock(&mut options);
         let file = options
             .open(&lock_path)
             .map_err(|err| StoreError::Init(format!("打开数据库实例锁失败: {err}")))?;
@@ -84,9 +105,32 @@ impl SqliteStore {
         }
         crate::fs_util::verify_single_hardlink(&meta, &lock_path)
             .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
+        if let Some(ref before_meta) = before
+            && !crate::fs_util::same_file_identity(before_meta, &meta)
+        {
+            return Err(StoreError::Init("打开期间数据库实例锁身份发生变化".into()));
+        }
         match file.try_lock() {
             Ok(()) => {
-                let _ = crate::fs_util::tighten_open_file(&file);
+                let verify = (|| -> Result<(), StoreError> {
+                    let after = std::fs::symlink_metadata(&lock_path).map_err(|err| {
+                        StoreError::Init(format!("复核数据库实例锁元数据失败: {err}"))
+                    })?;
+                    if after.file_type().is_symlink() || !after.is_file() {
+                        return Err(StoreError::Init("加锁后数据库实例锁不是普通文件".into()));
+                    }
+                    crate::fs_util::verify_single_hardlink(&after, &lock_path)
+                        .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
+                    if !crate::fs_util::same_file_identity(&meta, &after) {
+                        return Err(StoreError::Init("加锁期间数据库实例锁身份发生变化".into()));
+                    }
+                    crate::fs_util::tighten_open_file(&file)
+                        .map_err(|err| StoreError::Init(format!("收紧数据库实例锁权限失败: {err}")))
+                })();
+                if let Err(err) = verify {
+                    let _ = file.unlock();
+                    return Err(err);
+                }
                 Ok(DbLock(file))
             }
             Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Init(format!(
@@ -99,7 +143,17 @@ impl SqliteStore {
         }
     }
 
-    /// 打开数据目录下的 `mesh.db`，建连前无条件校验私有目录、实例锁与数据库/附件目录非软链，
+    /// 建连前统一校验数据库主文件及 WAL/SHM/journal 均为非软链且单硬链普通文件（或不存在）。
+    fn verify_db_files(data_dir: &Path) -> Result<bool, StoreError> {
+        let existed =
+            verify_single_link_regular_or_missing(&data_dir.join("mesh.db")).map_err(fs_err)?;
+        for name in ["mesh.db-wal", "mesh.db-shm", "mesh.db-journal"] {
+            verify_single_link_regular_or_missing(&data_dir.join(name)).map_err(fs_err)?;
+        }
+        Ok(existed)
+    }
+
+    /// 打开数据目录下的 `mesh.db`，建连前无条件校验私有目录、实例锁与数据库/附件目录非软链且单硬链，
     /// 核验 v4 版本与数据库完整性；只读库（`0o444`）以只读非 WAL 模式打开且不篡改权限。
     pub async fn open(data_dir: &Path) -> Result<Self, StoreError> {
         ensure_private_dir(data_dir).map_err(fs_err)?;
@@ -108,10 +162,7 @@ impl SqliteStore {
         let wal_path = data_dir.join("mesh.db-wal");
         let shm_path = data_dir.join("mesh.db-shm");
         let journal_path = data_dir.join("mesh.db-journal");
-        let existed = verify_regular_file_or_missing(&db_path).map_err(fs_err)?;
-        verify_regular_file_or_missing(&wal_path).map_err(fs_err)?;
-        verify_regular_file_or_missing(&shm_path).map_err(fs_err)?;
-        verify_regular_file_or_missing(&journal_path).map_err(fs_err)?;
+        let existed = Self::verify_db_files(data_dir)?;
         let attachments_dir = data_dir.join("attachments");
         attachments_io::verify_real_dir_or_missing(&attachments_dir)
             .map_err(|err| StoreError::Init(format!("校验附件目录失败: {err}")))?;
@@ -135,7 +186,7 @@ impl SqliteStore {
                 .create_if_missing(false)
                 .synchronous(SqliteSynchronous::Normal)
                 .busy_timeout(Duration::from_millis(5000))
-                .pragma("temp_store", "MEMORY")
+                .pragma("temp_store", "FILE")
                 .pragma("cache_size", "-16000")
                 .pragma("mmap_size", "268435456")
         };
@@ -154,10 +205,17 @@ impl SqliteStore {
             tighten_private_file(&shm_path).map_err(fs_err)?;
             tighten_private_file(&journal_path).map_err(fs_err)?;
             // 先清理历史已移除厂商的僵尸会话及关联事件，再回收因此失去引用的孤儿图片附件。
-            match store.purge_invalid_provider_sessions().await {
-                Ok(0) => {}
-                Ok(purged) => {
-                    tracing::info!(purged, "已自动清理无效厂商历史会话及关联孤儿记录");
+            match hygiene::purge_invalid_provider_sessions_pool(&store.pool).await {
+                Ok((0, 0)) => {}
+                Ok((purged, detached_children)) => {
+                    if detached_children > 0 {
+                        store.search.mark_events_dirty();
+                    }
+                    tracing::info!(
+                        purged,
+                        detached_children,
+                        "已自动清理无效厂商历史会话及关联孤儿记录"
+                    );
                 }
                 Err(err) => {
                     tracing::warn!("启动清理无效厂商历史会话失败: {err}");
@@ -189,7 +247,7 @@ impl SqliteStore {
     /// 以只读模式打开已有 `mesh.db`（不占用写锁且不启动搜索后台线程），供只读诊断与并发核验使用。
     pub async fn open_readonly(data_dir: &Path) -> Result<Self, StoreError> {
         let db_path = data_dir.join("mesh.db");
-        let existed = verify_regular_file_or_missing(&db_path).map_err(fs_err)?;
+        let existed = Self::verify_db_files(data_dir)?;
         if !existed {
             return Err(StoreError::Init(format!(
                 "只读打开失败，数据库不存在: {}",
@@ -231,11 +289,15 @@ impl SqliteStore {
             attachments_dir,
             blob_tracker: attachments::BlobTracker::default(),
             search,
+            compact_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            compact_state: std::sync::Mutex::new(CompactState::default()),
             db_lock: std::sync::Mutex::new(db_lock),
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_touch_link: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            compact_entered: std::sync::Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -300,8 +362,10 @@ impl SqliteStore {
         self.search.shutdown().await;
     }
 
-    /// 服务彻底停机时调用：先结束搜索索引再关闭连接池并释放数据库实例锁。
-    pub(crate) async fn close(&self) {
+    /// 服务彻底停机或集成测试移交库锁前调用：先结束后台压缩任务并优雅排空关闭后台搜索工作器，
+    /// 再关闭 SQLite 连接池，最后释放数据库实例锁（`db_lock`），防止释放锁后后台任务并发写库。
+    pub async fn close(&self) {
+        self.shutdown_compact().await;
         self.search.shutdown().await;
         self.pool.close().await;
         let _ = crate::util::lock_unpoisoned(&self.db_lock).take();
@@ -465,7 +529,11 @@ mod schema_hardening_tests;
 #[cfg(test)]
 mod schema_tests;
 #[cfg(test)]
+mod search_convergence_tests;
+#[cfg(test)]
 mod search_hardening_tests;
+#[cfg(test)]
+mod search_rescan_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

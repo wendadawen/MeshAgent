@@ -1,5 +1,7 @@
 //! 全文搜索分词、Unicode 归一化（全角拉丁、德语 ß/ss、NFD 日文浊音、Emoji）、FTS5 查询构造与摘要裁剪。
 
+use std::collections::HashSet;
+
 /// 检索表达式最大字符数与 FTS5 子句数（超出部分由 Rust 精确后置过滤，不静默丢弃必含词）。
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_QUERY_CLAUSES: usize = 32;
@@ -77,16 +79,69 @@ fn compose_kana_mark(prev: char, mark: char) -> Option<char> {
     char::from_u32(out)
 }
 
-/// 将德语 `ß`/`ẞ` 折叠为 `ss`，并归一化全角拉丁数字（供分词与后置精确校验共用）。
+/// 与 SQLite FTS5 `unicode61 remove_diacritics 2` 严格一致的 247 项单字符折叠表（由 `U+00C0..=U+1EFF` 单测交叉校验）。
+pub(super) fn fold_latin_diacritic(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǟ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ'
+        | 'ḁ' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' => {
+            'a'
+        }
+        'ḃ' | 'ḅ' | 'ḇ' => 'b',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'ḉ' => 'c',
+        'ď' | 'ḋ' | 'ḍ' | 'ḏ' | 'ḑ' | 'ḓ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ȩ' | 'ḕ' | 'ḗ' | 'ḙ'
+        | 'ḛ' | 'ḝ' | 'ẹ' | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
+        'ḟ' => 'f',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' | 'ḡ' => 'g',
+        'ĥ' | 'ȟ' | 'ḣ' | 'ḥ' | 'ḧ' | 'ḩ' | 'ḫ' | 'ẖ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ǐ' | 'ȉ' | 'ȋ' | 'ḭ' | 'ḯ' | 'ỉ' | 'ị' => {
+            'i'
+        }
+        'ĵ' | 'ǰ' => 'j',
+        'ķ' | 'ǩ' | 'ḱ' | 'ḳ' | 'ḵ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ḷ' | 'ḹ' | 'ḻ' | 'ḽ' => 'l',
+        'ḿ' | 'ṁ' | 'ṃ' => 'm',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ǹ' | 'ṅ' | 'ṇ' | 'ṉ' | 'ṋ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' | 'ǫ' | 'ǭ' | 'ȍ' | 'ȏ' | 'ȫ'
+        | 'ȭ' | 'ȯ' | 'ȱ' | 'ṍ' | 'ṏ' | 'ṑ' | 'ṓ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ'
+        | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+        'ṕ' | 'ṗ' => 'p',
+        'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' | 'ṙ' | 'ṛ' | 'ṝ' | 'ṟ' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' | 'ș' | 'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' | 'ẛ' => {
+            's'
+        }
+        'ţ' | 'ť' | 'ț' | 'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' | 'ẗ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' | 'ǔ' | 'ǖ' | 'ǘ' | 'ǚ'
+        | 'ǜ' | 'ȕ' | 'ȗ' | 'ṳ' | 'ṵ' | 'ṷ' | 'ṹ' | 'ṻ' | 'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ'
+        | 'ự' => 'u',
+        'ṽ' | 'ṿ' => 'v',
+        'ŵ' | 'ẁ' | 'ẃ' | 'ẅ' | 'ẇ' | 'ẉ' | 'ẘ' => 'w',
+        'ẋ' | 'ẍ' => 'x',
+        'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ẏ' | 'ẙ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+        'ź' | 'ż' | 'ž' | 'ẑ' | 'ẓ' | 'ẕ' => 'z',
+        _ => ch,
+    }
+}
+
+/// 将德语 `ß`/`ẞ` 折叠为 `ss`，归一化全角拉丁、日文 NFD 假名浊音与扩展拉丁/越南语音标；
+/// 在 `to_lowercase()` 后再次过滤组合音标，对齐土耳其语 `İ`（展开为 `i\u{0307}`）等场景。
 pub(super) fn normalize_for_match(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let ch = fold_fullwidth(ch);
+    for raw_ch in text.chars() {
+        let ch = fold_fullwidth(raw_ch);
         if matches!(ch, 'ß' | 'ẞ') {
             out.push_str("ss");
+        } else if is_combining_diacritic(ch) {
+            if matches!(ch, '\u{3099}' | '\u{309A}')
+                && let Some(prev) = out.pop()
+            {
+                out.push(compose_kana_mark(prev, ch).unwrap_or(prev));
+            }
         } else {
             for lc in ch.to_lowercase() {
-                out.push(lc);
+                if !is_combining_diacritic(lc) {
+                    out.push(fold_latin_diacritic(lc));
+                }
             }
         }
     }
@@ -147,58 +202,74 @@ pub(super) fn tokenize_for_fts(text: &str) -> String {
     out.trim().to_owned()
 }
 
-/// 构造安全的 FTS5 MATCH 表达式并返回超出 32 子句上限的必含词列表（供 Rust 后置精确过滤，避免静默丢词）。
+#[derive(Default)]
+struct QueryBuilder {
+    clauses: Vec<String>,
+    extra_terms: Vec<String>,
+    seen_clauses: HashSet<String>,
+    seen_extra: HashSet<String>,
+}
+
+impl QueryBuilder {
+    fn push(&mut self, clause: String, term_raw: &str) {
+        let key = clause.to_lowercase();
+        if self.seen_clauses.contains(&key) {
+            return;
+        }
+        if self.clauses.len() < MAX_QUERY_CLAUSES {
+            self.seen_clauses.insert(key);
+            self.clauses.push(clause);
+        } else {
+            let norm = normalize_for_match(term_raw);
+            if !norm.is_empty() && self.seen_extra.insert(norm.clone()) {
+                self.extra_terms.push(norm);
+            }
+        }
+    }
+
+    fn flush_cjk(&mut self, run: &mut Vec<char>) {
+        if !run.is_empty() {
+            let raw_term: String = run.iter().collect();
+            let spaced = run
+                .iter()
+                .map(char::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.push(format!("\"{spaced}\""), &raw_term);
+            run.clear();
+        }
+    }
+
+    fn flush_word(&mut self, run: &mut String) {
+        if !run.is_empty() {
+            let raw_term = std::mem::take(run);
+            self.push(format!("\"{raw_term}\"*"), &raw_term);
+        }
+    }
+}
+
+/// 构造安全的 FTS5 MATCH 表达式（截断前先去重）并返回超出 32 子句上限的必含词列表（供 Rust 后置精确过滤）。
 pub(super) fn build_fts_query_parts(raw: &str) -> Option<(String, Vec<String>)> {
     let bounded = crate::util::truncate_chars(raw, MAX_QUERY_CHARS);
-    let mut clauses = Vec::new();
-    let mut extra_terms = Vec::new();
+    let mut qb = QueryBuilder::default();
     for part in bounded.split_whitespace() {
         let mut cjk_run = Vec::new();
         let mut word_run = String::new();
-        let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>, extra: &mut Vec<String>| {
-            if !run.is_empty() {
-                if out.len() < MAX_QUERY_CLAUSES {
-                    let spaced = run
-                        .iter()
-                        .map(char::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    out.push(format!("\"{spaced}\""));
-                } else {
-                    extra.push(normalize_for_match(&run.iter().collect::<String>()));
-                }
-            }
-            run.clear();
-        };
-        let flush_word = |run: &mut String, out: &mut Vec<String>, extra: &mut Vec<String>| {
-            if !run.is_empty() {
-                if out.len() < MAX_QUERY_CLAUSES {
-                    out.push(format!("\"{run}\"*"));
-                } else {
-                    extra.push(normalize_for_match(run));
-                }
-            }
-            run.clear();
-        };
         for raw_ch in part.chars() {
             let ch = fold_fullwidth(raw_ch);
             if is_cjk(ch) {
-                flush_word(&mut word_run, &mut clauses, &mut extra_terms);
+                qb.flush_word(&mut word_run);
                 cjk_run.push(ch);
             } else if is_emoji(ch) {
-                flush_cjk(&mut cjk_run, &mut clauses, &mut extra_terms);
-                flush_word(&mut word_run, &mut clauses, &mut extra_terms);
+                qb.flush_cjk(&mut cjk_run);
+                qb.flush_word(&mut word_run);
                 let token = format!("emj{:x}", ch as u32);
-                if clauses.len() < MAX_QUERY_CLAUSES {
-                    clauses.push(format!("\"{token}\"*"));
-                } else {
-                    extra_terms.push(ch.to_string());
-                }
+                qb.push(format!("\"{token}\"*"), &ch.to_string());
             } else if matches!(ch, 'ß' | 'ẞ') {
-                flush_cjk(&mut cjk_run, &mut clauses, &mut extra_terms);
+                qb.flush_cjk(&mut cjk_run);
                 word_run.push_str("ss");
             } else if ch.is_alphanumeric() {
-                flush_cjk(&mut cjk_run, &mut clauses, &mut extra_terms);
+                qb.flush_cjk(&mut cjk_run);
                 word_run.push(ch);
             } else if is_combining_diacritic(ch) {
                 if let Some(prev) = cjk_run.last().copied() {
@@ -211,18 +282,14 @@ pub(super) fn build_fts_query_parts(raw: &str) -> Option<(String, Vec<String>)> 
                     word_run.push(ch);
                 }
             } else {
-                flush_cjk(&mut cjk_run, &mut clauses, &mut extra_terms);
-                flush_word(&mut word_run, &mut clauses, &mut extra_terms);
+                qb.flush_cjk(&mut cjk_run);
+                qb.flush_word(&mut word_run);
             }
         }
-        flush_cjk(&mut cjk_run, &mut clauses, &mut extra_terms);
-        flush_word(&mut word_run, &mut clauses, &mut extra_terms);
+        qb.flush_cjk(&mut cjk_run);
+        qb.flush_word(&mut word_run);
     }
-    if clauses.is_empty() {
-        None
-    } else {
-        Some((clauses.join(" AND "), extra_terms))
-    }
+    (!qb.clauses.is_empty()).then(|| (qb.clauses.join(" AND "), qb.extra_terms))
 }
 
 #[cfg(test)]

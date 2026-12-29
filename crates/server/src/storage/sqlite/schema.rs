@@ -121,6 +121,11 @@ async fn verify_table_constraints(conn: &mut SqliteConnection) -> Result<(), Sto
                 "数据库版本为 v{SCHEMA_VERSION} 但表 {table}.{pk_col} 缺失 PRIMARY KEY 约束，禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）"
             )));
         }
+        if cols.iter().filter(|c| c.5 > 0).count() != 1 {
+            return Err(StoreError::Init(format!(
+                "数据库版本为 v{SCHEMA_VERSION} 但表 {table}.{pk_col} 存在复合 PRIMARY KEY 约束，禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）"
+            )));
+        }
         if table == "events" && pk_col == "seq" && !info.2.eq_ignore_ascii_case("INTEGER") {
             return Err(StoreError::Init(format!(
                 "数据库版本为 v{SCHEMA_VERSION} 但表 events.seq 列类型非 INTEGER（实际为 {}），禁止自动覆写",
@@ -148,8 +153,8 @@ async fn verify_table_constraints(conn: &mut SqliteConnection) -> Result<(), Sto
             .await
             .map_err(|err| StoreError::Init(err.to_string()))?;
     let mut has_unique_token_hash = false;
-    for (_, name, unique, _, _) in link_indexes {
-        if unique == 0 {
+    for (_, name, unique, _, partial) in link_indexes {
+        if unique == 0 || partial != 0 {
             continue;
         }
         let info_sql = format!("PRAGMA index_info(\"{}\")", name.replace('"', "\"\""));

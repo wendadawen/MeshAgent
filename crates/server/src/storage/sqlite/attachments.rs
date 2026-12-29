@@ -98,6 +98,11 @@ impl BlobCleanupGuard {
         }
     }
 
+    pub(super) fn extend(&mut self, mut created: Vec<CreatedBlob>, mut guards: Vec<BlobRefGuard>) {
+        self.created_blobs.append(&mut created);
+        self.blob_guards.append(&mut guards);
+    }
+
     pub(super) fn commit(mut self) {
         self.committed = true;
         drop(std::mem::take(&mut self.blob_guards));
@@ -360,13 +365,27 @@ pub(super) async fn encode_for_storage(
     if let Some(dir) = dir
         && event_has_image(&event, |img| !img.data_base64.is_empty())
     {
-        let (dir_bg, tracker_bg) = (dir.to_owned(), tracker.clone());
+        let (dir_bg, tracker_bg, pool_bg) = (dir.to_owned(), tracker.clone(), pool.clone());
+        let live = Arc::new(());
+        let caller = Arc::downgrade(&live);
         let res = tokio::task::spawn_blocking(move || {
             let mut slim = event.clone();
             let (mut created, mut guards) = (Vec::new(), Vec::new());
             let changed = visit_event_images_mut(&mut slim, |imgs| {
                 externalize_slice(&tracker_bg, &dir_bg, imgs, &mut created, &mut guards)
             });
+            if caller.strong_count() == 0 {
+                drop(guards);
+                if !created.is_empty()
+                    && let Ok(h) = tokio::runtime::Handle::try_current()
+                {
+                    h.spawn(async move {
+                        cleanup_unreferenced_blobs(&pool_bg, &tracker_bg, Some(&dir_bg), &created)
+                            .await;
+                    });
+                }
+                return Err((StoreError::Query("写入图片附件已取消".into()), Vec::new()));
+            }
             let target = match changed {
                 Ok(true) => &slim,
                 Ok(false) => &event,
@@ -385,6 +404,7 @@ pub(super) async fn encode_for_storage(
         })
         .await
         .map_err(|err| StoreError::Query(format!("写入图片附件失败：{err}")))?;
+        drop(live);
         return match res {
             Ok(prepared) => Ok(prepared),
             Err((err, created)) => {

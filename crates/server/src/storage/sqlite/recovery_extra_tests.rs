@@ -331,3 +331,75 @@ async fn reset_busy_sessions_archives_idle_zero_turn_orphan_children_only() -> R
     }));
     Ok(())
 }
+
+#[tokio::test]
+async fn reset_busy_sessions_preserves_deferred_questions_only() -> Result<(), StoreError> {
+    use mesh_protocol::{ApprovalRequest, QuestionRequest};
+
+    let store = SqliteStore::open_in_memory().await?;
+    store
+        .save_session(&sample_session("s-def", "异步提问", "/tmp", 10, false))
+        .await?;
+    store
+        .append_event(
+            Some("s-def"),
+            Event::ApprovalRequested {
+                request: ApprovalRequest {
+                    id: "ap-1".into(),
+                    session_id: "s-def".into(),
+                    tool_name: "bash".into(),
+                    summary: "run".into(),
+                    detail: None,
+                    created_at: 11,
+                },
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s-def"),
+            Event::QuestionRequested {
+                request: QuestionRequest {
+                    id: "q-sync".into(),
+                    session_id: "s-def".into(),
+                    items: vec![],
+                    deferred: false,
+                    awaiting_parent: false,
+                    created_at: 12,
+                },
+            },
+        )
+        .await?;
+    store
+        .append_event(
+            Some("s-def"),
+            Event::QuestionRequested {
+                request: QuestionRequest {
+                    id: "q-async".into(),
+                    session_id: "s-def".into(),
+                    items: vec![],
+                    deferred: true,
+                    awaiting_parent: false,
+                    created_at: 13,
+                },
+            },
+        )
+        .await?;
+
+    let since = store.latest_seq().await?;
+    let _ = store.reset_busy_sessions(200).await?;
+    let resolved = store.list_events_since(since, 50).await?;
+    assert!(resolved.iter().any(|e| matches!(
+        &e.event,
+        Event::ApprovalResolved { approval_id, .. } if approval_id == "ap-1"
+    )));
+    assert!(resolved.iter().any(|e| matches!(
+        &e.event,
+        Event::QuestionResolved { question_id, .. } if question_id == "q-sync"
+    )));
+    assert!(!resolved.iter().any(|e| matches!(
+        &e.event,
+        Event::QuestionResolved { question_id, .. } if question_id == "q-async"
+    )));
+    Ok(())
+}

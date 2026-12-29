@@ -3,6 +3,7 @@
 pub mod sqlite;
 
 pub use sqlite::SqliteStore;
+pub(crate) use sqlite::read_active_session_ids_readonly;
 
 use mesh_protocol::{LinkInfo, ModelPref, ProviderKind};
 use serde::{Deserialize, Serialize};

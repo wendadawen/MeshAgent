@@ -9,8 +9,9 @@ use sqlx::Row;
 use super::codec::{EVENT_COLS, EventRow, as_u64, event_type_name, query_err};
 use super::{EventEnvelope, SqliteStore, StoreError, attachments};
 
-/// 超过该类型数时改在 Rust 侧 `HashSet` 过滤，避免触及 SQLite 变量数与复合 SELECT 上限（BUG-362 / V50-214）。
+/// 超过该类型数时改走 `IN (?, ...)`（上限 900 以保留在 SQLite 999 变量数安全边界内）；再超出才退回 Rust `HashSet` 过滤。
 const MAX_UNION_EVENT_TYPES: usize = 64;
+const MAX_IN_EVENT_TYPES: usize = 900;
 /// 遇尾部连续退役/坏行时内部拉取批上限（消除 `limit=1` 逐行扫退化为 O(N^2)，BUG-770）。
 const MAX_SKIP_SCAN_BATCH: usize = 512;
 
@@ -260,7 +261,9 @@ impl SqliteStore {
         let use_covering_union = session_id.is_some()
             && unique_types.len() >= 2
             && unique_types.len() <= MAX_UNION_EVENT_TYPES;
-        let rust_filter_types = unique_types.len() > MAX_UNION_EVENT_TYPES;
+        let use_sql_in =
+            unique_types.len() > MAX_UNION_EVENT_TYPES && unique_types.len() <= MAX_IN_EVENT_TYPES;
+        let rust_filter_types = unique_types.len() > MAX_IN_EVENT_TYPES;
         let select_cols = if check_type {
             format!("{EVENT_COLS}, event_type")
         } else {
@@ -278,7 +281,12 @@ impl SqliteStore {
             } else {
                 ""
             };
-            let type_filter = if unique_types.is_empty() || rust_filter_types {
+            let type_filter = if use_sql_in {
+                let marks = std::iter::repeat_n("?", unique_types.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("AND event_type IN ({marks})")
+            } else if unique_types.is_empty() || rust_filter_types {
                 String::new()
             } else {
                 "AND event_type = ?".to_owned()
@@ -309,7 +317,11 @@ impl SqliteStore {
                 if let Some(id) = session_id {
                     query = query.bind(id);
                 }
-                if unique_types.len() == 1 {
+                if use_sql_in {
+                    for &ty in &unique_types {
+                        query = query.bind(ty);
+                    }
+                } else if unique_types.len() == 1 {
                     query = query.bind(unique_types[0]);
                 }
                 query
