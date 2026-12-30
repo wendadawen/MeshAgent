@@ -446,6 +446,29 @@
   gap: 8px;
 }
 
+.moreLink,
+.retryLink {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  transition: color 0.14s var(--ease);
+}
+
+.retryLink {
+  flex: none;
+  color: var(--color-text-2);
+}
+
+.moreLink:disabled,
+.retryLink:disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
 .prompt {
   padding: 6px 8px;
   border-radius: var(--radius-md);
@@ -526,5 +549,10 @@
   .childStopBtn:not(:disabled):hover {
     color: var(--color-err-fg);
     background: var(--color-err-soft);
+  }
+
+  .moreLink:hover,
+  .retryLink:hover {
+    color: var(--color-text);
   }
 }

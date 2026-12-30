@@ -1,8 +1,9 @@
 // 协作子会话行与按轮只读回放行：将计时叶节点下沉、静态映射状态样式并隔离翻页加载与出错重试。
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAutoLoadOnScroll } from "../../components/asyncHooks";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton, Tag } from "../../components/controls";
+import { IconButton, Tag } from "../../components/controls";
 import type { CollabChild, CollabTurn, CollabTurnStatus } from "../../protocol";
 import {
   canInterruptChild,
@@ -361,6 +362,7 @@ const TurnRow = memo(function TurnRow(props: {
   const { hubId, parentId, child, turn } = props;
   const rowRef = useRef<HTMLLIElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
+  const moreSentinelRef = useRef<HTMLButtonElement>(null);
   const awaitRevealRef = useRef(false);
   const key = hubId ? collabTurnKey(hubId, parentId, child.child_id, turn.turn_id) : null;
   const state = useMesh((s) => (key ? s.collabTurnEvents[key] : undefined));
@@ -492,6 +494,18 @@ const TurnRow = memo(function TurnRow(props: {
   const retryMore = events.length > 0 && Boolean(state?.hasMore);
   const showSyncRetry =
     props.connected && !state?.loaded && !state?.loading && !state?.error && autoRetryExhausted;
+  const triggerMore = useCallback(() => {
+    void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { more: true });
+  }, [parentId, child.child_id, turn.turn_id]);
+  useAutoLoadOnScroll({
+    enabled: Boolean(
+      props.open && props.connected && state?.hasMore && !state.loading && !state.error,
+    ),
+    sentinelRef: moreSentinelRef,
+    thresholdPx: 160,
+    triggerKey: events.length,
+    onLoadMore: triggerMore,
+  });
 
   return (
     <li ref={rowRef} className={styles.turn}>
@@ -533,60 +547,48 @@ const TurnRow = memo(function TurnRow(props: {
               {preview || (state?.loaded ? "暂无明细" : "连接后查看")}
             </div>
           ) : null}
-          {showSyncRetry ? (
+          {showSyncRetry || state?.error ? (
             <div className={styles.errRow}>
-              <span className={styles.error}>同步中断，请重试</span>
-              <Button
-                size="xs"
+              <span className={styles.error}>
+                {showSyncRetry ? "同步中断，请重试" : `加载失败：${state?.error}`}
+              </span>
+              <button
+                type="button"
+                className={styles.retryLink}
+                disabled={Boolean(state?.error) && (!props.connected || state?.loading)}
                 onClick={(e) => {
-                  autoRefreshCountRef.current = 0;
-                  setAutoRetryExhausted(false);
-                  awaitRevealRef.current = true;
-                  releaseChatStick(e.currentTarget, rowRef.current);
-                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, {
-                    force: true,
-                  });
-                }}
-              >
-                重试
-              </Button>
-            </div>
-          ) : null}
-          {state?.error ? (
-            <div className={styles.errRow}>
-              <span className={styles.error}>加载失败：{state.error}</span>
-              <Button
-                size="xs"
-                disabled={!props.connected || state.loading}
-                onClick={(e) => {
+                  if (showSyncRetry) {
+                    autoRefreshCountRef.current = 0;
+                    setAutoRetryExhausted(false);
+                  }
                   awaitRevealRef.current = true;
                   releaseChatStick(e.currentTarget, rowRef.current);
                   void loadCollabTurnEvents(
                     parentId,
                     child.child_id,
                     turn.turn_id,
-                    retryMore ? { more: true } : { force: true },
+                    !showSyncRetry && retryMore ? { more: true } : { force: true },
                   );
                 }}
               >
                 重试
-              </Button>
+              </button>
             </div>
           ) : null}
           {state?.hasMore && !state.error ? (
-            <div>
-              <Button
-                size="xs"
-                disabled={!props.connected || state.loading}
-                onClick={(e) => {
-                  awaitRevealRef.current = true;
-                  releaseChatStick(e.currentTarget, rowRef.current);
-                  void loadCollabTurnEvents(parentId, child.child_id, turn.turn_id, { more: true });
-                }}
-              >
-                {state.loading ? "加载中…" : "加载更多过程"}
-              </Button>
-            </div>
+            <button
+              ref={moreSentinelRef}
+              type="button"
+              className={styles.moreLink}
+              disabled={!props.connected || state.loading}
+              onClick={(e) => {
+                awaitRevealRef.current = true;
+                releaseChatStick(e.currentTarget, rowRef.current);
+                triggerMore();
+              }}
+            >
+              {state.loading ? "加载中…" : "加载更多过程"}
+            </button>
           ) : null}
         </div>
       ) : null}

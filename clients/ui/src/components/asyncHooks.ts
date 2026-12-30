@@ -355,3 +355,96 @@ function subscribeFontScale(listener: () => void): () => void {
 export function useFontScale(): number {
   return useSyncExternalStore(subscribeFontScale, getFontScaleSnapshot, () => 1);
 }
+
+function findNearestScrollContainer(el: HTMLElement): HTMLElement | null {
+  let cur: HTMLElement | null = el.parentElement;
+  while (cur) {
+    const oy = window.getComputedStyle(cur).overflowY;
+    if (oy === "auto" || oy === "scroll" || oy === "overlay") return cur;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+/** 距底自动加载 Hook：滚动接近底部或哨兵进入视口时自动续载（仅容器实际溢出可滚时触发，杜绝空容器与测试环境误触发）。 */
+export function useAutoLoadOnScroll(opts: {
+  enabled: boolean;
+  sentinelRef: RefObject<HTMLElement | null>;
+  scrollerRef?: RefObject<HTMLElement | null>;
+  resolveScroller?: () => HTMLElement | Window | null;
+  thresholdPx?: number;
+  triggerKey?: string | number;
+  onLoadMore: () => void;
+}) {
+  const {
+    enabled,
+    sentinelRef,
+    scrollerRef,
+    resolveScroller,
+    thresholdPx = 200,
+    triggerKey,
+    onLoadMore,
+  } = opts;
+  const loadRef = useRef(onLoadMore);
+  loadRef.current = onLoadMore;
+  const resolveRef = useRef(resolveScroller);
+  resolveRef.current = resolveScroller;
+
+  useEffect(() => {
+    if (!enabled) return;
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    const target: HTMLElement | Window | null =
+      scrollerRef?.current ?? resolveRef.current?.() ?? findNearestScrollContainer(sentinel);
+    if (!target) return;
+    const targetEl = target instanceof HTMLElement ? target : null;
+
+    let fired = false;
+    const trigger = () => {
+      if (fired) return;
+      fired = true;
+      loadRef.current();
+    };
+
+    const canScroll = () =>
+      targetEl
+        ? targetEl.scrollHeight - targetEl.clientHeight > 2
+        : document.documentElement.scrollHeight - window.innerHeight > 2;
+
+    const isNearBottom = () => {
+      if (!canScroll()) return false;
+      if (targetEl) {
+        return targetEl.scrollTop + targetEl.clientHeight >= targetEl.scrollHeight - thresholdPx;
+      }
+      return (
+        window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - thresholdPx
+      );
+    };
+
+    const onScroll = () => {
+      if (isNearBottom()) trigger();
+    };
+
+    target.addEventListener("scroll", onScroll, { passive: true });
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting) && canScroll()) trigger();
+        },
+        {
+          root: targetEl,
+          rootMargin: `0px 0px ${thresholdPx}px 0px`,
+        },
+      );
+      observer.observe(sentinel);
+    }
+
+    if (isNearBottom()) trigger();
+
+    return () => {
+      target.removeEventListener("scroll", onScroll);
+      observer?.disconnect();
+    };
+  }, [enabled, sentinelRef, scrollerRef, thresholdPx, triggerKey]);
+}

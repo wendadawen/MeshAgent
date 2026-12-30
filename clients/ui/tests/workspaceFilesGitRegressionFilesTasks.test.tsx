@@ -415,7 +415,7 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     const second = render(<TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} />);
     await screen.findByText("line 1");
     const toastsBefore = useMesh.getState().toasts.length;
-    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新日志" }));
     await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(3));
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(screen.getByText(/disk offline/)).toBeTruthy();

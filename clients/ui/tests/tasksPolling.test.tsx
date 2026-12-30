@@ -77,7 +77,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     await flushMicrotasks();
     expect(read).toHaveBeenCalledTimes(2);
     expect(view.getByText("最新输出")).toBeTruthy();
-    expect(view.getByText("刷新")).toHaveProperty("disabled", false);
+    expect(view.getByRole("button", { name: "刷新日志" })).toHaveProperty("disabled", false);
   });
 
   it("展开运行中任务日志后按周期拉取最新输出，任务结束后自动停止轮询", async () => {

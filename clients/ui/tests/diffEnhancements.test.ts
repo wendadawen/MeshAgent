@@ -383,8 +383,11 @@ describe("DiffLines 视图增强（语法高亮、整列横滚左右对照与大
     );
 
     expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(399 * 2);
-    const moreBtn = screen.getByRole("button", { name: /继续加载后续 51 行/ });
-    fireEvent.click(moreBtn);
+    const scroller = container.querySelector("pre") as HTMLElement;
+    Object.defineProperty(scroller, "scrollHeight", { value: 4000, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    Object.defineProperty(scroller, "scrollTop", { value: 3300, configurable: true });
+    fireEvent.scroll(scroller);
     expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(450 * 2);
   });
 });

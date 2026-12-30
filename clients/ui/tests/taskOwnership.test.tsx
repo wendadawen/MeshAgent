@@ -43,7 +43,7 @@ async function armExpandedRefresh(
   fireEvent.click(view.getByText("停止"));
   expect(view.getByText("确认停止")).toBeTruthy();
   fireEvent.click(view.getByTitle("刷新"));
-  fireEvent.click(view.getByText("刷新"));
+  fireEvent.click(view.getByRole("button", { name: "刷新日志" }));
 }
 
 describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
@@ -150,7 +150,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.getByText(/匹配 1 \/ 2 行/)).toBeTruthy();
 
     // 触发一次未决的旧日志刷新，并进入“确认停止”待确认态
-    fireEvent.click(view.getByText("刷新"));
+    fireEvent.click(view.getByRole("button", { name: "刷新日志" }));
     fireEvent.click(view.getByText("停止"));
     expect(view.getByText("确认停止")).toBeTruthy();
 

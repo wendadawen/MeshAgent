@@ -62,6 +62,7 @@ export function useGitTabState(session: Session, active: boolean) {
   const [selectedBranch, setSelectedBranch] = useState(CURRENT_BRANCH_VALUE);
   const [searchText, setSearchText] = useState("");
   const [limit, setLimit] = useState(80);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const [dirtyDiff, setDirtyDiff] = useState<{
     title: string;
     path: string | null;
@@ -124,6 +125,7 @@ export function useGitTabState(session: Session, active: boolean) {
         );
         if (!alive()) return;
         prevLimitRef.current = null;
+        setLoadMoreFailed(false);
         // 若用户显式选中的命名分支已被外部删除，自动回退至当前默认分支避免持续携带无效参数。
         if (
           branchVal &&
@@ -148,6 +150,7 @@ export function useGitTabState(session: Session, active: boolean) {
             rollback.branch === branchVal
           ) {
             setLimit(rollback.from);
+            setLoadMoreFailed(true);
           }
           reportError(err);
         }
@@ -201,6 +204,7 @@ export function useGitTabState(session: Session, active: boolean) {
 
   const loadMore = useCallback(() => {
     if (!connected || loading) return;
+    setLoadMoreFailed(false);
     setLimit((n) => {
       const next = Math.min(200, n + 60);
       if (next !== n) {
@@ -441,6 +445,7 @@ export function useGitTabState(session: Session, active: boolean) {
       prevSessionIdRef.current = session.id;
       setSelectedBranch(CURRENT_BRANCH_VALUE);
       setLimit(80);
+      setLoadMoreFailed(false);
       setGraph(null);
     }
   }, [session.id]);
@@ -487,12 +492,14 @@ export function useGitTabState(session: Session, active: boolean) {
       setGraph((prev) => (prev ? { ...prev, commits: [], dirty_files: [] } : null));
       setSelectedBranch(nextBranch);
       setLimit(80);
+      setLoadMoreFailed(false);
     },
     [clearSearchTimer, guard],
   );
 
   const refreshGraph = useCallback(() => {
     clearSearchTimer();
+    setLoadMoreFailed(false);
     guard.invalidate("commit");
     guard.invalidate("dirty");
     guard.invalidate("fileDiff");
@@ -531,6 +538,7 @@ export function useGitTabState(session: Session, active: boolean) {
     limit,
     setLimit,
     loadMore,
+    loadMoreFailed,
     dirtyDiff,
     loadingDirty,
     expandedSha,

@@ -1,6 +1,7 @@
 // 每个展开的任务独占日志状态；按任务稳定字段与刷新信号触发读取，轮询与补读串行，卸载后不再发起后续读取。
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "../../components/controls";
+import { Icon } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
 import { errorLine } from "../../state/errors";
 import type { BgTaskInfo } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
@@ -83,16 +84,18 @@ export function TaskLog({
           {loading ? "读取日志中…" : log.truncated ? "尾部日志" : "日志"}
           {filteredLog.active ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行` : ""}
         </span>
-        <Button
-          size="xs"
+        <IconButton
+          size="sm"
+          title="刷新日志"
+          aria-label="刷新日志"
           disabled={loading}
           onClick={() => {
             setLoading(true);
             setRefresh((n) => n + 1);
           }}
         >
-          刷新
-        </Button>
+          <Icon name="refresh" size={14} />
+        </IconButton>
       </div>
       <FilterInput
         variant="compact"

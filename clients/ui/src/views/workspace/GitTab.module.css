@@ -365,7 +365,38 @@
   display: flex;
   flex: none;
   justify-content: center;
-  padding: 10px 0 14px;
+  min-height: 24px;
+  padding: 6px 0 10px;
+}
+
+.moreHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
+.moreLink,
+.moreRetry {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  transition: color 0.14s var(--ease);
+}
+
+.moreRetry {
+  color: var(--color-err-fg);
+}
+
+.moreLink:disabled,
+.moreRetry:disabled {
+  opacity: 0.45;
+  pointer-events: none;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -381,6 +412,10 @@
   .subTabOn:hover {
     background: var(--color-surface-sub);
     color: var(--color-text);
+  }
+
+  .moreLink:hover {
+    color: var(--color-text-2);
   }
 }
 

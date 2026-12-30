@@ -1,9 +1,9 @@
 // 工作区「Git」标签页：窄屏单栏下钻，宽屏（≥760px）自动切为仿 VS Code「左紧凑提交图谱 + 右实时对照 Diff」双栏工作台。
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useElementWidth } from "../../components/asyncHooks";
+import { useAutoLoadOnScroll, useElementWidth } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
 import { relAgo } from "../../lib/format";
 import { SIZE, usePrefs } from "../../state/prefs";
@@ -44,6 +44,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   });
   const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const moreSentinelRef = useRef<HTMLDivElement | null>(null);
   const searchRowRef = useRef<HTMLDivElement | null>(null);
   const containerWidth = useElementWidth(rootRef);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -61,6 +63,21 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         ? "commits"
         : subView;
   const showSearchRow = effectiveView === "commits" && (searchOpen || Boolean(git.searchText));
+  const hasMoreCommits = git.rows.length >= git.limit && git.limit < 200;
+
+  useAutoLoadOnScroll({
+    enabled:
+      effectiveView === "commits" &&
+      hasMoreCommits &&
+      git.connected &&
+      !git.loading &&
+      !git.loadMoreFailed,
+    sentinelRef: moreSentinelRef,
+    scrollerRef: listRef,
+    thresholdPx: 200,
+    triggerKey: git.limit,
+    onLoadMore: git.loadMore,
+  });
 
   useEffect(() => {
     setSubView("commits");
@@ -279,54 +296,46 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
           {showSubTabs ? (
             <div className={styles.subTabs} role="tablist" aria-label="Git 视图切换">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveView === "commits"}
-                className={
-                  effectiveView === "commits"
-                    ? `${styles.subTab} ${styles.subTabOn}`
-                    : styles.subTab
-                }
-                onClick={() => setSubView("commits")}
-              >
-                提交
-              </button>
-              {dirtyCount > 0 ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveView === "dirty"}
-                  className={
-                    effectiveView === "dirty"
-                      ? `${styles.subTab} ${styles.subTabOn}`
-                      : styles.subTab
-                  }
-                  onClick={() => setSubView("dirty")}
-                >
-                  <span className={styles.subTabDot} aria-hidden="true" />
-                  <span>改动</span>
-                  <span className={styles.subTabCount}>{dirtyCount}</span>
-                </button>
-              ) : null}
-              {branchDiff.visible ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveView === "branch"}
-                  className={
-                    effectiveView === "branch"
-                      ? `${styles.subTab} ${styles.subTabOn}`
-                      : styles.subTab
-                  }
-                  onClick={() => setSubView("branch")}
-                >
-                  <span>分支</span>
-                  {!branchDiff.loadingSummary && branchTotalCount > 0 ? (
-                    <span className={styles.subTabCount}>{branchTotalCount}</span>
-                  ) : null}
-                </button>
-              ) : null}
+              {(
+                [
+                  { id: "commits", label: "提交", show: true },
+                  {
+                    id: "dirty",
+                    label: "改动",
+                    show: dirtyCount > 0,
+                    dot: true,
+                    count: dirtyCount,
+                  },
+                  {
+                    id: "branch",
+                    label: "分支",
+                    show: branchDiff.visible,
+                    count:
+                      !branchDiff.loadingSummary && branchTotalCount > 0 ? branchTotalCount : 0,
+                  },
+                ] as const
+              )
+                .filter((t) => t.show)
+                .map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveView === t.id}
+                    className={
+                      effectiveView === t.id ? `${styles.subTab} ${styles.subTabOn}` : styles.subTab
+                    }
+                    onClick={() => setSubView(t.id)}
+                  >
+                    {"dot" in t && t.dot ? (
+                      <span className={styles.subTabDot} aria-hidden="true" />
+                    ) : null}
+                    <span>{t.label}</span>
+                    {"count" in t && t.count > 0 ? (
+                      <span className={styles.subTabCount}>{t.count}</span>
+                    ) : null}
+                  </button>
+                ))}
             </div>
           ) : null}
 
@@ -353,7 +362,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             </div>
           ) : null}
 
-          <div className={`${chrome.paneList} ${styles.list}`}>
+          <div ref={listRef} className={`${chrome.paneList} ${styles.list}`}>
             {!splitGit && git.loadingDirty ? (
               <div className={chrome.paneEmpty}>正在加载…</div>
             ) : null}
@@ -518,15 +527,32 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         </div>
                       );
                     })}
-                    {git.rows.length >= git.limit && git.limit < 200 ? (
-                      <div className={styles.moreBar}>
-                        <Button
-                          size="xs"
-                          disabled={!git.connected || git.loading}
-                          onClick={git.loadMore}
-                        >
-                          加载更多
-                        </Button>
+                    {hasMoreCommits ? (
+                      <div ref={moreSentinelRef} className={styles.moreBar}>
+                        {git.loading ? (
+                          <span className={styles.moreHint}>
+                            <Icon name="spin" size={12} spin />
+                            加载中…
+                          </span>
+                        ) : git.loadMoreFailed ? (
+                          <button
+                            type="button"
+                            className={styles.moreRetry}
+                            disabled={!git.connected}
+                            onClick={git.loadMore}
+                          >
+                            加载失败，点击重试
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className={styles.moreLink}
+                            disabled={!git.connected}
+                            onClick={git.loadMore}
+                          >
+                            加载更多
+                          </button>
+                        )}
                       </div>
                     ) : null}
                   </div>
@@ -555,9 +581,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 <div className={styles.gitEmptyDiff} data-git-empty="">
                   <Icon name="branch" size={20} className={styles.gitEmptyIcon} />
                   {!sidebarOpen ? (
-                    <Button size="xs" onClick={toggleSidebar}>
+                    <button type="button" className={styles.moreLink} onClick={toggleSidebar}>
                       展开列表
-                    </Button>
+                    </button>
                   ) : null}
                 </div>
               )

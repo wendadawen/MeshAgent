@@ -11,7 +11,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { useFontScale } from "./asyncHooks";
+import { useAutoLoadOnScroll, useFontScale } from "./asyncHooks";
 import {
   applyGapExpansion,
   buildExpandedSideBySideRows,
@@ -161,6 +161,7 @@ export const DiffLines = memo(function DiffLines(props: {
   const sourcePromiseRef = useRef<Promise<string[] | null> | null>(null);
   const paneHostRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLPreElement | null>(null);
+  const splitSentinelRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setCollapsedMap({});
@@ -375,6 +376,27 @@ export const DiffLines = memo(function DiffLines(props: {
     scrollerRef: rootRef,
   });
 
+  const splitRemainingLines = useMemo(() => {
+    if (!isSplit || !hasBlocks) return 0;
+    let total = 0;
+    for (let bi = 0; bi < blocks.length; bi += 1) {
+      if (collapsedMap[blocks[bi]!.key]) continue;
+      total += (sideBySideBlocks[bi] ?? blockModels[bi]!.sideBySideRows).length;
+    }
+    return Math.max(0, total - splitLimit);
+  }, [isSplit, hasBlocks, blocks, collapsedMap, sideBySideBlocks, blockModels, splitLimit]);
+
+  const loadMoreSplit = useCallback(() => setSplitLimit((prev) => prev + SPLIT_BATCH_SIZE), []);
+
+  useAutoLoadOnScroll({
+    enabled: isSplit && splitRemainingLines > 0,
+    sentinelRef: splitSentinelRef,
+    resolveScroller: () => (rootRef.current ? findScrollContainer(rootRef.current, isPane) : null),
+    thresholdPx: 280,
+    triggerKey: splitLimit,
+    onLoadMore: loadMoreSplit,
+  });
+
   const isFlatPane = isPane && !showFileHeaders && blocks.length === 1;
   const cls = [
     styles.root,
@@ -527,9 +549,10 @@ export const DiffLines = memo(function DiffLines(props: {
         })}
         {isSplit && totalRemainingLines > 0 ? (
           <button
+            ref={splitSentinelRef}
             type="button"
             className={styles.loadMoreBtn}
-            onClick={() => setSplitLimit((prev) => prev + SPLIT_BATCH_SIZE)}
+            onClick={loadMoreSplit}
           >
             继续加载后续 {Math.min(SPLIT_BATCH_SIZE, totalRemainingLines)} 行（剩余{" "}
             {totalRemainingLines} 行）

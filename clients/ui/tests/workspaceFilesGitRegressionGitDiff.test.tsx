@@ -245,9 +245,16 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
       .mockReturnValueOnce(pendingMore.promise)
       .mockRejectedValueOnce({ code: "unknown", detail: "search failed" });
 
-    render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
+    const { container: scrollView } = render(
+      <GitTab session={testSession({ id: "s1", cwd: "/repo" })} />,
+    );
     await screen.findByText("commit 0");
-    fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
+    // 滚动到提交列表底部附近自动触发加载下一页，无需手动点击
+    const listScroller = scrollView.querySelector('[class*="paneList"]') as HTMLElement;
+    Object.defineProperty(listScroller, "scrollHeight", { value: 2400, configurable: true });
+    Object.defineProperty(listScroller, "clientHeight", { value: 500, configurable: true });
+    Object.defineProperty(listScroller, "scrollTop", { value: 1800, configurable: true });
+    fireEvent.scroll(listScroller);
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", null));
 
     fireEvent.click(screen.getByRole("button", { name: "搜索提交" }));
