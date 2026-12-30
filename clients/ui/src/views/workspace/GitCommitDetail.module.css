@@ -334,17 +334,6 @@
   white-space: nowrap;
 }
 
-.fileDir {
-  flex: 1 2 auto;
-  min-width: 0;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .fileStat {
   display: inline-flex;
   flex: none;

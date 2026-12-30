@@ -4,7 +4,11 @@ import { makeSession } from "../src/bridge/mockData";
 import type { GitCommitInfo } from "../src/protocol";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
-import { layoutGitGraph } from "../src/views/workspace/gitGraph";
+import {
+  buildBranchGroups,
+  compactCommitRefs,
+  layoutGitGraph,
+} from "../src/views/workspace/gitGraph";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
 
@@ -58,13 +62,13 @@ it("列表以单行标题为主，完整展示长分支名不截断，分支经�
   render(<GitTab session={session} />);
   const topic = await screen.findByRole("button", { name: /提交 topic/ });
   expect(screen.queryByText("干净")).toBeNull();
-  // 完整展示多个长分支名，不截断也不折叠为 +1
-  expect(screen.getByText(longBranch)).toBeTruthy();
-  expect(screen.getByText("origin/main")).toBeTruthy();
+  // 完整展示多个长分支名，不折叠为 +1
+  const merge = screen.getByRole("button", { name: /提交 merge/ });
+  expect(within(merge).getByText(longBranch)).toBeTruthy();
+  expect(within(merge).getByText("origin/main")).toBeTruthy();
   expect(screen.queryByText("+1")).toBeNull();
   expect(topic.title).toContain("测试作者");
   expect(topic.querySelectorAll("svg path").length).toBeGreaterThan(1);
-  const merge = screen.getByRole("button", { name: /提交 merge/ });
   expect(merge.querySelector("svg")?.querySelectorAll("circle")).toHaveLength(2);
   fireEvent.click(topic);
   const detailMsg = await screen.findByText("主题分支完整说明");
@@ -162,4 +166,42 @@ it("点击提交先就地展示变更文件数量与清单，点选文件再按�
   fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
   await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
   expect(loadCommit).toHaveBeenCalledTimes(2);
+});
+
+it("分支下拉去掉误导星号并归入次级当前标注，同提交本地与远程同名引用合并单行展示", () => {
+  const groups = buildBranchGroups(
+    [
+      { name: "personal/dev-a3b", current: true, remote: false, ahead: 1, behind: 0 },
+      { name: "main", current: false, remote: false, ahead: 0, behind: 0 },
+    ],
+    "personal/dev-a3b",
+  );
+  const local = groups.find((g) => g.label.startsWith("本地分支"));
+  expect(local?.options[0]).toEqual({
+    value: "personal/dev-a3b",
+    label: "personal/dev-a3b",
+    meta: "当前 · ↑1",
+  });
+
+  expect(
+    compactCommitRefs([
+      "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+      "origin/personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+      "origin/main",
+    ]),
+  ).toEqual([
+    {
+      key: "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+      label: "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+      remote: "origin",
+      title:
+        "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni · origin/personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+    },
+    {
+      key: "origin/main",
+      label: "origin/main",
+      remote: undefined,
+      title: "origin/main",
+    },
+  ]);
 });

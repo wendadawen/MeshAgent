@@ -230,7 +230,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     const first = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     await screen.findByText("feat: first");
 
-    fireEvent.click(screen.getByTitle("* main"));
+    fireEvent.click(screen.getByRole("button", { name: "main" }));
     fireEvent.click(await screen.findByRole("option", { name: "feat" }));
     await waitFor(() => expect(screen.queryByText("feat: first")).toBeNull());
     expect(loadSpy).toHaveBeenCalledWith("s1", 80, "feat", null);
@@ -262,7 +262,8 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", null));
 
-    fireEvent.change(screen.getByPlaceholderText("搜索"), {
+    fireEvent.click(screen.getByRole("button", { name: "搜索提交" }));
+    fireEvent.change(screen.getByPlaceholderText("搜索提交或 SHA"), {
       target: { value: "needle" },
     });
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", "needle"));

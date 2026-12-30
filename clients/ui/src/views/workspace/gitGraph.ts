@@ -72,10 +72,19 @@ function branchTrackMeta(b: { ahead: number; behind: number }): string | undefin
   return track || undefined;
 }
 
+function branchOptionMeta(b: {
+  current?: boolean;
+  ahead: number;
+  behind: number;
+}): string | undefined {
+  const parts = [b.current ? "当前" : "", branchTrackMeta(b)].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 /** 默认分支哨兵值：由后端按当前检出 HEAD 解析默认分支，无需二次往返即可直接加载当前分支提交。 */
 export const CURRENT_BRANCH_VALUE = "HEAD";
 
-/** 构造 Git 分支下拉分组（当前分支 / 本地分支 / 远程分支 / 全部分支）。 */
+/** 构造 Git 分支下拉分组（当前分支 / 本地分支 / 远程分支 / 全部分支）；当前状态放入次级 meta，避免顶栏出现误导星号。 */
 export function buildBranchGroups(branches: readonly GitBranchInfo[], currentBranch?: string) {
   const local = [...branches.filter((b) => !b.remote)].sort((a, b) =>
     a.current === b.current ? 0 : a.current ? -1 : 1,
@@ -86,7 +95,8 @@ export function buildBranchGroups(branches: readonly GitBranchInfo[], currentBra
   if (!hasCurrentInLocal) {
     scopeOptions.push({
       value: CURRENT_BRANCH_VALUE,
-      label: currentBranch ? `* ${currentBranch}` : "当前分支",
+      label: currentBranch || "当前分支",
+      meta: currentBranch ? "当前" : undefined,
     });
   }
   scopeOptions.push({ value: "", label: "全部分支" });
@@ -100,8 +110,8 @@ export function buildBranchGroups(branches: readonly GitBranchInfo[], currentBra
       label: `本地分支 (${local.length})`,
       options: local.map((b) => ({
         value: b.name,
-        label: b.current ? `* ${b.name}` : b.name,
-        meta: branchTrackMeta(b),
+        label: b.name,
+        meta: branchOptionMeta(b),
       })),
     });
   }
@@ -112,6 +122,53 @@ export function buildBranchGroups(branches: readonly GitBranchInfo[], currentBra
     });
   }
   return groups;
+}
+
+export interface CompactCommitRef {
+  key: string;
+  label: string;
+  remote?: string;
+  title: string;
+}
+
+const KNOWN_REMOTES = ["origin", "upstream"] as const;
+
+function bareRefName(ref: string): string {
+  return ref.startsWith("HEAD -> ") ? ref.slice("HEAD -> ".length) : ref;
+}
+
+/** 合并同提交上已同步的本地与远程同名引用（如 `feat` 与 `origin/feat`），避免长分支名重复占满多行。 */
+export function compactCommitRefs(refs: readonly string[]): CompactCommitRef[] {
+  if (refs.length === 0) return [];
+  const consumed = new Set<number>();
+  const out: CompactCommitRef[] = [];
+
+  for (let i = 0; i < refs.length; i += 1) {
+    if (consumed.has(i)) continue;
+    const ref = refs[i]!;
+    const bare = bareRefName(ref);
+    const isTag = ref.startsWith("tag: ");
+    const matchedRemotes: string[] = [];
+    if (!isTag) {
+      for (const remote of KNOWN_REMOTES) {
+        const remoteFull = `${remote}/${bare}`;
+        const matchIdx = refs.findIndex(
+          (r, idx) => idx !== i && !consumed.has(idx) && r === remoteFull,
+        );
+        if (matchIdx >= 0) {
+          consumed.add(matchIdx);
+          matchedRemotes.push(remote);
+        }
+      }
+    }
+    const remoteText = matchedRemotes.length > 0 ? matchedRemotes.join(",") : undefined;
+    const title =
+      matchedRemotes.length > 0
+        ? [ref, ...matchedRemotes.map((r) => `${r}/${bare}`)].join(" · ")
+        : ref;
+    out.push({ key: ref, label: ref, remote: remoteText, title });
+  }
+  return out;
 }
 
 /** 构造分支总改动「对比基线」下拉分组（排除当前分支自身，本地优先、远程其次）。 */

@@ -88,10 +88,13 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
       />,
     );
 
-    const openBtns = screen.getAllByTitle("在文件面板打开");
-    fireEvent.click(openBtns[0]!);
+    const openFor = (repoPath: string) =>
+      screen
+        .getByTitle(repoPath)
+        .parentElement?.querySelector('button[title="在文件面板打开"]') as HTMLElement | null;
+    fireEvent.click(openFor("packages/web/src/index.ts")!);
     expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
-    fireEvent.click(openBtns[1]!);
+    fireEvent.click(openFor("docs/arch.md")!);
     expect(useMesh.getState().fileOpenRequest?.path).toBe("../../docs/arch.md");
     filesView.unmount();
 

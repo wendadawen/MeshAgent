@@ -85,8 +85,8 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
     expect(screen.queryByTitle("src/auto.ts")).toBeNull();
 
-    // 默认显示当前分支「* main」，下拉里仍保留「全部分支」；切分支时重置折叠状态并默认展开未提交改动
-    fireEvent.click(screen.getByRole("button", { name: /\* main/ }));
+    // 默认显示干净的当前分支名「main」（不带误导星号），下拉里标注「当前」并保留「全部分支」；切分支时重置折叠状态并默认展开未提交改动
+    fireEvent.click(screen.getByTitle("main"));
     expect(await screen.findByRole("option", { name: "全部分支" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("option", { name: /feat\/x/ }));
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();

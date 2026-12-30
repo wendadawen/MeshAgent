@@ -1,14 +1,13 @@
 // Git 提交拓扑轨道、未提交文件卡与就地展开的变更文件面板（差异详情视图见 GitDiffPanes.tsx）。
 
-import { memo, useCallback, useMemo } from "react";
+import { memo, useMemo } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton, Tag } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { relAgo } from "../../lib/format";
 import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../../state/types";
-import { copyText, openWorkspaceFile } from "../../state/ui";
-import { repoPathToWorkspacePath } from "./fileReviewHelpers";
-import { gitStatusLabel, resolveGitTargetPath, sanitizeBidiDisplay } from "./filesTreeHelpers";
+import { copyText } from "../../state/ui";
 import { FilterInput } from "../../components/FilterInput";
+import { GitChangedFileTree, type GitChangedFileItem } from "./GitChangedFileTree";
 import type { GraphRow } from "./gitGraph";
 import styles from "./GitCommitDetail.module.css";
 
@@ -111,15 +110,7 @@ export const CommitContinuationRail = memo(function CommitContinuationRail({
   );
 });
 
-/** 拆分文件路径为文件名与所在目录（仿 VSCode 变更文件行：文件名清晰加粗、目录路径置灰）。 */
-function splitDisplayPath(path: string): { name: string; dir: string } {
-  if (path.includes(" => ")) return { name: path, dir: "" };
-  const slash = path.lastIndexOf("/");
-  if (slash < 0) return { name: path, dir: "" };
-  return { name: path.slice(slash + 1), dir: path.slice(0, slash) };
-}
-
-/** 未提交改动文件列表卡片（自带折叠头与全部 Diff 图标入口，零冗余重复栏位）。 */
+/** 未提交改动文件列表卡片（自带折叠头与按目录分层展示，零冗余重复栏位）。 */
 export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
   sessionId: string;
   open: boolean;
@@ -143,7 +134,26 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
     selectedPath,
     selectedStaged,
     filter,
+    onOpenDiff,
   } = props;
+
+  const treeItems = useMemo<GitChangedFileItem[]>(
+    () =>
+      files.map((f, i) => ({
+        key: `${f.path}-${f.staged ? "s" : "u"}-${i}`,
+        path: f.path,
+        status: f.status,
+        staged: f.staged,
+        selected:
+          selectedPath !== null &&
+          selectedPath !== undefined &&
+          selectedPath === f.path &&
+          Boolean(selectedStaged) === Boolean(f.staged),
+        onSelect: () => onOpenDiff(f),
+      })),
+    [files, selectedPath, selectedStaged, onOpenDiff],
+  );
+
   return (
     <div className={open ? styles.dirtyBox : `${styles.dirtyBox} ${styles.dirtyBoxClosed}`}>
       <div className={styles.dirtyHead}>
@@ -162,7 +172,7 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
           size="sm"
           title="全部 Diff"
           aria-label="全部 Diff"
-          onClick={() => props.onOpenDiff(null)}
+          onClick={() => onOpenDiff(null)}
         >
           <Icon name="diff" size={14} />
         </IconButton>
@@ -178,63 +188,7 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
         />
       ) : null}
       {open ? (
-        <div className={styles.fileList}>
-          {files.map((f, i) => {
-            const { name, dir } = splitDisplayPath(f.path);
-            const safePath = sanitizeBidiDisplay(f.path);
-            const safeName = sanitizeBidiDisplay(name);
-            const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
-            const isSelected =
-              selectedPath !== null &&
-              selectedPath !== undefined &&
-              selectedPath === f.path &&
-              Boolean(selectedStaged) === Boolean(f.staged);
-            return (
-              <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
-                <button
-                  type="button"
-                  className={isSelected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
-                  title={safePath}
-                  onClick={() => props.onOpenDiff(f)}
-                >
-                  <span
-                    className={styles.fileStatus}
-                    data-st={f.status}
-                    title={gitStatusLabel(f.status, f.staged)}
-                    aria-label={gitStatusLabel(f.status, f.staged)}
-                  >
-                    {f.status}
-                  </span>
-                  <span className={styles.fileNameWrap}>
-                    <span className={styles.fileName}>
-                      <bdi>{safeName}</bdi>
-                    </span>
-                    {safeDir ? (
-                      <span className={styles.fileDir}>
-                        <bdi>{safeDir}</bdi>
-                      </span>
-                    ) : null}
-                  </span>
-                  {f.staged ? <Tag accent>暂存</Tag> : null}
-                </button>
-                <span className={styles.rowActions}>
-                  <IconButton
-                    size="sm"
-                    title="在文件面板打开"
-                    onClick={() =>
-                      openWorkspaceFile(
-                        sessionId,
-                        repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
-                      )
-                    }
-                  >
-                    <Icon name="external" size={12} />
-                  </IconButton>
-                </span>
-              </div>
-            );
-          })}
-        </div>
+        <GitChangedFileTree sessionId={sessionId} items={treeItems} repoPrefix={repoPrefix} />
       ) : null}
     </div>
   );
@@ -291,13 +245,19 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
     return { additions, deletions };
   }, [detail.files]);
 
-  const handleOpenFile = useCallback(
-    (targetPath: string) =>
-      openWorkspaceFile(
-        sessionId,
-        repoPathToWorkspacePath(resolveGitTargetPath(targetPath), repoPrefix),
-      ),
-    [sessionId, repoPrefix],
+  const { onSelectFile } = props;
+  const commitTreeItems = useMemo<GitChangedFileItem[]>(
+    () =>
+      visibleFiles.map((f) => ({
+        key: f.path,
+        path: f.path,
+        status: f.status,
+        additions: f.additions,
+        deletions: f.deletions,
+        selected: selectedFile === f.path,
+        onSelect: () => onSelectFile(f.path),
+      })),
+    [visibleFiles, selectedFile, onSelectFile],
   );
 
   return (
@@ -370,64 +330,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
       ) : visibleFiles.length === 0 ? (
         <div className={styles.emptyFiles}>无匹配的变更文件</div>
       ) : (
-        <div className={styles.fileList}>
-          {visibleFiles.map((f) => {
-            const { name, dir } = splitDisplayPath(f.path);
-            const safePath = sanitizeBidiDisplay(f.path);
-            const safeName = sanitizeBidiDisplay(name);
-            const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
-            return (
-              <div key={f.path} className={styles.fileRowWrap}>
-                <button
-                  type="button"
-                  className={
-                    selectedFile === f.path
-                      ? `${styles.fileRow} ${styles.fileRowOn}`
-                      : styles.fileRow
-                  }
-                  title={safePath}
-                  onClick={() => props.onSelectFile(f.path)}
-                >
-                  <span
-                    className={styles.fileStatus}
-                    data-st={f.status}
-                    title={gitStatusLabel(f.status)}
-                    aria-label={gitStatusLabel(f.status)}
-                  >
-                    {f.status}
-                  </span>
-                  <span className={styles.fileNameWrap}>
-                    <span className={styles.fileName}>
-                      <bdi>{safeName}</bdi>
-                    </span>
-                    {safeDir ? (
-                      <span className={styles.fileDir}>
-                        <bdi>{safeDir}</bdi>
-                      </span>
-                    ) : null}
-                  </span>
-                  <span className={styles.fileStat}>
-                    {f.additions > 0 ? (
-                      <span className={styles.statAdd}>+{f.additions}</span>
-                    ) : null}
-                    {f.deletions > 0 ? (
-                      <span className={styles.statDel}>-{f.deletions}</span>
-                    ) : null}
-                  </span>
-                </button>
-                <span className={styles.rowActions}>
-                  <IconButton
-                    size="sm"
-                    title="在文件面板打开"
-                    onClick={() => handleOpenFile(f.path)}
-                  >
-                    <Icon name="external" size={12} />
-                  </IconButton>
-                </span>
-              </div>
-            );
-          })}
-        </div>
+        <GitChangedFileTree sessionId={sessionId} items={commitTreeItems} repoPrefix={repoPrefix} />
       )}
     </div>
   );

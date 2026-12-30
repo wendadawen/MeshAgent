@@ -75,18 +75,18 @@ describe("GitTab 分支总改动对比区", () => {
 
     const { container } = render(<GitTab session={session} />);
 
-    // 默认折叠展示对比基线与文件统计，不占据提交列表高度
-    const box = await waitFor(() => {
-      const el = container.querySelector("[data-branch-diff-box]") as HTMLElement | null;
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    expect(within(box).getByText("+17")).toBeTruthy();
-    expect(within(box).getByText("-3")).toBeTruthy();
+    // 默认不占额外行，仅在顶栏紧凑展示改动文件数；点击顶栏分支改动按钮再展开清单
+    const toggleBtn = await screen.findByRole("button", { name: "分支改动" });
+    await waitFor(() => expect(toggleBtn.textContent).toContain("2"));
+    expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
     expect(screen.queryByTitle("src/auth.ts")).toBeNull();
 
     // 点击展开看到合并后的按文件清单（含未跟踪新文件），点击单文件加载单文件净 Diff 并支持上一/下一文件步进
-    fireEvent.click(within(box).getByRole("button", { name: "对比 main" }));
+    fireEvent.click(toggleBtn);
+    const box = container.querySelector("[data-branch-diff-box]") as HTMLElement;
+    expect(box).not.toBeNull();
+    expect(within(box).getByText("+17")).toBeTruthy();
+    expect(within(box).getAllByText("-3").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(await screen.findByTitle("src/auth.ts"));
     await waitFor(() => expect(container.textContent).toContain("+from main -> src/auth.ts"));
     expect(screen.getByText("1 / 2")).toBeTruthy();
@@ -104,11 +104,11 @@ describe("GitTab 分支总改动对比区", () => {
       includeDiff: false,
     });
 
-    fireEvent.click(within(box).getByRole("button", { name: "对比全部 Diff" }));
+    fireEvent.click(within(box).getByRole("button", { name: "查看分支全部 Diff" }));
     await waitFor(() => expect(container.textContent).toContain("+full diff vs release/v2"));
   });
 
-  it("仅有一个分支的本地单分支仓库不展示分支对比区块", async () => {
+  it("仅有一个分支的本地单分支仓库不展示分支改动按钮", async () => {
     const session = testSession({ id: "s-single", cwd: "/repo" });
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
       branch: "main",
@@ -120,6 +120,7 @@ describe("GitTab 分支总改动对比区", () => {
 
     const { container } = render(<GitTab session={session} />);
     await screen.findByText("暂无提交记录");
+    expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
     expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
     expect(branchSpy).not.toHaveBeenCalled();
   });

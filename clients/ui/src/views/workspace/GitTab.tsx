@@ -1,6 +1,6 @@
 // 工作区「Git」标签页：窄屏单栏下钻，宽屏（≥760px）自动切为仿 VS Code「左紧凑提交图谱 + 右实时对照 Diff」双栏工作台。
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useElementWidth } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
@@ -18,6 +18,7 @@ import {
   GitDirtyFilesBox,
 } from "./GitCommitDetail";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitDiffPanes";
+import { compactCommitRefs } from "./gitGraph";
 import { useGitBranchDiff } from "./useGitBranchDiff";
 import { fileDiffKey, useGitTabState } from "./useGitTabState";
 import styles from "./GitTab.module.css";
@@ -41,10 +42,35 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   });
   const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchRowRef = useRef<HTMLDivElement | null>(null);
   const containerWidth = useElementWidth(rootRef);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
 
   const splitGit = containerWidth >= SPLIT_GIT_MIN_WIDTH;
+  const showSearchRow = searchOpen || Boolean(git.searchText);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const input = searchRowRef.current?.querySelector<HTMLInputElement>("input");
+    input?.focus({ preventScroll: true });
+  }, [searchOpen]);
+
+  const toggleSearch = () => {
+    if (showSearchRow) {
+      if (git.searchText) git.setSearchText("");
+      setSearchOpen(false);
+    } else {
+      setSearchOpen(true);
+    }
+  };
+
+  const branchTotalCount = branchDiff.summary?.files.length ?? 0;
+  const branchDiffTitle = branchDiff.baseRef
+    ? branchTotalCount > 0
+      ? `相对 ${branchDiff.baseRef} 改动 ${branchTotalCount} 个文件（+${branchDiff.totals.additions} -${branchDiff.totals.deletions}）`
+      : `相对 ${branchDiff.baseRef} 分支改动`
+    : "分支改动";
 
   const onSidebarDrag = useSplitPaneDrag({
     containerRef: rootRef,
@@ -200,22 +226,51 @@ export function GitTab(props: { session: Session; active?: boolean }) {
           }
         >
           <div className={`${chrome.paneHeader} ${styles.gitHeader}`}>
-            <div className={styles.headerTop}>
-              <div className={styles.branchSelect}>
-                <SearchableSelect
-                  value={git.activeBranchValue}
-                  groups={git.branchGroups}
-                  icon="branch"
-                  sheetTitle="切换分支"
-                  wide
-                  wrapOptions
-                  searchPlaceholder="搜索分支…"
-                  emptyText="没有匹配的分支"
-                  onChange={git.selectBranch}
-                />
-              </div>
+            <div className={styles.branchSelect}>
+              <SearchableSelect
+                value={git.activeBranchValue}
+                groups={git.branchGroups}
+                icon="branch"
+                sheetTitle="切换分支"
+                wide
+                wrapOptions
+                searchPlaceholder="搜索分支…"
+                emptyText="没有匹配的分支"
+                onChange={git.selectBranch}
+              />
+            </div>
+            <div className={styles.headerActions}>
+              {branchDiff.visible ? (
+                <button
+                  type="button"
+                  className={
+                    branchDiff.open
+                      ? `${styles.branchDiffBtn} ${styles.branchDiffBtnOn}`
+                      : styles.branchDiffBtn
+                  }
+                  aria-expanded={branchDiff.open}
+                  aria-label="分支改动"
+                  title={branchDiffTitle}
+                  onClick={branchDiff.toggleOpen}
+                >
+                  <Icon name="diff" size={14} />
+                  {!branchDiff.loadingSummary && branchTotalCount > 0 ? (
+                    <span className={styles.branchDiffCount}>{branchTotalCount}</span>
+                  ) : null}
+                </button>
+              ) : null}
               <IconButton
-                className={styles.refreshBtn}
+                size="sm"
+                title={showSearchRow ? "收起搜索" : "搜索提交"}
+                aria-label="搜索提交"
+                active={showSearchRow}
+                aria-pressed={showSearchRow}
+                onClick={toggleSearch}
+              >
+                <Icon name="search" size={14} />
+              </IconButton>
+              <IconButton
+                size="sm"
                 title="刷新"
                 disabled={!git.connected || git.loading}
                 onClick={git.refreshGraph}
@@ -223,15 +278,30 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 <Icon name="refresh" size={14} />
               </IconButton>
             </div>
-            <FilterInput
-              variant="box"
-              className={styles.searchInput}
-              value={git.searchText}
-              placeholder="搜索"
-              clearLabel="清空"
-              onChange={git.setSearchText}
-            />
           </div>
+
+          {showSearchRow ? (
+            <div
+              ref={searchRowRef}
+              className={styles.searchRow}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  if (git.searchText) git.setSearchText("");
+                  setSearchOpen(false);
+                }
+              }}
+            >
+              <FilterInput
+                grow
+                variant="box"
+                value={git.searchText}
+                placeholder="搜索提交或 SHA"
+                clearLabel="清空"
+                onChange={git.setSearchText}
+              />
+            </div>
+          ) : null}
 
           <div className={`${chrome.paneList} ${styles.list}`}>
             {git.graph && git.graph.dirty_files.length > 0 ? (
@@ -253,16 +323,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               />
             ) : null}
 
-            {branchDiff.visible ? (
+            {branchDiff.visible && branchDiff.open ? (
               <GitBranchDiffBox
                 sessionId={session.id}
-                open={branchDiff.open}
-                onToggleOpen={branchDiff.toggleOpen}
                 baseRef={branchDiff.baseRef}
                 baseGroups={branchDiff.baseGroups}
                 onSelectBase={branchDiff.selectBase}
                 files={branchDiff.visibleFiles}
-                totalCount={branchDiff.summary?.files.length ?? 0}
+                totalCount={branchTotalCount}
                 totals={branchDiff.totals}
                 repoPrefix={git.graph?.repo_prefix}
                 selectedPath={branchDiff.activeDiff?.path ?? null}
@@ -271,6 +339,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 filter={branchDiff.filter}
                 onFilterChange={branchDiff.setFilter}
                 onOpenDiff={(filePath) => void branchDiff.openDiff(filePath)}
+                onClose={branchDiff.toggleOpen}
                 onRetry={branchDiff.retrySummary}
               />
             ) : null}
@@ -315,6 +384,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                   const summary = [commit.short_sha, commit.author, age].join(" · ");
                   const isExpanded = git.expandedSha === commit.sha;
                   const expandedDetail = isExpanded ? git.commitDetails.get(commit.sha) : undefined;
+                  const compactRefs = compactCommitRefs(commit.refs);
+                  // 宽屏左栏已由顶栏标明当前分支，行内仅在存在其他分支或标签时展示，避免长分支名挤碎提交标题。
+                  const inlineRef =
+                    splitGit && compactRefs.length > 0
+                      ? (compactRefs.find(
+                          (r) =>
+                            r.label !== git.activeBranchValue &&
+                            r.label !== `HEAD -> ${git.activeBranchValue}`,
+                        ) ?? null)
+                      : null;
                   return (
                     <div key={commit.sha} className={styles.commitItem}>
                       <button
@@ -332,9 +411,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         <div className={styles.commitContent}>
                           <div className={styles.commitMain}>
                             <span className={styles.commitText}>{commit.message}</span>
-                            {splitGit && commit.refs.length > 0 ? (
-                              <span className={styles.refInline} title={commit.refs.join(", ")}>
-                                {commit.refs[0]}
+                            {inlineRef ? (
+                              <span className={styles.refInline} title={inlineRef.title}>
+                                {inlineRef.label}
                               </span>
                             ) : null}
                             <span className={styles.commitMeta}>
@@ -346,11 +425,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                               className={styles.commitChev}
                             />
                           </div>
-                          {!splitGit && commit.refs.length > 0 ? (
+                          {!splitGit && compactRefs.length > 0 ? (
                             <div className={styles.refRow}>
-                              {commit.refs.map((ref) => (
-                                <span key={ref} className={styles.refPill} title={ref}>
-                                  {ref}
+                              {compactRefs.map((ref) => (
+                                <span key={ref.key} className={styles.refPill} title={ref.title}>
+                                  <span className={styles.refPillText}>{ref.label}</span>
+                                  {ref.remote ? (
+                                    <span className={styles.refPillRemote}>{ref.remote}</span>
+                                  ) : null}
                                 </span>
                               ))}
                             </div>

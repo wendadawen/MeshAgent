@@ -1,4 +1,4 @@
-/* Git 分支总改动折叠区：沿用改动区无框行内基线选择器与文件统计排版，零额外顶栏负担。 */
+/* Git 分支总改动面板：由顶栏图标按需展开，行内基准分支选择器与文件统计排版。 */
 
 .headLeft {
   display: flex;
@@ -8,10 +8,26 @@
   min-width: 0;
 }
 
+.baseArrow {
+  flex: none;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
 .baseSelect {
   flex: 0 1 auto;
-  min-width: 48px;
-  max-width: 150px;
+  min-width: 0;
+  max-width: 170px;
+  overflow: hidden;
+}
+
+.headActions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
 }
 
 .baseSelect button[aria-haspopup="listbox"] {
