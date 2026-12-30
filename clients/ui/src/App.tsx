@@ -55,9 +55,72 @@ function useKeyboardFocusModality() {
   }, []);
 }
 
+const SCROLL_HIDE_DELAY_MS = 800;
+const USER_SCROLL_WINDOW_MS = 700;
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
+/** 仅在用户主动滑动/滚轮/拖拽期间为目标滚动容器挂出 data-scrolling="1"，平时默认隐藏滚动条且不被自动跟底闪烁打扰。 */
+function useScrollActivityVisibility() {
+  useEffect(() => {
+    const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+    let lastUserScrollAt = 0;
+    let pointerDown = false;
+    const markUserScroll = () => {
+      lastUserScrollAt = Date.now();
+    };
+    const onPointerDown = () => {
+      pointerDown = true;
+      markUserScroll();
+    };
+    const onPointerUp = () => {
+      pointerDown = false;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (SCROLL_KEYS.has(e.key) && !isEditableTarget(e.target)) markUserScroll();
+    };
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (!pointerDown && Date.now() - lastUserScrollAt > USER_SCROLL_WINDOW_MS) return;
+      if (target.dataset.scrolling !== "1") target.dataset.scrolling = "1";
+      const prev = timers.get(target);
+      if (prev !== undefined) clearTimeout(prev);
+      timers.set(
+        target,
+        setTimeout(() => {
+          delete target.dataset.scrolling;
+          timers.delete(target);
+        }, SCROLL_HIDE_DELAY_MS),
+      );
+    };
+    window.addEventListener("wheel", markUserScroll, { capture: true, passive: true });
+    window.addEventListener("touchmove", markUserScroll, { capture: true, passive: true });
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onPointerUp, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("wheel", markUserScroll, true);
+      window.removeEventListener("touchmove", markUserScroll, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("pointercancel", onPointerUp, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      for (const [el, timer] of timers) {
+        clearTimeout(timer);
+        delete el.dataset.scrolling;
+      }
+      timers.clear();
+    };
+  }, []);
+}
+
 function PrefsSync() {
   useApplyPrefs();
   useKeyboardFocusModality();
+  useScrollActivityVisibility();
   return null;
 }
 

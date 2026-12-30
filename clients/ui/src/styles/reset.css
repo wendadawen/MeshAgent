@@ -112,21 +112,31 @@ body[data-dragging="y"] {
   cursor: row-resize;
 }
 
-/* 仅在桌面精细指针设备上启用自定义细滚动条，触屏移动端保持系统零占位悬浮滚动条。 */
+/* 仅在桌面精细指针设备上启用自定义细滚动条：平时完全隐藏，仅滑动或拖拽滚动条时显示。 */
 @media (hover: hover) and (pointer: fine) {
   ::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
   }
 
   ::-webkit-scrollbar-thumb {
-    background: var(--color-line-strong);
+    background: transparent;
     border-radius: var(--radius-full);
-    border: 3px solid transparent;
+    border: 2px solid transparent;
     background-clip: padding-box;
   }
 
-  ::-webkit-scrollbar-track {
+  [data-scrolling="1"]::-webkit-scrollbar-thumb {
+    background: var(--color-line-strong);
+  }
+
+  [data-scrolling="1"]::-webkit-scrollbar-thumb:hover,
+  ::-webkit-scrollbar-thumb:active {
+    background: var(--color-text-4);
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
     background: transparent;
   }
 }
