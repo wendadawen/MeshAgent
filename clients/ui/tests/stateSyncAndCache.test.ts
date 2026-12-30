@@ -93,7 +93,11 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       },
     });
     stopConn = startConnection(h.bridge);
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => {
+      const st = useMesh.getState();
+      expect(st.connection.state).toBe("connected");
+      expect(st.sessions).toHaveLength(2);
+    });
 
     // 预置已加载时间线：前台 s1 与后台 s2
     const loadedEmpty = { ...EMPTY_TIMELINE, loaded: true };
@@ -325,7 +329,11 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
     const s2 = sess("s2", "后台会话");
     const h = makeHarness({ hubs: [HUB_A], sessionsByHub: { "hub-a": [s1, s2] } });
     stopConn = startConnection(h.bridge);
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => {
+      const st = useMesh.getState();
+      expect(st.connection.state).toBe("connected");
+      expect(st.sessions).toHaveLength(2);
+    });
     useMesh.setState({ activeId: "s1", mode: "chat" });
     const notifySpy = vi.spyOn(h.bridge, "notify");
 
@@ -391,7 +399,11 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       },
     });
     stopConn = startConnection(h.bridge);
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+    await waitFor(() => {
+      const st = useMesh.getState();
+      expect(st.connection.state).toBe("connected");
+      expect(st.sessions).toHaveLength(1);
+    });
     selectSession("p1");
     await waitFor(() => expect(useMesh.getState().timelines.p1?.loaded).toBe(true));
     expect(useMesh.getState().collabs.p1 ?? []).toHaveLength(0);
