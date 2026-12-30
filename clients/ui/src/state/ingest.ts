@@ -30,7 +30,6 @@ import {
   applyContextWatermark,
   buildAlertTarget,
   emitSessionsDropped,
-  emitSessionsReconciled,
   mergeRestoredSessions,
   reconcileRestoredTimelines,
   recordLocalSessionCreated,
@@ -205,7 +204,6 @@ export function runRestoreSessionList(
   pruneQueueMeta(keepSessionIds);
   for (const sid of invalidatedIds) invalidateSessionHydration(currentHubId, sid);
   emitSessionsDropped(currentHubId, droppedList);
-  emitSessionsReconciled(currentHubId, keepSessionIds);
   const next = store.getState();
   if (next.hubId && next.sessions.length > 0) {
     scheduleShellCacheWrite(next.hubId, next.sessions, next.activeId);

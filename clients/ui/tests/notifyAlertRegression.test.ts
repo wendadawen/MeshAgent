@@ -15,11 +15,6 @@ import {
   resolveBootstrapNotification,
 } from "../src/state/notificationTarget";
 import { announceAlerts } from "../src/state/notify";
-import {
-  activeNotifyToastKeys,
-  clearAllNotifyToasts,
-  setNotifyToastNavigator,
-} from "../src/state/notifyToast";
 import { usePrefs } from "../src/state/prefs";
 import { clearQueueHeld } from "../src/state/queueMeta";
 import { currentHubEpoch } from "../src/state/rpc";
@@ -232,10 +227,8 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
   let stopConn: (() => void) | null = null;
 
   beforeEach(() => {
-    clearAllNotifyToasts();
     clearQueueHeld();
     clearWatchedStreamSession();
-    setNotifyToastNavigator(null);
     resetNotificationTarget();
     usePrefs.setState({ notify: { approval: true, done: true, failed: true, sound: false } });
     resetMeshState();
@@ -245,8 +238,6 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
   afterEach(() => {
     stopConn?.();
     stopConn = null;
-    setNotifyToastNavigator(null);
-    clearAllNotifyToasts();
     clearQueueHeld();
     clearWatchedStreamSession();
     resetNotificationTarget();
@@ -374,47 +365,21 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
     await vi.waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
   });
 
-  it("桌面聚焦跳转 Toast 导航/8s 自动撤回/偏好门控/away=false 静默，以及 toast 定时器清理与引用稳定", () => {
+  it("桌面聚焦不弹打扰浮窗，后台失焦发原生系统通知，以及 toast 定时器清理与引用稳定", () => {
     vi.useFakeTimers();
     const notify = vi.fn().mockResolvedValue(undefined);
     const { bridge } = createTestBridge({
       capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
       notify,
     });
-    const jumped: unknown[] = [];
-    setNotifyToastNavigator((target) => {
-      jumped.push(target);
-    });
 
-    announceAlerts(bridge, [al("s-b", "done", "t-done", "hub-1")]);
+    announceAlerts(bridge, [
+      al("s-b", "done", "t-done", "hub-1"),
+      al("s-b", "failed", "t-fail", "hub-1"),
+    ]);
     expect(notify).not.toHaveBeenCalled();
-    expect(useMesh.getState().toasts[0]?.text).toBe("s-b · 已完成");
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-    useMesh.getState().toasts[0]?.action?.onClick();
-    expect(jumped).toEqual([{ hubId: "hub-1", sessionId: "s-b", kind: "done", turnId: "t-done" }]);
     expect(useMesh.getState().toasts).toHaveLength(0);
 
-    announceAlerts(bridge, [al("s-b", "failed", "t-fail", "hub-1")]);
-    expect(useMesh.getState().toasts[0]?.tone).toBe("error");
-    vi.advanceTimersByTime(8_000);
-    expect(useMesh.getState().toasts).toHaveLength(0);
-    expect(activeNotifyToastKeys()).toHaveLength(0);
-
-    announceAlerts(bridge, [
-      { ...al("s-a", "done", "t-self", "hub-1"), away: false },
-      { ...al("s-a", "failed", "t-self-fail", "hub-1"), away: false },
-    ]);
-    expect(useMesh.getState().toasts).toHaveLength(0);
-
-    usePrefs.getState().setNotify({ done: false, failed: true });
-    announceAlerts(bridge, [
-      al("s-b", "done", "t-off", "hub-1"),
-      al("s-b", "failed", "t-on", "hub-1"),
-    ]);
-    expect(useMesh.getState().toasts).toHaveLength(1);
-    expect(useMesh.getState().toasts[0]?.tone).toBe("error");
-
-    clearAllNotifyToasts();
     const clearSpy = vi.spyOn(window, "clearTimeout");
     dismissToast(toast("one"));
     expect(clearSpy).toHaveBeenCalled();

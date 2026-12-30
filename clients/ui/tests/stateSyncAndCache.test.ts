@@ -7,7 +7,6 @@ import { openNewChat, selectSession, startChat, switchSessionAgent } from "../sr
 import { createAlertBatcher } from "../src/state/alertBatch";
 import { BACK_PRIORITY, dispatchBack, registerBackHandler } from "../src/state/back";
 import { startConnection } from "../src/state/connection";
-import { activeNotifyToastKeys, clearAllNotifyToasts } from "../src/state/notifyToast";
 import { CACHE_SCHEMA_VERSION, compactTimelineForCache } from "../src/state/offlineCacheCodec";
 import {
   cancelAllCacheWrites,
@@ -52,7 +51,6 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
     window.localStorage.clear();
     mem = createMemoryOfflineCacheBackend();
     setOfflineCacheBackend(mem);
-    clearAllNotifyToasts();
     clearQueueHeld();
     forgetTimelines();
     usePrefs.setState({ panelMaximized: false, panelExpanded: false });
@@ -64,7 +62,6 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
     stopConn = null;
     cancelAllCacheWrites();
     setOfflineCacheBackend(null);
-    clearAllNotifyToasts();
     clearQueueHeld();
     forgetTimelines();
     loadingBuffers.clear();
@@ -352,7 +349,6 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
 
     h.emit({ kind: "stream_lagged", hubId: "hub-a" });
     expect(useMesh.getState().toasts).toHaveLength(0);
-    expect(activeNotifyToastKeys()).toHaveLength(0);
     expect(notifySpy).not.toHaveBeenCalled();
   });
 

@@ -10,7 +10,6 @@ import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { beginModelAction, clearPendingModel, isModelActionCurrent, setModel } from "./modelSwitch";
 import { clearNotificationTarget } from "./notificationTarget";
-import { dismissNotifyToastsForSession } from "./notifyToast";
 import { scheduleShellCacheWrite } from "./offlineCache";
 import { usePrefs } from "./prefs";
 import { expectReply, invokeWithQuietWait, runEpoch, withLock } from "./rpc";
@@ -65,7 +64,6 @@ export function selectSession(sessionId: string) {
   if (prev.activeId !== sessionId && !isNarrowViewport() && usePrefs.getState().panelMaximized) {
     usePrefs.getState().set({ panelMaximized: false });
   }
-  dismissNotifyToastsForSession(prev.hubId, sessionId);
   const nextInsert =
     prev.activeId !== sessionId && prev.composerInsert?.sessionId !== sessionId
       ? takePendingComposerInsert(sessionId)

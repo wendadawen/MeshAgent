@@ -18,19 +18,13 @@ import {
   loadPersistedHubDraft,
   persistHubDraft,
 } from "../src/state/draftPersistence";
-import {
-  activeNotifyToastKeys,
-  clearAllNotifyToasts,
-  setNotifyToastNavigator,
-  showNotifyToast,
-} from "../src/state/notifyToast";
 import { usePrefs } from "../src/state/prefs";
 import {
   getQuestionDraft,
   patchQuestionDraft,
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
-import { dismissToast, useMesh } from "../src/state/store";
+import { dismissToast, toast, useMesh } from "../src/state/store";
 import { fillComposer } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
@@ -41,41 +35,27 @@ const HUB_B = testHub("hub-b", "Hub B");
 beforeEach(() => {
   window.localStorage.clear();
   resetQuestionDraftsForTest();
-  clearAllNotifyToasts();
   usePrefs.setState({ lastHubId: null, lastByHub: {} });
   resetMeshState();
 });
 
 afterEach(() => {
   cleanup();
-  setNotifyToastNavigator(null);
-  clearAllNotifyToasts();
   resetQuestionDraftsForTest();
   vi.restoreAllMocks();
 });
 
 describe("R1-1B 持久化统一、删 Hub 清理与操作型 Toast", () => {
-  it("带 action 的通知 Toast 同时渲染关闭按钮，点击关闭同步清理 notifyToast 追踪表", () => {
-    setNotifyToastNavigator(() => undefined);
-    const id = showNotifyToast(
-      {
-        title: "会话 A",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s1", kind: "approval", requestId: "ap-1" },
-      },
-      "等待审批",
-    );
-    expect(id).not.toBeNull();
-    expect(activeNotifyToastKeys()).toHaveLength(1);
+  it("带 action 的操作型 Toast 同时渲染关闭按钮，点击关闭移除提示", () => {
+    const onAct = vi.fn();
+    toast("正在下载文件", "monitor", "", "info", { label: "取消", onClick: onAct });
 
     render(<Toasts items={useMesh.getState().toasts} onClose={dismissToast} />);
-    expect(screen.getByRole("button", { name: "前往查看" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(onAct).toHaveBeenCalledTimes(1);
     const closeBtn = screen.getByRole("button", { name: "关闭" });
     fireEvent.click(closeBtn);
     expect(useMesh.getState().toasts).toHaveLength(0);
-    expect(activeNotifyToastKeys()).toHaveLength(0);
   });
 
   it("removeHub 彻底清理 questionDrafts 与 prefs.lastByHub/lastHubId", async () => {

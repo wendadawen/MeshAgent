@@ -9,13 +9,6 @@ import { clearHubFlights } from "./hubSync";
 import { clearAllPendingModels } from "./modelSwitch";
 import * as notifyNav from "./notificationTarget";
 import { announceAlerts } from "./notify";
-import {
-  dismissNotifyToastsForHub,
-  hasPendingDecisionNotifyToasts,
-  reconcileNotifyToastsForPending,
-  rememberDeferredRequest,
-  snapshotPendingDecisionToasts,
-} from "./notifyToast";
 import * as localHub from "./localHub";
 import * as rpc from "./rpc";
 import { cancelHubCacheWrites } from "./offlineCache";
@@ -246,7 +239,6 @@ export function invalidateLiveState(
     clearSessionMergeState();
     const targetHub = options.hubId ?? useMesh.getState().hubId;
     notifyNav.clearNotificationTarget(targetHub ?? undefined);
-    dismissNotifyToastsForHub(targetHub);
     clearQuestionDraftsForHub(targetHub);
   }
   loadingBuffers.clear();
@@ -299,7 +291,6 @@ export function clearHubState(
   if (prevHubId) {
     alertBatch.leaveHub(prevHubId);
     cancelHubCacheWrites(prevHubId);
-    dismissNotifyToastsForHub(prevHubId);
   }
   useMesh.setState((s) => ({
     ...createEmptyHubState(),
@@ -318,27 +309,6 @@ export function clearHubState(
     dialog: s.dialog?.kind === "addHub" ? s.dialog : null,
     narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
   }));
-}
-
-/** 重连后若仍存在活跃审批/提问通知 Toast，发起前锁存实例快照再向 `list_pending` 对账，不误撤在途新 Toast。 */
-export function reconcilePendingToastsOnReconnect(hubId: string | null, epoch: number) {
-  if (!hubId || !hasPendingDecisionNotifyToasts(hubId)) return;
-  const snapshot = snapshotPendingDecisionToasts(hubId);
-  if (snapshot.size === 0) return;
-  void rpc
-    .invoke({ type: "list_pending" })
-    .then((reply) => {
-      if (!rpc.isHubEpoch(epoch) || useMesh.getState().hubId !== hubId || reply.type !== "pending")
-        return;
-      const live = new Set<string>();
-      for (const a of reply.approvals) live.add(`${a.session_id}\0${a.id}`);
-      for (const q of reply.questions) {
-        live.add(`${q.session_id}\0${q.id}`);
-        if (q.deferred) rememberDeferredRequest(hubId, q.session_id, q.id);
-      }
-      reconcileNotifyToastsForPending(hubId, live, snapshot);
-    })
-    .catch(() => undefined);
 }
 
 /** 漏帧时同步查询服务端最新 `latestSeq`，推进水位前先刷空 16ms 待发队列以免吞掉在途新提醒。 */
@@ -444,7 +414,6 @@ export function applyStreamLaggedRecovery(
     eventSeq,
   );
   hooks.cancelCatchup();
-  dismissNotifyToastsForHub(hubId);
   hooks.clearDispatched();
   alertBatch.discardCatchup(hubId, false, knownSeq);
   markLiveStateStaleForRecovery(() => hooks.drain("discard"));

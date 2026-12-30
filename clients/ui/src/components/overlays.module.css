@@ -277,7 +277,7 @@
 
 .toasts {
   position: fixed;
-  top: calc(var(--top-h, 48px) + var(--space-3) + env(safe-area-inset-top, 0px));
+  top: calc(var(--top-h, 48px) + var(--space-5) + env(safe-area-inset-top, 0px));
   left: 50%;
   z-index: var(--z-toast);
   display: flex;
@@ -297,20 +297,22 @@
   align-items: center;
   gap: 8px;
   max-width: min(380px, 100%);
-  padding: 7px 12px;
+  padding: 6px 12px;
   border-radius: var(--radius-md);
   background: var(--color-toast-bg);
   color: var(--color-toast-fg);
-  font-size: var(--fs-ui);
+  font-size: var(--fs-sm);
   backdrop-filter: blur(14px);
   box-shadow:
     var(--shadow-float),
     0 0 0 1px var(--color-toast-border);
+  -webkit-app-region: no-drag;
   animation: toast-in 0.2s var(--ease-spring);
 }
 
 .toastInteractive {
   pointer-events: auto;
+  -webkit-app-region: no-drag;
 }
 
 .toastIco {
@@ -359,17 +361,17 @@
 }
 
 .toastAction {
-  background: var(--color-surface-sub);
-  color: var(--color-text);
+  background: transparent;
+  color: var(--color-accent);
   box-shadow: none;
-  border-radius: var(--radius-full);
-  padding: 2px 11px;
+  border-radius: var(--radius-sm);
+  padding: 2px 6px;
   font-weight: 500;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .toastAction:hover:not(:disabled) {
-    background: var(--color-active);
+    background: var(--color-hover);
   }
 }
 

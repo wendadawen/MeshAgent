@@ -7,11 +7,6 @@ import { ensureLoaded, loadEarlier, selectSession } from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
 import { announceAlerts } from "../src/state/notify";
 import {
-  activeNotifyToastKeys,
-  clearAllNotifyToasts,
-  setNotifyToastNavigator,
-} from "../src/state/notifyToast";
-import {
   cancelAllCacheWrites,
   clearHubOfflineCache,
   readShellCache,
@@ -19,9 +14,7 @@ import {
   writeShellCacheNow,
 } from "../src/state/offlineCache";
 import { clearCollabRefreshes, refreshCollabIfDirty } from "../src/state/collabRefresh";
-import { reconcilePendingToastsOnReconnect } from "../src/state/connectionRecovery";
 import { downloadWorkspaceFile } from "../src/state/downloads";
-import { showNotifyToast } from "../src/state/notifyToast";
 import {
   beginStreamSwitch,
   clearWatchedStreamSession,
@@ -37,12 +30,7 @@ import { testConnectedState } from "./fixtures/bridge";
 import { loadingBuffers, useMesh } from "../src/state/store";
 import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
-import {
-  resetMeshState,
-  testApprovalEvent,
-  testQuestionEvent,
-  testTurnFinished,
-} from "./fixtures/domain";
+import { resetMeshState } from "./fixtures/domain";
 import {
   HUB_A,
   HUB_B,
@@ -72,7 +60,6 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
   beforeEach(() => {
     mem = createMemoryOfflineCacheBackend();
     setOfflineCacheBackend(mem);
-    clearAllNotifyToasts();
     resetMeshState();
     setWindowFocus(true, false);
   });
@@ -82,8 +69,6 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     stopConn = null;
     cancelAllCacheWrites();
     setOfflineCacheBackend(null);
-    setNotifyToastNavigator(null);
-    clearAllNotifyToasts();
     loadingBuffers.clear();
     if (origHidden) Object.defineProperty(document, "hidden", origHidden);
     else Reflect.deleteProperty(document, "hidden");
@@ -182,70 +167,9 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       },
     ]);
     expect(notifySpy).not.toHaveBeenCalled();
-    expect(useMesh.getState().toasts).toHaveLength(2);
-    expect(useMesh.getState().toasts[0]?.action?.label).toBe("前往查看");
-    expect(useMesh.getState().toasts[1]?.action?.label).toBe("前往查看");
-    clearAllNotifyToasts();
     expect(useMesh.getState().toasts).toHaveLength(0);
 
-    // 1. 窗口聚焦 + 非当前会话审批请求 -> 弹带「前往查看」的可点击 Toast，不弹系统弹窗
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [
-        env(20, "s2", testApprovalEvent("ap-1", "s2", { summary: "ls", created_at: 20 })),
-      ],
-    });
-    expect(notifySpy).not.toHaveBeenCalled();
-    expect(useMesh.getState().toasts).toHaveLength(1);
-    expect(useMesh.getState().toasts[0]?.action?.label).toBe("前往查看");
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-
-    // 2. 点击「前往查看」自动撤回 Toast 并直达目标会话与 requestId 锚点
-    useMesh.getState().toasts[0]?.action?.onClick();
-    expect(useMesh.getState().toasts).toHaveLength(0);
-    expect(useMesh.getState().activeId).toBe("s2");
-    expect(useMesh.getState().notificationTarget?.requestId).toBe("ap-1");
-
-    // 3. 切回 s1 后再次收到 s2 的提问 + 审批 -> 审批解决精准撤回审批条，提问条保留
-    selectSession("s1");
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [
-        env(21, "s2", testApprovalEvent("ap-2", "s2", { summary: "pwd", created_at: 21 })),
-        env(
-          22,
-          "s2",
-          testQuestionEvent("q-2", "s2", {
-            items: [{ id: "i1", prompt: "确认？", options: [], multi_select: false }],
-            created_at: 22,
-          }),
-        ),
-      ],
-    });
-    expect(useMesh.getState().toasts).toHaveLength(2);
-
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [
-        env(23, "s2", {
-          type: "approval_resolved",
-          approval_id: "ap-2",
-          decision: "allow",
-        }),
-      ],
-    });
-    expect(useMesh.getState().toasts).toHaveLength(1);
-    expect(useMesh.getState().toasts[0]?.text).toContain("等待回答");
-
-    // 4. 用户进入目标会话 s2 自动撤回剩余过期 Toast
-    selectSession("s2");
-    expect(useMesh.getState().toasts).toHaveLength(0);
-    expect(activeNotifyToastKeys()).toHaveLength(0);
-
-    // 5. 窗口失焦时改为发系统原生通知，不再弹应用内 Toast
+    // 窗口失焦时改为发系统原生通知，且始终不弹应用内浮窗
     selectSession("s1");
     setWindowFocus(false, true);
     announceAlerts(h.bridge, [
@@ -261,7 +185,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     expect(useMesh.getState().toasts).toHaveLength(0);
   });
 
-  it("loaded=false 禁止合并/翻页，onStreamLagged/turn_finished 撤回 Toast，删 Hub 阻止在途写复活", async () => {
+  it("loaded=false 禁止合并/翻页，删 Hub 阻止在途写复活", async () => {
     forgetTimelines();
     const unloaded = {
       ...foldEvents(
@@ -292,45 +216,6 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     useMesh.setState({ activeId: "s1", timelines: { s1: unloaded } });
     await loadEarlier("s1");
     expect(historySpy).not.toHaveBeenCalled();
-
-    // turn_finished(interrupted) 自动撤回挂起审批 Toast
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [
-        env(30, "s2", testApprovalEvent("ap-turn", "s2", { summary: "rm", created_at: 30 })),
-      ],
-    });
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [
-        env(
-          31,
-          "s2",
-          testTurnFinished("t-1", false, {
-            interrupted: true,
-            error: null,
-            duration_ms: 10,
-            provider: "claude",
-          }),
-        ),
-      ],
-    });
-    expect(activeNotifyToastKeys()).toHaveLength(0);
-
-    // onStreamLagged 自动清理当前 Hub 的过期通知 Toast
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [
-        env(32, "s2", testApprovalEvent("ap-lag", "s2", { summary: "ls", created_at: 32 })),
-      ],
-    });
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-    h.emit({ kind: "stream_lagged" });
-    expect(activeNotifyToastKeys()).toHaveLength(0);
 
     // IndexedDB 在途异步写入遇 clearHubOfflineCache 绝不复活已删 Hub
     const writeGate = deferred<void>();
@@ -459,41 +344,14 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     expect(useMesh.getState().toasts.some((t) => t.detail === "rpc timeout")).toBe(true);
   });
 
-  it("重连对账不误撤新审批 Toast、切 Hub 已落盘保提示、collabRefresh 退避限流、ensureLoaded 后台早退", async () => {
-    // 1. reconcilePendingToastsOnReconnect 仅撤发起前已存在的旧审批，不误撤在途新弹出的审批 Toast
-    const listGate = deferred<Reply>();
+  it("切 Hub 已落盘保提示、collabRefresh 退避限流、ensureLoaded 后台早退", async () => {
     const h = makeHarness({
       hubs: [HUB_A, HUB_B],
-      onInvoke: (_hubId, cmd) => (cmd.type === "list_pending" ? listGate.promise : undefined),
     });
     stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
-    showNotifyToast(
-      {
-        title: "旧会话",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s-old", kind: "approval", requestId: "ap-old" },
-      },
-      "等待审批",
-    );
-    const epoch = (await import("../src/state/rpc")).currentHubEpoch();
-    reconcilePendingToastsOnReconnect("hub-a", epoch);
-    showNotifyToast(
-      {
-        title: "新会话",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s-new", kind: "approval", requestId: "ap-new" },
-      },
-      "等待审批",
-    );
-    listGate.resolve({ type: "pending", approvals: [], questions: [] });
-    await waitFor(() => expect(activeNotifyToastKeys()).toEqual(["req:hub-a\0s-new\0ap-new"]));
 
-    // 2. downloads.ts：saveNativeFile 返回已保存文件名后即使期间切 Hub 仍保留成功提示
+    // downloads.ts：saveNativeFile 返回已保存文件名后即使期间切 Hub 仍保留成功提示
     const saveGate = deferred<string>();
     const dlBridge = {
       ...h.bridge,

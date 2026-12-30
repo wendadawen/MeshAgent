@@ -6,13 +6,6 @@ import { createAlertBatcher } from "./alertBatch";
 import { mergeCollabSnapshot, patchCollabOnSessionUpdated, canInterruptChild } from "./collabModel";
 import { toError, unexpected } from "./errors";
 import { handleMarkdownLink, normalizeRelativePath, openHtmlPreviewLocalLink } from "./linkRouter";
-import {
-  activeNotifyToastKeys,
-  clearAllNotifyToasts,
-  dismissNotifyToastsForBatch,
-  setNotifyToastNavigator,
-  showNotifyToast,
-} from "./notifyToast";
 import { appendCappedToast, applyContextWatermark, mergeRestoredSessions } from "./sessionIndex";
 import { foldEvents, prependOlderEvents } from "./timeline";
 import { applyTimelineBatch } from "./timelineCache";
@@ -100,8 +93,6 @@ function makeTurn(overrides: Partial<TurnEntry> = {}): TurnEntry {
 
 describe("fix2-ui-state-sync regressions", () => {
   beforeEach(() => {
-    clearAllNotifyToasts();
-    setNotifyToastNavigator(() => true);
     useMesh.setState({
       hubId: "hub-a",
       sessions: [],
@@ -113,8 +104,6 @@ describe("fix2-ui-state-sync regressions", () => {
   });
 
   afterEach(() => {
-    clearAllNotifyToasts();
-    setNotifyToastNavigator(null);
     vi.restoreAllMocks();
   });
 
@@ -139,95 +128,6 @@ describe("fix2-ui-state-sync regressions", () => {
     expect(
       batcher.processBatch("hub-a", [env(51, "s1", turnFinished("t-live"))], [liveDone]),
     ).toHaveLength(1);
-  });
-
-  it("V50-158 / V50-159 / V50-333 / V50-335: notifyToast 去重水位、新鲜度、优先级淘汰与已读撤回", () => {
-    useMesh.setState({
-      sessions: [makeSession({ id: "s1", updated_at: 500, unread: true })],
-    });
-    showNotifyToast(
-      {
-        title: "s1",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s1", kind: "approval", requestId: "ap-1" },
-      },
-      "等待审批",
-    );
-    // 过期 turn_finished（seq <= minSeq）不得撤回活审批
-    dismissNotifyToastsForBatch("hub-a", [env(5, "s1", turnFinished("t-old"))], 10);
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-
-    // 过期归档（updated_at < 500）不得撤回活审批
-    dismissNotifyToastsForBatch(
-      "hub-a",
-      [
-        env(11, "s1", {
-          type: "session_updated",
-          session: makeSession({ id: "s1", updated_at: 400, archived: true }),
-        }),
-      ],
-      10,
-    );
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-
-    // V50-333: 满额时优先淘汰 done，保留审批
-    showNotifyToast(
-      {
-        title: "s2",
-        kind: "done",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s2", kind: "done", turnId: "t2" },
-      },
-      "已完成",
-    );
-    showNotifyToast(
-      {
-        title: "s3",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s3", kind: "approval", requestId: "ap-3" },
-      },
-      "等待审批",
-    );
-    showNotifyToast(
-      {
-        title: "s4",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s4", kind: "approval", requestId: "ap-4" },
-      },
-      "等待审批",
-    );
-    expect(activeNotifyToastKeys().some((k) => k.includes("ap-1"))).toBe(true);
-    expect(activeNotifyToastKeys().some((k) => k.includes("t2"))).toBe(false);
-
-    // V50-335: 跨端已读同步撤回 done Toast
-    showNotifyToast(
-      {
-        title: "s1",
-        kind: "done",
-        error: null,
-        away: true,
-        target: { hubId: "hub-a", sessionId: "s1", kind: "done", turnId: "t-done" },
-      },
-      "已完成",
-    );
-    dismissNotifyToastsForBatch(
-      "hub-a",
-      [
-        env(20, "s1", {
-          type: "session_updated",
-          session: makeSession({ id: "s1", updated_at: 500, unread: false }),
-        }),
-      ],
-      10,
-    );
-    expect(activeNotifyToastKeys().some((k) => k.includes("t-done"))).toBe(false);
   });
 
   it("V50-018 / V50-019 / V50-379 / V50-380 / V50-392 / V50-825: 时间线缝合与乱序保序", () => {

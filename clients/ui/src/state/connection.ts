@@ -18,7 +18,6 @@ import {
   createLocalHubRefreshScheduler,
   createStateChangedTracker,
   invalidateLiveState,
-  reconcilePendingToastsOnReconnect,
   recoverActiveSessionOnResume,
   resetInFlightLoadingStates,
   trackHubDisconnect,
@@ -41,11 +40,6 @@ import * as localHub from "./localHub";
 import { clearAllPendingModels } from "./modelSwitch";
 import * as notifyNav from "./notificationTarget";
 import { bindActiveSessionSync, bindNotifyPrefs, bindNotifyToastCleanup } from "./notify";
-import {
-  clearAllNotifyToasts,
-  dismissNotifyToastsForHub,
-  setNotifyToastNavigator,
-} from "./notifyToast";
 import { clearDispatchedChildren } from "./ingest";
 import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
@@ -125,7 +119,6 @@ export function startConnection(b: ClientBridge): () => void {
   loadingBuffers.clear();
   clearSessionMergeState();
   notifyNav.resetNotificationTarget();
-  clearAllNotifyToasts();
   alertBatch.reset();
   const handleNotificationClick = (target: unknown) => {
     const ok = notifyNav.receiveNotificationClick(
@@ -141,7 +134,6 @@ export function startConnection(b: ClientBridge): () => void {
     }
     return ok;
   };
-  setNotifyToastNavigator(handleNotificationClick);
   const catchupCtrl = createCatchupFlushController({
     isActive: (epoch) => rpc.isGeneration(gen) && rpc.isHubEpoch(epoch),
     getBridge: rpc.getBridge,
@@ -220,8 +212,6 @@ export function startConnection(b: ClientBridge): () => void {
     offActiveSession();
     offTheme();
     offPrefs();
-    setNotifyToastNavigator(null);
-    clearAllNotifyToasts();
     narrow?.removeEventListener?.("change", resumeVisibleTimeline);
     offBack();
     offBrowser();
@@ -391,7 +381,6 @@ export async function removeHub(hubId: string) {
   await b.removeHub(hubId);
   if (!rpc.isGeneration(gen)) return;
   notifyNav.clearNotificationTarget(hubId);
-  dismissNotifyToastsForHub(hubId);
   clearQuestionDraftsForHub(hubId);
   usePrefs.getState().clearHubPrefs(hubId);
   clearPinnedTop(hubId);
@@ -500,7 +489,6 @@ function onConnection(next: HubConnectionState) {
       prevState,
     );
     void refreshHub(false, { skipSynced });
-    if (prev === "reconnecting") reconcilePendingToastsOnReconnect(activeHubId, activeEpoch);
     const activeId = useMesh.getState().activeId;
     if (activeId && useMesh.getState().collabDirty[activeId]) {
       void refreshCollabIfDirty(activeId, activeEpoch);

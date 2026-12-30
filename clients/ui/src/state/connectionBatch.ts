@@ -8,7 +8,6 @@ import { refreshAlertAway } from "./connectionRecovery";
 import { probeQuotasSilent, syncHubScopes } from "./hubSync";
 import * as notifyNav from "./notificationTarget";
 import { announceAlerts } from "./notify";
-import { dismissNotifyToastsForBatch } from "./notifyToast";
 import * as rpc from "./rpc";
 import { ingest, useMesh, type MeshState, type ReconnectGrace } from "./store";
 import { isStatusBusy } from "./types";
@@ -48,7 +47,6 @@ export function createEventBatcher(catchupCtrl: {
         finishedProviders.add(env.event.provider);
       }
     }
-    dismissNotifyToastsForBatch(batchHubId, batch, alertBatch.getLastSeenSeq(batchHubId));
     announceAlerts(
       rpc.getBridge(),
       refreshAlertAway(alertBatch.processBatch(batchHubId, batch, ingest(batch))),

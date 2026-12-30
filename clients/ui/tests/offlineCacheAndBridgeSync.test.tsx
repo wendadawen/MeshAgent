@@ -18,12 +18,6 @@ import { idleCountdownText } from "../src/lib/format";
 import { loadPending } from "../src/state/hubActions";
 import { hydrateHubOffline } from "../src/state/hubSync";
 import { bindActiveSessionSync } from "../src/state/notify";
-import {
-  activeNotifyToastKeys,
-  clearAllNotifyToasts,
-  setNotifyToastNavigator,
-  showNotifyToast,
-} from "../src/state/notifyToast";
 import { CACHE_SCHEMA_VERSION } from "../src/state/offlineCacheCodec";
 import {
   cancelAllCacheWrites,
@@ -59,8 +53,6 @@ function setDocHidden(hidden: boolean) {
 
 beforeEach(() => {
   window.localStorage.clear();
-  clearAllNotifyToasts();
-  setNotifyToastNavigator(null);
   forgetTimelines();
   loadingBuffers.clear();
   setDocHidden(false);
@@ -71,8 +63,6 @@ afterEach(() => {
   cleanup();
   cancelAllCacheWrites();
   setOfflineCacheBackend(null);
-  setNotifyToastNavigator(null);
-  clearAllNotifyToasts();
   loadingBuffers.clear();
   if (origHidden) Object.defineProperty(document, "hidden", origHidden);
   else Reflect.deleteProperty(document, "hidden");
@@ -402,41 +392,12 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     expect(syncSpy).toHaveBeenLastCalledWith(null);
     offSync();
 
-    // 全局 Toast 封顶 3 条（普通 + 通知合并计数），且导航返回 false 时不撤回通知 Toast
-    let navResult = false;
-    setNotifyToastNavigator(() => navResult);
-    const emitNotify = (
-      title: string,
-      sid: string,
-      kind: "done" | "approval",
-      extra: { turnId?: string; requestId?: string },
-    ) =>
-      showNotifyToast(
-        {
-          title,
-          kind,
-          error: null,
-          away: true,
-          target: { hubId: "hub-a", sessionId: sid, kind, ...extra },
-        },
-        kind === "done" ? "已完成" : "等待审批",
-      );
-    emitNotify("会话 A", "sa", "done", { turnId: "t1" });
-    emitNotify("会话 B", "sb", "done", { turnId: "t2" });
+    // 全局 Toast 封顶 3 条
     toast("普通提示 1");
     toast("普通提示 2");
     toast("普通提示 3");
+    toast("普通提示 4");
     expect(useMesh.getState().toasts.length).toBeLessThanOrEqual(3);
-
-    clearAllNotifyToasts();
-    useMesh.setState({ toasts: [] });
-    emitNotify("目标会话", "sc", "approval", { requestId: "req-1" });
-    const firstToast = useMesh.getState().toasts[0];
-    firstToast?.action?.onClick();
-    expect(activeNotifyToastKeys()).toHaveLength(1);
-    navResult = true;
-    firstToast?.action?.onClick();
-    expect(activeNotifyToastKeys()).toHaveLength(0);
     expect(idleCountdownText("idle", 0, 5000, 1, "compact")).toContain("5s");
   });
 

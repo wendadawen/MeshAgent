@@ -4,7 +4,6 @@ import type { NotifyKind, NotifyTarget } from "../bridge/interface";
 import { stashCurrentNewChat } from "./drafts";
 import { alertError, toError } from "./errors";
 import { cleanId } from "../lib/format";
-import { dismissNotifyToastsForSession } from "./notifyToast";
 import { usePrefs } from "./prefs";
 import { ensureLoaded } from "./sessionLoad";
 import { markSessionRead } from "./sessionRead";
@@ -349,8 +348,7 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
   }
   pending = null;
   touchTimeline(session.id);
-  // 点击通知主动进入目标会话时与侧栏点选一致：撤回该会话通知条、退出最大化工作区并标已读，绝不自动审批、提问或发言。
-  dismissNotifyToastsForSession(target.hubId, session.id);
+  // 点击通知主动进入目标会话时与侧栏点选一致：退出最大化工作区并标已读，绝不自动审批、提问或发言。
   if (usePrefs.getState().panelMaximized) {
     usePrefs.getState().set({ panelMaximized: false });
   }

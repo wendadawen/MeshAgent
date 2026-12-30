@@ -1,11 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { announceAlerts, bindActiveSessionSync, bindNotifyToastCleanup } from "../src/state/notify";
-import {
-  activeNotifyToastKeys,
-  clearAllNotifyToasts,
-  setNotifyToastNavigator,
-  showNotifyToast,
-} from "../src/state/notifyToast";
 import { useMesh } from "../src/state/store";
 import { createTestBridge } from "./fixtures/bridge";
 import { stubMatchMedia } from "./fixtures/stubs";
@@ -32,8 +26,6 @@ describe("bindActiveSessionSync", () => {
     }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-    setNotifyToastNavigator(null);
-    clearAllNotifyToasts();
     useMesh.setState({
       toasts: [],
       hubId: null,
@@ -119,7 +111,7 @@ describe("bindActiveSessionSync", () => {
     expect(calls.at(-1)).toBeNull();
   });
 
-  it("移动端 nativeBackgroundNotify 为真时不叠加应用内 Toast，bindNotifyToastCleanup 响应窄屏媒体查询变化", () => {
+  it("前台聚焦不弹应用内通知浮窗，bindNotifyToastCleanup 响应窄屏媒体查询变化撤回系统通知", () => {
     let narrowMatches = true;
     const mediaListeners = new Set<() => void>();
     vi.stubGlobal(
@@ -139,7 +131,6 @@ describe("bindActiveSessionSync", () => {
     );
     setDocumentHidden(false);
     Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
-    clearAllNotifyToasts();
     useMesh.setState({
       toasts: [],
       hubId: "hub-1",
@@ -147,7 +138,6 @@ describe("bindActiveSessionSync", () => {
       mode: "chat",
       narrowView: "list",
     });
-    setNotifyToastNavigator(() => undefined);
 
     const { bridge } = createTestBridge({
       capabilities: {
@@ -169,31 +159,16 @@ describe("bindActiveSessionSync", () => {
     expect(notifySpy).not.toHaveBeenCalled();
     expect(useMesh.getState().toasts).toHaveLength(0);
 
-    // 窄屏列表切宽屏（自动看到活跃会话 s-1）时，bindNotifyToastCleanup 立即撤回 s-1 的过期 Toast
-    showNotifyToast(
-      {
-        title: "当前会话",
-        kind: "approval",
-        error: null,
-        away: true,
-        target: { hubId: "hub-1", sessionId: "s-1", kind: "approval", requestId: "ap-narrow" },
-      },
-      "等待审批",
-    );
+    // 窄屏列表切宽屏（自动看到活跃会话 s-1）时，bindNotifyToastCleanup 立即撤回 s-1 的原生系统通知
     const dismissNativeSpy = vi.fn(async () => undefined);
-    expect(activeNotifyToastKeys()).toHaveLength(1);
     const offCleanup = bindNotifyToastCleanup({
       ...bridge,
       dismissSessionNotifications: dismissNativeSpy,
     });
-    expect(activeNotifyToastKeys()).toHaveLength(1);
     expect(dismissNativeSpy).not.toHaveBeenCalled();
     narrowMatches = false;
     for (const fn of mediaListeners) fn();
-    expect(activeNotifyToastKeys()).toHaveLength(0);
     expect(dismissNativeSpy).toHaveBeenCalledWith("hub-1", "s-1");
     offCleanup();
-    setNotifyToastNavigator(null);
-    clearAllNotifyToasts();
   });
 });

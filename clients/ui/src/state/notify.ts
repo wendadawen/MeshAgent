@@ -5,11 +5,6 @@ import { errorText, fail, reportError } from "./errors";
 import { isDesktopWindowBlurred } from "./focusSync";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { usePrefs } from "./prefs";
-import {
-  dismissNotifyToastsForSession,
-  hasNotifyToastNavigator,
-  showNotifyToast,
-} from "./notifyToast";
 import { isViewingSession, useMesh } from "./store";
 import type { Alert } from "./types";
 
@@ -116,20 +111,19 @@ export function bindActiveSessionSync(bridge: ClientBridge): () => void {
   };
 }
 
-/** 监听前台聚焦与会话切换：用户进入目标会话或窗口重新聚焦到该会话时自动撤回其过期应用内 Toast 与桌面系统通知。 */
+/** 监听前台聚焦与会话切换：用户进入目标会话或窗口重新聚焦到该会话时自动撤回其过期桌面系统通知。 */
 export function bindNotifyToastCleanup(bridge?: ClientBridge | null): () => void {
   const flush = () => {
     const s = useMesh.getState();
     if (!s.hubId || !s.activeId || !isViewingSession(s, s.activeId)) return;
     if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
-    dismissNotifyToastsForSession(s.hubId, s.activeId);
     void bridge?.dismissSessionNotifications?.(s.hubId, s.activeId).catch(() => undefined);
   };
   flush();
   return subscribeSessionVisibility(flush, flush, { focus: flush });
 }
 
-/** 按本 Link 的通知开关决定是否弹应用内可点击 Toast、系统原生通知与提示音（单通道提醒，避免重复打扰）。 */
+/** 按本 Link 的通知开关决定是否发系统原生通知与提示音（前台聚焦时仅以侧栏与待处理状态展示，不再弹打扰浮窗）。 */
 export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
   if (alerts.length === 0) return;
   // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留提示音避免重复弹出。
@@ -147,35 +141,20 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       alert.kind === "failed"
         ? `出错：${errorText(alert.error ?? fail("turn_failed"))}`
         : ALERT_TEXT[alert.kind];
-    // 移动端由 Rust 原生层直发系统通知，不再叠加应用内 Toast；
-    // 桌面端窗口在前台聚焦时：正在直视该会话本身（!alert.away）不打扰，
-    // 其他会话（alert.away）的完成/出错与审批/提问统一经应用内可点击跳转 Toast 提醒；
-    // 窗口失焦/后台时再发系统原生通知。
     const focused =
       typeof document !== "undefined" &&
       !document.hidden &&
       !isDesktopWindowBlurred() &&
       (typeof document.hasFocus === "function" ? document.hasFocus() : true);
     let notified = false;
-    if (!focused) {
-      if (native) {
-        const sendNotify = alert.target
-          ? native.notify(alert.title, text, alert.target)
-          : native.notify(alert.title, text);
-        void sendNotify.catch(reportError);
-        notified = true;
-      }
-    } else if (
-      !bridge?.capabilities.nativeBackgroundNotify &&
-      alert.away &&
-      alert.target &&
-      hasNotifyToastNavigator()
-    ) {
-      showNotifyToast(alert, text);
+    if (!focused && native) {
+      const sendNotify = alert.target
+        ? native.notify(alert.title, text, alert.target)
+        : native.notify(alert.title, text);
+      void sendNotify.catch(reportError);
       notified = true;
     }
-    const shouldChime =
-      notified || (Boolean(bridge?.capabilities.nativeBackgroundNotify) && alert.away);
+    const shouldChime = notified || alert.away;
     if (prefs.sound && shouldChime && !chimed) {
       chimed = true;
       playChime();
