@@ -1,5 +1,5 @@
 .tasksRoot {
-  background: var(--color-bg-grouped);
+  background: var(--color-bg);
 }
 
 .header {
@@ -27,11 +27,9 @@
   display: flex;
   flex: none;
   flex-direction: column;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  box-shadow: 0 0 0 1px var(--color-line);
   overflow: hidden;
 }
 

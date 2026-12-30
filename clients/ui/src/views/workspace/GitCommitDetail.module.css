@@ -48,35 +48,32 @@
 
 .node {
   fill: currentColor;
-  stroke: var(--color-surface);
+  stroke: var(--color-bg);
   stroke-width: 1.5;
   paint-order: stroke;
 }
 
 .merge {
-  fill: var(--color-surface);
+  fill: var(--color-bg);
   stroke: currentColor;
   stroke-width: 1.45;
 }
 
 .dirtyBox {
   flex: none;
-  padding: 10px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  padding: 8px 10px 10px;
+  border-bottom: 1px solid var(--color-line);
 }
 
 .dirtyHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
-  font-size: var(--fs-sm);
+  margin-bottom: 6px;
+  padding: 0 2px;
+  font-size: var(--fs-2xs);
   font-weight: 560;
-  color: var(--color-text-2);
+  color: var(--color-text-3);
 }
 
 .inlineFilter {
@@ -87,23 +84,18 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   margin: 2px 0 6px;
-  padding: 8px 10px;
-  border-left: 2px solid var(--color-accent-ring);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
-  background: var(--color-surface-sub);
+  padding: 6px 6px 6px 10px;
+  border-left: 1.5px solid var(--color-line-strong);
 }
 
 .standalonePanel {
   margin: 0;
+  padding: 10px 12px;
   border-left: none;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  border-bottom: 1px solid var(--color-line);
 }
 
 .expandedHead {
@@ -234,7 +226,7 @@
 .fileList {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 1px;
 }
 
 .fileRow {
@@ -243,20 +235,15 @@
   align-items: center;
   width: 100%;
   min-width: 0;
-  padding: 6px 8px;
+  padding: 5px 6px;
   border-radius: var(--radius-sm);
-  background: var(--color-surface);
+  background: transparent;
   font-size: var(--fs-sm);
   text-align: left;
-  transition: background-color 0.14s var(--ease-spring);
-}
-
-.dirtyBox .fileRow {
-  background: var(--color-surface-sub);
+  transition: background-color 0.14s var(--ease);
 }
 
 .fileRowOn {
-  box-shadow: 0 0 0 1px var(--color-accent);
   background: var(--color-accent-soft);
 }
 
@@ -342,6 +329,9 @@
   display: flex;
   align-items: center;
   gap: 2px;
+  padding-right: 2px;
+  border-radius: var(--radius-sm);
+  transition: background-color 0.14s var(--ease);
 }
 
 .fileRowWrap .fileRow {
@@ -356,61 +346,33 @@
   gap: 2px;
 }
 
-/* 宽屏左图右 Diff 分栏模式：去卡片嵌套、压缩留白，仿 VS Code 紧凑清晰列表。 */
+/* 宽屏分栏模式下进一步收紧行距，桌面端悬停时展开右侧快捷图标。 */
 [data-split-git="true"] .dirtyBox {
   padding: 6px 6px 8px;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  border-bottom: 1px solid var(--color-line);
 }
 
 [data-split-git="true"] .dirtyHead {
   margin-bottom: 4px;
   padding: 0 4px;
-  font-size: var(--fs-2xs);
-}
-
-[data-split-git="true"] .dirtyBox .fileRow {
-  background: transparent;
 }
 
 [data-split-git="true"] .expandedPanel {
   gap: 4px;
   margin: 0 0 4px;
   padding: 4px 4px 6px 8px;
-  border-left: 1px solid var(--color-line-strong);
-  border-radius: 0;
-  background: transparent;
-}
-
-[data-split-git="true"] .fileList {
-  gap: 1px;
 }
 
 [data-split-git="true"] .fileRow {
   gap: 6px;
   padding: 4px 6px;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  font-size: var(--fs-sm);
-}
-
-[data-split-git="true"] .fileRowOn {
-  background: var(--color-accent-soft);
-  box-shadow: none;
-}
-
-[data-split-git="true"] .node {
-  stroke: var(--color-bg-grouped);
-}
-
-[data-split-git="true"] .merge {
-  fill: var(--color-bg-grouped);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .fileRow:hover {
+  .fileRowWrap:hover {
+    background: var(--color-hover);
+  }
+
+  .fileRow:not(.fileRowWrap .fileRow):hover {
     background: var(--color-hover);
   }
 
@@ -419,10 +381,19 @@
     color: var(--color-text);
   }
 
+  .rowActions {
+    opacity: 0;
+    transition: opacity 0.12s var(--ease);
+  }
+
+  .fileRowWrap:hover .rowActions,
+  .fileRowWrap:focus-within .rowActions {
+    opacity: 1;
+  }
+
   [data-split-git="true"] .rowActions {
     width: 0;
     overflow: hidden;
-    opacity: 0;
     pointer-events: none;
   }
 
@@ -430,7 +401,6 @@
   [data-split-git="true"] .fileRowWrap:focus-within .rowActions {
     width: auto;
     overflow: visible;
-    opacity: 1;
     pointer-events: auto;
   }
 }

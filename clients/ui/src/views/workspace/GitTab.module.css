@@ -75,13 +75,13 @@
 
 .gitRoot {
   container-type: inline-size;
-  background: var(--color-bg-grouped);
+  background: var(--color-bg);
 }
 
 .gitHeader {
   flex-wrap: wrap;
-  padding: 8px 10px 6px;
-  border-bottom: none;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
 }
 
 .headerTop {
@@ -95,10 +95,9 @@
 }
 
 .branchSelect button[aria-haspopup="listbox"] {
-  border-radius: var(--radius-full);
-  box-shadow:
-    var(--shadow-1),
-    0 0 0 1px var(--color-line);
+  height: 28px;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
 }
 
 .searchInput {
@@ -110,36 +109,30 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: var(--radius-full);
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
   background: var(--color-warn-soft);
   font-size: var(--fs-2xs);
   color: var(--color-warn-fg);
-  font-weight: 560;
+  font-weight: 540;
   white-space: nowrap;
+  transition: background-color 0.14s var(--ease);
 }
 
 .dirtyChipOn {
-  box-shadow: 0 0 0 1px var(--color-warn-fg);
+  box-shadow: inset 0 0 0 1px var(--color-warn-ring);
 }
 
 .list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 2px 10px 16px;
+  padding: 0 0 16px;
 }
 
 .commitCard {
   flex: none;
-  padding: 4px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-  overflow: hidden;
+  padding: 6px;
 }
 
 .commitItem {
@@ -153,14 +146,14 @@
   align-items: stretch;
   gap: 6px;
   inline-size: 100%;
-  min-block-size: 34px;
+  min-block-size: 30px;
   padding-inline: 6px 8px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   text-align: left;
   font-size: var(--fs-ui);
   line-height: 20px;
   color: var(--color-text-2);
-  transition: background-color 0.14s var(--ease-spring);
+  transition: background-color 0.14s var(--ease);
 }
 
 .commitRowOpen {
@@ -267,13 +260,12 @@
   white-space: nowrap;
 }
 
-/* 宽屏分栏左侧提交图谱：双行清爽顶栏 + 无外框卡片平铺 + 仿 VS Code 紧凑 28px 单行提交。 */
+/* 宽屏分栏左侧提交图谱：双行紧凑顶栏与 28px 单行提交（与单栏共用平铺语言）。 */
 [data-split-git="true"] .gitHeader {
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
   padding: 6px 8px;
-  border-bottom: 1px solid var(--color-line);
 }
 
 [data-split-git="true"] .headerTop {
@@ -292,14 +284,11 @@
 [data-split-git="true"] .branchSelect button[aria-haspopup="listbox"] {
   width: 100%;
   height: 26px;
-  border-radius: var(--radius-sm);
-  box-shadow: 0 0 0 1px var(--color-line);
 }
 
 [data-split-git="true"] .dirtyChip {
   height: 26px;
   padding: 0 8px;
-  border-radius: var(--radius-sm);
 }
 
 [data-split-git="true"] .searchInput {
@@ -307,23 +296,14 @@
   width: 100%;
 }
 
-[data-split-git="true"] .list {
-  gap: 0;
-  padding: 0 0 16px;
-}
-
 [data-split-git="true"] .commitCard {
   padding: 4px;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
 }
 
 [data-split-git="true"] .commitRow {
   gap: 5px;
   min-block-size: 28px;
   padding-inline: 4px 6px;
-  border-radius: var(--radius-xs);
   font-size: var(--fs-sm);
   line-height: 18px;
 }
@@ -401,7 +381,7 @@
     position: relative;
     height: 32px;
     min-height: 32px;
-    border-radius: var(--radius-full);
+    border-radius: var(--radius-sm);
     font-size: var(--fs-ui);
   }
 

@@ -71,15 +71,15 @@
   flex: none;
   align-items: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: var(--radius-full);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-ui);
   color: var(--color-text-3);
   white-space: nowrap;
   transition:
-    background-color 0.16s var(--ease-spring),
-    color 0.16s var(--ease-spring);
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -117,9 +117,9 @@
   gap: 2px;
   max-width: 176px;
   min-width: 0;
-  height: 30px;
-  padding: 0 4px 0 9px;
-  border-radius: var(--radius-full);
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-sm);
   color: var(--color-text-3);
   transition:
     background-color 0.14s var(--ease),
