@@ -36,42 +36,107 @@ export function splitPathBreadcrumbs(path: string): ParsedPathBreadcrumbs {
   return { dirs, leaf };
 }
 
+/** 提取路径的父目录部分（兼容 POSIX 与 Windows 路径）；根目录单文件无父目录时返回空串。 */
+export function extractParentDir(path: string): string {
+  if (!path) return "";
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (idx < 0) return "";
+  if (idx === 0) return path.slice(0, 1);
+  if (idx === 2 && /^[A-Za-z]:$/.test(path.slice(0, 2))) return path.slice(0, 3);
+  return path.slice(0, idx);
+}
+
 export function PathBreadcrumbs(props: {
   path: string;
   alignEnd?: boolean;
+  dirOnly?: boolean;
+  className?: string;
   onSelectDir?: (dirPath: string) => void;
 }) {
-  const { path, alignEnd = false, onSelectDir } = props;
+  const { path, alignEnd = false, dirOnly = false, className, onSelectDir } = props;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const parsed = useMemo(() => splitPathBreadcrumbs(path), [path]);
-  const clickable = Boolean(onSelectDir && parsed.dirs.length > 0);
+  const externalParent = useMemo(
+    () => (dirOnly && parsed.dirs.length === 0 ? extractParentDir(path) : ""),
+    [dirOnly, parsed.dirs.length, path],
+  );
+  const hasDirItems = parsed.dirs.length > 0;
+  const emptyDirOnly = dirOnly && !hasDirItems && !externalParent;
+  const clickable = Boolean(onSelectDir && hasDirItems);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
-    // 外部绝对路径或容器窄于路径总宽时默认对齐末尾（一眼看到文件名），并在容器 resize 时重新对齐。
+    if (!el || emptyDirOnly) return;
+    // 外部绝对路径或容器窄于路径总宽时默认对齐末尾（一眼看到文件名/末端目录），并在容器 resize 时重新对齐。
     const align = () => {
       el.scrollLeft = alignEnd || el.scrollWidth > el.clientWidth ? el.scrollWidth : 0;
     };
     align();
     return observeElementResize(el, align);
-  }, [path, alignEnd]);
+  }, [path, alignEnd, emptyDirOnly]);
+
+  if (emptyDirOnly) return null;
 
   const safePath = sanitizeBidiDisplay(path);
+  const extra = className ? ` ${className}` : "";
 
   if (!clickable) {
+    const displayText = dirOnly
+      ? sanitizeBidiDisplay(
+          hasDirItems ? (parsed.dirs[parsed.dirs.length - 1]?.path ?? "") : externalParent,
+        )
+      : safePath;
+    if (dirOnly) {
+      return (
+        <div
+          key={path}
+          ref={scrollRef}
+          className={`${chrome.monoScroll} ${chrome.pathBar} ${chrome.pathDirOnly}${extra}`}
+          data-path-breadcrumbs=""
+          title={safePath}
+        >
+          <span className={chrome.pathInner}>
+            <bdi>{displayText}</bdi>
+          </span>
+        </div>
+      );
+    }
     return (
       <div
         key={path}
         ref={scrollRef}
-        className={chrome.monoScroll}
+        className={`${chrome.monoScroll}${extra}`}
         data-path-breadcrumbs=""
         title={safePath}
       >
-        <bdi>{safePath}</bdi>
+        <bdi>{displayText}</bdi>
       </div>
     );
   }
+
+  const dirItems = parsed.dirs.map((dir, index) => {
+    const safeDirPath = sanitizeBidiDisplay(dir.path);
+    const safeDirName = sanitizeBidiDisplay(dir.name);
+    const showSep = !dirOnly || index < parsed.dirs.length - 1;
+    return (
+      <Fragment key={dir.path}>
+        <button
+          type="button"
+          className={chrome.pathSeg}
+          title={`跳转到目录 ${safeDirPath}`}
+          aria-label={`跳转到目录 ${safeDirPath}`}
+          onClick={() => onSelectDir?.(dir.path)}
+        >
+          <bdi>{safeDirName}</bdi>
+        </button>
+        {showSep ? (
+          <span className={chrome.pathSep} aria-hidden="true">
+            /
+          </span>
+        ) : null}
+      </Fragment>
+    );
+  });
 
   return (
     <div
@@ -79,33 +144,20 @@ export function PathBreadcrumbs(props: {
       ref={scrollRef}
       role="navigation"
       aria-label="文件路径导航"
-      className={`${chrome.monoScroll} ${chrome.pathBar}`}
+      className={`${chrome.monoScroll} ${chrome.pathBar}${dirOnly ? ` ${chrome.pathDirOnly}` : ""}${extra}`}
       data-path-breadcrumbs=""
       title={safePath}
     >
-      {parsed.dirs.map((dir) => {
-        const safeDirPath = sanitizeBidiDisplay(dir.path);
-        const safeDirName = sanitizeBidiDisplay(dir.name);
-        return (
-          <Fragment key={dir.path}>
-            <button
-              type="button"
-              className={chrome.pathSeg}
-              title={`跳转到目录 ${safeDirPath}`}
-              aria-label={`跳转到目录 ${safeDirPath}`}
-              onClick={() => onSelectDir?.(dir.path)}
-            >
-              <bdi>{safeDirName}</bdi>
-            </button>
-            <span className={chrome.pathSep} aria-hidden="true">
-              /
-            </span>
-          </Fragment>
-        );
-      })}
-      <span className={chrome.pathLeaf}>
-        <bdi>{sanitizeBidiDisplay(parsed.leaf)}</bdi>
-      </span>
+      {dirOnly ? (
+        <span className={chrome.pathInner}>{dirItems}</span>
+      ) : (
+        <>
+          {dirItems}
+          <span className={chrome.pathLeaf}>
+            <bdi>{sanitizeBidiDisplay(parsed.leaf)}</bdi>
+          </span>
+        </>
+      )}
     </div>
   );
 }

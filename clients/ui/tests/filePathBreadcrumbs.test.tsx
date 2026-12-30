@@ -6,9 +6,14 @@ import { useMesh } from "../src/state/store";
 import type { FileEntry, Session } from "../src/state/types";
 import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
+import { FilePreviewHeader } from "../src/views/workspace/FilePreviewHeader";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
-import { splitPathBreadcrumbs } from "../src/views/workspace/PathBreadcrumbs";
+import {
+  extractParentDir,
+  PathBreadcrumbs,
+  splitPathBreadcrumbs,
+} from "../src/views/workspace/PathBreadcrumbs";
 import { testFile as makeFile } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
 
@@ -58,6 +63,92 @@ describe("路径面包屑拆分与点击跳转目录", () => {
       dirs: [],
       leaf: "C:/repo/src/main.rs",
     });
+    expect(extractParentDir("vllm/models/hunyuan/loop.py")).toBe("vllm/models/hunyuan");
+    expect(extractParentDir("/Users/dev/demo/src/math_ops.cpp")).toBe("/Users/dev/demo/src");
+    expect(extractParentDir("/etc")).toBe("/");
+    expect(extractParentDir("C:/repo/src/main.rs")).toBe("C:/repo/src");
+    expect(extractParentDir("C:\\main.rs")).toBe("C:\\");
+    expect(extractParentDir("README.md")).toBe("");
+  });
+
+  it("内联标签模式下单行顶栏仅展示可点击父目录，根目录文件自动省略且全屏切回完整路径", () => {
+    const onSelectDir = vi.fn();
+    const { container, rerender, getByRole, queryByRole } = render(
+      <FilePreviewHeader
+        sessionId={baseSession.id}
+        filePath="vllm/model_executor/models/hunyuan/loop.py"
+        binary={false}
+        truncated={false}
+        isExternal={false}
+        canDiff={false}
+        hasRichPreview={false}
+        isJson={false}
+        prettyJson={false}
+        viewMode="source"
+        searchOpen={false}
+        isFullscreen={false}
+        displayedSource=""
+        inlineTabs={<div data-testid="tabs">loop.py</div>}
+        onBack={() => {}}
+        onExitFullscreen={() => {}}
+        onEnterFullscreen={() => {}}
+        onSelectDir={onSelectDir}
+        onSetViewMode={() => {}}
+        onTogglePrettyJson={() => {}}
+        onToggleSearch={() => {}}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />,
+    );
+
+    const crumb = container.querySelector("[data-path-breadcrumbs]");
+    expect(crumb?.getAttribute("title")).toBe("vllm/model_executor/models/hunyuan/loop.py");
+    expect(crumb?.textContent).toBe("vllm/model_executor/models/hunyuan");
+    fireEvent.click(getByRole("button", { name: "跳转到目录 vllm/model_executor/models" }));
+    expect(onSelectDir).toHaveBeenCalledWith("vllm/model_executor/models");
+
+    // 全屏阅读切回完整路径（含文件名）
+    rerender(
+      <FilePreviewHeader
+        sessionId={baseSession.id}
+        filePath="vllm/model_executor/models/hunyuan/loop.py"
+        binary={false}
+        truncated={false}
+        isExternal={false}
+        canDiff={false}
+        hasRichPreview={false}
+        isJson={false}
+        prettyJson={false}
+        viewMode="source"
+        searchOpen={false}
+        isFullscreen={true}
+        displayedSource=""
+        inlineTabs={<div data-testid="tabs">loop.py</div>}
+        onBack={() => {}}
+        onExitFullscreen={() => {}}
+        onEnterFullscreen={() => {}}
+        onSelectDir={onSelectDir}
+        onSetViewMode={() => {}}
+        onTogglePrettyJson={() => {}}
+        onToggleSearch={() => {}}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />,
+    );
+    expect(container.querySelector("[data-path-breadcrumbs]")?.textContent).toBe(
+      "vllm/model_executor/models/hunyuan/loop.py",
+    );
+
+    // 根目录单文件不重复展示文件名
+    rerender(<PathBreadcrumbs path="README.md" dirOnly alignEnd onSelectDir={onSelectDir} />);
+    expect(container.querySelector("[data-path-breadcrumbs]")).toBeNull();
+
+    // 外部绝对路径仅展示父目录且不可点击，悬停仍保留完整路径
+    rerender(<PathBreadcrumbs path="/Users/dev/demo/src/math_ops.cpp" dirOnly alignEnd />);
+    const extCrumb = container.querySelector("[data-path-breadcrumbs]");
+    expect(extCrumb?.getAttribute("title")).toBe("/Users/dev/demo/src/math_ops.cpp");
+    expect(extCrumb?.textContent).toBe("/Users/dev/demo/src");
+    expect(queryByRole("button")).toBeNull();
   });
 
   it("点击文件预览顶栏的任意中间目录会退出预览、级联加载展开并高亮定位目标目录", async () => {

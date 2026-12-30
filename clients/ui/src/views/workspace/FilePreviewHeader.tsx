@@ -197,6 +197,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               {props.gitStatus}
             </span>
           ) : null}
+          <PathBreadcrumbs
+            path={props.filePath}
+            alignEnd
+            dirOnly
+            className={styles.inlinePath}
+            onSelectDir={props.isExternal ? undefined : props.onSelectDir}
+          />
         </>
       ) : (
         <>

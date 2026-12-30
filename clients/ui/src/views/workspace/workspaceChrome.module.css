@@ -105,12 +105,23 @@
     background: var(--color-hover);
     color: var(--color-accent);
   }
+
+  .pathDirOnly .pathSeg:hover {
+    color: var(--color-text-2);
+  }
 }
 
 .pathBar {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
+}
+
+.pathInner {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  margin-left: auto;
 }
 
 .pathSeg {
@@ -144,6 +155,20 @@
   color: var(--color-text-4);
   -webkit-user-select: none;
   user-select: none;
+}
+
+.pathDirOnly .pathSeg {
+  height: 22px;
+  color: var(--color-text-4);
+}
+
+.pathDirOnly .pathSeg:active {
+  color: var(--color-accent);
+}
+
+.pathDirOnly .pathSep {
+  padding: 0 1px;
+  opacity: 0.65;
 }
 
 .pathLeaf {
