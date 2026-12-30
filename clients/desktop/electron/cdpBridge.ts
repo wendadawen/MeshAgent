@@ -25,7 +25,12 @@ import { bridgePageWs, type CdpMessage } from "./cdpPageBridge.js";
 
 export { bridgePageWs };
 
-type PendingKind = "getTargets" | "attachToTarget" | "passthrough" | "internal";
+type PendingKind =
+  | "getTargets"
+  | "getBrowserTargetInfo"
+  | "attachToTarget"
+  | "passthrough"
+  | "internal";
 
 interface PendingEntry {
   clientId: number | undefined;
@@ -269,6 +274,9 @@ export function bridgeBrowserWs(
         });
         return;
       }
+      if (validMsg.method === "Target.setAutoAttach" && validMsg.params) {
+        validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
+      }
       if (validMsg.method && FOCUS_GUARD_CDP_METHODS.has(validMsg.method)) {
         tabManager.guardMainFocus();
       }
@@ -298,6 +306,9 @@ export function bridgeBrowserWs(
       });
       return;
     }
+    if (method === "Target.setAutoAttach" && validMsg.params) {
+      validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
+    }
     forwardUpstream(validMsg, "passthrough");
   });
 
@@ -323,6 +334,25 @@ export function bridgeBrowserWs(
           );
         }
         sendClient({ ...msg, id: pending.clientId });
+        return;
+      }
+      if (pending.kind === "getBrowserTargetInfo") {
+        const rawTid = msg.result?.targetInfo?.targetId;
+        const targetId =
+          typeof rawTid === "string" && rawTid.length > 0 ? rawTid : "browser";
+        sendClient({
+          id: pending.clientId,
+          result: {
+            targetInfo: {
+              targetId,
+              type: "browser",
+              title: "",
+              url: "",
+              attached: true,
+              canAccessOpener: false,
+            },
+          },
+        });
         return;
       }
       if (pending.kind === "attachToTarget") {

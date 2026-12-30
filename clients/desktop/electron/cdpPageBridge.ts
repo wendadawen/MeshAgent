@@ -24,11 +24,14 @@ export interface CdpMessage {
     targetId?: string;
     sessionId?: string;
     browserContextId?: string;
+    behavior?: string;
+    waitForDebuggerOnStart?: boolean;
     targetInfo?: CdpTargetInfoLike;
     [key: string]: unknown;
   };
   result?: {
     sessionId?: string;
+    targetInfo?: CdpTargetInfoLike;
     targetInfos?: CdpTargetInfoLike[];
   };
 }

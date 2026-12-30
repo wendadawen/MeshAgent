@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::io_util::cdp_error_response;
 use crate::workspace::web::WebPreviewManager;
@@ -23,6 +23,7 @@ use policy::{
     extract_file_input_paths, has_top_level_session_id, is_browser_global_allowed_method,
     is_globally_forbidden_method, is_page_allowed_method, is_reserved_client_id,
     is_target_scoped_method, json_str, maybe_defer_create_event, sanitize_download_behavior,
+    validate_create_context_params, validate_download_behavior_kind,
 };
 pub use redirect::CdpGuardSession;
 pub(super) use redirect::PendingReservations;
@@ -37,12 +38,17 @@ const DENY_METHOD: &str = "browser_method_denied";
 const DENY_SESS: &str = "unauthorized_cdp_session";
 const DENY_CROSS: &str = "cross_session_denied";
 
-fn fail(reason: &'static str, msg: &'static str) -> Result<(), DenyErr> {
+fn fail<T>(reason: &'static str, msg: &'static str) -> Result<T, DenyErr> {
     Err((reason, Cow::Borrowed(msg)))
 }
 
 fn map_fail(reason: &'static str, res: Result<(), &'static str>) -> Result<(), DenyErr> {
     res.map_err(|m| (reason, Cow::Borrowed(m)))
+}
+
+enum ClientCdpOutcome {
+    Forward,
+    ReplyOk(Value),
 }
 
 pub(super) async fn inspect_client_cdp_command_with_res(
@@ -54,7 +60,7 @@ pub(super) async fn inspect_client_cdp_command_with_res(
     guard: &mut ProxyGuardState,
     reservations: &mut PendingReservations,
 ) -> Option<Value> {
-    check_client_cdp_command(
+    match check_client_cdp_command(
         web,
         owner_id,
         method,
@@ -64,8 +70,16 @@ pub(super) async fn inspect_client_cdp_command_with_res(
         reservations,
     )
     .await
-    .err()
-    .map(|(reason, msg)| cdp_error_response(val.get("id"), val.get("sessionId"), &msg, reason))
+    {
+        Ok(ClientCdpOutcome::Forward) => None,
+        Ok(ClientCdpOutcome::ReplyOk(reply)) => Some(reply),
+        Err((reason, msg)) => Some(cdp_error_response(
+            val.get("id"),
+            val.get("sessionId"),
+            &msg,
+            reason,
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +112,7 @@ async fn check_client_cdp_command(
     page_target_id: &str,
     guard: &mut ProxyGuardState,
     reservations: &mut PendingReservations,
-) -> Result<(), DenyErr> {
+) -> Result<ClientCdpOutcome, DenyErr> {
     // 0. 强制请求 id 为 0..=(2^53 - 1) 的 IEEE-754 安全整数，拒绝保留负值、小数、字符串与重复在途 id。
     if !is_valid_client_cdp_id(val) || is_reserved_client_id(val) {
         return fail(BAD_MSG, "安全限制：CDP 请求 id 必须为 0..=2^53-1 的整数");
@@ -148,13 +162,13 @@ async fn check_client_cdp_command(
     }
 
     // 4. `browserContextId` 归属隔离校验。
-    match extract_browser_context_id(method, val) {
+    let browser_context_id = match extract_browser_context_id(method, val) {
         Err(msg) => return fail(BAD_MSG, msg),
         Ok(Some(ctx_id)) if !web.is_browser_context_owned_by(ctx_id, owner_id) => {
             return fail(DENY_CROSS, "安全限制：无权操作其他会话的浏览器上下文");
         }
-        Ok(_) => {}
-    }
+        Ok(ctx_id) => ctx_id.map(str::to_owned),
+    };
 
     // 5. 逐方法参数校验、改写与配额登记。
     match method {
@@ -167,6 +181,18 @@ async fn check_client_cdp_command(
             }
         }
         "Browser.setDownloadBehavior" => {
+            if browser_context_id.is_none() {
+                // Playwright connectOverCDP 初始化默认上下文时必发无 browserContextId 的下载设置，
+                // 拦截不转发以防劫持全局下载目录，返回安全空确认避免阻断握手。
+                map_fail(
+                    DENY_METHOD,
+                    validate_download_behavior_kind(val).map(|_| ()),
+                )?;
+                return Ok(ClientCdpOutcome::ReplyOk(json!({
+                    "id": val.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {},
+                })));
+            }
             let dir = web.data_dir().to_path_buf();
             let owner = owner_id.to_owned();
             let mut cloned = val.clone();
@@ -228,25 +254,7 @@ async fn check_client_cdp_command(
             let Some(req_id) = cdp_id_key(val) else {
                 return fail(BAD_MSG, "安全限制：createBrowserContext 缺少请求 id");
             };
-            match val.get("params") {
-                None | Some(Value::Null) => {}
-                Some(Value::Object(map)) => {
-                    for (k, v) in map {
-                        if k != "disposeOnDetach" || !v.is_boolean() {
-                            return fail(
-                                BAD_MSG,
-                                "安全限制：createBrowserContext 仅允许可选布尔字段 disposeOnDetach",
-                            );
-                        }
-                    }
-                }
-                Some(_) => {
-                    return fail(
-                        BAD_MSG,
-                        "安全限制：createBrowserContext 的 params 必须为对象或 null",
-                    );
-                }
-            }
+            map_fail(BAD_MSG, validate_create_context_params(val))?;
             if guard.pending_create_context_ids.len() >= MAX_PENDING_CREATE_IDS {
                 return fail("cdp_pending_create_limit", "并发创建上下文请求过多");
             }
@@ -297,7 +305,7 @@ async fn check_client_cdp_command(
         }
         _ => {}
     }
-    Ok(())
+    Ok(ClientCdpOutcome::Forward)
 }
 
 fn collect_blocked_ports(web: &WebPreviewManager, guard: &ProxyGuardState) -> Vec<u16> {

@@ -153,19 +153,24 @@ async fn enforces_owned_browser_context_on_global_methods_and_blocks_page_cookie
         );
     }
 
-    // Target.disposeBrowserContext 与 Browser.setDownloadBehavior 均强制要求自有非空 browserContextId。
+    // Target.disposeBrowserContext 强制非空 browserContextId；Browser.setDownloadBehavior 拒绝空白 context，省略则本地返回空确认不转发上游。
     for mut bad_req in [
         json!({"id": 12, "method": "Target.disposeBrowserContext", "params": {}}),
         json!({"id": 13, "method": "Target.disposeBrowserContext", "params": {"browserContextId": ""}}),
         json!({"id": 14, "method": "Target.disposeBrowserContext", "params": {"browserContextId": "   "}}),
-        json!({"id": 15, "method": "Browser.setDownloadBehavior", "params": {"behavior": "deny"}}),
         json!({"id": 16, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName", "browserContextId": "   "}}),
     ] {
         let err = inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad_req)
             .await
-            .expect("缺少有效 browserContextId 必须被拒");
+            .expect("应被拒");
         assert_eq!(err["error"]["data"]["reason"], "invalid_cdp_message");
     }
+    let mut default_dl =
+        json!({"id": 15, "method": "Browser.setDownloadBehavior", "params": {"behavior": "deny"}});
+    assert_eq!(
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut default_dl).await,
+        Some(json!({"id": 15, "result": {}}))
+    );
     let mut foreign_dl = json!({"id": 17, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName", "browserContextId": "ctx-b"}});
     assert_eq!(
         inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut foreign_dl)
@@ -220,17 +225,22 @@ async fn allows_playwright_mcp_connect_over_cdp_init_and_isolates_downloads() {
     let out_a = owner_download_subdir(&dir, "sess-a").expect("owner a dir");
     let out_b = owner_download_subdir(&dir, "sess-b").expect("owner b dir");
 
-    // Browser.setDownloadBehavior 省略 browserContextId 必须拒绝（防劫持共享默认上下文全局下载目录）。
+    // Browser.setDownloadBehavior 省略 browserContextId（Playwright connectOverCDP 默认上下文初始化）
+    // 本地拦截返回空确认（不转发上游劫持全局目录）；非法 behavior 仍拒绝。
     let mut init_no_ctx = json!({
-        "id": 10,
-        "method": "Browser.setDownloadBehavior",
-        "params": {"behavior": "allowAndName", "eventsEnabled": true}
+        "id": 10, "method": "Browser.setDownloadBehavior",
+        "params": {"behavior": "allowAndName", "downloadPath": "/tmp/playwright-artifacts-xyz", "eventsEnabled": true}
     });
     assert_eq!(
-        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut init_no_ctx)
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut init_no_ctx).await,
+        Some(json!({"id": 10, "result": {}}))
+    );
+    let mut bad_behavior = json!({"id": 11, "method": "Browser.setDownloadBehavior", "params": {"behavior": "invalid"}});
+    assert_eq!(
+        inspect_cmd(&mgr, "sess-a", "", &mut guard, &mut bad_behavior)
             .await
-            .expect("省略 browserContextId 必须被拒")["error"]["data"]["reason"],
-        "invalid_cdp_message"
+            .expect("非法 behavior 应被拒")["error"]["data"]["reason"],
+        "browser_method_denied"
     );
 
     // 携带自有隔离 browserContextId 时自动补齐或放行本会话 outputDir。

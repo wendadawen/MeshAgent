@@ -13,7 +13,7 @@ export interface BrowserTargetDispatchCtx {
   sendClient: (obj: unknown) => void;
   forwardUpstream: (
     msg: CdpMessage & { id: number },
-    kind: "getTargets" | "attachToTarget" | "passthrough",
+    kind: "getTargets" | "getBrowserTargetInfo" | "attachToTarget" | "passthrough",
     targetId?: string,
   ) => boolean;
   waitTargetAttached: (
@@ -26,7 +26,14 @@ export interface BrowserTargetDispatchCtx {
   }) => Promise<void>;
 }
 
-/** 处理受控的顶层 Target.* / Browser.close 指令；返回 true 表示已消费。 */
+const VALID_DOWNLOAD_BEHAVIORS = new Set([
+  "deny",
+  "default",
+  "allow",
+  "allowAndName",
+]);
+
+/** 处理受控的顶层 Target.* / Browser.* 控制指令；返回 true 表示已消费。 */
 export async function dispatchTopLevelControlMethod(
   validMsg: CdpMessage & { id: number },
   ctx: BrowserTargetDispatchCtx,
@@ -34,6 +41,44 @@ export async function dispatchTopLevelControlMethod(
   const { tabManager, sendClient, isClosing } = ctx;
   const method = validMsg.method;
   if (method === "Browser.close") {
+    sendClient({ id: validMsg.id, result: {} });
+    return true;
+  }
+  if (method === "Browser.setDownloadBehavior") {
+    const behavior = validMsg.params?.behavior;
+    if (typeof behavior !== "string" || !VALID_DOWNLOAD_BEHAVIORS.has(behavior)) {
+      sendClient({
+        id: validMsg.id,
+        error: { code: -32602, message: "Invalid download behavior" },
+      });
+      return true;
+    }
+    const rawCtxId = validMsg.params?.browserContextId;
+    if (rawCtxId !== undefined) {
+      if (typeof rawCtxId !== "string" || !isSafeCdpToken(rawCtxId)) {
+        sendClient({
+          id: validMsg.id,
+          error: { code: -32602, message: "Invalid browserContextId" },
+        });
+        return true;
+      }
+      if (
+        rawCtxId === tabManager.getMainBrowserContextId() ||
+        !tabManager.hasIsolatedContext(rawCtxId)
+      ) {
+        sendClient({
+          id: validMsg.id,
+          error: {
+            code: -32000,
+            message: "Forbidden: browserContextId not owned",
+          },
+        });
+        return true;
+      }
+    }
+    // 内置浏览器分区已由 Electron Session will-download 统一拦停未授权下载；
+    // 此处对 Playwright connectOverCDP 握手必需的 Browser.setDownloadBehavior 仅返回安全空确认，
+    // 绝不透传给上游 Chromium 改写默认或隔离上下文下载路径。
     sendClient({ id: validMsg.id, result: {} });
     return true;
   }
@@ -197,6 +242,15 @@ export async function dispatchTopLevelControlMethod(
   }
   if (method === "Target.getTargetInfo") {
     const targetId = validMsg.params?.targetId;
+    if (targetId === undefined) {
+      // Playwright connectOverCDP 在 Target.setAutoAttach 后会发送无参 Target.getTargetInfo
+      // 作为事件冲刷屏障；仅透传空参数请求浏览器目标自身信息，回包强制脱敏为 browser 类型。
+      ctx.forwardUpstream(
+        { id: validMsg.id, method: "Target.getTargetInfo", params: {} },
+        "getBrowserTargetInfo",
+      );
+      return true;
+    }
     if (!targetId || !tabManager.isTargetAllowed(targetId)) {
       sendClient({
         id: validMsg.id,

@@ -366,20 +366,32 @@ pub(super) use super::redirect::{
     cdp_id_key, has_top_level_session_id, is_reserved_client_id, json_str,
 };
 
-pub(super) fn sanitize_download_behavior(
-    data_dir: &Path,
-    owner_id: &str,
-    val: &mut Value,
-) -> Result<(), &'static str> {
+pub(super) fn validate_download_behavior_kind(val: &Value) -> Result<&str, &'static str> {
     let params = val
-        .get_mut("params")
-        .and_then(Value::as_object_mut)
+        .get("params")
+        .and_then(Value::as_object)
         .ok_or("setDownloadBehavior 缺少合法参数对象")?;
     let behavior = params
         .get("behavior")
         .and_then(Value::as_str)
         .ok_or("setDownloadBehavior 缺少 behavior 参数")?;
     match behavior {
+        "deny" | "default" | "allow" | "allowAndName" => Ok(behavior),
+        _ => Err("不支持的浏览器下载行为"),
+    }
+}
+
+pub(super) fn sanitize_download_behavior(
+    data_dir: &Path,
+    owner_id: &str,
+    val: &mut Value,
+) -> Result<(), &'static str> {
+    let behavior = validate_download_behavior_kind(val)?.to_owned();
+    let params = val
+        .get_mut("params")
+        .and_then(Value::as_object_mut)
+        .ok_or("setDownloadBehavior 缺少合法参数对象")?;
+    match behavior.as_str() {
         "deny" | "default" => Ok(()),
         "allow" | "allowAndName" => {
             let explicit = match params.get("downloadPath") {
@@ -415,10 +427,7 @@ pub(super) fn extract_browser_context_id<'a>(
     val: &'a Value,
 ) -> Result<Option<&'a str>, &'static str> {
     let raw = val.pointer("/params/browserContextId");
-    if matches!(
-        method,
-        "Target.disposeBrowserContext" | "Browser.setDownloadBehavior"
-    ) {
+    if method == "Target.disposeBrowserContext" {
         return raw
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
@@ -433,6 +442,23 @@ pub(super) fn extract_browser_context_id<'a>(
         .filter(|s| !s.trim().is_empty())
         .map(Some)
         .ok_or("安全限制：browserContextId 必须为非空字符串")
+}
+
+pub(super) fn validate_create_context_params(val: &Value) -> Result<(), &'static str> {
+    match val.get("params") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(map))
+            if map
+                .iter()
+                .all(|(k, v)| k == "disposeOnDetach" && v.is_boolean()) =>
+        {
+            Ok(())
+        }
+        Some(Value::Object(_)) => {
+            Err("安全限制：createBrowserContext 仅允许可选布尔字段 disposeOnDetach")
+        }
+        Some(_) => Err("安全限制：createBrowserContext 的 params 必须为对象或 null"),
+    }
 }
 
 pub(super) fn extract_file_input_paths(val: &Value) -> Result<Vec<String>, &'static str> {

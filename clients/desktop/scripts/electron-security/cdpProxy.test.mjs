@@ -371,7 +371,6 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
 
     for (const [idx, method] of [
       "Target.attachToBrowserTarget",
-      "Browser.setDownloadBehavior",
       "Browser.grantPermissions",
       "Browser.resetPermissions",
       "Browser.setPermission",

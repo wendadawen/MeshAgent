@@ -264,14 +264,25 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
         "显式空白 browserContextId 必须被拒: {dl_blank_ctx}"
     );
 
+    // 省略 browserContextId（Playwright connectOverCDP 默认上下文初始化，含临时 downloadPath）
+    // 由代理本地返回空确认而不向上游转发，防止劫持默认上下文全局下载目录。
     let dl_default_resp = send_and_recv(
         &mut ws_a,
-        json!({"id": 1002, "method": "Browser.setDownloadBehavior", "params": {"behavior": "allowAndName"}}),
+        json!({
+            "id": 1002,
+            "method": "Browser.setDownloadBehavior",
+            "params": {
+                "behavior": "allowAndName",
+                "downloadPath": "/tmp/playwright-artifacts-init",
+                "eventsEnabled": true
+            }
+        }),
     )
     .await;
     assert_eq!(
-        dl_default_resp["error"]["data"]["reason"], "invalid_cdp_message",
-        "Browser.setDownloadBehavior 省略 browserContextId 必须被拒: {dl_default_resp}"
+        dl_default_resp,
+        json!({"id": 1002, "result": {}}),
+        "默认上下文 Browser.setDownloadBehavior 应本地返回安全空确认: {dl_default_resp}"
     );
 
     let dl_resp = send_and_recv(
@@ -318,11 +329,17 @@ async fn browser_and_page_ws_enforce_allowlist_playwright_handshake_and_isolatio
             }),
             "必须解绑非本会话自动附着: {log:?}"
         );
-        let dl_fwd = log
+        let dl_fwds: Vec<&Value> = log
             .iter()
-            .find(|m| m["method"] == "Browser.setDownloadBehavior")
-            .expect("forwarded download behavior");
-        assert_eq!(dl_fwd["params"]["downloadPath"], expected_owner_dir);
+            .filter(|m| m["method"] == "Browser.setDownloadBehavior")
+            .collect();
+        assert_eq!(
+            dl_fwds.len(),
+            1,
+            "仅允许自有隔离上下文下载配置透传，默认上下文绝不可达上游: {dl_fwds:?}"
+        );
+        assert_eq!(dl_fwds[0]["params"]["browserContextId"], "ctx-a");
+        assert_eq!(dl_fwds[0]["params"]["downloadPath"], expected_owner_dir);
     }
 
     // 3. 浏览器级 WS 实施严格受控白名单；页内常规调试接口（Fetch/Network）须经已附着页会话调用。
