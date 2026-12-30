@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  buildMacTarArgs,
   buildStagePackageJson,
   copyRuntimeNodeModules,
   findCachedElectronZip,
@@ -119,6 +120,21 @@ test("readWorkspaceVersionFromToml 严格限定于 [workspace.metadata.meshagent
   const wronglyNestedDotted =
     '[workspace.package]\nworkspace.metadata.meshagent.version = "9.9.9"\n';
   assert.equal(readWorkspaceVersionFromToml(wronglyNestedDotted), null);
+});
+
+test("buildMacTarArgs 使用标准 gzip 3 级快速归档参数", () => {
+  assert.deepEqual(
+    buildMacTarArgs("/tmp/macos", "/tmp/macos/MeshAgent.app.tar.gz"),
+    [
+      "-C",
+      "/tmp/macos",
+      "--options",
+      "gzip:compression-level=3",
+      "-czf",
+      "/tmp/macos/MeshAgent.app.tar.gz",
+      "MeshAgent.app",
+    ],
+  );
 });
 
 test("copyRuntimeNodeModules 按 (realPkgDir, dest) 去重、保留 bundled/未声明嵌入依赖、处理双 root 冲突并免疫软链环", () => {

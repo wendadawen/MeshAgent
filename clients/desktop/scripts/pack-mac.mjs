@@ -243,6 +243,19 @@ function resolveElectronBuilderBin() {
   throw new Error("未找到 electron-builder，请先运行 make install");
 }
 
+/** 构造 macOS OTA 归档 bsdtar 参数（gzip 3 级压缩与 DMG zlib-level=3 对齐，提速 3x+ 且保持标准 .tar.gz）。 */
+export function buildMacTarArgs(macosBundleDir, tarball) {
+  return [
+    "-C",
+    macosBundleDir,
+    "--options",
+    "gzip:compression-level=3",
+    "-czf",
+    tarball,
+    "MeshAgent.app",
+  ];
+}
+
 async function main() {
   if (process.platform !== "darwin") {
     throw new Error("pack-mac.mjs 仅支持 macOS");
@@ -384,13 +397,10 @@ async function main() {
     fs.symlinkSync("/Applications", path.join(dmgStage, "Applications"));
     fs.rmSync(dmgPath, { force: true });
 
-    const tarTask = runAsync("/usr/bin/tar", [
-      "-C",
-      macosBundleDir,
-      "-czf",
-      tarball,
-      "MeshAgent.app",
-    ]).then(() => {
+    const tarTask = runAsync(
+      "/usr/bin/tar",
+      buildMacTarArgs(macosBundleDir, tarball),
+    ).then(() => {
       if (!process.env.TAURI_SIGNING_PRIVATE_KEY) {
         console.log(
           "提示：未设置 TAURI_SIGNING_PRIVATE_KEY，跳过生成 .sig 签名",

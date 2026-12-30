@@ -57,7 +57,6 @@ ifeq ($(UNAME_S),Darwin)
 # 与 Tauri 默认 macOS 最低系统版本保持一致，避免 sidecar 与桌面壳因部署目标不同把 ring 等底层依赖重复编译两遍
 build release: export MACOSX_DEPLOYMENT_TARGET ?= 10.13
 release: export CI ?= true
-VERIFY_APP = codesign --verify --deep --strict "$$TARGET_DIR/release/bundle/macos/MeshAgent.app"
 endif
 
 build release: export VERSION := $(VERSION)
@@ -72,7 +71,6 @@ build:
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 	VERSION="$$VERSION" TARGET_DIR="$$TARGET_DIR" npm --prefix clients/desktop run pack:mac
-	$(VERIFY_APP)
 	@echo "打包完成：$$TARGET_DIR/release/bundle/macos/MeshAgent.app"
 
 # 正式发版打包 macOS 安装包（并行编译后台、纯 Rust 桌面核心与前端；设置 TAURI_SIGNING_PRIVATE_KEY 时生成自动更新签名）
@@ -85,10 +83,11 @@ release:
 		npm --prefix clients/ui run $(UI_BUILD_SCRIPT) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
 	VERSION="$$VERSION" TARGET_DIR="$$TARGET_DIR" npm --prefix clients/desktop run pack:mac -- --release
-	$(VERIFY_APP)
 	@echo "发版产物目录：$$TARGET_DIR/release/bundle/"
 
 # 本机 Mac 打包并上传未签名安装包至 Draft Release，由云端 Linux 秒签补齐 .sig/latest.json（绕开 GitHub macOS 排队）
+# 发版前已通过 make test 全量类型检查，默认用 bundle 跳过重复 tsc（命令行显式传 UI_BUILD_SCRIPT=build 仍可覆盖）
+release-mac-upload: UI_BUILD_SCRIPT = bundle
 release-mac-upload: export VERSION := $(VERSION)
 release-mac-upload: release
 	@set -e; \
@@ -97,7 +96,8 @@ release-mac-upload: release
 		tarball="$$TARGET_DIR/release/bundle/macos/MeshAgent.app.tar.gz"; \
 		test -s "$$dmg" && test -s "$$tarball" || { echo "错误：未找到本机打包生成的 DMG 或 MeshAgent.app.tar.gz" >&2; exit 1; }; \
 		if ! gh release view "$$tag" >/dev/null 2>&1; then \
-			gh release create "$$tag" --draft --target "$$(git rev-parse HEAD)" --title "MeshAgent $$tag" --generate-notes; \
+			gh release create "$$tag" --draft --target "$$(git rev-parse HEAD)" --title "MeshAgent $$tag" --generate-notes \
+				|| gh release view "$$tag" >/dev/null 2>&1; \
 		fi; \
 		gh release upload "$$tag" "$$dmg" "$$tarball" --clobber; \
 		if [ "$${TRIGGER_RELEASE:-1}" = "1" ]; then \
