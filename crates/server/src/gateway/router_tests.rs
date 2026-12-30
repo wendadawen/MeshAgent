@@ -262,3 +262,100 @@ async fn archive_cleanup_survives_dropped_caller_and_partial_failure() {
     crate::gateway::workspace::cleanup_if_archived(&state, sid).await;
     assert!(state.bg_tasks.list(sid).await.is_empty());
 }
+
+#[tokio::test]
+async fn collab_snapshot_and_session_detail_populate_child_active_bg_tasks() -> Result<(), String> {
+    let (_dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let parent = new_test_session(&state).await;
+    let child_active = new_test_child(&state, &parent.id).await;
+    let child_idle = new_test_child(&state, &parent.id).await;
+
+    let timer = state
+        .bg_tasks
+        .schedule_timer(
+            &child_active.id,
+            Some("巡检".into()),
+            3600,
+            "稍后汇报".into(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let read_counts = |collab: &[mesh_protocol::CollabChild]| -> (u32, u32) {
+        let a = collab
+            .iter()
+            .find(|c| c.child_id == child_active.id)
+            .map(|c| c.active_bg_tasks)
+            .unwrap_or(99);
+        let b = collab
+            .iter()
+            .find(|c| c.child_id == child_idle.id)
+            .map(|c| c.active_bg_tasks)
+            .unwrap_or(99);
+        (a, b)
+    };
+
+    match dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::GetCollabSnapshot {
+            parent_id: parent.id.clone(),
+        },
+    )
+    .await
+    {
+        RpcResult::Ok(reply) => match *reply {
+            Reply::CollabSnapshot { collab } => assert_eq!(read_counts(&collab), (1, 0)),
+            other => return Err(format!("预期 CollabSnapshot，实际 {other:?}")),
+        },
+        other => return Err(format!("GetCollabSnapshot 失败: {other:?}")),
+    }
+
+    match dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::GetSession {
+            session_id: parent.id.clone(),
+            limit: None,
+        },
+    )
+    .await
+    {
+        RpcResult::Ok(reply) => match *reply {
+            Reply::SessionDetail { collab, .. } => assert_eq!(read_counts(&collab), (1, 0)),
+            other => return Err(format!("预期 SessionDetail，实际 {other:?}")),
+        },
+        other => return Err(format!("GetSession 失败: {other:?}")),
+    }
+
+    state
+        .bg_tasks
+        .stop(&child_active.id, &timer.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    match dispatch(
+        &state,
+        uuid::Uuid::nil(),
+        Some(&principal),
+        "local",
+        Command::GetCollabSnapshot {
+            parent_id: parent.id.clone(),
+        },
+    )
+    .await
+    {
+        RpcResult::Ok(reply) => match *reply {
+            Reply::CollabSnapshot { collab } => assert_eq!(read_counts(&collab), (0, 0)),
+            other => return Err(format!("预期停止后 CollabSnapshot，实际 {other:?}")),
+        },
+        other => return Err(format!("停止后 GetCollabSnapshot 失败: {other:?}")),
+    }
+    state.bg_tasks.shutdown().await;
+    Ok(())
+}
