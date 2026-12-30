@@ -6,7 +6,6 @@
   padding: 12px 14px;
   border-radius: var(--radius-lg);
   background: var(--color-surface-sub);
-  box-shadow: inset 0 0 0 1px var(--color-line);
 }
 
 .quickMeta {
@@ -81,7 +80,6 @@
   padding: 0 11px;
   border-radius: var(--radius-full);
   background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
   font-size: var(--fs-sm);
   color: var(--color-text-2);
   white-space: nowrap;
@@ -105,7 +103,6 @@
   overflow: hidden;
   border-radius: var(--radius-xl);
   background: var(--color-surface-sub);
-  box-shadow: inset 0 0 0 1px var(--color-line);
 }
 
 .fsBar {

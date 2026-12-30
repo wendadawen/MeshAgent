@@ -361,17 +361,15 @@ export const FileDiffView = memo(function FileDiffView(props: {
         </div>
       ) : !state.diff.trim() ? (
         <div className={chrome.paneEmpty}>
-          <div>
-            {deleted ? "未找到该已删除文件的 Git 差异记录" : "工作区与最近提交均暂无文本差异"}
-          </div>
+          <div>{deleted ? "暂无差异记录" : "暂无差异"}</div>
           <div className={styles.diffEmptyActs}>
             {!deleted && onSwitchToSource ? (
-              <Button size="xs" variant="primary" onClick={onSwitchToSource}>
+              <Button size="xs" onClick={onSwitchToSource}>
                 查看源码
               </Button>
             ) : null}
             <Button size="xs" onClick={() => setRetryTick((t) => t + 1)}>
-              重新加载
+              重试
             </Button>
           </div>
         </div>

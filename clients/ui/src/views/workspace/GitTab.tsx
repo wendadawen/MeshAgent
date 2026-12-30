@@ -503,23 +503,13 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               git.loadingDirty ? (
                 <div className={chrome.paneEmpty}>正在加载 Diff…</div>
               ) : (
-                <div className={styles.gitEmptyDiff}>
-                  <span className={styles.gitEmptyIcon}>
-                    <Icon name="branch" size={20} />
-                  </span>
-                  <p className={styles.gitEmptyText}>选择文件查看 Diff</p>
-                  <div className={styles.gitEmptyActions}>
-                    {!sidebarOpen ? (
-                      <Button size="xs" onClick={toggleSidebar}>
-                        展开提交列表
-                      </Button>
-                    ) : null}
-                    {git.graph && git.graph.dirty_files.length > 0 ? (
-                      <Button size="xs" onClick={() => void git.openDirtyDiff(null)}>
-                        全部 Diff
-                      </Button>
-                    ) : null}
-                  </div>
+                <div className={styles.gitEmptyDiff} data-git-empty="">
+                  <Icon name="branch" size={20} className={styles.gitEmptyIcon} />
+                  {!sidebarOpen ? (
+                    <Button size="xs" onClick={toggleSidebar}>
+                      展开列表
+                    </Button>
+                  ) : null}
                 </div>
               )
             ) : null)}

@@ -502,9 +502,7 @@ describe("核心交互与工作区能力回归", () => {
       />,
     );
 
-    await waitFor(() =>
-      expect(screen.getByText(/工作区暂无未提交 Diff.*已展示最新源码/)).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByText(/暂无未提交改动，已切至源码/)).toBeTruthy());
     expect(screen.getByText(/test_v011/)).toBeTruthy();
   });
 

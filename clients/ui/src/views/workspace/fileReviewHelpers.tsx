@@ -152,7 +152,7 @@ export function reviewContextFromRequest(req: FileOpenRequest): ReviewSessionCon
   };
 }
 
-/** 宽屏双栏空编辑器占位：未固定目录树时提供一键展开入口。 */
+/** 宽屏双栏空编辑器占位：极简快捷键提示，未固定目录树时提供展开入口。 */
 export function FilesEmptyEditor(props: {
   loading: boolean;
   treePinned: boolean;
@@ -162,15 +162,9 @@ export function FilesEmptyEditor(props: {
     return <div className={chrome.paneEmpty}>正在读取文件…</div>;
   }
   return (
-    <div className={workbenchStyles.emptyEditor}>
-      <span className={workbenchStyles.emptyIcon}>
-        <Icon name="file" size={22} />
-      </span>
-      <p className={workbenchStyles.emptyText}>
-        <span>从左侧选择文件，或按</span>
-        <kbd className={workbenchStyles.kbd}>{isMacPlatform() ? "⌘P" : "Ctrl+P"}</kbd>
-        <span>快速打开文件</span>
-      </p>
+    <div className={workbenchStyles.emptyEditor} data-files-empty="">
+      <Icon name="file" size={20} className={workbenchStyles.emptyIcon} />
+      <kbd className={workbenchStyles.kbd}>{isMacPlatform() ? "⌘P" : "Ctrl+P"}</kbd>
       {!props.treePinned ? (
         <button
           type="button"

@@ -12,7 +12,7 @@ import { toast, useMesh } from "../../state/store";
 import { useHubActionLock } from "../hooks";
 import { Card, Group, Row, Value } from "./parts";
 
-const CLEANUP_HINT = "仅清理缓存与网页快照并压缩数据库，保留对话与网页登录态";
+const CLEANUP_HINT = "清理缓存与快照，保留对话与登录态";
 
 function formatBreakdown(stats: HubStorageStats): string {
   return [

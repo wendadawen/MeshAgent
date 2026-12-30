@@ -131,18 +131,12 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     useMesh.setState({ sessions: [s1], activeId: "s1" });
 
     render(<RemoteWebView sessionId="s1" active />);
-    await waitFor(() =>
-      expect(
-        screen.getByText("桌面端未连接，打开 Mac 端 MeshAgent 后即可同步查看网页画面"),
-      ).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByText("桌面端未连接")).toBeTruthy());
 
     // 桌面端上线但该会话无打开网页，点击手动刷新后更新空态文案。
     reply = makeSnapshot({ available: true, tabs: [], active_tab_id: undefined, image_base64: "" });
     fireEvent.click(screen.getByRole("button", { name: "刷新画面" }));
-    await waitFor(() =>
-      expect(screen.getByText("当前会话暂无网页，Agent 操控浏览器时将在此实时呈现")).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByText("暂无网页")).toBeTruthy());
   });
 
   it("切换标签或空帧时清空旧画面绝不串图，返回后精准更新目标标签画面", async () => {
@@ -233,7 +227,7 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
       await flushMicrotasks();
     });
     expect(snapshotCalls).toHaveLength(1);
-    expect(screen.getByText("当前 Hub 不支持远程网页画面")).toBeTruthy();
+    expect(screen.getByText("不支持远程网页")).toBeTruthy();
 
     await act(async () => {
       vi.advanceTimersByTime(30_000);

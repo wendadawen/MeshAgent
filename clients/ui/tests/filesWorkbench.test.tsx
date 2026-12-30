@@ -96,7 +96,7 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
 
       const view = render(<FilesTab session={session} />);
       expect(view.container.querySelector('[data-split-workbench="true"]')).not.toBeNull();
-      expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
+      expect(view.container.querySelector("[data-files-empty]")).not.toBeNull();
       expect(view.getByText("Ctrl+P")).toBeTruthy();
 
       // 依次打开两个同名文件 + README，左树与右代码始终并存
@@ -166,7 +166,9 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       fireEvent.click(within(tabList).getByRole("button", { name: "关闭 README.md" }));
       expect(within(tabList).getAllByRole("tab")).toHaveLength(1);
       fireEvent.click(within(tabList).getByRole("button", { name: "关闭 index.ts" }));
-      expect(await view.findByText(/从左侧选择文件/)).toBeTruthy();
+      await waitFor(() =>
+        expect(view.container.querySelector("[data-files-empty]")).not.toBeNull(),
+      );
       expect(view.queryByRole("tablist")).toBeNull();
       const scopeKey = makeCodeReaderScopeKey(useMesh.getState().hubId, session.id);
       expect(useCodeReader.getState().scopes[scopeKey]?.tabs).toHaveLength(0);
@@ -318,7 +320,7 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
           "module tree_hub",
         ),
       );
-      expect(view.queryByText(/从左侧选择文件/)).toBeNull();
+      expect(view.container.querySelector("[data-files-empty]")).toBeNull();
       expect(readSpy).toHaveBeenCalledTimes(2);
     } finally {
       restoreWidth();

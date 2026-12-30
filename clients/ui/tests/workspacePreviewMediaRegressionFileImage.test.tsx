@@ -79,7 +79,7 @@ describe("文件预览辅助函数、虚拟代码行与 FilePreviewPane 边界�
         onRefresh={() => {}}
       />,
     );
-    expect(screen.getByText(/表格仅展示前 200 行/)).toBeTruthy();
+    expect(screen.getByText(/仅展示前 200 行/)).toBeTruthy();
   });
 
   it("处理超限二进制、NUL 兜底、空 CSV、坏 PDF、二进制 SVG 与 NaN highlightEndLine", async () => {
@@ -145,7 +145,7 @@ describe("文件预览辅助函数、虚拟代码行与 FilePreviewPane 边界�
         onRefresh={() => {}}
       />,
     );
-    await waitFor(() => expect(screen.getByText(/PDF 文件数据无效/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/PDF 无法预览/)).toBeTruthy());
 
     view.rerender(
       <FilePreviewPane

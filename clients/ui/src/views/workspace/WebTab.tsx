@@ -223,20 +223,16 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
 
       {tabs.length === 0 ? (
         <div className={styles.emptyState}>
-          <Icon name="globe" size={26} className={styles.emptyIcon} />
-          <div className={styles.emptyTitle}>当前会话未打开网页</div>
-          <div className={styles.emptyDesc}>
-            每个会话独立维护网页标签，并共享桌面端内置浏览器登录态
-          </div>
+          <Icon name="globe" size={20} className={styles.emptyIcon} />
+          <div className={styles.emptyTitle}>暂无网页</div>
           <Button
-            variant="primary"
-            size="sm"
+            size="xs"
             onClick={() => {
               setDesktopBrowserSession(sessionId);
               void createDesktopBrowserTab(undefined, sessionId);
             }}
           >
-            新建网页标签
+            新建标签
           </Button>
         </div>
       ) : (

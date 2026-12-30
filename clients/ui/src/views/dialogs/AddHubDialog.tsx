@@ -198,7 +198,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         <div className={styles.quickCard}>
           <div className={styles.quickMeta}>
             <div className={styles.quickTitle}>检测到本机 Hub</div>
-            <div className={styles.quickDesc}>免输入配对码，直接通过本机回环安全接入</div>
+            <div className={styles.quickDesc}>本机直连</div>
           </div>
           <Button variant="primary" disabled={busy} onClick={quickConnectLocal}>
             {busy ? "连接中…" : "连接本机 Hub"}

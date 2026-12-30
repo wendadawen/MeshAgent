@@ -459,7 +459,7 @@ export function FilePreviewPane(props: {
 
       {diffFallbackNotice && viewMode !== "diff" ? (
         <div className={styles.diffNotice}>
-          <span>工作区暂无未提交 Diff（可能已提交或无文本差异），已展示最新源码</span>
+          <span>暂无未提交改动，已切至源码</span>
           <button
             type="button"
             className={styles.diffNoticeBtn}
@@ -498,7 +498,7 @@ export function FilePreviewPane(props: {
       ) : isPdf && pdfState.url ? (
         <iframe title={file.path} src={pdfState.url} className={styles.docFrame} />
       ) : isPdf && !inlinePdf && pdfState.failed ? (
-        <div className={chrome.paneEmpty}>PDF 文件数据无效或预览资源创建失败，请下载原文件查看</div>
+        <div className={chrome.paneEmpty}>PDF 无法预览，请下载查看</div>
       ) : (isImage || isBinarySvg || (isSvg && effectiveViewMode === "preview")) && imgSrc ? (
         <ImageZoomView
           src={imgSrc}
@@ -514,7 +514,7 @@ export function FilePreviewPane(props: {
         </div>
       ) : isHtml && effectiveViewMode === "preview" ? (
         file.truncated ? (
-          <div className={chrome.paneEmpty}>HTML 已截断，无法安全预览完整页面，请下载原文件</div>
+          <div className={chrome.paneEmpty}>HTML 已截断，请下载查看</div>
         ) : (
           <HtmlDoubleBuffer
             title={file.path}
@@ -538,12 +538,12 @@ export function FilePreviewPane(props: {
           />
         </div>
       ) : isSvg && effectiveViewMode === "preview" ? (
-        <div className={chrome.paneEmpty}>SVG 预览净化失败或内容无效，请切换到源码查看</div>
+        <div className={chrome.paneEmpty}>SVG 无法预览，请查看源码</div>
       ) : isTable && effectiveViewMode === "preview" && tableRows.length > 0 ? (
         <>
           {parsedTable.truncated ? (
             <div className={styles.diffNotice}>
-              <span>表格仅展示前 200 行，可切换到源码或下载原文件查看完整内容</span>
+              <span>仅展示前 200 行</span>
             </div>
           ) : null}
           <div className={styles.tableWrap}>

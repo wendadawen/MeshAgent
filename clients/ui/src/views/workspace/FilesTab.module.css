@@ -348,9 +348,8 @@
 .diffNoticeBtn {
   flex: none;
   padding: 2px 8px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1px var(--color-line);
+  border-radius: var(--radius-sm);
+  background: var(--color-hover);
   font-size: var(--fs-2xs);
   color: var(--color-text-2);
 }

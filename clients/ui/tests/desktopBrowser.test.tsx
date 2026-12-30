@@ -306,13 +306,13 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     stopConn = connection.startConnection(bridge);
 
     const { rerender, unmount } = render(<WebTab sessionId="s1" active />);
-    await waitFor(() => expect(screen.getByText("当前会话未打开网页")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("暂无网页")).toBeTruthy());
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
     // WebTab 自身始终无冗余独立标签行，网页标签直接并入工作区顶栏。
     expect(screen.queryByRole("tablist", { name: "网页标签页" })).toBeNull();
 
-    // 在空态点击「新建网页标签」创建第 1 个标签，保持单行地址栏并渲染视口占位区同步矩形给 Electron 主进程。
-    fireEvent.click(screen.getByRole("button", { name: "新建网页标签" }));
+    // 在空态点击「新建标签」创建第 1 个标签，保持单行地址栏并渲染视口占位区同步矩形给 Electron 主进程。
+    fireEvent.click(screen.getByRole("button", { name: "新建标签" }));
     await waitFor(() =>
       expect(document.querySelector('[data-browser-viewport="true"]')).toBeTruthy(),
     );
@@ -363,7 +363,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
 
     // 切到会话 s2 时完全隔离不串台。
     rerender(<WebTab sessionId="s2" active />);
-    await waitFor(() => expect(screen.getByText("当前会话未打开网页")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("暂无网页")).toBeTruthy());
     expect(fakeBrowser.setActiveSession).toHaveBeenLastCalledWith("s2");
 
     // 失活或卸载时必定隐藏原生视图。
@@ -392,7 +392,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     });
     const desktopView = render(<Workspace narrow={false} />);
     expect(screen.getByRole("tab", { name: "网页" })).toBeTruthy();
-    expect(screen.getByText("当前会话未打开网页")).toBeTruthy();
+    expect(screen.getByText("暂无网页")).toBeTruthy();
 
     // 打开网页标签后，标签页直接并入 Workspace 顶栏并隐藏冗余「网页」占位按钮
     await act(async () => {

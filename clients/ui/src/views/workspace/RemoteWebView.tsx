@@ -255,12 +255,9 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   const visibleFrame =
     lastFrame && currentTabId !== null && lastFrame.tabId === currentTabId ? lastFrame : null;
 
-  const headerTitle = snapshot?.available
-    ? activeTab
+  const headerTitle =
+    snapshot?.available && activeTab
       ? formatTabLabel(snapshot.title || activeTab.title, snapshot.url || activeTab.url)
-      : "网页"
-    : snapshot && !snapshot.available
-      ? "桌面端未连接"
       : "网页";
   const headerTooltip = (snapshot?.url || activeTab?.url || headerTitle).trim();
   const statusHint = unsupported ? "不支持" : paused ? "已暂停" : fetchError ? "同步受阻" : null;
@@ -341,31 +338,23 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
       <div className={styles.stage}>
         {!connected ? (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
-            <div className={styles.emptyTitle}>尚未连接到 Hub</div>
-            <div className={styles.emptyDesc}>连接恢复后将自动同步桌面端网页画面</div>
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
+            <div className={styles.emptyTitle}>未连接 Hub</div>
           </div>
         ) : sessionArchived ? (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
-            <div className={styles.emptyTitle}>已归档会话</div>
-            <div className={styles.emptyDesc}>已归档会话不支持实时查看网页画面</div>
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
+            <div className={styles.emptyTitle}>已归档</div>
           </div>
         ) : snapshot && !snapshot.available ? (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
             <div className={styles.emptyTitle}>桌面端未连接</div>
-            <div className={styles.emptyDesc}>
-              桌面端未连接，打开 Mac 端 MeshAgent 后即可同步查看网页画面
-            </div>
           </div>
         ) : snapshot && snapshot.available && snapshot.tabs.length === 0 ? (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
-            <div className={styles.emptyTitle}>当前会话暂无网页</div>
-            <div className={styles.emptyDesc}>
-              当前会话暂无网页，Agent 操控浏览器时将在此实时呈现
-            </div>
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
+            <div className={styles.emptyTitle}>暂无网页</div>
           </div>
         ) : visibleFrame && imgBrokenSrc !== visibleFrame.src ? (
           <img
@@ -379,22 +368,21 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
           />
         ) : visibleFrame ? (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
-            <div className={styles.emptyTitle}>网页画面解码失败</div>
-            <div className={styles.emptyDesc}>请点击右上角刷新重试</div>
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
+            <div className={styles.emptyTitle}>画面解码失败</div>
           </div>
         ) : fetchError ? (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
             <div className={styles.emptyTitle}>
-              {unsupported ? "当前 Hub 不支持远程网页画面" : "暂时无法获取网页画面"}
+              {unsupported ? "不支持远程网页" : "暂时无法获取画面"}
             </div>
             <div className={styles.emptyDesc}>{fetchError}</div>
           </div>
         ) : (
           <div className={styles.empty}>
-            <Icon name="globe" size={26} className={styles.emptyIcon} />
-            <div className={styles.emptyTitle}>正在加载网页画面…</div>
+            <Icon name="globe" size={20} className={styles.emptyIcon} />
+            <div className={styles.emptyTitle}>正在加载…</div>
           </div>
         )}
       </div>

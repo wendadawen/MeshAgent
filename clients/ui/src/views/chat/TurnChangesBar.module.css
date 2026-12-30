@@ -6,9 +6,7 @@
   margin-top: var(--space-3);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 

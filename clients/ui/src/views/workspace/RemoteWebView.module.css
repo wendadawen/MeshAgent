@@ -132,7 +132,7 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--color-surface-sub);
+  background: var(--color-bg);
 }
 
 .frameImg {
@@ -158,12 +158,12 @@
 
 .emptyIcon {
   color: var(--color-text-4);
+  opacity: 0.4;
 }
 
 .emptyTitle {
-  font-size: var(--fs-ui);
-  font-weight: 500;
-  color: var(--color-text);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
 .emptyDesc {

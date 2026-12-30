@@ -114,7 +114,7 @@ describe("StorageCard", () => {
         "数据库 2.0 MB · 浏览器缓存 12.0 MB · 网页快照 3.0 MB · 日志 512.0 KB · 附件及其他 1.0 KB",
       ),
     ).toBeTruthy();
-    expect(screen.getByText("仅清理缓存与网页快照并压缩数据库，保留对话与网页登录态")).toBeTruthy();
+    expect(screen.getByText("清理缓存与快照，保留对话与登录态")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "一键瘦身" }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledTimes(1));

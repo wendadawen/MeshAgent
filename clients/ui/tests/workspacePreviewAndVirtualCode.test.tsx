@@ -324,7 +324,7 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
     });
 
     render(<RemoteWebView sessionId="s1" active />);
-    await waitFor(() => expect(screen.getByText("当前 Hub 不支持远程网页画面")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("不支持远程网页")).toBeTruthy());
     expect(callCount).toBe(1);
 
     // 从 unsupported 手动刷新只应发起 1 次新请求（不得双发）
@@ -341,7 +341,7 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
     // 图片解码失败时显示降级文案
     const img = screen.getByRole("img", { name: "标签一" });
     fireEvent.error(img);
-    expect(screen.getByText("网页画面解码失败")).toBeTruthy();
+    expect(screen.getByText("画面解码失败")).toBeTruthy();
 
     // 非法 base64 不渲染破图 <img>
     mode = "bad_b64";

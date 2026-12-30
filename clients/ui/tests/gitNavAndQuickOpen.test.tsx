@@ -254,7 +254,8 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
 
       const view = render(<GitTab session={s1} />);
       expect(view.container.querySelector('[data-split-git="true"]')).not.toBeNull();
-      expect(await screen.findByText("选择文件查看 Diff")).toBeTruthy();
+      expect(view.container.querySelector("[data-git-empty]")).not.toBeNull();
+      expect(screen.queryByText("选择文件查看 Diff")).toBeNull();
 
       // 点击左侧未提交文件后右侧实时打开左右对照 Diff，左侧列表仍保持可见
       fireEvent.click(await screen.findByTitle("src/a.ts"));
