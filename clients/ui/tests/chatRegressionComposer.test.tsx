@@ -192,7 +192,9 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     await waitFor(() => expect(screen.getByText("正在校验项目目录…")).toBeTruthy());
     act(() => gate.resolve({ type: "dirs", current: "/repo/alpha", parent: "/repo", entries: [] }));
     await waitFor(() =>
-      expect(screen.getByText("将在「alpha」中使用", { exact: false })).toBeTruthy(),
+      expect(screen.getByRole("button", { name: "alpha" }).getAttribute("aria-pressed")).toBe(
+        "true",
+      ),
     );
     ncView.unmount();
 

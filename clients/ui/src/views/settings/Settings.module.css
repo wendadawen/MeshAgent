@@ -2,11 +2,17 @@
 
 .group {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   margin: 22px 0 8px;
+}
+
+.groupBar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: var(--fs-sm);
-  font-weight: 500;
+  font-weight: 520;
   color: var(--color-text-3);
 }
 
@@ -23,11 +29,9 @@
 
 .card {
   overflow: hidden;
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-lg);
   background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  box-shadow: 0 0 0 1px var(--color-line);
 }
 
 .card + .card {
@@ -94,10 +98,10 @@
 }
 
 .hintNote {
-  margin-top: 6px;
+  margin-top: 4px;
   padding: 6px 10px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-sub);
   font-size: var(--fs-sm);
   font-weight: 400;
   line-height: 1.5;

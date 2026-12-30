@@ -62,12 +62,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
               key={p.kind}
               onClick={() => props.onOpen(p.kind)}
               icon={<VendorMark kind={p.kind} size="tile" />}
-              label={
-                <>
-                  {VENDOR_NAME[p.kind]}
-                  {p.protocol ? <Tag>{p.protocol}</Tag> : null}
-                </>
-              }
+              label={VENDOR_NAME[p.kind]}
               sub={
                 p.available
                   ? `${version(p.version)} · ${modelSummary}${pinnedSummary}${staleSummary}`

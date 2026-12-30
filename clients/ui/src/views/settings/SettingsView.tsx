@@ -40,7 +40,7 @@ const TITLES = Object.fromEntries(
 
 const LINK_IDENTITY_PAGES = new Set<Page>(["host", "links", "mcp"]);
 
-export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExpand: () => void }) {
+export function SettingsView(props: { narrow: boolean }) {
   const requested = useMesh((s) => s.settingsPage);
   const [page, setPage] = useState<Page | null>(
     (requested as Page | null) ?? (props.narrow ? null : "general"),
@@ -257,32 +257,38 @@ export function SettingsView(props: { narrow: boolean; collapsed: boolean; onExp
 
   return (
     <section className={navStyles.wrap}>
-      <header className={navStyles.top}>
-        {props.narrow ? (
+      {props.narrow ? (
+        <header className={navStyles.top}>
           <IconButton title="返回" onClick={back}>
             <Icon name="back" size={18} />
           </IconButton>
-        ) : props.collapsed ? (
-          <IconButton title="展开侧栏" onClick={props.onExpand}>
-            <Icon name="sidebar" />
-          </IconButton>
-        ) : null}
-        <span className={navStyles.topTitle}>
-          {narrowSub
-            ? current === "agents" && agent
-              ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
-              : TITLES[current]
-            : "设置"}
-        </span>
-      </header>
+          <span className={navStyles.topTitle}>
+            {narrowSub
+              ? current === "agents" && agent
+                ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
+                : TITLES[current]
+              : "设置"}
+          </span>
+        </header>
+      ) : null}
       <div className={narrowSub ? `${navStyles.body} ${navStyles.sub}` : navStyles.body}>
         <nav className={navStyles.nav} aria-label="设置导航">
-          <div className={navStyles.navHead}>Link</div>
-          <div className={navStyles.navGroup}>{LINK_PAGES.map(navButton)}</div>
-          <div className={navStyles.navHead}>Hub</div>
-          <div className={navStyles.navGroup}>{visibleHubPages.map(navButton)}</div>
-          <div className={navStyles.navSep} />
-          <div className={navStyles.navAboutGroup}>{navButton(["about", "关于", "info"])}</div>
+          {!props.narrow ? (
+            <div className={navStyles.navTop}>
+              <button type="button" className={navStyles.backBtn} onClick={back}>
+                <Icon name="back" size={15} />
+                <span>返回</span>
+              </button>
+            </div>
+          ) : null}
+          <div className={navStyles.navScroll}>
+            <div className={navStyles.navHead}>Link</div>
+            <div className={navStyles.navGroup}>{LINK_PAGES.map(navButton)}</div>
+            <div className={navStyles.navHead}>Hub</div>
+            <div className={navStyles.navGroup}>{visibleHubPages.map(navButton)}</div>
+            <div className={navStyles.navSep} />
+            <div className={navStyles.navAboutGroup}>{navButton(["about", "关于", "info"])}</div>
+          </div>
         </nav>
         <div className={navStyles.content}>
           {showContent ? (

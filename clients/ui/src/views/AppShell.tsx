@@ -229,6 +229,7 @@ export function AppShell() {
 
   const panelLayoutOpen = !narrow && mode === "chat" && panelOpen;
   const panelLayoutMax = panelLayoutOpen && panelMaximized;
+  const settingsDesktop = !narrow && mode === "settings";
   const effectiveView = !hasActiveSession && view === "panel" ? "list" : view;
   const panelActive = narrow ? effectiveView === "panel" : panelLayoutOpen;
   const modalOpen = dialog !== null || lightbox !== null || quickOpen || quickFileOpen;
@@ -242,7 +243,7 @@ export function AppShell() {
       popNativeBrowserOverlay();
     };
   }, [browserOverlayOpen]);
-  const sideActive = narrow ? effectiveView === "list" : !sideCollapsed;
+  const sideActive = narrow ? effectiveView === "list" : !sideCollapsed && !settingsDesktop;
   const sideShown = !modalOpen && sideActive;
   const mainShown = !modalOpen && !panelLayoutMax && (!narrow || effectiveView === "chat");
 
@@ -270,7 +271,7 @@ export function AppShell() {
   const dragSide = useDragSize({
     axis: "x",
     sign: 1,
-    disabled: narrow || sideCollapsed,
+    disabled: narrow || sideCollapsed || settingsDesktop,
     get: () => usePrefs.getState().sideWidth,
     apply: (w) => {
       sidePendingRef.current = clamp(Math.round(w), SIZE.side.min, SIZE.side.max);
@@ -422,6 +423,7 @@ export function AppShell() {
       data-fullscreen={fullScreen || undefined}
       data-narrow={narrow || undefined}
       data-view={narrow ? effectiveView : undefined}
+      data-settings={settingsDesktop || undefined}
       data-collapsed={sideCollapsed || undefined}
       data-panel={panelLayoutOpen || undefined}
       data-panel-max={panelLayoutMax || undefined}
@@ -462,7 +464,7 @@ export function AppShell() {
                 }
               >
                 <Suspense fallback={null}>
-                  <SettingsView narrow={narrow} collapsed={sideCollapsed} onExpand={handleExpand} />
+                  <SettingsView narrow={narrow} />
                 </Suspense>
               </ErrorBoundary>
             ) : (

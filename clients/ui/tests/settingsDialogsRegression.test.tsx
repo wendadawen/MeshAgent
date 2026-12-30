@@ -413,7 +413,7 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
       currentLink: testLink("l-h1", "Self"),
       settingsPage: "network",
     });
-    const view = render(<SettingsView narrow={false} collapsed={false} onExpand={vi.fn()} />);
+    const view = render(<SettingsView narrow={false} />);
     const nav = screen.getByRole("navigation", { name: "设置导航" });
     expect(nav.querySelector('[aria-current="page"]')?.textContent).toContain("网络");
 
@@ -431,7 +431,7 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     view.unmount();
 
     useMesh.setState({ settingsPage: null });
-    render(<SettingsView narrow collapsed={false} onExpand={vi.fn()} />);
+    render(<SettingsView narrow />);
     const aboutNav = screen.getByRole("button", { name: /关于/ });
     aboutNav.focus();
     fireEvent.click(aboutNav);

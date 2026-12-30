@@ -85,7 +85,14 @@ export function Delegation(props: DelegationProps) {
         </Row>
       </Card>
       <Group
-        title={props.ready ? `协作允许模型（已选 ${selectedCount}）` : "协作允许模型"}
+        title={
+          props.ready
+            ? selectedCount === 0
+              ? "协作允许模型 · 默认全部禁止"
+              : `协作允许模型 · 已授权 ${selectedCount} 个模型`
+            : "协作允许模型"
+        }
+        hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
         extra={
           props.ready && selectedCount > 0 ? (
             <Button size="xs" disabled={!editable} onClick={props.onClear}>
@@ -99,10 +106,6 @@ export function Delegation(props: DelegationProps) {
           <EmptyRow>等待同步 Hub 设置…</EmptyRow>
         ) : (
           <>
-            <Row
-              label={selectedCount === 0 ? "默认全部禁止" : `已授权 ${selectedCount} 个模型`}
-              hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
-            />
             {staleItems.map((item) => (
               <Row
                 key={`stale:${item.provider}:${item.modelId}`}

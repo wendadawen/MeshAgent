@@ -295,15 +295,13 @@ export function NewChat(props: {
     setDirCheckNonce((n) => n + 1);
   }, [clearRetryTimer]);
 
-  const subtitle = choice
-    ? effectiveNoDir
-      ? `自由对话 · ${VENDOR_NAME[choice.provider]}`
-      : dir
-        ? `将在「${baseName(dir)}」中使用 ${VENDOR_NAME[choice.provider]}`
-        : dirCheckError
-          ? `无法校验「${baseName(activeDir ?? "")}」，请重试或重新选择`
-          : `正在校验项目目录…`
-    : "请先在设置中配置可用 Agent";
+  const statusNote = !choice
+    ? "请先在设置中配置可用 Agent"
+    : validatingDir
+      ? "正在校验项目目录…"
+      : dirCheckError && awaitingInitialCheck
+        ? dirCheckError
+        : null;
 
   const composerNode = choice ? (
     <Composer
@@ -361,13 +359,9 @@ export function NewChat(props: {
         <div className={styles.stage}>
           <div className={styles.heroWrap}>
             <div className={styles.hero}>
-              {choice ? (
-                <div className={styles.emblemWrap} data-vendor={choice.provider}>
-                  <VendorMark kind={choice.provider} size="hero" />
-                </div>
-              ) : null}
+              {choice ? <VendorMark kind={choice.provider} size="tile" /> : null}
               <h1 className={styles.title}>新建会话</h1>
-              <p className={styles.subtitle}>{subtitle}</p>
+              {statusNote ? <p className={styles.subtitle}>{statusNote}</p> : null}
             </div>
 
             {availableProviders.length > 1 && choice ? (
@@ -422,7 +416,7 @@ export function NewChat(props: {
               </div>
             ) : null}
 
-            <div className={styles.dirCard}>
+            <div className={styles.dirStrip}>
               <button
                 type="button"
                 className={styles.dirRow}
@@ -437,31 +431,18 @@ export function NewChat(props: {
                   setPickerOpen((v) => !v);
                 }}
               >
-                <span
-                  className={
-                    !effectiveNoDir && dir
-                      ? `${styles.dirIcon} ${styles.dirIconOn}`
-                      : styles.dirIcon
-                  }
-                  aria-hidden="true"
-                >
-                  <Icon name="folder" size={16} />
-                </span>
-                <span className={styles.dirMeta}>
-                  <span className={styles.dirName}>{projectLabel}</span>
-                  <span className={styles.dirPath}>
-                    {validatingDir
-                      ? `正在校验 ${baseName(validatingDir)}…`
-                      : dirCheckError && awaitingInitialCheck
-                        ? dirCheckError
-                        : !effectiveNoDir && dir
-                          ? homePath(dir)
-                          : "不挂载工作区，自由发起对话"}
-                  </span>
-                </span>
+                <Icon
+                  name="folder"
+                  size={15}
+                  className={!effectiveNoDir && dir ? styles.dirIconOn : styles.dirIcon}
+                />
+                <span className={styles.dirName}>{projectLabel}</span>
+                {!effectiveNoDir && dir ? (
+                  <span className={styles.dirPath}>{homePath(dir)}</span>
+                ) : null}
                 <span className={styles.dirAction}>
                   <span>{dir ? "切换" : "浏览"}</span>
-                  <Icon name={pickerOpen ? "chevD" : "chevR"} size={13} />
+                  <Icon name={pickerOpen ? "chevD" : "chevR"} size={12} />
                 </span>
               </button>
 

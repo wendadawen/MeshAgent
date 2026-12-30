@@ -215,9 +215,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       ]);
       unmount();
 
-      const settingsView = render(
-        <SettingsView narrow={false} collapsed={false} onExpand={() => {}} />,
-      );
+      const settingsView = render(<SettingsView narrow={false} />);
       expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "扩展与 MCP" })).toBeTruthy();
@@ -260,9 +258,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(useMesh.getState().currentLink).toBeNull();
       useMesh.setState({ settingsPage: "links", links: [peer, self] });
 
-      const settings = render(
-        <SettingsView narrow={false} collapsed={false} onExpand={() => {}} />,
-      );
+      const settings = render(<SettingsView narrow={false} />);
       expect(screen.queryByRole("button", { name: "Hub 服务" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Link" })).toBeNull();
       expect(screen.queryByRole("button", { name: "扩展与 MCP" })).toBeNull();
@@ -470,7 +466,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
         supported: true,
         state: { status: "idle", current: "0.8.2" },
       });
-      const { unmount } = render(<SettingsView narrow collapsed={false} onExpand={() => {}} />);
+      const { unmount } = render(<SettingsView narrow />);
       expect(screen.getByText("跟随系统")).toBeTruthy();
       expect(screen.getByText(REMOTE_HUB.name)).toBeTruthy();
       expect(screen.getByText("v0.8.2")).toBeTruthy();
@@ -499,7 +495,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
     });
     try {
       useMesh.setState({ settingsPage: "links" });
-      render(<SettingsView narrow={false} collapsed={false} onExpand={() => {}} />);
+      render(<SettingsView narrow={false} />);
       expect(screen.getByRole("heading", { name: "Link" })).toBeTruthy();
 
       // 切 Hub 握手瞬间 currentLink 暂为 null，不得踢回通用页，左侧 Hub 导航项也不闪烁消失

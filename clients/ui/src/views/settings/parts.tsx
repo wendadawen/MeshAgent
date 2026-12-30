@@ -45,16 +45,31 @@ export function formatAppVersion(
   return undefined;
 }
 
-export function Group(props: { title: string; extra?: ReactNode }) {
+export function Group(props: { title: string; hint?: string; extra?: ReactNode }) {
+  const [hintOpen, setHintOpen] = useState(false);
   return (
     <div className={styles.group}>
-      {props.title}
-      {props.extra ? (
-        <>
-          <span className={styles.spacer} />
-          {props.extra}
-        </>
-      ) : null}
+      <div className={styles.groupBar}>
+        <span>{props.title}</span>
+        {props.hint ? (
+          <button
+            type="button"
+            className={hintOpen ? `${styles.hint} ${styles.hintOn}` : styles.hint}
+            aria-label="查看说明"
+            aria-expanded={hintOpen}
+            onClick={() => setHintOpen((v) => !v)}
+          >
+            <Icon name="info" size={13} />
+          </button>
+        ) : null}
+        {props.extra ? (
+          <>
+            <span className={styles.spacer} />
+            {props.extra}
+          </>
+        ) : null}
+      </div>
+      {props.hint && hintOpen ? <p className={styles.hintNote}>{props.hint}</p> : null}
     </div>
   );
 }

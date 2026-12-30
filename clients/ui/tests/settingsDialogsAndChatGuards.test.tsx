@@ -73,7 +73,7 @@ describe("设置页、MCP、本机重启与更新文案", () => {
       currentLink: testLink("l-h1", "Self"),
       settingsPage: "network",
     });
-    render(<SettingsView narrow={false} collapsed={false} onExpand={vi.fn()} />);
+    render(<SettingsView narrow={false} />);
     fireEvent.change(screen.getByPlaceholderText("wss://relay.example.com"), {
       target: { value: "wss://dirty.example" },
     });

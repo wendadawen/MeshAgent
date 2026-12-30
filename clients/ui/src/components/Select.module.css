@@ -11,21 +11,19 @@
   justify-content: space-between;
   gap: var(--space-2);
   min-width: 0;
-  height: 30px;
+  height: 28px;
   max-width: 200px;
-  padding: 0 9px 0 11px;
-  border-radius: var(--radius-md);
+  padding: 0 8px 0 10px;
+  border-radius: var(--radius-sm);
   background: var(--color-surface);
   background-clip: padding-box;
-  box-shadow:
-    0 0 0 1px var(--color-line-strong),
-    var(--shadow-control);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
   font-size: var(--fs-sm);
   color: var(--color-text);
   cursor: pointer;
   transition:
-    background-color 0.16s var(--ease-spring),
-    box-shadow 0.16s var(--ease-spring);
+    background-color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
 :global([data-kb-focus="1"]) .sel:focus-visible {
