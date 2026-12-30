@@ -213,6 +213,26 @@ pub struct GitCommitDetail {
     pub truncated: bool,
 }
 
+/// 当前分支相对基线分支（切出点 `merge-base` 至当前工作区）的总体净改动。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct GitBranchDiff {
+    pub current_branch: Option<String>,
+    /// 实际对比的基线分支名（手动指定或自动探测切出分支）。
+    pub base_ref: Option<String>,
+    /// 当前分支领先切出点的已提交笔数。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub commit_count: u32,
+    /// 按文件聚合的净改动清单（含已提交、暂存、未暂存与未跟踪新文件）。
+    pub files: Vec<GitFileChange>,
+    /// 有界 unified diff（按需返回单文件或全量净改动）。
+    pub diff: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub note: Option<String>,
+}
+
 /// 当前会话的进程树节点。CPU 占用以 0.1% 为单位；is_root 标识不可由子进程按钮终止的 Agent 主进程。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]

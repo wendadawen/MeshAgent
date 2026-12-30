@@ -351,6 +351,23 @@ pub enum Command {
         #[cfg_attr(test, ts(optional))]
         path: Option<String>,
     },
+    /// 查询当前分支相对切出/指定基线分支（`merge-base` 至当前工作区）的总体净改动。
+    WorkspaceGitBranchDiff {
+        session_id: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        path: Option<String>,
+        /// 为 `true` 且 `path` 为空时返回全量有界总 diff；为 `false` 且 `path` 为空时仅返回文件统计清单。
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "crate::serde_util::null_as_default"
+        )]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        include_diff: bool,
+    },
     /// 查询当前会话的真实操作系统进程树（Agent CLI 及其派生子进程）。
     SessionProcessTree { session_id: String },
     /// 优雅终止当前会话进程树中的指定派生子进程（禁止终止根进程）。

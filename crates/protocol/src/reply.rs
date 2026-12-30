@@ -14,9 +14,9 @@ use crate::model::{
     Session, SessionProcessInfo, SessionSearchHit, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo, GitCommitDetail,
-    GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile, RemoteBrowserSnapshot,
-    SessionProcessEntry,
+    BgTaskInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
+    RemoteBrowserSnapshot, SessionProcessEntry,
 };
 
 /// 对应指令的强类型返回载荷。
@@ -172,6 +172,7 @@ pub enum Reply {
         commit: Option<GitDiffCommitRef>,
     },
     WorkspaceGitCommit(GitCommitDetail),
+    WorkspaceGitBranchDiff(GitBranchDiff),
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },
@@ -313,6 +314,9 @@ impl fmt::Debug for Reply {
                 commit
             ),
             Self::WorkspaceGitCommit(v) => f.debug_tuple("WorkspaceGitCommit").field(v).finish(),
+            Self::WorkspaceGitBranchDiff(v) => {
+                f.debug_tuple("WorkspaceGitBranchDiff").field(v).finish()
+            }
             Self::SessionProcessTree { processes } => {
                 fmt_reply_struct!(f, "SessionProcessTree", processes)
             }

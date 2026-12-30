@@ -50,4 +50,8 @@ base_sha?: string,
 /**
  * 可选回合终点 `HEAD` 哈希。
  */
-head_sha?: string, } | { "type": "workspace_git_commit", session_id: string, sha: string, path?: string, } | { "type": "session_process_tree", session_id: string, } | { "type": "kill_session_process", session_id: string, pid: number, } | { "type": "bg_task_list", session_id: string, } | { "type": "bg_task_log", session_id: string, task_id: string, } | { "type": "bg_task_stop", session_id: string, task_id: string, } | { "type": "read_server_log", tail_lines: number | null, } | { "type": "get_hub_storage" } | { "type": "cleanup_hub_storage" } | { "type": "register_desktop_browser", port: number, token?: string, } | { "type": "web_remote_snapshot", session_id: string, tab_id?: string, max_width?: number, quality?: number, };
+head_sha?: string, } | { "type": "workspace_git_commit", session_id: string, sha: string, path?: string, } | { "type": "workspace_git_branch_diff", session_id: string, base_ref: string | null, path?: string, 
+/**
+ * 为 `true` 且 `path` 为空时返回全量有界总 diff；为 `false` 且 `path` 为空时仅返回文件统计清单。
+ */
+include_diff?: boolean, } | { "type": "session_process_tree", session_id: string, } | { "type": "kill_session_process", session_id: string, pid: number, } | { "type": "bg_task_list", session_id: string, } | { "type": "bg_task_log", session_id: string, task_id: string, } | { "type": "bg_task_stop", session_id: string, task_id: string, } | { "type": "read_server_log", tail_lines: number | null, } | { "type": "get_hub_storage" } | { "type": "cleanup_hub_storage" } | { "type": "register_desktop_browser", port: number, token?: string, } | { "type": "web_remote_snapshot", session_id: string, tab_id?: string, max_width?: number, quality?: number, };

@@ -42,8 +42,9 @@ pub use serde_util::MAX_SAFE_JS_INT;
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, FileChunk, FileContent, FileEntry, FileSearchMatch,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
-    GitFileChange, GitStatusFile, RemoteBrowserSnapshot, RemoteBrowserTab, SessionProcessEntry,
+    GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
+    GitDiffSource, GitFileChange, GitStatusFile, RemoteBrowserSnapshot, RemoteBrowserTab,
+    SessionProcessEntry,
 };
 
 #[cfg(test)]
@@ -55,15 +56,15 @@ mod ts_export {
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
         CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind, ContextSample,
         DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchInfo,
-        GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope, GitDiffSource,
-        GitFileChange, GitStatusFile, HubScope, HubSettings, HubStorageCleanupResult,
-        HubStorageStats, ImageAttachment, LinkInfo, ModelInfo, ModelPref, ModelPrefs,
-        ModelSelection, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota, QuestionItem,
-        QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, RemoteBrowserSnapshot,
-        RemoteBrowserTab, Reply, ServerInfo, Session, SessionProcessEntry, SessionProcessInfo,
-        SessionSearchHit, SessionStats, SessionStatus, StreamChannel, StreamFilter, TurnInference,
-        TurnKind, TurnUsage,
+        ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
+        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
+        GitDiffSource, GitFileChange, GitStatusFile, HubScope, HubSettings,
+        HubStorageCleanupResult, HubStorageStats, ImageAttachment, LinkInfo, ModelInfo, ModelPref,
+        ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
+        QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
+        RemoteBrowserSnapshot, RemoteBrowserTab, Reply, ServerInfo, Session, SessionProcessEntry,
+        SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus, StreamChannel,
+        StreamFilter, TurnInference, TurnKind, TurnUsage,
     };
 
     #[test]
@@ -145,6 +146,7 @@ mod ts_export {
             FileChunk,
             FileContent,
             FileSearchMatch,
+            GitBranchDiff,
             GitBranchInfo,
             GitCommitInfo,
             GitDiffScope,

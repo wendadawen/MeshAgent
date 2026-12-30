@@ -282,6 +282,19 @@ impl fmt::Debug for Command {
                 sha,
                 path,
             } => fmt_cmd_struct!(f, "WorkspaceGitCommit", session_id, sha, path),
+            Self::WorkspaceGitBranchDiff {
+                session_id,
+                base_ref,
+                path,
+                include_diff,
+            } => fmt_cmd_struct!(
+                f,
+                "WorkspaceGitBranchDiff",
+                session_id,
+                base_ref,
+                path,
+                include_diff
+            ),
             Self::SessionProcessTree { session_id } => {
                 fmt_cmd_struct!(f, "SessionProcessTree", session_id)
             }
