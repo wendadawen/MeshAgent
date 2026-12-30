@@ -125,8 +125,9 @@ it("GitTab 单行顶栏支持未提交跳文件面板，且不展示分支总改
 
   render(<GitTab session={s1} />);
 
-  // 未提交列表默认展开，一键跳到 FilesTab
-  expect(await screen.findByRole("button", { name: /改动\s*1/ })).toBeTruthy();
+  // 切到「改动」页查看未提交文件并一键跳到 FilesTab
+  const dirtyTab = await screen.findByRole("tab", { name: /改动\s*1/ });
+  fireEvent.click(dirtyTab);
   fireEvent.click(await screen.findByTitle("在文件面板打开"));
   expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
   expect(useMesh.getState().panels.s1?.tab).toBe("files");

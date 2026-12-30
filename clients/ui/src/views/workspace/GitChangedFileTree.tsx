@@ -1,14 +1,16 @@
-// Git 变更文件目录树渲染组件：未提交改动、分支总改动与提交详情共用，支持按目录折叠与纵向导轨缩进。
+// Git 变更文件目录树渲染组件：未提交改动、分支总改动与提交详情共用，支持按目录折叠、大列表默认收起与一键全部折叠/展开。
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, Tag } from "../../components/controls";
 import { openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { gitStatusLabel, resolveGitTargetPath, sanitizeBidiDisplay } from "./filesTreeHelpers";
-import { buildGitFileTree, type GitFileTreeNode } from "./gitFileTree";
+import { buildGitFileTree, collectGitTreeDirKeys, type GitFileTreeNode } from "./gitFileTree";
 import detailStyles from "./GitCommitDetail.module.css";
 import styles from "./GitChangedFileTree.module.css";
+
+export const AUTO_COLLAPSE_FILE_THRESHOLD = 24;
 
 export interface GitChangedFileItem {
   key: string;
@@ -22,22 +24,26 @@ export interface GitChangedFileItem {
   onSelect: () => void;
 }
 
-export function GitChangedFileTree(props: {
-  sessionId: string;
-  items: readonly GitChangedFileItem[];
-  repoPrefix?: string;
-}) {
-  const { sessionId, items, repoPrefix } = props;
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  const tree = useMemo(
-    () =>
-      buildGitFileTree(
-        items,
-        (item) => item.path,
-        (item) => item.key,
-      ),
-    [items],
+/** 管理目录树折叠态：文件数达到阈值时按 resetKey 首次就绪自动收起所有目录，同时保留用户后续手动展开/折叠操作。 */
+export function useGitTreeCollapse<T>(
+  tree: readonly GitFileTreeNode<T>[],
+  totalCount: number,
+  resetKey: string,
+  autoCollapseThreshold = AUTO_COLLAPSE_FILE_THRESHOLD,
+) {
+  const dirKeys = useMemo(() => collectGitTreeDirKeys(tree), [tree]);
+  const ready = dirKeys.length > 0;
+  const initTag = `${resetKey}:${ready ? "1" : "0"}`;
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() =>
+    ready && totalCount >= autoCollapseThreshold ? new Set(dirKeys) : new Set(),
   );
+  const appliedTagRef = useRef(initTag);
+
+  useEffect(() => {
+    if (appliedTagRef.current === initTag) return;
+    appliedTagRef.current = initTag;
+    setCollapsed(ready && totalCount >= autoCollapseThreshold ? new Set(dirKeys) : new Set());
+  }, [initTag, ready, totalCount, autoCollapseThreshold, dirKeys]);
 
   const toggleDir = useCallback((dirKey: string) => {
     setCollapsed((prev) => {
@@ -47,6 +53,54 @@ export function GitChangedFileTree(props: {
       return next;
     });
   }, []);
+
+  const hasDirs = dirKeys.length > 0;
+  const allCollapsed = hasDirs && dirKeys.every((k) => collapsed.has(k));
+
+  const toggleAll = useCallback(() => {
+    setCollapsed(allCollapsed ? new Set() : new Set(dirKeys));
+  }, [allCollapsed, dirKeys]);
+
+  return { collapsed, toggleDir, hasDirs, allCollapsed, toggleAll };
+}
+
+export function GitChangedFileTree(props: {
+  sessionId: string;
+  items: readonly GitChangedFileItem[];
+  tree?: readonly GitFileTreeNode<GitChangedFileItem>[];
+  collapsed?: ReadonlySet<string>;
+  onToggleDir?: (dirKey: string) => void;
+  repoPrefix?: string;
+}) {
+  const { sessionId, items, repoPrefix } = props;
+  const [localCollapsed, setLocalCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const builtTree = useMemo(
+    () =>
+      props.tree ??
+      buildGitFileTree(
+        items,
+        (item) => item.path,
+        (item) => item.key,
+      ),
+    [props.tree, items],
+  );
+  const collapsed = props.collapsed ?? localCollapsed;
+
+  const toggleDir = useCallback(
+    (dirKey: string) => {
+      if (props.onToggleDir) {
+        props.onToggleDir(dirKey);
+        return;
+      }
+      setLocalCollapsed((prev) => {
+        const next = new Set(prev);
+        if (next.has(dirKey)) next.delete(dirKey);
+        else next.add(dirKey);
+        return next;
+      });
+    },
+    [props.onToggleDir],
+  );
 
   const renderNodes = (nodes: readonly GitFileTreeNode<GitChangedFileItem>[]) =>
     nodes.map((node) => {
@@ -135,5 +189,5 @@ export function GitChangedFileTree(props: {
       );
     });
 
-  return <div className={detailStyles.fileList}>{renderNodes(tree)}</div>;
+  return <div className={detailStyles.fileList}>{renderNodes(builtTree)}</div>;
 }

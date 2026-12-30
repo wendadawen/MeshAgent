@@ -30,12 +30,10 @@ export function useGitBranchDiff(opts: {
 }) {
   const { sessionId, active, graphTick, currentBranch, branches, onClearOtherDiffs } = opts;
   const connected = useMesh((s) => s.connection.state === "connected");
-  const [open, setOpen] = useState(false);
   const [manualBase, setManualBase] = useState<string | null>(null);
   const [summary, setSummary] = useState<GitBranchDiff | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [summaryErr, setSummaryErr] = useState<string | null>(null);
-  const [filter, setFilter] = useState("");
   const [activeDiff, setActiveDiff] = useState<BranchDiffView | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [diffErr, setDiffErr] = useState<string | null>(null);
@@ -98,7 +96,6 @@ export function useGitBranchDiff(opts: {
       setManualBase(null);
       setActiveDiff(null);
       setDiffErr(null);
-      setFilter("");
     }
   }, [currentBranch]);
 
@@ -111,18 +108,11 @@ export function useGitBranchDiff(opts: {
       setManualBase(clean);
       setActiveDiff(null);
       setDiffErr(null);
-      setFilter("");
-      setOpen(true);
     },
     [effectiveBase, guard],
   );
 
-  const visibleFiles = useMemo<readonly GitFileChange[]>(() => {
-    const files = summary?.files ?? [];
-    const q = filter.trim().toLowerCase();
-    if (!q) return files;
-    return files.filter((f) => f.path.toLowerCase().includes(q));
-  }, [summary?.files, filter]);
+  const files = useMemo<readonly GitFileChange[]>(() => summary?.files ?? [], [summary?.files]);
 
   const totals = useMemo(() => {
     let additions = 0;
@@ -206,26 +196,20 @@ export function useGitBranchDiff(opts: {
     }, BACK_PRIORITY.view);
   }, [active, activeDiff, closeDiff]);
 
-  const toggleOpen = useCallback(() => setOpen((v) => !v), []);
-
   const visible = Boolean(
     hasOtherBranch && (summary?.base_ref || manualBase || loadingSummary || summaryErr),
   );
 
   return {
     visible,
-    open,
-    toggleOpen,
     baseRef: effectiveBase,
     baseGroups,
     selectBase,
     summary,
-    visibleFiles,
+    files,
     totals,
     loadingSummary,
     summaryErr,
-    filter,
-    setFilter,
     activeDiff,
     loadingDiff,
     diffErr,

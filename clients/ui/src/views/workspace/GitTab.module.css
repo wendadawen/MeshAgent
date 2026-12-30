@@ -96,31 +96,53 @@
   gap: 2px;
 }
 
-.branchDiffBtn {
-  display: inline-flex;
+.subTabs {
+  display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 7px;
+  gap: 2px;
+  padding: 0 8px 6px;
+}
+
+.subTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
   border-radius: var(--radius-sm);
   background: transparent;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   color: var(--color-text-3);
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
   transition:
     background-color 0.14s var(--ease),
     color 0.14s var(--ease);
 }
 
-.branchDiffBtnOn {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
+.subTabOn {
+  background: var(--color-surface-sub);
+  color: var(--color-text);
 }
 
-.branchDiffCount {
+.subTabDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-warn);
+}
+
+.subTabCount {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+}
+
+.subTabOn .subTabCount {
+  color: var(--color-text-3);
 }
 
 .searchRow {
@@ -351,14 +373,14 @@
     background: var(--color-hover);
   }
 
-  .branchDiffBtn:hover {
+  .subTab:hover {
     background: var(--color-hover);
-    color: var(--color-text);
+    color: var(--color-text-2);
   }
 
-  .branchDiffBtnOn:hover {
-    background: var(--color-accent-soft);
-    color: var(--color-accent);
+  .subTabOn:hover {
+    background: var(--color-surface-sub);
+    color: var(--color-text);
   }
 }
 
@@ -372,10 +394,10 @@
     min-block-size: 36px;
   }
 
-  .branchDiffBtn {
+  .subTab {
     height: 32px;
-    padding: 0 8px;
-    font-size: var(--fs-sm);
+    padding: 0 10px;
+    font-size: var(--fs-ui);
   }
 
   .branchSelect button[aria-haspopup="listbox"] {

@@ -82,8 +82,6 @@ describe("Git 仓库子目录（repoPrefix 非空）全链路路径一致性", (
         detail={detail}
         repoPrefix="packages/web"
         now={1_700_000_060_000}
-        filter=""
-        onFilterChange={() => undefined}
         onSelectFile={() => undefined}
       />,
     );

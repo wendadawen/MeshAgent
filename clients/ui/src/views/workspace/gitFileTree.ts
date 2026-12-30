@@ -107,3 +107,18 @@ export function buildGitFileTree<T>(
   const rootFiles = [...root.files].sort((a, b) => cmpName(a.name, b.name));
   return [...folders, ...rootFiles];
 }
+
+/** 递归收集目录树中所有文件夹节点 key，供一键折叠/展开或大列表默认收起使用。 */
+export function collectGitTreeDirKeys<T>(nodes: readonly GitFileTreeNode<T>[]): string[] {
+  const out: string[] = [];
+  const walk = (list: readonly GitFileTreeNode<T>[]) => {
+    for (const node of list) {
+      if (node.kind === "dir") {
+        out.push(node.key);
+        walk(node.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}

@@ -6,8 +6,12 @@ import { IconButton } from "../../components/controls";
 import { relAgo } from "../../lib/format";
 import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../../state/types";
 import { copyText } from "../../state/ui";
-import { FilterInput } from "../../components/FilterInput";
-import { GitChangedFileTree, type GitChangedFileItem } from "./GitChangedFileTree";
+import {
+  GitChangedFileTree,
+  useGitTreeCollapse,
+  type GitChangedFileItem,
+} from "./GitChangedFileTree";
+import { buildGitFileTree } from "./gitFileTree";
 import type { GraphRow } from "./gitGraph";
 import styles from "./GitCommitDetail.module.css";
 
@@ -110,32 +114,18 @@ export const CommitContinuationRail = memo(function CommitContinuationRail({
   );
 });
 
-/** 未提交改动文件列表卡片（自带折叠头与按目录分层展示，零冗余重复栏位）。 */
+/** 未提交改动文件列表视图：独享「改动」切页，按目录树分层展示并支持大列表自动收起与一键折叠/展开。 */
 export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
   sessionId: string;
-  open: boolean;
-  onToggleOpen: () => void;
   files: readonly GitStatusFile[];
   totalCount: number;
   repoPrefix?: string;
   selectedPath?: string | null;
   selectedStaged?: boolean;
-  filter: string;
-  onFilterChange: (value: string) => void;
   onOpenDiff: (file: GitStatusFile | null) => void;
 }) {
-  const {
-    sessionId,
-    open,
-    onToggleOpen,
-    files,
-    totalCount,
-    repoPrefix,
-    selectedPath,
-    selectedStaged,
-    filter,
-    onOpenDiff,
-  } = props;
+  const { sessionId, files, totalCount, repoPrefix, selectedPath, selectedStaged, onOpenDiff } =
+    props;
 
   const treeItems = useMemo<GitChangedFileItem[]>(
     () =>
@@ -153,43 +143,57 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
       })),
     [files, selectedPath, selectedStaged, onOpenDiff],
   );
+  const tree = useMemo(
+    () =>
+      buildGitFileTree(
+        treeItems,
+        (item) => item.path,
+        (item) => item.key,
+      ),
+    [treeItems],
+  );
+  const { collapsed, toggleDir, hasDirs, allCollapsed, toggleAll } = useGitTreeCollapse(
+    tree,
+    totalCount,
+    sessionId,
+  );
 
   return (
-    <div className={open ? styles.dirtyBox : `${styles.dirtyBox} ${styles.dirtyBoxClosed}`}>
+    <div className={styles.dirtyBox} data-dirty-files-box="">
       <div className={styles.dirtyHead}>
-        <button
-          type="button"
-          className={styles.dirtyToggle}
-          aria-expanded={open}
-          onClick={onToggleOpen}
-        >
-          <Icon name={open ? "chevD" : "chevR"} size={12} className={styles.dirtyChev} />
-          <span className={styles.dirtyDot} aria-hidden="true" />
-          <span>改动</span>
+        <div className={styles.dirtyTitle}>
+          <span>未提交改动</span>
           <span className={styles.dirtyCount}>{totalCount}</span>
-        </button>
-        <IconButton
-          size="sm"
-          title="全部 Diff"
-          aria-label="全部 Diff"
-          onClick={() => onOpenDiff(null)}
-        >
-          <Icon name="diff" size={14} />
-        </IconButton>
+        </div>
+        <div className={styles.dirtyActions}>
+          {hasDirs ? (
+            <IconButton
+              size="sm"
+              title={allCollapsed ? "展开全部目录" : "折叠全部目录"}
+              aria-label={allCollapsed ? "展开全部目录" : "折叠全部目录"}
+              onClick={toggleAll}
+            >
+              <Icon name="collapseAll" size={14} />
+            </IconButton>
+          ) : null}
+          <IconButton
+            size="sm"
+            title="全部 Diff"
+            aria-label="全部 Diff"
+            onClick={() => onOpenDiff(null)}
+          >
+            <Icon name="diff" size={14} />
+          </IconButton>
+        </div>
       </div>
-      {open && totalCount >= 6 ? (
-        <FilterInput
-          variant="compact"
-          className={styles.inlineFilter}
-          value={filter}
-          placeholder="筛选文件"
-          clearLabel="清空筛选"
-          onChange={props.onFilterChange}
-        />
-      ) : null}
-      {open ? (
-        <GitChangedFileTree sessionId={sessionId} items={treeItems} repoPrefix={repoPrefix} />
-      ) : null}
+      <GitChangedFileTree
+        sessionId={sessionId}
+        items={treeItems}
+        tree={tree}
+        collapsed={collapsed}
+        onToggleDir={toggleDir}
+        repoPrefix={repoPrefix}
+      />
     </div>
   );
 });
@@ -201,11 +205,9 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   repoPrefix?: string;
   now: number;
   selectedFile?: string | null;
-  filter: string;
   standalone?: boolean;
   compact?: boolean;
   rowSubject?: string;
-  onFilterChange: (value: string) => void;
   onSelectFile: (path: string) => void;
   onClose?: () => void;
 }) {
@@ -215,7 +217,6 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
     repoPrefix,
     now,
     selectedFile,
-    filter,
     standalone,
     compact = false,
     rowSubject,
@@ -229,11 +230,6 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
     if (full.startsWith(head)) return full.slice(head.length).trim();
     return full;
   }, [detail.message, rowSubject, standalone]);
-  const keyword = filter.trim().toLowerCase();
-  const visibleFiles = useMemo(() => {
-    if (!keyword) return detail.files;
-    return detail.files.filter((f) => f.path.toLowerCase().includes(keyword));
-  }, [detail.files, keyword]);
 
   const totals = useMemo(() => {
     let additions = 0;
@@ -248,7 +244,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   const { onSelectFile } = props;
   const commitTreeItems = useMemo<GitChangedFileItem[]>(
     () =>
-      visibleFiles.map((f) => ({
+      detail.files.map((f) => ({
         key: f.path,
         path: f.path,
         status: f.status,
@@ -257,7 +253,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
         selected: selectedFile === f.path,
         onSelect: () => onSelectFile(f.path),
       })),
-    [visibleFiles, selectedFile, onSelectFile],
+    [detail.files, selectedFile, onSelectFile],
   );
 
   return (
@@ -314,21 +310,8 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
         </div>
       ) : null}
 
-      {detail.files.length >= 6 ? (
-        <FilterInput
-          variant="compact"
-          className={styles.inlineFilter}
-          value={filter}
-          placeholder="筛选变更文件…"
-          clearLabel="清空文件筛选"
-          onChange={props.onFilterChange}
-        />
-      ) : null}
-
       {detail.files.length === 0 ? (
         <div className={styles.emptyFiles}>本次提交无文件变更</div>
-      ) : visibleFiles.length === 0 ? (
-        <div className={styles.emptyFiles}>无匹配的变更文件</div>
       ) : (
         <GitChangedFileTree sessionId={sessionId} items={commitTreeItems} repoPrefix={repoPrefix} />
       )}

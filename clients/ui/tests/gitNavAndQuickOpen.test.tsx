@@ -46,8 +46,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("GitTab 未提交改动默认展开与连续翻阅", () => {
-  it("首次加载到未提交文件默认展开，手动收起后刷新不回弹，切分支或换会话后重置", async () => {
+describe("GitTab 三切页与连续翻阅", () => {
+  it("默认在「提交」切页，切入「改动」页刷新保持不回弹，切会话后重置回「提交」页", async () => {
     const s1 = testSession({ id: "s1", cwd: "/repo" });
     const s2 = testSession({ id: "s2", cwd: "/repo-2" });
     const dirtyFiles: GitStatusFile[] = [{ path: "src/auto.ts", status: "M", staged: false }];
@@ -72,29 +72,29 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     });
 
     const { rerender } = render(<GitTab session={s1} />);
-    // 首次加载默认查询项目当前检出分支（HEAD）并自动展开未提交文件
-    expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
+    // 首次加载默认在「提交」页（不把未提交列表硬塞在提交上方），切页条展示「改动 1」
+    const dirtyTab = await screen.findByRole("tab", { name: /改动\s*1/ });
+    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
     expect(graphSpy).toHaveBeenCalledWith("s1", 80, "HEAD", null);
 
-    // 用户手动点击未提交折叠头收起
-    fireEvent.click(screen.getByRole("button", { name: /改动\s*1/ }));
-    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
-
-    // 刷新后仍保持收起，尊重用户操作不自动弹回
+    // 切到「改动」页查看未提交文件，刷新后停留在「改动」页
+    fireEvent.click(dirtyTab);
+    expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
     fireEvent.click(screen.getByTitle("刷新"));
     await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
-    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
+    expect(screen.getByTitle("src/auto.ts")).toBeTruthy();
 
-    // 默认显示干净的当前分支名「main」（不带误导星号），下拉里标注「当前」并保留「全部分支」；切分支时重置折叠状态并默认展开未提交改动
+    // 默认显示干净的当前分支名「main」（不带误导星号），下拉里标注「当前」并保留「全部分支」
     fireEvent.click(screen.getByTitle("main"));
     expect(await screen.findByRole("option", { name: "全部分支" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("option", { name: /feat\/x/ }));
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
 
-    // 再次手动收起后换会话，同样重置并默认展开新会话的未提交改动
-    fireEvent.click(screen.getByRole("button", { name: /改动\s*1/ }));
-    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
+    // 换会话后切页重置回「提交」页，点「改动」可见新会话改动文件
     rerender(<GitTab session={s2} />);
+    const nextDirtyTab = await screen.findByRole("tab", { name: /改动\s*1/ });
+    expect(screen.queryByTitle("src/other.ts")).toBeNull();
+    fireEvent.click(nextDirtyTab);
     expect(await screen.findByTitle("src/other.ts")).toBeTruthy();
   });
 
@@ -120,6 +120,7 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     }));
 
     render(<GitTab session={s1} />);
+    fireEvent.click(await screen.findByRole("tab", { name: /改动\s*3/ }));
     fireEvent.click(await screen.findByTitle("src/one.ts"));
     await screen.findByText(diffLine("+line from src/one.ts (unstaged)"));
 
@@ -257,7 +258,8 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
       expect(view.container.querySelector("[data-git-empty]")).not.toBeNull();
       expect(screen.queryByText("选择文件查看 Diff")).toBeNull();
 
-      // 点击左侧未提交文件后右侧实时打开左右对照 Diff，左侧列表仍保持可见
+      // 切到「改动」页点击未提交文件后右侧实时打开左右对照 Diff，左侧列表仍保持可见
+      fireEvent.click(await screen.findByRole("tab", { name: /改动\s*2/ }));
       fireEvent.click(await screen.findByTitle("src/a.ts"));
       await waitFor(() =>
         expect(view.container.querySelectorAll('[class*="splitScrollPane"]')).toHaveLength(2),

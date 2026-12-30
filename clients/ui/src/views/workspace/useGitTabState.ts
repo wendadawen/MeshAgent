@@ -62,8 +62,6 @@ export function useGitTabState(session: Session, active: boolean) {
   const [selectedBranch, setSelectedBranch] = useState(CURRENT_BRANCH_VALUE);
   const [searchText, setSearchText] = useState("");
   const [limit, setLimit] = useState(80);
-  const [dirtyCollapsed, setDirtyCollapsed] = useState(false);
-  const [dirtyFilter, setDirtyFilter] = useState("");
   const [dirtyDiff, setDirtyDiff] = useState<{
     title: string;
     path: string | null;
@@ -77,7 +75,6 @@ export function useGitTabState(session: Session, active: boolean) {
     () => new Map(),
   );
   const [loadingCommitSha, setLoadingCommitSha] = useState<string | null>(null);
-  const [detailFileFilter, setDetailFileFilter] = useState("");
   const [activeFileDiff, setActiveFileDiff] = useState<{ sha: string; path: string } | null>(null);
   const [fileDiffCache, setFileDiffCache] = useState<
     ReadonlyMap<string, { diff: string | null; truncated: boolean }>
@@ -281,11 +278,9 @@ export function useGitTabState(session: Session, active: boolean) {
         guard.invalidate("commit");
         setLoadingCommitSha(null);
         setExpandedSha(null);
-        setDetailFileFilter("");
         return;
       }
       setExpandedSha(sha);
-      setDetailFileFilter("");
       pendingFocusRef.current = focusFile ? { sha, file: focusFile } : null;
 
       const cached = commitDetailsRef.current.get(sha);
@@ -441,34 +436,16 @@ export function useGitTabState(session: Session, active: boolean) {
     }, BACK_PRIORITY.view);
   }, [active, dirtyDiff, activeFileDiff, closeDirtyDiff, closeActiveFileDiff]);
 
-  const dirtyCount = graph?.dirty_files.length ?? 0;
-  // 有未提交改动时首帧即展开（零二次渲染闪烁）；用户手动收起后在当前会话/分支内保持收起。
-  const dirtyOpen = dirtyCount > 0 && !dirtyCollapsed;
   useEffect(() => {
     if (prevSessionIdRef.current !== session.id) {
       prevSessionIdRef.current = session.id;
-      setDirtyCollapsed(false);
-      setDirtyFilter("");
       setSelectedBranch(CURRENT_BRANCH_VALUE);
       setLimit(80);
       setGraph(null);
     }
   }, [session.id]);
 
-  useEffect(() => {
-    if (dirtyCount < 6 && dirtyFilter) setDirtyFilter("");
-  }, [dirtyCount, dirtyFilter]);
-
-  const toggleDirtyOpen = useCallback(() => {
-    setDirtyCollapsed((v) => !v);
-  }, []);
-
-  const dirtyKeyword = dirtyCount >= 6 ? dirtyFilter.trim().toLowerCase() : "";
-  const visibleDirtyFiles = useMemo(() => {
-    const files = graph?.dirty_files ?? [];
-    if (!dirtyKeyword) return files;
-    return files.filter((f) => f.path.toLowerCase().includes(dirtyKeyword));
-  }, [graph?.dirty_files, dirtyKeyword]);
+  const dirtyFiles = useMemo(() => graph?.dirty_files ?? [], [graph?.dirty_files]);
 
   const currentBranchName = useMemo(
     () =>
@@ -503,12 +480,10 @@ export function useGitTabState(session: Session, active: boolean) {
       setFileDiffErr(null);
       setExpandedSha(null);
       setActiveFileDiff(null);
-      setDetailFileFilter("");
       commitDetailsRef.current = new Map();
       fileDiffCacheRef.current = new Map();
       setCommitDetails(new Map());
       setFileDiffCache(new Map());
-      setDirtyCollapsed(false);
       setGraph((prev) => (prev ? { ...prev, commits: [], dirty_files: [] } : null));
       setSelectedBranch(nextBranch);
       setLimit(80);
@@ -530,7 +505,6 @@ export function useGitTabState(session: Session, active: boolean) {
     setFileDiffErr(null);
     setExpandedSha(null);
     setActiveFileDiff(null);
-    setDetailFileFilter("");
     commitDetailsRef.current = new Map();
     fileDiffCacheRef.current = new Map();
     setCommitDetails(new Map());
@@ -557,24 +531,18 @@ export function useGitTabState(session: Session, active: boolean) {
     limit,
     setLimit,
     loadMore,
-    dirtyOpen,
-    toggleDirtyOpen,
-    dirtyFilter,
-    setDirtyFilter,
     dirtyDiff,
     loadingDirty,
     expandedSha,
     setExpandedSha,
     commitDetails,
     loadingCommitSha,
-    detailFileFilter,
-    setDetailFileFilter,
     activeFileDiff,
     fileDiffCache,
     loadingFileDiff,
     fileDiffErr,
     branchGroups,
-    visibleDirtyFiles,
+    dirtyFiles,
     rows,
     openCommit,
     openDirtyDiff,

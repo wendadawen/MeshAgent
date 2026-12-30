@@ -1,4 +1,4 @@
-// Git 分支总改动折叠区：自动识别切出基线、切换基线分支、展开文件统计清单、单文件步进与全量 Diff 交互测试。
+// Git 三切页「提交 · 改动 · 分支」：独享分支总改动切页、无内联筛选框、大列表自动折叠与一键折叠/展开、单文件步进与全量 Diff 交互测试。
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +7,7 @@ import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 
-describe("GitTab 分支总改动对比区", () => {
+describe("GitTab 分支总改动独立切页", () => {
   beforeEach(() => {
     resetMeshState({
       hubId: "hub-1",
@@ -20,7 +20,7 @@ describe("GitTab 分支总改动对比区", () => {
     vi.restoreAllMocks();
   });
 
-  it("自动展示折叠对比区、支持展开看单文件净 Diff 与切换基线及查看全部 Diff", async () => {
+  it("顶栏不展示突兀蓝块，点击「分支」切页独享目录树并支持单文件步进、切换基线与全部 Diff", async () => {
     const session = testSession({ id: "s-branch", cwd: "/repo" });
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
       branch: "feat/login",
@@ -75,16 +75,16 @@ describe("GitTab 分支总改动对比区", () => {
 
     const { container } = render(<GitTab session={session} />);
 
-    // 默认不占额外行，仅在顶栏紧凑展示改动文件数；点击顶栏分支改动按钮再展开清单
-    const toggleBtn = await screen.findByRole("button", { name: "分支改动" });
-    await waitFor(() => expect(toggleBtn.textContent).toContain("2"));
+    // 默认在「提交」切页，顶栏无蓝色「分支改动」按钮，切页条展示「分支 2」
+    const branchTab = await screen.findByRole("tab", { name: /分支\s*2/ });
+    expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
     expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
-    expect(screen.queryByTitle("src/auth.ts")).toBeNull();
 
-    // 点击展开看到合并后的按文件清单（含未跟踪新文件），点击单文件加载单文件净 Diff 并支持上一/下一文件步进
-    fireEvent.click(toggleBtn);
+    // 切到「分支」页：独享目录树，无内联筛选框，支持单文件净 Diff 与上一/下一文件步进
+    fireEvent.click(branchTab);
     const box = container.querySelector("[data-branch-diff-box]") as HTMLElement;
     expect(box).not.toBeNull();
+    expect(within(box).queryByPlaceholderText("筛选文件")).toBeNull();
     expect(within(box).getByText("+17")).toBeTruthy();
     expect(within(box).getAllByText("-3").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(await screen.findByTitle("src/auth.ts"));
@@ -108,7 +108,48 @@ describe("GitTab 分支总改动对比区", () => {
     await waitFor(() => expect(container.textContent).toContain("+full diff vs release/v2"));
   });
 
-  it("仅有一个分支的本地单分支仓库不展示分支改动按钮", async () => {
+  it("大改动清单（≥24 文件）默认收起目录并支持一键展开/折叠全部目录", async () => {
+    const session = testSession({ id: "s-large", cwd: "/repo" });
+    const manyFiles = Array.from({ length: 26 }, (_, i) => ({
+      path: i < 13 ? `alpha/file-${i}.ts` : `beta/file-${i}.ts`,
+      status: "M",
+      additions: 2,
+      deletions: 1,
+    }));
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: "feat/big",
+      dirty_files: [],
+      branches: [
+        { name: "feat/big", current: true, remote: false, ahead: 1, behind: 0 },
+        { name: "main", current: false, remote: false, ahead: 0, behind: 0 },
+      ],
+      commits: [],
+    });
+    vi.spyOn(workspace, "loadGitBranchDiff").mockResolvedValue({
+      current_branch: "feat/big",
+      base_ref: "main",
+      commit_count: 1,
+      files: manyFiles,
+      diff: "",
+      truncated: false,
+    });
+
+    render(<GitTab session={session} />);
+    fireEvent.click(await screen.findByRole("tab", { name: /分支\s*26/ }));
+    expect(screen.getByTitle("alpha")).toBeTruthy();
+    expect(screen.getByTitle("beta")).toBeTruthy();
+    // 超过阈值默认收起目录，不渲染内联文件筛选框
+    expect(screen.queryByTitle("alpha/file-0.ts")).toBeNull();
+    expect(screen.queryByPlaceholderText("筛选文件")).toBeNull();
+
+    // 一键全部展开与再次全部折叠
+    fireEvent.click(screen.getByRole("button", { name: "展开全部目录" }));
+    expect(screen.getByTitle("alpha/file-0.ts")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "折叠全部目录" }));
+    expect(screen.queryByTitle("alpha/file-0.ts")).toBeNull();
+  });
+
+  it("仅有一个分支且无未提交改动时不渲染切页条与分支页", async () => {
     const session = testSession({ id: "s-single", cwd: "/repo" });
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
       branch: "main",
@@ -120,7 +161,7 @@ describe("GitTab 分支总改动对比区", () => {
 
     const { container } = render(<GitTab session={session} />);
     await screen.findByText("暂无提交记录");
-    expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "Git 视图切换" })).toBeNull();
     expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
     expect(branchSpy).not.toHaveBeenCalled();
   });

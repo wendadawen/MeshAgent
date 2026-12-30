@@ -61,11 +61,7 @@
 
 .dirtyBox {
   flex: none;
-  padding: 4px 8px 8px;
-}
-
-.dirtyBoxClosed {
-  padding-bottom: 5px;
+  padding: 2px 8px 8px;
 }
 
 .dirtyHead {
@@ -74,47 +70,31 @@
   justify-content: space-between;
   gap: 4px;
   min-height: 26px;
-}
-
-.dirtyBox:not(.dirtyBoxClosed) .dirtyHead {
   margin-bottom: 4px;
 }
 
-.dirtyToggle {
+.dirtyTitle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 4px;
-  border-radius: var(--radius-xs);
+  gap: 6px;
+  padding-left: 4px;
   font-size: var(--fs-sm);
   font-weight: 500;
-  color: var(--color-text-2);
-  transition: background-color 0.14s var(--ease);
+  color: var(--color-text-3);
 }
 
-.dirtyChev {
+.dirtyActions {
+  display: inline-flex;
   flex: none;
-  color: var(--color-text-4);
-}
-
-.dirtyDot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--color-warn);
+  align-items: center;
+  gap: 2px;
 }
 
 .dirtyCount {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-3);
-}
-
-.inlineFilter {
-  margin-bottom: 6px;
+  color: var(--color-text-4);
 }
 
 .expandedPanel {
@@ -399,8 +379,7 @@
     background: var(--color-hover);
   }
 
-  .stepBtn:not(:disabled):hover,
-  .dirtyToggle:hover {
+  .stepBtn:not(:disabled):hover {
     background: var(--color-hover);
     color: var(--color-text);
   }

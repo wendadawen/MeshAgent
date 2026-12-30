@@ -64,7 +64,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     const { container, findByRole, findByTitle, getByRole, getByTitle, queryByRole } = render(
       <GitTab session={session} />,
     );
-    await findByRole("button", { name: /改动\s*1/ });
+    fireEvent.click(await findByRole("tab", { name: /改动\s*1/ }));
     fireEvent.click(await findByTitle("crates/server/src/lib.rs"));
     await waitFor(() => expect(container.textContent).toContain('+println!("updated");'));
     expect(queryByRole("button", { name: "引用" })).toBeNull();

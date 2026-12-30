@@ -1,4 +1,4 @@
-/* Git 分支总改动面板：由顶栏图标按需展开，行内基准分支选择器与文件统计排版。 */
+/* Git 分支总改动面板：独享「分支」切页，行内基准分支选择器与文件统计排版。 */
 
 .headLeft {
   display: flex;
@@ -52,10 +52,6 @@
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.count {
-  color: var(--color-text-3);
 }
 
 .errRow {

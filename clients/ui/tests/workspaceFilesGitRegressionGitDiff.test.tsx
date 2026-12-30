@@ -77,16 +77,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
 
     const dirty: GitStatusFile[] = [{ path: bidiName, status: "M", staged: false }];
     const { unmount } = render(
-      <GitDirtyFilesBox
-        sessionId="s1"
-        open
-        onToggleOpen={() => {}}
-        files={dirty}
-        totalCount={1}
-        filter=""
-        onFilterChange={() => {}}
-        onOpenDiff={() => {}}
-      />,
+      <GitDirtyFilesBox sessionId="s1" files={dirty} totalCount={1} onOpenDiff={() => {}} />,
     );
     expect(screen.getByText("invoice[U+202E]gpj.exe").tagName.toLowerCase()).toBe("bdi");
     expect(screen.getByTitle("dir/invoice[U+202E]gpj.exe")).toBeTruthy();
@@ -100,8 +91,6 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
         sessionId="s1"
         detail={detail}
         now={1_700_000_100}
-        filter=""
-        onFilterChange={() => {}}
         onSelectFile={() => {}}
       />,
     );
@@ -123,8 +112,6 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
         sessionId="s1"
         detail={detail}
         now={1_700_000_100}
-        filter=""
-        onFilterChange={() => {}}
         onSelectFile={() => {}}
       />,
     );
@@ -162,9 +149,10 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     });
 
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
-    await screen.findByRole("button", { name: /改动\s*1/ });
+    fireEvent.click(await screen.findByRole("tab", { name: /改动\s*1/ }));
     fireEvent.click(await screen.findByTitle("dirty.ts"));
 
+    fireEvent.click(screen.getByRole("tab", { name: "提交" }));
     fireEvent.click(screen.getByRole("button", { name: /feat: first/ }));
     fireEvent.click(await screen.findByTitle("src/a.ts"));
     await waitFor(() => expect(container.textContent).toContain("+commit line"));

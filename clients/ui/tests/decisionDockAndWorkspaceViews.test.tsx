@@ -251,11 +251,10 @@ describe("P0: Workspace GitTab 切 cwd 彻底卸载重挂清零", () => {
     });
 
     const { rerender } = render(<Workspace narrow={false} />);
-    await screen.findByRole("button", { name: /改动\s*1/ });
-    // 未提交改动默认展开，手动收起后切 cwd 应彻底卸载重挂并恢复默认展开新仓库的未提交文件。
+    const dirtyTab = await screen.findByRole("tab", { name: /改动\s*1/ });
+    // 切到「改动」页展开 a.ts 后再切 cwd，应彻底卸载重挂重置回「提交」页并清空旧文件。
+    fireEvent.click(dirtyTab);
     expect(screen.getByText("a.ts")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /改动\s*1/ }));
-    expect(screen.queryByText("a.ts")).toBeNull();
 
     graphSpy.mockResolvedValueOnce(mkGraph("wt/new", "/repo-b", "b.ts"));
     act(() => {
@@ -264,6 +263,7 @@ describe("P0: Workspace GitTab 切 cwd 彻底卸载重挂清零", () => {
     rerender(<Workspace narrow={false} />);
     await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
     expect(screen.queryByText("a.ts")).toBeNull();
+    fireEvent.click(await screen.findByRole("tab", { name: /改动\s*1/ }));
     expect(await screen.findByText("b.ts")).toBeTruthy();
   });
 });

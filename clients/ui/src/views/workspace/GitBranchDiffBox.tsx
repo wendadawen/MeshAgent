@@ -1,12 +1,16 @@
-// Git 分支总改动面板（切出点至当前工作区全量净改动）：由顶栏图标按需展开，按目录树分层展示变更文件。
+// Git 分支总改动面板（切出点至当前工作区全量净改动）：独享「分支」切页，按目录树分层展示并支持大列表自动收起与一键折叠/展开。
 
 import { memo, useMemo } from "react";
-import { FilterInput } from "../../components/FilterInput";
 import { Icon } from "../../components/Icon";
 import { SearchableSelect, type SelectGroup } from "../../components/SearchableSelect";
 import { IconButton } from "../../components/controls";
 import type { GitFileChange } from "../../state/types";
-import { GitChangedFileTree, type GitChangedFileItem } from "./GitChangedFileTree";
+import {
+  GitChangedFileTree,
+  useGitTreeCollapse,
+  type GitChangedFileItem,
+} from "./GitChangedFileTree";
+import { buildGitFileTree } from "./gitFileTree";
 import styles from "./GitBranchDiffBox.module.css";
 import detailStyles from "./GitCommitDetail.module.css";
 
@@ -22,10 +26,7 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
   selectedPath?: string | null;
   loading: boolean;
   error: string | null;
-  filter: string;
-  onFilterChange: (value: string) => void;
   onOpenDiff: (path: string | null) => void;
-  onClose: () => void;
   onRetry: () => void;
 }) {
   const {
@@ -40,7 +41,6 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
     selectedPath,
     loading,
     error,
-    filter,
     onOpenDiff,
   } = props;
 
@@ -57,6 +57,20 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
         onSelect: () => onOpenDiff(f.path),
       })),
     [files, selectedPath, onOpenDiff],
+  );
+  const tree = useMemo(
+    () =>
+      buildGitFileTree(
+        treeItems,
+        (item) => item.path,
+        (item) => item.key,
+      ),
+    [treeItems],
+  );
+  const { collapsed, toggleDir, hasDirs, allCollapsed, toggleAll } = useGitTreeCollapse(
+    tree,
+    totalCount,
+    `${sessionId}:${baseRef ?? ""}`,
   );
 
   return (
@@ -81,9 +95,8 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
               />
             </div>
           ) : null}
-          {!loading && totalCount > 0 ? (
+          {!loading && (totals.additions > 0 || totals.deletions > 0) ? (
             <span className={styles.stats}>
-              <span className={styles.count}>{totalCount}</span>
               {totals.additions > 0 ? (
                 <span className={detailStyles.statAdd}>+{totals.additions}</span>
               ) : null}
@@ -94,6 +107,16 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
           ) : null}
         </div>
         <div className={styles.headActions}>
+          {hasDirs ? (
+            <IconButton
+              size="sm"
+              title={allCollapsed ? "展开全部目录" : "折叠全部目录"}
+              aria-label={allCollapsed ? "展开全部目录" : "折叠全部目录"}
+              onClick={toggleAll}
+            >
+              <Icon name="collapseAll" size={14} />
+            </IconButton>
+          ) : null}
           <IconButton
             size="sm"
             title={baseRef ? `相对 ${baseRef} 全部 Diff` : "全部 Diff"}
@@ -102,9 +125,6 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
             onClick={() => onOpenDiff(null)}
           >
             <Icon name="diff" size={14} />
-          </IconButton>
-          <IconButton size="sm" title="收起" aria-label="收起分支改动" onClick={props.onClose}>
-            <Icon name="x" size={12} />
           </IconButton>
         </div>
       </div>
@@ -121,19 +141,14 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
       ) : totalCount === 0 ? (
         <div className={detailStyles.emptyFiles}>暂无改动</div>
       ) : (
-        <>
-          {totalCount >= 6 ? (
-            <FilterInput
-              variant="compact"
-              className={detailStyles.inlineFilter}
-              value={filter}
-              placeholder="筛选文件"
-              clearLabel="清空筛选"
-              onChange={props.onFilterChange}
-            />
-          ) : null}
-          <GitChangedFileTree sessionId={sessionId} items={treeItems} repoPrefix={repoPrefix} />
-        </>
+        <GitChangedFileTree
+          sessionId={sessionId}
+          items={treeItems}
+          tree={tree}
+          collapsed={collapsed}
+          onToggleDir={toggleDir}
+          repoPrefix={repoPrefix}
+        />
       )}
     </div>
   );
