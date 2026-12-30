@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  extractCodeOutline,
-  extractIdentifierAt,
-  extractIdentifierFromSelection,
-} from "../src/lib/codeOutline";
+import { extractCodeOutline } from "../src/lib/codeOutline";
 
 describe("extractCodeOutline", () => {
   it("extracts Rust items including lifetimes, impl methods, modules, and skips comments", () => {
@@ -286,30 +282,5 @@ describe("extractCodeOutline", () => {
     const cStart = performance.now();
     extractCodeOutline(cLines, "c", "perf.c");
     expect(performance.now() - cStart).toBeLessThan(1_000);
-  });
-});
-
-describe("identifier extraction", () => {
-  it("extracts valid identifiers at cursor offset and rejects noise", () => {
-    const line = "const value_1 = callHelper(42, x, 0xff);";
-    expect(extractIdentifierAt(line, 6)).toBe("value_1");
-    expect(extractIdentifierAt(line, 13)).toBe("value_1");
-    expect(extractIdentifierAt(line, 20)).toBe("callHelper");
-    expect(extractIdentifierAt(line, 28)).toBeNull(); // pure digits
-    expect(extractIdentifierAt(line, 31)).toBeNull(); // single char
-    expect(extractIdentifierAt(line, 35)).toBeNull(); // hex literal
-    expect(extractIdentifierAt("a".repeat(121), 10)).toBeNull();
-    expect(extractIdentifierAt("a".repeat(120), 10)).toHaveLength(120);
-    expect(extractIdentifierAt("foo bar", Number.NaN)).toBeNull();
-  });
-
-  it("extracts valid identifiers from selection text", () => {
-    expect(extractIdentifierFromSelection("  useCodeReader  ")).toBe("useCodeReader");
-    expect(extractIdentifierFromSelection("_internal_2")).toBe("_internal_2");
-    expect(extractIdentifierFromSelection("12345")).toBeNull();
-    expect(extractIdentifierFromSelection("x")).toBeNull();
-    expect(extractIdentifierFromSelection("foo bar")).toBeNull();
-    expect(extractIdentifierFromSelection("a".repeat(121))).toBeNull();
-    expect(extractIdentifierFromSelection("   ")).toBeNull();
   });
 });

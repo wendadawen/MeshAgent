@@ -313,7 +313,6 @@ describe("文件预览辅助函数、虚拟代码行与 FilePreviewPane 边界�
 
     const { container } = render(
       <VirtualCodeLines
-        sessionId="s1"
         filePath="a.ts"
         lines={["a", "b", "c"]}
         sourceLength={6}

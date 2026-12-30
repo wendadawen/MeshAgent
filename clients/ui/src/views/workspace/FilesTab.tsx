@@ -531,7 +531,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   />
                 ) : undefined
               }
-              onSearchSymbol={handleSearchSymbol}
               onRecordNav={navHistory.push}
               file={preview.file}
               deleted={preview.deleted}

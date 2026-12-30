@@ -73,7 +73,6 @@ export function FilePreviewPane(props: {
   embeddedInSplit?: boolean;
   treePinned?: boolean;
   onToggleTree?: () => void;
-  onSearchSymbol?: (symbol: string) => void;
   onRecordNav?: (loc: { path: string; line?: number }) => void;
   onBack: () => void;
   onStepReview?: (delta: -1 | 1) => void;
@@ -442,6 +441,7 @@ export function FilePreviewPane(props: {
           query={ctrl.searchQuery}
           total={ctrl.searchTotal}
           activeIndex={ctrl.searchActiveIndex}
+          meta={!isMdPreview && ctrl.activeSearchLine ? `L${ctrl.activeSearchLine}` : undefined}
           placeholder="在文件内查找…"
           inputAriaLabel={isMdPreview ? "在渲染正文内查找" : "在文件内查找"}
           barAriaLabel={isMdPreview ? "Markdown 渲染态搜索" : "文件内搜索"}
@@ -569,9 +569,7 @@ export function FilePreviewPane(props: {
         </>
       ) : (
         <VirtualCodeLines
-          sessionId={isAbsoluteFilePath(file.path) ? undefined : sessionId}
           scopeKey={props.scopeKey}
-          onSearchSymbol={props.onSearchSymbol}
           filePath={file.path}
           lines={lines}
           sourceLength={displayedSource.length}
@@ -579,6 +577,7 @@ export function FilePreviewPane(props: {
           targetLine={activeTargetLine}
           endLine={endLine}
           jumpTick={activeJumpTick}
+          searchQuery={ctrl.searchOpen ? ctrl.searchQuery : ""}
           matchedLineSet={ctrl.matchedLineSet}
           activeSearchLine={ctrl.activeSearchLine}
           searchJumpKey={ctrl.searchJumpKey}

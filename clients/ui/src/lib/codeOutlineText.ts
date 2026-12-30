@@ -1,4 +1,4 @@
-// 零状态文本/脚本大纲与标识符提取纯工具（供 codeOutline 复用，单向无环）。
+// 零状态文本/脚本大纲提取纯工具（供 codeOutline 复用，单向无环）。
 
 export type OutlineSymbolKind = "fn" | "class" | "type" | "const" | "heading" | "module";
 
@@ -12,7 +12,6 @@ export interface OutlineSymbol {
 
 export const MAX_SYMBOLS = 400;
 export const MAX_LINE_SCAN_LEN = 4096;
-const MAX_IDENT_LEN = 120;
 
 export const CONTROL_KEYWORDS = new Set(
   "if else for while do switch case catch try finally return throw new delete sizeof decltype alignof typeof await yield super function class get set static async export import using typedef namespace operator assert".split(
@@ -111,29 +110,4 @@ export function extractBash(lines: readonly string[], limit: number): OutlineSym
     if (name && !CONTROL_KEYWORDS.has(name)) addSym(out, name, "fn", i + 1, 0);
   }
   return out;
-}
-
-const IDENT_CHAR_RE = /[A-Za-z0-9_]/;
-const VALID_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const validateIdent = (raw: string): string | null =>
-  raw.length >= 2 && raw.length <= MAX_IDENT_LEN && VALID_IDENT_RE.test(raw) ? raw : null;
-
-/** 从双击/光标偏移位置提取合法编程标识符（拒绝纯数字、单字符与超长串）。 */
-export function extractIdentifierAt(lineText: string, charOffset: number): string | null {
-  if (!lineText || !Number.isFinite(charOffset)) return null;
-  let anchor = Math.max(0, Math.min(lineText.length, Math.floor(charOffset)));
-  if (anchor >= lineText.length || !IDENT_CHAR_RE.test(lineText[anchor]!)) {
-    if (anchor > 0 && IDENT_CHAR_RE.test(lineText[anchor - 1]!)) anchor -= 1;
-    else return null;
-  }
-  let start = anchor;
-  let end = anchor + 1;
-  while (start > 0 && IDENT_CHAR_RE.test(lineText[start - 1]!)) start -= 1;
-  while (end < lineText.length && IDENT_CHAR_RE.test(lineText[end]!)) end += 1;
-  return end - start > MAX_IDENT_LEN ? null : validateIdent(lineText.slice(start, end));
-}
-
-/** 从选中文本中提取合法编程标识符（拒绝纯数字、单字符、空白及超长串）。 */
-export function extractIdentifierFromSelection(selectedText: string): string | null {
-  return selectedText ? validateIdent(selectedText.trim()) : null;
 }

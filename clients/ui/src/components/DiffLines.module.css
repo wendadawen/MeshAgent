@@ -41,6 +41,7 @@
 
 .paneFlat .gutter,
 .paneFlat .gutterBtn {
+  border-right: none;
   background: var(--color-bg);
 }
 

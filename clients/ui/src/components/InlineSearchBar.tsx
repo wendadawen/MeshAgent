@@ -11,6 +11,7 @@ export function InlineSearchBar(props: {
   query: string;
   total: number;
   activeIndex: number;
+  meta?: string;
   placeholder: string;
   inputAriaLabel: string;
   barAriaLabel?: string;
@@ -156,6 +157,7 @@ export function InlineSearchBar(props: {
           </button>
         ) : null}
       </div>
+      {props.meta ? <span className={styles.meta}>{props.meta}</span> : null}
       {counter ? <span className={styles.count}>{counter}</span> : null}
       <IconButton
         size="sm"

@@ -1,4 +1,4 @@
-// 零状态代码大纲与标识符提取工具：纯线性行扫描，支持主流编程语言符号提取与双击/选中词校验。
+// 零状态代码大纲提取工具：纯线性行扫描，支持主流编程语言符号提取。
 
 import {
   addSym,
@@ -12,12 +12,7 @@ import {
   type OutlineSymbolKind,
 } from "./codeOutlineText";
 
-export {
-  extractIdentifierAt,
-  extractIdentifierFromSelection,
-  type OutlineSymbol,
-  type OutlineSymbolKind,
-} from "./codeOutlineText";
+export { type OutlineSymbol, type OutlineSymbolKind } from "./codeOutlineText";
 
 const MAX_SCAN_LINES = 20_000;
 const MAX_JSON_SYMBOLS = 200;

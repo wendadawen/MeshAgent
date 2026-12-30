@@ -166,3 +166,152 @@ export function findMatchingLineNumbers(lines: readonly string[], query: string)
   }
   return hits;
 }
+
+interface MatchRange {
+  start: number;
+  end: number;
+}
+
+/** 计算单行文本中所有不重叠的搜索命中区间（与 `findMatchingLineNumbers` 口径严格一致）。 */
+export function findSearchRanges(text: string, query: string): MatchRange[] {
+  if (!text || !query.trim()) return [];
+  const needle = query.toLowerCase();
+  const hay = text.toLowerCase();
+  const ranges: MatchRange[] = [];
+  let from = 0;
+  while (from <= hay.length - needle.length) {
+    const idx = hay.indexOf(needle, from);
+    if (idx < 0) break;
+    ranges.push({ start: idx, end: idx + needle.length });
+    from = idx + needle.length;
+  }
+  return ranges;
+}
+
+function emitPlainMarked(
+  value: string,
+  startOffset: number,
+  ranges: readonly MatchRange[],
+  cursor: { rangeIdx: number; keyIdx: number },
+  markClassName: string | undefined,
+  hitState: "active" | "match",
+  keyPrefix: string,
+  out: ReactNode[],
+) {
+  const endOffset = startOffset + value.length;
+  let local = 0;
+  while (cursor.rangeIdx < ranges.length) {
+    const r = ranges[cursor.rangeIdx]!;
+    if (r.end <= startOffset + local) {
+      cursor.rangeIdx += 1;
+      continue;
+    }
+    if (r.start >= endOffset) break;
+    const overlapStart = Math.max(startOffset + local, r.start);
+    const overlapEnd = Math.min(endOffset, r.end);
+    if (overlapStart > startOffset + local) {
+      out.push(value.slice(local, overlapStart - startOffset));
+    }
+    const slice = value.slice(overlapStart - startOffset, overlapEnd - startOffset);
+    out.push(
+      <mark
+        key={`${keyPrefix}-m-${cursor.keyIdx++}`}
+        className={markClassName}
+        data-code-search-hit={hitState}
+      >
+        {slice}
+      </mark>,
+    );
+    local = overlapEnd - startOffset;
+    if (r.end <= endOffset) cursor.rangeIdx += 1;
+    else break;
+  }
+  if (local < value.length) {
+    out.push(value.slice(local));
+  }
+}
+
+function renderSyntaxNodesMarked(
+  nodes: readonly SyntaxNode[],
+  ranges: readonly MatchRange[],
+  cursor: { pos: number; rangeIdx: number; keyIdx: number },
+  markClassName: string | undefined,
+  hitState: "active" | "match",
+  keyPrefix: string,
+): ReactNode[] {
+  const out: ReactNode[] = [];
+  for (const node of nodes) {
+    if (node.type === "text" && "value" in node) {
+      const value = (node as SyntaxText).value;
+      if (!value) continue;
+      emitPlainMarked(value, cursor.pos, ranges, cursor, markClassName, hitState, keyPrefix, out);
+      cursor.pos += value.length;
+      continue;
+    }
+    if (node.type === "element" && "children" in node) {
+      const el = node as SyntaxElement;
+      const cls = el.properties?.className?.join(" ");
+      out.push(
+        <span key={`${keyPrefix}-s-${cursor.keyIdx++}`} className={cls}>
+          {el.children
+            ? renderSyntaxNodesMarked(
+                el.children,
+                ranges,
+                cursor,
+                markClassName,
+                hitState,
+                keyPrefix,
+              )
+            : null}
+        </span>,
+      );
+    }
+  }
+  return out;
+}
+
+/** 在保留语法高亮树的前提下叠加词级 `<mark>` 搜索高亮（无语法节点时直接切分纯文本）。 */
+export function renderLineWithSearchMarks(
+  line: string,
+  lang: string | null,
+  docLine: readonly SyntaxNode[] | undefined,
+  allowHighlight: boolean,
+  query: string,
+  markClassName: string | undefined,
+  hitState: "active" | "match",
+  keyPrefix: string,
+): ReactNode {
+  const ranges = findSearchRanges(line, query);
+  if (ranges.length === 0) return line || " ";
+  let nodes: readonly SyntaxNode[] | null = docLine ?? null;
+  if (!nodes && allowHighlight && lang && line.length <= MAX_LINE_HIGHLIGHT_LEN) {
+    try {
+      const tree = syntaxLowlight.highlight(lang, line);
+      nodes = enhanceSyntaxNodes(tree.children as SyntaxNode[], lang);
+    } catch {
+      nodes = null;
+    }
+  }
+  if (!nodes) {
+    const out: ReactNode[] = [];
+    emitPlainMarked(
+      line,
+      0,
+      ranges,
+      { rangeIdx: 0, keyIdx: 0 },
+      markClassName,
+      hitState,
+      keyPrefix,
+      out,
+    );
+    return out;
+  }
+  return renderSyntaxNodesMarked(
+    nodes,
+    ranges,
+    { pos: 0, rangeIdx: 0, keyIdx: 0 },
+    markClassName,
+    hitState,
+    keyPrefix,
+  );
+}

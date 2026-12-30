@@ -1,4 +1,4 @@
-// 源码阅读器全面升级回归测试：单行横滑与虚拟滚动、滚动位置记忆与恢复、符号大纲跳行、标识符全仓搜引用、Diff 宽屏分栏与双栏顶栏开关。
+// 源码阅读器全面升级回归测试：单行横滑与虚拟滚动、滚动位置记忆与恢复、符号大纲跳行、源码搜索分色与词级高亮、Diff 宽屏分栏与双栏顶栏开关。
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -83,7 +83,6 @@ describe("源码阅读器全面升级 UI 回归", () => {
 
     const view = render(
       <VirtualCodeLines
-        sessionId="s1"
         scopeKey={scopeKey}
         filePath="src/a.ts"
         lines={lines}
@@ -108,7 +107,6 @@ describe("源码阅读器全面升级 UI 回归", () => {
     // 切换到 b.ts 时刷入 a.ts 的滚动位置
     view.rerender(
       <VirtualCodeLines
-        sessionId="s1"
         scopeKey={scopeKey}
         filePath="src/b.ts"
         lines={lines}
@@ -126,7 +124,6 @@ describe("源码阅读器全面升级 UI 回归", () => {
     // 切回 a.ts（无 targetLine）自动恢复上次滚动位置
     view.rerender(
       <VirtualCodeLines
-        sessionId="s1"
         scopeKey={scopeKey}
         filePath="src/a.ts"
         lines={lines}
@@ -144,7 +141,6 @@ describe("源码阅读器全面升级 UI 回归", () => {
     saveFileScroll(scopeKey, "src/c.ts", 520);
     view.rerender(
       <VirtualCodeLines
-        sessionId="s1"
         scopeKey={scopeKey}
         filePath="src/c.ts"
         lines={lines}
@@ -201,14 +197,12 @@ describe("源码阅读器全面升级 UI 回归", () => {
     });
   });
 
-  it("选中合法编程标识符弹出提示条并触发 onSearchSymbol，未传回调时调用 openWorkspaceSearch", () => {
-    const onSearchSymbol = vi.fn();
+  it("选中源码标识符时不弹出全仓引用横条，保持阅读区纯净", () => {
     const lines = ["export function fetchSessions() { return []; }"];
     const emptyMatches = new Set<number>();
 
     const view = render(
       <VirtualCodeLines
-        sessionId="s1"
         filePath="src/api.ts"
         lines={lines}
         sourceLength={lines[0]!.length}
@@ -217,46 +211,81 @@ describe("源码阅读器全面升级 UI 回归", () => {
         matchedLineSet={emptyMatches}
         activeSearchLine={null}
         searchJumpKey={0}
-        onSearchSymbol={onSearchSymbol}
       />,
     );
 
     const codeArea = view.container.querySelector('[class*="codeWrap"]') as HTMLDivElement;
-
-    // 数字或单字符不弹出搜索条
-    setSelectionText("12345");
-    fireEvent.doubleClick(codeArea);
-    expect(view.queryByRole("region", { name: "标识符引用搜索" })).toBeNull();
-
-    // 合法标识符弹出提示条并优先触发 onSearchSymbol
     setSelectionText("fetchSessions");
     fireEvent.doubleClick(codeArea);
-    fireEvent.click(view.getByRole("button", { name: /查找「fetchSessions」的全仓引用/ }));
-    expect(onSearchSymbol).toHaveBeenCalledWith("fetchSessions");
+    fireEvent.mouseUp(codeArea);
     expect(view.queryByRole("region", { name: "标识符引用搜索" })).toBeNull();
+    expect(view.queryByText(/全仓引用/)).toBeNull();
+  });
 
-    // 未传 onSearchSymbol 时回退至 openWorkspaceSearch 写入 fileOpenRequest
-    view.rerender(
-      <VirtualCodeLines
+  it("在蓝色跳转区间内搜索源码时展示命中行号、用暖琥珀区分当前命中行并词级高亮关键词", async () => {
+    const src = [
+      "#!/usr/bin/env bash",
+      "install_kunlun() {",
+      "  # TARGET_HARDWARE is the ARG",
+      '  LAUNCH_DIR="/etc/kickStart.d/"',
+      '  case "${TARGET_HARDWARE:-}" in',
+      "    kunlun) install_kunlun ;;",
+      "  esac",
+      "}",
+      'echo "$TARGET_HARDWARE"',
+    ].join("\n");
+
+    const view = render(
+      <FilePreviewPane
         sessionId="s1"
-        filePath="src/api.ts"
-        lines={lines}
-        sourceLength={lines[0]!.length}
-        lang="typescript"
-        endLine={0}
-        matchedLineSet={emptyMatches}
-        activeSearchLine={null}
-        searchJumpKey={0}
+        file={testFile("scripts/install.sh", src)}
+        highlightLine={2}
+        highlightEndLine={6}
+        onBack={() => {}}
+        onRefresh={() => {}}
       />,
     );
-    setSelectionText("fetchSessions");
-    fireEvent.mouseUp(codeArea);
-    fireEvent.click(view.getByRole("button", { name: /查找「fetchSessions」的全仓引用/ }));
-    expect(useMesh.getState().fileOpenRequest).toMatchObject({
-      sessionId: "s1",
-      path: "fetchSessions",
-      kind: "search",
-    });
+
+    fireEvent.click(view.getByTitle("文件内搜索"));
+    const input = await view.findByLabelText("在文件内查找");
+    fireEvent.change(input, { target: { value: "TARGET_HARDWARE" } });
+
+    // 搜索栏明确展示当前命中行号 L3 与进度 1 / 3
+    expect(view.getByText("L3")).toBeTruthy();
+    expect(view.getByText("1 / 3")).toBeTruthy();
+
+    // 蓝色跳转区间内非命中行保持 codeLineHit；当前搜索命中行 L3 走独立暖琥珀轨（不与蓝色混淆）
+    const line2 = view.container.querySelector('[data-code-line="2"]') as HTMLElement;
+    const line3 = view.container.querySelector('[data-code-line="3"]') as HTMLElement;
+    const line5 = view.container.querySelector('[data-code-line="5"]') as HTMLElement;
+    const line9 = view.container.querySelector('[data-code-line="9"]') as HTMLElement;
+    expect(line2.className).toContain("codeLineHit");
+    expect(line3.getAttribute("data-search-active")).toBe("true");
+    expect(line3.className).toContain("codeLineSearchActive");
+    expect(line3.className).not.toContain("codeLineHit");
+
+    // 词级 <mark> 高亮：当前命中行用 active，其它命中行（无论在蓝区内或蓝区外）用 match
+    const activeMarks = line3.querySelectorAll('mark[data-code-search-hit="active"]');
+    expect(activeMarks).toHaveLength(1);
+    expect(activeMarks[0]?.textContent).toBe("TARGET_HARDWARE");
+    expect(line5.querySelector('mark[data-code-search-hit="match"]')?.textContent).toBe(
+      "TARGET_HARDWARE",
+    );
+    expect(line9.querySelector('mark[data-code-search-hit="match"]')?.textContent).toBe(
+      "TARGET_HARDWARE",
+    );
+
+    // 按 Enter 跳至下一处命中：更新为 L5 与 2 / 3，高亮同步切换
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByText("L5")).toBeTruthy();
+    expect(view.getByText("2 / 3")).toBeTruthy();
+    expect(line5.getAttribute("data-search-active")).toBe("true");
+    expect(line5.querySelector('mark[data-code-search-hit="active"]')?.textContent).toBe(
+      "TARGET_HARDWARE",
+    );
+    expect(line3.querySelector('mark[data-code-search-hit="match"]')?.textContent).toBe(
+      "TARGET_HARDWARE",
+    );
   });
 
   it("FileDiffView 正确透传 split 布局到 DiffLines，且不在正文中冗余绘制第二行开关条", async () => {

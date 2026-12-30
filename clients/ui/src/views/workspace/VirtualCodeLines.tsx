@@ -1,28 +1,16 @@
-// 大文件源码虚拟滚动渲染器：支持粘性行号、滚动位置记忆、标识符全仓搜引用与按需语法高亮。
+// 大文件源码虚拟滚动渲染器：支持粘性行号、滚动位置记忆、词级搜索高亮与按需语法高亮。
 
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
-import { extractIdentifierFromSelection } from "../../lib/codeOutline";
 import { getFileScroll, saveFileScroll } from "../../state/codeReader";
 import { usePrefs } from "../../state/prefs";
-import { openWorkspaceSearch } from "../../state/ui";
 import {
   highlightDocumentLines,
   highlightLine,
   MAX_HIGHLIGHT_CHARS,
   MAX_LINE_HIGHLIGHT_LEN,
+  renderLineWithSearchMarks,
   renderSyntaxNodes,
 } from "./filePreviewHelpers";
 import syntaxStyles from "../../components/syntax.module.css";
@@ -171,9 +159,7 @@ function flushScrollTrack(track: {
 }
 
 export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
-  sessionId?: string;
   scopeKey?: string;
-  onSearchSymbol?: (symbol: string) => void;
   filePath: string;
   lines: readonly string[];
   sourceLength: number;
@@ -181,14 +167,13 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   targetLine?: number;
   endLine: number;
   jumpTick?: number;
+  searchQuery?: string;
   matchedLineSet: ReadonlySet<number>;
   activeSearchLine: number | null;
   searchJumpKey: number | string;
 }) {
   const {
-    sessionId,
     scopeKey,
-    onSearchSymbol,
     filePath,
     lines,
     sourceLength,
@@ -196,26 +181,13 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     targetLine,
     endLine,
     jumpTick,
+    searchQuery = "",
     matchedLineSet,
     activeSearchLine,
     searchJumpKey,
   } = props;
   const fontScalePref = usePrefs((s) => s.fontScale);
-  const canSearchSymbol = Boolean(sessionId || onSearchSymbol);
-  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelectedSymbol(null);
-  }, [sessionId, filePath, lines, canSearchSymbol]);
-
-  const syncSelectedSymbol = useCallback(() => {
-    if (!canSearchSymbol) {
-      setSelectedSymbol(null);
-      return;
-    }
-    const raw = window.getSelection?.()?.toString() ?? "";
-    setSelectedSymbol(extractIdentifierFromSelection(raw));
-  }, [canSearchSymbol]);
+  const hasSearchQuery = searchQuery.trim().length > 0;
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const topSpacerRef = useRef<HTMLDivElement | null>(null);
@@ -425,8 +397,20 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     win.end,
   ]);
 
-  const renderLine = (idx: number): ReactNode => {
+  const renderLine = (idx: number, isSearchMatch: boolean, isSearchActive: boolean): ReactNode => {
     const line = lines[idx] ?? "";
+    if (hasSearchQuery && isSearchMatch && line.length > 0) {
+      return renderLineWithSearchMarks(
+        line,
+        lang,
+        docTokens?.[idx],
+        allowHighlight,
+        searchQuery,
+        isSearchActive ? readerStyles.searchMarkActive : readerStyles.searchMark,
+        isSearchActive ? "active" : "match",
+        `s${idx}`,
+      );
+    }
     if (!allowHighlight || !lang || line.length === 0 || line.length > MAX_LINE_HIGHLIGHT_LEN) {
       return line || " ";
     }
@@ -457,17 +441,29 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const isSearchActive = activeSearchLine === no;
     const isSearchMatch = matchedLineSet.has(no);
     const isTargetHit = Boolean(targetLine && targetLine >= 1 && no >= targetLine && no <= endLine);
-    const isHit = isSearchActive || isTargetHit;
+    // 搜索当前命中行始终以暖琥珀轨最高优先展示，彻底与蓝色跳转区间分色，避免命中淹没在蓝底中。
     const lineCls = [
       styles.codeLine,
-      isHit ? styles.codeLineHit : isSearchMatch ? styles.codeLineMatch : "",
+      isSearchActive
+        ? styles.codeLineSearchActive
+        : isTargetHit
+          ? styles.codeLineHit
+          : isSearchMatch
+            ? styles.codeLineMatch
+            : "",
     ]
       .filter(Boolean)
       .join(" ");
     const lineNoCls = [
       styles.lineNo,
       readerStyles.lineNoSticky,
-      isHit ? readerStyles.lineNoHit : isSearchMatch ? readerStyles.lineNoMatch : "",
+      isSearchActive
+        ? readerStyles.lineNoSearchActive
+        : isSearchMatch
+          ? readerStyles.lineNoMatch
+          : isTargetHit
+            ? readerStyles.lineNoHit
+            : "",
     ]
       .filter(Boolean)
       .join(" ");
@@ -483,10 +479,16 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
             ? searchHitRef
             : undefined;
     rows.push(
-      <div key={no} data-code-line={no} ref={lineRef} className={lineCls}>
+      <div
+        key={no}
+        data-code-line={no}
+        data-search-active={isSearchActive ? "true" : undefined}
+        ref={lineRef}
+        className={lineCls}
+      >
         <span className={lineNoCls}>{no}</span>
         <span className={styles.lineText} data-indent={lineIndents[i] ? lineIndents[i] : undefined}>
-          {renderLine(i)}
+          {renderLine(i, isSearchMatch, isSearchActive)}
         </span>
       </div>,
     );
@@ -495,45 +497,10 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const wrapCls = `${styles.codeWrap} ${syntaxStyles.syntax}`;
 
   return (
-    <>
-      {selectedSymbol && canSearchSymbol ? (
-        <div className={readerStyles.symbolBar} role="region" aria-label="标识符引用搜索">
-          <button
-            type="button"
-            className={readerStyles.symbolSearchBtn}
-            aria-label={`查找「${selectedSymbol}」的全仓引用`}
-            onClick={() => {
-              const sym = selectedSymbol;
-              setSelectedSymbol(null);
-              if (onSearchSymbol) onSearchSymbol(sym);
-              else if (sessionId) openWorkspaceSearch(sessionId, sym);
-            }}
-          >
-            <Icon name="search" size={12} />
-            <span className={readerStyles.symbolSearchLabel}>全仓引用</span>
-            <code className={readerStyles.symbolName}>{selectedSymbol}</code>
-          </button>
-          <IconButton
-            size="sm"
-            title="关闭"
-            aria-label="关闭"
-            onClick={() => setSelectedSymbol(null)}
-          >
-            <Icon name="x" size={12} />
-          </IconButton>
-        </div>
-      ) : null}
-      <div
-        className={wrapCls}
-        data-indent-step={indentStep}
-        ref={wrapRef}
-        onDoubleClick={syncSelectedSymbol}
-        onMouseUp={syncSelectedSymbol}
-      >
-        {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
-        {rows}
-        {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
-      </div>
-    </>
+    <div className={wrapCls} data-indent-step={indentStep} ref={wrapRef}>
+      {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
+      {rows}
+      {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
+    </div>
   );
 });
