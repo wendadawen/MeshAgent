@@ -150,6 +150,8 @@ export function FileTree(props: {
   filter: FileTreeFilter;
   visible?: boolean;
   focusDir?: { path: string; tick: number } | null;
+  activeFilePath?: string | null;
+  revealFileTick?: number;
   scrollRef?: RefObject<HTMLDivElement | null>;
   onToggle: (chain: FileEntry[], ancestors: Set<string>) => void;
   onOpen: (entry: FileEntry) => void;
@@ -163,6 +165,8 @@ export function FileTree(props: {
     filter,
     visible: isVisible = true,
     focusDir = null,
+    activeFilePath = null,
+    revealFileTick = 0,
     scrollRef,
     onToggle,
     onOpen,
@@ -197,8 +201,26 @@ export function FileTree(props: {
         node.kind === "dir" && node.compact.chain.some((item) => item.path === focusDir.path),
     );
   }, [nodes, focusDir]);
+  const activePathNorm = useMemo(
+    () =>
+      activeFilePath
+        ? activeFilePath
+            .trim()
+            .replace(/\\/g, "/")
+            .replace(/^(?:\.\/)+/, "")
+            .replace(/\/+$/, "")
+        : null,
+    [activeFilePath],
+  );
+  const activeIdx = useMemo(() => {
+    if (!activePathNorm) return -1;
+    return nodes.findIndex((node) => node.kind === "file" && node.entry.path === activePathNorm);
+  }, [nodes, activePathNorm]);
   const scrolledTickRef = useRef<number | null>(null);
   const alignedTickRef = useRef<number | null>(null);
+  const scrolledActiveKeyRef = useRef<string | null>(null);
+  const alignedActiveKeyRef = useRef<string | null>(null);
+  const activeRevealKey = activePathNorm ? `${revealFileTick}:${activePathNorm}` : null;
 
   useLayoutEffect(() => {
     if (!isVisible || !focusDir || focusIdx < 0) return;
@@ -209,6 +231,26 @@ export function FileTree(props: {
     scroller.scrollTop = Math.max(0, (focusIdx - 1) * rowHeight);
   }, [isVisible, focusDir, focusIdx, rowHeight, scrollRef]);
 
+  useLayoutEffect(() => {
+    if (!isVisible || focusDir || !activeRevealKey || activeIdx < 0) return;
+    if (scrolledActiveKeyRef.current === activeRevealKey) return;
+    const scroller = scrollRef?.current;
+    if (!scroller) return;
+    scrolledActiveKeyRef.current = activeRevealKey;
+    const rowTop = activeIdx * rowHeight;
+    const viewH = scroller.clientHeight;
+    if (
+      viewH > 0 &&
+      rowTop >= scroller.scrollTop &&
+      rowTop + rowHeight <= scroller.scrollTop + viewH
+    ) {
+      alignedActiveKeyRef.current = activeRevealKey;
+      return;
+    }
+    const targetH = viewH > 0 ? viewH : rowHeight * 6;
+    scroller.scrollTop = Math.max(0, rowTop - Math.max(0, targetH - rowHeight) / 3);
+  }, [isVisible, focusDir, activeRevealKey, activeIdx, rowHeight, scrollRef]);
+
   const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
     useVirtualWindow({
       count: nodes.length,
@@ -217,7 +259,7 @@ export function FileTree(props: {
       overscan: OVERSCAN_ROWS,
       resolveScroller: () => scrollRef?.current ?? null,
       spacerCssVar: "--v-h",
-      resetKey: `${isVisible ? 1 : 0}:${focusDir?.tick ?? 0}:${focusIdx}`,
+      resetKey: `${isVisible ? 1 : 0}:${focusDir?.tick ?? 0}:${focusIdx}:${revealFileTick}:${activeIdx}`,
     });
 
   useEffect(() => {
@@ -341,6 +383,28 @@ export function FileTree(props: {
     return () => window.cancelAnimationFrame(raf);
   }, [isVisible, focusDir, focusIdx, start, end, scrollRef]);
 
+  useEffect(() => {
+    if (!isVisible || focusDir || !activeRevealKey || activeIdx < 0) return;
+    if (alignedActiveKeyRef.current === activeRevealKey) return;
+    const scroller = scrollRef?.current;
+    if (!scroller) return;
+    const target = scroller.querySelector<HTMLElement>('[data-active-file="true"]');
+    if (!target) return;
+    const raf = window.requestAnimationFrame(() => {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      if (scrollerRect.height <= 0 || targetRect.height <= 0) return;
+      alignedActiveKeyRef.current = activeRevealKey;
+      if (targetRect.top >= scrollerRect.top && targetRect.bottom <= scrollerRect.bottom) return;
+      const desired = Math.max(0, (scrollerRect.height - targetRect.height) / 3);
+      scroller.scrollTop = Math.max(
+        0,
+        scroller.scrollTop + (targetRect.top - scrollerRect.top) - desired,
+      );
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isVisible, focusDir, activeRevealKey, activeIdx, start, end, scrollRef]);
+
   if (!rootEntries) {
     return loadingDir[""] ? <div className={chrome.paneEmpty}>正在加载目录…</div> : null;
   }
@@ -437,12 +501,19 @@ export function FileTree(props: {
 
         const { entry, statusTitle, depth, visualDepth } = node;
         const safeName = sanitizeBidiDisplay(entry.name);
+        const isActiveFile = Boolean(activePathNorm && entry.path === activePathNorm);
         return (
-          <div key={node.key} className={styles.rowWrap}>
+          <div
+            key={node.key}
+            className={styles.rowWrap}
+            data-active={isActiveFile ? "true" : undefined}
+            data-active-file={isActiveFile ? "true" : undefined}
+          >
             <button
               type="button"
               role="treeitem"
               aria-level={depth + 1}
+              aria-selected={isActiveFile || undefined}
               className={styles.row}
               data-tree-row=""
               data-tree-key={node.key}

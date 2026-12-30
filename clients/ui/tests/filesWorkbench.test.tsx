@@ -6,7 +6,7 @@ import { makeCodeReaderScopeKey, useCodeReader } from "../src/state/codeReader";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import type { FileEntry, Session } from "../src/state/types";
-import { openWorkspaceSearch } from "../src/state/ui";
+import { openWorkspaceFile, openWorkspaceSearch } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { computeTabParents } from "../src/views/workspace/OpenFileTabs";
@@ -320,6 +320,85 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       );
       expect(view.queryByText(/从左侧选择文件/)).toBeNull();
       expect(readSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      restoreWidth();
+    }
+  });
+
+  it("自动打开或切换嵌套文件时，左侧目录树自动展开各级祖先目录、高亮当前文件，手动折叠后不反弹", async () => {
+    const restoreWidth = mockContainerWidth(960);
+    try {
+      const dirMap: Record<string, FileEntry[]> = {
+        "": [makeEntry("requirements", true), makeEntry("scripts", true), makeEntry("README.md")],
+        requirements: [makeEntry("requirements/test", true), makeEntry("requirements/common.txt")],
+        "requirements/test": [makeEntry("requirements/test/kv_connectors_cuda.txt")],
+        scripts: [makeEntry("scripts/install.sh")],
+      };
+      const listSpy = vi
+        .spyOn(workspace, "listWorkspaceFiles")
+        .mockImplementation(async (_sid, rel) => ({
+          path: rel ?? "",
+          entries: dirMap[rel ?? ""] ?? [],
+        }));
+      vi.spyOn(workspace, "readWorkspaceFile").mockImplementation(async (_sid, path) =>
+        makeFile(path, `# ${path}\n`),
+      );
+
+      const view = render(<FilesTab session={session} />);
+      const tree = await view.findByRole("tree", { name: "工作区文件树" });
+      await waitFor(() => expect(within(tree).getByText("requirements")).toBeTruthy());
+      expect(within(tree).queryByText("kv_connectors_cuda.txt")).toBeNull();
+
+      // 模拟从对话/外部入口自动打开深层文件 requirements/test/kv_connectors_cuda.txt
+      act(() => {
+        openWorkspaceFile(session.id, "requirements/test/kv_connectors_cuda.txt");
+      });
+
+      const revealedFile = await within(tree).findByRole("treeitem", {
+        name: /kv_connectors_cuda\.txt/,
+      });
+      expect(revealedFile.getAttribute("aria-selected")).toBe("true");
+      expect(revealedFile.closest('[data-active="true"]')).not.toBeNull();
+
+      // 手动折叠父目录 requirements 后保持折叠，不会被 effect 弹回展开
+      fireEvent.click(within(tree).getByRole("treeitem", { name: /requirements/ }));
+      await waitFor(() =>
+        expect(
+          within(tree).queryByRole("treeitem", { name: /kv_connectors_cuda\.txt/ }),
+        ).toBeNull(),
+      );
+
+      // 自动打开另一目录下的文件 scripts/install.sh：自动展开 scripts 并高亮 install.sh
+      act(() => {
+        openWorkspaceFile(session.id, "scripts/install.sh");
+      });
+      const scriptItem = await within(tree).findByRole("treeitem", { name: /install\.sh/ });
+      expect(scriptItem.getAttribute("aria-selected")).toBe("true");
+
+      // 切回 kv_connectors_cuda.txt 标签：重新展开 requirements/test 并切换高亮回来
+      const tabList = view.getByRole("tablist", { name: "已打开的文件" });
+      fireEvent.click(within(tabList).getByRole("tab", { name: /kv_connectors_cuda\.txt/ }));
+      const reRevealed = await within(tree).findByRole("treeitem", {
+        name: /kv_connectors_cuda\.txt/,
+      });
+      expect(reRevealed.getAttribute("aria-selected")).toBe("true");
+      expect(
+        within(tree)
+          .getByRole("treeitem", { name: /install\.sh/ })
+          .getAttribute("aria-selected"),
+      ).toBeNull();
+
+      // 打开外部绝对路径不触发多余目录树 RPC
+      const callsBeforeExternal = listSpy.mock.calls.length;
+      act(() => {
+        openWorkspaceFile(session.id, "/tmp/external_note.txt");
+      });
+      await waitFor(() =>
+        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
+          "/tmp/external_note.txt",
+        ),
+      );
+      expect(listSpy.mock.calls.length).toBe(callsBeforeExternal);
     } finally {
       restoreWidth();
     }

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SlotGuard } from "../../components/asyncHooks";
 import { runWithConcurrency } from "../../lib/concurrency";
 import { reportError, toError } from "../../state/errors";
+import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import type { FileEntry, FileSearchMatch, Session } from "../../state/types";
 import { listWorkspaceFiles, loadGitGraph, searchWorkspaceFiles } from "../../state/workspace";
@@ -11,6 +12,7 @@ import {
   ancestorDirPaths,
   expandToTargetDir,
   filterVisibleEntries,
+  findTreeEntry,
   markDirsExpanded,
   pruneRecordByPrefix,
   pruneTreeToKeys,
@@ -20,6 +22,13 @@ const MAX_DIRTY_AUTO_DEPTH = 4;
 const MAX_DIRTY_AUTO_FETCH = 20;
 const MAX_COMPACT_EXPAND_HOPS = 5;
 const REFRESH_CONCURRENCY = 4;
+
+const normalizeRelPath = (raw: string): string =>
+  raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/\/+$/, "");
 
 export function useFilesTree(opts: {
   session: Session;
@@ -43,6 +52,7 @@ export function useFilesTree(opts: {
   const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [focusDir, setFocusDir] = useState<{ path: string; tick: number } | null>(null);
+  const [revealTick, setRevealTick] = useState(0);
   const focusTickRef = useRef(0);
   const focusTimerRef = useRef<number | null>(null);
   const filterRef = useRef({ dirtyOnly, showHidden });
@@ -272,6 +282,7 @@ export function useFilesTree(opts: {
       const head = chain[0];
       if (!head) return;
       clearFocusDir();
+      guard.invalidate("revealFile");
       const alive = guard.begin("chain");
       if (expandedRef.current[head.path]) {
         // 收起时同步作废在途目录加载槽位并清理 loadingDir，避免过期回包污染缓存。
@@ -284,11 +295,16 @@ export function useFilesTree(opts: {
         setExpanded((prev) => {
           const next = { ...prev };
           for (const item of chain) next[item.path] = false;
+          expandedRef.current = next;
           return next;
         });
         return;
       }
-      setExpanded((prev) => ({ ...prev, [head.path]: true }));
+      setExpanded((prev) => {
+        const next = { ...prev, [head.path]: true };
+        expandedRef.current = next;
+        return next;
+      });
       void expandSingleChain(head.path, alive, ancestors);
     },
     [clearFocusDir, expandSingleChain, guard],
@@ -300,6 +316,7 @@ export function useFilesTree(opts: {
       const target = chainDirs[chainDirs.length - 1];
       if (!target) return;
       const alive = guard.begin("reveal");
+      guard.invalidate("revealFile");
       guard.invalidate("search");
       guard.invalidate("dirty");
       guard.invalidate("chain");
@@ -310,7 +327,11 @@ export function useFilesTree(opts: {
       setDirtyOnly(false);
       if (target.split("/").some((part) => part.startsWith("."))) setShowHidden(true);
       const tick = (focusTickRef.current += 1);
-      setExpanded((prev) => expandToTargetDir(prev, chainDirs));
+      setExpanded((prev) => {
+        const next = expandToTargetDir(prev, chainDirs);
+        expandedRef.current = next;
+        return next;
+      });
       setFocusDir({ path: target, tick });
 
       const missing = ["", ...chainDirs].filter((dir) => !treeRef.current[dir]);
@@ -333,10 +354,63 @@ export function useFilesTree(opts: {
     [guard, loadDir, clearFocusDir],
   );
 
+  /** 打开或切换工作区文件时，静默展开其所有祖先目录并补齐缺失目录缓存，使左侧目录树与当前文件保持同步。 */
+  const revealFile = useCallback(
+    async (filePath: string, revealOpts?: { deleted?: boolean }) => {
+      if (!filePath || isAbsoluteFilePath(filePath)) return;
+      const normalized = normalizeRelPath(filePath);
+      if (!normalized) return;
+      const alive = guard.begin("revealFile");
+      if (normalized.split("/").some((part) => part.startsWith("."))) setShowHidden(true);
+      // 若文件已直接出现在根列表（如单测扁平目录），无需展开虚拟祖先目录，直接触发定位即可。
+      if (treeRef.current[""]?.some((item) => !item.is_dir && item.path === normalized)) {
+        setRevealTick((t) => t + 1);
+        return;
+      }
+      const slash = normalized.lastIndexOf("/");
+      const parentDir = slash > 0 ? normalized.slice(0, slash) : "";
+      const chainDirs = parentDir ? ancestorDirPaths(parentDir) : [];
+      if (chainDirs.length > 0) {
+        setExpanded((prev) => {
+          const next = markDirsExpanded(prev, chainDirs);
+          expandedRef.current = next;
+          return next;
+        });
+      }
+      const dirsToFetch: string[] = [];
+      for (const dir of ["", ...chainDirs]) {
+        if (!treeRef.current[dir]) dirsToFetch.push(dir);
+      }
+      if (
+        !revealOpts?.deleted &&
+        !dirsToFetch.includes(parentDir) &&
+        treeRef.current[parentDir] &&
+        !findTreeEntry(treeRef.current, normalized)
+      ) {
+        dirsToFetch.push(parentDir);
+      }
+      if (dirsToFetch.length > 0) {
+        await runWithConcurrency(
+          dirsToFetch,
+          REFRESH_CONCURRENCY,
+          async (dir) => {
+            await loadDir(dir, { silentMissing: true });
+          },
+          alive,
+        );
+      }
+      if (!alive()) return;
+      setRevealTick((t) => t + 1);
+    },
+    [guard, loadDir],
+  );
+
   const collapseAllDirs = useCallback(() => {
     clearFocusDir();
+    guard.invalidate("revealFile");
     guard.invalidate("dirty");
     guard.invalidate("chain");
+    expandedRef.current = {};
     setExpanded({});
   }, [clearFocusDir, guard]);
 
@@ -364,11 +438,13 @@ export function useFilesTree(opts: {
     searching,
     focusDir,
     clearFocusDir,
+    revealTick,
     hasExpanded,
     filter,
     refreshOpenDirs,
     toggleDirChain,
     revealDir,
+    revealFile,
     collapseAllDirs,
     toggleDirtyOnly,
   };

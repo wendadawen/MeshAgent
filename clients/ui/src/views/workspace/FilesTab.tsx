@@ -89,6 +89,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   previewRef.current = preview;
   const pendingReviewIdxRef = useRef<number | null>(null);
   const autoRestoredRef = useRef<string | null>(null);
+  const lastRevealedFileRef = useRef<string | null>(null);
   const previewJumpSeqRef = useRef(0);
   const navPushRef = useRef<(loc: NavLocation) => void>(() => undefined);
 
@@ -314,6 +315,26 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   ]);
 
   useEffect(() => {
+    if (!preview) {
+      lastRevealedFileRef.current = null;
+      return;
+    }
+    if (!connected || !active || !showTree) return;
+    const revealKey = `${preview.file.path}\0${preview.jumpTick ?? ""}`;
+    if (lastRevealedFileRef.current === revealKey) return;
+    lastRevealedFileRef.current = revealKey;
+    void fs.revealFile(preview.file.path, { deleted: preview.deleted });
+  }, [
+    connected,
+    active,
+    showTree,
+    preview?.file.path,
+    preview?.jumpTick,
+    preview?.deleted,
+    fs.revealFile,
+  ]);
+
+  useEffect(() => {
     if (!fileOpenRequest || fileOpenRequest.sessionId !== session.id) return;
     clearFileOpenRequest(fileOpenRequest.tick);
     if (fileOpenRequest.returnTo) originNav.setReturnTo(fileOpenRequest.returnTo);
@@ -466,6 +487,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   filter={fs.filter}
                   visible={showTree}
                   focusDir={fs.focusDir}
+                  activeFilePath={activeTabPath}
+                  revealFileTick={fs.revealTick}
                   scrollRef={listScrollRef}
                   onToggle={fs.toggleDirChain}
                   onOpen={handleOpenEntry}

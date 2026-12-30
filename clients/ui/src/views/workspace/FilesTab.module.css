@@ -81,6 +81,14 @@
   box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
+.rowWrap[data-active="true"] {
+  background: var(--color-active);
+}
+
+.rowWrap[data-active="true"] .name {
+  font-weight: 500;
+}
+
 .row {
   display: flex;
   flex: 1;
@@ -545,6 +553,10 @@
   .rowWrap:hover,
   .matchRow:hover {
     background: var(--color-hover);
+  }
+
+  .rowWrap[data-active="true"]:hover {
+    background: var(--color-active);
   }
 
   .rowWrap:hover .refBtn {
