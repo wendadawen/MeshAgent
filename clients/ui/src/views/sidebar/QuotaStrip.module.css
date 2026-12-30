@@ -3,7 +3,7 @@
 .wrap {
   position: relative;
   flex: none;
-  padding: 6px 8px 4px;
+  padding: 6px 10px 4px;
   border-top: 1px solid var(--color-line);
 }
 

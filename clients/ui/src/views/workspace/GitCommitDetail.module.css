@@ -435,4 +435,8 @@
   .fileRow {
     min-block-size: 36px;
   }
+
+  .dirtyHead {
+    font-size: var(--fs-sm);
+  }
 }

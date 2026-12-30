@@ -300,7 +300,7 @@ export function NewChat(props: {
     : validatingDir
       ? "正在校验项目目录…"
       : dirCheckError && awaitingInitialCheck
-        ? dirCheckError
+        ? `无法校验「${baseName(activeDir ?? "")}」，请重试或重新选择`
         : null;
 
   const composerNode = choice ? (

@@ -14,7 +14,7 @@ import * as imageCompress from "../src/views/composer/imageCompress";
 import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
 import { QuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { SessionList } from "../src/views/sidebar/SessionList";
-import { SessionRow } from "../src/views/sidebar/SessionRow";
+import { DESKTOP_ROW_HEIGHT, SessionRow } from "../src/views/sidebar/SessionRow";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
@@ -349,8 +349,9 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
     act(() => {
       useMesh.setState({ activeId: "s-55" });
     });
-    // baseTop = 180 - 100 + 0 + 4 = 84；行 55 中点 = 55 * 36 + 18 = 1998；scrollTop = 84 + 1998 - 150 = 1932。
-    await waitFor(() => expect(scroller.scrollTop).toBe(1932));
+    // baseTop = 180 - 100 + 0 + 4 = 84；行 55 中点 = 55 * DESKTOP_ROW_HEIGHT + DESKTOP_ROW_HEIGHT / 2。
+    const expectedScrollTop = 84 + 55 * DESKTOP_ROW_HEIGHT + DESKTOP_ROW_HEIGHT / 2 - 150;
+    await waitFor(() => expect(scroller.scrollTop).toBe(expectedScrollTop));
   });
 
   it("SessionRow 从更多操作归档或置顶后将焦点移至新行、相邻行或搜索框", async () => {
