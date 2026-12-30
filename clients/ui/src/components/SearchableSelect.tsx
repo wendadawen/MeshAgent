@@ -20,7 +20,7 @@ interface SelectOption {
   keywords?: string;
 }
 
-interface SelectGroup {
+export interface SelectGroup {
   label?: string;
   options: SelectOption[];
 }

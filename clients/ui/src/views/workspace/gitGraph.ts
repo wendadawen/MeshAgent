@@ -113,3 +113,29 @@ export function buildBranchGroups(branches: readonly GitBranchInfo[], currentBra
   }
   return groups;
 }
+
+/** 构造分支总改动「对比基线」下拉分组（排除当前分支自身，本地优先、远程其次）。 */
+export function buildCompareBaseGroups(
+  branches: readonly GitBranchInfo[],
+  currentBranch?: string | null,
+) {
+  const local = branches.filter((b) => !b.remote && b.name !== currentBranch);
+  const remote = branches.filter((b) => b.remote && b.name !== currentBranch);
+  const groups: {
+    label: string;
+    options: { value: string; label: string; meta?: string }[];
+  }[] = [];
+  if (local.length > 0) {
+    groups.push({
+      label: `本地分支 (${local.length})`,
+      options: local.map((b) => ({ value: b.name, label: b.name, meta: branchTrackMeta(b) })),
+    });
+  }
+  if (remote.length > 0) {
+    groups.push({
+      label: `远程分支 (${remote.length})`,
+      options: remote.map((b) => ({ value: b.name, label: b.name })),
+    });
+  }
+  return groups;
+}

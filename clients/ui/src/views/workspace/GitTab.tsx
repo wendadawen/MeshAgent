@@ -7,9 +7,10 @@ import { Button, IconButton } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
 import { relAgo } from "../../lib/format";
 import { SIZE, usePrefs } from "../../state/prefs";
-import type { Session } from "../../state/types";
+import type { GitBranchInfo, Session } from "../../state/types";
 import { useNow, useSplitPaneDrag } from "../hooks";
 import { FilterInput } from "../../components/FilterInput";
+import { GitBranchDiffBox } from "./GitBranchDiffBox";
 import {
   CommitContinuationRail,
   CommitRail,
@@ -17,17 +18,27 @@ import {
   GitDirtyFilesBox,
 } from "./GitCommitDetail";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitDiffPanes";
+import { useGitBranchDiff } from "./useGitBranchDiff";
 import { fileDiffKey, useGitTabState } from "./useGitTabState";
 import styles from "./GitTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const SPLIT_GIT_MIN_WIDTH = 760;
 const DIFF_SAFE_MIN_WIDTH = 340;
+const EMPTY_BRANCHES: readonly GitBranchInfo[] = [];
 
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
   const now = useNow(active ? 60_000 : null);
   const git = useGitTabState(session, active);
+  const branchDiff = useGitBranchDiff({
+    sessionId: session.id,
+    active,
+    graphTick: git.graphTick,
+    currentBranch: git.graph?.branch ?? null,
+    branches: git.graph?.branches ?? EMPTY_BRANCHES,
+    onClearOtherDiffs: git.clearSubDiffs,
+  });
   const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const containerWidth = useElementWidth(rootRef);
@@ -55,7 +66,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const activeDiffEntry = git.activeFileDiff
     ? git.fileDiffCache.get(fileDiffKey(git.activeFileDiff.sha, git.activeFileDiff.path))
     : undefined;
-  const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff);
+  const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff || branchDiff.activeDiff);
+  const branchFileIdx =
+    branchDiff.activeDiff && branchDiff.activeDiff.path !== null
+      ? branchDiff.visibleFiles.findIndex((f) => f.path === branchDiff.activeDiff?.path)
+      : -1;
+  const canStepBranch =
+    branchDiff.activeDiff !== null &&
+    branchDiff.activeDiff.path !== null &&
+    branchDiff.visibleFiles.length >= 2 &&
+    branchFileIdx >= 0;
   const dirtyIdx =
     git.dirtyDiff && git.dirtyDiff.path !== null
       ? git.visibleDirtyFiles.findIndex(
@@ -135,6 +155,35 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         git.fetchSingleFileDiff(git.activeFileDiff.sha, git.activeFileDiff.path);
       }}
     />
+  ) : branchDiff.activeDiff ? (
+    <GitDirtyDiffPane
+      sessionId={session.id}
+      title={branchDiff.activeDiff.title}
+      path={branchDiff.activeDiff.path}
+      repoPrefix={git.graph?.repo_prefix}
+      diff={branchDiff.activeDiff.diff}
+      truncated={branchDiff.activeDiff.truncated}
+      loading={branchDiff.loadingDiff}
+      error={branchDiff.diffErr}
+      fileIndex={canStepBranch ? branchFileIdx : undefined}
+      fileCount={canStepBranch ? branchDiff.visibleFiles.length : undefined}
+      embeddedInSplit={splitGit}
+      sidebarOpen={sidebarOpen}
+      onToggleSidebar={splitGit ? toggleSidebar : undefined}
+      onStepFile={
+        canStepBranch
+          ? (delta) => {
+              const next = branchDiff.visibleFiles[branchFileIdx + delta];
+              if (next) void branchDiff.openDiff(next.path);
+            }
+          : undefined
+      }
+      onRetry={() => {
+        if (!branchDiff.activeDiff) return;
+        void branchDiff.openDiff(branchDiff.activeDiff.path);
+      }}
+      onClose={branchDiff.closeDiff}
+    />
   ) : null;
 
   const hideSidebar = splitGit ? !sidebarOpen : showingSub;
@@ -197,7 +246,32 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 selectedStaged={git.dirtyDiff?.staged}
                 filter={git.dirtyFilter}
                 onFilterChange={git.setDirtyFilter}
-                onOpenDiff={(file) => void git.openDirtyDiff(file)}
+                onOpenDiff={(file) => {
+                  branchDiff.closeDiff();
+                  void git.openDirtyDiff(file);
+                }}
+              />
+            ) : null}
+
+            {branchDiff.visible ? (
+              <GitBranchDiffBox
+                sessionId={session.id}
+                open={branchDiff.open}
+                onToggleOpen={branchDiff.toggleOpen}
+                baseRef={branchDiff.baseRef}
+                baseGroups={branchDiff.baseGroups}
+                onSelectBase={branchDiff.selectBase}
+                files={branchDiff.visibleFiles}
+                totalCount={branchDiff.summary?.files.length ?? 0}
+                totals={branchDiff.totals}
+                repoPrefix={git.graph?.repo_prefix}
+                selectedPath={branchDiff.activeDiff?.path ?? null}
+                loading={branchDiff.loadingSummary}
+                error={branchDiff.summaryErr}
+                filter={branchDiff.filter}
+                onFilterChange={branchDiff.setFilter}
+                onOpenDiff={(filePath) => void branchDiff.openDiff(filePath)}
+                onRetry={branchDiff.retrySummary}
               />
             ) : null}
 
@@ -217,7 +291,10 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 filter={git.detailFileFilter}
                 standalone
                 onFilterChange={git.setDetailFileFilter}
-                onSelectFile={(path) => git.fetchSingleFileDiff(standaloneDetail.sha, path)}
+                onSelectFile={(path) => {
+                  branchDiff.closeDiff();
+                  git.fetchSingleFileDiff(standaloneDetail.sha, path);
+                }}
                 onClose={() => git.setExpandedSha(null)}
               />
             ) : git.expandedSha && !expandedInGraph && git.loadingCommitSha === git.expandedSha ? (
@@ -299,9 +376,10 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                               }
                               filter={git.detailFileFilter}
                               onFilterChange={git.setDetailFileFilter}
-                              onSelectFile={(path) =>
-                                git.fetchSingleFileDiff(expandedDetail.sha, path)
-                              }
+                              onSelectFile={(path) => {
+                                branchDiff.closeDiff();
+                                git.fetchSingleFileDiff(expandedDetail.sha, path);
+                              }}
                             />
                           ) : git.loadingCommitSha === commit.sha ? (
                             <div className={styles.expandedLoading}>正在读取变更文件…</div>

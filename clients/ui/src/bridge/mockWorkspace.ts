@@ -166,6 +166,35 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           diff: "",
           truncated: false,
         };
+      case "workspace_git_branch_diff": {
+        const base = command.base_ref || "origin/main";
+        const files = [
+          { path: DIRTY_PATH, status: "M", additions: 14, deletions: 3 },
+          { path: "README.md", status: "M", additions: 4, deletions: 1 },
+        ];
+        if (command.path) {
+          return {
+            type: "workspace_git_branch_diff",
+            current_branch: "main",
+            base_ref: base,
+            commit_count: 1,
+            files: [],
+            diff: `--- a/${command.path}\n+++ b/${command.path}\n@@ -1 +1,2 @@\n //! Hub\n+println!("branch net change");\n`,
+            truncated: false,
+          };
+        }
+        return {
+          type: "workspace_git_branch_diff",
+          current_branch: "main",
+          base_ref: base,
+          commit_count: 1,
+          files: command.include_diff ? [] : files,
+          diff: command.include_diff
+            ? `--- a/${DIRTY_PATH}\n+++ b/${DIRTY_PATH}\n@@ -1 +1,2 @@\n //! Hub\n+println!("branch net change");\n`
+            : "",
+          truncated: false,
+        };
+      }
       case "session_process_tree":
         return {
           type: "session_process_tree",

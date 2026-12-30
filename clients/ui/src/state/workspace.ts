@@ -6,6 +6,7 @@ import type {
   FileContent,
   FileEntry,
   FileSearchMatch,
+  GitBranchDiff,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
@@ -143,6 +144,23 @@ export async function loadGitCommit(
       ...(path ? { path } : {}),
     },
     "workspace_git_commit",
+  );
+  return detail;
+}
+
+export async function loadGitBranchDiff(
+  sessionId: string,
+  opts: { baseRef?: string | null; path?: string; includeDiff?: boolean } = {},
+): Promise<GitBranchDiff> {
+  const { type: _, ...detail } = await call(
+    {
+      type: "workspace_git_branch_diff",
+      session_id: sessionId,
+      base_ref: opts.baseRef ?? null,
+      ...(opts.path ? { path: opts.path } : {}),
+      ...(opts.includeDiff ? { include_diff: true } : {}),
+    },
+    "workspace_git_branch_diff",
   );
   return detail;
 }

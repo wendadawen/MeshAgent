@@ -52,6 +52,7 @@ function putLruMap<T>(
 export function useGitTabState(session: Session, active: boolean) {
   const connected = useMesh((s) => s.connection.state === "connected");
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
+  const [graphTick, setGraphTick] = useState(0);
   const [loading, setLoading] = useState(false);
   const [selectedBranch, setSelectedBranch] = useState(CURRENT_BRANCH_VALUE);
   const [searchText, setSearchText] = useState("");
@@ -130,6 +131,7 @@ export function useGitTabState(session: Session, active: boolean) {
           return;
         }
         setGraph(data);
+        setGraphTick((n) => n + 1);
       } catch (err) {
         if (alive()) {
           // 仅在原翻页请求本身失败时回滚 limit，防止搜索/切分支打断后的跨操作误回滚。
@@ -510,9 +512,15 @@ export function useGitTabState(session: Session, active: boolean) {
     void reload(selectedBranch, searchText, limit);
   }, [clearSearchTimer, guard, reload, selectedBranch, searchText, limit]);
 
+  const clearSubDiffs = useCallback(() => {
+    closeDirtyDiff();
+    closeActiveFileDiff();
+  }, [closeDirtyDiff, closeActiveFileDiff]);
+
   return {
     connected,
     graph,
+    graphTick,
     loading,
     selectedBranch,
     activeBranchValue,
@@ -545,6 +553,7 @@ export function useGitTabState(session: Session, active: boolean) {
     openDirtyDiff,
     closeDirtyDiff,
     closeActiveFileDiff,
+    clearSubDiffs,
     fetchSingleFileDiff,
     refreshGraph,
   };

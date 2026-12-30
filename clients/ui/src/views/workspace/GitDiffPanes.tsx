@@ -145,12 +145,15 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   repoPrefix?: string;
   diff: string;
   truncated: boolean;
+  loading?: boolean;
+  error?: string | null;
   fileIndex?: number;
   fileCount?: number;
   embeddedInSplit?: boolean;
   sidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   onStepFile?: (delta: -1 | 1) => void;
+  onRetry?: () => void;
   onClose: () => void;
 }) {
   const {
@@ -160,12 +163,15 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
     repoPrefix,
     diff,
     truncated,
+    loading = false,
+    error = null,
     fileIndex,
     fileCount,
     embeddedInSplit,
     sidebarOpen,
     onToggleSidebar,
     onStepFile,
+    onRetry,
   } = props;
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const diffView = useGitDiffViewPrefs(bodyRef);
@@ -257,9 +263,20 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         {truncated ? (
           <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>前 256 KB</div>
         ) : null}
-        {diff ? (
+        {loading && !diff ? (
+          <div className={chrome.paneEmpty}>正在加载 Diff…</div>
+        ) : error ? (
+          <div className={chrome.paneEmpty}>
+            <div>{error}</div>
+            {onRetry ? (
+              <Button size="xs" onClick={onRetry}>
+                重试
+              </Button>
+            ) : null}
+          </div>
+        ) : diff ? (
           <DiffLines
-            key={`${path ?? ""}\0${staged ? "1" : "0"}`}
+            key={`${props.title}\0${path ?? ""}\0${staged ? "1" : "0"}`}
             diff={diff}
             variant="pane"
             filePath={path ?? ""}

@@ -1,0 +1,76 @@
+/* Git 分支总改动折叠区：沿用改动区无框行内基线选择器与文件统计排版，零额外顶栏负担。 */
+
+.headLeft {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.baseSelect {
+  flex: 0 1 auto;
+  min-width: 48px;
+  max-width: 150px;
+}
+
+.baseSelect button[aria-haspopup="listbox"] {
+  height: 24px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  box-shadow: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.stats {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.count {
+  color: var(--color-text-3);
+}
+
+.errRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 4px;
+  font-size: var(--fs-sm);
+  color: var(--color-err-fg);
+}
+
+.retryBtn {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-2);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .retryBtn:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .baseSelect button[aria-haspopup="listbox"] {
+    height: 28px;
+    font-size: var(--fs-sm);
+  }
+}

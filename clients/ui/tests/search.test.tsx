@@ -83,7 +83,7 @@ describe("搜索与筛选能力", () => {
 
   it("GitTab 默认定位当前项目分支，支持按关键词搜索并切换分支视图", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByTitle, getByPlaceholderText, findByText, queryByText } = render(
+    const { findByTitle, getByPlaceholderText, findByRole, queryByText } = render(
       <GitTab session={session} />,
     );
     const trigger = await findByTitle("* main");
@@ -91,7 +91,7 @@ describe("搜索与筛选能力", () => {
     const input = getByPlaceholderText("搜索分支…");
     fireEvent.change(input, { target: { value: "origin" } });
     expect(queryByText("HEAD -> main")).toBeTruthy();
-    fireEvent.click(await findByText("origin/main"));
+    fireEvent.click(await findByRole("option", { name: "origin/main" }));
     await waitFor(() => {
       expect(trigger.textContent).toContain("origin/main");
     });
