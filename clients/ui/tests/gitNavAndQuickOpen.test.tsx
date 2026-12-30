@@ -76,8 +76,8 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
     expect(graphSpy).toHaveBeenCalledWith("s1", 80, "HEAD", null);
 
-    // 用户手动点击未提交徽章收起
-    fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+    // 用户手动点击未提交折叠头收起
+    fireEvent.click(screen.getByRole("button", { name: /改动\s*1/ }));
     expect(screen.queryByTitle("src/auto.ts")).toBeNull();
 
     // 刷新后仍保持收起，尊重用户操作不自动弹回
@@ -92,7 +92,7 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
 
     // 再次手动收起后换会话，同样重置并默认展开新会话的未提交改动
-    fireEvent.click(screen.getByRole("button", { name: "1 项未提交" }));
+    fireEvent.click(screen.getByRole("button", { name: /改动\s*1/ }));
     expect(screen.queryByTitle("src/auto.ts")).toBeNull();
     rerender(<GitTab session={s2} />);
     expect(await screen.findByTitle("src/other.ts")).toBeTruthy();
@@ -254,7 +254,7 @@ describe("GitTab 未提交改动默认展开与连续翻阅", () => {
 
       const view = render(<GitTab session={s1} />);
       expect(view.container.querySelector('[data-split-git="true"]')).not.toBeNull();
-      expect(await screen.findByText("从左侧选择未提交改动或提交文件查看 Diff")).toBeTruthy();
+      expect(await screen.findByText("选择文件查看 Diff")).toBeTruthy();
 
       // 点击左侧未提交文件后右侧实时打开左右对照 Diff，左侧列表仍保持可见
       fireEvent.click(await screen.findByTitle("src/a.ts"));

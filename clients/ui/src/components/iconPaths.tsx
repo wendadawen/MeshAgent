@@ -263,6 +263,12 @@ export const ICONS = {
       <path d="M12 4.5v15" />
     </>
   ),
+  diff: (
+    <>
+      <rect x="4" y="3.5" width="16" height="17" rx="2" />
+      <path d="M12 7.5v5M9.5 10h5M9.5 16h5" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof ICONS;

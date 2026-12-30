@@ -165,18 +165,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                   onChange={git.selectBranch}
                 />
               </div>
-              {git.graph && git.graph.dirty_files.length > 0 ? (
-                <button
-                  type="button"
-                  className={
-                    git.dirtyOpen ? `${styles.dirtyChip} ${styles.dirtyChipOn}` : styles.dirtyChip
-                  }
-                  onClick={git.toggleDirtyOpen}
-                >
-                  {git.graph.dirty_files.length} 项未提交
-                </button>
-              ) : null}
               <IconButton
+                className={styles.refreshBtn}
                 title="刷新"
                 disabled={!git.connected || git.loading}
                 onClick={git.refreshGraph}
@@ -188,16 +178,18 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               variant="box"
               className={styles.searchInput}
               value={git.searchText}
-              placeholder="搜索提交或 SHA"
+              placeholder="搜索"
               clearLabel="清空"
               onChange={git.setSearchText}
             />
           </div>
 
           <div className={`${chrome.paneList} ${styles.list}`}>
-            {git.dirtyOpen && git.graph && git.graph.dirty_files.length > 0 ? (
+            {git.graph && git.graph.dirty_files.length > 0 ? (
               <GitDirtyFilesBox
                 sessionId={session.id}
+                open={git.dirtyOpen}
+                onToggleOpen={git.toggleDirtyOpen}
                 files={git.visibleDirtyFiles}
                 totalCount={git.graph.dirty_files.length}
                 repoPrefix={git.graph.repo_prefix}
@@ -281,8 +273,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                             <div className={styles.refRow}>
                               {commit.refs.map((ref) => (
                                 <span key={ref} className={styles.refPill} title={ref}>
-                                  <Icon name="branch" size={11} />
-                                  <span>{ref}</span>
+                                  {ref}
                                 </span>
                               ))}
                             </div>
@@ -356,7 +347,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                   <span className={styles.gitEmptyIcon}>
                     <Icon name="branch" size={20} />
                   </span>
-                  <p className={styles.gitEmptyText}>从左侧选择未提交改动或提交文件查看 Diff</p>
+                  <p className={styles.gitEmptyText}>选择文件查看 Diff</p>
                   <div className={styles.gitEmptyActions}>
                     {!sidebarOpen ? (
                       <Button size="xs" onClick={toggleSidebar}>
@@ -365,7 +356,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     ) : null}
                     {git.graph && git.graph.dirty_files.length > 0 ? (
                       <Button size="xs" onClick={() => void git.openDirtyDiff(null)}>
-                        查看全部未提交改动
+                        全部 Diff
                       </Button>
                     ) : null}
                   </div>

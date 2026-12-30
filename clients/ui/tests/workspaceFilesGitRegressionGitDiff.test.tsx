@@ -79,6 +79,8 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     const { unmount } = render(
       <GitDirtyFilesBox
         sessionId="s1"
+        open
+        onToggleOpen={() => {}}
         files={dirty}
         totalCount={1}
         filter=""
@@ -160,7 +162,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     });
 
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
-    await screen.findByRole("button", { name: "1 项未提交" });
+    await screen.findByRole("button", { name: /改动\s*1/ });
     fireEvent.click(await screen.findByTitle("dirty.ts"));
 
     fireEvent.click(screen.getByRole("button", { name: /feat: first/ }));
@@ -260,7 +262,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     fireEvent.click(screen.getByRole("button", { name: "加载更多" }));
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", null));
 
-    fireEvent.change(screen.getByPlaceholderText("搜索提交或 SHA"), {
+    fireEvent.change(screen.getByPlaceholderText("搜索"), {
       target: { value: "needle" },
     });
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", "needle"));

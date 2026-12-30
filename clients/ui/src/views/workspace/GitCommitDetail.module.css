@@ -61,35 +61,57 @@
 
 .dirtyBox {
   flex: none;
-  padding: 8px 10px 10px;
+  padding: 5px 8px 6px;
   border-bottom: 1px solid var(--color-line);
+}
+
+.dirtyBoxClosed {
+  padding-bottom: 5px;
 }
 
 .dirtyHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
-  padding: 0 2px;
-  font-size: var(--fs-2xs);
-  font-weight: 560;
-  color: var(--color-text-3);
+  gap: 4px;
+  min-height: 26px;
 }
 
-.dirtyDiffBtn {
+.dirtyBox:not(.dirtyBoxClosed) .dirtyHead {
+  margin-bottom: 4px;
+}
+
+.dirtyToggle {
   display: inline-flex;
-  flex: none;
   align-items: center;
-  height: 24px;
-  padding: 0 6px;
+  gap: 5px;
+  height: 26px;
+  padding: 0 4px;
   border-radius: var(--radius-xs);
-  background: transparent;
   font-size: var(--fs-sm);
   font-weight: 500;
   color: var(--color-text-2);
-  transition:
-    background-color 0.14s var(--ease),
-    color 0.14s var(--ease);
+  transition: background-color 0.14s var(--ease);
+}
+
+.dirtyChev {
+  flex: none;
+  color: var(--color-text-4);
+}
+
+.dirtyDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-warn);
+}
+
+.dirtyCount {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
 }
 
 .inlineFilter {
@@ -213,7 +235,7 @@
 
 .detailMsg {
   font-size: var(--fs-sm);
-  font-weight: 560;
+  font-weight: 500;
   line-height: 1.45;
   color: var(--color-text);
   white-space: pre-wrap;
@@ -226,8 +248,8 @@
   justify-content: space-between;
   gap: 8px;
   margin: 2px 0;
-  font-size: var(--fs-2xs);
-  font-weight: 560;
+  font-size: var(--fs-sm);
+  font-weight: 500;
   color: var(--color-text-3);
 }
 
@@ -306,7 +328,7 @@
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
-  font-weight: 540;
+  font-weight: 500;
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -393,7 +415,7 @@
   }
 
   .stepBtn:not(:disabled):hover,
-  .dirtyDiffBtn:hover {
+  .dirtyToggle:hover {
     background: var(--color-hover);
     color: var(--color-text);
   }

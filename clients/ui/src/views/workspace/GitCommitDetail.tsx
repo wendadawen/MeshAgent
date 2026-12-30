@@ -119,9 +119,11 @@ function splitDisplayPath(path: string): { name: string; dir: string } {
   return { name: path.slice(slash + 1), dir: path.slice(0, slash) };
 }
 
-/** 未提交改动文件列表卡片（与提交文件列表共享 VSCode 文件名/目录拆分视觉）。 */
+/** 未提交改动文件列表卡片（自带折叠头与全部 Diff 图标入口，零冗余重复栏位）。 */
 export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
   sessionId: string;
+  open: boolean;
+  onToggleOpen: () => void;
   files: readonly GitStatusFile[];
   totalCount: number;
   repoPrefix?: string;
@@ -131,86 +133,109 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
   onFilterChange: (value: string) => void;
   onOpenDiff: (file: GitStatusFile | null) => void;
 }) {
-  const { sessionId, files, totalCount, repoPrefix, selectedPath, selectedStaged, filter } = props;
+  const {
+    sessionId,
+    open,
+    onToggleOpen,
+    files,
+    totalCount,
+    repoPrefix,
+    selectedPath,
+    selectedStaged,
+    filter,
+  } = props;
   return (
-    <div className={styles.dirtyBox}>
+    <div className={open ? styles.dirtyBox : `${styles.dirtyBox} ${styles.dirtyBoxClosed}`}>
       <div className={styles.dirtyHead}>
-        <span>未提交改动 ({totalCount})</span>
         <button
           type="button"
-          className={styles.dirtyDiffBtn}
+          className={styles.dirtyToggle}
+          aria-expanded={open}
+          onClick={onToggleOpen}
+        >
+          <Icon name={open ? "chevD" : "chevR"} size={12} className={styles.dirtyChev} />
+          <span className={styles.dirtyDot} aria-hidden="true" />
+          <span>改动</span>
+          <span className={styles.dirtyCount}>{totalCount}</span>
+        </button>
+        <IconButton
+          size="sm"
+          title="全部 Diff"
+          aria-label="全部 Diff"
           onClick={() => props.onOpenDiff(null)}
         >
-          全部 Diff
-        </button>
+          <Icon name="diff" size={14} />
+        </IconButton>
       </div>
-      {totalCount >= 6 ? (
+      {open && totalCount >= 6 ? (
         <FilterInput
           variant="compact"
           className={styles.inlineFilter}
           value={filter}
-          placeholder="筛选未提交文件…"
-          clearLabel="清空未提交文件筛选"
+          placeholder="筛选文件"
+          clearLabel="清空筛选"
           onChange={props.onFilterChange}
         />
       ) : null}
-      <div className={styles.fileList}>
-        {files.map((f, i) => {
-          const { name, dir } = splitDisplayPath(f.path);
-          const safePath = sanitizeBidiDisplay(f.path);
-          const safeName = sanitizeBidiDisplay(name);
-          const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
-          const isSelected =
-            selectedPath !== null &&
-            selectedPath !== undefined &&
-            selectedPath === f.path &&
-            Boolean(selectedStaged) === Boolean(f.staged);
-          return (
-            <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
-              <button
-                type="button"
-                className={isSelected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
-                title={safePath}
-                onClick={() => props.onOpenDiff(f)}
-              >
-                <span
-                  className={styles.fileStatus}
-                  data-st={f.status}
-                  title={gitStatusLabel(f.status, f.staged)}
-                  aria-label={gitStatusLabel(f.status, f.staged)}
+      {open ? (
+        <div className={styles.fileList}>
+          {files.map((f, i) => {
+            const { name, dir } = splitDisplayPath(f.path);
+            const safePath = sanitizeBidiDisplay(f.path);
+            const safeName = sanitizeBidiDisplay(name);
+            const safeDir = dir ? sanitizeBidiDisplay(dir) : "";
+            const isSelected =
+              selectedPath !== null &&
+              selectedPath !== undefined &&
+              selectedPath === f.path &&
+              Boolean(selectedStaged) === Boolean(f.staged);
+            return (
+              <div key={`${f.path}-${f.staged ? "s" : "u"}-${i}`} className={styles.fileRowWrap}>
+                <button
+                  type="button"
+                  className={isSelected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
+                  title={safePath}
+                  onClick={() => props.onOpenDiff(f)}
                 >
-                  {f.status}
-                </span>
-                <span className={styles.fileNameWrap}>
-                  <span className={styles.fileName}>
-                    <bdi>{safeName}</bdi>
+                  <span
+                    className={styles.fileStatus}
+                    data-st={f.status}
+                    title={gitStatusLabel(f.status, f.staged)}
+                    aria-label={gitStatusLabel(f.status, f.staged)}
+                  >
+                    {f.status}
                   </span>
-                  {safeDir ? (
-                    <span className={styles.fileDir}>
-                      <bdi>{safeDir}</bdi>
+                  <span className={styles.fileNameWrap}>
+                    <span className={styles.fileName}>
+                      <bdi>{safeName}</bdi>
                     </span>
-                  ) : null}
+                    {safeDir ? (
+                      <span className={styles.fileDir}>
+                        <bdi>{safeDir}</bdi>
+                      </span>
+                    ) : null}
+                  </span>
+                  {f.staged ? <Tag accent>暂存</Tag> : null}
+                </button>
+                <span className={styles.rowActions}>
+                  <IconButton
+                    size="sm"
+                    title="在文件面板打开"
+                    onClick={() =>
+                      openWorkspaceFile(
+                        sessionId,
+                        repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
+                      )
+                    }
+                  >
+                    <Icon name="external" size={12} />
+                  </IconButton>
                 </span>
-                {f.staged ? <Tag accent>暂存</Tag> : null}
-              </button>
-              <span className={styles.rowActions}>
-                <IconButton
-                  size="sm"
-                  title="在文件面板打开"
-                  onClick={() =>
-                    openWorkspaceFile(
-                      sessionId,
-                      repoPathToWorkspacePath(resolveGitTargetPath(f.path), repoPrefix),
-                    )
-                  }
-                >
-                  <Icon name="external" size={12} />
-                </IconButton>
-              </span>
-            </div>
-          );
-        })}
-      </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 });
