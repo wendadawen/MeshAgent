@@ -134,12 +134,20 @@
   line-height: 1.55;
 }
 
+.previewPreClip {
+  overflow-x: hidden;
+}
+
 .previewLine {
   display: flex;
   align-items: baseline;
   min-width: max-content;
   padding: 0 var(--space-3) 0 var(--space-2);
   color: var(--color-text-3);
+}
+
+.previewPreClip .previewLine {
+  min-width: 100%;
 }
 
 .previewAdd {
@@ -162,16 +170,38 @@
   user-select: none;
 }
 
+.previewSign {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  opacity: 0.72;
+  user-select: none;
+}
+
 .previewCode {
   white-space: pre;
 }
 
 .previewMore {
-  padding: var(--space-1) var(--space-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  height: 24px;
   border-top: 1px solid var(--color-line);
-  background: var(--color-surface-sub);
+  background: transparent;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
+  transition:
+    background 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .diffPreview:hover .previewMore {
+    background: var(--color-hover);
+    color: var(--color-text-2);
+  }
 }
 
 .chev {

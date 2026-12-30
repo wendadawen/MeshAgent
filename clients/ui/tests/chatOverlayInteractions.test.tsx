@@ -254,11 +254,11 @@ describe("P0/P1 对话与浮层核心修复", () => {
     expect(head.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(head);
     expect(head.getAttribute("aria-expanded")).toBe("true");
-    const moreBtn = screen.getByRole("button", { name: /继续展开 · 已显示 2000/ });
+    const moreBtn = screen.getByRole("button", { name: /更多 \(2000/ });
     fireEvent.click(moreBtn);
-    expect(screen.getByRole("button", { name: /继续展开 · 已显示 22000/ })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /继续展开 · 已显示 22000/ }));
-    fireEvent.click(screen.getByRole("button", { name: /继续展开 · 已显示 42000/ }));
+    expect(screen.getByRole("button", { name: /更多 \(22000/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /更多 \(22000/ }));
+    fireEvent.click(screen.getByRole("button", { name: /更多 \(42000/ }));
     // 超过 50,000 字符后不再生成着色 span 节点。
     const pre = document.querySelector("pre");
     expect(pre?.querySelectorAll("span").length ?? 0).toBe(0);

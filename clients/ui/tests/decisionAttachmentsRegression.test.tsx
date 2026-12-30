@@ -301,13 +301,13 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
       </div>,
     );
     docked.container.firstElementChild?.addEventListener("mesh:release-stick", onRelease);
-    fireEvent.click(screen.getByRole("button", { name: /展开全部/ }));
+    fireEvent.click(screen.getByRole("button", { name: /展开省略/ }));
     expect(onRelease).not.toHaveBeenCalled();
     docked.unmount();
 
     const outside = render(<DecisionCommandPreview command={longCmd} />);
     outside.container.addEventListener("mesh:release-stick", onRelease);
-    fireEvent.click(outside.getByRole("button", { name: /展开全部/ }));
+    fireEvent.click(outside.getByRole("button", { name: /展开省略/ }));
     expect(onRelease).toHaveBeenCalledTimes(1);
   });
 });
@@ -367,6 +367,21 @@ describe("ToolCard / ContextChart / ImageAttachments / QrScanner 回归", () => 
     groupView.unmount();
     expect(cancelSpy).toHaveBeenCalledWith(42);
 
+    const shortDiff = [
+      "--- a/src/short.ts",
+      "+++ b/src/short.ts",
+      "@@ -1,2 +1,10 @@",
+      " const a = 0;",
+      "-const b = 1;",
+      ...Array.from({ length: 8 }, (_, i) => `+const x${i} = ${i};`),
+    ].join("\n");
+    const shortView = render(
+      <ToolCard name="edit_file" input="File src/short.ts" output={shortDiff} ok duration="0.0s" />,
+    );
+    expect(screen.getByText("src/short.ts")).toBeTruthy();
+    expect(shortView.container.textContent).not.toContain("其余");
+    shortView.unmount();
+
     const diff = [
       "--- a/src/demo.ts",
       "+++ b/src/demo.ts",
@@ -381,7 +396,7 @@ describe("ToolCard / ContextChart / ImageAttachments / QrScanner 回归", () => 
     expect(screen.getByText("src/demo.ts")).toBeTruthy();
     expect(screen.getByText("+12")).toBeTruthy();
     expect(screen.getByText("-1")).toBeTruthy();
-    expect(screen.getByText(/还有 7 行变更/)).toBeTruthy();
+    expect(screen.getByText("其余 6 行")).toBeTruthy();
     fireEvent.click(editView.container.querySelector("[data-edit-diff-preview]")!);
     expect(editView.container.querySelector('[data-diff-file="src/demo.ts"]')).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /src\/demo\.ts/ }));

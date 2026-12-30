@@ -331,12 +331,13 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
                 type="button"
                 className={styles.ellipsis}
                 aria-expanded={false}
+                aria-label={`展开省略的 ${split.omittedChars} 字符`}
                 onClick={(e) => {
                   dispatchScrollHint(RELEASE_STICK_EVENT, e.currentTarget, wrapRef.current);
                   setExpanded(true);
                 }}
               >
-                … 已省略 {split.omittedChars} 个字符 · 展开全部
+                … 省略 {split.omittedChars} 字符 …
               </button>
               {renderSegments(tailSegments, "t")}
             </>
@@ -353,7 +354,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
             setExpanded(false);
           }}
         >
-          收起中间片段
+          收起
         </button>
       ) : null}
     </div>

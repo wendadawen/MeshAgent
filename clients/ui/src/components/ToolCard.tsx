@@ -14,62 +14,44 @@ import { sliceUtf16Safe } from "../lib/format";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
 import { parseUnifiedDiff, type DiffFileBlock, type ParsedDiffLine } from "./diffParser";
+import { splitDiffLinePrefix } from "./diffWord";
 import { Icon } from "./Icon";
-import { commandOf, kindOf, toolSummary } from "./toolMeta";
+import {
+  clipHeadSummary,
+  commandOf,
+  extractInlineDiff,
+  firstNonEmptyLine,
+  guessDiffFilePath,
+  kindOf,
+  toolSummary,
+} from "./toolMeta";
 import styles from "./ToolCard.module.css";
 
 const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
-const PREVIEW_DIFF_LINES = 7;
+const PREVIEW_DIFF_LINES = 8;
+const PREVIEW_DIFF_SLACK = 4;
 const EXPAND_STEP_CHARS = 20_000;
 const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
-const INLINE_DIFF_MAX_CHARS = 120_000;
 const MAX_RENDER_CHARS = 200_000;
 /** 通过标准 DOM 冒泡通知上层对话滚动容器释放贴底或收起回锚，保持 components 纯展示零跨层依赖。 */
 const RELEASE_STICK_EVENT = "mesh:release-stick";
 const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
-function releaseStick(target: EventTarget | null, container?: HTMLElement | null) {
+function dispatchHint(type: string, target: EventTarget | null, container?: HTMLElement | null) {
   if (target instanceof HTMLElement) {
     target.dispatchEvent(
-      new CustomEvent(RELEASE_STICK_EVENT, {
+      new CustomEvent(type, {
         bubbles: true,
         detail: { trigger: target, container: container ?? null },
       }),
     );
   }
 }
-function anchorCollapse(target: EventTarget | null, container?: HTMLElement | null) {
-  if (target instanceof HTMLElement) {
-    target.dispatchEvent(
-      new CustomEvent(ANCHOR_COLLAPSE_EVENT, {
-        bubbles: true,
-        detail: { trigger: target, container: container ?? null },
-      }),
-    );
-  }
-}
-const UNIFIED_HUNK_RE = /^@{2,}\s+(?:-\d+(?:,\d+)?\s+)+\+\d+(?:,\d+)?\s+@{2,}/m;
-const DIFF_GIT_HEADER_RE = /^diff --(?:git|cc|combined) /m;
-const UNIFIED_OLD_RE = /^--- /m;
-const UNIFIED_NEW_RE = /^\+\+\+ /m;
-
-/** 识别适合直接内联渲染结构化 Diff 的工具输出（避免把超长二进制日志塞给 Diff 解析器）。 */
-function extractInlineDiff(kindLabel: string, output: string): string | null {
-  if (!output || output.length > INLINE_DIFF_MAX_CHARS) return null;
-  if (DIFF_GIT_HEADER_RE.test(output)) return output;
-  if (UNIFIED_HUNK_RE.test(output)) {
-    if (kindLabel === "编辑") return output;
-    if (UNIFIED_OLD_RE.test(output) && UNIFIED_NEW_RE.test(output)) return output;
-  }
-  return null;
-}
-
-function guessDiffFilePath(command: string): string {
-  const firstLine = command.trim().split("\n")[0]?.trim() ?? "";
-  if (!firstLine || firstLine.length > 240 || /[\s|;&<>`"'$()]/.test(firstLine)) return "";
-  return firstLine.includes("/") || firstLine.includes(".") ? firstLine : "";
-}
+const releaseStick = (t: EventTarget | null, c?: HTMLElement | null) =>
+  dispatchHint(RELEASE_STICK_EVENT, t, c);
+const anchorCollapse = (t: EventTarget | null, c?: HTMLElement | null) =>
+  dispatchHint(ANCHOR_COLLAPSE_EVENT, t, c);
 
 interface DiffPreviewData {
   added: number;
@@ -78,7 +60,7 @@ interface DiffPreviewData {
   remaining: number;
 }
 
-/** 为代码修改工具提取默认展开的一小段核心 Diff（聚焦首个增删变更并保留 1 行前导上下文）。 */
+/** 为代码修改工具提取默认展开的一小段核心 Diff（<=12 行直接完整显示，避免为藏几行多塞展开栏）。 */
 function buildDiffPreview(blocks: DiffFileBlock[]): DiffPreviewData | null {
   if (blocks.length === 0) return null;
   let added = 0;
@@ -95,37 +77,14 @@ function buildDiffPreview(blocks: DiffFileBlock[]): DiffPreviewData | null {
   }
   if (primaryLines.length === 0) return null;
 
+  if (blocks.length === 1 && totalCodeLines <= PREVIEW_DIFF_LINES + PREVIEW_DIFF_SLACK) {
+    return { added, removed, lines: primaryLines, remaining: 0 };
+  }
   const firstChangeIdx = primaryLines.findIndex((l) => l.kind === "add" || l.kind === "del");
   const start = firstChangeIdx > 0 ? firstChangeIdx - 1 : 0;
   const lines = primaryLines.slice(start, start + PREVIEW_DIFF_LINES);
   const remaining = Math.max(0, totalCodeLines - lines.length);
   return { added, removed, lines, remaining };
-}
-/** 折叠顶栏单行摘要上限：避免超长单行命令（如 base64 上传脚本）触发 macOS WebKit ellipsis 布局溢出变空白。 */
-const HEAD_SUMMARY_CHARS = 240;
-
-function clipHeadSummary(text: string): string {
-  // 先裁剪前段再执行空白折叠正则，避免数百 KB 单行命令在渲染摘要时全量扫描。
-  const trimmed = text.trimStart();
-  const head = sliceUtf16Safe(trimmed, HEAD_SUMMARY_CHARS * 4);
-  const flat = head.replace(/\s+/g, " ").trim();
-  if (flat.length <= HEAD_SUMMARY_CHARS && trimmed.length <= HEAD_SUMMARY_CHARS * 4) {
-    return flat;
-  }
-  return `${sliceUtf16Safe(flat, HEAD_SUMMARY_CHARS)}…`;
-}
-
-function firstNonEmptyLine(text: string): string {
-  let start = 0;
-  while (start < text.length) {
-    const nl = text.indexOf("\n", start);
-    const end = nl === -1 ? text.length : nl;
-    const trimmed = text.slice(start, end).trim();
-    if (trimmed.length > 0) return trimmed;
-    if (nl === -1) break;
-    start = nl + 1;
-  }
-  return "";
 }
 
 export type FadeState = "none" | "top" | "bottom" | "both";
@@ -291,8 +250,11 @@ export const ToolCard = memo(function ToolCard(props: {
           data-edit-diff-preview
           role="button"
           tabIndex={0}
-          aria-label="展开完整 Diff"
-          onClick={(e) => openCard(e.currentTarget)}
+          aria-label="展开差异"
+          onClick={(e) => {
+            if (window.getSelection()?.toString()) return;
+            openCard(e.currentTarget);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
@@ -300,9 +262,16 @@ export const ToolCard = memo(function ToolCard(props: {
             }
           }}
         >
-          <pre className={styles.previewPre}>
+          <pre
+            className={
+              diffPreview.remaining > 0
+                ? `${styles.previewPre} ${styles.previewPreClip}`
+                : styles.previewPre
+            }
+          >
             {diffPreview.lines.map((line, i) => {
               const lineNo = line.newLine ?? line.oldLine;
+              const { prefix, content } = splitDiffLinePrefix(line);
               const rowCls =
                 line.kind === "add"
                   ? `${styles.previewLine} ${styles.previewAdd}`
@@ -312,14 +281,16 @@ export const ToolCard = memo(function ToolCard(props: {
               return (
                 <div key={i} className={rowCls}>
                   <span className={styles.previewNo}>{lineNo ?? ""}</span>
-                  <span className={styles.previewCode}>{line.text}</span>
+                  <span className={styles.previewSign}>{prefix}</span>
+                  <span className={styles.previewCode}>{content}</span>
                 </div>
               );
             })}
           </pre>
           {diffPreview.remaining > 0 ? (
             <div className={styles.previewMore}>
-              还有 {diffPreview.remaining} 行变更 · 点击展开完整 Diff
+              <Icon name="chevD" size={11} />
+              <span>其余 {diffPreview.remaining} 行</span>
             </div>
           ) : null}
         </div>
@@ -359,7 +330,7 @@ export const ToolCard = memo(function ToolCard(props: {
                 else setFullCmd((v) => !v);
               }}
             >
-              {effectiveFullCmd ? "收起命令" : `展开完整命令 · ${command.length} 字`}
+              {effectiveFullCmd ? "收起" : `展开全部 (${command.length} 字)`}
             </button>
           ) : null}
           {inlineDiff !== null ? (
@@ -395,10 +366,10 @@ export const ToolCard = memo(function ToolCard(props: {
                 >
                   {canExpandMore
                     ? output.length <= COLORIZE_MAX_CHARS
-                      ? `展开全部 · ${output.length} 字`
-                      : `继续展开 · 已显示 ${capLimit} / ${output.length} 字`
+                      ? `展开全部 (${output.length} 字)`
+                      : `更多 (${capLimit} / ${output.length} 字)`
                     : hitHardCap
-                      ? `收起 · 已达预览上限 ${MAX_RENDER_CHARS} / ${output.length} 字`
+                      ? `收起 (已限 ${MAX_RENDER_CHARS} / ${output.length} 字)`
                       : "收起"}
                 </button>
               ) : null}
@@ -534,7 +505,7 @@ export const ToolGroup = memo(function ToolGroup(props: {
                 else setExpanded(true);
               }}
             >
-              已折叠前 {items.length - visible.length} 项，点击展开全部
+              展开前 {items.length - visible.length} 项
             </button>
           ) : null}
           {visible.map((item) => {

@@ -108,9 +108,9 @@ describe("审批命令头尾截断与风险高亮", () => {
     expect(screen.getByText("含高危片段")).toBeTruthy();
     expect(screen.getByText(/rm -rf/)).toBeTruthy();
 
-    const expandBtn = screen.getByRole("button", { name: /展开全部/ });
+    const expandBtn = screen.getByRole("button", { name: /展开省略/ });
     fireEvent.click(expandBtn);
-    expect(screen.getByRole("button", { name: "收起中间片段" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "收起" })).toBeTruthy();
   });
 
   it("高亮不可见零宽字符与控制字符", () => {

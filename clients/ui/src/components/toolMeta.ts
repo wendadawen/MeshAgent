@@ -1,5 +1,6 @@
 // 工具调用语义分类、命令标题清洗与分组摘要：统一三家驱动与历史记录，彻底消除裸露英文 `other`。
 
+import { sliceUtf16Safe } from "../lib/format";
 import type { IconName } from "./Icon";
 
 interface ToolKindMeta {
@@ -187,7 +188,7 @@ export function commandOf(input: string, kindLabel?: string): string {
   // 终端命令与小写 shell 命令（grep / find / read 等）绝不剥离首词；仅剥离非终端卡片的首字母大写冗余英文标题前缀。
   if (kindLabel !== "终端" && !shellMatch) {
     const rest = unwrapped.replace(
-      /^(?:Read|Edit|Write|Create|Update|Delete|Move|Find|Grep|Search|Fetch)(?:\s+File)?\s+/,
+      /^(?:(?:Read|Edit|Write|Create|Update|Delete|Move|Find|Grep|Search|Fetch)(?:\s+File)?|File)\s+/,
       "",
     );
     if (rest) return rest;
@@ -218,4 +219,51 @@ export function toolSummary(
         : `已执行 ${items.length} 项操作`;
 
   return { runningCount, failedCount, title, breakdown };
+}
+
+const INLINE_DIFF_MAX_CHARS = 120_000;
+const HEAD_SUMMARY_CHARS = 240;
+const UNIFIED_HUNK_RE = /^@{2,}\s+(?:-\d+(?:,\d+)?\s+)+\+\d+(?:,\d+)?\s+@{2,}/m;
+const DIFF_GIT_HEADER_RE = /^diff --(?:git|cc|combined) /m;
+const UNIFIED_OLD_RE = /^--- /m;
+const UNIFIED_NEW_RE = /^\+\+\+ /m;
+
+/** 识别适合直接内联渲染结构化 Diff 的工具输出（避免把超长二进制日志塞给 Diff 解析器）。 */
+export function extractInlineDiff(kindLabel: string, output: string): string | null {
+  if (!output || output.length > INLINE_DIFF_MAX_CHARS) return null;
+  if (DIFF_GIT_HEADER_RE.test(output)) return output;
+  if (UNIFIED_HUNK_RE.test(output)) {
+    if (kindLabel === "编辑") return output;
+    if (UNIFIED_OLD_RE.test(output) && UNIFIED_NEW_RE.test(output)) return output;
+  }
+  return null;
+}
+
+export function guessDiffFilePath(command: string): string {
+  const firstLine = command.trim().split("\n")[0]?.trim() ?? "";
+  if (!firstLine || firstLine.length > 240 || /[\s|;&<>`"'$()]/.test(firstLine)) return "";
+  return firstLine.includes("/") || firstLine.includes(".") ? firstLine : "";
+}
+
+export function clipHeadSummary(text: string): string {
+  const trimmed = text.trimStart();
+  const head = sliceUtf16Safe(trimmed, HEAD_SUMMARY_CHARS * 4);
+  const flat = head.replace(/\s+/g, " ").trim();
+  if (flat.length <= HEAD_SUMMARY_CHARS && trimmed.length <= HEAD_SUMMARY_CHARS * 4) {
+    return flat;
+  }
+  return `${sliceUtf16Safe(flat, HEAD_SUMMARY_CHARS)}…`;
+}
+
+export function firstNonEmptyLine(text: string): string {
+  let start = 0;
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start);
+    const end = nl === -1 ? text.length : nl;
+    const trimmed = text.slice(start, end).trim();
+    if (trimmed.length > 0) return trimmed;
+    if (nl === -1) break;
+    start = nl + 1;
+  }
+  return "";
 }

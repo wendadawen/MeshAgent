@@ -300,7 +300,7 @@ describe("搜索与筛选能力", () => {
     expect((headBtn.textContent ?? "").length).toBeLessThan(300);
 
     fireEvent.click(headBtn);
-    expect(getByText(/展开完整命令 · 40019 字/)).toBeTruthy();
+    expect(getByText(/展开全部 \(40019 字\)/)).toBeTruthy();
   });
 
   it("Android 原生分片保存桥与 downloadFile 能将文件写入系统下载并弹成功提示", async () => {

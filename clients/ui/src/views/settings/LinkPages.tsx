@@ -67,7 +67,7 @@ export function GeneralPage() {
                   void renameCurrentLink(name);
                 }}
                 onEditingChange={setEditingName}
-                title={connected ? "点击改名" : undefined}
+                title={connected ? "重命名" : undefined}
                 className={
                   connected ? `${linkStyles.nameValue} ${styles.editable}` : linkStyles.nameValue
                 }

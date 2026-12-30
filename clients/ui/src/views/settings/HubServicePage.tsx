@@ -112,7 +112,7 @@ export function HubServicePage() {
                 }}
                 disabled={!online}
                 onEditingChange={setEditingName}
-                title={online ? "点击改名" : undefined}
+                title={online ? "重命名" : undefined}
                 className={online ? `${hubStyles.hubName} ${styles.editable}` : hubStyles.hubName}
                 inputClassName={hubStyles.hubNameInput}
               />

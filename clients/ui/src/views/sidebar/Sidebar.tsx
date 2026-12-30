@@ -286,8 +286,8 @@ function SidebarFooter(props: { online: boolean }) {
         title={
           props.online
             ? aliveCount > 0
-              ? `${aliveCount} 个后台进程，点击管理`
-              : "管理后台进程"
+              ? `${aliveCount} 个后台进程`
+              : "后台进程"
             : `${aliveCount} 个后台进程`
         }
         onClick={() => {

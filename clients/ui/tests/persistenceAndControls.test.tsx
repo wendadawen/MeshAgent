@@ -275,9 +275,9 @@ describe("R1-1B 纯展示组件交互、可访问性与浮层统一", () => {
     const longA = `cmdA ${"a".repeat(900)} tailA`;
     const longB = `cmdB ${"b".repeat(900)} tailB`;
     const preview = render(<DecisionCommandPreview command={longA} />);
-    fireEvent.click(preview.getByRole("button", { name: /展开全部/ }));
-    expect(preview.getByRole("button", { name: "收起中间片段" })).toBeTruthy();
+    fireEvent.click(preview.getByRole("button", { name: /展开省略/ }));
+    expect(preview.getByRole("button", { name: "收起" })).toBeTruthy();
     preview.rerender(<DecisionCommandPreview command={longB} />);
-    expect(preview.getByRole("button", { name: /展开全部/ })).toBeTruthy();
+    expect(preview.getByRole("button", { name: /展开省略/ })).toBeTruthy();
   });
 });
