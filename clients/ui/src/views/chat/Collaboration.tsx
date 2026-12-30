@@ -96,6 +96,7 @@ function useCollabListState(
     openChild?: Record<string, boolean>;
     openTurnsByChild?: Record<string, Record<string, boolean>>;
   } | null,
+  minimal = false,
 ) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
@@ -155,6 +156,7 @@ function useCollabListState(
           parent={session}
           child={child}
           metadataOnly={metadataOnly}
+          minimal={minimal}
           open={Boolean(openChild[child.child_id])}
           openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
@@ -399,6 +401,7 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
   session: Session;
   active?: boolean;
   hideHead?: boolean;
+  minimal?: boolean;
 }) {
   const pageActive = props.active ?? true;
   const hubId = useMesh((s) => s.hubId);
@@ -412,6 +415,7 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
       session={session}
       pageActive={pageActive}
       hideHead={props.hideHead}
+      minimal={props.minimal}
     />
   );
 });
@@ -421,6 +425,7 @@ function CollaborationTabInner(props: {
   session: Session;
   pageActive: boolean;
   hideHead?: boolean;
+  minimal?: boolean;
 }) {
   const { memoryKey, session, pageActive } = props;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
@@ -456,6 +461,7 @@ function CollaborationTabInner(props: {
     pageActive,
     metadataOnly,
     savedInitRef.current,
+    Boolean(props.minimal),
   );
   const snapshotRef = useRef<CollabViewMemory>({
     open: true,
@@ -500,7 +506,10 @@ function CollaborationTabInner(props: {
   }, [children, metadataOnly]);
 
   return (
-    <div className={styles.paneWrap} aria-label="协作列表视图">
+    <div
+      className={props.minimal ? `${styles.paneWrap} ${styles.paneMinimal}` : styles.paneWrap}
+      aria-label="协作列表视图"
+    >
       {!props.hideHead ? (
         <div className={styles.paneHead}>
           <span className={styles.paneTitle}>
@@ -518,7 +527,12 @@ function CollaborationTabInner(props: {
           paneScrollTopRef.current = e.currentTarget.scrollTop;
         }}
       >
-        <CollabListBody ctrl={ctrl} primaryList={primaryList} emptyText="暂无协作" carded />
+        <CollabListBody
+          ctrl={ctrl}
+          primaryList={primaryList}
+          emptyText="暂无协作"
+          carded={!props.minimal}
+        />
       </div>
     </div>
   );

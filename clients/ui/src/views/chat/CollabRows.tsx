@@ -103,6 +103,7 @@ export const ChildRow = memo(function ChildRow(props: {
   parent: Session;
   child: CollabChild;
   metadataOnly?: boolean;
+  minimal?: boolean;
   open: boolean;
   openTurns: Readonly<Record<string, boolean>>;
   connected: boolean;
@@ -154,18 +155,33 @@ export const ChildRow = memo(function ChildRow(props: {
     void refreshCollabIfDirty(parent.id);
   }, [props.open, props.connected, props.pageActive, isLive, parent.id, child.turns]);
 
+  const minimal = Boolean(props.minimal);
+  const showMinimalBadge =
+    minimal && (state === "waiting" || state === "error" || state === "watching");
+  const dotCls =
+    state === "running" || state === "preparing"
+      ? `${styles.railDot} ${styles.railDotActive}`
+      : state === "waiting"
+        ? `${styles.railDot} ${styles.railDotWarn}`
+        : state === "error"
+          ? `${styles.railDot} ${styles.railDotErr}`
+          : state === "watching"
+            ? `${styles.railDot} ${styles.railDotWatch}`
+            : styles.railDot;
+
   return (
     <li
       ref={itemRef}
-      className={styles.item}
+      className={minimal ? `${styles.item} ${styles.itemMinimal}` : styles.item}
       data-collab-child={child.child_id}
       data-child-state={state}
     >
       <div className={styles.childRowHead}>
         <button
           type="button"
-          className={styles.childBtn}
+          className={minimal ? `${styles.childBtn} ${styles.childBtnMinimal}` : styles.childBtn}
           aria-expanded={props.open}
+          title={minimal ? `${titleText} · ${modelText} · ${badgeText}` : undefined}
           onClick={(e) => {
             if (props.open) anchorChatCollapse(e.currentTarget, itemRef.current);
             else releaseChatStick(e.currentTarget, itemRef.current);
@@ -173,23 +189,35 @@ export const ChildRow = memo(function ChildRow(props: {
           }}
         >
           <span className={styles.childTop}>
-            <span className={styles.chev}>
-              <Icon name={props.open ? "chevD" : "chevR"} size={12} />
+            {minimal ? (
+              <span className={dotCls} aria-hidden="true" />
+            ) : (
+              <>
+                <span className={styles.chev}>
+                  <Icon name={props.open ? "chevD" : "chevR"} size={12} />
+                </span>
+                <VendorMark kind={child.provider} size="mark" />
+              </>
+            )}
+            <span className={minimal ? `${styles.name} ${styles.nameMinimal}` : styles.name}>
+              {titleText}
             </span>
-            <VendorMark kind={child.provider} size="mark" />
-            <span className={styles.name}>{titleText}</span>
             {unread ? <span className={styles.unreadDot} aria-label="未读" title="未读" /> : null}
             <ChildElapsed child={child} state={state} active={props.pageActive} />
-            <span className={`${styles.badge} ${BADGE_TONE_CLASS[badgeTone]}`}>{badgeText}</span>
-          </span>
-          <span className={styles.childSub}>
-            <span className={styles.model}>{modelText}</span>
-            {child.turns.length > 0 ? (
-              <span className={styles.roundsCount}>· {child.turns.length} 轮</span>
+            {!minimal || showMinimalBadge ? (
+              <span className={`${styles.badge} ${BADGE_TONE_CLASS[badgeTone]}`}>{badgeText}</span>
             ) : null}
-            {child.archived ? <Tag>已归档</Tag> : null}
           </span>
-          {preview ? (
+          {!minimal || props.open ? (
+            <span className={styles.childSub}>
+              <span className={styles.model}>{modelText}</span>
+              {child.turns.length > 0 ? (
+                <span className={styles.roundsCount}>· {child.turns.length} 轮</span>
+              ) : null}
+              {child.archived ? <Tag>已归档</Tag> : null}
+            </span>
+          ) : null}
+          {!minimal && preview ? (
             <span
               className={
                 preview.isError
@@ -203,7 +231,11 @@ export const ChildRow = memo(function ChildRow(props: {
           ) : null}
         </button>
         {props.canOpen || canStop ? (
-          <div className={styles.childActions}>
+          <div
+            className={
+              minimal ? `${styles.childActions} ${styles.childActionsHover}` : styles.childActions
+            }
+          >
             {props.canOpen ? (
               <IconButton
                 size="sm"

@@ -129,10 +129,9 @@
   margin-bottom: var(--space-7);
 }
 
-/* 连续自主回报回合（中间无用户气泡）用极细发丝线和留白确立视觉节奏，避免大段正文糊成日志墙。 */
+/* 连续自主回报回合仅以克制留白建立节奏，不画横贯画布的硬分隔线。 */
 .turnContinue {
-  padding-top: var(--space-6);
-  border-top: 1px solid var(--color-line);
+  padding-top: var(--space-4);
 }
 
 .turn > * + * {

@@ -76,12 +76,9 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
           >
             <span>协作</span>
             {liveCount > 0 ? (
-              <span className={styles.liveCount}>
-                <span className={styles.liveDot} aria-hidden="true" />
-                {liveCount}
-              </span>
+              <span className={styles.count}>{liveCount}</span>
             ) : children.length > 0 ? (
-              <span className={styles.mutedCount}>{children.length}</span>
+              <span className={styles.count}>{children.length}</span>
             ) : null}
           </button>
           <button
@@ -92,18 +89,22 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
             onClick={() => setTab("tasks")}
           >
             <span>任务</span>
-            {stats.watching > 0 ? (
-              <span className={styles.mutedCount}>{stats.watching}</span>
-            ) : null}
+            {stats.watching > 0 ? <span className={styles.count}>{stats.watching}</span> : null}
           </button>
         </div>
-        <IconButton size="sm" title="收起协作栏" aria-label="收起协作栏" onClick={onCollapse}>
-          <Icon name="x" size={13} />
+        <IconButton
+          size="sm"
+          className={styles.closeBtn}
+          title="收起协作栏"
+          aria-label="收起协作栏"
+          onClick={onCollapse}
+        >
+          <Icon name="x" size={12} />
         </IconButton>
       </div>
       <div className={styles.body}>
         {tab === "collab" ? (
-          <CollaborationTab session={session} active={active} hideHead />
+          <CollaborationTab session={session} active={active} hideHead minimal />
         ) : (
           <Suspense fallback={null}>
             <TasksTab session={session} active={active} />

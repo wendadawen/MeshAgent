@@ -91,11 +91,11 @@
 }
 
 .item {
-  border-top: 1px solid var(--color-line);
+  border-top: none;
 }
 
-.item:first-child {
-  border-top: none;
+.itemMinimal + .itemMinimal {
+  margin-top: 1px;
 }
 
 .childRowHead {
@@ -117,12 +117,20 @@
   text-align: left;
 }
 
+.childBtnMinimal {
+  padding: 6px 8px;
+}
+
 .childActions {
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: 2px;
   padding-right: 6px;
+}
+
+.childActionsHover {
+  padding-right: 4px;
 }
 
 .childActionBtn,
@@ -140,6 +148,30 @@
   font-size: var(--fs-ui);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-2);
+}
+
+.paneMinimal {
+  background: transparent;
+}
+
+.paneMinimal .paneBody {
+  gap: 4px;
+  padding: 2px 10px 16px 6px;
+}
+
+.paneMinimal .list {
+  padding: 0;
+}
+
+.paneMinimal .historyBlock,
+.paneMinimal .historyList {
+  border-top: none;
+}
+
+.paneMinimal .historyToggle {
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  color: var(--color-text-4);
 }
 
 .paneHead {
@@ -219,6 +251,40 @@
   font-size: var(--fs-sm);
   font-weight: 500;
   color: var(--color-text);
+}
+
+.nameMinimal {
+  font-weight: 400;
+  color: var(--color-text-2);
+}
+
+.railDot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-text-4);
+  opacity: 0.5;
+}
+
+.railDotActive {
+  background: var(--color-accent);
+  opacity: 0.8;
+}
+
+.railDotWatch {
+  background: var(--color-text-3);
+  opacity: 0.75;
+}
+
+.railDotWarn {
+  background: var(--color-warn);
+  opacity: 0.9;
+}
+
+.railDotErr {
+  background: var(--color-err);
+  opacity: 0.9;
 }
 
 .unreadDot {
@@ -305,10 +371,6 @@
 }
 
 .turn {
-  border-top: 1px solid var(--color-line);
-}
-
-.turn:first-child {
   border-top: none;
 }
 
@@ -421,6 +483,15 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .childActionsHover {
+    display: none;
+  }
+
+  .childRowHead:hover .childActionsHover,
+  .childRowHead:focus-within .childActionsHover {
+    display: inline-flex;
+  }
+
   .summary:hover,
   .childRowHead:hover,
   .turnToggle:hover,
