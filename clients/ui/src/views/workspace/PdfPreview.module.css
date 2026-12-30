@@ -8,7 +8,6 @@
   gap: 4px;
   flex-wrap: wrap;
   padding: 2px 6px;
-  border-bottom: 1px solid var(--color-line);
   color: var(--color-text-2);
   font-size: var(--fs-sm);
 }
@@ -43,8 +42,7 @@
   max-width: 55%;
   flex: none;
   overflow: auto;
-  border-right: 1px solid var(--color-line);
-  background: var(--color-surface);
+  background: var(--color-bg-grouped);
   padding: var(--space-2) 0;
 }
 
@@ -63,7 +61,6 @@
   font-size: var(--fs-2xs);
   font-weight: 600;
   color: var(--color-text-3);
-  border-bottom: 1px solid var(--color-line);
 }
 
 .outlineItem {

@@ -85,8 +85,8 @@
   --color-text-3: #6e6e76;
   --color-text-4: #8e8e96;
 
-  --color-line: rgba(24, 22, 18, 0.078);
-  --color-line-strong: rgba(24, 22, 18, 0.145);
+  --color-line: rgba(24, 22, 18, 0.055);
+  --color-line-strong: rgba(24, 22, 18, 0.125);
 
   /* 高对比单色主操作按钮（让蓝/橙/绿/红语义色克制而一眼可辨）。 */
   --color-primary-bg: #171717;
@@ -188,8 +188,8 @@
   --color-text-3: #84848f;
   --color-text-4: #686873;
 
-  --color-line: rgba(255, 255, 255, 0.08);
-  --color-line-strong: rgba(255, 255, 255, 0.18);
+  --color-line: rgba(255, 255, 255, 0.065);
+  --color-line-strong: rgba(255, 255, 255, 0.155);
 
   --color-primary-bg: #ececee;
   --color-primary-hover: #ffffff;

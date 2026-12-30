@@ -188,7 +188,6 @@
   justify-content: center;
   gap: var(--space-1);
   height: 24px;
-  border-top: 1px solid var(--color-line);
   background: transparent;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
@@ -252,7 +251,6 @@
   max-height: min(300px, 40svh);
   overflow: auto;
   overflow-anchor: none;
-  border-top: 1px solid var(--color-line);
   background: var(--color-surface);
 }
 
@@ -269,7 +267,6 @@
   justify-content: space-between;
   gap: var(--space-3);
   padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
-  border-bottom: 1px solid var(--color-line);
 }
 
 .termTitle {
@@ -342,7 +339,7 @@
   gap: 1px;
   margin: 2px 0 var(--space-1) 8px;
   padding: 2px 0 2px var(--space-4);
-  border-left: 1.5px solid var(--color-line-strong);
+  border-left: 1px solid var(--color-line);
 }
 
 .groupScroll {

@@ -24,12 +24,11 @@
 }
 
 .treeRoot {
-  background: var(--color-bg);
+  background: transparent;
 }
 
 .treeHeader {
   padding: 5px 10px;
-  border-bottom: 1px solid var(--color-line);
 }
 
 .treeMoreDot {
@@ -90,21 +89,11 @@
   align-items: center;
   width: 100%;
   height: calc(28px * var(--fz));
-  padding: 0 8px 0 calc(8px + var(--tree-d, 0) * 12px);
+  padding: 0 8px 0 calc(8px + var(--tree-d, 0) * 14px);
   border-radius: var(--radius-sm);
   text-align: left;
   font-size: var(--fs-sm);
   color: var(--color-text);
-  background-image: repeating-linear-gradient(
-    to right,
-    transparent 0,
-    transparent 11px,
-    var(--color-line) 11px,
-    var(--color-line) 12px
-  );
-  background-repeat: no-repeat;
-  background-position: 8px 0;
-  background-size: calc(var(--tree-d, 0) * 12px) 100%;
 }
 
 .row[data-depth="1"] {
@@ -278,7 +267,6 @@
   height: 38px;
   min-height: 38px;
   padding: 0 8px;
-  border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
 }
 
@@ -333,7 +321,6 @@
   justify-content: space-between;
   gap: 10px;
   padding: 6px 12px;
-  border-bottom: 1px solid var(--color-line);
   background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
   color: var(--color-text-2);

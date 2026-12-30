@@ -6,7 +6,6 @@
   justify-content: space-between;
   gap: 6px 8px;
   padding: 6px 10px;
-  border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);

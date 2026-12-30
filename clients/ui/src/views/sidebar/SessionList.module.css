@@ -192,10 +192,6 @@
     border-radius: 0;
   }
 
-  .groupOpen {
-    border-bottom: 1px solid var(--color-line);
-  }
-
   .groupMain {
     padding: 0 2px 0 14px;
   }

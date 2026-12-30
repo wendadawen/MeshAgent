@@ -93,7 +93,6 @@
   gap: var(--space-2);
   padding: 6px var(--space-3);
   background: var(--color-surface);
-  border-bottom: 1px solid var(--color-line);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
 }
@@ -173,10 +172,6 @@
   z-index: 2;
   height: var(--diff-header-h);
   box-sizing: border-box;
-}
-
-.virtualHeaderWrap:not(:first-child) {
-  border-top: 1px solid var(--color-line);
 }
 
 .virtualHeaderWrap .fileHeader {
@@ -274,8 +269,6 @@
   height: var(--diff-row-h);
   line-height: var(--diff-row-h);
   background: var(--color-surface-sub);
-  border-top: 1px solid var(--color-line);
-  border-bottom: 1px solid var(--color-line);
   box-sizing: border-box;
   font-family: var(--font-sans);
   font-size: var(--fs-2xs);
@@ -321,14 +314,7 @@
 .gapSplitCell,
 .gapSpacer {
   background: var(--color-surface-sub);
-  border-top: 1px solid var(--color-line);
-  border-bottom: 1px solid var(--color-line);
   box-sizing: border-box;
-}
-
-.gapSplitCell .gapRow {
-  border-top: 0;
-  border-bottom: 0;
 }
 
 .add {

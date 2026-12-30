@@ -5,7 +5,6 @@
   align-items: center;
   height: 34px;
   padding: 0 6px;
-  border-bottom: 1px solid var(--color-line);
   background: var(--color-bg);
 }
 
@@ -35,7 +34,6 @@
   padding: 0 9px;
   border-radius: var(--radius-sm);
   background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   color: var(--color-text);

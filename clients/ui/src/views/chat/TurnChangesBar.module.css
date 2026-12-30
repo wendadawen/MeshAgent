@@ -74,8 +74,7 @@
 .list {
   display: flex;
   flex-direction: column;
-  padding: 4px 6px 6px;
-  border-top: 1px solid var(--color-line);
+  padding: 2px 6px 6px;
   background: var(--color-surface);
 }
 

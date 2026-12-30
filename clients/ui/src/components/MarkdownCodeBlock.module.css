@@ -4,7 +4,7 @@
 .tableFrame {
   position: relative;
   max-width: 100%;
-  border: 1px solid var(--color-line-strong);
+  border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
   background: var(--color-surface);
   overflow: hidden;

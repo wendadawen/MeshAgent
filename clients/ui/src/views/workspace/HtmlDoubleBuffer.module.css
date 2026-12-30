@@ -39,14 +39,12 @@
   align-items: center;
   gap: var(--space-1) var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border-top: 1px solid var(--color-line);
   background: var(--color-surface-sub);
   color: var(--color-text-2);
   font-size: var(--fs-sm);
 }
 
 .bannerWarn {
-  border-top-color: var(--color-warn-ring);
   background: var(--color-warn-soft);
   color: var(--color-warn-fg);
 }

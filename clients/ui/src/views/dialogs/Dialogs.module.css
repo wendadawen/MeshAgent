@@ -112,8 +112,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--color-line);
+  padding: 6px 8px 4px;
 }
 
 .crumb {
@@ -205,7 +204,6 @@
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
-  border-top: 1px solid var(--color-line);
   background: color-mix(in srgb, var(--color-surface) 45%, var(--color-surface-sub));
   font-size: var(--fs-sm);
   color: var(--color-text-3);

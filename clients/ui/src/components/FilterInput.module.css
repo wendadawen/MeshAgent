@@ -23,29 +23,34 @@
 
 .box {
   height: 28px;
-  padding: 0 2px;
-  border-radius: 0;
-  background: transparent;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-hover);
   box-shadow: none;
+  transition:
+    background-color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
 .box:focus-within,
+.compact:focus-within,
 .bar:focus-within {
-  box-shadow: none;
+  background: var(--color-surface);
+  box-shadow:
+    var(--shadow-1),
+    0 0 0 1.5px var(--color-accent-ring);
 }
 
 .compact {
   gap: 5px;
   height: 26px;
-  padding: 0 2px;
-  border-radius: 0;
-  background: transparent;
-  border-bottom: 1px solid var(--color-line);
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-hover);
   box-shadow: none;
-}
-
-.compact:focus-within {
-  border-bottom-color: var(--color-accent-ring);
+  transition:
+    background-color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
 .compact input {
@@ -54,13 +59,15 @@
 
 .bar {
   flex: none;
-  margin: 0 10px 6px;
+  margin: 0 8px 6px;
   height: 28px;
-  padding: 0 2px;
-  border-radius: 0;
-  border-bottom: 1px solid var(--color-line);
-  background: transparent;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-hover);
   box-shadow: none;
+  transition:
+    background-color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
 @media (max-width: 959px), (pointer: coarse) {

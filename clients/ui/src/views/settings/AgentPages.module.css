@@ -11,7 +11,7 @@
 }
 
 .vendor {
-  border-top: 1px solid var(--color-line);
+  padding-top: 4px;
 }
 
 .vendorHead {
@@ -30,8 +30,7 @@
 
 .modelSearch {
   display: flex;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--color-line);
+  padding: 8px 12px 4px;
 }
 
 .modelList {

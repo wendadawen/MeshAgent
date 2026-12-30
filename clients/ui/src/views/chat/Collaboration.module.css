@@ -74,7 +74,7 @@
 }
 
 .drawer {
-  border-top: 1px solid var(--color-line);
+  padding-top: 2px;
 }
 
 .scrollBody {
@@ -144,7 +144,7 @@
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--color-bg-grouped);
+  background: transparent;
   font-size: var(--fs-ui);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-2);
@@ -206,20 +206,15 @@
 
 .paneCard {
   flex: none;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-  overflow: hidden;
+  background: transparent;
 }
 
 .historyBlock {
-  border-top: 1px solid var(--color-line);
+  margin-top: 4px;
 }
 
 .historyList {
-  border-top: 1px solid var(--color-line);
+  padding-top: 2px;
 }
 
 .historyToggle {
@@ -227,7 +222,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 9px 12px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
   text-align: left;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
@@ -413,7 +409,7 @@
   gap: 6px;
   margin: 2px 0 6px 6px;
   padding: 4px 0 4px 10px;
-  border-left: 1px solid var(--color-line-strong);
+  border-left: 1px solid var(--color-line);
   color: var(--color-text);
   font-size: var(--fs-sm);
   overflow-wrap: anywhere;

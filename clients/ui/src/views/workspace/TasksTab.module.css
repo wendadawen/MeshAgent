@@ -19,28 +19,25 @@
 .list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 4px 10px 16px;
+  gap: 8px;
+  padding: 2px 8px 16px;
 }
 
 .card {
   display: flex;
   flex: none;
   flex-direction: column;
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1px var(--color-line);
-  overflow: hidden;
+  background: transparent;
 }
 
 .sectionHead {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 10px 12px 6px;
+  padding: 8px 8px 4px;
   font-size: var(--fs-2xs);
   font-weight: 500;
-  color: var(--color-text-3);
+  color: var(--color-text-4);
 }
 
 .sectionCount {
@@ -51,22 +48,20 @@
 .rows {
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
 
 .historyRows {
-  border-top: 1px solid var(--color-line);
+  margin-top: 2px;
 }
 
 .taskItem {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 9px 12px;
-  border-top: 1px solid var(--color-line);
-}
-
-.taskItem:first-child {
-  border-top: none;
+  padding: 7px 8px;
+  border-radius: var(--radius-md);
+  transition: background-color 0.14s var(--ease);
 }
 
 .taskRow {
@@ -245,7 +240,8 @@
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 10px 12px;
+  padding: 8px 8px;
+  border-radius: var(--radius-md);
   font-size: var(--fs-sm);
   font-weight: 500;
   color: var(--color-text-2);
@@ -254,8 +250,7 @@
 }
 
 .treeEmpty {
-  padding: 10px 12px 12px 30px;
-  border-top: 1px solid var(--color-line);
+  padding: 8px 10px 10px 26px;
   font-size: var(--fs-sm);
   color: var(--color-text-4);
 }
@@ -263,8 +258,7 @@
 .procList {
   display: flex;
   flex-direction: column;
-  padding: 4px 6px 8px;
-  border-top: 1px solid var(--color-line);
+  padding: 2px 2px 8px;
 }
 
 .procItem {
@@ -400,6 +394,10 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .taskItem:hover {
+    background: var(--color-hover);
+  }
+
   .actionBtn:hover:not(:disabled) {
     background: var(--color-hover);
     color: var(--color-text);
