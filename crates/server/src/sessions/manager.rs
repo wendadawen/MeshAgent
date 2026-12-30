@@ -144,6 +144,7 @@ pub struct SessionManager {
     /// 仅在检查 `running_child_ids ∪ dispatch_slots` 并占位瞬间持有，不跨驱动启动等待。
     pub(super) dispatch_slot_locks: crate::util::KeyedLocks,
     idle_minutes: Arc<AtomicU32>,
+    max_running_children: AtomicU32,
     awake_sessions: Arc<StdMutex<HashMap<String, KeepAwakeGuard>>>,
     bg_stop: watch::Sender<bool>,
     bg_tasks: StdMutex<Vec<JoinHandle<()>>>,
@@ -213,6 +214,7 @@ impl SessionManager {
             dispatch_slots,
             dispatch_slot_locks: crate::util::KeyedLocks::default(),
             idle_minutes,
+            max_running_children: AtomicU32::new(mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN),
             awake_sessions,
             bg_stop,
             bg_tasks: StdMutex::new(bg_tasks),
@@ -231,6 +233,17 @@ impl SessionManager {
     /// 调整空闲休眠阈值（分钟，0 表示不休眠），下一次巡检即生效。
     pub fn set_idle_minutes(&self, minutes: u32) {
         self.idle_minutes.store(minutes, Ordering::Relaxed);
+    }
+
+    /// 调整单会话同时运行（含等待审批）的子代理上限（钳位至 1..=256），下次派工即生效。
+    pub fn set_max_running_children(&self, limit: u32) {
+        let clamped = limit.clamp(1, mesh_protocol::MAX_RUNNING_CHILDREN_LIMIT);
+        self.max_running_children.store(clamped, Ordering::Relaxed);
+    }
+
+    /// 读取当前生效的单会话同时运行子代理上限。
+    pub fn max_running_children(&self) -> usize {
+        self.max_running_children.load(Ordering::Relaxed) as usize
     }
 
     /// 注入最新的各厂商自动压缩策略（下一次驱动拉起生效）。

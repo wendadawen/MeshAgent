@@ -70,6 +70,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional = nullable))]
         delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+        /// 更新单会话同时运行（含等待审批）的子代理上限（范围 1..=256；省略保持不变）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        max_running_children: Option<u32>,
         /// 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional = nullable))]

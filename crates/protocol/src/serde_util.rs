@@ -71,6 +71,19 @@ where
     Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
 }
 
+/// `HubSettings.max_running_children` 缺失时的默认值。
+pub(crate) fn default_max_running_children() -> u32 {
+    crate::DEFAULT_MAX_RUNNING_CHILDREN
+}
+
+/// 配合 `default_max_running_children` 使用：字段缺失或显式 JSON `null` 均回退为默认上限（32）。
+pub(crate) fn null_as_default_max_running_children<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(crate::DEFAULT_MAX_RUNNING_CHILDREN))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

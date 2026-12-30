@@ -249,6 +249,7 @@ async fn relay_duplex_concurrent_over_1mib_incompressible_and_recovery() -> Resu
                 hidden_models: None,
                 pinned_models: None,
                 delegated_models: None,
+                max_running_children: None,
                 relay_url: Some(format!("ws://{relay_addr}?token={secret}")),
                 auto_compact: None,
                 browser_mcp_enabled: None,

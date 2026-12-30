@@ -155,6 +155,7 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
                 ProviderKind::Mock,
                 vec!["mock-fast".into()],
             )])),
+            max_running_children: None,
             relay_url: None,
             auto_compact: None,
             browser_mcp_enabled: Some(false),

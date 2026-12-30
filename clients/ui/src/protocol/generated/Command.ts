@@ -16,6 +16,10 @@ export type Command = { "type": "stop_hub" } | { "type": "get_hub_settings" } | 
  */
 delegated_models?: { [key in ProviderKind]?: Array<string> } | null, 
 /**
+ * 更新单会话同时运行（含等待审批）的子代理上限（范围 1..=256；省略保持不变）。
+ */
+max_running_children?: number | null, 
+/**
  * 修改 WSS 中继地址；传入空字符串表示清空并关闭远程中继。
  */
 relay_url?: string | null, 

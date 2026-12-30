@@ -129,6 +129,7 @@ interface HubSettingsPatch {
   name?: string;
   idleMinutes?: number;
   delegatedModels?: Partial<Record<ProviderKind, string[]>>;
+  maxRunningChildren?: number;
   hiddenModels?: Partial<Record<ProviderKind, string[]>>;
   pinnedModels?: Partial<Record<ProviderKind, string[]>>;
   autoCompact?: Partial<Record<ProviderKind, string>>;
@@ -165,6 +166,15 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
     alertError(fail("invalid_input", "休眠分钟数须为非负整数"));
     return false;
   }
+  if (
+    patch.maxRunningChildren !== undefined &&
+    (!Number.isInteger(patch.maxRunningChildren) ||
+      patch.maxRunningChildren < 1 ||
+      patch.maxRunningChildren > 256)
+  ) {
+    alertError(fail("invalid_input", "同时运行子代理上限须为 1–256 的整数"));
+    return false;
+  }
   const targetHubId = useMesh.getState().hubId;
   const reqSeq = nextSyncSeq();
   return runEpoch(
@@ -175,6 +185,9 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
         idle_minutes: patch.idleMinutes ?? null,
         ...(patch.delegatedModels !== undefined
           ? { delegated_models: cleanIdMap(patch.delegatedModels) }
+          : {}),
+        ...(patch.maxRunningChildren !== undefined
+          ? { max_running_children: patch.maxRunningChildren }
           : {}),
         relay_url: patch.relayUrl ?? null,
         ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),

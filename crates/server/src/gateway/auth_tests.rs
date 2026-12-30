@@ -127,6 +127,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> TestResu
         name: None,
         idle_minutes: None,
         delegated_models: Some(std::collections::BTreeMap::new()),
+        max_running_children: None,
         relay_url: None,
         auto_compact: None,
         browser_mcp_enabled: None,

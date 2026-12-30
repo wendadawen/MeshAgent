@@ -64,6 +64,11 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         initial_settings.delegated_models.is_empty(),
         "全局派工授权默认必须为空"
     );
+    assert_eq!(
+        initial_settings.max_running_children,
+        mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN,
+        "单会话同时运行子代理上限默认必须为 32"
+    );
 
     let after_visibility = rpc_expect!(
         &admin_pool,
@@ -81,6 +86,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 vec!["mock-fast".into()],
             )])),
             delegated_models: None,
+            max_running_children: None,
             auto_compact: None,
             browser_mcp_enabled: None,
         },
@@ -118,6 +124,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                     ProviderKind::Mock,
                     vec!["mock-fast".into()],
                 )])),
+                max_running_children: None,
                 auto_compact: None,
                 browser_mcp_enabled: None,
             },
@@ -215,6 +222,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 ),
                 (ProviderKind::Agy, vec!["  ".into()]),
             ])),
+            max_running_children: Some(48),
             auto_compact: None,
             browser_mcp_enabled: None,
         },
@@ -222,6 +230,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     );
     let expected_delegated = BTreeMap::from([(ProviderKind::Mock, vec!["mock-fast".to_owned()])]);
     assert_eq!(granted.delegated_models, expected_delegated);
+    assert_eq!(granted.max_running_children, 48);
     assert_eq!(
         granted.model_prefs.hidden_models,
         after_visibility.model_prefs.hidden_models
@@ -238,6 +247,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             hidden_models: None,
             pinned_models: None,
             delegated_models: None,
+            max_running_children: None,
             auto_compact: None,
             browser_mcp_enabled: None,
         },
@@ -245,6 +255,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
     );
     assert_eq!(after_idle.idle_minutes, 45);
     assert_eq!(after_idle.delegated_models, expected_delegated);
+    assert_eq!(after_idle.max_running_children, 48);
     // 设置广播与空闲热进程卸载来自不同异步源，单循环同步收集以消除先后顺序耦合。
     let (mut saw_invalidated, mut saw_exited) = (false, false);
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
@@ -307,6 +318,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
         after_visibility.model_prefs.hidden_models
     );
     assert_eq!(reloaded.idle_minutes, 45);
+    assert_eq!(reloaded.max_running_children, 48);
 
     // 唤醒会话进程后清空授权，验证热进程无死锁卸载且保留 hidden_models。
     send_text(&admin_pool2, "e2e-p4-admin", &session.id, "[mcps]", false).await?;
@@ -322,12 +334,14 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             hidden_models: None,
             pinned_models: None,
             delegated_models: Some(BTreeMap::new()),
+            max_running_children: None,
             auto_compact: None,
             browser_mcp_enabled: None,
         },
         Reply::HubSettings(s) => s
     );
     assert!(revoked.delegated_models.is_empty());
+    assert_eq!(revoked.max_running_children, 48);
     assert_eq!(
         revoked.model_prefs.hidden_models,
         after_visibility.model_prefs.hidden_models

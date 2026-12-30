@@ -36,9 +36,6 @@ pub struct CreateChildParams {
 }
 
 impl SessionManager {
-    /// 每个父会话允许同时处于运行中/等待审批（非终态）的并发子会话上限，防止并行失控耗尽资源。
-    pub(crate) const MAX_RUNNING_CHILDREN: usize = 16;
-
     /// 注入会话级动态额外 MCP 提供器（由 `lib.rs` 装配，严禁 `sessions` 反向依赖 `team`）。
     pub async fn set_extra_mcp_provider(&self, provider: ExtraMcpProvider) {
         *self.engine.extra_mcps.write().await = Some(provider);
@@ -167,10 +164,10 @@ impl SessionManager {
         {
             active_ids.extend(reserved.iter().cloned());
         }
-        if active_ids.len() >= Self::MAX_RUNNING_CHILDREN {
+        let max_running = self.max_running_children();
+        if active_ids.len() >= max_running {
             return Err(SessionError::InvalidInput(format!(
-                "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
-                Self::MAX_RUNNING_CHILDREN
+                "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再创建"
             )));
         }
         if children.len() >= MAX_UNSTARTED_CHILDREN {
@@ -186,7 +183,7 @@ impl SessionManager {
                 .collect();
             let unstarted_count = children
                 .iter()
-                .filter(|c| !completed_children.contains(&c.id))
+                .filter(|c| !active_ids.contains(&c.id) && !completed_children.contains(&c.id))
                 .count();
             if unstarted_count >= MAX_UNSTARTED_CHILDREN {
                 return Err(SessionError::InvalidInput(format!(

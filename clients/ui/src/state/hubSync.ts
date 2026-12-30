@@ -109,6 +109,7 @@ export function applyHubSettingsReply(
     return {
       idleMinutes: reply.idle_minutes,
       delegatedModels: reply.delegated_models ?? {},
+      maxRunningChildren: reply.max_running_children ?? 32,
       autoCompact: reply.auto_compact ?? {},
       browserMcpEnabled: reply.browser_mcp_enabled ?? true,
       modelPrefs: applyPrefs ? normalizeModelPrefs(reply.model_prefs) : s.modelPrefs,

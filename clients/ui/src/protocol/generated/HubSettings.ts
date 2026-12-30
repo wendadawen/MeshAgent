@@ -19,6 +19,10 @@ idle_minutes: number,
  */
 delegated_models: { [key in ProviderKind]?: Array<string> }, 
 /**
+ * 单会话同时运行（含等待审批）的子代理上限（默认 32，范围 1..=256）。
+ */
+max_running_children: number, 
+/**
  * 远程 WSS 中继服务地址（未填表示仅局域网直连）。
  */
 relay_url: string | null, 

@@ -22,7 +22,10 @@ mod usage;
 mod wire;
 mod workspace;
 
-pub use collab::{CollabChild, CollabTurn, CollabTurnStatus};
+pub use collab::{
+    CollabChild, CollabTurn, CollabTurnStatus, DEFAULT_MAX_RUNNING_CHILDREN,
+    MAX_RUNNING_CHILDREN_LIMIT,
+};
 pub use command::{Command, RpcResult, StreamFilter};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, StreamChannel, TurnKind};

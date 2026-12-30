@@ -92,6 +92,7 @@ async fn switchback_same_welcome_keeps_late_rename_and_resets_connected_at() {
             name: "新名字".into(),
             idle_minutes: 30,
             delegated_models: Default::default(),
+            max_running_children: mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN,
             relay_url: None,
             auto_compact: Default::default(),
             browser_mcp_enabled: true,

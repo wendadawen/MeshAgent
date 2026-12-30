@@ -272,6 +272,13 @@ async fn concurrent_dispatch_enforces_max_running_children() -> TestResult {
     let m = &hub.manager;
     m.set_delegated_models(mock_delegation_map(&["fake-model"]))
         .await;
+    assert_eq!(
+        m.max_running_children(),
+        mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN as usize,
+        "默认并发子会话上限应为 32"
+    );
+    // 动态下调上限为 16 后，并发派工 20 个必须精确放行 16 个并拦截多余 4 个。
+    m.set_max_running_children(16);
     let parent = m
         .create_session(create_params(ProviderKind::Mock, Some("父")))
         .await?;
@@ -313,8 +320,7 @@ async fn concurrent_dispatch_enforces_max_running_children() -> TestResult {
         }
     }
     assert_eq!(
-        ok_count,
-        crate::sessions::SessionManager::MAX_RUNNING_CHILDREN,
+        ok_count, 16,
         "并发派工必须精确放行 16 个并拦截多余 4 个: ok={ok_count}, err={err_count}"
     );
     assert_eq!(err_count, 4);

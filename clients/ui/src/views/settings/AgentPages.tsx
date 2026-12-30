@@ -13,6 +13,7 @@ import {
   toggleDelegatedModel,
   togglePinnedModel,
   toggleProviderModel,
+  updateHubSettings,
 } from "../../state/hubActions";
 import { filterVisibleModels } from "../../state/modelPrefs";
 import { useMesh } from "../../state/store";
@@ -29,6 +30,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const delegatedModels = useMesh((s) => s.delegatedModels);
+  const maxRunningChildren = useMesh((s) => s.maxRunningChildren);
   const [delegationBusy, runDelegation] = useAgentAction(online && idleMinutes !== null);
 
   return (
@@ -87,6 +89,7 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
         providers={providers}
         vendorNames={VENDOR_NAME}
         delegatedModels={delegatedModels}
+        maxRunningChildren={maxRunningChildren}
         ready={idleMinutes !== null}
         canEdit={online}
         busy={delegationBusy}
@@ -94,6 +97,9 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
           void runDelegation(() => toggleDelegatedModel(provider, modelId))
         }
         onClear={() => void runDelegation(clearDelegatedModels)}
+        onChangeMaxRunningChildren={(limit) =>
+          void runDelegation(() => updateHubSettings({ maxRunningChildren: limit }))
+        }
       />
     </>
   );

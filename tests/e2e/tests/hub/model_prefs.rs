@@ -289,6 +289,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
                 ProviderKind::Mock,
                 vec!["mock-pro".into()],
             )])),
+            max_running_children: None,
             relay_url: None,
             auto_compact: None,
             browser_mcp_enabled: None,

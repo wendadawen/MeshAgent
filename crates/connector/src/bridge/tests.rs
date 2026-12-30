@@ -418,6 +418,7 @@ async fn send_command_rename_is_not_overwritten_by_stale_forwarder_event()
                                 name: "最新名称".into(),
                                 idle_minutes: 30,
                                 delegated_models: Default::default(),
+                                max_running_children: mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN,
                                 relay_url: None,
                                 auto_compact: Default::default(),
                                 browser_mcp_enabled: true,

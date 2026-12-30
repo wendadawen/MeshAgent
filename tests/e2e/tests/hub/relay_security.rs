@@ -49,6 +49,7 @@ fn update_relay_cmd(relay_url: &str) -> Command {
         hidden_models: None,
         pinned_models: None,
         delegated_models: None,
+        max_running_children: None,
         relay_url: Some(relay_url.to_owned()),
         auto_compact: None,
         browser_mcp_enabled: None,

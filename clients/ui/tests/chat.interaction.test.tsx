@@ -263,15 +263,18 @@ describe("ChatView & Sidebar core interactions", () => {
 
     const onToggle = vi.fn();
     const onClear = vi.fn();
+    const onChangeMaxRunningChildren = vi.fn();
     const providers = useMesh.getState().providers;
     const base = {
       providers,
       vendorNames: VENDOR_NAME,
+      maxRunningChildren: 32,
       ready: true,
       canEdit: true,
       busy: false,
       onToggle,
       onClear,
+      onChangeMaxRunningChildren,
     };
     const { container, rerender, unmount } = render(<Delegation {...base} delegatedModels={{}} />);
     expect(container.textContent).toContain("默认全部禁止");

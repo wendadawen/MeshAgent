@@ -7,9 +7,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::util::lock_unpoisoned;
 
-pub(super) const MAX_CONCURRENT_CONNS: usize = 64;
+pub(super) const MAX_CONCURRENT_CONNS: usize = 128;
 pub(super) const MAX_UNAUTH_CONNS: usize = 16;
-pub(super) const MAX_EXEC_PER_SESSION: usize = 16;
+pub(super) const MAX_EXEC_PER_SESSION: usize = 64;
 
 /// 按会话（令牌 SHA-256 摘要）跟踪并发工具执行数的 RAII 守卫。
 pub(super) struct SessionExecPermit {

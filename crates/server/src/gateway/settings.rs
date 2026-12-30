@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mesh_protocol::{HubSettings, ModelPref, ModelPrefs, ProviderKind};
+use mesh_protocol::{
+    DEFAULT_MAX_RUNNING_CHILDREN, HubSettings, MAX_RUNNING_CHILDREN_LIMIT, ModelPref, ModelPrefs,
+    ProviderKind,
+};
 use mesh_providers::normalize_auto_compact;
 use mesh_transport::{sanitize_relay_url_for_pairing, validate_relay_url};
 use thiserror::Error;
@@ -18,6 +21,7 @@ use crate::storage::{SqliteStore, StoreError};
 
 const NAME_KEY: &str = "hub_name";
 const IDLE_KEY: &str = "idle_minutes";
+const MAX_RUNNING_CHILDREN_KEY: &str = "max_running_children";
 const RELAY_URL_KEY: &str = "hub_relay_url";
 const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
 const BROWSER_MCP_KEY: &str = "browser_mcp_enabled";
@@ -62,6 +66,7 @@ pub(crate) struct SettingsPatch {
     pub name: Option<String>,
     pub idle_minutes: Option<u32>,
     pub delegated_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
+    pub max_running_children: Option<u32>,
     pub relay_url: Option<String>,
     pub auto_compact: Option<BTreeMap<ProviderKind, String>>,
     pub browser_mcp_enabled: Option<bool>,
@@ -102,6 +107,13 @@ impl SettingsService {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .map(clean_delegated_models)
             .unwrap_or_default();
+        let max_running_children = store
+            .get_meta(MAX_RUNNING_CHILDREN_KEY)
+            .await?
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|&value| value >= 1)
+            .map(|value| value.min(MAX_RUNNING_CHILDREN_LIMIT))
+            .unwrap_or(DEFAULT_MAX_RUNNING_CHILDREN);
         let relay_url = store
             .get_meta(RELAY_URL_KEY)
             .await?
@@ -128,6 +140,7 @@ impl SettingsService {
                 name,
                 idle_minutes,
                 delegated_models,
+                max_running_children,
                 relay_url,
                 auto_compact,
                 browser_mcp_enabled,
@@ -175,23 +188,34 @@ impl SettingsService {
     async fn update(&self, patch: SettingsPatch) -> Result<UpdateOutcome, SettingsError> {
         let prev = self.current.read().await.clone();
         let mut next = prev.clone();
-        let write_name = patch.name.is_some();
+        let mut owned: Vec<(&str, String)> = Vec::new();
         if let Some(name) = patch.name {
             next.name =
                 crate::ServerConfig::normalize_node_name(&name).map_err(SettingsError::Invalid)?;
+            owned.push((NAME_KEY, next.name.clone()));
         }
-        let write_idle = patch.idle_minutes.is_some();
         if let Some(minutes) = patch.idle_minutes {
             if minutes > IDLE_MAX_MINUTES {
                 return Err(SettingsError::Invalid("空闲休眠最长 24 小时".into()));
             }
             next.idle_minutes = minutes;
+            owned.push((IDLE_KEY, minutes.to_string()));
         }
-        let write_delegated = patch.delegated_models.is_some();
         if let Some(map) = patch.delegated_models {
             next.delegated_models = validate_model_list_map("派工授权模型", map)?;
+            let encoded = serde_json::to_string(&next.delegated_models)
+                .map_err(|err| SettingsError::Invalid(format!("派工授权列表序列化失败: {err}")))?;
+            owned.push((DELEGATED_MODELS_KEY, encoded));
         }
-        let write_relay = patch.relay_url.is_some();
+        if let Some(limit) = patch.max_running_children {
+            if !(1..=MAX_RUNNING_CHILDREN_LIMIT).contains(&limit) {
+                return Err(SettingsError::Invalid(format!(
+                    "同时运行子代理上限需为 1–{MAX_RUNNING_CHILDREN_LIMIT}"
+                )));
+            }
+            next.max_running_children = limit;
+            owned.push((MAX_RUNNING_CHILDREN_KEY, limit.to_string()));
+        }
         if let Some(raw_relay) = patch.relay_url {
             let trimmed = raw_relay.trim();
             next.relay_url = if trimmed.is_empty() {
@@ -211,60 +235,29 @@ impl SettingsService {
                     Some(validated)
                 }
             };
+            owned.push((RELAY_URL_KEY, next.relay_url.clone().unwrap_or_default()));
         }
-        let write_auto_compact = patch.auto_compact.is_some();
         if let Some(map) = patch.auto_compact {
             next.auto_compact = clean_auto_compact(map)?;
+            let encoded = serde_json::to_string(&next.auto_compact)
+                .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
+            owned.push((AUTO_COMPACT_KEY, encoded));
         }
-        let write_browser = patch.browser_mcp_enabled.is_some();
         if let Some(enabled) = patch.browser_mcp_enabled {
             next.browser_mcp_enabled = enabled;
+            owned.push((BROWSER_MCP_KEY, if enabled { "1" } else { "0" }.to_owned()));
         }
-        let encoded_model_prefs = apply_visibility_patch(
+        if let Some(encoded) = apply_visibility_patch(
             &mut next.model_prefs,
             patch.hidden_models,
             patch.pinned_models,
-        )?;
+        )? {
+            owned.push((MODEL_PREFS_KEY, encoded));
+        }
         let changed_auto_compact = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
         let browser_mcp_changed = prev.browser_mcp_enabled != next.browser_mcp_enabled;
-        let idle_str = write_idle.then(|| next.idle_minutes.to_string());
-        let encoded_delegated = write_delegated
-            .then(|| {
-                serde_json::to_string(&next.delegated_models)
-                    .map_err(|err| SettingsError::Invalid(format!("派工授权列表序列化失败: {err}")))
-            })
-            .transpose()?;
-        let encoded_auto_compact = write_auto_compact
-            .then(|| {
-                serde_json::to_string(&next.auto_compact)
-                    .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))
-            })
-            .transpose()?;
-        let relay_str = next.relay_url.as_deref().unwrap_or("");
-        let browser_str = if next.browser_mcp_enabled { "1" } else { "0" };
-        let mut batch: Vec<(&str, &str)> = Vec::new();
-        if write_name {
-            batch.push((NAME_KEY, next.name.as_str()));
-        }
-        if let Some(ref idle) = idle_str {
-            batch.push((IDLE_KEY, idle.as_str()));
-        }
-        if let Some(ref delegated) = encoded_delegated {
-            batch.push((DELEGATED_MODELS_KEY, delegated.as_str()));
-        }
-        if write_relay {
-            batch.push((RELAY_URL_KEY, relay_str));
-        }
-        if let Some(ref compact) = encoded_auto_compact {
-            batch.push((AUTO_COMPACT_KEY, compact.as_str()));
-        }
-        if write_browser {
-            batch.push((BROWSER_MCP_KEY, browser_str));
-        }
-        if let Some(ref encoded) = encoded_model_prefs {
-            batch.push((MODEL_PREFS_KEY, encoded.as_str()));
-        }
-        if !batch.is_empty() {
+        if !owned.is_empty() {
+            let batch: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
             self.store.set_meta_batch(&batch).await?;
         }
         let relay_changed = {
@@ -287,6 +280,7 @@ impl SettingsService {
 /// 初次装配与运行时发布使用同一组轻量缓存。
 pub(super) async fn sync_sessions(sessions: &SessionManager, settings: &HubSettings) {
     sessions.set_idle_minutes(settings.idle_minutes);
+    sessions.set_max_running_children(settings.max_running_children);
     sessions
         .set_auto_compact(settings.auto_compact.clone())
         .await;

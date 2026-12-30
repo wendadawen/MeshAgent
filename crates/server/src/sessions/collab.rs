@@ -402,10 +402,10 @@ impl SessionManager {
         if let Some(reserved) = crate::util::lock_unpoisoned(&self.dispatch_slots).get(parent_id) {
             active.extend(reserved.iter().cloned());
         }
-        if !active.contains(&child_snapshot.id) && active.len() >= Self::MAX_RUNNING_CHILDREN {
+        let max_running = self.max_running_children();
+        if !active.contains(&child_snapshot.id) && active.len() >= max_running {
             return Err(SessionError::InvalidInput(format!(
-                "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再派发",
-                Self::MAX_RUNNING_CHILDREN
+                "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再派发"
             )));
         }
         crate::util::lock_unpoisoned(&self.dispatch_slots)

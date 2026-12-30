@@ -55,6 +55,8 @@ interface HubScopedState {
   idleMinutes: number | null;
   /** Hub 上全局允许主 Agent 调度的模型 ID 表（默认空表示全部拒绝）。 */
   delegatedModels: Partial<Record<ProviderKind, string[]>>;
+  /** 单会话同时运行（含等待审批）的子代理上限，同步前为 null。 */
+  maxRunningChildren: number | null;
   /** Hub 上各厂商自定义的自动压缩策略（未包含某厂商键表示沿用 CLI 默认值）。 */
   autoCompact: Partial<Record<ProviderKind, string>>;
   /** 是否默认挂载内置隔离浏览器 MCP（由 Hub 设置同步，默认开启）。 */
@@ -163,6 +165,7 @@ export function createEmptyHubState(): HubScopedState {
     ...EMPTY_LIVE_STATE,
     idleMinutes: null,
     delegatedModels: {},
+    maxRunningChildren: null,
     autoCompact: {},
     browserMcpEnabled: true,
     modelPrefs: EMPTY_MODEL_PREFS,

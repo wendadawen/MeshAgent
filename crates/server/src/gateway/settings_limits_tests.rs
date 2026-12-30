@@ -113,3 +113,75 @@ async fn relay_update_preserves_token_across_leading_zero_ports_and_ipv6_forms()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn max_running_children_defaults_validates_persists_and_syncs_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+    assert_eq!(
+        state.settings.get().await.max_running_children,
+        DEFAULT_MAX_RUNNING_CHILDREN
+    );
+    assert_eq!(
+        state.sessions.max_running_children(),
+        DEFAULT_MAX_RUNNING_CHILDREN as usize
+    );
+
+    for bad in [0, MAX_RUNNING_CHILDREN_LIMIT + 1] {
+        let err = apply(
+            &state,
+            SettingsPatch {
+                max_running_children: Some(bad),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("越界子代理并发上限必须被拒");
+        assert!(matches!(err, SettingsError::Invalid(_)), "bad={bad}");
+    }
+    assert_eq!(
+        state.settings.get().await.max_running_children,
+        DEFAULT_MAX_RUNNING_CHILDREN
+    );
+
+    let updated = apply(
+        &state,
+        SettingsPatch {
+            max_running_children: Some(64),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(updated.max_running_children, 64);
+    assert_eq!(state.sessions.max_running_children(), 64);
+    assert_eq!(
+        state
+            .store
+            .get_meta(MAX_RUNNING_CHILDREN_KEY)
+            .await?
+            .as_deref(),
+        Some("64")
+    );
+
+    // 重载读取应持久化；库中损坏值（0 或超上限）自动回退或钳位。
+    let reloaded = SettingsService::load(Arc::clone(&state.store), "Hub".into()).await?;
+    assert_eq!(reloaded.get().await.max_running_children, 64);
+
+    state.store.set_meta(MAX_RUNNING_CHILDREN_KEY, "0").await?;
+    let zero_fallback = SettingsService::load(Arc::clone(&state.store), "Hub".into()).await?;
+    assert_eq!(
+        zero_fallback.get().await.max_running_children,
+        DEFAULT_MAX_RUNNING_CHILDREN
+    );
+
+    state
+        .store
+        .set_meta(MAX_RUNNING_CHILDREN_KEY, "999")
+        .await?;
+    let clamped = SettingsService::load(Arc::clone(&state.store), "Hub".into()).await?;
+    assert_eq!(
+        clamped.get().await.max_running_children,
+        MAX_RUNNING_CHILDREN_LIMIT
+    );
+    Ok(())
+}

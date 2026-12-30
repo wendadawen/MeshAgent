@@ -6,6 +6,11 @@ use ts_rs::TS;
 
 use crate::{ProviderKind, SessionStatus};
 
+/// 单会话默认同时运行（含等待审批）的子代理上限。
+pub const DEFAULT_MAX_RUNNING_CHILDREN: u32 = 32;
+/// 单会话同时运行子代理上限允许配置的最大值。
+pub const MAX_RUNNING_CHILDREN_LIMIT: u32 = 256;
+
 /// 协作轮次执行状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]

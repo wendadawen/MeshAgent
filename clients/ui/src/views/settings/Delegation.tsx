@@ -1,20 +1,31 @@
 // Hub 全局协作授权展示组件：纯 props 驱动，分 Agent 勾选并支持撤销失效/未安装项。
 
 import { VendorMark } from "../../components/Icon";
-import { Button, Tag } from "../../components/controls";
+import { Button, Select, Tag } from "../../components/controls";
 import type { ProviderInfo, ProviderKind } from "../../protocol";
 import { Card, EmptyRow, Group, ModelCheckRow, Row } from "./parts";
 import agentStyles from "./AgentPages.module.css";
+
+const MAX_CHILDREN_PRESETS = [4, 8, 16, 32, 64, 128, 256] as const;
+
+function maxChildrenOptions(current: number | null) {
+  const values = [
+    ...new Set([...MAX_CHILDREN_PRESETS, ...(current !== null && current >= 1 ? [current] : [])]),
+  ].sort((a, b) => a - b);
+  return values.map((n) => ({ value: String(n), label: `${n} 个` }));
+}
 
 interface DelegationProps {
   providers: readonly ProviderInfo[];
   vendorNames: Readonly<Record<ProviderKind, string>>;
   delegatedModels: Readonly<Partial<Record<ProviderKind, string[]>>>;
+  maxRunningChildren: number | null;
   ready: boolean;
   canEdit: boolean;
   busy: boolean;
   onToggle: (provider: ProviderKind, modelId: string) => void;
   onClear: () => void;
+  onChangeMaxRunningChildren: (limit: number) => void;
 }
 
 interface StaleItem {
@@ -61,6 +72,18 @@ export function Delegation(props: DelegationProps) {
 
   return (
     <>
+      <Group title="协作并发" />
+      <Card>
+        <Row label="同时运行子代理上限" sub="单个会话并发运行或等待审批数，已完成不占名额">
+          <Select
+            title="同时运行子代理上限"
+            value={String(props.maxRunningChildren ?? "")}
+            disabled={!editable || props.maxRunningChildren === null}
+            groups={[{ options: maxChildrenOptions(props.maxRunningChildren) }]}
+            onChange={(v) => props.onChangeMaxRunningChildren(Number(v))}
+          />
+        </Row>
+      </Card>
       <Group
         title={props.ready ? `协作允许模型（已选 ${selectedCount}）` : "协作允许模型"}
         extra={

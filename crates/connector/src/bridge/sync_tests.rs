@@ -29,6 +29,7 @@ async fn removed_slot_without_latest_hub_name_never_mints_rev_or_overwrites_stor
             name: "已移除槽位的旧名".into(),
             idle_minutes: 30,
             delegated_models: Default::default(),
+            max_running_children: mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN,
             relay_url: None,
             auto_compact: Default::default(),
             browser_mcp_enabled: true,

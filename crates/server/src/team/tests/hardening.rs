@@ -219,10 +219,14 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
 }
 
 #[tokio::test]
-async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16()
+async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_dynamically()
 -> Result<(), String> {
     let h = make_harness(Duration::from_secs(30)).await?;
     h.grant_mock_fast().await?;
+    assert_eq!(
+        h.manager.max_running_children(),
+        mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN as usize
+    );
     let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
     let mut rx = h.manager.subscribe();
 
@@ -266,9 +270,9 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16(
     let (child65, _) = h.spawn_mock_child(&parent.id, "第65子", "正常执行").await?;
     wait_turn_finished(&mut rx, &child65, None).await?;
 
-    // 2. 同时拉起 16 个运行中/待提问（非终态）子会话，第 17 个必须被并发上限拦截，停掉 1 个后恢复可派发。
+    // 2. 默认上限 32：同时拉起 32 个运行中/待提问子会话，第 33 个被拦截；调高至 33 立即放行，停掉 1 个释放名额。
     let mut running_ids = Vec::new();
-    for idx in 0..16 {
+    for idx in 0..32 {
         let (cid, _) = h
             .spawn_mock_child(&parent.id, &format!("并发子{idx}"), "[ask_question]")
             .await?;
@@ -276,11 +280,26 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16(
         running_ids.push(cid);
     }
     let cap_err = h
-        .spawn_mock_child(&parent.id, "第17并发子", "应被拒")
+        .spawn_mock_child(&parent.id, "第33并发子", "应被拒")
         .await
         .err()
-        .ok_or("第 17 个并发运行子会话应被拒绝")?;
-    assert!(cap_err.contains("上限"), "应提示并发上限: {cap_err}");
+        .ok_or("第 33 个并发运行子会话应被默认上限 32 拒绝")?;
+    assert!(cap_err.contains("上限 32"), "应提示默认上限 32: {cap_err}");
+
+    h.manager.set_max_running_children(33);
+    let (cid33, _) = h
+        .spawn_mock_child(&parent.id, "调高后第33子", "[ask_question]")
+        .await?;
+    wait_question_request(&mut rx, &cid33, Some(true)).await?;
+    let cap34_err = h
+        .spawn_mock_child(&parent.id, "第34并发子", "应被拒")
+        .await
+        .err()
+        .ok_or("第 34 个并发运行子会话应被动态上限 33 拒绝")?;
+    assert!(
+        cap34_err.contains("上限 33"),
+        "应提示新上限 33: {cap34_err}"
+    );
 
     h.coord
         .call_tool(
@@ -290,10 +309,10 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_at_16(
         )
         .await?;
     wait_turn_finished(&mut rx, &running_ids[0], None).await?;
-    let (child17, _) = h
-        .spawn_mock_child(&parent.id, "释放后第17子", "释放后放行")
+    let (child_after_stop, _) = h
+        .spawn_mock_child(&parent.id, "释放后新子", "释放后放行")
         .await?;
-    wait_turn_finished(&mut rx, &child17, None).await?;
+    wait_turn_finished(&mut rx, &child_after_stop, None).await?;
 
     h.manager.shutdown_all().await;
     Ok(())

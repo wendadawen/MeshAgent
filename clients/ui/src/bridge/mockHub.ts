@@ -116,6 +116,7 @@ export function createMockHub(
     name: LINK_NAME,
     idle_minutes: 15,
     delegated_models: {},
+    max_running_children: 32,
     relay_url: null,
     auto_compact: {},
     browser_mcp_enabled: true,
@@ -155,14 +156,18 @@ export function createMockHub(
       case "update_hub_settings": {
         const name = command.name?.trim() ?? settings.name;
         const minutes = command.idle_minutes ?? settings.idle_minutes;
+        const maxChildren = command.max_running_children ?? settings.max_running_children;
         if (
           !name ||
           [...name].length > 32 ||
           !Number.isInteger(minutes) ||
           minutes < 0 ||
-          minutes > 1440
+          minutes > 1440 ||
+          !Number.isInteger(maxChildren) ||
+          maxChildren < 1 ||
+          maxChildren > 256
         )
-          throw mockError("invalid_input", "名称或休眠时长无效");
+          throw mockError("invalid_input", "名称、休眠时长或子代理并发上限无效");
         settings = {
           name,
           idle_minutes: minutes,
@@ -170,6 +175,7 @@ export function createMockHub(
             command.delegated_models != null
               ? cleanModels(command.delegated_models)
               : settings.delegated_models,
+          max_running_children: maxChildren,
           relay_url: command.relay_url != null ? cleanRelay(command.relay_url) : settings.relay_url,
           auto_compact:
             command.auto_compact != null

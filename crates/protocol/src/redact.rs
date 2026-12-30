@@ -18,6 +18,7 @@ impl fmt::Debug for HubSettings {
             .field("name", &self.name)
             .field("idle_minutes", &self.idle_minutes)
             .field("delegated_models", &self.delegated_models)
+            .field("max_running_children", &self.max_running_children)
             .field("relay_url", &relay_url)
             .field("auto_compact", &self.auto_compact)
             .field("browser_mcp_enabled", &self.browser_mcp_enabled)

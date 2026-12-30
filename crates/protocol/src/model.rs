@@ -480,6 +480,12 @@ pub struct HubSettings {
     /// 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝）。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub delegated_models: BTreeMap<ProviderKind, Vec<String>>,
+    /// 单会话同时运行（含等待审批）的子代理上限（默认 32，范围 1..=256）。
+    #[serde(
+        default = "crate::serde_util::default_max_running_children",
+        deserialize_with = "crate::serde_util::null_as_default_max_running_children"
+    )]
+    pub max_running_children: u32,
     /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
     #[serde(default)]
     pub relay_url: Option<String>,

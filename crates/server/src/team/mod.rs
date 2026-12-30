@@ -449,13 +449,13 @@ impl TeamCoordinator {
                 .chain(running.iter().map(String::as_str))
                 .collect::<HashSet<_>>()
                 .len();
-            if !already_counted && active_count >= SessionManager::MAX_RUNNING_CHILDREN {
+            let max_running = self.sessions.max_running_children();
+            if !already_counted && active_count >= max_running {
                 if entry.is_empty() {
                     inflight.remove(parent_id);
                 }
                 Err(format!(
-                    "父会话同时运行的子会话已达上限 {}，请等待部分子会话完成后再创建",
-                    SessionManager::MAX_RUNNING_CHILDREN
+                    "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再创建"
                 ))
             } else {
                 *entry.entry(child_id.to_owned()).or_insert(0) += 1;

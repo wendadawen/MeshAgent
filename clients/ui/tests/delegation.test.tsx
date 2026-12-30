@@ -27,6 +27,7 @@ afterEach(() => {
     hubId: null,
     idleMinutes: null,
     delegatedModels: {},
+    maxRunningChildren: null,
     providers: [],
     currentLink: null,
     connection: { state: "disconnected", reason: null },
@@ -103,6 +104,7 @@ function makeBridge(
           name: cmd.name ?? fix.settings.name,
           idle_minutes: cmd.idle_minutes ?? fix.settings.idle_minutes,
           delegated_models: cmd.delegated_models ?? fix.settings.delegated_models,
+          max_running_children: cmd.max_running_children ?? fix.settings.max_running_children,
           relay_url: cmd.relay_url !== null ? cmd.relay_url || null : fix.settings.relay_url,
           auto_compact: cmd.auto_compact ?? fix.settings.auto_compact,
           browser_mcp_enabled: cmd.browser_mcp_enabled ?? fix.settings.browser_mcp_enabled,
@@ -318,23 +320,68 @@ it("切换 Hub 清空旧设置并作废在途旧写回包，不串显不串写",
   }
 });
 
-it("Delegation 纯 props 组件：不可编辑态只读，可编辑态可清空", () => {
+it("Delegation 纯 props 组件：不可编辑态只读，可编辑态可清空与修改并发上限", () => {
   const onClear = vi.fn();
+  const onChangeMaxRunningChildren = vi.fn();
   const base = {
     providers: [prov("codex", true, [["gpt-5.4", "GPT-5.4"]])],
     vendorNames: VENDOR_NAME,
     delegatedModels: { codex: ["gpt-5.4"] },
+    maxRunningChildren: 32,
     ready: true,
     busy: false,
     onToggle: vi.fn(),
     onClear,
+    onChangeMaxRunningChildren,
   };
   const { rerender } = render(<Delegation {...base} canEdit={false} />);
   expect((screen.getByRole("checkbox", { name: "GPT-5.4" }) as HTMLButtonElement).disabled).toBe(
     true,
   );
   expect((screen.getByRole("button", { name: "清空" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(
+    (screen.getByRole("combobox", { name: "同时运行子代理上限" }) as HTMLButtonElement).disabled,
+  ).toBe(true);
   rerender(<Delegation {...base} canEdit />);
   fireEvent.click(screen.getByRole("button", { name: "清空" }));
   expect(onClear).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("combobox", { name: "同时运行子代理上限" }));
+  fireEvent.click(screen.getByRole("option", { name: "64 个" }));
+  expect(onChangeMaxRunningChildren).toHaveBeenCalledWith(64);
+});
+
+it("同时运行子代理上限默认 32，可在线调整、切 Hub 同步并拦截非法值", async () => {
+  const hubA = fixture("hub-limit-a", {}, [prov("codex", true, [["gpt-5.4", "GPT-5.4"]])]);
+  const hubB = fixture("hub-limit-b", { max_running_children: 48 }, [
+    prov("codex", true, [["gpt-5.4", "GPT-5.4"]]),
+  ]);
+  const { bridge, updates } = makeBridge({ "hub-limit-a": hubA, "hub-limit-b": hubB });
+  const stop = startConnection(bridge);
+  try {
+    await waitFor(() => expect(useMesh.getState().maxRunningChildren).toBe(32));
+    render(<AgentsPage onOpen={() => {}} />);
+
+    const combo = screen.getByRole("combobox", { name: "同时运行子代理上限" });
+    expect(combo.textContent).toContain("32 个");
+
+    fireEvent.click(combo);
+    fireEvent.click(screen.getByRole("option", { name: "64 个" }));
+    await waitFor(() => expect(useMesh.getState().maxRunningChildren).toBe(64));
+    expect(updates[0]?.cmd).toMatchObject({ max_running_children: 64 });
+    expect("delegated_models" in (updates[0]?.cmd ?? {})).toBe(false);
+
+    // 越界值前端直接拦截，不发 RPC。
+    expect(await updateHubSettings({ maxRunningChildren: 0 })).toBe(false);
+    expect(await updateHubSettings({ maxRunningChildren: 257 })).toBe(false);
+    expect(updates).toHaveLength(1);
+
+    // 切换至含自定义档位（48）的 Hub，下拉框同步显示 48 个。
+    await switchHub("hub-limit-b");
+    await waitFor(() => expect(useMesh.getState().maxRunningChildren).toBe(48));
+    expect(screen.getByRole("combobox", { name: "同时运行子代理上限" }).textContent).toContain(
+      "48 个",
+    );
+  } finally {
+    stop();
+  }
 });
