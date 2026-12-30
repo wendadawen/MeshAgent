@@ -19,7 +19,11 @@ import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
-import { ChildSessionRow, selectVisibleSidebarChildren } from "./ChildSessionRow";
+import {
+  selectVisibleSidebarChildren,
+  SidebarChildList,
+  sliceSidebarChildren,
+} from "./ChildSessionRow";
 import { PinnedList } from "./PinnedList";
 import { buildGroupShownAndOffsets, SessionGroupCard, type SessionGroup } from "./SessionGroupCard";
 import { SessionRow, sessionRowHeight } from "./SessionRow";
@@ -75,6 +79,7 @@ export function SessionList(props: {
   const runStartedAt = useMesh((s) => s.runStartedAt);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
   const [checkingArchive, setCheckingArchive] = useState(false);
   const checkingArchiveRef = useRef(false);
   const [pendingArchive, setPendingArchive] = useState<{
@@ -99,6 +104,7 @@ export function SessionList(props: {
     setPendingArchive(null);
     setClosed({});
     setExpanded({});
+    setExpandedChildren({});
     shiftGuardRef.current.reset();
     lastExpandedActiveRef.current = null;
     lastScrolledActiveRef.current = null;
@@ -132,10 +138,16 @@ export function SessionList(props: {
   const childCountsByParent = useMemo(() => {
     const map = new Map<string, number>();
     for (const [pid, list] of visibleChildrenByParent) {
-      if (list.length > 0) map.set(pid, list.length);
+      if (list.length === 0) continue;
+      const { shown, hasToggle } = sliceSidebarChildren(
+        list,
+        Boolean(expandedChildren[pid]),
+        activeId,
+      );
+      map.set(pid, shown.length + (hasToggle ? 1 : 0));
     }
     return map;
-  }, [visibleChildrenByParent]);
+  }, [visibleChildrenByParent, expandedChildren, activeId]);
 
   const { busyChildCounts, waitingCollabNotes } = useMemo(() => {
     const counts = new Map<string, number>();
@@ -298,6 +310,14 @@ export function SessionList(props: {
     [markUserLayoutChange],
   );
 
+  const handleToggleChildren = useCallback(
+    (parentId: string) => {
+      markUserLayoutChange();
+      setExpandedChildren((m) => ({ ...m, [parentId]: !m[parentId] }));
+    },
+    [markUserLayoutChange],
+  );
+
   const handleTriggerGroupArchive = useCallback(
     (group: SessionGroup) => {
       trigger(group.key, () => requestArchive(group.sessions, group.name));
@@ -354,19 +374,18 @@ export function SessionList(props: {
     );
     if (!kids || kids.length === 0) return parentNode;
     return (
-      <div key={s.id} className={rowStyles.rowBundle}>
+      <div key={s.id} className={rowStyles.rowBundle} data-row-bundle="">
         {parentNode}
-        {kids.map((item) => (
-          <ChildSessionRow
-            key={item.session.id}
-            session={item.session}
-            bgTaskCount={item.bgTaskCount}
-            active={!props.narrow && item.session.id === activeId}
-            runStartedAt={runStartedAt[item.session.id] ?? null}
-            onSelect={handleSelect}
-            onPrefetch={handlePrefetch}
-          />
-        ))}
+        <SidebarChildList
+          items={kids}
+          expanded={Boolean(expandedChildren[s.id])}
+          narrow={props.narrow}
+          activeId={activeId}
+          runStartedAt={runStartedAt}
+          onSelect={handleSelect}
+          onPrefetch={handlePrefetch}
+          onToggleExpand={() => handleToggleChildren(s.id)}
+        />
       </div>
     );
   };

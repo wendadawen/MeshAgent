@@ -15,6 +15,7 @@ const HOVER_PREFETCH_MS = 150;
 /** 侧栏子代理迷你行固定盒高单一真源（与 SessionRow.module.css 1:1 对齐，零外边距折叠）。 */
 export const DESKTOP_CHILD_ROW_HEIGHT = 26;
 export const MOBILE_CHILD_ROW_HEIGHT = 38;
+export const SIDEBAR_CHILD_PREVIEW = 3;
 
 export function childRowHeight(narrow: boolean): number {
   return narrow ? MOBILE_CHILD_ROW_HEIGHT : DESKTOP_CHILD_ROW_HEIGHT;
@@ -23,6 +24,36 @@ export function childRowHeight(narrow: boolean): number {
 export interface SidebarChildItem {
   session: Session;
   bgTaskCount: number;
+}
+
+/** 按展开态裁剪侧栏子代理列表，默认最多露出 3 条并保证当前查看的子会话始终可见。 */
+export function sliceSidebarChildren(
+  kids: readonly SidebarChildItem[],
+  expanded: boolean,
+  activeId: string | null,
+): { shown: SidebarChildItem[]; hiddenCount: number; hasToggle: boolean } {
+  if (kids.length <= SIDEBAR_CHILD_PREVIEW) {
+    return { shown: [...kids], hiddenCount: 0, hasToggle: false };
+  }
+  if (expanded) {
+    return { shown: [...kids], hiddenCount: 0, hasToggle: true };
+  }
+  const top = kids.slice(0, SIDEBAR_CHILD_PREVIEW);
+  if (activeId && !top.some((item) => item.session.id === activeId)) {
+    const activeItem = kids.find((item) => item.session.id === activeId);
+    if (activeItem) {
+      return {
+        shown: [...kids.slice(0, SIDEBAR_CHILD_PREVIEW - 1), activeItem],
+        hiddenCount: kids.length - SIDEBAR_CHILD_PREVIEW,
+        hasToggle: true,
+      };
+    }
+  }
+  return {
+    shown: top,
+    hiddenCount: kids.length - top.length,
+    hasToggle: true,
+  };
 }
 
 function childPriority(session: Session, bgTaskCount: number): number {
@@ -180,5 +211,46 @@ export const ChildSessionRow = memo(function ChildSessionRow(props: {
         ) : null}
       </button>
     </div>
+  );
+});
+
+export const SidebarChildList = memo(function SidebarChildList(props: {
+  items: readonly SidebarChildItem[];
+  expanded: boolean;
+  narrow: boolean;
+  activeId: string | null;
+  runStartedAt: Readonly<Record<string, number>>;
+  onSelect: (sessionId: string) => void;
+  onPrefetch?: (sessionId: string) => void;
+  onToggleExpand: () => void;
+}) {
+  const { items, expanded, narrow, activeId, runStartedAt, onSelect, onPrefetch, onToggleExpand } =
+    props;
+  const { shown, hiddenCount, hasToggle } = sliceSidebarChildren(items, expanded, activeId);
+  return (
+    <>
+      {shown.map((item) => (
+        <ChildSessionRow
+          key={item.session.id}
+          session={item.session}
+          bgTaskCount={item.bgTaskCount}
+          active={!narrow && item.session.id === activeId}
+          runStartedAt={runStartedAt[item.session.id] ?? null}
+          onSelect={onSelect}
+          onPrefetch={onPrefetch}
+        />
+      ))}
+      {hasToggle ? (
+        <button
+          type="button"
+          className={styles.childMore}
+          data-child-more=""
+          aria-expanded={expanded}
+          onClick={onToggleExpand}
+        >
+          {expanded ? "收起" : `更多 (${hiddenCount})`}
+        </button>
+      ) : null}
+    </>
   );
 });

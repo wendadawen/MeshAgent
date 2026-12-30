@@ -471,4 +471,54 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     });
     expect(useMesh.getState().narrowView).toBe("list");
   });
+
+  it("活跃子代理超过 3 个时默认折叠为「更多 (N)」可展开收起，且置顶含子会话包层标记 data-row-bundle 不叠加缩进", () => {
+    const pinnedParent = makeSession({
+      id: "p-flux",
+      title: "FluxLLM开发",
+      pinned_at: 2_000,
+    });
+    const pinnedSolo = makeSession({
+      id: "p-solo",
+      title: "MeshAgent开发",
+      pinned_at: 1_000,
+    });
+    const kids = Array.from({ length: 8 }, (_, idx) =>
+      makeSession({
+        id: `c-${idx + 1}`,
+        parent_id: "p-flux",
+        title: `子代理任务-${idx + 1}`,
+        status: "running",
+        updated_at: 10_000 - idx * 100,
+      }),
+    );
+    useMesh.setState({ sessions: [pinnedParent, pinnedSolo, ...kids], activeId: "p-solo" });
+
+    const view = render(<SessionList query="" narrow={false} />);
+    const bundle = view.container.querySelector("[data-row-bundle]");
+    expect(bundle).not.toBeNull();
+    expect(bundle?.querySelector('[data-session-id="p-flux"]')).not.toBeNull();
+
+    // 默认最多露出 3 个子代理 + 「更多 (5)」折叠入口
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
+    const moreBtn = view.getByRole("button", { name: "更多 (5)" });
+    expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 展开后展示全部 8 个子代理，按钮切换为「收起」
+    fireEvent.click(moreBtn);
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(8);
+    const collapseBtn = view.getByRole("button", { name: "收起" });
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+
+    // 收起后恢复 3 个子代理；切入第 6 个子代理时仍确保当前子代理可见不被折进「更多」
+    fireEvent.click(collapseBtn);
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
+    act(() => {
+      useMesh.setState({ activeId: "c-6" });
+    });
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
+    expect(
+      view.container.querySelector('[data-child-row="true"][data-session-id="c-6"]'),
+    ).not.toBeNull();
+  });
 });
