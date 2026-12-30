@@ -2,7 +2,7 @@
 
 import { memo, useCallback, useMemo } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Tag } from "../../components/controls";
+import { IconButton, Tag } from "../../components/controls";
 import { relAgo } from "../../lib/format";
 import type { GitCommitDetail as GitCommitDetailData, GitStatusFile } from "../../state/types";
 import { copyText, openWorkspaceFile } from "../../state/ui";
@@ -136,9 +136,13 @@ export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
     <div className={styles.dirtyBox}>
       <div className={styles.dirtyHead}>
         <span>未提交改动 ({totalCount})</span>
-        <Button size="xs" onClick={() => props.onOpenDiff(null)}>
+        <button
+          type="button"
+          className={styles.dirtyDiffBtn}
+          onClick={() => props.onOpenDiff(null)}
+        >
           全部 Diff
-        </Button>
+        </button>
       </div>
       {totalCount >= 6 ? (
         <FilterInput

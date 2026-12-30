@@ -164,6 +164,26 @@
   background: var(--color-surface-sub);
 }
 
+.barInline {
+  flex: 1 1 0;
+  height: 100%;
+  border-bottom: none;
+  background: transparent;
+}
+
+.barInline .tab {
+  border-right: none;
+  border-radius: var(--radius-sm);
+  height: 28px;
+  margin-block: auto;
+  margin-right: 2px;
+}
+
+.barInline .tab[data-active="true"] {
+  background: var(--color-surface-sub);
+  box-shadow: none;
+}
+
 .scroller {
   display: flex;
   flex: 1;

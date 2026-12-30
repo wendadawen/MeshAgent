@@ -1,6 +1,15 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useElementWidth } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
@@ -80,6 +89,7 @@ export function FilePreviewPane(props: {
   onStepReview?: (delta: -1 | 1) => void;
   onSelectDir?: (dirPath: string) => void;
   onRefresh: () => void;
+  inlineTabs?: ReactNode;
 }) {
   const {
     file,
@@ -194,10 +204,11 @@ export function FilePreviewPane(props: {
     onBack: props.onBack,
   });
 
-  const prevFilePathRef = useRef(file.path);
+  const fileScopeKey = `${file.path}:${Boolean(props.initialDiff)}:${Boolean(props.deleted)}`;
+  const prevFileScopeRef = useRef(fileScopeKey);
   useEffect(() => {
-    if (prevFilePathRef.current === file.path) return;
-    prevFilePathRef.current = file.path;
+    if (prevFileScopeRef.current === fileScopeKey) return;
+    prevFileScopeRef.current = fileScopeKey;
     ctrl.closeSearch();
     setPrettyJson(false);
     setOutlineJump(null);
@@ -205,7 +216,7 @@ export function FilePreviewPane(props: {
     setDiffFallbackNotice(false);
     setViewMode(resolveInitialMode());
   }, [
-    file.path,
+    fileScopeKey,
     props.initialDiff,
     props.deleted,
     canDiff,
@@ -431,6 +442,7 @@ export function FilePreviewPane(props: {
         onToggleSearch={ctrl.toggleSearch}
         onRefresh={handleRefresh}
         onDownload={handleDownload}
+        inlineTabs={props.inlineTabs}
       />
 
       {ctrl.searchOpen && !isBinary && !props.deleted && effectiveViewMode !== "diff" ? (

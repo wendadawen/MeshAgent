@@ -76,6 +76,22 @@
   color: var(--color-text-3);
 }
 
+.dirtyDiffBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--color-text-2);
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
 .inlineFilter {
   margin-bottom: 6px;
 }
@@ -376,7 +392,8 @@
     background: var(--color-hover);
   }
 
-  .stepBtn:not(:disabled):hover {
+  .stepBtn:not(:disabled):hover,
+  .dirtyDiffBtn:hover {
     background: var(--color-hover);
     color: var(--color-text);
   }

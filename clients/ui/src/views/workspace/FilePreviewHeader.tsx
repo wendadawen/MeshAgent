@@ -8,6 +8,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import type { ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
@@ -65,6 +66,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onToggleSearch: () => void;
   onRefresh: () => void;
   onDownload: () => void;
+  inlineTabs?: ReactNode;
 }) {
   const { active = true } = props;
   const narrow = useNarrow();
@@ -173,23 +175,29 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
         </IconButton>
       )}
-      {props.isExternal ? <span className={styles.extChip}>外部</span> : null}
-      {props.deleted ? <span className={diffStyles.deletedChip}>已删除</span> : null}
-      <PathBreadcrumbs
-        path={props.filePath}
-        alignEnd
-        onSelectDir={props.isExternal ? undefined : props.onSelectDir}
-      />
-      {props.gitStatus && !props.isExternal && !props.deleted ? (
-        <span
-          className={styles.gitChip}
-          data-git={props.gitStatus}
-          title={gitStatusLabel(props.gitStatus)}
-          aria-label={gitStatusLabel(props.gitStatus)}
-        >
-          {props.gitStatus}
-        </span>
-      ) : null}
+      {props.inlineTabs && !props.isFullscreen ? (
+        props.inlineTabs
+      ) : (
+        <>
+          {props.isExternal ? <span className={styles.extChip}>外部</span> : null}
+          {props.deleted ? <span className={diffStyles.deletedChip}>已删除</span> : null}
+          <PathBreadcrumbs
+            path={props.filePath}
+            alignEnd
+            onSelectDir={props.isExternal ? undefined : props.onSelectDir}
+          />
+          {props.gitStatus && !props.isExternal && !props.deleted ? (
+            <span
+              className={styles.gitChip}
+              data-git={props.gitStatus}
+              title={gitStatusLabel(props.gitStatus)}
+              aria-label={gitStatusLabel(props.gitStatus)}
+            >
+              {props.gitStatus}
+            </span>
+          ) : null}
+        </>
+      )}
       {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
       <div className={styles.previewActions}>
         {showReviewNav && review && props.onStepReview ? (

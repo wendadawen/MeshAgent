@@ -491,7 +491,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         ) : null}
 
         <div hidden={!splitWorkbench && !preview} className={editorClass}>
-          {showTabBar ? (
+          {showTabBar && !preview ? (
             <OpenFileTabs
               tabs={openTabs}
               activePath={activeTabPath}
@@ -507,12 +507,23 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           ) : null}
           {preview ? (
             <FilePreviewPane
-              key={`${preview.file.path}:${Boolean(preview.initialDiff)}:${Boolean(preview.deleted)}`}
               sessionId={session.id}
               scopeKey={scopeKey}
               embeddedInSplit={splitWorkbench}
               treePinned={filesTreePinned}
               onToggleTree={splitWorkbench ? toggleTreePinned : undefined}
+              inlineTabs={
+                showTabBar ? (
+                  <OpenFileTabs
+                    tabs={openTabs}
+                    activePath={activeTabPath}
+                    compact={!splitWorkbench}
+                    inline
+                    onSelect={handleSelectTab}
+                    onClose={handleCloseTab}
+                  />
+                ) : undefined
+              }
               onSearchSymbol={handleSearchSymbol}
               onRecordNav={navHistory.push}
               file={preview.file}

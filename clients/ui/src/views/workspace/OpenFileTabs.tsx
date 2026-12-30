@@ -58,12 +58,13 @@ export interface OpenFileTabsProps {
   tabs: readonly OpenFileTab[];
   activePath: string | null;
   compact?: boolean;
+  inline?: boolean;
   onSelect: (path: string) => void;
   onClose: (path: string) => void;
 }
 
 export function OpenFileTabs(props: OpenFileTabsProps) {
-  const { tabs, activePath, compact = false, onSelect, onClose } = props;
+  const { tabs, activePath, compact = false, inline = false, onSelect, onClose } = props;
   const icons = useSymbolIcons();
   const activeRef = useRef<HTMLDivElement | null>(null);
   const parents = useMemo(() => computeTabParents(tabs), [tabs]);
@@ -85,7 +86,13 @@ export function OpenFileTabs(props: OpenFileTabsProps) {
 
   return (
     <div
-      className={compact ? `${styles.bar} ${styles.barCompact}` : styles.bar}
+      className={
+        inline
+          ? `${styles.bar} ${styles.barInline}`
+          : compact
+            ? `${styles.bar} ${styles.barCompact}`
+            : styles.bar
+      }
       data-open-file-tabs=""
     >
       <div className={styles.scroller} role="tablist" aria-label="已打开的文件">
