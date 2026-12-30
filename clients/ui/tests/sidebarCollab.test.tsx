@@ -498,6 +498,13 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     const bundle = view.container.querySelector("[data-row-bundle]");
     expect(bundle).not.toBeNull();
     expect(bundle?.querySelector('[data-session-id="p-flux"]')).not.toBeNull();
+    // 空闲与运行中主会话均保留固定宽度状态槽位，杜绝转圈时标题右移产生伪二级缩进。
+    expect(
+      view.container.querySelector('[data-session-id="p-flux"] [data-status-slot]'),
+    ).not.toBeNull();
+    expect(
+      view.container.querySelector('[data-session-id="p-solo"] [data-status-slot]'),
+    ).not.toBeNull();
 
     // 默认最多露出 3 个子代理 + 「更多 (5)」折叠入口
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);

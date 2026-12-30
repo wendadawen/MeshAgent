@@ -351,7 +351,13 @@ export const SessionRow = memo(function SessionRow(props: {
           props.onSelect(session.id);
         }}
       >
-        {tone !== "idle" ? <StatusDot tone={tone} title={toneTitle} /> : null}
+        <span
+          className={styles.statusSlot}
+          data-status-slot=""
+          aria-hidden={tone === "idle" ? "true" : undefined}
+        >
+          {tone !== "idle" ? <StatusDot tone={tone} title={toneTitle} /> : null}
+        </span>
         <span className={styles.titleBox}>
           <span className={styles.title}>
             <bdi>{safeTitle}</bdi>
