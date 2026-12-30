@@ -231,7 +231,11 @@ export function NewChat(props: {
   // 校验中、待校验或已确认有效目录时均禁止视作「无项目」（避免 3s 静默重连期间误建 cwd: null）。
   const effectiveNoDir = !validatingDir && !dir && !awaitingInitialCheck;
   const activeDir = dir ?? validatingDir ?? (awaitingInitialCheck ? initial : null);
-  const projectLabel = effectiveNoDir || !activeDir ? "未挂载项目" : baseName(activeDir);
+  const projectLabel = effectiveNoDir || !activeDir ? "无项目" : baseName(activeDir);
+  const quickDirs = useMemo(
+    () => recentDirs.filter((path) => effectiveNoDir || path !== dir),
+    [recentDirs, effectiveNoDir, dir],
+  );
 
   const handleSelectProvider = useCallback(
     (kind: ProviderKind) => {
@@ -433,17 +437,14 @@ export function NewChat(props: {
               >
                 <Icon
                   name="folder"
-                  size={15}
+                  size={14}
                   className={!effectiveNoDir && dir ? styles.dirIconOn : styles.dirIcon}
                 />
                 <span className={styles.dirName}>{projectLabel}</span>
                 {!effectiveNoDir && dir ? (
                   <span className={styles.dirPath}>{homePath(dir)}</span>
                 ) : null}
-                <span className={styles.dirAction}>
-                  <span>{dir ? "切换" : "浏览"}</span>
-                  <Icon name={pickerOpen ? "chevD" : "chevR"} size={12} />
-                </span>
+                <Icon name="chevD" size={12} className={styles.dirChev} />
               </button>
 
               <div className={styles.quickBar}>
@@ -457,48 +458,41 @@ export function NewChat(props: {
                     重试校验
                   </button>
                 ) : null}
-                <button
-                  type="button"
-                  disabled={!choice}
-                  className={
-                    effectiveNoDir ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
-                  }
-                  aria-pressed={effectiveNoDir}
-                  onClick={() => {
-                    clearRetryTimer();
-                    retryCountRef.current = 0;
-                    dirReqRef.current += 1;
-                    initialCheckedRef.current = true;
-                    setInitialResolved(true);
-                    setDirCheckError(null);
-                    setValidatingDir(null);
-                    updateNewChat(key, { noDir: true, dir: null });
-                    setDir(null);
-                    setPickerInitial(null);
-                    setPickerDir(null);
-                    setPickerOpen(false);
-                  }}
-                >
-                  无项目
-                </button>
-                {recentDirs.map((path) => {
-                  const active = !effectiveNoDir && dir === path;
-                  return (
-                    <button
-                      key={path}
-                      type="button"
-                      disabled={!connected || !choice}
-                      aria-pressed={active}
-                      className={
-                        active ? `${styles.quickChip} ${styles.quickChipOn}` : styles.quickChip
-                      }
-                      onClick={() => void handleQuickDir(path)}
-                    >
-                      <Icon name="folder" size={12} />
-                      <span>{baseName(path)}</span>
-                    </button>
-                  );
-                })}
+                {!effectiveNoDir ? (
+                  <button
+                    type="button"
+                    disabled={!choice}
+                    className={styles.quickChip}
+                    onClick={() => {
+                      clearRetryTimer();
+                      retryCountRef.current = 0;
+                      dirReqRef.current += 1;
+                      initialCheckedRef.current = true;
+                      setInitialResolved(true);
+                      setDirCheckError(null);
+                      setValidatingDir(null);
+                      updateNewChat(key, { noDir: true, dir: null });
+                      setDir(null);
+                      setPickerInitial(null);
+                      setPickerDir(null);
+                      setPickerOpen(false);
+                    }}
+                  >
+                    无项目
+                  </button>
+                ) : null}
+                {quickDirs.map((path) => (
+                  <button
+                    key={path}
+                    type="button"
+                    disabled={!connected || !choice}
+                    className={styles.quickChip}
+                    onClick={() => void handleQuickDir(path)}
+                  >
+                    <Icon name="folder" size={12} />
+                    <span>{baseName(path)}</span>
+                  </button>
+                ))}
               </div>
             </div>
           </div>

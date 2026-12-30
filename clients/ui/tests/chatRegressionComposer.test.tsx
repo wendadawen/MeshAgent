@@ -191,11 +191,7 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     fireEvent.click(screen.getByRole("button", { name: "alpha" }));
     await waitFor(() => expect(screen.getByText("正在校验项目目录…")).toBeTruthy());
     act(() => gate.resolve({ type: "dirs", current: "/repo/alpha", parent: "/repo", entries: [] }));
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "alpha" }).getAttribute("aria-pressed")).toBe(
-        "true",
-      ),
-    );
+    await waitFor(() => expect(screen.getByText("/repo/alpha")).toBeTruthy());
     ncView.unmount();
 
     vi.useFakeTimers();

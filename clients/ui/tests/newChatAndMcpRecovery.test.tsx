@@ -113,7 +113,7 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     listSpy.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "无项目" }));
     expect(useMesh.getState().newChat).toMatchObject({ dir: null, noDir: true });
-    fireEvent.click(screen.getByRole("button", { name: /未挂载项目/ }));
+    fireEvent.click(screen.getByTitle("选择项目目录"));
     await waitFor(() => expect(listSpy).toHaveBeenCalledWith(null));
   });
 
