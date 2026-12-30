@@ -18,8 +18,7 @@
 .focus {
   box-shadow:
     var(--shadow-float),
-    0 0 0 1.5px var(--color-line-strong),
-    0 0 0 4px var(--color-hover);
+    0 0 0 1px var(--color-line-strong);
 }
 
 .drop {
@@ -58,7 +57,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .box:hover .grip::after {
+  .grip:hover::after {
     opacity: 1;
   }
 }

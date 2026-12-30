@@ -24,12 +24,12 @@ import { ReadOnlyEntry } from "./CollabTurnBody";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
-type BadgeTone = "active" | "ok" | "error" | "warn";
+type BadgeTone = "active" | "muted" | "ok" | "error" | "warn";
 
 const STATE_VIEW: Record<ChildState | CollabTurnStatus, [string, BadgeTone]> = {
   preparing: ["准备中", "active"],
   running: ["进行中", "active"],
-  watching: ["后台任务", "active"],
+  watching: ["后台任务", "muted"],
   waiting: ["待处理", "warn"],
   done: ["已完成", "ok"],
   error: ["出错", "error"],
@@ -46,6 +46,7 @@ function resolveStateView(status: string): [string, BadgeTone] {
 
 const BADGE_TONE_CLASS: Record<BadgeTone, string | undefined> = {
   active: styles.active,
+  muted: styles.muted,
   ok: styles.ok,
   error: styles.error,
   warn: styles.warn,

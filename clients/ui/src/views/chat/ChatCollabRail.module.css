@@ -54,7 +54,7 @@
 
 .closeBtn {
   color: var(--color-text-4);
-  opacity: 0.45;
+  opacity: 0;
   transition: opacity 0.14s var(--ease);
 }
 
@@ -75,5 +75,11 @@
   .rail:hover .closeBtn,
   .rail:focus-within .closeBtn {
     opacity: 1;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .closeBtn {
+    opacity: 0.55;
   }
 }
