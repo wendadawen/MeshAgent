@@ -109,10 +109,34 @@ pub(super) fn is_stream_body_event(event: &Event) -> bool {
     )
 }
 
-/// 属于子会话高吞吐正文/工具流水，仅在按需展开子轮次时从数据库回放，不占全局实时通道。
+/// 属于子会话高吞吐正文/工具流水；仅当连接显式聚焦该子会话或按需展开子轮次时放行，不占全局实时通道。
 pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
     is_stream_body_event(event)
         || matches!(event, Event::UserMessage { .. } | Event::UserSteered { .. })
+}
+
+/// 结合静态子会话归属结论与连接实时焦点过滤，单一真源判定该事件是否应跳过发送：
+/// - 子会话重正文事件仅放行给显式订阅该子会话的活跃连接（`StreamFilter::Session(child_id)`），其余一律跳过；
+/// - 顶层会话高频正文/工具流按连接声明的 `StreamFilter` 过滤。
+pub(super) fn should_skip_for_conn(
+    state: &AppState,
+    conn_id: Option<uuid::Uuid>,
+    envelope: &EventEnvelope,
+    is_child_heavy: bool,
+) -> bool {
+    if is_child_heavy {
+        return !conn_id.is_some_and(|id| {
+            state
+                .focus
+                .is_watching_session(id, envelope.session_id.as_deref())
+        });
+    }
+    conn_id.is_some_and(|id| {
+        is_stream_body_event(&envelope.event)
+            && state
+                .focus
+                .should_skip_body_stream(id, envelope.session_id.as_deref())
+    })
 }
 
 /// 握手前告知对端拒绝原因并关闭连接（此时尚未启动并发出站写任务）。

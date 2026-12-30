@@ -8,7 +8,7 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use super::{
     AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, estimate_frame_bytes,
-    is_stream_body_event,
+    should_skip_for_conn,
 };
 use crate::storage::StoreError;
 use crate::util::json_serialized_len;
@@ -185,13 +185,7 @@ impl<'a> CatchupPage<'a> {
                 self.exhausted = true;
                 break;
             }
-            let skip = *skip_child == Some(true)
-                || conn_id.is_some_and(|id| {
-                    is_stream_body_event(&env.event)
-                        && state
-                            .focus
-                            .should_skip_body_stream(id, env.session_id.as_deref())
-                });
+            let skip = should_skip_for_conn(state, conn_id, env, *skip_child == Some(true));
             if skip {
                 if !self.budget.try_scan() {
                     return self.trigger_resync(writer, state, cursor, target_seq).await;

@@ -27,10 +27,14 @@ export function setStreamUnwatched() {
 }
 
 /** 切入目标会话前进入待确认态：在 Hub 返回 SetFocus 确认并刷空预聚焦缓冲前，始终按未订阅拦截残缺事件。 */
-export function beginStreamSwitch(sessionId: string, waitForConfirm: Promise<void>): number {
+export function beginStreamSwitch(
+  sessionId: string,
+  waitForConfirm: Promise<void>,
+  resetConfirmed = false,
+): number {
   switchSeq += 1;
   filterActive = true;
-  if (confirmedWatched !== sessionId) {
+  if (resetConfirmed || confirmedWatched !== sessionId) {
     confirmedWatched = null;
   }
   pendingTarget = sessionId;
@@ -65,6 +69,11 @@ export function clearWatchedStreamSession() {
 /** 该会话当前是否已获 Hub 确认处于无过滤推送范围内。 */
 export function isSessionStreamWatched(sessionId: string): boolean {
   return !filterActive || confirmedWatched === sessionId;
+}
+
+/** 该会话是否已由 Hub 显式确认过单会话订阅（子会话默认不随 StreamFilter::All 推送，必须显式确认）。 */
+export function isSessionExplicitlyConfirmed(sessionId: string): boolean {
+  return filterActive && confirmedWatched === sessionId;
 }
 
 /** 若目标会话正等待 SetFocus 确认，返回可等待的同步屏障，保证 get_session 绝不早于服务端切流发出。 */

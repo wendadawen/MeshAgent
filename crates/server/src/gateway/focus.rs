@@ -279,6 +279,32 @@ impl FocusRegistry {
         }
     }
 
+    fn is_superseded(inner: &FocusInner, conn_id: Uuid) -> bool {
+        inner.conn_meta.get(&conn_id).is_some_and(|meta| {
+            meta.superseded
+                && inner
+                    .link_latest
+                    .get(&meta.link_id)
+                    .is_some_and(|latest| *latest != conn_id)
+        })
+    }
+
+    /// 当前连接是否显式订阅了指定会话的实时流（`StreamFilter::Session` 且未被同 Link 新连接取代）。
+    /// 用于对用户正在直视的子会话放行完整提问与正文流，同时保持未显式聚焦的子会话后台静音。
+    pub(crate) fn is_watching_session(&self, conn_id: Uuid, session_id: Option<&str>) -> bool {
+        let Some(sid) = session_id else {
+            return false;
+        };
+        let inner = crate::util::lock_unpoisoned(&self.inner);
+        if Self::is_superseded(&inner, conn_id) {
+            return false;
+        }
+        matches!(
+            inner.conns.get(&conn_id).map(|s| &s.stream),
+            Some(StreamFilter::Session { session_id }) if session_id == sid
+        )
+    }
+
     /// 按连接声明的 `StreamFilter` 与取代态判断是否应跳过该会话的高频正文与工具事件。
     pub(crate) fn should_skip_body_stream(&self, conn_id: Uuid, session_id: Option<&str>) -> bool {
         let Some(sid) = session_id else {
@@ -286,13 +312,7 @@ impl FocusRegistry {
         };
         let inner = crate::util::lock_unpoisoned(&self.inner);
         // 若同 Link 已有更新的活跃连接，对排空中的旧连接静默正文流，避免重复推送与带宽浪费。
-        if let Some(meta) = inner.conn_meta.get(&conn_id)
-            && meta.superseded
-            && inner
-                .link_latest
-                .get(&meta.link_id)
-                .is_some_and(|latest| *latest != conn_id)
-        {
+        if Self::is_superseded(&inner, conn_id) {
             return true;
         }
         let Some(state) = inner.conns.get(&conn_id) else {
@@ -367,6 +387,23 @@ mod tests {
 
         reg.set(conn, None, false, true, StreamFilter::All);
         assert!(!reg.should_skip_body_stream(conn, Some("s1")));
+        assert!(!reg.is_watching_session(conn, Some("s1")));
+
+        reg.set(
+            conn,
+            Some("c1".into()),
+            true,
+            true,
+            StreamFilter::Session {
+                session_id: " c1 ".into(),
+            },
+        );
+        assert!(reg.is_watching_session(conn, Some("c1")));
+        assert!(!reg.is_watching_session(conn, Some("c2")));
+        assert!(!reg.is_watching_session(conn, None));
+
+        reg.set(conn, None, false, false, StreamFilter::None);
+        assert!(!reg.is_watching_session(conn, Some("c1")));
     }
 
     #[test]
@@ -466,9 +503,10 @@ mod tests {
             }
         ));
         let r2 = reg.register_conn(c2, "link-a").expect("c2 registered");
-        // 新连接在线期间，旧连接既失去焦点也不再接收任何会话正文流。
+        // 新连接在线期间，旧连接既失去焦点也不再接收任何会话正文流（含曾聚焦的子会话）。
         assert!(reg.should_skip_body_stream(c1, Some("s1")));
         assert!(reg.should_skip_body_stream(c1, Some("s2")));
+        assert!(!reg.is_watching_session(c1, Some("s1")));
         assert!(
             !reg.set_for_link(
                 c1,

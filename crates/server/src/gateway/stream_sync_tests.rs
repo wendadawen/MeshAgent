@@ -161,3 +161,193 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
         VisibleLatest::Oversized(huge.seq)
     );
 }
+
+#[tokio::test]
+async fn explicitly_watched_child_session_receives_user_message_and_body_stream_live_and_in_catchup()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mesh_protocol::{ClientFrame, Command, StreamFilter};
+    use tokio::sync::mpsc;
+
+    use crate::gateway::tests::{
+        TestChannel, TestInput, connect, new_test_child, new_test_session, next_frame, pair_link,
+        test_app_state,
+    };
+
+    let (_dir, state) = test_app_state().await?;
+    let parent = new_test_session(&state).await;
+    let child = new_test_child(&state, &parent.id).await;
+    let (_, tok_parent) = pair_link(&state, "父会话端").await;
+    let (_, tok_child) = pair_link(&state, "子会话端").await;
+
+    let (t_parent, in_parent, mut out_parent, _) = connect(&state, None, tok_parent, None).await;
+    let (t_child, in_child, mut out_child, _) = connect(&state, None, tok_child, None).await;
+
+    let send_focus = |tx: &TestInput, id: u64, sid: &str| {
+        let frame = ClientFrame::Request {
+            id,
+            command: Command::SetFocus {
+                session_id: Some(sid.to_owned()),
+                active: true,
+                desktop: true,
+                stream: StreamFilter::Session {
+                    session_id: sid.to_owned(),
+                },
+            },
+        };
+        tx.send(serde_json::to_vec(&frame).unwrap()).unwrap();
+    };
+    send_focus(&in_parent, 1, &parent.id);
+    assert!(matches!(
+        next_frame(&mut out_parent).await,
+        ServerFrame::Response { id: 1, .. }
+    ));
+    send_focus(&in_child, 2, &child.id);
+    assert!(matches!(
+        next_frame(&mut out_child).await,
+        ServerFrame::Response { id: 2, .. }
+    ));
+
+    let before_seq = state.store.latest_seq().await?;
+    // 真实在子会话里直接提问（走 MockDriver 完整回合）。
+    state
+        .sessions
+        .send_message(&child.id, "子代理直接提问", vec![], false)
+        .await?;
+
+    // 1. 显式聚焦子会话的连接必须实时收到该子会话的 UserMessage、TurnStarted、TextDelta 与 TurnFinished。
+    let (mut child_saw_user, mut child_saw_text) = (false, false);
+    loop {
+        let ServerFrame::Event { envelope } = next_frame(&mut out_child).await else {
+            return Err("子会话端应收到事件帧".into());
+        };
+        if envelope.session_id.as_deref() != Some(child.id.as_str()) {
+            continue;
+        }
+        match &envelope.event {
+            Event::UserMessage { text, .. } if text == "子代理直接提问" => {
+                child_saw_user = true
+            }
+            Event::TextDelta { text } if !text.is_empty() => child_saw_text = true,
+            Event::TurnFinished { ok: true, .. } => break,
+            _ => {}
+        }
+    }
+    assert!(child_saw_user, "显式订阅子会话时必须实时收到 UserMessage");
+    assert!(child_saw_text, "显式订阅子会话时必须实时收到 TextDelta");
+
+    // 2. 聚焦父会话的连接仍收到子会话 TurnFinished，但绝不收到子会话的 UserMessage 或 TextDelta。
+    loop {
+        let ServerFrame::Event { envelope } = next_frame(&mut out_parent).await else {
+            return Err("父会话端应收到事件帧".into());
+        };
+        if envelope.session_id.as_deref() != Some(child.id.as_str()) {
+            continue;
+        }
+        assert!(
+            !is_heavy_session_body_event(&envelope.event),
+            "未聚焦子会话的连接仍应跳过子会话重正文事件: {:?}",
+            envelope.event
+        );
+        if matches!(envelope.event, Event::TurnFinished { ok: true, .. }) {
+            break;
+        }
+    }
+    let after_turn1_seq = state.store.latest_seq().await?;
+
+    // 3. 切回父会话后，原连接立即停止接收该子会话的 UserMessage 与 TextDelta。
+    send_focus(&in_child, 3, &parent.id);
+    loop {
+        if matches!(
+            next_frame(&mut out_child).await,
+            ServerFrame::Response { id: 3, .. }
+        ) {
+            break;
+        }
+    }
+    state
+        .sessions
+        .send_message(&child.id, "离开后提问", vec![], false)
+        .await?;
+    loop {
+        let ServerFrame::Event { envelope } = next_frame(&mut out_child).await else {
+            return Err("切回父会话后应收到控制事件帧".into());
+        };
+        if envelope.session_id.as_deref() != Some(child.id.as_str()) {
+            continue;
+        }
+        assert!(
+            !is_heavy_session_body_event(&envelope.event),
+            "离开子会话后不应再收到子会话重正文事件: {:?}",
+            envelope.event
+        );
+        if matches!(envelope.event, Event::TurnFinished { ok: true, .. }) {
+            break;
+        }
+    }
+
+    // 4. CatchupPage 补齐路径同样按实时 focus 放行显式聚焦的子会话 UserMessage 与正文流。
+    let catchup_conn = uuid::Uuid::new_v4();
+    state.focus.set(
+        catchup_conn,
+        Some(child.id.clone()),
+        true,
+        true,
+        StreamFilter::Session {
+            session_id: child.id.clone(),
+        },
+    );
+    let (ch, _, _) = TestChannel::pair(None, None);
+    let (mut writer, w_task) = OutboundWriter::spawn(Arc::from(ch));
+    let (tx, mut rx) = mpsc::channel(64);
+    writer.replace_data_tx_for_test(tx);
+    let mut cache = ChildSessionCache::default();
+    let mut page = CatchupPage::default();
+    let mut cursor = before_seq;
+    loop {
+        let (next_cursor, alive, done) = page
+            .step_to(
+                &writer,
+                &state,
+                &mut cache,
+                Some(catchup_conn),
+                cursor,
+                Some(after_turn1_seq),
+            )
+            .await;
+        assert!(alive);
+        cursor = next_cursor;
+        if done {
+            break;
+        }
+    }
+    let (mut catchup_user, mut catchup_text) = (false, false);
+    while let Ok(item) = rx.try_recv() {
+        if let ServerFrame::Event { envelope } = item.frame
+            && envelope.session_id.as_deref() == Some(child.id.as_str())
+        {
+            if matches!(&envelope.event, Event::UserMessage { text, .. } if text == "子代理直接提问")
+            {
+                catchup_user = true;
+            }
+            if matches!(&envelope.event, Event::TextDelta { text } if !text.is_empty()) {
+                catchup_text = true;
+            }
+        }
+    }
+    assert!(
+        catchup_user,
+        "补齐路径在显式订阅子会话时必须放行 UserMessage"
+    );
+    assert!(catchup_text, "补齐路径在显式订阅子会话时必须放行 TextDelta");
+
+    drop(writer);
+    tokio::time::timeout(Duration::from_secs(2), w_task).await??;
+    drop(in_parent);
+    drop(in_child);
+    tokio::time::timeout(Duration::from_secs(2), t_parent).await??;
+    tokio::time::timeout(Duration::from_secs(2), t_child).await??;
+    Ok(())
+}

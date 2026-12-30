@@ -12,6 +12,7 @@ import {
   confirmStreamWatch,
   confirmStreamWatchImmediate,
   finishStreamSwitch,
+  isSessionExplicitlyConfirmed,
   isSessionStreamWatched,
   setStreamUnwatched,
 } from "./streamWatch";
@@ -200,14 +201,19 @@ export function bindHubFocusSync(
       return;
     }
 
+    // 子会话（或尚未在 sessions 中确认顶层归属的会话）在 Hub 默认 StreamFilter::All 下不会推送正文，
+    // 必须显式等待 SetFocus(Session) 确认后再放行 get_session 与实时折叠，防止冷启动/重连漏事件。
+    const nextSess = s.sessions.find((x) => x.id === nextWatched);
+    const requiresExplicitWatch = !nextSess || Boolean(nextSess.parent_id);
     // 基于已确认订阅态判断确认屏障，杜绝失焦/切窄屏面板重入 push() 时借乐观 watched 绕过等待。
-    const needsConfirm = hadRestrictionOnConn && !isSessionStreamWatched(nextWatched);
+    const needsConfirm = requiresExplicitWatch
+      ? isFreshConn || !isSessionExplicitlyConfirmed(nextWatched)
+      : hadRestrictionOnConn && !isSessionStreamWatched(nextWatched);
     if (!needsConfirm) {
       confirmStreamWatchImmediate(nextWatched);
       const baseline = unwatchedBaseline.get(nextWatched);
       const sessionsSynced = isSessionsScopeSynced(currentHubEpoch());
       if (sessionsSynced) unwatchedBaseline.delete(nextWatched);
-      const nextSess = s.sessions.find((x) => x.id === nextWatched);
       const tl = s.timelines[nextWatched];
       const updatedWhileAway =
         baseline !== undefined && nextSess !== undefined && nextSess.updated_at > baseline;
@@ -233,8 +239,9 @@ export function bindHubFocusSync(
       return;
     }
 
-    // 此前连接已开启过 StreamFilter：先原地标旧（保留旧画面零闪屏）并进入待确认态，
+    // 此前连接已开启过 StreamFilter 或目标为子会话：先原地标旧（保留旧画面零闪屏）并进入待确认态，
     // 彻底杜绝 SetFocus 在途或跨通道 0.2ms 乱序把服务端已过滤正文的残缺回合折叠进时间线。
+    hadRestrictionOnConn = true;
     if (s.timelines[nextWatched]?.loaded) {
       markStaleIfLoaded(nextWatched);
     }
@@ -242,7 +249,7 @@ export function bindHubFocusSync(
     const confirmPromise = new Promise<void>((resolve) => {
       resolveConfirm = resolve;
     });
-    const seq = beginStreamSwitch(nextWatched, confirmPromise);
+    const seq = beginStreamSwitch(nextWatched, confirmPromise, isFreshConn);
     void bridge
       .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
       .then(() => {

@@ -16,7 +16,7 @@ use crate::gateway::focus::LINK_MAX_HEAVY_INFLIGHT_RPCS;
 use crate::gateway::router;
 use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake};
 use crate::gateway::stream_sync::{
-    CatchupPage, ChildSessionCache, OutboundWriter, SendState, is_stream_body_event, reject,
+    CatchupPage, ChildSessionCache, OutboundWriter, SendState, reject, should_skip_for_conn,
     wait_revoked,
 };
 
@@ -284,12 +284,8 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                 match event {
                     Ok(mut envelope) if envelope.seq > sync.last_sent => {
                         let seq = envelope.seq;
-                        match child_cache.should_skip_for_link(state, &envelope).await {
-                            Ok(true) => {
-                                sync.last_sent = seq;
-                                continue;
-                            }
-                            Ok(false) => {}
+                        let is_child_heavy = match child_cache.should_skip_for_link(state, &envelope).await {
+                            Ok(val) => val,
                             Err(err) => {
                                 tracing::warn!(
                                     seq,
@@ -298,12 +294,8 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                                 sync.catchup_until = Some(seq);
                                 continue;
                             }
-                        }
-                        if is_stream_body_event(&envelope.event)
-                            && state
-                                .focus
-                                .should_skip_body_stream(conn.conn_id, envelope.session_id.as_deref())
-                        {
+                        };
+                        if should_skip_for_conn(state, Some(conn.conn_id), &envelope, is_child_heavy) {
                             sync.last_sent = seq;
                             continue;
                         }

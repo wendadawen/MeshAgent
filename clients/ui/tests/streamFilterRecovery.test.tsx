@@ -370,4 +370,129 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
     const turn = entries.find((e) => e.kind === "turn");
     expect(turn?.kind === "turn" && turn.parts.some((p) => p.kind === "text")).toBe(true);
   });
+
+  it("子会话冷启动直入与热切链均等待 SetFocus 确认后再拉历史，确认后实时接收用户提问与正文流", async () => {
+    setNarrow(false);
+    setHidden(false);
+    const parent = makeSession({
+      id: "p1",
+      title: "父会话",
+      provider: "codex",
+      model: "gpt-5",
+      status: "idle",
+    });
+    const child = makeSession({
+      id: "c1",
+      parent_id: "p1",
+      title: "子代理",
+      provider: "codex",
+      model: "gpt-5",
+      status: "idle",
+    });
+    const focusGates: Array<ReturnType<typeof deferred<Reply>>> = [];
+    const order: string[] = [];
+    let getCount = 0;
+
+    const { bridge, emit } = createTestBridge({
+      capabilities: {
+        platform: "macos",
+        canNativeNotify: true,
+        nativeBackgroundNotify: false,
+        hasHardwareKeyboard: true,
+      },
+      listHubs: async () => [HUB_M],
+      connect: async () => {
+        emit({
+          kind: "state_changed",
+          hubId: HUB_M.hubId,
+          connection: { ...testConnectedState(HUB_M.hubId, HUB_M.name), connGen: 1 },
+        });
+      },
+      getHubState: async () => ({ ...testConnectedState(HUB_M.hubId, HUB_M.name), connGen: 1 }),
+      invoke: async (_hubId, cmd: Command): Promise<Reply> => {
+        if (
+          cmd.type === "set_focus" &&
+          cmd.stream.mode === "session" &&
+          cmd.stream.session_id === "c1"
+        ) {
+          order.push(`set_focus:c1:${focusGates.length + 1}`);
+          const gate = deferred<Reply>();
+          focusGates.push(gate);
+          return gate.promise;
+        }
+        if (cmd.type === "get_session" && cmd.session_id === "c1") {
+          getCount += 1;
+          order.push(`get_session:c1:${getCount}`);
+          return testDetail(child, [
+            env(1, "c1", { type: "user_message", text: "首轮委派任务", images: [] }),
+            env(2, "c1", { type: "turn_started", turn_id: "t1", kind: "chat" }),
+            env(3, "c1", { type: "text_delta", text: "首轮委派结果" }),
+            env(4, "c1", testTurnFinished("t1", true, { duration_ms: 800 })),
+          ]);
+        }
+        return defaultHubReply(cmd, {
+          name: HUB_M.name,
+          sessions: [parent, child],
+          providers: PROVIDERS,
+        });
+      },
+    });
+
+    // 冷启动直接停在子会话 c1：新连接在 SetFocus(Session(c1)) 确认前绝不放行 get_session，也绝不视作已订阅。
+    useMesh.setState({ activeId: "c1", mode: "chat", narrowView: "chat" });
+    stopConn = startConnection(bridge);
+    await waitFor(() => expect(focusGates).toHaveLength(1));
+    expect(isSessionStreamWatched("c1")).toBe(false);
+    expect(getCount).toBe(0);
+
+    const view = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    expect(getCount).toBe(0);
+
+    await act(async () => {
+      focusGates[0]!.resolve({ type: "ok" });
+      await Promise.resolve();
+    });
+    await screen.findByText("首轮委派结果");
+    expect(isSessionStreamWatched("c1")).toBe(true);
+    expect(order).toEqual(["set_focus:c1:1", "get_session:c1:1"]);
+
+    // 确认后用户在子会话直接提问：UserMessage 与流式正文实时到达并直接渲染，无需退出重进。
+    act(() => {
+      emit({
+        kind: "envelope_batch",
+        hubId: HUB_M.hubId,
+        envelopes: [
+          env(10, "c1", { type: "user_message", text: "为什么提前停了？", images: [] }),
+          env(11, "c1", { type: "turn_started", turn_id: "t2", kind: "chat" }),
+          env(12, "c1", { type: "text_delta", text: "因为结论已经充分，主动释放了算力。" }),
+          env(13, "c1", testTurnFinished("t2", true, { duration_ms: 16_000 })),
+        ],
+      });
+    });
+    expect(view.getByText("为什么提前停了？")).toBeTruthy();
+    expect(view.getByText("因为结论已经充分，主动释放了算力。")).toBeTruthy();
+
+    // 同 Hub 热切链（connGen 1 -> 2）到新连接时，子会话必须重新等待新连接确认 SetFocus 并标旧补齐。
+    act(() => {
+      emit({
+        kind: "state_changed",
+        hubId: HUB_M.hubId,
+        connection: {
+          ...testConnectedState(HUB_M.hubId, HUB_M.name, { latestSeq: 13 }),
+          connGen: 2,
+        },
+      });
+    });
+    await waitFor(() => expect(focusGates).toHaveLength(2));
+    expect(isSessionStreamWatched("c1")).toBe(false);
+    expect(useMesh.getState().timelines.c1?.loaded).toBe(false);
+    expect(getCount).toBe(1);
+
+    await act(async () => {
+      focusGates[1]!.resolve({ type: "ok" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(getCount).toBe(2));
+    expect(isSessionStreamWatched("c1")).toBe(true);
+  });
 });
