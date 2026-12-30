@@ -157,6 +157,12 @@
   align-items: center;
   gap: 2px;
   min-width: 0;
+  max-width: 56%;
+}
+
+.dirGroupEmpty {
+  flex: none;
+  max-width: none;
 }
 
 .dirRow {
@@ -205,15 +211,24 @@
   color: var(--color-text-2);
 }
 
-.dirName {
+.dirName,
+.dirNameMuted {
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dirName {
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.dirNameMuted {
+  font-weight: 400;
+  color: var(--color-text-3);
 }
 
 .dirPath {
@@ -234,8 +249,9 @@
 
 .quickBar {
   display: flex;
-  flex: 0 1 auto;
+  flex: 1 1 0;
   align-items: center;
+  justify-content: flex-end;
   gap: 2px;
   min-width: 0;
   overflow-x: auto;
@@ -248,7 +264,7 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  max-width: 148px;
   height: 26px;
   padding: 0 7px;
   border-radius: var(--radius-sm);
@@ -259,6 +275,12 @@
   transition:
     background-color 0.14s var(--ease),
     color 0.14s var(--ease);
+}
+
+.quickChipText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .quickChip:disabled {
@@ -362,6 +384,15 @@
     flex-wrap: wrap;
     gap: 4px;
     padding: 0;
+  }
+
+  .dirGroup {
+    max-width: 100%;
+  }
+
+  .quickBar {
+    flex: 0 1 auto;
+    justify-content: flex-start;
   }
 
   .dirRow {

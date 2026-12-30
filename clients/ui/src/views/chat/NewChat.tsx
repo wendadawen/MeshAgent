@@ -421,7 +421,11 @@ export function NewChat(props: {
             ) : null}
 
             <div className={styles.dirStrip}>
-              <div className={styles.dirGroup}>
+              <div
+                className={
+                  effectiveNoDir ? `${styles.dirGroup} ${styles.dirGroupEmpty}` : styles.dirGroup
+                }
+              >
                 <button
                   type="button"
                   className={styles.dirRow}
@@ -441,7 +445,9 @@ export function NewChat(props: {
                     size={14}
                     className={!effectiveNoDir && dir ? styles.dirIconOn : styles.dirIcon}
                   />
-                  <span className={styles.dirName}>{projectLabel}</span>
+                  <span className={effectiveNoDir ? styles.dirNameMuted : styles.dirName}>
+                    {projectLabel}
+                  </span>
                   {!effectiveNoDir && dir ? (
                     <span className={styles.dirPath}>{homePath(dir)}</span>
                   ) : null}
@@ -491,11 +497,11 @@ export function NewChat(props: {
                       key={path}
                       type="button"
                       disabled={!connected || !choice}
+                      title={homePath(path)}
                       className={styles.quickChip}
                       onClick={() => void handleQuickDir(path)}
                     >
-                      <Icon name="folder" size={12} />
-                      <span>{baseName(path)}</span>
+                      <span className={styles.quickChipText}>{baseName(path)}</span>
                     </button>
                   ))}
                 </div>
