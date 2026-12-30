@@ -16,7 +16,7 @@ import { toast, useMesh } from "../../state/store";
 import type { FileContent, FileEntry, Session } from "../../state/types";
 import { clearFileOpenRequest, copyText, insertToComposer } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
-import { useHubSlotGuard, useSplitPaneDrag } from "../hooks";
+import { useHubSlotGuard, useNarrow, useSplitPaneDrag } from "../hooks";
 import { FileContextMenu, FileTreeMoreMenu, type FileContextMenuState } from "./FileContextMenu";
 import { FilePreviewPane } from "./filePreview";
 import {
@@ -29,6 +29,7 @@ import {
   toHistoryItem,
   toReloadOpenOptions,
   toRequestOpenOptions,
+  useFileReturnTarget,
   type OpenFileOptions,
   type PreviewEntry,
   type PreviewHistoryItem,
@@ -77,9 +78,11 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const setPrefs = usePrefs((s) => s.set);
 
   const containerWidth = useElementWidth(rootRef);
+  const narrow = useNarrow();
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
   const [history, setHistory] = useState<PreviewHistoryItem[]>([]);
   const historyRef = useRef<PreviewHistoryItem[]>([]);
+  const originNav = useFileReturnTarget(session.id, active, Boolean(preview), narrow);
   const [loadingFile, setLoadingFile] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const previewRef = useRef<PreviewEntry | null>(null);
@@ -226,39 +229,37 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   });
   navPushRef.current = navHistory.push;
 
+  const focusTreePane = useCallback(
+    (clearHistory: boolean) => {
+      if (splitWorkbenchRef.current) {
+        if (!usePrefs.getState().filesTreePinned)
+          usePrefs.getState().set({ filesTreePinned: true });
+        return;
+      }
+      guard.invalidate("file");
+      setPreview(null);
+      if (clearHistory) updateHistory([]);
+      setLoadingFile(false);
+    },
+    [guard, updateHistory],
+  );
+
   const revealDir = useCallback(
     async (dirPath: string) => {
-      if (splitWorkbenchRef.current) {
-        if (!usePrefs.getState().filesTreePinned) {
-          usePrefs.getState().set({ filesTreePinned: true });
-        }
-      } else {
-        guard.invalidate("file");
-        setPreview(null);
-        updateHistory([]);
-        setLoadingFile(false);
-      }
+      focusTreePane(true);
       await fs.revealDir(dirPath);
     },
-    [guard, fs.revealDir, updateHistory],
+    [focusTreePane, fs.revealDir],
   );
 
   const handleSearchSymbol = useCallback(
     (symbol: string) => {
       const trimmed = symbol.trim();
       if (!trimmed) return;
-      if (splitWorkbenchRef.current) {
-        if (!usePrefs.getState().filesTreePinned) {
-          usePrefs.getState().set({ filesTreePinned: true });
-        }
-      } else {
-        guard.invalidate("file");
-        setLoadingFile(false);
-        setPreview(null);
-      }
+      focusTreePane(false);
       fs.setQuery(trimmed);
     },
-    [guard, fs.setQuery],
+    [focusTreePane, fs.setQuery],
   );
 
   const handleSelectTab = useCallback(
@@ -315,6 +316,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   useEffect(() => {
     if (!fileOpenRequest || fileOpenRequest.sessionId !== session.id) return;
     clearFileOpenRequest(fileOpenRequest.tick);
+    if (fileOpenRequest.returnTo) originNav.setReturnTo(fileOpenRequest.returnTo);
     if (fileOpenRequest.kind === "dir") {
       void revealDir(fileOpenRequest.path);
       return;
@@ -324,7 +326,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       return;
     }
     void openFile(fileOpenRequest.path, toRequestOpenOptions(fileOpenRequest));
-  }, [fileOpenRequest, session.id, openFile, revealDir, handleSearchSymbol]);
+  }, [fileOpenRequest, session.id, openFile, revealDir, handleSearchSymbol, originNav.setReturnTo]);
 
   useEffect(() => {
     pendingReviewIdxRef.current = preview?.review?.index ?? null;
@@ -361,6 +363,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     const stack = historyRef.current;
     if (stack.length === 0) {
       setPreview(null);
+      originNav.consumeReturn();
       return;
     }
     const prev = stack[stack.length - 1] ?? null;
@@ -395,9 +398,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   const handleOpenEntry = useCallback(
     (entry: FileEntry) => {
+      originNav.setReturnTo(null);
       void openFile(entry.path, { entry });
     },
-    [openFile],
+    [openFile, originNav.setReturnTo],
   );
 
   const showTabBar = splitWorkbench
@@ -449,7 +453,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                 <FileSearchResults
                   matches={fs.matches}
                   tree={fs.tree}
-                  onOpen={(path, line, entry) => void openFile(path, { line, entry })}
+                  onOpen={(path, line, entry) => {
+                    originNav.setReturnTo(null);
+                    void openFile(path, { line, entry });
+                  }}
                 />
               ) : (
                 <FileTree
@@ -540,10 +547,15 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               review={preview.review}
               jumpTick={preview.jumpTick}
               canStepBack={history.length > 0}
+              backTitle={originNav.backTitle}
+              showSplitBack={originNav.showSplitBack}
               active={active}
               onBack={handlePreviewBack}
               onStepReview={preview.review ? handleStepReview : undefined}
-              onSelectDir={(dir) => void revealDir(dir)}
+              onSelectDir={(dir) => {
+                originNav.setReturnTo(null);
+                void revealDir(dir);
+              }}
               onRefresh={() =>
                 void openFile(
                   preview.file.path,

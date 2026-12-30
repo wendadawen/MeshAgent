@@ -134,6 +134,27 @@ export function highlightLine(line: string, lang: string | null): ReactNode {
   }
 }
 
+export const SAFE_RASTER_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+]);
+const CANONICAL_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export const normalizeMime = (mime: string | null | undefined) =>
+  mime?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+
+export const compactValidBase64 = (raw: string | null | undefined): string | null => {
+  if (!raw) return null;
+  const compact = raw.replace(/\s+/g, "");
+  return compact.length > 0 && CANONICAL_BASE64_RE.test(compact) ? compact : null;
+};
+
 /** 返回包含关键词（不区分大小写）的 1-based 行号列表。 */
 export function findMatchingLineNumbers(lines: readonly string[], query: string): number[] {
   const needle = query.trim().toLowerCase();

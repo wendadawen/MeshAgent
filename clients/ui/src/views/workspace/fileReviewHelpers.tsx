@@ -1,6 +1,9 @@
 // 回合多文件审阅上下文、已删除文件占位构造与 Git 仓库子目录路径换算辅助。
 
-import { memo } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { restoreWorkspaceReturnTarget, workspaceReturnLabel } from "../../state/ui";
+import type { WorkspaceReturnTarget } from "../../state/types";
 import { Icon } from "../../components/Icon";
 import type {
   FileContent,
@@ -224,6 +227,49 @@ export function toReloadOpenOptions(
     jumpTick: extra?.preserveJumpTick ? entry.jumpTick : undefined,
     keepHistory: true,
     skipNavHistory: extra?.skipNavHistory,
+  };
+}
+
+/** 追踪外部跨页跳进文件工作区的来源，并在切走标签或目录树系统返回时精准回退。 */
+export function useFileReturnTarget(
+  sessionId: string,
+  active: boolean,
+  hasPreview: boolean,
+  narrow: boolean,
+) {
+  const [returnTo, setReturnTo] = useState<WorkspaceReturnTarget | null>(null);
+  const ref = useRef<WorkspaceReturnTarget | null>(null);
+  ref.current = returnTo;
+
+  useEffect(() => {
+    if (!active) setReturnTo(null);
+  }, [active]);
+
+  useEffect(() => {
+    if (!active || hasPreview || !returnTo || returnTo.kind !== "tab") return;
+    return registerBackHandler(() => {
+      const origin = ref.current;
+      if (!origin) return false;
+      setReturnTo(null);
+      restoreWorkspaceReturnTarget(sessionId, origin, narrow);
+      return true;
+    }, BACK_PRIORITY.view);
+  }, [active, hasPreview, returnTo, sessionId, narrow]);
+
+  const consumeReturn = useCallback(() => {
+    const origin = ref.current;
+    if (!origin) return false;
+    setReturnTo(null);
+    restoreWorkspaceReturnTarget(sessionId, origin, narrow);
+    return true;
+  }, [sessionId, narrow]);
+
+  return {
+    returnTo,
+    setReturnTo,
+    consumeReturn,
+    backTitle: returnTo ? workspaceReturnLabel(returnTo) : undefined,
+    showSplitBack: returnTo?.kind === "tab",
   };
 }
 

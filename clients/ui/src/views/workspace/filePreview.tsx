@@ -30,7 +30,14 @@ import type { FileContent } from "../../state/types";
 import { copyText, openLightbox, writeClipboard } from "../../state/ui";
 import { FileDiffView } from "./FileDiffView";
 import { FilePreviewHeader } from "./FilePreviewHeader";
-import { fileExt, fileName, parseDelimitedWithMeta } from "./filePreviewHelpers";
+import {
+  compactValidBase64,
+  fileExt,
+  fileName,
+  normalizeMime,
+  parseDelimitedWithMeta,
+  SAFE_RASTER_IMAGE_MIMES,
+} from "./filePreviewHelpers";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
@@ -40,25 +47,6 @@ import { useMarkdownImages, usePreviewUrlState } from "./usePreviewAssets";
 import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
-
-const SAFE_RASTER_IMAGE_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "image/avif",
-  "image/bmp",
-  "image/x-icon",
-  "image/vnd.microsoft.icon",
-]);
-const CANONICAL_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const normalizeMime = (mime: string | null | undefined) =>
-  mime?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-const compactValidBase64 = (raw: string | null | undefined): string | null => {
-  if (!raw) return null;
-  const compact = raw.replace(/\s+/g, "");
-  return compact.length > 0 && CANONICAL_BASE64_RE.test(compact) ? compact : null;
-};
 
 const PdfPreview = lazy(() => import("./PdfPreview"));
 
@@ -78,6 +66,8 @@ export function FilePreviewPane(props: {
   review?: ReviewSessionContext;
   jumpTick?: number;
   canStepBack?: boolean;
+  backTitle?: string;
+  showSplitBack?: boolean;
   active?: boolean;
   scopeKey?: string;
   embeddedInSplit?: boolean;
@@ -420,6 +410,8 @@ export function FilePreviewPane(props: {
         searchOpen={ctrl.searchOpen}
         isFullscreen={ctrl.isFullscreen}
         canStepBack={props.canStepBack}
+        backTitle={props.backTitle}
+        showSplitBack={props.showSplitBack}
         embeddedInSplit={props.embeddedInSplit}
         treePinned={props.treePinned}
         onToggleTree={props.onToggleTree}

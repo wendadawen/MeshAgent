@@ -243,6 +243,10 @@ export interface ReviewFileItem {
   diff?: string;
 }
 
+/** 跨页跳转进工作区「文件」或「Git」前记录的原始位置，用于返回键精准回到上一页。 */
+export type WorkspaceReturnTarget =
+  { kind: "chat"; prevTab: PanelTab } | { kind: "tab"; tab: PanelTab };
+
 /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可直达 Diff 审阅与本轮连续翻阅）或定位指定目录。 */
 export interface FileOpenRequest {
   sessionId: string;
@@ -256,6 +260,7 @@ export interface FileOpenRequest {
   gitHeadSha?: string;
   reviewFiles?: ReviewFileItem[];
   reviewIndex?: number;
+  returnTo?: WorkspaceReturnTarget;
   tick: number;
 }
 
@@ -264,6 +269,7 @@ export interface GitCommitRequest {
   sessionId: string;
   sha: string;
   filePath?: string;
+  returnTo?: WorkspaceReturnTarget;
   tick: number;
 }
 

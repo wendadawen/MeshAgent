@@ -4,15 +4,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { errorLine, reportError } from "../../state/errors";
 import { useMesh } from "../../state/store";
-import type { GitCommitDetail, GitStatusFile, Session } from "../../state/types";
-import { clearGitCommitRequest } from "../../state/ui";
+import type {
+  GitCommitDetail,
+  GitStatusFile,
+  Session,
+  WorkspaceReturnTarget,
+} from "../../state/types";
+import { clearGitCommitRequest, restoreWorkspaceReturnTarget } from "../../state/ui";
 import {
   loadGitCommit,
   loadGitDiff,
   loadGitGraph,
   type GitGraphResult,
 } from "../../state/workspace";
-import { useHubSlotGuard } from "../hooks";
+import { useHubSlotGuard, useNarrow } from "../hooks";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { buildBranchGroups, CURRENT_BRANCH_VALUE, layoutGitGraph } from "./gitGraph";
 
@@ -80,6 +85,8 @@ export function useGitTabState(session: Session, active: boolean) {
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
   const [fileDiffErr, setFileDiffErr] = useState<string | null>(null);
   const [loadingDirty, setLoadingDirty] = useState(false);
+  const narrow = useNarrow();
+  const commitReturnToRef = useRef<WorkspaceReturnTarget | null>(null);
 
   const guard = useHubSlotGuard<"graph" | "commit" | "dirty" | "fileDiff">();
   const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
@@ -212,13 +219,22 @@ export function useGitTabState(session: Session, active: boolean) {
     setDirtyDiff(null);
   }, [guard]);
 
-  const closeActiveFileDiff = useCallback(() => {
+  const dismissActiveFileDiff = useCallback(() => {
     guard.invalidate("fileDiff");
     pendingFocusRef.current = null;
     setLoadingFileDiff(false);
     setFileDiffErr(null);
     setActiveFileDiff(null);
   }, [guard]);
+
+  const closeActiveFileDiff = useCallback(() => {
+    dismissActiveFileDiff();
+    const origin = commitReturnToRef.current;
+    if (origin) {
+      commitReturnToRef.current = null;
+      restoreWorkspaceReturnTarget(session.id, origin, narrow);
+    }
+  }, [dismissActiveFileDiff, session.id, narrow]);
 
   const fetchSingleFileDiff = useCallback(
     (sha: string, filePath: string) => {
@@ -258,6 +274,7 @@ export function useGitTabState(session: Session, active: boolean) {
 
   const openCommit = useCallback(
     async (sha: string, focusFile?: string, toggle = false) => {
+      if (toggle) commitReturnToRef.current = null;
       guard.invalidate("dirty");
       setLoadingDirty(false);
       if (toggle && !focusFile && expandedSha === sha) {
@@ -368,13 +385,22 @@ export function useGitTabState(session: Session, active: boolean) {
   useEffect(() => {
     if (!gitCommitRequest || gitCommitRequest.sessionId !== session.id) return;
     clearGitCommitRequest(gitCommitRequest.tick);
+    commitReturnToRef.current = null;
     closeDirtyDiff();
-    closeActiveFileDiff();
+    dismissActiveFileDiff();
+    if (gitCommitRequest.filePath && gitCommitRequest.returnTo) {
+      commitReturnToRef.current = gitCommitRequest.returnTo;
+    }
     void openCommit(gitCommitRequest.sha, gitCommitRequest.filePath, false);
-  }, [gitCommitRequest, session.id, closeDirtyDiff, closeActiveFileDiff, openCommit]);
+  }, [gitCommitRequest, session.id, closeDirtyDiff, dismissActiveFileDiff, openCommit]);
+
+  useEffect(() => {
+    if (!active) commitReturnToRef.current = null;
+  }, [active]);
 
   const openDirtyDiff = useCallback(
     async (file: GitStatusFile | null) => {
+      commitReturnToRef.current = null;
       const alive = guard.begin("dirty");
       setLoadingDirty(true);
       try {
@@ -513,9 +539,10 @@ export function useGitTabState(session: Session, active: boolean) {
   }, [clearSearchTimer, guard, reload, selectedBranch, searchText, limit]);
 
   const clearSubDiffs = useCallback(() => {
+    commitReturnToRef.current = null;
     closeDirtyDiff();
-    closeActiveFileDiff();
-  }, [closeDirtyDiff, closeActiveFileDiff]);
+    dismissActiveFileDiff();
+  }, [closeDirtyDiff, dismissActiveFileDiff]);
 
   return {
     connected,

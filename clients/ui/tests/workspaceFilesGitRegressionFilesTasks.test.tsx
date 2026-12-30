@@ -75,7 +75,7 @@ describe("FilesTab、FileTree、FileContextMenu 与 PathBreadcrumbs 回归", () 
     const callsAfterMount = listSpy.mock.calls.length;
 
     act(() => openWorkspaceFile("s1", "README.md"));
-    await screen.findByTitle("返回文件树");
+    await screen.findByTitle("返回对话");
 
     rerender(<FilesTab session={session} active={false} />);
     rerender(<FilesTab session={session} active />);

@@ -14,6 +14,7 @@ import type {
   PanelState,
   PanelTab,
   ReviewFileItem,
+  WorkspaceReturnTarget,
 } from "./types";
 
 const hasOwn = (obj: object, key: string): boolean =>
@@ -303,6 +304,68 @@ export function takePendingComposerInsert(sessionId: string) {
 
 let workspaceReqTick = 0;
 
+export function workspaceReturnLabel(target: WorkspaceReturnTarget): string {
+  if (target.kind === "chat") return "返回对话";
+  switch (target.tab) {
+    case "git":
+      return "返回 Git";
+    case "tasks":
+      return "返回任务";
+    case "collab":
+      return "返回协作";
+    case "web":
+      return "返回网页";
+    case "files":
+      return "返回文件";
+  }
+}
+
+function captureReturnTarget(
+  state: { panels: Record<string, PanelState>; narrowView: NarrowView },
+  sessionId: string,
+  targetTab: PanelTab,
+  narrow: boolean,
+): WorkspaceReturnTarget | undefined {
+  const prev = ownGet(state.panels, sessionId) ?? DEFAULT_PANEL;
+  if (narrow) {
+    if (state.narrowView !== "panel") return { kind: "chat", prevTab: prev.tab };
+    return prev.tab !== targetTab ? { kind: "tab", tab: prev.tab } : undefined;
+  }
+  if (!prev.open) return { kind: "chat", prevTab: prev.tab };
+  return prev.tab !== targetTab ? { kind: "tab", tab: prev.tab } : undefined;
+}
+
+/** 从跨页跳转进入的文件或 Git 详情页返回原位置（对话或原工作区标签页）。 */
+export function restoreWorkspaceReturnTarget(
+  sessionId: string,
+  target: WorkspaceReturnTarget,
+  narrow: boolean,
+) {
+  if (!isSafeKey(sessionId)) return;
+  if (target.kind === "tab") {
+    selectTab(sessionId, target.tab);
+    return;
+  }
+  if (narrow) {
+    useMesh.setState((s) => {
+      const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
+      return {
+        panels: { ...s.panels, [sessionId]: { ...prev, tab: target.prevTab } },
+        narrowView: "chat",
+      };
+    });
+    return;
+  }
+  useMesh.setState((s) => {
+    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
+    return {
+      panels: { ...s.panels, [sessionId]: { ...prev, open: false, tab: target.prevTab } },
+      narrowView: s.narrowView === "panel" ? "chat" : s.narrowView,
+    };
+  });
+  usePrefs.getState().set({ panelExpanded: false, panelMaximized: false });
+}
+
 /** 在 MeshAgent 内部「文件」标签页打开工作区文件（支持直达 Diff 审阅视图、回合提交锚点与多文件连续翻阅）。 */
 export function openWorkspaceFile(
   sessionId: string,
@@ -324,6 +387,7 @@ export function openWorkspaceFile(
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
     const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
+    const returnTo = captureReturnTarget(s, sessionId, "files", narrow);
     return {
       panels: {
         ...s.panels,
@@ -341,6 +405,7 @@ export function openWorkspaceFile(
         gitHeadSha: opts?.gitHeadSha,
         reviewFiles: opts?.reviewFiles,
         reviewIndex: opts?.reviewIndex,
+        returnTo,
         tick,
       },
     };
@@ -357,6 +422,7 @@ export function openWorkspaceCommit(sessionId: string, sha: string, filePath?: s
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
     const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
+    const returnTo = captureReturnTarget(s, sessionId, "git", narrow);
     return {
       panels: {
         ...s.panels,
@@ -367,6 +433,7 @@ export function openWorkspaceCommit(sessionId: string, sha: string, filePath?: s
         sessionId,
         sha: cleanSha,
         filePath: filePath?.trim() || undefined,
+        returnTo,
         tick,
       },
     };
@@ -387,13 +454,14 @@ export function openWorkspaceDir(sessionId: string, dirPath: string) {
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
     const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
+    const returnTo = captureReturnTarget(s, sessionId, "files", narrow);
     return {
       panels: {
         ...s.panels,
         [sessionId]: { ...prev, open: true, tab: "files" },
       },
       narrowView: narrow ? "panel" : s.narrowView,
-      fileOpenRequest: { sessionId, path: clean, kind: "dir", tick },
+      fileOpenRequest: { sessionId, path: clean, kind: "dir", returnTo, tick },
     };
   });
   if (!narrow) usePrefs.getState().set({ panelExpanded: true });
@@ -412,13 +480,14 @@ export function openWorkspaceSearch(sessionId: string, query: string) {
   const narrow = isNarrowViewport();
   useMesh.setState((s) => {
     const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
+    const returnTo = captureReturnTarget(s, sessionId, "files", narrow);
     return {
       panels: {
         ...s.panels,
         [sessionId]: { ...prev, open: true, tab: "files" },
       },
       narrowView: narrow ? "panel" : s.narrowView,
-      fileOpenRequest: { sessionId, path: clean, kind: "search", tick },
+      fileOpenRequest: { sessionId, path: clean, kind: "search", returnTo, tick },
     };
   });
   if (!narrow) usePrefs.getState().set({ panelExpanded: true });

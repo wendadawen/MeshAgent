@@ -44,6 +44,8 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   searchOpen: boolean;
   isFullscreen: boolean;
   canStepBack?: boolean;
+  backTitle?: string;
+  showSplitBack?: boolean;
   embeddedInSplit?: boolean;
   treePinned?: boolean;
   onToggleTree?: () => void;
@@ -151,8 +153,23 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
     !props.isFullscreen && props.embeddedInSplit && props.onToggleTree,
   );
 
+  const resolvedBackTitle = props.isFullscreen
+    ? "退出全屏"
+    : props.canStepBack
+      ? "返回上一文件"
+      : (props.backTitle ?? "返回文件树");
+
   return (
     <div className={styles.previewHead}>
+      {!showTreeToggle || props.showSplitBack ? (
+        <IconButton
+          size="row"
+          title={resolvedBackTitle}
+          onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
+        >
+          <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
+        </IconButton>
+      ) : null}
       {showTreeToggle ? (
         <IconButton
           size="row"
@@ -164,17 +181,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         >
           <Icon name="sidebar" size={14} />
         </IconButton>
-      ) : (
-        <IconButton
-          size="row"
-          title={
-            props.isFullscreen ? "退出全屏" : props.canStepBack ? "返回上一文件" : "返回文件树"
-          }
-          onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
-        >
-          <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
-        </IconButton>
-      )}
+      ) : null}
       {props.inlineTabs && !props.isFullscreen ? (
         <>
           {props.inlineTabs}
