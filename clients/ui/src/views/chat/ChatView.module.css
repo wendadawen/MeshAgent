@@ -131,7 +131,7 @@
   width: 100%;
   max-width: var(--read-w);
   margin: 0 auto;
-  padding: var(--space-6) 28px calc(var(--space-8) + var(--space-4));
+  padding: var(--space-6) var(--space-7) calc(var(--space-8) + var(--space-4));
 }
 
 .dock {
@@ -142,7 +142,7 @@
   flex-direction: column;
   min-height: 0;
   max-height: calc(100% - 52px);
-  padding: 0 var(--space-6) 14px;
+  padding: 0 var(--space-7) 14px;
   background: var(--color-bg);
 }
 

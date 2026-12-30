@@ -1,40 +1,28 @@
-/* 侧栏会话分组卡片、搜索空态与归档确认弹窗样式：从 Sidebar.module.css 拆出。 */
+/* 侧栏会话分组：桌面端采用克制平铺轻导航（无浮卡阴影），移动端保留清爽无影分组卡片。 */
 
 .sec {
-  padding: 12px 6px 5px;
+  padding: 12px 8px 4px;
   font-size: var(--fs-2xs);
-  font-weight: 600;
+  font-weight: 560;
   letter-spacing: 0.02em;
-  color: var(--color-text-3);
+  color: var(--color-text-4);
 }
 
 .cardGroup {
   display: flex;
   flex-direction: column;
-  padding: 4px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
 }
 
 .groupCard {
   display: flex;
   flex-direction: column;
-  margin-bottom: 8px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
-  overflow: hidden;
+  margin-bottom: 10px;
 }
 
 .groupRows {
   display: flex;
   flex-direction: column;
-  padding: 4px;
+  padding-top: 2px;
 }
 
 .empty {
@@ -48,22 +36,22 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 34px;
-  padding: 0 6px 0 0;
-  border-radius: 0;
+  height: 28px;
+  padding: 0 4px 0 0;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-sm);
   color: var(--color-text-3);
-  transition: background-color 0.16s var(--ease-spring);
+  transition: background-color 0.14s var(--ease);
 }
 
 .groupMain {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   height: 100%;
-  padding: 0 2px 0 10px;
+  padding: 0 2px 0 8px;
   text-align: left;
   cursor: pointer;
   -webkit-user-select: none;
@@ -72,7 +60,6 @@
 
 .groupOpen {
   color: var(--color-text-2);
-  border-bottom: 1px solid var(--color-line);
 }
 
 .groupIco {
@@ -84,8 +71,8 @@
   min-width: 0;
   overflow: hidden;
   font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--color-text-2);
+  font-weight: 560;
+  color: var(--color-text-3);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -97,7 +84,7 @@
   gap: 4px;
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-3);
+  color: var(--color-text-4);
 }
 
 .groupActs {
@@ -187,16 +174,26 @@
   .cardGroup {
     padding: 4px 6px;
     border-radius: var(--radius-xl);
+    background: var(--color-surface);
+    box-shadow: 0 0 0 1px var(--color-line);
   }
 
   .groupCard {
     margin-bottom: 10px;
     border-radius: var(--radius-xl);
+    background: var(--color-surface);
+    box-shadow: 0 0 0 1px var(--color-line);
+    overflow: hidden;
   }
 
   .group {
     height: 44px;
     padding: 0 8px 0 0;
+    border-radius: 0;
+  }
+
+  .groupOpen {
+    border-bottom: 1px solid var(--color-line);
   }
 
   .groupMain {
@@ -205,6 +202,7 @@
 
   .groupName {
     font-size: var(--fs-ui);
+    color: var(--color-text-2);
   }
 
   .groupRows {

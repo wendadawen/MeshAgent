@@ -350,7 +350,7 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
       MOBILE_ROW_HEIGHT,
       DESKTOP_SUB_ROW_HEIGHT,
       MOBILE_SUB_ROW_HEIGHT,
-    ]).toEqual([36, 48, 52, 56]);
+    ]).toEqual([32, 48, 48, 56]);
 
     vi.spyOn(connection, "invoke").mockResolvedValue({ type: "search_sessions", hits: [] });
     const sessions: Session[] = Array.from({ length: 50 }, (_, i) =>

@@ -13,11 +13,9 @@
 .bubble {
   max-width: 82%;
   padding: 10px 16px;
-  border-radius: var(--radius-xl) var(--radius-xl) var(--radius-xs) var(--radius-xl);
+  border-radius: var(--radius-xl);
   background: var(--color-bubble);
-  box-shadow:
-    var(--shadow-1),
-    inset 0 0 0 1px var(--color-line);
+  box-shadow: inset 0 0 0 1px var(--color-line);
   white-space: pre-wrap;
   word-break: break-word;
 }

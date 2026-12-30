@@ -1,25 +1,21 @@
-/* 官方额度三厂商总览卡：三栏等宽卡片 + 迷你剩余进度条；桌面端置底，移动端随列表顶部自然滚动。 */
+/* 官方额度三厂商总览条：桌面端平铺置于侧栏底部细线之下（零卡片套娃），移动端保留轻量单卡。 */
 
 .wrap {
   position: relative;
   flex: none;
-  padding: 6px 10px 4px;
+  padding: 6px 8px 4px;
+  border-top: 1px solid var(--color-line);
 }
 
 .wrapNarrow {
   padding: 4px 0 8px;
+  border-top: none;
 }
 
 .card {
   display: flex;
   align-items: stretch;
-  gap: 4px;
-  padding: 5px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface);
-  box-shadow:
-    var(--shadow-card),
-    0 0 0 1px var(--color-line);
+  gap: 2px;
 }
 
 .trigger {
@@ -28,7 +24,7 @@
   align-items: center;
   min-width: 0;
   padding: 0;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   transition: transform 0.1s var(--ease);
 }
 
@@ -44,7 +40,7 @@
   display: grid;
   flex: 1;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -56,8 +52,8 @@
   padding: 5px 6px;
   overflow: hidden;
   border-radius: var(--radius-sm);
-  background: var(--color-bg-side);
-  transition: background-color 0.16s var(--ease-spring);
+  background: transparent;
+  transition: background-color 0.14s var(--ease);
 }
 
 .cellTop {
@@ -125,18 +121,21 @@
 
 .wrapNarrow .card {
   gap: 6px;
-  padding: 7px;
+  padding: 6px;
   border-radius: var(--radius-xl);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
 }
 
 .wrapNarrow .grid {
-  gap: 7px;
+  gap: 6px;
 }
 
 .wrapNarrow .cell {
   gap: 6px;
-  padding: 7px 9px;
+  padding: 7px 8px;
   border-radius: var(--radius-md);
+  background: var(--color-bg-side);
 }
 
 .wrapNarrow .meterWrap > svg {
@@ -152,6 +151,6 @@
 
 @media (hover: hover) and (pointer: fine) {
   .trigger:hover .cell {
-    background: var(--color-surface-sub);
+    background: var(--color-hover);
   }
 }

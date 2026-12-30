@@ -107,7 +107,7 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  padding: 6px 8px 8px;
+  padding: 4px 8px 8px 10px;
 }
 
 .tools {
@@ -223,8 +223,8 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: var(--radius-full);
   transition:
     background 0.16s var(--ease-spring),

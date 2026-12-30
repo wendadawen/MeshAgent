@@ -206,7 +206,7 @@
 }
 
 .thinkBody {
-  margin: var(--space-1) 0 2px 9px;
+  margin: var(--space-1) 0 2px 8px;
   padding: 2px 0 2px var(--space-4);
   border-left: 1.5px solid var(--color-line-strong);
   font-size: var(--fs-sm);
@@ -228,7 +228,7 @@
 
 .thinkLiveWrap {
   position: relative;
-  margin: var(--space-1) 0 2px 9px;
+  margin: var(--space-1) 0 2px 8px;
   border-left: 1.5px solid var(--color-line-strong);
 }
 
@@ -258,7 +258,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin: var(--space-1) 0 var(--space-2) 9px;
+  margin: var(--space-1) 0 var(--space-2) 8px;
   padding: 2px 0 2px var(--space-4);
   border-left: 1.5px solid var(--color-line-strong);
 }

@@ -5,14 +5,14 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 36px;
+  height: 32px;
   margin: 0;
-  padding: 0 8px 0 10px;
+  padding: 0 8px;
   border-radius: var(--radius-md);
   transition:
-    background-color 0.16s var(--ease-spring),
-    box-shadow 0.16s var(--ease-spring),
-    color 0.16s var(--ease-spring);
+    background-color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease),
+    color 0.14s var(--ease);
 }
 
 .rowMain {
@@ -30,7 +30,7 @@
 }
 
 .rowSub {
-  height: 52px;
+  height: 48px;
 }
 
 /* 视觉层级分级：空闲保持清晰可读（不再发灰），待审批/未读失败/未读完成清晰前推。 */

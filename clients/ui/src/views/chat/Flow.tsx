@@ -1,6 +1,6 @@
 // 消息流：时间分隔、用户消息、助手回答、注记与错误；没有消息时显示极简空白会话页。
 
-import { memo, useCallback, useState, type RefObject } from "react";
+import { memo, useCallback, useRef, useState, type RefObject } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button } from "../../components/controls";
 import { errorLine } from "../../state/errors";
@@ -114,6 +114,8 @@ function FlowBody(props: FlowProps) {
   const [openSteps, toggleSteps] = useToggleKeySet();
   const [openChanges, toggleChanges] = useToggleKeySet();
   const [openFooterSteps, toggleFooterSteps] = useToggleKeySet();
+  const hadMoreRef = useRef(Boolean(props.hasMore));
+  if (props.hasMore) hadMoreRef.current = true;
   const pendingSends = usePendingSends(session.id);
   const isChild = Boolean(session.parent_id);
   if (entries.length === 0 && pendingSends.length === 0) {
@@ -174,12 +176,10 @@ function FlowBody(props: FlowProps) {
             加载更早消息
           </button>
         </div>
-      ) : props.loaded && entries.length > 0 ? (
+      ) : props.loaded && hadMoreRef.current && entries.length > 0 ? (
         <div className={styles.moreWrap} data-flow-origin="">
           <span className={styles.moreHint}>已是最初消息</span>
         </div>
-      ) : entries.length > 0 ? (
-        <div className={styles.moreWrap} aria-hidden="true" />
       ) : null}
       {range.topPx > 0 ? <div ref={props.topSpacerRef} className={styles.virtualSpacer} /> : null}
       {visibleEntries.map((entry, offset) => {

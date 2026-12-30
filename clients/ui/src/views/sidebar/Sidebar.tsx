@@ -279,24 +279,20 @@ function SidebarFooter(props: { online: boolean }) {
         <Icon name="gear" size={16} />
         设置
       </button>
-      <button
-        type="button"
-        className={styles.procBtn}
-        disabled={!props.online}
-        title={
-          props.online
-            ? aliveCount > 0
-              ? `${aliveCount} 个后台进程`
-              : "后台进程"
-            : `${aliveCount} 个后台进程`
-        }
-        onClick={() => {
-          if (props.online) openSettings("host");
-        }}
-      >
-        <StatusDot tone={aliveCount > 0 ? "online" : "offline"} />
-        <span>{aliveCount} 进程</span>
-      </button>
+      {aliveCount > 0 ? (
+        <button
+          type="button"
+          className={styles.procBtn}
+          disabled={!props.online}
+          title={`${aliveCount} 个后台进程`}
+          onClick={() => {
+            if (props.online) openSettings("host");
+          }}
+        >
+          <StatusDot tone="online" />
+          <span>{aliveCount} 进程</span>
+        </button>
+      ) : null}
     </div>
   );
 }

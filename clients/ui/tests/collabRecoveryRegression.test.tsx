@@ -543,18 +543,19 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       cwd: "/tmp/repo",
       permission: "auto",
     });
-    const flowView = render(
-      <Flow
-        session={session}
-        entries={[doneSameTurn]}
-        loaded
-        hasMore={false}
-        loadingMore={false}
-        range={{ start: 0, end: 0, topPx: 0, bottomPx: 0 }}
-        topSpacerRef={{ current: null }}
-        bottomSpacerRef={{ current: null }}
-      />,
-    );
+    const flowProps = {
+      session,
+      entries: [doneSameTurn],
+      loaded: true,
+      loadingMore: false,
+      range: { start: 0, end: 0, topPx: 0, bottomPx: 0 },
+      topSpacerRef: { current: null },
+      bottomSpacerRef: { current: null },
+    };
+    const flowView = render(<Flow {...flowProps} hasMore={false} />);
+    expect(flowView.container.querySelector("[data-flow-origin]")).toBeNull();
+    flowView.rerender(<Flow {...flowProps} hasMore />);
+    flowView.rerender(<Flow {...flowProps} hasMore={false} />);
     expect(flowView.container.querySelector("[data-flow-origin]")).toBeTruthy();
     flowView.unmount();
 

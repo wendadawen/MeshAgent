@@ -25,9 +25,9 @@ const HOVER_PREFETCH_MS = 150;
 const ROW_ACTION_FOCUS_TTL_MS = 1_500;
 
 /** 侧栏会话行固定盒高单一真源（与 SessionRow.module.css 1:1 严格对齐，零外边距折叠）。 */
-export const DESKTOP_ROW_HEIGHT = 36;
+export const DESKTOP_ROW_HEIGHT = 32;
 export const MOBILE_ROW_HEIGHT = 48;
-export const DESKTOP_SUB_ROW_HEIGHT = 52;
+export const DESKTOP_SUB_ROW_HEIGHT = 48;
 export const MOBILE_SUB_ROW_HEIGHT = 56;
 
 export function sessionRowHeight(narrow: boolean, twoLine = false): number {
