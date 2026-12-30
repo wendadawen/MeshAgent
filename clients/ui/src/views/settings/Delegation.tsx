@@ -74,7 +74,7 @@ export function Delegation(props: DelegationProps) {
     <>
       <Group title="协作并发" />
       <Card>
-        <Row label="同时运行子代理上限" sub="单个会话并发运行或等待审批数，已完成不占名额">
+        <Row label="同时运行子代理上限">
           <Select
             title="同时运行子代理上限"
             value={String(props.maxRunningChildren ?? "")}
@@ -86,11 +86,7 @@ export function Delegation(props: DelegationProps) {
       </Card>
       <Group
         title={
-          props.ready
-            ? selectedCount === 0
-              ? "协作允许模型 · 默认全部禁止"
-              : `协作允许模型 · 已授权 ${selectedCount} 个模型`
-            : "协作允许模型"
+          props.ready && selectedCount > 0 ? `协作允许模型 · ${selectedCount}` : "协作允许模型"
         }
         hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
         extra={

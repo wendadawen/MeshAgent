@@ -9,29 +9,25 @@
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: 5px;
   min-width: 0;
   height: 28px;
   max-width: 200px;
-  padding: 0 8px 0 10px;
+  padding: 0 6px 0 8px;
   border-radius: var(--radius-sm);
-  background: var(--color-surface);
-  background-clip: padding-box;
-  box-shadow: 0 0 0 1px var(--color-line-strong);
-  font-size: var(--fs-sm);
-  color: var(--color-text);
+  background: transparent;
+  font-size: var(--fs-ui);
+  color: var(--color-text-2);
   cursor: pointer;
   transition:
     background-color 0.14s var(--ease),
-    box-shadow 0.14s var(--ease);
+    color 0.14s var(--ease);
 }
 
 :global([data-kb-focus="1"]) .sel:focus-visible {
   outline: 2px solid transparent;
   outline-offset: -2px;
-  box-shadow:
-    0 0 0 1px var(--color-line-strong),
-    inset 0 0 0 2px var(--color-accent-ring);
+  box-shadow: inset 0 0 0 2px var(--color-accent-ring);
 }
 
 .sel:disabled {
@@ -104,6 +100,11 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .sel:hover:not(:disabled) {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+
   .opt:hover {
     background: var(--color-hover);
   }

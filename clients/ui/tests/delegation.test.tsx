@@ -136,7 +136,7 @@ it("默认不授权且与模型显示独立；改其他设置不丢授权；撤�
 
     render(<AgentsPage onOpen={() => {}} />);
 
-    expect(screen.getByText("协作允许模型 · 默认全部禁止")).toBeTruthy();
+    expect(screen.getByText("协作允许模型")).toBeTruthy();
     expect(screen.queryByText(/与“模型显示”独立/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
     expect(screen.getByText(/与“模型显示”独立/)).toBeTruthy();
@@ -145,7 +145,7 @@ it("默认不授权且与模型显示独立；改其他设置不丢授权；撤�
 
     // 勾选授权仅写 delegated_models，保留其他设置。
     fireEvent.click(gpt);
-    await screen.findByText("协作允许模型 · 已授权 1 个模型");
+    await screen.findByText("协作允许模型 · 1");
     expect(updates[0]?.cmd).toMatchObject({
       delegated_models: { codex: ["gpt-5.4"] },
       idle_minutes: null,
@@ -178,7 +178,7 @@ it("默认不授权且与模型显示独立；改其他设置不丢授权；撤�
 
     // 撤销到空显式提交 {}，绝不扩大权限。
     fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
-    await screen.findByText("协作允许模型 · 默认全部禁止");
+    await screen.findByText("协作允许模型");
     expect(updates[2]?.cmd.delegated_models).toEqual({});
   } finally {
     stop();
@@ -203,14 +203,14 @@ it("展示并允许撤销失效、未安装与未探测模型，探测失败不�
     await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
     render(<AgentsPage onOpen={() => {}} />);
 
-    expect(screen.getByText("协作允许模型 · 已授权 4 个模型")).toBeTruthy();
+    expect(screen.getByText("协作允许模型 · 4")).toBeTruthy();
     expect(screen.getByText("已失效")).toBeTruthy();
     expect(screen.getAllByText("未安装").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText("未检测到")).toBeTruthy();
 
     // 勾选新模型时保留失效/未安装/未探测授权。
     fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
-    await screen.findByText("协作允许模型 · 已授权 5 个模型");
+    await screen.findByText("协作允许模型 · 5");
     expect(hubA.settings.delegated_models).toEqual({
       codex: ["gpt-5.4", "legacy-1", "o3"],
       agy: ["sonnet-4"],
@@ -219,11 +219,11 @@ it("展示并允许撤销失效、未安装与未探测模型，探测失败不�
 
     // 逐个撤销失效、未安装、未探测项。
     fireEvent.click(screen.getByRole("button", { name: "撤销 Codex legacy-1" }));
-    await screen.findByText("协作允许模型 · 已授权 4 个模型");
+    await screen.findByText("协作允许模型 · 4");
     fireEvent.click(screen.getByRole("button", { name: "撤销 Antigravity sonnet-4" }));
-    await screen.findByText("协作允许模型 · 已授权 3 个模型");
+    await screen.findByText("协作允许模型 · 3");
     fireEvent.click(screen.getByRole("button", { name: "撤销 Claude Code c-4" }));
-    await screen.findByText("协作允许模型 · 已授权 2 个模型");
+    await screen.findByText("协作允许模型 · 2");
     expect(hubA.settings.delegated_models).toEqual({ codex: ["gpt-5.4", "o3"] });
   } finally {
     stop();
@@ -254,7 +254,7 @@ it("设置读取失败禁止盲写，保存网络失败保持 Hub 已确认状�
     // 恢复同步后，写入失败不篡改勾选态。
     failGet = false;
     useMesh.setState({ idleMinutes: 30, delegatedModels: { codex: ["gpt-5.4"] } });
-    await screen.findByText("协作允许模型 · 已授权 1 个模型");
+    await screen.findByText("协作允许模型 · 1");
     failSave = true;
     fireEvent.click(screen.getByRole("checkbox", { name: "o3" }));
     await waitFor(() =>
