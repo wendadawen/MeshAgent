@@ -105,47 +105,51 @@ fn add_reply(total: &mut usize, reply: &Reply, cap: usize) -> bool {
             add_capped(total, 96 + message.text.len(), cap)
                 || add_images(total, &message.images, cap)
         }
-        Reply::WorkspaceFile(file) => add_capped(
+        Reply::WorkspaceFile(f) => add_capped(
             total,
-            192 + file.content.len() + file.data_base64.as_ref().map_or(0, String::len),
+            192 + f.content.len() + f.data_base64.as_ref().map_or(0, String::len),
             cap,
         ),
-        Reply::FileChunk(chunk) => add_capped(total, 192 + chunk.data_base64.len(), cap),
+        Reply::FileChunk(c) => add_capped(total, 192 + c.data_base64.len(), cap),
         Reply::WorkspaceGitDiff { diff, .. } => add_capped(total, 192 + diff.len(), cap),
-        Reply::WorkspaceGitCommit(detail) => add_capped(
-            total,
-            256 + detail.message.len() + detail.diff.len() + detail.files.len() * 96,
-            cap,
-        ),
+        Reply::WorkspaceGitCommit(d) => {
+            let n = 256 + d.message.len() + d.diff.len() + d.files.len() * 96;
+            add_capped(total, n, cap)
+        }
+        Reply::WorkspaceGitBranchDiff(d) => {
+            let n = 256 + d.diff.len() + d.files.len() * 96;
+            add_capped(total, n, cap)
+        }
         Reply::BgTaskLog { log, .. } => add_capped(total, 128 + log.len(), cap),
         Reply::ServerLog { content, path, .. } => {
             add_capped(total, 128 + path.len() + content.len(), cap)
         }
-        Reply::WebRemoteSnapshot(snap) => add_capped(
-            total,
-            256 + snap.title.len() + snap.url.len() + snap.image_base64.len(),
-            cap,
-        ),
+        Reply::WebRemoteSnapshot(s) => {
+            let n = 256 + s.title.len() + s.url.len() + s.image_base64.len();
+            add_capped(total, n, cap)
+        }
         _ => false,
     }
 }
 
 /// 判断是否属于可能返回数 MiB 负载的重型只读指令（按 Link 共享并发上限，防进队前峰值内存暴涨）。
 pub(super) fn is_heavy_read_command(command: &mesh_protocol::Command) -> bool {
+    use mesh_protocol::Command as C;
     matches!(
         command,
-        mesh_protocol::Command::GetSession { .. }
-            | mesh_protocol::Command::GetSessionHistory { .. }
-            | mesh_protocol::Command::GetCollabTurnEvents { .. }
-            | mesh_protocol::Command::WorkspaceReadFile { .. }
-            | mesh_protocol::Command::WorkspaceReadFileChunk { .. }
-            | mesh_protocol::Command::WorkspaceSearchFiles { .. }
-            | mesh_protocol::Command::WorkspaceGitGraph { .. }
-            | mesh_protocol::Command::WorkspaceGitDiff { .. }
-            | mesh_protocol::Command::WorkspaceGitCommit { .. }
-            | mesh_protocol::Command::WebRemoteSnapshot { .. }
-            | mesh_protocol::Command::ReadServerLog { .. }
-            | mesh_protocol::Command::BgTaskLog { .. }
+        C::GetSession { .. }
+            | C::GetSessionHistory { .. }
+            | C::GetCollabTurnEvents { .. }
+            | C::WorkspaceReadFile { .. }
+            | C::WorkspaceReadFileChunk { .. }
+            | C::WorkspaceSearchFiles { .. }
+            | C::WorkspaceGitGraph { .. }
+            | C::WorkspaceGitDiff { .. }
+            | C::WorkspaceGitCommit { .. }
+            | C::WorkspaceGitBranchDiff { .. }
+            | C::WebRemoteSnapshot { .. }
+            | C::ReadServerLog { .. }
+            | C::BgTaskLog { .. }
     )
 }
 
@@ -153,34 +157,24 @@ pub(super) fn is_heavy_read_command(command: &mesh_protocol::Command) -> bool {
 pub(super) fn estimate_frame_bytes(frame: &ServerFrame, cap: usize) -> usize {
     let cap = cap.max(1);
     let mut total = 64usize.min(cap);
-    match frame {
-        ServerFrame::Event { envelope } => {
-            let _ = add_event(&mut total, envelope, cap);
-        }
+    let _ = match frame {
+        ServerFrame::Event { envelope } => add_event(&mut total, envelope, cap),
         ServerFrame::Response {
             result: RpcResult::Ok(reply),
             ..
-        } => {
-            let _ = add_reply(&mut total, reply, cap);
-        }
+        } => add_reply(&mut total, reply, cap),
         ServerFrame::Response {
-            result: RpcResult::Err(err),
+            result: RpcResult::Err(error),
             ..
-        } => {
-            let _ = add_capped(&mut total, err.detail.len(), cap);
         }
-        ServerFrame::Welcome { server, .. } => {
-            let _ = add_capped(
-                &mut total,
-                server.name.len() + server.data_dir.len() + server.log_path.len(),
-                cap,
-            );
-        }
-        ServerFrame::Rejected { error } => {
-            let _ = add_capped(&mut total, error.detail.len(), cap);
-        }
-        ServerFrame::HeartbeatAck { .. } | ServerFrame::StreamResync { .. } => {}
-    }
+        | ServerFrame::Rejected { error } => add_capped(&mut total, error.detail.len(), cap),
+        ServerFrame::Welcome { server, .. } => add_capped(
+            &mut total,
+            server.name.len() + server.data_dir.len() + server.log_path.len(),
+            cap,
+        ),
+        ServerFrame::HeartbeatAck { .. } | ServerFrame::StreamResync { .. } => false,
+    };
     total.clamp(1, cap)
 }
 

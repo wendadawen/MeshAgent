@@ -47,7 +47,7 @@ pub(super) fn format_diff_b_path(rel: &str) -> String {
 }
 
 /// 收集暂存区中源路径敏感的重命名/拷贝目标，用于拦截全仓 Unstaged/Head/Auto 泄露密钥原文。
-pub(super) async fn collect_tainted_staged_targets(
+pub(in crate::workspace) async fn collect_tainted_staged_targets(
     repo_root: &Path,
     data_dir: &Path,
     staged_out: GitOut,
@@ -89,7 +89,10 @@ fn header_token_matches_tainted(raw: &str, prefixed: bool, tainted: &HashSet<Str
 }
 
 /// 从全仓 diff 输出中剔除触及敏感重命名目标的分段（按 Git C 风格反转义后精确比对，避免前缀误删与转义绕过）。
-pub(super) fn strip_tainted_diff_sections(raw: String, tainted: &HashSet<String>) -> String {
+pub(in crate::workspace) fn strip_tainted_diff_sections(
+    raw: String,
+    tainted: &HashSet<String>,
+) -> String {
     if tainted.is_empty() {
         return raw;
     }

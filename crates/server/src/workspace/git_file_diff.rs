@@ -215,11 +215,23 @@ fn format_untracked_synthetic_diff(repo_rel: &str, text: &str, max_bytes: usize)
     (out, capped)
 }
 
-async fn build_untracked_preview(
+pub(super) async fn build_untracked_preview(
     repo_root: &Path,
     data_dir: &Path,
     repo_rel: &str,
 ) -> Result<(String, bool), WorkspaceError> {
+    build_untracked_preview_budget(repo_root, data_dir, repo_rel, MAX_DIFF_BYTES).await
+}
+
+pub(super) async fn build_untracked_preview_budget(
+    repo_root: &Path,
+    data_dir: &Path,
+    repo_rel: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), WorkspaceError> {
+    if max_bytes == 0 {
+        return Ok((String::new(), true));
+    }
     let mut untracked = run_git_stdout(
         repo_root,
         &[
@@ -257,7 +269,7 @@ async fn build_untracked_preview(
         };
         let mut bytes = Vec::new();
         if file
-            .take((MAX_DIFF_BYTES + 1) as u64)
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut bytes)
             .is_err()
             || bytes.contains(&0)
@@ -266,14 +278,14 @@ async fn build_untracked_preview(
             return (String::new(), false);
         }
         let text = String::from_utf8_lossy(&bytes);
-        format_untracked_synthetic_diff(&p, &text, MAX_DIFF_BYTES)
+        format_untracked_synthetic_diff(&p, &text, max_bytes)
     })
     .await
 }
 
 /// 解析工作区 `--name-status -z` 结果；大仓库超限截断且未命中前缀时：
 /// 仓库与 `data_dir` 重叠则 fail-closed 拒绝，否则复核敏感路径后回退无 `-M` 单路径 diff。
-async fn resolve_worktree_pathspec_from_status(
+pub(super) async fn resolve_worktree_pathspec_from_status(
     repo_root: &Path,
     data_dir: &Path,
     repo_rel: &str,
@@ -297,7 +309,7 @@ async fn resolve_worktree_pathspec_from_status(
 }
 
 /// 核查暂存区是否存在指向 `repo_rel` 的敏感重命名来源；若 `--cached --name-status` 超限截断且仓库与 `data_dir` 重叠则 fail-closed。
-async fn verify_staged_rename_safety(
+pub(super) async fn verify_staged_rename_safety(
     repo_root: &Path,
     data_dir: &Path,
     repo_rel: &str,
@@ -393,6 +405,7 @@ async fn run_worktree_diff(
 
 #[path = "git_file_diff_history.rs"]
 mod history;
+pub(super) use history::{collect_tainted_staged_targets, strip_tainted_diff_sections};
 use history::{load_last_commit_diff, load_turn_commit_diff};
 
 /// 统一读取工作区或提交区间的有界 diff，严格拦截敏感凭据并返回差异来源与暂存/未暂存双侧标记。

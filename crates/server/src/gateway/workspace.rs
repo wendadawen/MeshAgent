@@ -229,6 +229,21 @@ pub(super) async fn git_commit(
     Ok(Reply::WorkspaceGitCommit(detail))
 }
 
+pub(super) async fn git_branch_diff(
+    state: &AppState,
+    session_id: &str,
+    base_ref: Option<&str>,
+    path: Option<&str>,
+    include_diff: bool,
+) -> Result<Reply, ErrorPayload> {
+    let root = session_root_dir(state, session_id).await?;
+    let detail = state
+        .git
+        .git_branch_diff(&root, base_ref, path, include_diff)
+        .await?;
+    Ok(Reply::WorkspaceGitBranchDiff(detail))
+}
+
 pub(super) async fn session_process_tree(
     state: &AppState,
     session_id: &str,

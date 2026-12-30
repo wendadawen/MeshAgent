@@ -418,6 +418,22 @@ async fn dispatch_inner(
             let active = require_active_session(state, &session_id).await?;
             workspace::git_commit(state, &active.id, &sha, path.as_deref()).await
         }
+        C::WorkspaceGitBranchDiff {
+            session_id,
+            base_ref,
+            path,
+            include_diff,
+        } => {
+            let active = require_active_session(state, &session_id).await?;
+            workspace::git_branch_diff(
+                state,
+                &active.id,
+                base_ref.as_deref(),
+                path.as_deref(),
+                include_diff,
+            )
+            .await
+        }
         C::SessionProcessTree { session_id } => {
             let sid = validate_id(&session_id, "会话 ID")?;
             workspace::session_process_tree(state, sid).await

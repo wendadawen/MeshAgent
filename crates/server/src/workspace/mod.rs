@@ -10,6 +10,7 @@ mod file_search;
 pub mod files;
 mod files_git;
 pub mod git;
+mod git_branch_diff;
 mod git_diff_filter;
 mod git_file_diff;
 mod git_graph;

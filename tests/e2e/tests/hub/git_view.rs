@@ -335,13 +335,78 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
         &pool,
         "gitview",
         Command::WorkspaceGitCommit {
-            session_id: sid,
+            session_id: sid.clone(),
             sha: head.sha.clone(),
             path: Some(".env".into()),
         },
         Reply::WorkspaceGitCommit(detail) => detail
     );
     assert!(env_commit.diff.contains("+ROOT_SECRET=old"));
+
+    // 切出特性分支后提交 + 叠加未提交改动，验证分支总改动 RPC 自动识别切出基线并合并全量净改动
+    let orig_branch = run_git(&repo_root, &["symbolic-ref", "--short", "HEAD"])?
+        .trim()
+        .to_owned();
+    run_git(&repo_root, &["checkout", "-b", "feat/e2e-branch-diff"])?;
+    write_file(&repo_root.join("branch_only.txt"), "branch-v1\n")?;
+    run_git(&repo_root, &["add", "branch_only.txt"])?;
+    run_git(
+        &repo_root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "feat: branch diff commit",
+        ],
+    )?;
+    write_file(
+        &repo_root.join("branch_only.txt"),
+        "branch-v1\nworktree-v2\n",
+    )?;
+    let branch_summary = rpc_expect!(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitBranchDiff {
+            session_id: sid.clone(),
+            base_ref: None,
+            path: None,
+            include_diff: false,
+        },
+        Reply::WorkspaceGitBranchDiff(detail) => detail
+    );
+    assert_eq!(
+        branch_summary.current_branch.as_deref(),
+        Some("feat/e2e-branch-diff")
+    );
+    assert_eq!(
+        branch_summary.base_ref.as_deref(),
+        Some(orig_branch.as_str())
+    );
+    assert_eq!(branch_summary.commit_count, 1);
+    assert!(
+        branch_summary
+            .files
+            .iter()
+            .any(|f| f.path == "branch_only.txt")
+    );
+    let branch_single = rpc_expect!(
+        &pool,
+        "gitview",
+        Command::WorkspaceGitBranchDiff {
+            session_id: sid,
+            base_ref: None,
+            path: Some("branch_only.txt".into()),
+            include_diff: false,
+        },
+        Reply::WorkspaceGitBranchDiff(detail) => detail
+    );
+    assert!(branch_single.diff.contains("+branch-v1"));
+    assert!(branch_single.diff.contains("+worktree-v2"));
 
     // 非 Git 目录保持原契约：git_graph 报 Workspace 错误，git_diff 返回空差异
     let non_git_dir = tmp.path().join("非仓库 目录");
