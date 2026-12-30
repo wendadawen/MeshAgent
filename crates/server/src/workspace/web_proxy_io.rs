@@ -56,7 +56,7 @@ impl ProxyTokens {
     }
 }
 
-const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn send_ws_timed(sink: &mut (impl Sink<Message> + Unpin), msg: Message) -> bool {
     matches!(

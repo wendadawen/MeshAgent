@@ -59,9 +59,10 @@ impl Drop for WsReservationDrop<'_> {
     }
 }
 
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(1800);
+const MAX_WS_PAYLOAD_BYTES: usize = 64 << 20;
 const MAX_HTTP_REQ_BYTES: usize = 8192;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_CONNS_PER_OWNER: usize = 8;
@@ -288,8 +289,8 @@ impl WebCdpProxy {
 async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
     let mut target_info: Option<(String, watch::Receiver<bool>, String, OwnerConnGuard)> = None;
     let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(16 << 20);
-    cfg.max_frame_size = Some(16 << 20);
+    cfg.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_PAYLOAD_BYTES);
     let accept = tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
@@ -432,7 +433,11 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                         }
                     }
                 }
-                _ => break,
+                Some(Err(err)) => {
+                    tracing::warn!(owner_id, error = %err, "CDP 客户端连接读异常，断开转发");
+                    break;
+                }
+                None => break,
             },
             msg = u_rx.next() => match msg {
                 Some(Ok(m)) => {
@@ -486,7 +491,11 @@ async fn handle_ws(proxy: Arc<ProxyInner>, stream: PrefixedStream) {
                         }
                     }
                 }
-                _ => break,
+                Some(Err(err)) => {
+                    tracing::warn!(owner_id, error = %err, "CDP 上游连接读异常，断开转发");
+                    break;
+                }
+                None => break,
             },
         }
     }

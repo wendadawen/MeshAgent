@@ -8,12 +8,14 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::http::Uri;
+
+#[path = "browser_mcp_bridge.rs"]
+mod bridge;
 
 use crate::fs_util::{
     ensure_runtime_subdir, open_regular_readonly, remove_verified_file, write_private_atomic,
@@ -66,81 +68,32 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
         .map_err(|err| format!("写出私有浏览器配置失败: {err}"))?;
     let _cfg_guard = TempConfigGuard(cfg_path.clone());
 
-    let mut cmd = build_playwright_command(&enriched_path, &cfg_path)?;
-    cmd.env("PATH", &enriched_path)
-        .env_remove(BROWSER_TOKEN_FILE_ENV)
-        .env_remove(BROWSER_OWNER_ID_ENV)
-        .env_remove(MESHAGENT_NODE_BIN_ENV)
-        .env_remove(MESHAGENT_PLAYWRIGHT_MCP_CLI_ENV)
-        .env_remove("PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS")
-        .env_remove("HTTP_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("https_proxy")
-        .env_remove("ALL_PROXY")
-        .env_remove("all_proxy")
-        .env_remove("NODE_OPTIONS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("启动 @playwright/mcp 失败: {err}"))?;
-    let child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "获取 @playwright/mcp stdin 失败".to_owned())?;
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "获取 @playwright/mcp stdout 失败".to_owned())?;
-
-    let output = async {
-        let mut out = tokio::io::stdout();
-        let mut buf = [0u8; 16 * 1024];
-        loop {
-            let n = child_stdout.read(&mut buf).await?;
-            if n == 0 {
-                return Ok::<(), std::io::Error>(());
-            }
-            out.write_all(&buf[..n]).await?;
-            out.flush().await?;
-        }
-    };
-    tokio::pin!(output);
     let term_sig = wait_termination_signal();
-    let (result, drained, exit_status) = tokio::select! {
-        _ = term_sig => (Ok(()), false, None),
-        r = forward_stdin(child_stdin) => (r, false, None),
-        r = &mut output => (r, true, None),
-        r = child.wait() => match r {
-            Ok(status) => (Ok(()), false, Some(status)),
-            Err(err) => (Err(err), false, None),
-        },
+    let spawn_child = || {
+        let mut cmd = build_playwright_command(&enriched_path, &cfg_path)?;
+        cmd.env("PATH", &enriched_path)
+            .env_remove(BROWSER_TOKEN_FILE_ENV)
+            .env_remove(BROWSER_OWNER_ID_ENV)
+            .env_remove(MESHAGENT_NODE_BIN_ENV)
+            .env_remove(MESHAGENT_PLAYWRIGHT_MCP_CLI_ENV)
+            .env_remove("PLAYWRIGHT_MCP_ALLOW_UNRESTRICTED_FILE_ACCESS")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("NODE_OPTIONS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.spawn()
+            .map_err(|err| format!("启动 @playwright/mcp 失败: {err}"))
     };
-    if !drained {
-        let _ = tokio::time::timeout(Duration::from_secs(1), output).await;
-    }
-    let final_status = match exit_status {
-        Some(status) => Some(status),
-        None if drained => tokio::time::timeout(Duration::from_secs(1), child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok),
-        None => None,
-    };
-    mesh_execution::terminate(&mut child).await;
-    result.map_err(|err| format!("浏览器 MCP 转发失败: {err}"))?;
-    if let Some(status) = final_status
-        && !status.success()
-    {
-        return Err(format!("@playwright/mcp 异常退出: {status}"));
-    }
-    Ok(())
+    bridge::run_supervised_bridge(&output_dir, spawn_child, term_sig).await
 }
 
 /// 等待外部终止信号（Unix: `SIGTERM` / `SIGINT`），确保 `_cfg_guard` 析构删除 `pw-*.json` 并终止子进程组（BUG-080 / BUG-461）。
@@ -308,30 +261,6 @@ fn find_cached_playwright_cli_in(npx_root: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, path)| path)
-}
-
-async fn forward_stdin(mut child_stdin: tokio::process::ChildStdin) -> std::io::Result<()> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-    std::thread::Builder::new().spawn(move || {
-        let mut input = std::io::stdin().lock();
-        let mut buf = [0; 16 * 1024];
-        loop {
-            let chunk = match input.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => Ok(buf[..n].to_vec()),
-                Err(err) => Err(err),
-            };
-            let failed = chunk.is_err();
-            if tx.blocking_send(chunk).is_err() || failed {
-                break;
-            }
-        }
-    })?;
-    while let Some(bytes) = rx.recv().await {
-        child_stdin.write_all(&bytes?).await?;
-        child_stdin.flush().await?;
-    }
-    Ok(())
 }
 
 fn validate_token_str(raw: &str, err_msg: &str) -> Result<String, String> {
