@@ -107,7 +107,7 @@
 .tabItemOn {
   background: var(--color-accent-soft);
   color: var(--color-accent);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 @media (hover: hover) {
@@ -164,7 +164,7 @@
 
 .emptyTitle {
   font-size: var(--fs-ui);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text);
 }
 

@@ -63,7 +63,7 @@
   color: var(--color-text);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 550;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

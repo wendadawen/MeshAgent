@@ -78,7 +78,7 @@
 
 .emptyTitle {
   font-size: var(--fs-ui);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text);
 }
 

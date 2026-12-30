@@ -51,7 +51,7 @@
   border-radius: var(--radius-md);
   background: transparent;
   font-size: var(--fs-ui);
-  font-weight: 520;
+  font-weight: 500;
   color: var(--color-text);
   transition:
     background-color 0.14s var(--ease),
@@ -268,7 +268,7 @@
     padding: 0 14px;
     border-radius: 0;
     font-size: var(--fs-body);
-    font-weight: 520;
+    font-weight: 500;
     color: var(--color-text-2);
   }
 }

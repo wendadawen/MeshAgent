@@ -91,7 +91,7 @@
 
 .tabOn {
   background: var(--color-surface-sub);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text);
 }
 
@@ -128,7 +128,7 @@
 
 .webTabOn {
   background: var(--color-surface-sub);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text);
 }
 

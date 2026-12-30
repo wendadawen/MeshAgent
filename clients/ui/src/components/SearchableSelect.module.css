@@ -130,7 +130,7 @@
 .optSelected {
   background: var(--color-accent-soft);
   color: var(--color-accent);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .optMeta {

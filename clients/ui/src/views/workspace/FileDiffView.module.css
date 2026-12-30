@@ -24,7 +24,7 @@
 
 .metaLabel {
   flex: none;
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text-2);
   white-space: nowrap;
 }
@@ -82,7 +82,7 @@
 .scopeBtnOn {
   background: var(--color-surface);
   color: var(--color-text);
-  font-weight: 560;
+  font-weight: 500;
   box-shadow: var(--shadow-1);
 }
 

@@ -24,7 +24,7 @@
 .switcherTitle {
   flex: none;
   font-size: var(--fs-2xs);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text-3);
 }
 
@@ -53,7 +53,7 @@
 .tabOn {
   background: var(--color-accent-soft);
   color: var(--color-accent);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .pill {

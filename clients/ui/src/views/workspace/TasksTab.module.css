@@ -12,7 +12,7 @@
 
 .summary {
   font-size: var(--fs-sm);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text-2);
 }
 
@@ -39,7 +39,7 @@
   gap: 6px;
   padding: 10px 12px 6px;
   font-size: var(--fs-2xs);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text-3);
 }
 
@@ -108,7 +108,7 @@
   min-width: 0;
   overflow: hidden;
   font-size: var(--fs-sm);
-  font-weight: 520;
+  font-weight: 500;
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -134,7 +134,7 @@
   padding: 2px 7px;
   border-radius: var(--radius-sm);
   font-size: var(--fs-2xs);
-  font-weight: 520;
+  font-weight: 500;
   color: var(--color-text-2);
   transition:
     background 0.12s var(--ease),
@@ -174,7 +174,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-text-2);
-  font-weight: 520;
+  font-weight: 500;
 }
 
 .statusText {
@@ -247,7 +247,7 @@
   width: 100%;
   padding: 10px 12px;
   font-size: var(--fs-sm);
-  font-weight: 560;
+  font-weight: 500;
   color: var(--color-text-2);
   text-align: left;
   transition: background-color 0.14s var(--ease-spring);

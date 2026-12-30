@@ -34,7 +34,7 @@
   white-space: nowrap;
   font-family: var(--font-mono);
   color: var(--color-accent);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .hint {

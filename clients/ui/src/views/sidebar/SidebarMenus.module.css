@@ -54,7 +54,7 @@
   background: var(--color-warn-soft);
   box-shadow: inset 0 0 0 1px var(--color-warn-ring);
   font-size: var(--fs-ui);
-  font-weight: 520;
+  font-weight: 500;
   color: var(--color-warn-fg);
 }
 

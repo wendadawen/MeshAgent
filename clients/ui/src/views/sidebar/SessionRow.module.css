@@ -36,7 +36,7 @@
 /* 视觉层级分级：空闲保持清晰可读（不再发灰），待审批/未读失败/未读完成清晰前推。 */
 .attIdle .title {
   color: var(--color-text-2);
-  font-weight: 450;
+  font-weight: 400;
 }
 
 .attIdle.rowOn .title {
@@ -46,7 +46,7 @@
 
 .attRunning .title {
   color: var(--color-text);
-  font-weight: 450;
+  font-weight: 400;
 }
 
 .attRunning.rowOn .title {
@@ -322,7 +322,7 @@
   }
   .attUnread .title {
     color: var(--color-text);
-    font-weight: 560;
+    font-weight: 500;
   }
   .time {
     min-width: 44px;

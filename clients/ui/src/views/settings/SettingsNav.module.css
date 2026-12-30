@@ -99,7 +99,7 @@
   padding: 12px 8px 4px;
   overflow: hidden;
   font-size: var(--fs-2xs);
-  font-weight: 560;
+  font-weight: 500;
   letter-spacing: 0.02em;
   color: var(--color-text-4);
   text-overflow: ellipsis;
@@ -151,7 +151,7 @@
 
 .navOn {
   background: var(--color-active);
-  font-weight: 520;
+  font-weight: 500;
   color: var(--color-text);
 }
 
