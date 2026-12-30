@@ -186,6 +186,9 @@ function FlowBody(props: FlowProps) {
         const i = range.start + offset;
         const prev = entries[i - 1];
         const divider = !prev || entry.ts - prev.ts >= DIVIDER_GAP;
+        const consecutiveTurn = Boolean(
+          entry.kind === "turn" && prev && prev.kind === "turn" && !divider,
+        );
         const isMatch = Boolean(props.matchedKeys?.has(entry.key));
         const isActiveMatch = props.activeMatchKey === entry.key;
         return (
@@ -206,6 +209,7 @@ function FlowBody(props: FlowProps) {
               isChild={isChild}
               entry={entry}
               isLast={i === last}
+              consecutive={consecutiveTurn}
               activeSearch={isActiveMatch}
               activeSearchPartId={isActiveMatch ? (props.activeMatchPartId ?? null) : null}
               wakeOpen={openWakes.has(entry.key)}
@@ -256,6 +260,7 @@ const EntryView = memo(function EntryView(props: {
   isChild: boolean;
   entry: Entry;
   isLast: boolean;
+  consecutive: boolean;
   activeSearch: boolean;
   activeSearchPartId: string | null;
   wakeOpen: boolean;
@@ -293,6 +298,7 @@ const EntryView = memo(function EntryView(props: {
           isChild={props.isChild}
           turn={entry}
           isLast={props.isLast}
+          consecutive={props.consecutive}
           activeSearchPartId={props.activeSearchPartId}
           active={props.active}
           stepsOpen={props.stepsOpen}

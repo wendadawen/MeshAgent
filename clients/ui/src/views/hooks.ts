@@ -342,6 +342,27 @@ export function useNarrow(): boolean {
   return narrow;
 }
 
+const WIDE_COLLAB_RAIL_QUERY = "(min-width: 1440px)";
+
+/** 宽屏（≥1440px）检测：供对话页右侧协作与任务常驻栏按屏幕空间自动展开。 */
+export function useWideCollabRail(): boolean {
+  const [wide, setWide] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia(WIDE_COLLAB_RAIL_QUERY).matches,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(WIDE_COLLAB_RAIL_QUERY);
+    const onChange = () => setWide(media.matches);
+    onChange();
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+  return wide;
+}
+
 // 异步核查结束时可能已有另一个菜单打开。切到模态操作前先收起旧菜单，
 // 不能仅靠提高遮罩层级，否则菜单仍会抢占键盘和系统返回。
 const openMenus = new Set<() => void>();

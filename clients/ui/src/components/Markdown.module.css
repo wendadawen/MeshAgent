@@ -2,12 +2,15 @@
 
 .md {
   min-width: 0;
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
   color: var(--color-text-prose);
+  text-rendering: optimizeLegibility;
   overflow-wrap: anywhere;
 }
 
 .md > * + * {
-  margin-top: 0.78em;
+  margin-top: 0.92em;
 }
 
 .md h1 {
@@ -51,11 +54,11 @@
 }
 
 .md ul {
-  padding-left: 1.35em;
+  padding-left: 1.4em;
 }
 
 .md ol {
-  padding-left: 1.65em;
+  padding-left: 1.75em;
 }
 
 @media (max-width: 959px) {
@@ -74,15 +77,15 @@
 }
 
 .md li {
-  padding-left: 0.2em;
+  padding-left: 0.25em;
 }
 
 .md li + li {
-  margin-top: 0.3em;
+  margin-top: 0.52em;
 }
 
 .md li > * + * {
-  margin-top: 0.45em;
+  margin-top: 0.5em;
 }
 
 .md :global(.contains-task-list) {
@@ -101,7 +104,9 @@
 }
 
 .md li::marker {
-  color: var(--color-text-4);
+  color: var(--color-text-3);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
 }
 
 .md strong {

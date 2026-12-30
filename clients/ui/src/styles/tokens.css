@@ -14,11 +14,13 @@
   --fs-sm: calc(12px * var(--fz));
   --fs-ui: calc(13px * var(--fz));
   --fs-body: calc(14px * var(--fz));
+  --fs-prose: calc(15px * var(--fz));
   --fs-lg: calc(16px * var(--fz));
   --fs-input-touch: max(16px, var(--fs-body));
   --fs-xl: calc(20px * var(--fz));
   --fs-2xl: calc(24px * var(--fz));
   --lh: 1.65;
+  --lh-prose: 1.75;
   --lh-input: calc(22px * var(--fz));
   --ls-tight: -0.015em;
   --ls-display: -0.02em;
@@ -49,7 +51,7 @@
   --top-h: max(48px, calc(48px * var(--fz)));
   --macos-traffic-w: 76px;
   --touch-target: 44px;
-  --read-w: 860px;
+  --read-w: 940px;
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -67,24 +69,24 @@
   --z-lightbox: 70;
   --z-toast: 80;
 
-  /* 亮色中性底板 + 纯白主画布：拉开四级文字对比度阶梯，让辅助信息安静退后。 */
-  --color-bg-side: #f4f4f6;
-  --color-bg: #ffffff;
-  --color-bg-grouped: #f6f6f8;
-  --color-surface-sub: #eeeef1;
+  /* 亮色暖纸杂志风：温润纸感底板 + 纯白浮起表面（输入舱/代码块/卡片），消除死白刺眼感并拉开四级墨色阶梯。 */
+  --color-bg-side: #f2f1ee;
+  --color-bg: #faf9f6;
+  --color-bg-grouped: #f4f3ef;
+  --color-surface-sub: #efeee9;
   --color-surface: #ffffff;
-  --color-surface-hover: #f7f7f9;
-  --color-hover: rgba(15, 15, 20, 0.045);
-  --color-active: rgba(15, 15, 20, 0.078);
+  --color-surface-hover: #f5f4f0;
+  --color-hover: rgba(24, 22, 18, 0.045);
+  --color-active: rgba(24, 22, 18, 0.078);
 
-  --color-text: #141416;
-  --color-text-prose: #242428;
-  --color-text-2: #4c4c54;
-  --color-text-3: #71717a;
-  --color-text-4: #90909a;
+  --color-text: #161618;
+  --color-text-prose: #1f1f23;
+  --color-text-2: #4b4b52;
+  --color-text-3: #6e6e76;
+  --color-text-4: #8e8e96;
 
-  --color-line: rgba(15, 15, 20, 0.075);
-  --color-line-strong: rgba(15, 15, 20, 0.145);
+  --color-line: rgba(24, 22, 18, 0.078);
+  --color-line-strong: rgba(24, 22, 18, 0.145);
 
   /* 高对比单色主操作按钮（让蓝/橙/绿/红语义色克制而一眼可辨）。 */
   --color-primary-bg: #171717;
@@ -136,9 +138,9 @@
   --syn-brk-2: #15803d;
   --syn-indent-guide: rgba(15, 15, 20, 0.085);
 
-  --color-bubble: #f1f2f5;
-  --color-code-bg: #f8f8fa;
-  --color-term-bg: #f7f7f9;
+  --color-bubble: #eeede7;
+  --color-code-bg: #ffffff;
+  --color-term-bg: #f4f3ef;
   --color-toast-bg: rgba(255, 255, 255, 0.94);
   --color-toast-fg: #171717;
   --color-toast-border: rgba(10, 10, 12, 0.11);
@@ -171,17 +173,17 @@
   color-scheme: dark;
 
   /* 暗色中性曜石外壳 + 炭黑画布：拉开四级灰度景深，提高暗底边框与复选框辨识度。 */
-  --color-bg-side: #101012;
-  --color-bg: #161618;
-  --color-bg-grouped: #121214;
-  --color-surface-sub: #222226;
-  --color-surface: #1c1c1f;
-  --color-surface-hover: #252529;
+  --color-bg-side: #111113;
+  --color-bg: #171719;
+  --color-bg-grouped: #131315;
+  --color-surface-sub: #232328;
+  --color-surface: #1e1e22;
+  --color-surface-hover: #26262b;
   --color-hover: rgba(255, 255, 255, 0.055);
   --color-active: rgba(255, 255, 255, 0.092);
 
-  --color-text: #f2f2f5;
-  --color-text-prose: #e0e0e5;
+  --color-text: #f3f3f6;
+  --color-text-prose: #e4e4e9;
   --color-text-2: #a8a8b2;
   --color-text-3: #84848f;
   --color-text-4: #686873;
@@ -281,5 +283,7 @@
 @media (max-width: 959px) {
   :root {
     --top-h: max(52px, calc(52px * var(--fz)));
+    --fs-prose: var(--fs-body);
+    --lh-prose: 1.68;
   }
 }

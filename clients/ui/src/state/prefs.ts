@@ -41,6 +41,8 @@ interface Prefs {
   filesTreeWidth: number;
   /** 宽屏「Git」左侧提交图谱宽度（px）。 */
   gitSidebarWidth: number;
+  /** 宽屏（≥1440px）对话右侧协作栏是否手动收起。 */
+  collabRailCollapsed: boolean;
   /** 上次选中的 Hub 编号（重启后自动回到该 Hub）。 */
   lastHubId: string | null;
   notify: NotifyPrefs;
@@ -103,6 +105,7 @@ const SCALAR_KEYS = [
   "filesTreePinned",
   "filesTreeWidth",
   "gitSidebarWidth",
+  "collabRailCollapsed",
   "lastHubId",
 ] as const;
 
@@ -170,6 +173,8 @@ function sanitizePersistedFields(raw: unknown, base: PersistedPrefs): PersistedP
     filesTreePinned: typeof src.filesTreePinned === "boolean" ? src.filesTreePinned : true,
     filesTreeWidth: clampSize(src.filesTreeWidth, SIZE.filesTree),
     gitSidebarWidth: clampSize(src.gitSidebarWidth, SIZE.gitSidebar),
+    collabRailCollapsed:
+      typeof src.collabRailCollapsed === "boolean" ? src.collabRailCollapsed : false,
     lastHubId:
       typeof src.lastHubId === "string" && src.lastHubId.trim() && isSafeKey(src.lastHubId)
         ? src.lastHubId
@@ -193,6 +198,7 @@ const DEFAULT_PERSISTED: PersistedPrefs = {
   filesTreePinned: true,
   filesTreeWidth: SIZE.filesTree.def,
   gitSidebarWidth: SIZE.gitSidebar.def,
+  collabRailCollapsed: false,
   lastHubId: null,
   notify: DEFAULT_NOTIFY,
   last: DEFAULT_LAST,

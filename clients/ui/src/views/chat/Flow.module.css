@@ -126,11 +126,17 @@
 }
 
 .turn {
-  margin-bottom: 28px;
+  margin-bottom: var(--space-7);
+}
+
+/* 连续自主回报回合（中间无用户气泡）用极细发丝线和留白确立视觉节奏，避免大段正文糊成日志墙。 */
+.turnContinue {
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--color-line);
 }
 
 .turn > * + * {
-  margin-top: var(--space-3);
+  margin-top: var(--space-4);
 }
 
 .waiting {
@@ -141,7 +147,6 @@
   color: var(--color-text-3);
 }
 
-.steps,
 .thinkHead {
   display: inline-flex;
   align-items: center;
@@ -220,6 +225,11 @@
   min-width: 0;
   color: var(--color-text-3);
   font-size: var(--fs-sm);
+}
+
+.thinkMd > * {
+  font-size: var(--fs-sm);
+  line-height: 1.65;
 }
 
 .thinkMd > div > * + * {
@@ -368,10 +378,23 @@
 }
 
 .steps {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
   max-width: 100%;
-  min-height: 26px;
-  white-space: nowrap;
+  min-height: 28px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sub);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+  font-size: var(--fs-sm);
+  font-weight: 500;
   color: var(--color-text-2);
+  white-space: nowrap;
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease),
+    box-shadow 0.14s var(--ease);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -388,15 +411,22 @@
   }
 
   .steps:hover {
+    background: var(--color-surface);
+    box-shadow:
+      var(--shadow-1),
+      inset 0 0 0 1px var(--color-line-strong);
     color: var(--color-text);
   }
 }
 
 .stepsMeta {
   overflow: hidden;
+  padding-left: var(--space-2);
+  border-left: 1px solid var(--color-line-strong);
   text-overflow: ellipsis;
-  font-size: var(--fs-sm);
-  color: var(--color-text-4);
+  font-size: var(--fs-2xs);
+  font-weight: 400;
+  color: var(--color-text-3);
 }
 
 @media (prefers-reduced-motion: reduce) {

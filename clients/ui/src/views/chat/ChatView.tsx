@@ -30,6 +30,7 @@ import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
+import { ChatCollabRail, useChatCollabRail } from "./ChatCollabRail";
 import { ChatSearchBar, useChatSearchMatches } from "./ChatSearchBar";
 import { Collaboration } from "./Collaboration";
 import { DecisionDock } from "./DecisionDock";
@@ -347,6 +348,8 @@ function ActiveChatView(props: {
     }
   }, [searchOpen, closeSearch, openAndFocusSearch]);
 
+  const collabRail = useChatCollabRail(session, props.narrow);
+
   return (
     <section
       ref={sectionRef}
@@ -362,6 +365,10 @@ function ActiveChatView(props: {
         onExpand={props.onExpand}
         searchOpen={searchOpen}
         onToggleSearch={toggleSearch}
+        collabRailActiveCount={
+          collabRail.canShow && !collabRail.visible ? collabRail.activeCount : undefined
+        }
+        onOpenCollabRail={collabRail.canShow && !collabRail.visible ? collabRail.open : undefined}
       />
       {searchOpen ? (
         <ChatSearchBar
@@ -383,12 +390,20 @@ function ActiveChatView(props: {
         <ChatScroll
           session={session}
           narrow={props.narrow}
+          hideInlineCollab={collabRail.visible}
           matchedKeys={matchedSet}
           activeMatchKey={activeMatchKey}
           activeMatchPartId={activeMatchPartId}
           activeMatchQuery={searchQuery}
           searchNavTick={searchNavTick}
         />
+        {collabRail.visible ? (
+          <ChatCollabRail
+            session={session}
+            active={!props.narrow}
+            onCollapse={collabRail.collapse}
+          />
+        ) : null}
       </div>
     </section>
   );
@@ -399,6 +414,7 @@ const MODIFIER_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock"]);
 function ChatScroll(props: {
   session: Session;
   narrow: boolean;
+  hideInlineCollab?: boolean;
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
   activeMatchPartId: string | null;
@@ -531,7 +547,7 @@ function ChatScroll(props: {
                 activeMatchPartId={props.activeMatchPartId}
                 active={pageActive}
               />
-              {!props.session.parent_id ? (
+              {!props.session.parent_id && !props.hideInlineCollab ? (
                 <Collaboration session={props.session} active={pageActive} />
               ) : null}
             </div>

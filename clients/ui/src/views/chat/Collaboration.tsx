@@ -398,6 +398,7 @@ function CollabListBody(props: {
 export const CollaborationTab = memo(function CollaborationTab(props: {
   session: Session;
   active?: boolean;
+  hideHead?: boolean;
 }) {
   const pageActive = props.active ?? true;
   const hubId = useMesh((s) => s.hubId);
@@ -410,6 +411,7 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
       memoryKey={memoryKey}
       session={session}
       pageActive={pageActive}
+      hideHead={props.hideHead}
     />
   );
 });
@@ -418,6 +420,7 @@ function CollaborationTabInner(props: {
   memoryKey: string;
   session: Session;
   pageActive: boolean;
+  hideHead?: boolean;
 }) {
   const { memoryKey, session, pageActive } = props;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
@@ -498,14 +501,16 @@ function CollaborationTabInner(props: {
 
   return (
     <div className={styles.paneWrap} aria-label="协作列表视图">
-      <div className={styles.paneHead}>
-        <span className={styles.paneTitle}>
-          <span>协作</span>
-          <span className={styles.ratio}>
-            {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
+      {!props.hideHead ? (
+        <div className={styles.paneHead}>
+          <span className={styles.paneTitle}>
+            <span>协作</span>
+            <span className={styles.ratio}>
+              {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
+            </span>
           </span>
-        </span>
-      </div>
+        </div>
+      ) : null}
       <div
         ref={paneBodyRef}
         className={styles.paneBody}

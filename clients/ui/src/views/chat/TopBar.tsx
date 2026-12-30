@@ -139,6 +139,8 @@ export const TopBar = memo(
     onExpand: () => void;
     searchOpen?: boolean;
     onToggleSearch?: () => void;
+    collabRailActiveCount?: number;
+    onOpenCollabRail?: () => void;
   }) {
     const { session } = props;
     const [infoOpen, setInfoOpen] = useState(false);
@@ -315,6 +317,22 @@ export const TopBar = memo(
           </div>
 
           <div className={styles.iconGroup}>
+            {props.onOpenCollabRail ? (
+              <button
+                type="button"
+                className={styles.ctx}
+                title="展开右侧协作栏"
+                aria-label="展开右侧协作栏"
+                onClick={props.onOpenCollabRail}
+              >
+                <Icon name="spark" size={13} />
+                <span>
+                  {props.collabRailActiveCount && props.collabRailActiveCount > 0
+                    ? `协作 ${props.collabRailActiveCount}`
+                    : "协作"}
+                </span>
+              </button>
+            ) : null}
             {props.onToggleSearch ? (
               <IconButton
                 title="搜索当前会话"
@@ -341,6 +359,8 @@ export const TopBar = memo(
     prev.searchOpen === next.searchOpen &&
     prev.onExpand === next.onExpand &&
     prev.onToggleSearch === next.onToggleSearch &&
+    prev.collabRailActiveCount === next.collabRailActiveCount &&
+    prev.onOpenCollabRail === next.onOpenCollabRail &&
     prev.session.id === next.session.id &&
     prev.session.parent_id === next.session.parent_id &&
     prev.session.title === next.session.title &&

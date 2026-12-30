@@ -108,6 +108,7 @@ export const TurnView = memo(function TurnView(props: {
   sessionId: string;
   turn: TurnEntry;
   isLast: boolean;
+  consecutive?: boolean;
   activeSearchPartId?: string | null;
   isChild?: boolean;
   sessionProvider?: ProviderKind;
@@ -226,7 +227,11 @@ export const TurnView = memo(function TurnView(props: {
   }, []);
 
   return (
-    <article className={styles.turn} data-turn-card="" data-turn-id={turn.turnId || undefined}>
+    <article
+      className={props.consecutive ? `${styles.turn} ${styles.turnContinue}` : styles.turn}
+      data-turn-card=""
+      data-turn-id={turn.turnId || undefined}
+    >
       {turn.parts.length === 0 && live ? (
         <div className={styles.waiting}>
           <Icon name="spark" size={14} className={styles.thinkSpin} />
