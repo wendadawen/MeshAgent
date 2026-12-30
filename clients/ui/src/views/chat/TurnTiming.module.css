@@ -1,11 +1,11 @@
-/* 回合内联性能条与逐次推理明细表：桌面端与移动端统一精简核心数字，语义分色，永不折两行。 */
+/* 回合内联性能条与逐次推理明细表：克制单色等宽排版，仅报错态保留语义红，永不折两行。 */
 
 .strip {
   display: flex;
   flex: 1 1 auto;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
   min-height: 22px;
   overflow-x: auto;
@@ -36,13 +36,6 @@
   flex: none;
   align-items: center;
   gap: 3px;
-  font-weight: 540;
-  color: var(--git-pink);
-}
-
-.duration {
-  font-weight: 540;
-  color: var(--color-warn-fg);
 }
 
 .timeErr,
@@ -62,42 +55,19 @@
   display: inline-flex;
   flex: none;
   align-items: baseline;
-  gap: 5px;
+  gap: 6px;
   white-space: nowrap;
 }
 
 .arrow {
   margin-right: 1px;
-  opacity: 0.88;
+  color: var(--color-text-4);
 }
 
 .val {
   flex: none;
   font-family: var(--font-mono);
-  color: var(--color-text-2);
-  white-space: nowrap;
-}
-
-.accent {
-  font-weight: 560;
-  color: var(--color-accent);
-}
-
-.tokIn {
-  font-weight: 540;
-  color: var(--git-violet);
-}
-
-.tokOut {
-  font-weight: 540;
-  color: color-mix(in srgb, var(--git-teal) 68%, var(--color-text));
-}
-
-.hitBadge {
-  flex: none;
-  font-family: var(--font-mono);
-  font-weight: 560;
-  color: var(--color-ok-fg);
+  color: var(--color-text-3);
   white-space: nowrap;
 }
 

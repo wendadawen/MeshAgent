@@ -33,20 +33,20 @@
 }
 
 .md {
-  min-height: 34px;
-  padding: 4px 14px;
+  min-height: 32px;
+  padding: 0 14px;
   font-size: var(--fs-ui);
 }
 
 .sm {
-  min-height: 30px;
-  padding: 3px var(--space-4);
+  min-height: 28px;
+  padding: 0 10px;
   font-size: var(--fs-sm);
 }
 
 .xs {
-  min-height: 26px;
-  padding: 2px 10px;
+  min-height: 24px;
+  padding: 0 8px;
   font-size: var(--fs-sm);
   border-radius: var(--radius-sm);
 }
@@ -149,19 +149,19 @@
 .ib-md {
   width: 28px;
   height: 28px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
 }
 
 .ib-sm {
-  width: 22px;
-  height: 22px;
-  border-radius: var(--radius-sm);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
 }
 
 .ib-row {
   width: 24px;
   height: 24px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-xs);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -277,15 +277,13 @@
 }
 
 .inp {
-  height: 30px;
+  height: 32px;
   min-width: 0;
   padding: 0 10px;
   border-radius: var(--radius-md);
   background: var(--color-surface);
   background-clip: padding-box;
-  box-shadow:
-    0 0 0 1px var(--color-line-strong),
-    var(--shadow-control);
+  box-shadow: 0 0 0 1px var(--color-line-strong);
   font-size: var(--fs-sm);
   transition:
     background-color 0.16s var(--ease-spring),

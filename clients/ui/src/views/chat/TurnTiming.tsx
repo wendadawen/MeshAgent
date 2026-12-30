@@ -37,7 +37,6 @@ export const TurnTimeLabel = memo(function TurnTimeLabel(props: {
   tone?: "default" | "error";
   className?: string;
   agoClassName?: string;
-  durationClassName?: string;
 }) {
   const { finishedAt, absTime, statusText, durationText, active = true, tone } = props;
   const computeText = useCallback((now: number) => relCompact(finishedAt, now), [finishedAt]);
@@ -59,7 +58,7 @@ export const TurnTimeLabel = memo(function TurnTimeLabel(props: {
         {relText}
       </span>
       {statusText ? <span>{statusText}</span> : null}
-      <span className={props.durationClassName}>{durationText}</span>
+      <span>{durationText}</span>
     </span>
   );
 });
@@ -119,11 +118,10 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
         tone={props.tone}
         className={props.tone === "error" ? `${styles.time} ${styles.timeErr}` : styles.time}
         agoClassName={styles.ago}
-        durationClassName={props.tone === "error" ? undefined : styles.duration}
       />
 
       {rateText ? (
-        <span className={`${styles.val} ${styles.accent}`} title={`生成速率 ${rateText}`}>
+        <span className={styles.val} title={`生成速率 ${rateText}`}>
           {rateText}
         </span>
       ) : null}
@@ -131,13 +129,13 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       {usage ? (
         <>
           <span className={styles.tokenPair}>
-            <span className={`${styles.val} ${styles.tokIn}`} title={`输入 ${tokens(inTok)}`}>
+            <span className={styles.val} title={`输入 ${tokens(inTok)}`}>
               <span className={styles.arrow} aria-hidden="true">
                 ↑
               </span>
               {tokens(inTok)}
             </span>
-            <span className={`${styles.val} ${styles.tokOut}`} title={`输出 ${tokens(outTok)}`}>
+            <span className={styles.val} title={`输出 ${tokens(outTok)}`}>
               <span className={styles.arrow} aria-hidden="true">
                 ↓
               </span>
@@ -146,11 +144,7 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
           </span>
           {cacheText ? (
             <span className={styles.item} title={`缓存：${cacheText}`}>
-              {cacheHitLabel !== null ? (
-                <span className={styles.hitBadge}>{cacheHitLabel}</span>
-              ) : (
-                <span className={styles.val}>{cacheText}</span>
-              )}
+              <span className={styles.val}>{cacheHitLabel ?? cacheText}</span>
             </span>
           ) : null}
         </>

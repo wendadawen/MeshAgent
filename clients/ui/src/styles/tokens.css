@@ -33,13 +33,13 @@
   --space-7: 24px;
   --space-8: 32px;
 
-  /* 圆润现代圆角阶梯（桌面悬浮画布与移动端分组卡片统一语言）。 */
-  --radius-xs: 6px;
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius-xl: 18px;
-  --radius-2xl: 22px;
+  /* 克制精准的同心圆角阶梯（4/6/8/12/16/20px，杜绝小控件圆角膨胀变圆点）。 */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
   --radius-full: 999px;
 
   /* 可拖动尺寸的当前值由偏好层写入，这里是默认值。 */
@@ -67,24 +67,24 @@
   --z-lightbox: 70;
   --z-toast: 80;
 
-  /* 亮色温润陶瓷灰底板 + 纯白浮起卡片：拉开底板与卡片的层次对比，一眼通透圆润。 */
-  --color-bg-side: #f2f2f4;
+  /* 亮色中性底板 + 纯白主画布：拉开四级文字对比度阶梯，让辅助信息安静退后。 */
+  --color-bg-side: #f4f4f6;
   --color-bg: #ffffff;
-  --color-bg-grouped: #f2f2f4;
-  --color-surface-sub: #ebebef;
+  --color-bg-grouped: #f6f6f8;
+  --color-surface-sub: #eeeef1;
   --color-surface: #ffffff;
-  --color-surface-hover: #f5f5f7;
-  --color-hover: rgba(10, 10, 12, 0.048);
-  --color-active: rgba(10, 10, 12, 0.082);
+  --color-surface-hover: #f7f7f9;
+  --color-hover: rgba(15, 15, 20, 0.045);
+  --color-active: rgba(15, 15, 20, 0.078);
 
-  --color-text: #171717;
-  --color-text-prose: #262626;
-  --color-text-2: #525252;
-  --color-text-3: #5c5c62;
-  --color-text-4: #626268;
+  --color-text: #141416;
+  --color-text-prose: #242428;
+  --color-text-2: #52525b;
+  --color-text-3: #767680;
+  --color-text-4: #9b9ba6;
 
-  --color-line: rgba(10, 10, 10, 0.075);
-  --color-line-strong: rgba(10, 10, 10, 0.13);
+  --color-line: rgba(15, 15, 20, 0.075);
+  --color-line-strong: rgba(15, 15, 20, 0.145);
 
   /* 高对比单色主操作按钮（让蓝/橙/绿/红语义色克制而一眼可辨）。 */
   --color-primary-bg: #171717;
@@ -155,39 +155,39 @@
   --vendor-claude: #d0693f;
   --vendor-mock: #7b61ff;
 
-  /* 轻盈光学阴影与 1px 柔和边缘厚度。 */
-  --shadow-1: 0 1px 2px rgba(10, 10, 12, 0.045);
-  --shadow-card: 0 1px 2px rgba(10, 10, 12, 0.045), 0 4px 14px -6px rgba(10, 10, 12, 0.07);
-  --shadow-stage: 0 1px 3px rgba(10, 10, 12, 0.04), 0 10px 28px -12px rgba(10, 10, 12, 0.1);
-  --shadow-control: 0 1px 2px rgba(10, 10, 12, 0.045), inset 0 -1px 0 rgba(10, 10, 12, 0.035);
-  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(10, 10, 12, 0.18);
+  /* 克制景深阴影：常规容器靠 1px 细边定界，仅画布、输入舱与浮层给自然投影。 */
+  --shadow-1: 0 1px 1px rgba(15, 15, 20, 0.03);
+  --shadow-card: 0 1px 2px rgba(15, 15, 20, 0.035);
+  --shadow-stage: 0 1px 2px rgba(15, 15, 20, 0.03), 0 6px 20px -10px rgba(15, 15, 20, 0.075);
+  --shadow-control: 0 1px 1px rgba(15, 15, 20, 0.03);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 1px 2px rgba(15, 15, 20, 0.14);
   --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.22);
-  --shadow-float: 0 2px 6px rgba(10, 10, 12, 0.045), 0 12px 32px -10px rgba(10, 10, 12, 0.12);
-  --shadow-pop: 0 2px 8px rgba(10, 10, 12, 0.06), 0 20px 48px -12px rgba(10, 10, 12, 0.16);
-  --shadow-knob: 0 1px 3px rgba(10, 10, 12, 0.2);
+  --shadow-float: 0 1px 3px rgba(15, 15, 20, 0.04), 0 8px 24px -10px rgba(15, 15, 20, 0.09);
+  --shadow-pop: 0 2px 6px rgba(15, 15, 20, 0.05), 0 16px 40px -12px rgba(15, 15, 20, 0.14);
+  --shadow-knob: 0 1px 2px rgba(15, 15, 20, 0.18);
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* 暗色深曜石外壳 + 炭黑浮起画布 + 石墨卡片：无冷蓝偏色，层次干净立体。 */
-  --color-bg-side: #0e0e10;
+  /* 暗色中性曜石外壳 + 炭黑画布：拉开四级灰度景深，提高暗底边框与复选框辨识度。 */
+  --color-bg-side: #101012;
   --color-bg: #161618;
-  --color-bg-grouped: #0e0e10;
-  --color-surface-sub: #232327;
-  --color-surface: #1d1d20;
-  --color-surface-hover: #28282c;
-  --color-hover: rgba(255, 255, 255, 0.06);
-  --color-active: rgba(255, 255, 255, 0.1);
+  --color-bg-grouped: #121214;
+  --color-surface-sub: #222226;
+  --color-surface: #1c1c1f;
+  --color-surface-hover: #252529;
+  --color-hover: rgba(255, 255, 255, 0.055);
+  --color-active: rgba(255, 255, 255, 0.092);
 
-  --color-text: #f0f0f2;
-  --color-text-prose: #e2e2e5;
-  --color-text-2: #b4b4b8;
-  --color-text-3: #a0a0a6;
-  --color-text-4: #94949a;
+  --color-text: #f2f2f5;
+  --color-text-prose: #e0e0e5;
+  --color-text-2: #a8a8b2;
+  --color-text-3: #7d7d88;
+  --color-text-4: #5a5a64;
 
-  --color-line: rgba(255, 255, 255, 0.075);
-  --color-line-strong: rgba(255, 255, 255, 0.13);
+  --color-line: rgba(255, 255, 255, 0.08);
+  --color-line-strong: rgba(255, 255, 255, 0.18);
 
   --color-primary-bg: #ececee;
   --color-primary-hover: #ffffff;
@@ -247,18 +247,18 @@
   --vendor-claude: #e88b62;
   --vendor-mock: #a590ff;
 
-  /* 暗色 1px 顶部受光边缘 + 贴地深投影，避免暗底发灰平贴。 */
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 2px 10px -2px rgba(0, 0, 0, 0.42);
-  --shadow-stage: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 12px 32px -10px rgba(0, 0, 0, 0.62);
-  --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(0, 0, 0, 0.38);
+  /* 暗色克制景深：常规卡片仅保留微弱顶部受光边，浮层与输入舱使用贴地深影。 */
+  --shadow-1: 0 1px 1px rgba(0, 0, 0, 0.28);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-stage: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 24px -8px rgba(0, 0, 0, 0.52);
+  --shadow-control: 0 1px 1px rgba(0, 0, 0, 0.28);
+  --shadow-primary: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.32);
   --shadow-primary-pressed: inset 0 1px 2px rgba(0, 0, 0, 0.32);
-  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 32px -6px rgba(0, 0, 0, 0.6);
+  --shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 24px -6px rgba(0, 0, 0, 0.52);
   --shadow-pop:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 8px rgba(0, 0, 0, 0.42),
-    0 20px 48px -8px rgba(0, 0, 0, 0.72);
-  --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.45);
+    inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 2px 6px rgba(0, 0, 0, 0.36),
+    0 16px 40px -8px rgba(0, 0, 0, 0.64);
+  --shadow-knob: 0 1px 2px rgba(0, 0, 0, 0.4);
 }
 
 /* 厂商色通过 data-vendor 属性映射为 --vc，组件里只写 color: var(--vc)。 */
