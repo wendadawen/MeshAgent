@@ -246,6 +246,20 @@ export function sanitizeNavigationUrl(
   return "about:blank";
 }
 
+/** 仅允许 Electron 原生独立开发者工具窗口（webContents.getType() === "remote"）加载内置 devtools:// 资源。 */
+export function isAllowedDevToolsRequest(
+  rawUrl: string,
+  webContentsType: string | undefined,
+): boolean {
+  if (webContentsType !== "remote" || !rawUrl || hasForbiddenCtrlOrWs(rawUrl)) {
+    return false;
+  }
+  return (
+    rawUrl.startsWith("devtools://devtools/") ||
+    rawUrl.startsWith("devtools://theme/")
+  );
+}
+
 /**
  * 为内置浏览器分区安装幂等安全策略（权限全拒绝、阻止未授权自动下载、webRequest 拦截 SSRF 与非法协议）。
  * 主分区与隔离内存分区共用同一套防线。
@@ -273,8 +287,14 @@ export function installBrowserPartitionSecurity(
     }
   });
 
-  // 在发起网络请求前统一拦截非法协议、云元数据地址与本机敏感端口。
+  // 在发起网络请求前统一拦截非法协议、云元数据地址与本机敏感端口；放行原生开发者工具自身资源。
   ses.webRequest.onBeforeRequest((details, callback) => {
+    if (
+      isAllowedDevToolsRequest(details.url, details.webContents?.getType?.())
+    ) {
+      callback({});
+      return;
+    }
     const isFrame =
       details.resourceType === "mainFrame" ||
       details.resourceType === "subFrame";

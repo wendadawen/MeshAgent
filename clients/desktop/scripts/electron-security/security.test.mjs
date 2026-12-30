@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   BlockedPortRegistry,
   installBrowserPartitionSecurity,
+  isAllowedDevToolsRequest,
   isBlockedBrowserUrl,
   sanitizeNavigationUrl,
 } from "../../dist-electron/browserSecurity.js";
@@ -512,6 +513,54 @@ test("browserSecurity: 云元数据、IPv4 0/8、IPv6 loopback/ULA/site-local/ma
     );
     assert.deepEqual(blockedDecision, { cancel: true });
     assert.deepEqual(allowedDecision, {});
+
+    // 独立开发者工具窗口（getType() === "remote"）放行内置 devtools:// 资源，普通网页仍拦截
+    assert.equal(
+      isAllowedDevToolsRequest(
+        "devtools://devtools/bundled/devtools_app.html",
+        "remote",
+      ),
+      true,
+    );
+    assert.equal(
+      isAllowedDevToolsRequest("devtools://theme/colors.css", "remote"),
+      true,
+    );
+    assert.equal(
+      isAllowedDevToolsRequest(
+        "devtools://devtools/bundled/devtools_app.html",
+        "window",
+      ),
+      false,
+    );
+    assert.equal(
+      isAllowedDevToolsRequest("https://example.com/", "remote"),
+      false,
+    );
+    let devToolsAllowed = null;
+    let devToolsPageBlocked = null;
+    beforeRequestHandler(
+      {
+        url: "devtools://devtools/bundled/devtools_app.html",
+        resourceType: "mainFrame",
+        webContents: { getType: () => "remote" },
+      },
+      (r) => {
+        devToolsAllowed = r;
+      },
+    );
+    beforeRequestHandler(
+      {
+        url: "devtools://devtools/bundled/devtools_app.html",
+        resourceType: "mainFrame",
+        webContents: { getType: () => "window" },
+      },
+      (r) => {
+        devToolsPageBlocked = r;
+      },
+    );
+    assert.deepEqual(devToolsAllowed, {});
+    assert.deepEqual(devToolsPageBlocked, { cancel: true });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

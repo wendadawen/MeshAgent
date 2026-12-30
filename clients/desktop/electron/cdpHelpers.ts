@@ -4,17 +4,17 @@ import crypto from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { RawData, WebSocket } from "ws";
 
-export const MAX_CDP_PAYLOAD_BYTES = 16 * 1024 * 1024;
-export const MAX_UPSTREAM_PAYLOAD_BYTES = 32 * 1024 * 1024;
+export const MAX_CDP_PAYLOAD_BYTES = 64 * 1024 * 1024;
+export const MAX_UPSTREAM_PAYLOAD_BYTES = 64 * 1024 * 1024;
 export const MAX_WS_QUEUE_ITEMS = 256;
 export const MAX_WS_QUEUE_BYTES = 4 * 1024 * 1024;
 export const MAX_PENDING_UPSTREAM = 1024;
 export const PENDING_UPSTREAM_TTL_MS = 60_000;
 export const MAX_UPSTREAM_CHAIN_ITEMS = 512;
-export const MAX_UPSTREAM_CHAIN_BYTES = 16 * 1024 * 1024;
+export const MAX_UPSTREAM_CHAIN_BYTES = 64 * 1024 * 1024;
 export const UPSTREAM_CHAIN_HARD_BYTES =
   MAX_UPSTREAM_CHAIN_BYTES * 2 + MAX_UPSTREAM_PAYLOAD_BYTES;
-export const MAX_WS_BUFFERED_BYTES = 16 * 1024 * 1024;
+export const MAX_WS_BUFFERED_BYTES = 64 * 1024 * 1024;
 export const CLOSE_FALLBACK_TIMEOUT_MS = 500;
 
 export function isPlainObject(

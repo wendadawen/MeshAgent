@@ -521,7 +521,7 @@ export class BrowserTabManager {
     const wc = this.activeTab(sessionId)?.view.webContents;
     if (!wc || wc.isDestroyed()) return;
     if (wc.isDevToolsOpened()) wc.closeDevTools();
-    else wc.openDevTools({ mode: "detach" });
+    else wc.openDevTools({ mode: "detach", activate: true });
   }
 
   async closeTab(id: string): Promise<boolean> {
