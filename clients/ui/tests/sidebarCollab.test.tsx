@@ -44,13 +44,21 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     vi.unstubAllGlobals();
   });
 
-  it("默认仅展示顶层主会话，不渲染旧子会话管理树", () => {
+  it("默认按顶层主会话组织，仅轻量露出活跃子代理直达且不展示已结清或归档子项", () => {
+    const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
     const main = makeSession({ id: "p1", title: "发布主会话" });
     const child = makeSession({
       id: "c1",
       parent_id: "p1",
       title: "附着子任务",
       status: "running",
+    });
+    const idleChild = makeSession({
+      id: "c-idle",
+      parent_id: "p1",
+      title: "已完成已读子任务",
+      status: "idle",
+      unread: false,
     });
     const oldChild = makeSession({
       id: "c-old",
@@ -59,14 +67,21 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       archived: true,
     });
     const solo = makeSession({ id: "d1", parent_id: null, title: "另一个顶层会话" });
-    useMesh.setState({ sessions: [main, child, oldChild, solo] });
+    useMesh.setState({ sessions: [main, child, idleChild, oldChild, solo] });
 
     const view = render(<SessionList query="" narrow={false} />);
     expect(view.container.textContent).toContain("发布主会话");
     expect(view.container.textContent).toContain("另一个顶层会话");
-    expect(view.container.textContent).not.toContain("附着子任务");
+    expect(view.container.textContent).toContain("附着子任务");
+    expect(view.container.textContent).not.toContain("已完成已读子任务");
     expect(view.container.textContent).not.toContain("旧版归档子任务");
     expect(view.container.querySelector('button[title*="子会话"]')).toBeNull();
+
+    const childRow = view.container.querySelector('[data-child-row="true"][data-session-id="c1"]');
+    expect(childRow).not.toBeNull();
+    expect(childRow?.querySelector('button[title="归档"]')).toBeNull();
+    fireEvent.click(view.getByText("附着子任务"));
+    expect(selectSpy).toHaveBeenCalledWith("c1");
   });
 
   it("搜索能通过原主会话找到协作记录，且不提供子级独立归档或恢复菜单", async () => {
@@ -378,7 +393,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(useMesh.getState().activeId).toBe("child-new");
   });
 
-  it("查看子会话时侧栏保持父会话高亮，切换会话自动展开折叠分组并最小入屏", () => {
+  it("查看子会话时侧栏自动展开分组、露出并高亮当前子会话行且最小入屏", () => {
     const parent = makeSession({ id: "p-active", title: "父会话", cwd: "/tmp/proj-a" });
     const child = makeSession({
       id: "c-active",
@@ -403,14 +418,17 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     fireEvent.click(view.getByText("proj-a"));
     expect(view.container.querySelector('[data-session-id="p-active"]')).toBeNull();
 
-    // 通过外部动作切入子会话 c-active：应自动展开 proj-a、高亮父会话 p-active 并最小入屏。
+    // 通过外部动作切入子会话 c-active：应自动展开 proj-a、在父会话下露出并高亮子会话行且最小入屏。
     scrollIntoView.mockClear();
     act(() => {
       useMesh.setState({ activeId: "c-active" });
     });
     const parentRow = view.container.querySelector('[data-session-id="p-active"]');
+    const childRow = view.container.querySelector('[data-session-id="c-active"]');
     expect(parentRow).toBeTruthy();
-    expect(parentRow?.className).toMatch(/rowOn/);
+    expect(childRow).toBeTruthy();
+    expect(childRow?.className).toMatch(/childRowOn/);
+    expect(parentRow?.className).not.toMatch(/rowOn/);
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
   });
 

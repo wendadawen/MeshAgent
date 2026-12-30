@@ -155,7 +155,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       expect(activeIds).toEqual(["s-collab-4", "s-collab-3", "s-collab-2"]);
       fireEvent.click(within(collab).getByRole("button", { name: /历史协作（1）/ }));
       expect(collab.querySelectorAll("[data-collab-child]")).toHaveLength(4);
-      fireEvent.click(within(collab).getByRole("button", { name: /手机视口/ }));
+      fireEvent.click(within(collab).getByRole("button", { name: "展开 手机视口 轮次" }));
       fireEvent.click(within(collab).getByRole("button", { name: /第 2 轮/ }));
 
       await waitFor(() => expect(within(collab).getByText("检查模块 1")).toBeTruthy());
@@ -289,7 +289,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: /历史协作（1）/ }));
-    fireEvent.click(screen.getByRole("button", { name: /协议核对/ }));
+    fireEvent.click(screen.getByRole("button", { name: "展开 协议核对 轮次" }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
 
     act(() => useMesh.setState({ activeId: "s-agy" }));
@@ -298,7 +298,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         name: /协作/,
       }),
     );
-    fireEvent.click(screen.getByRole("button", { name: /B项/ }));
+    fireEvent.click(screen.getByRole("button", { name: "展开 B项 轮次" }));
     fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
     await waitFor(() => expect(screen.getByText("会话B真实内容")).toBeTruthy());
 

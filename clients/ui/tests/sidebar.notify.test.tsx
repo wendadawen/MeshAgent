@@ -331,7 +331,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     view2.unmount();
   });
 
-  it("SessionList 仅按主会话组织，不再渲染子会话树、展开按钮或批量清理已完成子会话菜单", () => {
+  it("SessionList 仅轻量露出活跃子代理直达，不渲染历史子任务、旧展开树或批量清理子会话菜单", () => {
     const parent = makeSession({ id: "p1", title: "Hy-Decision 开发" });
     const runningKid = makeSession({
       id: "k-run",
@@ -346,7 +346,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
 
     const view = render(<SessionList query="" narrow={false} />);
     expect(view.container.textContent).toContain("Hy-Decision 开发");
-    expect(view.container.textContent).not.toContain("正在盯守任务");
+    expect(view.container.textContent).toContain("正在盯守任务");
     expect(view.container.textContent).not.toContain("历史子任务1");
     expect(view.container.textContent).not.toContain("已完成子会话");
     expect(view.container.querySelector('button[title="收起子会话"]')).toBeNull();

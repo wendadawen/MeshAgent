@@ -106,6 +106,31 @@
   transition: background-color 0.14s var(--ease-spring);
 }
 
+.childRowCurrent {
+  background: var(--color-active);
+}
+
+.childRowCurrent .name {
+  font-weight: 500;
+  color: var(--color-text);
+}
+
+.parentWrap {
+  flex: none;
+  padding: 4px 4px 2px;
+}
+
+.parentWrapMinimal {
+  padding: 0 0 4px;
+}
+
+.parentTag {
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+  white-space: nowrap;
+}
+
 .childBtn {
   flex: 1;
   min-width: 0;
@@ -493,6 +518,10 @@
   .turnToggle:hover,
   .historyToggle:hover {
     background: var(--color-hover);
+  }
+
+  .childRowCurrent:hover {
+    background: var(--color-active);
   }
 
   .childStopBtn:not(:disabled):hover {

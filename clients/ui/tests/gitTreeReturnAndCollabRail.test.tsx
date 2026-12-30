@@ -178,4 +178,117 @@ describe("Git 压缩目录树、返回原位置与宽屏协作栏", () => {
       window.matchMedia = origMatch;
     }
   });
+
+  it("进入子代理后右侧家族协作栏常驻且高亮当前项，支持点击兄弟子代理与顶栏面包屑零折返切换", async () => {
+    const origMatch = window.matchMedia;
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: query.includes("1440px"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const parent = testSession({ id: "p-fam", title: "总控主会话", cwd: "/repo" });
+      const c1 = testSession({
+        id: "c-fam-1",
+        parent_id: "p-fam",
+        title: "子代理一",
+        cwd: "/repo",
+        status: "running",
+      });
+      const c2 = testSession({
+        id: "c-fam-2",
+        parent_id: "p-fam",
+        title: "子代理二",
+        cwd: "/repo",
+        status: "idle",
+      });
+      const emptyTl = {
+        entries: [],
+        open: null,
+        firstSeq: null,
+        lastSeq: 0,
+        loaded: true,
+        hasMore: false,
+        loadingMore: false,
+        loadEarlierFailed: false,
+        lastUser: null,
+        userPending: false,
+        context: null,
+        contextHistory: [],
+        contextPeak: 0,
+        contextCompactions: 0,
+        turnCount: 0,
+        totalUsage: {
+          input_tokens: 0,
+          output_tokens: 0,
+          total_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+        },
+        hasUsage: false,
+        statsSeq: 0,
+        statsAuthoritative: false,
+      };
+      useMesh.setState({
+        sessions: [parent, c1, c2],
+        activeId: c1.id,
+        timelines: { [parent.id]: emptyTl, [c1.id]: emptyTl, [c2.id]: emptyTl },
+        collabs: {
+          [parent.id]: [
+            {
+              child_id: c1.id,
+              title: c1.title,
+              provider: "agy",
+              model: "gemini",
+              status: "running",
+              archived: false,
+              active_bg_tasks: 0,
+              turns: [],
+            },
+            {
+              child_id: c2.id,
+              title: c2.title,
+              provider: "agy",
+              model: "gemini",
+              status: "idle",
+              archived: false,
+              active_bg_tasks: 1,
+              turns: [],
+            },
+          ],
+        },
+      });
+
+      const { container } = render(
+        <ChatView narrow={false} collapsed={false} onExpand={() => {}} />,
+      );
+      const curRail = () => container.querySelector("[data-collab-rail]") as HTMLElement;
+      expect(curRail()).not.toBeNull();
+      expect(curRail().querySelector('[data-collab-parent="p-fam"]')).not.toBeNull();
+      expect(
+        curRail().querySelector('[data-collab-child="c-fam-1"]')?.getAttribute("data-current"),
+      ).toBe("true");
+
+      // 在右侧栏直接点击兄弟子代理二，零折返直切
+      fireEvent.click(curRail().querySelector('[data-collab-child="c-fam-2"] button')!);
+      await waitFor(() => expect(useMesh.getState().activeId).toBe("c-fam-2"));
+      expect(
+        curRail().querySelector('[data-collab-child="c-fam-2"]')?.getAttribute("data-current"),
+      ).toBe("true");
+
+      // 点击顶栏左上父会话面包屑一秒回主会话
+      fireEvent.click(screen.getByRole("button", { name: "返回主会话" }));
+      await waitFor(() => expect(useMesh.getState().activeId).toBe("p-fam"));
+      expect(
+        curRail().querySelector('[data-collab-parent="p-fam"]')?.getAttribute("data-current"),
+      ).toBe("true");
+    } finally {
+      window.matchMedia = origMatch;
+    }
+  });
 });

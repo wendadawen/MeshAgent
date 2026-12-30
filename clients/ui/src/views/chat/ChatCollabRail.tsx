@@ -9,6 +9,7 @@ import {
   summarizeCollab,
 } from "../../state/collabModel";
 import { usePrefs } from "../../state/prefs";
+import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { useWideCollabRail } from "../hooks";
@@ -19,19 +20,23 @@ const TasksTab = lazy(() => import("../workspace/TasksTab").then((m) => ({ defau
 
 type RailTab = "collab" | "tasks";
 
-/** 宽屏（≥1440px）对话右侧协作栏可见性与折叠开关：工作区关闭且会话存在协作子会话时自动承接。 */
+/** 宽屏（≥1440px）对话右侧家族协作栏可见性与开关：主会话与任一子代理均常驻承接，零折返切换。 */
 export function useChatCollabRail(session: Session, narrow: boolean) {
   const wideCollabRail = useWideCollabRail();
   const panelOpen = useMesh((s) => s.panels[session.id]?.open ?? false);
-  const collabChildren = useMesh((s) =>
-    session.parent_id ? EMPTY_COLLAB : (s.collabs[session.id] ?? EMPTY_COLLAB),
-  );
+  const rootId = session.parent_id ?? session.id;
+  const collabChildren = useMesh((s) => s.collabs[rootId] ?? EMPTY_COLLAB);
+  const hasDirectChild = useMesh((s) => s.sessions.some((x) => x.parent_id === rootId));
   const collabRailCollapsed = usePrefs((s) => s.collabRailCollapsed);
   const [manualRailOpen, setManualRailOpen] = useState(false);
-  const hasCollab = !session.parent_id && collabChildren.length > 0;
-  const hasActiveCollab = hasCollab && !isCollabAllSettledAndHandled(collabChildren);
+  const isChildView = Boolean(session.parent_id);
+  const hasCollab = collabChildren.length > 0 || hasDirectChild;
+  const hasActiveCollab =
+    collabChildren.length > 0 ? !isCollabAllSettledAndHandled(collabChildren) : hasDirectChild;
   const canShow = !narrow && wideCollabRail && !panelOpen && hasCollab;
-  const visible = canShow && (hasActiveCollab ? !collabRailCollapsed : manualRailOpen);
+  // 身处子代理对话中或存在未结清协作时默认展开右侧家族栏，方便在主会话与兄弟子代理之间一键互切。
+  const visible =
+    canShow && (isChildView || hasActiveCollab ? !collabRailCollapsed : manualRailOpen);
   const activeCount = useMemo(() => {
     if (!hasActiveCollab) return 0;
     const st = summarizeCollab(collabChildren);
@@ -57,8 +62,13 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
 }) {
   const { session, active, onCollapse } = props;
   const [tab, setTab] = useState<RailTab>("collab");
-  const children = useMesh((s) =>
-    session.parent_id ? EMPTY_COLLAB : (s.collabs[session.id] ?? EMPTY_COLLAB),
+  const rootId = session.parent_id ?? session.id;
+  const rootSession = useMesh((s) =>
+    session.parent_id ? (sessionById(s.sessions, session.parent_id) ?? session) : session,
+  );
+  const children = useMesh((s) => s.collabs[rootId] ?? EMPTY_COLLAB);
+  const fallbackChildCount = useMesh((s) =>
+    children.length > 0 ? children.length : s.sessions.filter((x) => x.parent_id === rootId).length,
   );
   const stats = useMemo(() => summarizeCollab(children), [children]);
   const liveCount = stats.running + stats.waiting + stats.watching + stats.preparing;
@@ -77,8 +87,8 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
             <span>协作</span>
             {liveCount > 0 ? (
               <span className={styles.count}>{liveCount}</span>
-            ) : children.length > 0 ? (
-              <span className={styles.count}>{children.length}</span>
+            ) : fallbackChildCount > 0 ? (
+              <span className={styles.count}>{fallbackChildCount}</span>
             ) : null}
           </button>
           <button
@@ -104,7 +114,13 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
       </div>
       <div className={styles.body}>
         {tab === "collab" ? (
-          <CollaborationTab session={session} active={active} hideHead minimal />
+          <CollaborationTab
+            session={rootSession}
+            activeSessionId={session.id}
+            active={active}
+            hideHead
+            minimal
+          />
         ) : (
           <Suspense fallback={null}>
             <TasksTab session={session} active={active} />

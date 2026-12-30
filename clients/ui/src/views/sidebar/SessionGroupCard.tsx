@@ -6,6 +6,7 @@ import { Button, IconButton, StatusDot, type DotTone } from "../../components/co
 import { openNewChat } from "../../state/actions";
 import { attentionOf } from "../../state/triage";
 import type { Session } from "../../state/types";
+import { childRowHeight } from "./ChildSessionRow";
 import { sessionRowHeight } from "./SessionRow";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./SessionList.module.css";
@@ -27,6 +28,7 @@ export function buildGroupShownAndOffsets(
   activeId: string | null,
   waitingCollabParents: ReadonlySet<string>,
   busyCollabParents: ReadonlySet<string>,
+  childCountsByParent?: ReadonlyMap<string, number>,
 ): { shown: Session[]; rowOffsets: number[] } {
   const mustKeep = (s: Session) =>
     s.status === "waiting_approval" ||
@@ -34,6 +36,7 @@ export function buildGroupShownAndOffsets(
     waitingCollabParents.has(s.id) ||
     s.status === "running" ||
     busyCollabParents.has(s.id) ||
+    Boolean(childCountsByParent?.get(s.id)) ||
     s.unread ||
     s.id === activeId;
   const shown = expanded
@@ -42,10 +45,12 @@ export function buildGroupShownAndOffsets(
   const rowOffsets = new Array<number>(shown.length + 1);
   let total = 0;
   rowOffsets[0] = 0;
+  const kidH = childRowHeight(narrow);
   for (let i = 0; i < shown.length; i += 1) {
     const s = shown[i]!;
     const twoLine = !s.archived && (Boolean(s.pending_summary) || waitingCollabParents.has(s.id));
-    total += sessionRowHeight(narrow, twoLine);
+    const kids = childCountsByParent?.get(s.id) ?? 0;
+    total += sessionRowHeight(narrow, twoLine) + kids * kidH;
     rowOffsets[i + 1] = total;
   }
   return { shown, rowOffsets };
@@ -91,6 +96,7 @@ export function SessionGroupCard(props: {
   activeId: string | null;
   waitingCollabParents: ReadonlySet<string>;
   busyCollabParents: ReadonlySet<string>;
+  childCountsByParent?: ReadonlyMap<string, number>;
   scrollRef?: RefObject<HTMLDivElement | null>;
   onToggleClosed: (key: string, nextClosed: boolean) => void;
   onToggleExpanded: (key: string, nextExpanded: boolean) => void;
@@ -113,8 +119,17 @@ export function SessionGroupCard(props: {
         props.activeId,
         waitingCollabParents,
         busyCollabParents,
+        props.childCountsByParent,
       ),
-    [g, isExpanded, props.narrow, props.activeId, waitingCollabParents, busyCollabParents],
+    [
+      g,
+      isExpanded,
+      props.narrow,
+      props.activeId,
+      waitingCollabParents,
+      busyCollabParents,
+      props.childCountsByParent,
+    ],
   );
   const hasToggle = isExpanded ? g.sessions.length > PREVIEW : shown.length < g.sessions.length;
   const groupAttention = isClosed

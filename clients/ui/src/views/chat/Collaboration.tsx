@@ -15,7 +15,7 @@ import { refreshCollabIfDirty } from "../../state/collabRefresh";
 import { useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { ChildRow, resolveChildState } from "./CollabRows";
+import { ChildRow, ParentFamilyRow, resolveChildState } from "./CollabRows";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
@@ -97,6 +97,7 @@ function useCollabListState(
     openTurnsByChild?: Record<string, Record<string, boolean>>;
   } | null,
   minimal = false,
+  activeSessionId?: string,
 ) {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
@@ -129,6 +130,9 @@ function useCollabListState(
   }, [children, metadataOnly]);
   const sessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
   const hasActiveBatch = active.length > 0;
+  const activeInHistory = Boolean(
+    activeSessionId && history.some((c) => c.child_id === activeSessionId),
+  );
 
   const handleToggleChild = useCallback((childId: string) => {
     setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
@@ -157,6 +161,7 @@ function useCollabListState(
           child={child}
           metadataOnly={metadataOnly}
           minimal={minimal}
+          current={activeSessionId === child.child_id}
           open={Boolean(openChild[child.child_id])}
           openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
@@ -176,7 +181,7 @@ function useCollabListState(
     active,
     history,
     hasActiveBatch,
-    showHistory,
+    showHistory: showHistory || activeInHistory,
     setShowHistory,
     openChild,
     openTurnsByChild,
@@ -396,9 +401,10 @@ function CollabListBody(props: {
   );
 }
 
-/** 工作区「协作」标签页：完整纵向浏览当前主会话全部活跃与历史子会话，支持按轮回放、停止与跳转完整对话。 */
+/** 工作区「协作」标签页与右侧家族栏：统一展示主会话与全部活跃/历史子会话，点击即直达完整对话。 */
 export const CollaborationTab = memo(function CollaborationTab(props: {
   session: Session;
+  activeSessionId?: string;
   active?: boolean;
   hideHead?: boolean;
   minimal?: boolean;
@@ -413,6 +419,7 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
       key={memoryKey}
       memoryKey={memoryKey}
       session={session}
+      activeSessionId={props.activeSessionId ?? session.id}
       pageActive={pageActive}
       hideHead={props.hideHead}
       minimal={props.minimal}
@@ -423,12 +430,14 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
 function CollaborationTabInner(props: {
   memoryKey: string;
   session: Session;
+  activeSessionId: string;
   pageActive: boolean;
   hideHead?: boolean;
   minimal?: boolean;
 }) {
-  const { memoryKey, session, pageActive } = props;
+  const { memoryKey, session, activeSessionId, pageActive } = props;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
+  const connected = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
   const metadataOnly = !(storedCollab && storedCollab.length > 0);
   const savedInitRef = useRef<CollabViewMemory | null | undefined>(undefined);
@@ -437,6 +446,15 @@ function CollaborationTabInner(props: {
   }
   const paneBodyRef = useRef<HTMLDivElement>(null);
   const paneScrollTopRef = useRef(savedInitRef.current?.scrollTop ?? 0);
+
+  // 冷启动直入子会话时若父会话尚未拉取协作快照，主动补拉一次以拿到实时轮次与后台任务计数。
+  useEffect(() => {
+    if (!pageActive || !connected || session.parent_id || storedCollab !== undefined) return;
+    useMesh.setState((s) =>
+      s.collabDirty[session.id] ? s : { collabDirty: { ...s.collabDirty, [session.id]: true } },
+    );
+    void refreshCollabIfDirty(session.id);
+  }, [pageActive, connected, session.id, session.parent_id, storedCollab]);
 
   // 若协作快照尚未落盘但会话列表已有直属子会话，先以基础元数据兜底展示（按真实状态展示，不误标准备中）。
   const children = useMemo<readonly CollabChild[]>(() => {
@@ -462,6 +480,7 @@ function CollaborationTabInner(props: {
     metadataOnly,
     savedInitRef.current,
     Boolean(props.minimal),
+    activeSessionId,
   );
   const snapshotRef = useRef<CollabViewMemory>({
     open: true,
@@ -527,6 +546,12 @@ function CollaborationTabInner(props: {
           paneScrollTopRef.current = e.currentTarget.scrollTop;
         }}
       >
+        <ParentFamilyRow
+          session={session}
+          current={activeSessionId === session.id}
+          minimal={props.minimal}
+          onSelect={selectSession}
+        />
         <CollabListBody
           ctrl={ctrl}
           primaryList={primaryList}

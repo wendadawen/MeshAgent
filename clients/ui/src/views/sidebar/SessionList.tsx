@@ -19,9 +19,11 @@ import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { useConfirmAction } from "../hooks";
 import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
+import { ChildSessionRow, selectVisibleSidebarChildren } from "./ChildSessionRow";
 import { PinnedList } from "./PinnedList";
 import { buildGroupShownAndOffsets, SessionGroupCard, type SessionGroup } from "./SessionGroupCard";
 import { SessionRow, sessionRowHeight } from "./SessionRow";
+import rowStyles from "./SessionRow.module.css";
 import { collectShiftGuardEntries, createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import {
@@ -64,6 +66,7 @@ export function SessionList(props: {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
+  const collabs = useMesh((s) => s.collabs);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const effectiveActiveId = useMemo(() => {
     if (!activeId) return null;
@@ -121,6 +124,18 @@ export function SessionList(props: {
     waitingParents: waitingCollabParents,
     busyParents: busyCollabParents,
   } = sessionGroups(sessions);
+
+  const visibleChildrenByParent = useMemo(
+    () => selectVisibleSidebarChildren(sessions, collabs, activeId),
+    [sessions, collabs, activeId],
+  );
+  const childCountsByParent = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const [pid, list] of visibleChildrenByParent) {
+      if (list.length > 0) map.set(pid, list.length);
+    }
+    return map;
+  }, [visibleChildrenByParent]);
 
   const { busyChildCounts, waitingCollabNotes } = useMemo(() => {
     const counts = new Map<string, number>();
@@ -304,13 +319,23 @@ export function SessionList(props: {
 
   const archiveBusy = checkingArchive || pendingArchive !== null;
 
-  const row = (s: Session, note?: string, twoLine?: boolean, project?: string) => {
+  const row = (
+    s: Session,
+    note?: string,
+    twoLine?: boolean,
+    project?: string,
+    showChildren = false,
+  ) => {
     const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
-    return (
+    const kids = showChildren && !s.archived ? visibleChildrenByParent.get(s.id) : undefined;
+    const childIsActive = Boolean(
+      !props.narrow && activeId && kids?.some((k) => k.session.id === activeId),
+    );
+    const parentNode = (
       <SessionRow
         key={s.id}
         session={s}
-        active={!props.narrow && s.id === effectiveActiveId}
+        active={!props.narrow && !childIsActive && s.id === effectiveActiveId}
         unread={s.unread}
         pinned={s.pinned_at !== null}
         runStartedAt={runStartedAt[s.id] ?? null}
@@ -326,6 +351,23 @@ export function SessionList(props: {
         onPrefetch={handlePrefetch}
         onRowClickGuard={handleRowClickGuard}
       />
+    );
+    if (!kids || kids.length === 0) return parentNode;
+    return (
+      <div key={s.id} className={rowStyles.rowBundle}>
+        {parentNode}
+        {kids.map((item) => (
+          <ChildSessionRow
+            key={item.session.id}
+            session={item.session}
+            bgTaskCount={item.bgTaskCount}
+            active={!props.narrow && item.session.id === activeId}
+            runStartedAt={runStartedAt[item.session.id] ?? null}
+            onSelect={handleSelect}
+            onPrefetch={handlePrefetch}
+          />
+        ))}
+      </div>
     );
   };
 
@@ -369,30 +411,28 @@ export function SessionList(props: {
         return;
       }
     }
-    if (lastScrolledActiveRef.current === effectiveActiveId) return;
-    const esc =
+    const focusId = activeId ?? effectiveActiveId;
+    if (lastScrolledActiveRef.current === focusId) return;
+    const esc = (id: string) =>
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(effectiveActiveId)
-        : effectiveActiveId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    const selector = `[data-session-id="${esc}"]`;
+        ? CSS.escape(id)
+        : id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const root = scrollRef.current;
-    const target = root
-      ? root.querySelector<HTMLElement>(selector)
-      : document.querySelector<HTMLElement>(selector);
+    const findNode = (id: string) => {
+      const sel = `[data-session-id="${esc(id)}"]`;
+      return root ? root.querySelector<HTMLElement>(sel) : document.querySelector<HTMLElement>(sel);
+    };
+    const target = findNode(focusId) ?? findNode(effectiveActiveId);
     if (target) {
-      lastScrolledActiveRef.current = effectiveActiveId;
+      lastScrolledActiveRef.current = focusId;
       target.scrollIntoView?.({ block: "nearest" });
       return;
     }
     if (!root) return;
     const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
     if (!ownerGroup || closed[ownerGroup.key]) return;
-    const escKey =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(ownerGroup.key)
-        : ownerGroup.key.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const rowsEl = root.querySelector<HTMLElement>(
-      `[data-group-key="${escKey}"] [data-group-rows]`,
+      `[data-group-key="${esc(ownerGroup.key)}"] [data-group-rows]`,
     );
     if (!rowsEl) return;
     const { shown, rowOffsets } = buildGroupShownAndOffsets(
@@ -402,6 +442,7 @@ export function SessionList(props: {
       effectiveActiveId,
       waitingCollabParents,
       busyCollabParents,
+      childCountsByParent,
     );
     const idx = shown.findIndex((s) => s.id === effectiveActiveId);
     if (idx < 0) return;
@@ -414,8 +455,9 @@ export function SessionList(props: {
     const rowTop = rowOffsets[idx] ?? 0;
     const rowBottom = rowOffsets[idx + 1] ?? rowTop;
     root.scrollTop = Math.max(0, baseTop + (rowTop + rowBottom) / 2 - root.clientHeight / 2);
-    lastScrolledActiveRef.current = effectiveActiveId;
+    lastScrolledActiveRef.current = focusId;
   }, [
+    activeId,
     effectiveActiveId,
     q,
     closed,
@@ -425,6 +467,7 @@ export function SessionList(props: {
     props.narrow,
     waitingCollabParents,
     busyCollabParents,
+    childCountsByParent,
     scrollRef,
     markUserLayoutChange,
   ]);
@@ -498,7 +541,7 @@ export function SessionList(props: {
           <PinnedList
             items={pins}
             enabled={connected && !archiveBusy}
-            renderItem={(s) => row(s, undefined, true, projectNameOf(s))}
+            renderItem={(s) => row(s, undefined, true, projectNameOf(s), true)}
             onReorder={handleReorderPinned}
           />
         </div>
@@ -517,11 +560,12 @@ export function SessionList(props: {
           activeId={effectiveActiveId}
           waitingCollabParents={waitingCollabParents}
           busyCollabParents={busyCollabParents}
+          childCountsByParent={childCountsByParent}
           scrollRef={scrollRef}
           onToggleClosed={handleToggleClosed}
           onToggleExpanded={handleToggleExpanded}
           onTriggerArchive={handleTriggerGroupArchive}
-          renderRow={(s) => row(s)}
+          renderRow={(s) => row(s, undefined, undefined, undefined, true)}
         />
       ))}
       {modal}

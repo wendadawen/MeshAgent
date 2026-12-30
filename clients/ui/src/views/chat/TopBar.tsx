@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { Popover } from "../../components/overlays";
 import { markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
@@ -214,6 +214,17 @@ export const TopBar = memo(
     const hasParent = Boolean(parent);
     const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
     const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
+    const parentTone: DotTone = !parent
+      ? "idle"
+      : parent.status === "waiting_approval"
+        ? "waiting"
+        : parent.status === "running"
+          ? "running"
+          : parent.status === "error" && !parent.archived
+            ? "error"
+            : parent.unread && !parent.archived
+              ? "unread"
+              : "idle";
     const commitHubId = hubId;
     const rawSessionTitle = titleOf(session);
     const safeSessionTitle = safeBidiText(rawSessionTitle);
@@ -254,6 +265,25 @@ export const TopBar = memo(
         ) : null}
 
         <div className={styles.titleWrap}>
+          {!props.narrow && hasParent ? (
+            <>
+              <button
+                type="button"
+                className={styles.parentCrumb}
+                title={parentBackTitle}
+                aria-label="返回主会话"
+                onClick={navigateBack}
+              >
+                {parentTone !== "idle" ? <StatusDot tone={parentTone} /> : null}
+                <span className={styles.parentCrumbName}>
+                  <bdi>{parentTitle}</bdi>
+                </span>
+              </button>
+              <span className={styles.crumbSep} aria-hidden="true">
+                /
+              </span>
+            </>
+          ) : null}
           <EditableText
             key={`${commitHubId ?? "none"}:${session.id}`}
             value={rawSessionTitle}
@@ -265,7 +295,9 @@ export const TopBar = memo(
               if (sessionById(s.sessions, session.id)?.archived) return;
               void rename(session.id, next);
             }}
-            className={styles.title}
+            className={
+              !props.narrow && hasParent ? `${styles.title} ${styles.titleChild}` : styles.title
+            }
             inputClassName={styles.titleInput}
             cancelTick={cancelTitleTick}
             onEditingChange={setEditingTitle}
@@ -283,19 +315,6 @@ export const TopBar = memo(
         </div>
 
         <div className={styles.right}>
-          {!props.narrow && hasParent ? (
-            <button
-              type="button"
-              className={styles.ctx}
-              title={parentBackTitle}
-              aria-label="返回主会话"
-              onClick={navigateBack}
-            >
-              <Icon name="back" size={12} />
-              <span className={styles.backLabel}>返回主会话</span>
-            </button>
-          ) : null}
-
           <div className={styles.anchor} ref={infoRef}>
             <ContextButton
               session={session}

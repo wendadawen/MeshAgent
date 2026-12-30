@@ -314,11 +314,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
     const collab = screen.getByRole("region", { name: "协作会话" });
     fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
     const childRow = collab.querySelector('[data-collab-child="s-collab-4"]') as HTMLElement;
-    fireEvent.click(
-      within(childRow).getByRole("button", {
-        name: (name) => name.includes("归档压测") && !name.startsWith("停止"),
-      }),
-    );
+    fireEvent.click(within(childRow).getByRole("button", { name: "展开 归档压测 轮次" }));
     fireEvent.click(within(childRow).getByRole("button", { name: /第 2 轮/ }));
     await waitFor(() => expect(turnCalls).toEqual(["ct-4-2"]));
 
@@ -391,10 +387,10 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
     fireEvent.click(screen.getByRole("button", { name: "4 项" }));
     const list = await screen.findByRole("list", { name: "协作项列表" });
     const row = list.querySelector('[data-collab-child="s-collab-1"]') as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: /协议核对/ }));
+    fireEvent.click(within(row).getByRole("button", { name: "展开 协议核对 轮次" }));
     expect(within(row).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
 
-    fireEvent.click(within(row).getByRole("button", { name: "打开协作完整对话" }));
+    fireEvent.click(within(row).getByRole("button", { name: /^协议核对/ }));
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
     fireEvent.click(await screen.findByRole("button", { name: "返回主会话" }));
     await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
@@ -431,7 +427,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       const memRow = view.container.querySelector(
         '[data-collab-child="s-collab-1"]',
       ) as HTMLElement;
-      fireEvent.click(within(memRow).getByRole("button", { name: /协议核对/ }));
+      fireEvent.click(within(memRow).getByRole("button", { name: "展开 协议核对 轮次" }));
       fireEvent.click(within(memRow).getByRole("button", { name: /第 1 轮/ }));
       const countBeforeAsync = releaseEvents.length;
       expect(releaseEvents.at(-1)?.detail.container).toBeTruthy();
@@ -446,7 +442,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       scrollBody.scrollTop = 128;
       fireEvent.scroll(scrollBody);
 
-      fireEvent.click(within(memRow).getByRole("button", { name: "打开协作完整对话" }));
+      fireEvent.click(within(memRow).getByRole("button", { name: /^协议核对/ }));
       await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
       fireEvent.click(await screen.findByRole("button", { name: "返回主会话" }));
       await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));

@@ -15,6 +15,7 @@ import {
 import { isOnThisMachine } from "../../state/localHub";
 import { usePrefs } from "../../state/prefs";
 import { useActiveSession } from "../../state/selectors";
+import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTab, Session } from "../../state/types";
 import {
@@ -77,12 +78,15 @@ const Panel = memo(
     const panelMaximized = usePrefs((s) => s.panelMaximized);
     const sideCollapsed = usePrefs((s) => s.sideCollapsed);
     const setPrefs = usePrefs((s) => s.set);
+    const rootId = session.parent_id ?? session.id;
+    const rootSession = useMesh((s) =>
+      session.parent_id ? (sessionById(s.sessions, session.parent_id) ?? session) : session,
+    );
     const childCount = useMesh((s) => {
-      if (session.parent_id) return 0;
-      const fromCollab = s.collabs[session.id]?.length ?? 0;
+      const fromCollab = s.collabs[rootId]?.length ?? 0;
       let fromSessions = 0;
       for (const x of s.sessions) {
-        if (x.parent_id === session.id) fromSessions += 1;
+        if (x.parent_id === rootId) fromSessions += 1;
       }
       return Math.max(fromCollab, fromSessions);
     });
@@ -122,12 +126,11 @@ const Panel = memo(
       ["files", "文件"],
       ...(session.cwd ? [["git", "Git"] as [PanelTab, string]] : []),
       ["tasks", "任务"],
-      ...(!session.parent_id && childCount > 0 ? [["collab", "协作"] as [PanelTab, string]] : []),
+      ...(childCount > 0 ? [["collab", "协作"] as [PanelTab, string]] : []),
       ...(!canNativeBrowser || webTabs.length === 0 ? [["web", "网页"] as [PanelTab, string]] : []),
     ];
     const tab: PanelTab =
-      (panel.tab === "git" && !session.cwd) ||
-      (panel.tab === "collab" && (session.parent_id || childCount === 0))
+      (panel.tab === "git" && !session.cwd) || (panel.tab === "collab" && childCount === 0)
         ? "files"
         : panel.tab;
     visitedRef.current.add(tab);
@@ -268,11 +271,12 @@ const Panel = memo(
               />
             </div>
           ) : null}
-          {!session.parent_id && childCount > 0 && visited.has("collab") ? (
+          {childCount > 0 && visited.has("collab") ? (
             <div hidden={tab !== "collab"} className={styles.tabPane}>
               <CollaborationTab
-                key={session.id}
-                session={session}
+                key={rootId}
+                session={rootSession}
+                activeSessionId={session.id}
                 active={panelActive && tab === "collab"}
               />
             </div>

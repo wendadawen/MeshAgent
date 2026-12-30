@@ -13,7 +13,7 @@ import {
 } from "../../state/collabModel";
 import { loadCollabTurnEvents } from "../../state/collaboration";
 import { refreshCollabIfDirty } from "../../state/collabRefresh";
-import { compactDuration, modelLabel } from "../../lib/format";
+import { compactDuration, modelLabel, titleOf } from "../../lib/format";
 import { sessionById } from "../../state/sessionIndex";
 import { useModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -99,12 +99,60 @@ const ChildElapsed = memo(function ChildElapsed(props: {
   return label ? <span className={styles.elapsed}>{label}</span> : null;
 });
 
+export const ParentFamilyRow = memo(function ParentFamilyRow(props: {
+  session: Session;
+  current: boolean;
+  minimal?: boolean;
+  onSelect: (sessionId: string) => void;
+}) {
+  const { session, current, minimal, onSelect } = props;
+  const dotCls =
+    session.status === "running"
+      ? `${styles.railDot} ${styles.railDotActive}`
+      : session.status === "waiting_approval"
+        ? `${styles.railDot} ${styles.railDotWarn}`
+        : session.status === "error"
+          ? `${styles.railDot} ${styles.railDotErr}`
+          : styles.railDot;
+  const rowCls = current ? `${styles.childRowHead} ${styles.childRowCurrent}` : styles.childRowHead;
+  const name = titleOf(session);
+  return (
+    <div
+      className={minimal ? `${styles.parentWrap} ${styles.parentWrapMinimal}` : styles.parentWrap}
+      data-collab-parent={session.id}
+      data-current={current ? "true" : undefined}
+    >
+      <div className={rowCls}>
+        <button
+          type="button"
+          className={minimal ? `${styles.childBtn} ${styles.childBtnMinimal}` : styles.childBtn}
+          aria-current={current ? "page" : undefined}
+          title={`切换到主会话：${name}`}
+          onClick={() => onSelect(session.id)}
+        >
+          <span className={styles.childTop}>
+            <span className={dotCls} aria-hidden="true" />
+            <span className={minimal ? `${styles.name} ${styles.nameMinimal}` : styles.name}>
+              {name}
+            </span>
+            {session.unread && !current ? (
+              <span className={styles.unreadDot} aria-label="未读" title="未读" />
+            ) : null}
+            <span className={styles.parentTag}>主会话</span>
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
 export const ChildRow = memo(function ChildRow(props: {
   hubId: string | null;
   parent: Session;
   child: CollabChild;
   metadataOnly?: boolean;
   minimal?: boolean;
+  current?: boolean;
   open: boolean;
   openTurns: Readonly<Record<string, boolean>>;
   connected: boolean;
@@ -157,6 +205,8 @@ export const ChildRow = memo(function ChildRow(props: {
   }, [props.open, props.connected, props.pageActive, isLive, parent.id, child.turns]);
 
   const minimal = Boolean(props.minimal);
+  const current = Boolean(props.current);
+  const canEnterChat = props.canOpen && !child.archived && !parent.archived;
   const showMinimalBadge =
     minimal && (state === "waiting" || state === "error" || state === "watching");
   const dotCls =
@@ -169,6 +219,10 @@ export const ChildRow = memo(function ChildRow(props: {
           : state === "watching"
             ? `${styles.railDot} ${styles.railDotWatch}`
             : styles.railDot;
+  const rowHeadCls = current
+    ? `${styles.childRowHead} ${styles.childRowCurrent}`
+    : styles.childRowHead;
+  const hasRoundsToggle = canEnterChat && (child.turns.length > 0 || props.open);
 
   return (
     <li
@@ -176,30 +230,28 @@ export const ChildRow = memo(function ChildRow(props: {
       className={minimal ? `${styles.item} ${styles.itemMinimal}` : styles.item}
       data-collab-child={child.child_id}
       data-child-state={state}
+      data-current={current ? "true" : undefined}
     >
-      <div className={styles.childRowHead}>
+      <div className={rowHeadCls}>
         <button
           type="button"
           className={minimal ? `${styles.childBtn} ${styles.childBtnMinimal}` : styles.childBtn}
-          aria-expanded={props.open}
+          aria-current={current ? "page" : undefined}
+          aria-expanded={!canEnterChat ? props.open : undefined}
           title={minimal ? `${titleText} · ${modelText} · ${badgeText}` : undefined}
           onClick={(e) => {
+            if (canEnterChat) {
+              props.onOpenChild(child.child_id);
+              return;
+            }
             if (props.open) anchorChatCollapse(e.currentTarget, itemRef.current);
             else releaseChatStick(e.currentTarget, itemRef.current);
             props.onToggleChild(child.child_id);
           }}
         >
           <span className={styles.childTop}>
-            {minimal ? (
-              <span className={dotCls} aria-hidden="true" />
-            ) : (
-              <>
-                <span className={styles.chev}>
-                  <Icon name={props.open ? "chevD" : "chevR"} size={12} />
-                </span>
-                <VendorMark kind={child.provider} size="mark" />
-              </>
-            )}
+            <span className={dotCls} aria-hidden="true" />
+            {!minimal ? <VendorMark kind={child.provider} size="mark" /> : null}
             <span className={minimal ? `${styles.name} ${styles.nameMinimal}` : styles.name}>
               {titleText}
             </span>
@@ -231,21 +283,28 @@ export const ChildRow = memo(function ChildRow(props: {
             </span>
           ) : null}
         </button>
-        {props.canOpen || canStop ? (
+        {hasRoundsToggle || canStop ? (
           <div
             className={
-              minimal ? `${styles.childActions} ${styles.childActionsHover}` : styles.childActions
+              minimal && !props.open
+                ? `${styles.childActions} ${styles.childActionsHover}`
+                : styles.childActions
             }
           >
-            {props.canOpen ? (
+            {hasRoundsToggle ? (
               <IconButton
                 size="sm"
                 className={styles.childActionBtn}
-                aria-label="打开协作完整对话"
-                title="打开协作完整对话"
-                onClick={() => props.onOpenChild(child.child_id)}
+                aria-label={props.open ? `收起 ${titleText} 轮次` : `展开 ${titleText} 轮次`}
+                aria-expanded={props.open}
+                title={props.open ? "收起分轮记录" : "展开分轮记录"}
+                onClick={(e) => {
+                  if (props.open) anchorChatCollapse(e.currentTarget, itemRef.current);
+                  else releaseChatStick(e.currentTarget, itemRef.current);
+                  props.onToggleChild(child.child_id);
+                }}
               >
-                <Icon name="external" size={12} />
+                <Icon name={props.open ? "chevD" : "chevR"} size={12} />
               </IconButton>
             ) : null}
             {canStop ? (
