@@ -384,3 +384,14 @@ async fn handshake_rejects_mismatched_protocol_version() {
     ));
     io.shutdown(&err, Pending::new(), "hub-bad").await;
 }
+
+#[test]
+fn lan_degrade_cooldown_grows_exponentially_and_caps_at_five_minutes() {
+    let base = Duration::from_secs(30);
+    assert_eq!(next_lan_degrade_cooldown(base, 0), Duration::from_secs(30));
+    assert_eq!(next_lan_degrade_cooldown(base, 1), Duration::from_secs(60));
+    assert_eq!(next_lan_degrade_cooldown(base, 2), Duration::from_secs(120));
+    assert_eq!(next_lan_degrade_cooldown(base, 3), Duration::from_secs(240));
+    assert_eq!(next_lan_degrade_cooldown(base, 4), Duration::from_secs(300));
+    assert_eq!(next_lan_degrade_cooldown(base, 9), Duration::from_secs(300));
+}

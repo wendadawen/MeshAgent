@@ -284,6 +284,11 @@ impl ConnIo {
         }
     }
 
+    /// 返回最近一次底层入站分片读推进的单调时间戳（用于防止大帧分片慢下载误触发心跳超时）。
+    pub(super) fn last_read_progress(&self) -> Option<Instant> {
+        self.channel.as_ref().and_then(|c| c.last_read_progress())
+    }
+
     #[cfg(test)]
     pub(super) fn note_write_progress_for_test(&self) {
         self.last_write_progress_us

@@ -7,6 +7,7 @@ import {
   type BridgeEvent,
   type ClientBridge,
   type DesktopBrowserBridge,
+  type HostResumeInfo,
   type HtmlPreviewHandle,
   type HubConnectionState,
   type HubEntry,
@@ -163,7 +164,7 @@ export function createElectronBridge(): ClientBridge {
       });
     },
     onBackRequest: () => () => undefined,
-    onHostResume(handler: () => void): () => void {
+    onHostResume(handler: (info?: HostResumeInfo) => void): () => void {
       if (hostResumeRefs === 0) {
         offHostResumeIpc = host.onHostResume(dispatchHostResume);
       }

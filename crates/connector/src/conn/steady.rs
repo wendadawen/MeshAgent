@@ -68,10 +68,13 @@ impl ConnMachine {
             .min(self.args.timing.probe_timeout);
 
         let end = loop {
+            let effective_inbound_at = io
+                .last_read_progress()
+                .map_or(last_inbound_at, |r| r.max(last_inbound_at));
             let inflight_at = next_inflight_check_at(
                 pending,
                 &probe.beat,
-                last_inbound_at,
+                effective_inbound_at,
                 last_inflight_probe_at,
                 &self.args.timing,
             );
@@ -293,7 +296,10 @@ impl ConnMachine {
                             if p.is_probe && p.race_at.is_some_and(|at| tick >= at) =>
                         {
                             p.race_at = None;
-                            if probe.replacement.is_none() {
+                            let fresh_read = io.last_read_progress().is_some_and(|r| {
+                                r > p.read_progress_mark && p.fresh_after.is_none_or(|g| r > g)
+                            });
+                            if !fresh_read && probe.replacement.is_none() {
                                 probe.replacement =
                                     Some(spawn_replacement(self.replacement_args(
                                         self.args.timing.handshake_timeout,
@@ -432,6 +438,7 @@ impl ConnMachine {
         target.probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
         if switchback {
             self.lan_degraded_until = None;
+            self.lan_degrade_failures = 0;
             self.switchback
                 .on_switched_to_lan(swapped_at, &self.args.timing);
         } else if target.view.via == ConnectionVia::Relay {

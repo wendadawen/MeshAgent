@@ -252,7 +252,7 @@ export interface ClientBridge {
   /** 注册宿主系统级返回请求处理器（如 Android 返回手势），返回取消注册函数。 */
   onBackRequest(handler: () => boolean): () => void;
   /** 注册宿主从后台回到前台的恢复通知，返回取消注册函数。 */
-  onHostResume(handler: () => void): () => void;
+  onHostResume(handler: (info?: HostResumeInfo) => void): () => void;
   /** 查询桌面主窗口当前是否处于全屏状态（不支持的平台省略）。 */
   isFullScreen?: () => Promise<boolean>;
   /** 订阅桌面主窗口全屏状态变化，返回取消订阅函数（不支持的平台省略）。 */
@@ -338,44 +338,59 @@ export function localHostError(
   };
 }
 
+/** 宿主恢复/切网通知上下文：`nativeWoke` 为真表示原生层已直达 Rust 唤醒连接池，前端无需重复调用 `connect()`。 */
+export interface HostResumeInfo {
+  nativeWoke?: boolean;
+}
+
 /** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），前缘立发+300ms 尾缘补调避免吞掉紧随其后的真实切网。 */
-export function registerHostResume(handler: () => void): () => void {
+export function registerHostResume(handler: (info?: HostResumeInfo) => void): () => void {
   const THROTTLE_MS = 300;
   let lastFired = 0;
   let trailingTimer = 0;
-  const invoke = () => {
+  let pendingNativeWoke = true;
+  const invoke = (nativeWoke: boolean) => {
     lastFired = Date.now();
-    handler();
+    handler(nativeWoke ? { nativeWoke: true } : undefined);
   };
-  const fire = () => {
+  const fire = (nativeWoke: boolean) => {
     const elapsed = Date.now() - lastFired;
     if (elapsed < 0 || elapsed >= THROTTLE_MS) {
       if (trailingTimer) {
         window.clearTimeout(trailingTimer);
         trailingTimer = 0;
       }
-      invoke();
+      pendingNativeWoke = true;
+      invoke(nativeWoke);
       return;
     }
+    // 节流窗口内若混入非原生唤醒（如前台切回），尾缘补调必须保留显式唤醒语义。
+    pendingNativeWoke = pendingNativeWoke && nativeWoke;
     if (!trailingTimer) {
       trailingTimer = window.setTimeout(() => {
         trailingTimer = 0;
-        invoke();
+        const woke = pendingNativeWoke;
+        pendingNativeWoke = true;
+        invoke(woke);
       }, THROTTLE_MS - elapsed);
     }
   };
   const onVisible = () => {
     if (document.visibilityState === "hidden") return;
-    fire();
+    fire(false);
+  };
+  const onHostEvent = (event: Event) => {
+    const detail = (event as CustomEvent<{ nativeWoke?: boolean }>).detail;
+    fire(Boolean(detail?.nativeWoke));
   };
   document.addEventListener("visibilitychange", onVisible);
-  window.addEventListener("mesh-host-resume", fire);
+  window.addEventListener("mesh-host-resume", onHostEvent);
   return () => {
     if (trailingTimer) {
       window.clearTimeout(trailingTimer);
       trailingTimer = 0;
     }
     document.removeEventListener("visibilitychange", onVisible);
-    window.removeEventListener("mesh-host-resume", fire);
+    window.removeEventListener("mesh-host-resume", onHostEvent);
   };
 }

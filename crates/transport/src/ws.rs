@@ -514,6 +514,10 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Channel for WsChannel<S> {
         let us = self.last_write_us.load(Ordering::Acquire);
         (us > 0).then(|| self.created_at + Duration::from_micros(us))
     }
+
+    fn last_read_progress(&self) -> Option<Instant> {
+        self.defer_close.last_read_progress()
+    }
 }
 
 fn map_ws(err: WsError) -> TransportError {

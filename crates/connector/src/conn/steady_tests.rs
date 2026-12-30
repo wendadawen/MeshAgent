@@ -27,6 +27,7 @@ fn pending_beat(deadline: Instant, token_ts: i64, sent_at: Instant, is_probe: bo
         hb_seq: 1,
         sent_at,
         progress_mark: sent_at,
+        read_progress_mark: sent_at,
         stalled_extended: false,
         wired: false,
         is_probe,
@@ -190,6 +191,7 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
         hb_seq: 2,
         sent_at: probe_started,
         progress_mark: probe_started,
+        read_progress_mark: probe_started,
         stalled_extended: false,
         wired: false,
         is_probe: true,
@@ -421,6 +423,7 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
         hb_seq: 2,
         sent_at: t0,
         progress_mark: t0,
+        read_progress_mark: t0,
         stalled_extended: false,
         wired: false,
         is_probe: true,
@@ -498,5 +501,76 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
         .expect("结果");
     assert!(matches!(got, Err(SessionEnd::Lost(_))));
     io3.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-wf")
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn inbound_read_progress_keeps_wired_probe_alive_during_large_download_and_respects_fresh_after()
+ {
+    let base = Instant::now();
+    let read_us = Arc::new(AtomicU64::new(0));
+    let (ch, mut peer) = mock_pair("large-download");
+    let io = ConnIo::start(Box::new(ch.with_read_progress(base, Arc::clone(&read_us))));
+
+    send_heartbeat(&io.heartbeat, 500, 1).expect("心跳入队");
+    assert!(matches!(
+        peer.next_frame().await,
+        ClientFrame::Heartbeat { ts: 500 }
+    ));
+    tokio::task::yield_now().await;
+    assert!(io.hb_sent_at(1).is_some(), "心跳应已写出");
+
+    let hb_t = Duration::from_secs(25);
+    let probe_t = Duration::from_secs(10);
+    let start = Instant::now();
+    let mut beat = pending_beat(start + probe_t, 500, start, true);
+
+    // 模拟服务端连续 24s 分片下发大响应（阻塞 HeartbeatAck）：持续读进展必须保活，不得误判心跳超时。
+    for step in 1..=3 {
+        tokio::time::advance(Duration::from_secs(8)).await;
+        let us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+        read_us.store(us, Ordering::Release);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            advance_beat_on_timeout(&mut beat, &io, Instant::now(), hb_t, probe_t).is_ok(),
+            "第 {step} 轮持续入站分片读进展不应误杀连接"
+        );
+    }
+
+    // 读进展停滞满 probe_t(10s) 后立即判死。
+    tokio::time::advance(probe_t).await;
+    assert!(
+        advance_beat_on_timeout(&mut beat, &io, Instant::now(), hb_t, probe_t).is_err(),
+        "入站分片停滞超时必须立即判死"
+    );
+
+    // 休眠/切网唤醒后的滞留读进展（<= fresh_after）绝不得给半开死链续命。
+    let stale_read = Instant::now();
+    read_us.store(
+        u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Release,
+    );
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let wake_at = Instant::now();
+    let mut wake_beat = Beat::Pending(PendingBeat {
+        deadline: wake_at + probe_t,
+        token_ts: 500,
+        hb_seq: 1,
+        sent_at: wake_at,
+        progress_mark: wake_at,
+        read_progress_mark: stale_read - Duration::from_millis(10),
+        stalled_extended: false,
+        wired: true,
+        is_probe: true,
+        race_at: None,
+        fresh_after: Some(wake_at),
+        deadline_cap: Some(wake_at + probe_t),
+    });
+    tokio::time::advance(probe_t).await;
+    assert!(
+        advance_beat_on_timeout(&mut wake_beat, &io, Instant::now(), hb_t, probe_t).is_err(),
+        "早于 fresh_after 的旧读进展绝不得给半开死链续命"
+    );
+    io.shutdown(&SessionEnd::Cancelled, Pending::new(), "h-dl")
         .await;
 }

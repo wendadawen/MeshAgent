@@ -55,6 +55,7 @@ pub(crate) struct MockChannel {
     close_notify: Arc<Notify>,
     send_gate: Option<SendGate>,
     progress: Option<(Instant, Arc<AtomicU64>)>,
+    read_progress: Option<(Instant, Arc<AtomicU64>)>,
 }
 
 pub(crate) struct MockPeer {
@@ -113,6 +114,7 @@ pub(crate) fn mock_pair(label: &'static str) -> (Box<MockChannel>, MockPeer) {
         close_notify: Arc::clone(&close_notify),
         send_gate: None,
         progress: None,
+        read_progress: None,
     });
     let peer = MockPeer {
         out_rx,
@@ -140,6 +142,11 @@ impl MockChannel {
 
     pub(crate) fn with_progress(mut self, base: Instant, progress_us: Arc<AtomicU64>) -> Self {
         self.progress = Some((base, progress_us));
+        self
+    }
+
+    pub(crate) fn with_read_progress(mut self, base: Instant, read_us: Arc<AtomicU64>) -> Self {
+        self.read_progress = Some((base, read_us));
         self
     }
 }
@@ -196,6 +203,12 @@ impl Channel for MockChannel {
 
     fn last_write_progress(&self) -> Option<Instant> {
         let (base, us) = self.progress.as_ref()?;
+        let val = us.load(Ordering::Acquire);
+        (val > 0).then(|| *base + Duration::from_micros(val))
+    }
+
+    fn last_read_progress(&self) -> Option<Instant> {
+        let (base, us) = self.read_progress.as_ref()?;
         let val = us.load(Ordering::Acquire);
         (val > 0).then(|| *base + Duration::from_micros(val))
     }

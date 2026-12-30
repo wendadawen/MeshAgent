@@ -31,9 +31,9 @@ use super::{
 const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const UNLOCK_QUEUE_CAPACITY: usize = 256;
 const MAX_PENDING_UNLOCKS: usize = 256;
-const UNLOCK_TIMEOUT: Duration = Duration::from_secs(5);
-/// 控制通道回复 `Pong` 刷出超时（严格短于 `UNLOCK_TIMEOUT`，避免阻塞主循环误杀在途 Link 鉴权）。
-const CONTROL_PONG_TIMEOUT: Duration = Duration::from_secs(2);
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(8);
+/// 控制通道回复 `Pong` 刷出超时（严格短于 `UNLOCK_TIMEOUT`，兼顾热点/上行拥塞抗抖与在途 Link 鉴权不超时）。
+const CONTROL_PONG_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_INFLIGHT_BRIDGES: usize = 64;
 /// 单条 `/bridge` 建桥 + Noise XX 握手合并总超时，防止半开建桥长期占槽。
 const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -194,36 +194,35 @@ async fn hub_control_loop(
                     mpsc::channel::<UnlockRequest>(UNLOCK_QUEUE_CAPACITY);
                 unlock_slot_tx.send_replace(Some(unlock_tx));
                 let mut pending = PendingUnlocks::default();
-                loop {
+                let disconnect_reason = loop {
                     tokio::select! {
                         _ = tx.closed() => return,
                         Some(_) = bridges.join_next(), if !bridges.is_empty() => {}
                         _ = sleep_until(read_deadline) => {
-                            debug!("WSS 中继控制连接心跳超时，准备重连");
-                            break;
+                            break "read_timeout";
                         }
                         Some(UnlockRequest { conn_id, ack }) = unlock_rx.recv() => {
                             if !pending.register(&conn_id, ack) {
                                 continue;
                             }
                             let Ok(text) = serde_json::to_string(&HubCommand::Unlock { conn_id }) else {
-                                break;
+                                break "unlock_encode_error";
                             };
                             if !matches!(
                                 timeout_at(read_deadline.min(Instant::now() + UNLOCK_TIMEOUT), ws.send(Message::Text(text.into()))).await,
                                 Ok(Ok(()))
                             ) {
-                                break;
+                                break "unlock_write_failed";
                             }
                         }
                         item = ws.next() => {
                             let msg = match item {
                                 Some(Ok(msg)) => msg,
                                 Some(Err(err)) => {
-                                    debug!(error = %err, "WSS 中继控制连接断开");
-                                    break;
+                                    debug!(error = %err, "WSS 中继控制连接读错误");
+                                    break "ws_read_error";
                                 }
-                                None => break,
+                                None => break "peer_eof",
                             };
                             read_deadline = Instant::now() + CONTROL_READ_TIMEOUT;
                             match msg {
@@ -254,17 +253,23 @@ async fn hub_control_loop(
                                     Err(_) => {}
                                 },
                                 Message::Ping(_) => {
-                                    // tungstenite 已自动排队 Pong，限时 2s 刷出；超时或写错立即重连，避免阻塞 Accept/Unlock。
+                                    // tungstenite 已自动排队 Pong，限时刷出；超时或写错立即重连，避免阻塞 Accept/Unlock。
                                     if !flush_control_pong(&mut ws, CONTROL_PONG_TIMEOUT).await {
-                                        break;
+                                        break "pong_flush_timeout";
                                     }
                                 }
                                 Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
-                                Message::Close(_) => break,
+                                Message::Close(_) => break "peer_close",
                             }
                         }
                     }
-                }
+                };
+                warn!(
+                    relay = %relay_label,
+                    reason = disconnect_reason,
+                    uptime_s = connected_at.elapsed().as_secs(),
+                    "WSS 中继控制连接已断开，准备重连"
+                );
                 unlock_slot_tx.send_replace(None);
                 if connected_at.elapsed() >= MIN_HEALTHY_DURATION {
                     backoff = INITIAL_BACKOFF;
@@ -475,7 +480,7 @@ mod tests {
             }
         }
 
-        assert!(CONTROL_PONG_TIMEOUT <= Duration::from_secs(3));
+        assert!(CONTROL_PONG_TIMEOUT <= Duration::from_secs(4));
         assert!(CONTROL_PONG_TIMEOUT < UNLOCK_TIMEOUT);
 
         let mut stalled = StalledFlushSink;

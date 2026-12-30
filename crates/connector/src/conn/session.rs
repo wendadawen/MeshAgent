@@ -15,7 +15,10 @@ use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 use super::beat::Beat;
 use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
 use super::routes::{DialError, dial_candidates_ordered};
-use super::{ConnMachine, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled, wait_rewake};
+use super::{
+    ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled,
+    wait_rewake,
+};
 
 impl SessionEnd {
     /// 仅服务端瞬态拒绝沿用断线退避；凭证、配对和协议错误必须等用户处理。
@@ -127,7 +130,12 @@ impl ConnMachine {
     }
 
     fn degrade_lan(&mut self) {
-        self.lan_degraded_until = Some(Instant::now() + self.args.timing.lan_degrade_cooldown);
+        let cooldown = next_lan_degrade_cooldown(
+            self.args.timing.lan_degrade_cooldown,
+            self.lan_degrade_failures,
+        );
+        self.lan_degrade_failures = self.lan_degrade_failures.saturating_add(1);
+        self.lan_degraded_until = Some(Instant::now() + cooldown);
     }
 
     pub(super) async fn run_session(&mut self) -> SessionEnd {
@@ -154,6 +162,7 @@ impl ConnMachine {
                     && !matches!(end, SessionEnd::Lost(_))
                 {
                     self.lan_degraded_until = None;
+                    self.lan_degrade_failures = 0;
                 }
                 end
             }
@@ -432,6 +441,12 @@ impl ConnMachine {
             conn_gen: self.live_conn_gen,
         });
     }
+}
+
+/// 按连续局域网快速失活次数计算指数退避降级冷却（上限 `LAN_DEGRADE_COOLDOWN_MAX`）。
+fn next_lan_degrade_cooldown(base: Duration, failures: u32) -> Duration {
+    let factor = 1u32 << failures.min(4);
+    base.saturating_mul(factor).min(LAN_DEGRADE_COOLDOWN_MAX)
 }
 
 #[cfg(test)]

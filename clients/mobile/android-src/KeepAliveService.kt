@@ -38,7 +38,8 @@ class KeepAliveService : Service() {
         private const val EXTRA_GENERATION = "generation"
         private const val DEFAULT_TITLE = "MeshAgent"
         private const val DEFAULT_TEXT = "已保持后台连接"
-        private const val NETWORK_DEBOUNCE_MS = 350L
+        // 吸收 Wi-Fi/5G 切换瞬间的 onAvailable + onCapabilitiesChanged 连续抖动，合为单次精准唤醒。
+        private const val NETWORK_DEBOUNCE_MS = 600L
         private const val NET_WAKE_SOCK_NAME = "net-wake.sock"
         private const val NET_WAKE_MISSING_RETRY_MS = 500L
 
@@ -58,7 +59,6 @@ class KeepAliveService : Service() {
         @Volatile private var attachedWebView: WeakReference<WebView>? = null
         private val pendingNetworkResume = Runnable {
             signalNativeNetworkWake()
-            dispatchHostResumeOnMain()
         }
 
         fun rememberAppContext(context: Context) {
@@ -76,7 +76,7 @@ class KeepAliveService : Service() {
             }
         }
 
-        /** 网络切换去抖唤醒：先经私有 Unix 域套接字直达 Rust 连接池（不受后台 WebView 冻结影响），再通知前台 WebView。 */
+        /** 网络切换去抖唤醒：优先经私有 Unix 域套接字直达 Rust 连接池（避免前后台双唤醒打断在途握手），再通知前台 WebView 同步会话。 */
         fun notifyNetworkChanged(context: Context? = null) {
             if (context != null) appContext = context.applicationContext
             mainHandler.removeCallbacks(pendingNetworkResume)
@@ -95,10 +95,12 @@ class KeepAliveService : Service() {
                             { signalNativeNetworkWake(retryIfMissing = false) },
                             NET_WAKE_MISSING_RETRY_MS,
                         )
+                    } else {
+                        mainHandler.post { dispatchHostResumeOnMain(nativeWoke = false) }
                     }
                     return@execute
                 }
-                try {
+                val woke = try {
                     LocalSocket(LocalSocket.SOCKET_STREAM).use { sock ->
                         sock.connect(
                             LocalSocketAddress(
@@ -107,17 +109,21 @@ class KeepAliveService : Service() {
                             ),
                         )
                     }
+                    true
                 } catch (err: Exception) {
                     Log.w(TAG, "连接原生切网唤醒套接字失败: ${err.message}", err)
+                    false
                 }
+                mainHandler.post { dispatchHostResumeOnMain(nativeWoke = woke) }
             }
         }
 
-        private fun dispatchHostResumeOnMain() {
+        private fun dispatchHostResumeOnMain(nativeWoke: Boolean) {
             val webView = attachedWebView?.get() ?: return
+            val detail = if (nativeWoke) "{detail:{nativeWoke:true}}" else "{detail:{nativeWoke:false}}"
             try {
                 webView.evaluateJavascript(
-                    "(function(){try{window.dispatchEvent(new Event('mesh-host-resume'))}catch(e){}})()",
+                    "(function(){try{window.dispatchEvent(new CustomEvent('mesh-host-resume',$detail))}catch(e){}})()",
                     null,
                 )
             } catch (_: Exception) {

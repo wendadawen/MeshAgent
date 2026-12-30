@@ -56,8 +56,10 @@ pub(crate) const SWITCHBACK_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const SWITCHBACK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// 连续探优失败时的最大退避上限。
 pub(crate) const SWITCHBACK_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
-/// 局域网握手/稳态黑洞后的降级冷却时长（期间优先走健康中继）。
+/// 局域网握手/稳态黑洞后的初始降级冷却时长（连续快速断连时按指数退避放大，期间优先走健康中继）。
 pub(crate) const LAN_DEGRADE_COOLDOWN: Duration = Duration::from_secs(30);
+/// 连续坏局域网降级冷却的最大退避上限（5 分钟）。
+pub(crate) const LAN_DEGRADE_COOLDOWN_MAX: Duration = Duration::from_secs(5 * 60);
 /// 局域网探优单次拨号与握手超时。
 pub(crate) const SWITCHBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -99,9 +101,14 @@ impl ConnTiming {
         match profile {
             ConnectionProfile::Desktop => Self::default(),
             ConnectionProfile::Mobile => Self {
-                heartbeat_interval: Duration::from_secs(12),
-                heartbeat_timeout: Duration::from_secs(15),
-                probe_timeout: Duration::from_secs(5),
+                heartbeat_interval: Duration::from_secs(20),
+                heartbeat_timeout: Duration::from_secs(25),
+                probe_timeout: Duration::from_secs(10),
+                probe_race_delay: Duration::from_millis(800),
+                inflight_silent_check: Duration::from_secs(5),
+                inflight_probe_cooldown: Duration::from_secs(10),
+                handshake_timeout: Duration::from_secs(15),
+                connect_wait: Duration::from_secs(18),
                 ..Self::default()
             },
         }
@@ -189,6 +196,8 @@ struct ConnMachine {
     switchback: SwitchbackState,
     /// 局域网握手/稳态黑洞后优先走中继的冷却截止时刻，防止坏 LAN 饿死健康中继。
     lan_degraded_until: Option<Instant>,
+    /// 连续局域网快速失活次数（用于指数放大降级冷却，避免临界 Wi-Fi/热点下每 30s 乒乓跳切）。
+    lan_degrade_failures: u32,
     /// 跨单次会话保留的旧健康连接排空任务集（仅在主动取消或拒绝退出时中止）。
     drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
@@ -228,6 +237,7 @@ pub(crate) fn spawn_conn(
             backoff,
             switchback: SwitchbackState::default(),
             lan_degraded_until: None,
+            lan_degrade_failures: 0,
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
@@ -265,6 +275,8 @@ impl ConnMachine {
                     let now = Instant::now();
                     self.last_rewake = Some(now);
                     self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
+                    self.lan_degrade_failures = 0;
+                    self.lan_degraded_until = None;
                     self.switchback.on_wake(now);
                 }
                 SessionEnd::Rejected(error) => {
@@ -290,10 +302,12 @@ impl ConnMachine {
                                 .min(self.args.timing.backoff_max);
                         }
                         BackoffOutcome::Woke => {
-                            // 切网/前台唤醒立即清零退避并重置探优失败退避，立刻重连。
+                            // 切网/前台唤醒立即清零退避并重置探优与局域网降级退避，立刻重连。
                             self.backoff = self.args.timing.backoff_initial;
                             self.last_rewake = None;
                             self.consecutive_rewakes = 0;
+                            self.lan_degrade_failures = 0;
+                            self.lan_degraded_until = None;
                             self.switchback.on_wake(Instant::now());
                         }
                     }
@@ -494,11 +508,14 @@ mod tests {
     #[test]
     fn mobile_and_desktop_profiles_use_fast_probe_and_balanced_heartbeats() {
         let mobile = ConnTiming::for_profile(ConnectionProfile::Mobile);
-        assert_eq!(mobile.heartbeat_interval, Duration::from_secs(12));
-        assert_eq!(mobile.heartbeat_timeout, Duration::from_secs(15));
-        assert_eq!(mobile.probe_timeout, Duration::from_secs(5));
-        assert_eq!(mobile.probe_race_delay, Duration::from_millis(250));
-        assert_eq!(mobile.inflight_silent_check, Duration::from_secs(2));
+        assert_eq!(mobile.heartbeat_interval, Duration::from_secs(20));
+        assert_eq!(mobile.heartbeat_timeout, Duration::from_secs(25));
+        assert_eq!(mobile.probe_timeout, Duration::from_secs(10));
+        assert_eq!(mobile.probe_race_delay, Duration::from_millis(800));
+        assert_eq!(mobile.inflight_silent_check, Duration::from_secs(5));
+        assert_eq!(mobile.inflight_probe_cooldown, Duration::from_secs(10));
+        assert_eq!(mobile.handshake_timeout, Duration::from_secs(15));
+        assert_eq!(mobile.connect_wait, Duration::from_secs(18));
         assert_eq!(mobile.backoff_max, Duration::from_secs(30));
 
         let desktop = ConnTiming::for_profile(ConnectionProfile::Desktop);

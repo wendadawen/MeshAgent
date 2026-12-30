@@ -104,7 +104,7 @@ describe("短闪断静默宽限与无感恢复", () => {
     expect(screen.getByTestId("hub-meta").textContent).toBe("中继 · 28ms");
   });
 
-  it("超时未恢复或重试升级至第 2 次时显式展示重连横幅，恢复后弹出“已重连”确认", async () => {
+  it("宽限期内快速重试（含第 2 次）保持静默；超时未恢复后显式展示最新重试横幅，恢复后弹出“已重连”确认", async () => {
     vi.useFakeTimers();
     const { setConn } = setup();
     await act(async () => {
@@ -133,16 +133,35 @@ describe("短闪断静默宽限与无感恢复", () => {
     );
     expect(useMesh.getState().toasts.some((t) => t.text === "已重连，补齐 3 条事件")).toBe(true);
 
-    // 2. 第 1 次重连尚未满宽限即升级为第 2 次 -> 立刻终止静默并显示第 2 次横幅
+    // 2. 宽限期内快速升级至第 2 次并迅速恢复 -> 保持全程静默，不因 200ms 初始退避抖动闪横幅与提示
     useMesh.setState({ toasts: [] });
     setConn({ state: "reconnecting", attempt: 1 });
-    expect(screen.queryByText(/正在重连/)).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
     setConn({ state: "reconnecting", attempt: 2 });
+    expect(screen.queryByText(/正在重连/)).toBeNull();
+    expect(screen.getByTestId("hub-meta").textContent).toBe("中继 · 40ms");
+    setConn(
+      testConnectedState(HUB.hubId, HUB.name, { via: "relay", latencyMs: 32, latestSeq: 13 }),
+    );
+    expect(useMesh.getState().toasts.some((t) => t.text.includes("已重连"))).toBe(false);
+
+    // 3. 宽限期内升级至第 2 次且最终满宽限仍未恢复 -> 到点立即展示第 2 次横幅，恢复后弹出“已重连”
+    setConn({ state: "reconnecting", attempt: 1 });
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    setConn({ state: "reconnecting", attempt: 2 });
+    expect(screen.queryByText(/正在重连/)).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(RECONNECT_GRACE_MS - 1000);
+    });
     expect(screen.getByText(/正在重连（第 2 次）/)).toBeTruthy();
     expect(screen.getByTestId("hub-meta").textContent).toBe("重连第 2 次");
 
     setConn(
-      testConnectedState(HUB.hubId, HUB.name, { via: "relay", latencyMs: 32, latestSeq: 13 }),
+      testConnectedState(HUB.hubId, HUB.name, { via: "relay", latencyMs: 29, latestSeq: 13 }),
     );
     expect(useMesh.getState().toasts.some((t) => t.text === "已重连")).toBe(true);
   });
@@ -378,9 +397,11 @@ describe("短闪断静默宽限与无感恢复", () => {
     expect(useMesh.getState().externalMcps).toEqual([]);
   });
 
-  it("connecting 态切网唤醒可触发重拨；registerHostResume 300ms 窗口内尾缘补调不吞真实切网", async () => {
+  it("connecting 态切网唤醒可触发重拨；nativeWoke 去重不重复 connect；registerHostResume 300ms 尾缘补调不吞真实切网", async () => {
     vi.useFakeTimers();
-    const holder: { resume: (() => void) | null } = { resume: null };
+    const holder: { resume: ((info?: { nativeWoke?: boolean }) => void) | null } = {
+      resume: null,
+    };
     const connects: string[] = [];
     const { bridge } = createTestBridge({
       listHubs: async () => [HUB],
@@ -401,23 +422,25 @@ describe("短闪断静默宽限与无感恢复", () => {
     });
     expect(useMesh.getState().connection.state).toBe("connecting");
     const before = connects.length;
+    holder.resume?.({ nativeWoke: true });
+    expect(connects.length).toBe(before);
     holder.resume?.();
     expect(connects.length).toBe(before + 1);
 
-    // registerHostResume 前缘立发 + 窗口内新事件尾缘补调
-    let fired = 0;
-    const off = registerHostResume(() => {
-      fired += 1;
+    // registerHostResume 前缘立发 + 窗口内新事件尾缘补调（混入非 nativeWoke 必须取消去重）
+    const calls: Array<boolean> = [];
+    const off = registerHostResume((info) => {
+      calls.push(Boolean(info?.nativeWoke));
     });
     try {
       vi.advanceTimersByTime(500);
-      window.dispatchEvent(new Event("mesh-host-resume"));
-      expect(fired).toBe(1);
+      window.dispatchEvent(new CustomEvent("mesh-host-resume", { detail: { nativeWoke: true } }));
+      expect(calls).toEqual([true]);
       vi.advanceTimersByTime(120);
       window.dispatchEvent(new Event("mesh-host-resume"));
-      expect(fired).toBe(1);
+      expect(calls).toEqual([true]);
       vi.advanceTimersByTime(200);
-      expect(fired).toBe(2);
+      expect(calls).toEqual([true, false]);
     } finally {
       off();
     }

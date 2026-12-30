@@ -168,7 +168,8 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
     let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
     tokio::pin!(revoked);
     let mut unauth = UnauthGuard::new(principal.is_some());
-    let mut idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
+    let started_at = tokio::time::Instant::now();
+    let mut idle_deadline = started_at + CONN_IDLE_TIMEOUT;
     let mut prefer_sync = false;
     let mut catchup = CatchupPage::default();
     if sync.force_resync {
@@ -177,11 +178,11 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
     }
 
     let mut immediate_unregister = false;
-    loop {
+    let end_reason: &'static str = loop {
         if *shutdown_rx.borrow() || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             immediate_unregister = *shutdown_rx.borrow();
             writer.abort();
-            break;
+            break "shutdown";
         }
         let can_send_data = writer.has_data_capacity();
         let catching_up = catchup.has_pending_resync()
@@ -196,11 +197,11 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
             _ = shutdown_rx.changed() => {
                 immediate_unregister = true;
                 writer.abort();
-                break;
+                break "shutdown";
             }
             _ = wait_watch_true(&mut extra_cancel) => {
                 writer.abort();
-                break;
+                break "relay_cancelled";
             }
             _ = &mut revoked => {
                 immediate_unregister = true;
@@ -211,17 +212,16 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                     _ = shutdown_rx.changed() => writer.abort(),
                     _ = reject_with_timeout(writer, ErrorCode::Unauthorized.into()) => {}
                 }
-                break;
+                break "revoked";
             }
-            _ = writer.closed() => break,
+            _ = writer.closed() => break "writer_closed",
             _ = unauth.wait_deadline() => {
                 reject_with_timeout(writer, ErrorCode::Timeout.into()).await;
-                break;
+                break "unauth_timeout";
             }
             _ = tokio::time::sleep_until(idle_deadline) => {
-                tracing::debug!(peer, "连接读空闲超时，断开连接");
                 writer.abort();
-                break;
+                break "idle_timeout";
             }
             incoming = channel.recv() => {
                 let bytes = match incoming {
@@ -229,23 +229,24 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                         idle_deadline = tokio::time::Instant::now() + CONN_IDLE_TIMEOUT;
                         bytes
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break "peer_eof",
+                    Err(_) => break "read_error",
                 };
                 match unauth.decode_frame(&bytes, writer).await {
                     Ok(Some(frame)) => {
                         if !handle_client_inner(&conn, &emergency_inflight, &heavy_inflight, frame)
                             .await
                         {
-                            break;
+                            break "writer_closed";
                         }
                     }
                     Ok(None) => continue,
-                    Err(()) => break,
+                    Err(()) => break "decode_error",
                 }
             }
             alive = writer.wait_data_capacity(), if !can_send_data => {
                 if !alive {
-                    break;
+                    break "writer_closed";
                 }
             }
             control = next_broadcast(&mut ephemeral), if can_send_data && allow_controls => {
@@ -275,7 +276,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                 if catching_up && can_send_data => {
                 prefer_sync = false;
                 if !alive {
-                    break;
+                    break "catchup_error";
                 }
                 settle_catchup_step(&mut catchup, &mut sync, cursor, done);
             }
@@ -303,7 +304,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                         match writer.try_send_data(ServerFrame::Event { envelope }) {
                             SendState::Sent => sync.last_sent = seq,
                             SendState::Full => sync.catchup_until = Some(seq),
-                            SendState::Closed => break,
+                            SendState::Closed => break "writer_closed",
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -314,7 +315,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                             Ok(latest) => sync.catchup_until = Some(latest),
                             Err(err) => {
                                 tracing::warn!("滞后补齐查最新序号失败，断连重试: {err}");
-                                break;
+                                break "lagged_store_error";
                             }
                         }
                     }
@@ -323,6 +324,19 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                 }
             }
         }
+    };
+    if principal.is_some()
+        && matches!(
+            end_reason,
+            "idle_timeout" | "read_error" | "writer_closed" | "catchup_error"
+        )
+    {
+        tracing::info!(
+            peer,
+            reason = end_reason,
+            uptime_s = started_at.elapsed().as_secs(),
+            "客户端连接异常断开"
+        );
     }
     immediate_unregister
 }

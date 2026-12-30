@@ -8,10 +8,13 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 /// RFC 6455 合法 `Close` 控制帧最大字节数（14 字节帧头 + 125 字节载荷）。
 pub const MAX_WS_CLOSE_FRAME_BYTES: usize = 14 + 125;
@@ -53,16 +56,34 @@ struct DeferState {
     waker: Option<Waker>,
 }
 
-/// 同条 WebSocket 连接读写两端共享的关闭协调器（无 `.await` 短锁，零丢失唤醒）。
-#[derive(Clone, Default)]
+struct DeferControlInner {
+    state: StdMutex<DeferState>,
+    created_at: Instant,
+    last_read_us: AtomicU64,
+}
+
+/// 同条 WebSocket 连接读写两端共享的关闭协调器与入站读进展追踪器（无 `.await` 短锁，零丢失唤醒）。
+#[derive(Clone)]
 pub struct DeferCloseControl {
-    inner: Arc<StdMutex<DeferState>>,
+    inner: Arc<DeferControlInner>,
+}
+
+impl Default for DeferCloseControl {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(DeferControlInner {
+                state: StdMutex::new(DeferState::default()),
+                created_at: Instant::now(),
+                last_read_us: AtomicU64::new(0),
+            }),
+        }
+    }
 }
 
 impl DeferCloseControl {
     /// 出站发送开始前调用：若已收到或正在递交被动 `Close` 则返回 `None`，否则返回 RAII 守卫。
     pub fn try_enter_send(&self) -> Option<DeferCloseGuard> {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.peer_closing || state.emitting_close {
             return None;
         }
@@ -75,15 +96,30 @@ impl DeferCloseControl {
     /// 对端是否已发送被动 `Close` 帧。
     pub fn is_peer_closing(&self) -> bool {
         self.inner
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .peer_closing
     }
 
+    /// 记录底层流真实读入入站字节的单调时刻，防止大帧分片慢下载被误判心跳超时。
+    pub fn note_read_progress(&self) {
+        let us = u64::try_from(self.inner.created_at.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.inner.last_read_us.store(us, Ordering::Release);
+    }
+
+    /// 返回底层最近一次读入入站字节的单调时间戳。
+    pub fn last_read_progress(&self) -> Option<Instant> {
+        let us = self.inner.last_read_us.load(Ordering::Acquire);
+        (us > 0).then(|| self.inner.created_at + Duration::from_micros(us))
+    }
+
     /// 读端准备向 `tungstenite` 递交 `Close` 帧前调用：
     /// 立即置位 `peer_closing`；若仍有在途出站发送则登记 `waker` 并返回 `false`，否则置位 `emitting_close` 并返回 `true`。
     pub fn try_begin_emit_close(&self, waker: &Waker) -> bool {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.peer_closing = true;
         if state.active_sends > 0 {
             match &mut state.waker {
@@ -106,7 +142,12 @@ pub struct DeferCloseGuard {
 impl Drop for DeferCloseGuard {
     fn drop(&mut self) {
         let waker = {
-            let mut state = self.control.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self
+                .control
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             state.active_sends = state.active_sends.saturating_sub(1);
             if state.active_sends == 0 {
                 state.waker.take()
@@ -189,11 +230,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if !self.active || out.remaining() == 0 {
-            return if out.remaining() == 0 {
-                Poll::Ready(Ok(()))
-            } else {
-                Pin::new(&mut self.inner).poll_read(cx, out)
-            };
+            if out.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let before = out.filled().len();
+            let res = Pin::new(&mut self.inner).poll_read(cx, out);
+            if matches!(res, Poll::Ready(Ok(()))) && out.filled().len() > before {
+                self.control.note_read_progress();
+            }
+            return res;
         }
 
         loop {
@@ -216,6 +261,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                             if n == 0 {
                                 return Poll::Ready(Ok(()));
                             }
+                            self.control.note_read_progress();
                             have += n;
                         }
                     }
@@ -277,6 +323,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                             if n == 0 {
                                 return Poll::Ready(Ok(()));
                             }
+                            self.control.note_read_progress();
                             len += n;
                         }
                     }
@@ -341,6 +388,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                             if n == 0 {
                                 return Poll::Ready(Ok(()));
                             }
+                            self.control.note_read_progress();
                             out.advance(n);
                             remaining -= n;
                             self.state = if remaining == 0 {
@@ -417,5 +465,9 @@ mod tests {
             .expect("read ok");
         assert_eq!(&buf[..n], &[0x88, 0x02, 0x03, 0xE8]);
         assert!(ctrl.is_peer_closing());
+        assert!(
+            ctrl.last_read_progress().is_some(),
+            "读入入站字节后必须推进 last_read_progress"
+        );
     }
 }

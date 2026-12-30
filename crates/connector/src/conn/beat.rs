@@ -20,6 +20,8 @@ pub(super) struct PendingBeat {
     pub(super) sent_at: Instant,
     /// 排队或上次顺延时的底层写进展基准；分片持续推进时可顺延，写卡死时按期判死。
     pub(super) progress_mark: Instant,
+    /// 排队或上次顺延时的底层入站分片读进展基准；服务端持续流式下发大帧分片时可顺延，真断流按期判死。
+    pub(super) read_progress_mark: Instant,
     /// 无分片进展回报时，单次在途写入最多允许顺延一次（并受底层 `WS_WRITE_TIMEOUT` 封顶）。
     pub(super) stalled_extended: bool,
     /// 是否已观测到该心跳真正发上底层连接并按上线时刻起算 RTT 窗口。
@@ -75,6 +77,7 @@ impl Beat {
             hb_seq,
             sent_at: spec.sent_at,
             progress_mark: io.last_write_progress().unwrap_or(spec.sent_at),
+            read_progress_mark: io.last_read_progress().unwrap_or(spec.sent_at),
             stalled_extended: false,
             wired: false,
             is_probe: spec.is_probe,
@@ -92,10 +95,34 @@ impl Beat {
     }
 }
 
+/// 若底层流在探活基准之后有新的入站分片字节到达，证明服务端正在健康下发大响应，顺延心跳截止避免误杀。
+fn try_extend_on_read_progress(
+    p: &mut PendingBeat,
+    io: &ConnIo,
+    tick: Instant,
+    step_limit: Duration,
+) -> bool {
+    let Some(read_at) = io.last_read_progress() else {
+        return false;
+    };
+    if read_at <= p.read_progress_mark || p.fresh_after.is_some_and(|guard| read_at <= guard) {
+        return false;
+    }
+    p.read_progress_mark = read_at;
+    p.stalled_extended = false;
+    let next_deadline = read_at + step_limit;
+    if next_deadline > tick {
+        p.deadline = next_deadline;
+        return true;
+    }
+    false
+}
+
 /// 定时器到达 `deadline` 时判定心跳是否超时：
 /// - 若心跳已实际写上底层连接且尚未重算 RTT，按真实上线时刻 `hb_sent_at` 给足一个窗口；
+/// - 若底层入站分片读持续推进（如服务端正分片传输数 MiB 大响应阻塞 `HeartbeatAck`），按 `window.min(WS_WRITE_TIMEOUT)` 顺延；
 /// - 若心跳仍在写队列等待且底层分片写持续推进，按 `window.min(WS_WRITE_TIMEOUT)` 顺延；
-/// - 其余情况（真正无写进展或上线后满 RTT 无回执）立即判定心跳超时。
+/// - 其余情况（真正无收发进展或上线后满 RTT 无回执）立即判定心跳超时。
 pub(super) fn advance_beat_on_timeout(
     beat: &mut Beat,
     io: &ConnIo,
@@ -110,6 +137,7 @@ pub(super) fn advance_beat_on_timeout(
     if tick < p.deadline {
         return Ok(());
     }
+    let step_limit = window.min(WS_WRITE_TIMEOUT);
     if let Some(actual_sent_at) = io.hb_sent_at(p.hb_seq) {
         let rtt_deadline = match p.deadline_cap {
             Some(cap) => (actual_sent_at + window).min(cap),
@@ -121,7 +149,13 @@ pub(super) fn advance_beat_on_timeout(
             p.deadline = rtt_deadline;
             return Ok(());
         }
+        if try_extend_on_read_progress(p, io, tick, step_limit) {
+            return Ok(());
+        }
         return Err(SessionEnd::Lost("心跳超时".into()));
+    }
+    if try_extend_on_read_progress(p, io, tick, step_limit) {
+        return Ok(());
     }
     // 心跳本身已出队且正在写底层通道：未被前序大帧阻塞，按 deadline 准时判死避免半开死链超时翻倍。
     if io.is_writing_hb(p.hb_seq) {
@@ -129,16 +163,13 @@ pub(super) fn advance_beat_on_timeout(
     }
     // 心跳尚未发出：只要底层写通道相对上次检查点有真实分片推进即可继续顺延；
     // 若尚未观测到分片推进但确实有单帧在写，则仅允许按 `window` 受限顺延一次且不得超过 `write_started + WS_WRITE_TIMEOUT`。
-    let step_limit = window.min(WS_WRITE_TIMEOUT);
     if let Some(progress_at) = io.last_write_progress()
         && progress_at > p.progress_mark
+        && p.fresh_after.is_none_or(|guard| progress_at > guard)
     {
         p.progress_mark = progress_at;
         p.stalled_extended = false;
-        let mut next_deadline = progress_at + step_limit;
-        if let Some(dc) = p.deadline_cap {
-            next_deadline = next_deadline.min(dc);
-        }
+        let next_deadline = progress_at + step_limit;
         if next_deadline > tick {
             p.deadline = next_deadline;
             return Ok(());

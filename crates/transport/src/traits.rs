@@ -62,6 +62,10 @@ pub trait Channel: Send + Sync {
     fn last_write_progress(&self) -> Option<tokio::time::Instant> {
         None
     }
+    /// 返回底层最近一次入站分片读推进的单调时间戳（不支持分片追踪的模拟通道返回 `None`）。
+    fn last_read_progress(&self) -> Option<tokio::time::Instant> {
+        None
+    }
 }
 
 /// 服务端连接监听器。

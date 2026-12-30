@@ -92,10 +92,11 @@ internal object DefaultNetworkMonitor {
             override fun onLost(network: Network) {
                 synchronized(lock) {
                     if (callback !== this || lastNetworkHandle != network.networkHandle) return
+                    // 仅清理旧网络基线而不盲目唤醒：若系统切往新网络，随后的 onAvailable / becameValidated 会精准触发单次重连；
+                    // 若彻底断网离线，避免空拨放大重试计数并击碎前端静默宽限。
                     lastNetworkHandle = null
                     lastTransportMask = 0
                     lastValidated = false
-                    KeepAliveService.notifyNetworkChanged(appCtx)
                 }
             }
 

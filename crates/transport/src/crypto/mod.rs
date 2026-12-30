@@ -585,4 +585,8 @@ impl Channel for EncryptedChannel {
     fn last_write_progress(&self) -> Option<tokio::time::Instant> {
         self.inner.last_write_progress()
     }
+
+    fn last_read_progress(&self) -> Option<tokio::time::Instant> {
+        self.inner.last_read_progress()
+    }
 }

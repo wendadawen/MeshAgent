@@ -180,14 +180,17 @@ export function startConnection(b: ClientBridge): () => void {
       usePrefs.getState().set({ panelMaximized: false });
     }
   });
-  const offResume = b.onHostResume(() => {
+  const offResume = b.onHostResume((info) => {
     if (!rpc.isGeneration(gen)) return;
     offHubFocus.onHostResume();
     resumeVisibleTimeline();
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     recoverActiveSessionOnResume();
-    const wake = connection.state !== "disconnected" || connection.reason === null;
+    // 原生切网套接字已直达 Rust 连接池唤醒活跃槽位时，仅在完全断开且无拒绝原因时补拉，避免双唤醒打断在途握手。
+    const wake = info?.nativeWoke
+      ? connection.state === "disconnected" && connection.reason === null
+      : connection.state !== "disconnected" || connection.reason === null;
     if (wake) void b.connect(hubId).catch(() => undefined);
   });
   useMesh.setState({
