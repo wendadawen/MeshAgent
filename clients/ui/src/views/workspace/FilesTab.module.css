@@ -302,18 +302,16 @@
 .extChip {
   flex: none;
   padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-accent-soft);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
-  font-weight: 560;
-  color: var(--color-accent);
+  font-weight: 500;
+  color: var(--color-text-3);
 }
 
 .gitChip {
   flex: none;
-  padding: 1px 5px;
-  border-radius: var(--radius-sm);
-  background: var(--git-bg, var(--color-surface-sub));
+  padding: 0 4px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-weight: 700;

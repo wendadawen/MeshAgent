@@ -5,6 +5,7 @@ import { expect, vi } from "vitest";
 import { createMockBridge } from "../../src/bridge/mock";
 import type { ProviderQuota } from "../../src/protocol";
 import { startConnection } from "../../src/state/connection";
+import { useCodeReader } from "../../src/state/codeReader";
 import { useMesh, type MeshState } from "../../src/state/store";
 import { resetMeshState } from "./domain";
 
@@ -14,6 +15,7 @@ export async function bootMockBridge(opts?: {
   minSessions?: number;
   wrapBridge?: (bridge: ReturnType<typeof createMockBridge>) => void;
 }) {
+  useCodeReader.setState({ scopes: {} });
   if (opts?.mesh) useMesh.setState(opts.mesh);
   else resetMeshState();
   const bridge = createMockBridge();

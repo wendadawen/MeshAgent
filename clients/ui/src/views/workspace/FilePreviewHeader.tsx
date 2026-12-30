@@ -176,7 +176,21 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         </IconButton>
       )}
       {props.inlineTabs && !props.isFullscreen ? (
-        props.inlineTabs
+        <>
+          {props.inlineTabs}
+          {props.isExternal ? <span className={styles.extChip}>外部</span> : null}
+          {props.deleted ? <span className={diffStyles.deletedChip}>已删除</span> : null}
+          {props.gitStatus && !props.isExternal && !props.deleted ? (
+            <span
+              className={styles.gitChip}
+              data-git={props.gitStatus}
+              title={gitStatusLabel(props.gitStatus)}
+              aria-label={gitStatusLabel(props.gitStatus)}
+            >
+              {props.gitStatus}
+            </span>
+          ) : null}
+        </>
       ) : (
         <>
           {props.isExternal ? <span className={styles.extChip}>外部</span> : null}

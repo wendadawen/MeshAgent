@@ -106,13 +106,23 @@ export function useFilePreviewSearch(opts: {
     return () => panel.removeAttribute("data-fullscreen-child");
   }, [isFullscreen, rootRef]);
 
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+  const isFullscreenRef = useRef(isFullscreen);
+  isFullscreenRef.current = isFullscreen;
+
   const closeSearch = useCallback(() => {
+    const wasOpen = searchOpenRef.current;
+    searchOpenRef.current = false;
     setSearchOpen(false);
     setSearchQuery("");
     setMdSearchTotal(0);
     clearMarkdownSearchHighlight(mdRootRef.current, highlightOwnerRef.current ?? undefined);
     const prev = preSearchFocusRef.current;
     preSearchFocusRef.current = null;
+    if (!wasOpen) return;
     if (prev?.isConnected && rootRef.current?.contains(prev)) {
       prev.focus({ preventScroll: true });
     } else if (
@@ -126,13 +136,6 @@ export function useFilePreviewSearch(opts: {
   useEffect(() => {
     if (deleted && viewMode !== "diff" && searchOpen) closeSearch();
   }, [deleted, viewMode, searchOpen, closeSearch]);
-
-  const onBackRef = useRef(onBack);
-  onBackRef.current = onBack;
-  const searchOpenRef = useRef(searchOpen);
-  searchOpenRef.current = searchOpen;
-  const isFullscreenRef = useRef(isFullscreen);
-  isFullscreenRef.current = isFullscreen;
 
   // 全屏预览属于 modal 层，优先级高于底层聊天搜索栏（overlay），防止物理返回键穿透关闭底层浮层。
   useEffect(() => {

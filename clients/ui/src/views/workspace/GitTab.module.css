@@ -129,6 +129,7 @@
 
 .dirtyChip::before {
   content: "";
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: var(--radius-full);
@@ -136,7 +137,7 @@
 }
 
 .dirtyChipOn {
-  background: var(--color-warn-soft);
+  font-weight: 600;
 }
 
 .list {
@@ -384,7 +385,7 @@
   }
 
   .dirtyChip:hover {
-    background: var(--color-warn-soft);
+    background: var(--color-hover);
   }
 }
 
@@ -419,11 +420,11 @@
   .dirtyChip {
     position: relative;
     height: 32px;
-    padding: 0 8px;
+    padding: 0 6px;
     font-size: var(--fs-sm);
   }
 
-  .dirtyChip::before {
+  .dirtyChip::after {
     content: "";
     position: absolute;
     inset: -6px -4px;
