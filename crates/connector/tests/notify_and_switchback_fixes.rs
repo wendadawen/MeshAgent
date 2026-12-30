@@ -224,6 +224,7 @@ fn cchild(cid: &str, status: SessionStatus, turns: Vec<CollabTurn>) -> CollabChi
         model: "gpt-5.4".into(),
         status,
         archived: false,
+        active_bg_tasks: 0,
         turns,
     }
 }

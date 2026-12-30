@@ -223,11 +223,34 @@ export function runIngest(
   const alerts: Alert[] = [];
   if (batch.length === 0) return alerts;
   const regular: EventEnvelope[] = [];
+  const bgChangedSessions = new Set<string>();
   for (const env of batch) {
     if (isEphemeralWorkspaceEvent(env)) {
       emitWorkspaceEvent(env);
+      if (env.session_id) bgChangedSessions.add(env.session_id);
     } else {
       regular.push(env);
+    }
+  }
+  if (bgChangedSessions.size > 0) {
+    const cur = store.getState();
+    const dirtyParents: string[] = [];
+    for (const sid of bgChangedSessions) {
+      const parentId = cur.sessions.find((x) => x.id === sid)?.parent_id;
+      if (
+        parentId &&
+        !cur.collabDirty[parentId] &&
+        (parentId in cur.collabs || cur.activeId === parentId)
+      ) {
+        dirtyParents.push(parentId);
+      }
+    }
+    if (dirtyParents.length > 0) {
+      store.setState((s) => {
+        const nextDirty = { ...s.collabDirty };
+        for (const pid of dirtyParents) nextDirty[pid] = true;
+        return { collabDirty: nextDirty };
+      });
     }
   }
   if (regular.length === 0) return alerts;

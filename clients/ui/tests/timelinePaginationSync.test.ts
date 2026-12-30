@@ -191,6 +191,7 @@ it("协作终态快照作废完成页及在途页，迟到待审批状态不能�
     model: "m",
     status: "running",
     archived: false,
+    active_bg_tasks: 0,
     turns: [
       {
         parent_id: "p",

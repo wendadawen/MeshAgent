@@ -177,6 +177,7 @@ describe("停靠决策卡与子会话原地审批", () => {
             model: child.model,
             status: "waiting_approval",
             archived: false,
+            active_bg_tasks: 0,
             turns: [
               {
                 turn_id: "ct1",

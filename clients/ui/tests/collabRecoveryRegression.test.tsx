@@ -75,6 +75,7 @@ function makeChild(
     model: "gpt-5-mini",
     status,
     archived,
+    active_bg_tasks: 0,
     turns,
   };
 }
@@ -254,6 +255,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       child_id: "a-wait",
       title: "待审批子项",
       status: "waiting_approval",
+      active_bg_tasks: 0,
       turns: [makeTurn("a-wait", "running", 9000, null)],
     };
     const activeRun: CollabChild = {
@@ -261,6 +263,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       child_id: "a-run",
       title: "运行中子项",
       status: "running",
+      active_bg_tasks: 0,
       turns: [makeTurn("a-run", "running", 9500, null)],
     };
     act(() => {

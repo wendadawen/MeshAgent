@@ -151,6 +151,7 @@ fn session_detail_populates_queue_and_active_collab_children() {
             model: "gpt-5.4".into(),
             status: child_status,
             archived: false,
+            active_bg_tasks: 0,
             turns: Vec::new(),
         }],
     };
@@ -397,6 +398,7 @@ fn archived_catchup_and_live_facts_win_over_late_rpc() {
             model: "m".into(),
             status: SessionStatus::Running,
             archived: false,
+            active_bg_tasks: 0,
             turns: vec![],
         }],
     };

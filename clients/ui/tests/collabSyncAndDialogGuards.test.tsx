@@ -42,6 +42,7 @@ function makeChild(): CollabChild {
     model: "gpt-5",
     status: "running",
     archived: false,
+    active_bg_tasks: 0,
     turns: [
       {
         turn_id: "t-1",

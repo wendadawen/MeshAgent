@@ -367,6 +367,7 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
         model: "gpt-5",
         status: "running",
         archived: false,
+        active_bg_tasks: 0,
         turns: [],
       },
     ];

@@ -311,6 +311,9 @@ function CollaborationPanel(props: {
             {stats.running > 0 ? (
               <span className={styles.active}>· 进行中 {stats.running}</span>
             ) : null}
+            {stats.watching > 0 ? (
+              <span className={styles.active}>· 后台任务 {stats.watching}</span>
+            ) : null}
             {stats.preparing > 0 ? (
               <span className={styles.muted}>· 准备中 {stats.preparing}</span>
             ) : null}
@@ -439,6 +442,7 @@ function CollaborationTabInner(props: {
       model: s.model,
       status: s.status,
       archived: s.archived,
+      active_bg_tasks: 0,
       turns: [],
     }));
   }, [metadataOnly, storedCollab, sessions, session.id]);

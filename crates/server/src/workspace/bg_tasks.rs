@@ -124,6 +124,32 @@ impl BackgroundTaskManager {
         count
     }
 
+    /// 批量统计指定会话列表当前活跃中的后台命令、待触发定时器与在途启动名额数（供协作视图判断值守态）。
+    pub async fn active_task_counts_for_sessions(
+        &self,
+        session_ids: &[String],
+    ) -> HashMap<String, u32> {
+        if session_ids.is_empty() {
+            return HashMap::new();
+        }
+        let guard = self.tasks.lock().await;
+        let mut out = HashMap::new();
+        for sid in session_ids {
+            let running = guard.get(sid).map_or(0, |bucket| {
+                bucket
+                    .items
+                    .iter()
+                    .filter(|task| task.is_running() || task.pending().is_some())
+                    .count()
+            });
+            let total = running.saturating_add(self.reserved_spawns.count(sid));
+            if total > 0 {
+                out.insert(sid.clone(), u32::try_from(total).unwrap_or(u32::MAX));
+            }
+        }
+        out
+    }
+
     pub(super) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.stopping.subscribe()
     }

@@ -150,6 +150,7 @@ impl SessionManager {
                 model: session.model,
                 status: session.status,
                 archived: session.archived,
+                active_bg_tasks: 0,
                 turns: child_turns,
             });
         }

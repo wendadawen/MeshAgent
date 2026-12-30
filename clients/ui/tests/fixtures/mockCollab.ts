@@ -169,6 +169,7 @@ export function createMockCollab(
           model: c.model,
           archived: c.archived,
           status: c.status,
+          active_bg_tasks: 0,
           turns: turns.filter((t) => t.parent_id === pid && t.child_id === cid).map(strip),
         },
       ];

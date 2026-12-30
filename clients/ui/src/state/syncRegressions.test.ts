@@ -347,6 +347,7 @@ describe("fix2-ui-state-sync regressions", () => {
       model: "sonnet",
       status: "waiting_approval" as const,
       archived: false,
+      active_bg_tasks: 0,
       turns: [
         {
           parent_id: "p1",

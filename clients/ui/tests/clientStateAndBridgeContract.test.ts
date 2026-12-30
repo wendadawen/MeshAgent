@@ -431,6 +431,7 @@ describe("client 状态与桥接终审回归", () => {
       model: "sonnet",
       status: "running",
       archived: false,
+      active_bg_tasks: 0,
       turns: [t1],
     };
     useMesh.setState({ collabs: { p1: [child1] } });

@@ -6,4 +6,8 @@ import type { SessionStatus } from "./SessionStatus";
 /**
  * 主会话协作视图中的单个协作子会话快照。
  */
-export type CollabChild = { child_id: string, title: string, provider: ProviderKind, model: string, status: SessionStatus, archived: boolean, turns: Array<CollabTurn>, };
+export type CollabChild = { child_id: string, title: string, provider: ProviderKind, model: string, status: SessionStatus, archived: boolean, 
+/**
+ * 该子会话当前运行中的后台命令与待触发定时器数（非零时表示仍在后台值守，不得视作已结清）。
+ */
+active_bg_tasks: number, turns: Array<CollabTurn>, };

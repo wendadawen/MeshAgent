@@ -452,6 +452,7 @@ describe("Collaboration / CollabRows / DecisionDock 回归", () => {
       model: "m1",
       status: "running",
       archived: false,
+      active_bg_tasks: 0,
       turns: [
         {
           parent_id: "p2",

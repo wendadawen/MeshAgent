@@ -20,6 +20,7 @@ function makeChild(turnStatus: "running" | "done"): CollabChild {
     model: "gpt-5",
     status: turnStatus === "running" ? "running" : "idle",
     archived: false,
+    active_bg_tasks: 0,
     turns: [
       {
         turn_id: "t-1",

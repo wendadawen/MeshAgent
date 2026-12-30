@@ -69,6 +69,9 @@ pub struct CollabChild {
     pub status: SessionStatus,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub archived: bool,
+    /// 该子会话当前运行中的后台命令与待触发定时器数（非零时表示仍在后台值守，不得视作已结清）。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub active_bg_tasks: u32,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub turns: Vec<CollabTurn>,
 }
@@ -119,11 +122,17 @@ mod tests {
             model: "sonnet".into(),
             status: SessionStatus::Idle,
             archived: false,
+            active_bg_tasks: 2,
             turns: vec![turn.clone()],
         };
         let raw = serde_json::to_string(&child)?;
         let decoded: CollabChild = serde_json::from_str(&raw)?;
         assert_eq!(decoded, child);
+
+        let minimal_child: CollabChild = serde_json::from_str(
+            r#"{"child_id":"c","title":"t","provider":"claude","model":"m","status":"idle"}"#,
+        )?;
+        assert_eq!(minimal_child.active_bg_tasks, 0);
 
         let minimal_turn: CollabTurn = serde_json::from_str(
             r#"{"turn_id":"t","parent_id":"p","child_id":"c","round":1,"status":"running","created_at":123}"#,

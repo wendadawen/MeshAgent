@@ -194,6 +194,7 @@ describe("CollabRows 展开运行中子会话与运行中轮次主动补拉", ()
       model: "gpt-5",
       status: "running",
       archived: false,
+      active_bg_tasks: 0,
       turns: [],
     };
     const runningWithTurn: CollabChild = {
@@ -203,6 +204,7 @@ describe("CollabRows 展开运行中子会话与运行中轮次主动补拉", ()
       model: "gpt-5",
       status: "running",
       archived: false,
+      active_bg_tasks: 0,
       turns: [
         {
           turn_id: "t-1",

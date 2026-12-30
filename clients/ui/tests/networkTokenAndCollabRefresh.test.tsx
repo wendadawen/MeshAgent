@@ -149,6 +149,7 @@ describe("CollabRows 离线展开运行中轮次不吞强刷意图", () => {
       model: "gpt-5",
       status: "running",
       archived: false,
+      active_bg_tasks: 0,
       turns: [
         {
           turn_id: "t-1",

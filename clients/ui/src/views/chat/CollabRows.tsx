@@ -29,6 +29,7 @@ type BadgeTone = "active" | "ok" | "error" | "warn";
 const STATE_VIEW: Record<ChildState | CollabTurnStatus, [string, BadgeTone]> = {
   preparing: ["准备中", "active"],
   running: ["进行中", "active"],
+  watching: ["后台任务", "active"],
   waiting: ["待处理", "warn"],
   done: ["已完成", "ok"],
   error: ["出错", "error"],
@@ -55,6 +56,7 @@ export function resolveChildState(child: CollabChild, metadataOnly = false): Chi
   if (!metadataOnly) return childState(child);
   if (!child.archived && child.status === "waiting_approval") return "waiting";
   if (!child.archived && child.status === "running") return "running";
+  if (!child.archived && (child.active_bg_tasks ?? 0) > 0) return "watching";
   if (child.status === "error") return "error";
   return "done";
 }
@@ -117,7 +119,11 @@ export const ChildRow = memo(function ChildRow(props: {
   const models = useModels(child.provider);
   const unread = useMesh((s) => Boolean(sessionById(s.sessions, child.child_id)?.unread));
   const state = resolveChildState(child, props.metadataOnly);
-  const [badgeText, badgeTone] = resolveStateView(state);
+  const [rawBadgeText, badgeTone] = resolveStateView(state);
+  const badgeText =
+    state === "watching" && (child.active_bg_tasks ?? 0) > 1
+      ? `后台任务 ${child.active_bg_tasks}`
+      : rawBadgeText;
   const modelText = modelLabel(models, child.model, null, false);
   const titleText = child.title || "未命名协作";
   const preview = childPreview(child);

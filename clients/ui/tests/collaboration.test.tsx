@@ -527,9 +527,62 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
               model: "gpt-5",
               status: "idle",
               archived: true,
+              active_bg_tasks: 0,
               turns: [],
             },
           ],
+        },
+      }));
+    });
+    expect(screen.queryByRole("region", { name: "协作会话" })).toBeNull();
+
+    // 空闲且已读子会话若仍挂着定时任务或后台命令（active_bg_tasks > 0），不得视作结束并保持可见。
+    act(() => {
+      useMesh.setState((s) => ({
+        collabs: {
+          ...s.collabs,
+          [COLLAB_PARENT_ID]: [
+            {
+              child_id: "bg-watch-1",
+              title: "定时巡检子代理",
+              provider: "codex",
+              model: "gpt-5",
+              status: "idle",
+              archived: false,
+              active_bg_tasks: 1,
+              turns: [
+                {
+                  parent_id: COLLAB_PARENT_ID,
+                  child_id: "bg-watch-1",
+                  turn_id: "t-done-1",
+                  round: 1,
+                  status: "done",
+                  start_seq: 1,
+                  end_seq: 2,
+                  summary: "本轮巡检完成",
+                  error: null,
+                  handled_at: 1000,
+                  created_at: 500,
+                  finished_at: 900,
+                },
+              ],
+            },
+          ],
+        },
+      }));
+    });
+    const watchRegion = screen.getByRole("region", { name: "协作会话" });
+    expect(watchRegion.textContent).toContain("后台任务 1");
+
+    // 后台任务归零后恢复自动隐藏。
+    act(() => {
+      useMesh.setState((s) => ({
+        collabs: {
+          ...s.collabs,
+          [COLLAB_PARENT_ID]: (s.collabs[COLLAB_PARENT_ID] ?? []).map((c) => ({
+            ...c,
+            active_bg_tasks: 0,
+          })),
         },
       }));
     });

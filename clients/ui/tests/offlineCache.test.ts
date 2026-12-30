@@ -521,6 +521,7 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
               model: "gpt-5",
               status: "waiting_approval",
               archived: false,
+              active_bg_tasks: 0,
               turns: [waitingTurn],
             },
           ],

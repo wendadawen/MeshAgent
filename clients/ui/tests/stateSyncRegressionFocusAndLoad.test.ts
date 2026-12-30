@@ -420,6 +420,7 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
       model: "sonnet",
       status: "idle" as const,
       archived: false,
+      active_bg_tasks: 0,
       turns: [],
     };
     useMesh.setState({

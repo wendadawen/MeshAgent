@@ -13,7 +13,8 @@ export interface CollabTurnEventsState {
   stale?: boolean;
 }
 
-export type ChildState = "waiting" | "running" | "preparing" | "error" | "interrupted" | "done";
+export type ChildState =
+  "waiting" | "running" | "preparing" | "watching" | "error" | "interrupted" | "done";
 
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hasOwn = (obj: object, key: string): boolean =>
@@ -47,6 +48,8 @@ export function childState(child: CollabChild): ChildState {
   }
   // 已创建但还没有轮次：留在活跃区，不显示成已完成。
   if (active && child.turns.length === 0 && child.status !== "error") return "preparing";
+  // 子会话仍挂着未触发定时器或运行中后台命令时属于值守中，不得视作已完成。
+  if (active && (child.active_bg_tasks ?? 0) > 0) return "watching";
   const last = child.turns.at(-1);
   if (child.status === "error" || last?.status === "error") return "error";
   if (last?.status === "interrupted") return "interrupted";
@@ -124,7 +127,7 @@ export function mergeCollabSnapshot(
   });
 }
 
-function sessionChild(s: Session, turns: CollabTurn[] = []): CollabChild {
+function sessionChild(s: Session, turns: CollabTurn[] = [], activeBgTasks = 0): CollabChild {
   return {
     child_id: s.id,
     title: s.title,
@@ -132,6 +135,7 @@ function sessionChild(s: Session, turns: CollabTurn[] = []): CollabChild {
     model: s.model,
     status: s.status,
     archived: s.archived,
+    active_bg_tasks: s.archived ? 0 : activeBgTasks,
     turns,
   };
 }
@@ -354,7 +358,7 @@ export function patchCollabOnSessionUpdated(
   ) {
     return same;
   }
-  const nextChild = sessionChild(nextSession, curTurns);
+  const nextChild = sessionChild(nextSession, curTurns, cur.active_bg_tasks ?? 0);
   const nextList = base.slice();
   nextList[idx] = nextChild;
   const crossed = (cur.status === "waiting_approval") !== (nextChild.status === "waiting_approval");
@@ -379,7 +383,15 @@ export function isCollabChild(
 }
 
 export function summarizeCollab(children: readonly CollabChild[]) {
-  const counts = { waiting: 0, running: 0, preparing: 0, error: 0, interrupted: 0, done: 0 };
+  const counts = {
+    waiting: 0,
+    running: 0,
+    preparing: 0,
+    watching: 0,
+    error: 0,
+    interrupted: 0,
+    done: 0,
+  };
   for (const c of children) {
     counts[childState(c)] += 1;
   }
@@ -394,9 +406,10 @@ const CHILD_STATE_PRIORITY: Record<ChildState, number> = {
   waiting: 0,
   running: 1,
   preparing: 2,
-  error: 3,
-  interrupted: 4,
-  done: 5,
+  watching: 3,
+  error: 4,
+  interrupted: 5,
+  done: 6,
 };
 
 function childLastActivityAt(child: CollabChild): number {
@@ -408,9 +421,10 @@ function childLastActivityAt(child: CollabChild): number {
   return latest;
 }
 
-/** 单个子协作是否已完全终态且全部轮次均已回执（或已归档）。未开始的新子会话不算已结清。 */
+/** 单个子协作是否已完全终态、全部轮次均已回执且无活跃后台任务/定时器（或已归档）。未开始的新子会话不算已结清。 */
 export function isChildSettledAndHandled(child: CollabChild): boolean {
   if (child.archived) return true;
+  if ((child.active_bg_tasks ?? 0) > 0) return false;
   if (isStatusBusy(child.status) || child.turns.length === 0) return false;
   return child.turns.every((t) => t.status !== "running" && t.handled_at !== null);
 }
