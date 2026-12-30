@@ -208,9 +208,10 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           <InboxMenu />
         </div>
 
+        {!query.trim() ? <QuotaStrip /> : null}
+
         <div className={styles.listWrap}>
           <div ref={listScrollRef} className={styles.list}>
-            {props.narrow && !query.trim() ? <QuotaStrip narrow /> : null}
             <SessionList query={query} narrow={props.narrow} scrollRef={listScrollRef} />
             {archived.length > 0 && !query.trim() ? (
               <div className={styles.archInline}>
@@ -256,7 +257,6 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           </div>
         </div>
 
-        {props.narrow ? null : <QuotaStrip />}
         {props.narrow ? null : <SidebarFooter online={online} />}
       </div>
     </SidebarActiveCtx.Provider>

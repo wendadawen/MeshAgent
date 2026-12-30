@@ -1,6 +1,6 @@
 // 额度弹层重连补拉，以及页面/弹层各自的剩余告警阈值。
 
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QuotaBuckets } from "../src/components/QuotaBuckets";
 import bucketStyles from "../src/components/QuotaBuckets.module.css";
@@ -9,7 +9,9 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
+import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
+import { testSession } from "./fixtures/domain";
 
 const connected = testConnectedState("h1", "Hub", {
   server: testServerInfo("h1", "Hub", { version: "1", data_dir: "/tmp", log_path: "" }),
@@ -253,5 +255,47 @@ describe("额度补拉与告警阈值", () => {
       },
     ]);
     expect(monthlyOnly[0]).toMatchObject({ provider: "codex", remaining: 72 });
+  });
+
+  it("桌面端与移动端侧栏均将额度条统一置顶于会话列表上方，并在搜索会话时自动收起", () => {
+    const sess = testSession({ id: "s-quota-pos", title: "测试会话" });
+    useMesh.setState({
+      hubId: "h1",
+      connection: connected,
+      sessions: [sess],
+      quotas: [
+        {
+          provider: "agy",
+          logged_in: true,
+          plan_label: "Antigravity",
+          buckets: [
+            {
+              id: "weekly",
+              window_duration_mins: 10_080,
+              label: "周额度",
+              remaining_percent: 98,
+              resets_at: null,
+            },
+          ],
+        },
+      ],
+    });
+
+    for (const narrow of [false, true]) {
+      const { unmount } = render(<Sidebar narrow={narrow} onCollapse={() => {}} />);
+      const stripBtn = screen.getByTitle("查看三家厂商官方剩余额度明细");
+      const sessionNode = screen.getByText("测试会话");
+      // 额度条严格位于会话列表之前
+      expect(
+        Boolean(stripBtn.compareDocumentPosition(sessionNode) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
+      // 输入搜索词时额度条自动隐藏，清空后恢复
+      const searchInput = screen.getByPlaceholderText("搜索会话");
+      fireEvent.change(searchInput, { target: { value: "测试" } });
+      expect(screen.queryByTitle("查看三家厂商官方剩余额度明细")).toBeNull();
+      fireEvent.change(searchInput, { target: { value: "" } });
+      expect(screen.getByTitle("查看三家厂商官方剩余额度明细")).toBeTruthy();
+      unmount();
+    }
   });
 });

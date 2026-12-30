@@ -1,13 +1,9 @@
-/* 官方额度三厂商总览条：桌面端平铺置于侧栏底部细线之下（零卡片套娃），移动端保留轻量单卡。 */
+/* 官方额度三厂商总览条：桌面端与移动端统一置顶平铺，无边框零卡片套娃。 */
 
 .wrap {
   position: relative;
   flex: none;
-  padding: 6px 10px 4px;
-}
-
-.wrapNarrow {
-  padding: 4px 0 8px;
+  padding: 2px 8px 6px;
 }
 
 .card {
@@ -110,41 +106,35 @@
 }
 
 @media (max-width: 959px) {
+  .wrap {
+    padding: 2px 14px 8px;
+  }
+
+  .grid {
+    gap: 6px;
+  }
+
+  .cell {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .meterWrap > svg {
+    height: 4px;
+  }
+
+  .pct,
+  .pctWarn,
+  .pctErr,
+  .pctMuted {
+    font-size: var(--fs-sm);
+  }
+
   .pop {
     width: 100%;
     min-width: 0;
     max-width: 100%;
   }
-}
-
-.wrapNarrow .card {
-  gap: 6px;
-  padding: 6px;
-  border-radius: var(--radius-xl);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1px var(--color-line);
-}
-
-.wrapNarrow .grid {
-  gap: 6px;
-}
-
-.wrapNarrow .cell {
-  gap: 6px;
-  padding: 7px 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-bg-side);
-}
-
-.wrapNarrow .meterWrap > svg {
-  height: 4px;
-}
-
-.wrapNarrow .pct,
-.wrapNarrow .pctWarn,
-.wrapNarrow .pctErr,
-.wrapNarrow .pctMuted {
-  font-size: var(--fs-sm);
 }
 
 @media (hover: hover) and (pointer: fine) {

@@ -89,7 +89,7 @@ function QuotaStripPopoverBody() {
   );
 }
 
-export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) {
+export const QuotaStrip = memo(function QuotaStrip() {
   const hubId = useMesh((s) => s.hubId);
   const quotas = useMesh((s) => s.quotas);
   const { online } = useQuotaLoader({ onlyWhenEmpty: true });
@@ -113,10 +113,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
   if (!visible) return null;
 
   return (
-    <div
-      ref={anchorRef}
-      className={props.narrow ? `${styles.wrap} ${styles.wrapNarrow}` : styles.wrap}
-    >
+    <div ref={anchorRef} className={styles.wrap}>
       <div className={styles.card}>
         <button
           type="button"
@@ -169,7 +166,7 @@ export const QuotaStrip = memo(function QuotaStrip(props: { narrow?: boolean }) 
       </div>
       {open ? (
         <Popover
-          placement={props.narrow ? "below-start" : "above-start"}
+          placement="below-start"
           mobileSheet
           sheetTitle="官方额度"
           onDismiss={close}
