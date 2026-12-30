@@ -1,11 +1,7 @@
-/* 系统唤醒通知条（后台任务完成 / 定时唤醒）：默认折叠成单行轻卡片，展开后有界滚动查看详情。 */
+/* 系统唤醒通知条（后台任务完成 / 定时唤醒）：无框轻行内触发器，展开后以左侧导轨承接详情。 */
 
 .card {
-  margin-bottom: 18px;
-  border-radius: var(--radius-lg);
-  background: var(--color-surface-sub);
-  border: 1px solid var(--color-line);
-  overflow: hidden;
+  margin-bottom: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -14,12 +10,16 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
-  padding: 6px 10px;
+  min-height: 28px;
+  margin-left: -4px;
+  padding: 4px 6px 4px 4px;
+  border-radius: var(--radius-sm);
   text-align: left;
-  color: var(--color-text-2);
+  color: var(--color-text-3);
   font-size: var(--fs-sm);
-  transition: background 0.12s var(--ease);
+  transition:
+    background-color 0.12s var(--ease),
+    color 0.12s var(--ease);
 }
 
 .chev,
@@ -46,7 +46,7 @@
   white-space: nowrap;
   font-size: var(--fs-sm);
   font-weight: 500;
-  color: var(--color-text);
+  color: var(--color-text-2);
 }
 
 .status {
@@ -83,8 +83,9 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px 10px;
-  border-top: 1px solid var(--color-line);
+  margin: 4px 0 4px 6px;
+  padding: 4px 0 4px var(--space-4);
+  border-left: 1.5px solid var(--color-line-strong);
 }
 
 .meta {
