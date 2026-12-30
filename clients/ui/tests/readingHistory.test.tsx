@@ -255,7 +255,7 @@ describe("FilesTab 跨文件阅读历史快捷键、鼠标侧键与 VS Code 精�
       );
 
       // 输入框聚焦时 Ctrl+- 不触发历史回退
-      const filterInput = view.getByPlaceholderText("搜索文件或内容…");
+      const filterInput = view.getByPlaceholderText("搜索");
       filterInput.focus();
       fireEvent.keyDown(filterInput, { key: "-", ctrlKey: true });
       expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(

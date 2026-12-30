@@ -420,7 +420,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
             <FilterInput
               grow
               value={fs.query}
-              placeholder="搜索文件或内容…"
+              placeholder="搜索"
               clearLabel="清空搜索"
               onChange={fs.setQuery}
             />

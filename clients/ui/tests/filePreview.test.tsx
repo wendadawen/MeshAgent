@@ -51,7 +51,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     const view = render(<FilesTab session={baseSession} />);
     await view.findByText("README.md");
 
-    fireEvent.change(view.getByPlaceholderText("搜索文件或内容…"), {
+    fireEvent.change(view.getByPlaceholderText("搜索"), {
       target: { value: "MeshAgent Hub ready" },
     });
     await waitFor(() =>
@@ -80,7 +80,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
       code: "file_access_denied",
       detail: "受保护的敏感凭据路径",
     });
-    fireEvent.change(view.getByPlaceholderText("搜索文件或内容…"), { target: { value: "" } });
+    fireEvent.change(view.getByPlaceholderText("搜索"), { target: { value: "" } });
     fireEvent.click(view.getByTitle("目录操作"));
     fireEvent.click(view.getByRole("menuitem", { name: "刷新目录" }));
     fireEvent.click(await view.findByText(".env"));
@@ -127,7 +127,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     await view.findByText("secret-a.md");
     fireEvent.click(view.getByText("sub-a"));
     fireEvent.click(view.getByText("secret-a.md"));
-    fireEvent.change(view.getByPlaceholderText("搜索文件或内容…"), { target: { value: "secret" } });
+    fireEvent.change(view.getByPlaceholderText("搜索"), { target: { value: "secret" } });
     await waitFor(() =>
       expect(workspace.searchWorkspaceFiles).toHaveBeenCalledWith(sessA.id, "secret"),
     );

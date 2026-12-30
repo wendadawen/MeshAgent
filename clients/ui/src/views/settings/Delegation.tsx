@@ -12,7 +12,7 @@ function maxChildrenOptions(current: number | null) {
   const values = [
     ...new Set([...MAX_CHILDREN_PRESETS, ...(current !== null && current >= 1 ? [current] : [])]),
   ].sort((a, b) => a - b);
-  return values.map((n) => ({ value: String(n), label: `${n} 个` }));
+  return values.map((n) => ({ value: String(n), label: String(n) }));
 }
 
 interface DelegationProps {
@@ -72,11 +72,11 @@ export function Delegation(props: DelegationProps) {
 
   return (
     <>
-      <Group title="协作并发" />
+      <Group title="协作" />
       <Card>
-        <Row label="同时运行子代理上限">
+        <Row label="并发上限">
           <Select
-            title="同时运行子代理上限"
+            title="并发上限"
             value={String(props.maxRunningChildren ?? "")}
             disabled={!editable || props.maxRunningChildren === null}
             groups={[{ options: maxChildrenOptions(props.maxRunningChildren) }]}
@@ -85,9 +85,7 @@ export function Delegation(props: DelegationProps) {
         </Row>
       </Card>
       <Group
-        title={
-          props.ready && selectedCount > 0 ? `协作允许模型 · ${selectedCount}` : "协作允许模型"
-        }
+        title={props.ready && selectedCount > 0 ? `协作模型 · ${selectedCount}` : "协作模型"}
         hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
         extra={
           props.ready && selectedCount > 0 ? (

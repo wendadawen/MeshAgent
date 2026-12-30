@@ -127,7 +127,7 @@
   border-radius: var(--radius-sm);
   background: transparent;
   font-size: var(--fs-sm);
-  font-weight: 450;
+  font-weight: 400;
   color: var(--color-text-3);
   white-space: nowrap;
   transition:
@@ -138,7 +138,7 @@
 .agentSegOn {
   background: var(--color-hover);
   color: var(--color-text);
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .dirStrip {
@@ -149,6 +149,14 @@
   width: 100%;
   padding: 0 4px;
   margin-top: var(--space-2);
+}
+
+.dirGroup {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
 }
 
 .dirRow {
@@ -169,6 +177,24 @@
   background: var(--color-active);
 }
 
+.dirClearBtn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  color: var(--color-text-4);
+  transition:
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease);
+}
+
+.dirClearBtn:disabled {
+  opacity: 0.4;
+}
+
 .dirIcon {
   flex: none;
   color: var(--color-text-4);
@@ -184,7 +210,7 @@
   min-width: 0;
   overflow: hidden;
   font-size: var(--fs-sm);
-  font-weight: 540;
+  font-weight: 500;
   color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -256,6 +282,11 @@
     background: var(--color-hover);
   }
 
+  .dirClearBtn:not(:disabled):hover {
+    background: var(--color-hover);
+    color: var(--color-text-2);
+  }
+
   .quickChip:not(:disabled):hover {
     background: var(--color-hover);
     color: var(--color-text);
@@ -264,6 +295,7 @@
 
 :global([data-kb-focus="1"]) .agentSeg:focus-visible,
 :global([data-kb-focus="1"]) .dirRow:focus-visible,
+:global([data-kb-focus="1"]) .dirClearBtn:focus-visible,
 :global([data-kb-focus="1"]) .quickChip:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
@@ -335,6 +367,11 @@
   .dirRow {
     height: 32px;
     padding: 0 8px;
+  }
+
+  .dirClearBtn {
+    width: 28px;
+    height: 28px;
   }
 
   .dirPath {

@@ -96,7 +96,7 @@ describe("FilesTab、FileTree、FileContextMenu 与 PathBreadcrumbs 回归", () 
     render(<FilesTab session={testSession({ id: "s1", title: "S1", cwd: "/repo" })} />);
     await screen.findByText("a.ts");
 
-    const input = screen.getByPlaceholderText("搜索文件或内容…");
+    const input = screen.getByPlaceholderText("搜索");
     fireEvent.change(input, { target: { value: "alpha" } });
     expect(await screen.findByText("ALPHA_MATCH")).toBeTruthy();
 

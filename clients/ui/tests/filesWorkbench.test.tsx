@@ -253,7 +253,7 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       openWorkspaceSearch(session.id, "targetSymbol");
     });
 
-    const input = view.getByPlaceholderText("搜索文件或内容…") as HTMLInputElement;
+    const input = view.getByPlaceholderText("搜索") as HTMLInputElement;
     await waitFor(() => expect(input.value).toBe("targetSymbol"));
     await waitFor(() => expect(searchSpy).toHaveBeenCalledWith(session.id, "targetSymbol"));
     expect(await view.findByText("src/caller.ts:L12")).toBeTruthy();

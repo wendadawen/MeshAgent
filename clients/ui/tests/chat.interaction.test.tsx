@@ -277,12 +277,12 @@ describe("ChatView & Sidebar core interactions", () => {
       onChangeMaxRunningChildren,
     };
     const { container, rerender, unmount } = render(<Delegation {...base} delegatedModels={{}} />);
-    expect(container.textContent).toContain("协作允许模型");
+    expect(container.textContent).toContain("协作模型");
     const box = container.querySelector('[role="checkbox"]');
     if (box) fireEvent.click(box);
     expect(onToggle).toHaveBeenCalledWith("codex", "gpt-5");
     rerender(<Delegation {...base} delegatedModels={{ codex: ["gpt-5"] }} />);
-    expect(container.textContent).toContain("协作允许模型 · 1");
+    expect(container.textContent).toContain("协作模型 · 1");
     const clearBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "清空",
     );
