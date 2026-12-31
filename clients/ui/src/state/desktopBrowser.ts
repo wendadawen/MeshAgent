@@ -250,8 +250,6 @@ export const desktopBrowserNavAction = async (
 ) => runTask(browserApi()?.navAction(action, sessionId));
 export const toggleDesktopBrowserDevTools = async (sessionId?: string | null) =>
   runTask(browserApi()?.toggleDevTools(sessionId));
-export const closeAllDesktopBrowserTabs = async (sessionId?: string | null) =>
-  runTask(browserApi()?.closeAllTabs(sessionId));
 
 /** 打开工作区「网页」标签并在该会话名下创建原生 Chromium 标签加载目标 URL。 */
 export async function openDesktopBrowserUrl(sessionId: string, url: string): Promise<void> {

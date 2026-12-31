@@ -7,7 +7,7 @@ import {
   isSafeSvgHref,
   sanitizeSvgStyle,
 } from "../../components/mermaidSanitize";
-import { base64ToBytes } from "../../lib/bytes";
+import { base64ToBytes } from "../../lib/utils";
 
 export const MAX_INLINE_SVG_BYTES = 2 * 1024 * 1024;
 export const MAX_INLINE_SVG_NODES = 20_000;

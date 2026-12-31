@@ -2,9 +2,12 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UpdateState } from "../src/bridge/interface";
-import { base64ToBytes, isCanonicalBase64 } from "../src/lib/bytes";
-import { writeClipboardText } from "../src/lib/clipboard";
-import { runWithConcurrency } from "../src/lib/concurrency";
+import {
+  base64ToBytes,
+  isCanonicalBase64,
+  runWithConcurrency,
+  writeClipboardText,
+} from "../src/lib/utils";
 import { errorText, toError } from "../src/state/errors";
 import {
   handleMarkdownLink,

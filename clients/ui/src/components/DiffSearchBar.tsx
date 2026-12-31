@@ -28,7 +28,7 @@ import {
   useCompositionGuard,
 } from "./keys";
 import { registerEscapeHandler } from "./overlayCore";
-import styles from "./DiffSearchBar.module.css";
+import styles from "./SearchControls.module.css";
 
 function isElementVisible(el: HTMLElement): boolean {
   if (el.closest("[hidden], [inert]")) return false;
@@ -422,7 +422,7 @@ export const DiffSearchBar = memo(function DiffSearchBar(props: {
         closeWithRestore();
       }}
     >
-      <div className={styles.field}>
+      <div className={`${styles.field} ${styles.boxed}`}>
         <Icon name="search" size={13} className={styles.ico} />
         <input
           ref={inputRef}

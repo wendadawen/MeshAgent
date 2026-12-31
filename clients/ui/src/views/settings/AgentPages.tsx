@@ -21,7 +21,7 @@ import type { AutoCompactSpec, ProviderKind } from "../../state/types";
 import { useHubActionLock } from "../hooks";
 import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
-import agentStyles from "./AgentPages.module.css";
+import agentStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {

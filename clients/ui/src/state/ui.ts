@@ -1,6 +1,6 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { writeClipboardText } from "../lib/clipboard";
+import { writeClipboardText } from "../lib/utils";
 import { EMPTY_DRAFT, patchNewChatDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
 import { persistHubDraft } from "./draftPersistence";
 import { isNarrowViewport } from "../lib/format";
@@ -211,28 +211,6 @@ export async function copyText(text: string, message = "已复制"): Promise<boo
   const ok = await writeClipboard(text).catch(() => false);
   toast(ok ? message : "复制失败，请手动长按选择复制", ok ? "copy" : "alert");
   return ok;
-}
-
-/** 同步用户手势内发起异步写入，Safari/WKWebView 需借 ClipboardItem Promise 保持手势上下文。 */
-export async function copyAsyncText(load: Promise<string>, message = "已复制"): Promise<boolean> {
-  const text = load.catch(() => "");
-  if (typeof ClipboardItem !== "undefined" && typeof navigator.clipboard?.write === "function") {
-    const data = text.then((value) => {
-      if (!value) throw new Error("没有可复制的选区");
-      return new Blob([value], { type: "text/plain" });
-    });
-    // 权限被拒时浏览器可能根本不读取数据，仍需接住空选区的拒绝。
-    void data.catch(() => undefined);
-    try {
-      await navigator.clipboard.write([new ClipboardItem({ "text/plain": data })]);
-      if (!(await text)) return false;
-      toast(message, "copy");
-      return true;
-    } catch {
-      // 不支持异步数据或剪贴板写入失败时再尝试原生桥与文本回退。
-    }
-  }
-  return copyText(await text, message);
 }
 
 export const FILE_MENTION_DRAG_MIME = "application/x-mesh-file-mention";

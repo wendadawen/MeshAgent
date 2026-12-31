@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SlotGuard } from "../../components/asyncHooks";
-import { runWithConcurrency } from "../../lib/concurrency";
+import { runWithConcurrency } from "../../lib/utils";
 import { reportError, toError } from "../../state/errors";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";

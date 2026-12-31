@@ -13,7 +13,7 @@ import { highlightDiffLine } from "./diffHighlight";
 import { splitDiffLinePrefix, type WordDiffSegment } from "./diffWord";
 import { Icon } from "./Icon";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
-import searchStyles from "./DiffSearchBar.module.css";
+import searchStyles from "./SearchControls.module.css";
 import styles from "./DiffLines.module.css";
 
 export interface DiffLineClickInfo {

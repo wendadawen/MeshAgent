@@ -5,7 +5,7 @@ import { Button } from "../../components/controls";
 import { useMountedRef } from "../../components/asyncHooks";
 import { formatBytes } from "../../lib/format";
 import type { HubStorageStats } from "../../protocol";
-import { cleanupHubStorage, loadHubStorage } from "../../state/hubStorage";
+import { cleanupHubStorage, loadHubStorage } from "../../state/workspace";
 import { currentHubEpoch, isHubEpoch } from "../../state/rpc";
 import { reportError } from "../../state/errors";
 import { toast, useMesh } from "../../state/store";

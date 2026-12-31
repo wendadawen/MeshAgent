@@ -11,7 +11,7 @@ import { isStatusBusy } from "../../state/types";
 import { useMesh } from "../../state/store";
 import { useHubActionLock, useNow } from "../hooks";
 import { Card, EmptyRow, Group } from "./parts";
-import procStyles from "./ProcessCard.module.css";
+import procStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
 function ProcIdleMeta(props: {

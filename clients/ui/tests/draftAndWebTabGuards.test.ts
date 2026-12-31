@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { HubEntry, UpdateConfig, UpdateState } from "../src/bridge/interface";
 import { splitStreamingBlocks } from "../src/components/markdownBlocks";
-import { base64ToBytes } from "../src/lib/bytes";
+import { base64ToBytes, runWithConcurrency } from "../src/lib/utils";
 import { isOnThisMachine, refreshLocalHubStatus, restartLocalHubWith } from "../src/state/localHub";
 import {
   canOpenDownloadOnClient,
@@ -23,8 +23,7 @@ import {
 import { openNewChat, selectSession } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import { clearComposerInsert, insertToComposer } from "../src/state/ui";
-import { runWithConcurrency } from "../src/lib/concurrency";
-import { isInternalInfraProcess } from "../src/views/workspace/taskHelpers";
+import { isInternalInfraProcess } from "../src/views/workspace/TaskItemRow";
 import { normalizeDesktopBrowserUrl } from "../src/state/desktopBrowser";
 import { createTestBridge } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";

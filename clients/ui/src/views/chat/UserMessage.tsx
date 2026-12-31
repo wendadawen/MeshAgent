@@ -11,7 +11,7 @@ import {
 } from "../../lib/systemMessage";
 import type { Draft } from "../../state/types";
 import { copyText, openLightbox } from "../../state/ui";
-import styles from "./UserMessage.module.css";
+import styles from "./ChatView.module.css";
 import wakeStyles from "./SystemWake.module.css";
 
 const LONG_MSG_CHARS = 600;

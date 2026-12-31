@@ -1,9 +1,8 @@
 // 官方额度明细弹层：按当前会话厂商置顶并按结构化 scope/id 归类，支持消耗节奏与 stale 轻提示。
 
 import { Icon, VendorMark } from "../../components/Icon";
-import { QuotaBuckets } from "../../components/QuotaBuckets";
-import { Button, Tag } from "../../components/controls";
-import { clock, formatResetIn, VENDOR_NAME } from "../../lib/format";
+import { Button, ProgressBar, Tag } from "../../components/controls";
+import { clock, formatResetIn, normalizeQuotaPercent, VENDOR_NAME } from "../../lib/format";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
 import { useNow } from "../hooks";
@@ -59,6 +58,61 @@ function fallbackSummary(q: ProviderQuota): string {
   }
   if (!q.logged_in) return "未登录";
   return q.provider === "claude" ? "首轮对话后同步" : "暂无官方额度";
+}
+
+interface QuotaBucketItem {
+  key: string;
+  label: string;
+  remainingPercent: number | null;
+  resetText: string | null;
+  detail?: string | null;
+  paceWarn?: boolean;
+}
+
+function pctClass(rem: number, zeroAt: number, lowAt: number): string | undefined {
+  if (rem <= zeroAt) return styles.pctZero;
+  if (rem <= lowAt) return styles.pctLow;
+  return styles.pct;
+}
+
+export function QuotaBuckets(props: { items: QuotaBucketItem[]; zeroAt: number; lowAt: number }) {
+  return (
+    <div className={styles.compact}>
+      {props.items.map((item) => {
+        const rem = normalizeQuotaPercent(item.remainingPercent);
+        return (
+          <div key={item.key} className={styles.compactItem}>
+            <div className={styles.compactRow}>
+              <span className={styles.compactLabel} title={item.label}>
+                {item.label}
+              </span>
+              <span className={styles.compactMeta}>
+                {item.paceWarn && rem !== null && rem > 0 ? (
+                  <span className={styles.paceWarn}>偏快</span>
+                ) : null}
+                {rem !== null ? (
+                  <span className={pctClass(rem, props.zeroAt, props.lowAt)}>剩余 {rem}%</span>
+                ) : (
+                  <span className={styles.na}>暂不适用</span>
+                )}
+              </span>
+            </div>
+            {rem !== null ? (
+              <ProgressBar
+                percent={rem}
+                variant="meter"
+                tone="remaining"
+                warnAt={props.lowAt}
+                errAt={props.zeroAt}
+              />
+            ) : null}
+            {item.detail ? <div className={styles.detail}>{item.detail}</div> : null}
+            {item.resetText ? <div className={styles.reset}>{item.resetText}</div> : null}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function QuotaPopover(props: {

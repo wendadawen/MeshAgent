@@ -3,7 +3,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { ERROR_MESSAGES } from "../protocol";
 import { Button } from "./controls";
-import styles from "./ErrorBoundary.module.css";
+import styles from "./layout.module.css";
 
 interface Props {
   children: ReactNode;
@@ -105,11 +105,11 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (!this.state.hasError) return this.props.children;
     return (
-      <div className={styles.wrap} role="alert">
-        <div className={styles.card}>
-          <h2 className={styles.title}>当前页面遇到异常</h2>
-          <p className={styles.detail}>{formatBoundaryError(this.state.error)}</p>
-          <div className={styles.actions}>
+      <div className={styles.errWrap} role="alert">
+        <div className={styles.errCard}>
+          <h2 className={styles.errTitle}>当前页面遇到异常</h2>
+          <p className={styles.errDetail}>{formatBoundaryError(this.state.error)}</p>
+          <div className={styles.errActions}>
             <Button variant="primary" size="sm" onClick={this.reset}>
               重试恢复
             </Button>

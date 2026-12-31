@@ -11,7 +11,7 @@ import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types
 import { useDismiss } from "../hooks";
 import { QuotaPopover } from "./QuotaPopover";
 import { useQuotaLoader } from "./useQuotaLoader";
-import styles from "./QuotaStrip.module.css";
+import styles from "./QuotaPopover.module.css";
 
 const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
 const WEEK_DURATION_MINS = 10_080;
@@ -113,7 +113,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
   if (!visible) return null;
 
   return (
-    <div ref={anchorRef} className={styles.wrap}>
+    <div ref={anchorRef} className={styles.stripWrap}>
       <div className={styles.card}>
         <button
           type="button"
@@ -133,7 +133,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
                     ? styles.pctErr
                     : entry.remaining <= 20
                       ? styles.pctWarn
-                      : styles.pct;
+                      : styles.stripPct;
               return (
                 <span
                   key={entry.provider}

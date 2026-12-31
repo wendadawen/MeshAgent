@@ -20,7 +20,7 @@ import { McpPage } from "../src/views/settings/McpPage";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { ServerLogModal } from "../src/views/settings/ServerLogModal";
 import { SettingsView } from "../src/views/settings/SettingsView";
-import { validateRelayUrl } from "../src/views/settings/relayUrl";
+import { validateRelayUrl } from "../src/views/settings/HubPages";
 import { testCaps, testConnectedState, testHub, testLink, testServerInfo } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";
 

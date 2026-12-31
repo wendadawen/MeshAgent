@@ -78,26 +78,6 @@
   font-weight: 500;
 }
 
-.reviewNav {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 0;
-}
-
-.reviewStepCount {
-  padding: 0 2px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-3);
-  white-space: nowrap;
-}
-
-.reviewPrev {
-  transform: rotate(180deg);
-}
-
 .deletedChip {
   flex: none;
   font-size: var(--fs-2xs);
@@ -114,11 +94,6 @@
   .scopeBtn {
     height: 26px;
     padding: 0 10px;
-  }
-
-  .reviewNav {
-    gap: 0;
-    padding: 0 1px;
   }
 }
 

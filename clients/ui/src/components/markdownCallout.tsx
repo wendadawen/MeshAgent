@@ -2,18 +2,18 @@
 
 import { Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { Icon, type IconName } from "./Icon";
-import styles from "./MarkdownCallout.module.css";
+import styles from "./Markdown.module.css";
 
 type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
 
 const CALLOUT_RE = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n)?([\s\S]*)$/i;
 
 const CALLOUT_META: Record<CalloutKind, { label: string; icon: IconName; cls: string }> = {
-  note: { label: "说明", icon: "info", cls: styles.note ?? "" },
-  tip: { label: "提示", icon: "spark", cls: styles.tip ?? "" },
-  important: { label: "重要", icon: "alert", cls: styles.important ?? "" },
-  warning: { label: "注意", icon: "alert", cls: styles.warning ?? "" },
-  caution: { label: "警告", icon: "alert", cls: styles.caution ?? "" },
+  note: { label: "说明", icon: "info", cls: styles.calloutNote ?? "" },
+  tip: { label: "提示", icon: "spark", cls: styles.calloutTip ?? "" },
+  important: { label: "重要", icon: "alert", cls: styles.calloutImportant ?? "" },
+  warning: { label: "注意", icon: "alert", cls: styles.calloutWarning ?? "" },
+  caution: { label: "警告", icon: "alert", cls: styles.calloutCaution ?? "" },
 };
 
 interface ElementWithChildren extends ReactElement<{ children?: ReactNode }> {}
@@ -61,11 +61,11 @@ export function MarkdownBlockquote(props: { children?: ReactNode }) {
 
   return (
     <aside className={`${styles.callout} ${meta.cls}`} data-callout={parsed.kind}>
-      <div className={styles.title}>
+      <div className={styles.calloutTitle}>
         <Icon name={meta.icon} size={14} />
         <span>{meta.label}</span>
       </div>
-      {body.length > 0 ? <div className={styles.body}>{body}</div> : null}
+      {body.length > 0 ? <div className={styles.calloutBody}>{body}</div> : null}
     </aside>
   );
 }

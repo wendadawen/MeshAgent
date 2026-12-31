@@ -5,11 +5,11 @@ import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import type { RemoteBrowserSnapshot } from "../../protocol";
 import { errorLine, toError } from "../../state/errors";
-import { fetchRemoteBrowserSnapshot } from "../../state/remoteWeb";
+import { fetchRemoteBrowserSnapshot } from "../../state/workspace";
 import { useMesh } from "../../state/store";
 import { isStatusBusy } from "../../state/types";
 import { useHubSlotGuard } from "../hooks";
-import styles from "./RemoteWebView.module.css";
+import styles from "./WebTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const BUSY_POLL_MS = 1200;

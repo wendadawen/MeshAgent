@@ -10,7 +10,7 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
+import { IconButton, InlineStepper } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
 import { isOnThisMachine } from "../../state/localHub";
@@ -229,29 +229,15 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
       {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
       <div className={styles.previewActions}>
         {showReviewNav && review && props.onStepReview ? (
-          <span className={diffStyles.reviewNav} data-review-bar>
-            <IconButton
-              size="sm"
-              disabled={review.index <= 0}
-              title="上一个变更文件"
-              aria-label="上一个变更文件"
-              onClick={() => props.onStepReview?.(-1)}
-            >
-              <Icon name="chevR" size={12} className={diffStyles.reviewPrev} />
-            </IconButton>
-            <span className={diffStyles.reviewStepCount}>
-              {review.index + 1} / {review.files.length}
-            </span>
-            <IconButton
-              size="sm"
-              disabled={review.index >= review.files.length - 1}
-              title="下一个变更文件"
-              aria-label="下一个变更文件"
-              onClick={() => props.onStepReview?.(1)}
-            >
-              <Icon name="chevR" size={12} />
-            </IconButton>
-          </span>
+          <InlineStepper
+            index={review.index}
+            count={review.files.length}
+            groupLabel="切换变更文件"
+            prevLabel="上一个变更文件"
+            nextLabel="下一个变更文件"
+            dataAttr="data-review-bar"
+            onStep={props.onStepReview}
+          />
         ) : null}
         {!props.binary && (!props.deleted || props.viewMode === "diff") ? (
           <IconButton

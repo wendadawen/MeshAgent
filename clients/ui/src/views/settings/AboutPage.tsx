@@ -8,7 +8,7 @@ import { saveUpdateConfig, useUpdater } from "../../state/updater";
 import type { UpdateMirrorMode } from "../../bridge/interface";
 import { triggerCheckForUpdates, useUpdateAction } from "../useUpdateAction";
 import { Card, formatAppVersion, Group, Row, Value } from "./parts";
-import aboutStyles from "./AboutPage.module.css";
+import aboutStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
 const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [

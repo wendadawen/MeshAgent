@@ -2,7 +2,7 @@
 
 import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
-import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";

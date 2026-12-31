@@ -1,39 +1,174 @@
-// 中继草稿不被连接抖动冲掉，以及外部 MCP 受限环境变量的提交前拦截。
+// 本机一键连接、中继草稿防抖动覆盖与外部 MCP 受限环境变量校验综合回归测试。
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ClientBridge, HubEntry } from "../src/bridge/interface";
 import * as hubActions from "../src/state/hubActions";
+import { adoptLocalHubWith, EMPTY_LOCAL_HUB } from "../src/state/localHub";
+import { setBridge } from "../src/state/rpc";
 import { useMesh } from "../src/state/store";
+import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { parseEnvLines } from "../src/views/settings/mcpArgs";
 import { McpPage } from "../src/views/settings/McpPage";
-import { testConnectedState, testServerInfo } from "./fixtures/bridge";
+import { createTestBridge, testConnectedState, testHub, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
 
-const connected = (hubId: string) =>
-  testConnectedState(hubId, `Hub ${hubId}`, {
-    server: testServerInfo(hubId, `Hub ${hubId}`, {
-      version: "0.7.2",
-      data_dir: "/tmp",
-      log_path: "/tmp/hub.log",
-    }),
-    latencyMs: 5,
+describe("local quick connect", () => {
+  const LOCAL_ENTRY: HubEntry = testHub("local-node-1", "本机 Hub", {
+    lanUrls: ["ws://127.0.0.1:39771/ws"],
   });
 
-const hub = (hubId: string, relayUrl: string | null) => ({
-  hubId,
-  name: hubId,
-  lanUrls: ["ws://127.0.0.1:39771/ws"],
-  relayUrl,
-  networkMode: "auto" as const,
-});
+  function makeLocalBridge(overrides: Partial<ClientBridge> = {}): ClientBridge {
+    const { bridge } = createTestBridge({
+      capabilities: { platform: "macos", canStartLocalHub: true },
+      listHubs: vi.fn(async () => [LOCAL_ENTRY]),
+      pairHub: vi.fn(async () => LOCAL_ENTRY),
+      pairLocalHub: vi.fn(async () => LOCAL_ENTRY),
+      localHubStatus: vi.fn(async () => EMPTY_LOCAL_HUB),
+      ...overrides,
+    });
+    if ("pairLocalHub" in overrides && overrides.pairLocalHub === undefined) {
+      delete bridge.pairLocalHub;
+    }
+    return bridge;
+  }
 
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
+  beforeEach(() => {
+    useMesh.setState({
+      hubs: [],
+      hubId: null,
+      dialog: { kind: "addHub" },
+      toasts: [],
+      localHub: EMPTY_LOCAL_HUB,
+      connection: { state: "disconnected", reason: null },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    setBridge(null);
+  });
+
+  it("adoptLocalHubWith prefers pairingCode and falls back to pairLocalHub", async () => {
+    const b1 = makeLocalBridge();
+    useMesh.setState({
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: "ma1-first",
+        nodeId: "local-node-1",
+        canQuickConnect: true,
+      },
+    });
+    expect(await adoptLocalHubWith(b1)).toEqual([LOCAL_ENTRY]);
+    expect(b1.pairHub).toHaveBeenCalledWith("ma1-first");
+    expect(b1.pairLocalHub).not.toHaveBeenCalled();
+
+    const b2 = makeLocalBridge();
+    useMesh.setState({
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "local-node-1",
+        canQuickConnect: true,
+      },
+    });
+    expect(await adoptLocalHubWith(b2)).toEqual([LOCAL_ENTRY]);
+    expect(b2.pairHub).not.toHaveBeenCalled();
+    expect(b2.pairLocalHub).toHaveBeenCalledTimes(1);
+
+    const b3 = makeLocalBridge({ pairLocalHub: undefined });
+    expect(await adoptLocalHubWith(b3)).toEqual([]);
+  });
+
+  it("AddHubDialog shows one-click button only when local hub is running and not yet added", async () => {
+    const bridge = makeLocalBridge();
+    setBridge(bridge);
+    useMesh.setState({
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "local-node-1",
+        canQuickConnect: true,
+      },
+    });
+
+    const { rerender } = render(<AddHubDialog />);
+    const btn = screen.getByRole("button", { name: "连接本机 Hub" });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(bridge.pairLocalHub).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(useMesh.getState().dialog).toBeNull();
+    });
+
+    useMesh.setState({ hubs: [LOCAL_ENTRY], dialog: { kind: "addHub" } });
+    rerender(<AddHubDialog />);
+    expect(screen.queryByRole("button", { name: "连接本机 Hub" })).toBeNull();
+
+    useMesh.setState({
+      hubs: [],
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "local-node-1",
+        canQuickConnect: false,
+      },
+    });
+    rerender(<AddHubDialog />);
+    expect(screen.queryByRole("button", { name: "连接本机 Hub" })).toBeNull();
+  });
+
+  it("AddHubDialog surfaces error message when pairLocalHub rejects", async () => {
+    const bridge = makeLocalBridge({
+      pairLocalHub: vi.fn(async () => {
+        throw { code: "pairing_code_invalid", detail: "密钥已失效" };
+      }),
+    });
+    setBridge(bridge);
+    useMesh.setState({
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "local-node-1",
+        canQuickConnect: true,
+      },
+    });
+
+    render(<AddHubDialog />);
+    fireEvent.click(screen.getByRole("button", { name: "连接本机 Hub" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(useMesh.getState().dialog).not.toBeNull();
+  });
 });
 
 describe("中继草稿与 MCP 环境变量", () => {
+  const connected = (hubId: string) =>
+    testConnectedState(hubId, `Hub ${hubId}`, {
+      server: testServerInfo(hubId, `Hub ${hubId}`, {
+        version: "0.7.2",
+        data_dir: "/tmp",
+        log_path: "/tmp/hub.log",
+      }),
+      latencyMs: 5,
+    });
+
+  const hub = (hubId: string, relayUrl: string | null) =>
+    testHub(hubId, hubId, { lanUrls: ["ws://127.0.0.1:39771/ws"], relayUrl });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
   it("连接抖动和远端回写不冲掉未保存草稿，保存成功回填本次规范化地址", async () => {
     const saveGate = deferred<boolean>();
     const updateSpy = vi
@@ -107,7 +242,6 @@ describe("中继草稿与 MCP 环境变量", () => {
     expect(input.value).toBe("");
     expect(saveBtn.disabled).toBe(true);
 
-    // 异步拉取到 Hub 已配置的 WSS 中继地址：输入框同步展示且保存按钮仍禁用，防止误点清空。
     act(() => {
       useMesh.setState({
         relayUrl: "wss://synced.example.com",
@@ -118,7 +252,6 @@ describe("中继草稿与 MCP 环境变量", () => {
     expect(saveBtn.disabled).toBe(true);
     expect(updateSpy).not.toHaveBeenCalled();
 
-    // 用户主动清空输入框后才允许提交清空。
     fireEvent.change(input, { target: { value: "" } });
     expect(saveBtn.disabled).toBe(false);
     fireEvent.click(saveBtn);
@@ -176,7 +309,6 @@ describe("中继草稿与 MCP 环境变量", () => {
     fireEvent.click(screen.getByRole("button", { name: "删除" }));
     expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
 
-    // 同 Hub 断线再重连：草稿完整保留，删除二次确认态复位
     act(() => {
       useMesh.setState({ connection: { state: "disconnected", reason: null } });
     });
@@ -187,7 +319,6 @@ describe("中继草稿与 MCP 环境变量", () => {
     expect((screen.getByPlaceholderText("命令") as HTMLInputElement).value).toBe("uvx");
     expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
 
-    // 切换 Hub 后表单草稿清空
     act(() => {
       useMesh.setState({ hubId: "h2", connection: connected("h2") });
     });

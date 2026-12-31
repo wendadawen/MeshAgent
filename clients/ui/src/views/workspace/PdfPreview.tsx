@@ -14,7 +14,7 @@ import { observeElementResize } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Button, IconButton } from "../../components/controls";
 import { errorLine } from "../../state/errors";
-import { base64ToBytes } from "../../lib/bytes";
+import { base64ToBytes } from "../../lib/utils";
 import {
   acquirePage,
   cleanupIdlePage,

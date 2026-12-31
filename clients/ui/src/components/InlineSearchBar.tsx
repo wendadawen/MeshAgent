@@ -5,7 +5,7 @@ import { Icon } from "./Icon";
 import { IconButton } from "./controls";
 import { hasBlockingOverlay, useCompositionGuard } from "./keys";
 import { registerEscapeHandler } from "./overlayCore";
-import styles from "./InlineSearchBar.module.css";
+import styles from "./SearchControls.module.css";
 
 export function InlineSearchBar(props: {
   query: string;

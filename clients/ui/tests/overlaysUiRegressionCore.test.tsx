@@ -16,7 +16,7 @@ import { useCopyFeedback, useKeyedLock, useSubmitLock } from "../src/components/
 import { ProgressBar, Segmented } from "../src/components/controls";
 import { ErrorBoundary, formatBoundaryError } from "../src/components/ErrorBoundary";
 import { Popover } from "../src/components/overlays";
-import { QuotaBuckets } from "../src/components/QuotaBuckets";
+import { QuotaBuckets } from "../src/views/sidebar/QuotaPopover";
 import { useVirtualWindow } from "../src/components/useVirtualWindow";
 import { formatFileMention, normalizeQuotaPercent, safeBidiText } from "../src/lib/format";
 import { ERROR_MESSAGES } from "../src/protocol";

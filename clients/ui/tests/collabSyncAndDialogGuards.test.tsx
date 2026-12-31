@@ -19,7 +19,7 @@ import { collabTurnKey } from "../src/state/collabModel";
 import * as collaboration from "../src/state/collaboration";
 import * as connection from "../src/state/connection";
 import * as hubActions from "../src/state/hubActions";
-import * as hubStorage from "../src/state/hubStorage";
+import * as hubStorage from "../src/state/workspace";
 import { useMesh } from "../src/state/store";
 import * as ui from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";

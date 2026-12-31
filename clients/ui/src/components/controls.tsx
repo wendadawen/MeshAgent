@@ -3,6 +3,7 @@
 import { useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import styles from "./controls.module.css";
+import layoutStyles from "./layout.module.css";
 
 export { ImageAttachments } from "./ImageAttachments";
 export { Select } from "./Select";
@@ -123,6 +124,53 @@ export function TextInput(props: InputHTMLAttributes<HTMLInputElement> & { grow?
 
 export function Tag(props: { children: ReactNode; accent?: boolean }) {
   return <span className={cx(styles.tag, props.accent && styles.tagAccent)}>{props.children}</span>;
+}
+
+/** 通用无边框紧凑翻页器（供 Git Diff 与多文件审阅顶栏共用）：零外框、触屏自动扩大隐形点击区。 */
+export function InlineStepper(props: {
+  index: number;
+  count: number;
+  groupLabel: string;
+  prevLabel: string;
+  nextLabel: string;
+  onStep: (delta: -1 | 1) => void;
+  dataAttr?: string;
+}) {
+  const { index, count, groupLabel, prevLabel, nextLabel, onStep, dataAttr } = props;
+  const atStart = index <= 0;
+  const atEnd = index >= count - 1;
+  return (
+    <div
+      className={layoutStyles.stepper}
+      role="group"
+      aria-label={groupLabel}
+      {...(dataAttr ? { [dataAttr]: "" } : {})}
+    >
+      <button
+        type="button"
+        className={layoutStyles.stepperBtn}
+        title={prevLabel}
+        aria-label={prevLabel}
+        disabled={atStart}
+        onClick={() => onStep(-1)}
+      >
+        <Icon name="chevR" size={12} className={layoutStyles.stepperPrev} />
+      </button>
+      <span className={layoutStyles.stepperCount} aria-live="polite">
+        {index + 1} / {count}
+      </span>
+      <button
+        type="button"
+        className={layoutStyles.stepperBtn}
+        title={nextLabel}
+        aria-label={nextLabel}
+        disabled={atEnd}
+        onClick={() => onStep(1)}
+      >
+        <Icon name="chevR" size={12} />
+      </button>
+    </div>
+  );
 }
 
 export type DotTone =

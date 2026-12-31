@@ -1,18 +1,221 @@
-// 工作区套件（文件多格式渲染/图标、Git 分支与未提交 diff、进程树观测、官方额度页、服务日志与多题提问卡）回归测试。
+// Git 提交图布局与按需单文件 Diff、工作区套件（文件预览/未提交 Diff/进程树/后台任务/额度/服务日志/多题提问卡）回归测试。
 
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
+import { makeSession } from "../src/bridge/mockData";
 import { QuestionCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
-import * as workspace from "../src/state/workspace";
+import type { GitCommitInfo } from "../src/protocol";
 import { useMesh } from "../src/state/store";
+import * as workspace from "../src/state/workspace";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
 import { FilesTab } from "../src/views/workspace/FilesTab";
+import {
+  buildBranchGroups,
+  compactCommitRefs,
+  layoutGitGraph,
+} from "../src/views/workspace/gitGraph";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { TasksTab } from "../src/views/workspace/TasksTab";
+import { testConnectedState } from "./fixtures/bridge";
 import { bootMockBridge } from "./fixtures/stubs";
+
+describe("Git 提交图布局与按需单文件 Diff", () => {
+  const commit = (sha: string, ...parents: string[]): GitCommitInfo => ({
+    sha,
+    short_sha: sha,
+    message: `提交 ${sha}`,
+    parents,
+    author: "测试作者",
+    timestamp: 1,
+    refs: [],
+  });
+  const history = [
+    commit("merge", "base", "topic"),
+    commit("topic", "root"),
+    commit("base", "root"),
+    commit("root"),
+  ];
+
+  beforeEach(() => {
+    useMesh.setState({ connection: testConnectedState("hub", "Hub") });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("列表以单行标题为主，完整展示长分支名不截断，分支经过其他提交时不断线，点击就地展开变更文件面板", async () => {
+    const longBranch = "feature/team/very-long-workspace-branch-name";
+    const richHistory = [
+      { ...history[0]!, refs: [longBranch, "origin/main"] },
+      ...history.slice(1),
+    ];
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: longBranch,
+      branches: [],
+      dirty_files: [],
+      commits: richHistory,
+    });
+    const open = vi.spyOn(workspace, "loadGitCommit").mockResolvedValue({
+      ...commit("topic", "root"),
+      message: "主题分支完整说明",
+      files: [],
+      diff: "",
+      truncated: false,
+    });
+    const session = makeSession({
+      id: "git-view",
+      title: "项目",
+      provider: "codex",
+      model: "gpt-5",
+    });
+    render(<GitTab session={session} />);
+    const topic = await screen.findByRole("button", { name: /提交 topic/ });
+    expect(screen.queryByText("干净")).toBeNull();
+    const merge = screen.getByRole("button", { name: /提交 merge/ });
+    expect(within(merge).getByText(longBranch)).toBeTruthy();
+    expect(within(merge).getByText("origin/main")).toBeTruthy();
+    expect(screen.queryByText("+1")).toBeNull();
+    expect(topic.title).toContain("测试作者");
+    expect(topic.querySelectorAll("svg path").length).toBeGreaterThan(1);
+    expect(merge.querySelector("svg")?.querySelectorAll("circle")).toHaveLength(2);
+    fireEvent.click(topic);
+    const detailMsg = await screen.findByText("主题分支完整说明");
+    expect(open).toHaveBeenCalledWith("git-view", "topic");
+    const panel = detailMsg.closest('[data-commit-files="topic"]');
+    expect(panel).toBeTruthy();
+    expect(within(panel as HTMLElement).getByText(/测试作者/)).toBeTruthy();
+    expect(within(panel as HTMLElement).getByText("修改了 0 个文件")).toBeTruthy();
+    fireEvent.click(topic);
+    expect(screen.queryByText("主题分支完整说明")).toBeNull();
+  });
+
+  it("主线直通，支线颜色跨行保持到共同父节点", () => {
+    const rows = layoutGitGraph(history);
+    const [merge, topic, base, root] = [rows[0]!, rows[1]!, rows[2]!, rows[3]!];
+    expect(merge.edges).toEqual([
+      { from: 0, to: 0, color: merge.color, part: "out" },
+      { from: 0, to: 1, color: topic.color, part: "out" },
+    ]);
+    expect(topic.color).not.toBe(merge.color);
+    expect(base.color).toBe(merge.color);
+    expect(base.edges).toContainEqual({ from: 1, to: 1, color: topic.color, part: "through" });
+    expect(root.edges).toEqual([
+      { from: 0, to: 0, color: merge.color, part: "in" },
+      { from: 1, to: 0, color: topic.color, part: "in" },
+    ]);
+  });
+
+  it("筛选缺失第一父提交时不误连主线，其他父提交独立分叉", () => {
+    const rows = layoutGitGraph([
+      commit("tip", "missing", "second", "third"),
+      commit("unrelated", "omitted"),
+      commit("second"),
+      commit("third"),
+    ]);
+    const [tip, unrelated, second, third] = [rows[0]!, rows[1]!, rows[2]!, rows[3]!];
+    expect(tip.edges.map((edge) => edge.to)).toEqual([1, 2]);
+    expect(unrelated.edges.every((edge) => edge.part === "through")).toBe(true);
+    expect(second.lane).toBe(1);
+    expect(third.lane).toBe(2);
+  });
+
+  it("点击提交先就地展示变更文件数量与清单，点选文件再按需拉取单文件 Diff 并缓存", async () => {
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: "main",
+      branches: [],
+      dirty_files: [],
+      commits: [commit("big1", "root")],
+    });
+    const loadCommit = vi
+      .spyOn(workspace, "loadGitCommit")
+      .mockImplementation(async (_sid, sha, path) => {
+        if (path === "docs/dev/工作日志.md") {
+          return {
+            ...commit(sha, "root"),
+            files: [],
+            diff: "diff --git a/docs/dev/工作日志.md b/docs/dev/工作日志.md\n@@ -1 +1,2 @@\n+新增日志行\n",
+            truncated: false,
+          };
+        }
+        return {
+          ...commit(sha, "root"),
+          message: "含大 HTML 的提交",
+          files: [
+            { path: "docs/report.html", status: "M", additions: 199, deletions: 283 },
+            { path: "docs/dev/工作日志.md", status: "M", additions: 6, deletions: 0 },
+          ],
+          diff: "",
+          truncated: false,
+        };
+      });
+    const session = makeSession({
+      id: "git-trunc",
+      title: "项目",
+      provider: "codex",
+      model: "gpt-5",
+    });
+    const { container } = render(<GitTab session={session} />);
+    fireEvent.click(await screen.findByRole("button", { name: /提交 big1/ }));
+    expect(await screen.findByText("修改了 2 个文件")).toBeTruthy();
+    expect(screen.getByText("report.html")).toBeTruthy();
+    expect(screen.getByText("工作日志.md")).toBeTruthy();
+    expect(container.textContent).not.toContain("+新增日志行");
+
+    fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
+    await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
+    expect(loadCommit).toHaveBeenCalledWith("git-trunc", "big1", "docs/dev/工作日志.md");
+    expect(screen.queryByText("Diff（前 256 KB）")).toBeNull();
+
+    fireEvent.click(screen.getByTitle("返回"));
+    expect(screen.getByText("修改了 2 个文件")).toBeTruthy();
+    fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
+    await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
+    expect(loadCommit).toHaveBeenCalledTimes(2);
+  });
+
+  it("分支下拉去掉误导星号并归入次级当前标注，同提交本地与远程同名引用合并单行展示", () => {
+    const groups = buildBranchGroups(
+      [
+        { name: "personal/dev-a3b", current: true, remote: false, ahead: 1, behind: 0 },
+        { name: "main", current: false, remote: false, ahead: 0, behind: 0 },
+      ],
+      "personal/dev-a3b",
+    );
+    const local = groups.find((g) => g.label.startsWith("本地分支"));
+    expect(local?.options[0]).toEqual({
+      value: "personal/dev-a3b",
+      label: "personal/dev-a3b",
+      meta: "当前 · ↑1",
+    });
+
+    expect(
+      compactCommitRefs([
+        "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+        "origin/personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+        "origin/main",
+      ]),
+    ).toEqual([
+      {
+        key: "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+        label: "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+        remote: "origin",
+        title:
+          "personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni · origin/personal/wendadawen/dev-v0.34.0-kunlun-a3b-omni",
+      },
+      {
+        key: "origin/main",
+        label: "origin/main",
+        remote: undefined,
+        title: "origin/main",
+      },
+    ]);
+  });
+});
 
 describe("工作区套件、提问卡片与服务日志", () => {
   let stopBoot: (() => void) | null = null;
@@ -38,7 +241,6 @@ describe("工作区套件、提问卡片与服务日志", () => {
       render(<FilesTab session={session} />);
     fireEvent.click(await findByText("README.md"));
     await findByText("多端同步的 AI Agent 协作桌面与移动工作台。");
-    // 顶部工具栏保持精简：无引用入口，桌面端全屏与刷新/下载/复制归入「更多操作」
     expect(queryByRole("button", { name: "引用" })).toBeNull();
     expect(queryByText("引用")).toBeNull();
     fireEvent.click(getByTitle("更多操作"));

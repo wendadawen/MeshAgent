@@ -12,11 +12,6 @@ export function readLocalRawResult(key: string): LocalReadResult {
   }
 }
 
-export function readLocalRaw(key: string): string | null {
-  const res = readLocalRawResult(key);
-  return res.ok ? res.value : null;
-}
-
 export function removeLocalRaw(key: string): void {
   if (typeof window === "undefined") return;
   try {
@@ -51,18 +46,5 @@ export function parseLocalRecord(raw: string | null): Record<string, unknown> | 
       : null;
   } catch {
     return null;
-  }
-}
-
-/** 按 updatedAt 升序淘汰最旧条目，使 Map 大小不超过 maxEntries。 */
-export function pruneByUpdatedAt<T extends { updatedAt: number }>(
-  map: Map<string, T>,
-  maxEntries: number,
-): void {
-  if (map.size <= maxEntries) return;
-  const sorted = [...map.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
-  for (let i = 0; i < sorted.length - maxEntries; i += 1) {
-    const item = sorted[i];
-    if (item) map.delete(item[0]);
   }
 }

@@ -19,7 +19,7 @@ import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
 import { useConfirmAction } from "../hooks";
 import { Card, EmptyRow, Group, NOTIFY_ROWS, Row, THEME_OPTIONS, Value } from "./parts";
-import linkStyles from "./LinkPages.module.css";
+import linkStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
 const FONT_SCALES = [

@@ -7,8 +7,7 @@ import { openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { gitStatusLabel, resolveGitTargetPath, sanitizeBidiDisplay } from "./filesTreeHelpers";
 import { buildGitFileTree, collectGitTreeDirKeys, type GitFileTreeNode } from "./gitFileTree";
-import detailStyles from "./GitCommitDetail.module.css";
-import styles from "./GitChangedFileTree.module.css";
+import styles from "./GitCommitDetail.module.css";
 
 export const AUTO_COLLAPSE_FILE_THRESHOLD = 24;
 
@@ -133,44 +132,40 @@ export function GitChangedFileTree(props: {
       const safeName = sanitizeBidiDisplay(node.name);
       const hasStats = (f.additions ?? 0) > 0 || (f.deletions ?? 0) > 0;
       return (
-        <div key={node.key} className={detailStyles.fileRowWrap}>
+        <div key={node.key} className={styles.fileRowWrap}>
           <button
             type="button"
-            className={
-              f.selected
-                ? `${detailStyles.fileRow} ${detailStyles.fileRowOn}`
-                : detailStyles.fileRow
-            }
+            className={f.selected ? `${styles.fileRow} ${styles.fileRowOn}` : styles.fileRow}
             title={safePath}
             onClick={f.onSelect}
           >
             <span
-              className={detailStyles.fileStatus}
+              className={styles.fileStatus}
               data-st={f.status}
               title={gitStatusLabel(f.status, f.staged)}
               aria-label={gitStatusLabel(f.status, f.staged)}
             >
               {f.status}
             </span>
-            <span className={detailStyles.fileNameWrap}>
-              <span className={detailStyles.fileName}>
+            <span className={styles.fileNameWrap}>
+              <span className={styles.fileName}>
                 <bdi>{safeName}</bdi>
               </span>
             </span>
             {f.staged ? <Tag accent>暂存</Tag> : null}
             {hasStats ? (
-              <span className={detailStyles.fileStat}>
+              <span className={styles.fileStat}>
                 {(f.additions ?? 0) > 0 ? (
-                  <span className={detailStyles.statAdd}>+{f.additions}</span>
+                  <span className={styles.statAdd}>+{f.additions}</span>
                 ) : null}
                 {(f.deletions ?? 0) > 0 ? (
-                  <span className={detailStyles.statDel}>-{f.deletions}</span>
+                  <span className={styles.statDel}>-{f.deletions}</span>
                 ) : null}
               </span>
             ) : null}
           </button>
           {f.canOpenFile !== false ? (
-            <span className={detailStyles.rowActions}>
+            <span className={styles.rowActions}>
               <IconButton
                 size="sm"
                 title="在文件面板打开"
@@ -189,5 +184,5 @@ export function GitChangedFileTree(props: {
       );
     });
 
-  return <div className={detailStyles.fileList}>{renderNodes(builtTree)}</div>;
+  return <div className={styles.fileList}>{renderNodes(builtTree)}</div>;
 }

@@ -31,7 +31,7 @@ import type { Session } from "../../state/types";
 import { copyText, openWorkspaceTab } from "../../state/ui";
 import { useNow } from "../hooks";
 import { contextPercent, contextText } from "./TopBar";
-import styles from "./SessionInfo.module.css";
+import styles from "./ChatView.module.css";
 
 function CreatedAgo({ ts }: { ts: number }) {
   const now = useNow(20_000);

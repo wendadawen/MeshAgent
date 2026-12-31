@@ -6,7 +6,7 @@ import type { CollabChild } from "../../protocol";
 import { tick, titleOf } from "../../lib/format";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
-import { safeBidiText } from "./bidiDisplay";
+import { safeBidiText } from "../../lib/format";
 import { SidebarActiveCtx } from "./SessionRow";
 import styles from "./SessionRow.module.css";
 

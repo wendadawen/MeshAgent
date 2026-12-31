@@ -5,7 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
-import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { capabilities } from "../../state/connection";
 import { openDesktopBrowserUrl } from "../../state/desktopBrowser";
 import { errorLine, fail, reportError, toError } from "../../state/errors";
@@ -24,8 +24,13 @@ import {
 import { onWorkspaceEvent } from "../../state/workspaceEvents";
 import { useConfirmAction, useNow } from "../hooks";
 import { ProcessTreeCard, procKeyOf } from "./ProcessTreeCard";
-import { TaskItemRow, type OwnedBgTask } from "./TaskItemRow";
-import { isInternalInfraProcess, processDepths, validListeningPorts } from "./taskHelpers";
+import {
+  isInternalInfraProcess,
+  processDepths,
+  TaskItemRow,
+  validListeningPorts,
+  type OwnedBgTask,
+} from "./TaskItemRow";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 

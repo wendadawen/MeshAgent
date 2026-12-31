@@ -10,7 +10,7 @@ import {
   useSyncExternalStore,
   type RefObject,
 } from "react";
-import { writeClipboardText } from "../lib/clipboard";
+import { writeClipboardText } from "../lib/utils";
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (

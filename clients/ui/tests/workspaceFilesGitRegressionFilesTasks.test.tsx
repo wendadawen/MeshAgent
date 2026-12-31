@@ -18,7 +18,7 @@ import {
   bgTimingText,
   processDepths,
   validListeningPorts,
-} from "../src/views/workspace/taskHelpers";
+} from "../src/views/workspace/TaskItemRow";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testFile, testSession } from "./fixtures/domain";
 

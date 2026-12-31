@@ -48,7 +48,7 @@ import { DiffSideBySide } from "./DiffSideBySide";
 import { buildBlockDiffModel } from "./diffWord";
 import { useVirtualWindow } from "./useVirtualWindow";
 import syntaxStyles from "./syntax.module.css";
-import searchStyles from "./DiffSearchBar.module.css";
+import searchStyles from "./SearchControls.module.css";
 import styles from "./DiffLines.module.css";
 
 export type { DiffLineClickInfo } from "./DiffFileSection";

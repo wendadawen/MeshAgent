@@ -5,7 +5,7 @@ import { useElementWidth } from "../../components/asyncHooks";
 import { DiffLines } from "../../components/DiffLines";
 import { splitSourceLines } from "../../components/diffContext";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Tag } from "../../components/controls";
+import { Button, IconButton, InlineStepper, Tag } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { usePrefs } from "../../state/prefs";
 import { copyText, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
@@ -31,43 +31,6 @@ function useGitDiffViewPrefs(containerRef: RefObject<HTMLDivElement | null>) {
   }, [layout, setPrefs]);
 
   return { layout, canSplit, onToggleLayout };
-}
-
-function DiffFileStepper(props: {
-  fileIndex: number;
-  fileCount: number;
-  onStepFile: (delta: -1 | 1) => void;
-}) {
-  const { fileIndex, fileCount, onStepFile } = props;
-  const atStart = fileIndex <= 0;
-  const atEnd = fileIndex >= fileCount - 1;
-  return (
-    <div className={styles.fileStepper} role="group" aria-label="切换变更文件">
-      <button
-        type="button"
-        className={styles.stepBtn}
-        title="上一个变更文件"
-        aria-label="上一个变更文件"
-        disabled={atStart}
-        onClick={() => onStepFile(-1)}
-      >
-        <Icon name="chevR" size={12} className={styles.stepPrevIcon} />
-      </button>
-      <span className={styles.stepCount} aria-live="polite">
-        {fileIndex + 1} / {fileCount}
-      </span>
-      <button
-        type="button"
-        className={styles.stepBtn}
-        title="下一个变更文件"
-        aria-label="下一个变更文件"
-        disabled={atEnd}
-        onClick={() => onStepFile(1)}
-      >
-        <Icon name="chevR" size={12} />
-      </button>
-    </div>
-  );
 }
 
 function GitDiffMoreMenu(props: {
@@ -257,7 +220,14 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         />
         {staged ? <Tag accent>已暂存</Tag> : null}
         {showStepper ? (
-          <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
+          <InlineStepper
+            index={fileIndex}
+            count={fileCount}
+            groupLabel="切换变更文件"
+            prevLabel="上一个变更文件"
+            nextLabel="下一个变更文件"
+            onStep={onStepFile}
+          />
         ) : null}
         {diff ? (
           <IconButton size="row" title="在 Diff 内查找" active={searchOpen} onClick={toggleSearch}>
@@ -401,7 +371,14 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
           onSelectDir={!repoPrefix ? (dir) => openWorkspaceDir(sessionId, dir) : undefined}
         />
         {showStepper ? (
-          <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
+          <InlineStepper
+            index={fileIndex}
+            count={fileCount}
+            groupLabel="切换变更文件"
+            prevLabel="上一个变更文件"
+            nextLabel="下一个变更文件"
+            onStep={onStepFile}
+          />
         ) : null}
         {diff ? (
           <IconButton size="row" title="在 Diff 内查找" active={searchOpen} onClick={toggleSearch}>

@@ -16,7 +16,7 @@ import { useMesh } from "../../state/store";
 import type { PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useHubActionLock, useNow } from "../hooks";
-import { safeBidiText } from "./bidiDisplay";
+import { safeBidiText } from "../../lib/format";
 import { SidebarActiveCtx } from "./SessionRow";
 import styles from "./SidebarMenus.module.css";
 

@@ -17,7 +17,7 @@ import { useMesh } from "../../state/store";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useModalBack } from "../hooks";
-import { safeBidiText } from "./bidiDisplay";
+import { safeBidiText } from "../../lib/format";
 import {
   mergeContentSearchHits,
   searchMainSessions,

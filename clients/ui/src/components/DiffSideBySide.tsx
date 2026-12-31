@@ -17,7 +17,7 @@ import {
   type DiffLineClickInfo,
   type DiffSelectedRange,
 } from "./DiffFileSection";
-import searchStyles from "./DiffSearchBar.module.css";
+import searchStyles from "./SearchControls.module.css";
 import styles from "./DiffLines.module.css";
 
 function splitCellClass(

@@ -4,7 +4,7 @@ import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { Icon } from "./Icon";
 import { useCompositionGuard } from "./keys";
 import layout from "./layout.module.css";
-import styles from "./FilterInput.module.css";
+import styles from "./SearchControls.module.css";
 
 interface FilteredLogResult {
   active: boolean;
@@ -45,7 +45,11 @@ export function FilterInput(props: {
   const iconSize = variant === "compact" ? 12 : 13;
   const cls = [
     styles.wrap,
-    variant === "compact" ? styles.compact : variant === "bar" ? styles.bar : styles.box,
+    variant === "compact"
+      ? styles.filterCompact
+      : variant === "bar"
+        ? styles.filterBar
+        : styles.box,
     props.grow ? styles.grow : "",
     props.className ?? "",
   ]

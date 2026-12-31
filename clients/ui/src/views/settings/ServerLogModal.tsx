@@ -11,7 +11,7 @@ import { copyText } from "../../state/ui";
 import { readServerLog } from "../../state/workspace";
 import { useHubSlotGuard, useModalBack } from "../hooks";
 import { FilterInput, filterLogLines } from "../../components/FilterInput";
-import styles from "./ServerLogModal.module.css";
+import styles from "./SettingsPages.module.css";
 
 export function ServerLogModal(props: {
   logPath: string | null;

@@ -10,7 +10,7 @@ import {
   type DragEvent,
   type RefObject,
 } from "react";
-import { runWithConcurrency } from "../../lib/concurrency";
+import { runWithConcurrency } from "../../lib/utils";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
 import type { ImageAttachment } from "../../state/types";

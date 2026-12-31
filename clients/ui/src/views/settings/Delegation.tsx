@@ -4,7 +4,7 @@ import { VendorMark } from "../../components/Icon";
 import { Button, Select, Tag } from "../../components/controls";
 import type { ProviderInfo, ProviderKind } from "../../protocol";
 import { Card, EmptyRow, Group, ModelCheckRow, Row } from "./parts";
-import agentStyles from "./AgentPages.module.css";
+import agentStyles from "./SettingsPages.module.css";
 
 const MAX_CHILDREN_PRESETS = [4, 8, 16, 32, 64, 128, 256] as const;
 

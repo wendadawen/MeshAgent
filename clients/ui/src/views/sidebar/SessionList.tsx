@@ -12,7 +12,7 @@ import {
 import { useMountedRef } from "../../components/asyncHooks";
 import { archive, ensureLoaded, pin, reorderPinned, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/concurrency";
+import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { baseName, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { toast, useMesh } from "../../state/store";

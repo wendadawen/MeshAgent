@@ -21,7 +21,7 @@ import {
   SVG_NS,
 } from "./mermaidSanitize";
 import layout from "./layout.module.css";
-import styles from "./MermaidBlock.module.css";
+import styles from "./MarkdownCodeBlock.module.css";
 
 export { cleanCssDeclarations, sanitizeSvgStyle };
 

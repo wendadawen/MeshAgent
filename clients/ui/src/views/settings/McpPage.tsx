@@ -17,7 +17,7 @@ import type { ExternalMcpServer } from "../../state/types";
 import { useConfirmAction, useHubActionLock } from "../hooks";
 import { formatShellArgs, parseEnvLines, parseShellArgs } from "./mcpArgs";
 import { Card, EmptyRow, Group, Row } from "./parts";
-import mcpStyles from "./McpPage.module.css";
+import mcpStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
 const MCP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;

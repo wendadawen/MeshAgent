@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { QuotaBuckets } from "../src/components/QuotaBuckets";
-import bucketStyles from "../src/components/QuotaBuckets.module.css";
+import { QuotaBuckets } from "../src/views/sidebar/QuotaPopover";
+import bucketStyles from "../src/views/sidebar/QuotaPopover.module.css";
 import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";

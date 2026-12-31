@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
-import styles from "./DecisionCommandPreview.module.css";
+import styles from "./DecisionCards.module.css";
 
 const RELEASE_STICK_EVENT = "mesh:release-stick";
 const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
@@ -305,7 +305,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
   );
 
   return (
-    <div ref={wrapRef} className={styles.wrap}>
+    <div ref={wrapRef} className={styles.cmdWrap}>
       {hasInvisible || hasDanger ? (
         <div className={styles.flags}>
           {hasDanger ? (
@@ -347,7 +347,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
       {split.truncated && expanded ? (
         <button
           type="button"
-          className={styles.collapseBtn}
+          className={styles.cmdCollapseBtn}
           aria-expanded={true}
           onClick={(e) => {
             dispatchScrollHint(ANCHOR_COLLAPSE_EVENT, e.currentTarget, wrapRef.current, rafRef);

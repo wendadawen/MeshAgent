@@ -11,8 +11,7 @@ import {
   type GitChangedFileItem,
 } from "./GitChangedFileTree";
 import { buildGitFileTree } from "./gitFileTree";
-import styles from "./GitBranchDiffBox.module.css";
-import detailStyles from "./GitCommitDetail.module.css";
+import styles from "./GitCommitDetail.module.css";
 
 export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
   sessionId: string;
@@ -74,8 +73,8 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
   );
 
   return (
-    <div className={detailStyles.dirtyBox} data-branch-diff-box="">
-      <div className={detailStyles.dirtyHead}>
+    <div className={styles.dirtyBox} data-branch-diff-box="">
+      <div className={styles.dirtyHead}>
         <div className={styles.headLeft}>
           <span className={styles.baseArrow} aria-hidden="true">
             ←
@@ -98,10 +97,10 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
           {!loading && (totals.additions > 0 || totals.deletions > 0) ? (
             <span className={styles.stats}>
               {totals.additions > 0 ? (
-                <span className={detailStyles.statAdd}>+{totals.additions}</span>
+                <span className={styles.statAdd}>+{totals.additions}</span>
               ) : null}
               {totals.deletions > 0 ? (
-                <span className={detailStyles.statDel}>-{totals.deletions}</span>
+                <span className={styles.statDel}>-{totals.deletions}</span>
               ) : null}
             </span>
           ) : null}
@@ -130,7 +129,7 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
       </div>
 
       {loading && totalCount === 0 ? (
-        <div className={detailStyles.emptyFiles}>正在计算…</div>
+        <div className={styles.emptyFiles}>正在计算…</div>
       ) : error ? (
         <div className={styles.errRow}>
           <span>{error}</span>
@@ -139,7 +138,7 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
           </button>
         </div>
       ) : totalCount === 0 ? (
-        <div className={detailStyles.emptyFiles}>暂无改动</div>
+        <div className={styles.emptyFiles}>暂无改动</div>
       ) : (
         <GitChangedFileTree
           sessionId={sessionId}

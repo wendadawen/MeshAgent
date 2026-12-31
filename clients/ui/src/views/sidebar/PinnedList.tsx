@@ -11,7 +11,7 @@ import {
 } from "react";
 import { Icon } from "../../components/Icon";
 import type { Session } from "../../state/types";
-import styles from "./PinnedList.module.css";
+import styles from "./SessionList.module.css";
 
 const MOUSE_DRAG_THRESHOLD = 5;
 const HANDLE_DRAG_THRESHOLD = 3;

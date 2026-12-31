@@ -313,3 +313,167 @@
     display: none;
   }
 }
+
+/* 用户消息气泡与元信息操作条 */
+.user {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+  margin-bottom: 16px;
+}
+
+.bubble {
+  max-width: 82%;
+  padding: 10px 16px;
+  border-radius: var(--radius-xl);
+  background: var(--color-bubble);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.umeta {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s var(--ease);
+}
+
+.steer {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+@media (max-width: 959px) {
+  .bubble {
+    max-width: 88%;
+  }
+
+  .umeta {
+    gap: var(--space-2);
+    min-height: 28px;
+    font-size: var(--fs-sm);
+  }
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
+  .umeta {
+    position: static;
+    margin-top: 2px;
+    opacity: 0.9;
+    pointer-events: auto;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .user:hover .umeta,
+  .user:focus-within .umeta {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* 会话信息弹层 */
+.uh {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  padding: 4px 2px;
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-4);
+}
+
+.uhTitle {
+  min-width: 0;
+}
+
+.ur {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 26px;
+  padding: 2px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.ur > span:first-child {
+  flex: none;
+  white-space: nowrap;
+}
+
+.ur b {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  color: var(--color-text);
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+}
+
+.meter {
+  margin: 2px 2px 6px;
+}
+
+.upath {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 220px;
+  margin-right: -6px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .upath:hover {
+    background: var(--color-hover);
+  }
+}
+
+.upath span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upath svg {
+  color: var(--color-text-4);
+}
+
+.procAct {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--fs-sm);
+  color: var(--color-text);
+}
+
+@media (max-width: 959px) {
+  .uh {
+    display: none;
+  }
+}

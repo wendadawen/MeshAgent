@@ -18,7 +18,7 @@ import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../lib/format
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
-import { safeBidiText } from "./bidiDisplay";
+import { safeBidiText } from "../../lib/format";
 import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;

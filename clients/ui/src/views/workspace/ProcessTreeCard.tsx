@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { memorySize } from "../../lib/format";
 import type { SessionProcessEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
-import { cpuText, shortProcessName, validListeningPorts } from "./taskHelpers";
+import { cpuText, shortProcessName, validListeningPorts } from "./TaskItemRow";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 

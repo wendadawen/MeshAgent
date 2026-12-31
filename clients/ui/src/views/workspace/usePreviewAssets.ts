@@ -1,6 +1,6 @@
 // 文件预览资源：按内容管理 Blob 与原生隔离 HTML 预览生命周期，按预览作用域隔离 Markdown 插图缓存。
 import { useEffect, useMemo, useState } from "react";
-import { base64ToBytes } from "../../lib/bytes";
+import { base64ToBytes } from "../../lib/utils";
 import {
   canNativeHtmlPreview,
   createNativeHtmlPreview,
@@ -44,10 +44,6 @@ export function usePreviewUrlState(
     }
   }, [content, type]);
   return state;
-}
-
-export function usePreviewUrl(content: string | null | undefined, type: string) {
-  return usePreviewUrlState(content, type).url;
 }
 
 export interface HtmlPreviewResource {

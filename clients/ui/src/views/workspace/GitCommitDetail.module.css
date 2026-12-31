@@ -165,43 +165,135 @@
   flex: none;
 }
 
-.fileStepper {
+.headLeft {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.baseArrow {
+  flex: none;
+  padding: 0 2px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-4);
+}
+
+.baseSelect {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 170px;
+  overflow: hidden;
+}
+
+.headActions {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 0;
+  gap: 2px;
 }
 
-.stepBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
+.baseSelect button[aria-haspopup="listbox"] {
+  height: 24px;
+  padding: 0 5px;
   border-radius: var(--radius-xs);
-  color: var(--color-text-3);
-  cursor: pointer;
+  background: transparent;
+  box-shadow: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text);
 }
 
-.stepBtn:disabled {
-  color: var(--color-text-4);
-  opacity: 0.4;
-  cursor: default;
-}
-
-.stepPrevIcon {
-  transform: rotate(180deg);
-}
-
-.stepCount {
-  min-width: 0;
-  padding-inline: 2px;
+.stats {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-3);
-  text-align: center;
   white-space: nowrap;
+}
+
+.errRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 4px;
+  font-size: var(--fs-sm);
+  color: var(--color-err-fg);
+}
+
+.retryBtn {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  color: var(--color-text-2);
+}
+
+.dirNode {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dirRow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  font-size: var(--fs-sm);
+  color: var(--color-text-2);
+  transition: background-color 0.12s var(--ease);
+}
+
+.dirChev {
+  flex: none;
+  color: var(--color-text-4);
+}
+
+.dirIcon {
+  flex: none;
+  color: var(--color-text-3);
+}
+
+.dirLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-2);
+}
+
+.dirCount {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+}
+
+.dirChildren {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding-left: 14px;
 }
 
 .detailMsg {
@@ -378,7 +470,8 @@
     background: var(--color-hover);
   }
 
-  .stepBtn:not(:disabled):hover {
+  .retryBtn:hover,
+  .dirRow:hover {
     background: var(--color-hover);
     color: var(--color-text);
   }
@@ -408,16 +501,17 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .stepBtn {
-    position: relative;
-    min-inline-size: 22px;
-    min-block-size: 28px;
+  .baseSelect button[aria-haspopup="listbox"] {
+    height: 28px;
+    font-size: var(--fs-sm);
   }
 
-  .stepBtn::before {
-    content: "";
-    position: absolute;
-    inset: -6px -2px;
+  .dirRow {
+    min-height: 32px;
+  }
+
+  .dirLabel {
+    font-size: var(--fs-sm);
   }
 
   .fileRow {
