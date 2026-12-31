@@ -14,10 +14,10 @@ use super::search::{
     clear_backfill_markers_tx, collect_turn_text, delete_session_docs, index_finished_turn_text,
     mark_backfill_done_tx, session_scope, set_meta_tx, upsert_doc_tx,
 };
-use super::search_flags::{RescanSnapshot, WorkerFlags};
-pub(super) use super::search_rescan::{
+pub(super) use super::search_flags::{
     RescanOutcome, run_inprocess_rescan_outcome, upsert_meta_batch,
 };
+use super::search_flags::{RescanSnapshot, WorkerFlags};
 use super::search_worker::SearchJob;
 use crate::storage::StoreError;
 

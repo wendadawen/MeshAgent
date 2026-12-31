@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use mesh_protocol::StreamChannel;
 use serde_json::Value;
 
+use super::CommandOutputBuffer;
 use super::error_map::ClassifiedCodexError;
 use super::map::{TextCompletion, map_agent_message_completed};
-use super::output_buf::CommandOutputBuffer;
 use crate::traits::DriverEvent;
 
 /// 超限不再保留完整副本，仅保留尾部锚点供封口完成帧精确补尾。

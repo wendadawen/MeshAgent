@@ -3,7 +3,7 @@ use mesh_protocol::{CollabChild, CollabTurn, CollabTurnStatus, Session, SessionS
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 
-use super::sanitize::{MAX_TITLE_CHARS, sanitize_notice_text};
+use super::target::{MAX_TITLE_CHARS, sanitize_notice_text};
 
 const MAX_SESSION_CACHE: usize = 512;
 

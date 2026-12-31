@@ -32,8 +32,6 @@ use crate::workspace::web_http::{read_http_head, validate_target_id};
 
 #[path = "web_proxy_guard.rs"]
 mod guard;
-#[path = "web_proxy_http.rs"]
-mod http_route;
 #[path = "web_proxy_io.rs"]
 mod io_util;
 pub use guard::{CdpGuardSession, UpstreamAction};
@@ -41,9 +39,8 @@ use guard::{
     PendingReservations, ProxyGuardState, filter_upstream_cdp_message_with_res,
     inspect_client_cdp_command_with_res,
 };
-use http_route::handle_http;
 use io_util::{
-    PrefixedStream, ProxyTokens, cdp_error_response, send_all_json, send_ws_timed,
+    PrefixedStream, ProxyTokens, cdp_error_response, handle_http, send_all_json, send_ws_timed,
     split_token_path, wait_revoked, ws_err,
 };
 

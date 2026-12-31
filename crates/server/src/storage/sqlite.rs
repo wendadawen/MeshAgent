@@ -30,12 +30,10 @@ mod links;
 mod pages;
 mod queries;
 mod recovery;
-mod rows;
 mod schema;
 mod search;
 mod search_backfill;
 mod search_flags;
-mod search_rescan;
 mod search_tokens;
 mod search_worker;
 

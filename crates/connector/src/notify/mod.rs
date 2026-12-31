@@ -9,10 +9,9 @@ mod consumer;
 mod dismiss;
 mod reconcile;
 mod ring;
-pub(crate) mod sanitize;
 mod session_cache;
 mod state;
-mod target;
+pub(crate) mod target;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};

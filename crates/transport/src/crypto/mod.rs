@@ -4,7 +4,6 @@
 //! - 支持大帧自动分片（单帧上限 32 MiB），每片含结束标记并受 AEAD 完整性保护；预认证期同时收紧密文长度上限。
 //! - 发送与接收使用独立 nonce 与独立门控锁；任一异常或发送取消均永久置毒并关闭底层通道，杜绝 nonce 失步或回绕。
 
-mod dh;
 mod handshake;
 
 #[cfg(test)]
@@ -29,7 +28,7 @@ use crate::codec::{
 };
 use crate::traits::{Channel, TransportError};
 
-use dh::{curve25519_dh, noise_builder};
+use handshake::{curve25519_dh, noise_builder};
 pub(crate) use handshake::{
     handshake_pinned_initiator, handshake_responder, require_pinned_pub_key,
 };

@@ -371,7 +371,7 @@ async fn read_bounded_line_excludes_cr_before_lf_for_crlf_limit() {
     let exact_crlf = format!("{}\r\n", "a".repeat(16));
     let mut r1 = tokio::io::BufReader::new(exact_crlf.as_bytes());
     assert_eq!(
-        io_line::read_bounded_line(&mut r1, &mut buf, 16).await.ok(),
+        support::read_bounded_line(&mut r1, &mut buf, 16).await.ok(),
         Some(Some(false))
     );
     assert_eq!(buf, exact_crlf.as_bytes());
@@ -382,7 +382,7 @@ async fn read_bounded_line_excludes_cr_before_lf_for_crlf_limit() {
     let task = tokio::spawn(async move {
         let mut r = tokio::io::BufReader::new(reader);
         let mut b = Vec::new();
-        let res = io_line::read_bounded_line(&mut r, &mut b, 16).await.ok();
+        let res = support::read_bounded_line(&mut r, &mut b, 16).await.ok();
         (res, b)
     });
     let _ = writer.write_all(part1.as_bytes()).await;
@@ -398,7 +398,7 @@ async fn read_bounded_line_excludes_cr_before_lf_for_crlf_limit() {
     let over_crlf = format!("{}\r\n", "c".repeat(17));
     let mut r3 = tokio::io::BufReader::new(over_crlf.as_bytes());
     assert_eq!(
-        io_line::read_bounded_line(&mut r3, &mut buf, 16).await.ok(),
+        support::read_bounded_line(&mut r3, &mut buf, 16).await.ok(),
         Some(Some(true))
     );
 
@@ -406,19 +406,19 @@ async fn read_bounded_line_excludes_cr_before_lf_for_crlf_limit() {
     let eof_over = "d".repeat(17);
     let mut r4 = tokio::io::BufReader::new(eof_over.as_bytes());
     assert_eq!(
-        io_line::read_bounded_line(&mut r4, &mut buf, 16).await.ok(),
+        support::read_bounded_line(&mut r4, &mut buf, 16).await.ok(),
         Some(Some(true))
     );
     let eof_cr = format!("{}\r", "e".repeat(16));
     let mut r5 = tokio::io::BufReader::new(eof_cr.as_bytes());
     assert_eq!(
-        io_line::read_bounded_line(&mut r5, &mut buf, 16).await.ok(),
+        support::read_bounded_line(&mut r5, &mut buf, 16).await.ok(),
         Some(Some(true))
     );
     let eof_exact = "f".repeat(16);
     let mut r6 = tokio::io::BufReader::new(eof_exact.as_bytes());
     assert_eq!(
-        io_line::read_bounded_line(&mut r6, &mut buf, 16).await.ok(),
+        support::read_bounded_line(&mut r6, &mut buf, 16).await.ok(),
         Some(Some(false))
     );
 }

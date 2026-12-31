@@ -16,19 +16,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
 
-#[path = "loopback_mcp_io.rs"]
-mod io_line;
-#[path = "loopback_mcp_quota.rs"]
-mod quota;
-#[path = "loopback_mcp_tokens.rs"]
-mod tokens;
-use self::io_line::{
-    BoundedLineError, StdioAction, jsonrpc_err, jsonrpc_ok, parse_stdio_message,
-    read_bounded_utf8_line, read_stdio_bounded_line,
+#[path = "loopback_mcp_support.rs"]
+mod support;
+pub use self::support::TokenBook;
+use self::support::{
+    BoundedLineError, LoopbackQuota, MAX_CONCURRENT_CONNS, StdioAction, jsonrpc_err, jsonrpc_ok,
+    parse_stdio_message, read_bounded_utf8_line, read_stdio_bounded_line, remove_token_file,
 };
-use self::quota::{LoopbackQuota, MAX_CONCURRENT_CONNS};
-pub use self::tokens::TokenBook;
-use self::tokens::remove_token_file;
 
 const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;

@@ -50,7 +50,7 @@ pub(crate) fn detect_resume_capability(init_result: &Value) -> bool {
         .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
 }
 
-pub(crate) use super::version::{parse_semver, version_at_least};
+pub(crate) use super::{parse_semver, version_at_least};
 
 /// 判断 `session/update` 是否为子代理转发到父会话流的内部工具事件（`<childUuid>:<toolCallId>`）。
 pub(crate) fn is_forwarded_child_tool_update(params: &Value) -> bool {

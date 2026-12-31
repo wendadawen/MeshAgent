@@ -397,8 +397,7 @@ async fn fts_meta_write_failure_evicts_cache_and_retries_same_title() -> Result<
 async fn fts_backfill_preserves_dirty_flags_on_sqlite_busy_and_recovers() -> Result<(), StoreError>
 {
     use super::search_backfill::step_backfill_chunk;
-    use super::search_flags::WorkerFlags;
-    use super::search_rescan::{RescanOutcome, run_inprocess_rescan_outcome};
+    use super::search_flags::{RescanOutcome, WorkerFlags, run_inprocess_rescan_outcome};
 
     let store = SqliteStore::open_in_memory().await?;
     store

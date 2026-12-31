@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::notify::sanitize::{MAX_TITLE_CHARS, sanitize_notice_text};
+use crate::notify::target::{MAX_TITLE_CHARS, sanitize_notice_text};
 use crate::store_fs::{
     MAX_STORE_BYTES, cleanup_stale_tmps, ensure_regular_single_link, ensure_safe_parent_dir,
     lock_store_exclusive, open_read_no_follow, quarantine_corrupt_file, store_err, write_private,

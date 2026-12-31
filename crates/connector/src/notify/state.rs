@@ -7,8 +7,8 @@ use mesh_protocol::{ErrorCode, Event, QuestionRequest, Reply};
 use crate::traits::ConnectionVia;
 
 use super::dismiss::approval_body;
-use super::sanitize::{MAX_BODY_CHARS, sanitize_notice_text};
 use super::session_cache::{BoundedKeyMap, BoundedKeySet, SessionCache};
+use super::target::{MAX_BODY_CHARS, sanitize_notice_text};
 use super::{NotificationPayload, NotifyPrefs, NotifyTarget, NotifyTargetKind};
 
 pub(super) const MAX_DEDUP_KEYS: usize = 512;

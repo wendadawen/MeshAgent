@@ -3,8 +3,8 @@
 use mesh_protocol::{Event, EventEnvelope};
 
 use super::ring::SentTargetRing;
-use super::sanitize::{MAX_TITLE_CHARS, sanitize_notice_text};
 use super::state::{HubNotifyState, RequestKey};
+use super::target::{MAX_TITLE_CHARS, sanitize_notice_text};
 use super::{BuiltNotice, NotifyPrefs};
 
 /// 在单次事件锁域内同步计算撤回 ID 与待展示载荷（返回是否真正推进了 `last_seen_seq`）。
