@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{Event, EventEnvelope, StreamFilter};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 /// 同一 Link 共享的常规在途请求上限（防止多连接倍增并发）。
@@ -39,31 +39,80 @@ struct FocusState {
 struct ConnMeta {
     link_id: String,
     superseded: bool,
+    confirmed_takeover: bool,
+    registered_seq: u64,
+    evict_tx: watch::Sender<bool>,
 }
 
-/// 新认证连接注册成功后的共享并发配额句柄。
+/// 新认证连接注册成功后的共享并发配额与主动淘汰句柄。
 pub(super) struct RegisteredConn {
     pub(super) inflight: Arc<Semaphore>,
     pub(super) emergency_inflight: Arc<Semaphore>,
     pub(super) heavy_inflight: Arc<Semaphore>,
+    pub(super) evict_rx: watch::Receiver<bool>,
 }
 
 #[derive(Default)]
 struct FocusInner {
     conns: HashMap<Uuid, FocusState>,
+    stashed_focus: HashMap<Uuid, FocusState>,
     conn_meta: HashMap<Uuid, ConnMeta>,
     link_latest: HashMap<String, Uuid>,
     link_quotas: HashMap<String, LinkQuota>,
+    next_seq: u64,
 }
 
 impl FocusInner {
-    /// 将 `conn_id` 激活为该 Link 当前最新连接：清空旧连接的焦点归属并标记 `superseded`，
-    /// 但保留其已声明的 `stream` 过滤策略且不断开在途排空连接（保障客户端无感切链与探优排空）。
-    fn activate_conn(&mut self, conn_id: Uuid, link_id: &str) {
+    fn next_registered_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn evict_conn(&mut self, victim_id: Uuid) {
+        self.conns.remove(&victim_id);
+        self.stashed_focus.remove(&victim_id);
+        if let Some(meta) = self.conn_meta.remove(&victim_id) {
+            let _ = meta.evict_tx.send(true);
+            if self
+                .link_latest
+                .get(&meta.link_id)
+                .is_some_and(|latest| *latest == victim_id)
+            {
+                self.link_latest.remove(&meta.link_id);
+            }
+            if let Some(quota) = self.link_quotas.get_mut(&meta.link_id) {
+                quota.active_conns = quota.active_conns.saturating_sub(1);
+            }
+        }
+    }
+
+    fn drop_stashed_for_link(&mut self, link_id: &str, keep_conn: Uuid) {
+        let drop_ids: Vec<Uuid> = self
+            .conn_meta
+            .iter()
+            .filter(|(id, m)| **id != keep_conn && m.link_id == link_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in drop_ids {
+            self.stashed_focus.remove(&id);
+        }
+    }
+
+    /// 将 `conn_id` 激活为该 Link 当前最新连接：暂存并清空旧连接焦点归属且标记 `superseded`；
+    /// 若该新连接仅为未接管即中止的探活连接，断开时将由 `remove` 还原唯一存活连接状态。
+    fn activate_conn(
+        &mut self,
+        conn_id: Uuid,
+        link_id: &str,
+        evict_tx: Option<watch::Sender<bool>>,
+    ) {
         if let Some(prev_id) = self.link_latest.insert(link_id.to_owned(), conn_id)
             && prev_id != conn_id
         {
             if let Some(prev_state) = self.conns.get_mut(&prev_id) {
+                if prev_state.active || prev_state.session_id.is_some() {
+                    self.stashed_focus.insert(prev_id, prev_state.clone());
+                }
                 prev_state.active = false;
                 prev_state.session_id = None;
             }
@@ -81,11 +130,16 @@ impl FocusInner {
             meta.superseded = false;
             return;
         }
+        let seq = self.next_registered_seq();
+        let tx = evict_tx.unwrap_or_else(|| watch::channel(false).0);
         self.conn_meta.insert(
             conn_id,
             ConnMeta {
                 link_id: link_id.to_owned(),
                 superseded: false,
+                confirmed_takeover: false,
+                registered_seq: seq,
+                evict_tx: tx,
             },
         );
     }
@@ -113,9 +167,25 @@ fn normalize_stream(stream: StreamFilter) -> StreamFilter {
 }
 
 impl FocusRegistry {
-    /// 新认证连接上线时登记其所属 Link：校验单 Link 最大连接数、分配共享并发信号量，并驱逐同 Link 旧连接焦点。
+    /// 新认证连接上线时登记其所属 Link：若已满 `MAX_CONNS_PER_LINK` 则主动淘汰最老已取代连接，
+    /// 分配共享并发信号量并临时接管焦点。
     pub(super) fn register_conn(&self, conn_id: Uuid, link_id: &str) -> Option<RegisteredConn> {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
+        let at_cap = inner
+            .link_quotas
+            .get(link_id)
+            .is_some_and(|q| q.active_conns >= MAX_CONNS_PER_LINK);
+        if at_cap {
+            let victim = inner
+                .conn_meta
+                .iter()
+                .filter(|(id, m)| m.link_id == link_id && **id != conn_id)
+                .min_by_key(|(_, m)| (!m.superseded, m.registered_seq))
+                .map(|(id, _)| *id);
+            if let Some(victim_id) = victim {
+                inner.evict_conn(victim_id);
+            }
+        }
         let quota = inner
             .link_quotas
             .entry(link_id.to_owned())
@@ -132,12 +202,34 @@ impl FocusRegistry {
         let inflight = Arc::clone(&quota.inflight);
         let emergency_inflight = Arc::clone(&quota.emergency_inflight);
         let heavy_inflight = Arc::clone(&quota.heavy_inflight);
-        inner.activate_conn(conn_id, link_id);
+        let (evict_tx, evict_rx) = watch::channel(false);
+        inner.activate_conn(conn_id, link_id, Some(evict_tx));
         Some(RegisteredConn {
             inflight,
             emergency_inflight,
             heavy_inflight,
+            evict_rx,
         })
+    }
+
+    /// 收到该连接发出的任意已鉴权指令时确认其正式接管，彻底封禁旧连接回退复活。
+    pub(crate) fn confirm_takeover(&self, conn_id: Uuid, link_id: &str) {
+        let mut inner = crate::util::lock_unpoisoned(&self.inner);
+        let is_active = inner
+            .conn_meta
+            .get(&conn_id)
+            .is_some_and(|m| !m.superseded && m.link_id == link_id)
+            && inner
+                .link_latest
+                .get(link_id)
+                .is_some_and(|latest| *latest == conn_id);
+        if !is_active {
+            return;
+        }
+        if let Some(meta) = inner.conn_meta.get_mut(&conn_id) {
+            meta.confirmed_takeover = true;
+        }
+        inner.drop_stashed_for_link(link_id, conn_id);
     }
 
     /// 按所属 Link 更新指定连接的聚焦会话、前后台状态与高频流过滤模式；
@@ -164,9 +256,13 @@ impl FocusRegistry {
                 }
             }
             _ => {
-                inner.activate_conn(conn_id, link_id);
+                inner.activate_conn(conn_id, link_id, None);
             }
         }
+        if let Some(meta) = inner.conn_meta.get_mut(&conn_id) {
+            meta.confirmed_takeover = true;
+        }
+        inner.drop_stashed_for_link(link_id, conn_id);
         let cleaned = session_id
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
@@ -208,17 +304,36 @@ impl FocusRegistry {
         );
     }
 
-    /// 连接断开时清理其聚焦状态、连接元数据与共享配额引用计数，且不误删已被新连接接管的 `link_latest`。
+    /// 连接断开时清理其聚焦状态、连接元数据与共享配额引用计数；
+    /// 若断开的是从未接管即被取消的探活连接，则自动恢复同 Link 最新存活连接，杜绝永久毒化。
     pub(crate) fn remove(&self, conn_id: Uuid) {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
         inner.conns.remove(&conn_id);
+        inner.stashed_focus.remove(&conn_id);
         if let Some(meta) = inner.conn_meta.remove(&conn_id) {
-            if inner
+            let was_latest = inner
                 .link_latest
                 .get(&meta.link_id)
-                .is_some_and(|latest| *latest == conn_id)
-            {
+                .is_some_and(|latest| *latest == conn_id);
+            if was_latest {
                 inner.link_latest.remove(&meta.link_id);
+                if !meta.confirmed_takeover {
+                    let survivor = inner
+                        .conn_meta
+                        .iter()
+                        .filter(|(_, m)| m.link_id == meta.link_id)
+                        .max_by_key(|(_, m)| m.registered_seq)
+                        .map(|(id, _)| *id);
+                    if let Some(prev_id) = survivor {
+                        if let Some(prev_meta) = inner.conn_meta.get_mut(&prev_id) {
+                            prev_meta.superseded = false;
+                        }
+                        inner.link_latest.insert(meta.link_id.clone(), prev_id);
+                        if let Some(restored) = inner.stashed_focus.remove(&prev_id) {
+                            inner.conns.insert(prev_id, restored);
+                        }
+                    }
+                }
             }
             if let Some(quota) = inner.link_quotas.get_mut(&meta.link_id) {
                 quota.active_conns = quota.active_conns.saturating_sub(1);
@@ -327,225 +442,5 @@ impl FocusRegistry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn focus_detects_other_active_desktop_presence_for_notification_suppression() {
-        let reg = FocusRegistry::default();
-        let desktop = Uuid::new_v4();
-        let mobile = Uuid::new_v4();
-
-        reg.set(desktop, Some("s1".into()), true, true, StreamFilter::All);
-        reg.set(mobile, Some("s2".into()), true, false, StreamFilter::All);
-
-        assert!(reg.has_other_desktop_viewing(mobile, Some("s1")));
-        assert!(!reg.has_other_desktop_viewing(desktop, Some("s1")));
-        assert!(!reg.has_other_desktop_viewing(mobile, Some("s2")));
-        assert!(!reg.has_other_desktop_viewing(mobile, None));
-
-        reg.set(desktop, Some("s1".into()), false, true, StreamFilter::All);
-        assert!(!reg.has_other_desktop_viewing(mobile, Some("s1")));
-
-        reg.remove(desktop);
-        assert!(!reg.has_other_desktop_viewing(mobile, Some("s1")));
-    }
-
-    #[test]
-    fn stream_filter_skips_only_unwatched_sessions_and_respects_none_and_all() {
-        let reg = FocusRegistry::default();
-        let conn = Uuid::new_v4();
-        assert!(!reg.should_skip_body_stream(conn, Some("s1")));
-
-        reg.set(
-            conn,
-            Some("s1".into()),
-            true,
-            false,
-            StreamFilter::Session {
-                session_id: " s1 ".into(),
-            },
-        );
-        assert!(!reg.should_skip_body_stream(conn, Some("s1")));
-        assert!(reg.should_skip_body_stream(conn, Some("s2")));
-        assert!(!reg.should_skip_body_stream(conn, None));
-
-        reg.set(conn, None, false, false, StreamFilter::None);
-        assert!(reg.should_skip_body_stream(conn, Some("s1")));
-        assert!(reg.should_skip_body_stream(conn, Some("s2")));
-
-        reg.set(
-            conn,
-            None,
-            true,
-            false,
-            StreamFilter::Session {
-                session_id: "   ".into(),
-            },
-        );
-        assert!(reg.should_skip_body_stream(conn, Some("s1")));
-
-        reg.set(conn, None, false, true, StreamFilter::All);
-        assert!(!reg.should_skip_body_stream(conn, Some("s1")));
-        assert!(!reg.is_watching_session(conn, Some("s1")));
-
-        reg.set(
-            conn,
-            Some("c1".into()),
-            true,
-            true,
-            StreamFilter::Session {
-                session_id: " c1 ".into(),
-            },
-        );
-        assert!(reg.is_watching_session(conn, Some("c1")));
-        assert!(!reg.is_watching_session(conn, Some("c2")));
-        assert!(!reg.is_watching_session(conn, None));
-
-        reg.set(conn, None, false, false, StreamFilter::None);
-        assert!(!reg.is_watching_session(conn, Some("c1")));
-    }
-
-    #[test]
-    fn apply_suppress_notify_marks_only_successful_non_interrupted_turns_with_other_desktop() {
-        let reg = FocusRegistry::default();
-        let desktop = Uuid::new_v4();
-        let mobile = Uuid::new_v4();
-        reg.set(desktop, Some("s1".into()), true, true, StreamFilter::All);
-
-        let mk = |ok: bool, interrupted: bool| EventEnvelope {
-            seq: 1,
-            ts: 0,
-            session_id: Some("s1".into()),
-            event: Event::TurnFinished {
-                turn_id: "t1".into(),
-                ok,
-                interrupted,
-                error: None,
-                duration_ms: 1,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-                suppress_notify: false,
-                git_base_sha: None,
-                git_head_sha: None,
-            },
-        };
-
-        let mut env_ok = mk(true, false);
-        reg.apply_suppress_notify(mobile, &mut env_ok);
-        assert!(matches!(
-            env_ok.event,
-            Event::TurnFinished {
-                suppress_notify: true,
-                ..
-            }
-        ));
-
-        let mut env_self = mk(true, false);
-        reg.apply_suppress_notify(desktop, &mut env_self);
-        assert!(matches!(
-            env_self.event,
-            Event::TurnFinished {
-                suppress_notify: false,
-                ..
-            }
-        ));
-
-        let mut env_err = mk(false, false);
-        reg.apply_suppress_notify(mobile, &mut env_err);
-        let mut env_int = mk(true, true);
-        reg.apply_suppress_notify(mobile, &mut env_int);
-        assert!(matches!(
-            env_err.event,
-            Event::TurnFinished {
-                suppress_notify: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            env_int.event,
-            Event::TurnFinished {
-                suppress_notify: false,
-                ..
-            }
-        ));
-
-        // 另一台桌面端也不得被置位 suppress_notify（V50-846）。
-        let desktop2 = Uuid::new_v4();
-        reg.set(desktop2, Some("s1".into()), true, true, StreamFilter::All);
-        let mut env_desktop = mk(true, false);
-        reg.apply_suppress_notify(desktop2, &mut env_desktop);
-        assert!(matches!(
-            env_desktop.event,
-            Event::TurnFinished {
-                suppress_notify: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn register_conn_supersedes_focus_silences_body_stream_and_caps_conns_per_link() {
-        let reg = FocusRegistry::default();
-        let c1 = Uuid::new_v4();
-        let c2 = Uuid::new_v4();
-        let r1 = reg.register_conn(c1, "link-a").expect("c1 registered");
-        assert!(reg.set_for_link(
-            c1,
-            "link-a",
-            Some("s1".into()),
-            true,
-            true,
-            StreamFilter::Session {
-                session_id: "s1".into()
-            }
-        ));
-        let r2 = reg.register_conn(c2, "link-a").expect("c2 registered");
-        // 新连接在线期间，旧连接既失去焦点也不再接收任何会话正文流（含曾聚焦的子会话）。
-        assert!(reg.should_skip_body_stream(c1, Some("s1")));
-        assert!(reg.should_skip_body_stream(c1, Some("s2")));
-        assert!(!reg.is_watching_session(c1, Some("s1")));
-        assert!(
-            !reg.set_for_link(
-                c1,
-                "link-a",
-                Some("s1".into()),
-                true,
-                true,
-                StreamFilter::All
-            ),
-            "被取代连接重发 SetFocus 必须返回 false"
-        );
-        assert!(Arc::ptr_eq(&r1.inflight, &r2.inflight));
-        assert!(Arc::ptr_eq(&r1.emergency_inflight, &r2.emergency_inflight));
-        assert!(Arc::ptr_eq(&r1.heavy_inflight, &r2.heavy_inflight));
-        let r_other = reg
-            .register_conn(Uuid::new_v4(), "link-b")
-            .expect("link-b registered");
-        assert!(!Arc::ptr_eq(&r1.heavy_inflight, &r_other.heavy_inflight));
-        let mut extra = vec![c1, c2];
-        while extra.len() < MAX_CONNS_PER_LINK {
-            let cid = Uuid::new_v4();
-            assert!(reg.register_conn(cid, "link-a").is_some());
-            extra.push(cid);
-        }
-        assert!(reg.register_conn(Uuid::new_v4(), "link-a").is_none());
-        // 即使新连接断开，旧连接保留其原有 StreamFilter（不得反向泄露 s2），且仍不可复活焦点。
-        for cid in extra.iter().skip(1) {
-            reg.remove(*cid);
-        }
-        assert!(reg.should_skip_body_stream(c1, Some("s2")));
-        assert!(!reg.set_for_link(
-            c1,
-            "link-a",
-            Some("s1".into()),
-            true,
-            true,
-            StreamFilter::All
-        ));
-        reg.remove(c1);
-        assert!(reg.register_conn(Uuid::new_v4(), "link-a").is_some());
-    }
-}
+#[path = "focus_tests.rs"]
+mod tests;

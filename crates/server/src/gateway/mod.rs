@@ -158,7 +158,7 @@ impl LanAddrsSnapshot {
     /// 当宿主机局域网地址版本前进且非空时，推进连接已同步版本并返回最新列表；否则零开销返回空。
     pub(in crate::gateway) fn take_if_changed(&self, seen_rev: &mut u64) -> Vec<String> {
         let guard = crate::util::lock_unpoisoned(&self.0);
-        if guard.0 <= *seen_rev {
+        if guard.0 <= *seen_rev || guard.1.is_empty() {
             return Vec::new();
         }
         *seen_rev = guard.0;
@@ -239,7 +239,7 @@ impl AppState {
     /// 返回当前可用于远端设备直连的非回环局域网地址列表（`host:port`）及版本号。
     pub fn remote_lan_addrs_snapshot(&self) -> (u64, Vec<String>) {
         let (rev, addrs) = self.lan_addrs.current();
-        if rev > 0 {
+        if rev > 0 && !addrs.is_empty() {
             (rev, addrs)
         } else {
             (0, filter_remote_lan_addrs(self.lan_addrs()))

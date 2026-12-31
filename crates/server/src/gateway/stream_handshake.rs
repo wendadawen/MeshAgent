@@ -145,6 +145,39 @@ pub(super) async fn wait_opt_watch_true(rx: &mut Option<watch::Receiver<bool>>) 
     }
 }
 
+pub(super) async fn wait_cancel_pair(
+    extra_cancel: &mut Option<watch::Receiver<bool>>,
+    evict_rx: &mut Option<watch::Receiver<bool>>,
+) -> &'static str {
+    tokio::select! {
+        biased;
+        _ = wait_opt_watch_true(extra_cancel) => "relay_cancelled",
+        _ = wait_opt_watch_true(evict_rx) => "evicted",
+    }
+}
+
+/// 结算单步补齐结果：仅在真正完成且无待下发 `StreamResync` 时重置补齐页。
+pub(super) fn settle_catchup_step(
+    catchup: &mut crate::gateway::stream_sync::CatchupPage<'_>,
+    sync: &mut SyncCursor,
+    cursor: u64,
+    done: bool,
+) {
+    sync.last_sent = cursor;
+    if done
+        || (!catchup.has_pending_resync()
+            && sync
+                .catchup_until
+                .is_some_and(|target| sync.last_sent >= target))
+    {
+        if let Some(raw) = sync.initial_raw_seq.take() {
+            sync.last_sent = sync.last_sent.max(raw);
+        }
+        *catchup = crate::gateway::stream_sync::CatchupPage::default();
+        sync.catchup_until = None;
+    }
+}
+
 pub(super) async fn handshake(
     channel: &dyn Channel,
     peer: &str,

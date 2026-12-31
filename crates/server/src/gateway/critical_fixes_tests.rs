@@ -444,11 +444,12 @@ fn bug766_focus_registry_supersedes_stale_conn_by_link_id_and_blocks_resurrectio
     assert!(reg.has_other_desktop_viewing(desktop_new, Some("s1")));
     assert!(reg.has_other_desktop_viewing(mobile, Some("s1")));
 
-    // 若新连接先于旧连接断开，旧连接依旧保持 superseded 不可复活。
+    // 若确认接管的新连接先于旧连接断开，旧连接依旧保持 superseded 不可复活。
     let desktop_old_2 = uuid::Uuid::new_v4();
     let desktop_new_2 = uuid::Uuid::new_v4();
     reg.register_conn(desktop_old_2, "desktop-3");
     reg.register_conn(desktop_new_2, "desktop-3");
+    reg.confirm_takeover(desktop_new_2, "desktop-3");
     reg.remove(desktop_new_2);
     reg.set_for_link(
         desktop_old_2,

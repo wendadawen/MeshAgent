@@ -2,25 +2,42 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use mesh_transport::{
     Listener, NoiseKeypair, TransportError, WssListener, detect_lan_addrs, filter_remote_lan_addrs,
 };
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{Instant, MissedTickBehavior, interval};
 
 use super::{AppState, stream};
 
 const NET_WATCH_INTERVAL: Duration = Duration::from_secs(3);
+/// 宿主机休眠唤醒检测阈值：壁钟相对单调时钟跳变超过 10s 即视为发生休眠，唤醒中继秒重连。
+const SLEEP_WAKE_THRESHOLD: Duration = Duration::from_secs(10);
+/// 网卡连续空快照达到 3 个周期（9s）后才视作真实断网，避免 Wi-Fi 瞬断抖动误踢健康连接。
+const OUTAGE_EMPTY_TICKS: u32 = 3;
+/// 热改或清空 `relay_url` 时留给在途 `UpdateHubSettings` 响应刷出的短宽限窗口。
+const RELAY_SWAP_GRACE: Duration = Duration::from_millis(400);
 
-/// 若监听在通配地址（`0.0.0.0:port` / `[::]:port`），本机服务发现写入 `127.0.0.1:port` 兼容 Windows 与 macOS。
+/// 若监听在通配地址（`0.0.0.0:port` / `[::]:port`），本机服务发现写入同族回环地址。
 pub(super) fn local_connect_addr(listen_addr: &str) -> String {
     match listen_addr.parse::<SocketAddr>() {
-        Ok(sock) if sock.ip().is_unspecified() => format!("127.0.0.1:{}", sock.port()),
+        Ok(SocketAddr::V4(v4)) if v4.ip().is_unspecified() => format!("127.0.0.1:{}", v4.port()),
+        Ok(SocketAddr::V6(v6)) if v6.ip().is_unspecified() => format!("[::1]:{}", v6.port()),
         _ => listen_addr.to_owned(),
     }
+}
+
+fn is_wall_clock_resumed(
+    last: (SystemTime, Instant),
+    now: (SystemTime, Instant),
+    threshold: Duration,
+) -> bool {
+    now.0
+        .duration_since(last.0)
+        .is_ok_and(|wall| wall.saturating_sub(now.1.duration_since(last.1)) > threshold)
 }
 
 fn network_fingerprint(addrs: &[String]) -> (Option<String>, Vec<String>) {
@@ -30,7 +47,8 @@ fn network_fingerprint(addrs: &[String]) -> (Option<String>, Vec<String>) {
     (primary, sorted)
 }
 
-/// 定时零发包监测宿主机活跃非回环网卡变化：Wi-Fi/热点切换时更新局域网地址快照并唤醒中继秒重连。
+/// 定时零发包监测宿主机活跃非回环网卡变化与休眠唤醒：
+/// 即使监听在 `127.0.0.1` 也持续监测宿主机切网/休眠以唤醒中继重连，但不污染非回环局域网快照。
 pub(super) fn spawn_network_watcher(
     listen_addr: String,
     state: Arc<AppState>,
@@ -41,12 +59,20 @@ pub(super) fn spawn_network_watcher(
         .parse::<SocketAddr>()
         .is_ok_and(|sock| sock.ip().is_loopback());
     let handle = tokio::spawn(async move {
-        if is_loopback {
-            let _ = stop_rx.wait_for(|flag| *flag).await;
-            return;
-        }
-        let initial = filter_remote_lan_addrs(detect_lan_addrs(&listen_addr));
+        let probe_addr = if is_loopback {
+            "0.0.0.0:1"
+        } else {
+            listen_addr.as_str()
+        };
+        let initial = if is_loopback {
+            filter_remote_lan_addrs(detect_lan_addrs(probe_addr))
+        } else {
+            state.lan_addrs.current().1
+        };
         let mut prev = network_fingerprint(&initial);
+        let mut last_tick = (SystemTime::now(), Instant::now());
+        let mut empty_ticks = 0u32;
+        let mut pending_wake = false;
         let mut ticker = interval(NET_WATCH_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -55,15 +81,34 @@ pub(super) fn spawn_network_watcher(
                 biased;
                 _ = stop_rx.wait_for(|flag| *flag) => break,
                 _ = ticker.tick() => {
-                    let live = filter_remote_lan_addrs(detect_lan_addrs(&listen_addr));
+                    let now = (SystemTime::now(), Instant::now());
+                    if is_wall_clock_resumed(last_tick, now, SLEEP_WAKE_THRESHOLD) {
+                        tracing::info!("检测到宿主机从休眠唤醒，准备刷新 WSS 中继连接");
+                        pending_wake = true;
+                    }
+                    last_tick = now;
+                    let live = filter_remote_lan_addrs(detect_lan_addrs(probe_addr));
+                    if live.is_empty() {
+                        empty_ticks = empty_ticks.saturating_add(1);
+                        continue;
+                    }
                     let next = network_fingerprint(&live);
-                    if next != prev {
+                    let changed = next != prev;
+                    let recovered = empty_ticks >= OUTAGE_EMPTY_TICKS;
+                    empty_ticks = 0;
+                    if changed {
+                        prev = next;
+                        if !is_loopback {
+                            state.lan_addrs.update(live.clone());
+                        }
+                    }
+                    if changed || recovered || std::mem::take(&mut pending_wake) {
                         tracing::info!(
                             lan_addrs = ?live,
-                            "检测到宿主机局域网网卡变化，刷新地址快照并触发 WSS 中继即时重连"
+                            changed,
+                            recovered,
+                            "宿主机网络变化或唤醒恢复，已刷新快照并触发 WSS 中继即时重连"
                         );
-                        prev = next;
-                        state.lan_addrs.update(live);
                         wake_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                     }
                 }
@@ -132,6 +177,7 @@ pub(super) async fn relay_supervisor(
 
         let (relay_conn_cancel_tx, relay_conn_cancel_rx) = watch::channel(false);
         let mut closed_unexpectedly = false;
+        let mut graceful_swap = false;
         loop {
             tokio::select! {
                 biased;
@@ -140,8 +186,17 @@ pub(super) async fn relay_supervisor(
                     return;
                 }
                 res = relay_rx.changed() => {
-                    // 热改或清空 relay_url 时，立即向经由旧 WssListener 建立的所有 /bridge 连接广播取消。
-                    let _ = relay_conn_cancel_tx.send(true);
+                    // 先停止旧中继接新连接，留出 400ms 宽限让经旧中继下发的 UpdateHubSettings 响应完整写出后再断开旧连接。
+                    graceful_swap = true;
+                    let mut stop_clone = stop_rx.clone();
+                    let cancel_tx = relay_conn_cancel_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = stop_clone.changed() => {}
+                            _ = tokio::time::sleep(RELAY_SWAP_GRACE) => {}
+                        }
+                        let _ = cancel_tx.send(true);
+                    });
                     if res.is_err() {
                         return;
                     }
@@ -156,7 +211,10 @@ pub(super) async fn relay_supervisor(
                 }
             }
         }
-        let _ = relay_conn_cancel_tx.send(true);
+        drop(listener);
+        if !graceful_swap {
+            let _ = relay_conn_cancel_tx.send(true);
+        }
         if closed_unexpectedly {
             let delay = Duration::from_secs(backoff_secs);
             backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
@@ -220,7 +278,36 @@ async fn accept_next(
 
 #[cfg(test)]
 mod tests {
-    use super::network_fingerprint;
+    use std::time::{Duration, SystemTime};
+    use tokio::time::Instant;
+
+    use super::{is_wall_clock_resumed, local_connect_addr, network_fingerprint};
+
+    #[test]
+    fn local_connect_addr_maps_unspecified_v4_and_v6_to_matching_loopback() {
+        assert_eq!(local_connect_addr("0.0.0.0:39771"), "127.0.0.1:39771");
+        assert_eq!(local_connect_addr("[::]:39771"), "[::1]:39771");
+        assert_eq!(local_connect_addr("192.168.1.5:39771"), "192.168.1.5:39771");
+    }
+
+    #[test]
+    fn wall_clock_resume_detects_sleep_jump_without_false_positive() {
+        let wall = SystemTime::now();
+        let mono = Instant::now();
+        assert!(!is_wall_clock_resumed(
+            (wall, mono),
+            (wall + Duration::from_secs(3), mono + Duration::from_secs(3)),
+            Duration::from_secs(10),
+        ));
+        assert!(is_wall_clock_resumed(
+            (wall, mono),
+            (
+                wall + Duration::from_secs(60),
+                mono + Duration::from_secs(3)
+            ),
+            Duration::from_secs(10),
+        ));
+    }
 
     #[test]
     fn network_fingerprint_detects_ip_switch_and_primary_route_change() {

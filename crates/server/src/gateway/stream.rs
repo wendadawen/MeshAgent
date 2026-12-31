@@ -14,7 +14,9 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::focus::LINK_MAX_HEAVY_INFLIGHT_RPCS;
 use crate::gateway::router;
-use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake, wait_opt_watch_true};
+use crate::gateway::stream_handshake::{
+    SyncCursor, UnauthGuard, handshake, settle_catchup_step, wait_cancel_pair,
+};
 use crate::gateway::stream_sync::{
     CatchupPage, ChildSessionCache, OutboundWriter, SendState, reject, should_skip_for_conn,
     wait_revoked,
@@ -55,10 +57,15 @@ pub(crate) async fn handle_connection_with_cancel(
         }
     };
     let conn_id = uuid::Uuid::new_v4();
-    let (inflight, emergency_inflight, heavy_inflight) =
+    let (inflight, emergency_inflight, heavy_inflight, evict_rx) =
         if let Some(principal) = hs.principal.as_ref() {
             match state.focus.register_conn(conn_id, &principal.link_id) {
-                Some(reg) => (reg.inflight, reg.emergency_inflight, reg.heavy_inflight),
+                Some(reg) => (
+                    reg.inflight,
+                    reg.emergency_inflight,
+                    reg.heavy_inflight,
+                    Some(reg.evict_rx),
+                ),
                 None => {
                     reject(
                         channel.as_ref(),
@@ -73,6 +80,7 @@ pub(crate) async fn handle_connection_with_cancel(
                 Arc::new(Semaphore::new(MAX_INFLIGHT_RPCS)),
                 Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS)),
                 Arc::new(Semaphore::new(LINK_MAX_HEAVY_INFLIGHT_RPCS)),
+                None,
             )
         };
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
@@ -106,6 +114,7 @@ pub(crate) async fn handle_connection_with_cancel(
         emergency_inflight,
         heavy_inflight,
         extra_cancel,
+        evict_rx,
     };
     let immediate_unregister = run_loop(conn, loop_ctx).await;
     drop(hs.unauth_permit);
@@ -146,6 +155,7 @@ struct LoopContext {
     emergency_inflight: Arc<Semaphore>,
     heavy_inflight: Arc<Semaphore>,
     extra_cancel: Option<watch::Receiver<bool>>,
+    evict_rx: Option<watch::Receiver<bool>>,
 }
 
 async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
@@ -159,6 +169,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
         emergency_inflight,
         heavy_inflight,
         mut extra_cancel,
+        mut evict_rx,
     } = ctx;
     let (channel, writer, state, peer, principal) = (
         conn.channel,
@@ -182,7 +193,10 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
 
     let mut immediate_unregister = false;
     let end_reason: &'static str = loop {
-        if *shutdown_rx.borrow() || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if *shutdown_rx.borrow()
+            || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow())
+            || evict_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        {
             immediate_unregister = *shutdown_rx.borrow();
             writer.abort();
             break "shutdown";
@@ -192,7 +206,6 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
             || sync
                 .catchup_until
                 .is_some_and(|target| sync.last_sent < target);
-        // 只在持久流确有可处理事件时让行，否则连续的瞬态通知会卡到下一条聊天事件才发送。
         let allow_controls = !prefer_sync
             || (!catching_up && events.as_ref().is_none_or(broadcast::Receiver::is_empty));
         tokio::select! {
@@ -202,9 +215,9 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                 writer.abort();
                 break "shutdown";
             }
-            _ = wait_opt_watch_true(&mut extra_cancel) => {
+            reason = wait_cancel_pair(&mut extra_cancel, &mut evict_rx) => {
                 writer.abort();
-                break "relay_cancelled";
+                break reason;
             }
             _ = &mut revoked => {
                 immediate_unregister = true;
@@ -459,6 +472,11 @@ pub(super) async fn handle_client_inner(
                 };
                 return send_inline_reply(conn, id, result, permit);
             }
+            if let Some(principal) = conn.principal.as_ref() {
+                conn.state
+                    .focus
+                    .confirm_takeover(conn.conn_id, &principal.link_id);
+            }
             let writer = conn.writer.clone();
             let conn_id = conn.conn_id;
             let peer = conn.peer.to_owned();
@@ -550,29 +568,6 @@ fn send_inline_reply(
             });
             true
         }
-    }
-}
-
-/// 结算单步补齐结果：仅在真正完成且无待下发 `StreamResync` 时重置补齐页，
-/// 避免 `force_resync` 遇到 `data_tx` 满槽返回 `done = false` 时被 `last_sent >= target` 误清空。
-fn settle_catchup_step(
-    catchup: &mut CatchupPage<'_>,
-    sync: &mut SyncCursor,
-    cursor: u64,
-    done: bool,
-) {
-    sync.last_sent = cursor;
-    if done
-        || (!catchup.has_pending_resync()
-            && sync
-                .catchup_until
-                .is_some_and(|target| sync.last_sent >= target))
-    {
-        if let Some(raw) = sync.initial_raw_seq.take() {
-            sync.last_sent = sync.last_sent.max(raw);
-        }
-        *catchup = CatchupPage::default();
-        sync.catchup_until = None;
     }
 }
 
