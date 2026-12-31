@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD;
 use minisign_verify::{PublicKey, Signature};
 #[cfg(feature = "android")]
 use serde::Deserialize;
-#[cfg(feature = "android")]
+#[cfg(feature = "http")]
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 #[cfg(feature = "android")]
@@ -106,7 +106,7 @@ fn decode_maybe_base64(raw: &str) -> Result<String, String> {
 }
 
 /// 校验 64 位十六进制 SHA-256 摘要格式。
-#[cfg(any(feature = "android", test))]
+#[cfg(any(feature = "http", test))]
 pub(crate) fn is_valid_sha256_hex(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
@@ -172,7 +172,7 @@ pub(crate) async fn verify_existing_file_sha256(path: &Path, expected_hex: &str)
 }
 
 /// 对已通过常规单链接检查打开的文件句柄执行流式 SHA-256 核验。
-#[cfg(feature = "android")]
+#[cfg(feature = "http")]
 pub(crate) async fn verify_file_sha256(file: &mut tokio::fs::File, expected_hex: &str) -> bool {
     let normalized_expected = expected_hex.trim();
     if !is_valid_sha256_hex(normalized_expected) {

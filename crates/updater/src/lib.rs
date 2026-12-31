@@ -13,6 +13,11 @@ mod http;
 mod install_record;
 mod mirror;
 mod state;
+#[cfg(feature = "http")]
+mod ui_bundle;
+mod ui_store;
+#[cfg(feature = "http")]
+mod ui_tar;
 mod util;
 #[cfg(feature = "http")]
 mod verify;
@@ -41,6 +46,16 @@ pub use mirror::{
 };
 pub use state::{UpdaterCore, apply_config_in_dir, load_config_in_dir};
 #[cfg(feature = "http")]
+pub use ui_bundle::{
+    UiCheckRequest, UiPlatform, VerifiedUiRelease, check_ui_update, download_verified_ui_bundle,
+    install_ui_bundle_from_archive, verify_cached_ui_bundle,
+};
+pub use ui_store::{
+    ActiveUiRecord, MAX_UNCONFIRMED_UI_BOOTS, ResolvedUiBundle, UI_BUNDLES_DIR,
+    cleanup_stale_ui_bundles, clear_active_ui_bundle, confirm_active_ui_bundle,
+    load_active_ui_bundle, serve_ui_bundle_file,
+};
+#[cfg(feature = "http")]
 pub use util::is_newer_version;
 pub use util::{download_progress_pct, is_same_version};
 
@@ -65,6 +80,14 @@ pub fn desktop_default_endpoint() -> Result<url::Url, String> {
     .map_err(|err| format!("构造默认更新清单地址失败: {err}"))
 }
 
+/// 更新包类型：完整原生包（重启/重装宿主）或共享前端界面热更包（免重启/免装 APK）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateKind {
+    Native,
+    Ui,
+}
+
 /// 推给前端的更新状态快照（桌面端与移动端共享同一契约）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -84,11 +107,15 @@ pub enum UpdateStateDto {
         notes: Option<String>,
         #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
         protocol_version: Option<u16>,
+        #[serde(rename = "updateKind", skip_serializing_if = "Option::is_none")]
+        update_kind: Option<UpdateKind>,
     },
     Downloading {
         current: String,
         version: String,
         percent: u64,
+        #[serde(rename = "updateKind", skip_serializing_if = "Option::is_none")]
+        update_kind: Option<UpdateKind>,
     },
     Ready {
         current: String,
@@ -96,6 +123,8 @@ pub enum UpdateStateDto {
         notes: Option<String>,
         #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
         protocol_version: Option<u16>,
+        #[serde(rename = "updateKind", skip_serializing_if = "Option::is_none")]
+        update_kind: Option<UpdateKind>,
     },
     WaitingIdle {
         current: String,
@@ -106,6 +135,8 @@ pub enum UpdateStateDto {
     Installing {
         current: String,
         version: String,
+        #[serde(rename = "updateKind", skip_serializing_if = "Option::is_none")]
+        update_kind: Option<UpdateKind>,
     },
     Error {
         current: String,

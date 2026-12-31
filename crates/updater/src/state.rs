@@ -256,6 +256,7 @@ mod tests {
             UpdateStateDto::Installing {
                 current: "0.9.0".into(),
                 version: "0.9.1".into(),
+                update_kind: None,
             },
             |ev| {
                 if let Ok(v) = serde_json::to_value(ev) {
