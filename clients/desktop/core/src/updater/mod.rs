@@ -3,6 +3,7 @@
 mod install;
 mod prefetch;
 mod schedule;
+mod ui_hot;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,10 +11,10 @@ use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, ProbeOutcome, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateStateDto,
-    UpdaterConfig, UpdaterCore, VerifiedDesktopRelease, apply_config_in_dir, check_desktop_update,
-    format_suppressed_message, github_repo, is_same_version, is_version_suppressed,
-    load_config_in_dir, load_install_record_in_dir, now_unix_ms, verify_cached_desktop_archive,
+    ProbeOutcome, ResolvedUiBundle, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateKind,
+    UpdateStateDto, UpdaterConfig, UpdaterCore, apply_config_in_dir, format_suppressed_message,
+    is_same_version, is_version_suppressed, load_active_ui_bundle, load_config_in_dir,
+    load_install_record_in_dir, now_unix_ms,
 };
 use serde::Deserialize;
 
@@ -22,6 +23,7 @@ use crate::local_hub::{LocalHub, LocalHubRuntimeSummary};
 use install::{check_install_location_writable, execute_archive_install};
 use prefetch::PrefetchSlot;
 use schedule::DeferredSlot;
+pub(crate) use ui_hot::PendingDesktopRelease;
 
 pub(crate) const MANUAL_UPDATE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -81,7 +83,7 @@ pub(crate) fn decide_install_strategy(
 }
 
 pub struct PendingDesktopUpdate {
-    pub(crate) release: VerifiedDesktopRelease,
+    pub(crate) release: PendingDesktopRelease,
     pub(crate) cached_path: Option<PathBuf>,
 }
 
@@ -90,17 +92,25 @@ pub struct UpdaterManager {
     pub(crate) local_hub: Arc<LocalHub>,
     pub(crate) sink: HostEventSink,
     pub(crate) core: UpdaterCore<PendingDesktopUpdate>,
+    pub(crate) active_ui: Mutex<Option<ResolvedUiBundle>>,
     deferred: Mutex<DeferredSlot>,
     prefetch: PrefetchSlot,
 }
 
 impl UpdaterManager {
     pub fn new(config: CoreConfig, local_hub: Arc<LocalHub>, sink: HostEventSink) -> Arc<Self> {
+        let initial_ui = load_active_ui_bundle(
+            &config.app_data_dir,
+            &config.app_version,
+            PROTOCOL_VERSION,
+            false,
+        );
         let mgr = Arc::new(Self {
             config,
             local_hub,
             sink,
             core: UpdaterCore::default(),
+            active_ui: Mutex::new(initial_ui),
             deferred: Mutex::new(DeferredSlot::default()),
             prefetch: PrefetchSlot::default(),
         });
@@ -117,7 +127,7 @@ impl UpdaterManager {
     }
 
     pub fn state_snapshot(&self) -> UpdateStateDto {
-        self.core.snapshot(&self.config.app_version)
+        self.core.snapshot(&self.effective_version())
     }
 
     pub(crate) fn publish(&self, next: UpdateStateDto) -> UpdateStateDto {
@@ -138,7 +148,7 @@ impl UpdaterManager {
 
     pub(crate) fn fail(&self, code: ErrorCode, message: String) -> ErrorPayload {
         self.publish(UpdateStateDto::Error {
-            current: self.config.app_version.clone(),
+            current: self.effective_version(),
             message: message.clone(),
         });
         ErrorPayload::new(code, message)
@@ -176,27 +186,28 @@ impl UpdaterManager {
         };
         // 手动检查切换状态前必须先撤掉旧预约守望，杜绝界面已离开等待态但后台仍暗中重启。
         self.clear_deferred_watcher();
-        let current = self.config.app_version.clone();
+        let current = self.effective_version();
         self.publish(UpdateStateDto::Checking {
             current: current.clone(),
         });
         let cfg = self.get_config().await;
-        let outcome = check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await;
+        let outcome = self.check_desktop_or_ui(&cfg).await;
         self.apply_manual_check_outcome(&current, outcome).await
     }
 
     async fn apply_manual_check_outcome(
         &self,
         current: &str,
-        outcome: Result<ProbeOutcome<VerifiedDesktopRelease>, String>,
+        outcome: Result<ProbeOutcome<PendingDesktopRelease>, String>,
     ) -> Result<UpdateStateDto, ErrorPayload> {
         match outcome {
             Ok(ProbeOutcome::Found { release, .. }) => {
-                let notes = release.notes.clone();
-                let version = release.version.clone();
-                let protocol_version = release.protocol_version;
+                let notes = release.notes();
+                let version = release.version().to_owned();
+                let protocol_version = release.protocol_version();
+                let update_kind = Some(release.update_kind());
                 self.prefetch.cancel_if_different(&version);
-                let cached = self.find_verified_cache(&release).await;
+                let cached = self.find_verified_pending_cache(&release).await;
                 let ready = cached.is_some();
                 self.replace_pending(Some(PendingDesktopUpdate {
                     release,
@@ -208,6 +219,7 @@ impl UpdaterManager {
                         version,
                         notes,
                         protocol_version,
+                        update_kind,
                     }
                 } else {
                     UpdateStateDto::Available {
@@ -215,6 +227,7 @@ impl UpdaterManager {
                         version,
                         notes,
                         protocol_version,
+                        update_kind,
                     }
                 };
                 Ok(self.publish(next))
@@ -282,15 +295,12 @@ impl UpdaterManager {
             }
             None => self.clear_deferred_watcher(),
         }
-        let current = self.config.app_version.clone();
-        let app_bundle = check_install_location_writable(self.config.app_bundle_path.as_deref())
-            .map_err(|msg| self.fail(ErrorCode::InvalidInput, msg))?;
-
+        let current = self.effective_version();
         let mut pending = match self.core.take_pending() {
             Some(p) => p,
             None => {
                 let cfg = self.get_config().await;
-                match check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await {
+                match self.check_desktop_or_ui(&cfg).await {
                     Ok(ProbeOutcome::Found { release, .. }) => PendingDesktopUpdate {
                         release,
                         cached_path: None,
@@ -312,9 +322,24 @@ impl UpdaterManager {
             }
         };
 
-        let version = pending.release.version.clone();
-        let notes = pending.release.notes.clone();
-        let protocol_version = pending.release.protocol_version;
+        if let PendingDesktopRelease::Ui(ui_release) = pending.release.clone() {
+            return self
+                .install_ui_hot_update(current, pending, ui_release)
+                .await;
+        }
+
+        let app_bundle =
+            match check_install_location_writable(self.config.app_bundle_path.as_deref()) {
+                Ok(path) => path,
+                Err(msg) => {
+                    self.core.set_pending(Some(pending));
+                    return Err(self.fail(ErrorCode::InvalidInput, msg));
+                }
+            };
+
+        let version = pending.release.version().to_owned();
+        let notes = pending.release.notes();
+        let protocol_version = pending.release.protocol_version();
         let cfg = self.get_config().await;
         let archive_path = match self
             .ensure_verified_archive(&current, &mut pending, &cfg)
@@ -367,6 +392,7 @@ impl UpdaterManager {
         self.publish(UpdateStateDto::Installing {
             current: current.clone(),
             version: version.clone(),
+            update_kind: Some(UpdateKind::Native),
         });
 
         if let Err(err) = execute_archive_install(
@@ -374,7 +400,7 @@ impl UpdaterManager {
             &self.config.app_data_dir,
             &app_bundle,
             &archive_path,
-            &current,
+            &self.config.app_version,
             &version,
             preserve_running_hub,
         )
@@ -393,6 +419,7 @@ impl UpdaterManager {
             version,
             notes,
             protocol_version,
+            update_kind: Some(UpdateKind::Native),
         });
         self.sink.send(HostEvent::AppRelaunch {
             app_path: app_bundle.to_string_lossy().into_owned(),
@@ -413,30 +440,38 @@ impl UpdaterManager {
             if !cfg.auto_check {
                 return BgCheckOutcome::Skipped;
             }
-            let current = self.config.app_version.clone();
-            let release =
-                match check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &current, &cfg).await {
-                    Ok(ProbeOutcome::Found { release, .. }) => release,
-                    Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => return BgCheckOutcome::Ran,
-                };
-            let suppressed = load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
-                .await
-                .is_some_and(|rec| {
-                    is_version_suppressed(&rec, &current, &release.version, now_unix_ms())
-                });
-            if suppressed {
-                self.publish(UpdateStateDto::Error {
-                    current,
-                    message: format_suppressed_message(&release.version),
-                });
-                return BgCheckOutcome::Ran;
+            let current = self.effective_version();
+            let release = match self.check_desktop_or_ui(&cfg).await {
+                Ok(ProbeOutcome::Found { release, .. }) => release,
+                Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => return BgCheckOutcome::Ran,
+            };
+            if matches!(release, PendingDesktopRelease::Native(_)) {
+                let suppressed =
+                    load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
+                        .await
+                        .is_some_and(|rec| {
+                            is_version_suppressed(
+                                &rec,
+                                &self.config.app_version,
+                                release.version(),
+                                now_unix_ms(),
+                            )
+                        });
+                if suppressed {
+                    self.publish(UpdateStateDto::Error {
+                        current,
+                        message: format_suppressed_message(release.version()),
+                    });
+                    return BgCheckOutcome::Ran;
+                }
             }
-            let version = release.version.clone();
+            let version = release.version().to_owned();
             if self.has_ready_for(&version) || self.prefetch.is_downloading_version(&version) {
                 return BgCheckOutcome::Ran;
             }
-            let notes = release.notes.clone();
-            let protocol_version = release.protocol_version;
+            let notes = release.notes();
+            let protocol_version = release.protocol_version();
+            let update_kind = Some(release.update_kind());
             self.replace_pending(Some(PendingDesktopUpdate {
                 release: release.clone(),
                 cached_path: None,
@@ -446,6 +481,7 @@ impl UpdaterManager {
                 version,
                 notes,
                 protocol_version,
+                update_kind,
             });
             (release, cfg)
         };
@@ -457,15 +493,17 @@ impl UpdaterManager {
         self.core
             .with_pending(|p| {
                 p.as_ref().map(|item| {
-                    let version = item.release.version.clone();
-                    let notes = item.release.notes.clone();
-                    let protocol_version = item.release.protocol_version;
+                    let version = item.release.version().to_owned();
+                    let notes = item.release.notes();
+                    let protocol_version = item.release.protocol_version();
+                    let update_kind = Some(item.release.update_kind());
                     if item.cached_path.as_ref().is_some_and(|f| f.is_file()) {
                         UpdateStateDto::Ready {
                             current: current.to_owned(),
                             version,
                             notes,
                             protocol_version,
+                            update_kind,
                         }
                     } else {
                         UpdateStateDto::Available {
@@ -473,6 +511,7 @@ impl UpdaterManager {
                             version,
                             notes,
                             protocol_version,
+                            update_kind,
                         }
                     }
                 })
@@ -486,23 +525,10 @@ impl UpdaterManager {
         self.publish(self.restored_pending_state(current))
     }
 
-    async fn find_verified_cache(&self, release: &VerifiedDesktopRelease) -> Option<PathBuf> {
-        let safe_ver = release
-            .version
-            .trim_start_matches(['v', 'V'])
-            .replace('+', ".");
-        let path = self
-            .cache_dir()
-            .join(format!("MeshAgent-v{safe_ver}.app.tar.gz"));
-        verify_cached_desktop_archive(&path, EMBEDDED_PUBKEY, &release.signature)
-            .await
-            .then_some(path)
-    }
-
     fn has_ready_for(&self, version: &str) -> bool {
         self.core.with_pending(|p| {
             p.as_ref().is_some_and(|item| {
-                is_same_version(&item.release.version, version)
+                is_same_version(item.release.version(), version)
                     && item.cached_path.as_ref().is_some_and(|f| f.is_file())
             })
         })

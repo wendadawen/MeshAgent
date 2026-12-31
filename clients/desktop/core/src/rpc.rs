@@ -449,7 +449,10 @@ async fn dispatch_inner(
             state.file_saves.abort_save(p.token).await;
             Ok(Value::Null)
         }
-        "mesh_update_state" => to_json(state.updater.state_snapshot()),
+        "mesh_update_state" => {
+            state.updater.confirm_ui_ready();
+            to_json(state.updater.state_snapshot())
+        }
         "mesh_update_check" => to_json(state.updater.check_manual().await?),
         "mesh_update_install" => {
             let opts: InstallOptions = if params.is_null() {

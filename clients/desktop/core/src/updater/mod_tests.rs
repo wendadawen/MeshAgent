@@ -12,8 +12,8 @@ use crate::local_hub::{LocalHub, LocalHubRuntimeSummary};
 
 use super::schedule::{eval_deferred_poll, record_bg_check_timestamp, should_trigger_resume_check};
 use super::{
-    BgCheckOutcome, InstallOptions, InstallStrategy, PendingDesktopUpdate, UpdaterManager,
-    decide_install_strategy,
+    BgCheckOutcome, InstallOptions, InstallStrategy, PendingDesktopRelease, PendingDesktopUpdate,
+    UpdaterManager, decide_install_strategy,
 };
 
 fn busy_summary(
@@ -35,19 +35,19 @@ fn busy_summary(
     }
 }
 
-fn test_release(version: &str) -> Result<VerifiedDesktopRelease, String> {
+fn test_release(version: &str) -> Result<PendingDesktopRelease, String> {
     let url = Url::parse(&format!(
         "https://github.com/wendadawen/MeshAgent/releases/download/v{version}/MeshAgent.app.tar.gz"
     ))
     .map_err(|e| e.to_string())?;
-    Ok(VerifiedDesktopRelease {
+    Ok(PendingDesktopRelease::Native(VerifiedDesktopRelease {
         version: version.into(),
         url,
         signature: "sig".into(),
         notes: Some("notes".into()),
         protocol_version: Some(PROTOCOL_VERSION),
         winning_prefix: None,
-    })
+    }))
 }
 
 fn test_manager(dir: &tempfile::TempDir) -> (Arc<UpdaterManager>, mpsc::Receiver<HostEvent>) {
@@ -66,6 +66,7 @@ fn test_manager(dir: &tempfile::TempDir) -> (Arc<UpdaterManager>, mpsc::Receiver
         local_hub: hub,
         sink: HostEventSink::bounded(tx, closed_tx),
         core: Default::default(),
+        active_ui: Mutex::new(None),
         deferred: Mutex::new(Default::default()),
         prefetch: Default::default(),
     });
@@ -210,6 +211,7 @@ async fn cancel_deferred_respects_generation_and_never_overwrites_installing() -
     mgr.publish(UpdateStateDto::Installing {
         current: "0.10.4".into(),
         version: "0.10.5".into(),
+        update_kind: None,
     });
     mgr.cancel_deferred_install();
     assert!(matches!(

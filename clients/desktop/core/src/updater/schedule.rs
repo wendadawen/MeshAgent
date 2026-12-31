@@ -40,7 +40,7 @@ impl UpdaterManager {
         if !was_active {
             return;
         }
-        let current = self.config.app_version.clone();
+        let current = self.effective_version();
         let next = self.restored_pending_state(&current);
         let _ = self.publish_if(
             |cur| matches!(cur, Some(UpdateStateDto::WaitingIdle { .. })),
@@ -117,7 +117,7 @@ impl UpdaterManager {
             let _ = self.publish_if(
                 |cur| matches!(cur, Some(UpdateStateDto::WaitingIdle { .. })),
                 UpdateStateDto::Error {
-                    current: self.config.app_version.clone(),
+                    current: self.effective_version(),
                     message,
                 },
             );
@@ -221,6 +221,7 @@ pub(super) fn eval_deferred_poll(
 
 pub(super) fn start_background_scheduler(mgr: Arc<UpdaterManager>) {
     tokio::spawn(async move {
+        mgr.spawn_ui_bundle_cleanup();
         let outcome = evaluate_install_record_in_dir(
             Some(mgr.config.app_data_dir.as_path()),
             &mgr.config.app_version,
@@ -410,13 +411,13 @@ pub(super) fn spawn_deferred_install_watcher(
                     last_work = Some(active_work);
                     let version = mgr
                         .core
-                        .with_pending(|p| p.map(|item| item.release.version.clone()));
+                        .with_pending(|p| p.map(|item| item.release.version().to_owned()));
                     if let Some(version) = version {
                         if mgr.is_deferred_active(generation) {
                             let _ = mgr.publish_if(
                                 |cur| matches!(cur, Some(UpdateStateDto::WaitingIdle { .. })),
                                 UpdateStateDto::WaitingIdle {
-                                    current: mgr.config.app_version.clone(),
+                                    current: mgr.effective_version(),
                                     version,
                                     active_work,
                                 },

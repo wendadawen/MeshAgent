@@ -2,12 +2,54 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { app, Menu, protocol, type MenuItemConstructorOptions } from "electron";
 import type { DesktopCoreClient } from "./coreClient.js";
 import { APP_SCHEME } from "./ipcPolicy.js";
 import { MIME_BY_EXT, PREVIEW_SCHEME } from "./mainHelpers.js";
 import type { PreviewResponseDto } from "./types.js";
+
+export function createDesktopNetworkWatcher(
+  isQuitting: () => boolean,
+  onChange: () => void,
+): NodeJS.Timeout {
+  const fingerprint = (): string => {
+    const addrs: string[] = [];
+    for (const [name, list] of Object.entries(os.networkInterfaces())) {
+      if (!list) continue;
+      for (const info of list) {
+        if (info.internal) continue;
+        if (
+          info.family === "IPv4" ||
+          (info.family === "IPv6" && !info.address.startsWith("fe80:"))
+        ) {
+          addrs.push(`${name}:${info.address}`);
+        }
+      }
+    }
+    addrs.sort();
+    return addrs.join(",");
+  };
+  let prev = fingerprint();
+  let emptyTicks = 0;
+  const timer = setInterval(() => {
+    if (isQuitting()) return;
+    const next = fingerprint();
+    if (!next) {
+      emptyTicks += 1;
+      return;
+    }
+    const recovered = emptyTicks >= 2;
+    emptyTicks = 0;
+    if (next !== prev || recovered) {
+      prev = next;
+      onChange();
+    }
+  }, 5000);
+  timer.unref();
+  return timer;
+}
 
 export function installApplicationMenu(): void {
   if (process.platform !== "darwin") return;
@@ -78,7 +120,7 @@ export function scheduleRelaunchAndQuit(
 }
 
 export function registerDesktopProtocols(
-  uiDistDir: string,
+  getUiDistDir: () => string,
   appCsp: string,
   getCore: () => DesktopCoreClient | null,
 ): void {
@@ -97,7 +139,7 @@ export function registerDesktopProtocols(
       decodedPath === "/" || decodedPath === ""
         ? "index.html"
         : decodedPath.replace(/^\/+/, "");
-    const resolvedRoot = path.resolve(uiDistDir);
+    const resolvedRoot = path.resolve(getUiDistDir());
     let filePath = path.resolve(resolvedRoot, relPath);
     if (
       filePath !== resolvedRoot &&
@@ -113,14 +155,15 @@ export function registerDesktopProtocols(
     }
     const ext = path.extname(filePath).toLowerCase();
     const body = fs.readFileSync(filePath);
-    return new Response(body, {
-      status: 200,
-      headers: {
-        "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream",
-        "Content-Security-Policy": appCsp,
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
+    const headers: Record<string, string> = {
+      "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream",
+      "Content-Security-Policy": appCsp,
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (ext === ".html" || ext === ".htm") {
+      headers["Cache-Control"] = "no-store";
+    }
+    return new Response(body, { status: 200, headers });
   });
 
   protocol.handle(PREVIEW_SCHEME, async (request) => {

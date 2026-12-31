@@ -4,12 +4,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mesh_updater::{
-    EMBEDDED_PUBKEY, UpdateStateDto, UpdaterConfig, VerifiedDesktopRelease,
-    download_verified_desktop_archive, is_same_version, verify_cached_desktop_archive,
-};
+use mesh_updater::{UpdateStateDto, UpdaterConfig, is_same_version};
 use tokio::sync::watch;
 
+use super::ui_hot::{PendingDesktopRelease, download_pending_release, verify_pending_cached};
 use super::{PendingDesktopUpdate, UpdaterManager};
 
 struct ActivePrefetch {
@@ -141,11 +139,13 @@ impl PrefetchSlot {
     /// 在无 `core.operation` 锁的状态下启动后台预下载；若同版本已在途则直接复用。
     pub(super) fn spawn_background(
         mgr: Arc<UpdaterManager>,
-        release: VerifiedDesktopRelease,
+        release: PendingDesktopRelease,
         cfg: UpdaterConfig,
     ) {
-        let version = release.version.clone();
-        let current = mgr.config.app_version.clone();
+        let version = release.version().to_owned();
+        let update_kind = Some(release.update_kind());
+        let native_ver = mgr.config.app_version.clone();
+        let current = mgr.effective_version();
         let (entry, mut cancel_rx, done_tx) = {
             let Ok(mut guard) = mgr.prefetch.active.lock() else {
                 return;
@@ -187,9 +187,9 @@ impl PrefetchSlot {
                     cancelled = true;
                     Err("后台预下载已取消".into())
                 }
-                res = download_verified_desktop_archive(
+                res = download_pending_release(
                     &release,
-                    EMBEDDED_PUBKEY,
+                    &native_ver,
                     &current,
                     &cfg,
                     &cache_dir,
@@ -200,6 +200,7 @@ impl PrefetchSlot {
                                 current: download_cur.clone(),
                                 version: download_ver.clone(),
                                 percent: pct,
+                                update_kind,
                             });
                         }
                     },
@@ -223,10 +224,11 @@ impl UpdaterManager {
         pending: &mut PendingDesktopUpdate,
         cfg: &UpdaterConfig,
     ) -> Result<PathBuf, String> {
-        let version = pending.release.version.clone();
+        let version = pending.release.version().to_owned();
+        let update_kind = Some(pending.release.update_kind());
+        let cache_dir = self.cache_dir();
         if let Some(cached) = pending.cached_path.as_ref()
-            && verify_cached_desktop_archive(cached, EMBEDDED_PUBKEY, &pending.release.signature)
-                .await
+            && verify_pending_cached(&pending.release, cached, &cache_dir).await
         {
             return Ok(cached.clone());
         }
@@ -237,6 +239,7 @@ impl UpdaterManager {
                 current: current.to_owned(),
                 version: version.clone(),
                 percent: adopted.percent,
+                update_kind,
             });
             match adopted.wait().await {
                 AdoptedOutcome::Ready(path) => {
@@ -251,18 +254,20 @@ impl UpdaterManager {
             current: current.to_owned(),
             version: version.clone(),
             percent: 0,
+            update_kind,
         });
-        let path = download_verified_desktop_archive(
+        let path = download_pending_release(
             &pending.release,
-            EMBEDDED_PUBKEY,
+            &self.config.app_version,
             current,
             cfg,
-            &self.cache_dir(),
+            &cache_dir,
             |percent| {
                 self.publish(UpdateStateDto::Downloading {
                     current: current.to_owned(),
                     version: version.clone(),
                     percent,
+                    update_kind,
                 });
             },
         )
@@ -284,23 +289,24 @@ impl UpdaterManager {
                 let mut updated = None;
                 self.core.with_pending(|p| {
                     if let Some(item) = p
-                        && is_same_version(&item.release.version, version)
+                        && is_same_version(item.release.version(), version)
                     {
                         updated = Some((
                             item.release.clone(),
-                            item.release.notes.clone(),
-                            item.release.protocol_version,
+                            item.release.notes(),
+                            item.release.protocol_version(),
+                            Some(item.release.update_kind()),
                         ));
                     }
                 });
-                let Some((release, notes, protocol_version)) = updated else {
+                let Some((release, notes, protocol_version, update_kind)) = updated else {
                     return;
                 };
                 self.core.set_pending(Some(PendingDesktopUpdate {
                     release,
                     cached_path: Some(path),
                 }));
-                let current = self.config.app_version.clone();
+                let current = self.effective_version();
                 let _ = self.publish_if(
                     |cur| {
                         matches!(
@@ -317,6 +323,7 @@ impl UpdaterManager {
                         version: version.to_owned(),
                         notes,
                         protocol_version,
+                        update_kind,
                     },
                 );
             }

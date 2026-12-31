@@ -34,6 +34,9 @@ pub enum HostEvent {
     AppRelaunch {
         app_path: String,
     },
+    UiReload {
+        ui_dist_dir: String,
+    },
 }
 
 /// 宿主事件发送器（线程安全、非阻塞投递到 stdout 写任务，满载触发关闭自愈防控制事件静默丢失）。

@@ -59,7 +59,8 @@ export type HostEvent =
       target?: NotifyTarget;
     }
   | { event: "notify_dismiss"; ids: string[] }
-  | { event: "app_relaunch"; app_path: string };
+  | { event: "app_relaunch"; app_path: string }
+  | { event: "ui_reload"; ui_dist_dir: string };
 
 export interface CoreResponseFrame {
   type: "response";

@@ -2,7 +2,6 @@
 // meshagent:// 与 meshpreview:// 自定义安全协议，核心业务全部委托给纯 Rust mesh-desktop-core。
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -36,12 +35,18 @@ import {
   readChromiumDebugPort,
 } from "./mainHelpers.js";
 import {
+  createDesktopNetworkWatcher,
   installApplicationMenu,
   registerDesktopProtocols,
   scheduleRelaunchAndQuit,
 } from "./mainShell.js";
 import { captureSessionSnapshot } from "./remoteSnapshot.js";
 import type { HostEvent } from "./types.js";
+import {
+  resolveInitialUiDistDir,
+  rollbackUnconfirmedUiBundle,
+  validateReloadUiDistDir,
+} from "./uiBundle.js";
 import { WindowStateStore } from "./windowState.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -126,22 +131,6 @@ let coreStableTimer: NodeJS.Timeout | null = null;
 let netWatchTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, ActiveNotification>();
 
-function networkFingerprint(): string {
-  const ifaces = os.networkInterfaces();
-  const addrs: string[] = [];
-  for (const [name, list] of Object.entries(ifaces)) {
-    if (!list) continue;
-    for (const info of list) {
-      if (info.internal) continue;
-      if (info.family === "IPv4" || (info.family === "IPv6" && !info.address.startsWith("fe80:"))) {
-        addrs.push(`${name}:${info.address}`);
-      }
-    }
-  }
-  addrs.sort();
-  return addrs.join(",");
-}
-
 function wakeActiveConnections(): void {
   if (isQuitting) return;
   void coreClient?.invoke("mesh_wake_active").catch(() => undefined);
@@ -151,24 +140,9 @@ function wakeActiveConnections(): void {
 }
 
 function startDesktopNetworkWatcher(): void {
-  if (netWatchTimer !== null) return;
-  let prev = networkFingerprint();
-  let emptyTicks = 0;
-  netWatchTimer = setInterval(() => {
-    if (isQuitting) return;
-    const next = networkFingerprint();
-    if (!next) {
-      emptyTicks += 1;
-      return;
-    }
-    const recovered = emptyTicks >= 2;
-    emptyTicks = 0;
-    if (next !== prev || recovered) {
-      prev = next;
-      wakeActiveConnections();
-    }
-  }, 5000);
-  netWatchTimer.unref();
+  if (netWatchTimer === null) {
+    netWatchTimer = createDesktopNetworkWatcher(() => isQuitting, wakeActiveConnections);
+  }
 }
 
 function clearCoreTimers(): void {
@@ -251,12 +225,19 @@ app
     fs.mkdirSync(corePaths.appCacheDir, { recursive: true });
 
     const devUrl = !app.isPackaged ? (process.env.MESH_DEV_URL ?? null) : null;
-    const uiDistDir = resolveUiDistDir();
+    const bundledUiDistDir = resolveUiDistDir();
+    let activeUi = app.isPackaged
+      ? resolveInitialUiDistDir(
+          corePaths.appDataDir,
+          bundledUiDistDir,
+          app.getVersion(),
+        )
+      : { dir: bundledUiDistDir, usingBundle: false };
     const blockedPorts = new BlockedPortRegistry();
 
     windowStore = new WindowStateStore(corePaths.appDataDir);
     coreClient = new DesktopCoreClient(repoRoot, corePaths);
-    registerDesktopProtocols(uiDistDir, APP_CSP, () => coreClient);
+    registerDesktopProtocols(() => activeUi.dir, APP_CSP, () => coreClient);
 
     const bounds = windowStore.initialOptions();
     const win = new BrowserWindow({
@@ -346,6 +327,9 @@ app
       process.stderr.write(
         `[MeshAgent] 主渲染进程异常退出（reason=${details.reason}）\n`,
       );
+      if (activeUi.usingBundle && rollbackUnconfirmedUiBundle(corePaths.appDataDir)) {
+        activeUi = { dir: bundledUiDistDir, usingBundle: false };
+      }
       tabManager.setVisible(false);
       void coreClient?.invoke("mesh_window_reset").catch(() => undefined);
       const now = Date.now();
@@ -486,6 +470,25 @@ app
         }
         if (event.event === "app_relaunch") {
           scheduleRelaunchAndQuit(event.app_path, () => app.quit());
+          return;
+        }
+        if (event.event === "ui_reload") {
+          const nextDir = validateReloadUiDistDir(
+            corePaths.appDataDir,
+            bundledUiDistDir,
+            event.ui_dist_dir,
+          );
+          if (nextDir && !win.isDestroyed()) {
+            activeUi = { dir: nextDir, usingBundle: nextDir !== bundledUiDistDir };
+            void win.webContents.session
+              .clearCache()
+              .catch(() => undefined)
+              .finally(() => {
+                if (!isQuitting && !win.isDestroyed()) {
+                  void win.loadURL(targetUrl).catch(() => undefined);
+                }
+              });
+          }
         }
       });
       core.onUnexpectedExit((info) => {
