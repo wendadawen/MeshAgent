@@ -44,7 +44,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     vi.unstubAllGlobals();
   });
 
-  it("默认按顶层主会话组织，仅轻量露出活跃子代理直达且不展示已结清或归档子项", () => {
+  it("默认按顶层主会话组织，活跃子代理默认收起为单行汇总，展开后直达且不展示已结清或归档子项", () => {
     const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
     const main = makeSession({ id: "p1", title: "发布主会话" });
     const child = makeSession({
@@ -72,11 +72,14 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     const view = render(<SessionList query="" narrow={false} />);
     expect(view.container.textContent).toContain("发布主会话");
     expect(view.container.textContent).toContain("另一个顶层会话");
-    expect(view.container.textContent).toContain("附着子任务");
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
     expect(view.container.textContent).not.toContain("已完成已读子任务");
     expect(view.container.textContent).not.toContain("旧版归档子任务");
     expect(view.container.querySelector('button[title*="子会话"]')).toBeNull();
 
+    // 默认收起为单行汇总，点击展开后显示活跃子代理并支持一键直达
+    fireEvent.click(view.getByRole("button", { name: "1 个子代理" }));
+    expect(view.container.textContent).toContain("附着子任务");
     const childRow = view.container.querySelector('[data-child-row="true"][data-session-id="c1"]');
     expect(childRow).not.toBeNull();
     expect(childRow?.querySelector('button[title="归档"]')).toBeNull();
@@ -506,26 +509,26 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       view.container.querySelector('[data-session-id="p-solo"] [data-status-slot]'),
     ).not.toBeNull();
 
-    // 默认最多露出 3 个子代理 + 「更多 (5)」与「收起」入口
+    // 默认收起为单行汇总「8 个子代理」
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
+    const summaryBtn = view.getByRole("button", { name: "8 个子代理" });
+    expect(summaryBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 点击展开为 3 个预览 + 「更多 (5)」与「收起」入口
+    fireEvent.click(summaryBtn);
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
     const moreBtn = view.getByRole("button", { name: "更多 (5)" });
     expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
 
-    // 展开后展示全部 8 个子代理，一键「收起」折叠全部子代理为单行汇总
+    // 展开全部 8 个子代理，再点「收起」恢复为单行汇总
     fireEvent.click(moreBtn);
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(8);
     const collapseBtn = view.getByRole("button", { name: "收起" });
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(collapseBtn);
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
-    const summaryBtn = view.getByRole("button", { name: "8 个子代理" });
-    expect(summaryBtn.getAttribute("aria-expanded")).toBe("false");
 
-    // 再次展开恢复 3 个预览；切入第 6 个子代理时仍确保当前子代理可见，即使处于折叠态也会自动展开
-    fireEvent.click(summaryBtn);
-    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
-    fireEvent.click(view.getByRole("button", { name: "收起" }));
-    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
+    // 处于折叠态时切入第 6 个子代理，仍自动展开并确保当前子代理可见
     act(() => {
       useMesh.setState({ activeId: "c-6" });
     });
@@ -535,7 +538,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     ).not.toBeNull();
   });
 
-  it("仅 2~3 个子代理时也提供一键收起并折叠为单行汇总", () => {
+  it("2~3 个子代理默认收起为单行汇总，可按需展开与再收起", () => {
     const parent = makeSession({
       id: "p-3",
       title: "FluxLLM开发",
@@ -553,10 +556,10 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     );
     useMesh.setState({ sessions: [parent, ...kids], activeId: "p-3" });
     const view = render(<SessionList query="" narrow={false} />);
-    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
-    fireEvent.click(view.getByRole("button", { name: "收起" }));
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
     fireEvent.click(view.getByRole("button", { name: "3 个子代理" }));
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
+    fireEvent.click(view.getByRole("button", { name: "收起" }));
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
   });
 });

@@ -142,7 +142,7 @@ export function SessionList(props: {
       if (list.length === 0) continue;
       const { shown, hasToggle } = sliceSidebarChildren(
         list,
-        childModes[pid] ?? "preview",
+        childModes[pid] ?? "collapsed",
         activeId,
       );
       map.set(pid, shown.length + (hasToggle ? 1 : 0));
@@ -153,7 +153,9 @@ export function SessionList(props: {
   useEffect(() => {
     if (!activeId || !effectiveActiveId || activeId === effectiveActiveId) return;
     setChildModes((m) =>
-      m[effectiveActiveId] === "collapsed" ? { ...m, [effectiveActiveId]: "preview" } : m,
+      (m[effectiveActiveId] ?? "collapsed") === "collapsed"
+        ? { ...m, [effectiveActiveId]: "preview" }
+        : m,
     );
   }, [activeId, effectiveActiveId]);
 
@@ -375,7 +377,7 @@ export function SessionList(props: {
         {parentNode}
         <SidebarChildList
           items={kids}
-          mode={childModes[s.id] ?? "preview"}
+          mode={childModes[s.id] ?? "collapsed"}
           narrow={props.narrow}
           activeId={activeId}
           runStartedAt={runStartedAt}

@@ -29,14 +29,14 @@ export interface SidebarChildItem {
 
 export type ChildListMode = "collapsed" | "preview" | "all";
 
-/** 按折叠/预览/全展模式裁剪侧栏子代理列表（≥2 条时提供一键全部收起，预览态最多 3 条且保证当前子会话可见）。 */
+/** 按折叠/预览/全展模式裁剪侧栏子代理列表（默认折叠为单行汇总，预览态最多 3 条且保证当前子会话可见）。 */
 export function sliceSidebarChildren(
   kids: readonly SidebarChildItem[],
   mode: ChildListMode,
   activeId: string | null,
 ): { shown: SidebarChildItem[]; hiddenCount: number; hasToggle: boolean } {
-  if (kids.length <= 1) {
-    return { shown: [...kids], hiddenCount: 0, hasToggle: false };
+  if (kids.length === 0) {
+    return { shown: [], hiddenCount: 0, hasToggle: false };
   }
   if (mode === "collapsed") {
     return { shown: [], hiddenCount: kids.length, hasToggle: true };
