@@ -453,9 +453,9 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
             ) : null}
           </span>
         ) : null}
-        <span className={styles.hint}>
-          {open ? "点击审阅 Diff" : commitShort ? `已提交 ${commitShort}` : "查看变更"}
-        </span>
+        {!open ? (
+          <span className={styles.hint}>{commitShort ? `已提交 ${commitShort}` : "查看变更"}</span>
+        ) : null}
         <Icon name={open ? "chevD" : "chevR"} size={13} className={styles.chev} />
       </button>
       {open ? (

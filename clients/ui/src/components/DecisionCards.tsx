@@ -133,7 +133,7 @@ export function ApprovalCard(props: {
             value={denyReason}
             disabled={locked}
             aria-label="拒绝原因"
-            placeholder="说明拒绝原因或替代方案（回车拒绝并告知模型）…"
+            placeholder="拒绝原因（回车发送）"
             onChange={(e) => setDenyReason(e.target.value)}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
@@ -289,7 +289,7 @@ export function QuestionCard(props: {
         <Icon name="help" size={15} className={styles.icoAccent} />
         <b>{props.awaitingParent ? "等待父会话回答" : "需要你回答"}</b>
         <SourceBadge sourceTitle={props.sourceTitle} onOpenSource={props.onOpenSource} />
-        {props.awaitingParent ? <span className={styles.state}>也可直接人工回答</span> : null}
+        {props.awaitingParent ? <span className={styles.state}>可代答</span> : null}
         {props.onCollapse ? (
           <button
             type="button"

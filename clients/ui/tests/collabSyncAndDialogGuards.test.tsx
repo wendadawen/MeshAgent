@@ -494,7 +494,7 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
 
     const view = render(<StorageCard online />);
     await waitFor(() => expect(screen.getByText("1.0 KB")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "一键瘦身" }));
+    fireEvent.click(screen.getByRole("button", { name: "清理" }));
     expect(screen.getByRole("button", { name: "清理中…" })).toBeTruthy();
 
     view.rerender(<StorageCard online={false} />);
@@ -506,7 +506,7 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
     act(() => {
       useMesh.setState({ hubId: "h2" });
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "一键瘦身" })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("button", { name: "清理" })).toBeTruthy());
     gate.resolve({ reclaimed_bytes: 0, purged_zombie_sessions: 0, storage: makeStats() });
   });
 

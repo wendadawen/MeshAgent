@@ -470,9 +470,7 @@ const PartView = memo(function PartView(props: {
             onClick={(e) => focusDecision(e.currentTarget, sessionId, part.id)}
           >
             <Icon name="alert" size={13} />
-            <span className={dockStyles.pendingAnchorText}>
-              待审批 · {part.tool}（已停靠在输入舱上方）
-            </span>
+            <span className={dockStyles.pendingAnchorText}>待审批 · {part.tool}</span>
           </button>
         );
       }
@@ -497,9 +495,7 @@ const PartView = memo(function PartView(props: {
             onClick={(e) => focusDecision(e.currentTarget, sessionId, part.id)}
           >
             <Icon name="help" size={13} />
-            <span className={dockStyles.pendingAnchorText}>
-              待回答 · {promptPreview}（已停靠在输入舱上方）
-            </span>
+            <span className={dockStyles.pendingAnchorText}>待回答 · {promptPreview}</span>
           </button>
         );
       }

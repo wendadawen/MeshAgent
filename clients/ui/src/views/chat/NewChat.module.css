@@ -144,25 +144,43 @@
 .dirStrip {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
   width: 100%;
-  padding: 0 4px;
   margin-top: var(--space-2);
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
+}
+
+.dirTrack {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  margin: 0 auto;
+  padding: 0 4px;
 }
 
 .dirGroup {
   display: inline-flex;
-  flex: 0 1 auto;
+  flex: none;
   align-items: center;
   gap: 2px;
   min-width: 0;
-  max-width: 56%;
+  max-width: min(56vw, 320px);
 }
 
 .dirGroupEmpty {
   flex: none;
   max-width: none;
+}
+
+.dirSep {
+  flex: none;
+  width: 1px;
+  height: 12px;
+  margin: 0 4px;
+  background: var(--color-line-strong);
 }
 
 .dirRow {
@@ -248,16 +266,10 @@
 }
 
 .quickBar {
-  display: flex;
-  flex: 1 1 0;
+  display: inline-flex;
+  flex: none;
   align-items: center;
-  justify-content: flex-end;
   gap: 2px;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  touch-action: pan-x;
-  overscroll-behavior-x: contain;
 }
 
 .quickChip {
@@ -289,7 +301,7 @@
 
 @media (hover: hover) {
   .agentBar::-webkit-scrollbar,
-  .quickBar::-webkit-scrollbar {
+  .dirStrip::-webkit-scrollbar {
     display: none;
   }
 }
@@ -380,19 +392,11 @@
   }
 
   .dirStrip {
-    justify-content: center;
-    flex-wrap: wrap;
-    gap: 4px;
     padding: 0;
   }
 
   .dirGroup {
-    max-width: 100%;
-  }
-
-  .quickBar {
-    flex: 0 1 auto;
-    justify-content: flex-start;
+    max-width: 70vw;
   }
 
   .dirRow {
@@ -412,12 +416,6 @@
   .quickChip {
     height: 30px;
     padding: 0 8px;
-  }
-
-  .dialogConfirm {
-    width: 100%;
-    height: 42px;
-    border-radius: var(--radius-lg);
   }
 }
 

@@ -203,11 +203,21 @@ export function DirPicker(props: {
     if (el) el.scrollLeft = el.scrollWidth;
   }, [listing?.current]);
 
+  const footNote =
+    !connected && !listing
+      ? "等待连接…"
+      : loading
+        ? "读取中…"
+        : listing?.selection_error
+          ? listing.selection_error.includes("数据目录")
+            ? "请进入子目录"
+            : listing.selection_error
+          : null;
+
   return (
     <>
       {recent.length > 0 ? (
         <div className={styles.recentWrap}>
-          <div className={styles.recentLabel}>最近项目</div>
           <div className={styles.recent}>
             {recent.map((dir) => (
               <button
@@ -253,7 +263,7 @@ export function DirPicker(props: {
           variant="bar"
           inputRef={filterInputRef}
           value={filter}
-          placeholder="筛选子目录，或粘贴路径回车跳转…"
+          placeholder="筛选或输入路径…"
           clearLabel="清空目录筛选"
           onChange={setFilter}
           onKeyDown={(e) => {
@@ -276,12 +286,12 @@ export function DirPicker(props: {
         />
         <div className={styles.fsList}>
           {!connected && !listing ? (
-            <div className={layout.menuEmpty}>正在连接 Hub，连接后自动加载目录…</div>
+            <div className={layout.menuEmpty}>等待连接 Hub…</div>
           ) : loading && !listing ? (
-            <div className={layout.menuEmpty}>正在读取目录…</div>
+            <div className={layout.menuEmpty}>读取中…</div>
           ) : error ? (
             <div className={styles.fsError} role="alert">
-              <span>{listing ? `${error}（当前仍显示上一目录）` : error}</span>
+              <span>{error}</span>
               <Button
                 size="xs"
                 disabled={navDisabled}
@@ -294,7 +304,7 @@ export function DirPicker(props: {
           {!loading && listing && listing.entries.length === 0 ? (
             <div className={layout.menuEmpty}>无子目录</div>
           ) : !loading && listing && visibleEntries.length === 0 ? (
-            <div className={layout.menuEmpty}>没有匹配的子目录</div>
+            <div className={layout.menuEmpty}>无匹配目录</div>
           ) : null}
           {visibleEntries.map((e) => (
             <button
@@ -310,26 +320,18 @@ export function DirPicker(props: {
             </button>
           ))}
         </div>
-        <div className={styles.fsFoot}>
-          {selected ? (
-            <>
-              <Icon name="check" size={13} className={styles.ok} />
-              <span className={styles.mono}>{homePath(selected)}</span>
-            </>
-          ) : (
-            <span>
-              {!connected && !listing
-                ? "等待连接 Hub…"
-                : loading
-                  ? "读取中…"
-                  : listing?.selection_error
-                    ? `此目录不可选：${listing.selection_error}`
-                    : listing || error
-                      ? "请选择项目目录"
-                      : "读取中…"}
-            </span>
-          )}
-        </div>
+        {selected || footNote ? (
+          <div className={styles.fsFoot}>
+            {selected ? (
+              <>
+                <Icon name="check" size={13} className={styles.ok} />
+                <span className={styles.mono}>{homePath(selected)}</span>
+              </>
+            ) : (
+              <span>{footNote}</span>
+            )}
+          </div>
+        ) : null}
       </div>
     </>
   );

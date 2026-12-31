@@ -144,7 +144,7 @@ describe("停靠决策卡与子会话原地审批", () => {
 
     // 仅停靠区存在一份「允许执行」按钮，消息流里只保留紧凑停靠占位条。
     expect(screen.getAllByRole("button", { name: "允许执行" })).toHaveLength(1);
-    expect(screen.getByText(/已停靠在输入舱上方/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /待审批 · bash/ })).toBeTruthy();
   });
 
   it("子会话待决审批冒泡到主会话 DecisionDock 并带来源标签，原地批准直接路由到子会话", async () => {

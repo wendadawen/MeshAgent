@@ -18,12 +18,6 @@
   color: var(--color-text);
 }
 
-.quickDesc {
-  margin-top: 2px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
 .label {
   display: flex;
   align-items: center;
@@ -48,23 +42,13 @@
 }
 
 .recentWrap {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 10px;
-}
-
-.recentLabel {
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-3);
+  margin-bottom: 8px;
 }
 
 .recent {
   display: flex;
   flex-wrap: nowrap;
-  gap: 6px;
-  padding: 1px;
+  gap: 2px;
   overflow-x: auto;
   scrollbar-width: none;
   touch-action: pan-x;
@@ -75,26 +59,25 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: transparent;
   font-size: var(--fs-sm);
-  color: var(--color-text-2);
+  color: var(--color-text-3);
   white-space: nowrap;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .recentChip:hover {
-    background: var(--color-active);
+    background: var(--color-hover);
     color: var(--color-text);
   }
 }
 
 .recentChipOn {
   background: var(--color-accent-soft);
-  box-shadow: 0 0 0 1px var(--color-accent-ring);
   color: var(--color-accent);
   font-weight: 500;
 }
@@ -149,7 +132,7 @@
 }
 
 .fsList {
-  max-height: 200px;
+  max-height: min(44dvh, 320px);
   padding: 4px;
   overflow-y: auto;
 }
@@ -201,7 +184,7 @@
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
-  background: color-mix(in srgb, var(--color-surface) 45%, var(--color-surface-sub));
+  border-top: 1px solid var(--color-line);
   font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
@@ -247,7 +230,7 @@
   }
 
   .recentChip {
-    height: 32px;
+    height: 30px;
   }
 
   .fsBar > button {

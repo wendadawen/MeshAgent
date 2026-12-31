@@ -198,7 +198,7 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
             type="text"
             className={styles.urlInput}
             aria-label="网页地址"
-            placeholder="输入网址后按回车访问"
+            placeholder="输入网址"
             value={urlInput}
             onFocus={() => setEditingUrl(true)}
             onBlur={() => setEditingUrl(false)}

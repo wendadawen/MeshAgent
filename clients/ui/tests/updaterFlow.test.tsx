@@ -67,7 +67,7 @@ describe("updaterFlow", () => {
     });
 
     render(<UpdateBanner />);
-    expect(screen.getByText(/v0\.8\.0 已就绪，重启即可生效/)).toBeTruthy();
+    expect(screen.getByText(/v0\.8\.0 已就绪/)).toBeTruthy();
     expect(screen.getByText("新增后台静默预下载与启动自检")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
@@ -180,7 +180,7 @@ describe("updaterFlow", () => {
     });
 
     render(<AboutPage />);
-    expect(screen.getByText(/v0\.9\.0 已就绪，重启即可生效/)).toBeTruthy();
+    expect(screen.getByText(/v0\.9\.0 已就绪/)).toBeTruthy();
     const toggle = screen.getByRole("button", { name: "展开日志" });
     fireEvent.click(toggle);
     expect(screen.getByRole("button", { name: "收起日志" })).toBeTruthy();
@@ -378,7 +378,7 @@ describe("updaterFlow", () => {
       protocolVersion: 5,
     });
     const view = render(<UpdateBanner />);
-    expect(screen.getByText(/仅重启窗口，后台任务不断/)).toBeTruthy();
+    expect(screen.getByText(/不断后台/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
     await waitFor(() => expect(installUpdate).toHaveBeenCalledWith({ localSessionsBusy: 1 }));
 
@@ -477,9 +477,7 @@ describe("updaterFlow", () => {
       });
 
       render(<UpdateBanner />);
-      expect(
-        screen.getByText("本机 Hub 仍在运行旧版 v0.10.4（2 个任务运行中，空闲后自动切至 v0.10.5）"),
-      ).toBeTruthy();
+      expect(screen.getByText("Hub 旧版 v0.10.4（2 任务中，空闲切新）")).toBeTruthy();
 
       fireEvent.click(screen.getByRole("button", { name: "立即重启" }));
       expect(screen.getByText("立即重启将中断运行中任务")).toBeTruthy();

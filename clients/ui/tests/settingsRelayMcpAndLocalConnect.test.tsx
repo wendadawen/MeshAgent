@@ -97,7 +97,7 @@ describe("local quick connect", () => {
     });
 
     const { rerender } = render(<AddHubDialog />);
-    const btn = screen.getByRole("button", { name: "连接本机 Hub" });
+    const btn = screen.getByRole("button", { name: "一键连接" });
     fireEvent.click(btn);
     await waitFor(() => {
       expect(bridge.pairLocalHub).toHaveBeenCalledTimes(1);
@@ -108,7 +108,7 @@ describe("local quick connect", () => {
 
     useMesh.setState({ hubs: [LOCAL_ENTRY], dialog: { kind: "addHub" } });
     rerender(<AddHubDialog />);
-    expect(screen.queryByRole("button", { name: "连接本机 Hub" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "一键连接" })).toBeNull();
 
     useMesh.setState({
       hubs: [],
@@ -121,7 +121,7 @@ describe("local quick connect", () => {
       },
     });
     rerender(<AddHubDialog />);
-    expect(screen.queryByRole("button", { name: "连接本机 Hub" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "一键连接" })).toBeNull();
   });
 
   it("AddHubDialog surfaces error message when pairLocalHub rejects", async () => {
@@ -142,7 +142,7 @@ describe("local quick connect", () => {
     });
 
     render(<AddHubDialog />);
-    fireEvent.click(screen.getByRole("button", { name: "连接本机 Hub" }));
+    fireEvent.click(screen.getByRole("button", { name: "一键连接" }));
     await waitFor(() => {
       expect(screen.getByRole("alert")).toBeTruthy();
     });

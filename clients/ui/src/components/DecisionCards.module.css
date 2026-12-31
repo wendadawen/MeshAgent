@@ -5,23 +5,16 @@
 
 .warn {
   background: var(--color-warn-soft);
-  box-shadow:
-    inset 3px 0 0 var(--color-warn),
-    0 0 0 1px var(--color-line);
+  box-shadow: inset 3px 0 0 var(--color-warn);
 }
 
 .ask {
   background: var(--color-accent-soft);
-  box-shadow:
-    inset 3px 0 0 var(--color-accent),
-    0 0 0 1px var(--color-line);
+  box-shadow: inset 3px 0 0 var(--color-accent);
 }
 
 .settled {
   background: var(--color-surface-sub);
-  box-shadow:
-    inset 3px 0 0 var(--color-line-strong),
-    0 0 0 1px var(--color-line);
 }
 
 .docked {
@@ -30,30 +23,23 @@
   max-height: min(46dvh, 360px);
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  box-shadow:
-    var(--shadow-float),
-    0 0 0 1px var(--color-line);
+  box-shadow: var(--shadow-float);
 }
 
 .docked.warn {
   box-shadow:
     inset 3px 0 0 var(--color-warn),
-    var(--shadow-float),
-    0 0 0 1px var(--color-line);
+    var(--shadow-float);
 }
 
 .docked.ask {
   box-shadow:
     inset 3px 0 0 var(--color-accent),
-    var(--shadow-float),
-    0 0 0 1px var(--color-line);
+    var(--shadow-float);
 }
 
 .docked.settled {
-  box-shadow:
-    inset 3px 0 0 var(--color-line-strong),
-    var(--shadow-float),
-    0 0 0 1px var(--color-line);
+  box-shadow: var(--shadow-float);
 }
 
 .head {
@@ -246,14 +232,19 @@
   }
 
   .actionsDocked {
-    flex-direction: column;
-    align-items: stretch;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
-  .actionsDocked > button {
-    width: 100%;
+  .actionsDocked > button:not(.denyToggle) {
+    flex: 1 1 0;
     min-height: var(--touch-target);
     justify-content: center;
+  }
+
+  .actionsDocked > .denyToggle {
+    flex: 0 0 auto;
+    min-height: 32px;
   }
 }
 

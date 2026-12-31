@@ -376,7 +376,7 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
     <>
       <Group title="连接" />
       <Card>
-        <Row label="连接方式" sub={meta} hint="自动优先局域网直连，不通时走中继。" stacked>
+        <Row label="连接方式" sub={meta} hint="优先局域网，不通走中继" stacked>
           {current ? (
             <Segmented
               value={current.networkMode}
@@ -402,14 +402,7 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
         ) : null}
         {current ? (
           <>
-            <Row
-              label="中继地址"
-              hint={
-                online
-                  ? "自建 WSS 中继地址，支持 ?token= 口令；留空关闭。"
-                  : "离线时仅修改本机连接地址并重连。"
-              }
-            >
+            <Row label="中继地址" hint={online ? "支持 ?token=，留空关闭" : "离线仅更新本机地址"}>
               <Value tone={savedRelay ? undefined : "off"}>
                 {savedRelay ? (online ? "已启用" : "仅本机") : "未配置"}
               </Value>
@@ -444,17 +437,10 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
                 {saving ? "保存中…" : "保存"}
               </Button>
             </div>
-            {draftHasToken ? (
+            {draftHasToken || offlineTokenNotice ? (
               <div className={styles.row}>
                 <span role="note" className={hubStyles.warnText}>
-                  离线保存仅更新本机地址，?token= 口令不会同步至 Hub，请连接后再保存。
-                </span>
-              </div>
-            ) : null}
-            {!draftHasToken && offlineTokenNotice ? (
-              <div className={styles.row}>
-                <span role="note" className={hubStyles.warnText}>
-                  已仅更新本机连接地址，?token= 口令未同步至 Hub，连接后请重新保存。
+                  离线仅存本机，?token= 需连线后保存
                 </span>
               </div>
             ) : null}

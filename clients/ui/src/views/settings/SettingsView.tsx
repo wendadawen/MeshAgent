@@ -329,7 +329,7 @@ export function SettingsView(props: { narrow: boolean }) {
             </>
           }
         >
-          当前子页有未保存的编辑内容，切换后会丢失这些更改。
+          切换后将丢失未保存内容。
         </Dialog>
       ) : null}
     </section>

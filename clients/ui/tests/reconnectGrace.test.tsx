@@ -120,11 +120,11 @@ describe("短闪断静默宽限与无感恢复", () => {
 
     // 1. 超过 RECONNECT_GRACE_MS 仍未连上 -> 显式展示横幅与“重连第 1 次”
     setConn({ state: "reconnecting", attempt: 1 });
-    expect(screen.queryByText(/正在重连/)).toBeNull();
+    expect(screen.queryByText(/重连中/)).toBeNull();
     act(() => {
       vi.advanceTimersByTime(RECONNECT_GRACE_MS);
     });
-    expect(screen.getByText(/正在重连（第 1 次）/)).toBeTruthy();
+    expect(screen.getByText(/重连中（1）/)).toBeTruthy();
     expect(screen.getByTestId("hub-meta").textContent).toBe("重连第 1 次");
 
     // 此时恢复 -> 弹出带补齐计数的“已重连”提示
@@ -140,7 +140,7 @@ describe("短闪断静默宽限与无感恢复", () => {
       vi.advanceTimersByTime(300);
     });
     setConn({ state: "reconnecting", attempt: 2 });
-    expect(screen.queryByText(/正在重连/)).toBeNull();
+    expect(screen.queryByText(/重连中/)).toBeNull();
     expect(screen.getByTestId("hub-meta").textContent).toBe("中继 · 40ms");
     setConn(
       testConnectedState(HUB.hubId, HUB.name, { via: "relay", latencyMs: 32, latestSeq: 13 }),
@@ -153,11 +153,11 @@ describe("短闪断静默宽限与无感恢复", () => {
       vi.advanceTimersByTime(1000);
     });
     setConn({ state: "reconnecting", attempt: 2 });
-    expect(screen.queryByText(/正在重连/)).toBeNull();
+    expect(screen.queryByText(/重连中/)).toBeNull();
     act(() => {
       vi.advanceTimersByTime(RECONNECT_GRACE_MS - 1000);
     });
-    expect(screen.getByText(/正在重连（第 2 次）/)).toBeTruthy();
+    expect(screen.getByText(/重连中（2）/)).toBeTruthy();
     expect(screen.getByTestId("hub-meta").textContent).toBe("重连第 2 次");
 
     setConn(
@@ -441,8 +441,43 @@ describe("短闪断静默宽限与无感恢复", () => {
       expect(calls).toEqual([true]);
       vi.advanceTimersByTime(200);
       expect(calls).toEqual([true, false]);
+      // 已执行完整非原生恢复后的 300ms 窗口内连发重复前台事件不再补调第二次 connect
+      vi.advanceTimersByTime(50);
+      window.dispatchEvent(new Event("mesh-host-resume"));
+      vi.advanceTimersByTime(300);
+      expect(calls).toEqual([true, false]);
     } finally {
       off();
     }
+  });
+
+  it("热切链 connGen 递增自动清错、递增 sessionLoadGen 并同步最新 lanUrls", async () => {
+    const { bridge, emit } = createTestBridge({
+      listHubs: async () => [HUB],
+      getHubState: async () =>
+        testConnectedState(HUB.hubId, HUB.name, { via: "relay", connGen: 1, latestSeq: 10 }),
+    });
+    stopConn = startConnection(bridge);
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    useMesh.setState({ sessionLoadErrors: { s1: "disconnected" } });
+    const prevGen = useMesh.getState().sessionLoadGen;
+    act(() => {
+      emit({
+        kind: "state_changed",
+        hubId: HUB.hubId,
+        connection: {
+          ...testConnectedState(HUB.hubId, HUB.name, { via: "lan", connGen: 2, latestSeq: 10 }),
+          lanUrls: ["ws://192.168.10.2:39771/ws"],
+        },
+      });
+    });
+    const st = useMesh.getState();
+    expect(st.sessionLoadErrors).toEqual({});
+    expect(st.sessionLoadGen).toBe(prevGen + 1);
+    expect(st.hubs.find((h) => h.hubId === HUB.hubId)?.lanUrls).toEqual([
+      "ws://192.168.10.2:39771/ws",
+    ]);
   });
 });

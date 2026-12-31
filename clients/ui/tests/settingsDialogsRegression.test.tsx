@@ -289,7 +289,7 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
     render(<DirPicker initial="/bad" selected={null} onChange={vi.fn()} />);
     await waitFor(() => expect(screen.getByRole("button", { name: "C:" })).toBeTruthy());
 
-    const filterInput = screen.getByPlaceholderText("筛选子目录，或粘贴路径回车跳转…");
+    const filterInput = screen.getByPlaceholderText("筛选或输入路径…");
     fireEvent.change(filterInput, { target: { value: "abc" } });
     fireEvent.click(screen.getByRole("button", { name: "清空目录筛选" }));
     expect(document.activeElement).toBe(filterInput);

@@ -67,8 +67,7 @@ export function UpdateBanner() {
     dismissed !== update.version
   ) {
     const isReady = update.status === "ready";
-    const hotSwapSuffix =
-      canPreserveLocalHub && activeWork > 0 ? "（仅重启窗口，后台任务不断）" : "";
+    const hotSwapSuffix = canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
     return (
       <div className={`${styles.banner} ${styles.accent} ${styles.stack}`}>
         <div className={styles.row}>
@@ -76,7 +75,7 @@ export function UpdateBanner() {
             <Icon name="download" size={13} />
             <span>
               {isReady
-                ? `v${update.version} 已就绪${hotSwapSuffix || "，重启即可生效"}`
+                ? `v${update.version} 已就绪${hotSwapSuffix}`
                 : `发现新版本 v${update.version}${hotSwapSuffix}`}
             </span>
           </span>
@@ -265,9 +264,9 @@ export function UpdateBanner() {
     const autoManaged = Boolean(localHub.embedded);
     const msg = autoManaged
       ? outdatedBusy
-        ? `本机 Hub 仍在运行旧版 v${localOutdated.serverVersion}（${activeWork} 个任务运行中，空闲后自动切至 v${localOutdated.appVersion}）`
-        : `本机 Hub 仍在运行旧版 v${localOutdated.serverVersion}（空闲时将自动切至 v${localOutdated.appVersion}）`
-      : `本机 Hub 仍在运行旧版 v${localOutdated.serverVersion}（当前应用 v${localOutdated.appVersion}）`;
+        ? `Hub 旧版 v${localOutdated.serverVersion}（${activeWork} 任务中，空闲切新）`
+        : `Hub 旧版 v${localOutdated.serverVersion}（空闲切至 v${localOutdated.appVersion}）`
+      : `Hub 旧版 v${localOutdated.serverVersion}（应用 v${localOutdated.appVersion}）`;
     return (
       <div className={`${styles.banner} ${styles.accent}`}>
         <span className={styles.msg}>

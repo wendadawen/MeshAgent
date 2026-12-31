@@ -73,9 +73,8 @@ function ConnBannerBody() {
   if (connection.state !== "reconnecting" || reconnectGrace !== null) return null;
   return (
     <div className={`${bannerStyles.banner} ${bannerStyles.warn}`}>
-      <Icon name="spin" size={13} spin />与 {hubName} 的连接已断开，正在重连（第{" "}
-      {connection.attempt} 次）
-      {reset}
+      <Icon name="spin" size={13} spin />
+      {hubName} 已断开，重连中（{connection.attempt}）{reset}
     </div>
   );
 }

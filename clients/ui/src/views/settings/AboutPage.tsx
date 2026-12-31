@@ -59,7 +59,7 @@ export function AboutPage() {
 
   const appVer = formatAppVersion(update.current, connection) ?? "—";
 
-  const hotSwapSuffix = canPreserveLocalHub && activeWork > 0 ? "（仅重启窗口，后台任务不断）" : "";
+  const hotSwapSuffix = canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
 
   const statusText = (() => {
     switch (update.status) {
@@ -70,7 +70,7 @@ export function AboutPage() {
       case "available":
         return `${appVer} · 发现新版本 v${update.version}${hotSwapSuffix}`;
       case "ready":
-        return `${appVer} · v${update.version} 已就绪${hotSwapSuffix || "，重启即可生效"}`;
+        return `${appVer} · v${update.version} 已就绪${hotSwapSuffix}`;
       case "waiting_idle":
         return `${appVer} · 已预约空闲后自动更新至 v${update.version}（${update.activeWork} 个任务运行中）`;
       case "downloading":
@@ -94,7 +94,7 @@ export function AboutPage() {
   const canSaveCustom =
     trimmedCustomUrl.length > 0 &&
     (config.mode !== "custom" || trimmedCustomUrl !== config.customUrl);
-  const mirrorHint = "安装包均校验官方签名，不可用时自动回落直连。";
+  const mirrorHint = "校验官方签名，不可用时回落直连";
 
   const saveMirror = (patch: Parameters<typeof saveUpdateConfig>[0]) => {
     mirrorLock.run(async () => {

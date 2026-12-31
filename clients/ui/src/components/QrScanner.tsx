@@ -155,13 +155,13 @@ export function QrScanner(props: {
           if (!granted) {
             failed = true;
             permissionDenied = true;
-            setError("未授予相机权限，请前往系统设置开启或手动粘贴配对码。");
+            setError("未授予相机权限");
             return;
           }
         }
         if (!navigator.mediaDevices?.getUserMedia) {
           failed = true;
-          setError("当前环境不支持扫码，请返回手动粘贴配对码。");
+          setError("当前环境不支持扫码");
           return;
         }
         const nextStream = await navigator.mediaDevices.getUserMedia({
@@ -207,7 +207,7 @@ export function QrScanner(props: {
           : /NotFoundError|DevicesNotFoundError|notfound|device/i.test(combined)
             ? "未检测到可用摄像头"
             : "摄像头启动失败";
-        setError(`${hintMsg}，请返回手动粘贴配对码。`);
+        setError(hintMsg);
       } finally {
         if (mySeq === runSeq) starting = false;
       }

@@ -152,7 +152,7 @@ describe("NetworkPage 离线 ?token= 警示与在途保存不覆盖新草稿", (
 
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(input.value).toBe("wss://relay.example/ws"));
-    expect(screen.getByRole("note").textContent).toContain("未同步至 Hub");
+    expect(screen.getByRole("note").textContent).toContain("需连线后保存");
   });
 
   it("保存请求在途期间继续输入的新草稿不会被旧保存回包覆盖", async () => {

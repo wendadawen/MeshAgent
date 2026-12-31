@@ -12,7 +12,7 @@ import { toast, useMesh } from "../../state/store";
 import { useHubActionLock } from "../hooks";
 import { Card, Group, Row, Value } from "./parts";
 
-const CLEANUP_HINT = "清理缓存与快照，保留对话与登录态";
+const CLEANUP_HINT = "保留对话与登录态";
 
 function formatBreakdown(stats: HubStorageStats): string {
   return [
@@ -25,8 +25,7 @@ function formatBreakdown(stats: HubStorageStats): string {
 }
 
 function cleanupToastText(reclaimedBytes: number, purgedZombieSessions: number): string {
-  const base =
-    reclaimedBytes > 0 ? `已释放 ${formatBytes(reclaimedBytes)}` : "已完成清理，无多余缓存可释放";
+  const base = reclaimedBytes > 0 ? `已释放 ${formatBytes(reclaimedBytes)}` : "无可释放缓存";
   if (purgedZombieSessions > 0) {
     return `${base} · 清理 ${purgedZombieSessions} 条无效会话`;
   }
@@ -95,7 +94,7 @@ export function StorageCard(props: { online: boolean }) {
 
   const cleaning = cleanupLock.busy;
   const subText = !online
-    ? "连接 Hub 后可查看占用与清理"
+    ? "未连接 Hub"
     : loadFailed && !stats
       ? "读取存储占用失败"
       : stats
@@ -117,9 +116,9 @@ export function StorageCard(props: { online: boolean }) {
             <Value>{stats ? formatBytes(stats.total_bytes) : "—"}</Value>
           )}
         </Row>
-        <Row label="一键瘦身" sub={CLEANUP_HINT}>
+        <Row label="缓存清理" sub={CLEANUP_HINT}>
           <Button size="xs" disabled={!online || loading || cleaning} onClick={handleCleanup}>
-            {cleaning ? "清理中…" : "一键瘦身"}
+            {cleaning ? "清理中…" : "清理"}
           </Button>
         </Row>
       </Card>

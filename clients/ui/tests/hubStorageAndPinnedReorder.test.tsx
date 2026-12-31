@@ -79,8 +79,8 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     render(<StorageCard online={false} />);
     expect(screen.getByText("存储空间")).toBeTruthy();
-    expect(screen.getByText("连接 Hub 后可查看占用与清理")).toBeTruthy();
-    const btn = screen.getByRole("button", { name: "一键瘦身" }) as HTMLButtonElement;
+    expect(screen.getByText("未连接 Hub")).toBeTruthy();
+    const btn = screen.getByRole("button", { name: "清理" }) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(loadSpy).not.toHaveBeenCalled();
   });
@@ -111,9 +111,9 @@ describe("Hub 存储空间状态与 StorageCard", () => {
         "数据库 2.0 MB · 浏览器缓存 12.0 MB · 网页快照 3.0 MB · 日志 512.0 KB · 附件及其他 1.0 KB",
       ),
     ).toBeTruthy();
-    expect(screen.getByText("清理缓存与快照，保留对话与登录态")).toBeTruthy();
+    expect(screen.getByText("保留对话与登录态")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "一键瘦身" }));
+    fireEvent.click(screen.getByRole("button", { name: "清理" }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledTimes(1));
     await screen.findByText("1.5 MB");
     expect(
@@ -145,11 +145,9 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     render(<StorageCard online={true} />);
     await screen.findByText("2.0 KB");
-    fireEvent.click(screen.getByRole("button", { name: "一键瘦身" }));
+    fireEvent.click(screen.getByRole("button", { name: "清理" }));
     await waitFor(() =>
-      expect(useMesh.getState().toasts.some((t) => t.text === "已完成清理，无多余缓存可释放")).toBe(
-        true,
-      ),
+      expect(useMesh.getState().toasts.some((t) => t.text === "无可释放缓存")).toBe(true),
     );
   });
 
@@ -204,7 +202,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     render(<HubServicePage />);
     expect(screen.getByText("存储空间")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "一键瘦身" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "清理" })).toBeTruthy();
     await screen.findByText("17.5 MB");
   });
 });

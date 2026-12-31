@@ -421,91 +421,96 @@ export function NewChat(props: {
             ) : null}
 
             <div className={styles.dirStrip}>
-              <div
-                className={
-                  effectiveNoDir ? `${styles.dirGroup} ${styles.dirGroupEmpty}` : styles.dirGroup
-                }
-              >
-                <button
-                  type="button"
-                  className={styles.dirRow}
-                  disabled={!choice}
-                  title={dir ?? "选择项目目录"}
-                  aria-expanded={pickerOpen}
-                  onClick={() => {
-                    clearRetryTimer();
-                    dirReqRef.current += 1;
-                    setValidatingDir(null);
-                    setPickerDir(dir);
-                    setPickerOpen((v) => !v);
-                  }}
+              <div className={styles.dirTrack}>
+                <div
+                  className={
+                    effectiveNoDir ? `${styles.dirGroup} ${styles.dirGroupEmpty}` : styles.dirGroup
+                  }
                 >
-                  <Icon
-                    name="folder"
-                    size={14}
-                    className={!effectiveNoDir && dir ? styles.dirIconOn : styles.dirIcon}
-                  />
-                  <span className={effectiveNoDir ? styles.dirNameMuted : styles.dirName}>
-                    {projectLabel}
-                  </span>
-                  {!effectiveNoDir && dir ? (
-                    <span className={styles.dirPath}>{homePath(dir)}</span>
-                  ) : null}
-                  <Icon name="chevD" size={12} className={styles.dirChev} />
-                </button>
-                {!effectiveNoDir ? (
                   <button
                     type="button"
+                    className={styles.dirRow}
                     disabled={!choice}
-                    className={styles.dirClearBtn}
-                    title="清除目录"
-                    aria-label="无项目"
+                    title={dir ?? "选择项目目录"}
+                    aria-expanded={pickerOpen}
                     onClick={() => {
                       clearRetryTimer();
-                      retryCountRef.current = 0;
                       dirReqRef.current += 1;
-                      initialCheckedRef.current = true;
-                      setInitialResolved(true);
-                      setDirCheckError(null);
                       setValidatingDir(null);
-                      updateNewChat(key, { noDir: true, dir: null });
-                      setDir(null);
-                      setPickerInitial(null);
-                      setPickerDir(null);
-                      setPickerOpen(false);
+                      setPickerDir(dir);
+                      setPickerOpen((v) => !v);
                     }}
                   >
-                    <Icon name="x" size={12} />
+                    <Icon
+                      name="folder"
+                      size={14}
+                      className={!effectiveNoDir && dir ? styles.dirIconOn : styles.dirIcon}
+                    />
+                    <span className={effectiveNoDir ? styles.dirNameMuted : styles.dirName}>
+                      {projectLabel}
+                    </span>
+                    {!effectiveNoDir && dir ? (
+                      <span className={styles.dirPath}>{homePath(dir)}</span>
+                    ) : null}
+                    <Icon name="chevD" size={12} className={styles.dirChev} />
                   </button>
-                ) : null}
-              </div>
-
-              {(dirCheckError && awaitingInitialCheck && connected) || quickDirs.length > 0 ? (
-                <div className={styles.quickBar}>
-                  {dirCheckError && awaitingInitialCheck && connected ? (
+                  {!effectiveNoDir ? (
                     <button
                       type="button"
                       disabled={!choice}
-                      className={styles.quickChip}
-                      onClick={retryInitialCheck}
+                      className={styles.dirClearBtn}
+                      title="清除目录"
+                      aria-label="无项目"
+                      onClick={() => {
+                        clearRetryTimer();
+                        retryCountRef.current = 0;
+                        dirReqRef.current += 1;
+                        initialCheckedRef.current = true;
+                        setInitialResolved(true);
+                        setDirCheckError(null);
+                        setValidatingDir(null);
+                        updateNewChat(key, { noDir: true, dir: null });
+                        setDir(null);
+                        setPickerInitial(null);
+                        setPickerDir(null);
+                        setPickerOpen(false);
+                      }}
                     >
-                      重试校验
+                      <Icon name="x" size={12} />
                     </button>
                   ) : null}
-                  {quickDirs.map((path) => (
-                    <button
-                      key={path}
-                      type="button"
-                      disabled={!connected || !choice}
-                      title={homePath(path)}
-                      className={styles.quickChip}
-                      onClick={() => void handleQuickDir(path)}
-                    >
-                      <span className={styles.quickChipText}>{baseName(path)}</span>
-                    </button>
-                  ))}
                 </div>
-              ) : null}
+
+                {(dirCheckError && awaitingInitialCheck && connected) || quickDirs.length > 0 ? (
+                  <>
+                    <span className={styles.dirSep} aria-hidden="true" />
+                    <div className={styles.quickBar}>
+                      {dirCheckError && awaitingInitialCheck && connected ? (
+                        <button
+                          type="button"
+                          disabled={!choice}
+                          className={styles.quickChip}
+                          onClick={retryInitialCheck}
+                        >
+                          重试校验
+                        </button>
+                      ) : null}
+                      {quickDirs.map((path) => (
+                        <button
+                          key={path}
+                          type="button"
+                          disabled={!connected || !choice}
+                          title={homePath(path)}
+                          className={styles.quickChip}
+                          onClick={() => void handleQuickDir(path)}
+                        >
+                          <span className={styles.quickChipText}>{baseName(path)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : null}
+              </div>
             </div>
           </div>
         </div>
@@ -530,7 +535,7 @@ export function NewChat(props: {
               }}
             >
               <span className={styles.dialogConfirmText}>
-                {pickerDir ? `使用「${baseName(pickerDir)}」` : "请选择有效目录"}
+                {pickerDir ? `使用「${baseName(pickerDir)}」` : "确定"}
               </span>
             </Button>
           }

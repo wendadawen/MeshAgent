@@ -334,7 +334,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       const { unmount } = render(<HubServicePage />);
       fireEvent.click(screen.getByRole("button", { name: "停止" }));
       expect(screen.getByRole("button", { name: "确认停止" })).toBeTruthy();
-      expect(screen.getByRole("alert").textContent).toContain("无法远程重新启动");
+      expect(screen.getByRole("alert").textContent).toContain("需在宿主机重启");
       expect(remoteEnv.sent.some((c) => c.type === "stop_hub")).toBe(false);
 
       fireEvent.click(screen.getByRole("button", { name: "确认停止" }));
@@ -355,7 +355,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       render(<HubServicePage />);
       fireEvent.click(screen.getByRole("button", { name: "停止" }));
       expect(screen.getByRole("button", { name: "确认停止" })).toBeTruthy();
-      expect(screen.getByRole("alert").textContent).toContain("可在当前机器重新启动");
+      expect(screen.getByRole("alert").textContent).toContain("可在本机重启");
       expect(localEnv.sent.some((c) => c.type === "stop_hub")).toBe(false);
 
       useMesh.setState({ hubId: REMOTE_HUB.hubId, hubName: REMOTE_HUB.name });
@@ -444,9 +444,9 @@ describe("设备配对、平等管理与身份安全边界", () => {
         },
       });
       render(<AboutPage />);
-      expect(screen.queryByText(/不可用时自动回落直连/)).toBeNull();
+      expect(screen.queryByText(/不可用时回落直连/)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
-      expect(screen.getByText(/不可用时自动回落直连/)).toBeTruthy();
+      expect(screen.getByText(/不可用时回落直连/)).toBeTruthy();
       expect(screen.getByRole("combobox", { name: "更新源" })).toBeTruthy();
     } finally {
       env.stop();

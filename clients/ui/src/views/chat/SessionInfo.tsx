@@ -211,9 +211,6 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
   return (
     <>
       <section aria-label="上下文与会话">
-        <div className={styles.uh}>
-          <span className={styles.uhTitle}>上下文与会话</span>
-        </div>
         <div className={styles.ur}>
           <span>上下文</span>
           <span className={styles.procAct}>

@@ -334,7 +334,7 @@ export function QuickFileOpen(props: {
             aria-activedescendant={items[safeIdx] ? `${listboxId}-opt-${safeIdx}` : undefined}
             className={styles.input}
             value={query}
-            placeholder="输入文件名、路径或内容关键词…"
+            placeholder="搜索文件或内容…"
             autoComplete="off"
             aria-label="搜索文件"
             onChange={(e) => {

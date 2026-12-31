@@ -138,8 +138,8 @@ export function HubServicePage() {
             {stopArmed === "stop_hub" ? (
               <small role="alert" className={canRestartLocal ? undefined : hubStyles.warnText}>
                 {canRestartLocal
-                  ? "停止后将断开所有已连接 Link，可在当前机器重新启动。"
-                  : "停止后将断开所有 Link，无法远程重新启动，只能在 Hub 所在机器重新启动。"}
+                  ? "将断开所有 Link，可在本机重启。"
+                  : "将断开所有 Link，需在宿主机重启。"}
               </small>
             ) : null}
           </div>
@@ -202,7 +202,7 @@ export function HubServicePage() {
         <Row label="地址">
           <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
         </Row>
-        <Row label="空闲休眠" hint="超时自动休眠后台进程，下次发消息时恢复。">
+        <Row label="空闲休眠" hint="超时休眠，发消息时恢复">
           <Select
             title="空闲休眠"
             value={String(idleMinutes ?? "")}

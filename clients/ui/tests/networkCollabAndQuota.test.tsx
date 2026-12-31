@@ -131,7 +131,7 @@ describe("useUpdateAction 单一真源、NetworkPage 离线警示与 CollabRows 
     fireEvent.change(input, { target: { value: "wss://relay.example/ws?token=secret" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(input.value).toBe("wss://relay.example/ws"));
-    expect(screen.getByRole("note").textContent).toContain("未同步至 Hub");
+    expect(screen.getByRole("note").textContent).toContain("需连线后保存");
 
     // 恢复在线后警示必须保留，提醒用户重新保存口令至 Hub。
     act(() => {
@@ -140,7 +140,7 @@ describe("useUpdateAction 单一真源、NetworkPage 离线警示与 CollabRows 
         relayUrl: "wss://relay.example/ws",
       });
     });
-    expect(screen.getByRole("note").textContent).toContain("未同步至 Hub");
+    expect(screen.getByRole("note").textContent).toContain("需连线后保存");
 
     // 在线重新保存成功后才清除警示。
     fireEvent.change(input, { target: { value: "wss://relay.example/ws?token=secret" } });

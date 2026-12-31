@@ -214,7 +214,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
             aria-activedescendant={items[safeIdx] ? `${listboxId}-opt-${safeIdx}` : undefined}
             className={styles.input}
             value={query}
-            placeholder="切换会话、搜项目目录或历史对话…"
+            placeholder="搜索会话或内容…"
             autoComplete="off"
             aria-label="搜索会话"
             onChange={(e) => {

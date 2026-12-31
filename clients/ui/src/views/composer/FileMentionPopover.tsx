@@ -377,7 +377,7 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
     >
       <div className={styles.head}>
         <span className={styles.title}>@{safeDisplayText(query) || "文件"}</span>
-        <span className={styles.hint}>{hasKeyboard ? "↑↓ 选择 · Enter 插入" : "点按插入"}</span>
+        {hasKeyboard ? <span className={styles.hint}>↑↓ 选择 · Enter 插入</span> : null}
       </div>
       {loading && matches.length === 0 ? (
         <div className={styles.empty}>搜索中…</div>

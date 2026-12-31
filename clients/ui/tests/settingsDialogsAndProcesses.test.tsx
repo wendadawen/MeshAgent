@@ -54,7 +54,7 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
       });
 
     render(<DirPicker initial={null} selected={null} onChange={() => {}} />);
-    expect(screen.getByText(/正在连接 Hub/)).toBeTruthy();
+    expect(screen.getByText(/等待连接 Hub/)).toBeTruthy();
     expect(listSpy).not.toHaveBeenCalled();
 
     // Hub 连接后自动发起加载（首次模拟超时报错）
@@ -160,7 +160,7 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
     rerender(<DirPicker initial={null} selected={null} onChange={() => {}} />);
     expect(listSpy).toHaveBeenCalledTimes(1);
 
-    const filterInput = screen.getByPlaceholderText(/筛选子目录/);
+    const filterInput = screen.getByPlaceholderText(/筛选或输入路径/);
     fireEvent.change(filterInput, { target: { value: "/bad" } });
     fireEvent.keyDown(filterInput, { key: "Enter" });
     await screen.findByText(/内容不存在或已被删除/);

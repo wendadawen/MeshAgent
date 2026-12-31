@@ -249,7 +249,7 @@ export function ChatSearchBar(props: {
       query={props.query}
       total={props.matchCount}
       activeIndex={props.activeIndex}
-      placeholder="搜索当前会话消息与工具输出…"
+      placeholder="搜索当前会话…"
       inputAriaLabel="搜索当前会话"
       onChange={props.onChange}
       onPrev={props.onPrev}

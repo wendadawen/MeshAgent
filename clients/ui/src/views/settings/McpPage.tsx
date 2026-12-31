@@ -371,7 +371,7 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
         <Card>
           <div className={styles.row}>
             <span className={mcpStyles.mcpErr} role="alert">
-              外部 MCP 清单同步失败，暂缓校验编辑状态
+              外部 MCP 清单同步失败
             </span>
             <span className={styles.spacer} />
             <Button size="xs" onClick={retryReload}>

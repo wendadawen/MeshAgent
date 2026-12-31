@@ -114,7 +114,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         if (added) {
           const pairedNewHub = nextState.hubs.find((h) => !prevHubIds.has(h.hubId));
           if (pairedNewHub && prevHubId && nextState.hubId === prevHubId) {
-            toast(`已添加「${pairedNewHub.name}」，可在 Hub 列表中切换`);
+            toast(`已添加「${pairedNewHub.name}」`);
           }
           setCode("");
           closeDialog();
@@ -198,10 +198,9 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         <div className={styles.quickCard}>
           <div className={styles.quickMeta}>
             <div className={styles.quickTitle}>检测到本机 Hub</div>
-            <div className={styles.quickDesc}>本机直连</div>
           </div>
           <Button variant="primary" disabled={busy} onClick={quickConnectLocal}>
-            {busy ? "连接中…" : "连接本机 Hub"}
+            {busy ? "连接中…" : "一键连接"}
           </Button>
         </div>
       ) : null}

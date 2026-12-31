@@ -316,7 +316,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(ctxBtn?.getAttribute("title")).toBe("上下文 0");
     expect(view.container.textContent).not.toContain("Gemini84%");
     if (ctxBtn) fireEvent.click(ctxBtn);
-    expect(document.body.textContent).toContain("上下文与会话");
+    expect(document.querySelector('section[aria-label="上下文与会话"]')).not.toBeNull();
     expect(document.body.textContent).not.toContain("官方额度");
     view.unmount();
 
@@ -346,6 +346,10 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
 
     const view = render(<SessionList query="" narrow={false} />);
     expect(view.container.textContent).toContain("Hy-Decision 开发");
+    // 子代理默认折叠为单行汇总，点开后露出活跃子代理，不渲染历史子任务。
+    expect(view.container.textContent).toContain("1 个子代理");
+    expect(view.container.textContent).not.toContain("正在盯守任务");
+    fireEvent.click(view.getByRole("button", { name: /1 个子代理/ }));
     expect(view.container.textContent).toContain("正在盯守任务");
     expect(view.container.textContent).not.toContain("历史子任务1");
     expect(view.container.textContent).not.toContain("已完成子会话");

@@ -185,11 +185,7 @@
   }
 
   .linkActs {
-    width: 100%;
-  }
-
-  .linkActs > button {
-    flex: 1 1 0;
+    margin-left: auto;
   }
 }
 

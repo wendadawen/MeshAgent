@@ -102,7 +102,7 @@ describe("搜索与筛选能力", () => {
     const { findByPlaceholderText, findByText, queryByText } = render(
       <DirPicker initial={null} selected={null} onChange={onSelect} />,
     );
-    const input = await findByPlaceholderText("筛选子目录，或粘贴路径回车跳转…");
+    const input = await findByPlaceholderText("筛选或输入路径…");
     await findByText("Documents");
     expect(onSelect).toHaveBeenLastCalledWith(null);
     fireEvent.change(input, { target: { value: "doc" } });
@@ -136,7 +136,7 @@ describe("搜索与筛选能力", () => {
     await view.findByText("Documents");
     expect(listing).toHaveBeenCalledWith(null);
     const confirmBtn = () =>
-      view.getByRole("button", { name: /使用「|请选择有效目录/ }) as HTMLButtonElement;
+      view.getByRole("button", { name: /^使用「|^确定$/ }) as HTMLButtonElement;
     expect(confirmBtn().disabled).toBe(true);
     fireEvent.click(view.getByText("Documents"));
     await waitFor(() => expect(confirmBtn().disabled).toBe(false));
@@ -149,7 +149,7 @@ describe("搜索与筛选能力", () => {
     fireEvent.click(view.getByTitle(/Documents$/));
     await view.findByTitle("上级");
     fireEvent.click(view.getByTitle("上级"));
-    await view.findByText(/此目录不可选：/);
+    await view.findByText(/请进入子目录|内部数据目录|不可选/);
     expect(confirmBtn().disabled).toBe(true);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(useMesh.getState().newChat?.dir).toMatch(/Documents$/);

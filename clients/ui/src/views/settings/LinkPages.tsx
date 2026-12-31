@@ -171,7 +171,7 @@ export function NotifyPage() {
         <>
           <Group title="后台保活" />
           <Card>
-            <Row label="忽略电池优化" hint="允许后台保活，减少系统省电导致的断连与漏通知。">
+            <Row label="忽略电池优化" hint="防止省电断连与漏通知">
               <span className={styles.inline}>
                 <Value tone={batteryState === "ignored" ? "ok" : "off"}>
                   {batteryState === "loading"

@@ -77,7 +77,7 @@ describe("NetworkPage ?TOKEN= 大小写不敏感与同地址追加 ?token=", () 
 
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(input.value).toBe("wss://relay.example.com"));
-    expect(screen.getByRole("note").textContent).toContain("未同步至 Hub");
+    expect(screen.getByRole("note").textContent).toContain("需连线后保存");
   });
 });
 

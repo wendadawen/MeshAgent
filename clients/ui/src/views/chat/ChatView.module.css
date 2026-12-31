@@ -383,21 +383,6 @@
 }
 
 /* 会话信息弹层 */
-.uh {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 28px;
-  padding: 4px 2px;
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-4);
-}
-
-.uhTitle {
-  min-width: 0;
-}
-
 .ur {
   display: flex;
   align-items: center;
@@ -470,10 +455,4 @@
   gap: 7px;
   font-size: var(--fs-sm);
   color: var(--color-text);
-}
-
-@media (max-width: 959px) {
-  .uh {
-    display: none;
-  }
 }

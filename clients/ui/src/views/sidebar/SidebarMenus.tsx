@@ -126,7 +126,7 @@ export function HubMenu() {
                   icon="monitor"
                   disabled={switchLock.busy}
                   label={safeBidiText(hub.name)}
-                  meta={hub.relayUrl ? "支持中继" : "切换"}
+                  meta={hub.relayUrl ? "中继" : undefined}
                   onClick={() => {
                     if (switchLock.busyKeyRef.current !== null) return;
                     close();
