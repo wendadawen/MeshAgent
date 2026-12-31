@@ -7,10 +7,8 @@ mod common;
 
 const DRIVERS: mesh_server::DriverSet = mesh_server::DriverSet::NativeAndMock;
 
-mod background_path;
-mod codex_ownership;
 mod execution_scope;
-mod native_steer;
+mod session_flows;
 
 // libtest 的 --exact 写错名称也会以 0 退出，必须核对确有一个用例通过。
 async fn run_worker(
