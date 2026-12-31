@@ -180,11 +180,8 @@
 
 .miniChip {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
-  color: var(--color-text-3);
+  color: var(--color-text-4);
 }
 
 /* 工作区双栏中缝拖拽条（文件树 ↔ 代码、Git 图谱 ↔ Diff 共用）：静息零竖线，悬停/拖拽显式高亮。 */
@@ -242,8 +239,8 @@
 
 @media (max-width: 959px) {
   .paneHeader {
-    padding: 6px 10px;
-    gap: 6px;
+    padding: 4px 6px;
+    gap: 4px;
   }
 }
 

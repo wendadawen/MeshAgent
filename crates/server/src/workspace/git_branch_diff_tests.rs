@@ -154,3 +154,105 @@ async fn rejects_bad_ref_and_protects_hub_sensitive_files() -> TestRes {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn single_file_diffs_return_full_context_and_fallback_when_oversized() -> TestRes {
+    let dir = init_git_repo("git-full-ctx-diff", Some("main"));
+    let root = dir.path();
+    let data = TestDir::new("git-full-ctx-data");
+    let ops = crate::workspace::git::LocalGitOps::with_data_dir(data.path().to_path_buf());
+
+    // 1) 常规 120 行文件仅改动中间第 60 行：提交详情、工作区未暂存、已暂存与分支单文件 Diff 均返回完整上下文（含首行与末行）。
+    let make_body = |mid: &str| {
+        (1..=120)
+            .map(|i| {
+                if i == 60 {
+                    mid.to_owned()
+                } else {
+                    format!("line_{i:03} = {i};")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    std::fs::write(root.join("big.py"), make_body("line_060 = 'base';"))?;
+    git_commit(root, "base");
+
+    git(root, &["checkout", "-b", "feat/full-ctx"]);
+    std::fs::write(root.join("big.py"), make_body("line_060 = 'committed';"))?;
+    git_commit(root, "edit line 60");
+    let commit_sha = run_git_stdout(root, &["rev-parse", "HEAD"]).await?;
+    let commit_sha = commit_sha.trim();
+
+    let commit_detail = ops
+        .git_commit_detail(root, commit_sha, Some("big.py"))
+        .await?;
+    assert!(!commit_detail.truncated);
+    assert!(commit_detail.diff.contains(" line_001 = 1;"));
+    assert!(commit_detail.diff.contains("+line_060 = 'committed';"));
+    assert!(commit_detail.diff.contains(" line_120 = 120;"));
+
+    std::fs::write(root.join("big.py"), make_body("line_060 = 'staged';"))?;
+    git(root, &["add", "big.py"]);
+    let staged = ops
+        .git_diff(
+            root,
+            crate::workspace::traits::GitDiffQuery {
+                path: Some("big.py"),
+                scope: mesh_protocol::GitDiffScope::Staged,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(staged.diff.contains(" line_001 = 1;"));
+    assert!(staged.diff.contains("+line_060 = 'staged';"));
+    assert!(staged.diff.contains(" line_120 = 120;"));
+
+    std::fs::write(root.join("big.py"), make_body("line_060 = 'worktree';"))?;
+    let unstaged = ops
+        .git_diff(
+            root,
+            crate::workspace::traits::GitDiffQuery {
+                path: Some("big.py"),
+                scope: mesh_protocol::GitDiffScope::Unstaged,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(unstaged.diff.contains(" line_001 = 1;"));
+    assert!(unstaged.diff.contains("+line_060 = 'worktree';"));
+    assert!(unstaged.diff.contains(" line_120 = 120;"));
+
+    let branch =
+        load_git_branch_diff(root, data.path(), Some("main"), Some("big.py"), false).await?;
+    assert!(branch.diff.contains(" line_001 = 1;"));
+    assert!(branch.diff.contains("+line_060 = 'worktree';"));
+    assert!(branch.diff.contains(" line_120 = 120;"));
+
+    // 2) 超 1 MiB 文件仅改动最末尾一行：全上下文超限时自动降级为标准上下文 Diff，末尾改动完整保留绝不丢失。
+    let pad_line = "x".repeat(100);
+    let mut huge = String::with_capacity(1_200_000);
+    for i in 0..11_500 {
+        huge.push_str(&format!("{i:05}:{pad_line}\n"));
+    }
+    let mut huge_v2 = huge.clone();
+    huge.push_str("TAIL_OLD_MARKER\n");
+    huge_v2.push_str("TAIL_NEW_MARKER\n");
+    std::fs::write(root.join("huge.txt"), &huge)?;
+    git_commit(root, "seed huge");
+    std::fs::write(root.join("huge.txt"), &huge_v2)?;
+    git_commit(root, "edit huge tail");
+    let huge_sha = run_git_stdout(root, &["rev-parse", "HEAD"]).await?;
+    let huge_detail = ops
+        .git_commit_detail(root, huge_sha.trim(), Some("huge.txt"))
+        .await?;
+    assert!(!huge_detail.truncated);
+    assert!(huge_detail.diff.contains("-TAIL_OLD_MARKER"));
+    assert!(huge_detail.diff.contains("+TAIL_NEW_MARKER"));
+    assert!(
+        !huge_detail.diff.contains("00000:"),
+        "超 1 MiB 文件应自动回退标准上下文，不截断末尾改动"
+    );
+    Ok(())
+}

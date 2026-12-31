@@ -85,7 +85,6 @@
   overflow: hidden;
   border-radius: var(--radius-lg);
   background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
 }
 
 .fileHeader {
@@ -198,10 +197,10 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   height: 100%;
-  padding: 0 var(--space-3) 0 var(--space-1);
-  color: var(--color-text-3);
+  padding: 0 var(--space-3) 0 var(--space-2);
+  color: var(--color-text-4);
   font-variant-numeric: tabular-nums;
   user-select: none;
   background: var(--color-surface-sub);
@@ -338,14 +337,13 @@
 }
 
 .hunk {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
+  background: var(--color-surface-sub);
+  color: var(--color-text-3);
 }
 
 .hunk .gutter,
 .hunk .gutterBtn {
-  color: var(--color-accent);
-  box-shadow: inset 2px 0 0 var(--color-accent);
+  color: var(--color-text-4);
 }
 
 .meta {
@@ -456,14 +454,14 @@
   }
 
   .lineNo {
-    min-width: 2ch;
+    min-width: 3ch;
     font-size: var(--fs-2xs);
   }
 
   .gutter,
   .gutterBtn {
-    gap: 1px;
-    padding: 0 var(--space-1);
+    gap: 4px;
+    padding: 0 var(--space-2) 0 var(--space-1);
   }
 
   .code {

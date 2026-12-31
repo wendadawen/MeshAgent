@@ -30,13 +30,10 @@
 
 .commitSha {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-accent-soft);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 600;
-  color: var(--color-accent);
+  font-weight: 500;
+  color: var(--color-text-3);
   white-space: nowrap;
 }
 
@@ -63,44 +60,37 @@
 .scopeSeg {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
-  box-shadow: inset 0 0 0 1px var(--color-line);
+  gap: 2px;
 }
 
 .scopeBtn {
   height: 22px;
-  padding: 0 8px;
-  border-radius: var(--radius-full);
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
   white-space: nowrap;
 }
 
 .scopeBtnOn {
-  background: var(--color-surface);
+  background: var(--color-surface-sub);
   color: var(--color-text);
   font-weight: 500;
-  box-shadow: var(--shadow-1);
 }
 
 .reviewNav {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 1px;
-  padding: 0 2px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
+  gap: 0;
 }
 
 .reviewStepCount {
-  padding: 0 3px;
+  padding: 0 2px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-2);
+  color: var(--color-text-3);
   white-space: nowrap;
 }
 
@@ -110,11 +100,8 @@
 
 .deletedChip {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--color-err-soft);
   font-size: var(--fs-2xs);
-  font-weight: 600;
+  font-weight: 500;
   color: var(--color-err-fg);
 }
 

@@ -141,12 +141,12 @@
 }
 
 .actionBtnOn {
-  background: var(--color-accent-soft);
+  background: transparent;
   color: var(--color-accent);
 }
 
 .actionDanger {
-  background: var(--color-err-soft);
+  background: transparent;
   color: var(--color-err-fg);
 }
 
@@ -200,7 +200,6 @@
   padding: 7px 9px;
   border-radius: var(--radius-md);
   background: var(--color-code-bg);
-  box-shadow: 0 0 0 1px var(--color-line);
 }
 
 .logBar {
@@ -319,9 +318,8 @@
 .portChip {
   display: inline-flex;
   align-items: center;
-  border-radius: var(--radius-full);
-  background: var(--color-accent-soft);
-  box-shadow: inset 0 0 0 1px var(--color-line);
+  border-radius: var(--radius-xs);
+  background: transparent;
   overflow: hidden;
 }
 
@@ -330,7 +328,8 @@
   align-items: center;
   gap: 4px;
   height: 22px;
-  padding: 0 7px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
@@ -348,8 +347,8 @@
   justify-content: center;
   width: 22px;
   height: 22px;
-  border-left: 1px solid var(--color-line);
-  color: var(--color-text-3);
+  border-radius: var(--radius-xs);
+  color: var(--color-text-4);
   transition:
     background 0.12s var(--ease),
     color 0.12s var(--ease);

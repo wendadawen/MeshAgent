@@ -394,6 +394,49 @@ pub(super) async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, Workspa
     run_git_io(dir, args, None, GIT_TIMEOUT).await
 }
 
+/// 单文件全上下文 Diff 最大体积（1 MiB，与代码文件预览上限对齐）；超限时自动回退标准上下文有界 Diff。
+pub(super) const MAX_SINGLE_FILE_FULL_DIFF_BYTES: usize = 1024 * 1024;
+
+/// 单文件全上下文 Diff：优先注入 `-U999999` 拉取整文件上下文（上限 1 MiB）；
+/// 若文件过大超限，自动回退标准上下文有界 Diff（256 KiB），确保大文件末尾改动永不因前文截断而丢失。
+pub(super) async fn run_single_file_full_diff(
+    repo_root: &Path,
+    data_dir: &Path,
+    base_args: &[&str],
+) -> Result<(String, bool), WorkspaceError> {
+    let insert_at = base_args
+        .iter()
+        .position(|&a| a == "--no-textconv")
+        .map(|i| i + 1)
+        .or_else(|| base_args.iter().position(|&a| a == "--"))
+        .unwrap_or(base_args.len());
+    let mut full_args = Vec::with_capacity(base_args.len() + 1);
+    full_args.extend_from_slice(&base_args[..insert_at]);
+    full_args.push("-U999999");
+    full_args.extend_from_slice(&base_args[insert_at..]);
+
+    let full_out = run_git(repo_root, &full_args).await?;
+    if !full_out.ok {
+        return Err(WorkspaceError::Git(full_out.message()));
+    }
+    if !full_out.truncated && full_out.stdout.len() <= MAX_SINGLE_FILE_FULL_DIFF_BYTES {
+        let raw = full_out.stdout;
+        let diff =
+            crate::workspace::git_diff_filter::with_repo_paths(repo_root, data_dir, move |paths| {
+                crate::workspace::git_diff_filter::filter_sensitive_diff(paths, raw)
+            })
+            .await?;
+        return Ok((diff, false));
+    }
+    let fallback_out = run_git(repo_root, base_args).await?;
+    if !fallback_out.ok {
+        return Err(WorkspaceError::Git(fallback_out.message()));
+    }
+    let (diff, truncated) =
+        git_graph::filtered_diff(repo_root, data_dir, fallback_out.stdout).await?;
+    Ok((diff, fallback_out.truncated || truncated))
+}
+
 #[cfg(test)]
 #[path = "git_tests.rs"]
 mod tests;

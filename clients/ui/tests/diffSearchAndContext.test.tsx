@@ -407,4 +407,102 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
     expect(screen.queryByRole("button", { name: /展开上方/ })).toBeNull();
     expect(readSpy).not.toHaveBeenCalled();
   });
+
+  it("自动剥离 index 哈希与首行全文件 @@ 噪声、定位到首处改动行，且提交详情顶栏将 SHA 收敛进更多菜单", async () => {
+    // 1) 全上下文 260 行 Diff（改动位于第 160 行）：隐藏 index 哈希与首行 @@，并自动滚至第 160 行附近
+    const fullLines = [
+      "diff --git a/vllm/op_backends.py b/vllm/op_backends.py",
+      "index 7038addc24..e667bbbac3 100644",
+      "--- a/vllm/op_backends.py",
+      "+++ b/vllm/op_backends.py",
+      "@@ -1,258 +1,260 @@",
+      ...Array.from({ length: 159 }, (_, i) => ` line_${i + 1} = ${i + 1}`),
+      "+added_line_160 = True",
+      "+added_line_161 = True",
+      ...Array.from({ length: 99 }, (_, i) => ` line_${i + 160} = ${i + 160}`),
+    ].join("\n");
+
+    const view = render(
+      <GitCommitDetailPane
+        sessionId="s1"
+        sha="4071cb70deadbeef1234567890abcdef12345678"
+        filePath="vllm/op_backends.py"
+        diff={fullLines}
+        truncated={false}
+        loading={false}
+        error={null}
+        fileIndex={5}
+        fileCount={14}
+        onStepFile={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // 顶栏不再渲染独立的 SHA 按钮块（把横向宽度还给文件路径），而是在 `···` 菜单内提供复制 SHA
+    expect(screen.queryByTitle("复制完整 SHA")).toBeNull();
+    expect(screen.getByText("6 / 14")).toBeTruthy();
+    fireEvent.click(screen.getByTitle("更多操作"));
+    expect(screen.getByRole("menuitem", { name: "复制 SHA (4071cb70)" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 正文不展示 index 哈希与冗余首行 @@ 头，且已自动滚至第 160 行附近
+    expect(view.container.textContent).not.toContain("7038addc24..e667bbbac3");
+    expect(view.container.textContent).not.toContain("@@ -1,258 +1,260 @@");
+    const pre = view.container.querySelector("pre") as HTMLElement;
+    expect(pre.scrollTop).toBeGreaterThan(2000);
+    cleanup();
+
+    // 2) 重命名与纯权限变更等有效元信息仍保留，同时过滤 similarity index / index 哈希噪声
+    const modeOnlyDiff = [
+      "diff --git a/bin/run.sh b/bin/run.sh",
+      "old mode 100644",
+      "new mode 100755",
+      "index 1111111..2222222",
+    ].join("\n");
+    const modeView = render(
+      <DiffLines
+        diff={modeOnlyDiff}
+        variant="pane"
+        filePath="bin/run.sh"
+        collapsibleFiles={false}
+      />,
+    );
+    expect(modeView.container.textContent).toContain("new mode 100755");
+    expect(modeView.container.textContent).not.toContain("1111111..2222222");
+    cleanup();
+
+    // 3) FilePreviewPane 切到 Diff 遇到 -U3 回退补丁时，利用已有全文源码自动无缝展开整文件（零手动展开按钮）
+    const boot = await bootMockBridge();
+    try {
+      const fullSrc = makeSourceLines(80);
+      fullSrc[24] = "const alpha = 1;";
+      fullSrc[25] = "const targetValue = alpha + 2;";
+      fullSrc[26] = "const secondTarget = targetValue * 2;";
+      fullSrc[55] = "const middle = true;";
+      fullSrc[56] = "const finalTarget = middle;";
+      vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
+        diff: SAMPLE_DIFF,
+        truncated: false,
+        source: "unstaged",
+        has_unstaged: true,
+        has_staged: false,
+      });
+      render(
+        <FilePreviewPane
+          sessionId={boot.sessions[0]!.id}
+          file={testFile("src/demo.ts", fullSrc.join("\n") + "\n")}
+          gitStatus="M"
+          initialDiff
+          onBack={vi.fn()}
+          onRefresh={vi.fn()}
+        />,
+      );
+      await screen.findByText(/secondTarget/);
+      expect(screen.getByText(/line_1\b/)).toBeTruthy();
+      expect(screen.getByText(/line_80\b/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /展开上方|展开下方|展开隐藏/ })).toBeNull();
+    } finally {
+      boot.stop();
+    }
+  });
 });

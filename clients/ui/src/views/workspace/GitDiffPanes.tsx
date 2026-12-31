@@ -74,6 +74,7 @@ function GitDiffMoreMenu(props: {
   layout: "unified" | "split";
   canSplit: boolean;
   filePath?: string | null;
+  commitSha?: string;
   onToggleLayout: () => void;
   onOpenFile?: () => void;
   onCopyPath?: () => void;
@@ -82,7 +83,13 @@ function GitDiffMoreMenu(props: {
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const close = useCallback(() => setOpen(false), []);
   useDismiss(anchorRef, open, close);
-  if (!props.canSplit && !(props.filePath && (props.onOpenFile || props.onCopyPath))) return null;
+  if (
+    !props.canSplit &&
+    !props.commitSha &&
+    !(props.filePath && (props.onOpenFile || props.onCopyPath))
+  ) {
+    return null;
+  }
 
   return (
     <div className={styles.moreAnchor} ref={anchorRef}>
@@ -127,6 +134,16 @@ function GitDiffMoreMenu(props: {
                 onClick={() => {
                   close();
                   props.onCopyPath?.();
+                }}
+              />
+            ) : null}
+            {props.commitSha ? (
+              <MenuItem
+                icon="copy"
+                label={`复制 SHA (${props.commitSha.slice(0, 8)})`}
+                onClick={() => {
+                  close();
+                  copyText(props.commitSha!, "已复制 SHA");
                 }}
               />
             ) : null}
@@ -231,6 +248,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         )}
         <PathBreadcrumbs
           path={props.title}
+          alignEnd
           onSelectDir={
             path && props.title === path && !repoPrefix
               ? (dir) => openWorkspaceDir(sessionId, dir)
@@ -379,16 +397,9 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
         )}
         <PathBreadcrumbs
           path={filePath}
+          alignEnd
           onSelectDir={!repoPrefix ? (dir) => openWorkspaceDir(sessionId, dir) : undefined}
         />
-        <button
-          type="button"
-          className={styles.detailSha}
-          title="复制完整 SHA"
-          onClick={() => copyText(sha, "已复制 SHA")}
-        >
-          {sha.slice(0, 8)}
-        </button>
         {showStepper ? (
           <DiffFileStepper fileIndex={fileIndex} fileCount={fileCount} onStepFile={onStepFile} />
         ) : null}
@@ -401,6 +412,7 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
           layout={diffView.layout}
           canSplit={diffView.canSplit}
           filePath={filePath}
+          commitSha={sha}
           onToggleLayout={diffView.onToggleLayout}
           onOpenFile={() => handleOpenFile(filePath)}
           onCopyPath={() =>

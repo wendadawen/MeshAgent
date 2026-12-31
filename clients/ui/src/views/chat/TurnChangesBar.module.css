@@ -131,12 +131,9 @@
 }
 
 .diffTag {
-  padding: 2px 7px;
-  border-radius: var(--radius-full);
-  background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
   font-weight: 500;
-  color: var(--color-text-2);
+  color: var(--color-text-3);
 }
 
 .srcBtn {
@@ -163,7 +160,6 @@
   }
 
   .rowWrap:hover .diffTag {
-    background: var(--color-accent-soft);
     color: var(--color-accent);
   }
 

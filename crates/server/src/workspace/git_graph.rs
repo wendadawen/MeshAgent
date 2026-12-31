@@ -7,7 +7,7 @@ use mesh_protocol::{GitBranchInfo, GitCommitDetail};
 use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
 use crate::workspace::git::{
     GitOut, repo_relative_prefix_async, resolve_repo_root, run_git as run_git_raw, run_git_bounded,
-    run_git_stdout as run_git,
+    run_git_stdout as run_git, run_single_file_full_diff,
 };
 use crate::workspace::git_diff_filter::{
     SingleFilePathspec, filter_sensitive_diff, parse_commit_files,
@@ -396,9 +396,8 @@ async fn load_commit_single_file_diff_inner(
         "--no-textconv",
     ];
     if push_single_file_args(&mut diff_args, &spec, &[sha]) {
-        let (raw_diff, diff_capped) = run_git_bounded(repo_root, &diff_args).await?;
-        let (diff, truncated) = filtered_diff(repo_root, data_dir, raw_diff).await?;
-        return Ok(Some((diff, truncated || diff_capped)));
+        let res = run_single_file_full_diff(repo_root, data_dir, &diff_args).await?;
+        return Ok(Some(res));
     }
     if !status_out.truncated {
         return Ok(None);
@@ -424,10 +423,10 @@ async fn load_commit_single_file_diff_inner(
             "--",
             cand.as_str(),
         ];
-        let (raw_diff, diff_capped) = run_git_bounded(repo_root, &fallback_args).await?;
-        let (diff, truncated) = filtered_diff(repo_root, data_dir, raw_diff).await?;
-        if !diff.trim().is_empty() || diff_capped {
-            return Ok(Some((diff, truncated || diff_capped)));
+        let (diff, truncated) =
+            run_single_file_full_diff(repo_root, data_dir, &fallback_args).await?;
+        if !diff.trim().is_empty() || truncated {
+            return Ok(Some((diff, truncated)));
         }
     }
     Ok(None)

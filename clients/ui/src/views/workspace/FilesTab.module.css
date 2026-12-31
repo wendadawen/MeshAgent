@@ -308,12 +308,9 @@
 
 .extChip {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  background: var(--color-surface-sub);
   font-size: var(--fs-2xs);
   font-weight: 500;
-  color: var(--color-text-3);
+  color: var(--color-text-4);
 }
 
 .gitChip {
@@ -347,11 +344,10 @@
 
 .diffNoticeBtn {
   flex: none;
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--color-hover);
+  padding: 2px 4px;
+  background: transparent;
   font-size: var(--fs-2xs);
-  color: var(--color-text-2);
+  color: var(--color-accent);
 }
 
 .mdWrap {

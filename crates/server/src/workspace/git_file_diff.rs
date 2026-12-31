@@ -8,14 +8,14 @@ use mesh_protocol::{GitDiffCommitRef, GitDiffScope, GitDiffSource};
 use crate::workspace::file_content::is_probably_binary;
 use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
 use crate::workspace::git::{
-    GitOut, read_head_sha, repo_relative_prefix_async, resolve_repo_root, run_git, run_git_stdout,
+    GitOut, MAX_SINGLE_FILE_FULL_DIFF_BYTES, read_head_sha, repo_relative_prefix_async,
+    resolve_repo_root, run_git, run_git_stdout, run_single_file_full_diff,
 };
 use crate::workspace::git_diff_filter::{
     SingleFilePathspec, parse_porcelain_z, resolve_single_file_pathspec, with_repo_paths,
 };
 use crate::workspace::git_graph::{
-    MAX_DIFF_BYTES, check_diff_path, ensure_truncated_fallback_safe, filtered_diff,
-    push_single_file_args,
+    check_diff_path, ensure_truncated_fallback_safe, filtered_diff, push_single_file_args,
 };
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, WorkspaceError};
 
@@ -220,7 +220,13 @@ pub(super) async fn build_untracked_preview(
     data_dir: &Path,
     repo_rel: &str,
 ) -> Result<(String, bool), WorkspaceError> {
-    build_untracked_preview_budget(repo_root, data_dir, repo_rel, MAX_DIFF_BYTES).await
+    build_untracked_preview_budget(
+        repo_root,
+        data_dir,
+        repo_rel,
+        MAX_SINGLE_FILE_FULL_DIFF_BYTES,
+    )
+    .await
 }
 
 pub(super) async fn build_untracked_preview_budget(
@@ -386,6 +392,17 @@ async fn run_worktree_diff(
         args.push("--");
     }
 
+    if let Some(p) = repo_rel {
+        let (diff, truncated) = run_single_file_full_diff(repo_root, data_dir, &args).await?;
+        if truncated || !diff.trim().is_empty() {
+            return Ok((diff, truncated));
+        }
+        if !matches!(mode, WorktreeMode::Staged) {
+            return build_untracked_preview(repo_root, data_dir, p).await;
+        }
+        return Ok((String::new(), false));
+    }
+
     let out = run_git(repo_root, &args).await?;
     if !out.ok {
         return Err(WorkspaceError::Git(out.message()));
@@ -394,11 +411,6 @@ async fn run_worktree_diff(
         let stripped = history::strip_tainted_diff_sections(out.stdout, &tainted_targets);
         let (diff, truncated) = filtered_diff(repo_root, data_dir, stripped).await?;
         return Ok((diff, out.truncated || truncated));
-    }
-    if !matches!(mode, WorktreeMode::Staged)
-        && let Some(p) = repo_rel
-    {
-        return build_untracked_preview(repo_root, data_dir, p).await;
     }
     Ok((String::new(), false))
 }

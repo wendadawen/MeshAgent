@@ -382,7 +382,7 @@ describe("DiffLines 视图增强（语法高亮、整列横滚左右对照与大
       }),
     );
 
-    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(399 * 2);
+    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(400 * 2);
     const scroller = container.querySelector("pre") as HTMLElement;
     Object.defineProperty(scroller, "scrollHeight", { value: 4000, configurable: true });
     Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });

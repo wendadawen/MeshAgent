@@ -5,14 +5,14 @@ use std::path::Path;
 
 use mesh_protocol::GitDiffCommitRef;
 
-use crate::workspace::git::{GitOut, run_git};
+use crate::workspace::git::{GitOut, run_git, run_single_file_full_diff};
 use crate::workspace::git_diff_filter::{
     SingleFilePathspec, parse_name_status_z, resolve_single_file_pathspec, split_header_pair,
     unquote_git_path, with_repo_paths,
 };
 use crate::workspace::git_graph::{
-    ensure_truncated_fallback_safe, filtered_diff, load_commit_single_file_diff,
-    push_single_file_args, resolve_commit_sha, validate_sha,
+    ensure_truncated_fallback_safe, load_commit_single_file_diff, push_single_file_args,
+    resolve_commit_sha, validate_sha,
 };
 use crate::workspace::traits::WorkspaceError;
 
@@ -282,13 +282,13 @@ pub(super) async fn load_turn_commit_diff(
     if !push_single_file_args(&mut args, &spec, &[b, head]) {
         return Ok(None);
     }
-    let out = run_git(repo_root, &args).await?;
-    if !out.ok {
-        return Ok(None);
-    }
-    let (diff, truncated) = filtered_diff(repo_root, data_dir, out.stdout).await?;
-    if !diff.trim().is_empty() || out.truncated {
-        return Ok(Some((diff, out.truncated || truncated, meta)));
+    let (diff, truncated) = match run_single_file_full_diff(repo_root, data_dir, &args).await {
+        Ok(res) => res,
+        Err(WorkspaceError::Git(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !diff.trim().is_empty() || truncated {
+        return Ok(Some((diff, truncated, meta)));
     }
     Ok(None)
 }

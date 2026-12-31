@@ -295,7 +295,7 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_in
 {
     let dir = init_git_repo("git-tail", None);
     let root = dir.path();
-    let huge = "0123456789abcdef".repeat(20_000); // ~320 KB > 256 KB
+    let huge = "0123456789abcdef".repeat(70_000); // ~1.12 MB > 1 MB 单文件全上下文上限
     std::fs::write(root.join("a_huge.html"), format!("{huge}\n"))?;
     std::fs::write(root.join("z_中文日志.md"), "第一行\n第二行\n")?;
     std::fs::write(root.join(".env"), "APP_MODE=dev\n")?;

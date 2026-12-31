@@ -23,6 +23,17 @@ import {
   type GapExpansionMap,
 } from "./diffContext";
 import {
+  ANCHOR_COLLAPSE_EVENT,
+  buildFlatDiffRows,
+  buildFullGapExpansions,
+  cleanDiffDisplayItems,
+  dispatchScrollHint,
+  findDiffScrollContainer,
+  RELEASE_STICK_EVENT,
+  useDiffAutoScrollFirstChange,
+  type FlatDiffRow,
+} from "./diffDisplay";
+import {
   DiffFileHeader,
   DiffFileSection,
   DiffGapRow,
@@ -31,15 +42,10 @@ import {
   type DiffLineClickInfo,
   type DiffSelectedRange,
 } from "./DiffFileSection";
-import {
-  hasStructuredHeaders,
-  parseUnifiedDiff,
-  type DiffFileBlock,
-  type ParsedDiffLine,
-} from "./diffParser";
+import { hasStructuredHeaders, parseUnifiedDiff, type DiffFileBlock } from "./diffParser";
 import { DiffSearchBar, useDiffPaneSearch } from "./DiffSearchBar";
 import { DiffSideBySide } from "./DiffSideBySide";
-import { buildBlockDiffModel, type WordDiffSegment } from "./diffWord";
+import { buildBlockDiffModel } from "./diffWord";
 import { useVirtualWindow } from "./useVirtualWindow";
 import syntaxStyles from "./syntax.module.css";
 import searchStyles from "./DiffSearchBar.module.css";
@@ -53,47 +59,6 @@ const SPLIT_BATCH_SIZE = 400;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
 const HEADER_ROW_H = 32;
-/** 纯展示层通过 DOM 冒泡通知上层对话滚动容器，避免引入 views/state 反向依赖。 */
-const RELEASE_STICK_EVENT = "mesh:release-stick";
-const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
-
-function dispatchScrollHint(
-  type: typeof RELEASE_STICK_EVENT | typeof ANCHOR_COLLAPSE_EVENT,
-  trigger: EventTarget | null,
-  container?: HTMLElement | null,
-) {
-  if (trigger instanceof HTMLElement) {
-    trigger.dispatchEvent(
-      new CustomEvent(type, {
-        bubbles: true,
-        detail: { trigger, container: container ?? null },
-      }),
-    );
-  }
-}
-
-type FlatDiffRow =
-  | { kind: "header"; key: string; block: DiffFileBlock }
-  | { kind: "gap"; key: string; gap: DiffGapDescriptor }
-  | {
-      kind: "line";
-      key: string;
-      filePath: string;
-      line: ParsedDiffLine;
-      expanded?: boolean;
-      wordSegments?: readonly WordDiffSegment[];
-    };
-
-function findScrollContainer(el: HTMLElement, selfScroll: boolean): HTMLElement {
-  if (selfScroll) return el;
-  let cur = el.parentElement;
-  while (cur) {
-    const oy = window.getComputedStyle(cur).overflowY;
-    if (oy === "auto" || oy === "scroll") return cur;
-    cur = cur.parentElement;
-  }
-  return el;
-}
 
 export const DiffLines = memo(function DiffLines(props: {
   diff: string;
@@ -106,9 +71,11 @@ export const DiffLines = memo(function DiffLines(props: {
   selectable?: boolean;
   selectedRange?: DiffSelectedRange | null;
   layout?: "unified" | "split";
-  /** 可选完整源码行（用于 Diff Hunk 按需展开上下文）。 */
+  /** 可选完整源码行（用于 Diff Hunk 按需或全量展开上下文）。 */
   sourceLines?: readonly string[] | null;
-  /** 可选懒加载源码行回调（首次点击展开上下文时才触发）。 */
+  /** 已知源码行时是否默认一次性展开全部上下文为完整文件视图。 */
+  autoExpandAll?: boolean;
+  /** 可选懒加载源码行回调（超大文件回退标准上下文时首次点击展开才触发）。 */
   loadSourceLines?: () => Promise<string[] | null>;
   /** 可选受控 Diff 内搜索条开关（仅 variant="pane" 生效）。 */
   searchOpen?: boolean;
@@ -127,6 +94,7 @@ export const DiffLines = memo(function DiffLines(props: {
     selectedRange = null,
     layout = "unified",
     sourceLines = null,
+    autoExpandAll = false,
     loadSourceLines,
     searchOpen: controlledSearchOpen,
     onSearchOpenChange,
@@ -176,6 +144,14 @@ export const DiffLines = memo(function DiffLines(props: {
   const effectiveSourceLines = sourceLines ?? loadedSource;
   const allowContextExpand =
     isPane && blocks.length === 1 && (effectiveSourceLines !== null || Boolean(loadSourceLines));
+  const fullExpansions = useMemo(
+    () =>
+      autoExpandAll && allowContextExpand && effectiveSourceLines && blocks[0]
+        ? buildFullGapExpansions(blocks[0], effectiveSourceLines)
+        : null,
+    [autoExpandAll, allowContextExpand, effectiveSourceLines, blocks],
+  );
+  const effectiveExpansions = fullExpansions ?? expansions;
 
   const handleExpandGap = useCallback(
     (gap: DiffGapDescriptor, direction: ExpandDirection) => {
@@ -206,17 +182,19 @@ export const DiffLines = memo(function DiffLines(props: {
     [effectiveSourceLines, loadSourceLines],
   );
 
+  const hideLeadingTopHunk = isPane && blocks.length === 1;
   const blockItems = useMemo<DiffDisplayItem[][]>(
     () =>
-      blocks.map((block, bi) =>
-        expandBlockDisplayItems(
+      blocks.map((block, bi) => {
+        const expanded = expandBlockDisplayItems(
           block,
           effectiveSourceLines,
-          expansions,
+          effectiveExpansions,
           allowContextExpand && bi === 0,
-        ),
-      ),
-    [blocks, effectiveSourceLines, expansions, allowContextExpand],
+        );
+        return cleanDiffDisplayItems(expanded, hideLeadingTopHunk && bi === 0);
+      }),
+    [blocks, effectiveSourceLines, effectiveExpansions, allowContextExpand, hideLeadingTopHunk],
   );
 
   const sideBySideBlocks = useMemo<ExpandedSideBySideRow[][]>(() => {
@@ -224,13 +202,13 @@ export const DiffLines = memo(function DiffLines(props: {
     return blocks.map((block, bi) => {
       const items = blockItems[bi]!;
       const model = blockModels[bi]!;
-      const hasContextChange =
-        allowContextExpand && bi === 0 && items.some((it) => it.kind === "gap" || it.expanded);
-      return hasContextChange
+      const changed =
+        items.length !== block.lines.length || items.some((it) => it.kind === "gap" || it.expanded);
+      return changed
         ? buildExpandedSideBySideRows(items, model.wordDiffByIndex, block.key)
         : model.sideBySideRows;
     });
-  }, [isSplit, blocks, blockItems, blockModels, allowContextExpand]);
+  }, [isSplit, blocks, blockItems, blockModels]);
 
   const toggleFile = useCallback(
     (key: string) => {
@@ -290,37 +268,13 @@ export const DiffLines = memo(function DiffLines(props: {
   );
   const useUnifiedLayout = !isSplit && totalUncollapsedRows > VIRTUAL_THRESHOLD;
 
-  const flatRows = useMemo<FlatDiffRow[]>(() => {
-    if (!useUnifiedLayout) return [];
-    const out: FlatDiffRow[] = [];
-    for (let bi = 0; bi < blocks.length; bi += 1) {
-      const block = blocks[bi]!;
-      const model = blockModels[bi];
-      const items = blockItems[bi]!;
-      if (showFileHeaders) out.push({ kind: "header", key: `h:${block.key}`, block });
-      if (!collapsedMap[block.key]) {
-        for (let i = 0; i < items.length; i += 1) {
-          const item = items[i]!;
-          if (item.kind === "gap") {
-            out.push({ kind: "gap", key: item.gap.id, gap: item.gap });
-          } else {
-            out.push({
-              kind: "line",
-              key: `l:${block.key}:${i}`,
-              filePath: block.path,
-              line: item.line,
-              expanded: item.expanded,
-              wordSegments:
-                item.origIndex !== undefined
-                  ? model?.wordDiffByIndex.get(item.origIndex)
-                  : undefined,
-            });
-          }
-        }
-      }
-    }
-    return out;
-  }, [useUnifiedLayout, blocks, blockModels, blockItems, showFileHeaders, collapsedMap]);
+  const flatRows = useMemo<FlatDiffRow[]>(
+    () =>
+      useUnifiedLayout
+        ? buildFlatDiffRows(blocks, blockModels, blockItems, showFileHeaders, collapsedMap)
+        : [],
+    [useUnifiedLayout, blocks, blockModels, blockItems, showFileHeaders, collapsedMap],
+  );
 
   const fontScale = useFontScale();
   const rowHeight = Math.round((isPane ? PANE_ROW_H : CARD_ROW_H) * fontScale);
@@ -349,7 +303,8 @@ export const DiffLines = memo(function DiffLines(props: {
     offsets,
     threshold: VIRTUAL_THRESHOLD,
     overscan: OVERSCAN_LINES,
-    resolveScroller: () => (rootRef.current ? findScrollContainer(rootRef.current, isPane) : null),
+    resolveScroller: () =>
+      rootRef.current ? findDiffScrollContainer(rootRef.current, isPane) : null,
     anchorRef: rootRef,
     resetKey: diff,
   });
@@ -376,6 +331,23 @@ export const DiffLines = memo(function DiffLines(props: {
     scrollerRef: rootRef,
   });
 
+  useDiffAutoScrollFirstChange({
+    enabled: isPane && blocks.length === 1,
+    diffKey: `${diff}\0${isSplit ? "s" : "u"}\0${fullExpansions ? "f" : "n"}`,
+    isSplit,
+    useUnifiedLayout,
+    searchOpen: search.searchOpen,
+    flatRows,
+    singleItems: blockItems[0],
+    singleSplitRows: sideBySideBlocks[0],
+    offsets,
+    rowHeight,
+    splitLimit,
+    splitBatchSize: SPLIT_BATCH_SIZE,
+    setSplitLimit,
+    scrollerRef: rootRef,
+  });
+
   const splitRemainingLines = useMemo(() => {
     if (!isSplit || !hasBlocks) return 0;
     let total = 0;
@@ -391,7 +363,8 @@ export const DiffLines = memo(function DiffLines(props: {
   useAutoLoadOnScroll({
     enabled: isSplit && splitRemainingLines > 0,
     sentinelRef: splitSentinelRef,
-    resolveScroller: () => (rootRef.current ? findScrollContainer(rootRef.current, isPane) : null),
+    resolveScroller: () =>
+      rootRef.current ? findDiffScrollContainer(rootRef.current, isPane) : null,
     thresholdPx: 280,
     triggerKey: splitLimit,
     onLoadMore: loadMoreSplit,

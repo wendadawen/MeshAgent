@@ -247,23 +247,20 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
 }
 
 .refPill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   max-inline-size: 100%;
   min-width: 0;
-  padding: 0 5px;
-  border-radius: var(--radius-xs);
-  background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  line-height: 18px;
-  color: var(--color-text-2);
+  line-height: 16px;
+  color: var(--color-text-3);
 }
 
 .refPillText {
@@ -275,7 +272,7 @@
 
 .refPillRemote {
   flex: none;
-  padding-left: 3px;
+  padding-left: 2px;
   color: var(--color-text-4);
   white-space: nowrap;
 }
@@ -283,13 +280,10 @@
 .refInline {
   flex: 0 1 auto;
   max-width: 92px;
-  padding: 0 5px;
-  border-radius: var(--radius-xs);
-  background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  line-height: 18px;
-  color: var(--color-text-2);
+  line-height: 16px;
+  color: var(--color-text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

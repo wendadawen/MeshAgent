@@ -8,7 +8,9 @@ use mesh_protocol::{GitBranchDiff, GitFileChange};
 
 use super::file_content::is_probably_binary;
 use super::files::{ensure_safe_rel_path, to_slash_path};
-use super::git::{resolve_repo_root, run_git, run_git_bounded, run_git_stdout};
+use super::git::{
+    resolve_repo_root, run_git, run_git_bounded, run_git_stdout, run_single_file_full_diff,
+};
 use super::git_diff_filter::{parse_commit_files, parse_porcelain_z, with_repo_paths};
 use super::git_file_diff::{
     build_untracked_preview, build_untracked_preview_budget, collect_tainted_staged_targets,
@@ -331,12 +333,7 @@ async fn load_single_file_branch_diff(
         return build_untracked_preview(repo_root, data_dir, repo_rel).await;
     }
 
-    let out = run_git(repo_root, &args).await?;
-    if !out.ok {
-        return Err(WorkspaceError::Git(out.message()));
-    }
-    let (diff, truncated) = filtered_diff(repo_root, data_dir, out.stdout).await?;
-    Ok((diff, out.truncated || truncated))
+    run_single_file_full_diff(repo_root, data_dir, &args).await
 }
 
 async fn load_full_branch_diff(

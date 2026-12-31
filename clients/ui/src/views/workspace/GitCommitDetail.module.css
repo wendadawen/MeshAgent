@@ -139,13 +139,12 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  padding: 2px 5px;
-  border-radius: var(--radius-xs);
-  background: var(--color-accent-soft);
+  padding: 0;
+  background: transparent;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 600;
-  color: var(--color-accent);
+  font-weight: 500;
+  color: var(--color-text-3);
 }
 
 .detailBody {
@@ -170,11 +169,7 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 2px;
-  padding: 1px 2px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  box-shadow: 0 0 0 1px var(--color-line);
+  gap: 0;
 }
 
 .stepBtn {
@@ -184,13 +179,13 @@
   width: 22px;
   height: 22px;
   border-radius: var(--radius-xs);
-  color: var(--color-text-2);
+  color: var(--color-text-3);
   cursor: pointer;
 }
 
 .stepBtn:disabled {
   color: var(--color-text-4);
-  opacity: 0.5;
+  opacity: 0.4;
   cursor: default;
 }
 
@@ -199,7 +194,7 @@
 }
 
 .stepCount {
-  min-width: 34px;
+  min-width: 0;
   padding-inline: 2px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
@@ -371,6 +366,10 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .detailSha:hover {
+    color: var(--color-accent);
+  }
+
   .fileRowWrap:hover {
     background: var(--color-hover);
   }
@@ -409,30 +408,16 @@
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .detailSha {
-    min-block-size: 28px;
-    padding-inline: 6px;
-  }
-
-  .fileStepper {
-    gap: 1px;
-    padding: 1px;
-  }
-
   .stepBtn {
     position: relative;
-    min-inline-size: 32px;
-    min-block-size: 32px;
+    min-inline-size: 22px;
+    min-block-size: 28px;
   }
 
   .stepBtn::before {
     content: "";
     position: absolute;
-    inset: -4px -2px;
-  }
-
-  .stepCount {
-    min-width: 28px;
+    inset: -6px -2px;
   }
 
   .fileRow {

@@ -163,24 +163,19 @@
 }
 
 .tag {
-  padding: 1px var(--space-2);
-  border-radius: var(--radius-full);
   font-size: var(--fs-2xs);
   font-weight: 500;
 }
 
 .tagWait {
-  background: var(--color-warn-soft);
   color: var(--color-warn-fg);
 }
 
 .tagErr {
-  background: var(--color-err-soft);
   color: var(--color-err-fg);
 }
 
 .tagUnread {
-  background: var(--color-accent-soft);
   color: var(--color-accent);
 }
 
