@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 发版原子公开与冗余排队清理脚本（单一真源）：
-# 校验三端 10 项必需产物齐全后立即将 Draft Release 公开，并在安全前提下取消同提交冗余的云端 macOS 排队任务。
+# 依据 Draft Release 上的 release-plan.json 校验本次发版所需产物齐全后立即原子公开，并清理内部计划文件与冗余排队。
 
 set -euo pipefail
 
@@ -46,21 +46,43 @@ has_asset_glob() {
 
 asset_version="${VERSION//+/.}"
 asset_tag="${TAG//+/.}"
-missing=()
+required_list=()
 
-for required in \
-  "MeshAgent.app.tar.gz" \
-  "MeshAgent.app.tar.gz.sig" \
-  "latest.json" \
-  "latest.json.sig" \
-  "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz" \
-  "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz.sha256" \
-  "MeshAgent-${asset_tag}-android-arm64.apk" \
-  "android-latest.json" \
-  "android-latest.json.sig"; do
-  has_asset "$required" || missing+=("$required")
+if has_asset "release-plan.json"; then
+  plan_json=$(gh release download "$TAG" --repo "$REPO" --pattern "release-plan.json" -O - 2>/dev/null || true)
+  if [ -n "$plan_json" ]; then
+    while IFS= read -r item; do
+      [ -n "$item" ] && required_list+=("$item")
+    done < <(printf '%s\n' "$plan_json" | jq -r '.required_assets[]? // empty')
+  fi
+fi
+
+if [ "${#required_list[@]}" -eq 0 ]; then
+  required_list=(
+    "MeshAgent.app.tar.gz"
+    "MeshAgent.app.tar.gz.sig"
+    "latest.json"
+    "latest.json.sig"
+    "MeshAgent_${asset_version}_?*.dmg"
+    "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz"
+    "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz.sha256"
+    "MeshAgent-${asset_tag}-android-arm64.apk"
+    "android-latest.json"
+    "android-latest.json.sig"
+    "MeshAgent-ui-v${asset_version}.tar.gz"
+    "MeshAgent-ui-v${asset_version}.tar.gz.sig"
+    "ui-latest.json"
+    "ui-latest.json.sig"
+  )
+fi
+
+missing=()
+for required in "${required_list[@]}"; do
+  case "$required" in
+    *"*"*|*"?"*) has_asset_glob "$required" || missing+=("$required") ;;
+    *) has_asset "$required" || missing+=("$required") ;;
+  esac
 done
-has_asset_glob "MeshAgent_${asset_version}_?*.dmg" || missing+=("MeshAgent_${asset_version}_*.dmg")
 
 if [ "${#missing[@]}" -gt 0 ]; then
   if [ "$mode" = "try" ]; then
@@ -81,8 +103,12 @@ else
   echo "Release ${TAG} 已处于公开状态"
 fi
 
-# 仅当目标 run 仅剩「打包发布 macOS」未完成（Android / Linux 中继均已收尾并完成缓存上传）时，才允许安全取消，
-# 既避免浪费云端 macOS 排队并立刻释放 release 并发锁，又绝不中断缓存写入。
+# 公开后清理内部发版计划文件，保持对外 Release 资产列表洁净。
+if has_asset "release-plan.json"; then
+  gh release delete-asset "$TAG" "release-plan.json" --repo "$REPO" --yes >/dev/null 2>&1 || true
+fi
+
+# 仅当目标 run 仅剩「打包发布 macOS」未完成时才安全取消，释放并发锁且绝不中断其他平台缓存上传。
 should_cancel_run() {
   local run_id="$1"
   local jobs_json

@@ -18,6 +18,11 @@ on:
           - sign_only
           - cloud
         default: auto
+      force_ui:
+        description: "强制重打共享前端热更包"
+        required: false
+        type: boolean
+        default: false
       force_mac:
         description: "强制重打 Mac 包"
         required: false
@@ -53,20 +58,27 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       mac_mode: ${{ steps.meta.outputs.mac_mode }}
       force_mac: ${{ steps.meta.outputs.force_mac }}
+      need_ui: ${{ steps.meta.outputs.need_ui }}
       need_mac: ${{ steps.meta.outputs.need_mac }}
       need_mac_sign: ${{ steps.meta.outputs.need_mac_sign }}
       need_relay: ${{ steps.meta.outputs.need_relay }}
       need_android: ${{ steps.meta.outputs.need_android }}
+      min_desktop_version: ${{ steps.meta.outputs.min_desktop_version }}
+      min_android_version: ${{ steps.meta.outputs.min_android_version }}
     steps:
       - uses: actions/checkout@v4
-      - name: 校验版本并跳过已上传平台
+        with:
+          fetch-depth: 0
+      - name: 校验版本、按组件变更规划产物并透传未变动端清单
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           MAC_MODE: ${{ inputs.mac_mode || 'auto' }}
+          FORCE_UI: ${{ inputs.force_ui }}
           FORCE_MAC: ${{ inputs.force_mac }}
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
@@ -93,24 +105,13 @@ jobs:
           else
             tag="v${version}"
           fi
+          asset_version="${version//+/.}"
 
           refresh_release_state() {
             local meta
             meta=$(gh release view "$tag" --json isDraft,assets 2>/dev/null || true)
             is_draft=$(printf '%s\n' "$meta" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
             existing=$(printf '%s\n' "$meta" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
-            has_mac_raw="false"
-            if (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
-              && has_asset "MeshAgent.app.tar.gz"; then
-              has_mac_raw="true"
-            fi
-            has_mac_signed="false"
-            if [ "$has_mac_raw" = "true" ] \
-              && has_asset "MeshAgent.app.tar.gz.sig" \
-              && has_asset "latest.json" \
-              && has_asset "latest.json.sig"; then
-              has_mac_signed="true"
-            fi
           }
           has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
           has_asset_glob() {
@@ -123,72 +124,47 @@ jobs:
             return 1
           }
 
-          asset_version="${version//+/.}"
-          asset_tag="${tag//+/.}"
           refresh_release_state
-
-          need_mac="false"
-          need_mac_sign="false"
           if [ "$MAC_MODE" = "sign_only" ]; then
-            # 并发云端 macOS `--clobber` 覆盖上传期间资产名有数秒空窗，短暂重试避免误报失败。
             for _ in 1 2 3; do
-              [ "$has_mac_raw" = "true" ] && break
+              if (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
+                && has_asset "MeshAgent.app.tar.gz"; then
+                break
+              fi
               sleep 5
               refresh_release_state
             done
-            if [ "$is_draft" = "false" ] && [ "$has_mac_signed" = "true" ]; then
-              echo "Release ${tag} 已完成正式签名并公开，跳过重复补签"
-            elif [ "$has_mac_raw" != "true" ]; then
-              echo "::error::mac_mode=sign_only 要求 Release ${tag} 已上传 MeshAgent_${asset_version}_*.dmg 与 MeshAgent.app.tar.gz（请先在本机 Mac 执行 make release-mac-upload）"
-              exit 1
-            elif [ "$FORCE_MAC" = "true" ] || [ "$has_mac_signed" != "true" ]; then
-              need_mac_sign="true"
-            fi
-          elif [ "$MAC_MODE" = "cloud" ] || [ "$FORCE_MAC" = "true" ]; then
-            if [ "$FORCE_MAC" = "true" ] || [ "$has_mac_signed" != "true" ]; then
-              need_mac="true"
-            fi
-          else
-            # auto（默认）：已签齐全则跳过；已预上传本机未签 Mac 包则改走 Linux 秒签；否则走云端 macOS 打包。
-            if [ "$has_mac_signed" != "true" ]; then
-              if [ "$has_mac_raw" = "true" ]; then
-                need_mac_sign="true"
-              else
-                need_mac="true"
-              fi
-            fi
           fi
 
-          relay_tarball="mesh-wss-relay-v${version}-linux-x86_64.tar.gz"
-          relay_asset_tarball="mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz"
-          if [ "$MAC_MODE" = "sign_only" ]; then
-            # sign_only 仅补签已上传的本机 Mac 包；与主 push 流水线并行时默认不重复启动 Android/Relay，除非显式强制。
-            need_relay=$([ "$FORCE_RELAY" = "true" ] && echo "true" || echo "false")
-            need_android=$([ "$FORCE_ANDROID" = "true" ] && echo "true" || echo "false")
-          else
-            need_relay="true"
-            if [ "$FORCE_RELAY" != "true" ] \
-              && ( (has_asset "$relay_tarball" && has_asset "${relay_tarball}.sha256") \
-                || (has_asset "$relay_asset_tarball" && has_asset "${relay_asset_tarball}.sha256") ); then
-              need_relay="false"
-            fi
+          plan_file=$(mktemp)
+          trap 'rm -f "$plan_file"' EXIT
+          VERSION="$version" TAG="$tag" REPO="$REPO" IS_DRAFT="$is_draft" EXISTING_ASSETS="$existing" \
+            node .github/scripts/plan-release.mjs --plan-out "$plan_file" --github-output "$GITHUB_OUTPUT"
+          cat "$plan_file"
 
-            need_android="true"
-            if [ "$FORCE_ANDROID" != "true" ] \
-              && (has_asset "MeshAgent-${tag}-android-arm64.apk" || has_asset "MeshAgent-${asset_tag}-android-arm64.apk") \
-              && has_asset "android-latest.json" \
-              && has_asset "android-latest.json.sig"; then
-              need_android="false"
-            fi
+          need_mac=$(jq -r '.need_mac' "$plan_file")
+          need_mac_sign=$(jq -r '.need_mac_sign' "$plan_file")
+          need_relay=$(jq -r '.need_relay' "$plan_file")
+          need_android=$(jq -r '.need_android' "$plan_file")
+          need_ui=$(jq -r '.need_ui' "$plan_file")
+          has_mac_raw=$(jq -r '.has_mac_raw' "$plan_file")
+          has_mac_signed=$(jq -r '.has_mac_signed' "$plan_file")
+          carry_mac_from=$(jq -r '.carry_mac_from' "$plan_file")
+          carry_android_from=$(jq -r '.carry_android_from' "$plan_file")
+          carry_ui_from=$(jq -r '.carry_ui_from' "$plan_file")
+
+          if [ "$MAC_MODE" = "sign_only" ] && [ "$is_draft" = "true" ] && [ "$has_mac_raw" != "true" ] && [ "$has_mac_signed" != "true" ]; then
+            echo "::error::mac_mode=sign_only 要求 Release ${tag} 已上传 MeshAgent_${asset_version}_*.dmg 与 MeshAgent.app.tar.gz"
+            exit 1
           fi
-          # 非手动触发时若当前版本标签已存在，校验其指向提交与当前提交一致，防止未升版改动向旧标签补传新源码产物。
+
           tag_sha=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | tail -n 1 | awk '{print $1}')
           if [ -n "$tag_sha" ] && [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
-            if [ "$need_mac" = "true" ] || [ "$need_mac_sign" = "true" ] || [ "$need_relay" = "true" ] || [ "$need_android" = "true" ]; then
+            if [ "$need_mac" = "true" ] || [ "$need_mac_sign" = "true" ] || [ "$need_relay" = "true" ] || [ "$need_android" = "true" ] || [ "$need_ui" = "true" ]; then
               echo "::error::标签 ${tag} 已指向历史提交 ${tag_sha}，与当前提交 ${GITHUB_SHA} 不一致；请先递增 Cargo.toml 版本号后再发版，或改用 workflow_dispatch 手动触发"
               exit 1
             fi
-            echo "标签 ${tag} 已指向提交 ${tag_sha} 且全平台产物齐全，跳过本次发版"
+            echo "标签 ${tag} 已指向提交 ${tag_sha} 且所需产物齐全，跳过本次发版"
           fi
 
           if ! gh release view "$tag" >/dev/null 2>&1; then
@@ -196,16 +172,84 @@ jobs:
               || gh release view "$tag" >/dev/null 2>&1
           fi
 
-          {
-            echo "version=${version}"
-            echo "tag=${tag}"
-            echo "mac_mode=${MAC_MODE}"
-            echo "force_mac=${FORCE_MAC}"
-            echo "need_mac=${need_mac}"
-            echo "need_mac_sign=${need_mac_sign}"
-            echo "need_relay=${need_relay}"
-            echo "need_android=${need_android}"
-          } >> "$GITHUB_OUTPUT"
+          if [ "$is_draft" = "true" ]; then
+            carry_dir=$(mktemp -d)
+            trap 'rm -rf "$plan_file" "$carry_dir"' EXIT
+            cp "$plan_file" "$carry_dir/release-plan.json"
+            upload_list=("$carry_dir/release-plan.json")
+            carry_pair() {
+              local src_tag="$1" f1="$2" f2="$3"
+              [ -n "$src_tag" ] || return 0
+              if ! has_asset "$f1" || ! has_asset "$f2"; then
+                gh release download "$src_tag" --repo "$REPO" --pattern "$f1" --pattern "$f2" --dir "$carry_dir" --clobber
+                upload_list+=("$carry_dir/$f1" "$carry_dir/$f2")
+              fi
+            }
+            carry_pair "$carry_mac_from" "latest.json" "latest.json.sig"
+            carry_pair "$carry_android_from" "android-latest.json" "android-latest.json.sig"
+            carry_pair "$carry_ui_from" "ui-latest.json" "ui-latest.json.sig"
+            gh release upload "$tag" "${upload_list[@]}" --clobber
+          fi
+
+  release-ui:
+    name: 打包发布共享前端热更包
+    needs: prepare
+    if: needs.prepare.outputs.need_ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: clients/ui/dist
+          key: ui-dist-v1-${{ hashFiles('clients/ui/**', 'clients/package-lock.json') }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/package.json
+          cache: npm
+          cache-dependency-path: clients/package-lock.json
+      - name: 构建、签名并上传 5MB 共享前端热更包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MIN_DESKTOP_VERSION: ${{ needs.prepare.outputs.min_desktop_version }}
+          MIN_ANDROID_VERSION: ${{ needs.prepare.outputs.min_android_version }}
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" || {
+            echo "::error::正式发版缺少 TAURI_SIGNING_PRIVATE_KEY"
+            exit 1
+          }
+          npm --prefix clients ci --prefer-offline --workspace=@meshagent/ui --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
+          if [ ! -f "clients/ui/dist/index.html" ]; then
+            npm --prefix clients/ui run bundle
+          else
+            echo "命中 ui-dist 缓存，跳过前端重新打包"
+          fi
+          work_dir=$(mktemp -d)
+          trap 'rm -rf "$work_dir"' EXIT
+          asset_version="${VERSION//+/.}"
+          tar_name="MeshAgent-ui-v${asset_version}.tar.gz"
+          tar_path="${work_dir}/${tar_name}"
+          tar -C clients/ui/dist -czf "$tar_path" .
+          test -s "$tar_path"
+          ui_sha256=$(sha256sum "$tar_path" | awk '{print $1}')
+          ui_size=$(stat -c%s "$tar_path")
+          url_tag="${TAG//+/%2B}"
+          ui_url="https://github.com/${REPO}/releases/download/${url_tag}/${tar_name}"
+          manifest_path="${work_dir}/ui-latest.json"
+          node .github/scripts/write-release-manifest.mjs ui \
+            "$VERSION" "$MIN_DESKTOP_VERSION" "$MIN_ANDROID_VERSION" "$ui_url" "$ui_sha256" "$ui_size" "$manifest_path"
+          npm --prefix clients/mobile run tauri -- signer sign "$tar_path"
+          npm --prefix clients/mobile run tauri -- signer sign "$manifest_path"
+          test -s "${tar_path}.sig" && test -s "${manifest_path}.sig"
+          ls -lh "$tar_path" "${tar_path}.sig" "$manifest_path" "${manifest_path}.sig"
+          gh release upload "$TAG" "$tar_path" "${tar_path}.sig" "$manifest_path" "${manifest_path}.sig" --clobber
+          bash .github/scripts/publish-release.sh --try
 
   release-macos:
     name: 打包发布 macOS
@@ -366,9 +410,17 @@ jobs:
             echo "::error::Release ${TAG} 缺少 MeshAgent.app.tar.gz"
             exit 1
           }
+          dmg_names=$(gh release view "$TAG" --json assets | jq -r \
+            --arg prefix "MeshAgent_${asset_version}_" \
+            '.assets[].name | select(startswith($prefix) and endswith(".dmg"))')
+          dmg_count=$(printf '%s\n' "$dmg_names" | sed '/^$/d' | wc -l | tr -d ' ')
+          test "$dmg_count" -eq 1 || {
+            echo "::error::预期恰好 1 个 MeshAgent_${asset_version}_*.dmg，实际找到 ${dmg_count} 个"
+            exit 1
+          }
+          dmg_name=$(printf '%s\n' "$dmg_names" | sed '/^$/d' | head -n 1)
           gh release download "$TAG" \
             --pattern "MeshAgent.app.tar.gz" \
-            --pattern "MeshAgent_${asset_version}_*.dmg" \
             --dir "$work_dir"
           ARTIFACT="${work_dir}/MeshAgent.app.tar.gz"
           test -s "$ARTIFACT"
@@ -400,13 +452,6 @@ jobs:
               sys.stderr.write(f"::error::MeshAgent.app.tar.gz 内 CFBundleShortVersionString ({actual!r}) 与目标版本 ({expected!r}) 不一致\n")
               sys.exit(1)
           '
-          shopt -s nullglob
-          dmg_files=("${work_dir}"/MeshAgent_"${asset_version}"_*.dmg)
-          test "${#dmg_files[@]}" -eq 1 || {
-            echo "::error::预期恰好 1 个 MeshAgent_${asset_version}_*.dmg，实际找到 ${#dmg_files[@]} 个"
-            exit 1
-          }
-          dmg_name=$(basename "${dmg_files[0]}")
           case "$dmg_name" in
             *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
             *_x64.dmg) PLATFORM="darwin-x86_64" ;;
@@ -689,12 +734,13 @@ jobs:
 
   release-fast-cleanup:
     name: 检查快速公开并清理冗余排队
-    needs: [prepare, release-wss-relay, release-android, sign-macos]
+    needs: [prepare, release-ui, release-wss-relay, release-android, sign-macos]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
       needs.prepare.outputs.need_mac == 'true' &&
       needs.prepare.outputs.force_mac != 'true' &&
+      (needs.release-ui.result == 'success' || needs.release-ui.result == 'skipped') &&
       (needs.release-wss-relay.result == 'success' || needs.release-wss-relay.result == 'skipped') &&
       (needs.release-android.result == 'success' || needs.release-android.result == 'skipped') &&
       (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped')
@@ -704,7 +750,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: .github/scripts
-      - name: 若三端已齐则公开并取消冗余云端 macOS 排队
+      - name: 若所需端均已齐则公开并取消冗余云端 macOS 排队
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -716,11 +762,12 @@ jobs:
 
   publish:
     name: 正式发布 Release
-    needs: [prepare, release-macos, sign-macos, release-wss-relay, release-android]
+    needs: [prepare, release-ui, release-macos, sign-macos, release-wss-relay, release-android]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
-      !(needs.prepare.outputs.mac_mode == 'sign_only' && needs.sign-macos.result == 'success' && needs.release-wss-relay.result == 'skipped' && needs.release-android.result == 'skipped') &&
+      !(needs.prepare.outputs.mac_mode == 'sign_only' && needs.sign-macos.result == 'success' && needs.release-ui.result == 'skipped' && needs.release-wss-relay.result == 'skipped' && needs.release-android.result == 'skipped') &&
+      (needs.release-ui.result == 'success' || needs.release-ui.result == 'skipped') &&
       (needs.release-macos.result == 'success' || needs.release-macos.result == 'skipped') &&
       (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped') &&
       (needs.release-wss-relay.result == 'success' || needs.release-wss-relay.result == 'skipped') &&
