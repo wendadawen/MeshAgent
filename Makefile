@@ -98,6 +98,9 @@ release-mac-upload: release
 		if ! gh release view "$$tag" >/dev/null 2>&1; then \
 			gh release create "$$tag" --draft --target "$$(git rev-parse HEAD)" --title "MeshAgent $$tag" --generate-notes \
 				|| gh release view "$$tag" >/dev/null 2>&1; \
+		elif [ "$$(gh release view "$$tag" --json isDraft --jq .isDraft 2>/dev/null || echo true)" = "false" ]; then \
+			echo "Release $$tag 已正式公开，跳过本机覆盖上传以防破坏云端签名"; \
+			exit 0; \
 		fi; \
 		gh release upload "$$tag" "$$dmg" "$$tarball" --clobber; \
 		if [ "$${TRIGGER_RELEASE:-1}" = "1" ]; then \

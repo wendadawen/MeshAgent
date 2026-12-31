@@ -94,7 +94,24 @@ jobs:
             tag="v${version}"
           fi
 
-          existing=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          refresh_release_state() {
+            local meta
+            meta=$(gh release view "$tag" --json isDraft,assets 2>/dev/null || true)
+            is_draft=$(printf '%s\n' "$meta" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
+            existing=$(printf '%s\n' "$meta" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
+            has_mac_raw="false"
+            if (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
+              && has_asset "MeshAgent.app.tar.gz"; then
+              has_mac_raw="true"
+            fi
+            has_mac_signed="false"
+            if [ "$has_mac_raw" = "true" ] \
+              && has_asset "MeshAgent.app.tar.gz.sig" \
+              && has_asset "latest.json" \
+              && has_asset "latest.json.sig"; then
+              has_mac_signed="true"
+            fi
+          }
           has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
           has_asset_glob() {
             local name
@@ -108,27 +125,23 @@ jobs:
 
           asset_version="${version//+/.}"
           asset_tag="${tag//+/.}"
-          has_mac_raw="false"
-          if (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
-            && has_asset "MeshAgent.app.tar.gz"; then
-            has_mac_raw="true"
-          fi
-          has_mac_signed="false"
-          if [ "$has_mac_raw" = "true" ] \
-            && has_asset "MeshAgent.app.tar.gz.sig" \
-            && has_asset "latest.json" \
-            && has_asset "latest.json.sig"; then
-            has_mac_signed="true"
-          fi
+          refresh_release_state
 
           need_mac="false"
           need_mac_sign="false"
           if [ "$MAC_MODE" = "sign_only" ]; then
-            if [ "$has_mac_raw" != "true" ]; then
+            # 并发云端 macOS `--clobber` 覆盖上传期间资产名有数秒空窗，短暂重试避免误报失败。
+            for _ in 1 2 3; do
+              [ "$has_mac_raw" = "true" ] && break
+              sleep 5
+              refresh_release_state
+            done
+            if [ "$is_draft" = "false" ] && [ "$has_mac_signed" = "true" ]; then
+              echo "Release ${tag} 已完成正式签名并公开，跳过重复补签"
+            elif [ "$has_mac_raw" != "true" ]; then
               echo "::error::mac_mode=sign_only 要求 Release ${tag} 已上传 MeshAgent_${asset_version}_*.dmg 与 MeshAgent.app.tar.gz（请先在本机 Mac 执行 make release-mac-upload）"
               exit 1
-            fi
-            if [ "$FORCE_MAC" = "true" ] || [ "$has_mac_signed" != "true" ]; then
+            elif [ "$FORCE_MAC" = "true" ] || [ "$has_mac_signed" != "true" ]; then
               need_mac_sign="true"
             fi
           elif [ "$MAC_MODE" = "cloud" ] || [ "$FORCE_MAC" = "true" ]; then
