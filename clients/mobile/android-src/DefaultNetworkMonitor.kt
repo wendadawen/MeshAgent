@@ -1,23 +1,36 @@
 package dev.meshagent.mobile
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import androidx.core.content.ContextCompat
 
 /**
- * 进程级单实例引用计数的默认网络切换监听器（`minSdk = 24`）：
- * 确保宿主 Activity 与前台保活服务同时存活时仅注册一个 `ConnectivityManager` 回调，
- * 保活启停既不重复派发也不提前注销；同时追踪 `NET_CAPABILITY_VALIDATED` 以在认证 Wi-Fi 放行后即时重连。
+ * 进程级单实例引用计数的默认网络与热点切换监听器（`minSdk = 24`）：
+ * 追踪默认网络句柄、传输类型、`NET_CAPABILITY_VALIDATED`、本地 IP/路由变更以及个人热点/共享网络切换，
+ * 第一时间经原生套接字唤醒 Rust 连接池并触发局域网直连探优。
  */
 internal object DefaultNetworkMonitor {
+    private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+    private const val ACTION_TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
+    private const val EXTRA_WIFI_AP_STATE = "wifi_state"
+    private const val WIFI_AP_STATE_ENABLED = 13
+
     private val lock = Any()
     private var refCount = 0
     private var appCtx: Context? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
+    private var hotspotReceiver: BroadcastReceiver? = null
     private var lastNetworkHandle: Long? = null
     private var lastTransportMask = 0
     private var lastValidated = false
+    private var lastLinkFingerprint: String? = null
+    private var lastTetherActive: String? = null
 
     fun acquire(context: Context): Boolean {
         val ctx = context.applicationContext
@@ -31,15 +44,16 @@ internal object DefaultNetworkMonitor {
             }
             val cb = createCallback()
             return try {
-                // 注册时固定当前网络与连通性基线：离线或未放行认证 Wi-Fi 随后恢复/放行时均须唤醒。
                 val active = cm.activeNetwork
                 val initialCaps = active?.let { readCapabilities(cm, it) }
                 lastNetworkHandle = active?.networkHandle
                 lastTransportMask = initialCaps?.let { transportMask(it) } ?: 0
                 lastValidated =
                     initialCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                lastLinkFingerprint = active?.let { readLinkProperties(cm, it)?.let(::linkFingerprint) }
                 cm.registerDefaultNetworkCallback(cb)
                 callback = cb
+                registerHotspotReceiver(ctx)
                 refCount += 1
                 appCtx = ctx
                 true
@@ -48,13 +62,14 @@ internal object DefaultNetworkMonitor {
                 lastNetworkHandle = null
                 lastTransportMask = 0
                 lastValidated = false
+                lastLinkFingerprint = null
                 false
             }
         }
     }
 
     fun release() {
-        val (ctx, cb) = synchronized(lock) {
+        val (ctx, cb, receiver) = synchronized(lock) {
             if (refCount > 0) refCount -= 1
             if (refCount > 0) return
             val current = callback ?: run {
@@ -62,18 +77,65 @@ internal object DefaultNetworkMonitor {
                 return
             }
             val savedCtx = appCtx
+            val savedReceiver = hotspotReceiver
             callback = null
+            hotspotReceiver = null
             appCtx = null
             lastNetworkHandle = null
             lastTransportMask = 0
             lastValidated = false
-            savedCtx to current
+            lastLinkFingerprint = null
+            lastTetherActive = null
+            Triple(savedCtx, current, savedReceiver)
+        }
+        if (ctx != null && receiver != null) {
+            try {
+                ctx.unregisterReceiver(receiver)
+            } catch (_: Exception) {
+                // 忽略重复注销异常
+            }
         }
         val cm = ctx?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         try {
             cm.unregisterNetworkCallback(cb)
         } catch (_: Exception) {
             // 忽略系统侧已自动解绑异常
+        }
+    }
+
+    private fun registerHotspotReceiver(ctx: Context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val shouldNotify = synchronized(lock) {
+                    if (hotspotReceiver !== this) return
+                    when (action) {
+                        ACTION_WIFI_AP_STATE_CHANGED ->
+                            intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1) == WIFI_AP_STATE_ENABLED
+                        ACTION_TETHER_STATE_CHANGED -> {
+                            val active = intent.getStringArrayListExtra("tetherArray")
+                                ?.sorted()
+                                ?.joinToString(",")
+                                .orEmpty()
+                            val changed = lastTetherActive != null && active != lastTetherActive
+                            lastTetherActive = active
+                            changed && active.isNotEmpty()
+                        }
+                        else -> false
+                    }
+                }
+                if (shouldNotify) KeepAliveService.notifyNetworkChanged(appCtx)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(ACTION_WIFI_AP_STATE_CHANGED)
+            addAction(ACTION_TETHER_STATE_CHANGED)
+        }
+        try {
+            ContextCompat.registerReceiver(ctx, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            hotspotReceiver = receiver
+        } catch (_: Exception) {
+            hotspotReceiver = null
         }
     }
 
@@ -85,6 +147,7 @@ internal object DefaultNetworkMonitor {
                     lastNetworkHandle = network.networkHandle
                     lastTransportMask = 0
                     lastValidated = false
+                    lastLinkFingerprint = null
                     KeepAliveService.notifyNetworkChanged(appCtx)
                 }
             }
@@ -92,11 +155,22 @@ internal object DefaultNetworkMonitor {
             override fun onLost(network: Network) {
                 synchronized(lock) {
                     if (callback !== this || lastNetworkHandle != network.networkHandle) return
-                    // 仅清理旧网络基线而不盲目唤醒：若系统切往新网络，随后的 onAvailable / becameValidated 会精准触发单次重连；
-                    // 若彻底断网离线，避免空拨放大重试计数并击碎前端静默宽限。
                     lastNetworkHandle = null
                     lastTransportMask = 0
                     lastValidated = false
+                    lastLinkFingerprint = null
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                synchronized(lock) {
+                    if (callback !== this || lastNetworkHandle != network.networkHandle) return
+                    val next = linkFingerprint(linkProperties)
+                    val changed = lastLinkFingerprint != null && next != lastLinkFingerprint
+                    lastLinkFingerprint = next
+                    if (changed && next.isNotEmpty()) {
+                        KeepAliveService.notifyNetworkChanged(appCtx)
+                    }
                 }
             }
 
@@ -129,6 +203,33 @@ internal object DefaultNetworkMonitor {
         } catch (_: Exception) {
             null
         }
+
+    private fun readLinkProperties(
+        cm: ConnectivityManager,
+        network: Network,
+    ): LinkProperties? =
+        try {
+            cm.getLinkProperties(network)
+        } catch (_: Exception) {
+            null
+        }
+
+    private fun linkFingerprint(props: LinkProperties): String {
+        val iface = props.interfaceName.orEmpty()
+        val addrs = props.linkAddresses
+            .mapNotNull { it.address }
+            .filter { !it.isLinkLocalAddress && !it.isLoopbackAddress }
+            .mapNotNull { it.hostAddress }
+            .sorted()
+            .joinToString(",")
+        val gateways = props.routes
+            .mapNotNull { it.gateway }
+            .filter { !it.isAnyLocalAddress }
+            .mapNotNull { it.hostAddress }
+            .sorted()
+            .joinToString(",")
+        return "$iface|$addrs|$gateways"
+    }
 
     private fun transportMask(caps: NetworkCapabilities): Int {
         var mask = 0

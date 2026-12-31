@@ -142,6 +142,7 @@ export function buildConnectedStatePatch(
     next: Extract<HubConnectionState, { state: "connected" }>;
     nextGrace: ReconnectGrace | null;
     enteredConnected: boolean;
+    connGenChanged?: boolean;
     clearIdentity: boolean;
     resetLastSeq?: boolean;
   },
@@ -156,19 +157,36 @@ export function buildConnectedStatePatch(
     patch.links = [];
     patch.externalMcps = [];
   }
-  if (opts.enteredConnected) {
+  const nextLanUrls = opts.next.lanUrls;
+  const shouldRefresh = opts.enteredConnected || Boolean(opts.connGenChanged);
+  if (shouldRefresh) {
     if (!opts.resetLastSeq) Object.assign(patch, clearInFlightLoadingPatch(s));
     patch.sessionLoadErrors = {};
     patch.sessionLoadGen = s.sessionLoadGen + 1;
     patch.currentLink = opts.next.link ?? null;
-    const cleanName = opts.next.server.name.trim();
-    if (cleanName) {
-      if (s.hubName !== cleanName) patch.hubName = cleanName;
-      if (s.hubId && s.hubs.some((item) => item.hubId === s.hubId && item.name !== cleanName)) {
-        patch.hubs = s.hubs.map((item) =>
-          item.hubId === s.hubId ? { ...item, name: cleanName } : item,
-        );
-      }
+  }
+  const cleanName = shouldRefresh ? opts.next.server.name.trim() : "";
+  if (cleanName && s.hubName !== cleanName) patch.hubName = cleanName;
+  if (s.hubId) {
+    const curHub = s.hubs.find((item) => item.hubId === s.hubId);
+    const nameDiff = Boolean(cleanName && curHub && curHub.name !== cleanName);
+    const lanDiff = Boolean(
+      nextLanUrls &&
+      nextLanUrls.length > 0 &&
+      curHub &&
+      (curHub.lanUrls.length !== nextLanUrls.length ||
+        curHub.lanUrls.some((u, idx) => u !== nextLanUrls[idx])),
+    );
+    if (nameDiff || lanDiff) {
+      patch.hubs = s.hubs.map((item) =>
+        item.hubId === s.hubId
+          ? {
+              ...item,
+              ...(nameDiff ? { name: cleanName } : {}),
+              ...(lanDiff && nextLanUrls ? { lanUrls: nextLanUrls } : {}),
+            }
+          : item,
+      );
     }
   }
   return patch;

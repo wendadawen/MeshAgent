@@ -2,9 +2,17 @@
 // meshagent:// 与 meshpreview:// 自定义安全协议，核心业务全部委托给纯 Rust mesh-desktop-core。
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, dialog, Notification, protocol } from "electron";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  Notification,
+  powerMonitor,
+  protocol,
+} from "electron";
 import {
   BrowserTabManager,
   resolveTargetInfoForWebContents,
@@ -115,7 +123,53 @@ let crashTimestamps: number[] = [];
 let coreRestartCount = 0;
 let coreRestartTimer: NodeJS.Timeout | null = null;
 let coreStableTimer: NodeJS.Timeout | null = null;
+let netWatchTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, ActiveNotification>();
+
+function networkFingerprint(): string {
+  const ifaces = os.networkInterfaces();
+  const addrs: string[] = [];
+  for (const [name, list] of Object.entries(ifaces)) {
+    if (!list) continue;
+    for (const info of list) {
+      if (info.internal) continue;
+      if (info.family === "IPv4" || (info.family === "IPv6" && !info.address.startsWith("fe80:"))) {
+        addrs.push(`${name}:${info.address}`);
+      }
+    }
+  }
+  addrs.sort();
+  return addrs.join(",");
+}
+
+function wakeActiveConnections(): void {
+  if (isQuitting) return;
+  void coreClient?.invoke("mesh_wake_active").catch(() => undefined);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("mesh:host-resume", { nativeWoke: true });
+  }
+}
+
+function startDesktopNetworkWatcher(): void {
+  if (netWatchTimer !== null) return;
+  let prev = networkFingerprint();
+  let emptyTicks = 0;
+  netWatchTimer = setInterval(() => {
+    if (isQuitting) return;
+    const next = networkFingerprint();
+    if (!next) {
+      emptyTicks += 1;
+      return;
+    }
+    const recovered = emptyTicks >= 2;
+    emptyTicks = 0;
+    if (next !== prev || recovered) {
+      prev = next;
+      wakeActiveConnections();
+    }
+  }, 5000);
+  netWatchTimer.unref();
+}
 
 function clearCoreTimers(): void {
   if (coreRestartTimer !== null) {
@@ -164,6 +218,10 @@ app.on("before-quit", (event) => {
   isQuitting = true;
   event.preventDefault();
   clearCoreTimers();
+  if (netWatchTimer !== null) {
+    clearInterval(netWatchTimer);
+    netWatchTimer = null;
+  }
   windowStore?.flushNow();
   removeDevToolsPortFile();
   clearAllActiveNotifications();
@@ -471,6 +529,9 @@ app
       });
     };
     bindCoreInstance(coreClient);
+    powerMonitor.on("resume", wakeActiveConnections);
+    powerMonitor.on("unlock-screen", wakeActiveConnections);
+    startDesktopNetworkWatcher();
 
     // 独立拉黑调试端口并删除端口文件，绝不因窗口 target 解析失败或超时而跳过。
     let upstreamPort: number | null = null;

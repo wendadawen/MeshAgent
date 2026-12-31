@@ -13,6 +13,7 @@ interface HubEntryLike {
 
 interface HubStateLike {
   state?: string;
+  connGen?: number;
 }
 
 export class HubBrowserSync {
@@ -21,6 +22,7 @@ export class HubBrowserSync {
   private readonly token: string;
   private readonly blockedPorts?: BlockedPortRegistry;
   private registeredHubId: string | null = null;
+  private registeredConnKey: string | null = null;
   private syncing = false;
   private rerun = false;
 
@@ -44,9 +46,16 @@ export class HubBrowserSync {
     const conn = payload.connection as HubStateLike | undefined;
     if (!hubId) return;
     if (conn?.state === "connected") {
+      if (
+        typeof conn.connGen === "number" &&
+        this.registeredConnKey === `${hubId}:${conn.connGen}`
+      ) {
+        return;
+      }
       this.scheduleSync();
     } else if (hubId === this.registeredHubId) {
       this.registeredHubId = null;
+      this.registeredConnKey = null;
     }
   }
 
@@ -87,6 +96,9 @@ export class HubBrowserSync {
       .invoke<HubStateLike>("mesh_hub_state", { hubId: localNodeId })
       .catch(() => null);
     if (state?.state !== "connected") return;
+    const connKey =
+      typeof state.connGen === "number" ? `${localNodeId}:${state.connGen}` : null;
+    if (connKey !== null && this.registeredConnKey === connKey) return;
 
     await this.core
       .invoke("mesh_send_command", {
@@ -99,6 +111,7 @@ export class HubBrowserSync {
       })
       .then(() => {
         this.registeredHubId = localNodeId;
+        this.registeredConnKey = connKey;
       })
       .catch(() => undefined);
   }
@@ -106,6 +119,7 @@ export class HubBrowserSync {
   async unregister(): Promise<void> {
     const hubId = this.registeredHubId;
     this.registeredHubId = null;
+    this.registeredConnKey = null;
     if (!hubId) return;
     let timer: NodeJS.Timeout | null = null;
     try {

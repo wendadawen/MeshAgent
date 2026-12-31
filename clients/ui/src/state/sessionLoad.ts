@@ -6,7 +6,7 @@ import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
-import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
+import { currentHubEpoch, expectReply, invoke, invokeWithQuietWait, isHubEpoch } from "./rpc";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
 import { isSessionStreamWatched, pendingStreamWatchPromise } from "./streamWatch";
 import {
@@ -115,11 +115,15 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   if (s0.sessionLoadErrors[sessionId]) clearSessionLoadError(sessionId);
   let shouldRetryStale = false;
   try {
-    const reply = await invoke({
-      type: "get_session",
-      session_id: sessionId,
-      limit: null,
-    });
+    const reply = await invokeWithQuietWait(
+      {
+        type: "get_session",
+        session_id: sessionId,
+        limit: null,
+      },
+      true,
+      invoke,
+    );
     if (!isHubEpoch(epoch) || loadingBuffers.get(sessionId) !== buffer) return;
     if (buffer.stale) {
       if (staleAttempt < MAX_STALE_RETRIES) {

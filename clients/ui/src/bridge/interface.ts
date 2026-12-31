@@ -71,6 +71,8 @@ export type HubConnectionState =
       via: ConnectionVia;
       /** 当前底层传输连接代际号：无感切链/替换建连后递增，驱动客户端重报聚焦与重附网页推流。 */
       connGen?: number;
+      /** 当前会话最新已知的局域网直连地址列表（随握手与心跳实时同步）。 */
+      lanUrls?: string[];
     }
   | { state: "reconnecting"; attempt: number };
 
@@ -368,14 +370,15 @@ export interface HostResumeInfo {
   nativeWoke?: boolean;
 }
 
-/** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效），前缘立发+300ms 尾缘补调避免吞掉紧随其后的真实切网。 */
+/** 统一监听前台恢复与原生切网唤醒（visibilitychange 仅前台触发，mesh-host-resume 前后台均生效）：前缘立发，窗口内若已发完整唤醒则去重，仅当窗口内从 nativeWoke 升级为前台恢复时尾缘补调。 */
 export function registerHostResume(handler: (info?: HostResumeInfo) => void): () => void {
   const THROTTLE_MS = 300;
   let lastFired = 0;
+  let lastFiredNativeWoke = false;
   let trailingTimer = 0;
-  let pendingNativeWoke = true;
   const invoke = (nativeWoke: boolean) => {
     lastFired = Date.now();
+    lastFiredNativeWoke = nativeWoke;
     handler(nativeWoke ? { nativeWoke: true } : undefined);
   };
   const fire = (nativeWoke: boolean) => {
@@ -385,18 +388,15 @@ export function registerHostResume(handler: (info?: HostResumeInfo) => void): ()
         window.clearTimeout(trailingTimer);
         trailingTimer = 0;
       }
-      pendingNativeWoke = true;
       invoke(nativeWoke);
       return;
     }
-    // 节流窗口内若混入非原生唤醒（如前台切回），尾缘补调必须保留显式唤醒语义。
-    pendingNativeWoke = pendingNativeWoke && nativeWoke;
+    // 窗口内仅当上次是 nativeWoke:true 且随后混入非原生前台恢复时才需要尾缘补调；若已触发完整恢复则直接去重。
+    if (!lastFiredNativeWoke || nativeWoke) return;
     if (!trailingTimer) {
       trailingTimer = window.setTimeout(() => {
         trailingTimer = 0;
-        const woke = pendingNativeWoke;
-        pendingNativeWoke = true;
-        invoke(woke);
+        invoke(false);
       }, THROTTLE_MS - elapsed);
     }
   };

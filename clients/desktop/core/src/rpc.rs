@@ -486,6 +486,10 @@ async fn dispatch_inner(
             state.notifier.dismiss_informational();
             Ok(Value::Null)
         }
+        "mesh_wake_active" => {
+            state.client.pool.wake_active();
+            Ok(Value::Null)
+        }
         "mesh_window_reset" => {
             reset_window_state(state).await;
             Ok(Value::Null)

@@ -27,7 +27,7 @@ interface ElectronHostApi {
   readonly platform: "macos" | "windows" | "linux";
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>;
   onBridgeEvent(listener: (event: unknown) => void): () => void;
-  onHostResume(listener: () => void): () => void;
+  onHostResume(listener: (info?: HostResumeInfo) => void): () => void;
   window: {
     isFullScreen(): Promise<boolean>;
     onFullScreenChange(listener: (fullscreen: boolean) => void): () => void;
@@ -86,8 +86,12 @@ function isBridgeEvent(value: unknown): value is BridgeEvent {
 
 let hostResumeRefs = 0;
 let offHostResumeIpc: (() => void) | null = null;
-const dispatchHostResume = () => {
-  window.dispatchEvent(new Event("mesh-host-resume"));
+const dispatchHostResume = (info?: HostResumeInfo) => {
+  window.dispatchEvent(
+    info?.nativeWoke
+      ? new CustomEvent("mesh-host-resume", { detail: { nativeWoke: true } })
+      : new Event("mesh-host-resume"),
+  );
 };
 
 export function createElectronBridge(): ClientBridge {

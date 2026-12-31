@@ -94,7 +94,7 @@ export async function switchHub(hubId: string) {
   }
 }
 
-/** 更新当前 Hub 在本 Link 保存的网络偏好（底层已触发热重连，不再冗余重拨 connectHub）。 */
+/** 更新当前 Hub 在本 Link 保存的网络偏好（在线态由底层热重连；若处于普通离线态则顺带拉起连接）。 */
 export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
   const hubId = useMesh.getState().hubId;
   if (!hubId) {
@@ -105,7 +105,16 @@ export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
   bumpHubNetworkSeq();
   try {
     await updateHubNetwork(hubId, patch);
-    return isHubEpoch(epoch) && useMesh.getState().hubId === hubId;
+    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
+    const cur = useMesh.getState().connection;
+    if (
+      cur.state === "disconnected" &&
+      (cur.reason === null ||
+        (cur.reason.code !== "unauthorized" && cur.reason.code !== "protocol_mismatch"))
+    ) {
+      void connectHub(hubId).catch(() => undefined);
+    }
+    return true;
   } catch (err) {
     if (isHubEpoch(epoch) && useMesh.getState().hubId === hubId) alertError(err);
     return false;

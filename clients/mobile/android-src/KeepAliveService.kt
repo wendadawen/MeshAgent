@@ -56,9 +56,14 @@ class KeepAliveService : Service() {
         @Volatile private var appContext: Context? = null
         @Volatile private var latestTitle = DEFAULT_TITLE
         @Volatile private var latestText = DEFAULT_TEXT
+        @Volatile private var foreground = false
         @Volatile private var attachedWebView: WeakReference<WebView>? = null
         private val pendingNetworkResume = Runnable {
             signalNativeNetworkWake()
+        }
+
+        fun setForeground(active: Boolean) {
+            foreground = active
         }
 
         fun rememberAppContext(context: Context) {
@@ -119,6 +124,8 @@ class KeepAliveService : Service() {
         }
 
         private fun dispatchHostResumeOnMain(nativeWoke: Boolean) {
+            // 后台切网已由原生套接字直达 Rust 唤醒连接池时，不向冻结 WebView 积压 JS 回调；回到前台由 onResume 同步。
+            if (nativeWoke && !foreground) return
             val webView = attachedWebView?.get() ?: return
             val detail = if (nativeWoke) "{detail:{nativeWoke:true}}" else "{detail:{nativeWoke:false}}"
             try {

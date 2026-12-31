@@ -191,7 +191,19 @@ export function startConnection(b: ClientBridge): () => void {
     const wake = info?.nativeWoke
       ? connection.state === "disconnected" && connection.reason === null
       : connection.state !== "disconnected" || connection.reason === null;
-    if (wake) void b.connect(hubId).catch(() => undefined);
+    if (wake) {
+      const resumeEpoch = rpc.currentHubEpoch();
+      void awaitHubDisconnectBeforeConnect(hubId, () => {
+        if (
+          !rpc.isGeneration(gen) ||
+          !rpc.isHubEpoch(resumeEpoch) ||
+          useMesh.getState().hubId !== hubId
+        ) {
+          return Promise.resolve();
+        }
+        return b.connect(hubId);
+      }).catch(() => undefined);
+    }
   });
   useMesh.setState({
     sessions: [],
@@ -450,6 +462,11 @@ function onConnection(next: HubConnectionState) {
   }
   const lastSeq = prevState.lastSeq;
   const activeHubId = prevState.hubId;
+  // 无感热切链（如中继→局域网回切或唤醒替换）不经过 reconnecting 但 connGen 递增，同样需要清理在途加载报错并同步最新 lanUrls。
+  const connGenChanged =
+    prevConn.state === "connected" &&
+    next.connGen !== undefined &&
+    next.connGen !== prevConn.connGen;
   // Hub 重建库导致服务端序号倒退时，递增代际并清空旧时间线、会话缓存与瞬态，防止旧库在途 RPC 复活已删会话。
   const seqRolledBack = lastSeq > 0 && next.latestSeq < lastSeq;
   let activeEpoch = epoch;
@@ -458,6 +475,7 @@ function onConnection(next: HubConnectionState) {
       next,
       nextGrace,
       enteredConnected: prev !== "connected",
+      connGenChanged,
       clearIdentity,
       resetLastSeq: seqRolledBack,
     });

@@ -308,7 +308,7 @@ test("ipcPolicy: ALLOWED_CORE_RPC_METHODS 严格双向对齐 electron.ts 且排�
     [...ALLOWED_CORE_RPC_METHODS].filter((m) => !uiMethods.has(m)),
     [],
   );
-  assert.equal(ALLOWED_CORE_RPC_METHODS.size + 6, rpcAll.size);
+  assert.equal(ALLOWED_CORE_RPC_METHODS.size + 7, rpcAll.size);
 });
 
 test("browserSecurity: 云元数据、IPv4 0/8、IPv6 loopback/ULA/site-local/mapped、通配 DNS 与动态端口防线", () => {

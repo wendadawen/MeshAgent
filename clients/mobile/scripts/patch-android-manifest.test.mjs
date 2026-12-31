@@ -447,15 +447,17 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
     netMonitor,
     /val active = cm\.activeNetwork[\s\S]+lastNetworkHandle = active\?\.networkHandle[\s\S]+lastValidated =[\s\S]+NET_CAPABILITY_VALIDATED[\s\S]+registerDefaultNetworkCallback/,
   );
-  assert.equal(netMonitor.match(/callback !== this/g)?.length, 3);
+  assert.equal(netMonitor.match(/callback !== this/g)?.length, 4);
   assert.match(netMonitor, /override fun onAvailable\(/);
   assert.match(netMonitor, /override fun onLost\(/);
+  assert.match(netMonitor, /override fun onLinkPropertiesChanged\(/);
   assert.match(netMonitor, /override fun onCapabilitiesChanged\(/);
+  assert.match(netMonitor, /ACTION_WIFI_AP_STATE_CHANGED/);
   assert.match(netMonitor, /TRANSPORT_WIFI/);
   assert.match(netMonitor, /TRANSPORT_CELLULAR/);
   assert.match(
     netMonitor,
-    /catch \(_: Exception\) \{\s*callback = null\s*lastNetworkHandle = null\s*lastTransportMask = 0\s*lastValidated = false\s*false\s*\}/,
+    /catch \(_: Exception\) \{\s*callback = null\s*lastNetworkHandle = null\s*lastTransportMask = 0\s*lastValidated = false\s*lastLinkFingerprint = null\s*false\s*\}/,
   );
 
   const hostBridge = readAndroidKotlinCode("AndroidHostBridge.kt");

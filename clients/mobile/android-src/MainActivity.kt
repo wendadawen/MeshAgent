@@ -419,12 +419,14 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onPause() {
+        KeepAliveService.setForeground(false)
         applyRendererPriority(meshWebView, WebView.RENDERER_PRIORITY_BOUND)
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        KeepAliveService.setForeground(true)
         applyRendererPriority(meshWebView, WebView.RENDERER_PRIORITY_IMPORTANT)
         val webView = meshWebView
         webView?.post {
@@ -451,6 +453,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        KeepAliveService.setForeground(false)
         cancelPendingBackTimeout()
         meshWebChromeClient?.cancelPending()
         meshWebChromeClient = null
