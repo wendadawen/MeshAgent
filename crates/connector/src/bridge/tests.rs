@@ -399,6 +399,7 @@ async fn send_command_rename_is_not_overwritten_by_stale_forwarder_event()
             },
             latest_seq: 1,
             link: None,
+            lan_addrs: Vec::new(),
         };
         let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
         while let Ok(Some(bytes)) = ch.recv().await {
@@ -517,6 +518,7 @@ async fn pair_hub_stops_stale_non_connected_slot_before_saving()
             },
             latest_seq: 0,
             link: None,
+            lan_addrs: Vec::new(),
         };
         let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
         if let Ok(Some(bytes)) = ch.recv().await

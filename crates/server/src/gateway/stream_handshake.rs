@@ -247,6 +247,11 @@ async fn handshake_inner(
         )
     };
     let (welcome_seq, sync) = build_sync_cursor(principal.is_some(), since_seq, raw_seq, visible);
+    let lan_addrs = if principal.is_some() {
+        state.remote_lan_addrs()
+    } else {
+        Vec::new()
+    };
     Ok(Handshake {
         principal,
         unauth_permit,
@@ -258,6 +263,7 @@ async fn handshake_inner(
             server,
             latest_seq: welcome_seq,
             link,
+            lan_addrs,
         },
         sync,
         child_cache,

@@ -17,6 +17,38 @@ use crate::store_fs::{
 use crate::traits::{ConnectorError, HubConfig, HubEntry, HubNetworkPatch};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 
+/// 动态同步保存的局域网历史地址数量上限（优先保留最新探测到的地址）。
+pub(crate) const MAX_SYNCED_LAN_URLS: usize = 8;
+
+/// 将 Hub 实时上报或局域网发现的新非回环地址合并到既有 `lan_urls`（有变化时返回 `Some(merged)`）。
+/// 本机回环专用桌面端 Hub（所有地址均为回环）跳过改写，避免破坏本机直连配置。
+pub(crate) fn merge_synced_lan_urls(
+    current: &[String],
+    fresh_remote: &[String],
+) -> Option<Vec<String>> {
+    if !current.is_empty()
+        && current
+            .iter()
+            .all(|u| mesh_transport::is_loopback_lan_url(u))
+    {
+        return None;
+    }
+    let mut normalized = Vec::with_capacity(fresh_remote.len());
+    for raw in fresh_remote {
+        if let Some(url) = mesh_transport::normalize_remote_lan_ws_url(raw)
+            && !normalized.contains(&url)
+        {
+            normalized.push(url);
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut merged = merge_lan_urls(normalized, current);
+    merged.truncate(MAX_SYNCED_LAN_URLS);
+    (merged != current).then_some(merged)
+}
+
 /// 进程内全局单调递增的 Hub 名称同步修订号，用于串行裁决 `run_event_forwarder` 与 `send_command` 的并发改名。
 pub(crate) fn next_name_rev() -> u64 {
     static NAME_REV: AtomicU64 = AtomicU64::new(1);
@@ -244,6 +276,25 @@ impl FileHubStore {
         self.commit_locked(&mut state.cache, hubs)?;
         state.name_revs.insert(hub_id.to_owned(), rev);
         Ok(true)
+    }
+
+    /// 将 Hub 实时上报或局域网发现的非回环局域网地址原子合并落盘（无变化时不写盘）。
+    pub(crate) fn sync_hub_lan_urls(
+        &self,
+        hub_id: &str,
+        fresh_remote: &[String],
+    ) -> Result<bool, ConnectorError> {
+        let mut changed = false;
+        let _ = self.mutate_hub(hub_id, |hub| {
+            if let Some(merged) = merge_synced_lan_urls(&hub.lan_urls, fresh_remote) {
+                hub.lan_urls = merged;
+                changed = true;
+                true
+            } else {
+                false
+            }
+        })?;
+        Ok(changed)
     }
 
     /// 跨实例锁内原子更新单个已保存 Hub 的局部字段（闭包返回 `true` 才写盘），杜绝丢失更新。

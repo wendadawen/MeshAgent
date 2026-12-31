@@ -297,6 +297,7 @@ async fn switchback_stale_welcome_keeps_concurrent_rename_and_cancel_joins_drain
         },
         latest_seq: 2,
         link: None,
+        lan_addrs: Vec::new(),
     });
     wait_state(&mut events, |s| {
         matches!(

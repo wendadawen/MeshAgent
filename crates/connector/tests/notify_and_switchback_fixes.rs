@@ -88,6 +88,7 @@ impl MockPeer {
             server,
             latest_seq,
             link: None,
+            lan_addrs: Vec::new(),
         })?;
         Ok(since_seq)
     }

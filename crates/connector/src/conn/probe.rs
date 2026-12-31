@@ -103,6 +103,9 @@ async fn dial_and_handshake(
         DialError::NoEndpoints => ReplacementErr::Transient("无可用候选地址".into()),
     })?;
 
+    let peer_lan_url = (via == crate::traits::ConnectionVia::Lan)
+        .then(|| mesh_transport::normalize_remote_lan_ws_url(&channel.peer_label()))
+        .flatten();
     let mut io = ConnIo::start(channel);
     match handshake_conn_io(
         &mut io,
@@ -116,6 +119,11 @@ async fn dial_and_handshake(
     {
         Ok((mut view, aligned_last_seq, rtt_ms)) => {
             view.latency_ms = Some(rtt_ms);
+            if let Some(url) = peer_lan_url
+                && !view.lan_urls.contains(&url)
+            {
+                view.lan_urls.insert(0, url);
+            }
             Ok(ReadyConn {
                 io,
                 view,
@@ -341,6 +349,7 @@ mod cutover_tests {
             },
             latest_seq: 2,
             link: None,
+            lan_addrs: Vec::new(),
         });
         wait_state(&mut events, |s| {
             matches!(
@@ -442,6 +451,7 @@ mod cutover_tests {
             },
             latest_seq: 2,
             link: None,
+            lan_addrs: Vec::new(),
         });
         wait_state(&mut events, |s| {
             matches!(s, ConnectionState::Connected { latest_seq: 2, .. })

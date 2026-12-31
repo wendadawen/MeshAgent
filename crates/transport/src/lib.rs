@@ -26,7 +26,11 @@ mod wss;
 #[cfg(feature = "full")]
 pub use crypto::{NoiseKeypair, decode_public_key};
 #[cfg(feature = "full")]
-pub use lan::{LanListener, detect_lan_addrs, lan_url};
+pub use lan::{
+    LAN_DISCOVERY_PORT, LanDiscoveryResponder, LanListener, detect_lan_addrs,
+    discover_hub_lan_urls, filter_remote_lan_addrs, is_loopback_lan_url, lan_url,
+    normalize_remote_lan_ws_url,
+};
 #[cfg(feature = "full")]
 pub use pairing::{PAIRING_PREFIX, PairingPayload};
 #[cfg(feature = "full")]
@@ -54,5 +58,9 @@ impl Dialer for MeshDialer {
                 expected_pub_key,
             } => wss::connect_wss(relay_url, node_id, expected_pub_key.as_deref(), None).await,
         }
+    }
+
+    async fn discover_lan_urls(&self, node_id: &str, timeout: std::time::Duration) -> Vec<String> {
+        lan::discover_hub_lan_urls(node_id, timeout).await
     }
 }

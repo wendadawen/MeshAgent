@@ -20,7 +20,7 @@ use super::probe::{
     DrainContext, ReadyConn, ReplacementArgs, ReplacementErr, retire_dead_conn,
     spawn_drain_healthy_conn, spawn_replacement, wait_replacement,
 };
-use super::routes::build_lan_endpoints;
+use super::routes::{allows_lan_discovery, build_lan_endpoints};
 use super::session::{InboundEffect, LiveView};
 use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled, wait_wake};
 
@@ -50,10 +50,13 @@ impl ConnMachine {
         if view.via == ConnectionVia::Relay {
             self.switchback
                 .on_entered_relay(connected_at, &self.args.timing);
+            if std::mem::take(&mut self.lan_urls_updated) {
+                self.switchback.on_lan_urls_updated(connected_at);
+            }
         } else {
+            self.lan_urls_updated = false;
             self.switchback.on_entered_lan();
         }
-        let has_lan = !build_lan_endpoints(&self.args.config).is_empty();
         let mut next_id = 1u64;
         let mut last_inbound_at = connected_at;
         let mut last_inflight_probe_at: Option<Instant> = None;
@@ -78,6 +81,8 @@ impl ConnMachine {
                 last_inflight_probe_at,
                 &self.args.timing,
             );
+            let has_lan = !build_lan_endpoints(&self.args.config).is_empty()
+                || allows_lan_discovery(&self.args.config);
             let can_switchback = view.via == ConnectionVia::Relay
                 && self.args.config.network_mode == NetworkMode::Auto
                 && has_lan
@@ -439,12 +444,17 @@ impl ConnMachine {
         if switchback {
             self.lan_degraded_until = None;
             self.lan_degrade_failures = 0;
+            self.lan_urls_updated = false;
             self.switchback
                 .on_switched_to_lan(swapped_at, &self.args.timing);
         } else if target.view.via == ConnectionVia::Relay {
             self.switchback
                 .on_entered_relay(swapped_at, &self.args.timing);
+            if std::mem::take(&mut self.lan_urls_updated) {
+                self.switchback.on_lan_urls_updated(swapped_at);
+            }
         } else {
+            self.lan_urls_updated = false;
             self.switchback.on_entered_lan();
         }
         self.bump_live_conn_gen();

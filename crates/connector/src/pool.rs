@@ -48,6 +48,8 @@ pub struct HubPool {
     active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     /// 各 Hub 在底层连接上观测到的最新名称与单调修订号，统一裁决事件转发与 RPC 改名顺序。
     hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
+    /// 各 Hub 动态同步或发现得到的最新局域网地址列表，供桥接层异步落盘与 `connect_locked` 对齐。
+    hub_lan_urls: Arc<StdMutex<HashMap<String, Vec<String>>>>,
     next_gen: AtomicU64,
     /// 跨 `network_mode` 热切换保持严格单调递增的底层连接代际计数器。
     next_live_conn_gen: Arc<AtomicU64>,
@@ -77,6 +79,7 @@ impl HubPool {
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::new())),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
+            hub_lan_urls: Arc::new(StdMutex::new(HashMap::new())),
             next_gen: AtomicU64::new(1),
             next_live_conn_gen: Arc::new(AtomicU64::new(1)),
             slot_locks: StdMutex::new(HashMap::new()),
@@ -113,16 +116,14 @@ impl HubPool {
         }
         let pub_key = payload.hub_pub_key.trim().to_owned();
         let sanitized_relay = match payload.relay_url.as_deref() {
-            Some(raw) => {
-                if raw.trim().is_empty() {
-                    return Err(ConnectorError::InvalidPairingCode(
-                        "配对码中的中继地址不能为空".into(),
-                    ));
-                }
-                normalize_relay_url(raw).map_err(|err| {
-                    ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
-                })?
+            Some(raw) if raw.trim().is_empty() => {
+                return Err(ConnectorError::InvalidPairingCode(
+                    "配对码中的中继地址不能为空".into(),
+                ));
             }
+            Some(raw) => normalize_relay_url(raw).map_err(|err| {
+                ConnectorError::InvalidPairingCode(format!("配对码中的中继地址无效: {err}"))
+            })?,
             None => None,
         };
         let mut hub = HubConfig {
@@ -218,15 +219,23 @@ impl HubPool {
 
     pub(crate) async fn connect_locked(&self, config: HubConfig) {
         let hub_id = config.hub_id.clone();
-        // 若同配置槽位已在运行（如移动端切回前台触发重连/探活），只发唤醒信号保留原 ConnMachine 与 last_seq，绝不销毁重建！
+        // 若同配置槽位已在运行（含仅同步了动态 lan_urls 的情形），只发唤醒保留原 ConnMachine 与 last_seq。
         {
+            let synced_lan = lock(&self.hub_lan_urls).get(&hub_id).cloned();
             let hubs = lock(&self.hubs);
             if let Some(existing) = hubs.get(&hub_id)
-                && existing.config.same_connection_target(&config)
                 && !matches!(
                     existing.state_rx.borrow().0,
                     ConnectionState::Disconnected { .. }
                 )
+                && (existing.config.same_connection_target(&config)
+                    || synced_lan.is_some_and(|lan| {
+                        HubConfig {
+                            lan_urls: lan,
+                            ..existing.config.clone()
+                        }
+                        .same_connection_target(&config)
+                    }))
             {
                 existing
                     .wake_tx
@@ -260,6 +269,7 @@ impl HubPool {
             cursors: Arc::clone(&self.cursors),
             active_gens: Arc::clone(&self.active_gens),
             hub_names: Arc::clone(&self.hub_names),
+            hub_lan_urls: Arc::clone(&self.hub_lan_urls),
             conn_gen,
             live_conn_gen: Arc::clone(&self.next_live_conn_gen),
             initial_seq,
@@ -293,8 +303,7 @@ impl HubPool {
 
     /// 唤醒所有运行中（非 `Disconnected`）的 Hub 槽位立即探活或跳过退避重连，供移动端原生切网监听直连调用。
     pub fn wake_active(&self) {
-        let hubs = lock(&self.hubs);
-        for slot in hubs.values() {
+        for slot in lock(&self.hubs).values() {
             if !matches!(
                 slot.state_rx.borrow().0,
                 ConnectionState::Disconnected { .. }
@@ -341,6 +350,11 @@ impl HubPool {
     /// 读取底层连接最近一次按线序观测到的 Hub 名称及其单调修订号。
     pub(crate) fn latest_hub_name(&self, hub_id: &str) -> Option<(u64, String)> {
         lock(&self.hub_names).get(hub_id).cloned()
+    }
+
+    /// 读取底层连接最近一次动态同步或局域网发现得到的非回环局域网地址列表。
+    pub(crate) fn latest_hub_lan_urls(&self, hub_id: &str) -> Option<Vec<String>> {
+        lock(&self.hub_lan_urls).get(hub_id).cloned()
     }
 
     /// 原子快照当前连接池中全部 Hub 的最新连接状态，供订阅端在广播 `Lagged` 后对账。
@@ -415,27 +429,23 @@ impl HubPool {
     }
 
     pub(crate) async fn stop_hub_locked(&self, hub_id: &str, clear_cursor: bool) -> bool {
-        let old_gen = if clear_cursor {
-            lock(&self.active_gens).remove(hub_id)
-        } else {
-            None
-        };
+        let old_gen = clear_cursor
+            .then(|| lock(&self.active_gens).remove(hub_id))
+            .flatten();
         // 热切换（clear_cursor=false）时保留 self.hubs 占位直至新槽位覆盖，避免期间并发 RPC 错报 HubNotFound。
-        let (slot_join, existed) = if clear_cursor {
-            let slot = lock(&self.hubs).remove(hub_id);
-            let existed = slot.is_some() || old_gen.is_some();
-            let join = slot.and_then(|mut s| {
-                let _ = s.cancel_tx.send(true);
-                s.join.take()
-            });
-            (join, existed)
-        } else {
+        let (slot_join, existed) = {
             let mut hubs = lock(&self.hubs);
-            let join = hubs.get_mut(hub_id).and_then(|s| {
+            let mut slot = if clear_cursor {
+                hubs.remove(hub_id)
+            } else {
+                None
+            };
+            let target = slot.as_mut().or_else(|| hubs.get_mut(hub_id));
+            let existed = target.is_some() || old_gen.is_some();
+            let join = target.and_then(|s| {
                 let _ = s.cancel_tx.send(true);
                 s.join.take()
             });
-            let existed = hubs.contains_key(hub_id) || old_gen.is_some();
             (join, existed)
         };
         let mut guard = StopSlotGuard {
@@ -460,6 +470,16 @@ impl HubPool {
         guard.finish();
         existed
     }
+}
+
+fn emit_disconnected(bus: &EventBus, conn_gen: u64, hub_id: &str) {
+    bus.send(
+        conn_gen,
+        HubEvent::StateChanged {
+            hub_id: hub_id.to_owned(),
+            state: ConnectionState::Disconnected { reason: None },
+        },
+    );
 }
 
 /// 保证 `connect_locked` 在等待旧槽位退出期间被取消时，不会遗留僵尸 `active_gens` 或令 UI 卡死 `Connected`。
@@ -487,13 +507,7 @@ impl Drop for ConnectGuard<'_> {
         }
         drop(hubs);
         if self.had_existing {
-            self.pool.events_tx.send(
-                self.conn_gen,
-                HubEvent::StateChanged {
-                    hub_id: self.hub_id.to_owned(),
-                    state: ConnectionState::Disconnected { reason: None },
-                },
-            );
+            emit_disconnected(&self.pool.events_tx, self.conn_gen, self.hub_id);
         }
     }
 }
@@ -521,14 +535,9 @@ impl StopSlotGuard<'_> {
         if self.clear_cursor {
             lock(&self.pool.cursors).remove(self.hub_id);
             lock(&self.pool.hub_names).remove(self.hub_id);
+            lock(&self.pool.hub_lan_urls).remove(self.hub_id);
             if self.existed {
-                self.pool.events_tx.send(
-                    self.old_gen,
-                    HubEvent::StateChanged {
-                        hub_id: self.hub_id.to_owned(),
-                        state: ConnectionState::Disconnected { reason: None },
-                    },
-                );
+                emit_disconnected(&self.pool.events_tx, self.old_gen, self.hub_id);
             }
         }
     }
@@ -554,10 +563,9 @@ async fn wait_epoch_ended(state_rx: &mut watch::Receiver<(ConnectionState, u64)>
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// 仅初次连接可以等待。状态与连接编号来自同一次快照，断线后不得换用新连接发送。

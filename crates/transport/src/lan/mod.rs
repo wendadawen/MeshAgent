@@ -1,6 +1,7 @@
 //! 本机与同局域网 WebSocket 直连传输（强制 Noise XX 端到端加密与局域网 IP 探测）。
 
 mod addrs;
+mod discover;
 mod listener;
 
 use std::net::{IpAddr, SocketAddr};
@@ -12,11 +13,46 @@ use crate::traits::{Channel, TransportError};
 use crate::ws::connect_encrypted_ws;
 
 pub use addrs::detect_lan_addrs;
+pub use discover::{LAN_DISCOVERY_PORT, LanDiscoveryResponder, discover_hub_lan_urls};
 pub use listener::LanListener;
 
 /// 监听地址（`host:port`）对应的直连 WebSocket 地址。
 pub fn lan_url(addr: &str) -> String {
     format!("ws://{addr}/ws")
+}
+
+/// 过滤出合法的非回环局域网 `host:port` 地址（去重并保持优先级顺序，供远端 Link 同步与 UDP 发现共用）。
+pub fn filter_remote_lan_addrs(addrs: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(addrs.len());
+    for raw in addrs {
+        let Ok(sock) = raw.trim().parse::<SocketAddr>() else {
+            continue;
+        };
+        if !is_allowed_lan_addr(sock) || unmap_ipv4(sock.ip()).is_loopback() {
+            continue;
+        }
+        let canonical = sock.to_string();
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
+}
+
+/// 判断给定局域网 WebSocket 地址是否为本机回环地址。
+pub fn is_loopback_lan_url(raw: &str) -> bool {
+    parse_lan_ws_socket(raw)
+        .map(|sock| unmap_ipv4(sock.ip()).is_loopback())
+        .unwrap_or(false)
+}
+
+/// 校验并归一化非回环局域网直连 WebSocket 地址为 `ws://<ip>:<port>/ws`。
+pub fn normalize_remote_lan_ws_url(raw: &str) -> Option<String> {
+    let sock = parse_lan_ws_socket(raw).ok()?;
+    if unmap_ipv4(sock.ip()).is_loopback() {
+        return None;
+    }
+    Some(lan_url(&sock.to_string()))
 }
 
 /// 判断 IP 是否属于合法局域网/回环/私网地址（拦截公网、未指定地址、组播与 `169.254.0.0/16` 云元数据段）。
@@ -48,8 +84,8 @@ pub(crate) fn is_allowed_lan_addr(addr: SocketAddr) -> bool {
         && is_allowed_lan_ip(addr.ip())
 }
 
-/// 校验局域网直连 WebSocket 地址：仅允许 `ws://<lan_ip>:<port>` 或 `/ws`，杜绝 SSRF、路径注入与凭据注入。
-fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
+/// 校验并解析局域网直连 WebSocket 地址中的合法 `SocketAddr`。
+fn parse_lan_ws_socket(raw: &str) -> Result<SocketAddr, TransportError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('#') || trimmed.contains('?') {
         return Err(TransportError::Connect("局域网连接地址包含非法参数".into()));
@@ -88,6 +124,17 @@ fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
             "局域网连接地址路径仅允许 /ws".into(),
         ));
     }
+    Ok(sock)
+}
+
+/// 校验局域网直连 WebSocket 地址：仅允许 `ws://<lan_ip>:<port>` 或 `/ws`，杜绝 SSRF、路径注入与凭据注入。
+fn validate_lan_ws_url(raw: &str) -> Result<String, TransportError> {
+    let sock = parse_lan_ws_socket(raw)?;
+    let path = raw
+        .trim()
+        .parse::<Uri>()
+        .map(|u| u.path().to_owned())
+        .unwrap_or_default();
     Ok(format!("ws://{sock}{path}"))
 }
 

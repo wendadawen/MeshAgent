@@ -309,6 +309,7 @@ async fn update_hub_network_recovers_disconnected_invalid_input_slot() -> TestRe
         server: sample_server("h-rec", "R"),
         latest_seq: 1,
         link: None,
+        lan_addrs: Vec::new(),
     })
     .await?;
     wait_connected(&pool, "h-rec").await?;
@@ -406,6 +407,7 @@ async fn cancelled_connect_and_disconnect_stay_consistent_and_send_command_fails
         server: sample_server("h-cancel", "C"),
         latest_seq: 9,
         link: None,
+        lan_addrs: Vec::new(),
     })?;
     let cfg = sample_cfg("h-cancel", "lan_only")?;
 
@@ -548,6 +550,7 @@ async fn stream_lagged_dto_preserves_latest_seq_and_update_network_survives_canc
         server: sample_server("h-upd", "U"),
         latest_seq: 10,
         link: None,
+        lan_addrs: Vec::new(),
     })
     .await?;
     timeout(Duration::from_secs(2), async {

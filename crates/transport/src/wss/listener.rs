@@ -100,7 +100,17 @@ impl WssListener {
         node_id: String,
         keypair: Arc<NoiseKeypair>,
     ) -> Result<Self, TransportError> {
-        Self::connect_inner(relay_url, node_id, keypair, None)
+        Self::connect_inner(relay_url, node_id, keypair, None, None)
+    }
+
+    /// 带本机网络变更唤醒通道启动中继监听：网卡切换时立即打断半开控制连接与退避等待并重连。
+    pub fn connect_with_wake(
+        relay_url: &str,
+        node_id: String,
+        keypair: Arc<NoiseKeypair>,
+        wake_rx: Option<watch::Receiver<u64>>,
+    ) -> Result<Self, TransportError> {
+        Self::connect_inner(relay_url, node_id, keypair, None, wake_rx)
     }
 
     #[cfg(test)]
@@ -110,7 +120,7 @@ impl WssListener {
         keypair: Arc<NoiseKeypair>,
         tls_cfg: Arc<rustls::ClientConfig>,
     ) -> Result<Self, TransportError> {
-        Self::connect_inner(relay_url, node_id, keypair, Some(tls_cfg))
+        Self::connect_inner(relay_url, node_id, keypair, Some(tls_cfg), None)
     }
 
     fn connect_inner(
@@ -118,12 +128,15 @@ impl WssListener {
         node_id: String,
         keypair: Arc<NoiseKeypair>,
         tls_cfg: Option<Arc<rustls::ClientConfig>>,
+        wake_rx: Option<watch::Receiver<u64>>,
     ) -> Result<Self, TransportError> {
         let normalized = validate_relay_url(relay_url)?;
         validate_node_id(&node_id)?;
         let display_addr = sanitize_relay_url_for_pairing(&normalized);
         let (tx, rx) = mpsc::channel(ACCEPT_QUEUE_CAPACITY);
-        let task = tokio::spawn(hub_control_loop(normalized, node_id, keypair, tls_cfg, tx));
+        let task = tokio::spawn(hub_control_loop(
+            normalized, node_id, keypair, tls_cfg, wake_rx, tx,
+        ));
         Ok(Self {
             display_addr,
             incoming: Mutex::new(rx),
@@ -146,11 +159,24 @@ async fn flush_control_pong<S: SinkExt<Message> + Unpin>(ws: &mut S, budget: Dur
     matches!(tokio::time::timeout(budget, ws.flush()).await, Ok(Ok(())))
 }
 
+async fn wait_net_wake(wake_rx: &mut Option<watch::Receiver<u64>>) {
+    match wake_rx.as_mut() {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            let _ = rx.borrow_and_update();
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn hub_control_loop(
     relay_url: String,
     node_id: String,
     keypair: Arc<NoiseKeypair>,
     tls_cfg: Option<Arc<rustls::ClientConfig>>,
+    mut wake_rx: Option<watch::Receiver<u64>>,
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_BRIDGES));
@@ -159,11 +185,16 @@ async fn hub_control_loop(
     let (unlock_slot_tx, unlock_slot_rx) =
         watch::channel::<Option<mpsc::Sender<UnlockRequest>>>(None);
     let mut backoff = INITIAL_BACKOFF;
+    let mut connect_failures = 0u32;
+    let mut last_connect_err: Option<String> = None;
     let relay_label = sanitize_relay_url_for_pairing(&relay_url);
 
     loop {
         if tx.is_closed() {
             break;
+        }
+        if let Some(rx) = wake_rx.as_mut() {
+            let _ = rx.borrow_and_update();
         }
         let hub_req = match build_relay_request(&relay_url, "hub", "node_id", &node_id) {
             Ok(req) => req,
@@ -172,18 +203,28 @@ async fn hub_control_loop(
                 return;
             }
         };
-        let connected = connect_client_ws(
-            hub_req,
-            control_ws_config(),
-            tls_cfg.clone(),
-            usize::MAX,
-            true,
-            &relay_label,
-        )
-        .await;
+        let connected = tokio::select! {
+            biased;
+            _ = tx.closed() => break,
+            _ = wait_net_wake(&mut wake_rx) => {
+                backoff = INITIAL_BACKOFF;
+                info!(relay = %relay_label, "建连期间检测到本机网络变化，立即重拨 WSS 中继");
+                continue;
+            }
+            res = connect_client_ws(
+                hub_req,
+                control_ws_config(),
+                tls_cfg.clone(),
+                usize::MAX,
+                true,
+                &relay_label,
+            ) => res,
+        };
         let connected_at = Instant::now();
         match connected {
             Ok((mut ws, _budget)) => {
+                connect_failures = 0;
+                last_connect_err = None;
                 info!(relay = %relay_label, "已连接 WSS 中继");
 
                 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(65);
@@ -197,6 +238,9 @@ async fn hub_control_loop(
                 let disconnect_reason = loop {
                     tokio::select! {
                         _ = tx.closed() => return,
+                        _ = wait_net_wake(&mut wake_rx) => {
+                            break "network_changed";
+                        }
                         Some(_) = bridges.join_next(), if !bridges.is_empty() => {}
                         _ = sleep_until(read_deadline) => {
                             break "read_timeout";
@@ -271,24 +315,54 @@ async fn hub_control_loop(
                     "WSS 中继控制连接已断开，准备重连"
                 );
                 unlock_slot_tx.send_replace(None);
+                if disconnect_reason == "network_changed" {
+                    backoff = INITIAL_BACKOFF;
+                    continue;
+                }
                 if connected_at.elapsed() >= MIN_HEALTHY_DURATION {
                     backoff = INITIAL_BACKOFF;
                 }
             }
             Err(err) => {
-                debug!(
-                    relay = %relay_label,
-                    error = %err,
-                    retry_secs = backoff.as_secs(),
-                    "连接 WSS 中继失败，稍后重试"
-                );
+                connect_failures = connect_failures.saturating_add(1);
+                let err_text = err.to_string();
+                let should_warn = connect_failures == 1
+                    || last_connect_err.as_deref() != Some(err_text.as_str())
+                    || connect_failures.is_multiple_of(5);
+                last_connect_err = Some(err_text);
+                if should_warn {
+                    warn!(
+                        relay = %relay_label,
+                        error = %err,
+                        failures = connect_failures,
+                        retry_secs = backoff.as_secs(),
+                        "连接 WSS 中继失败，稍后重试"
+                    );
+                } else {
+                    debug!(
+                        relay = %relay_label,
+                        error = %err,
+                        failures = connect_failures,
+                        retry_secs = backoff.as_secs(),
+                        "连接 WSS 中继失败，稍后重试"
+                    );
+                }
             }
         }
         if tx.is_closed() {
             break;
         }
-        sleep_until(Instant::now() + jitter_backoff(backoff, MAX_BACKOFF)).await;
-        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+        tokio::select! {
+            biased;
+            _ = tx.closed() => break,
+            _ = wait_net_wake(&mut wake_rx) => {
+                backoff = INITIAL_BACKOFF;
+                info!(relay = %relay_label, "检测到本机网络变化，跳过退避立即重连 WSS 中继");
+            }
+            _ = sleep_until(Instant::now() + jitter_backoff(backoff, MAX_BACKOFF)) => {
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+            }
+        }
     }
 }
 

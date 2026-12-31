@@ -82,4 +82,12 @@ pub trait Listener: Send + Sync {
 pub trait Dialer: Send + Sync {
     /// 主动连接到远端或本机目标。
     async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError>;
+    /// 同局域网零中继自动发现指定 Hub 的实时直连地址（默认空实现，避免测试拨号器向外发包）。
+    async fn discover_lan_urls(
+        &self,
+        _node_id: &str,
+        _timeout: std::time::Duration,
+    ) -> Vec<String> {
+        Vec::new()
+    }
 }

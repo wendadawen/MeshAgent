@@ -54,6 +54,7 @@ fn sample_welcome(node_id: &str, protocol_version: u16) -> ServerFrame {
         },
         link: None,
         latest_seq: 0,
+        lan_addrs: Vec::new(),
     }
 }
 

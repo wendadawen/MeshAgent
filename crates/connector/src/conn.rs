@@ -14,7 +14,7 @@ mod steady;
 mod switchback;
 #[cfg(test)]
 #[path = "conn/resilience_harness_tests.rs"]
-mod test_harness;
+pub(crate) mod test_harness;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,6 +155,7 @@ pub(crate) struct ConnArgs {
     pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
+    pub hub_lan_urls: Arc<StdMutex<HashMap<String, Vec<String>>>>,
     pub conn_gen: u64,
     pub live_conn_gen: Arc<AtomicU64>,
     pub initial_seq: u64,
@@ -198,6 +199,8 @@ struct ConnMachine {
     lan_degraded_until: Option<Instant>,
     /// 连续局域网快速失活次数（用于指数放大降级冷却，避免临界 Wi-Fi/热点下每 30s 乒乓跳切）。
     lan_degrade_failures: u32,
+    /// 本轮握手/切链刚收到新的局域网地址，进入中继稳态后应立即发起一轮直连探优。
+    lan_urls_updated: bool,
     /// 跨单次会话保留的旧健康连接排空任务集（仅在主动取消或拒绝退出时中止）。
     drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
@@ -238,6 +241,7 @@ pub(crate) fn spawn_conn(
             switchback: SwitchbackState::default(),
             lan_degraded_until: None,
             lan_degrade_failures: 0,
+            lan_urls_updated: false,
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
@@ -423,6 +427,34 @@ impl ConnMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(self.hub_id())
             .map(|(_, name)| name.clone())
+    }
+
+    /// 合并 Hub 实时上报或局域网发现的非回环地址，更新运行态配置并通知持久化工作线程落盘。
+    /// 锁序严格固定为 `active_gens -> hub_lan_urls`。
+    pub(super) fn record_hub_lan_urls(&mut self, fresh_remote: &[String]) -> bool {
+        let Some(merged) =
+            crate::store::merge_synced_lan_urls(&self.args.config.lan_urls, fresh_remote)
+        else {
+            return false;
+        };
+        let gens = self
+            .args
+            .active_gens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gens.get(self.hub_id()).copied() != Some(self.args.conn_gen) {
+            return false;
+        }
+        self.args.config.lan_urls = merged.clone();
+        self.lan_degraded_until = None;
+        self.lan_degrade_failures = 0;
+        self.lan_urls_updated = true;
+        self.args
+            .hub_lan_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.hub_id().to_owned(), merged);
+        true
     }
 
     fn publish(&self, state: ConnectionState) {

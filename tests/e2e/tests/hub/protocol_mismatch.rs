@@ -142,6 +142,7 @@ impl Channel for VersionRewriteChannel {
                     server,
                     latest_seq,
                     link,
+                    lan_addrs: Vec::new(),
                 })
                 .map_err(|e| TransportError::Codec(e.to_string()))?;
                 return Ok(Some(downgraded));

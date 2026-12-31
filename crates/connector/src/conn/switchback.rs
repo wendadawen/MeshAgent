@@ -71,6 +71,16 @@ impl SwitchbackState {
         }
     }
 
+    /// 收到 Hub 最新局域网地址更新：清空旧网络的防乒乓冷却与失败退避，立即安排一轮局域网直连探优。
+    pub(super) fn on_lan_urls_updated(&mut self, now: Instant) {
+        self.failures = 0;
+        self.cooldown_until = None;
+        self.last_wake_reset = None;
+        if self.next_probe_at.is_some() {
+            self.next_probe_at = Some(now + Duration::from_millis(150));
+        }
+    }
+
     /// 返回当前下一次允许启动后台 LAN 探测的时刻。
     pub(super) fn next_due(&self) -> Option<Instant> {
         self.next_probe_at.map(|due| self.apply_cooldown(due))
@@ -169,5 +179,17 @@ mod tests {
         let after_cooldown = cooldown_end + Duration::from_secs(1);
         state.on_wake(after_cooldown);
         assert_eq!(state.next_due(), Some(after_cooldown));
+
+        // 收到 Hub 新局域网 IP 时必须穿透旧网络防乒乓冷却与失败退避，立即安排短延迟探优。
+        state.on_switched_to_lan(after_cooldown, &t);
+        state.on_entered_relay(after_cooldown + Duration::from_secs(5), &t);
+        state.on_probe_failed(after_cooldown + Duration::from_secs(6), &t);
+        let updated_at = after_cooldown + Duration::from_secs(7);
+        state.on_lan_urls_updated(updated_at);
+        assert_eq!(state.failures(), 0);
+        assert_eq!(
+            state.next_due(),
+            Some(updated_at + Duration::from_millis(150))
+        );
     }
 }

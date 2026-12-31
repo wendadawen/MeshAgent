@@ -1,9 +1,14 @@
-//! 初次连接、配对和每次重连共用同一份候选构建与 Happy Eyeballs 错峰竞速拨号逻辑。禁止的链路不进入拨号器。
+//! 初次连接、配对和每次重连共用同一份候选构建、零中继局域网发现与 Happy Eyeballs 错峰竞速拨号逻辑。
 
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
+use mesh_transport::{
+    Channel, Dialer, Endpoint, TransportError, is_loopback_lan_url, normalize_remote_lan_ws_url,
+};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
@@ -11,9 +16,11 @@ use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
 
 use super::until_cancelled;
 
-/// 自动模式下给局域网直连的优先窗口：同网段通常在 10–50ms 内完成握手，不触发中继拨号；
+/// 自动模式下给局域网直连（含同网段 UDP 发现）的优先窗口：同网段通常在 10–50ms 内完成握手，不触发中继拨号；
 /// 离开局域网（5G/访客 Wi-Fi）时仅等待 300ms 即并发起拨中继，消除原先 2s 串行空等。
 const LAN_HEAD_START: Duration = Duration::from_millis(300);
+/// 同局域网零中继 UDP 发现单次等待上限（兼顾 Wi-Fi 丢包重试与快速收敛）。
+const LAN_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(400);
 
 pub(super) enum DialError {
     NoEndpoints,
@@ -21,6 +28,38 @@ pub(super) enum DialError {
     KeyMismatch(String),
     Timeout(String),
     Transient(String),
+}
+
+struct DialPlan {
+    discovery: Option<DiscoverySpec>,
+    handshake_timeout: Duration,
+    head_start: Duration,
+    prefer_relay: bool,
+}
+
+struct DiscoverySpec {
+    node_id: String,
+    expected_pub_key: Option<String>,
+}
+
+type DiscoveryFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
+
+fn is_loopback_only_hub(cfg: &HubConfig) -> bool {
+    !cfg.lan_urls.is_empty() && cfg.lan_urls.iter().all(|u| is_loopback_lan_url(u))
+}
+
+/// 是否允许对当前 Hub 发起同局域网 UDP 自动发现（仅中继模式与本机回环桌面 Hub 不发广播）。
+pub(super) fn allows_lan_discovery(cfg: &HubConfig) -> bool {
+    cfg.network_mode != NetworkMode::RelayOnly
+        && !cfg.hub_id.trim().is_empty()
+        && !is_loopback_only_hub(cfg)
+}
+
+fn discovery_spec(cfg: &HubConfig) -> Option<DiscoverySpec> {
+    allows_lan_discovery(cfg).then(|| DiscoverySpec {
+        node_id: cfg.hub_id.clone(),
+        expected_pub_key: cfg.hub_pub_key.clone(),
+    })
 }
 
 pub(super) fn build_lan_endpoints(cfg: &HubConfig) -> Vec<Endpoint> {
@@ -63,7 +102,7 @@ pub(super) fn build_endpoints(cfg: &HubConfig) -> Vec<(ConnectionVia, Vec<Endpoi
     groups
 }
 
-/// 仅并发探测局域网直连候选（供稳态「中继 → 局域网」后台探优使用，绝不拨中继）。
+/// 仅并发探测局域网直连候选（含同局域网 UDP 发现，供稳态「中继 → 局域网」后台探优使用，绝不拨中继）。
 pub(super) async fn dial_lan_candidates(
     dialer: &Arc<dyn Dialer>,
     config: &HubConfig,
@@ -77,9 +116,12 @@ pub(super) async fn dial_lan_candidates(
         dialer,
         build_lan_endpoints(config),
         Vec::new(),
-        timeout,
-        timeout,
-        false,
+        DialPlan {
+            discovery: discovery_spec(config),
+            handshake_timeout: timeout,
+            head_start: timeout,
+            prefer_relay: false,
+        },
         cancel_rx,
     )
     .await
@@ -100,9 +142,12 @@ pub(super) async fn dial_relay_candidates(
         dialer,
         Vec::new(),
         relay_endpoints,
-        timeout,
-        timeout,
-        false,
+        DialPlan {
+            discovery: None,
+            handshake_timeout: timeout,
+            head_start: timeout,
+            prefer_relay: false,
+        },
         cancel_rx,
     )
     .await
@@ -153,34 +198,69 @@ async fn dial_candidates_with_head_start(
             ConnectionVia::Relay => relay_endpoints = endpoints,
         }
     }
+    if lan_endpoints.is_empty() && relay_endpoints.is_empty() {
+        return Err(DialError::NoEndpoints);
+    }
     dial_groups(
         dialer,
         lan_endpoints,
         relay_endpoints,
-        handshake_timeout,
-        head_start,
-        prefer_relay,
+        DialPlan {
+            discovery: discovery_spec(config),
+            handshake_timeout,
+            head_start,
+            prefer_relay,
+        },
         cancel_rx,
     )
     .await
+}
+
+async fn wait_discovery(slot: &mut Option<DiscoveryFuture>) -> Vec<String> {
+    match slot.as_mut() {
+        Some(fut) => {
+            let urls = fut.await;
+            *slot = None;
+            urls
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn dial_groups(
     dialer: &Arc<dyn Dialer>,
     mut lan_endpoints: Vec<Endpoint>,
     mut relay_endpoints: Vec<Endpoint>,
-    handshake_timeout: Duration,
-    head_start: Duration,
-    prefer_relay: bool,
+    plan: DialPlan,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    if lan_endpoints.is_empty() && relay_endpoints.is_empty() {
+    let DialPlan {
+        mut discovery,
+        handshake_timeout,
+        head_start,
+        prefer_relay,
+    } = plan;
+    if lan_endpoints.is_empty() && relay_endpoints.is_empty() && discovery.is_none() {
         return Err(DialError::NoEndpoints);
     }
-    let has_lan = !lan_endpoints.is_empty();
+    let has_lan = !lan_endpoints.is_empty() || discovery.is_some();
     let has_relay = !relay_endpoints.is_empty();
     let overall_deadline = Instant::now() + handshake_timeout;
     let head_start_deadline = overall_deadline.min(Instant::now() + head_start);
+    let discovery_timeout = LAN_DISCOVERY_TIMEOUT.min(handshake_timeout);
+    let discovery_pub_key = discovery
+        .as_ref()
+        .and_then(|spec| spec.expected_pub_key.clone());
+
+    let mut seen_lan_urls: HashSet<String> = lan_endpoints
+        .iter()
+        .filter_map(|ep| match ep {
+            Endpoint::LanWs { url, .. } => {
+                normalize_remote_lan_ws_url(url).or_else(|| Some(url.clone()))
+            }
+            Endpoint::WssRelay { .. } => None,
+        })
+        .collect();
 
     let spawn_batch = |tasks: &mut tokio::task::JoinSet<_>, endpoints: &mut Vec<Endpoint>| {
         for endpoint in endpoints.drain(..) {
@@ -188,15 +268,36 @@ async fn dial_groups(
             tasks.spawn(async move { dialer.connect(&endpoint).await });
         }
     };
+    let start_lan_phase = |lan_tasks: &mut tokio::task::JoinSet<_>,
+                           lan_endpoints: &mut Vec<Endpoint>,
+                           discovery: &mut Option<DiscoverySpec>,
+                           discover_fut: &mut Option<DiscoveryFuture>| {
+        spawn_batch(lan_tasks, lan_endpoints);
+        if let Some(spec) = discovery.take() {
+            let dialer = Arc::clone(dialer);
+            *discover_fut = Some(Box::pin(async move {
+                dialer
+                    .discover_lan_urls(&spec.node_id, discovery_timeout)
+                    .await
+            }));
+        }
+    };
+
     let mut lan_tasks = tokio::task::JoinSet::new();
     let mut relay_tasks = tokio::task::JoinSet::new();
+    let mut discover_fut: Option<DiscoveryFuture> = None;
     let mut lan_started = !has_lan;
     let mut relay_started = !has_relay;
     if prefer_relay && has_relay {
         spawn_batch(&mut relay_tasks, &mut relay_endpoints);
         relay_started = true;
     } else if has_lan {
-        spawn_batch(&mut lan_tasks, &mut lan_endpoints);
+        start_lan_phase(
+            &mut lan_tasks,
+            &mut lan_endpoints,
+            &mut discovery,
+            &mut discover_fut,
+        );
         lan_started = true;
     } else {
         spawn_batch(&mut relay_tasks, &mut relay_endpoints);
@@ -212,7 +313,12 @@ async fn dial_groups(
     let mut timed_out = false;
 
     loop {
-        if lan_started && relay_started && lan_tasks.is_empty() && relay_tasks.is_empty() {
+        if lan_started
+            && relay_started
+            && lan_tasks.is_empty()
+            && relay_tasks.is_empty()
+            && discover_fut.is_none()
+        {
             break;
         }
         let secondary_pending = !lan_started || !relay_started;
@@ -231,7 +337,7 @@ async fn dial_groups(
             }
             _ = sleep_until(overall_deadline) => {
                 timed_out = true;
-                if has_lan && (!lan_started || !lan_tasks.is_empty()) {
+                if has_lan && (!lan_started || !lan_tasks.is_empty() || discover_fut.is_some()) {
                     lan_transient_failed = true;
                 }
                 if has_relay && (!relay_started || !relay_tasks.is_empty()) {
@@ -240,6 +346,24 @@ async fn dial_groups(
                 lan_tasks.abort_all();
                 relay_tasks.abort_all();
                 break;
+            }
+            discovered = wait_discovery(&mut discover_fut) => {
+                for raw in discovered {
+                    if let Some(url) = normalize_remote_lan_ws_url(&raw)
+                        && seen_lan_urls.insert(url.clone())
+                    {
+                        let ep = Endpoint::LanWs {
+                            url,
+                            expected_pub_key: discovery_pub_key.clone(),
+                        };
+                        let dialer = Arc::clone(dialer);
+                        lan_tasks.spawn(async move { dialer.connect(&ep).await });
+                    }
+                }
+                if lan_tasks.is_empty() && !relay_started {
+                    spawn_batch(&mut relay_tasks, &mut relay_endpoints);
+                    relay_started = true;
+                }
             }
             Some(joined) = lan_tasks.join_next(), if !lan_tasks.is_empty() => {
                 match joined {
@@ -260,7 +384,7 @@ async fn dial_groups(
                         lan_transient_failed = true;
                     }
                 }
-                if lan_tasks.is_empty() && !relay_started {
+                if lan_tasks.is_empty() && discover_fut.is_none() && !relay_started {
                     spawn_batch(&mut relay_tasks, &mut relay_endpoints);
                     relay_started = true;
                 }
@@ -286,7 +410,12 @@ async fn dial_groups(
                     }
                 }
                 if relay_tasks.is_empty() && !lan_started {
-                    spawn_batch(&mut lan_tasks, &mut lan_endpoints);
+                    start_lan_phase(
+                        &mut lan_tasks,
+                        &mut lan_endpoints,
+                        &mut discovery,
+                        &mut discover_fut,
+                    );
                     lan_started = true;
                 }
             }
@@ -296,7 +425,12 @@ async fn dial_groups(
                     relay_started = true;
                 }
                 if !lan_started {
-                    spawn_batch(&mut lan_tasks, &mut lan_endpoints);
+                    start_lan_phase(
+                        &mut lan_tasks,
+                        &mut lan_endpoints,
+                        &mut discovery,
+                        &mut discover_fut,
+                    );
                     lan_started = true;
                 }
             }
@@ -320,228 +454,5 @@ async fn dial_groups(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use async_trait::async_trait;
-
-    use super::*;
-
-    struct DummyChannel(&'static str);
-
-    #[async_trait]
-    impl Channel for DummyChannel {
-        async fn send(&self, _: Vec<u8>) -> Result<(), TransportError> {
-            Ok(())
-        }
-        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
-            Ok(None)
-        }
-        async fn close(&self) -> Result<(), TransportError> {
-            Ok(())
-        }
-        fn peer_label(&self) -> String {
-            self.0.to_owned()
-        }
-    }
-
-    enum Action {
-        Pending,
-        Ok(&'static str),
-        KeyMismatch(&'static str),
-        Err(&'static str),
-    }
-
-    struct StubDialer {
-        lan: Action,
-        relay: Action,
-        relay_dials: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl Dialer for StubDialer {
-        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
-            let action = match endpoint {
-                Endpoint::LanWs { .. } => &self.lan,
-                Endpoint::WssRelay { .. } => {
-                    self.relay_dials.fetch_add(1, Ordering::Relaxed);
-                    &self.relay
-                }
-            };
-            match action {
-                Action::Pending => std::future::pending().await,
-                Action::Ok(label) => Ok(Box::new(DummyChannel(label))),
-                Action::KeyMismatch(msg) => Err(TransportError::PublicKeyMismatch((*msg).into())),
-                Action::Err(msg) => Err(TransportError::Connect((*msg).into())),
-            }
-        }
-    }
-
-    fn auto_cfg() -> HubConfig {
-        HubConfig {
-            hub_id: "hub".into(),
-            name: "测试".into(),
-            lan_urls: vec!["ws://10.0.0.2:39771/ws".into()],
-            relay_url: Some("wss://relay.invalid".into()),
-            hub_pub_key: Some("pin".into()),
-            token: None,
-            network_mode: NetworkMode::Auto,
-        }
-    }
-
-    #[test]
-    fn manual_modes_never_dial_the_other_route_even_without_an_address() {
-        use ConnectionVia::{Lan, Relay};
-        let mut cfg = HubConfig {
-            hub_id: "hub".into(),
-            name: "测试".into(),
-            lan_urls: vec!["ws://lan".into(), "ws://lan2".into()],
-            relay_url: Some("wss://relay.invalid".into()),
-            hub_pub_key: Some("pin".into()),
-            token: None,
-            network_mode: NetworkMode::Auto,
-        };
-        let via = |c: &HubConfig| {
-            build_endpoints(c)
-                .into_iter()
-                .map(|(v, eps)| (v, eps.len()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(via(&cfg), [(Lan, 2), (Relay, 1)]);
-        cfg.network_mode = NetworkMode::RelayOnly;
-        assert_eq!(via(&cfg), [(Relay, 1)]);
-        cfg.relay_url = None;
-        assert!(via(&cfg).is_empty());
-        cfg.network_mode = NetworkMode::LanOnly;
-        cfg.relay_url = Some("wss://relay.invalid".into());
-        assert_eq!(via(&cfg), [(Lan, 2)]);
-        cfg.lan_urls.clear();
-        assert!(via(&cfg).is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stalled_lan_races_relay_after_head_start_without_waiting_full_timeout() {
-        let relay_dials = Arc::new(AtomicUsize::new(0));
-        let dialer: Arc<dyn Dialer> = Arc::new(StubDialer {
-            lan: Action::Pending,
-            relay: Action::Ok("relay"),
-            relay_dials: Arc::clone(&relay_dials),
-        });
-        let start = Instant::now();
-        let (ch, via) = dial_candidates_with_head_start(
-            &dialer,
-            &auto_cfg(),
-            Duration::from_secs(2),
-            Duration::from_millis(40),
-            false,
-            None,
-        )
-        .await
-        .ok()
-        .expect("应经中继快速建连");
-        assert_eq!(via, ConnectionVia::Relay);
-        assert_eq!(ch.peer_label(), "relay");
-        assert_eq!(relay_dials.load(Ordering::Relaxed), 1);
-        assert!(start.elapsed() < Duration::from_millis(500));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fast_lan_wins_without_dialing_relay() {
-        let relay_dials = Arc::new(AtomicUsize::new(0));
-        let dialer: Arc<dyn Dialer> = Arc::new(StubDialer {
-            lan: Action::Ok("lan"),
-            relay: Action::Ok("relay"),
-            relay_dials: Arc::clone(&relay_dials),
-        });
-        let (ch, via) = dial_candidates_with_head_start(
-            &dialer,
-            &auto_cfg(),
-            Duration::from_secs(2),
-            Duration::from_millis(200),
-            false,
-            None,
-        )
-        .await
-        .ok()
-        .expect("局域网应直连胜出");
-        assert_eq!(via, ConnectionVia::Lan);
-        assert_eq!(ch.peer_label(), "lan");
-        assert_eq!(relay_dials.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn key_mismatch_precedence_preserved_during_happy_eyeballs() {
-        let relay_dials = Arc::new(AtomicUsize::new(0));
-        let lan_mismatch_relay_down: Arc<dyn Dialer> = Arc::new(StubDialer {
-            lan: Action::KeyMismatch("旧内网 IP 公钥失配"),
-            relay: Action::Err("中继瞬断"),
-            relay_dials: Arc::clone(&relay_dials),
-        });
-        assert!(matches!(
-            dial_candidates_with_head_start(
-                &lan_mismatch_relay_down,
-                &auto_cfg(),
-                Duration::from_secs(1),
-                Duration::from_millis(50),
-                false,
-                None,
-            )
-            .await,
-            Err(DialError::Transient(_))
-        ));
-
-        let relay_mismatch: Arc<dyn Dialer> = Arc::new(StubDialer {
-            lan: Action::Pending,
-            relay: Action::KeyMismatch("中继公钥失配"),
-            relay_dials: Arc::clone(&relay_dials),
-        });
-        assert!(matches!(
-            dial_candidates_with_head_start(
-                &relay_mismatch,
-                &auto_cfg(),
-                Duration::from_secs(2),
-                Duration::from_millis(20),
-                false,
-                None,
-            )
-            .await,
-            Err(DialError::KeyMismatch(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn stale_lan_key_mismatch_does_not_mask_other_lan_transient_failure() {
-        struct MultiLanDialer;
-        #[async_trait]
-        impl Dialer for MultiLanDialer {
-            async fn connect(
-                &self,
-                endpoint: &Endpoint,
-            ) -> Result<Box<dyn Channel>, TransportError> {
-                match endpoint {
-                    Endpoint::LanWs { url, .. } if url.contains("192.168.1.2") => Err(
-                        TransportError::PublicKeyMismatch("旧内网 IP 公钥失配".into()),
-                    ),
-                    _ => Err(TransportError::Connect("切网中暂不可达".into())),
-                }
-            }
-        }
-        let dialer: Arc<dyn Dialer> = Arc::new(MultiLanDialer);
-        let config = HubConfig {
-            hub_id: "hub-1".into(),
-            name: "Hub".into(),
-            lan_urls: vec![
-                "ws://192.168.1.2:4132/ws".into(),
-                "ws://192.168.1.3:4132/ws".into(),
-            ],
-            relay_url: None,
-            hub_pub_key: Some("pk".into()),
-            token: Some("tok".into()),
-            network_mode: NetworkMode::LanOnly,
-        };
-        assert!(matches!(
-            dial_candidates(&dialer, &config, Duration::from_secs(2), None).await,
-            Err(DialError::Transient(_))
-        ));
-    }
-}
+#[path = "routes_tests.rs"]
+mod tests;

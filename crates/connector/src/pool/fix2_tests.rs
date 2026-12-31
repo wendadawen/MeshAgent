@@ -219,6 +219,7 @@ async fn v50_835_and_v50_837_hot_switch_keeps_monotonic_conn_gen_and_recovers_ke
                 server: info("Hub"),
                 latest_seq: 1,
                 link: None,
+                lan_addrs: Vec::new(),
             })
             .expect("json"),
         );

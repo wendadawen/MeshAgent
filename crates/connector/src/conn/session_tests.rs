@@ -364,6 +364,7 @@ async fn handshake_rejects_mismatched_protocol_version() {
         },
         latest_seq: 0,
         link: None,
+        lan_addrs: Vec::new(),
     });
     let err = match handshake_conn_io(
         &mut io,

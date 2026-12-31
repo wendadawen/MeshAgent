@@ -253,6 +253,7 @@ pub(super) fn welcome(node_id: &str, latest_seq: u64) -> ServerFrame {
         },
         latest_seq,
         link: None,
+        lan_addrs: Vec::new(),
     }
 }
 

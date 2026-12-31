@@ -88,6 +88,7 @@ async fn drive_conn(
             server: server_info(),
             latest_seq: latest,
             link: None,
+            lan_addrs: Vec::new(),
         },
     )
     .await;

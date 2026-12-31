@@ -1,0 +1,407 @@
+//! 同局域网零中继自动发现（轻量 UDP 定向/广播探测与单播应答）。
+//!
+//! 仅用于已配对 Link 在中继不可达或宿主机换 Wi-Fi/热点变更内网 IP 时实时找回 Hub 的直连地址；
+//! 发现得到的候选地址仍必须通过 Noise XX 钉扎公钥校验后才能建立会话。
+
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use if_addrs::{IfAddr, Interface};
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use crate::shared::unmap_ipv4;
+
+use super::{detect_lan_addrs, filter_remote_lan_addrs, is_allowed_lan_addr, lan_url};
+
+/// 同局域网 UDP 发现固定端口（与默认 WebSocket 监听端口 39771 相邻）。
+pub const LAN_DISCOVERY_PORT: u16 = 39772;
+
+const DISCOVERY_VERSION: u8 = 1;
+const MAX_PACKET_BYTES: usize = 1024;
+const MAX_REPLY_ADDRS: usize = 8;
+const MAX_REPLIES_PER_SEC: u32 = 20;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProbePacket {
+    v: u8,
+    probe: String,
+    node_id: String,
+    nonce: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ReplyPacket {
+    v: u8,
+    reply: String,
+    node_id: String,
+    nonce: String,
+    port: u16,
+    #[serde(default)]
+    addrs: Vec<String>,
+}
+
+/// Hub 侧局域网 UDP 发现应答器（仅在非回环监听时启动，只响应匹配本机 `node_id` 的探测包）。
+pub struct LanDiscoveryResponder;
+
+impl LanDiscoveryResponder {
+    /// 当 `listen_addr` 为非回环监听地址时，在固定 UDP 发现端口启动后台应答任务；失败仅记告警不阻塞启动。
+    pub fn spawn(
+        node_id: String,
+        listen_addr: String,
+        stop_rx: watch::Receiver<bool>,
+    ) -> Option<JoinHandle<()>> {
+        let listen_sock: SocketAddr = listen_addr.parse().ok()?;
+        if listen_sock.port() == 0 || unmap_ipv4(listen_sock.ip()).is_loopback() {
+            return None;
+        }
+        let bind_addr = SocketAddr::from(([0, 0, 0, 0], LAN_DISCOVERY_PORT));
+        Self::spawn_on(bind_addr, node_id, listen_addr, stop_rx)
+    }
+
+    fn spawn_on(
+        bind_addr: SocketAddr,
+        node_id: String,
+        listen_addr: String,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> Option<JoinHandle<()>> {
+        let listen_port = listen_addr.parse::<SocketAddr>().ok()?.port();
+        if listen_port == 0 {
+            return None;
+        }
+        let socket = match bind_reusable_udp(bind_addr) {
+            Ok(sock) => sock,
+            Err(err) => {
+                warn!(addr = %bind_addr, error = %err, "绑定局域网 UDP 发现端口失败，已跳过");
+                return None;
+            }
+        };
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PACKET_BYTES];
+            let mut window_start = Instant::now();
+            let mut window_replies = 0u32;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_stop(&mut stop_rx) => break,
+                    recv = socket.recv_from(&mut buf) => {
+                        let Ok((len, peer)) = recv else {
+                            continue;
+                        };
+                        let Ok(pkt) = serde_json::from_slice::<ProbePacket>(&buf[..len]) else {
+                            continue;
+                        };
+                        if pkt.v != DISCOVERY_VERSION
+                            || pkt.probe != "mesh"
+                            || pkt.node_id != node_id
+                            || !is_valid_nonce(&pkt.nonce)
+                        {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        if now.duration_since(window_start) >= Duration::from_secs(1) {
+                            window_start = now;
+                            window_replies = 0;
+                        }
+                        if window_replies >= MAX_REPLIES_PER_SEC {
+                            continue;
+                        }
+                        window_replies += 1;
+                        let mut addrs = filter_remote_lan_addrs(detect_lan_addrs(&listen_addr));
+                        addrs.truncate(MAX_REPLY_ADDRS);
+                        let reply = ReplyPacket {
+                            v: DISCOVERY_VERSION,
+                            reply: "mesh".to_owned(),
+                            node_id: node_id.clone(),
+                            nonce: pkt.nonce,
+                            port: listen_port,
+                            addrs,
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&reply) {
+                            let _ = socket.send_to(&bytes, peer).await;
+                        }
+                    }
+                }
+            }
+        });
+        Some(handle)
+    }
+}
+
+/// 在当前所在局域网/热点子网内零中继探测指定 `node_id` 的实时直连 WebSocket 地址。
+pub async fn discover_hub_lan_urls(node_id: &str, timeout: Duration) -> Vec<String> {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() || timeout.is_zero() {
+        return Vec::new();
+    }
+    let targets = broadcast_targets(LAN_DISCOVERY_PORT);
+    discover_hub_lan_urls_on(trimmed, timeout, &targets, false).await
+}
+
+async fn discover_hub_lan_urls_on(
+    node_id: &str,
+    timeout: Duration,
+    targets: &[SocketAddr],
+    allow_loopback: bool,
+) -> Vec<String> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(socket) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await else {
+        return Vec::new();
+    };
+    let _ = socket.set_broadcast(true);
+    let nonce = generate_nonce();
+    let probe = ProbePacket {
+        v: DISCOVERY_VERSION,
+        probe: "mesh".to_owned(),
+        node_id: node_id.to_owned(),
+        nonce: nonce.clone(),
+    };
+    let Ok(payload) = serde_json::to_vec(&probe) else {
+        return Vec::new();
+    };
+
+    send_probe_burst(&socket, &payload, targets).await;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let retry_at =
+        (timeout >= Duration::from_millis(160)).then(|| tokio::time::Instant::now() + timeout / 2);
+    let mut retried = false;
+    let mut buf = [0u8; MAX_PACKET_BYTES];
+    let mut found = Vec::new();
+
+    loop {
+        let next_tick = match retry_at {
+            Some(at) if !retried => at.min(deadline),
+            _ => deadline,
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(next_tick) => {
+                if let Some(at) = retry_at && !retried && tokio::time::Instant::now() >= at && at < deadline {
+                    retried = true;
+                    send_probe_burst(&socket, &payload, targets).await;
+                    continue;
+                }
+                break;
+            }
+            recv = socket.recv_from(&mut buf) => {
+                let Ok((len, src)) = recv else {
+                    break;
+                };
+                let Ok(reply) = serde_json::from_slice::<ReplyPacket>(&buf[..len]) else {
+                    continue;
+                };
+                if reply.v != DISCOVERY_VERSION
+                    || reply.reply != "mesh"
+                    || reply.node_id != node_id
+                    || reply.nonce != nonce
+                    || reply.port == 0
+                {
+                    continue;
+                }
+                push_valid_candidate(&mut found, SocketAddr::new(src.ip(), reply.port), allow_loopback);
+                for raw in reply.addrs.into_iter().take(MAX_REPLY_ADDRS) {
+                    if let Ok(sock) = raw.parse::<SocketAddr>() {
+                        push_valid_candidate(&mut found, sock, allow_loopback);
+                    }
+                }
+                if !found.is_empty() {
+                    debug!(node_id = %node_id, count = found.len(), "局域网 UDP 发现命中 Hub 直连地址");
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn push_valid_candidate(out: &mut Vec<String>, sock: SocketAddr, allow_loopback: bool) {
+    let ip = unmap_ipv4(sock.ip());
+    if !allow_loopback && ip.is_loopback() {
+        return;
+    }
+    let normalized = SocketAddr::new(ip, sock.port());
+    if !is_allowed_lan_addr(normalized) {
+        return;
+    }
+    let url = lan_url(&normalized.to_string());
+    if !out.contains(&url) {
+        out.push(url);
+    }
+}
+
+async fn send_probe_burst(socket: &UdpSocket, payload: &[u8], targets: &[SocketAddr]) {
+    for target in targets {
+        let _ = socket.send_to(payload, target).await;
+    }
+}
+
+fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    broadcast_targets_from_interfaces(&interfaces, port)
+}
+
+fn broadcast_targets_from_interfaces(interfaces: &[Interface], port: u16) -> Vec<SocketAddr> {
+    let mut targets = Vec::new();
+    for iface in interfaces {
+        if !iface.is_oper_up() || iface.is_loopback() {
+            continue;
+        }
+        let IfAddr::V4(v4) = &iface.addr else {
+            continue;
+        };
+        if !is_allowed_lan_addr(SocketAddr::new(IpAddr::V4(v4.ip), port)) {
+            continue;
+        }
+        let bcast = v4.broadcast.unwrap_or_else(|| {
+            let ip_bits = u32::from(v4.ip);
+            let mask_bits = u32::from(v4.netmask);
+            Ipv4Addr::from(ip_bits | !mask_bits)
+        });
+        if bcast.is_unspecified() || bcast.is_loopback() || bcast == v4.ip {
+            continue;
+        }
+        let addr = SocketAddr::from((bcast, port));
+        if !targets.contains(&addr) {
+            targets.push(addr);
+        }
+    }
+    let global = SocketAddr::from((Ipv4Addr::BROADCAST, port));
+    if !targets.contains(&global) {
+        targets.push(global);
+    }
+    targets
+}
+
+fn bind_reusable_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
+
+async fn wait_stop(stop_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        if stop_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn is_valid_nonce(nonce: &str) -> bool {
+    (8..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn generate_nonce() -> String {
+    let a = RandomState::new().hash_one(1u64);
+    let b = RandomState::new().hash_one(2u64);
+    format!("{a:016x}{b:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use if_addrs::{IfOperStatus, Ifv4Addr};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn responder_answers_matching_node_id_and_ignores_other_nodes() {
+        let probe_sock = bind_reusable_udp(SocketAddr::from(([127, 0, 0, 1], 0))).expect("bind");
+        let responder_addr = probe_sock.local_addr().expect("addr");
+        drop(probe_sock);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = LanDiscoveryResponder::spawn_on(
+            responder_addr,
+            "node-target".to_owned(),
+            "127.0.0.1:39771".to_owned(),
+            stop_rx,
+        )
+        .expect("responder");
+
+        let found = discover_hub_lan_urls_on(
+            "node-target",
+            Duration::from_secs(1),
+            &[responder_addr],
+            true,
+        )
+        .await;
+        assert_eq!(found, vec!["ws://127.0.0.1:39771/ws"]);
+
+        let missed = discover_hub_lan_urls_on(
+            "node-other",
+            Duration::from_millis(80),
+            &[responder_addr],
+            true,
+        )
+        .await;
+        assert!(missed.is_empty(), "不匹配的 node_id 必须静默忽略");
+
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("responder 应在停机信号后退出")
+            .expect("join");
+    }
+
+    #[test]
+    fn loopback_listen_addr_skips_responder_and_broadcast_targets_include_directed_subnets() {
+        let (_tx, rx) = watch::channel(false);
+        assert!(
+            LanDiscoveryResponder::spawn("n1".into(), "127.0.0.1:39771".into(), rx).is_none(),
+            "仅回环监听不得占用全局 UDP 发现端口"
+        );
+        let ifaces = vec![
+            Interface {
+                name: "ap0".into(),
+                addr: IfAddr::V4(Ifv4Addr {
+                    ip: Ipv4Addr::new(192, 168, 145, 199),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                    prefixlen: 24,
+                    broadcast: None,
+                }),
+                index: Some(1),
+                oper_status: IfOperStatus::Up,
+                is_p2p: false,
+                mac_addr: None,
+                #[cfg(windows)]
+                adapter_name: "ap0".into(),
+            },
+            Interface {
+                name: "lo0".into(),
+                addr: IfAddr::V4(Ifv4Addr {
+                    ip: Ipv4Addr::LOCALHOST,
+                    netmask: Ipv4Addr::new(255, 0, 0, 0),
+                    prefixlen: 8,
+                    broadcast: None,
+                }),
+                index: Some(2),
+                oper_status: IfOperStatus::Up,
+                is_p2p: false,
+                mac_addr: None,
+                #[cfg(windows)]
+                adapter_name: "lo0".into(),
+            },
+        ];
+        let targets = broadcast_targets_from_interfaces(&ifaces, LAN_DISCOVERY_PORT);
+        assert_eq!(
+            targets,
+            vec![
+                SocketAddr::from(([192, 168, 145, 255], LAN_DISCOVERY_PORT)),
+                SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+            ]
+        );
+    }
+}

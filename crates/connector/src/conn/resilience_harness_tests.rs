@@ -31,6 +31,7 @@ fn welcome_frame(latest_seq: u64) -> ServerFrame {
         },
         latest_seq,
         link: None,
+        lan_addrs: Vec::new(),
     }
 }
 
@@ -323,6 +324,7 @@ pub(crate) fn spawn_test_conn(
             cursors: Arc::new(Mutex::new(HashMap::new())),
             active_gens: Arc::clone(&active_gens),
             hub_names: Arc::new(Mutex::new(HashMap::new())),
+            hub_lan_urls: Arc::new(Mutex::new(HashMap::new())),
             conn_gen: 1,
             live_conn_gen: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             initial_seq: 0,

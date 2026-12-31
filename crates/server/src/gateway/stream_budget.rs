@@ -168,9 +168,14 @@ pub(super) fn estimate_frame_bytes(frame: &ServerFrame, cap: usize) -> usize {
             ..
         }
         | ServerFrame::Rejected { error } => add_capped(&mut total, error.detail.len(), cap),
-        ServerFrame::Welcome { server, .. } => add_capped(
+        ServerFrame::Welcome {
+            server, lan_addrs, ..
+        } => add_capped(
             &mut total,
-            server.name.len() + server.data_dir.len() + server.log_path.len(),
+            server.name.len()
+                + server.data_dir.len()
+                + server.log_path.len()
+                + lan_addrs.iter().map(String::len).sum::<usize>(),
             cap,
         ),
         ServerFrame::HeartbeatAck { .. } | ServerFrame::StreamResync { .. } => false,

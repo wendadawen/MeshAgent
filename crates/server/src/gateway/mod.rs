@@ -21,14 +21,17 @@ pub(crate) mod workspace;
 pub(crate) use self::discovery::remove_discovery_if_owned;
 pub(crate) use self::discovery::{Discovery, DiscoveryFile, DiscoveryMeta};
 use self::idempotency::IdempotencyCache;
-use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor};
+use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor, spawn_network_watcher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{EventEnvelope, ServerInfo};
 use mesh_providers::ProviderRegistry;
-use mesh_transport::{LanListener, Listener, detect_lan_addrs, lan_url};
+use mesh_transport::{
+    LanDiscoveryResponder, LanListener, Listener, detect_lan_addrs, filter_remote_lan_addrs,
+    lan_url,
+};
 use tokio::sync::{Notify, Semaphore, broadcast, oneshot, watch};
 
 use crate::gateway::auth::AuthService;
@@ -197,6 +200,11 @@ impl AppState {
     /// 实时探测当前可用局域网地址，切换 Wi-Fi 或热点后生成配对码立即生效。
     pub fn lan_addrs(&self) -> Vec<String> {
         detect_lan_addrs(&self.listen_addr)
+    }
+
+    /// 返回当前可用于远端设备直连的非回环局域网地址列表（`host:port`）。
+    pub fn remote_lan_addrs(&self) -> Vec<String> {
+        filter_remote_lan_addrs(self.lan_addrs())
     }
 }
 
@@ -371,18 +379,26 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         });
     }));
     let relay_node_id = info.node_id.clone();
+    let discover_node_id = info.node_id.clone();
+    let discover_listen_addr = listen_addr.clone();
+    let net_listen_addr = listen_addr.clone();
     tokio::spawn(async move {
         let _discovery = discovery_guard;
         let _activity = activity_guard;
+        let mut udp_discovery_task =
+            LanDiscoveryResponder::spawn(discover_node_id, discover_listen_addr, stop_rx.clone());
+        let (mut net_watcher_task, net_wake_rx) =
+            spawn_network_watcher(net_listen_addr, stop_rx.clone());
         let mut relay_task = tokio::spawn(relay_supervisor(
             relay_rx,
             relay_node_id,
             keypair,
             Arc::clone(&state),
+            net_wake_rx,
             stop_rx,
         ));
         accept_loop(&listener, shutdown_rx, Arc::clone(&state)).await;
-        // 停机严格顺序：广播取消 -> 并发收束 relay/activity/bg_tasks/web_preview/sessions
+        // 停机严格顺序：广播取消 -> 并发收束 relay/net/discovery/activity/bg_tasks/web_preview/sessions
         // -> 等全部 detached_tasks 写盘收敛 -> 最后删本 PID `activity.json` 与 `server.json`。
         cancel_flag.store(true, std::sync::atomic::Ordering::Release);
         let _ = stop_tx.send(true);
@@ -394,6 +410,23 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
                     .is_err()
                 {
                     relay_task.abort();
+                }
+            },
+            async {
+                if tokio::time::timeout(COMPONENT_TASK_WAIT_TIMEOUT, &mut net_watcher_task)
+                    .await
+                    .is_err()
+                {
+                    net_watcher_task.abort();
+                }
+            },
+            async {
+                if let Some(ref mut task) = udp_discovery_task
+                    && tokio::time::timeout(COMPONENT_TASK_WAIT_TIMEOUT, &mut *task)
+                        .await
+                        .is_err()
+                {
+                    task.abort();
                 }
             },
             async {

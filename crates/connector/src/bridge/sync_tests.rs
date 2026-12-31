@@ -235,6 +235,7 @@ async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
             },
             latest_seq: 0,
             link: None,
+            lan_addrs: Vec::new(),
         };
         let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
         if let Ok(Some(bytes)) = ch.recv().await
@@ -442,5 +443,154 @@ async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes
     .await?;
     assert_eq!(env.store.list()?.len(), 1);
     assert_eq!(env.store.list()?[0].hub_id, "h-cancel");
+    Ok(())
+}
+
+#[tokio::test]
+async fn welcome_lan_addrs_syncs_to_store_and_triggers_immediate_relay_to_lan_switchback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::conn::ConnTiming;
+    use crate::conn::test_harness::mock_pair;
+    use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
+    use crate::{FileHubStore, HubPool, run_event_forwarder};
+    use async_trait::async_trait;
+    use mesh_protocol::{ClientFrame, PROTOCOL_VERSION, ServerFrame, ServerInfo};
+    use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
+    use std::sync::Mutex;
+
+    struct SwitchDialer {
+        relay_ch: Mutex<Option<Box<dyn Channel>>>,
+        lan_ch: Mutex<Option<Box<dyn Channel>>>,
+    }
+    #[async_trait]
+    impl Dialer for SwitchDialer {
+        async fn connect(&self, ep: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match ep {
+                Endpoint::LanWs { url, .. } if url == "ws://192.168.145.43:39771/ws" => self
+                    .lan_ch
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| TransportError::Connect("lan used".into())),
+                Endpoint::LanWs { .. } => Err(TransportError::Connect("stale lan".into())),
+                Endpoint::WssRelay { .. } => self
+                    .relay_ch
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| TransportError::Connect("relay used".into())),
+            }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-lan-sync-{}-{}",
+        std::process::id(),
+        crate::store::next_name_rev()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let store = Arc::new(FileHubStore::in_app_dir(&dir));
+    let cfg = HubConfig {
+        hub_id: "h-sync".into(),
+        name: "Mac".into(),
+        lan_urls: vec!["ws://10.26.147.130:39771/ws".into()],
+        relay_url: Some("wss://relay.invalid".into()),
+        hub_pub_key: Some("pk".into()),
+        token: Some("tok".into()),
+        network_mode: NetworkMode::Auto,
+    };
+    store.save(&cfg)?;
+
+    let (relay_ch, mut relay_peer) = mock_pair("relay");
+    let (lan_ch, mut lan_peer) = mock_pair("ws://192.168.145.43:39771/ws");
+    let dialer: Arc<dyn Dialer> = Arc::new(SwitchDialer {
+        relay_ch: Mutex::new(Some(relay_ch)),
+        lan_ch: Mutex::new(Some(lan_ch)),
+    });
+    let timing = ConnTiming {
+        switchback_interval: Duration::from_secs(600),
+        switchback_probe_timeout: Duration::from_secs(2),
+        ..ConnTiming::default()
+    };
+    let pool = Arc::new(HubPool::with_timing(dialer, timing));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let forwarder = tokio::spawn(run_event_forwarder(
+        Arc::clone(&pool),
+        Arc::clone(&store),
+        move |dto| {
+            let _ = tx.send(dto);
+        },
+    ));
+
+    pool.connect(cfg).await?;
+    assert!(matches!(
+        relay_peer.next_frame().await,
+        ClientFrame::Hello { .. }
+    ));
+    let mk_welcome = |seq| ServerFrame::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        server: ServerInfo {
+            node_id: "h-sync".into(),
+            name: "Mac".into(),
+            version: "0.10.37".into(),
+            platform: "macos".into(),
+            data_dir: "/tmp".into(),
+            log_path: String::new(),
+        },
+        latest_seq: seq,
+        link: None,
+        lan_addrs: vec!["192.168.145.43:39771".into(), "127.0.0.1:39771".into()],
+    };
+    relay_peer.send(&mk_welcome(1));
+
+    // 即使 switchback_interval=600s，收到新 lan_addrs 后也应在 ~150ms 内立刻探优并直连新 IP。
+    assert!(matches!(
+        lan_peer.next_frame().await,
+        ClientFrame::Hello { .. }
+    ));
+    lan_peer.send(&mk_welcome(2));
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(BridgeEventDto::StateChanged {
+                connection:
+                    ConnectionState::Connected {
+                        via: ConnectionVia::Lan,
+                        ..
+                    },
+                ..
+            }) = rx.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await?;
+
+    // 确认新非回环局域网地址已异步持久化写入 hubs-v4.json（排在首位，旧地址保留在后，回环被过滤）。
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let list = store.list().expect("list");
+            if list[0].lan_urls.first().map(String::as_str) == Some("ws://192.168.145.43:39771/ws")
+            {
+                assert_eq!(
+                    list[0].lan_urls,
+                    vec![
+                        "ws://192.168.145.43:39771/ws".to_owned(),
+                        "ws://10.26.147.130:39771/ws".to_owned(),
+                    ]
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+
+    pool.disconnect("h-sync").await?;
+    drop(pool);
+    let _ = tokio::time::timeout(Duration::from_secs(2), forwarder).await;
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

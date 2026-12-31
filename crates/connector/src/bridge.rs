@@ -252,18 +252,28 @@ impl HubClient {
     }
 }
 
-/// 单任务串行收敛 Hub 名称落盘：合并高频状态事件，按单调修订号与 `send_command` 协同防乱序覆盖。
+/// 单任务串行收敛 Hub 名称与动态局域网地址落盘：合并高频状态事件并按修订号防乱序覆盖。
+enum SyncFailure {
+    Name(String, String),
+    LanUrls(String, Vec<String>),
+}
+
+#[derive(Default)]
+struct PendingSync {
+    names: HashMap<String, (u64, String)>,
+    lan_urls: HashMap<String, Vec<String>>,
+}
+
 struct NameSyncWorker {
-    pending: Arc<StdMutex<HashMap<String, (u64, String)>>>,
+    pending: Arc<StdMutex<PendingSync>>,
     notify: Arc<tokio::sync::Notify>,
-    failed_rx: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+    failed_rx: tokio::sync::mpsc::UnboundedReceiver<SyncFailure>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl NameSyncWorker {
     fn spawn(store: Arc<FileHubStore>) -> Self {
-        let pending: Arc<StdMutex<HashMap<String, (u64, String)>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(PendingSync::default()));
         let notify = Arc::new(tokio::sync::Notify::new());
         let (failed_tx, failed_rx) = tokio::sync::mpsc::unbounded_channel();
         let pending_bg = Arc::clone(&pending);
@@ -273,34 +283,40 @@ impl NameSyncWorker {
                 let notified = notify_bg.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let batch: Vec<(String, u64, String)> = {
-                    let mut map = pending_bg.lock().unwrap_or_else(PoisonError::into_inner);
-                    map.drain()
+                let (names, lan_batch) = {
+                    let mut guard = pending_bg.lock().unwrap_or_else(PoisonError::into_inner);
+                    let names: Vec<_> = guard
+                        .names
+                        .drain()
                         .map(|(id, (rev, name))| (id, rev, name))
-                        .collect()
+                        .collect();
+                    let lan_batch: Vec<_> = guard.lan_urls.drain().collect();
+                    (names, lan_batch)
                 };
-                if batch.is_empty() {
+                if names.is_empty() && lan_batch.is_empty() {
                     notified.await;
                     continue;
                 }
-                for (id, rev, name) in batch {
-                    let store = Arc::clone(&store);
-                    let id_for_task = id.clone();
-                    let name_for_task = name.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        store.sync_hub_name_rev(&id_for_task, &name_for_task, rev)
+                for (id, rev, name) in names {
+                    let (store, id_t, name_t) = (Arc::clone(&store), id.clone(), name.clone());
+                    let res = tokio::task::spawn_blocking(move || {
+                        store.sync_hub_name_rev(&id_t, &name_t, rev)
                     })
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => {
-                            tracing::warn!("同步 Hub 名称失败: {err}");
-                            let _ = failed_tx.send((id, name));
-                        }
-                        Err(err) => {
-                            tracing::warn!("同步 Hub 名称任务异常退出: {err}");
-                            let _ = failed_tx.send((id, name));
-                        }
+                    .await;
+                    if !matches!(res, Ok(Ok(_))) {
+                        tracing::warn!(hub = %id, "同步 Hub 名称失败: {res:?}");
+                        let _ = failed_tx.send(SyncFailure::Name(id, name));
+                    }
+                }
+                for (id, urls) in lan_batch {
+                    let (store, id_t, urls_t) = (Arc::clone(&store), id.clone(), urls.clone());
+                    let res = tokio::task::spawn_blocking(move || {
+                        store.sync_hub_lan_urls(&id_t, &urls_t)
+                    })
+                    .await;
+                    if !matches!(res, Ok(Ok(_))) {
+                        tracing::warn!(hub = %id, "同步 Hub 局域网地址失败: {res:?}");
+                        let _ = failed_tx.send(SyncFailure::LanUrls(id, urls));
                     }
                 }
             }
@@ -313,27 +329,56 @@ impl NameSyncWorker {
         }
     }
 
-    async fn recv_failure(&mut self) -> Option<(String, String)> {
+    async fn recv_failure(&mut self) -> Option<SyncFailure> {
         self.failed_rx.recv().await
     }
 
-    fn drain_failures(&mut self, synced_names: &mut HashMap<String, String>) {
-        while let Ok((id, failed_name)) = self.failed_rx.try_recv() {
-            if synced_names.get(&id).map(String::as_str) == Some(failed_name.as_str()) {
-                synced_names.remove(&id);
-            }
+    fn drain_failures(
+        &mut self,
+        synced_names: &mut HashMap<String, String>,
+        synced_lan_urls: &mut HashMap<String, Vec<String>>,
+    ) {
+        while let Ok(failure) = self.failed_rx.try_recv() {
+            apply_sync_failure(failure, synced_names, synced_lan_urls);
         }
     }
 
     fn enqueue(&self, hub_id: String, rev: u64, name: String) {
-        let mut map = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if map
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .names
             .get(&hub_id)
             .is_none_or(|(prev_rev, _)| rev >= *prev_rev)
         {
-            map.insert(hub_id, (rev, name));
-            drop(map);
+            guard.names.insert(hub_id, (rev, name));
+            drop(guard);
             self.notify.notify_one();
+        }
+    }
+
+    fn enqueue_lan_urls(&self, hub_id: String, urls: Vec<String>) {
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.lan_urls.insert(hub_id, urls);
+        drop(guard);
+        self.notify.notify_one();
+    }
+}
+
+fn apply_sync_failure(
+    failure: SyncFailure,
+    synced_names: &mut HashMap<String, String>,
+    synced_lan_urls: &mut HashMap<String, Vec<String>>,
+) {
+    match failure {
+        SyncFailure::Name(id, failed_name) => {
+            if synced_names.get(&id).map(String::as_str) == Some(failed_name.as_str()) {
+                synced_names.remove(&id);
+            }
+        }
+        SyncFailure::LanUrls(id, failed_urls) => {
+            if synced_lan_urls.get(&id) == Some(&failed_urls) {
+                synced_lan_urls.remove(&id);
+            }
         }
     }
 }
@@ -356,6 +401,7 @@ where
     drop(pool);
     let mut name_sync = NameSyncWorker::spawn(hubs);
     let mut synced_names: HashMap<String, String> = HashMap::new();
+    let mut synced_lan_urls: HashMap<String, Vec<String>> = HashMap::new();
     let mut seen_slot_gens: HashMap<String, u64> = HashMap::new();
     let mut active_hubs: HashSet<String> = HashSet::new();
     let sync_and_emit_state = |hub_id: String,
@@ -363,32 +409,42 @@ where
                                state: ConnectionState,
                                name_sync: &mut NameSyncWorker,
                                synced_names: &mut HashMap<String, String>,
+                               synced_lan_urls: &mut HashMap<String, Vec<String>>,
                                seen_slot_gens: &mut HashMap<String, u64>,
                                active_hubs: &mut HashSet<String>,
                                emit: &mut F| {
-        name_sync.drain_failures(synced_names);
+        name_sync.drain_failures(synced_names, synced_lan_urls);
         if matches!(state, ConnectionState::Disconnected { .. }) {
             active_hubs.remove(&hub_id);
             synced_names.remove(&hub_id);
+            synced_lan_urls.remove(&hub_id);
             seen_slot_gens.remove(&hub_id);
         } else {
             active_hubs.insert(hub_id.clone());
-            // 收到 Connecting 或检测到 slot_gen 变更（如删 Hub 后立即同 hub_id 重配），立即失效名称缓存避免跳过首同步。
+            // 收到 Connecting 或检测到 slot_gen 变更（如删 Hub 后立即同 hub_id 重配），立即失效缓存避免跳过首同步。
             let gen_changed = slot_gen
                 .filter(|&g| g != 0)
                 .is_some_and(|g| seen_slot_gens.insert(hub_id.clone(), g) != Some(g));
             if matches!(state, ConnectionState::Connecting) || gen_changed {
                 synced_names.remove(&hub_id);
+                synced_lan_urls.remove(&hub_id);
             }
         }
         if matches!(state, ConnectionState::Connected { .. })
-            && let Some((rev, name)) = owner
-                .upgrade()
-                .and_then(|pool| pool.latest_hub_name(&hub_id))
-            && synced_names.get(&hub_id).map(String::as_str) != Some(name.as_str())
+            && let Some(pool) = owner.upgrade()
         {
-            synced_names.insert(hub_id.clone(), name.clone());
-            name_sync.enqueue(hub_id.clone(), rev, name);
+            if let Some((rev, name)) = pool.latest_hub_name(&hub_id)
+                && synced_names.get(&hub_id).map(String::as_str) != Some(name.as_str())
+            {
+                synced_names.insert(hub_id.clone(), name.clone());
+                name_sync.enqueue(hub_id.clone(), rev, name);
+            }
+            if let Some(urls) = pool.latest_hub_lan_urls(&hub_id)
+                && synced_lan_urls.get(&hub_id) != Some(&urls)
+            {
+                synced_lan_urls.insert(hub_id.clone(), urls.clone());
+                name_sync.enqueue_lan_urls(hub_id.clone(), urls);
+            }
         }
         emit(BridgeEventDto::StateChanged {
             hub_id,
@@ -398,10 +454,8 @@ where
     loop {
         let event = tokio::select! {
             biased;
-            Some((id, failed_name)) = name_sync.recv_failure() => {
-                if synced_names.get(&id).map(String::as_str) == Some(failed_name.as_str()) {
-                    synced_names.remove(&id);
-                }
+            Some(failure) = name_sync.recv_failure() => {
+                apply_sync_failure(failure, &mut synced_names, &mut synced_lan_urls);
                 continue;
             }
             ev = input.recv() => match ev {
@@ -438,6 +492,7 @@ where
                                     state.clone(),
                                     &mut name_sync,
                                     &mut synced_names,
+                                    &mut synced_lan_urls,
                                     &mut seen_slot_gens,
                                     &mut active_hubs,
                                     &mut emit,
@@ -455,6 +510,7 @@ where
                                         ConnectionState::Disconnected { reason: None },
                                         &mut name_sync,
                                         &mut synced_names,
+                                        &mut synced_lan_urls,
                                         &mut seen_slot_gens,
                                         &mut active_hubs,
                                         &mut emit,
@@ -484,6 +540,7 @@ where
                     state,
                     &mut name_sync,
                     &mut synced_names,
+                    &mut synced_lan_urls,
                     &mut seen_slot_gens,
                     &mut active_hubs,
                     &mut emit,

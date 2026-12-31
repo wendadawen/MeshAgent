@@ -237,6 +237,7 @@ mod tests {
                 },
                 latest_seq: 0,
                 link: None,
+                lan_addrs: Vec::new(),
             };
             server_ch.send(&welcome);
         });

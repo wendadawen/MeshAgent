@@ -40,6 +40,7 @@ pub(super) struct LiveView {
     pub(super) latency_ms: Option<u64>,
     pub(super) via: ConnectionVia,
     pub(super) link: Option<LinkInfo>,
+    pub(super) lan_urls: Vec<String>,
 }
 
 pub(super) enum InboundEffect {
@@ -90,12 +91,17 @@ pub(super) async fn handshake_conn_io(
                     server,
                     latest_seq,
                     link,
+                    lan_addrs,
                 } => {
                     verify_protocol_version(protocol_version).map_err(SessionEnd::Rejected)?;
                     let aligned_last_seq = since_seq
                         .is_none_or(|seq| seq > latest_seq)
                         .then_some(latest_seq);
                     let rtt_ms = u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let lan_urls = mesh_transport::filter_remote_lan_addrs(lan_addrs)
+                        .into_iter()
+                        .map(|addr| mesh_transport::lan_url(&addr))
+                        .collect();
                     Ok((
                         LiveView {
                             server,
@@ -103,6 +109,7 @@ pub(super) async fn handshake_conn_io(
                             latency_ms: None,
                             via,
                             link,
+                            lan_urls,
                         },
                         aligned_last_seq,
                         rtt_ms,
@@ -143,9 +150,12 @@ impl ConnMachine {
             Ok(pair) => pair,
             Err(end) => return end,
         };
+        let peer_lan_url = (via == ConnectionVia::Lan)
+            .then(|| mesh_transport::normalize_remote_lan_ws_url(&channel.peer_label()))
+            .flatten();
         let mut io = ConnIo::start(channel);
         let mut pending = Pending::new();
-        let end = match self.handshake(&mut io, via).await {
+        let end = match self.handshake(&mut io, via, peer_lan_url).await {
             Ok(view) => {
                 self.consecutive_rewakes = 0;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
@@ -226,6 +236,7 @@ impl ConnMachine {
         &mut self,
         io: &mut ConnIo,
         via: ConnectionVia,
+        peer_lan_url: Option<String>,
     ) -> Result<LiveView, SessionEnd> {
         let rewake_ready_at = self
             .last_rewake
@@ -254,6 +265,11 @@ impl ConnMachine {
         self.synced = true;
         self.save_cursor();
         self.record_hub_name(&view.server.name);
+        let mut fresh_lan = view.lan_urls.clone();
+        if let Some(url) = peer_lan_url {
+            fresh_lan.insert(0, url);
+        }
+        self.record_hub_lan_urls(&fresh_lan);
         Ok(view)
     }
 
@@ -276,6 +292,7 @@ impl ConnMachine {
         }
         let prev_name = view.server.name.clone();
         let name_updated = self.record_hub_name_if_rev(&next.server.name, base_name_rev);
+        self.record_hub_lan_urls(&next.lan_urls);
         view.server = next.server;
         if !name_updated {
             view.server.name = self.current_hub_name().unwrap_or(prev_name);
@@ -283,6 +300,7 @@ impl ConnMachine {
         view.latency_ms = next.latency_ms;
         view.via = next.via;
         view.link = next.link;
+        view.lan_urls = next.lan_urls;
     }
 
     pub(super) fn on_frame(

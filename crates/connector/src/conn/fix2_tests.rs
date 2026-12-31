@@ -198,6 +198,7 @@ async fn v50_832_pair_falls_back_to_relay_on_lan_post_noise_blackhole() {
             server: server_info("Hub"),
             latest_seq: 0,
             link: None,
+            lan_addrs: Vec::new(),
         });
         let _ = relay_peer.next_frame().await;
         relay_peer.send(&ServerFrame::Response {
@@ -275,6 +276,7 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
+            hub_lan_urls: Arc::new(StdMutex::new(HashMap::new())),
             conn_gen: 1,
             live_conn_gen: Arc::new(AtomicU64::new(1)),
             initial_seq: 0,
@@ -293,6 +295,7 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
             server: server_info("Hub"),
             latest_seq: 1,
             link: None,
+            lan_addrs: Vec::new(),
         });
         relay_peer
     });
@@ -435,6 +438,7 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
             cursors: Arc::new(StdMutex::new(HashMap::new())),
             active_gens: Arc::new(StdMutex::new(HashMap::from([("hub-1".into(), 1)]))),
             hub_names: Arc::new(StdMutex::new(HashMap::new())),
+            hub_lan_urls: Arc::new(StdMutex::new(HashMap::new())),
             conn_gen: 1,
             live_conn_gen: Arc::new(AtomicU64::new(1)),
             initial_seq: 0,
@@ -453,6 +457,7 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
             server: server_info("Hub"),
             latest_seq: 1,
             link: None,
+            lan_addrs: Vec::new(),
         });
         lan_peer
     });
@@ -463,6 +468,7 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
             server: server_info("Hub"),
             latest_seq: 1,
             link: None,
+            lan_addrs: Vec::new(),
         });
         relay_peer
     });

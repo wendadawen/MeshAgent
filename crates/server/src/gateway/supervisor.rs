@@ -1,19 +1,74 @@
-//! 局域网监听接入循环与 WSS 盲转中继动态监督器。
+//! 局域网监听接入循环、本机网卡变更监测与 WSS 盲转中继动态监督器。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_transport::{Listener, NoiseKeypair, TransportError, WssListener};
+use mesh_transport::{
+    Listener, NoiseKeypair, TransportError, WssListener, detect_lan_addrs, filter_remote_lan_addrs,
+};
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{MissedTickBehavior, interval};
 
 use super::{AppState, stream};
 
+const NET_WATCH_INTERVAL: Duration = Duration::from_secs(3);
+
 /// 若监听在通配地址（`0.0.0.0:port` / `[::]:port`），本机服务发现写入 `127.0.0.1:port` 兼容 Windows 与 macOS。
 pub(super) fn local_connect_addr(listen_addr: &str) -> String {
-    match listen_addr.parse::<std::net::SocketAddr>() {
+    match listen_addr.parse::<SocketAddr>() {
         Ok(sock) if sock.ip().is_unspecified() => format!("127.0.0.1:{}", sock.port()),
         _ => listen_addr.to_owned(),
     }
+}
+
+fn network_fingerprint(addrs: &[String]) -> (Option<String>, Vec<String>) {
+    let primary = addrs.first().cloned();
+    let mut sorted = addrs.to_vec();
+    sorted.sort();
+    (primary, sorted)
+}
+
+/// 定时零发包监测宿主机活跃非回环网卡变化：Wi-Fi/热点切换时立即递增唤醒信号通知中继秒重连。
+pub(super) fn spawn_network_watcher(
+    listen_addr: String,
+    mut stop_rx: watch::Receiver<bool>,
+) -> (JoinHandle<()>, watch::Receiver<u64>) {
+    let (wake_tx, wake_rx) = watch::channel(0u64);
+    let is_loopback = listen_addr
+        .parse::<SocketAddr>()
+        .is_ok_and(|sock| sock.ip().is_loopback());
+    let handle = tokio::spawn(async move {
+        if is_loopback {
+            let _ = stop_rx.wait_for(|flag| *flag).await;
+            return;
+        }
+        let mut prev =
+            network_fingerprint(&filter_remote_lan_addrs(detect_lan_addrs(&listen_addr)));
+        let mut ticker = interval(NET_WATCH_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.wait_for(|flag| *flag) => break,
+                _ = ticker.tick() => {
+                    let live = filter_remote_lan_addrs(detect_lan_addrs(&listen_addr));
+                    let next = network_fingerprint(&live);
+                    if next != prev {
+                        tracing::info!(
+                            lan_addrs = ?live,
+                            "检测到宿主机局域网网卡变化，触发 WSS 中继即时重连"
+                        );
+                        prev = next;
+                        wake_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+                    }
+                }
+            }
+        }
+    });
+    (handle, wake_rx)
 }
 
 /// 监听 Hub 设置中的 `relay_url` 变更，按需启停、指数退避重试或重建 WSS 中继监听。
@@ -22,6 +77,7 @@ pub(super) async fn relay_supervisor(
     node_id: String,
     keypair: NoiseKeypair,
     state: Arc<AppState>,
+    mut net_wake_rx: watch::Receiver<u64>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     const MAX_BACKOFF_SECS: u64 = 30;
@@ -44,8 +100,13 @@ pub(super) async fn relay_supervisor(
             continue;
         };
 
-        let listener = match WssListener::connect(&url, node_id.clone(), Arc::new(keypair.clone()))
-        {
+        let _ = net_wake_rx.borrow_and_update();
+        let listener = match WssListener::connect_with_wake(
+            &url,
+            node_id.clone(),
+            Arc::new(keypair.clone()),
+            Some(net_wake_rx.clone()),
+        ) {
             Ok(l) => l,
             Err(err) => {
                 tracing::warn!(
@@ -58,6 +119,9 @@ pub(super) async fn relay_supervisor(
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     res = relay_rx.changed() => if res.is_err() { break; },
+                    Ok(()) = net_wake_rx.changed() => {
+                        backoff_secs = 1;
+                    }
                     _ = tokio::time::sleep(delay) => {}
                 }
                 continue;
@@ -101,6 +165,9 @@ pub(super) async fn relay_supervisor(
             tokio::select! {
                 _ = stop_rx.changed() => break,
                 res = relay_rx.changed() => if res.is_err() { break; },
+                Ok(()) = net_wake_rx.changed() => {
+                    backoff_secs = 1;
+                }
                 _ = tokio::time::sleep(delay) => {}
             }
         }
@@ -146,5 +213,35 @@ async fn accept_next(
                 delay = (delay * 2).min(Duration::from_secs(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::network_fingerprint;
+
+    #[test]
+    fn network_fingerprint_detects_ip_switch_and_primary_route_change() {
+        let a = network_fingerprint(&[
+            "192.168.0.101:39771".to_owned(),
+            "10.0.0.2:39771".to_owned(),
+        ]);
+        let b = network_fingerprint(&[
+            "192.168.145.43:39771".to_owned(),
+            "10.0.0.2:39771".to_owned(),
+        ]);
+        let c = network_fingerprint(&[
+            "10.0.0.2:39771".to_owned(),
+            "192.168.0.101:39771".to_owned(),
+        ]);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(
+            a,
+            network_fingerprint(&[
+                "192.168.0.101:39771".to_owned(),
+                "10.0.0.2:39771".to_owned(),
+            ])
+        );
     }
 }

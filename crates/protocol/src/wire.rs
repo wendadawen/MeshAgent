@@ -62,7 +62,7 @@ impl fmt::Debug for ClientFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum ServerFrame {
-    /// 握手成功确认，返回节点信息、当前 Link 信息与当前最新事件序号。
+    /// 握手成功确认，返回节点信息、当前 Link 信息、当前最新事件序号与实时局域网地址。
     Welcome {
         protocol_version: u16,
         server: ServerInfo,
@@ -70,6 +70,9 @@ pub enum ServerFrame {
         latest_seq: u64,
         #[serde(default)]
         link: Option<LinkInfo>,
+        /// Hub 当前实时非回环局域网地址列表（`host:port`），供已认证 Link 自动同步并回切直连。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lan_addrs: Vec<String>,
     },
     /// Hub 拒绝或终止本连接（凭证失效、协议版本不一致等），随后关闭连接。
     Rejected { error: ErrorPayload },
