@@ -1,12 +1,10 @@
 mod collab_flow;
-mod escalation;
-mod guardrails;
+mod guardrails_and_escalation;
 mod hardening;
 mod question_lifecycle;
 mod receipts;
 mod refresh;
-mod replay;
-mod routing;
+mod routing_and_replay;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

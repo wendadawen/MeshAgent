@@ -514,8 +514,5 @@ mod recovery_tests;
 #[path = "bg_tasks/retention_tests.rs"]
 mod retention_tests;
 #[cfg(test)]
-#[path = "bg_tasks/rollback_tests.rs"]
-mod rollback_tests;
-#[cfg(test)]
 #[path = "bg_tasks_tests.rs"]
 mod tests;

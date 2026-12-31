@@ -1,8 +1,7 @@
 //! 会话控制行为验证：普通停止与暂停、停止全部并发暂停边界与归档/恢复级联。
 
 mod archive_order;
-mod boundary;
-mod stop_race;
+mod stop_and_boundary;
 
 use mesh_protocol::TurnKind;
 use tokio::sync::broadcast;
