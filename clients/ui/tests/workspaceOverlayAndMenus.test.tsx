@@ -11,6 +11,7 @@ import * as workspace from "../src/state/workspace";
 import { CodeOutlinePopover } from "../src/views/workspace/CodeOutlinePopover";
 import { FileContextMenu } from "../src/views/workspace/FileContextMenu";
 import { QuickFileOpen } from "../src/views/workspace/QuickFileOpen";
+import { HubMenu } from "../src/views/sidebar/SidebarMenus";
 import { WebTab } from "../src/views/workspace/WebTab";
 import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
@@ -299,5 +300,69 @@ describe("工作区浮层、大纲与右键菜单回归", () => {
     await waitFor(() => expect(onCloseInert).toHaveBeenCalledTimes(1));
     view2.unmount();
     panel.remove();
+  });
+
+  it("HubMenu 点外部只收起不穿透下方会话；窄屏底部抽屉点遮罩不提前卸载且不重开触发器", () => {
+    resetMeshState();
+    const onSessionClick = vi.fn();
+    useMesh.setState({
+      hubId: "h1",
+      hubName: "Tencent-Hub",
+      hubs: [
+        { hubId: "h1", name: "Tencent-Hub", lanUrls: [], relayUrl: null, networkMode: "auto" },
+      ],
+    });
+    const tap = (el: Element, pointerId: number) => {
+      const m = { bubbles: true, pointerType: "mouse", pointerId, button: 0 };
+      fireEvent(el, new PointerEvent("pointerdown", m));
+      fireEvent(el, new PointerEvent("pointerup", m));
+      fireEvent(el, new PointerEvent("click", { ...m, detail: 1 }));
+    };
+    const desk = render(
+      <div>
+        <HubMenu />
+        <button type="button" onClick={onSessionClick}>
+          某会话
+        </button>
+      </div>,
+    );
+    const hubBtn = screen.getByRole("button", { name: /切换 Hub：Tencent-Hub/ });
+    fireEvent.click(hubBtn);
+    expect(screen.getByRole("menu", { name: "切换 Hub" })).toBeTruthy();
+    tap(screen.getByRole("button", { name: "某会话" }), 1);
+    expect(screen.queryByRole("menu", { name: "切换 Hub" })).toBeNull();
+    expect(onSessionClick).not.toHaveBeenCalled();
+
+    fireEvent.click(hubBtn);
+    tap(hubBtn, 2);
+    expect(screen.queryByRole("menu", { name: "切换 Hub" })).toBeNull();
+    desk.unmount();
+
+    const origMM = window.matchMedia;
+    const noop = vi.fn();
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (q: string) =>
+        ({
+          matches: q.includes("max-width"),
+          media: q,
+          addEventListener: noop,
+          removeEventListener: noop,
+        }) as unknown as MediaQueryList,
+    );
+    try {
+      const mob = render(<HubMenu />);
+      fireEvent.click(screen.getByRole("button", { name: /切换 Hub：Tencent-Hub/ }));
+      const backdrop = document.querySelector<HTMLElement>("[data-mesh-popover]")!;
+      fireEvent(
+        backdrop,
+        new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch", pointerId: 5 }),
+      );
+      expect(screen.getByRole("dialog", { name: "切换 Hub" })).toBeTruthy();
+      fireEvent.click(backdrop);
+      expect(screen.queryByRole("dialog", { name: "切换 Hub" })).toBeNull();
+      mob.unmount();
+    } finally {
+      window.matchMedia = origMM;
+    }
   });
 });

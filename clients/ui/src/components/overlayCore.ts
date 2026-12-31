@@ -75,9 +75,9 @@ export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () 
 /** 触摸按下后若 pointerup 落入沙箱 iframe 等丢事件场景，超时兜底清理全局捕获监听器。 */
 const SUPPRESS_CLICK_FALLBACK_MS = 2000;
 
-/** 只消耗当前触摸/笔抬起后的合成点击；拖动取消、下一次按下和键盘激活不能被误吞。 */
+/** 仅消耗本次主指针（鼠标/触摸/手写笔）按下关闭浮层后的那一次点击；右键、拖动取消、新手势和键盘激活不被误吞。 */
 export function suppressNextClick(down: PointerEvent) {
-  if (down.pointerType !== "touch" && down.pointerType !== "pen") return;
+  if (typeof down.button === "number" && down.button > 0) return;
   const ac = new AbortController();
   const options = { capture: true, signal: ac.signal };
   let timer = 0;

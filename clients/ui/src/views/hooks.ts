@@ -444,6 +444,8 @@ export function useDismiss(
       const target = e.target as Node | null;
       if (!target) return;
       if (ref.current?.contains(target) || contentRef?.current?.contains(target)) return;
+      // 窄屏底部抽屉由外层 [data-mesh-popover] 遮罩自身在 click 收起；不在 pointerdown 提前卸载，杜绝抬手穿透点进会话或重开按钮。
+      if (contentRef?.current?.closest("[data-mesh-popover]")?.contains(target)) return;
       for (const pop of ownedPopoversRef.current) {
         if (pop.contains(target)) return;
       }
