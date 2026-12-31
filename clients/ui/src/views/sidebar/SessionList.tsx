@@ -23,6 +23,7 @@ import {
   selectVisibleSidebarChildren,
   SidebarChildList,
   sliceSidebarChildren,
+  type ChildListMode,
 } from "./ChildSessionRow";
 import { PinnedList } from "./PinnedList";
 import { buildGroupShownAndOffsets, SessionGroupCard, type SessionGroup } from "./SessionGroupCard";
@@ -79,7 +80,7 @@ export function SessionList(props: {
   const runStartedAt = useMesh((s) => s.runStartedAt);
   const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
+  const [childModes, setChildModes] = useState<Record<string, ChildListMode>>({});
   const [checkingArchive, setCheckingArchive] = useState(false);
   const checkingArchiveRef = useRef(false);
   const [pendingArchive, setPendingArchive] = useState<{
@@ -104,7 +105,7 @@ export function SessionList(props: {
     setPendingArchive(null);
     setClosed({});
     setExpanded({});
-    setExpandedChildren({});
+    setChildModes({});
     shiftGuardRef.current.reset();
     lastExpandedActiveRef.current = null;
     lastScrolledActiveRef.current = null;
@@ -141,13 +142,20 @@ export function SessionList(props: {
       if (list.length === 0) continue;
       const { shown, hasToggle } = sliceSidebarChildren(
         list,
-        Boolean(expandedChildren[pid]),
+        childModes[pid] ?? "preview",
         activeId,
       );
       map.set(pid, shown.length + (hasToggle ? 1 : 0));
     }
     return map;
-  }, [visibleChildrenByParent, expandedChildren, activeId]);
+  }, [visibleChildrenByParent, childModes, activeId]);
+
+  useEffect(() => {
+    if (!activeId || !effectiveActiveId || activeId === effectiveActiveId) return;
+    setChildModes((m) =>
+      m[effectiveActiveId] === "collapsed" ? { ...m, [effectiveActiveId]: "preview" } : m,
+    );
+  }, [activeId, effectiveActiveId]);
 
   const { busyChildCounts, waitingCollabNotes } = useMemo(() => {
     const counts = new Map<string, number>();
@@ -258,10 +266,6 @@ export function SessionList(props: {
     }
   }, [pendingArchive, archiveIds, mountedRef]);
 
-  const handleSelect = useCallback((sessionId: string) => {
-    selectSession(sessionId);
-  }, []);
-
   const handlePin = useCallback(
     (sessionId: string) => {
       const state = useMesh.getState();
@@ -294,6 +298,7 @@ export function SessionList(props: {
     [requestArchive, markUserLayoutChange],
   );
 
+  const handleSelect = useCallback((sessionId: string) => selectSession(sessionId), []);
   const handleToggleClosed = useCallback(
     (key: string, nextClosed: boolean) => {
       markUserLayoutChange();
@@ -301,7 +306,6 @@ export function SessionList(props: {
     },
     [markUserLayoutChange],
   );
-
   const handleToggleExpanded = useCallback(
     (key: string, nextExpanded: boolean) => {
       markUserLayoutChange();
@@ -309,32 +313,25 @@ export function SessionList(props: {
     },
     [markUserLayoutChange],
   );
-
-  const handleToggleChildren = useCallback(
-    (parentId: string) => {
+  const handleChildMode = useCallback(
+    (parentId: string, next: ChildListMode) => {
       markUserLayoutChange();
-      setExpandedChildren((m) => ({ ...m, [parentId]: !m[parentId] }));
+      setChildModes((m) => ({ ...m, [parentId]: next }));
     },
     [markUserLayoutChange],
   );
-
   const handleTriggerGroupArchive = useCallback(
-    (group: SessionGroup) => {
-      trigger(group.key, () => requestArchive(group.sessions, group.name));
-    },
+    (group: SessionGroup) => trigger(group.key, () => requestArchive(group.sessions, group.name)),
     [trigger, requestArchive],
   );
 
   const effectiveNoteOf = (s: Session, note?: string) => {
-    const waitingCollab = !s.archived && waitingCollabParents.has(s.id);
-    return (
-      note ??
-      (!s.archived && s.pending_summary
-        ? s.pending_summary
-        : waitingCollab
-          ? (waitingCollabNotes.get(s.id) ?? "协作等待审批或回答")
-          : undefined)
-    );
+    if (note !== undefined) return note;
+    if (s.archived) return undefined;
+    if (s.pending_summary) return s.pending_summary;
+    return waitingCollabParents.has(s.id)
+      ? (waitingCollabNotes.get(s.id) ?? "协作等待审批或回答")
+      : undefined;
   };
 
   const archiveBusy = checkingArchive || pendingArchive !== null;
@@ -378,13 +375,13 @@ export function SessionList(props: {
         {parentNode}
         <SidebarChildList
           items={kids}
-          expanded={Boolean(expandedChildren[s.id])}
+          mode={childModes[s.id] ?? "preview"}
           narrow={props.narrow}
           activeId={activeId}
           runStartedAt={runStartedAt}
           onSelect={handleSelect}
           onPrefetch={handlePrefetch}
-          onToggleExpand={() => handleToggleChildren(s.id)}
+          onModeChange={(next) => handleChildMode(s.id, next)}
         />
       </div>
     );

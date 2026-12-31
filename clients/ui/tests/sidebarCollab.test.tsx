@@ -506,20 +506,26 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       view.container.querySelector('[data-session-id="p-solo"] [data-status-slot]'),
     ).not.toBeNull();
 
-    // 默认最多露出 3 个子代理 + 「更多 (5)」折叠入口
+    // 默认最多露出 3 个子代理 + 「更多 (5)」与「收起」入口
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
     const moreBtn = view.getByRole("button", { name: "更多 (5)" });
     expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
 
-    // 展开后展示全部 8 个子代理，按钮切换为「收起」
+    // 展开后展示全部 8 个子代理，一键「收起」折叠全部子代理为单行汇总
     fireEvent.click(moreBtn);
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(8);
     const collapseBtn = view.getByRole("button", { name: "收起" });
     expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
-
-    // 收起后恢复 3 个子代理；切入第 6 个子代理时仍确保当前子代理可见不被折进「更多」
     fireEvent.click(collapseBtn);
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
+    const summaryBtn = view.getByRole("button", { name: "8 个子代理" });
+    expect(summaryBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 再次展开恢复 3 个预览；切入第 6 个子代理时仍确保当前子代理可见，即使处于折叠态也会自动展开
+    fireEvent.click(summaryBtn);
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
+    fireEvent.click(view.getByRole("button", { name: "收起" }));
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
     act(() => {
       useMesh.setState({ activeId: "c-6" });
     });
@@ -527,5 +533,30 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(
       view.container.querySelector('[data-child-row="true"][data-session-id="c-6"]'),
     ).not.toBeNull();
+  });
+
+  it("仅 2~3 个子代理时也提供一键收起并折叠为单行汇总", () => {
+    const parent = makeSession({
+      id: "p-3",
+      title: "FluxLLM开发",
+      status: "running",
+      updated_at: 20_000,
+    });
+    const kids = [1, 2, 3].map((i) =>
+      makeSession({
+        id: `k-${i}`,
+        parent_id: "p-3",
+        title: `子代理-${i}`,
+        status: "running",
+        updated_at: 20_000 - i,
+      }),
+    );
+    useMesh.setState({ sessions: [parent, ...kids], activeId: "p-3" });
+    const view = render(<SessionList query="" narrow={false} />);
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
+    fireEvent.click(view.getByRole("button", { name: "收起" }));
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
+    fireEvent.click(view.getByRole("button", { name: "3 个子代理" }));
+    expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
   });
 });

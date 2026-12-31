@@ -1,6 +1,7 @@
 // 侧栏主会话下方轻量露出的活跃/当前子代理迷你行（仅状态展示与一键直达，不独立提供置顶或归档操作）。
 
 import { memo, useCallback, useContext, useEffect, useRef } from "react";
+import { Icon } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
 import type { CollabChild } from "../../protocol";
 import { tick, titleOf } from "../../lib/format";
@@ -26,16 +27,21 @@ export interface SidebarChildItem {
   bgTaskCount: number;
 }
 
-/** 按展开态裁剪侧栏子代理列表，默认最多露出 3 条并保证当前查看的子会话始终可见。 */
+export type ChildListMode = "collapsed" | "preview" | "all";
+
+/** 按折叠/预览/全展模式裁剪侧栏子代理列表（≥2 条时提供一键全部收起，预览态最多 3 条且保证当前子会话可见）。 */
 export function sliceSidebarChildren(
   kids: readonly SidebarChildItem[],
-  expanded: boolean,
+  mode: ChildListMode,
   activeId: string | null,
 ): { shown: SidebarChildItem[]; hiddenCount: number; hasToggle: boolean } {
-  if (kids.length <= SIDEBAR_CHILD_PREVIEW) {
+  if (kids.length <= 1) {
     return { shown: [...kids], hiddenCount: 0, hasToggle: false };
   }
-  if (expanded) {
+  if (mode === "collapsed") {
+    return { shown: [], hiddenCount: kids.length, hasToggle: true };
+  }
+  if (mode === "all" || kids.length <= SIDEBAR_CHILD_PREVIEW) {
     return { shown: [...kids], hiddenCount: 0, hasToggle: true };
   }
   const top = kids.slice(0, SIDEBAR_CHILD_PREVIEW);
@@ -216,17 +222,18 @@ export const ChildSessionRow = memo(function ChildSessionRow(props: {
 
 export const SidebarChildList = memo(function SidebarChildList(props: {
   items: readonly SidebarChildItem[];
-  expanded: boolean;
+  mode: ChildListMode;
   narrow: boolean;
   activeId: string | null;
   runStartedAt: Readonly<Record<string, number>>;
   onSelect: (sessionId: string) => void;
   onPrefetch?: (sessionId: string) => void;
-  onToggleExpand: () => void;
+  onModeChange: (next: ChildListMode) => void;
 }) {
-  const { items, expanded, narrow, activeId, runStartedAt, onSelect, onPrefetch, onToggleExpand } =
-    props;
-  const { shown, hiddenCount, hasToggle } = sliceSidebarChildren(items, expanded, activeId);
+  const { items, mode, narrow, activeId, runStartedAt, onSelect, onPrefetch, onModeChange } = props;
+  const { shown, hiddenCount, hasToggle } = sliceSidebarChildren(items, mode, activeId);
+  const hasWaiting =
+    mode === "collapsed" && items.some((i) => i.session.status === "waiting_approval");
   return (
     <>
       {shown.map((item) => (
@@ -241,15 +248,40 @@ export const SidebarChildList = memo(function SidebarChildList(props: {
         />
       ))}
       {hasToggle ? (
-        <button
-          type="button"
-          className={styles.childMore}
-          data-child-more=""
-          aria-expanded={expanded}
-          onClick={onToggleExpand}
-        >
-          {expanded ? "收起" : `更多 (${hiddenCount})`}
-        </button>
+        mode === "collapsed" ? (
+          <button
+            type="button"
+            className={styles.childMore}
+            data-child-more=""
+            aria-expanded={false}
+            onClick={() => onModeChange("preview")}
+          >
+            <Icon name="chevR" size={12} className={styles.childMoreIco} />
+            <span>{items.length} 个子代理</span>
+            {hasWaiting ? <span className={styles.childMetaWarn}>· 待审批</span> : null}
+          </button>
+        ) : (
+          <div className={styles.childMoreBar} data-child-more="">
+            {hiddenCount > 0 ? (
+              <button
+                type="button"
+                className={styles.childMoreBtn}
+                aria-expanded={false}
+                onClick={() => onModeChange("all")}
+              >
+                更多 ({hiddenCount})
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={styles.childMoreBtn}
+              aria-expanded={true}
+              onClick={() => onModeChange("collapsed")}
+            >
+              收起
+            </button>
+          </div>
+        )
       ) : null}
     </>
   );
