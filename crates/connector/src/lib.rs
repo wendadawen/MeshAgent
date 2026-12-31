@@ -4,6 +4,7 @@
 
 mod bridge;
 mod conn;
+mod diagnose;
 mod html_preview;
 pub mod notify;
 mod pool;
@@ -13,6 +14,7 @@ mod traits;
 
 pub use bridge::{BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, run_event_forwarder};
 pub use conn::ConnectionProfile;
+pub use diagnose::{NetworkDiagnostics, RouteProbeResult, RouteProbeStatus};
 pub use html_preview::{
     HTML_PREVIEW_SCHEME, HtmlPreviewHandle, HtmlPreviewStore, build_http_preview_response,
 };

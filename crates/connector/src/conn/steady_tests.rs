@@ -275,7 +275,10 @@ async fn inflight_silent_check_reuses_wait_ack_token_without_dropping_ack() {
     );
 
     // 此时旧 WaitAck 的回执到达必须被接受并保持连接健康，超过 probe_timeout(300ms) 不得断连。
-    peer.send(&ServerFrame::HeartbeatAck { ts: wait_ts });
+    peer.send(&ServerFrame::HeartbeatAck {
+        ts: wait_ts,
+        lan_addrs: Vec::new(),
+    });
     tokio::time::advance(Duration::from_millis(50)).await;
     peer.send(&empty_links_response(id));
     assert!(matches!(reply_rx.await, Ok(Ok(Reply::Links { .. }))));

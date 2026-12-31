@@ -263,7 +263,7 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
     let (state_tx, mut state_rx) = watch::channel((ConnectionState::Connecting, 0));
     let (_rpc_tx, rpc_rx) = mpsc::channel(8);
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (_wake_tx, wake_rx) = watch::channel(0);
+    let (_wake_tx, wake_rx) = watch::channel(crate::conn::WakeSignal::default());
     let timing = ConnTiming {
         handshake_timeout: Duration::from_millis(200),
         ..ConnTiming::default()
@@ -423,7 +423,7 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
     let (state_tx, mut state_rx) = watch::channel((ConnectionState::Connecting, 0));
     let (_rpc_tx, rpc_rx) = mpsc::channel(8);
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (_wake_tx, wake_rx) = watch::channel(0);
+    let (_wake_tx, wake_rx) = watch::channel(crate::conn::WakeSignal::default());
     let timing = ConnTiming {
         heartbeat_interval: Duration::from_millis(50),
         heartbeat_timeout: Duration::from_millis(80),

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use mesh_protocol::{Command, ErrorCode, ErrorPayload, EventEnvelope, Reply};
 use serde::Serialize;
 
+use crate::diagnose::{NetworkDiagnostics, diagnose_hub_with_pool};
 use crate::notify::NotifyTarget;
 use crate::pool::HubPool;
 use crate::store::FileHubStore;
@@ -249,6 +250,25 @@ impl HubClient {
         let key = pub_key.to_owned();
         self.run_store(move |store| store.has_pinned_hub(&id, &key))
             .await
+    }
+
+    /// 并发探测指定 Hub 的 UDP 发现、局域网直连与中继连通性（零副作用，不干扰在线连接）。
+    pub async fn diagnose_hub_network(
+        &self,
+        hub_id: &str,
+    ) -> Result<NetworkDiagnostics, ErrorPayload> {
+        let id = hub_id.to_owned();
+        let hub = self
+            .run_store(move |store| {
+                store
+                    .list()
+                    .map_err(ErrorPayload::from)?
+                    .into_iter()
+                    .find(|item| item.hub_id == id)
+                    .ok_or_else(|| ErrorPayload::from(ErrorCode::HubNotFound))
+            })
+            .await?;
+        Ok(diagnose_hub_with_pool(&self.pool, hub).await)
     }
 }
 

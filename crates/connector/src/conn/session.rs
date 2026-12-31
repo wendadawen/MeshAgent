@@ -14,7 +14,7 @@ use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 
 use super::beat::Beat;
 use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
-use super::routes::{DialError, dial_candidates_ordered};
+use super::routes::{DialError, dial_candidates_with_head_start};
 use super::{
     ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled,
     wait_rewake,
@@ -192,7 +192,7 @@ impl ConnMachine {
     }
 
     async fn open_channel(&mut self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
-        let _ = self.wake_rx.borrow_and_update();
+        self.seen_net_seq = self.wake_rx.borrow_and_update().net_seq;
         let rewake_ready_at = self
             .last_rewake
             .map(|t| t + self.args.timing.rewake_debounce);
@@ -202,17 +202,22 @@ impl ConnMachine {
             .is_some_and(|until| Instant::now() < until);
         let mut cancel_rx = self.cancel_rx.clone();
         let mut wake_rx = self.wake_rx.clone();
-        let dial = dial_candidates_ordered(
+        let seen_net = self.seen_net_seq;
+        let dial = dial_candidates_with_head_start(
             &self.args.dialer,
             &self.args.config,
             self.args.timing.handshake_timeout,
+            self.args.timing.lan_head_start,
             prefer_relay,
             Some(&self.cancel_rx),
         );
         let res = tokio::select! {
             biased;
             _ = until_cancelled(&mut cancel_rx) => return Err(SessionEnd::Cancelled),
-            _ = wait_rewake(&mut wake_rx, rewake_ready_at), if allow_rewake => return Err(SessionEnd::Rewake),
+            net = wait_rewake(&mut wake_rx, seen_net, rewake_ready_at), if allow_rewake => {
+                self.seen_net_seq = wake_rx.borrow().net_seq;
+                return Err(SessionEnd::Rewake(net));
+            }
             res = dial => res,
         };
         res.map_err(|err| match err {
@@ -244,10 +249,12 @@ impl ConnMachine {
         let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
         let since_seq = self.synced.then_some(self.last_seq);
         let mut cancel_rx = self.cancel_rx.clone();
+        let seen_net = self.seen_net_seq;
         let (view, aligned_last_seq, _) = tokio::select! {
             biased;
-            _ = wait_rewake(&mut self.wake_rx, rewake_ready_at), if allow_rewake => {
-                return Err(SessionEnd::Rewake);
+            net = wait_rewake(&mut self.wake_rx, seen_net, rewake_ready_at), if allow_rewake => {
+                self.seen_net_seq = self.wake_rx.borrow().net_seq;
+                return Err(SessionEnd::Rewake(net));
             }
             res = handshake_conn_io(
                 io,
@@ -312,7 +319,18 @@ impl ConnMachine {
         beat: &mut Beat,
     ) -> Result<InboundEffect, SessionEnd> {
         match frame {
-            ServerFrame::HeartbeatAck { ts } => {
+            ServerFrame::HeartbeatAck { ts, lan_addrs } => {
+                let mut updated_lan = false;
+                if !lan_addrs.is_empty() {
+                    let fresh: Vec<String> = mesh_transport::filter_remote_lan_addrs(lan_addrs)
+                        .into_iter()
+                        .map(|addr| mesh_transport::lan_url(&addr))
+                        .collect();
+                    if self.record_hub_lan_urls(&fresh) {
+                        view.lan_urls = self.args.config.lan_urls.clone();
+                        updated_lan = true;
+                    }
+                }
                 let matched_sent_at = match beat {
                     Beat::Pending(p) if ts == p.token_ts => {
                         Some(io.hb_sent_at(p.hb_seq).unwrap_or(p.sent_at))
@@ -325,6 +343,9 @@ impl ConnMachine {
                     *beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                     self.publish_connected(view);
                     return Ok(InboundEffect::HeartbeatAcked);
+                }
+                if updated_lan {
+                    self.publish_connected(view);
                 }
                 Ok(InboundEffect::None)
             }

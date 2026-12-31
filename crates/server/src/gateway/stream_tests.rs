@@ -177,7 +177,7 @@ async fn control_preempts_data_and_revocation_never_poisons_inflight_send() {
     for _ in 0..4 {
         kinds.push(match next_frame(&mut out).await {
             ServerFrame::Event { .. } => "ev",
-            ServerFrame::HeartbeatAck { ts: 77 } => "hb",
+            ServerFrame::HeartbeatAck { ts: 77, .. } => "hb",
             other => panic!("意外帧: {other:?}"),
         });
     }
@@ -232,8 +232,28 @@ async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
     send_hb(&in1, 11).await;
     assert!(matches!(
         next_frame(&mut out1).await,
-        ServerFrame::HeartbeatAck { ts: 11 }
+        ServerFrame::HeartbeatAck { ts: 11, lan_addrs } if lan_addrs.is_empty()
     ));
+    // 宿主机切网刷新局域网地址快照后，下一条心跳必须增量下发新地址，后续稳态心跳归零。
+    state
+        .lan_addrs
+        .update(vec!["192.168.145.43:39771".to_owned()]);
+    send_hb(&in1, 12).await;
+    assert_eq!(
+        next_frame(&mut out1).await,
+        ServerFrame::HeartbeatAck {
+            ts: 12,
+            lan_addrs: vec!["192.168.145.43:39771".to_owned()],
+        }
+    );
+    send_hb(&in1, 13).await;
+    assert_eq!(
+        next_frame(&mut out1).await,
+        ServerFrame::HeartbeatAck {
+            ts: 13,
+            lan_addrs: Vec::new(),
+        }
+    );
     let live_seq = pub_hub(&state, HubScope::Settings).await;
     assert!(
         matches!(next_frame(&mut out1).await, ServerFrame::Event { envelope } if envelope.seq == live_seq)
@@ -251,7 +271,7 @@ async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
     let mut before_ack = 0usize;
     while !matches!(
         next_frame(&mut out2).await,
-        ServerFrame::HeartbeatAck { ts: 99 }
+        ServerFrame::HeartbeatAck { ts: 99, .. }
     ) {
         before_ack += 1;
     }

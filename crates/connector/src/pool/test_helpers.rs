@@ -27,7 +27,7 @@ impl HubPool {
         }
         let mut hubs = lock(&self.hubs);
         let (cancel_tx, _) = watch::channel(false);
-        let (wake_tx, _) = watch::channel(0u64);
+        let (wake_tx, _) = watch::channel(crate::conn::WakeSignal::default());
         let (state_tx, state_rx) = watch::channel((state, 1));
         let state_tx = Arc::new(state_tx);
         lock(&self.test_state_txs).insert(hub_id.to_owned(), Arc::clone(&state_tx));

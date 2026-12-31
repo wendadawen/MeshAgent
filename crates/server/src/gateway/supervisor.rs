@@ -30,9 +30,10 @@ fn network_fingerprint(addrs: &[String]) -> (Option<String>, Vec<String>) {
     (primary, sorted)
 }
 
-/// 定时零发包监测宿主机活跃非回环网卡变化：Wi-Fi/热点切换时立即递增唤醒信号通知中继秒重连。
+/// 定时零发包监测宿主机活跃非回环网卡变化：Wi-Fi/热点切换时更新局域网地址快照并唤醒中继秒重连。
 pub(super) fn spawn_network_watcher(
     listen_addr: String,
+    state: Arc<AppState>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> (JoinHandle<()>, watch::Receiver<u64>) {
     let (wake_tx, wake_rx) = watch::channel(0u64);
@@ -44,8 +45,8 @@ pub(super) fn spawn_network_watcher(
             let _ = stop_rx.wait_for(|flag| *flag).await;
             return;
         }
-        let mut prev =
-            network_fingerprint(&filter_remote_lan_addrs(detect_lan_addrs(&listen_addr)));
+        let initial = filter_remote_lan_addrs(detect_lan_addrs(&listen_addr));
+        let mut prev = network_fingerprint(&initial);
         let mut ticker = interval(NET_WATCH_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ticker.tick().await;
@@ -59,9 +60,10 @@ pub(super) fn spawn_network_watcher(
                     if next != prev {
                         tracing::info!(
                             lan_addrs = ?live,
-                            "检测到宿主机局域网网卡变化，触发 WSS 中继即时重连"
+                            "检测到宿主机局域网网卡变化，刷新地址快照并触发 WSS 中继即时重连"
                         );
                         prev = next;
+                        state.lan_addrs.update(live);
                         wake_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                     }
                 }

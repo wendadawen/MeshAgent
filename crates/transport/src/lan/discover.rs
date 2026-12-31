@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
 use crate::shared::unmap_ipv4;
 
+use super::addrs::is_physical_lan_v4_iface;
 use super::{detect_lan_addrs, filter_remote_lan_addrs, is_allowed_lan_addr, lan_url};
 
 /// 同局域网 UDP 发现固定端口（与默认 WebSocket 监听端口 39771 相邻）。
@@ -134,29 +135,35 @@ impl LanDiscoveryResponder {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbePlan {
+    bind_ip: Ipv4Addr,
+    targets: Vec<SocketAddr>,
+}
+
 /// 在当前所在局域网/热点子网内零中继探测指定 `node_id` 的实时直连 WebSocket 地址。
+///
+/// 对每张活跃物理 IPv4 局域网/热点网卡分别绑定独立源地址发广播，并额外保留 `0.0.0.0` 兜底，
+/// 确保手机开热点（默认路由在 5G 蜂窝）或多网卡 VPN 宿主机也能把探测包送到真实局域网。
 pub async fn discover_hub_lan_urls(node_id: &str, timeout: Duration) -> Vec<String> {
     let trimmed = node_id.trim();
     if trimmed.is_empty() || timeout.is_zero() {
         return Vec::new();
     }
-    let targets = broadcast_targets(LAN_DISCOVERY_PORT);
-    discover_hub_lan_urls_on(trimmed, timeout, &targets, false).await
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let plans = probe_plans_from_interfaces(&interfaces, LAN_DISCOVERY_PORT);
+    discover_hub_lan_urls_with_plans(trimmed, timeout, &plans, false).await
 }
 
-async fn discover_hub_lan_urls_on(
+async fn discover_hub_lan_urls_with_plans(
     node_id: &str,
     timeout: Duration,
-    targets: &[SocketAddr],
+    plans: &[ProbePlan],
     allow_loopback: bool,
 ) -> Vec<String> {
-    if targets.is_empty() {
+    if plans.is_empty() {
         return Vec::new();
     }
-    let Ok(socket) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await else {
-        return Vec::new();
-    };
-    let _ = socket.set_broadcast(true);
     let nonce = generate_nonce();
     let probe = ProbePacket {
         v: DISCOVERY_VERSION,
@@ -167,26 +174,69 @@ async fn discover_hub_lan_urls_on(
     let Ok(payload) = serde_json::to_vec(&probe) else {
         return Vec::new();
     };
-
-    send_probe_burst(&socket, &payload, targets).await;
     let deadline = tokio::time::Instant::now() + timeout;
     let retry_at =
         (timeout >= Duration::from_millis(160)).then(|| tokio::time::Instant::now() + timeout / 2);
+
+    let mut tasks = JoinSet::new();
+    for plan in plans {
+        if plan.targets.is_empty() {
+            continue;
+        }
+        let Ok(socket) = UdpSocket::bind(SocketAddr::from((plan.bind_ip, 0))).await else {
+            continue;
+        };
+        let _ = socket.set_broadcast(true);
+        let ctx = SocketProbeCtx {
+            payload: payload.clone(),
+            targets: plan.targets.clone(),
+            node_id: node_id.to_owned(),
+            nonce: nonce.clone(),
+            deadline,
+            retry_at,
+            allow_loopback,
+        };
+        tasks.spawn(async move { run_socket_probe(socket, ctx).await });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(found) = joined
+            && !found.is_empty()
+        {
+            tasks.abort_all();
+            debug!(node_id = %node_id, count = found.len(), "局域网 UDP 发现命中 Hub 直连地址");
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+struct SocketProbeCtx {
+    payload: Vec<u8>,
+    targets: Vec<SocketAddr>,
+    node_id: String,
+    nonce: String,
+    deadline: tokio::time::Instant,
+    retry_at: Option<tokio::time::Instant>,
+    allow_loopback: bool,
+}
+
+async fn run_socket_probe(socket: UdpSocket, ctx: SocketProbeCtx) -> Vec<String> {
+    send_probe_burst(&socket, &ctx.payload, &ctx.targets).await;
     let mut retried = false;
     let mut buf = [0u8; MAX_PACKET_BYTES];
     let mut found = Vec::new();
-
     loop {
-        let next_tick = match retry_at {
-            Some(at) if !retried => at.min(deadline),
-            _ => deadline,
+        let next_tick = match ctx.retry_at {
+            Some(at) if !retried => at.min(ctx.deadline),
+            _ => ctx.deadline,
         };
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(next_tick) => {
-                if let Some(at) = retry_at && !retried && tokio::time::Instant::now() >= at && at < deadline {
+                if let Some(at) = ctx.retry_at && !retried && tokio::time::Instant::now() >= at && at < ctx.deadline {
                     retried = true;
-                    send_probe_burst(&socket, &payload, targets).await;
+                    send_probe_burst(&socket, &ctx.payload, &ctx.targets).await;
                     continue;
                 }
                 break;
@@ -200,20 +250,19 @@ async fn discover_hub_lan_urls_on(
                 };
                 if reply.v != DISCOVERY_VERSION
                     || reply.reply != "mesh"
-                    || reply.node_id != node_id
-                    || reply.nonce != nonce
+                    || reply.node_id != ctx.node_id
+                    || reply.nonce != ctx.nonce
                     || reply.port == 0
                 {
                     continue;
                 }
-                push_valid_candidate(&mut found, SocketAddr::new(src.ip(), reply.port), allow_loopback);
+                push_valid_candidate(&mut found, SocketAddr::new(src.ip(), reply.port), ctx.allow_loopback);
                 for raw in reply.addrs.into_iter().take(MAX_REPLY_ADDRS) {
                     if let Ok(sock) = raw.parse::<SocketAddr>() {
-                        push_valid_candidate(&mut found, sock, allow_loopback);
+                        push_valid_candidate(&mut found, sock, ctx.allow_loopback);
                     }
                 }
                 if !found.is_empty() {
-                    debug!(node_id = %node_id, count = found.len(), "局域网 UDP 发现命中 Hub 直连地址");
                     break;
                 }
             }
@@ -243,15 +292,12 @@ async fn send_probe_burst(socket: &UdpSocket, payload: &[u8], targets: &[SocketA
     }
 }
 
-fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
-    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
-    broadcast_targets_from_interfaces(&interfaces, port)
-}
-
-fn broadcast_targets_from_interfaces(interfaces: &[Interface], port: u16) -> Vec<SocketAddr> {
-    let mut targets = Vec::new();
+fn probe_plans_from_interfaces(interfaces: &[Interface], port: u16) -> Vec<ProbePlan> {
+    let global = SocketAddr::from((Ipv4Addr::BROADCAST, port));
+    let mut plans: Vec<ProbePlan> = Vec::new();
+    let mut fallback_targets = Vec::new();
     for iface in interfaces {
-        if !iface.is_oper_up() || iface.is_loopback() {
+        if !is_physical_lan_v4_iface(iface) {
             continue;
         }
         let IfAddr::V4(v4) = &iface.addr else {
@@ -268,16 +314,29 @@ fn broadcast_targets_from_interfaces(interfaces: &[Interface], port: u16) -> Vec
         if bcast.is_unspecified() || bcast.is_loopback() || bcast == v4.ip {
             continue;
         }
-        let addr = SocketAddr::from((bcast, port));
-        if !targets.contains(&addr) {
-            targets.push(addr);
+        let directed = SocketAddr::from((bcast, port));
+        if !fallback_targets.contains(&directed) {
+            fallback_targets.push(directed);
+        }
+        if !plans.iter().any(|p| p.bind_ip == v4.ip) {
+            let mut targets = vec![directed];
+            if directed != global {
+                targets.push(global);
+            }
+            plans.push(ProbePlan {
+                bind_ip: v4.ip,
+                targets,
+            });
         }
     }
-    let global = SocketAddr::from((Ipv4Addr::BROADCAST, port));
-    if !targets.contains(&global) {
-        targets.push(global);
+    if !fallback_targets.contains(&global) {
+        fallback_targets.push(global);
     }
-    targets
+    plans.push(ProbePlan {
+        bind_ip: Ipv4Addr::UNSPECIFIED,
+        targets: fallback_targets,
+    });
+    plans
 }
 
 fn bind_reusable_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
@@ -331,22 +390,18 @@ mod tests {
         )
         .expect("responder");
 
-        let found = discover_hub_lan_urls_on(
-            "node-target",
-            Duration::from_secs(1),
-            &[responder_addr],
-            true,
-        )
-        .await;
+        let plans = vec![ProbePlan {
+            bind_ip: Ipv4Addr::UNSPECIFIED,
+            targets: vec![responder_addr],
+        }];
+        let found =
+            discover_hub_lan_urls_with_plans("node-target", Duration::from_secs(1), &plans, true)
+                .await;
         assert_eq!(found, vec!["ws://127.0.0.1:39771/ws"]);
 
-        let missed = discover_hub_lan_urls_on(
-            "node-other",
-            Duration::from_millis(80),
-            &[responder_addr],
-            true,
-        )
-        .await;
+        let missed =
+            discover_hub_lan_urls_with_plans("node-other", Duration::from_millis(80), &plans, true)
+                .await;
         assert!(missed.is_empty(), "不匹配的 node_id 必须静默忽略");
 
         let _ = stop_tx.send(true);
@@ -357,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_listen_addr_skips_responder_and_broadcast_targets_include_directed_subnets() {
+    fn loopback_listen_addr_skips_responder_and_probe_plans_bind_physical_nics_only() {
         let (_tx, rx) = watch::channel(false);
         assert!(
             LanDiscoveryResponder::spawn("n1".into(), "127.0.0.1:39771".into(), rx).is_none(),
@@ -380,6 +435,36 @@ mod tests {
                 adapter_name: "ap0".into(),
             },
             Interface {
+                name: "utun4".into(),
+                addr: IfAddr::V4(Ifv4Addr {
+                    ip: Ipv4Addr::new(192, 168, 255, 10),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                    prefixlen: 24,
+                    broadcast: None,
+                }),
+                index: Some(2),
+                oper_status: IfOperStatus::Up,
+                is_p2p: true,
+                mac_addr: None,
+                #[cfg(windows)]
+                adapter_name: "utun4".into(),
+            },
+            Interface {
+                name: "docker0".into(),
+                addr: IfAddr::V4(Ifv4Addr {
+                    ip: Ipv4Addr::new(172, 17, 0, 1),
+                    netmask: Ipv4Addr::new(255, 255, 0, 0),
+                    prefixlen: 16,
+                    broadcast: None,
+                }),
+                index: Some(3),
+                oper_status: IfOperStatus::Up,
+                is_p2p: false,
+                mac_addr: None,
+                #[cfg(windows)]
+                adapter_name: "docker0".into(),
+            },
+            Interface {
                 name: "lo0".into(),
                 addr: IfAddr::V4(Ifv4Addr {
                     ip: Ipv4Addr::LOCALHOST,
@@ -387,7 +472,7 @@ mod tests {
                     prefixlen: 8,
                     broadcast: None,
                 }),
-                index: Some(2),
+                index: Some(4),
                 oper_status: IfOperStatus::Up,
                 is_p2p: false,
                 mac_addr: None,
@@ -395,12 +480,24 @@ mod tests {
                 adapter_name: "lo0".into(),
             },
         ];
-        let targets = broadcast_targets_from_interfaces(&ifaces, LAN_DISCOVERY_PORT);
+        let plans = probe_plans_from_interfaces(&ifaces, LAN_DISCOVERY_PORT);
         assert_eq!(
-            targets,
+            plans,
             vec![
-                SocketAddr::from(([192, 168, 145, 255], LAN_DISCOVERY_PORT)),
-                SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+                ProbePlan {
+                    bind_ip: Ipv4Addr::new(192, 168, 145, 199),
+                    targets: vec![
+                        SocketAddr::from(([192, 168, 145, 255], LAN_DISCOVERY_PORT)),
+                        SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+                    ],
+                },
+                ProbePlan {
+                    bind_ip: Ipv4Addr::UNSPECIFIED,
+                    targets: vec![
+                        SocketAddr::from(([192, 168, 145, 255], LAN_DISCOVERY_PORT)),
+                        SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+                    ],
+                },
             ]
         );
     }

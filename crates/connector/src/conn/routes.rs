@@ -182,7 +182,7 @@ pub(super) async fn dial_candidates_ordered(
     .await
 }
 
-async fn dial_candidates_with_head_start(
+pub(super) async fn dial_candidates_with_head_start(
     dialer: &Arc<dyn Dialer>,
     config: &HubConfig,
     handshake_timeout: Duration,
@@ -306,6 +306,7 @@ async fn dial_groups(
 
     let mut cancel_owned = cancel_rx.cloned();
     let mut last_error = String::from("建立通道超时");
+    let mut last_lan_error: Option<String> = None;
     let mut lan_key_rejected: Option<String> = None;
     let mut relay_key_rejected: Option<String> = None;
     let mut lan_transient_failed = false;
@@ -373,12 +374,17 @@ async fn dial_groups(
                         return Ok((channel, ConnectionVia::Lan));
                     }
                     Ok(Err(TransportError::PublicKeyMismatch(detail))) => {
+                        tracing::warn!(%detail, "局域网候选公钥校验失败");
                         lan_key_rejected = Some(detail.clone());
+                        last_lan_error = Some(detail.clone());
                         last_error = detail;
                     }
                     Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        tracing::debug!(error = %msg, "局域网候选直连失败");
                         lan_transient_failed = true;
-                        last_error = err.to_string();
+                        last_lan_error = Some(msg.clone());
+                        last_error = msg;
                     }
                     Err(_) => {
                         lan_transient_failed = true;
@@ -392,6 +398,14 @@ async fn dial_groups(
             Some(joined) = relay_tasks.join_next(), if !relay_tasks.is_empty() => {
                 match joined {
                     Ok(Ok(channel)) => {
+                        if has_lan {
+                            tracing::info!(
+                                lan_failed = lan_transient_failed,
+                                lan_pending = !lan_tasks.is_empty(),
+                                last_lan_error = last_lan_error.as_deref().unwrap_or("超时未响应"),
+                                "局域网直连未胜出，当前已通过中继建立连接"
+                            );
+                        }
                         lan_tasks.abort_all();
                         relay_tasks.abort_all();
                         return Ok((channel, ConnectionVia::Relay));

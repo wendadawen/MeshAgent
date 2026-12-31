@@ -14,7 +14,7 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig};
 
 use super::SessionEnd;
 use super::io::{ConnIo, IncomingItem, Pending, reap_abandoned, settle_rpc_response};
-use super::routes::{DialError, dial_candidates, dial_lan_candidates};
+use super::routes::{DialError, dial_candidates_with_head_start, dial_lan_candidates};
 use super::session::{LiveView, handshake_conn_io};
 
 /// 后台完成建连与 `Hello → Welcome` 握手后的就绪连接。
@@ -53,6 +53,7 @@ pub(super) struct ReplacementArgs {
     pub(super) config: HubConfig,
     pub(super) since_seq: Option<u64>,
     pub(super) timeout: Duration,
+    pub(super) lan_head_start: Duration,
     pub(super) lan_only: bool,
     pub(super) base_name_rev: Option<u64>,
 }
@@ -89,7 +90,15 @@ async fn dial_and_handshake(
     let dial_res = if args.lan_only {
         dial_lan_candidates(&args.dialer, &args.config, args.timeout, Some(&cancel_rx)).await
     } else {
-        dial_candidates(&args.dialer, &args.config, args.timeout, Some(&cancel_rx)).await
+        dial_candidates_with_head_start(
+            &args.dialer,
+            &args.config,
+            args.timeout,
+            args.lan_head_start,
+            false,
+            Some(&cancel_rx),
+        )
+        .await
     };
     let (channel, via) = dial_res.map_err(|err| match err {
         DialError::KeyMismatch(detail) if !args.lan_only => {
@@ -137,7 +146,7 @@ async fn dial_and_handshake(
                 SessionEnd::Rejected(err) if !args.lan_only => ReplacementErr::Rejected(err),
                 SessionEnd::Rejected(err) => ReplacementErr::Transient(err.detail),
                 SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
-                SessionEnd::Cancelled | SessionEnd::Rewake | SessionEnd::FallbackRelay => {
+                SessionEnd::Cancelled | SessionEnd::Rewake(_) | SessionEnd::FallbackRelay => {
                     ReplacementErr::Transient("已取消".into())
                 }
             })
@@ -433,7 +442,7 @@ mod cutover_tests {
         let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
             panic!("预期慢 RPC");
         };
-        let _ = wake_tx.send(1);
+        wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
         tokio::time::advance(Duration::from_millis(30)).await;
         assert!(matches!(
             peer2.next_frame().await,

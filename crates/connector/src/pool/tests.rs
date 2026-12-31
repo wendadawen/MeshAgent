@@ -149,7 +149,14 @@ async fn drive_conn(
                 let frame: ClientFrame = serde_json::from_slice(&bytes).expect("解码");
                 match frame {
                     ClientFrame::Heartbeat { ts } => {
-                        write_frame(channel.as_ref(), &ServerFrame::HeartbeatAck { ts }).await;
+                        write_frame(
+                            channel.as_ref(),
+                            &ServerFrame::HeartbeatAck {
+                                ts,
+                                lan_addrs: Vec::new(),
+                            },
+                        )
+                        .await;
                     }
                     ClientFrame::Request { id, command } => match command {
                         Command::ListLinks => {

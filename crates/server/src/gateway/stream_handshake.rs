@@ -124,6 +124,7 @@ pub(super) struct Handshake {
     pub(super) welcome: ServerFrame,
     pub(super) sync: SyncCursor,
     pub(super) child_cache: ChildSessionCache,
+    pub(super) lan_addrs_rev: u64,
 }
 
 async fn wait_watch_true_local(rx: &mut watch::Receiver<bool>) {
@@ -137,7 +138,7 @@ async fn wait_watch_true_local(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn wait_opt_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
+pub(super) async fn wait_opt_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
     match rx.as_mut() {
         Some(receiver) => wait_watch_true_local(receiver).await,
         None => std::future::pending().await,
@@ -247,10 +248,10 @@ async fn handshake_inner(
         )
     };
     let (welcome_seq, sync) = build_sync_cursor(principal.is_some(), since_seq, raw_seq, visible);
-    let lan_addrs = if principal.is_some() {
-        state.remote_lan_addrs()
+    let (lan_addrs_rev, lan_addrs) = if principal.is_some() {
+        state.remote_lan_addrs_snapshot()
     } else {
-        Vec::new()
+        (0, Vec::new())
     };
     Ok(Handshake {
         principal,
@@ -267,6 +268,7 @@ async fn handshake_inner(
         },
         sync,
         child_cache,
+        lan_addrs_rev,
     })
 }
 

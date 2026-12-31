@@ -97,7 +97,7 @@ impl MockPeer {
     async fn reply_empty_pending(&mut self) -> TestResult {
         loop {
             match self.next_client().await? {
-                ClientFrame::Heartbeat { ts } => self.send(&ServerFrame::HeartbeatAck { ts })?,
+                ClientFrame::Heartbeat { ts } => self.send(&hb_ack(ts))?,
                 ClientFrame::Request {
                     id,
                     command: Command::ListPending,
@@ -169,19 +169,11 @@ impl Dialer for ScriptedDialer {
     }
 }
 
-fn sess(
-    id: &str,
-    title: &str,
-    pid: Option<&str>,
-    st: SessionStatus,
-    ts: i64,
-) -> TestResult<Session> {
-    Ok(serde_json::from_value(serde_json::json!({
-        "id": id, "title": title, "provider": "codex", "model": "gpt-5.4",
-        "permission": "auto", "status": st, "parent_id": pid,
-        "archived": false, "unread": false,
-        "context_used": null, "context_limit": 0, "created_at": 0, "updated_at": ts,
-    }))?)
+fn hb_ack(ts: i64) -> ServerFrame {
+    ServerFrame::HeartbeatAck {
+        ts,
+        lan_addrs: Vec::new(),
+    }
 }
 
 fn finish_ev(turn_id: &str, ok: bool) -> Event {
@@ -201,6 +193,19 @@ fn finish_ev(turn_id: &str, ok: bool) -> Event {
     }
 }
 
+fn sess(
+    id: &str,
+    title: &str,
+    pid: Option<&str>,
+    st: SessionStatus,
+    ts: i64,
+) -> TestResult<Session> {
+    let v = serde_json::json!({"id": id, "title": title, "provider": "codex", "model": "gpt-5.4",
+        "permission": "auto", "status": st, "parent_id": pid, "archived": false, "unread": false,
+        "context_used": null, "context_limit": 0, "created_at": 0, "updated_at": ts});
+    Ok(serde_json::from_value(v)?)
+}
+
 fn qmsg(id: &str) -> QueuedMessage {
     QueuedMessage {
         id: id.into(),
@@ -211,10 +216,8 @@ fn qmsg(id: &str) -> QueuedMessage {
 }
 
 fn cturn(tid: &str, pid: &str, cid: &str, status: CollabTurnStatus) -> TestResult<CollabTurn> {
-    Ok(serde_json::from_value(serde_json::json!({
-        "turn_id": tid, "parent_id": pid, "child_id": cid,
-        "round": 1, "status": status, "created_at": 100,
-    }))?)
+    let v = serde_json::json!({"turn_id": tid, "parent_id": pid, "child_id": cid, "round": 1, "status": status, "created_at": 100});
+    Ok(serde_json::from_value(v)?)
 }
 
 fn cchild(cid: &str, status: SessionStatus, turns: Vec<CollabTurn>) -> CollabChild {
@@ -372,8 +375,7 @@ async fn start_lan_pair() -> TestResult<(LiveHarness, MockPeer, MockPeer)> {
 #[tokio::test]
 async fn bug_887_and_765_switchback_resync_monotonic_and_hot_cutover_notifies() -> TestResult {
     let dialer = Arc::new(ScriptedDialer::default());
-    let (relay_ch, mut relay_peer) = mock_pair();
-    let (lan_ch, mut lan_peer) = mock_pair();
+    let ((relay_ch, mut relay_peer), (lan_ch, mut lan_peer)) = (mock_pair(), mock_pair());
     dialer.push(false, Err("down"));
     dialer.push(true, Ok(relay_ch));
     dialer.push(false, Ok(lan_ch));
@@ -388,21 +390,18 @@ async fn bug_887_and_765_switchback_resync_monotonic_and_hot_cutover_notifies() 
     }
     h.wait_seq(15).await?;
 
-    // 唤醒清零探优倒计时并回应探活心跳，立即触发稳态 Relay→LAN 热回切。
     h.pool.wake_active();
     let ClientFrame::Heartbeat { ts } = relay_peer.next_client().await? else {
         return Err("预期 Relay 唤醒探活心跳".into());
     };
-    relay_peer.send(&ServerFrame::HeartbeatAck { ts })?;
+    relay_peer.send(&hb_ack(ts))?;
     let _ = lan_peer.finish_hello(17).await?;
     h.wait_via(ConnectionVia::Lan).await?;
 
-    // BUG-887：滞后 StreamResync(12) 及重复 13..=15 绝不倒退 last_seq 或重放。
     lan_peer.send(&ServerFrame::StreamResync { latest_seq: 12 })?;
     for dup in 13..=15 {
         lan_peer.ev(dup, Some("s1"), finish_ev("dup-replay", true))?;
     }
-    // BUG-765：热切链瞬间到达的 16(Done) / 17(Failed) 不被 catchup_until 吞掉。
     lan_peer.ev(16, Some("s1"), finish_ev("t16", true))?;
     lan_peer.ev(17, Some("s1"), finish_ev("t17", false))?;
 

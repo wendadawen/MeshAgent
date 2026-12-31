@@ -357,6 +357,7 @@ mod tests {
             focus: crate::gateway::focus::FocusRegistry::default(),
             desktop_browser_conn: std::sync::Mutex::new(None),
             visible_latest_cache: tokio::sync::Mutex::new(None),
+            lan_addrs: crate::gateway::LanAddrsSnapshot::default(),
         });
         let parent = seed_session("p-reopen", None, PermissionMode::Auto, false);
         let child_ok = seed_session("c-ok", Some("p-reopen"), PermissionMode::Auto, false);

@@ -300,7 +300,7 @@ pub(crate) struct TestConn {
     pub(crate) active_gens: Arc<Mutex<HashMap<String, u64>>>,
     pub(crate) rpc_tx: mpsc::Sender<PendingRpc>,
     pub(crate) cancel_tx: watch::Sender<bool>,
-    pub(crate) wake_tx: watch::Sender<u64>,
+    pub(crate) wake_tx: watch::Sender<crate::conn::WakeSignal>,
     pub(crate) join: tokio::task::JoinHandle<()>,
 }
 
@@ -314,7 +314,7 @@ pub(crate) fn spawn_test_conn(
     let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
     let (rpc_tx, rpc_rx) = mpsc::channel(16);
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (wake_tx, wake_rx) = watch::channel(0u64);
+    let (wake_tx, wake_rx) = watch::channel(crate::conn::WakeSignal::default());
     let active_gens = Arc::new(Mutex::new(HashMap::from([(config.hub_id.clone(), 1u64)])));
     let join = spawn_conn(
         ConnArgs {
@@ -373,10 +373,10 @@ pub(crate) async fn wait_state(
 ) -> ConnectionState {
     timeout(BOUND, async {
         loop {
-            if let Ok(HubEvent::StateChanged { state, .. }) = rx.recv().await
-                && pred(&state)
-            {
-                return state;
+            match rx.recv().await {
+                Ok(HubEvent::StateChanged { state, .. }) if pred(&state) => return state,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("连接事件通道已关闭"),
             }
         }
     })
@@ -400,7 +400,10 @@ pub(crate) async fn connect_and_ack(
     let ClientFrame::Heartbeat { ts } = peer.next_frame().await else {
         panic!("预期首次心跳");
     };
-    peer.send(&ServerFrame::HeartbeatAck { ts });
+    peer.send(&ServerFrame::HeartbeatAck {
+        ts,
+        lan_addrs: Vec::new(),
+    });
     wait_state(events, |s| {
         matches!(
             s,

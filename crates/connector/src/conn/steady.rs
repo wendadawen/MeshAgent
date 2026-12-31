@@ -26,7 +26,9 @@ use super::{ConnMachine, PendingRpc, SessionEnd, until_cancelled, wait_wake};
 
 enum Wake {
     Cancel,
-    ProbeNow,
+    ProbeNow {
+        network_changed: bool,
+    },
     Cutover {
         switchback: bool,
         res: Result<ReadyConn, ReplacementErr>,
@@ -45,7 +47,7 @@ impl ConnMachine {
         pending: &mut Pending,
     ) -> (SessionEnd, ConnectionVia, Duration) {
         // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发主动探活。
-        let _ = self.wake_rx.borrow_and_update();
+        self.seen_net_seq = self.wake_rx.borrow_and_update().net_seq;
         let mut connected_at = Instant::now();
         if view.via == ConnectionVia::Relay {
             self.switchback
@@ -92,11 +94,15 @@ impl ConnMachine {
             let switchback_at = can_switchback.then(|| self.switchback.next_due()).flatten();
             let deadline = next_timer_deadline(&probe.beat, inflight_at, switchback_at);
 
+            let seen_net = self.seen_net_seq;
             // 控制面优先于高频入站流，防止持续推流饿死心跳与打断指令。
             let wake = tokio::select! {
                 biased;
                 _ = until_cancelled(&mut cancel_rx) => Wake::Cancel,
-                _ = wait_wake(&mut self.wake_rx) => Wake::ProbeNow,
+                network_changed = wait_wake(&mut self.wake_rx, seen_net) => {
+                    self.seen_net_seq = self.wake_rx.borrow().net_seq;
+                    Wake::ProbeNow { network_changed }
+                }
                 res = wait_replacement(&mut probe.replacement) => Wake::Cutover { switchback: false, res },
                 res = wait_replacement(&mut probe.switchback_task) => Wake::Cutover { switchback: true, res },
                 Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => Wake::DrainReaped,
@@ -132,10 +138,20 @@ impl ConnMachine {
                 if matches!(
                     wake,
                     Wake::Timer
-                        | Wake::ProbeNow
+                        | Wake::ProbeNow { .. }
                         | Wake::DrainReaped
                         | Wake::Cutover { res: Err(_), .. }
                 ) {
+                    if matches!(
+                        wake,
+                        Wake::ProbeNow {
+                            network_changed: true
+                        }
+                    ) {
+                        self.lan_degraded_until = None;
+                        self.lan_degrade_failures = 0;
+                        self.switchback.on_network_changed(now.1);
+                    }
                     continue;
                 }
             }
@@ -143,8 +159,14 @@ impl ConnMachine {
             match wake {
                 Wake::Cancel => break SessionEnd::Cancelled,
                 Wake::DrainReaped => {}
-                Wake::ProbeNow => {
-                    self.switchback.on_wake(now.1);
+                Wake::ProbeNow { network_changed } => {
+                    if network_changed {
+                        self.lan_degraded_until = None;
+                        self.lan_degrade_failures = 0;
+                        self.switchback.on_network_changed(now.1);
+                    } else {
+                        self.switchback.on_wake(now.1);
+                    }
                     if let Err(end) = probe.enter_wake_probe(
                         io,
                         now.1,
@@ -208,13 +230,26 @@ impl ConnMachine {
                         Some(Ok(IncomingItem { received_at, frame })) => {
                             last_inbound_at = Instant::now();
                             match self.on_frame(*frame, &mut view, pending, io, &mut probe.beat) {
-                                Ok(InboundEffect::HeartbeatAcked) => probe.replacement = None,
+                                Ok(InboundEffect::HeartbeatAcked) => {
+                                    probe.replacement = None;
+                                    if std::mem::take(&mut self.lan_urls_updated)
+                                        && view.via == ConnectionVia::Relay
+                                    {
+                                        self.switchback.on_lan_urls_updated(Instant::now());
+                                    }
+                                }
                                 Ok(InboundEffect::Activity) => probe.ack_inbound(
                                     received_at,
                                     allow_disarm,
                                     last_inbound_at + hb_interval,
                                 ),
-                                Ok(InboundEffect::None) => {}
+                                Ok(InboundEffect::None) => {
+                                    if std::mem::take(&mut self.lan_urls_updated)
+                                        && view.via == ConnectionVia::Relay
+                                    {
+                                        self.switchback.on_lan_urls_updated(Instant::now());
+                                    }
+                                }
                                 Err(end) => break end,
                             }
                         }
@@ -389,6 +424,7 @@ impl ConnMachine {
             config: self.args.config.clone(),
             since_seq: self.synced.then_some(self.last_seq),
             timeout,
+            lan_head_start: self.args.timing.lan_head_start,
             lan_only,
             base_name_rev,
         }

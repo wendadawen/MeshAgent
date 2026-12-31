@@ -12,6 +12,23 @@ use tokio::time::Instant;
 
 use super::ConnTiming;
 
+/// 双单调唤醒计数：区分常规前台探活与操作系统真实切网事件，避免 watch 通道互相覆盖。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WakeSignal {
+    pub soft_seq: u64,
+    pub net_seq: u64,
+}
+
+impl WakeSignal {
+    pub(crate) fn bump_soft(&mut self) {
+        self.soft_seq = self.soft_seq.wrapping_add(1);
+    }
+
+    pub(crate) fn bump_network(&mut self) {
+        self.net_seq = self.net_seq.wrapping_add(1);
+    }
+}
+
 /// 连续探优失败后响应唤醒重置退避的最小节流间隔，防止高频 `wake_active()` 击穿指数退避。
 const WAKE_RESET_THROTTLE: Duration = Duration::from_secs(30);
 
@@ -56,7 +73,7 @@ impl SwitchbackState {
         self.next_probe_at = Some(self.apply_cooldown(due));
     }
 
-    /// 收到切网/前台唤醒事件：节流清零失败退避（仍受防乒乓冷却与节流窗口约束）。
+    /// 收到前台切回唤醒事件：节流清零失败退避（仍受防乒乓冷却与 30s 节流窗口约束）。
     pub(super) fn on_wake(&mut self, now: Instant) {
         if self
             .last_wake_reset
@@ -68,6 +85,16 @@ impl SwitchbackState {
         self.failures = 0;
         if self.next_probe_at.is_some() {
             self.next_probe_at = Some(self.apply_cooldown(now));
+        }
+    }
+
+    /// 收到操作系统真实切网事件（如 5G 切回 Wi-Fi）：绕过 30s 前台节流与旧网络防乒乓冷却，立即安排局域网探优。
+    pub(super) fn on_network_changed(&mut self, now: Instant) {
+        self.failures = 0;
+        self.cooldown_until = None;
+        self.last_wake_reset = None;
+        if self.next_probe_at.is_some() {
+            self.next_probe_at = Some(now);
         }
     }
 
@@ -191,5 +218,25 @@ mod tests {
             state.next_due(),
             Some(updated_at + Duration::from_millis(150))
         );
+    }
+
+    #[test]
+    fn network_change_bypasses_soft_wake_throttle_and_old_cooldown() {
+        let t = timing();
+        let base = Instant::now();
+        let mut state = SwitchbackState::default();
+        // 先处于旧 Wi-Fi 回切后的 5min 冷却期，再进入 Relay 并触发前台软唤醒占掉 30s 节流槽。
+        state.on_switched_to_lan(base, &t);
+        state.on_entered_relay(base + Duration::from_secs(5), &t);
+        state.on_wake(base + Duration::from_secs(10));
+        state.on_probe_failed(base + Duration::from_secs(11), &t);
+        state.on_probe_failed(base + Duration::from_secs(12), &t);
+        assert_eq!(state.failures(), 2);
+
+        // 仅 3 秒后发生真实切网（如 5G 切回 Wi-Fi）：不得被 30s 前台节流或旧 5min 冷却吞掉。
+        let net_change_at = base + Duration::from_secs(15);
+        state.on_network_changed(net_change_at);
+        assert_eq!(state.failures(), 0);
+        assert_eq!(state.next_due(), Some(net_change_at));
     }
 }

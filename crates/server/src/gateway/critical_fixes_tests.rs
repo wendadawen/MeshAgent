@@ -82,7 +82,7 @@ async fn bug768_writer_heartbeat_after_terminal_closed_never_panics() {
     ));
     within(gate.entered.notified()).await;
 
-    assert!(writer.try_send_heartbeat_ack(42));
+    assert!(writer.try_send_heartbeat_ack(42, Vec::new()));
     assert!(matches!(
         writer.try_send_data(dummy_event(2)),
         SendState::Sent
@@ -104,7 +104,10 @@ async fn bug768_writer_heartbeat_after_terminal_closed_never_panics() {
     }
     assert_eq!(frames.len(), 4);
     assert_eq!(frames[0], dummy_event(1));
-    assert!(frames.contains(&ServerFrame::HeartbeatAck { ts: 42 }));
+    assert!(frames.contains(&ServerFrame::HeartbeatAck {
+        ts: 42,
+        lan_addrs: Vec::new(),
+    }));
     assert!(frames.contains(&dummy_event(2)));
     assert!(frames.contains(&dummy_event(3)));
 }

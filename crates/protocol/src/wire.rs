@@ -85,6 +85,10 @@ pub enum ServerFrame {
         #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
         latest_seq: u64,
     },
-    /// 心跳回应。
-    HeartbeatAck { ts: i64 },
+    /// 心跳回应（宿主机局域网地址变化时增量附带最新非回环地址，稳态零额外开销）。
+    HeartbeatAck {
+        ts: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lan_addrs: Vec<String>,
+    },
 }

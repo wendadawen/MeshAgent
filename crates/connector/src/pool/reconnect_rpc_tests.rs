@@ -58,7 +58,14 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
                 while let Ok(Some(bytes)) = ch.recv().await {
                     match serde_json::from_slice::<ClientFrame>(&bytes).expect("解码") {
                         ClientFrame::Heartbeat { ts } => {
-                            write_frame(ch.as_ref(), &ServerFrame::HeartbeatAck { ts }).await;
+                            write_frame(
+                                ch.as_ref(),
+                                &ServerFrame::HeartbeatAck {
+                                    ts,
+                                    lan_addrs: Vec::new(),
+                                },
+                            )
+                            .await;
                         }
                         ClientFrame::Request { id, .. } => {
                             cmd_cnt.fetch_add(1, Ordering::SeqCst);
@@ -354,7 +361,14 @@ async fn rapid_post_welcome_drop_keeps_backoff_until_min_healthy_duration() {
         let ClientFrame::Heartbeat { ts } = read_frame(ch.as_ref()).await else {
             panic!("预期稳态心跳");
         };
-        write_frame(ch.as_ref(), &ServerFrame::HeartbeatAck { ts }).await;
+        write_frame(
+            ch.as_ref(),
+            &ServerFrame::HeartbeatAck {
+                ts,
+                lan_addrs: Vec::new(),
+            },
+        )
+        .await;
     }
     let _ = ch.close().await;
     wait_reconnecting(&mut events, 1).await;

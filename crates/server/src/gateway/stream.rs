@@ -14,7 +14,7 @@ use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
 use crate::gateway::focus::LINK_MAX_HEAVY_INFLIGHT_RPCS;
 use crate::gateway::router;
-use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake};
+use crate::gateway::stream_handshake::{SyncCursor, UnauthGuard, handshake, wait_opt_watch_true};
 use crate::gateway::stream_sync::{
     CatchupPage, ChildSessionCache, OutboundWriter, SendState, reject, should_skip_for_conn,
     wait_revoked,
@@ -102,6 +102,7 @@ pub(crate) async fn handle_connection_with_cancel(
         revocations: hs.revocations,
         child_cache: hs.child_cache,
         sync: hs.sync,
+        lan_addrs_rev: hs.lan_addrs_rev,
         emergency_inflight,
         heavy_inflight,
         extra_cancel,
@@ -141,6 +142,7 @@ struct LoopContext {
     revocations: broadcast::Receiver<String>,
     child_cache: ChildSessionCache,
     sync: SyncCursor,
+    lan_addrs_rev: u64,
     emergency_inflight: Arc<Semaphore>,
     heavy_inflight: Arc<Semaphore>,
     extra_cancel: Option<watch::Receiver<bool>>,
@@ -153,6 +155,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
         revocations,
         mut child_cache,
         mut sync,
+        mut lan_addrs_rev,
         emergency_inflight,
         heavy_inflight,
         mut extra_cancel,
@@ -199,7 +202,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                 writer.abort();
                 break "shutdown";
             }
-            _ = wait_watch_true(&mut extra_cancel) => {
+            _ = wait_opt_watch_true(&mut extra_cancel) => {
                 writer.abort();
                 break "relay_cancelled";
             }
@@ -233,6 +236,16 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                     Err(_) => break "read_error",
                 };
                 match unauth.decode_frame(&bytes, writer).await {
+                    Ok(Some(ClientFrame::Heartbeat { ts })) => {
+                        let lan_addrs = if principal.is_some() {
+                            state.lan_addrs.take_if_changed(&mut lan_addrs_rev)
+                        } else {
+                            Vec::new()
+                        };
+                        if !writer.try_send_heartbeat_ack(ts, lan_addrs) {
+                            break "writer_closed";
+                        }
+                    }
                     Ok(Some(frame)) => {
                         if !handle_client_inner(&conn, &emergency_inflight, &heavy_inflight, frame)
                             .await
@@ -407,7 +420,7 @@ pub(super) async fn handle_client_inner(
     frame: ClientFrame,
 ) -> bool {
     match frame {
-        ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts),
+        ClientFrame::Heartbeat { ts } => conn.writer.try_send_heartbeat_ack(ts, Vec::new()),
         ClientFrame::Request { id, command } => {
             // 重型读取在占用常规 `inflight` 槽位前快速 `try_acquire_owned`，超限立即拒回，
             // 防止慢重读排满 64 槽位饿死同连接的审批、提问与焦点等控制面请求。
@@ -569,20 +582,6 @@ async fn reject_with_timeout(writer: &OutboundWriter, error: ErrorPayload) {
         .is_err()
     {
         writer.abort();
-    }
-}
-
-async fn wait_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
-    let Some(receiver) = rx.as_mut() else {
-        return std::future::pending().await;
-    };
-    loop {
-        if *receiver.borrow() {
-            return;
-        }
-        if receiver.changed().await.is_err() {
-            return std::future::pending().await;
-        }
     }
 }
 

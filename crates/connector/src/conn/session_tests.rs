@@ -229,7 +229,10 @@ async fn probe_extends_deadline_when_writer_is_busy_with_large_upload() {
     let ClientFrame::Heartbeat { ts: probe_ts } = peer.next_frame().await else {
         panic!("大上传结束后应写出排队中的探活心跳");
     };
-    peer.send(&ServerFrame::HeartbeatAck { ts: probe_ts });
+    peer.send(&ServerFrame::HeartbeatAck {
+        ts: probe_ts,
+        lan_addrs: Vec::new(),
+    });
     peer.send(&empty_links_response(id));
     assert!(matches!(reply_rx.await, Ok(Ok(Reply::Links { .. }))));
 

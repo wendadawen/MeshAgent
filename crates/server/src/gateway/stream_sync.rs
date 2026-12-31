@@ -115,6 +115,27 @@ pub(super) fn is_heavy_session_body_event(event: &Event) -> bool {
         || matches!(event, Event::UserMessage { .. } | Event::UserSteered { .. })
 }
 
+/// 判断是否属于可能返回数 MiB 负载的重型只读指令（按 Link 共享并发上限，防进队前峰值内存暴涨）。
+pub(super) fn is_heavy_read_command(command: &mesh_protocol::Command) -> bool {
+    use mesh_protocol::Command as C;
+    matches!(
+        command,
+        C::GetSession { .. }
+            | C::GetSessionHistory { .. }
+            | C::GetCollabTurnEvents { .. }
+            | C::WorkspaceReadFile { .. }
+            | C::WorkspaceReadFileChunk { .. }
+            | C::WorkspaceSearchFiles { .. }
+            | C::WorkspaceGitGraph { .. }
+            | C::WorkspaceGitDiff { .. }
+            | C::WorkspaceGitCommit { .. }
+            | C::WorkspaceGitBranchDiff { .. }
+            | C::WebRemoteSnapshot { .. }
+            | C::ReadServerLog { .. }
+            | C::BgTaskLog { .. }
+    )
+}
+
 /// 结合静态子会话归属结论与连接实时焦点过滤，单一真源判定该事件是否应跳过发送：
 /// - 子会话重正文事件仅放行给显式订阅该子会话的活跃连接（`StreamFilter::Session(child_id)`），其余一律跳过；
 /// - 顶层会话高频正文/工具流按连接声明的 `StreamFilter` 过滤。

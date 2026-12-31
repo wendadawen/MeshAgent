@@ -49,7 +49,7 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
     assert_eq!(initial_gen, 1);
 
     // 模拟切前台唤醒，但旧连接半开无任何响应：40ms 后并行替代连接应接管，远早于 10s probe_timeout。
-    wake_tx.send_modify(|s| *s = s.wrapping_add(1));
+    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
     assert!(matches!(
         peer1.next_frame().await,
         ClientFrame::Heartbeat { .. }
@@ -120,7 +120,7 @@ async fn wake_probe_reply_cancels_inflight_replacement_dial() {
     } = spawn_test_conn(dialer, lan_config(), timing);
     connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
-    wake_tx.send_modify(|s| *s = s.wrapping_add(1));
+    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
     let ClientFrame::Heartbeat { ts: probe_ts } = peer1.next_frame().await else {
         panic!("预期唤醒探活心跳");
     };
@@ -128,7 +128,10 @@ async fn wake_probe_reply_cancels_inflight_replacement_dial() {
     timeout(BOUND, started.notified())
         .await
         .expect("替代建连应启动");
-    peer1.send(&ServerFrame::HeartbeatAck { ts: probe_ts });
+    peer1.send(&ServerFrame::HeartbeatAck {
+        ts: probe_ts,
+        lan_addrs: Vec::new(),
+    });
     if !dropped.load(Ordering::Acquire) {
         timeout(BOUND, drop_notify.notified())
             .await
@@ -173,7 +176,10 @@ async fn inflight_silent_rpc_triggers_throttled_active_probe() {
         panic!("在途请求静默应触发主动探活");
     };
     let first_probe_at = tokio::time::Instant::now();
-    peer1.send(&ServerFrame::HeartbeatAck { ts: p1 });
+    peer1.send(&ServerFrame::HeartbeatAck {
+        ts: p1,
+        lan_addrs: Vec::new(),
+    });
 
     // 第 2 次探活必须受 120ms cooldown 节流保护，不形成风暴。
     let ClientFrame::Heartbeat { ts: p2 } = peer1.next_frame().await else {
@@ -184,7 +190,10 @@ async fn inflight_silent_rpc_triggers_throttled_active_probe() {
         "探活必须受最小间隔节流，实际间隔: {:?}",
         first_probe_at.elapsed()
     );
-    peer1.send(&ServerFrame::HeartbeatAck { ts: p2 });
+    peer1.send(&ServerFrame::HeartbeatAck {
+        ts: p2,
+        lan_addrs: Vec::new(),
+    });
     peer1.send(&empty_links_response(id));
     assert!(matches!(
         timeout(BOUND, reply_rx).await.expect("等待响应"),
@@ -225,7 +234,7 @@ async fn wake_during_backoff_resets_backoff_and_reconnects_immediately() {
     })
     .await;
     // 即使退避长达 30s，唤醒后也必须立刻重拨建连。
-    wake_tx.send_modify(|s| *s = s.wrapping_add(1));
+    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
     finish_hello(&mut peer1, 1).await;
     wait_state(&mut events, |s| {
         matches!(s, ConnectionState::Connected { .. })
@@ -238,7 +247,7 @@ async fn wake_during_backoff_resets_backoff_and_reconnects_immediately() {
     })
     .await;
     // 再次唤醒确认退避依然可以被立即跳过并成功重连。
-    wake_tx.send_modify(|s| *s = s.wrapping_add(1));
+    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
     finish_hello(&mut peer2, 2).await;
     wait_state(&mut events, |s| {
         matches!(s, ConnectionState::Connected { latest_seq: 2, .. })
@@ -373,7 +382,10 @@ async fn relay_only_mode_never_probes_lan_for_switchback() {
         let ClientFrame::Heartbeat { ts } = relay_peer.next_frame().await else {
             panic!("预期中继心跳");
         };
-        relay_peer.send(&ServerFrame::HeartbeatAck { ts });
+        relay_peer.send(&ServerFrame::HeartbeatAck {
+            ts,
+            lan_addrs: Vec::new(),
+        });
         let ack_state = wait_state(&mut events, |s| {
             matches!(
                 s,
@@ -428,7 +440,7 @@ async fn replacement_cutover_drains_inflight_rpc_cleanly() {
     };
 
     // 唤醒后旧连接不回心跳，新连接 30ms 后完成握手接管（ReplacementDone）。
-    wake_tx.send_modify(|s| *s = s.wrapping_add(1));
+    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
     assert!(matches!(
         peer1.next_frame().await,
         ClientFrame::Heartbeat { .. }
@@ -451,6 +463,69 @@ async fn replacement_cutover_drains_inflight_rpc_cleanly() {
             .expect("等待旧连接排空响应"),
         Ok(Ok(Reply::Links { .. }))
     ));
+
+    let _ = cancel_tx.send(true);
+    let _ = timeout(BOUND, join).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_ack_with_fresh_lan_addrs_triggers_immediate_relay_to_lan_switchback() {
+    let dialer = Arc::new(ScriptedDialer::new());
+    let (relay_ch, mut relay_peer) = mock_pair("relay");
+    let (lan_ch, mut lan_peer) = mock_pair("lan-new");
+    dialer.push_lan(DialStep::Err("旧 IP 不可达"));
+    dialer.push_relay(DialStep::Ready(relay_ch));
+    dialer.push_lan(DialStep::Ready(lan_ch));
+
+    let timing = ConnTiming {
+        heartbeat_interval: Duration::from_secs(20),
+        heartbeat_timeout: Duration::from_secs(15),
+        switchback_interval: Duration::from_secs(600),
+        switchback_probe_timeout: Duration::from_secs(2),
+        ..ConnTiming::default()
+    };
+    let mut cfg = auto_config(NetworkMode::Auto);
+    cfg.lan_urls = vec!["ws://192.168.0.101:39771/ws".into()];
+    let TestConn {
+        mut events,
+        state_rx,
+        rpc_tx: _rpc_tx,
+        cancel_tx,
+        join,
+        ..
+    } = spawn_test_conn(Arc::clone(&dialer) as Arc<dyn Dialer>, cfg, timing);
+
+    connect_and_ack(&mut relay_peer, &mut events, &state_rx, 1).await;
+    assert!(matches!(
+        state_rx.borrow().0,
+        ConnectionState::Connected {
+            via: ConnectionVia::Relay,
+            ..
+        }
+    ));
+
+    // 推进到下一轮常规心跳：Hub 在 HeartbeatAck 附带新局域网地址，即便常规探优周期长达 600s 也必须立刻触发回切。
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let ClientFrame::Heartbeat { ts } = relay_peer.next_frame().await else {
+        panic!("预期常规中继心跳");
+    };
+    relay_peer.send(&ServerFrame::HeartbeatAck {
+        ts,
+        lan_addrs: vec!["192.168.145.43:39771".to_owned()],
+    });
+    tokio::time::advance(Duration::from_millis(200)).await;
+    finish_hello(&mut lan_peer, 2).await;
+    wait_state(&mut events, |s| {
+        matches!(
+            s,
+            ConnectionState::Connected {
+                via: ConnectionVia::Lan,
+                latest_seq: 2,
+                ..
+            }
+        )
+    })
+    .await;
 
     let _ = cancel_tx.send(true);
     let _ = timeout(BOUND, join).await;

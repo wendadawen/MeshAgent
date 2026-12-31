@@ -11,7 +11,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, mpsc, oneshot
 use tokio::task::JoinHandle;
 
 use crate::conn::pair::redeem_pairing_once;
-use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, spawn_conn};
+use crate::conn::{ConnArgs, ConnTiming, ConnectionProfile, PendingRpc, WakeSignal, spawn_conn};
 use crate::store::normalize_relay_url;
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEntry, HubEvent};
 
@@ -31,7 +31,7 @@ type TestStateTx = Arc<watch::Sender<(ConnectionState, u64)>>;
 struct HubSlot {
     config: HubConfig,
     cancel_tx: watch::Sender<bool>,
-    wake_tx: watch::Sender<u64>,
+    wake_tx: watch::Sender<WakeSignal>,
     state_rx: watch::Receiver<(ConnectionState, u64)>,
     rpc_tx: mpsc::Sender<PendingRpc>,
     join: Option<JoinHandle<()>>,
@@ -237,9 +237,7 @@ impl HubPool {
                         .same_connection_target(&config)
                     }))
             {
-                existing
-                    .wake_tx
-                    .send_modify(|seq| *seq = seq.wrapping_add(1));
+                existing.wake_tx.send_modify(WakeSignal::bump_soft);
                 return;
             }
         }
@@ -259,7 +257,7 @@ impl HubPool {
             .copied()
             .unwrap_or((0, false));
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (wake_tx, wake_rx) = watch::channel(0u64);
+        let (wake_tx, wake_rx) = watch::channel(WakeSignal::default());
         let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
         let (rpc_tx, rpc_rx) = mpsc::channel(64);
         let args = ConnArgs {
@@ -308,7 +306,7 @@ impl HubPool {
                 slot.state_rx.borrow().0,
                 ConnectionState::Disconnected { .. }
             ) {
-                slot.wake_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+                slot.wake_tx.send_modify(WakeSignal::bump_network);
             }
         }
     }
@@ -347,17 +345,18 @@ impl HubPool {
         }
     }
 
-    /// 读取底层连接最近一次按线序观测到的 Hub 名称及其单调修订号。
+    pub(crate) fn dialer(&self) -> Arc<dyn Dialer> {
+        Arc::clone(&self.dialer)
+    }
+
     pub(crate) fn latest_hub_name(&self, hub_id: &str) -> Option<(u64, String)> {
         lock(&self.hub_names).get(hub_id).cloned()
     }
 
-    /// 读取底层连接最近一次动态同步或局域网发现得到的非回环局域网地址列表。
     pub(crate) fn latest_hub_lan_urls(&self, hub_id: &str) -> Option<Vec<String>> {
         lock(&self.hub_lan_urls).get(hub_id).cloned()
     }
 
-    /// 原子快照当前连接池中全部 Hub 的最新连接状态，供订阅端在广播 `Lagged` 后对账。
     pub(crate) fn snapshot_states(&self) -> Vec<(String, ConnectionState)> {
         lock(&self.hubs)
             .iter()

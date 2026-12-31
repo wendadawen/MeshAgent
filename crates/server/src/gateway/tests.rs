@@ -102,6 +102,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             focus: crate::gateway::focus::FocusRegistry::default(),
             desktop_browser_conn: std::sync::Mutex::new(None),
             visible_latest_cache: tokio::sync::Mutex::new(None),
+            lan_addrs: crate::gateway::LanAddrsSnapshot::default(),
         }),
     ))
 }

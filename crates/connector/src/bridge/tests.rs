@@ -408,7 +408,10 @@ async fn send_command_rename_is_not_overwritten_by_stale_forwarder_event()
             };
             match frame {
                 mesh_protocol::ClientFrame::Heartbeat { ts } => {
-                    let ack = ServerFrame::HeartbeatAck { ts };
+                    let ack = ServerFrame::HeartbeatAck {
+                        ts,
+                        lan_addrs: Vec::new(),
+                    };
                     let _ = ch.send(serde_json::to_vec(&ack).unwrap()).await;
                 }
                 mesh_protocol::ClientFrame::Request { id, .. } => {

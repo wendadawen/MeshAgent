@@ -123,7 +123,7 @@ async fn dropping_budget_permit_always_notifies_wait_data_capacity() {
     let raw = Arc::clone(&writer.data_budget)
         .try_acquire_many_owned(1024)
         .unwrap();
-    let held = super::BudgetPermit::new(raw, Arc::clone(&writer.data_freed));
+    let held = writer.budget_permit(raw);
     assert!(writer.try_reserve_data(512).is_err());
     assert!(!writer.has_data_capacity());
 

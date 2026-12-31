@@ -273,6 +273,7 @@ mod tests {
             focus: crate::gateway::focus::FocusRegistry::default(),
             desktop_browser_conn: std::sync::Mutex::new(None),
             visible_latest_cache: tokio::sync::Mutex::new(None),
+            lan_addrs: crate::gateway::LanAddrsSnapshot::default(),
         });
         drop(stop_tx);
         fs::create_dir_all(root.join("browser-output/s3"))?;

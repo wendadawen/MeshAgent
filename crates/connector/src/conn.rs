@@ -31,6 +31,7 @@ use tokio::time::Instant;
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent};
 
 use self::switchback::SwitchbackState;
+pub(crate) use self::switchback::WakeSignal;
 
 /// 默认桌面端心跳发送间隔。超过超时仍无下行帧则视为假死。
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -62,6 +63,10 @@ pub(crate) const LAN_DEGRADE_COOLDOWN: Duration = Duration::from_secs(30);
 pub(crate) const LAN_DEGRADE_COOLDOWN_MAX: Duration = Duration::from_secs(5 * 60);
 /// 局域网探优单次拨号与握手超时。
 pub(crate) const SWITCHBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// 桌面端局域网直连优先窗口。
+pub(crate) const LAN_HEAD_START_DESKTOP: Duration = Duration::from_millis(300);
+/// 移动端局域网直连优先窗口（给 Android Wi-Fi 唤醒/ARP/TCP/Noise 留出余量，避免 300ms 被中继抢跑）。
+pub(crate) const LAN_HEAD_START_MOBILE: Duration = Duration::from_millis(600);
 
 /// 客户端运行形态预设：将桌面端与移动端的心跳/超时策略收敛为单一抽象，避免向外暴露零散时序参数。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,6 +99,7 @@ pub(crate) struct ConnTiming {
     pub switchback_backoff_max: Duration,
     pub switchback_probe_timeout: Duration,
     pub lan_degrade_cooldown: Duration,
+    pub lan_head_start: Duration,
 }
 
 impl ConnTiming {
@@ -109,6 +115,7 @@ impl ConnTiming {
                 inflight_probe_cooldown: Duration::from_secs(10),
                 handshake_timeout: Duration::from_secs(15),
                 connect_wait: Duration::from_secs(18),
+                lan_head_start: LAN_HEAD_START_MOBILE,
                 ..Self::default()
             },
         }
@@ -136,6 +143,7 @@ impl Default for ConnTiming {
             switchback_backoff_max: SWITCHBACK_BACKOFF_MAX,
             switchback_probe_timeout: SWITCHBACK_PROBE_TIMEOUT,
             lan_degrade_cooldown: LAN_DEGRADE_COOLDOWN,
+            lan_head_start: LAN_HEAD_START_DESKTOP,
         }
     }
 }
@@ -169,7 +177,7 @@ enum SessionEnd {
     /// 局域网握手后黑洞立刻切向健康中继（不累加退避、不污染切网唤醒防抖）。
     FallbackRelay,
     /// 拨号或握手期间收到切网/显式重连唤醒，立刻中止旧链路等待并重新拨号（不累加退避）。
-    Rewake,
+    Rewake(bool),
     /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
     Rejected(ErrorPayload),
     /// 连接意外中断，退避后重连（原因只记日志）。
@@ -181,8 +189,10 @@ struct ConnMachine {
     state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
-    /// 单调递增的显式唤醒代际接收端，替代易残留 permit 的 `Notify`。
-    wake_rx: watch::Receiver<u64>,
+    /// 双单调唤醒接收端，区分常规前台探活与真实操作系统切网。
+    wake_rx: watch::Receiver<WakeSignal>,
+    /// 已消费的真实操作系统切网计数。
+    seen_net_seq: u64,
     /// 最近一次在拨号/握手期因切网唤醒中止旧链路的时间戳，用于防抖合并短时间风暴。
     last_rewake: Option<Instant>,
     /// 本轮重连内已连续通过 `Rewake` 中断拨号/握手的次数，防止高频切网永远无法完成握手。
@@ -211,7 +221,7 @@ struct ConnMachine {
 
 enum BackoffOutcome {
     Elapsed,
-    Woke,
+    Woke(bool),
     Cancelled,
 }
 
@@ -220,11 +230,12 @@ pub(crate) fn spawn_conn(
     state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
-    wake_rx: watch::Receiver<u64>,
+    wake_rx: watch::Receiver<WakeSignal>,
 ) -> JoinHandle<()> {
     let backoff = args.timing.backoff_initial;
     let last_seq = args.initial_seq;
     let synced = args.initial_synced;
+    let seen_net_seq = wake_rx.borrow().net_seq;
     tokio::spawn(async move {
         let mut machine = ConnMachine {
             args,
@@ -232,6 +243,7 @@ pub(crate) fn spawn_conn(
             rpc_rx,
             cancel_rx,
             wake_rx,
+            seen_net_seq,
             last_rewake: None,
             consecutive_rewakes: 0,
             last_seq,
@@ -269,10 +281,11 @@ impl ConnMachine {
                     );
                     self.fail_queued();
                 }
-                SessionEnd::Rewake => {
+                SessionEnd::Rewake(network_changed) => {
                     tracing::debug!(
                         hub = %self.args.config.hub_id,
                         consecutive_rewakes = self.consecutive_rewakes + 1,
+                        network_changed,
                         "拨号或握手期间收到切网唤醒，立即中止旧链路并重新拨号"
                     );
                     self.fail_queued();
@@ -281,7 +294,11 @@ impl ConnMachine {
                     self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
                     self.lan_degrade_failures = 0;
                     self.lan_degraded_until = None;
-                    self.switchback.on_wake(now);
+                    if network_changed {
+                        self.switchback.on_network_changed(now);
+                    } else {
+                        self.switchback.on_wake(now);
+                    }
                 }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
@@ -305,14 +322,19 @@ impl ConnMachine {
                                 .saturating_mul(2)
                                 .min(self.args.timing.backoff_max);
                         }
-                        BackoffOutcome::Woke => {
+                        BackoffOutcome::Woke(network_changed) => {
                             // 切网/前台唤醒立即清零退避并重置探优与局域网降级退避，立刻重连。
                             self.backoff = self.args.timing.backoff_initial;
                             self.last_rewake = None;
                             self.consecutive_rewakes = 0;
                             self.lan_degrade_failures = 0;
                             self.lan_degraded_until = None;
-                            self.switchback.on_wake(Instant::now());
+                            let now = Instant::now();
+                            if network_changed {
+                                self.switchback.on_network_changed(now);
+                            } else {
+                                self.switchback.on_wake(now);
+                            }
                         }
                     }
                 }
@@ -497,7 +519,10 @@ impl ConnMachine {
                     }
                     None => return BackoffOutcome::Cancelled,
                 },
-                _ = wait_wake(&mut self.wake_rx) => return BackoffOutcome::Woke,
+                net = wait_wake(&mut self.wake_rx, self.seen_net_seq) => {
+                    self.seen_net_seq = self.wake_rx.borrow().net_seq;
+                    return BackoffOutcome::Woke(net);
+                }
                 Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => {}
                 _ = &mut sleep => return BackoffOutcome::Elapsed,
             }
@@ -512,16 +537,21 @@ async fn until_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
     let _ = cancel_rx.wait_for(|flag| *flag).await;
 }
 
-/// 等待下一次单调代际唤醒；通道关闭时挂起，由取消信号负责退出。
-async fn wait_wake(wake_rx: &mut watch::Receiver<u64>) {
+/// 等待下一次单调唤醒并返回是否包含真实操作系统切网信号；通道关闭时挂起，由取消信号负责退出。
+async fn wait_wake(wake_rx: &mut watch::Receiver<WakeSignal>, seen_net_seq: u64) -> bool {
     if wake_rx.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
-    let _ = wake_rx.borrow_and_update();
+    let sig = *wake_rx.borrow_and_update();
+    sig.net_seq != seen_net_seq
 }
 
 /// 等待拨号/握手阶段的切网重拨唤醒：首次切网立即触发，防抖窗口内的连发唤醒合并至窗口到期后触发。
-async fn wait_rewake(wake_rx: &mut watch::Receiver<u64>, ready_at: Option<Instant>) {
+async fn wait_rewake(
+    wake_rx: &mut watch::Receiver<WakeSignal>,
+    seen_net_seq: u64,
+    ready_at: Option<Instant>,
+) -> bool {
     if wake_rx.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -530,7 +560,8 @@ async fn wait_rewake(wake_rx: &mut watch::Receiver<u64>, ready_at: Option<Instan
     {
         tokio::time::sleep_until(until).await;
     }
-    let _ = wake_rx.borrow_and_update();
+    let sig = *wake_rx.borrow_and_update();
+    sig.net_seq != seen_net_seq
 }
 
 #[cfg(test)]
@@ -549,6 +580,7 @@ mod tests {
         assert_eq!(mobile.handshake_timeout, Duration::from_secs(15));
         assert_eq!(mobile.connect_wait, Duration::from_secs(18));
         assert_eq!(mobile.backoff_max, Duration::from_secs(30));
+        assert_eq!(mobile.lan_head_start, Duration::from_millis(600));
 
         let desktop = ConnTiming::for_profile(ConnectionProfile::Desktop);
         assert_eq!(desktop.heartbeat_interval, Duration::from_secs(15));
@@ -557,5 +589,6 @@ mod tests {
         assert_eq!(desktop.probe_race_delay, Duration::from_millis(250));
         assert_eq!(desktop.inflight_silent_check, Duration::from_secs(2));
         assert_eq!(desktop.backoff_max, Duration::from_secs(30));
+        assert_eq!(desktop.lan_head_start, Duration::from_millis(300));
     }
 }

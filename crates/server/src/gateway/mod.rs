@@ -134,6 +134,38 @@ impl DetachedTasks {
     }
 }
 
+/// 宿主机实时非回环局域网地址快照（单调版本号），供握手与心跳增量同步最新局域网 IP。
+#[derive(Default)]
+pub(in crate::gateway) struct LanAddrsSnapshot(std::sync::Mutex<(u64, Vec<String>)>);
+
+impl LanAddrsSnapshot {
+    pub(in crate::gateway) fn new(addrs: Vec<String>) -> Self {
+        let rev = u64::from(!addrs.is_empty());
+        Self(std::sync::Mutex::new((rev, addrs)))
+    }
+
+    pub(in crate::gateway) fn update(&self, addrs: Vec<String>) -> u64 {
+        let mut guard = crate::util::lock_unpoisoned(&self.0);
+        guard.0 = guard.0.saturating_add(1).max(1);
+        guard.1 = addrs;
+        guard.0
+    }
+
+    pub(in crate::gateway) fn current(&self) -> (u64, Vec<String>) {
+        crate::util::lock_unpoisoned(&self.0).clone()
+    }
+
+    /// 当宿主机局域网地址版本前进且非空时，推进连接已同步版本并返回最新列表；否则零开销返回空。
+    pub(in crate::gateway) fn take_if_changed(&self, seen_rev: &mut u64) -> Vec<String> {
+        let guard = crate::util::lock_unpoisoned(&self.0);
+        if guard.0 <= *seen_rev {
+            return Vec::new();
+        }
+        *seen_rev = guard.0;
+        guard.1.clone()
+    }
+}
+
 pub(crate) struct AppState {
     pub sessions: Arc<SessionManager>,
     pub fs: Arc<LocalFileSystem>,
@@ -171,6 +203,8 @@ pub(crate) struct AppState {
     /// 缓存最新可见水位 `(top_visible_seq, budget, result)`，避免每次建连重复水合 16 MiB 图片。
     pub(in crate::gateway) visible_latest_cache:
         tokio::sync::Mutex<Option<(u64, usize, stream_sync::VisibleLatest)>>,
+    /// 宿主机实时非回环局域网地址快照（由网卡监测器更新，供握手与心跳增量推送）。
+    pub(in crate::gateway) lan_addrs: LanAddrsSnapshot,
 }
 
 impl AppState {
@@ -202,9 +236,14 @@ impl AppState {
         detect_lan_addrs(&self.listen_addr)
     }
 
-    /// 返回当前可用于远端设备直连的非回环局域网地址列表（`host:port`）。
-    pub fn remote_lan_addrs(&self) -> Vec<String> {
-        filter_remote_lan_addrs(self.lan_addrs())
+    /// 返回当前可用于远端设备直连的非回环局域网地址列表（`host:port`）及版本号。
+    pub fn remote_lan_addrs_snapshot(&self) -> (u64, Vec<String>) {
+        let (rev, addrs) = self.lan_addrs.current();
+        if rev > 0 {
+            (rev, addrs)
+        } else {
+            (0, filter_remote_lan_addrs(self.lan_addrs()))
+        }
     }
 }
 
@@ -353,6 +392,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         focus: focus::FocusRegistry::default(),
         desktop_browser_conn: std::sync::Mutex::new(None),
         visible_latest_cache: tokio::sync::Mutex::new(None),
+        lan_addrs: LanAddrsSnapshot::new(filter_remote_lan_addrs(lan_addrs)),
     });
     let mut activity_task = activity::spawn_activity_tracker(
         activity::ActivityTarget {
@@ -388,7 +428,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         let mut udp_discovery_task =
             LanDiscoveryResponder::spawn(discover_node_id, discover_listen_addr, stop_rx.clone());
         let (mut net_watcher_task, net_wake_rx) =
-            spawn_network_watcher(net_listen_addr, stop_rx.clone());
+            spawn_network_watcher(net_listen_addr, Arc::clone(&state), stop_rx.clone());
         let mut relay_task = tokio::spawn(relay_supervisor(
             relay_rx,
             relay_node_id,

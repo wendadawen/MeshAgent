@@ -112,45 +112,31 @@ fn add_reply(total: &mut usize, reply: &Reply, cap: usize) -> bool {
         ),
         Reply::FileChunk(c) => add_capped(total, 192 + c.data_base64.len(), cap),
         Reply::WorkspaceGitDiff { diff, .. } => add_capped(total, 192 + diff.len(), cap),
-        Reply::WorkspaceGitCommit(d) => {
-            let n = 256 + d.message.len() + d.diff.len() + d.files.len() * 96;
-            add_capped(total, n, cap)
-        }
+        Reply::WorkspaceGitCommit(d) => add_capped(
+            total,
+            256 + d.message.len() + d.diff.len() + d.files.len() * 96,
+            cap,
+        ),
         Reply::WorkspaceGitBranchDiff(d) => {
-            let n = 256 + d.diff.len() + d.files.len() * 96;
-            add_capped(total, n, cap)
+            add_capped(total, 256 + d.diff.len() + d.files.len() * 96, cap)
         }
         Reply::BgTaskLog { log, .. } => add_capped(total, 128 + log.len(), cap),
         Reply::ServerLog { content, path, .. } => {
             add_capped(total, 128 + path.len() + content.len(), cap)
         }
-        Reply::WebRemoteSnapshot(s) => {
-            let n = 256 + s.title.len() + s.url.len() + s.image_base64.len();
-            add_capped(total, n, cap)
-        }
+        Reply::WebRemoteSnapshot(s) => add_capped(
+            total,
+            256 + s.title.len() + s.url.len() + s.image_base64.len(),
+            cap,
+        ),
         _ => false,
     }
 }
 
-/// 判断是否属于可能返回数 MiB 负载的重型只读指令（按 Link 共享并发上限，防进队前峰值内存暴涨）。
-pub(super) fn is_heavy_read_command(command: &mesh_protocol::Command) -> bool {
-    use mesh_protocol::Command as C;
-    matches!(
-        command,
-        C::GetSession { .. }
-            | C::GetSessionHistory { .. }
-            | C::GetCollabTurnEvents { .. }
-            | C::WorkspaceReadFile { .. }
-            | C::WorkspaceReadFileChunk { .. }
-            | C::WorkspaceSearchFiles { .. }
-            | C::WorkspaceGitGraph { .. }
-            | C::WorkspaceGitDiff { .. }
-            | C::WorkspaceGitCommit { .. }
-            | C::WorkspaceGitBranchDiff { .. }
-            | C::WebRemoteSnapshot { .. }
-            | C::ReadServerLog { .. }
-            | C::BgTaskLog { .. }
-    )
+pub(super) use crate::gateway::stream_sync::is_heavy_read_command;
+
+fn strings_len(items: &[String]) -> usize {
+    items.iter().map(String::len).sum()
 }
 
 /// 快速估算单帧出站内存成本，上限钳制为 `cap`（至少为 1 字节）。
@@ -175,10 +161,13 @@ pub(super) fn estimate_frame_bytes(frame: &ServerFrame, cap: usize) -> usize {
             server.name.len()
                 + server.data_dir.len()
                 + server.log_path.len()
-                + lan_addrs.iter().map(String::len).sum::<usize>(),
+                + strings_len(lan_addrs),
             cap,
         ),
-        ServerFrame::HeartbeatAck { .. } | ServerFrame::StreamResync { .. } => false,
+        ServerFrame::HeartbeatAck { lan_addrs, .. } => {
+            add_capped(&mut total, strings_len(lan_addrs), cap)
+        }
+        ServerFrame::StreamResync { .. } => false,
     };
     total.clamp(1, cap)
 }
@@ -189,20 +178,12 @@ enum Terminal {
 }
 
 type OutboundItem = (ServerFrame, Option<oneshot::Sender<bool>>);
+type PendingHeartbeat = (i64, Vec<String>);
 
 /// RAII 预算许可：无论正常消费、发送失败还是 `select!` 取消，释放字节后必然唤醒等待者。
 struct BudgetPermit {
     permit: Option<OwnedSemaphorePermit>,
     freed: Arc<Notify>,
-}
-
-impl BudgetPermit {
-    fn new(permit: OwnedSemaphorePermit, freed: Arc<Notify>) -> Self {
-        Self {
-            permit: Some(permit),
-            freed,
-        }
-    }
 }
 
 impl Drop for BudgetPermit {
@@ -251,7 +232,7 @@ struct WriterState {
     data_rx: mpsc::Receiver<QueuedDataItem>,
     data_budget: Arc<Semaphore>,
     data_freed: Arc<Notify>,
-    heartbeat_ack: Arc<StdMutex<Option<i64>>>,
+    heartbeat_ack: Arc<StdMutex<Option<PendingHeartbeat>>>,
     heartbeat_notify: Arc<Notify>,
     terminal_rx: oneshot::Receiver<Terminal>,
 }
@@ -265,7 +246,7 @@ pub(super) struct OutboundWriter {
     data_budget_cap: usize,
     data_freed: Arc<Notify>,
     data_blocked_bytes: Arc<AtomicUsize>,
-    heartbeat_ack: Arc<StdMutex<Option<i64>>>,
+    heartbeat_ack: Arc<StdMutex<Option<PendingHeartbeat>>>,
     heartbeat_notify: Arc<Notify>,
     terminal_tx: Arc<StdMutex<Option<oneshot::Sender<Terminal>>>>,
 }
@@ -323,13 +304,20 @@ impl OutboundWriter {
         self.data_tx = data_tx;
     }
 
+    fn budget_permit(&self, permit: OwnedSemaphorePermit) -> BudgetPermit {
+        BudgetPermit {
+            permit: Some(permit),
+            freed: Arc::clone(&self.data_freed),
+        }
+    }
+
     async fn acquire_budget(&self, frame: &ServerFrame) -> Option<BudgetPermit> {
         let cost = estimate_frame_bytes(frame, self.data_budget_cap) as u32;
         let permit = Arc::clone(&self.data_budget)
             .acquire_many_owned(cost)
             .await
             .ok()?;
-        Some(BudgetPermit::new(permit, Arc::clone(&self.data_freed)))
+        Some(self.budget_permit(permit))
     }
 
     pub(super) async fn send_and_wait(&self, control: bool, frame: ServerFrame) -> bool {
@@ -349,12 +337,19 @@ impl OutboundWriter {
         self.data_tx.send(item).await.is_ok() && done_rx.await.unwrap_or(false)
     }
 
-    /// 仅保留最新一次心跳响应时间戳，防止对端无节流刷心跳塞满控制队列饿死数据帧。
-    pub(super) fn try_send_heartbeat_ack(&self, ts: i64) -> bool {
+    /// 仅保留最新一次心跳响应，合并时保留尚未写出的增量 `lan_addrs`，防止高频心跳塞满控制队列或丢失切网地址。
+    pub(super) fn try_send_heartbeat_ack(&self, ts: i64, lan_addrs: Vec<String>) -> bool {
         if self.control_tx.is_closed() {
             return false;
         }
-        *crate::util::lock_unpoisoned(&self.heartbeat_ack) = Some(ts);
+        let mut slot = crate::util::lock_unpoisoned(&self.heartbeat_ack);
+        let addrs = if lan_addrs.is_empty() {
+            slot.take().map(|(_, prev)| prev).unwrap_or_default()
+        } else {
+            lan_addrs
+        };
+        *slot = Some((ts, addrs));
+        drop(slot);
         self.heartbeat_notify.notify_one();
         true
     }
@@ -367,12 +362,14 @@ impl OutboundWriter {
         let Some(budget) = self.acquire_budget(&frame).await else {
             return false;
         };
-        let item = QueuedDataItem {
-            frame,
-            done: None,
-            budget: Some(budget),
-        };
-        self.data_tx.send(item).await.is_ok()
+        self.data_tx
+            .send(QueuedDataItem {
+                frame,
+                done: None,
+                budget: Some(budget),
+            })
+            .await
+            .is_ok()
     }
 
     pub(super) fn try_send_control(&self, frame: ServerFrame) -> SendState {
@@ -417,7 +414,7 @@ impl OutboundWriter {
             Ok(raw_permit) => {
                 // 仅在本次放行字节数不小于已记录阻塞水位时清零，防止小帧冲掉大帧背压导致主循环自旋。
                 self.clear_blocked_if_satisfied(cost as usize);
-                let budget = BudgetPermit::new(raw_permit, Arc::clone(&self.data_freed));
+                let budget = self.budget_permit(raw_permit);
                 Ok(DataPermit { permit, budget })
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -497,7 +494,7 @@ impl OutboundWriter {
 }
 
 fn handle_hb_turn(
-    ts: i64,
+    (ts, lan_addrs): PendingHeartbeat,
     w: &mut WriterState,
     prefer_data: &mut bool,
 ) -> (
@@ -505,22 +502,24 @@ fn handle_hb_turn(
     Option<oneshot::Sender<bool>>,
     Option<BudgetPermit>,
 ) {
-    let refill = |hb: &StdMutex<Option<i64>>| {
+    let refill = |hb: &StdMutex<Option<PendingHeartbeat>>, addrs: Vec<String>| {
         let mut slot = crate::util::lock_unpoisoned(hb);
-        if slot.is_none() {
-            *slot = Some(ts);
+        match slot.as_mut() {
+            None => *slot = Some((ts, addrs)),
+            Some((_, cur)) if cur.is_empty() && !addrs.is_empty() => *cur = addrs,
+            Some(_) => {}
         }
     };
     if let Ok((f, d)) = w.control_rx.try_recv() {
-        refill(&w.heartbeat_ack);
+        refill(&w.heartbeat_ack, lan_addrs);
         (f, d, None)
     } else if *prefer_data && let Ok(item) = w.data_rx.try_recv() {
-        refill(&w.heartbeat_ack);
+        refill(&w.heartbeat_ack, lan_addrs);
         *prefer_data = false;
         (item.frame, item.done, item.budget)
     } else {
         *prefer_data = true;
-        (ServerFrame::HeartbeatAck { ts }, None, None)
+        (ServerFrame::HeartbeatAck { ts, lan_addrs }, None, None)
     }
 }
 
