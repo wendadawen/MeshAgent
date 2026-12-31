@@ -12,7 +12,8 @@
     "windows": [
       {
         "label": "main",
-        "title": "MeshAgent"
+        "title": "MeshAgent",
+        "create": false
       }
     ],
     "security": {

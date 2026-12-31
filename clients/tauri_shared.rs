@@ -420,38 +420,7 @@ macro_rules! define_shared_hub_commands {
     };
 }
 
-/// 在调用模块生成双端同名的更新状态与配置读取/保存 Tauri 指令（支持自定义版本号解析函数）。
-macro_rules! define_shared_updater_commands {
-    ($state:ty) => {
-        crate::tauri_shared::define_shared_updater_commands!(
-            $state,
-            crate::tauri_shared::app_version
-        );
-    };
-    ($state:ty, $version_fn:path) => {
-        #[tauri::command]
-        pub fn mesh_update_state(
-            app: tauri::AppHandle,
-            state: tauri::State<'_, $state>,
-        ) -> mesh_updater::UpdateStateDto {
-            state.snapshot(&$version_fn(&app))
-        }
-        #[tauri::command]
-        pub async fn mesh_update_config(app: tauri::AppHandle) -> mesh_updater::UpdaterConfig {
-            crate::tauri_shared::load_update_config(&app).await
-        }
-        #[tauri::command]
-        pub async fn mesh_set_update_config(
-            app: tauri::AppHandle,
-            input: mesh_updater::SetUpdateConfigInput,
-        ) -> Result<mesh_updater::UpdaterConfig, mesh_protocol::ErrorPayload> {
-            crate::tauri_shared::apply_update_config(&app, input).await
-        }
-    };
-}
-
 pub(crate) use define_shared_hub_commands;
-pub(crate) use define_shared_updater_commands;
 
 #[cfg(test)]
 mod tests {

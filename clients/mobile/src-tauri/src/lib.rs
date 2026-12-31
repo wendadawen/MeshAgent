@@ -4,6 +4,7 @@ pub mod commands;
 pub mod notify;
 #[path = "../../../tauri_shared.rs"]
 pub mod tauri_shared;
+pub mod ui_bundle;
 pub mod updater;
 
 #[cfg(all(unix, any(target_os = "android", test)))]
@@ -21,12 +22,11 @@ use tauri_plugin_notification::NotificationExt;
 #[cfg(target_os = "android")]
 use crate::commands::ActivityRequestAction;
 use crate::commands::{ActivityMountState, MobileState};
-#[cfg(target_os = "android")]
-use crate::tauri_shared::is_allowed_main_navigation;
 use crate::tauri_shared::{
     build_html_preview_response, emit_notification_click, init_tracing, navigation_guard_plugin,
 };
-use crate::updater::{UpdaterState, spawn_startup_cleanup};
+use crate::ui_bundle::ActiveMobileUiBundle;
+use crate::updater::{UpdaterState, mobile_app_version, spawn_startup_cleanup};
 
 /// 注册原生通知点击监听：仅转发真实定位目标，绝不在点击时自动批准或执行命令。
 fn register_notification_action_listener(
@@ -59,7 +59,6 @@ fn register_notification_action_listener(
 const NET_WAKE_SOCK_NAME: &str = "net-wake.sock";
 #[cfg(all(unix, any(target_os = "android", test)))]
 const NET_WAKE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
-#[cfg(any(target_os = "android", test))]
 const MAIN_WINDOW: &str = "main";
 
 /// 判断移动端 `ExitRequested` 是否应被拦截：仅拦截窗口销毁触发的 `code == None`，放行显式退出或重启。
@@ -68,7 +67,6 @@ const fn should_prevent_mobile_exit(code: Option<i32>) -> bool {
 }
 
 /// 从应用窗口配置列表中选取主窗口配置（优先 `"main"`，缺失时回退首项）。
-#[cfg(any(target_os = "android", test))]
 fn select_main_window_config(
     windows: &[tauri::utils::config::WindowConfig],
 ) -> Option<&tauri::utils::config::WindowConfig> {
@@ -105,11 +103,11 @@ fn attach_main_window_to_activity(handle: &AppHandle, activity_id: i32) {
     if handle.get_webview_window(&cfg.label).is_some() {
         return;
     }
-    if let Err(err) = tauri::WebviewWindowBuilder::from_config(handle, cfg).and_then(|b| {
-        b.activity_id(activity_id)
-            .on_navigation(is_allowed_main_navigation)
-            .build()
-    }) {
+    let ui_store = handle
+        .try_state::<ActiveMobileUiBundle>()
+        .map(|s| s.inner().clone())
+        .unwrap_or_default();
+    if let Err(err) = ui_bundle::build_main_window(handle, cfg, &ui_store, Some(activity_id)) {
         tracing::error!(activity_id, "为新 MainActivity 挂载 WebView 失败: {err}");
         if let Some(state) = handle.try_state::<MobileState>() {
             state
@@ -255,6 +253,15 @@ pub fn run() {
             notify::purge_stale_alerts(app.handle());
             app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
+            let ui_store = ActiveMobileUiBundle::default();
+            ui_store.load_on_startup(&data_dir, &mobile_app_version(app.handle()));
+            app.manage(ui_store.clone());
+            if let Some(cfg) = select_main_window_config(&app.config().app.windows) {
+                #[cfg(target_os = "android")]
+                let _ = ui_bundle::build_main_window(app.handle(), cfg, &ui_store, None)?;
+                #[cfg(not(target_os = "android"))]
+                let _ = ui_bundle::build_main_window(app.handle(), cfg, &ui_store)?;
+            }
             register_notification_action_listener(
                 app.handle().clone(),
                 Arc::clone(&hubs),
