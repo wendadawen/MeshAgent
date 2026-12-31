@@ -382,7 +382,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
           collapsibleFiles={false}
           layout={layout}
           sourceLines={inlineSourceLines}
-          autoExpandAll={inlineSourceLines !== null}
+          autoExpandAll={canExpandFromWorkingTree}
           loadSourceLines={canExpandFromWorkingTree ? loadSourceLines : undefined}
           searchOpen={searchOpen}
           onSearchOpenChange={onSearchOpenChange}

@@ -270,6 +270,7 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             filePath={path ?? ""}
             collapsibleFiles={path === null}
             layout={diffView.layout}
+            autoExpandAll={Boolean(path && !staged)}
             loadSourceLines={path && !staged ? loadSourceLines : undefined}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}

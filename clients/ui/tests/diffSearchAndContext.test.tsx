@@ -272,12 +272,18 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
     expect(leftAndRight[1]!.textContent).toContain("line_1 = 1;");
   });
 
-  it("GitDirtyDiffPane 首次点击展开上下文时复用 readWorkspaceFile 懒加载源码，并支持顶部搜索按钮", async () => {
+  it("GitDirtyDiffPane 遇到 -U3 回退补丁自动复用 readWorkspaceFile 补拉全文，全文补丁零多余请求，并支持顶部搜索按钮", async () => {
     const boot = await bootMockBridge();
     try {
       usePrefs.setState({ diffLayout: "unified" });
-      const src = makeSourceLines(40).join("\n") + "\n";
-      expect(splitSourceLines(src)).toHaveLength(40);
+      const fullSrc = makeSourceLines(80);
+      fullSrc[24] = "const alpha = 1;";
+      fullSrc[25] = "const targetValue = alpha + 2;";
+      fullSrc[26] = "const secondTarget = targetValue * 2;";
+      fullSrc[55] = "const middle = true;";
+      fullSrc[56] = "const finalTarget = middle;";
+      const src = fullSrc.join("\n") + "\n";
+      expect(splitSourceLines(src)).toHaveLength(80);
       const readSpy = vi
         .spyOn(workspace, "readWorkspaceFile")
         .mockResolvedValue(testFile("src/demo.ts", src));
@@ -293,12 +299,12 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
         />,
       );
 
-      expect(readSpy).not.toHaveBeenCalled();
-      fireEvent.click(screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!);
       await waitFor(() =>
         expect(readSpy).toHaveBeenCalledWith(boot.sessions[0]!.id, "src/demo.ts"),
       );
-      await screen.findByText(/line_5/);
+      await screen.findByText(/line_1\b/);
+      expect(screen.getByText(/line_80\b/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /展开上方|展开下方|展开隐藏/ })).toBeNull();
 
       // 顶栏搜索按钮同样可打开 Diff 浮层搜索
       fireEvent.click(screen.getByTitle("在 Diff 内查找"));
@@ -504,5 +510,53 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
     } finally {
       boot.stop();
     }
+  });
+
+  it("autoExpandAll + loadSourceLines 在遇到 -U3 折叠补丁时自动补拉全文，全文补丁则跳过多余 RPC", async () => {
+    const matchingSrc = makeSourceLines(80);
+    matchingSrc[24] = "const alpha = 1;";
+    matchingSrc[25] = "const targetValue = alpha + 2;";
+    matchingSrc[26] = "const secondTarget = targetValue * 2;";
+    matchingSrc[55] = "const middle = true;";
+    matchingSrc[56] = "const finalTarget = middle;";
+    const loadForU3 = vi.fn(async () => matchingSrc);
+    render(
+      <DiffLines
+        diff={SAMPLE_DIFF}
+        variant="pane"
+        filePath="src/demo.ts"
+        collapsibleFiles={false}
+        autoExpandAll
+        loadSourceLines={loadForU3}
+      />,
+    );
+    await waitFor(() => expect(loadForU3).toHaveBeenCalledTimes(1));
+    await screen.findByText(/line_1\b/);
+    expect(screen.getByText(/line_80\b/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /展开上方|展开下方|展开隐藏/ })).toBeNull();
+    cleanup();
+
+    const fullDiff = [
+      "diff --git a/src/full.ts b/src/full.ts",
+      "--- a/src/full.ts",
+      "+++ b/src/full.ts",
+      "@@ -1,2 +1,3 @@",
+      " const a = 1;",
+      "+const b = 2;",
+      " const c = 3;",
+    ].join("\n");
+    const loadForFull = vi.fn(async () => ["const a = 1;", "const b = 2;", "const c = 3;"]);
+    render(
+      <DiffLines
+        diff={fullDiff}
+        variant="pane"
+        filePath="src/full.ts"
+        collapsibleFiles={false}
+        autoExpandAll
+        loadSourceLines={loadForFull}
+      />,
+    );
+    await Promise.resolve();
+    expect(loadForFull).not.toHaveBeenCalled();
   });
 });

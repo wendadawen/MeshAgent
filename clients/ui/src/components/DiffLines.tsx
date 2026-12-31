@@ -153,6 +153,34 @@ export const DiffLines = memo(function DiffLines(props: {
   );
   const effectiveExpansions = fullExpansions ?? expansions;
 
+  useEffect(() => {
+    if (
+      !autoExpandAll ||
+      !allowContextExpand ||
+      effectiveSourceLines !== null ||
+      !loadSourceLines
+    ) {
+      return;
+    }
+    const block = blocks[0];
+    if (!block) return;
+    if (!expandBlockDisplayItems(block, null, {}, true).some((it) => it.kind === "gap")) return;
+    const gen = sourceGenRef.current;
+    const pending =
+      sourcePromiseRef.current ??
+      (sourcePromiseRef.current = Promise.resolve()
+        .then(() => loadSourceLines())
+        .catch(() => null));
+    void pending.then((lines) => {
+      if (sourceGenRef.current !== gen) return;
+      if (!Array.isArray(lines)) {
+        sourcePromiseRef.current = null;
+        return;
+      }
+      setLoadedSource(lines);
+    });
+  }, [autoExpandAll, allowContextExpand, effectiveSourceLines, loadSourceLines, blocks]);
+
   const handleExpandGap = useCallback(
     (gap: DiffGapDescriptor, direction: ExpandDirection) => {
       if (effectiveSourceLines !== null) {
