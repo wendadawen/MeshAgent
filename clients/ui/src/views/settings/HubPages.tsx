@@ -2,12 +2,14 @@
 
 import { create as createQr } from "qrcode";
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { HubNetworkDiagnostics } from "../../bridge/interface";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { normalizeRelayUrl, relAgo } from "../../lib/format";
 import * as hubActions from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
+import { canDiagnoseHubNetwork, diagnoseHubNetwork } from "../../state/rpc";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
@@ -261,17 +263,39 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
   draftRelayRef.current = draftRelay;
   const [relayError, setRelayError] = useState<string | null>(null);
   const [offlineTokenNotice, setOfflineTokenNotice] = useState(false);
+  const [diag, setDiag] = useState<HubNetworkDiagnostics | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const diagSeqRef = useRef(0);
   const saveLock = useHubActionLock<"save" | "mode">();
   const ime = useCompositionGuard();
+  const canDiagnose = canDiagnoseHubNetwork();
 
   // 只在切换 Hub 时重置草稿与提示。连接抖动与远端回写不覆盖未保存内容，重连也不自动抹掉离线 ?token= 警示。
   useEffect(() => {
     saveLock.reset();
     ime.reset();
+    diagSeqRef.current += 1;
     setDraftRelay(null);
     setRelayError(null);
     setOfflineTokenNotice(false);
+    setDiag(null);
+    setDiagBusy(false);
   }, [hubId, saveLock.reset, ime.reset]);
+
+  const runDiagnose = async () => {
+    if (!hubId || diagBusy) return;
+    const targetHubId = hubId;
+    const seq = (diagSeqRef.current += 1);
+    setDiagBusy(true);
+    try {
+      const report = await diagnoseHubNetwork(targetHubId);
+      if (seq === diagSeqRef.current && useMesh.getState().hubId === targetHubId && report) {
+        setDiag(report);
+      }
+    } finally {
+      if (seq === diagSeqRef.current) setDiagBusy(false);
+    }
+  };
 
   const saving = saveLock.busy;
   const inputValue = draftRelay ?? savedRelay;
@@ -440,6 +464,49 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
                   {relayError}
                 </span>
               </div>
+            ) : null}
+            {canDiagnose ? (
+              <>
+                <Row
+                  label="连接诊断"
+                  sub={diag ? diag.summary : "检测同网段发现、局域网直连与中继连通性"}
+                >
+                  <Button size="sm" disabled={diagBusy} onClick={() => void runDiagnose()}>
+                    {diagBusy ? "诊断中…" : diag ? "重新诊断" : "开始诊断"}
+                  </Button>
+                </Row>
+                {diag ? (
+                  <div className={hubStyles.diagList} role="region" aria-label="网络连接诊断结果">
+                    <div className={hubStyles.diagRow}>
+                      <span className={hubStyles.diagKind}>同网段发现</span>
+                      <span
+                        className={
+                          diag.udpDiscovered.length > 0 ? hubStyles.diagOk : hubStyles.diagMuted
+                        }
+                      >
+                        {diag.udpDiscovered.length > 0
+                          ? `已发现 ${diag.udpDiscovered.join("、")}`
+                          : "未收到广播回应"}
+                      </span>
+                    </div>
+                    {diag.routes.map((route) => (
+                      <div key={`${route.via}:${route.target}`} className={hubStyles.diagRow}>
+                        <span className={hubStyles.diagKind}>
+                          {route.via === "lan" ? "局域网" : "中继"}
+                        </span>
+                        <span className={hubStyles.diagTarget}>{route.target}</span>
+                        <span
+                          className={route.status === "ok" ? hubStyles.diagOk : hubStyles.diagFail}
+                        >
+                          {route.status === "ok"
+                            ? `正常 · ${route.latencyMs ?? 0} ms`
+                            : (route.detail ?? "不可达")}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </>
             ) : null}
           </>
         ) : (

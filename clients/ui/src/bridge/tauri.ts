@@ -28,6 +28,7 @@ import {
   type HtmlPreviewHandle,
   type HubConnectionState,
   type HubEntry,
+  type HubNetworkDiagnostics,
   type HubNetworkPatch,
   type LocalHostErrorPayload,
   type LocalHubStatus,
@@ -307,6 +308,11 @@ export function createTauriBridge(): ClientBridge {
       }
       return state;
     },
+    diagnoseHubNetwork: (hubId: string) =>
+      invokeLocal(
+        invoke<HubNetworkDiagnostics>("mesh_diagnose_hub_network", { hubId }),
+        "网络连接诊断失败",
+      ),
     invoke: (hubId, command: Command) => invoke<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {
       listeners.add(listener);

@@ -4,6 +4,7 @@ import {
   registerHostResume,
   type ClientBridge,
   type HubEntry,
+  type HubNetworkDiagnostics,
   type HubNetworkPatch,
   type SaveFileInput,
 } from "../bridge/interface";
@@ -283,6 +284,17 @@ export const requestCamera = () => (bridge ? bridge.requestCamera() : Promise.re
 
 export const canOpenLocalPath = () => Boolean(bridge?.openLocalPath);
 export const canOpenWorkspaceEditor = () => Boolean(bridge?.openWorkspaceEditor);
+export const canDiagnoseHubNetwork = () => Boolean(bridge?.diagnoseHubNetwork);
+
+export async function diagnoseHubNetwork(hubId: string): Promise<HubNetworkDiagnostics | null> {
+  if (!bridge?.diagnoseHubNetwork) return null;
+  try {
+    return await bridge.diagnoseHubNetwork(hubId);
+  } catch (err) {
+    reportError(err);
+    return null;
+  }
+}
 
 export const saveNativeFile = (input: SaveFileInput): Promise<string | null> =>
   bridge?.saveFile ? bridge.saveFile(input) : Promise.resolve(null);

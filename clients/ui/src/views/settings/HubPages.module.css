@@ -45,6 +45,46 @@
   color: var(--color-err-fg);
 }
 
+.diagList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 0 var(--space-4) var(--space-4);
+}
+
+.diagRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+.diagKind {
+  flex: none;
+  color: var(--color-text-3);
+}
+
+.diagTarget {
+  min-width: 0;
+  font-family: var(--font-mono);
+  color: var(--color-text-2);
+  overflow-wrap: anywhere;
+}
+
+.diagOk {
+  color: var(--color-ok-fg);
+}
+
+.diagFail {
+  color: var(--color-warn-fg);
+}
+
+.diagMuted {
+  color: var(--color-text-3);
+}
+
 .linkName {
   min-width: 0;
   overflow-wrap: anywhere;

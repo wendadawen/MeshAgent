@@ -355,6 +355,16 @@ macro_rules! define_shared_hub_commands {
         }
 
         #[tauri::command]
+        pub async fn mesh_diagnose_hub_network(
+            state: tauri::State<'_, $state>,
+            hub_id: String,
+        ) -> Result<mesh_connector::NetworkDiagnostics, mesh_protocol::ErrorPayload> {
+            <$state as crate::tauri_shared::HubShellState>::client(&state)
+                .diagnose_hub_network(&hub_id)
+                .await
+        }
+
+        #[tauri::command]
         pub async fn mesh_send_command(
             state: tauri::State<'_, $state>,
             hub_id: String,
@@ -472,22 +482,23 @@ mod tests {
                 "{allowed}"
             );
         }
-        for blocked in [
-            format!("meshpreview://evil.example/{id}"),
-            format!("meshpreview://localhost:9000/{id}"),
-            format!("meshpreview://user@localhost/{id}"),
-            format!("meshpreview://localhost./{id}"),
-            format!("https://meshpreview.localhost/{id}"),
-            format!("http://meshpreview.localhost:8080/{id}"),
-            format!("http://user@meshpreview.localhost/{id}"),
-            format!("http://evil.example/{id}"),
-            format!("meshpreview://localhost//{id}"),
-            format!("meshpreview://localhost////{id}"),
-            format!("meshpreview://localhost/sub/{id}"),
-            format!("//{id}"),
-            format!("////{id}"),
-            format!("//evil.example/{id}"),
+        for tpl in [
+            "meshpreview://evil.example/{id}",
+            "meshpreview://localhost:9000/{id}",
+            "meshpreview://user@localhost/{id}",
+            "meshpreview://localhost./{id}",
+            "https://meshpreview.localhost/{id}",
+            "http://meshpreview.localhost:8080/{id}",
+            "http://user@meshpreview.localhost/{id}",
+            "http://evil.example/{id}",
+            "meshpreview://localhost//{id}",
+            "meshpreview://localhost////{id}",
+            "meshpreview://localhost/sub/{id}",
+            "//{id}",
+            "////{id}",
+            "//evil.example/{id}",
         ] {
+            let blocked = tpl.replace("{id}", id);
             if let Ok(r) = req(&blocked) {
                 assert_eq!(
                     build_html_preview_response(&store, &r).status(),
@@ -496,7 +507,6 @@ mod tests {
                 );
             }
         }
-
         for (uri, hosts) in [
             (format!("/{id}"), &["evil.example"][..]),
             (
@@ -528,66 +538,58 @@ mod tests {
     #[test]
     fn navigation_guard_locks_main_window_to_app_and_preview_origins()
     -> Result<(), Box<dyn std::error::Error>> {
-        for allowed in [
-            "about:blank",
-            "tauri://localhost/index.html",
-            "http://tauri.localhost/",
-            "https://tauri.localhost/settings",
-            "meshpreview://localhost/doc-1",
-            "http://meshpreview.localhost/doc-1",
-            "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000",
-            "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000#page=2",
-            "blob:http://tauri.localhost/550e8400-e29b-41d4-a716-446655440000",
-            "blob:https://tauri.localhost/550e8400-e29b-41d4-a716-446655440000",
-        ] {
-            let url = tauri::Url::parse(allowed)?;
-            assert!(is_allowed_webview_navigation(&url, false), "{allowed}");
-            assert!(is_allowed_webview_navigation(&url, true), "{allowed}");
-        }
-        for dev_only in [
-            "http://localhost:1420/",
-            "http://127.0.0.1:1420/app",
-            "blob:http://localhost:1420/550e8400-e29b-41d4-a716-446655440000",
-            "blob:http://127.0.0.1:1420/550e8400-e29b-41d4-a716-446655440000",
-        ] {
-            let url = tauri::Url::parse(dev_only)?;
-            assert!(!is_allowed_webview_navigation(&url, false), "{dev_only}");
-            assert!(is_allowed_webview_navigation(&url, true), "{dev_only}");
-        }
-        for blocked in [
-            "https://evil.example/",
-            "http://evil.example/phish",
-            "https://localhost:1420/",
-            "http://localhost:9999/evil",
-            "http://127.0.0.1:8080/csrf",
-            "http://127.0.0.1:18080/hub",
-            "blob:http://localhost:9999/550e8400-e29b-41d4-a716-446655440000",
-            "http://tauri.localhost:8080/",
-            "https://tauri.localhost:8443/",
-            "tauri://localhost:1420/",
-            "http://meshpreview.localhost:9000/doc-1",
-            "meshpreview://localhost:9000/doc-1",
-            "https://meshpreview.localhost/doc-1",
-            "blob:https://meshpreview.localhost/550e8400",
-            "http://tauri.localhost@evil.example/",
-            "http://user@tauri.localhost/",
-            "https://tauri.localhost.evil.example/",
-            "blob:https://evil.example/550e8400",
-            "blob:null/550e8400",
-            "blob:blob:tauri://localhost/550e8400",
-            "blob:http://user@tauri.localhost/550e8400",
-            "blob:http://tauri.localhost:8080/550e8400",
-            "javascript:alert(1)",
-            "file:///etc/passwd",
-            "data:text/html,<h1>x</h1>",
-            "about:srcdoc",
-            "about:blank?foo=1",
-            "about:blank#x",
-            "about:settings",
-        ] {
-            let url = tauri::Url::parse(blocked)?;
-            assert!(!is_allowed_webview_navigation(&url, false), "{blocked}");
-            assert!(!is_allowed_webview_navigation(&url, true), "{blocked}");
+        let check =
+            |urls: &[&str], prod: bool, dev: bool| -> Result<(), Box<dyn std::error::Error>> {
+                for raw in urls {
+                    let url = tauri::Url::parse(raw)?;
+                    assert_eq!(is_allowed_webview_navigation(&url, false), prod, "{raw}");
+                    assert_eq!(is_allowed_webview_navigation(&url, true), dev, "{raw}");
+                }
+                Ok(())
+            };
+        check(
+            &[
+                "about:blank",
+                "tauri://localhost/index.html",
+                "http://tauri.localhost/",
+                "https://tauri.localhost/settings",
+                "meshpreview://localhost/doc-1",
+                "http://meshpreview.localhost/doc-1",
+                "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000",
+                "blob:tauri://localhost/550e8400-e29b-41d4-a716-446655440000#page=2",
+                "blob:http://tauri.localhost/550e8400-e29b-41d4-a716-446655440000",
+                "blob:https://tauri.localhost/550e8400-e29b-41d4-a716-446655440000",
+            ],
+            true,
+            true,
+        )?;
+        check(
+            &[
+                "http://localhost:1420/",
+                "http://127.0.0.1:1420/app",
+                "blob:http://localhost:1420/550e8400-e29b-41d4-a716-446655440000",
+                "blob:http://127.0.0.1:1420/550e8400-e29b-41d4-a716-446655440000",
+            ],
+            false,
+            true,
+        )?;
+        for url in [
+            "https://evil.example/ http://evil.example/phish https://localhost:1420/",
+            "http://localhost:9999/evil http://127.0.0.1:8080/csrf http://127.0.0.1:18080/hub",
+            "blob:http://localhost:9999/550e8400-e29b-41d4-a716-446655440000 http://tauri.localhost:8080/",
+            "https://tauri.localhost:8443/ tauri://localhost:1420/ http://meshpreview.localhost:9000/doc-1",
+            "meshpreview://localhost:9000/doc-1 https://meshpreview.localhost/doc-1 blob:https://meshpreview.localhost/550e8400",
+            "http://tauri.localhost@evil.example/ http://user@tauri.localhost/ https://tauri.localhost.evil.example/",
+            "blob:https://evil.example/550e8400 blob:null/550e8400 blob:blob:tauri://localhost/550e8400",
+            "blob:http://user@tauri.localhost/550e8400 blob:http://tauri.localhost:8080/550e8400 javascript:alert(1)",
+            "file:///etc/passwd data:text/html,<h1>x</h1> about:srcdoc about:blank?foo=1 about:blank#x about:settings",
+        ]
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        {
+            let parsed = tauri::Url::parse(url)?;
+            assert!(!is_allowed_webview_navigation(&parsed, false), "{url}");
+            assert!(!is_allowed_webview_navigation(&parsed, true), "{url}");
         }
         Ok(())
     }

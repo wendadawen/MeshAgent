@@ -14,6 +14,7 @@ export const ALLOWED_CORE_RPC_METHODS: ReadonlySet<string> = new Set([
   "mesh_connect",
   "mesh_disconnect",
   "mesh_hub_state",
+  "mesh_diagnose_hub_network",
   "mesh_send_command",
   "mesh_local_hub_status",
   "mesh_start_local_hub",

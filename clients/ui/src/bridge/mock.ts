@@ -536,6 +536,14 @@ export function createMockBridge(
     connect: () => setConn(true),
     disconnect: () => setConn(false),
     getHubState: async () => state(),
+    diagnoseHubNetwork: async (hubId) => ({
+      hubId,
+      networkMode: "auto",
+      activeVia: connected ? "lan" : undefined,
+      udpDiscovered: ["127.0.0.1:39771"],
+      routes: [{ via: "lan", target: "127.0.0.1:39771", status: "ok", latencyMs: 3 }],
+      summary: "局域网直连正常（3 ms）",
+    }),
     invoke: async (_hubId, command) => {
       if (state().state !== "connected") throw mockError("disconnected");
       return hub.answer(command) ?? answer(command);

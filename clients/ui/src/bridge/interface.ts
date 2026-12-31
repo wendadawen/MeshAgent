@@ -35,6 +35,29 @@ export interface HubNetworkPatch {
   relayUrl?: string | null;
 }
 
+/** 单条候选路由的连通性诊断状态。 */
+export type RouteProbeStatus =
+  "ok" | "timeout" | "refused" | "unreachable" | "key_mismatch" | "failed";
+
+/** 单条候选路由的探测结果（目标地址已脱敏，不含中继 token）。 */
+export interface RouteProbeResult {
+  via: ConnectionVia;
+  target: string;
+  status: RouteProbeStatus;
+  latencyMs?: number;
+  detail?: string;
+}
+
+/** 单个 Hub 的网络连接诊断报告（零副作用，不中断在线连接）。 */
+export interface HubNetworkDiagnostics {
+  hubId: string;
+  networkMode: NetworkMode;
+  activeVia?: ConnectionVia;
+  udpDiscovered: string[];
+  routes: RouteProbeResult[];
+  summary: string;
+}
+
 /** Hub 连接状态快照（`reason` 为 Hub 拒绝连接的原因，如凭证已被撤销；主动断开时为 null）。 */
 export type HubConnectionState =
   | { state: "disconnected"; reason: ErrorPayload | null }
@@ -245,6 +268,8 @@ export interface ClientBridge {
   disconnect(hubId: string): Promise<void>;
   /** 查询指定 Hub 当前连接状态。 */
   getHubState(hubId: string): Promise<HubConnectionState>;
+  /** 并发探测指定 Hub 的同网段发现、局域网直连与中继连通性（零副作用，不影响当前连接）。 */
+  diagnoseHubNetwork?(hubId: string): Promise<HubNetworkDiagnostics>;
   /** 向指定 Hub 发送强类型 RPC 指令并获取强类型返回。 */
   invoke(hubId: string, command: Command): Promise<Reply>;
   /** 订阅所有 Hub 的连接状态变化与实时事件流，返回取消订阅函数。 */

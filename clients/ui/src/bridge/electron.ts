@@ -11,6 +11,7 @@ import {
   type HtmlPreviewHandle,
   type HubConnectionState,
   type HubEntry,
+  type HubNetworkDiagnostics,
   type HubNetworkPatch,
   type LocalHostErrorPayload,
   type LocalHubStatus,
@@ -151,6 +152,8 @@ export function createElectronBridge(): ClientBridge {
     connect: (hubId: string) => call<void>("mesh_connect", { hubId }),
     disconnect: (hubId: string) => call<void>("mesh_disconnect", { hubId }),
     getHubState: (hubId: string) => call<HubConnectionState>("mesh_hub_state", { hubId }),
+    diagnoseHubNetwork: (hubId: string) =>
+      callLocal<HubNetworkDiagnostics>("mesh_diagnose_hub_network", { hubId }, "网络连接诊断失败"),
     invoke: (hubId: string, command: Command) =>
       call<Reply>("mesh_send_command", { hubId, command }),
     subscribe(listener: (event: BridgeEvent) => void): () => void {

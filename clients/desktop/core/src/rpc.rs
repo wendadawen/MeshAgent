@@ -360,6 +360,10 @@ async fn dispatch_inner(
             let p: UpdateNetworkParams = parse_params(params)?;
             to_json(state.client.update_hub_network(&p.hub_id, p.patch).await?)
         }
+        "mesh_diagnose_hub_network" => {
+            let p: HubIdParams = parse_params(params)?;
+            to_json(state.client.diagnose_hub_network(&p.hub_id).await?)
+        }
         "mesh_connect" => {
             let p: HubIdParams = parse_params(params)?;
             state.client.connect(&p.hub_id).await?;

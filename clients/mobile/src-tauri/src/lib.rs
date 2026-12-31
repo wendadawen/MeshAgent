@@ -405,6 +405,7 @@ pub fn run() {
             commands::mesh_connect,
             commands::mesh_disconnect,
             commands::mesh_hub_state,
+            commands::mesh_diagnose_hub_network,
             commands::mesh_send_command,
             commands::mesh_sync_notify_prefs,
             commands::mesh_set_active_session,

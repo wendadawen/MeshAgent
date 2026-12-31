@@ -47,6 +47,45 @@ describe("网络模式与断网切回", () => {
     }
   });
 
+  it("点击连接诊断后展示通俗结论、同网段发现状态与逐路由延迟明细", async () => {
+    const bridge = createMockBridge();
+    bridge.diagnoseHubNetwork = vi.fn(async (hubId: string) => ({
+      hubId,
+      networkMode: "auto" as const,
+      activeVia: "relay" as const,
+      udpDiscovered: [],
+      routes: [
+        {
+          via: "lan" as const,
+          target: "192.168.0.101:39771",
+          status: "timeout" as const,
+          detail: "连接超时（不在同一网段、Wi-Fi 隔离或防火墙拦截）",
+        },
+        {
+          via: "relay" as const,
+          target: "wss://relay.example.com/ws",
+          status: "ok" as const,
+          latencyMs: 42,
+        },
+      ],
+      summary:
+        "局域网暂无法直连（可能不在同一网段或 Wi-Fi 开启了设备隔离），当前可通过中继稳定连接",
+    }));
+    const stop = startConnection(bridge);
+    try {
+      await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
+      render(<NetworkPage />);
+      fireEvent.click(screen.getByRole("button", { name: "开始诊断" }));
+      await screen.findByText(/Wi-Fi 开启了设备隔离/);
+      expect(screen.getByText("未收到广播回应")).toBeTruthy();
+      expect(screen.getByText("192.168.0.101:39771")).toBeTruthy();
+      expect(screen.getByText("正常 · 42 ms")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重新诊断" })).toBeTruthy();
+    } finally {
+      stop();
+    }
+  });
+
   it("离线时可在本机直接修改中继地址（剥离口令）并立即按新中继重连", async () => {
     const bridge = createMockBridge();
     const stop = startConnection(bridge);
