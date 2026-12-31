@@ -32,6 +32,8 @@ const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const UNLOCK_QUEUE_CAPACITY: usize = 256;
 const MAX_PENDING_UNLOCKS: usize = 256;
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(8);
+/// 控制通道瞬断时放行请求最多等待重连的短宽限（短于测活与总超时，避免死中继长卡）。
+const UNLOCK_RECONNECT_WAIT: Duration = Duration::from_millis(1200);
 /// 控制通道回复 `Pong` 刷出超时（严格短于 `UNLOCK_TIMEOUT`，兼顾热点/上行拥塞抗抖与在途 Link 鉴权不超时）。
 const CONTROL_PONG_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_INFLIGHT_BRIDGES: usize = 64;
@@ -366,25 +368,60 @@ async fn hub_control_loop(
     }
 }
 
-async fn request_unlock(slot: ActiveUnlockSlot, conn_id: String) -> Result<(), TransportError> {
-    // 始终取当前活跃控制代际（控制连接切代后在途建桥可直接复用新代际）；若当前无活跃控制通道或等待中途断开，立即唤醒报错。
-    let tx = slot
-        .borrow()
-        .clone()
-        .ok_or_else(|| TransportError::Io("中继控制通道已断开，无法投递放行请求".into()))?;
+async fn request_unlock(mut slot: ActiveUnlockSlot, conn_id: String) -> Result<(), TransportError> {
     tokio::time::timeout(UNLOCK_TIMEOUT, async {
-        let (ack, rx) = oneshot::channel();
-        tx.send(UnlockRequest { conn_id, ack })
-            .await
-            .map_err(|_| TransportError::Io("中继控制通道已关闭，无法投递放行请求".into()))?;
-        match rx.await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(TransportError::Io("中继拒绝放行大帧".into())),
-            Err(_) => Err(TransportError::Io("等待放行确认时中继控制通道断开".into())),
+        loop {
+            let current = slot.borrow_and_update().clone();
+            let tx = match current {
+                Some(tx) => tx,
+                None => wait_slot_ready(&mut slot).await?,
+            };
+            let (ack, rx) = oneshot::channel();
+            if tx
+                .send(UnlockRequest {
+                    conn_id: conn_id.clone(),
+                    ack,
+                })
+                .await
+                .is_err()
+            {
+                wait_slot_change(&mut slot).await?;
+                continue;
+            }
+            match rx.await {
+                Ok(true) => return Ok(()),
+                Ok(false) => return Err(TransportError::Io("中继拒绝放行大帧".into())),
+                Err(_) => wait_slot_change(&mut slot).await?,
+            }
         }
     })
     .await
     .map_err(|_| TransportError::Io("等待中继放行大帧超时".into()))?
+}
+
+async fn wait_slot_ready(
+    slot: &mut ActiveUnlockSlot,
+) -> Result<mpsc::Sender<UnlockRequest>, TransportError> {
+    let waited = tokio::time::timeout(UNLOCK_RECONNECT_WAIT, slot.wait_for(Option::is_some))
+        .await
+        .map_err(|_| TransportError::Io("中继控制通道已断开，无法投递放行请求".into()))?
+        .map_err(|_| TransportError::Io("中继控制通道已关闭，无法投递放行请求".into()))?;
+    waited
+        .clone()
+        .ok_or_else(|| TransportError::Io("中继控制通道已断开，无法投递放行请求".into()))
+}
+
+async fn wait_slot_change(slot: &mut ActiveUnlockSlot) -> Result<(), TransportError> {
+    let changed = slot
+        .has_changed()
+        .map_err(|_| TransportError::Io("等待放行确认时中继控制通道已关闭".into()))?;
+    if !changed {
+        tokio::time::timeout(UNLOCK_RECONNECT_WAIT, slot.changed())
+            .await
+            .map_err(|_| TransportError::Io("等待放行确认时中继控制通道断开".into()))?
+            .map_err(|_| TransportError::Io("等待放行确认时中继控制通道已关闭".into()))?;
+    }
+    Ok(())
 }
 
 async fn bridge_and_enqueue(
@@ -457,115 +494,5 @@ impl Listener for WssListener {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn full_unlock_queue_waits_for_capacity_and_control_rotation_recovers() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let (slot_tx, slot_rx) = watch::channel(Some(tx.clone()));
-        let permit = tx.reserve().await.expect("占满队列");
-        let request = request_unlock(slot_rx.clone(), "等待空位".into());
-        tokio::pin!(request);
-        assert!(futures_util::poll!(&mut request).is_pending());
-        drop(permit);
-        let responder = async {
-            let next = rx.recv().await.expect("队列恢复后应投递请求");
-            assert_eq!(next.conn_id, "等待空位");
-            next.ack.send(true).expect("确认放行");
-        };
-        let (result, _) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(request, responder)
-        })
-        .await
-        .expect("未能在队列恢复后放行");
-        result.expect("放行");
-
-        // 控制通道已完成切代后发起的 unlock 自动命中新代际，不因旧通道释放误杀。
-        drop(rx);
-        let (tx2, mut rx2) = mpsc::channel(1);
-        slot_tx.send_replace(Some(tx2));
-        let req2 = request_unlock(slot_rx.clone(), "切代放行".into());
-        let rotated = async move {
-            let next = rx2.recv().await.expect("新通道应收到放行请求");
-            assert_eq!(next.conn_id, "切代放行");
-            next.ack.send(true).expect("确认放行");
-        };
-        let (res2, _) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(req2, rotated)
-        })
-        .await
-        .expect("控制连接切代后未能在限时内放行");
-        res2.expect("控制连接切代后应放行成功");
-
-        // 控制通道断开时应立即报错退出，不得干等超时。
-        slot_tx.send_replace(None);
-        assert!(matches!(
-            request_unlock(slot_rx, "通道已断".into()).await,
-            Err(TransportError::Io(_))
-        ));
-    }
-
-    #[test]
-    fn pending_unlocks_coalesces_concurrent_requests_for_same_conn() {
-        let mut pending = PendingUnlocks::default();
-        let (tx1, mut rx1) = oneshot::channel();
-        let (tx2, mut rx2) = oneshot::channel();
-        assert!(pending.register("cid-same", tx1), "首次请求应触发外发");
-        assert!(
-            !pending.register("cid-same", tx2),
-            "同连接并发请求应单飞合并，不得重复外发或立即失败"
-        );
-        assert!(rx2.try_recv().is_err(), "合并等待者不应被提前伪报拒绝");
-
-        pending.resolve("cid-same", true);
-        assert_eq!(rx1.try_recv(), Ok(true));
-        assert_eq!(rx2.try_recv(), Ok(true));
-    }
-
-    #[tokio::test]
-    async fn control_pong_flush_times_out_well_before_unlock_timeout() {
-        use std::pin::Pin;
-        use std::task::{Context, Poll};
-
-        struct StalledFlushSink;
-        impl futures_util::Sink<Message> for StalledFlushSink {
-            type Error = std::io::Error;
-            fn poll_ready(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-            fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
-                Ok(())
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-            fn poll_close(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-        }
-
-        assert!(CONTROL_PONG_TIMEOUT <= Duration::from_secs(4));
-        assert!(CONTROL_PONG_TIMEOUT < UNLOCK_TIMEOUT);
-
-        let mut stalled = StalledFlushSink;
-        let started = Instant::now();
-        let ok = flush_control_pong(&mut stalled, Duration::from_millis(60)).await;
-        assert!(!ok, "卡住的 Pong 刷出必须在超时后返回 false 触发重连");
-        assert!(started.elapsed() < Duration::from_secs(1));
-
-        let mut healthy = Box::pin(futures_util::sink::unfold((), |(), _: Message| {
-            std::future::ready(Ok::<(), std::io::Error>(()))
-        }));
-        assert!(flush_control_pong(&mut healthy, CONTROL_PONG_TIMEOUT).await);
-    }
-}
+#[path = "listener_tests.rs"]
+mod tests;

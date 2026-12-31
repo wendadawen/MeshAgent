@@ -242,8 +242,19 @@ async fn run_socket_probe(socket: UdpSocket, ctx: SocketProbeCtx) -> Vec<String>
                 break;
             }
             recv = socket.recv_from(&mut buf) => {
-                let Ok((len, src)) = recv else {
-                    break;
+                let (len, src) = match recv {
+                    Ok(pair) => pair,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
                 };
                 let Ok(reply) = serde_json::from_slice::<ReplyPacket>(&buf[..len]) else {
                     continue;

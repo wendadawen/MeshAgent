@@ -187,12 +187,41 @@ enum StreamState {
     },
 }
 
+/// 在跨分片滑动窗内定位 HTTP 升级头终止符 `\r\n\r\n` 的结束位置（位于 `chunk` 中的字节偏移）。
+fn find_http_header_end(tail: &[u8; 3], tail_len: usize, chunk: &[u8]) -> Option<usize> {
+    let mut matched = [0u8; 4];
+    let mut matched_len = 0usize;
+    for &b in &tail[..tail_len] {
+        matched[matched_len] = b;
+        matched_len += 1;
+    }
+    for (idx, &b) in chunk.iter().enumerate() {
+        if matched_len == 4 {
+            matched.copy_within(1..4, 0);
+            matched[3] = b;
+        } else {
+            matched[matched_len] = b;
+            matched_len += 1;
+        }
+        if matched_len == 4 && &matched == b"\r\n\r\n" {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
 /// 包裹在异步字节流与 `WebSocketStream` 之间的轻量化被动 `Close` 延迟层。
-/// 握手期间保持直通，调用 `activate()` 后仅在有在途发送时暂存被动 `Close` 帧。
+/// 握手期间按 `\r\n\r\n` 精确截断 HTTP 升级头并将粘连的首批 WS 字节留存至 `activate()` 后解析，
+/// 激活后仅在有在途发送时暂存被动 `Close` 帧。
 pub struct DeferCloseStream<S> {
     inner: S,
     control: DeferCloseControl,
     active: bool,
+    http_done: bool,
+    http_tail: [u8; 3],
+    http_tail_len: usize,
+    stash: Vec<u8>,
+    stash_pos: usize,
     state: StreamState,
 }
 
@@ -206,6 +235,11 @@ impl<S> DeferCloseStream<S> {
             inner,
             control,
             active,
+            http_done: active,
+            http_tail: [0; 3],
+            http_tail_len: 0,
+            stash: Vec::new(),
+            stash_pos: 0,
             state: StreamState::Header {
                 hdr: [0; 14],
                 have: 0,
@@ -220,6 +254,43 @@ impl<S> DeferCloseStream<S> {
 
     pub fn activate(&mut self) {
         self.active = true;
+        self.http_done = true;
+    }
+
+    fn save_stash(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.stash.clear();
+        self.stash.extend_from_slice(bytes);
+        self.stash_pos = 0;
+    }
+
+    fn poll_inner_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncRead + Unpin,
+    {
+        if self.stash_pos < self.stash.len() {
+            let avail = &self.stash[self.stash_pos..];
+            let n = avail.len().min(out.remaining());
+            out.put_slice(&avail[..n]);
+            self.stash_pos += n;
+            if self.stash_pos >= self.stash.len() {
+                self.stash.clear();
+                self.stash_pos = 0;
+            }
+            return Poll::Ready(Ok(n));
+        }
+        let before = out.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, out) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(out.filled().len() - before)),
+        }
     }
 }
 
@@ -229,16 +300,52 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.active || out.remaining() == 0 {
-            if out.remaining() == 0 {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.active {
+            if !self.http_done {
+                let mut tmp = [0u8; 1024];
+                let cap = tmp.len().min(out.remaining());
+                let mut sub = ReadBuf::new(&mut tmp[..cap]);
+                let n = match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Ready(Ok(())) => sub.filled().len(),
+                };
+                if n == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                self.control.note_read_progress();
+                let chunk = &tmp[..n];
+                if let Some(end) = find_http_header_end(&self.http_tail, self.http_tail_len, chunk)
+                {
+                    out.put_slice(&chunk[..end]);
+                    self.save_stash(&chunk[end..]);
+                    self.http_done = true;
+                    return Poll::Ready(Ok(()));
+                }
+                out.put_slice(chunk);
+                let mut merged = [0u8; 1027];
+                let tl = self.http_tail_len;
+                merged[..tl].copy_from_slice(&self.http_tail[..tl]);
+                merged[tl..tl + n].copy_from_slice(chunk);
+                let total = tl + n;
+                let keep = total.min(3);
+                self.http_tail[..keep].copy_from_slice(&merged[total - keep..total]);
+                self.http_tail_len = keep;
                 return Poll::Ready(Ok(()));
             }
-            let before = out.filled().len();
-            let res = Pin::new(&mut self.inner).poll_read(cx, out);
-            if matches!(res, Poll::Ready(Ok(()))) && out.filled().len() > before {
-                self.control.note_read_progress();
-            }
-            return res;
+            return match self.poll_inner_read(cx, out) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Ready(Ok(n)) => {
+                    if n > 0 {
+                        self.control.note_read_progress();
+                    }
+                    Poll::Ready(Ok(()))
+                }
+            };
         }
 
         loop {
@@ -249,18 +356,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                     mut need,
                 } => {
                     let mut sub = ReadBuf::new(&mut hdr[have..need]);
-                    let before = sub.filled().len();
-                    match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                    match self.poll_inner_read(cx, &mut sub) {
                         Poll::Pending => {
                             self.state = StreamState::Header { hdr, have, need };
                             return Poll::Pending;
                         }
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len() - before;
-                            if n == 0 {
-                                return Poll::Ready(Ok(()));
-                            }
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                        Poll::Ready(Ok(n)) => {
                             self.control.note_read_progress();
                             have += n;
                         }
@@ -311,18 +414,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                     need,
                 } => {
                     let mut sub = ReadBuf::new(&mut buf[len..need]);
-                    let before = sub.filled().len();
-                    match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                    match self.poll_inner_read(cx, &mut sub) {
                         Poll::Pending => {
                             self.state = StreamState::BufferClose { buf, len, need };
                             return Poll::Pending;
                         }
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len() - before;
-                            if n == 0 {
-                                return Poll::Ready(Ok(()));
-                            }
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                        Poll::Ready(Ok(n)) => {
                             self.control.note_read_progress();
                             len += n;
                         }
@@ -380,14 +479,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                     let cap = remaining.min(out.remaining());
                     let slice = out.initialize_unfilled_to(cap);
                     let mut sub = ReadBuf::new(slice);
-                    match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                    match self.poll_inner_read(cx, &mut sub) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len();
-                            if n == 0 {
-                                return Poll::Ready(Ok(()));
-                            }
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                        Poll::Ready(Ok(n)) => {
                             self.control.note_read_progress();
                             out.advance(n);
                             remaining -= n;
@@ -429,6 +525,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferCloseStream<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
@@ -439,35 +536,54 @@ mod tests {
         let mut stream = DeferCloseStream::new(rx);
         stream.activate();
         let ctrl = stream.control();
-
-        // 仅写入 Close 帧头（2 字节，声明 2 字节载荷但暂扣载荷）。
-        tx.write_all(&[0x88, 0x02])
-            .await
-            .expect("write partial hdr");
+        tx.write_all(&[0x88, 0x02]).await.expect("hdr");
         let mut buf = [0u8; 16];
-        let res =
-            tokio::time::timeout(std::time::Duration::from_millis(40), stream.read(&mut buf)).await;
-        assert!(res.is_err(), "半截 Close 帧不应提前返回");
         assert!(
-            !ctrl.is_peer_closing(),
-            "收齐完整 Close 载荷前不得提前置位 peer_closing"
+            tokio::time::timeout(Duration::from_millis(40), stream.read(&mut buf))
+                .await
+                .is_err()
         );
-        assert!(
-            ctrl.try_enter_send().is_some(),
-            "半截 Close 不得阻断出站发送"
-        );
-
-        // 补齐 2 字节关闭码后才置位 peer_closing 并递交完整 Close 帧。
-        tx.write_all(&[0x03, 0xE8]).await.expect("write payload");
-        let n = tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut buf))
+        assert!(!ctrl.is_peer_closing() && ctrl.try_enter_send().is_some());
+        tx.write_all(&[0x03, 0xE8]).await.expect("payload");
+        let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
             .await
-            .expect("完整 Close 超时")
-            .expect("read ok");
+            .expect("timeout")
+            .expect("ok");
         assert_eq!(&buf[..n], &[0x88, 0x02, 0x03, 0xE8]);
-        assert!(ctrl.is_peer_closing());
+        assert!(ctrl.is_peer_closing() && ctrl.last_read_progress().is_some());
+    }
+
+    #[tokio::test]
+    async fn coalesced_http_101_and_early_ws_frames_stay_frame_aligned_after_activate() {
+        let (mut tx, rx) = duplex(256);
+        let mut stream = DeferCloseStream::new(rx);
+        let ctrl = stream.control();
+        let http = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        let text_frame = [0x81u8, 0x02, b'o', b'k'];
+        let close_frame = [0x88u8, 0x02, 0x03, 0xE8];
+        let mut wire = [http.as_slice(), &text_frame, &close_frame].concat();
+        tx.write_all(&wire).await.expect("wire");
+        wire.clear();
+        let mut hdr_buf = [0u8; 256];
+        let n = stream.read(&mut hdr_buf).await.expect("http");
+        assert_eq!(&hdr_buf[..n], http);
+        stream.activate();
+        let guard = ctrl.try_enter_send().expect("send");
+        let mut ws_buf = [0u8; 16];
+        let mut got = Vec::new();
+        while got.len() < text_frame.len() {
+            let k = stream.read(&mut ws_buf).await.expect("text");
+            got.extend_from_slice(&ws_buf[..k]);
+        }
+        assert_eq!(got, text_frame);
         assert!(
-            ctrl.last_read_progress().is_some(),
-            "读入入站字节后必须推进 last_read_progress"
+            tokio::time::timeout(Duration::from_millis(30), stream.read(&mut ws_buf))
+                .await
+                .is_err()
         );
+        assert!(ctrl.is_peer_closing());
+        drop(guard);
+        let k = stream.read(&mut ws_buf).await.expect("close");
+        assert_eq!(&ws_buf[..k], &close_frame);
     }
 }

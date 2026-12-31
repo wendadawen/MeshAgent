@@ -284,3 +284,44 @@ fn p2p_proxy_tun_and_apple_internal_excluded_while_physical_and_tailscale_preser
     assert!(!is_physical_lan_v4_iface(&interfaces[3]));
     assert!(is_physical_lan_v4_iface(&interfaces[4]));
 }
+
+#[test]
+fn apple_hotspot_bridge_stays_primary_while_windows_virtual_adapters_demoted() {
+    let hotspot = mock_v4_iface("bridge100", Ipv4Addr::new(192, 168, 2, 1), IfOperStatus::Up);
+    let vmware = mock_v4_iface(
+        "VMware Network Adapter VMnet8",
+        Ipv4Addr::new(192, 168, 128, 1),
+        IfOperStatus::Up,
+    );
+    let vbox = mock_v4_iface(
+        "VirtualBox Host-Only Network",
+        Ipv4Addr::new(192, 168, 56, 1),
+        IfOperStatus::Up,
+    );
+    let wsl = mock_v4_iface(
+        "vEthernet (WSL)",
+        Ipv4Addr::new(172, 24, 0, 1),
+        IfOperStatus::Up,
+    );
+    let clash = mock_v4_iface(
+        "Clash Meta",
+        Ipv4Addr::new(192, 168, 77, 1),
+        IfOperStatus::Up,
+    );
+    let interfaces = vec![vmware, vbox, wsl, clash, hotspot];
+
+    assert!(is_physical_lan_v4_iface(&interfaces[4]));
+    for virt in &interfaces[..4] {
+        assert!(
+            !is_physical_lan_v4_iface(virt),
+            "虚拟网卡不应参与物理局域网多网卡 UDP 广播: {}",
+            virt.name
+        );
+    }
+
+    let mut found = Vec::new();
+    collect_interface_candidates(&interfaces, true, 39771, &mut found);
+    let res = finalize_ranked_lan_addrs(found, &[], SocketAddr::from(([127, 0, 0, 1], 39771)));
+    assert_eq!(res[0], "192.168.2.1:39771");
+    assert_eq!(res.last().map(String::as_str), Some("127.0.0.1:39771"));
+}

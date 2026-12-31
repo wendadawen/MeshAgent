@@ -222,12 +222,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RustlsClientStream<S> {
             return Poll::Ready(Ok(()));
         }
         loop {
-            // 先尽力刷出待发 TLS 记录（如握手后警报或 KeyUpdate），写阻塞不得阻塞入站读取。
-            if this.conn.wants_write()
-                && let Poll::Ready(Err(err)) = this.drain_write(cx)
-            {
-                return Poll::Ready(Err(err));
-            }
             match this.conn.reader().read(buf.initialize_unfilled()) {
                 Ok(0) => return Poll::Ready(Ok(())),
                 Ok(n) => {
@@ -392,6 +386,74 @@ mod tests {
             Pin::new(&mut stream).poll_write(&mut cx, b"payload"),
             Poll::Pending
         ));
+    }
+
+    #[test]
+    fn poll_read_never_polls_inner_write_or_steals_write_waker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingWriteStream {
+            write_polls: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for CountingWriteStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for CountingWriteStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.write_polls.fetch_add(1, Ordering::SeqCst);
+                Poll::Pending
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let cfg = crate::ws::default_tls_client_config().expect("tls cfg");
+        let name = ServerName::try_from("example.com".to_owned()).expect("name");
+        let conn = ClientConnection::new(cfg, name).expect("conn");
+        assert!(conn.wants_write());
+        let write_polls = Arc::new(AtomicUsize::new(0));
+        let mut stream = RustlsClientStream {
+            io: CountingWriteStream {
+                write_polls: write_polls.clone(),
+            },
+            conn,
+            eof: false,
+            need_flush: true,
+            write_shutdown: false,
+        };
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 写端因发送缓冲满挂起并登记写 Waker。
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Pending
+        ));
+        let polls_after_flush = write_polls.load(Ordering::SeqCst);
+        assert!(polls_after_flush > 0);
+
+        // 拆分任务下读端轮询 poll_read 不得碰底层 poll_write，避免覆盖写任务 Waker 导致写超时。
+        let mut raw = [0u8; 16];
+        let mut buf = ReadBuf::new(&mut raw);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut buf),
+            Poll::Pending
+        ));
+        assert_eq!(write_polls.load(Ordering::SeqCst), polls_after_flush);
     }
 
     async fn connect_tls_pair() -> (

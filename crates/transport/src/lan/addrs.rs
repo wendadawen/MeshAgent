@@ -93,11 +93,17 @@ fn has_prefix_ci(name: &str, prefixes: &[&str]) -> bool {
     prefixes.iter().any(|p| lower.starts_with(p))
 }
 
+fn has_substring_ci(name: &str, needles: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    needles.iter().any(|n| lower.contains(n))
+}
+
 fn is_apple_internal_iface(name: &str) -> bool {
     has_prefix_ci(name, &["awdl", "llw", "anpi"])
 }
 
 fn is_virtual_bridge_iface(name: &str) -> bool {
+    // 故意不排除裸 `bridge*`（macOS 热点/互联网共享 `bridge100` 与雷电网桥 `bridge0` 属于真实局域网桥）。
     has_prefix_ci(
         name,
         &[
@@ -107,17 +113,27 @@ fn is_virtual_bridge_iface(name: &str) -> bool {
             "vboxnet",
             "virbr",
             "br-",
-            "bridge",
             "podman",
             "cni",
             "flannel",
             "vethernet",
+        ],
+    ) || has_substring_ci(
+        name,
+        &[
+            "vmware",
+            "virtualbox",
+            "host-only",
+            "hyper-v",
+            "wsl",
+            "npcap",
         ],
     )
 }
 
 fn is_tunnel_iface(name: &str) -> bool {
     has_prefix_ci(name, &["utun", "tun", "tap", "ppp", "ipsec", "gif", "stf"])
+        || has_substring_ci(name, &["wintun", "clash", "mihomo"])
 }
 
 fn is_mesh_vpn_iface(name: &str) -> bool {
