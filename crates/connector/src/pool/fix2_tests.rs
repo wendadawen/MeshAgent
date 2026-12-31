@@ -292,6 +292,7 @@ async fn s107_b2_bridge_retries_name_sync_after_store_write_failure() {
             via: ConnectionVia::Lan,
             link: None,
             conn_gen: 1,
+            lan_urls: Vec::new(),
         },
     );
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
@@ -317,6 +318,7 @@ async fn s107_b2_bridge_retries_name_sync_after_store_write_failure() {
         via: ConnectionVia::Lan,
         link: None,
         conn_gen: 1,
+        lan_urls: Vec::new(),
     };
     pool.send_test_state("h-b2", connected.clone());
     let _ = tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())

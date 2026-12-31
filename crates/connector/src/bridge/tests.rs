@@ -89,6 +89,7 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
         latency_ms: Some(12),
         via: ConnectionVia::Lan,
         conn_gen: 3,
+        lan_urls: vec!["ws://192.168.1.2:39771/ws".into()],
     };
     let val = serde_json::to_value(&connected)?;
     assert_eq!(val["state"], "connected");
@@ -96,6 +97,7 @@ fn bridge_event_and_connection_state_wire_schemas_match_frontend_contract()
     assert_eq!(val["latencyMs"], 12);
     assert_eq!(val["via"], "lan");
     assert_eq!(val["connGen"], 3);
+    assert_eq!(val["lanUrls"], json!(["ws://192.168.1.2:39771/ws"]));
     assert!(val["link"].is_null());
     assert_eq!(
         serde_json::to_value(ConnectionState::Disconnected { reason: None })?,
@@ -193,6 +195,7 @@ pub(super) fn connected_state(
         latency_ms: Some(latency_ms),
         via: ConnectionVia::Lan,
         conn_gen: 1,
+        lan_urls: Vec::new(),
     }
 }
 

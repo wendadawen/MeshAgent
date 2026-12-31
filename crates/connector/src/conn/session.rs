@@ -145,6 +145,18 @@ impl ConnMachine {
         self.lan_degraded_until = Some(Instant::now() + cooldown);
     }
 
+    pub(super) fn consume_pending_net_wake(&mut self, now: Instant) -> bool {
+        let next_seq = self.wake_rx.borrow_and_update().net_seq;
+        if next_seq != self.seen_net_seq {
+            self.seen_net_seq = next_seq;
+            self.lan_degraded_until = None;
+            self.lan_degrade_failures = 0;
+            self.switchback.on_network_changed(now);
+            return true;
+        }
+        false
+    }
+
     pub(super) async fn run_session(&mut self) -> SessionEnd {
         let (channel, via) = match self.open_channel().await {
             Ok(pair) => pair,
@@ -158,28 +170,26 @@ impl ConnMachine {
         let end = match self.handshake(&mut io, via, peer_lan_url).await {
             Ok(view) => {
                 self.consecutive_rewakes = 0;
+                self.fallback_used = false;
                 self.session_seq = self.session_seq.wrapping_add(1).max(1);
                 self.bump_live_conn_gen();
                 self.publish_connected(&view);
                 let (end, final_via, elapsed) = self.steady(&mut io, view, &mut pending).await;
-                if final_via == ConnectionVia::Lan
-                    && let SessionEnd::Lost(ref msg) = end
-                    && (elapsed < self.args.timing.min_healthy_duration || msg.contains("心跳超时"))
-                {
-                    self.degrade_lan();
-                } else if final_via == ConnectionVia::Lan
-                    && elapsed >= self.args.timing.min_healthy_duration
-                    && !matches!(end, SessionEnd::Lost(_))
-                {
-                    self.lan_degraded_until = None;
-                    self.lan_degrade_failures = 0;
+                if final_via == ConnectionVia::Lan {
+                    if elapsed >= self.args.timing.min_healthy_duration {
+                        self.lan_degraded_until = None;
+                        self.lan_degrade_failures = 0;
+                    } else if matches!(end, SessionEnd::Lost(_)) {
+                        self.degrade_lan();
+                    }
                 }
                 end
             }
             Err(end) => {
                 if via == ConnectionVia::Lan && matches!(end, SessionEnd::Lost(_)) {
                     self.degrade_lan();
-                    if self.has_relay_fallback() {
+                    if !self.fallback_used && self.has_relay_fallback() {
+                        self.fallback_used = true;
                         io.shutdown(&end, pending, self.hub_id()).await;
                         return SessionEnd::FallbackRelay;
                     }
@@ -192,7 +202,7 @@ impl ConnMachine {
     }
 
     async fn open_channel(&mut self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
-        self.seen_net_seq = self.wake_rx.borrow_and_update().net_seq;
+        self.consume_pending_net_wake(Instant::now());
         let rewake_ready_at = self
             .last_rewake
             .map(|t| t + self.args.timing.rewake_debounce);
@@ -326,8 +336,15 @@ impl ConnMachine {
                         .into_iter()
                         .map(|addr| mesh_transport::lan_url(&addr))
                         .collect();
-                    if self.record_hub_lan_urls(&fresh) {
-                        view.lan_urls = self.args.config.lan_urls.clone();
+                    if !fresh.is_empty() {
+                        if self.record_hub_lan_urls(&fresh) {
+                            view.lan_urls = self.args.config.lan_urls.clone();
+                        } else {
+                            // 即使地址集合内容与本地一致（如 Hub 恢复原主 IP），仍清除降级冷却并触发即时探优。
+                            self.lan_degraded_until = None;
+                            self.lan_degrade_failures = 0;
+                            self.lan_urls_updated = true;
+                        }
                         updated_lan = true;
                     }
                 }
@@ -478,6 +495,7 @@ impl ConnMachine {
             via: view.via,
             link: view.link.clone(),
             conn_gen: self.live_conn_gen,
+            lan_urls: self.args.config.lan_urls.clone(),
         });
     }
 }

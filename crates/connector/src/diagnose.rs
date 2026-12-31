@@ -253,7 +253,11 @@ fn classify_probe_error(via: ConnectionVia, err: &TransportError) -> (RouteProbe
     }
     let raw = err.to_string();
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("refused") || raw.contains("拒绝") {
+    if lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || raw.contains("拒绝连接")
+    {
         return (
             RouteProbeStatus::Refused,
             if via == ConnectionVia::Lan {
@@ -325,6 +329,9 @@ fn summarize(
         if let Some(relay) = relay_route
             && relay.status == RouteProbeStatus::Ok
         {
+            if mode == NetworkMode::LanOnly {
+                return "局域网暂不可达；中继可达，但当前手动设为「仅局域网」".into();
+            }
             return "局域网暂无法直连（可能不在同一网段或 Wi-Fi 开启了设备隔离），当前可通过中继稳定连接"
                 .into();
         }
@@ -462,5 +469,22 @@ mod tests {
         });
         let ok_report = diagnose_hub(ok_dialer, &relay_only, Some(ConnectionVia::Relay)).await;
         assert!(ok_report.summary.contains("仅中继"));
+
+        // 4. 仅局域网模式且中继可达 -> 提示手动设为仅局域网；非连接拒绝的“拒绝”文案不得误判为 Refused。
+        let mut lan_only = sample_config();
+        lan_only.network_mode = NetworkMode::LanOnly;
+        let d4 = Arc::new(MockDiagDialer {
+            discovered: vec![],
+            lan_outcomes: Mutex::new(vec![Err(TransportError::Connect("明文 ws 已拒绝".into()))]),
+            relay_outcome: Mutex::new(Some(Ok(()))),
+        });
+        let r4 = diagnose_hub(d4, &lan_only, None).await;
+        assert!(r4.summary.contains("仅局域网"));
+        let lan4 = r4
+            .routes
+            .iter()
+            .find(|r| r.via == ConnectionVia::Lan)
+            .expect("lan");
+        assert_eq!(lan4.status, RouteProbeStatus::Failed);
     }
 }

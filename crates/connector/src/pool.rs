@@ -42,19 +42,13 @@ pub struct HubPool {
     dialer: Arc<dyn Dialer>,
     events_tx: EventBus,
     hubs: StdMutex<HashMap<String, HubSlot>>,
-    /// 跨重连/重建保留的 `hub_id -> (last_seq, synced)` 续传游标，仅在显式 disconnect 时清除。
     cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
-    /// 每个槽位当前生效的连接代际号，抑制并发重连时旧连接迟到的 `Disconnected` 事件。
     active_gens: Arc<StdMutex<HashMap<String, u64>>>,
-    /// 各 Hub 在底层连接上观测到的最新名称与单调修订号，统一裁决事件转发与 RPC 改名顺序。
     hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
-    /// 各 Hub 动态同步或发现得到的最新局域网地址列表，供桥接层异步落盘与 `connect_locked` 对齐。
     hub_lan_urls: Arc<StdMutex<HashMap<String, Vec<String>>>>,
     next_gen: AtomicU64,
-    /// 跨 `network_mode` 热切换保持严格单调递增的底层连接代际计数器。
     next_live_conn_gen: Arc<AtomicU64>,
     slot_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    /// 同 Hub 正在进行中的本机一键配对集合（防重入并发签发重复 Link）。
     local_pairing: Arc<StdMutex<HashSet<String>>>,
     #[cfg(test)]
     test_state_txs: StdMutex<HashMap<String, TestStateTx>>,
@@ -190,6 +184,7 @@ impl HubPool {
     /// 只替换已启动且目标改变的连接，不因偏好写入自动连接离线 Hub。
     pub(crate) async fn update_network_locked(&self, entry: &HubEntry) {
         let config = {
+            let synced = lock(&self.hub_lan_urls).get(&entry.hub_id).cloned();
             let hubs = lock(&self.hubs);
             let Some(slot) = hubs.get(&entry.hub_id) else {
                 return;
@@ -197,9 +192,16 @@ impl HubPool {
             let next = HubConfig {
                 network_mode: entry.network_mode,
                 relay_url: entry.relay_url.clone(),
+                lan_urls: crate::store::combine_lan_urls(
+                    synced.as_deref(),
+                    &entry.lan_urls,
+                    &slot.config.lan_urls,
+                ),
                 ..slot.config.clone()
             };
-            if slot.config.same_connection_target(&next)
+            let unchanged = slot.config.network_mode == entry.network_mode
+                && slot.config.relay_url == entry.relay_url;
+            if unchanged
                 || matches!(
                     &slot.state_rx.borrow().0,
                     ConnectionState::Disconnected { reason }
@@ -217,29 +219,29 @@ impl HubPool {
         self.connect_locked(config).await;
     }
 
-    pub(crate) async fn connect_locked(&self, config: HubConfig) {
+    pub(crate) async fn connect_locked(&self, mut config: HubConfig) {
         let hub_id = config.hub_id.clone();
-        // 若同配置槽位已在运行（含仅同步了动态 lan_urls 的情形），只发唤醒保留原 ConnMachine 与 last_seq。
+        // 若同配置槽位已在运行（含动态 lan_urls 尚未落盘导致的子集差异），只发唤醒保留原 ConnMachine。
+        let synced_lan = lock(&self.hub_lan_urls).get(&hub_id).cloned();
         {
-            let synced_lan = lock(&self.hub_lan_urls).get(&hub_id).cloned();
             let hubs = lock(&self.hubs);
             if let Some(existing) = hubs.get(&hub_id)
                 && !matches!(
                     existing.state_rx.borrow().0,
                     ConnectionState::Disconnected { .. }
                 )
-                && (existing.config.same_connection_target(&config)
-                    || synced_lan.is_some_and(|lan| {
-                        HubConfig {
-                            lan_urls: lan,
-                            ..existing.config.clone()
-                        }
-                        .same_connection_target(&config)
-                    }))
+                && crate::store::is_same_live_target(
+                    &existing.config,
+                    synced_lan.as_deref(),
+                    &config,
+                )
             {
                 existing.wake_tx.send_modify(WakeSignal::bump_soft);
                 return;
             }
+        }
+        if let Some(synced) = synced_lan.as_deref() {
+            config.lan_urls = crate::store::combine_lan_urls(Some(synced), &config.lan_urls, &[]);
         }
         let conn_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let prev_gen = lock(&self.active_gens).insert(hub_id.clone(), conn_gen);

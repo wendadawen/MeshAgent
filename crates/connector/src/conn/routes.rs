@@ -198,7 +198,8 @@ pub(super) async fn dial_candidates_with_head_start(
             ConnectionVia::Relay => relay_endpoints = endpoints,
         }
     }
-    if lan_endpoints.is_empty() && relay_endpoints.is_empty() {
+    let discovery = discovery_spec(config);
+    if lan_endpoints.is_empty() && relay_endpoints.is_empty() && discovery.is_none() {
         return Err(DialError::NoEndpoints);
     }
     dial_groups(
@@ -206,7 +207,7 @@ pub(super) async fn dial_candidates_with_head_start(
         lan_endpoints,
         relay_endpoints,
         DialPlan {
-            discovery: discovery_spec(config),
+            discovery,
             handshake_timeout,
             head_start,
             prefer_relay,
@@ -246,7 +247,15 @@ async fn dial_groups(
     let has_lan = !lan_endpoints.is_empty() || discovery.is_some();
     let has_relay = !relay_endpoints.is_empty();
     let overall_deadline = Instant::now() + handshake_timeout;
-    let head_start_deadline = overall_deadline.min(Instant::now() + head_start);
+    // 局域网降级期优先走中继时给予充足先发窗口，避免 300ms/600ms 到点立即并发拨坏 LAN 抢跑进入黑洞。
+    let effective_head_start = if prefer_relay && has_relay {
+        (handshake_timeout / 2)
+            .max(Duration::from_secs(3))
+            .min(handshake_timeout)
+    } else {
+        head_start
+    };
+    let head_start_deadline = overall_deadline.min(Instant::now() + effective_head_start);
     let discovery_timeout = LAN_DISCOVERY_TIMEOUT.min(handshake_timeout);
     let discovery_pub_key = discovery
         .as_ref()

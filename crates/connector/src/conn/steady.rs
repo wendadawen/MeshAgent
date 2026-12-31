@@ -46,13 +46,13 @@ impl ConnMachine {
         mut view: LiveView,
         pending: &mut Pending,
     ) -> (SessionEnd, ConnectionVia, Duration) {
-        // 排空拨号/握手期间残留的旧唤醒代际，杜绝建连第 0ms 误触发主动探活。
-        self.seen_net_seq = self.wake_rx.borrow_and_update().net_seq;
+        // 消费拨号/握手期间的挂起切网信号：若有切网则清降级冷却并在进入中继态时立即触发直连探优。
         let mut connected_at = Instant::now();
+        let net_changed_during_dial = self.consume_pending_net_wake(connected_at);
         if view.via == ConnectionVia::Relay {
             self.switchback
                 .on_entered_relay(connected_at, &self.args.timing);
-            if std::mem::take(&mut self.lan_urls_updated) {
+            if std::mem::take(&mut self.lan_urls_updated) || net_changed_during_dial {
                 self.switchback.on_lan_urls_updated(connected_at);
             }
         } else {
@@ -172,7 +172,7 @@ impl ConnMachine {
                         now.1,
                         probe_limit,
                         self.args.timing.probe_race_delay,
-                        false,
+                        network_changed,
                     ) {
                         break end;
                     }
@@ -235,6 +235,7 @@ impl ConnMachine {
                                     if std::mem::take(&mut self.lan_urls_updated)
                                         && view.via == ConnectionVia::Relay
                                     {
+                                        probe.switchback_task = None;
                                         self.switchback.on_lan_urls_updated(Instant::now());
                                     }
                                 }
@@ -247,6 +248,7 @@ impl ConnMachine {
                                     if std::mem::take(&mut self.lan_urls_updated)
                                         && view.via == ConnectionVia::Relay
                                     {
+                                        probe.switchback_task = None;
                                         self.switchback.on_lan_urls_updated(Instant::now());
                                     }
                                 }
@@ -419,6 +421,10 @@ impl ConnMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(self.hub_id())
             .map(|(rev, _)| *rev);
+        let prefer_relay = !lan_only
+            && self
+                .lan_degraded_until
+                .is_some_and(|until| Instant::now() < until);
         ReplacementArgs {
             dialer: Arc::clone(&self.args.dialer),
             config: self.args.config.clone(),
@@ -426,6 +432,7 @@ impl ConnMachine {
             timeout,
             lan_head_start: self.args.timing.lan_head_start,
             lan_only,
+            prefer_relay,
             base_name_rev,
         }
     }

@@ -502,3 +502,85 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
     let _ = lan_task.await;
     let _ = relay_task.await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn prefer_relay_gives_relay_generous_head_start_past_short_lan_window() {
+    struct SlowRelayFastLan {
+        lan_started: Arc<AtomicUsize>,
+        relay_gate: StdMutex<Option<oneshot::Receiver<()>>>,
+    }
+    #[async_trait]
+    impl Dialer for SlowRelayFastLan {
+        async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match endpoint {
+                Endpoint::LanWs { .. } => {
+                    self.lan_started.fetch_add(1, Ordering::SeqCst);
+                    Ok(mock_pair("lan").0)
+                }
+                Endpoint::WssRelay { .. } => {
+                    let rx = self.relay_gate.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(mock_pair("relay").0)
+                }
+            }
+        }
+    }
+    let lan_started = Arc::new(AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let dialer: Arc<dyn Dialer> = Arc::new(SlowRelayFastLan {
+        lan_started: Arc::clone(&lan_started),
+        relay_gate: StdMutex::new(Some(gate_rx)),
+    });
+    let cfg = auto_cfg();
+    let dial = super::routes::dial_candidates_with_head_start(
+        &dialer,
+        &cfg,
+        Duration::from_secs(10),
+        Duration::from_millis(300),
+        true,
+        None,
+    );
+    tokio::pin!(dial);
+    // 推进 800ms（已远超 300ms LAN 窗口，仍在降级期 5s Relay 先发窗口内）：LAN 不得提前抢跑。
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), &mut dial)
+            .await
+            .is_err()
+    );
+    assert_eq!(lan_started.load(Ordering::SeqCst), 0);
+    let _ = gate_tx.send(());
+    let (_ch, via) = dial.await.ok().expect("降级期健康中继应胜出");
+    assert_eq!(via, ConnectionVia::Relay);
+    assert_eq!(lan_started.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn is_same_live_target_tolerates_disk_sync_lan_subset_and_preserves_mode_change() {
+    let existing = auto_cfg();
+    let synced = vec![
+        "ws://192.168.1.9:39771/ws".to_owned(),
+        "ws://10.0.0.1:1/ws".to_owned(),
+    ];
+    let stale_disk = auto_cfg();
+    assert!(crate::store::is_same_live_target(
+        &existing,
+        Some(&synced),
+        &stale_disk
+    ));
+    let mut updated_disk = auto_cfg();
+    updated_disk.lan_urls = vec!["ws://192.168.1.9:39771/ws".into()];
+    assert!(crate::store::is_same_live_target(
+        &existing,
+        Some(&synced),
+        &updated_disk
+    ));
+    let mut mode_changed = auto_cfg();
+    mode_changed.network_mode = NetworkMode::RelayOnly;
+    assert!(!crate::store::is_same_live_target(
+        &existing,
+        Some(&synced),
+        &mode_changed
+    ));
+}

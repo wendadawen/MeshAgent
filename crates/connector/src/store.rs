@@ -49,6 +49,50 @@ pub(crate) fn merge_synced_lan_urls(
     (merged != current).then_some(merged)
 }
 
+/// 合并运行态同步地址与配置列表（优先保留最新同步地址并去重截断）。
+pub(crate) fn combine_lan_urls(
+    primary: Option<&[String]>,
+    a: &[String],
+    b: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for slice in primary.into_iter().chain([a, b]) {
+        for raw in slice {
+            if !out.contains(raw) {
+                out.push(raw.clone());
+            }
+        }
+    }
+    out.truncate(MAX_SYNCED_LAN_URLS);
+    out
+}
+
+/// 判断传入配置与运行态槽位是否为同一目标连接（允许 `lan_urls` 因异步落盘滞后而为已同步地址的子集）。
+pub(crate) fn is_same_live_target(
+    existing: &HubConfig,
+    synced_lan: Option<&[String]>,
+    incoming: &HubConfig,
+) -> bool {
+    if existing.same_connection_target(incoming) {
+        return true;
+    }
+    if existing.hub_id != incoming.hub_id
+        || existing.relay_url != incoming.relay_url
+        || existing.hub_pub_key != incoming.hub_pub_key
+        || existing.token != incoming.token
+        || existing.network_mode != incoming.network_mode
+    {
+        return false;
+    }
+    if incoming.lan_urls.is_empty() && !existing.lan_urls.is_empty() {
+        return false;
+    }
+    incoming
+        .lan_urls
+        .iter()
+        .all(|u| existing.lan_urls.contains(u) || synced_lan.is_some_and(|s| s.contains(u)))
+}
+
 /// 进程内全局单调递增的 Hub 名称同步修订号，用于串行裁决 `run_event_forwarder` 与 `send_command` 的并发改名。
 pub(crate) fn next_name_rev() -> u64 {
     static NAME_REV: AtomicU64 = AtomicU64::new(1);

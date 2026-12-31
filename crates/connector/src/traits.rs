@@ -175,6 +175,9 @@ pub enum ConnectionState {
         /// 当前底层传输连接代际号：每次新建连接握手成功及无感切链成功后单调递增。
         #[serde(default)]
         conn_gen: u64,
+        /// 当前会话最新已知的局域网直连地址列表（随握手与心跳实时同步）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lan_urls: Vec<String>,
     },
     Reconnecting {
         attempt: u32,

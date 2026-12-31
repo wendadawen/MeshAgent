@@ -32,6 +32,7 @@ pub(super) fn connected(latest_seq: u64) -> ConnectionState {
         latency_ms: Some(1),
         via: ConnectionVia::Lan,
         conn_gen: 1,
+        lan_urls: Vec::new(),
     }
 }
 

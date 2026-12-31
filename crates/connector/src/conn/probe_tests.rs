@@ -86,6 +86,7 @@ async fn drain_healthy_conn_updates_hub_names_on_hub_settings_reply_only_for_cur
             via: ConnectionVia::Lan,
             link: None,
             conn_gen: 2,
+            lan_urls: Vec::new(),
         },
         1,
     ));
@@ -362,6 +363,7 @@ async fn drain_healthy_conn_ignores_stale_hub_settings_after_new_conn_rename() {
             via: ConnectionVia::Lan,
             link: None,
             conn_gen: 2,
+            lan_urls: Vec::new(),
         },
         1,
     ));

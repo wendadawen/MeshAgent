@@ -55,6 +55,7 @@ pub(super) struct ReplacementArgs {
     pub(super) timeout: Duration,
     pub(super) lan_head_start: Duration,
     pub(super) lan_only: bool,
+    pub(super) prefer_relay: bool,
     pub(super) base_name_rev: Option<u64>,
 }
 
@@ -95,7 +96,7 @@ async fn dial_and_handshake(
             &args.config,
             args.timeout,
             args.lan_head_start,
-            false,
+            args.prefer_relay,
             Some(&cancel_rx),
         )
         .await

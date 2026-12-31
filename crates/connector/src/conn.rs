@@ -215,8 +215,8 @@ struct ConnMachine {
     drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
-    /// 底层传输连接代际号：跨热切换保持全局单调递增，通知前端重报聚焦与重附推流。
     live_conn_gen: u64,
+    fallback_used: bool,
 }
 
 enum BackoffOutcome {
@@ -257,6 +257,7 @@ pub(crate) fn spawn_conn(
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
+            fallback_used: false,
         };
         machine.run().await;
     })
@@ -292,6 +293,7 @@ impl ConnMachine {
                     let now = Instant::now();
                     self.last_rewake = Some(now);
                     self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
+                    self.fallback_used = false;
                     self.lan_degrade_failures = 0;
                     self.lan_degraded_until = None;
                     if network_changed {
@@ -317,6 +319,7 @@ impl ConnMachine {
                     match self.wait_backoff().await {
                         BackoffOutcome::Cancelled => break,
                         BackoffOutcome::Elapsed => {
+                            self.fallback_used = false;
                             self.backoff = self
                                 .backoff
                                 .saturating_mul(2)
@@ -327,6 +330,7 @@ impl ConnMachine {
                             self.backoff = self.args.timing.backoff_initial;
                             self.last_rewake = None;
                             self.consecutive_rewakes = 0;
+                            self.fallback_used = false;
                             self.lan_degrade_failures = 0;
                             self.lan_degraded_until = None;
                             let now = Instant::now();
