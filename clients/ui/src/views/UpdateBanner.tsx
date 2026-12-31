@@ -19,6 +19,7 @@ export function UpdateBanner() {
   const [confirmOutdatedRestart, setConfirmOutdatedRestart] = useState(false);
   const {
     update,
+    isUiHotUpdate,
     checking,
     installing,
     activeWork,
@@ -67,7 +68,8 @@ export function UpdateBanner() {
     dismissed !== update.version
   ) {
     const isReady = update.status === "ready";
-    const hotSwapSuffix = canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
+    const hotSwapSuffix =
+      !isUiHotUpdate && canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
     return (
       <div className={`${styles.banner} ${styles.accent} ${styles.stack}`}>
         <div className={styles.row}>
@@ -180,7 +182,11 @@ export function UpdateBanner() {
       <div className={`${styles.banner} ${styles.accent}`}>
         <span className={styles.msg}>
           <Icon name="spin" size={13} spin />
-          <span>正在准备安装 v{update.version}…</span>
+          <span>
+            {isUiHotUpdate
+              ? `正在应用界面更新 v${update.version}…`
+              : `正在准备安装 v${update.version}…`}
+          </span>
         </span>
       </div>
     );

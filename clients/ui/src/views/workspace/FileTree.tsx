@@ -151,6 +151,7 @@ export function FileTree(props: {
   visible?: boolean;
   focusDir?: { path: string; tick: number } | null;
   activeFilePath?: string | null;
+  loadingFilePath?: string | null;
   revealFileTick?: number;
   scrollRef?: RefObject<HTMLDivElement | null>;
   onToggle: (chain: FileEntry[], ancestors: Set<string>) => void;
@@ -166,6 +167,7 @@ export function FileTree(props: {
     visible: isVisible = true,
     focusDir = null,
     activeFilePath = null,
+    loadingFilePath = null,
     revealFileTick = 0,
     scrollRef,
     onToggle,
@@ -540,7 +542,9 @@ export function FileTree(props: {
               <span className={styles.name}>
                 <bdi>{safeName}</bdi>
               </span>
-              <span className={styles.size}>{formatBytes(entry.size)}</span>
+              <span className={styles.size}>
+                {loadingFilePath === entry.path ? "…" : formatBytes(entry.size)}
+              </span>
               {entry.git_status ? (
                 <span
                   className={styles.gitBadge}

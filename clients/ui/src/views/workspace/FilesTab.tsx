@@ -83,7 +83,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const [history, setHistory] = useState<PreviewHistoryItem[]>([]);
   const historyRef = useRef<PreviewHistoryItem[]>([]);
   const originNav = useFileReturnTarget(session.id, active, Boolean(preview), narrow);
-  const [loadingFile, setLoadingFile] = useState(false);
+  const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
+  const loadingFile = loadingFilePath !== null;
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const previewRef = useRef<PreviewEntry | null>(null);
   previewRef.current = preview;
@@ -138,7 +139,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     ): Promise<"ok" | "missing" | "failed" | "aborted"> => {
       const alive = guard.begin("file");
       fs.clearFocusDir();
-      setLoadingFile(true);
+      setLoadingFilePath(rel);
       const samePrev =
         opts?.keepHistory && previewRef.current?.file.path === rel ? previewRef.current : null;
       const applyPreview = (file: FileContent, deleted = false) => {
@@ -195,7 +196,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         reportError(err);
         return code === "path_not_found" ? "missing" : "failed";
       } finally {
-        if (alive()) setLoadingFile(false);
+        if (alive()) setLoadingFilePath(null);
       }
     },
     [session.id, scopeKey, guard, fs.clearFocusDir, fs.treeRef, updateHistory],
@@ -240,7 +241,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       guard.invalidate("file");
       setPreview(null);
       if (clearHistory) updateHistory([]);
-      setLoadingFile(false);
+      setLoadingFilePath(null);
     },
     [guard, updateHistory],
   );
@@ -284,7 +285,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         void openFile(nextActive, { keepHistory: true });
       } else {
         guard.invalidate("file");
-        setLoadingFile(false);
+        setLoadingFilePath(null);
         setPreview(null);
       }
     },
@@ -380,7 +381,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   const handlePreviewBack = () => {
     guard.invalidate("file");
-    setLoadingFile(false);
+    setLoadingFilePath(null);
     const stack = historyRef.current;
     if (stack.length === 0) {
       setPreview(null);
@@ -465,9 +466,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
           <div ref={listScrollRef} className={`${chrome.paneList} ${styles.list}`}>
             <div className={styles.treeCard}>
-              {!splitWorkbench && loadingFile && !preview ? (
-                <div className={chrome.paneEmpty}>正在读取文件…</div>
-              ) : null}
               {fs.searching ? (
                 <div className={chrome.paneEmpty}>正在搜索…</div>
               ) : fs.matches ? (
@@ -487,7 +485,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   filter={fs.filter}
                   visible={showTree}
                   focusDir={fs.focusDir}
-                  activeFilePath={activeTabPath}
+                  activeFilePath={splitWorkbench ? activeTabPath : null}
+                  loadingFilePath={!splitWorkbench && !preview ? loadingFilePath : null}
                   revealFileTick={fs.revealTick}
                   scrollRef={listScrollRef}
                   onToggle={fs.toggleDirChain}

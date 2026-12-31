@@ -29,6 +29,7 @@ export function AboutPage() {
   const mirrorLock = useSubmitLock();
   const {
     update,
+    isUiHotUpdate,
     installing,
     activeWork,
     canPreserveLocalHub,
@@ -59,7 +60,8 @@ export function AboutPage() {
 
   const appVer = formatAppVersion(update.current, connection) ?? "—";
 
-  const hotSwapSuffix = canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
+  const hotSwapSuffix =
+    !isUiHotUpdate && canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
 
   const statusText = (() => {
     switch (update.status) {
@@ -76,7 +78,9 @@ export function AboutPage() {
       case "downloading":
         return `正在下载 v${update.version}（${update.percent}%）`;
       case "installing":
-        return `正在准备安装 v${update.version}…`;
+        return isUiHotUpdate
+          ? `正在应用界面更新 v${update.version}…`
+          : `正在准备安装 v${update.version}…`;
       case "error":
         return `${appVer} · ${errorMessage ?? update.message}`;
       default:

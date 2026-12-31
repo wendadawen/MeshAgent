@@ -121,6 +121,9 @@ export interface InstallUpdateOptions {
   localSessionsBusy?: number;
 }
 
+/** 更新包类型：原生完整包（需重启/安装）或共享前端界面热更包（免重启原地生效）。 */
+export type UpdateKind = "native" | "ui";
+
 /** 客户端应用内更新状态快照。 */
 export type UpdateState =
   | { status: "idle"; current: string }
@@ -132,15 +135,23 @@ export type UpdateState =
       version: string;
       notes: string | null;
       protocolVersion?: number | null;
+      updateKind?: UpdateKind;
     }
-  | { status: "downloading"; current: string; version: string; percent: number }
-  | { status: "installing"; current: string; version: string }
+  | {
+      status: "downloading";
+      current: string;
+      version: string;
+      percent: number;
+      updateKind?: UpdateKind;
+    }
+  | { status: "installing"; current: string; version: string; updateKind?: UpdateKind }
   | {
       status: "ready";
       current: string;
       version: string;
       notes: string | null;
       protocolVersion?: number | null;
+      updateKind?: UpdateKind;
     }
   | { status: "waiting_idle"; current: string; version: string; activeWork: number }
   | {

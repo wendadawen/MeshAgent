@@ -129,6 +129,35 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
     expect(screen.getByRole("button", { name: "空闲后自动更新" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "强制重启" })).toBeTruthy();
   });
+
+  it("共享前端热更包（updateKind=ui）忙碌时免二次确认且按钮不显示重启文案", async () => {
+    const installUpdate = vi.fn(async () => undefined);
+    const { bridge } = createTestBridge({
+      capabilities: { canAutoUpdate: true, canStartLocalHub: false },
+      getUpdateState: async () => ({ status: "idle", current: "0.10.40" }),
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      installUpdate,
+    });
+    await initUpdater(bridge);
+    useMesh.setState({
+      hubId: "h1",
+      hubs: [testHub("h1", "Mac")],
+      sessions: [testSession({ id: "s1", status: "running" })],
+    });
+    render(<UpdateBanner />);
+    act(() => {
+      onUpdateEvent({
+        status: "ready",
+        current: "0.10.40",
+        version: "0.10.41",
+        notes: null,
+        updateKind: "ui",
+      });
+    });
+    const btn = screen.getByRole("button", { name: "立即更新" });
+    fireEvent.click(btn);
+    await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+  });
 });
 
 describe("NetworkPage 离线 ?token= 警示与在途保存不覆盖新草稿", () => {

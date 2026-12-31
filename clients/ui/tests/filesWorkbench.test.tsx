@@ -405,4 +405,43 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       restoreWidth();
     }
   });
+
+  it("窄屏单栏点击文件时不插入顶部跳动提示，返回目录后也不保留常态深色选中底", async () => {
+    const restoreWidth = mockContainerWidth(390);
+    try {
+      vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
+        path: "",
+        entries: [makeEntry("README.md")],
+      });
+      let resolveFile!: (f: ReturnType<typeof makeFile>) => void;
+      vi.spyOn(workspace, "readWorkspaceFile").mockImplementation(
+        () =>
+          new Promise<ReturnType<typeof makeFile>>((res) => {
+            resolveFile = res;
+          }),
+      );
+
+      const view = render(<FilesTab session={session} />);
+      const tree = await view.findByRole("tree", { name: "工作区文件树" });
+      const rowBtn = await within(tree).findByRole("treeitem", { name: /README\.md/ });
+      fireEvent.click(rowBtn);
+
+      // 加载期间仅在行内显示省略号，不得在目录树上方插入「正在读取文件…」导致整页下跳。
+      expect(view.queryByText("正在读取文件…")).toBeNull();
+      expect(rowBtn.textContent).toContain("…");
+
+      await act(async () => {
+        resolveFile(makeFile("README.md", "# hello\n"));
+        await Promise.resolve();
+      });
+      const backBtn = await view.findByRole("button", { name: "返回文件树" });
+      fireEvent.click(backBtn);
+
+      const rowAfterBack = await within(tree).findByRole("treeitem", { name: /README\.md/ });
+      expect(rowAfterBack.getAttribute("aria-selected")).toBeNull();
+      expect(rowAfterBack.closest('[data-active="true"]')).toBeNull();
+    } finally {
+      restoreWidth();
+    }
+  });
 });

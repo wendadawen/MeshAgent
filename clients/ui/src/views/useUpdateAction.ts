@@ -126,9 +126,12 @@ export function useUpdateAction() {
   const protocolMismatch = Boolean(
     releaseProto !== null && hubProto !== null && releaseProto !== hubProto,
   );
-  // 桌面端本机 Hub 正在运行且协议兼容时，安装仅重启前端窗口、保留后台任务不断流。
-  const canPreserveLocalHub = Boolean(localHub.supported && localHub.running && !protocolMismatch);
-  const canDeferUntilIdle = Boolean(localHub.supported && localHub.running && protocolMismatch);
+  const isUiHotUpdate = "updateKind" in update && update.updateKind === "ui";
+  // 共享前端热更不重启应用/后台；原生包在协议兼容时仅重启前端窗口、保留后台任务不断流。
+  const canPreserveLocalHub =
+    isUiHotUpdate || Boolean(localHub.supported && localHub.running && !protocolMismatch);
+  const canDeferUntilIdle =
+    !isUiHotUpdate && Boolean(localHub.supported && localHub.running && protocolMismatch);
   const canRetryInstall =
     update.status === "error" &&
     errorPhase === "download" &&
@@ -217,13 +220,18 @@ export function useUpdateAction() {
     setNotesOpenFor((cur) => (cur === targetKey ? null : targetKey));
   };
 
-  const primaryLabel = update.status === "ready" ? "立即重启更新" : "立即更新";
+  const primaryLabel = isUiHotUpdate
+    ? "立即更新"
+    : update.status === "ready"
+      ? "立即重启更新"
+      : "立即更新";
   const confirmNote = canDeferUntilIdle
     ? `本次更新需重启后台，当前有 ${activeWork} 个任务运行中`
     : formatActiveWorkNote(sessionWork, bgTasks, "重启");
 
   return {
     update,
+    isUiHotUpdate,
     checking,
     installing,
     activeCount,

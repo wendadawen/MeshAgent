@@ -5,7 +5,7 @@
   flex: 1 1 auto;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
   min-height: 22px;
   overflow-x: auto;
@@ -18,7 +18,8 @@
 
 .strip > :not(:first-child):not(.stepsBtn)::before {
   content: "·";
-  margin-right: 4px;
+  margin-right: 3px;
+  font-family: var(--font-sans);
   color: var(--color-text-4);
 }
 
@@ -31,7 +32,7 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   font-family: var(--font-mono);
   color: var(--color-text-3);
   white-space: nowrap;
@@ -39,7 +40,8 @@
 
 .time > :not(:first-child)::before {
   content: "·";
-  margin-right: 4px;
+  margin-right: 3px;
+  font-family: var(--font-sans);
   color: var(--color-text-4);
 }
 
@@ -59,7 +61,6 @@
   display: inline-flex;
   flex: none;
   align-items: baseline;
-  gap: 4px;
   white-space: nowrap;
 }
 
@@ -67,12 +68,15 @@
   display: inline-flex;
   flex: none;
   align-items: baseline;
-  gap: 6px;
   white-space: nowrap;
 }
 
+.tokenPair .val + .val {
+  margin-left: 5px;
+}
+
 .arrow {
-  margin-right: 1px;
+  font-family: var(--font-sans);
   color: var(--color-text-4);
 }
 
@@ -227,16 +231,16 @@
 @media (max-width: 959px) {
   .strip {
     min-height: 30px;
-    gap: 4px;
+    gap: 3px;
     font-size: var(--fs-sm);
   }
 
   .time {
-    gap: 4px;
+    gap: 3px;
   }
 
-  .tokenPair {
-    gap: 4px;
+  .tokenPair .val + .val {
+    margin-left: 4px;
   }
 
   .stepsCard {
