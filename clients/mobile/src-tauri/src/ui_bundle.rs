@@ -201,10 +201,7 @@ impl ActiveMobileUiBundle {
 
     /// 启动有界首屏确认看门狗：超时前未收到前端 `mesh_update_state` 确认则自动回滚至内置前端并重载 WebView。
     pub fn arm_confirm_watchdog(&self, app: AppHandle, data_dir: PathBuf) {
-        let reload_app = app.clone();
-        self.spawn_confirm_watchdog(data_dir, watchdog_wait(), move || {
-            reload_main_webview(&reload_app)
-        });
+        self.spawn_confirm_watchdog(data_dir, watchdog_wait(), move || reload_main_webview(&app));
     }
 
     fn spawn_confirm_watchdog<F, R>(&self, data_dir: PathBuf, wait_fut: F, on_rollback: R)
@@ -553,18 +550,10 @@ mod tests {
 
         // 1. 未确认超时：自动清除 active.json + 清空内存 + 触发重载回调。
         activate("0.10.9");
-        let (fire_tx, fire_rx) = tokio::sync::oneshot::channel::<()>();
-        let (rolled_tx, rolled_rx) = tokio::sync::oneshot::channel::<()>();
-        store.spawn_confirm_watchdog(
-            dir.clone(),
-            async move {
-                let _ = fire_rx.await;
-            },
-            move || {
-                let _ = rolled_tx.send(());
-            },
-        );
-        let _ = fire_tx.send(());
+        let (rolled_tx, rolled_rx) = tokio::sync::oneshot::channel();
+        store.spawn_confirm_watchdog(dir.clone(), async {}, move || {
+            let _ = rolled_tx.send(());
+        });
         tokio::time::timeout(Duration::from_secs(2), rolled_rx)
             .await
             .expect("应触发回滚重载")
@@ -575,21 +564,24 @@ mod tests {
         // 2. 超时前收到 confirm_ready：看门狗自动失效，不回滚。
         activate("0.10.9");
         let (fire_tx2, fire_rx2) = tokio::sync::oneshot::channel::<()>();
-        let rolled_flag = Arc::new(AtomicBool::new(false));
-        let rolled_ref = Arc::clone(&rolled_flag);
+        let (rollback, cancelled) = tokio::sync::oneshot::channel();
         store.spawn_confirm_watchdog(
             dir.clone(),
             async move {
                 let _ = fire_rx2.await;
             },
             move || {
-                rolled_ref.store(true, Ordering::Release);
+                let _ = rollback.send(());
             },
         );
         store.confirm_ready(&dir, "0.10.0");
         let _ = fire_tx2.send(());
-        tokio::task::yield_now().await;
-        assert!(!rolled_flag.load(Ordering::Acquire));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), cancelled)
+                .await
+                .expect("看门狗应结束")
+                .is_err()
+        );
         assert_eq!(store.effective_version("0.10.0"), "0.10.9");
 
         // 3. 保活进程下新 Activity 挂载重复 record_unconfirmed_boot 达到上限后自动回滚。
