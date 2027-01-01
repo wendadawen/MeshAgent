@@ -8,6 +8,8 @@ import { Button, IconButton, Segmented, Switch, Tag } from "../../components/con
 import {
   capabilities,
   isIgnoringBatteryOptimizations,
+  notificationsEnabled,
+  openNotificationSettings,
   requestIgnoreBatteryOptimizations,
   subscribeHostResume,
 } from "../../state/connection";
@@ -134,6 +136,8 @@ export function NotifyPage() {
   const [batteryState, setBatteryState] = useState<"loading" | "ignored" | "restricted" | "error">(
     "loading",
   );
+  const [blocked, setBlocked] = useState(false);
+  const notificationLock = useSubmitLock(reportError);
   const batteryLock = useSubmitLock(reportError);
 
   useEffect(() => {
@@ -142,6 +146,11 @@ export function NotifyPage() {
     let seq = 0;
     const check = () => {
       const reqId = (seq += 1);
+      notificationsEnabled()
+        .then((enabled) => {
+          if (active && reqId === seq) setBlocked(!enabled);
+        })
+        .catch(reportError);
       isIgnoringBatteryOptimizations()
         .then((ignored) => {
           if (active && reqId === seq) setBatteryState(ignored ? "ignored" : "restricted");
@@ -161,6 +170,17 @@ export function NotifyPage() {
   return (
     <>
       <Card>
+        {blocked && (
+          <Row label="系统通知已关闭">
+            <Button
+              size="xs"
+              disabled={notificationLock.busy}
+              onClick={() => notificationLock.run(openNotificationSettings)}
+            >
+              打开通知设置
+            </Button>
+          </Row>
+        )}
         {NOTIFY_ROWS.map(({ key, label }) => (
           <Row key={key} label={label}>
             <Switch on={notify[key]} label={label} onChange={(on) => setNotify({ [key]: on })} />

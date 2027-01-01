@@ -267,6 +267,11 @@ export async function updateHubNetwork(hubId: string, patch: HubNetworkPatch): P
   return updated;
 }
 
+export const notificationsEnabled = () => bridge?.notificationsEnabled?.() ?? Promise.resolve(true);
+
+export const openNotificationSettings = () =>
+  bridge?.openNotificationSettings?.() ?? Promise.resolve();
+
 export const isIgnoringBatteryOptimizations = () =>
   bridge ? bridge.isIgnoringBatteryOptimizations() : Promise.resolve(true);
 

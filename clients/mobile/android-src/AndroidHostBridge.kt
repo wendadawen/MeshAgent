@@ -3,6 +3,7 @@ package dev.meshagent.mobile
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -88,9 +89,7 @@ class AndroidHostBridge(
 
     private val fileSaver = AndroidFileSaver(activity)
     private val networkMonitorHeld = AtomicBoolean(false)
-    private val permPrefs by lazy {
-        activity.getSharedPreferences(PERM_PREFS, Context.MODE_PRIVATE)
-    }
+    private val permPrefs = activity.getSharedPreferences(PERM_PREFS, Context.MODE_PRIVATE)
     private var activePermissionReq: Int? = null
     private var pendingCameraPermission = false
     private var pendingNotifPermission = false
@@ -122,10 +121,10 @@ class AndroidHostBridge(
                 pendingNotifPermission = true
                 return@runOnUiThread
             }
-            permPrefs.edit().putBoolean(KEY_NOTIF_PROMPTED_ONCE, true).apply()
             activePermissionReq = REQ_NOTIFICATIONS
             try {
                 ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+                permPrefs.edit().putBoolean(KEY_NOTIF_PROMPTED_ONCE, true).apply()
             } catch (err: Exception) {
                 Log.w(TAG, "发起通知权限请求失败: ${err.message}")
                 activePermissionReq = null
@@ -133,6 +132,15 @@ class AndroidHostBridge(
             }
         }
     }
+
+    fun notificationsEnabled(): Boolean {
+        val manager = activity.getSystemService(NotificationManager::class.java) ?: return false
+        return manager.areNotificationsEnabled() && manager.getNotificationChannel("default")?.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    fun openNotificationSettings() = activity.startActivity(
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName),
+    )
 
     private fun hasCameraPermission(): Boolean = ContextCompat.checkSelfPermission(
         activity,

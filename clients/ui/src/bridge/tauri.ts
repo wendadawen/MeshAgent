@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import { parseSafeHttpUrl } from "../lib/format";
 import type { Command, Reply } from "../protocol";
 import {
+  androidNotificationsEnabled,
+  openAndroidNotificationSettings,
   copyAndroidText,
   createAndroidKeepAliveTracker,
   getAndroidDeviceModel,
@@ -282,6 +284,8 @@ export function createTauriBridge(): ClientBridge {
       }),
     dismissSessionNotifications: (hubId, sessionId) =>
       invoke("mesh_dismiss_session_notifications", { hubId, sessionId }),
+    notificationsEnabled: androidNotificationsEnabled,
+    openNotificationSettings: openAndroidNotificationSettings,
     isIgnoringBatteryOptimizations: () => isAndroidIgnoringBatteryOptimizations(),
     async requestIgnoreBatteryOptimizations(): Promise<void> {
       if (!(await requestAndroidIgnoreBatteryOptimizations())) {

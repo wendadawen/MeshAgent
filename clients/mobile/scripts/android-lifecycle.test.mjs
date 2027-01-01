@@ -45,3 +45,15 @@ test("授权后按原路径提交，超时不再启动排队中的安装操作",
   assert.match(apk, /activity\.startActivity\(intent\)\s*savePendingApk\(null\)/);
   assert.match(source("AndroidHostBridge"), /task\.cancel\(false\)/);
 });
+
+test("系统关闭应用或默认通知渠道后能进入系统设置", () => {
+  const bridge = source("AndroidBridgeDispatcher");
+  const host = source("AndroidHostBridge");
+  assert.match(bridge, /"notificationsEnabled"/);
+  assert.match(bridge, /"openNotificationSettings"/);
+  assert.match(host, /areNotificationsEnabled\(\)/);
+  assert.match(host, /getNotificationChannel\("default"\)/);
+  assert.match(host, /Settings.ACTION_APP_NOTIFICATION_SETTINGS/);
+  assert.match(host, /POST_NOTIFICATIONS\), REQ_NOTIFICATIONS\)\s*permPrefs/);
+});
+

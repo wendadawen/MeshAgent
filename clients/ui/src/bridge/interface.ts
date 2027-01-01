@@ -306,6 +306,8 @@ export interface ClientBridge {
   notify(title: string, body: string, target?: NotifyTarget): Promise<void>;
   /** 读取并消费宿主冷启动阶段暂存的单条通知点击定位目标（不支持或无暂存时返回 null）。 */
   takePendingNotification(): Promise<NotifyTarget | null>;
+  notificationsEnabled?(): Promise<boolean>;
+  openNotificationSettings?(): Promise<void>;
   /** 将用户通知开关同步到原生宿主（供后台直接发送系统通知时判定）。 */
   syncNotifyPrefs(prefs: NotifySyncPrefs): Promise<void>;
   /** 同步移动端前台正在直视的会话 `(hubId, sessionId)`，切后台或非聊天视图时传 `null`。 */

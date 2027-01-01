@@ -536,11 +536,26 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     const checkBat = vi
       .spyOn(connection, "isIgnoringBatteryOptimizations")
       .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
       .mockRejectedValueOnce(new Error("boom"));
     const reqBat = vi
       .spyOn(connection, "requestIgnoreBatteryOptimizations")
       .mockReturnValue(batGate.promise);
+    const enabled = vi
+      .spyOn(connection, "notificationsEnabled")
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+    const openSettings = vi
+      .spyOn(connection, "openNotificationSettings")
+      .mockResolvedValue(undefined);
+    let resume = () => {};
+    vi.spyOn(connection, "subscribeHostResume").mockImplementation((handler) => {
+      resume = handler;
+      return () => {};
+    });
     const notify1 = render(<NotifyPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "打开通知设置" }));
+    expect(openSettings).toHaveBeenCalledOnce();
     const goBtn = (await screen.findByRole("button", { name: "去设置" })) as HTMLButtonElement;
     fireEvent.click(goBtn);
     expect(goBtn.disabled).toBe(true);
@@ -550,11 +565,14 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
       batGate.resolve();
       await Promise.resolve();
     });
+    await act(async () => resume());
+    expect(enabled).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("系统通知已关闭")).toBeNull();
     notify1.unmount();
 
     const notify2 = render(<NotifyPage />);
     await waitFor(() => expect(screen.getByText("检测失败")).toBeTruthy());
-    expect(checkBat).toHaveBeenCalledTimes(2);
+    expect(checkBat).toHaveBeenCalledTimes(3);
     notify2.unmount();
 
     // ServerLogModal 离线挂载不发 readServerLog
