@@ -71,18 +71,13 @@ impl TailTextBuf {
         }
     }
 
-    fn rollback_chars(&mut self, count: usize) {
-        let drop_n = count.min(self.chars.len());
-        self.chars.truncate(self.chars.len().saturating_sub(drop_n));
-    }
-
     fn into_string(self) -> (String, bool) {
         (self.chars.into_iter().collect(), self.truncated)
     }
 }
 
 impl SessionManager {
-    /// 只读查询父会话的协作轮次列表（按索引查询，剥离摘要与原始错误，绝不扫描全库，绝不消费 `handled_at`）。
+    /// 只读查询父会话的协作轮次列表（按索引查询，剥离原始错误，绝不扫描全库，绝不消费 `handled_at`）。
     pub async fn list_collab_turns(
         &self,
         parent_id: &str,
@@ -500,14 +495,11 @@ impl SessionManager {
                     }
                     break;
                 }
-                TurnBoundary::Continue => match env.event {
-                    Event::TextDelta { text } => buf.push_str(&text),
-                    Event::StreamRollback {
-                        channel: StreamChannel::Text,
-                        chars,
-                    } => buf.rollback_chars(usize::try_from(chars).unwrap_or(usize::MAX)),
-                    _ => {}
-                },
+                TurnBoundary::Continue => {
+                    if let Event::TextDelta { text } = env.event {
+                        buf.push_str(&text);
+                    }
+                }
             }
         }
         let (text, text_truncated) = buf.into_string();
@@ -538,14 +530,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tail_text_buf_rolls_back_aborted_draft_preserving_committed_prefix() {
-        let mut buf = TailTextBuf::new(64);
-        buf.push_str("已提交前缀。");
-        buf.push_str("烂尾草稿⭐🚀");
-        buf.rollback_chars(6);
+    fn tail_text_buf_preserves_unicode_tail() {
+        let mut buf = TailTextBuf::new(6);
+        buf.push_str("已提交前缀。⭐🚀");
         buf.push_str("正式结果");
         let (text, truncated) = buf.into_string();
-        assert_eq!(text, "已提交前缀。正式结果");
-        assert!(!truncated);
+        assert_eq!(text, "⭐🚀正式结果");
+        assert!(truncated);
     }
 }
