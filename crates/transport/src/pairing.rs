@@ -78,7 +78,9 @@ pub enum PairingError {
     InvalidHubPubKey(String),
 }
 
-fn contains_forbidden_name_char(s: &str) -> bool {
+pub const LINK_NAME_MAX_CHARS: usize = 32;
+
+pub fn has_forbidden_name_char(s: &str) -> bool {
     s.chars().any(|ch| {
         ch.is_control()
             || matches!(
@@ -153,7 +155,7 @@ impl PairingPayload {
             ));
         }
         if payload.name.chars().count() > MAX_PAIRING_NAME_CHARS
-            || contains_forbidden_name_char(&payload.name)
+            || has_forbidden_name_char(&payload.name)
         {
             return Err(PairingError::InvalidJson(
                 "配对码设备名称须为 1..=128 个可见字符且不得包含控制或不可见字符".into(),
@@ -166,7 +168,7 @@ impl PairingPayload {
             ));
         }
         payload.name = trimmed_name.to_owned();
-        if payload.secret.trim().is_empty() || contains_forbidden_name_char(&payload.secret) {
+        if payload.secret.trim().is_empty() || has_forbidden_name_char(&payload.secret) {
             return Err(PairingError::InvalidJson(
                 "配对码密钥不能为空且不得包含控制或不可见字符".into(),
             ));

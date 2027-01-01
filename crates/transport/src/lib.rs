@@ -32,7 +32,7 @@ pub use lan::{
     normalize_remote_lan_ws_url,
 };
 #[cfg(feature = "full")]
-pub use pairing::{PAIRING_PREFIX, PairingPayload};
+pub use pairing::{LINK_NAME_MAX_CHARS, PAIRING_PREFIX, PairingPayload, has_forbidden_name_char};
 #[cfg(feature = "full")]
 pub use traits::{Channel, Dialer, Endpoint, Listener, TransportError};
 #[cfg(feature = "full")]

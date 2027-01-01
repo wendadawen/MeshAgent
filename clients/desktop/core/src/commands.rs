@@ -97,10 +97,7 @@ pub type CommandResult<T> = Result<T, ErrorPayload>;
 
 /// 本机设备名：作为 Link 配对时的默认名称（macOS 取「关于本机」里的电脑名）。
 pub fn device_name() -> String {
-    computer_name()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "MeshAgent Link".to_owned())
+    computer_name().unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]

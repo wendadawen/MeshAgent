@@ -14,16 +14,9 @@ pub async fn mesh_pair_local_hub(
         .read_local_pair_bundle()
         .await
         .map_err(|detail| ErrorPayload::new(ErrorCode::PairingCodeInvalid, detail))?;
-    let link_name = match device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(name) => name.to_owned(),
-        None => tokio::task::spawn_blocking(default_device_name)
-            .await
-            .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
-    };
+    let link_name =
+        mesh_connector::HubClient::resolve_link_name(device_name.as_deref(), default_device_name)
+            .await;
     state
         .client
         .pair_local_hub(

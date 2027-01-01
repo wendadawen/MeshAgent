@@ -80,6 +80,28 @@ impl HubClient {
         .await
     }
 
+    /// 只规范化系统提供的默认设备名，用户指定的名称按原有规则校验。
+    pub async fn resolve_link_name(
+        device_name: Option<&str>,
+        fallback: impl FnOnce() -> String + Send + 'static,
+    ) -> String {
+        if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            return name.to_owned();
+        }
+        let name = tokio::task::spawn_blocking(fallback)
+            .await
+            .unwrap_or_default();
+        let name = name.trim();
+        if name.is_empty() || mesh_transport::has_forbidden_name_char(name) {
+            return "MeshAgent Link".into();
+        }
+        name.chars()
+            .take(mesh_transport::LINK_NAME_MAX_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
     /// 用配对码添加 Hub 并落盘；未显式传入设备名时在阻塞线程池中解析默认名称。
     /// 落盘前持有 per-hub 生命周期锁并停掉同 `hub_id` 非 `Connected` 旧槽位，防止旧凭证连接继续重连污染。
     pub async fn pair_hub<F>(
@@ -91,12 +113,7 @@ impl HubClient {
     where
         F: FnOnce() -> String + Send + 'static,
     {
-        let link_name = match device_name.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => name.to_owned(),
-            None => tokio::task::spawn_blocking(fallback_name)
-                .await
-                .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
-        };
+        let link_name = Self::resolve_link_name(device_name, fallback_name).await;
         let (hub, guard) = self.pool.pair_guarded(code, &link_name).await?;
         self.persist_paired_hub(hub, guard).await
     }

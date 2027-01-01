@@ -31,7 +31,7 @@ use crate::storage::{SqliteStore, StoreError, StoredLink};
 use crate::util::{now_ms, random_token, sha256_hex};
 
 const PAIRING_TTL_SECS: i64 = 600;
-const LINK_NAME_MAX_CHARS: usize = 32;
+use mesh_transport::LINK_NAME_MAX_CHARS;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
 /// 本机运行期直连配对密钥文件（仅 `0o700` 私有目录下的本机同用户可读）。
@@ -526,7 +526,7 @@ impl AuthService {
     }
 }
 
-pub(crate) use pending::has_forbidden_name_char;
+pub(crate) use mesh_transport::has_forbidden_name_char;
 
 fn valid_name(name: &str) -> Result<String, AuthError> {
     let name = name.trim();

@@ -240,8 +240,12 @@ async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
         };
         let _ = ch.send(serde_json::to_vec(&welcome).unwrap()).await;
         if let Ok(Some(bytes)) = ch.recv().await
-            && let Ok(ClientFrame::Request { id, .. }) = serde_json::from_slice(&bytes)
+            && let Ok(ClientFrame::Request {
+                id,
+                command: mesh_protocol::Command::RedeemPairingCode { link_name, .. },
+            }) = serde_json::from_slice(&bytes)
         {
+            assert_eq!(link_name, "机".repeat(32));
             let resp = ServerFrame::Response {
                 id,
                 result: RpcResult::Ok(Box::new(Reply::Paired {
@@ -252,9 +256,7 @@ async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
         }
     });
     let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
-    let entry = client
-        .pair_hub(&code, Some("Mac"), || "fallback".into())
-        .await?;
+    let entry = client.pair_hub(&code, None, || "机".repeat(33)).await?;
     assert_eq!(
         entry.relay_url.as_deref(),
         Some("wss://relay.keep.example.com")
@@ -264,7 +266,7 @@ async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
         entry.lan_urls,
         vec![new_url, "ws://192.168.1.9:39771/ws".to_owned()]
     );
-    let _ = server_task.await;
+    server_task.await?;
     Ok(())
 }
 

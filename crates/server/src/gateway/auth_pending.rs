@@ -68,30 +68,6 @@ impl PendingCodes {
     }
 }
 
-pub(crate) fn has_forbidden_name_char(name: &str) -> bool {
-    name.chars().any(|ch| {
-        ch.is_control()
-            || matches!(
-                ch,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{115F}'
-                    | '\u{1160}'
-                    | '\u{17B4}'
-                    | '\u{17B5}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{3164}'
-                    | '\u{FEFF}'
-                    | '\u{FFA0}'
-            )
-    })
-}
-
 pub(super) fn fs_err(err: std::io::Error) -> ServerError {
     ServerError::Storage(format!("私有文件读写失败: {err}"))
 }

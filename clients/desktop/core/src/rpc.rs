@@ -232,22 +232,9 @@ async fn dispatch_inner(
                 #[serde(default)]
                 device_name: Option<String>,
             })?;
-            let resolved_name = match p
-                .device_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(name) => name.to_owned(),
-                None => tokio::task::spawn_blocking(device_name)
-                    .await
-                    .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
-            };
             let entry = state
                 .client
-                .pair_hub(&p.code, Some(&resolved_name), || {
-                    "MeshAgent Link".to_owned()
-                })
+                .pair_hub(&p.code, p.device_name.as_deref(), device_name)
                 .await?;
             to_raw(entry)
         }
