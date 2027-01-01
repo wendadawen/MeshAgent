@@ -28,6 +28,7 @@ pub(super) struct ReserveSpec<'a> {
     pub(super) clear_auto_continue_paused: bool,
     /// 冷启动异步预热路径不要求驱动已就绪。
     pub(super) require_driver: bool,
+    pub(super) background: bool,
     /// 本轮为回答某条指定 `deferred` 异步提问而启动（提交时绑定 `turn_id` 防重复提交）。
     pub(super) answering_question_id: Option<String>,
     /// 是否由用户主动发送消息触发（推进 `last_user_message_at` 并按需上浮已置顶会话）。
@@ -56,11 +57,12 @@ pub(super) async fn reserve_turn(
         collab,
         clear_auto_continue_paused,
         require_driver,
+        background,
         answering_question_id,
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
-    let git_base_sha = if kind == TurnKind::Compact {
+    let git_base_sha = if background || kind == TurnKind::Compact {
         None
     } else {
         let cwd = live.inner.lock().await.session.cwd.clone();
@@ -114,7 +116,7 @@ pub(super) async fn reserve_turn(
             kind,
             &state.session,
             collab.is_some(),
-            !require_driver,
+            background,
         );
         active_turn.git_base_sha = git_base_sha;
         active_turn.answering_question_id = answering_question_id.clone();

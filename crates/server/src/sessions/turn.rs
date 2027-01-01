@@ -212,6 +212,22 @@ async fn launch(
         bumped_pinned_at,
     } = spec;
     let cold = mode == LaunchMode::Cold;
+    // Git 仓库先提交用户输入，探测 HEAD 和投递均在回执之后执行。
+    let background = if cold {
+        true
+    } else if collab.is_none() && kind == TurnKind::Chat {
+        let cwd = live.inner.lock().await.session.cwd.clone();
+        match cwd {
+            Some(dir) => tokio::task::spawn_blocking(move || {
+                crate::workspace::git::has_git_marker(std::path::Path::new(&dir))
+            })
+            .await
+            .unwrap_or(false),
+            None => false,
+        }
+    } else {
+        false
+    };
     let user_payload = record_user_message.then(|| (text.as_str(), images.clone()));
     let Reserved {
         driver,
@@ -229,6 +245,7 @@ async fn launch(
             collab,
             clear_auto_continue_paused,
             require_driver: !cold,
+            background,
             answering_question_id: answering_question_id.clone(),
             record_user_message_at,
             bumped_pinned_at,
@@ -248,7 +265,7 @@ async fn launch(
         },
         collab: saved.clone(),
     };
-    if cold {
+    if background {
         tokio::spawn(complete_cold_turn(
             engine.clone(),
             Arc::clone(live),
@@ -269,9 +286,17 @@ fn complete_cold_turn(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     // 显式装箱切断「启动 → 冷启动 → 收尾续跑 → 启动」的异步类型环，使 `Send` 可判定。
     Box::pin(async move {
-        let ensure_res = live
-            .ensure_driver_for_turn(&engine, Some(&turn.turn_id))
-            .await;
+        let git_base_sha = live.inner.lock().await.session.cwd.clone();
+        let base = async {
+            match git_base_sha {
+                Some(dir) => crate::workspace::git::read_head_sha(std::path::Path::new(&dir)).await,
+                None => None,
+            }
+        };
+        let (git_base_sha, ensure_res) = tokio::join!(
+            base,
+            live.ensure_driver_for_turn(&engine, Some(&turn.turn_id))
+        );
         let _action = live.action.lock().await;
         if *live.draining.borrow() {
             return;
@@ -279,16 +304,11 @@ fn complete_cold_turn(
         let driver = {
             let mut state = live.inner.lock().await;
             if state.turn_id() != Some(turn.turn_id.as_str()) {
-                // 冷启动打断时驱动可能尚未完成安装，补收回此后才就绪的过期配置。
-                let dirty = state.mcp_dirty;
-                drop(state);
-                if dirty {
-                    live.detach_if_idle_locked(&engine, None).await;
-                }
                 return;
             }
             if let Some(active) = state.current_turn.as_mut() {
                 active.initializing = None;
+                active.git_base_sha = git_base_sha;
             }
             state.driver.clone()
         };
@@ -299,11 +319,10 @@ fn complete_cold_turn(
         };
         let result = finish_launch(&engine, &live, collab.as_ref(), outcome, false).await;
         if let Err(err) = after_launch(&engine, &live, result).await {
-            tracing::warn!("冷启动回合投递失败: {err}");
+            tracing::warn!("启动后投递失败：{err}");
         }
     })
 }
-
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(
     engine: &Engine,
@@ -316,6 +335,7 @@ pub(super) async fn begin_compact(
         collab: None,
         clear_auto_continue_paused: false,
         require_driver: true,
+        background: false,
         answering_question_id: None,
         record_user_message_at: false,
         bumped_pinned_at: None,

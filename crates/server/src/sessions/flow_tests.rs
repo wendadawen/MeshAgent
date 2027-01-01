@@ -348,8 +348,11 @@ async fn turn_finished_records_git_commit_anchors_only_when_head_advances() -> T
 
     let commit_dir = Arc::new(Mutex::new(std::path::PathBuf::new()));
     let hook_dir = Arc::clone(&commit_dir);
+    let sent = Arc::new(AtomicUsize::new(0));
+    let monitor = sent.clone();
     let drv = Arc::new(FakeDriver::from_config(FakeDriverConfig {
         turn_hook: Some(Arc::new(move |ctx| {
+            monitor.fetch_add(1, Ordering::SeqCst);
             if ctx.text == "commit mid turn"
                 && let Ok(dir) = hook_dir.try_lock()
             {
@@ -401,6 +404,11 @@ async fn turn_finished_records_git_commit_anchors_only_when_head_advances() -> T
     manager
         .send_message(&s.id, "commit mid turn", vec![], false)
         .await?;
+    assert_eq!(
+        sent.load(Ordering::SeqCst),
+        1,
+        "Git 项目热发送应先确认占位再投递"
+    );
     let ev2 = wait_event(&mut rx, |env| {
         matches!(env.event, Event::TurnFinished { ok: true, .. })
     })
