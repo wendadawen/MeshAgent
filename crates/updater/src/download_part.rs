@@ -143,7 +143,7 @@ pub(crate) fn validate_response_head(
     let total = spec
         .expected_size
         .or(declared)
-        .or_else(|| if start > 0 { resume.total } else { None });
+        .or(if start > 0 { resume.total } else { None });
     if total.is_some_and(|t| t > spec.max_bytes) {
         return Err("安装包超出安全大小上限".into());
     }
@@ -241,7 +241,7 @@ impl PartWriter {
     ) -> Result<(), PartError> {
         let next = self.resume.offset.saturating_add(bytes.len() as u64);
         if next > self.resume.total.unwrap_or(self.spec.max_bytes) {
-            return Err(PartError::Corrupt("安装包大小超出签名清单预期".into()));
+            return Err(PartError::Corrupt("安装包数据超出允许范围".into()));
         }
         self.file
             .write_all(bytes)

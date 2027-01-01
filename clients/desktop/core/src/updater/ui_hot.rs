@@ -90,7 +90,7 @@ pub(super) async fn verify_pending_cached(
 ) -> bool {
     match release {
         PendingDesktopRelease::Native(r) => {
-            verify_cached_desktop_archive(path, EMBEDDED_PUBKEY, &r.signature).await
+            verify_cached_desktop_archive(path, EMBEDDED_PUBKEY, &r.signature, r.size).await
         }
         PendingDesktopRelease::Ui(r) => {
             verify_cached_ui_bundle(path, cache_dir, &r.sha256, r.size).await

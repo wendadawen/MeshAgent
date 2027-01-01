@@ -217,11 +217,15 @@ pub async fn verify_cached_desktop_archive(
     path: &Path,
     pubkey_base64: &str,
     signature_raw: &str,
+    expected_size: Option<u64>,
 ) -> bool {
     let Ok((mut file, meta)) = open_regular_single_link(path).await else {
         return false;
     };
-    if meta.len() == 0 || meta.len() > MAX_DESKTOP_ARCHIVE_BYTES {
+    if meta.len() == 0
+        || meta.len() > MAX_DESKTOP_ARCHIVE_BYTES
+        || expected_size.is_some_and(|size| size != meta.len())
+    {
         return false;
     }
     verify_file_minisign(&mut file, pubkey_base64, signature_raw)
@@ -307,7 +311,9 @@ where
     let final_path = target_archive_path(dest_dir, &release.version)?;
 
     // 若本地缓存已存在且通过 minisign 验签，直接复用。
-    if verify_cached_desktop_archive(&final_path, pubkey_base64, &release.signature).await {
+    if verify_cached_desktop_archive(&final_path, pubkey_base64, &release.signature, release.size)
+        .await
+    {
         on_progress(100);
         return Ok(final_path);
     }

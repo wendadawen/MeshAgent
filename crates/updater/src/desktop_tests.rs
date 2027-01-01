@@ -164,11 +164,12 @@ async fn verify_cached_desktop_archive_checks_prehashed_minisign() {
     let _ = tokio::fs::create_dir_all(&dir).await;
     let good = dir.join("good.tar.gz");
     tokio::fs::write(&good, b"test").await.expect("write");
-    assert!(verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG).await);
+    assert!(verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG, Some(4)).await);
+    assert!(!verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG, Some(5)).await);
 
     let bad = dir.join("bad.tar.gz");
     tokio::fs::write(&bad, b"tampered").await.expect("write");
-    assert!(!verify_cached_desktop_archive(&bad, TEST_PUBKEY, TEST_SIG).await);
+    assert!(!verify_cached_desktop_archive(&bad, TEST_PUBKEY, TEST_SIG, None).await);
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
@@ -413,8 +414,13 @@ async fn http_loopback_verifies_manifest_sig_and_downloads_signed_archive() {
     .expect("download and minisign verify ok");
     assert_eq!(progress, [0, 99, 100]);
     assert!(
-        verify_cached_desktop_archive(&final_path, LOOPBACK_PUBKEY_REAL_B64, &release.signature)
-            .await
+        verify_cached_desktop_archive(
+            &final_path,
+            LOOPBACK_PUBKEY_REAL_B64,
+            &release.signature,
+            release.size
+        )
+        .await
     );
     assert_eq!(
         tokio::fs::read(&final_path).await.expect("read"),

@@ -148,7 +148,7 @@ async fn run_racer(mut ctx: RacerCtx) {
                 Ok(Some(chunk)) => {
                     let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
                     if next_len > max_allowed {
-                        let msg = "安装包大小超出签名清单预期".into();
+                        let msg = "安装包数据超出允许范围".into();
                         let _ = ctx.evt_tx.send(RaceEvent::Failed(ctx.idx, msg)).await;
                         return;
                     }
