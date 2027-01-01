@@ -129,16 +129,20 @@ async fn rejects_bad_ref_and_protects_hub_sensitive_files() -> TestRes {
     let dir = init_git_repo("git-branch-diff-sec", Some("main"));
     let root = dir.path();
     let secret_dir = root.join("hubdata");
-    std::fs::create_dir_all(&secret_dir)?;
+    std::fs::create_dir_all(secret_dir.join("secrets"))?;
+    std::fs::create_dir_all(secret_dir.join("runtime/bg-tokens"))?;
 
     std::fs::write(root.join("app.rs"), "fn a() {}\n")?;
-    std::fs::write(secret_dir.join("hub.key"), "SUPER_SECRET_KEY\n")?;
+    std::fs::write(secret_dir.join("secrets/hub.key"), "SUPER_SECRET_KEY\n")?;
     git_commit(root, "init");
 
     git(root, &["checkout", "-b", "feat/sec"]);
     std::fs::write(root.join("app.rs"), "fn b() {}\n")?;
-    std::fs::write(secret_dir.join("hub.key"), "ROTATED_SECRET\n")?;
-    std::fs::write(secret_dir.join("extra.token"), "UNTRACKED_SECRET\n")?;
+    std::fs::write(secret_dir.join("secrets/hub.key"), "ROTATED_SECRET\n")?;
+    std::fs::write(
+        secret_dir.join("runtime/bg-tokens/extra.token"),
+        "UNTRACKED_SECRET\n",
+    )?;
 
     // 选项注入基线名必须报错拒绝。
     assert!(
@@ -162,7 +166,7 @@ async fn rejects_bad_ref_and_protects_hub_sensitive_files() -> TestRes {
             root,
             &secret_dir,
             Some("main"),
-            Some("hubdata/hub.key"),
+            Some("hubdata/secrets/hub.key"),
             false
         )
         .await
