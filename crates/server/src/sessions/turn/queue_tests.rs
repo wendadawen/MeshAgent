@@ -21,31 +21,28 @@ async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> 
             created_at: 1,
         });
     }
-    let next = Next::User {
-        msg: QueuedMessage {
-            id: "m1".into(),
-            text: "附带图片".into(),
-            images: vec![ImageAttachment {
-                name: "a.png".into(),
-                mime_type: "image/png".into(),
-                data_base64: "YQ==".into(),
-            }],
-            queued_at: 1,
-        },
-        resume: true,
+    let next = QueuedMessage {
+        id: "m1".into(),
+        text: "附带图片".into(),
+        images: vec![ImageAttachment {
+            name: "a.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "YQ==".into(),
+        }],
+        queued_at: 1,
     };
     assert!(matches!(
-        launch_next(&hub.manager.engine, &live, &next, None).await,
+        launch_next(&hub.manager.engine, &live, next, true).await,
         Err(LaunchError::BeforeCommit(SessionError::InvalidInput(_)))
     ));
-    resolve_deferred_questions(
+    resolve_deferred_question(
         &hub.manager.engine,
         &live,
         "   ",
         DecisionActor::Human,
-        None,
+        "q-def",
     )
-    .await;
+    .await?;
     assert_eq!(live.inner.lock().await.pending_questions.len(), 1);
     hub.manager.shutdown_all().await;
     Ok(())
@@ -159,9 +156,16 @@ async fn steer_preserves_deferred_when_flagged_distinguishes_persist_err_and_kee
     // 触发 save_session_events_and_resume 真实落盘失败：队列未入队且暂停标记未被误解除。
     live.inner.lock().await.session.context_used = Some(u64::MAX);
     assert!(
-        enqueue_with_resume(&hub.manager.engine, &live, "回答".into(), Vec::new(), true)
-            .await
-            .is_err()
+        enqueue_with_resume(
+            &hub.manager.engine,
+            &live,
+            "回答".into(),
+            Vec::new(),
+            true,
+            Some("q-keep")
+        )
+        .await
+        .is_err()
     );
     assert!(hub.store.is_auto_continue_paused(&s.id).await?);
     assert!(live.inner.lock().await.queue.is_empty());

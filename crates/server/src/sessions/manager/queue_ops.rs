@@ -63,53 +63,35 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (removed, restored_summary) = live
-            .commit_queue_edit(
-                &self.engine,
-                |state| {
-                    let not_found = || SessionError::NotFound(queue_id.to_owned());
-                    let pos = state
-                        .queue
-                        .iter()
-                        .position(|item| item.id == queue_id)
-                        .ok_or_else(not_found)?;
-                    if state.gate == QueueGate::Promoting && pos == 0 {
-                        return Err(not_found());
+        live.commit_queue_edit(
+            &self.engine,
+            |state| {
+                let not_found = || SessionError::NotFound(queue_id.to_owned());
+                let pos = state
+                    .queue
+                    .iter()
+                    .position(|item| item.id == queue_id)
+                    .ok_or_else(not_found)?;
+                if state.gate == QueueGate::Promoting && pos == 0 {
+                    return Err(not_found());
+                }
+                let mut queue = queue_snapshot(&state.queue);
+                queue.remove(pos);
+                let held = state.gate == QueueGate::Held && !queue.is_empty();
+                Ok((queue, held, ()))
+            },
+            |state, ()| {
+                let removed = state.take_queued(queue_id);
+                if removed.is_ok() {
+                    state.clear_deferred_answer_owner(queue_id);
+                    if state.queue.is_empty() && state.gate == QueueGate::Held {
+                        state.gate = QueueGate::Open;
                     }
-                    let mut queue = queue_snapshot(&state.queue);
-                    queue.remove(pos);
-                    let held = state.gate == QueueGate::Held && !queue.is_empty();
-                    Ok((queue, held, ()))
-                },
-                |state, ()| {
-                    let removed = state.take_queued(queue_id);
-                    let mut restored = None;
-                    if removed.is_ok() {
-                        if state.clear_deferred_answer_owner(queue_id) {
-                            let prev = state.session.pending_summary.clone();
-                            crate::sessions::pump::sync_pending_summary(state);
-                            if state.session.pending_summary != prev {
-                                state.session.updated_at = crate::util::now_ms();
-                                restored = Some(state.snapshot());
-                            }
-                        }
-                        if state.queue.is_empty()
-                            && state.system_queue.is_empty()
-                            && state.gate == QueueGate::Held
-                        {
-                            state.gate = QueueGate::Open;
-                        }
-                    }
-                    (removed, restored)
-                },
-            )
-            .await?;
-        if let Some((rev, session)) = restored_summary {
-            let _ = live
-                .persist_snapshot(&self.engine, rev, &session, None)
-                .await;
-        }
-        removed
+                }
+                removed
+            },
+        )
+        .await?
     }
 
     /// 原地修改排队中尚未发送的消息正文（不改变原排队位置与已附加图片；已提升队首不可改）。
@@ -173,7 +155,7 @@ impl SessionManager {
             (
                 is_busy(state.session.status),
                 state.session.parent_id.is_none(),
-                !state.queue.is_empty() || !state.system_queue.is_empty(),
+                !state.queue.is_empty(),
             )
         };
         if has_work {
@@ -247,29 +229,51 @@ impl SessionManager {
         let top = crate::util::now_ms()
             .max(max_existing)
             .max(ordered.len() as i64);
-        let mut updated = Vec::with_capacity(ordered.len());
-        for (idx, id) in ordered.iter().enumerate() {
-            let target = top - (idx as i64);
-            let live = self.live_for(id).await?;
-            let _action = live.action.lock().await;
-            let (changed, rev, snapshot) = {
-                let mut state = live.inner.lock().await;
-                if state.session.archived || state.session.pinned_at.is_none() {
-                    continue;
-                }
-                if state.session.pinned_at == Some(target) {
-                    (false, 0, state.session.clone())
-                } else {
-                    state.session.pinned_at = Some(target);
-                    let (r, snap) = state.snapshot();
-                    (true, r, snap)
-                }
-            };
-            if changed {
-                live.persist_snapshot(&self.engine, rev, &snapshot, None)
-                    .await?;
+        let mut lives = Vec::with_capacity(ordered.len());
+        for id in &ordered {
+            lives.push(self.live_for(id).await?);
+        }
+        // 仅占提交锁，按固定顺序获取，不等待多个会话的驱动操作锁。
+        let mut order: Vec<_> = (0..lives.len()).collect();
+        order.sort_unstable_by_key(|i| &lives[*i].id);
+        let mut gates = Vec::with_capacity(order.len());
+        for i in order {
+            gates.push((i, lives[i].persist_gate.lock().await));
+        }
+        let _publish = self.engine.publish_lock.lock().await;
+        let mut states = Vec::new();
+        let mut updated = Vec::new();
+        for (idx, live) in lives.iter().enumerate() {
+            let state = live.inner.lock().await;
+            let mut next = state.session.clone();
+            if next.archived || next.parent_id.is_some() || next.pinned_at.is_none() {
+                return Err(SessionError::Busy);
             }
-            updated.push(self.engine.enrich(snapshot).await);
+            next.pinned_at = Some(top - idx as i64);
+            updated.push(next);
+            states.push(state);
+        }
+        self.engine.enrich_sessions(&mut updated).await;
+        let changed: Vec<_> = updated
+            .iter()
+            .zip(&states)
+            .filter_map(|(s, state)| (state.session.pinned_at != s.pinned_at).then_some(s))
+            .collect();
+        let events = self
+            .engine
+            .store
+            .save_pins(&changed)
+            .await
+            .map_err(engine::map_store)?;
+        for (i, mut gate) in gates {
+            if states[i].session.pinned_at != updated[i].pinned_at {
+                states[i].session.pinned_at = updated[i].pinned_at;
+                *gate = states[i].advance_rev();
+            }
+        }
+        drop(states);
+        for event in events {
+            let _ = self.engine.events.send(event);
         }
         Ok(updated)
     }

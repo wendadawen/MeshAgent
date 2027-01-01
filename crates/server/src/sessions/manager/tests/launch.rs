@@ -66,7 +66,10 @@ async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped(
     m.send_message(&sid, "block", Vec::new(), false).await?;
     wait_event(&mut rx, |e| matches!(e, Event::ApprovalRequested { .. })).await?;
     m.send_message(&sid, "待续跑", Vec::new(), false).await?;
-    assert!(m.send_system_message(&sid, "系统提醒".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "系统提醒".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
 
     // 停机屏障已立：收尾续跑在入库前即被拒绝（尚未提交任何轮次），不能静默卡死。
     m.engine.shutting_down.store(true, Ordering::SeqCst);
@@ -83,8 +86,8 @@ async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped(
         let state = live.inner.lock().await;
         assert_eq!(state.gate, QueueGate::Held);
         assert_eq!(state.queue.len(), 1);
-        assert_eq!(state.system_queue.len(), 1);
-        // 搁置队列与 Error 态下的系统唤醒都不再占用驱动，空闲回收不会被永远挡住。
+
+        // 搁置队列不再占用驱动。
         assert!(state.can_detach_driver());
     }
     assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 1);
@@ -136,14 +139,21 @@ async fn cold_stop_bumps_driver_gen_and_cancels_inflight_open_without_retry() ->
     .await?;
     assert!(m.live_for(&sid).await?.inner.lock().await.driver_gen > gen_before);
 
-    // 放行在途 open：不得重试拉起第二次，也不得安装驱动或投递被取消的消息。
-    release.notify_one();
+    // 不放行旧 open，停止也必须释放初始化锁。
     let live = m.live_for(&sid).await?;
-    let _init = live.driver_init.lock().await;
+    let init = tokio::time::timeout(Duration::from_secs(1), live.driver_init.lock()).await?;
+    drop(init);
     assert_eq!(opens.lock().await.len(), 1);
     assert!(live.inner.lock().await.driver.is_none());
     assert!(log.lock().await.is_empty());
-
+    m.send_message(&sid, "新消息", vec![], false).await?;
+    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await?;
+    release.notify_one();
+    wait_event(&mut rx, |e| {
+        matches!(e, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert_eq!(*log.lock().await, ["新消息"]);
     m.shutdown_all().await;
     Ok(())
 }
@@ -313,5 +323,74 @@ async fn fail_committed_launch_detaches_stuck_alive_driver_on_process_error() ->
     .await?;
     assert_eq!(m.get_session(&sid).await?.status, SessionStatus::Idle);
     m.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_during_wake_does_not_wait_and_gets_reset_context() -> TestResult {
+    let (hub, (entered, release), _, log) = gated_open_hub("wake").await?;
+    let m = &hub.manager;
+    let mut s = hub
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?;
+    s.external_id = Some("missing-thread".into());
+    hub.store
+        .save_session_events(
+            &s,
+            vec![Event::UserMessage {
+                text: "原始需求".into(),
+                images: vec![],
+            }],
+        )
+        .await?;
+    let mut rx = m.subscribe();
+    let wake = m.wake_session(&s.id);
+    tokio::pin!(wake);
+    tokio::select! {_=&mut wake=>return Err("预热提前结束".into()),wait=tokio::time::timeout(Duration::from_secs(2),entered.notified())=>wait?}
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        m.send_message(&s.id, "继续", vec![], false),
+    )
+    .await??;
+    release.notify_one();
+    wake.await?;
+    wait_event(&mut rx, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(log.lock().await[0].contains("原始需求"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resident_reconnect_delivers_history_before_first_followup() -> TestResult {
+    let (h, sid) = {
+        let h = harness().await?;
+        let sid = h
+            .create_session(ProviderKind::Mock, None, None, None)
+            .await?
+            .id;
+        (h, sid)
+    };
+    let mut rx = h.manager.subscribe();
+    h.manager
+        .send_message(&sid, "保留约束", vec![], false)
+        .await?;
+    wait_event(&mut rx, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    let live = h.manager.live_for(&sid).await?;
+    {
+        let mut st = live.inner.lock().await;
+        st.session.external_id = Some("missing-thread".into());
+        st.session.process_alive = false;
+    }
+    h.manager.send_message(&sid, "继续", vec![], false).await?;
+    wait_event(&mut rx, |ev| {
+        matches!(ev, Event::TurnFinished { ok: true, .. })
+    })
+    .await?;
+    assert!(h.log.lock().await[1].contains("保留约束"));
     Ok(())
 }

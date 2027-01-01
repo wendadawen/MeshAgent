@@ -14,8 +14,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::queue_state::{
-    Next, QueueGate, check_agy_deferred_images, check_queue_enqueue_budget, queue_snapshot,
-    queued_meta,
+    QueueGate, check_agy_deferred_images, check_queue_enqueue_budget, queue_snapshot, queued_meta,
 };
 use crate::util::now_ms;
 
@@ -30,8 +29,6 @@ pub(in crate::sessions) enum SteerOutcome {
 pub(in crate::sessions) enum DeferredSteer<'a> {
     /// 审批拒绝附言：不闭合任何异步提问。
     Ignore,
-    /// 普通用户插话：闭合所有未占用在途回答的异步提问。
-    AllUnowned,
     /// 显式回答某条异步提问：精准闭合目标提问，且不因文本以 `/` 开头而被误判为斜杠命令。
     AnswerQuestion(&'a str),
 }
@@ -48,7 +45,7 @@ pub(in crate::sessions) async fn try_steer(
     if !matches!(deferred, DeferredSteer::AnswerQuestion(_)) && text.trim_start().starts_with('/') {
         return Ok(SteerOutcome::NotSteered);
     }
-    let (session_id, turn_id, driver) = {
+    let (session_id, turn_id, driver, context) = {
         let state = live.inner.lock().await;
         if state.session.status != SessionStatus::Running
             || state.gate != QueueGate::Open
@@ -65,21 +62,30 @@ pub(in crate::sessions) async fn try_steer(
             state.session.id.clone(),
             turn_id.to_owned(),
             Arc::clone(driver),
+            match deferred {
+                DeferredSteer::AnswerQuestion(id) => {
+                    super::delivery::question_context(&state, id, false)
+                }
+                DeferredSteer::Ignore => None,
+            },
         )
     };
     let input = TurnInput {
-        text: text.to_owned(),
+        delivery_id: None,
+        text: context.map_or_else(
+            || text.to_owned(),
+            |q| format!("{q}\n\n[用户最新消息]\n{text}"),
+        ),
         images: images.to_vec(),
     };
     match driver.steer(&input).await {
         Ok(()) => {
-            let steered_text = input.text.clone();
             if let Err(err) = engine::publish(
                 engine,
                 Some(&session_id),
                 Event::UserSteered {
                     turn_id,
-                    text: input.text,
+                    text: text.to_owned(),
                     images: input.images,
                 },
             )
@@ -87,30 +93,11 @@ pub(in crate::sessions) async fn try_steer(
             {
                 return Ok(SteerOutcome::SteeredPersistFailed(err));
             }
-            if !steered_text.trim().is_empty() {
-                match deferred {
-                    DeferredSteer::Ignore => {}
-                    DeferredSteer::AllUnowned => {
-                        resolve_deferred_questions(
-                            engine,
-                            live,
-                            &steered_text,
-                            DecisionActor::Human,
-                            None,
-                        )
-                        .await;
-                    }
-                    DeferredSteer::AnswerQuestion(qid) => {
-                        resolve_deferred_questions(
-                            engine,
-                            live,
-                            &steered_text,
-                            DecisionActor::Human,
-                            Some(qid),
-                        )
-                        .await;
-                    }
-                }
+            if let DeferredSteer::AnswerQuestion(qid) = deferred
+                && let Err(err) =
+                    resolve_deferred_question(engine, live, text, DecisionActor::Human, qid).await
+            {
+                return Ok(SteerOutcome::SteeredPersistFailed(err));
             }
             Ok(SteerOutcome::Steered)
         }
@@ -126,7 +113,7 @@ pub(in crate::sessions) async fn enqueue(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, true, false).await
+    enqueue_inner(engine, live, text, images, true, false, None).await
 }
 
 /// 忙态人工回答 `deferred` 提问并原子解除协作自动继续暂停标记（入队失败绝不误解除暂停）。
@@ -136,8 +123,18 @@ pub(in crate::sessions) async fn enqueue_with_resume(
     text: String,
     images: Vec<ImageAttachment>,
     clear_auto_continue_paused: bool,
+    question_id: Option<&str>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, true, clear_auto_continue_paused).await
+    enqueue_inner(
+        engine,
+        live,
+        text,
+        images,
+        true,
+        clear_auto_continue_paused,
+        question_id,
+    )
+    .await
 }
 
 /// 审批拒绝理由回退排队：保留当前 `QueueGate`（不擅自释放打断搁置的旧排队消息）。
@@ -147,7 +144,7 @@ pub(in crate::sessions) async fn enqueue_preserving_gate(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, false, false).await
+    enqueue_inner(engine, live, text, images, false, false, None).await
 }
 
 async fn enqueue_inner(
@@ -157,6 +154,7 @@ async fn enqueue_inner(
     images: Vec<ImageAttachment>,
     resume_gate: bool,
     clear_auto_continue_paused: bool,
+    question_id: Option<&str>,
 ) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
     let image_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
@@ -170,6 +168,7 @@ async fn enqueue_inner(
     live.commit_queue_edit_with_resume(
         engine,
         clear_auto_continue_paused,
+        Some((&message, question_id)),
         |state| {
             check_queue_enqueue_budget(&state.queue, preview.text.len(), image_bytes)?;
             let mut queue = queue_snapshot(&state.queue);
@@ -185,93 +184,58 @@ async fn enqueue_inner(
             if resume_gate {
                 state.open_gate_for_resume();
             }
-            state.queue.push_back(message);
+            state.queue.push_back(message.clone());
+            if let Some(qid) = question_id {
+                state
+                    .in_flight_deferred_answers
+                    .insert(qid.to_owned(), id.clone());
+            }
         },
     )
     .await?;
     Ok(id)
 }
 
-/// 空闲态提升：只有尚未提交的消息可以按原位置放回，严格保持 FIFO 顺序。
+/// 空闲态提升：提交成功后再移除原位置的消息。
 pub(in crate::sessions) async fn launch_promoted_message(
     engine: &Engine,
     live: &Arc<LiveSession>,
     msg: QueuedMessage,
-    orig_pos: usize,
     resume: bool,
 ) -> Result<(), SessionError> {
-    let msg_id = msg.id.clone();
-    let answering_question_id = live
-        .inner
-        .lock()
-        .await
-        .in_flight_deferred_answers
-        .iter()
-        .find_map(|(qid, owner)| (owner == &msg_id).then(|| qid.clone()));
-    let next = Next::User { msg, resume };
-    let result = launch_next(engine, live, &next, answering_question_id.as_deref()).await;
-    if matches!(result, Err(LaunchError::BeforeCommit(_))) {
-        let Next::User { msg, .. } = next else {
-            return after_launch(engine, live, result).await;
-        };
-        // 先在 `live.inner` 内完成恢复落态再广播，杜绝并发读者观察到队列撕裂态。
-        let (session_id, queue, held) = {
-            let mut state = live.inner.lock().await;
-            let dest = orig_pos.min(state.queue.len());
-            state.queue.insert(dest, msg);
-            (
-                state.session.id.clone(),
-                queue_snapshot(&state.queue),
-                state.is_queue_held(),
-            )
-        };
-        if let Err(err) = engine::publish(
-            engine,
-            Some(&session_id),
-            Event::QueueUpdated { queue, held },
-        )
-        .await
-        {
-            tracing::warn!("放回提升失败的排队消息时广播出错: {err}");
-        }
-    }
+    let result = launch_next(engine, live, msg, resume).await;
     after_launch(engine, live, result).await
 }
 
-/// 启动收尾后选出的下一项；用户消息出队后先广播最新队列。
 async fn launch_next(
     engine: &Engine,
     live: &Arc<LiveSession>,
-    next: &Next,
-    answering_question_id: Option<&str>,
+    msg: QueuedMessage,
+    resume: bool,
 ) -> Result<(), LaunchError> {
-    let spec = match next {
-        Next::User { msg, resume } => {
-            {
-                let state = live.inner.lock().await;
-                check_agy_deferred_images(&state, &msg.images)?;
-            }
-            live.publish_queue_snapshot(engine).await?;
-            let mut spec = TurnSpec::chat(&msg.text, msg.images.clone(), *resume);
-            if let Some(qid) = answering_question_id {
-                spec = spec.with_answering_question(qid);
-            }
-            spec
-        }
-        Next::System(text) => TurnSpec::system(text),
-        Next::Idle => return Ok(()),
+    let qid = {
+        let state = live.inner.lock().await;
+        check_agy_deferred_images(&state, &msg.images)?;
+        state
+            .in_flight_deferred_answers
+            .iter()
+            .find_map(|(qid, owner)| (owner == &msg.id).then(|| qid.clone()))
     };
+    let mut spec = TurnSpec::chat(&msg.text, msg.images, resume);
+    spec.queued_id = Some(msg.id);
+    if let Some(id) = qid {
+        spec = spec.with_answering_question(&id);
+    }
     launch_auto(engine, live, spec).await?;
     Ok(())
 }
 
-/// 续跑在入库前失败：先在 `live.inner` 内原样放回队首并搁置闸门（防撕裂态与死循环重试），
+/// 续跑在入库前失败：保留原队首并搁置，
 /// 再广播 `QueueUpdated`、置 `Error`+`unread` 并补发 `TurnFinished(ok=false)`。
-async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next, err: &SessionError) {
+async fn park_failed_launch(engine: &Engine, live: &LiveSession, err: &SessionError) {
     let (session_id, queue, held) = {
         let mut state = live.inner.lock().await;
-        state.restore(next);
-        if !state.queue.is_empty() || !state.system_queue.is_empty() {
+        if !state.queue.is_empty() {
             state.gate = QueueGate::Held;
         }
         (
@@ -327,82 +291,55 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next, err
     }
 }
 
-/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除匹配的异步提问并同步刷新摘要与广播 `QuestionResolved`。
-/// 父会话代答时严禁越权清空已升级给人工的提问，指定 `target_question_id` 时仅闭合目标提问。
-pub(super) async fn resolve_deferred_questions(
+/// 只结清本次投递绑定的题目，父会话不能代答已升级给人的问题。
+pub(super) async fn resolve_deferred_question(
     engine: &Engine,
     live: &LiveSession,
     answer: &str,
     actor: DecisionActor,
-    target_question_id: Option<&str>,
-) {
-    // 纯图片消息不得以空串闭合待答异步提问。
+    qid: &str,
+) -> Result<(), SessionError> {
     if answer.trim().is_empty() {
-        return;
+        return Ok(());
     }
-    let is_parent = actor == DecisionActor::ParentSession;
-    let (removed, snapshot) = {
-        let mut state = live.inner.lock().await;
-        let mut removed = Vec::new();
-        let state_ref = &mut *state;
-        let in_flight = &state_ref.in_flight_deferred_answers;
-        state_ref.pending_questions.retain(|q| {
-            let allowed_actor = !is_parent || q.awaiting_parent;
-            let matched = match target_question_id {
-                Some(tid) => q.id == tid,
-                // 通用回复不误闭合已有在途/排队正式回答的异步提问。
-                None => !in_flight.contains_key(&q.id),
-            };
-            if q.deferred && allowed_actor && matched {
-                removed.push(q.id.clone());
-                false
-            } else {
-                true
+    live.commit_session_built_event(
+        engine,
+        |state| {
+            if !state.pending_questions.iter().any(|q| {
+                q.id == qid
+                    && q.deferred
+                    && (actor != DecisionActor::ParentSession || q.awaiting_parent)
+            }) {
+                return Ok(None);
             }
-        });
-        if removed.is_empty() {
-            return;
-        }
-        for qid in &removed {
+            let mut next = state.session.clone();
+            let mut questions = state.pending_questions.clone();
+            questions.retain(|q| q.id != qid);
+            next.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                &state.pending,
+                &questions,
+                &state.in_flight_deferred_answers,
+            );
+            next.updated_at = now_ms();
+            Ok(Some((
+                next,
+                Some(Event::QuestionResolved {
+                    question_id: qid.to_owned(),
+                    answer: answer.to_owned(),
+                    resolved_by: actor,
+                }),
+                questions,
+            )))
+        },
+        |state, next, questions| {
+            state.pending_questions = questions;
             state.in_flight_deferred_answers.remove(qid);
-        }
-        crate::sessions::pump::sync_pending_summary(&mut state);
-        state.session.updated_at = now_ms();
-        (removed, state.snapshot())
-    };
-    let (rev, session) = snapshot;
-    let mut iter = removed.into_iter();
-    if let Some(first_id) = iter.next() {
-        let event = Event::QuestionResolved {
-            question_id: first_id.clone(),
-            answer: answer.to_owned(),
-            resolved_by: actor,
-        };
-        if let Err(err) = live
-            .persist_snapshot(engine, rev, &session, Some(event))
-            .await
-        {
-            tracing::warn!(
-                session_id = %session.id,
-                question_id = %first_id,
-                "广播异步提问已解决事件失败: {err}"
-            );
-        }
-    }
-    for question_id in iter {
-        let event = Event::QuestionResolved {
-            question_id: question_id.clone(),
-            answer: answer.to_owned(),
-            resolved_by: actor,
-        };
-        if let Err(err) = engine::publish(engine, Some(&session.id), event).await {
-            tracing::warn!(
-                session_id = %session.id,
-                question_id,
-                "广播异步提问已解决事件失败: {err}"
-            );
-        }
-    }
+            state.session.pending_summary = next.pending_summary.clone();
+            state.session.updated_at = next.updated_at;
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// 所有终态走同一条续跑路径。连续投递失败时迭代消费已记账的轮次，避免递归和重复发送。
@@ -413,57 +350,31 @@ pub(in crate::sessions) async fn settle_after_turn(
     loop {
         let (next, dirty) = {
             let mut state = live.inner.lock().await;
+            if *live.draining.borrow() {
+                state.hold_if_nonempty();
+                return Ok(());
+            }
             if state.session.archived {
                 drop(state);
                 live.detach_if_idle_locked(engine, None).await;
                 return Ok(());
             }
-            (state.take_next(), state.mcp_dirty)
+            (state.next_queued(), state.mcp_dirty)
         };
-        if matches!(next, Next::Idle) {
+        let Some((msg, resume)) = next else {
             if dirty {
                 live.detach_if_idle_locked(engine, None).await;
             }
             return Ok(());
-        }
-        let answering_qid = match &next {
-            Next::User { msg, .. } => live
-                .inner
-                .lock()
-                .await
-                .in_flight_deferred_answers
-                .iter()
-                .find_map(|(qid, owner)| (owner == &msg.id).then(|| qid.clone())),
-            _ => None,
         };
-        match launch_next(engine, live, &next, answering_qid.as_deref()).await {
+        match launch_next(engine, live, msg, resume).await {
             Ok(()) => return Ok(()),
             Err(LaunchError::BeforeCommit(err)) => {
-                park_failed_launch(engine, live, next, &err).await;
+                park_failed_launch(engine, live, &err).await;
                 return Err(err);
             }
-            Err(LaunchError::Committed {
-                err,
-                driver_unavailable,
-            }) => {
-                if let Next::User { msg, .. } = &next {
-                    let restore = {
-                        let mut state = live.inner.lock().await;
-                        state.clear_deferred_answer_owner(&msg.id).then(|| {
-                            crate::sessions::pump::sync_pending_summary(&mut state);
-                            state.session.updated_at = now_ms();
-                            state.snapshot()
-                        })
-                    };
-                    if let Some((rev, session)) = restore {
-                        let _ = live.persist_snapshot(engine, rev, &session, None).await;
-                    }
-                }
-                if driver_unavailable {
-                    tracing::warn!("排队轮次因驱动不可用投递失败，暂停消费剩余队列：{err}");
-                    if live.inner.lock().await.mcp_dirty {
-                        live.detach_if_idle_locked(engine, None).await;
-                    }
+            Err(LaunchError::Committed(err)) => {
+                if live.inner.lock().await.is_queue_held() {
                     return Err(err);
                 }
                 tracing::warn!("排队轮次投递失败，继续处理下一项：{err}");

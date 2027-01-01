@@ -22,7 +22,7 @@ pub(super) struct ActiveTurn {
     /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
     pub dispatched: bool,
     /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
-    pub cold_launching: bool,
+    pub initializing: Option<tokio::sync::watch::Sender<()>>,
     /// 本轮是否已发出第一段优雅打断信号；再次触发停止时直接升级为 Force Stop 强停解锁。
     pub interrupting: bool,
     /// 本轮打断调用已失败或超时（底层未确认）；此时若驱动异常 EOF，须按崩溃上报而非静默视为正常打断。
@@ -38,6 +38,8 @@ pub(super) struct ActiveTurn {
     pub compact: Option<CompactTurnState>,
     /// 本轮为回答某条指定 `deferred` 异步提问而启动（仅在 `deliver()` 成功后精确闭合该提问）。
     pub answering_question_id: Option<String>,
+    pub answer: Option<(String, mesh_protocol::DecisionActor)>,
+    pub handoff: Option<super::handoff::HandoffCommit>,
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
     started_at: Instant,
@@ -57,7 +59,7 @@ impl ActiveTurn {
             id,
             kind,
             dispatched,
-            cold_launching,
+            initializing: cold_launching.then(|| tokio::sync::watch::Sender::new(())),
             interrupting: false,
             interrupt_unconfirmed: false,
             queue_resumed_during_interrupt: false,
@@ -69,6 +71,8 @@ impl ActiveTurn {
                 ..CompactTurnState::default()
             }),
             answering_question_id: None,
+            answer: None,
+            handoff: None,
             git_base_sha: None,
             started_at: Instant::now(),
             wait_started_at: None,

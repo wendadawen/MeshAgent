@@ -412,6 +412,7 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
             return;
         }
         *state.active_turn_id.lock().await = Some(tid.to_string());
+        input.accepted(&state.events);
         state.flags.was_cancelled(turn_gen)
     };
     super::routing::replay(state, &live.rpc, conn_gen, turn_gen).await;

@@ -364,8 +364,7 @@ async fn start_server_inner(
         };
         Box::pin(async move {
             match s.send_system_message(&notice.session_id, notice.message).await {
-                Ok(false) => Ok(()),
-                Ok(true) | Err(SessionError::Busy) => Err("会话忙，等待重试".into()),
+                Ok(()) => Ok(()),
                 Err(SessionError::Archived | SessionError::NotFound(_)) => {
                     tracing::info!(session_id = %notice.session_id, "会话已归档或不存在，结束后台任务唤醒投递");
                     Ok(())

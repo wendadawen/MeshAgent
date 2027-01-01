@@ -104,7 +104,7 @@ impl SessionManager {
         live::mark_and_publish_handled(&self.engine, parent_id, &confirmed_ids, now_ms()).await
     }
 
-    /// 受限协作提问唤醒原语：绝不写 `UserMessage`、绝不写入 `system_queue`。
+    /// 受限协作提问唤醒原语：绝不写 `UserMessage`。
     /// - `Ok(true)`: 已在父会话空闲、未暂停、具授权且无真人排队/阻塞时发起单次系统续跑；
     /// - `Ok(false)`: 子会话已归档或该提问已结束/已上报，无需唤醒也无需再上报；
     /// - `Err(SessionError::Busy)`: 父会话有活跃运行/待审批回合，可暂留待主动答复、回合结束重试或超时上报；
@@ -341,7 +341,6 @@ impl SessionManager {
             let ready = state.session.status == SessionStatus::Idle
                 && state.gate != QueueGate::Held
                 && state.queue.is_empty()
-                && state.system_queue.is_empty()
                 && state.pending.is_empty()
                 && state.pending_questions.is_empty();
             (state.session.status, ready)

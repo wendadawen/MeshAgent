@@ -23,7 +23,14 @@ import { isStatusBusy } from "./types";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
 import { reorderPinned } from "./sessionOps";
 import { markSessionRead as markSessionReadCore } from "./sessionRead";
-import { cancelQueued, openNewChat, send, sendQueuedNow, startChat } from "./sessionSend";
+import {
+  observedTurnId,
+  cancelQueued,
+  openNewChat,
+  send,
+  sendQueuedNow,
+  startChat,
+} from "./sessionSend";
 import { toast, useMesh } from "./store";
 import { upsertFreshSession } from "./sessionIndex";
 import { touchTimeline } from "./timelineCache";
@@ -153,8 +160,12 @@ export function switchSessionAgent(input: SwitchAgentInput): Promise<boolean> {
   );
 }
 
-export const interrupt = (sessionId: string) =>
-  run(() => mutate({ type: "interrupt_session", session_id: sessionId }));
+export const interrupt = (sessionId: string) => {
+  const id = observedTurnId(sessionId);
+  return run(() =>
+    mutate({ type: "interrupt_session", session_id: sessionId, ...(id ? { turn_id: id } : {}) }),
+  );
+};
 
 const inFlightRequests = new Set<string>();
 

@@ -241,6 +241,19 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
   });
 }
 
+export function observedTurnId(sid: string): string | undefined {
+  const { timelines, collabs } = useMesh.getState();
+  const timeline = timelines[sid];
+  const entry = timeline && timeline.open !== null ? timeline.entries[timeline.open] : undefined;
+  if (entry?.kind === "turn" && entry.turnId) return entry.turnId;
+  for (const children of Object.values(collabs)) {
+    const current = children
+      .find((c) => c.child_id === sid)
+      ?.turns.find((t) => t.status === "running");
+    if (current) return current.turn_id;
+  }
+  return undefined;
+}
 async function sendMessageWithKey(
   sessionId: string,
   text: string,
@@ -248,8 +261,10 @@ async function sendMessageWithKey(
   steer: boolean,
   draftSnapshot?: Draft,
   explicitKey?: string,
+  retryOf?: string,
 ): Promise<{ ok: boolean; uncertain: boolean }> {
   clearNotificationTarget();
+  const turnId = steer ? observedTurnId(sessionId) : retryOf;
   const body = text.trim();
   if (!body && images.length === 0) return { ok: false, uncertain: false };
   const epoch = currentHubEpoch();
@@ -296,6 +311,7 @@ async function sendMessageWithKey(
           text: body,
           images,
           steer,
+          ...(turnId ? { turn_id: turnId } : {}),
           idempotency_key: idempotencyKey,
         },
         true,
@@ -324,8 +340,11 @@ export async function send(
   images: ImageAttachment[],
   steer = false,
   draftSnapshot?: Draft,
+  retryOf?: string,
 ): Promise<boolean> {
-  return (await sendMessageWithKey(sessionId, text, images, steer, draftSnapshot)).ok;
+  return (
+    await sendMessageWithKey(sessionId, text, images, steer, draftSnapshot, undefined, retryOf)
+  ).ok;
 }
 
 export const inFlightQueueOps = new Set<string>();

@@ -287,12 +287,14 @@ async fn bug912_emergency_controls_bypass_saturated_regular_inflight_and_stay_bo
         (
             2,
             Command::InterruptSession {
+                turn_id: None,
                 session_id: session.id.clone(),
             },
         ),
         (
             3,
             Command::InterruptSessionAll {
+                turn_id: None,
                 session_id: session.id.clone(),
             },
         ),
@@ -337,12 +339,14 @@ async fn bug912_emergency_controls_bypass_saturated_regular_inflight_and_stay_bo
         (
             5,
             Command::InterruptSession {
+                turn_id: None,
                 session_id: session.id.clone(),
             },
         ),
         (
             6,
             Command::InterruptSessionAll {
+                turn_id: None,
                 session_id: session.id.clone(),
             },
         ),

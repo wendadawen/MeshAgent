@@ -25,6 +25,17 @@ async fn events_of(store: &SqliteStore, id: &str) -> Result<Vec<EventEnvelope>, 
 async fn seed_busy_with_running_turn(store: &SqliteStore) -> Result<(), StoreError> {
     save_busy(store, "a", None, SessionStatus::Running).await?;
     save_busy(store, "b", None, SessionStatus::WaitingApproval).await?;
+    for id in ["a", "b"] {
+        store
+            .append_event(
+                Some(id),
+                Event::TurnStarted {
+                    turn_id: format!("run-{id}"),
+                    kind: mesh_protocol::TurnKind::Chat,
+                },
+            )
+            .await?;
+    }
     save_busy(store, "c", None, SessionStatus::Idle).await?;
     save_busy(store, "kid", Some("a"), SessionStatus::Idle).await?;
     let mut turn = sample_turn("t1", "a", "kid", 1, CollabTurnStatus::Running);
@@ -52,20 +63,20 @@ async fn reset_busy_sessions_persists_recovery_event_in_same_transaction() -> Re
             (SessionStatus::Idle, 500)
         );
         let events = events_of(&store, id).await?;
-        assert_eq!(events.len(), 1, "{id} 必须恰有一条恢复事件");
+        assert_eq!(events.len(), 2, "{id} 必须恰有一条恢复事件");
         let Event::TurnFinished {
             turn_id,
             ok,
             interrupted,
             error,
             ..
-        } = &events[0].event
+        } = &events[1].event
         else {
             return Err(StoreError::Query(format!("{id} 的事件不是 TurnFinished")));
         };
         assert_eq!(
             (turn_id.as_str(), *ok, *interrupted),
-            ("recovered-500", false, true)
+            (format!("run-{id}").as_str(), false, true)
         );
         assert_eq!(error.as_ref().map(|e| e.code), Some(ErrorCode::AgentExited));
     }
@@ -75,7 +86,7 @@ async fn reset_busy_sessions_persists_recovery_event_in_same_transaction() -> Re
 
     // 幂等：无忙碌会话时不再写事件。
     assert!(store.reset_busy_sessions(900).await?.is_empty());
-    assert_eq!(events_of(&store, "a").await?.len(), 1);
+    assert_eq!(events_of(&store, "a").await?.len(), 2);
     Ok(())
 }
 

@@ -45,7 +45,6 @@ impl LiveSession {
             let taken = if archiving {
                 let _ = state.finish_turn_state(false, true);
                 state.queue.clear();
-                state.system_queue.clear();
                 state.pending.clear();
                 state.pending_questions.clear();
                 state.in_flight_deferred_answers.clear();
@@ -258,9 +257,10 @@ impl LiveSession {
                     .dispatched()
                     .then(|| state.session.parent_id.clone())
                     .flatten();
+                // 配置同步失败需要先暂停，再与驱动自行退出共用同一轮次计数。
                 let fin = state
-                    .finish_turn_state(false, false)
-                    .map(|finished| (finished, collab_parent));
+                    .finish_with_queue(false, false, Some(mesh_protocol::ErrorCode::AgentExited))
+                    .map(|(finished, _)| (finished, collab_parent));
                 (fin, broadcast_held, None)
             } else if super::is_busy(state.session.status) {
                 let broadcast_held = state.hold_if_nonempty();
@@ -338,11 +338,12 @@ impl LiveSession {
         let _ = self.detach_driver(true).await;
     }
 
-    /// 优雅停机专用：先摘除并有界停止驱动；若停机时仍在跑轮次，落盘 `TurnFinished(interrupted=true)` 与离线 `Idle` 快照，
+    /// 优雅停机专用：先排空驱动已交付的事件，再摘除并有界停止驱动；若停机时仍在跑轮次，落盘 `TurnFinished(interrupted=true)` 与离线 `Idle` 快照，
     /// 避免下次启动误判为异常崩溃；空闲会话停机不再向持久事件流写入冗余的 `driver_online=false` 快照。
     pub(in crate::sessions) async fn graceful_stop_for_shutdown(&self, engine: &Engine) {
+        self.draining.closed().await;
+        let _action = self.action.lock().await;
         let taken = self.inner.lock().await.take_driver();
-        let _ = retire_driver(taken, true).await;
         let finish_state = {
             let mut state = self.inner.lock().await;
             let collab_parent = state
@@ -370,6 +371,8 @@ impl LiveSession {
                 tracing::warn!(session_id = %self.id, "优雅停机收尾运行中回合失败: {err}");
             }
         }
+        drop(_action);
+        let _ = retire_driver(taken, true).await;
     }
 
     /// 立即分离旧驱动并在后台异步终止子进程，返回需广播的离线快照（供事件泵异常中止时无阻塞回收）。

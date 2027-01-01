@@ -1,4 +1,4 @@
-//! 启动恢复事务：复位忙碌会话、补发中断收尾/队列清空/待处理审批提问终态事件，单行损坏不拖垮全局恢复。
+//! 启动恢复事务：复位忙碌会话、补发中断收尾/队列搁置/待处理审批提问终态事件，单行损坏不拖垮全局恢复。
 
 use std::collections::HashSet;
 
@@ -17,7 +17,7 @@ const RECOVERY_WATERMARK_KEY: &str = "recovery_watermark_seq";
 
 /// 从最近到最早分页检查会话的 `queue_updated` 事件，跳过损坏 JSON，
 /// 以最新一条合法记录判断重启前是否残留非空或暂停中的内存队列。
-async fn session_needs_queue_clear(
+async fn session_needs_queue_recovery(
     tx: &mut Transaction<'_, Sqlite>,
     session_id: &str,
 ) -> Result<bool, StoreError> {
@@ -138,18 +138,15 @@ async fn emit_queue_and_pending_cleanup(
     tx: &mut Transaction<'_, Sqlite>,
     session_id: &str,
 ) -> Result<(), StoreError> {
-    if session_needs_queue_clear(tx, session_id).await? {
-        let clear_queue = encode_for_storage(
+    if session_needs_queue_recovery(tx, session_id).await? {
+        let recovered_queue = encode_for_storage(
             &store.pool,
             &store.blob_tracker,
             None,
-            Event::QueueUpdated {
-                queue: Vec::new(),
-                held: false,
-            },
+            super::pending::recover_queue(tx, session_id).await?,
         )
         .await?;
-        insert_prepared_event(&mut **tx, Some(session_id), clear_queue).await?;
+        insert_prepared_event(&mut **tx, Some(session_id), recovered_queue).await?;
     }
     let (approvals, questions) = unresolved_pending_ids(tx, session_id).await?;
     for approval_id in approvals {
@@ -184,7 +181,7 @@ async fn emit_queue_and_pending_cleanup(
 
 impl SqliteStore {
     /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、逐行容错解码 `RETURNING`（单条坏行不拖垮其余健康会话）、
-    /// 落盘中断收尾事件、清空残留队列/待处理审批提问、同步落库 `SessionUpdated(Idle)` 并闭合运行中协作轮次。
+    /// 落盘中断收尾事件、搁置队列并清理待处理审批提问、同步落库 `SessionUpdated(Idle)` 并闭合运行中协作轮次。
     pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
         let mut tx = self
             .pool
@@ -262,27 +259,68 @@ impl SqliteStore {
         let mut ids = Vec::with_capacity(recovered.len());
         let mut handled_set = HashSet::with_capacity(recovered.len());
         for (id, session_opt) in recovered {
-            let finish_event = Event::TurnFinished {
-                turn_id: format!("recovered-{now}"),
-                ok: false,
-                interrupted: true,
-                error: Some(ErrorPayload::new(
-                    ErrorCode::AgentExited,
-                    "Hub 重启，上轮运行已中断",
-                )),
-                duration_ms: 0,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-                suppress_notify: false,
-                git_base_sha: None,
-                git_head_sha: None,
-            };
-            let prepared_finish =
-                encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;
-            let finish_env = insert_prepared_event(&mut *tx, Some(&id), prepared_finish).await?;
+            let tail:Option<String>=sqlx::query_scalar(
+              "SELECT payload_json FROM events WHERE session_id=? AND event_type IN ('turn_started','turn_finished') ORDER BY seq DESC LIMIT 1")
+                .bind(&id).fetch_optional(&mut *tx).await.map_err(query_err)?;
+            if let Some(Event::TurnStarted { turn_id, .. }) =
+                tail.and_then(|s| serde_json::from_str(&s).ok())
+            {
+                let finish_event = Event::TurnFinished {
+                    turn_id,
+                    ok: false,
+                    interrupted: true,
+                    error: Some(ErrorPayload::new(
+                        ErrorCode::AgentExited,
+                        "Hub 重启，上轮运行已中断",
+                    )),
+                    duration_ms: 0,
+                    wait_ms: 0,
+                    model: None,
+                    provider: None,
+                    usage: None,
+                    suppress_notify: false,
+                    git_base_sha: None,
+                    git_head_sha: None,
+                };
+                let prepared_finish =
+                    encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;
+                let finish_env =
+                    insert_prepared_event(&mut *tx, Some(&id), prepared_finish).await?;
 
+                envelopes.push((id.clone(), finish_env));
+            } else {
+                tracing::warn!(session_id=%id,"忙碌会话缺少未结束的轮次，仅复位状态");
+            }
+            // 仍在待发队列中的回答继续占位。其余未确认的投递随原轮中断，增量重连端也要重新开放答题。
+            let released:Vec<String>=sqlx::query_scalar(
+                "SELECT payload_json FROM events WHERE seq IN (
+                   SELECT MAX(seq) FROM events WHERE session_id=?1
+                     AND event_type IN ('answer_pending','question_resolved') AND json_valid(payload_json)
+                   GROUP BY json_extract(payload_json,'$.question_id')
+                 ) AND event_type='answer_pending' AND NOT EXISTS (
+                   SELECT 1 FROM pending_messages p WHERE p.session_id=?1
+                     AND p.question_id=json_extract(events.payload_json,'$.question_id')
+                 )")
+                .bind(&id).fetch_all(&mut *tx).await.map_err(query_err)?;
+            for raw in released {
+                if let Ok(Event::AnswerPending {
+                    question_id,
+                    pending: true,
+                }) = serde_json::from_str(&raw)
+                {
+                    let prepared = encode_for_storage(
+                        &self.pool,
+                        &self.blob_tracker,
+                        None,
+                        Event::AnswerPending {
+                            question_id,
+                            pending: false,
+                        },
+                    )
+                    .await?;
+                    insert_prepared_event(&mut *tx, Some(&id), prepared).await?;
+                }
+            }
             emit_queue_and_pending_cleanup(self, &mut tx, &id).await?;
 
             // 若会话快照解码成功，则以全局作用域落库最新 `Idle` 快照以便增量重连端立刻收敛。
@@ -300,7 +338,7 @@ impl SqliteStore {
             }
 
             handled_set.insert(id.clone());
-            envelopes.push((id.clone(), finish_env));
+
             ids.push(id);
         }
 

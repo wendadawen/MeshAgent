@@ -2,7 +2,7 @@ use super::extra::mock_params;
 use super::*;
 use crate::sessions::SwitchAgentParams;
 
-fn switch(id: &str, provider: ProviderKind) -> SwitchAgentParams {
+pub(super) fn switch(id: &str, provider: ProviderKind) -> SwitchAgentParams {
     SwitchAgentParams {
         session_id: id.to_owned(),
         provider,
@@ -389,7 +389,11 @@ async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary
                     items: vec![QuestionItem {
                         id: "qi".into(),
                         prompt: "请选择迁移方案".into(),
-                        options: Vec::new(),
+                        options: vec![mesh_protocol::QuestionOption {
+                            id: "a".into(),
+                            label: "灰度迁移".into(),
+                            description: None,
+                        }],
                         multi_select: false,
                         required: false,
                         allow_text: true,
@@ -474,6 +478,7 @@ async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary
         .get_session_detail(&s.id, None)
         .await
         .map_err(|e| e.to_string())?;
+    assert!(resolved.events.iter().any(|e|matches!(&e.event,Event::TextDelta{text} if text.contains("请选择迁移方案")&&text.contains("灰度迁移"))));
     assert!(resolved.pending_questions.is_empty());
     assert!(resolved.session.pending_summary.is_none());
 

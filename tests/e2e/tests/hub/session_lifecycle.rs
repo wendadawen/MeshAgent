@@ -100,6 +100,7 @@ async fn verify_queue_interrupt(
         pool,
         hub_id,
         Command::InterruptSession {
+            turn_id: observed_turn(pool, hub_id, session_id).await?,
             session_id: session_id.to_owned(),
         },
     )

@@ -106,14 +106,14 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
         .await?;
     assert!(queued);
     let held_id = held_id.ok_or("缺少排队消息 ID")?;
-    assert!(
-        m.send_system_message(&parent.id, "timer-wake".into())
-            .await?
-    );
+    assert!(matches!(
+        m.send_system_message(&parent.id, "timer-wake".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
 
     m.interrupt_session(&parent.id).await?;
     wait_done(&mut rx, &parent.id, true).await?;
-    // 手动 Stop 后不得立刻自动拉起 system_queue，保持暂停与搁置直至用户显式继续。
+    // 停止后保持搁置，直到用户显式继续。
     assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
     assert!(h.store.is_auto_continue_paused(&parent.id).await?);
     for sid in [&child, &other.id] {
@@ -123,9 +123,11 @@ async fn interrupt_pauses_parent_only_and_user_resume_clears_pause() -> TestResu
         );
     }
 
-    // 用户显式提升排队消息后解除暂停与闸门，先跑用户消息再顺序补跑搁置的 timer-wake。
+    // 用户显式提升排队消息后解除暂停与闸门，后台任务重试时才能继续投递。
     m.promote_queued_message(&parent.id, &held_id).await?;
     wait_done(&mut rx, &parent.id, false).await?;
+    m.send_system_message(&parent.id, "timer-wake".into())
+        .await?;
     wait_ev(&mut rx, &parent.id, |e| {
         matches!(
             e,

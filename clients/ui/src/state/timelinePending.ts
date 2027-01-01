@@ -188,9 +188,13 @@ export function reconcilePending(
       } else if (part.kind === "question") {
         existingQuestions.add(part.id);
         const live = questionById.get(part.id);
-        if (live && part.answer === null && part.awaitingParent !== live.awaiting_parent) {
+        if (
+          live &&
+          part.answer === null &&
+          (part.answerPending || part.awaitingParent !== live.awaiting_parent)
+        ) {
           turnChanged = true;
-          return { ...part, awaitingParent: live.awaiting_parent };
+          return { ...part, answerPending: false, awaitingParent: live.awaiting_parent };
         }
       }
       return part;

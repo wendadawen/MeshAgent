@@ -1,7 +1,7 @@
 //! 跨 Agent 切换与单 Agent 原生线程重置的增量交接摘要：
 //! 依据 `AgentProfile.last_seq` 与 `ContextUpdated { reset: Switch }` 边界，
 //! 仅在新切入或重置后的下一轮提取关键对话与工具结果，以尾部优先、有界 UTF-8 摘要注入驱动输入；
-//! 交接游标仅在 `driver.send_turn()` 投递成功后才落盘推进，防止首轮失败或断流永久丢失上下文。
+//! 交接游标仅在原生投递确认后才落盘推进，防止首轮失败或断流永久丢失上下文。
 
 use mesh_protocol::{Event, EventEnvelope, ProviderKind};
 
@@ -23,7 +23,7 @@ enum HandoffMode {
     SingleAgentReset,
 }
 
-/// 跨 Agent 或重置交接延迟提交句柄：仅在 `driver.send_turn()` 返回 `Ok(())` 后推进 `last_seq`。
+/// 跨 Agent 或重置交接延迟提交句柄：仅在原生投递确认后推进 `last_seq`。
 pub(super) struct HandoffCommit {
     session_id: String,
     provider: ProviderKind,
@@ -98,7 +98,7 @@ pub(super) async fn prepare_cross_agent_handoff(
         let end_seq = before_seq.saturating_sub(1);
         let switches = match engine
             .store
-            .list_session_events_range_by_types_desc(
+            .summary_events_desc(
                 session_id,
                 Some(start_seq),
                 Some(end_seq),
@@ -181,7 +181,7 @@ pub(super) async fn prepare_cross_agent_handoff(
         }
         let page = match engine
             .store
-            .list_session_events_range_by_types_desc(
+            .summary_events_desc(
                 session_id,
                 Some(min_seq),
                 Some(upper_seq),
@@ -234,6 +234,7 @@ pub(super) async fn prepare_cross_agent_handoff(
             _ => break,
         }
     }
+    crate::sessions::continuity::collapse_retries(&mut delta);
     delta.reverse();
     let refs: Vec<&EventEnvelope> = delta.iter().collect();
     let body = render_handoff_delta(&refs);

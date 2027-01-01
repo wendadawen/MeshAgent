@@ -323,7 +323,7 @@ async fn user_message_order_and_claude_cache_ttl_route_by_session_role() -> Test
     assert!(reordered[0].id == other_s.id && reordered[0].pinned_at > reordered[1].pinned_at);
     let before_sys = m.get_session(&main_s.id).await?;
     // 系统定时唤醒不得改变 last_user_message_at 或 pinned_at。
-    let _ = m.send_system_message(&main_s.id, "定时巡检".into()).await?;
+    m.send_system_message(&main_s.id, "定时巡检".into()).await?;
     let after_sys = m.get_session(&main_s.id).await?;
     assert_eq!(
         after_sys.last_user_message_at,

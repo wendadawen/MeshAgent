@@ -15,7 +15,6 @@ use crate::sessions::queue_state::QueueGate;
 use crate::sessions::turn::{TurnSpec, launch_turn};
 use crate::util::now_ms;
 
-const MAX_SYSTEM_QUEUE: usize = 32;
 /// 每个父会话允许累积的“从未完成任何协作轮次”的空置子会话上限，防止无节制空建；历史已完成子会话不计入。
 const MAX_UNSTARTED_CHILDREN: usize = 64;
 
@@ -223,55 +222,31 @@ impl SessionManager {
         Ok(self.engine.enrich(session).await)
     }
 
-    /// 由 Hub 自动向父会话发送系统唤醒消息（忙碌时写入专用系统队列保持 `TurnKind::System`，空闲时立即执行）。
+    /// 唤醒仅在能立即启动时接收，忙时由后台任务保留待投递记录。
     pub async fn send_system_message(
         &self,
         session_id: &str,
         text: String,
-    ) -> Result<bool, SessionError> {
+    ) -> Result<(), SessionError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Ok(false);
+            return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
         let live = self.live_for(session_id).await?;
-        live.touch().await;
         let _action = live.action.lock().await;
-        let busy = {
-            let mut state = live.inner.lock().await;
+        {
+            let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if state.gate == QueueGate::Held {
-                // 搁置态下无论 Idle/Error/Running 都严禁绕过闸门抢跑，避免乱序饿死 system_queue 或击穿用户暂停队列。
+            if is_busy(state.session.status)
+                || state.gate != QueueGate::Open
+                || !state.queue.is_empty()
+            {
                 return Err(SessionError::Busy);
             }
-            if is_busy(state.session.status) {
-                if state.gate == QueueGate::Open
-                    && state.current_turn.as_ref().is_some_and(|t| t.interrupting)
-                {
-                    // 空队列打断收尾窗口都不会在回合结束后自动出队；显式拒收以便投递方保留待送状态并在空闲后重试。
-                    return Err(SessionError::Busy);
-                }
-                if state.system_queue.len() >= MAX_SYSTEM_QUEUE
-                    && let Some(dropped) = state.system_queue.pop_front()
-                {
-                    tracing::warn!(
-                        session_id,
-                        max_len = MAX_SYSTEM_QUEUE,
-                        dropped_chars = dropped.chars().count(),
-                        "系统唤醒队列已达上限，已淘汰最旧一条待处理唤醒"
-                    );
-                }
-                state.system_queue.push_back(trimmed.to_owned());
-                true
-            } else {
-                false
-            }
-        };
-        if busy {
-            return Ok(true);
         }
         launch_turn(&self.engine, &live, TurnSpec::system(trimmed)).await?;
-        Ok(false)
+        Ok(())
     }
 }

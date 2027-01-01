@@ -5,23 +5,22 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, ContextResetKind, DecisionActor, ErrorCode, ErrorPayload, ImageAttachment,
-    TurnKind, TurnUsage,
+    CollabTurn, ContextResetKind, ErrorCode, ErrorPayload, ImageAttachment, TurnKind, TurnUsage,
 };
-use mesh_providers::{DriverSession, ProviderError, TurnInput};
+use mesh_providers::{ProviderError, TurnInput};
 
 use crate::sessions::SessionError;
 use crate::sessions::collab::{CollabDispatch, CollabFinish};
-use crate::sessions::continuity;
 use crate::sessions::engine::Engine;
-use crate::sessions::handoff;
 use crate::sessions::live::{FinishedTurn, LiveSession, provider_err};
 use crate::sessions::telemetry::context_boundary_with_limit;
 
 mod queue;
 mod reserve;
 
-use queue::resolve_deferred_questions;
+mod delivery;
+pub(super) use delivery::confirm_delivery;
+use delivery::deliver;
 pub(super) use queue::{
     DeferredSteer, SteerOutcome, enqueue, enqueue_preserving_gate, enqueue_with_resume,
     launch_promoted_message, settle_after_turn, try_steer,
@@ -31,10 +30,7 @@ use reserve::{ReserveSpec, Reserved, reserve_turn};
 /// 只有入库前失败才允许将消息放回；已提交的启动失败按是否属于驱动不可用决定搁置停步或续跑下一项。
 enum LaunchError {
     BeforeCommit(SessionError),
-    Committed {
-        err: SessionError,
-        driver_unavailable: bool,
-    },
+    Committed(SessionError),
 }
 
 impl From<SessionError> for LaunchError {
@@ -51,15 +47,8 @@ async fn after_launch<T>(
     match result {
         Ok(value) => Ok(value),
         Err(LaunchError::BeforeCommit(err)) => Err(err),
-        Err(LaunchError::Committed {
-            err,
-            driver_unavailable,
-        }) => {
-            if driver_unavailable {
-                if live.inner.lock().await.mcp_dirty {
-                    live.detach_if_idle_locked(engine, None).await;
-                }
-            } else if let Err(next) = settle_after_turn(engine, live).await {
+        Err(LaunchError::Committed(err)) => {
+            if let Err(next) = settle_after_turn(engine, live).await {
                 tracing::warn!("启动失败后续跑队列出错：{next}");
             }
             Err(err)
@@ -69,6 +58,8 @@ async fn after_launch<T>(
 
 /// 启动一轮的参数：回合种类、送交驱动的文本与附件，以及落盘/协作/暂停标记等策略位。
 pub(super) struct TurnSpec {
+    queued_id: Option<String>,
+    pub(super) retry_of: Option<String>,
     kind: TurnKind,
     text: String,
     images: Vec<ImageAttachment>,
@@ -87,6 +78,8 @@ impl TurnSpec {
     fn new(kind: TurnKind, text: &str) -> Self {
         Self {
             kind,
+            retry_of: None,
+            queued_id: None,
             text: text.to_owned(),
             images: Vec::new(),
             collab: None,
@@ -209,6 +202,8 @@ async fn launch(
     mode: LaunchMode,
 ) -> Result<Launched, LaunchError> {
     let TurnSpec {
+        retry_of,
+        queued_id,
         kind,
         text,
         images,
@@ -220,6 +215,22 @@ async fn launch(
         bumped_pinned_at,
     } = spec;
     let cold = mode == LaunchMode::Cold;
+    // Git 仓库先提交用户输入，探测 HEAD 和投递均在回执之后执行。
+    let background = if cold {
+        true
+    } else if collab.is_none() && kind == TurnKind::Chat {
+        let cwd = live.inner.lock().await.session.cwd.clone();
+        match cwd {
+            Some(dir) => tokio::task::spawn_blocking(move || {
+                crate::workspace::git::has_git_marker(std::path::Path::new(&dir))
+            })
+            .await
+            .unwrap_or(false),
+            None => false,
+        }
+    } else {
+        false
+    };
     let user_payload = record_user_message.then(|| (text.as_str(), images.clone()));
     let Reserved {
         driver,
@@ -231,11 +242,14 @@ async fn launch(
         engine,
         live,
         ReserveSpec {
+            retry_of,
+            queued_id,
             kind,
             user_payload,
             collab,
             clear_auto_continue_paused,
             require_driver: !cold,
+            background,
             answering_question_id: answering_question_id.clone(),
             record_user_message_at,
             bumped_pinned_at,
@@ -248,10 +262,14 @@ async fn launch(
         user_msg_seq,
         turn_started_seq,
         answering_question_id,
-        input: TurnInput { text, images },
+        input: TurnInput {
+            delivery_id: None,
+            text,
+            images,
+        },
         collab: saved.clone(),
     };
-    if cold {
+    if background {
         tokio::spawn(complete_cold_turn(
             engine.clone(),
             Arc::clone(live),
@@ -264,101 +282,6 @@ async fn launch(
     Ok(Launched { collab: saved })
 }
 
-/// 送交驱动前为落盘了 `UserMessage` 的轮次补入跨 Agent 交接与断流续接上下文；
-/// 跨 Agent 交接游标仅在 `driver.send_turn()` 返回 `Ok(())` 后推进，避免失败或首轮断流丢失上下文。
-async fn deliver(
-    engine: &Engine,
-    live: &LiveSession,
-    driver: Option<Arc<dyn DriverSession>>,
-    turn: PendingTurn,
-) -> Result<(), ProviderError> {
-    let Some(driver) = driver else {
-        return Err(ProviderError::Process("会话驱动未就绪".into()));
-    };
-    let PendingTurn {
-        kind,
-        user_msg_seq,
-        turn_started_seq,
-        answering_question_id,
-        input,
-        collab,
-        ..
-    } = turn;
-    let raw_text = input.text.clone();
-    let is_collab = collab.is_some();
-    let anchor_seq = user_msg_seq.or(turn_started_seq);
-    let (text, handoff_commit) = match anchor_seq {
-        Some(seq) => {
-            let (session_id, provider, has_native_thread) = {
-                let state = live.inner.lock().await;
-                (
-                    state.session.id.clone(),
-                    state.session.provider,
-                    state.session.external_id.is_some(),
-                )
-            };
-            let disconnected =
-                continuity::recover_disconnected_tail(engine, &session_id, seq).await;
-            let switch_boundary = disconnected.as_ref().and_then(|d| d.switch_boundary);
-            let disconnected_start = disconnected.as_ref().map(|d| d.start_seq);
-            let (handoff_section, commit) = handoff::prepare_cross_agent_handoff(
-                engine,
-                &session_id,
-                provider,
-                seq,
-                has_native_thread,
-                switch_boundary,
-                disconnected_start,
-            )
-            .await;
-            let mut sections = Vec::with_capacity(2);
-            if let Some(section) = handoff_section {
-                sections.push(section);
-            }
-            if let Some(tail) = disconnected {
-                sections.push(tail.section);
-            }
-            let composed = if sections.is_empty() {
-                input.text
-            } else {
-                format!(
-                    "{}\n\n{}\n{}",
-                    sections.join("\n\n"),
-                    continuity::latest_label(kind),
-                    input.text
-                )
-            };
-            (composed, commit)
-        }
-        None => (input.text, None),
-    };
-    driver
-        .send_turn(TurnInput {
-            text,
-            images: input.images,
-        })
-        .await?;
-    if let Some(commit) = handoff_commit {
-        commit.commit(engine).await;
-    }
-    if kind == TurnKind::Chat && !raw_text.trim().is_empty() {
-        let actor = if is_collab {
-            DecisionActor::ParentSession
-        } else {
-            DecisionActor::Human
-        };
-        resolve_deferred_questions(
-            engine,
-            live,
-            &raw_text,
-            actor,
-            answering_question_id.as_deref(),
-        )
-        .await;
-    }
-    Ok(())
-}
-
 /// 冷启动后台流程：预热驱动后在 `action` 锁内投递；期间被打断（轮次已变）则放弃投递。
 fn complete_cold_turn(
     engine: Engine,
@@ -367,23 +290,29 @@ fn complete_cold_turn(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     // 显式装箱切断「启动 → 冷启动 → 收尾续跑 → 启动」的异步类型环，使 `Send` 可判定。
     Box::pin(async move {
-        let ensure_res = live
-            .ensure_driver_for_turn(&engine, Some(&turn.turn_id))
-            .await;
+        let git_base_sha = live.inner.lock().await.session.cwd.clone();
+        let base = async {
+            match git_base_sha {
+                Some(dir) => crate::workspace::git::read_head_sha(std::path::Path::new(&dir)).await,
+                None => None,
+            }
+        };
+        let (git_base_sha, ensure_res) = tokio::join!(
+            base,
+            live.ensure_driver_for_turn(&engine, Some(&turn.turn_id))
+        );
         let _action = live.action.lock().await;
+        if *live.draining.borrow() {
+            return;
+        }
         let driver = {
             let mut state = live.inner.lock().await;
             if state.turn_id() != Some(turn.turn_id.as_str()) {
-                // 冷启动打断时驱动可能尚未完成安装，补收回此后才就绪的过期配置。
-                let dirty = state.mcp_dirty;
-                drop(state);
-                if dirty {
-                    live.detach_if_idle_locked(&engine, None).await;
-                }
                 return;
             }
             if let Some(active) = state.current_turn.as_mut() {
-                active.cold_launching = false;
+                active.initializing = None;
+                active.git_base_sha = git_base_sha;
             }
             state.driver.clone()
         };
@@ -394,22 +323,24 @@ fn complete_cold_turn(
         };
         let result = finish_launch(&engine, &live, collab.as_ref(), outcome, false).await;
         if let Err(err) = after_launch(&engine, &live, result).await {
-            tracing::warn!("冷启动回合投递失败: {err}");
+            tracing::warn!("启动后投递失败：{err}");
         }
     })
 }
-
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(
     engine: &Engine,
     live: &Arc<LiveSession>,
 ) -> Result<(), SessionError> {
     let spec = ReserveSpec {
+        retry_of: None,
+        queued_id: None,
         kind: TurnKind::Compact,
         user_payload: None,
         collab: None,
         clear_auto_continue_paused: false,
         require_driver: true,
+        background: false,
         answering_question_id: None,
         record_user_message_at: false,
         bumped_pinned_at: None,
@@ -446,13 +377,9 @@ async fn finish_launch(
         ProviderError::Unsupported(_) => ErrorCode::Unsupported,
         ProviderError::Unavailable(_) | ProviderError::Process(_) => ErrorCode::ProviderUnavailable,
     };
-    let driver_unavailable = is_driver_unavailable_code(code);
     let error = ErrorPayload::new(code, err.to_string());
     fail_committed_launch(engine, live, collab, error, force_handled).await;
-    Err(LaunchError::Committed {
-        err: provider_err(err),
-        driver_unavailable,
-    })
+    Err(LaunchError::Committed(provider_err(err)))
 }
 
 /// 回合终态参数（`TurnFinished` 事件载荷）。
@@ -488,6 +415,15 @@ pub(super) async fn settle_turn(
     let boundary = finished.emit_compact_boundary.then(|| {
         context_boundary_with_limit(ContextResetKind::Compact, finished.session.context_limit)
     });
+    let boundary = boundary.or_else(|| {
+        finished
+            .released_answer
+            .as_ref()
+            .map(|qid| mesh_protocol::Event::AnswerPending {
+                question_id: qid.clone(),
+                pending: false,
+            })
+    });
     crate::sessions::collab::settle_turn_atomic(engine, live, finished, boundary, outcome, collab)
         .await
 }
@@ -508,22 +444,11 @@ async fn fail_committed_launch(
         } else {
             (None, None)
         };
-        let broadcast_held = driver_unavailable && state.hold_if_nonempty();
-        // 启动失败不应吞掉上一轮遗留的异步提问（`deferred`），收尾后原样恢复并同步刷新待处理摘要。
-        let kept: Vec<_> = state
-            .pending_questions
-            .iter()
-            .filter(|q| q.deferred)
-            .cloned()
-            .collect();
-        let mut finished = state.finish_turn_state(false, false);
-        if let Some(fin) = finished.as_mut()
-            && !kept.is_empty()
-        {
-            state.pending_questions = kept;
-            crate::sessions::pump::sync_pending_summary(&mut state);
-            fin.session.pending_summary = state.session.pending_summary.clone();
-        }
+        let (finished, broadcast_held) =
+            match state.finish_with_queue(false, false, Some(error.code)) {
+                Some((finished, held)) => (Some(finished), held),
+                None => (None, false),
+            };
         (finished, taken, broadcast_held)
     };
     let Some(finished) = finished else {

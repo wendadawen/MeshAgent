@@ -29,13 +29,23 @@ pub enum ProviderError {
 /// 单轮用户输入（正文 + 可选图片附件）。
 #[derive(Debug, Clone, Default)]
 pub struct TurnInput {
+    /// 需要原生投递回执时携带 Hub 轮次，插话使用同步回执。
+    pub delivery_id: Option<String>,
     pub text: String,
     pub images: Vec<ImageAttachment>,
 }
 
 impl TurnInput {
+    pub(crate) fn accepted(&self, events: &mpsc::UnboundedSender<DriverEvent>) {
+        if let Some(turn_id) = &self.delivery_id {
+            let _ = events.send(DriverEvent::InputAccepted {
+                turn_id: turn_id.clone(),
+            });
+        }
+    }
     pub fn text(text: impl Into<String>) -> Self {
         Self {
+            delivery_id: None,
             text: text.into(),
             images: Vec::new(),
         }
@@ -81,6 +91,8 @@ pub struct DriverProcessStatus {
 /// 驱动向会话中心推送的标准化底层事件。
 #[derive(Debug, Clone)]
 pub enum DriverEvent {
+    /// 已取得原生轮号或完成用户帧写入。
+    InputAccepted { turn_id: String },
     /// 底层 CLI 子进程拉起或退出时的存活态变化通知。
     ProcessStateChanged { alive: bool },
     /// 底层 CLI 分配或确认的持久化会话 ID（落盘后供休眠与重启自动续聊）。
@@ -142,7 +154,7 @@ pub enum DriverEvent {
 /// 单个活跃驱动会话的控制句柄。
 #[async_trait]
 pub trait DriverSession: Send + Sync {
-    /// 发送一轮用户输入并开始流式执行。
+    /// 启动发送任务。返回成功只代表占位，实际投递由 InputAccepted 确认。
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError>;
     /// 向当前原生轮次追加输入，不结束该轮。仅 Unsupported 允许回退排队，超时或归属不明禁止重发。
     async fn steer(&self, _input: &TurnInput) -> Result<(), ProviderError> {

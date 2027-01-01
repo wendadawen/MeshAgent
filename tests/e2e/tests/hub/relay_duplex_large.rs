@@ -140,6 +140,7 @@ async fn send_image_turn(
         pool,
         hub_id,
         Command::SendMessage {
+            turn_id: None,
             session_id: session_id.to_owned(),
             text: label.to_owned(),
             images: vec![ImageAttachment {

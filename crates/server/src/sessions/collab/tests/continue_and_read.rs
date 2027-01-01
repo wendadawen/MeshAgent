@@ -303,7 +303,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     wait_turn_finished(&mut rx, &parent_id, None).await?;
 
     // 5. 4 路并发触发：按父串行后仅起 1 轮 System 合并剩余 6 条终态（不含 Running），
-    //    绝不发布 Event::UserMessage，保留主 Agent 实际回复，不进 system_queue。
+    //    绝不发布 Event::UserMessage，保留主 Agent 实际回复。
     let user_msgs_before = count_user_messages(&h.manager, &parent_id).await?;
     let (r1, r2, r3, r4) = tokio::join!(
         h.manager
@@ -380,19 +380,21 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
             .count(),
         1
     );
-    if let Some(live) = h.manager.lives.lock().await.get(&parent_id).cloned() {
-        assert!(live.inner.lock().await.system_queue.is_empty());
-    }
+    assert!(
+        h.manager
+            .get_session_detail(&parent_id, None)
+            .await?
+            .queue
+            .is_empty()
+    );
 
     h.manager
         .send_message(&parent_id, "manual-after-collab", Vec::new(), false)
         .await?;
     wait_turn_finished(&mut rx, &parent_id, None).await?;
-    assert!(
-        !h.manager
-            .send_system_message(&parent_id, "timer-reminder".into())
-            .await?
-    );
+    h.manager
+        .send_system_message(&parent_id, "timer-reminder".into())
+        .await?;
     wait_turn_finished(&mut rx, &parent_id, None).await?;
     let final_user_msgs: Vec<String> = h
         .manager
@@ -427,7 +429,7 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
         8
     );
 
-    // 主会话恢复空闲：4 项 8 轮已全部处理，额外唤醒必须为 0 且不进 system_queue。
+    // 主会话恢复空闲：4 项 8 轮已全部处理，额外唤醒必须为 0 。
     h.manager
         .respond_approval(
             &parent_id,
@@ -445,9 +447,13 @@ async fn all_eight_turns_handled_triggers_zero_wakeup_and_bounds_driver_prompt()
             .is_empty()
     );
     assert_eq!(h.sent.lock().await.len(), sent_before);
-    if let Some(live) = h.manager.lives.lock().await.get(&parent_id).cloned() {
-        assert!(live.inner.lock().await.system_queue.is_empty());
-    }
+    assert!(
+        h.manager
+            .get_session_detail(&parent_id, None)
+            .await?
+            .queue
+            .is_empty()
+    );
 
     // 新到 2 轮未处理终态：撤权期间不唤醒不消费；截断时仅确认可见轮次、零可见轮次绝不空唤醒。
     let (t9, t10) = (Uuid::new_v4(), Uuid::new_v4());

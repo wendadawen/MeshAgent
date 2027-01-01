@@ -88,8 +88,13 @@ impl SessionManager {
             }
             is_busy(state.session.status) && state.driver.is_some()
         };
+        drop(_action);
         if !already_running {
             live.ensure_driver_warm(&self.engine).await?;
+        }
+        let _action = live.action.lock().await;
+        if live.inner.lock().await.session.archived {
+            return Err(SessionError::Archived);
         }
         let driver = live.inner.lock().await.driver.clone();
         let Some(driver) = driver else {

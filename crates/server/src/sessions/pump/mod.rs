@@ -6,7 +6,7 @@ mod lifecycle;
 
 use std::sync::Arc;
 
-use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, SessionStatus};
+use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event};
 use mesh_providers::DriverEvent;
 use tokio::sync::{MutexGuard, mpsc};
 
@@ -27,14 +27,21 @@ use crate::sessions::live::LiveSession;
 use crate::sessions::telemetry::on_context;
 use crate::sessions::turn::settle_after_turn;
 
+type PumpControl = (
+    Option<tokio::sync::oneshot::Sender<()>>,
+    tokio::sync::watch::Receiver<bool>,
+);
+
 /// 持续消费单个活跃驱动会话的事件流，直到驱动关闭。
 pub(in crate::sessions) async fn run_pump(
     mut rx: mpsc::UnboundedReceiver<DriverEvent>,
     engine: Engine,
     live: Arc<LiveSession>,
     generation: u64,
-    mut startup_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    control: Option<PumpControl>,
 ) {
+    let (mut startup_ready, mut drain) =
+        control.unwrap_or_else(|| (None, live.draining.subscribe()));
     let mut batch = DeltaBatch::default();
     loop {
         if rx.is_empty()
@@ -44,6 +51,7 @@ pub(in crate::sessions) async fn run_pump(
         }
         tokio::select! {
             biased;
+            _=async {let _=drain.wait_for(|v|*v).await;}, if !rx.is_closed()=>{rx.close();}
             _ = wait_deadline(batch.deadline) => {
                 if !flush_batch(&engine, &live, &mut batch, generation).await {
                     return;
@@ -99,6 +107,9 @@ pub(in crate::sessions) async fn run_pump(
                 }
             }
         }
+    }
+    if *drain.borrow() {
+        return;
     }
     let _action = live.action.lock().await;
     if let Err(err) = on_driver_closed(&engine, &live, generation).await {
@@ -175,17 +186,7 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
         commit_turn(engine, live, false, false, Some(error), None)
             .await
             .map(|_| ())
-    } else if let Some((mut rev, mut session)) = offline {
-        // 空闲态存在未消化系统唤醒时切为 Error，避免会话永久停留 Idle 且无法被空闲回收。
-        {
-            let mut state = live.inner.lock().await;
-            if !state.system_queue.is_empty() && state.session.status != SessionStatus::Error {
-                state.session.status = SessionStatus::Error;
-                let (next_rev, next_session) = state.snapshot();
-                rev = next_rev;
-                session = next_session;
-            }
-        };
+    } else if let Some((rev, session)) = offline {
         live.persist_snapshot(engine, rev, &session, None).await
     } else {
         return;
@@ -200,7 +201,24 @@ async fn handle_event(
     live: &Arc<LiveSession>,
     event: DriverEvent,
 ) -> Result<(), SessionError> {
+    if matches!(
+        &event,
+        DriverEvent::QuestionRequested { .. }
+            | DriverEvent::ApprovalRequested { .. }
+            | DriverEvent::ToolStarted { .. }
+            | DriverEvent::TurnFinished {
+                ok: true,
+                interrupted: false,
+                ..
+            }
+    ) {
+        crate::sessions::turn::confirm_delivery(engine, live, None).await;
+    }
     match event {
+        DriverEvent::InputAccepted { turn_id } => {
+            crate::sessions::turn::confirm_delivery(engine, live, Some(&turn_id)).await;
+            Ok(())
+        }
         DriverEvent::ProcessStateChanged { alive } => on_process_state(engine, live, alive).await,
         DriverEvent::ExternalId { external_id } => {
             apply_external_id(engine, live, external_id).await

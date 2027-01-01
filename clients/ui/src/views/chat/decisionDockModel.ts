@@ -27,7 +27,9 @@ export const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 function isPendingPart(part: DecisionPart): boolean {
   if (part.cancelled) return false;
-  return part.kind === "approval" ? part.decision === null : part.answer === null;
+  return part.kind === "approval"
+    ? part.decision === null
+    : !part.answerPending && part.answer === null;
 }
 
 let partTokenSeq = 0;

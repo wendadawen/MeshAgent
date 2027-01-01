@@ -363,14 +363,12 @@ async fn queued_reply_resolves_deferred_question_after_launch_next_delivery() ->
             && matches!(e.event, Event::QuestionRequested { .. })
     })
     .await?;
-    let (queued, qid) = m
-        .send_message(&s.id, "queued-answer", Vec::new(), false)
+    m.respond_question(&s.id, "q-def-run", "queued-answer")
         .await?;
-    assert!(queued && qid.is_some());
-    // 排队期间尚未投递：异步提问与 pending_summary 必须原样保留。
     let mid = m.get_session_detail(&s.id, None).await?;
-    assert!(mid.pending_questions.iter().any(|q| q.id == "q-def-run"));
-    assert!(mid.session.pending_summary.is_some());
+    assert_eq!(mid.queue[0].text, "queued-answer");
+    assert!(mid.pending_questions.is_empty());
+    assert!(mid.session.pending_summary.is_none());
     assert!(
         !mid.events
             .iter()

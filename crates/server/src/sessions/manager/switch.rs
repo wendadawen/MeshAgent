@@ -65,10 +65,7 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if is_busy(state.session.status)
-                || !state.queue.is_empty()
-                || !state.system_queue.is_empty()
-            {
+            if is_busy(state.session.status) || !state.queue.is_empty() {
                 return Err(SessionError::Busy);
             }
             state.session.clone()
@@ -252,10 +249,11 @@ impl SessionManager {
         {
             let state = live.inner.lock().await;
             updated.unread = state.session.unread;
+            updated.pinned_at = state.session.pinned_at;
             updated.pending_summary =
                 compute_pending_summary(&state.pending, &state.pending_questions);
         }
-        let (taken_driver, unread_followup) = {
+        let taken_driver = {
             let _publish = self.engine.publish_lock.lock().await;
             let events = self
                 .engine
@@ -276,32 +274,21 @@ impl SessionManager {
                 )
                 .await
                 .map_err(engine::map_store)?;
-            let (driver, followup) = {
+            let driver = {
                 let mut state = live.inner.lock().await;
                 let (driver, _) = state.take_driver();
-                let unread_cleared = updated.unread && !state.session.unread;
                 state.session = updated.clone();
-                if unread_cleared {
-                    state.session.unread = false;
-                    updated.unread = false;
-                }
                 *gate = state.advance_rev();
-                let followup = unread_cleared.then(|| state.snapshot());
-                (driver, followup)
+                driver
             };
             for envelope in events {
                 let _ = self.engine.events.send(envelope);
             }
-            (driver, followup)
+            driver
         };
         drop(gate);
         if let Some(driver) = taken_driver {
             spawn_stop_driver(driver);
-        }
-        if let Some((rev, snap)) = unread_followup
-            && let Err(err) = live.persist_snapshot(&self.engine, rev, &snap, None).await
-        {
-            tracing::warn!(session_id = %snap.id, "同步切换期间已读状态失败: {err}");
         }
         Ok(updated)
     }
@@ -430,7 +417,7 @@ impl SessionManager {
                         let next_label = state
                             .current_turn
                             .as_ref()
-                            .is_some_and(|turn| turn.cold_launching)
+                            .is_some_and(|turn| turn.initializing.is_some())
                             .then(|| engine::format_model_label(&state.session));
                         if let Some(turn) = state.current_turn.as_mut() {
                             if let Some(label) = next_label {

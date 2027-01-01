@@ -310,6 +310,7 @@ fn v50_367_369_image_limit_and_non_colliding_tool_ids() {
         });
     }
     let input = build_turn_input(&TurnInput {
+        delivery_id: None,
         text: "hi".into(),
         images,
     });

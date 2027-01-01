@@ -288,6 +288,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       expect(invokeSpy).toHaveBeenCalledWith(MOCK_HUB_ID, {
         type: "interrupt_session",
         session_id: "a-run",
+        turn_id: "t-a-run",
       }),
     );
     expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "interrupt_session_all")).toBe(

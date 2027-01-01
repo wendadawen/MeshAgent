@@ -67,6 +67,7 @@ const SETTLED_TIMELINE_EVENTS: ReadonlySet<EventEnvelope["event"]["type"]> = new
   "turn_finished",
   "agent_switched",
   "approval_resolved",
+  "answer_pending",
   "question_resolved",
 ]);
 
@@ -314,6 +315,8 @@ function isValidOrphanDecision(v: unknown): boolean {
       return (
         isStr(v.answer) && isStr(v.by) && DECISION_ACTORS.has(v.by) && isFiniteNum(v.resolvedAt)
       );
+    case "delivery":
+      return isBool(v.pending);
     case "escalated":
       return true;
     default:

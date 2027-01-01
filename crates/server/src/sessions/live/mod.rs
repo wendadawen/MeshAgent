@@ -24,6 +24,7 @@ pub(in crate::sessions) use persist::{
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
 pub(in crate::sessions) struct FinishedTurn {
+    pub released_answer: Option<String>,
     pub session: Session,
     pub turn_id: String,
     pub model_label: String,
@@ -51,6 +52,7 @@ pub(in crate::sessions) struct LiveSession {
     pub action: Mutex<()>,
     /// 串行化底层 CLI 驱动拉起与预热，不占 `action` 锁，确保冷启动期间打断与排队立即响应。
     pub driver_init: Mutex<()>,
+    pub draining: tokio::sync::watch::Sender<bool>,
 }
 
 pub(in crate::sessions) struct LiveState {
@@ -58,8 +60,6 @@ pub(in crate::sessions) struct LiveState {
     session_rev: u64,
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
-    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，并与用户队列共用暂停闸门。
-    pub system_queue: VecDeque<String>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     /// 当前回合的全部运行期状态；结束或回滚时整体 `take()` / 置空，不会残留零散字段。
@@ -115,7 +115,9 @@ impl LiveState {
     }
 
     pub(in crate::sessions) fn cold_launching(&self) -> bool {
-        self.current_turn.as_ref().is_some_and(|t| t.cold_launching)
+        self.current_turn
+            .as_ref()
+            .is_some_and(|t| t.initializing.is_some())
     }
 
     pub(in crate::sessions) fn interrupting(&self) -> bool {
@@ -147,6 +149,35 @@ impl LiveState {
         }
     }
 
+    /// 只在取走当前轮次时决定续跑，终态后再收到 EOF 不重复计数。
+    pub(in crate::sessions) fn finish_with_queue(
+        &mut self,
+        ok: bool,
+        interrupted: bool,
+        code: Option<mesh_protocol::ErrorCode>,
+    ) -> Option<(FinishedTurn, bool)> {
+        use mesh_protocol::ErrorCode;
+        let turn = self.current_turn.as_ref()?;
+        let hold = if interrupted {
+            self.gate == QueueGate::Open && !turn.queue_resumed_during_interrupt
+        } else if ok {
+            false
+        } else {
+            let stopping = turn.interrupting && self.gate != QueueGate::Promoting;
+            match code {
+                Some(ErrorCode::AgentExited | ErrorCode::TurnFailed) => {
+                    self.consecutive_agent_exits = self.consecutive_agent_exits.saturating_add(1);
+                    stopping || self.consecutive_agent_exits >= 2
+                }
+                Some(ErrorCode::InvalidInput | ErrorCode::Unsupported) => stopping,
+                _ => true,
+            }
+        };
+        let changed = hold && self.hold_if_nonempty();
+        self.finish_turn_state(ok, interrupted)
+            .map(|turn| (turn, changed))
+    }
+
     /// 统一收尾本轮状态：整体取走 `current_turn`，清空审批/提问并切换会话状态。
     pub(in crate::sessions) fn finish_turn_state(
         &mut self,
@@ -155,7 +186,10 @@ impl LiveState {
     ) -> Option<FinishedTurn> {
         let turn = self.current_turn.take()?;
         let done = ok && !interrupted;
-        self.clear_deferred_answer_owner(&turn.id);
+        let released_answer = self
+            .clear_deferred_answer_owner(&turn.id)
+            .then_some(turn.answering_question_id.clone())
+            .flatten();
         self.pending.clear();
         if done {
             self.consecutive_agent_exits = 0;
@@ -198,6 +232,7 @@ impl LiveState {
         self.mark_active(now);
         let (rev, session) = self.snapshot();
         Some(FinishedTurn {
+            released_answer,
             session,
             turn_id,
             model_label,
@@ -217,7 +252,7 @@ impl LiveState {
         self.current_turn = Some(turn);
     }
 
-    /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/阻塞提问、无活跃排队或系统队列）。
+    /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/阻塞提问、无活跃排队）。
     pub(in crate::sessions) fn can_detach_driver(&self) -> bool {
         !is_busy(self.session.status)
             && self.current_turn.is_none()
@@ -232,7 +267,6 @@ impl LiveState {
             && !is_busy(self.session.status)
             && self.current_turn.is_none()
             && self.queue.is_empty()
-            && self.system_queue.is_empty()
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
             && self.in_flight_deferred_answers.is_empty()
@@ -303,7 +337,6 @@ impl LiveSession {
                 session_rev: 0,
                 driver: None,
                 queue: VecDeque::new(),
-                system_queue: VecDeque::new(),
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 current_turn: None,
@@ -321,6 +354,7 @@ impl LiveSession {
             persist_gate: Mutex::new(0),
             action: Mutex::new(()),
             driver_init: Mutex::new(()),
+            draining: tokio::sync::watch::Sender::new(false),
         }
     }
 

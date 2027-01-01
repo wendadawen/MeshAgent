@@ -339,8 +339,16 @@ export function applyDecision(entries: Entry[], key: string, value: OrphanDecisi
       let updated: Part | null = null;
       if (part.kind === "approval" && value.kind === "approval")
         updated = { ...part, ...value, cancelled: false };
+      else if (part.kind === "question" && value.kind === "delivery" && part.answer === null)
+        updated = { ...part, answerPending: value.pending };
       else if (part.kind === "question" && value.kind === "question")
-        updated = { ...part, ...value, awaitingParent: false, cancelled: false };
+        updated = {
+          ...part,
+          ...value,
+          answerPending: false,
+          awaitingParent: false,
+          cancelled: false,
+        };
       else if (part.kind === "question" && value.kind === "escalated")
         updated = { ...part, awaitingParent: false };
       if (!updated) continue;

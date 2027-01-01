@@ -20,7 +20,7 @@ use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::{
     check_agy_deferred_images, check_message_text_bytes, check_queue_enqueue_budget,
-    queue_snapshot, validate_base64_non_empty,
+    validate_base64_non_empty,
 };
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
@@ -39,15 +39,13 @@ const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
 const HISTORY_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// 单条消息最多允许携带的图片附件数。
 const MAX_IMAGES_PER_MESSAGE: usize = 16;
-/// 单张图片 Base64 最大字节数（16 MiB）。
-const MAX_SINGLE_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
-/// 单条消息所有图片 Base64 总字节上限（24 MiB，对齐出站 `FRAME_BUDGET = 32 MiB - 64 KiB`）。
-const MAX_TOTAL_IMAGES_BASE64_BYTES: usize = 24 * 1024 * 1024;
-/// 内部外置附件引用前缀，严禁客户端伪造传入。
-const FORGED_BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
+/// 图片总量为传输帧中的文本转义和其他字段留出余量。
+pub(crate) const MAX_MESSAGE_IMAGES_BASE64_BYTES: usize = 16 * 1024 * 1024;
 
 /// 校验并规整用户提交的图片附件列表，封堵空图绕过、伪造内部引用、非法 MIME、折行 Base64 与文件名穿越。
-fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, SessionError> {
+pub(crate) fn validate_message_images(
+    images: &mut [ImageAttachment],
+) -> Result<usize, SessionError> {
     if images.len() > MAX_IMAGES_PER_MESSAGE {
         return Err(SessionError::InvalidInput(format!(
             "单条消息最多支持 {MAX_IMAGES_PER_MESSAGE} 张图片"
@@ -56,63 +54,43 @@ fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, Sess
     let mut total_bytes = 0usize;
     for img in images {
         let name = img.name.trim();
-        if name.chars().count() > 255
+        if img.name.len() > 255 * 4 + 64
+            || name.chars().count() > 255
+            || name.contains("..")
             || name == "."
-            || name == ".."
             || name.contains('/')
             || name.contains('\\')
-            || name
+            || img
+                .name
                 .chars()
                 .any(crate::sessions::records::is_unsafe_display_char)
         {
             return Err(SessionError::InvalidInput("图片文件名无效".into()));
         }
         let mime = img.mime_type.trim().to_ascii_lowercase();
-        if mime.is_empty()
-            || mime.len() > 128
+        if img.mime_type.len() > 64
             || mime.chars().any(char::is_control)
             || !matches!(
                 mime.as_str(),
-                "image/png"
-                    | "image/jpeg"
-                    | "image/jpg"
-                    | "image/webp"
-                    | "image/gif"
-                    | "image/bmp"
-                    | "image/tiff"
-                    | "image/heic"
-                    | "image/heif"
-                    | "image/avif"
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
             )
         {
             return Err(SessionError::InvalidInput("不支持的图片 MIME 类型".into()));
         }
-        if img
-            .data_base64
-            .trim_start()
-            .starts_with(FORGED_BLOB_REF_PREFIX)
-        {
-            return Err(SessionError::InvalidInput(
-                "图片数据包含非法内部引用前缀".into(),
-            ));
+        img.name = name.to_owned();
+        if img.data_base64.len() > MAX_MESSAGE_IMAGES_BASE64_BYTES + 64 {
+            return Err(SessionError::InvalidInput("图片大小超出上限".into()));
         }
-        if img.data_base64.is_empty() {
-            return Err(SessionError::InvalidInput("图片数据不能为空".into()));
-        }
-        if img.data_base64.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(SessionError::InvalidInput(
-                "图片 Base64 数据不能包含空白或换行".into(),
-            ));
-        }
-        if img.data_base64.len() > MAX_SINGLE_IMAGE_BASE64_BYTES {
-            return Err(SessionError::InvalidInput("单张图片大小超出上限".into()));
-        }
-        validate_base64_non_empty(&img.data_base64)?;
-        total_bytes = total_bytes.saturating_add(img.data_base64.len());
-        if total_bytes > MAX_TOTAL_IMAGES_BASE64_BYTES {
+        let data = img.data_base64.trim();
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_MESSAGE_IMAGES_BASE64_BYTES {
             return Err(SessionError::InvalidInput(
                 "消息图片总大小超出传输上限".into(),
             ));
+        }
+        validate_base64_non_empty(data)?;
+        if data.len() != img.data_base64.len() {
+            img.data_base64 = data.to_owned();
         }
         img.mime_type = mime;
     }
@@ -284,6 +262,7 @@ impl SessionManager {
         if !snapshot.is_empty() {
             let mut tasks = tokio::task::JoinSet::new();
             for live in snapshot {
+                live.draining.send_replace(true);
                 let engine = self.engine.clone();
                 tasks.spawn(async move {
                     live.graceful_stop_for_shutdown(&engine).await;
@@ -346,6 +325,24 @@ impl SessionManager {
             .list_sessions(include_archived, query)
             .await
             .map_err(engine::map_store)?;
+        let mut pending = HashMap::new();
+        for q in self
+            .engine
+            .store
+            .deferred_questions(None, false)
+            .await
+            .map_err(engine::map_store)?
+        {
+            if !q.awaiting_parent {
+                pending.entry(q.session_id.clone()).or_insert(q);
+            }
+        }
+        for session in &mut sessions {
+            if let Some(q) = pending.get(&session.id) {
+                session.pending_summary =
+                    crate::sessions::pump::compute_pending_summary(&[], std::slice::from_ref(q));
+            }
+        }
         self.overlay_live_sessions(&mut sessions).await;
         self.engine.enrich_sessions(&mut sessions).await;
         Ok(sessions)
@@ -391,23 +388,12 @@ impl SessionManager {
                 );
             }
         }
-        match self.engine.store.list_sessions(false, None).await {
-            Ok(sessions) => {
-                for session in sessions {
-                    if session.archived || seen_ids.contains(&session.id) {
-                        continue;
-                    }
-                    let deferred = crate::sessions::records::load_pending_deferred_questions(
-                        &self.engine,
-                        &session.id,
-                    )
-                    .await;
-                    questions.extend(deferred.into_iter().filter(|q| !q.awaiting_parent));
-                }
-            }
-            Err(err) => {
-                tracing::warn!("list_pending 扫描未加载会话异步提问失败: {err}");
-            }
+        match self.engine.store.deferred_questions(None, false).await {
+            Ok(cold) => questions.extend(
+                cold.into_iter()
+                    .filter(|q| !seen_ids.contains(&q.session_id) && !q.awaiting_parent),
+            ),
+            Err(err) => tracing::warn!("加载未驻留会话待答问题失败：{err}"),
         }
         (approvals, questions, active_turns)
     }
@@ -418,36 +404,23 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionDetail, SessionError> {
         crate::sessions::records::validate_session_id(session_id)?;
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let (mut session, queue, queue_held, pending, pending_questions, is_cold) =
-            if let Some(live) = live {
-                let state = live.inner.lock().await;
-                (
-                    state.session.clone(),
-                    queue_snapshot(&state.queue),
-                    state.is_queue_held(),
-                    state.pending.clone(),
-                    state.pending_questions.clone(),
-                    false,
-                )
-            } else {
-                let session = self.stored_session(session_id).await?;
-                let deferred = if session.archived {
-                    Vec::new()
-                } else {
-                    crate::sessions::records::load_pending_deferred_questions(
-                        &self.engine,
-                        &session.id,
-                    )
-                    .await
-                };
-                (session, Vec::new(), false, Vec::new(), deferred, true)
-            };
-        if is_cold && !pending_questions.is_empty() && session.pending_summary.is_none() {
-            session.pending_summary =
-                crate::sessions::pump::compute_pending_summary(&pending, &pending_questions);
-        }
-        let (raw, has_more, stats) = self.history_page(&session.id, None, limit).await?;
+        let live = self.live_for(session_id).await?;
+        let (raw, has_more, stats) = self.history_page(session_id, None, limit).await?;
+        let tail = stats.as_ref().map_or(0, |stats| stats.as_of_seq);
+        let (queue, queue_held) = self.queue_at(session_id, &raw, tail).await?;
+        let (session, pending, pending_questions) = {
+            let state = live.inner.lock().await;
+            (
+                state.session.clone(),
+                state.pending.clone(),
+                state
+                    .pending_questions
+                    .iter()
+                    .filter(|q| !state.in_flight_deferred_answers.contains_key(&q.id))
+                    .cloned()
+                    .collect(),
+            )
+        };
         let session = self.engine.enrich(session).await;
         Ok(SessionDetail {
             session,
@@ -465,15 +438,32 @@ impl SessionManager {
         &self,
         session_id: &str,
         text: &str,
-        mut images: Vec<ImageAttachment>,
+        images: Vec<ImageAttachment>,
         steer: bool,
     ) -> Result<(bool, Option<String>), SessionError> {
+        let target = if steer {
+            self.observed_turn(session_id).await?
+        } else {
+            None
+        };
+        self.send_observed(session_id, text, images, steer, target.as_deref())
+            .await
+    }
+
+    pub(crate) async fn send_observed(
+        &self,
+        session_id: &str,
+        text: &str,
+        mut images: Vec<ImageAttachment>,
+        steer: bool,
+        expected: Option<&str>,
+    ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
+        check_message_text_bytes(text)?;
         let text = text.trim();
         if text.is_empty() && images.is_empty() {
             return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
-        check_message_text_bytes(text)?;
         let images_bytes = validate_message_images(&mut images)?;
         let images_count = images.len();
         let live = self.live_for(session_id).await?;
@@ -486,6 +476,14 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
+            if steer && (expected.is_none() || expected != state.turn_id()) {
+                return Err(SessionError::InvalidInput(
+                    "当前轮次已结束，插话未发送".into(),
+                ));
+            }
+            if !steer && expected.is_some() && is_busy(state.session.status) {
+                return Err(SessionError::Busy);
+            }
             check_agy_deferred_images(&state, &images)?;
             let busy = is_busy(state.session.status);
             if busy {
@@ -496,6 +494,11 @@ impl SessionManager {
                 state.session.parent_id.is_none(),
                 state.session.pinned_at,
             )
+        };
+        let _pin_guard = if current_pinned_at.is_some() {
+            Some(self.reorder_pin_lock.lock().await)
+        } else {
+            None
         };
         let send_now = now_ms();
         let bumped_pinned_at = if is_top_level {
@@ -514,7 +517,7 @@ impl SessionManager {
                     &live,
                     text,
                     &images,
-                    crate::sessions::turn::DeferredSteer::AllUnowned,
+                    crate::sessions::turn::DeferredSteer::Ignore,
                 )
                 .await?
                 {
@@ -536,8 +539,22 @@ impl SessionManager {
                 .await;
             (queue_id.is_some(), queue_id)
         } else {
-            let spec =
+            let mut spec =
                 TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bumped_pinned_at);
+            if let Some(id) = expected {
+                self.validate_retry(session_id, id).await?;
+                spec.retry_of = Some(id.to_owned());
+            }
+            // 空闲会话仅有一道待答题时，允许直接输入回复，目标在接收时冻结。
+            if !text.is_empty() && !text.starts_with('/') {
+                let state = live.inner.lock().await;
+                let mut targets = state.pending_questions.iter().filter(|q| {
+                    q.deferred && !state.in_flight_deferred_answers.contains_key(&q.id)
+                });
+                if let (Some(q), None) = (targets.next(), targets.next()) {
+                    spec = spec.with_answering_question(&q.id);
+                }
+            }
             launch_turn(&self.engine, &live, spec).await?;
             (false, None)
         };

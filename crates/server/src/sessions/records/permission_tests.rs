@@ -198,6 +198,7 @@ async fn downgrade_failure_detaches_driver_and_settles_active_collab_turn() -> T
         assert!(st.driver.is_none());
         assert!(st.current_turn.is_none());
         assert_eq!(st.session.status, SessionStatus::Error);
+        assert_eq!(st.consecutive_agent_exits, 1);
     }
     let turn = hub
         .store

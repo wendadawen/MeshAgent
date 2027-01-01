@@ -13,6 +13,8 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 2048;
 
 /// 摘要渲染所需的正文与工具事件白名单（在 SQLite 层跳过 `thinking_delta`/`session_updated` 等高频非正文事件）。
 pub(super) const SUMMARY_EVENT_TYPES: &[&str] = &[
+    "turn_finished",
+    "turn_retried",
     "user_message",
     "user_steered",
     "turn_started",
@@ -24,6 +26,7 @@ pub(super) const SUMMARY_EVENT_TYPES: &[&str] = &[
 
 /// 断流续聊扫描事件白名单：正文与工具事件加上边界事件。
 const RECOVERY_EVENT_TYPES: &[&str] = &[
+    "turn_retried",
     "user_message",
     "user_steered",
     "turn_started",
@@ -260,10 +263,9 @@ pub(super) fn render_event_summary<'a>(
         *chars = 0;
     };
 
-    let mut current_turn = None;
     for env in events {
         match &env.event {
-            Event::TurnStarted { turn_id, .. } => {
+            Event::TurnStarted { .. } => {
                 flush_reply(
                     &mut blocks,
                     &mut flushed_replies,
@@ -271,7 +273,6 @@ pub(super) fn render_event_summary<'a>(
                     &mut reply_chars,
                 );
                 flushed_replies.clear();
-                current_turn = Some(turn_id);
             }
             Event::TextDelta { text } => {
                 reply_chars = reply_chars.saturating_add(text.chars().count());
@@ -312,11 +313,9 @@ pub(super) fn render_event_summary<'a>(
                     &mut reply,
                     &mut reply_chars,
                 );
-                // 仅同一轮的插话可跨越，缺少轮首时保留此前的答复。
-                if !matches!(&env.event, Event::UserSteered{turn_id,..} if Some(turn_id)==current_turn)
-                {
+                // 插话保留原文，同轮草稿仍可撤销。
+                if matches!(env.event, Event::UserMessage { .. }) {
                     flushed_replies.clear();
-                    current_turn = None;
                 }
                 let stripped = strip_continuity_preamble(text.as_str());
                 let raw_shown = if opts.trim_user_text {
@@ -409,6 +408,29 @@ pub(super) fn render_event_summary<'a>(
     join_tail_bounded(blocks, opts.max_bytes)
 }
 
+/// 倒序略过被明确重试的旧输入，保留模型输出、工具记录和独立发送的同文请求。
+pub(super) fn collapse_retries(events: &mut Vec<EventEnvelope>) -> bool {
+    let mut omitted = false;
+    let mut retried = std::collections::HashSet::new();
+    let mut omit = false;
+    events.retain(|env| match &env.event {
+        Event::TurnRetried { turn_id } => {
+            retried.insert(turn_id.clone());
+            false
+        }
+        Event::TurnFinished { turn_id, .. } => {
+            omit = retried.contains(turn_id);
+            true
+        }
+        Event::UserMessage { .. } => {
+            omitted |= omit;
+            !std::mem::take(&mut omit)
+        }
+        _ => true,
+    });
+    omitted
+}
+
 fn is_disconnect_error(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -422,17 +444,9 @@ fn is_disconnect_turn_finish(event: &Event) -> bool {
     match event {
         Event::TurnFinished {
             ok: false,
-            interrupted: false,
             error: Some(err),
             ..
         } => is_disconnect_error(err.code),
-        Event::TurnFinished {
-            turn_id,
-            ok: false,
-            interrupted: true,
-            error: Some(err),
-            ..
-        } => turn_id.starts_with("recovered-") && is_disconnect_error(err.code),
         _ => false,
     }
 }
@@ -446,9 +460,24 @@ pub(super) async fn recover_disconnected_tail(
     if before_seq <= 1 {
         return None;
     }
+    let last = engine
+        .store
+        .summary_events_desc(
+            session_id,
+            None,
+            Some(before_seq - 1),
+            &["turn_finished", "agent_switched"],
+            1,
+        )
+        .await
+        .ok()?
+        .pop()?;
+    if !is_disconnect_turn_finish(&last.event) {
+        return None;
+    }
     let mut events = match engine
         .store
-        .list_session_events_range_by_types_desc(
+        .summary_events_desc(
             session_id,
             None,
             Some(before_seq - 1),
@@ -466,6 +495,7 @@ pub(super) async fn recover_disconnected_tail(
     if events.is_empty() {
         return None;
     }
+    let retried = collapse_retries(&mut events);
     events.reverse();
 
     let boundary = events.iter().rposition(|env| match &env.event {
@@ -488,12 +518,13 @@ pub(super) async fn recover_disconnected_tail(
         return None;
     }
 
-    let mut has_user_request = match boundary {
-        Some(idx) => &events[idx + 1..],
-        None => &events[..],
-    }
-    .iter()
-    .any(|env| matches!(env.event, Event::UserMessage { .. }));
+    let mut has_user_request = retried
+        || match boundary {
+            Some(idx) => &events[idx + 1..],
+            None => &events[..],
+        }
+        .iter()
+        .any(|env| matches!(env.event, Event::UserMessage { .. }));
 
     // 长断流回合超过 256 事件窗口时，向上回查最近 1 条边界/用户消息补回轮首 UserMessage。
     if boundary.is_none()
@@ -503,7 +534,7 @@ pub(super) async fn recover_disconnected_tail(
     {
         match engine
             .store
-            .list_session_events_range_by_types_desc(
+            .summary_events_desc(
                 session_id,
                 None,
                 Some(first_seq - 1),

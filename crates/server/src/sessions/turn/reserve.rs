@@ -20,6 +20,8 @@ use crate::util::now_ms;
 
 /// 占位并落盘一轮的参数（尚未向驱动投递）。
 pub(super) struct ReserveSpec<'a> {
+    pub(super) queued_id: Option<String>,
+    pub(super) retry_of: Option<String>,
     pub(super) kind: TurnKind,
     /// 需落盘为 `UserMessage` 的文本与附件；`None` 表示不展示用户消息。
     pub(super) user_payload: Option<(&'a str, Vec<ImageAttachment>)>,
@@ -27,6 +29,7 @@ pub(super) struct ReserveSpec<'a> {
     pub(super) clear_auto_continue_paused: bool,
     /// 冷启动异步预热路径不要求驱动已就绪。
     pub(super) require_driver: bool,
+    pub(super) background: bool,
     /// 本轮为回答某条指定 `deferred` 异步提问而启动（提交时绑定 `turn_id` 防重复提交）。
     pub(super) answering_question_id: Option<String>,
     /// 是否由用户主动发送消息触发（推进 `last_user_message_at` 并按需上浮已置顶会话）。
@@ -49,16 +52,19 @@ pub(super) async fn reserve_turn(
     spec: ReserveSpec<'_>,
 ) -> Result<Reserved, LaunchError> {
     let ReserveSpec {
+        retry_of,
+        queued_id,
         kind,
         user_payload,
         collab,
         clear_auto_continue_paused,
         require_driver,
+        background,
         answering_question_id,
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
-    let git_base_sha = if kind == TurnKind::Compact {
+    let git_base_sha = if background || kind == TurnKind::Compact {
         None
     } else {
         let cwd = live.inner.lock().await.session.cwd.clone();
@@ -112,15 +118,18 @@ pub(super) async fn reserve_turn(
             kind,
             &state.session,
             collab.is_some(),
-            !require_driver,
+            background,
         );
         active_turn.git_base_sha = git_base_sha;
         active_turn.answering_question_id = answering_question_id.clone();
         let open_gate = kind == TurnKind::Chat && collab.is_none();
         let cleared_queue_held =
             open_gate && state.gate == QueueGate::Held && !state.queue.is_empty();
-        let queue_after_open =
-            cleared_queue_held.then(|| crate::sessions::queue_state::queue_snapshot(&state.queue));
+        let queue_after_open = (cleared_queue_held || queued_id.is_some()).then(|| {
+            let mut queue = crate::sessions::queue_state::queue_snapshot(&state.queue);
+            queue.retain(|msg| Some(&msg.id) != queued_id.as_ref());
+            queue
+        });
         let updated_at = now_ms().max(state.session.updated_at);
         let mut session = state.session.clone();
         if let Some(title) = &auto_title {
@@ -128,6 +137,15 @@ pub(super) async fn reserve_turn(
         }
         if has_stale_driver {
             session.process_alive = false;
+        }
+        if let Some(qid) = &answering_question_id {
+            let mut occupied = state.in_flight_deferred_answers.clone();
+            occupied.insert(qid.clone(), turn_id.clone());
+            session.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                &state.pending,
+                &state.pending_questions,
+                &occupied,
+            );
         }
         session.status = SessionStatus::Running;
         session.unread = false;
@@ -159,8 +177,19 @@ pub(super) async fn reserve_turn(
     events.push(Event::SessionUpdated {
         session: Box::new(enriched),
     });
+    if let Some(qid) = &answering_question_id
+        && queued_id.is_none()
+    {
+        events.push(Event::AnswerPending {
+            question_id: qid.clone(),
+            pending: true,
+        });
+    }
     if let Some(queue) = queue_after_open {
         events.push(Event::QueueUpdated { queue, held: false });
+    }
+    if let Some(turn_id) = retry_of {
+        events.push(Event::TurnRetried { turn_id });
     }
     if let Some((text, images)) = user_payload {
         events.push(Event::UserMessage {
@@ -199,6 +228,9 @@ pub(super) async fn reserve_turn(
                 state.session.title = title;
             }
             state.current_turn = Some(active_turn);
+            if let Some(id) = queued_id {
+                state.queue.retain(|m| m.id != id);
+            }
             if let Some(qid) = answering_question_id {
                 state
                     .in_flight_deferred_answers
@@ -207,6 +239,7 @@ pub(super) async fn reserve_turn(
             if open_gate {
                 state.gate = QueueGate::Open;
             }
+            state.session.pending_summary = session.pending_summary.clone();
             state.session.status = SessionStatus::Running;
             state.session.unread = false;
             state.session.updated_at = updated_at;
@@ -275,10 +308,7 @@ pub(super) async fn reserve_turn(
                 drop(guard);
                 let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
                 fail_committed_launch(engine, live, None, error, true).await;
-                return Err(LaunchError::Committed {
-                    err,
-                    driver_unavailable: false,
-                });
+                return Err(LaunchError::Committed(err));
             }
         }
     };

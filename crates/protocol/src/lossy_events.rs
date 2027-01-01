@@ -33,6 +33,8 @@ const KNOWN_EVENT_TYPES: &[&str] = &[
     "approval_requested",
     "approval_resolved",
     "question_requested",
+    "answer_pending",
+    "turn_retried",
     "question_resolved",
     "request_escalated",
     "agent_switched",
@@ -115,6 +117,11 @@ fast_body!(ApprovalRequestedBody {
 fast_body!(QuestionRequestedBody {
     request: QuestionRequest
 });
+fast_body!(AnswerPendingBody {
+    question_id: String,
+    pending: bool
+});
+fast_body!(TurnRetriedBody { turn_id: String });
 fast_body!(RequestEscalatedBody { request_id: String });
 fast_body!(EmptyBody {});
 fast_body!(UserSteeredBody {
@@ -134,6 +141,8 @@ enum FastEventKind {
     ToolFinished,
     ApprovalRequested,
     QuestionRequested,
+    AnswerPending,
+    TurnRetried,
     RequestEscalated,
     BgTasksChanged,
     UserSteered,
@@ -195,6 +204,19 @@ impl FastEventKind {
                 let body = QuestionRequestedBody::deserialize(de)?;
                 Ok(Event::QuestionRequested {
                     request: body.request,
+                })
+            }
+            Self::AnswerPending => {
+                let body = AnswerPendingBody::deserialize(de)?;
+                Ok(Event::AnswerPending {
+                    question_id: body.question_id,
+                    pending: body.pending,
+                })
+            }
+            Self::TurnRetried => {
+                let body = TurnRetriedBody::deserialize(de)?;
+                Ok(Event::TurnRetried {
+                    turn_id: body.turn_id,
                 })
             }
             Self::RequestEscalated => {
@@ -284,6 +306,8 @@ impl<'de> DeserializeSeed<'de> for FirstTypeValSeed {
                     "tool_finished" => FirstTypeVal::Fast(FastEventKind::ToolFinished),
                     "approval_requested" => FirstTypeVal::Fast(FastEventKind::ApprovalRequested),
                     "question_requested" => FirstTypeVal::Fast(FastEventKind::QuestionRequested),
+                    "answer_pending" => FirstTypeVal::Fast(FastEventKind::AnswerPending),
+                    "turn_retried" => FirstTypeVal::Fast(FastEventKind::TurnRetried),
                     "request_escalated" => FirstTypeVal::Fast(FastEventKind::RequestEscalated),
                     "bg_tasks_changed" => FirstTypeVal::Fast(FastEventKind::BgTasksChanged),
                     "user_steered" => FirstTypeVal::Fast(FastEventKind::UserSteered),

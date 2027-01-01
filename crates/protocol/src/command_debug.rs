@@ -125,6 +125,7 @@ impl fmt::Debug for Command {
                 text,
                 images,
                 steer,
+                turn_id,
                 idempotency_key,
             } => fmt_cmd_struct!(
                 f,
@@ -133,6 +134,7 @@ impl fmt::Debug for Command {
                 text,
                 images,
                 steer,
+                turn_id,
                 idempotency_key
             ),
             Self::PromoteQueuedMessage {
@@ -149,11 +151,17 @@ impl fmt::Debug for Command {
                 text,
             } => fmt_cmd_struct!(f, "UpdateQueuedMessage", session_id, queue_id, text),
             Self::ResumeQueue { session_id } => fmt_cmd_struct!(f, "ResumeQueue", session_id),
-            Self::InterruptSession { session_id } => {
-                fmt_cmd_struct!(f, "InterruptSession", session_id)
+            Self::InterruptSession {
+                session_id,
+                turn_id,
+            } => {
+                fmt_cmd_struct!(f, "InterruptSession", session_id, turn_id)
             }
-            Self::InterruptSessionAll { session_id } => {
-                fmt_cmd_struct!(f, "InterruptSessionAll", session_id)
+            Self::InterruptSessionAll {
+                session_id,
+                turn_id,
+            } => {
+                fmt_cmd_struct!(f, "InterruptSessionAll", session_id, turn_id)
             }
             Self::GetCollabTurnEvents {
                 parent_id,

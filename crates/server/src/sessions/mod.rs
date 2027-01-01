@@ -33,8 +33,11 @@ pub use collab::{
 };
 pub use engine::{ExtraMcpProvider, IdleExemptProvider, ToolAutoApproveChecker};
 pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager, SwitchAgentParams};
+#[cfg(test)]
+pub(crate) use manager::{MAX_MESSAGE_IMAGES_BASE64_BYTES, validate_message_images};
 pub use orchestration::CreateChildParams;
 pub use prompt::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
+pub(crate) use queue_state::MAX_MESSAGE_TEXT_BYTES;
 pub use records::{
     CreateParams as CreateSessionParams, MAX_SESSION_TITLE_CHARS, normalize_model_options,
     reject_system_dir,

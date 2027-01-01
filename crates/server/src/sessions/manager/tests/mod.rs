@@ -309,6 +309,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
 
 mod agent_switch;
 mod controls;
+mod durable;
 mod extra;
 mod launch;
 mod lifecycle;
@@ -489,3 +490,4 @@ async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
     assert_eq!(reads(), 2, "向前翻页不能重算统计");
     Ok(())
 }
+mod transactions;

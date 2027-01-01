@@ -314,6 +314,15 @@ pub(super) async fn init_or_verify_schema(
 
 /// 为既有 v4 库补齐全部 7 个核心索引与协作轮次唯一索引（老库已含重复轮号时仅告警不阻塞启动）。
 pub(super) async fn ensure_indexes(pool: &SqlitePool) -> Result<(), StoreError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS pending_messages(
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      id TEXT NOT NULL, position INTEGER, preview TEXT, images_json TEXT NOT NULL, question_id TEXT,
+      PRIMARY KEY(session_id,id))",
+    )
+    .execute(pool)
+    .await
+    .map_err(|err| StoreError::Init(err.to_string()))?;
     for ddl in REQUIRED_INDEX_DDLS {
         sqlx::query(ddl)
             .execute(pool)

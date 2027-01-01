@@ -1,21 +1,18 @@
-//! 用户排队与系统唤醒队列状态机：搁置/提升闸门、出队决策、系统唤醒合并与队列广播。
+//! 用户排队状态、出队决策与队列广播。
 
 use std::collections::VecDeque;
 
-use mesh_protocol::{Event, ImageAttachment, ProviderKind, QueuedMessage, SessionStatus};
+use mesh_protocol::{Event, ImageAttachment, ProviderKind, QueuedMessage};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, LiveState};
 
-/// 单批合并的系统唤醒字符上限；积压超长时自动分批，不截断已入队消息（入队总条数受 `MAX_SYSTEM_QUEUE` 保护）。
-const MAX_WAKE_BATCH_CHARS: usize = 12_000;
-const WAKE_SEPARATOR: &str = "\n\n";
-/// 单条消息正文最大字节数（2 MiB，防止超大文本击穿单帧预算）。
-pub(in crate::sessions) const MAX_MESSAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// 单条消息正文最大字节数（512 KiB，防止超大文本击穿单帧预算）。
+pub(crate) const MAX_MESSAGE_TEXT_BYTES: usize = 512 * 1024;
 /// 单会话排队消息文本总字节上限（4 MiB，防止 `GetSession` / `QueueUpdated` 锁死）。
 pub(in crate::sessions) const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-/// 单会话排队用户消息最大条数（与 `MAX_SYSTEM_QUEUE` 对齐，防止大量仅图/空壳消息堆放大）。
+/// 单会话排队用户消息最大条数。
 pub(in crate::sessions) const MAX_QUEUE_LEN: usize = 32;
 /// 单会话排队图片 Base64 总字节硬上限（48 MiB，最多容纳约 2 条满额多图消息，防止内存无界增长）。
 pub(in crate::sessions) const MAX_QUEUE_IMAGES_BASE64_BYTES: usize = 48 * 1024 * 1024;
@@ -150,22 +147,15 @@ pub(in crate::sessions) fn validate_base64_non_empty(raw: &str) -> Result<(), Se
     Ok(())
 }
 
-/// 会话排队闸门（统一约束用户队列与系统唤醒队列），取代互相牵制的双轨状态。
+/// 会话排队闸门，取代互相牵制的双轨状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sessions) enum QueueGate {
-    /// 当前轮次收尾后按 FIFO 自动续跑（先用户队列，后系统唤醒）。
+    /// 当前轮次收尾后按 FIFO 自动续跑。
     Open,
     /// 手动打断、异常退出或续跑启动失败后搁置，直到用户后续发新消息、提升或清空。
     Held,
     /// 队首用户消息已被提升为下一轮：收尾后优先启动，期间拒绝插话。
     Promoting,
-}
-
-/// 轮次收尾后下一步要启动的工作。
-pub(in crate::sessions) enum Next {
-    User { msg: QueuedMessage, resume: bool },
-    System(String),
-    Idle,
 }
 
 impl LiveState {
@@ -186,37 +176,28 @@ impl LiveState {
         self.queue.remove(pos).ok_or_else(not_found)
     }
 
-    /// 决定收尾后的下一项：搁置态一律停步；否则用户队列优先，其次把积压的系统唤醒合并为一轮。
-    pub(in crate::sessions) fn take_next(&mut self) -> Next {
+    /// 只选择下一项，直到启动事务提交才出队。
+    pub(in crate::sessions) fn next_queued(&mut self) -> Option<(QueuedMessage, bool)> {
         if self.gate == QueueGate::Held {
-            return Next::Idle;
+            return None;
         }
-        if let Some(msg) = self.queue.pop_front() {
+        if let Some(msg) = self.queue.front().cloned() {
             let resume = self.gate == QueueGate::Promoting && self.session.parent_id.is_none();
-            self.gate = QueueGate::Open;
-            return Next::User { msg, resume };
+            return Some((msg, resume));
         }
         if self.gate == QueueGate::Promoting {
             self.gate = QueueGate::Open;
         }
-        // 与 `has_pending_work()` 契约保持一致：Error 态不再自动消费 system_queue。
-        if self.session.status == SessionStatus::Error {
-            return Next::Idle;
-        }
-        match drain_wake_batch(&mut self.system_queue) {
-            Some(text) => Next::System(text),
-            None => Next::Idle,
-        }
+        None
     }
 
-    /// 当用户队列或系统唤醒队列非空时将闸门置为 `Held`，返回是否需要对外广播用户队列暂停态。
+    /// 当用户队列非空时将闸门置为 `Held`，返回是否需要对外广播用户队列暂停态。
     pub(in crate::sessions) fn hold_if_nonempty(&mut self) -> bool {
-        let changed = self.gate != QueueGate::Held
-            && (!self.queue.is_empty() || !self.system_queue.is_empty());
+        let changed = self.gate != QueueGate::Held && !self.queue.is_empty();
         if changed {
             self.gate = QueueGate::Held;
         }
-        changed && !self.queue.is_empty()
+        changed
     }
 
     /// 用户新入队或显式恢复时打开搁置闸门，并在打断收尾期内标记已恢复以防收尾回手搁置。
@@ -236,23 +217,9 @@ impl LiveState {
         self.gate == QueueGate::Held && !self.queue.is_empty()
     }
 
-    /// 启动尚未入库即失败时原样放回队首（系统唤醒的合并文本整体放回，保持顺序）。
-    pub(in crate::sessions) fn restore(&mut self, next: Next) {
-        match next {
-            Next::User { msg, .. } => self.queue.push_front(msg),
-            Next::System(text) => self.system_queue.push_front(text),
-            Next::Idle => {}
-        }
-    }
-
-    /// 是否仍有会自动触发新一轮的排队工作（决定驱动能否休眠、会话能否驱逐）。
-    /// 搁置态及续跑失败后的 Error 态均不再自动续跑，驱动必须可回收。
+    /// 只有未搁置的待发消息才需要保持驱动活跃。
     pub(in crate::sessions) fn has_pending_work(&self) -> bool {
-        if self.gate == QueueGate::Held {
-            return false;
-        }
-        !self.queue.is_empty()
-            || (!self.system_queue.is_empty() && self.session.status != SessionStatus::Error)
+        self.gate != QueueGate::Held && !self.queue.is_empty()
     }
 }
 
@@ -265,7 +232,7 @@ impl LiveSession {
         build: impl FnOnce(&LiveState) -> Result<(Vec<QueuedMessage>, bool, P), SessionError>,
         apply: impl FnOnce(&mut LiveState, P) -> R,
     ) -> Result<R, SessionError> {
-        self.commit_queue_edit_with_resume(engine, false, build, apply)
+        self.commit_queue_edit_with_resume(engine, false, None, build, apply)
             .await
     }
 
@@ -275,48 +242,62 @@ impl LiveSession {
         &self,
         engine: &Engine,
         clear_auto_continue_paused: bool,
+        incoming: Option<(&QueuedMessage, Option<&str>)>,
         build: impl FnOnce(&LiveState) -> Result<(Vec<QueuedMessage>, bool, P), SessionError>,
         apply: impl FnOnce(&mut LiveState, P) -> R,
     ) -> Result<R, SessionError> {
-        if !clear_auto_continue_paused {
-            let (session_id, queue, held, plan) = {
-                let state = self.inner.lock().await;
-                let (queue, held, plan) = build(&state)?;
-                (state.session.id.clone(), queue, held, plan)
-            };
-            let _guard = engine.publish_lock.lock().await;
-            let envelope = engine
-                .store
-                .append_event(Some(&session_id), Event::QueueUpdated { queue, held })
-                .await
-                .map_err(engine::map_store)?;
-            // 写库成功后先落内存再广播，防止订阅端收到 QueueUpdated 立即查详情读到旧队列。
-            let out = {
-                let mut state = self.inner.lock().await;
-                apply(&mut state, plan)
-            };
-            let _ = engine.events.send(envelope);
-            return Ok(out);
-        }
         let mut gate = self.persist_gate.lock().await;
-        let (session, queue, held, plan) = {
+        let (session, mut events, plan) = {
             let state = self.inner.lock().await;
             let (queue, held, plan) = build(&state)?;
-            (state.session.clone(), queue, held, plan)
+            let mut session = state.session.clone();
+            let mut occupied = state.in_flight_deferred_answers.clone();
+            let mut events = Vec::new();
+            occupied.retain(|qid, owner| {
+                let keep =
+                    state.turn_id() == Some(owner.as_str()) || queue.iter().any(|m| &m.id == owner);
+                if !keep {
+                    events.push(Event::AnswerPending {
+                        question_id: qid.clone(),
+                        pending: false,
+                    });
+                }
+                keep
+            });
+            if let Some((msg, Some(qid))) = incoming {
+                occupied.insert(qid.to_owned(), msg.id.clone());
+                events.push(Event::AnswerPending {
+                    question_id: qid.to_owned(),
+                    pending: true,
+                });
+            }
+            if !events.is_empty() {
+                session.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                    &state.pending,
+                    &state.pending_questions,
+                    &occupied,
+                );
+                session.updated_at = crate::util::now_ms();
+            }
+            events.push(Event::QueueUpdated { queue, held });
+            (session, events, plan)
         };
+        if events.len() > 1 {
+            events.push(Event::SessionUpdated {
+                session: Box::new(engine.enrich(session.clone()).await),
+            });
+        }
         let _guard = engine.publish_lock.lock().await;
         let saved = engine
             .store
-            .save_session_events_and_resume(
-                &session,
-                vec![Event::QueueUpdated { queue, held }],
-                true,
-            )
+            .save_with_pending(&session, events, clear_auto_continue_paused, incoming)
             .await
             .map_err(engine::map_store)?;
         let out = {
             let mut state = self.inner.lock().await;
             let out = apply(&mut state, plan);
+            state.session.pending_summary = session.pending_summary;
+            state.session.updated_at = session.updated_at;
             *gate = state.advance_rev();
             out
         };
@@ -377,25 +358,6 @@ pub(in crate::sessions) fn queued_meta(msg: &QueuedMessage) -> QueuedMessage {
 /// 队列广播与详情都只需要图片元数据；不克隆大图，原始数据留给出队或撤回。
 pub(in crate::sessions) fn queue_snapshot(queue: &VecDeque<QueuedMessage>) -> Vec<QueuedMessage> {
     queue.iter().map(queued_meta).collect()
-}
-
-/// 从队首起按字符上限合并系统唤醒；首条无论多长都单独成批。
-fn drain_wake_batch(queue: &mut VecDeque<String>) -> Option<String> {
-    let mut batch = queue.pop_front()?;
-    let mut chars = batch.chars().count();
-    while let Some(next) = queue.front() {
-        let cost = WAKE_SEPARATOR.len() + next.chars().count();
-        if chars + cost > MAX_WAKE_BATCH_CHARS {
-            break;
-        }
-        chars += cost;
-        let Some(next) = queue.pop_front() else {
-            break;
-        };
-        batch.push_str(WAKE_SEPARATOR);
-        batch.push_str(&next);
-    }
-    Some(batch)
 }
 
 #[cfg(test)]

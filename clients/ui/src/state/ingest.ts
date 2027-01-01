@@ -471,7 +471,11 @@ export function runIngest(
         if (!ev.request.awaiting_parent) {
           pushAlert(sid, "question", null, { requestId: ev.request.id });
         }
-      } else if (ev.type === "approval_resolved" || ev.type === "question_resolved") {
+      } else if (
+        ev.type === "answer_pending" ||
+        ev.type === "approval_resolved" ||
+        ev.type === "question_resolved"
+      ) {
         if (ev.type === "approval_resolved") {
           collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
         }

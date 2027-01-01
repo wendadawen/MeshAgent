@@ -139,6 +139,7 @@ fn dynamic_models_preserve_gateway_brackets_merge_1m_first_and_block_default_1m(
 
     // BUG-425: 过滤空图片、剥 data: 前缀与换行。
     let frame = build_user_frame(&TurnInput {
+        delivery_id: None,
         text: "look".into(),
         images: vec![
             ImageAttachment {

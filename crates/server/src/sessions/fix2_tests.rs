@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::sessions::SessionError;
 use crate::sessions::handoff::prepare_cross_agent_handoff;
-use crate::sessions::queue_state::{MAX_MESSAGE_TEXT_BYTES, Next};
+use crate::sessions::queue_state::MAX_MESSAGE_TEXT_BYTES;
 use crate::sessions::records::{CreateParams, validate_session_title};
 use crate::sessions::telemetry::{
     ActiveTurn, context_boundary_with_limit, extend_session_stats, on_context,
@@ -105,7 +105,7 @@ async fn validation_rejects_spoof_chars_cli_injection_and_checks_archived_first(
 }
 
 #[tokio::test]
-async fn switch_guards_system_queue_and_set_model_clears_context_used() -> TestResult {
+async fn set_model_clears_context_used() -> TestResult {
     let hub = TestHub::with_mock("fix2-switch").await?;
     let m = &hub.manager;
     let s = m.create_session(mock_params(hub.cwd())).await?;
@@ -123,32 +123,12 @@ async fn switch_guards_system_queue_and_set_model_clears_context_used() -> TestR
     assert_eq!(updated.context_used, None);
     assert_eq!(updated.context_limit, 0);
 
-    // V50-688: system_queue 非空时 switch_session_agent 必须返回 Busy
-    live.inner
-        .lock()
-        .await
-        .system_queue
-        .push_back("wake".into());
-    assert!(matches!(
-        m.switch_session_agent(crate::sessions::SwitchAgentParams {
-            session_id: s.id.clone(),
-            provider: ProviderKind::Claude,
-            model: None,
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-        })
-        .await,
-        Err(SessionError::Busy)
-    ));
     m.shutdown_all().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn queue_update_and_decisions_enforce_byte_quotas_and_error_stops_system_queue() -> TestResult
-{
+async fn queue_update_and_decisions_enforce_byte_quotas() -> TestResult {
     let hub = TestHub::with_mock("fix2-quota").await?;
     let m = &hub.manager;
     let s = m.create_session(mock_params(hub.cwd())).await?;
@@ -171,6 +151,14 @@ async fn queue_update_and_decisions_enforce_byte_quotas_and_error_stops_system_q
             images: vec![],
             queued_at: 2,
         });
+        for i in 4..=9 {
+            st.queue.push_back(mesh_protocol::QueuedMessage {
+                id: format!("q{i}"),
+                text: big.clone(),
+                images: vec![],
+                queued_at: i,
+            });
+        }
         st.queue.push_back(mesh_protocol::QueuedMessage {
             id: "q3".into(),
             text: "x".into(),
@@ -195,14 +183,14 @@ async fn queue_update_and_decisions_enforce_byte_quotas_and_error_stops_system_q
         Err(SessionError::InvalidInput(_))
     ));
 
-    // V50-358: Error 态下 take_next 不再自动消费 system_queue
+    // 空队列不再续跑。
     {
         let mut st = live.inner.lock().await;
         st.queue.clear();
-        st.system_queue.push_back("sys".into());
+
         st.session.status = SessionStatus::Error;
         assert!(!st.has_pending_work());
-        assert!(matches!(st.take_next(), Next::Idle));
+        assert!(st.next_queued().is_none());
     }
     m.shutdown_all().await;
     Ok(())

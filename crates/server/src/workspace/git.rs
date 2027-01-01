@@ -164,7 +164,7 @@ fn has_broken_git_pointer(dir: &Path) -> bool {
 }
 
 /// 沿祖先目录快检 `.git` 标记（兼容普通仓库、worktree 与 submodule），非 Git 目录免派生子进程。
-fn has_git_marker(dir: &Path) -> bool {
+pub(crate) fn has_git_marker(dir: &Path) -> bool {
     dir.ancestors()
         .any(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
 }

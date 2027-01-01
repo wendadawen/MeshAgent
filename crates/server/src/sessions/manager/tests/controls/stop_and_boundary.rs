@@ -51,7 +51,9 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     );
 
     // 阶段一：父锁内已确认存在运行中子项并确立暂停，随后释放父锁。
-    let prepared = m.prepare_interrupt_all(&parent.id).await?;
+    let prepared = m
+        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
+        .await?;
     assert!(store.is_auto_continue_paused(&parent.id).await?);
 
     // 阶段一与阶段二之间：最后子项先自然完成，且尝试自动续跑被暂停拦截。
@@ -124,7 +126,9 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
 
     // 场景 A：阶段一置暂停后，用户发消息恢复且最后子项自然完成 -> 阶段二不覆盖恢复。
     start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    let prepared = m.prepare_interrupt_all(&parent.id).await?;
+    let prepared = m
+        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
+        .await?;
     m.send_message(&parent.id, "user-resume", Vec::new(), false)
         .await?;
     wait_done(&mut rx, &parent.id, false).await?;
@@ -137,7 +141,9 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
 
     // 场景 B：阶段一置暂停后，用户先恢复再发起单会话停止，最后子项自然完成 -> 阶段二不覆盖后来的停止。
     start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    let prepared = m.prepare_interrupt_all(&parent.id).await?;
+    let prepared = m
+        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
+        .await?;
     m.send_message(&parent.id, "ask", Vec::new(), false).await?;
     wait_ev(&mut rx, &parent.id, |e| {
         matches!(e, Event::QuestionRequested { .. })
@@ -174,7 +180,9 @@ async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestR
     store.set_auto_continue_paused(&parent.id, false).await?;
 
     start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    let prepared = m.prepare_interrupt_all(&parent.id).await?;
+    let prepared = m
+        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
+        .await?;
     m.promote_queued_message(&parent.id, &qid).await?;
     wait_done(&mut rx, &parent.id, false).await?;
     assert!(!store.is_auto_continue_paused(&parent.id).await?);

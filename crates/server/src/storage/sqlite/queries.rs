@@ -16,6 +16,43 @@ enum SessionTxExtra {
 }
 
 impl SqliteStore {
+    /// 置顶重排与各会话快照同时提交，任何一项失效均回滚。
+    pub(crate) async fn save_pins(
+        &self,
+        sessions: &[&Session],
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let mut saved = Vec::with_capacity(sessions.len());
+        if sessions.is_empty() {
+            return Ok(saved);
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        for session in sessions {
+            let eligible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND pinned_at IS NOT NULL AND archived=0 AND parent_id IS NULL)")
+                .bind(&session.id).fetch_one(&mut *tx).await.map_err(query_err)?;
+            if !eligible {
+                return Err(StoreError::Conflict("置顶会话已变化".into()));
+            }
+            // 推进的是整个会话的版本，一并提交先前已写入内存、尚未排到提交锁的变更。
+            write_session_tx(&mut tx, session).await?;
+            let prepared = encode_for_storage(
+                &self.pool,
+                &self.blob_tracker,
+                None,
+                Event::SessionUpdated {
+                    session: Box::new((*session).clone()),
+                },
+            )
+            .await?;
+            saved.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
+        }
+        tx.commit().await.map_err(query_err)?;
+        Ok(saved)
+    }
+
     /// 读取会话内部保存的各 Agent 模型参数与原生线程标识。
     pub async fn get_agent_profiles(
         &self,
@@ -69,6 +106,7 @@ impl SqliteStore {
         session: &Session,
         events: Vec<Event>,
         extra: SessionTxExtra,
+        incoming: Option<(&mesh_protocol::QueuedMessage, Option<&str>)>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
         // 进编码循环前即用 BlobCleanupGuard 逐条托管，确保任意 await 点取消都能自动回收已落盘附件。
@@ -132,6 +170,16 @@ impl SqliteStore {
             }
             let mut envelopes = Vec::with_capacity(prepared_events.len());
             for prepared in prepared_events {
+                if let Event::QueueUpdated { queue, .. } = &prepared.event {
+                    super::pending::sync_queue(&mut tx, &session.id, queue, incoming).await?;
+                    #[cfg(test)]
+                    if self
+                        .fail_append_event
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(StoreError::Query("模拟队列事件写盘失败".into()));
+                    }
+                }
                 envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
             }
             tx.commit().await.map_err(query_err)?;
@@ -167,7 +215,7 @@ impl SqliteStore {
             SessionTxExtra::AgentProfiles(Some(profiles_json))
         };
         let envelopes = self
-            .write_session_and_events(session, events, extra)
+            .write_session_and_events(session, events, extra, None)
             .await?;
         self.enqueue_search_batch(session, &envelopes);
         Ok(envelopes)
@@ -222,13 +270,24 @@ impl SqliteStore {
         events: Vec<Event>,
         clear_auto_continue_paused: bool,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.save_with_pending(session, events, clear_auto_continue_paused, None)
+            .await
+    }
+
+    pub(crate) async fn save_with_pending(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+        clear_auto_continue_paused: bool,
+        incoming: Option<(&mesh_protocol::QueuedMessage, Option<&str>)>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
         let extra = if clear_auto_continue_paused {
             SessionTxExtra::ClearAutoContinuePaused
         } else {
             SessionTxExtra::None
         };
         let envelopes = self
-            .write_session_and_events(session, events, extra)
+            .write_session_and_events(session, events, extra, incoming)
             .await?;
         self.enqueue_search_batch(session, &envelopes);
         Ok(envelopes)

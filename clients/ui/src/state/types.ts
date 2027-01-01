@@ -87,6 +87,7 @@ export interface QuestionPart {
   answer: string | null;
   by: DecisionActor;
   awaitingParent?: boolean;
+  answerPending?: boolean;
   resolvedAt: number | null;
   cancelled: boolean;
 }
@@ -125,6 +126,7 @@ export type OrphanDecision =
       resolvedAt: number;
     }
   | { kind: "question"; answer: string; by: DecisionActor; resolvedAt: number }
+  | { kind: "delivery"; pending: boolean }
   | { kind: "escalated" };
 
 /** 跨页切分在废稿与流式回滚事件之间时暂存的未抵消字符数，向上翻页缝合时从较早页尾部扣减。 */

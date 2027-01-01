@@ -266,7 +266,7 @@ mod unix_tests {
             &data_dir.to_string_lossy(),
             "--name",
             "e2e-bin",
-            "--enable-mock",
+            "--mock-only",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -446,6 +446,7 @@ mod unix_tests {
             .send_command(
                 "bin-3",
                 Command::InterruptSession {
+                    turn_id: crate::common::observed_turn(&pool3, "bin-3", &session_id).await?,
                     session_id: session_id.clone(),
                 },
             )

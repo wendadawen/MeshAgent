@@ -221,6 +221,7 @@ mod tests {
         // 2. SendMessage 断连取消后后台完成写入、封存幂等并跑完回合，重放不产生重复消息。
         let mut events = state.sessions.subscribe();
         let mk_send = || Command::SendMessage {
+            turn_id: None,
             session_id: session.id.clone(),
             text: "你好".into(),
             images: Vec::new(),

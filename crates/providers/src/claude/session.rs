@@ -260,6 +260,9 @@ impl DriverSession for ClaudeSession {
             };
             // 不持 `sent_turn` 跨越 stdin 写入，避免子进程 stdout 背压与入站泵/interrupt 互锁。
             let result = channel.send(&build_user_frame(&input)).await;
+            if result.is_ok() {
+                input.accepted(&state.events);
+            }
             if let Err(err) = result {
                 let cancelled = state.flags.was_cancelled(turn_gen);
                 // BrokenPipe 后 stdout 仍保持排空：暂不清 sent_turn，有界等待尾帧（如结构化 429）被入站泵收尾（V50-986）。
@@ -485,6 +488,13 @@ impl DriverSession for ClaudeSession {
         self.send_turn(TurnInput::text("/compact")).await
     }
 
+    async fn ready_for_turn(&self) -> bool {
+        let model = self.state.model_state.lock().await;
+        let wire = self
+            .state
+            .wire_model(&model.model, model.context_tier.as_deref());
+        model.matches_applied(&wire) && self.state.channel.get_alive().await.is_some()
+    }
     async fn process_status(&self) -> DriverProcessStatus {
         self.state.channel.process_status().await
     }

@@ -146,6 +146,7 @@ fn usage_launch_tools_models_images_and_stream_regressions() {
 
     // BUG-425: 过滤空图片、剥 data: 前缀与换行。
     let input_items = build_turn_input(&TurnInput {
+        delivery_id: None,
         text: "hi".into(),
         images: vec![
             ImageAttachment {

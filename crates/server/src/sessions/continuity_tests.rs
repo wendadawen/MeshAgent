@@ -306,7 +306,7 @@ fn same_turn_rollback_preserves_steer_in_summary() {
 }
 
 #[test]
-fn stream_rollback_does_not_erase_assistant_reply_across_user_or_steer_boundary() {
+fn rollback_skips_steer_but_stops_at_new_request() {
     let events = vec![
         env(
             1,
@@ -326,11 +326,17 @@ fn stream_rollback_does_not_erase_assistant_reply_across_user_or_steer_boundary(
             3,
             Event::StreamRollback {
                 channel: StreamChannel::Text,
-                chars: 20,
+                chars: 5,
             },
         ),
     ];
     let rendered = render_event_summary(&events, handoff_opts(4096));
-    assert!(rendered.contains("已确认答复"));
+    assert!(!rendered.contains("已确认答复"));
+    let mut separate = events.clone();
+    separate[1].event = Event::UserMessage {
+        text: "新请求".into(),
+        images: vec![],
+    };
+    assert!(render_event_summary(&separate, handoff_opts(4096)).contains("已确认答复"));
     assert!(rendered.contains("插话新指令"));
 }

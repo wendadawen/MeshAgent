@@ -25,11 +25,10 @@ async fn committed_promotion_failure_holds_remaining_queues_until_resumed() -> T
     let mut rx = block(&h, &sid).await?;
     queue(&h, &sid, "普通排队").await?;
     let id = queue(&h, &sid, "[LAUNCH_ERR]").await?;
-    assert!(
-        h.manager
-            .send_system_message(&sid, "系统提醒".into())
-            .await?
-    );
+    assert!(matches!(
+        h.manager.send_system_message(&sid, "系统提醒".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     h.manager.promote_queued_message(&sid, &id).await?;
     for (expected_ok, expected_stop) in [(false, true), (false, false)] {
         let env = wait_turn_finished(&mut rx, &sid, None).await?;
@@ -37,7 +36,7 @@ async fn committed_promotion_failure_holds_remaining_queues_until_resumed() -> T
             matches!(env.event, Event::TurnFinished {ok, interrupted, ..} if (ok, interrupted) == (expected_ok, expected_stop))
         );
     }
-    // 驱动不可用类启动失败必须立即搁置剩余用户与系统队列、摘除死驱动，绝不连环烧光队列。
+    // 驱动不可用类启动失败必须立即搁置剩余用户队列、摘除死驱动，绝不连环烧光队列。
     let held = h.manager.get_session_detail(&sid, None).await?;
     assert!(held.queue_held);
     assert_eq!(held.queue.len(), 1);
@@ -47,7 +46,12 @@ async fn committed_promotion_failure_holds_remaining_queues_until_resumed() -> T
 
     // 用户显式恢复队列后，不重放已提交的 [LAUNCH_ERR]，顺序执行剩余普通排队（带断流恢复）与系统提醒。
     h.manager.resume_queue(&sid).await?;
-    for _ in 0..2 {
+    for i in 0..2 {
+        if i == 1 {
+            h.manager
+                .send_system_message(&sid, "系统提醒".into())
+                .await?;
+        }
         let env = wait_turn_finished(&mut rx, &sid, None).await?;
         assert!(matches!(env.event, Event::TurnFinished { ok: true, .. }));
     }
@@ -124,11 +128,10 @@ async fn driver_exit_reopens_driver_and_runs_user_then_system() -> TestResult {
     let mut rx = block(&h, &sid).await?;
     queue(&h, &sid, "[CRASH]").await?;
     queue(&h, &sid, "崩溃后继续").await?;
-    assert!(
-        h.manager
-            .send_system_message(&sid, "系统提醒".into())
-            .await?
-    );
+    assert!(matches!(
+        h.manager.send_system_message(&sid, "系统提醒".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     h.manager
         .respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
@@ -137,7 +140,12 @@ async fn driver_exit_reopens_driver_and_runs_user_then_system() -> TestResult {
     assert!(
         matches!(crash.event, Event::TurnFinished { error: Some(err), .. } if err.code == ErrorCode::AgentExited)
     );
-    for _ in 0..2 {
+    for i in 0..2 {
+        if i == 1 {
+            h.manager
+                .send_system_message(&sid, "系统提醒".into())
+                .await?;
+        }
         let env = wait_turn_finished(&mut rx, &sid, None).await?;
         assert!(matches!(env.event, Event::TurnFinished { ok: true, .. }));
     }
@@ -161,11 +169,7 @@ async fn rejected_collab_upsert_finishes_reserved_turn_and_runs_pending_system_w
     {
         let _action = live.action.lock().await;
         live.ensure_driver(&m.engine).await?;
-        live.inner
-            .lock()
-            .await
-            .system_queue
-            .push_back("系统提醒".into());
+
         // 模拟派发预检之后归属失效，由真实 SQLite 的协作写入校验拒绝。
         let dispatch = CollabDispatch {
             parent_id: "不存在的父会话".into(),
@@ -188,10 +192,10 @@ async fn rejected_collab_upsert_finishes_reserved_turn_and_runs_pending_system_w
             ..
         }
     ));
-    // V50-358：切入 Error 态后遵循 has_pending_work() 契约，不再自动消费 system_queue；显式恢复后再执行。
+    // 出错后可重新发起系统轮次。
     assert_eq!(m.get_session(&child).await?.status, SessionStatus::Error);
     assert!(h.sent.lock().await.is_empty());
-    m.resume_queue(&child).await?;
+    m.send_system_message(&child, "系统提醒".into()).await?;
     let done = wait_turn_finished(&mut rx, &child, None).await?;
     assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
     assert_eq!(*h.sent.lock().await, ["系统提醒"]);
@@ -228,11 +232,10 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
     let (sid, _) = create_parent_and_child(&h, "子会话").await?;
     let mut rx = block(&h, &sid).await?;
     queue(&h, &sid, "[CRASH]").await?;
-    assert!(
-        h.manager
-            .send_system_message(&sid, "系统提醒".into())
-            .await?
-    );
+    assert!(matches!(
+        h.manager.send_system_message(&sid, "系统提醒".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     h.manager
         .respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
@@ -241,30 +244,17 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
     assert!(
         matches!(crash.event, Event::TurnFinished { error: Some(err), .. } if err.code == ErrorCode::AgentExited)
     );
-    // AgentExited 异常退出后不再自动续跑 system_queue，保持 Held 状态等待用户后续操作。
-    {
-        let live = h.manager.live_for(&sid).await?;
-        let _action = live.action.lock().await;
-        let state = live.inner.lock().await;
-        assert_eq!(state.gate, crate::sessions::queue_state::QueueGate::Held);
-        assert_eq!(state.system_queue.len(), 1);
-    }
     assert_eq!(h.sent.lock().await.len(), 2);
-
-    // 搁置态下新到达的系统唤醒必须被拒绝（Busy），避免绕过 QueueGate::Held 乱序抢跑并饿死已入队 system_queue。
-    assert!(matches!(
-        h.manager
-            .send_system_message(&sid, "显式系统提醒".into())
-            .await,
-        Err(crate::sessions::SessionError::Busy)
-    ));
-    assert_eq!(h.sent.lock().await.len(), 2);
-
-    // 用户后续发新消息才解闸，携带未完成请求并按序补跑此前因 AgentExited 搁置的「系统提醒」。
+    // 本轮没有接收系统提醒，用户继续后由投递方显式重试。
     h.manager
         .send_message(&sid, "用户继续", Vec::new(), false)
         .await?;
-    for _ in 0..2 {
+    for i in 0..2 {
+        if i == 1 {
+            h.manager
+                .send_system_message(&sid, "系统提醒".into())
+                .await?;
+        }
         let done = wait_turn_finished(&mut rx, &sid, None).await?;
         assert!(matches!(done.event, Event::TurnFinished { ok: true, .. }));
     }
@@ -285,11 +275,9 @@ async fn system_turn_after_disconnect_carries_unfinished_request_with_neutral_la
     assert!(
         matches!(crash2.event, Event::TurnFinished { error: Some(err), .. } if err.code == ErrorCode::AgentExited)
     );
-    assert!(
-        !h.manager
-            .send_system_message(&sid2, "显式系统提醒".into())
-            .await?
-    );
+    h.manager
+        .send_system_message(&sid2, "显式系统提醒".into())
+        .await?;
     let done2 = wait_turn_finished(&mut rx2, &sid2, None).await?;
     assert!(matches!(done2.event, Event::TurnFinished { ok: true, .. }));
     let sent = h.sent.lock().await;
@@ -474,6 +462,7 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
     let child_session = h.manager.get_session(&child_id).await?;
     h.store.set_fail_append_event_for_test(true);
     let finished = crate::sessions::live::FinishedTurn {
+        released_answer: None,
         rev: 1,
         session: child_session,
         turn_id: turn_id.clone(),

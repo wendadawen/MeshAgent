@@ -220,6 +220,29 @@ impl SqliteStore {
         .await
     }
 
+    /// 续聊和交接只用图片名，禁止回读原图。
+    pub(crate) async fn summary_events_desc(
+        &self,
+        session_id: &str,
+        start_seq: Option<u64>,
+        end_seq: Option<u64>,
+        event_types: &[&str],
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.session_events_range(
+            session_id,
+            start_seq,
+            end_seq,
+            PageOptions {
+                order: Order::Desc,
+                hydrate_blobs: false,
+                event_types: Some(event_types),
+                limit,
+            },
+        )
+        .await
+    }
+
     pub async fn latest_seq(&self) -> Result<u64, StoreError> {
         let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events WHERE seq >= 0")
             .fetch_one(&self.pool)

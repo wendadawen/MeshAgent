@@ -131,12 +131,16 @@ impl SessionManager {
                     }
                     Ok(SteerOutcome::NotSteered) => true,
                     Err(err) => {
-                        tracing::warn!(
-                            session_id,
-                            approval_id,
-                            "审批已拒绝落库，拒绝附言实时插话失败，降级排队: {err}"
-                        );
-                        true
+                        tracing::warn!(session_id, approval_id, "拒绝附言投递结果未知：{err}");
+                        crate::sessions::engine::publish(
+                            &self.engine,
+                            Some(session_id),
+                            Event::TextDelta {
+                                text: format!("\n\n审批已拒绝，附言送达情况未知，未重发。\n{note}"),
+                            },
+                        )
+                        .await?;
+                        false
                     }
                 };
             if should_enqueue
@@ -490,31 +494,15 @@ impl SessionManager {
                 }
                 // 驱动不支持实时插话或当前队列搁置时退回排队；同步占位并清掉该提问的首页待处理摘要，
                 // 真正 deliver() 后再发 QuestionResolved，若取消排队则自动恢复待处理摘要。
-                let qid = enqueue_with_resume(
+                enqueue_with_resume(
                     &self.engine,
                     &live,
                     answer.to_owned(),
                     Vec::new(),
                     is_top_level,
+                    Some(question_id),
                 )
                 .await?;
-                let snapshot = {
-                    let mut state = live.inner.lock().await;
-                    state
-                        .in_flight_deferred_answers
-                        .insert(question_id.to_owned(), qid);
-                    let prev = state.session.pending_summary.clone();
-                    crate::sessions::pump::sync_pending_summary(&mut state);
-                    (state.session.pending_summary != prev).then(|| {
-                        state.session.updated_at = now_ms();
-                        state.snapshot()
-                    })
-                };
-                if let Some((rev, session)) = snapshot {
-                    let _ = live
-                        .persist_snapshot(&self.engine, rev, &session, None)
-                        .await;
-                }
             } else {
                 let spec = TurnSpec::chat(answer, Vec::new(), is_top_level)
                     .with_answering_question(question_id);
