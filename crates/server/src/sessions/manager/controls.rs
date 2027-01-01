@@ -396,10 +396,9 @@ impl SessionManager {
             if state.session.parent_id.as_deref() == Some(parent_id)
                 && !state.session.archived
                 && is_busy(state.session.status)
+                && let Some(id) = state.turn_id()
             {
-                if let Some(id) = state.turn_id() {
-                    busy_children.push((Arc::clone(&live), id.to_owned()));
-                }
+                busy_children.push((Arc::clone(&live), id.to_owned()));
             }
         }
         busy_children
