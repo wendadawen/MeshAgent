@@ -126,24 +126,19 @@ impl HubPool {
             network_mode: Default::default(),
         };
         let guard = self.lock_pair(&hub.hub_id).await?;
-        let token = redeem_pairing_once(
-            Arc::clone(&self.dialer),
-            &hub,
-            code,
-            link_name,
-            self.timing.handshake_timeout,
-        )
-        .await
-        .map_err(|err| match err {
-            ConnectorError::Timeout(_) => {
-                let mut targets = hub.lan_urls.clone();
-                if let Some(r) = &hub.relay_url {
-                    targets.push(r.clone());
-                }
-                ConnectorError::Timeout(format!("无法连接 {}", targets.join("、")))
-            }
-            other => other,
-        })?;
+        let token =
+            redeem_pairing_once(Arc::clone(&self.dialer), &hub, code, link_name, self.timing)
+                .await
+                .map_err(|err| match err {
+                    ConnectorError::Timeout(_) => {
+                        let mut targets = hub.lan_urls.clone();
+                        if let Some(r) = &hub.relay_url {
+                            targets.push(r.clone());
+                        }
+                        ConnectorError::Timeout(format!("无法连接 {}", targets.join("、")))
+                    }
+                    other => other,
+                })?;
         hub.token = Some(token);
         Ok((hub, guard))
     }

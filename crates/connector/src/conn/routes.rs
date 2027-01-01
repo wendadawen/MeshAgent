@@ -14,9 +14,6 @@ use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
 
 use super::until_cancelled;
 
-/// 自动模式下给局域网直连（含同网段 UDP 发现）的优先窗口：同网段通常在 10–50ms 内完成握手，不触发中继拨号；
-/// 离开局域网（5G/访客 Wi-Fi）时仅等待 300ms 即并发起拨中继，消除原先 2s 串行空等。
-const LAN_HEAD_START: Duration = Duration::from_millis(300);
 /// 同局域网零中继 UDP 发现单次等待上限（兼顾 Wi-Fi 丢包重试与快速收敛）。
 const LAN_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(400);
 
@@ -143,34 +140,6 @@ pub(super) async fn dial_relay_candidates(
 }
 
 /// 按链路类型错峰并发竞速拨号（配对兑换与常驻连接共用），区分中继/局域网公钥失配与瞬态断网。
-pub(super) async fn dial_candidates(
-    dialer: &Arc<dyn Dialer>,
-    config: &HubConfig,
-    handshake_timeout: Duration,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    dial_candidates_ordered(dialer, config, handshake_timeout, false, cancel_rx).await
-}
-
-/// 支持在局域网降级冷却期内中继优先拨号，避免坏局域网反复掐断健康中继。
-pub(super) async fn dial_candidates_ordered(
-    dialer: &Arc<dyn Dialer>,
-    config: &HubConfig,
-    handshake_timeout: Duration,
-    prefer_relay: bool,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    dial_candidates_with_head_start(
-        dialer,
-        config,
-        handshake_timeout,
-        LAN_HEAD_START,
-        prefer_relay,
-        cancel_rx,
-    )
-    .await
-}
-
 pub(super) async fn dial_candidates_with_head_start(
     dialer: &Arc<dyn Dialer>,
     config: &HubConfig,

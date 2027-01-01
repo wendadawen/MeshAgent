@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::beat::{Beat, BeatSpec, advance_beat_on_timeout};
 use super::io::{ConnIo, Pending, PendingWaiter, fail_pending};
 use super::pair::redeem_pairing_once;
-use super::routes::dial_candidates_ordered;
+use super::routes::dial_candidates_with_head_start;
 use super::switchback::SwitchbackState;
 use super::test_harness::{MockChannel, SendGateMode, mock_pair};
 use super::{ConnArgs, ConnTiming, SessionEnd, spawn_conn};
@@ -150,11 +150,17 @@ async fn v50_309_relay_key_mismatch_does_not_abort_healthy_lan_dial() {
     }
     let (relay_failed, _) = watch::channel(false);
     let dialer: Arc<dyn Dialer> = Arc::new(RaceDialer { relay_failed });
-    let (_ch, via) =
-        dial_candidates_ordered(&dialer, &auto_cfg(), Duration::from_secs(2), true, None)
-            .await
-            .ok()
-            .expect("健康 LAN 应胜出");
+    let (_ch, via) = dial_candidates_with_head_start(
+        &dialer,
+        &auto_cfg(),
+        Duration::from_secs(2),
+        ConnTiming::default().lan_head_start,
+        true,
+        None,
+    )
+    .await
+    .ok()
+    .expect("健康 LAN 应胜出");
     assert_eq!(via, ConnectionVia::Lan);
 }
 
@@ -214,7 +220,10 @@ async fn v50_832_pair_falls_back_to_relay_on_lan_post_noise_blackhole() {
         &auto_cfg(),
         "123456",
         "Mac",
-        Duration::from_millis(150),
+        ConnTiming {
+            handshake_timeout: Duration::from_millis(150),
+            ..Default::default()
+        },
     )
     .await
     .expect("配对遇 LAN 黑洞应自动回退 Relay 成功");

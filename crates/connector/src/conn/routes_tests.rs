@@ -10,10 +10,7 @@ use tokio::time::Instant;
 
 use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
 
-use super::{
-    DialError, build_endpoints, dial_candidates, dial_candidates_with_head_start,
-    dial_lan_candidates,
-};
+use super::{DialError, build_endpoints, dial_candidates_with_head_start, dial_lan_candidates};
 
 struct DummyChannel(String);
 
@@ -225,7 +222,15 @@ async fn stale_lan_key_mismatch_does_not_mask_other_lan_transient_failure() {
         network_mode: NetworkMode::LanOnly,
     };
     assert!(matches!(
-        dial_candidates(&dialer, &config, Duration::from_secs(2), None).await,
+        dial_candidates_with_head_start(
+            &dialer,
+            &config,
+            Duration::from_secs(2),
+            crate::conn::LAN_HEAD_START_DESKTOP,
+            false,
+            None
+        )
+        .await,
         Err(DialError::Transient(_))
     ));
 }
@@ -268,10 +273,17 @@ async fn zero_relay_udp_discovery_connects_fresh_lan_ip_with_pinned_key() {
     let dialer: Arc<dyn Dialer> = Arc::new(DiscoveryDialer {
         relay_dials: Arc::clone(&relay_dials),
     });
-    let (ch, via) = dial_candidates(&dialer, &auto_cfg(), Duration::from_secs(2), None)
-        .await
-        .ok()
-        .expect("零中继局域网发现应直接连上新内网 IP");
+    let (ch, via) = dial_candidates_with_head_start(
+        &dialer,
+        &auto_cfg(),
+        Duration::from_secs(2),
+        crate::conn::LAN_HEAD_START_DESKTOP,
+        false,
+        None,
+    )
+    .await
+    .ok()
+    .expect("零中继局域网发现应直接连上新内网 IP");
     assert_eq!(via, ConnectionVia::Lan);
     assert_eq!(ch.peer_label(), "ws://192.168.145.43:39771/ws");
     assert_eq!(

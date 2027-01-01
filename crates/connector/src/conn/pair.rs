@@ -8,10 +8,11 @@ use mesh_protocol::{
 };
 use mesh_transport::{Channel, Dialer};
 
-use crate::conn::routes::{DialError, dial_candidates, dial_relay_candidates};
+use super::ConnTiming;
+use crate::conn::routes::{DialError, dial_candidates_with_head_start, dial_relay_candidates};
 use crate::traits::{ConnectionVia, ConnectorError, HubConfig, NetworkMode};
 
-/// 单次配对兑换总超时（覆盖 LAN 快速探测 + WSS 中继握手 + 兑换往返）。
+/// 配对命令发送到收到兑换响应的时限。
 const PAIR_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// 自动模式且有中继兜底时，局域网 `Hello -> Welcome` 握手快速回退上限。
 const PAIR_LAN_HANDSHAKE_CAP: Duration = Duration::from_secs(3);
@@ -35,17 +36,25 @@ pub(crate) async fn redeem_pairing_once(
     config: &HubConfig,
     code: &str,
     link_name: &str,
-    handshake_timeout: Duration,
+    timing: ConnTiming,
 ) -> Result<String, ConnectorError> {
+    let handshake_timeout = timing.handshake_timeout;
     let has_relay_fallback = config.network_mode == NetworkMode::Auto
         && config
             .relay_url
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-    let (channel, via) = dial_candidates(&dialer, config, handshake_timeout, None)
-        .await
-        .map_err(map_dial_err)?;
+    let (channel, via) = dial_candidates_with_head_start(
+        &dialer,
+        config,
+        handshake_timeout,
+        timing.lan_head_start,
+        false,
+        None,
+    )
+    .await
+    .map_err(map_dial_err)?;
     let hs_timeout = if via == ConnectionVia::Lan && has_relay_fallback {
         handshake_timeout.min(PAIR_LAN_HANDSHAKE_CAP)
     } else {
@@ -173,6 +182,56 @@ mod tests {
     use mesh_transport::{Endpoint, TransportError};
     use tokio::sync::oneshot;
 
+    #[tokio::test(start_paused = true)]
+    async fn mobile_pair_waits_for_second_discovery_round() {
+        use crate::conn::test_harness::{auto_config, finish_hello};
+        struct Discovery(ReadyDialer, std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl Dialer for Discovery {
+            async fn connect(
+                &self,
+                endpoint: &Endpoint,
+            ) -> Result<Box<dyn Channel>, TransportError> {
+                match endpoint {
+                    Endpoint::LanWs { url, .. } if url.contains("192.168.2.3") => {
+                        self.0.connect(endpoint).await
+                    }
+                    Endpoint::LanWs { .. } => Err(TransportError::Connect("旧地址".into())),
+                    Endpoint::WssRelay { .. } => {
+                        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.0.connect(endpoint).await
+                    }
+                }
+            }
+            async fn discover_lan_urls(&self, _: &str, _: Duration) -> Vec<String> {
+                tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(380))
+                    .await;
+                vec!["ws://192.168.2.3:1/ws".into()]
+            }
+        }
+        let (ch, mut peer) = mock_pair("lan");
+        let d = Arc::new(Discovery(
+            ReadyDialer(std::sync::Mutex::new(Some(ch))),
+            Default::default(),
+        ));
+        let server = async {
+            finish_hello(&mut peer, 0).await;
+            let _ = peer.next_frame().await;
+            peer.send(&ServerFrame::Response {
+                id: 1,
+                result: RpcResult::Ok(Box::new(Reply::Paired { token: "ok".into() })),
+            });
+        };
+        let cfg = auto_config(NetworkMode::Auto);
+        let timing = crate::conn::ConnTiming::for_profile(crate::conn::ConnectionProfile::Mobile);
+        let (res, _) = tokio::join!(
+            redeem_pairing_once(d.clone(), &cfg, "code", "手机", timing),
+            server
+        );
+        assert_eq!(res.unwrap(), "ok");
+        assert!(!d.1.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     struct HangingDialer;
 
     #[async_trait]
@@ -202,7 +261,10 @@ mod tests {
             &lan_config(),
             "code",
             "Mac",
-            Duration::from_millis(50),
+            ConnTiming {
+                handshake_timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
         )
         .await
         .expect_err("拨号超时应返回 Timeout");
@@ -217,7 +279,10 @@ mod tests {
             &lan_config(),
             "code",
             "Mac",
-            Duration::from_millis(50),
+            ConnTiming {
+                handshake_timeout: Duration::from_millis(50),
+                ..Default::default()
+            },
         )
         .await
         .expect_err("发送挂起应触发 send_json 超时");
