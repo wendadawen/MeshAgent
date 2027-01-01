@@ -373,21 +373,14 @@ async fn bug943_idle_reaper_exits_immediately_on_shutdown_and_drop() -> TestResu
     Ok(())
 }
 
-/// BUG-767 & BUG-888: `reset_busy_sessions` 补写 `SessionUpdated(Idle)` 与队列清空，且重启收尾允许断尾续传（保留用户打断边界）。
 #[tokio::test]
 async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail() -> TestResult {
     let dir = TempDir::new("bug767-888")?;
     let store = Arc::new(SqliteStore::open_in_memory().await?);
-    store
-        .save_session(&seed_session("parent-busy", None, SessionStatus::Running))
-        .await?;
-    store
-        .save_session(&seed_session(
-            "child-busy",
-            Some("parent-busy"),
-            SessionStatus::Running,
-        ))
-        .await?;
+    for (id, parent) in [("parent-busy", None), ("child-busy", Some("parent-busy"))] {
+        let session = seed_session(id, parent, SessionStatus::Running);
+        store.save_session(&session).await?;
+    }
     for ev in [
         Event::UserMessage {
             text: "UNFINISHED-BEFORE-RESTART".into(),
@@ -417,6 +410,10 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
     let mut reset_ids = store.reset_busy_sessions(500).await?;
     reset_ids.sort();
     assert_eq!(reset_ids, ["child-busy", "parent-busy"]);
+    let child = store
+        .list_session_events_before("child-busy", None, 1)
+        .await?;
+    assert!(child.is_empty());
     let catchup = store.list_events_since(since_seq, 100).await?;
     for id in ["parent-busy", "child-busy"] {
         assert!(catchup.iter().any(|e| matches!(
