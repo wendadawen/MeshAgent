@@ -66,7 +66,13 @@ fn inspect_and_cleanup_cover_electron_partitions_and_preserve_active_state() {
     assert!(ck && ud.join("Partitions/meshagent-browser/Cookies").exists());
     let unk = r.join("browser-output/unknown/fresh.png");
     put(&unk, 25);
-    cleanup_with_options(r, &parts, None, SystemTime::now(), &never);
+    cleanup_with_options(
+        r,
+        &parts,
+        None,
+        SystemTime::now() + Duration::from_secs(8 * 24 * 3600),
+        &never,
+    );
     assert!(unk.exists());
 }
 
@@ -83,6 +89,11 @@ async fn cleanup_files_reads_active_sessions_from_sqlite_and_protects_output() {
     let live = dir.0.join("browser-output").join(hash16("live"));
     let arch = dir.0.join("browser-output").join(hash16("arch"));
     put(&live.join("a.png"), 42);
+    put(&arch.join("b.png"), 42);
+    let future = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
+    startup_sweep_at(&dir.0, future, &never);
+    assert!(live.join("a.png").is_file());
+    assert!(!arch.exists());
     put(&arch.join("b.png"), 42);
     let root = dir.0.clone();
     tokio::task::spawn_blocking(move || cleanup_files_cancellable(&root, &never))
