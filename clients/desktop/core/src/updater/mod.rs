@@ -427,66 +427,74 @@ impl UpdaterManager {
         Ok(())
     }
 
-    /// 后台检查元数据并在释放 `core.operation` 后再发起静默预下载，不阻塞用户手动检查或立即更新。
+    /// 后台联网检查全程不占 `core.operation`，仅在写入结果时短暂加锁，不阻塞用户手动检查或立即更新。
     pub(super) async fn check_and_prefetch_background(self: &Arc<Self>) -> BgCheckOutcome {
-        let prefetch_job = {
-            let Some(_guard) = self.core.try_lock_operation() else {
-                return BgCheckOutcome::Skipped;
-            };
-            if self.has_active_deferred_watcher() {
-                return BgCheckOutcome::Skipped;
-            }
-            let cfg = self.get_config().await;
-            if !cfg.auto_check {
-                return BgCheckOutcome::Skipped;
-            }
-            let current = self.effective_version();
-            let release = match self.check_desktop_or_ui(&cfg).await {
-                Ok(ProbeOutcome::Found { release, .. }) => release,
-                Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => return BgCheckOutcome::Ran,
-            };
-            if matches!(release, PendingDesktopRelease::Native(_)) {
-                let suppressed =
-                    load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
-                        .await
-                        .is_some_and(|rec| {
-                            is_version_suppressed(
-                                &rec,
-                                &self.config.app_version,
-                                release.version(),
-                                now_unix_ms(),
-                            )
-                        });
-                if suppressed {
-                    self.publish(UpdateStateDto::Error {
-                        current,
-                        message: format_suppressed_message(release.version()),
-                    });
-                    return BgCheckOutcome::Ran;
-                }
-            }
-            let version = release.version().to_owned();
-            if self.has_ready_for(&version) || self.prefetch.is_downloading_version(&version) {
-                return BgCheckOutcome::Ran;
-            }
-            let notes = release.notes();
-            let protocol_version = release.protocol_version();
-            let update_kind = Some(release.update_kind());
-            self.replace_pending(Some(PendingDesktopUpdate {
-                release: release.clone(),
-                cached_path: None,
-            }));
-            self.publish(UpdateStateDto::Available {
-                current,
-                version,
-                notes,
-                protocol_version,
-                update_kind,
-            });
-            (release, cfg)
+        if self.has_active_deferred_watcher() || self.core.try_lock_operation().is_none() {
+            return BgCheckOutcome::Skipped;
+        }
+        let cfg = self.get_config().await;
+        if !cfg.auto_check {
+            return BgCheckOutcome::Skipped;
+        }
+        let current = self.effective_version();
+        let release = match self.check_desktop_or_ui(&cfg).await {
+            Ok(ProbeOutcome::Found { release, .. }) => release,
+            Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => return BgCheckOutcome::Ran,
         };
-        PrefetchSlot::spawn_background(Arc::clone(self), prefetch_job.0, prefetch_job.1);
-        BgCheckOutcome::Ran
+        let (outcome, prefetch) = self.commit_background_release(current, release).await;
+        if let Some(release) = prefetch {
+            PrefetchSlot::spawn_background(Arc::clone(self), release, cfg);
+        }
+        outcome
+    }
+
+    /// 提交后台检查结果：检查期间用户已开始操作、已预约或版本已变化时放弃，返回需要预下载的版本。
+    pub(super) async fn commit_background_release(
+        &self,
+        current: String,
+        release: PendingDesktopRelease,
+    ) -> (BgCheckOutcome, Option<PendingDesktopRelease>) {
+        let Some(_guard) = self.core.try_lock_operation() else {
+            return (BgCheckOutcome::Skipped, None);
+        };
+        if self.has_active_deferred_watcher() || self.effective_version() != current {
+            return (BgCheckOutcome::Skipped, None);
+        }
+        if matches!(release, PendingDesktopRelease::Native(_)) {
+            let suppressed = load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
+                .await
+                .is_some_and(|rec| {
+                    is_version_suppressed(
+                        &rec,
+                        &self.config.app_version,
+                        release.version(),
+                        now_unix_ms(),
+                    )
+                });
+            if suppressed {
+                self.publish(UpdateStateDto::Error {
+                    current,
+                    message: format_suppressed_message(release.version()),
+                });
+                return (BgCheckOutcome::Ran, None);
+            }
+        }
+        let version = release.version().to_owned();
+        if self.has_ready_for(&version) || self.prefetch.is_downloading_version(&version) {
+            return (BgCheckOutcome::Ran, None);
+        }
+        self.replace_pending(Some(PendingDesktopUpdate {
+            release: release.clone(),
+            cached_path: None,
+        }));
+        self.publish(UpdateStateDto::Available {
+            current,
+            version,
+            notes: release.notes(),
+            protocol_version: release.protocol_version(),
+            update_kind: Some(release.update_kind()),
+        });
+        (BgCheckOutcome::Ran, Some(release))
     }
 
     fn restored_pending_state(&self, current: &str) -> UpdateStateDto {

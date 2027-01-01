@@ -295,6 +295,37 @@ async fn manual_check_official_error_keeps_pending_and_never_publishes_up_to_dat
 }
 
 #[tokio::test]
+async fn background_result_yields_to_user_operation_and_version_change() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mgr, _rx) = test_manager(&dir);
+    let rel = test_release("0.10.5")?;
+
+    // 用户操作持锁或检查期间版本已变化时，后台结果不得覆盖状态。
+    let guard = mgr.core.try_lock_operation().ok_or("应能加锁")?;
+    let (outcome, prefetch) = mgr
+        .commit_background_release("0.10.4".into(), rel.clone())
+        .await;
+    assert_eq!(outcome, BgCheckOutcome::Skipped);
+    assert!(prefetch.is_none());
+    drop(guard);
+    let (outcome, _) = mgr
+        .commit_background_release("0.10.3".into(), rel.clone())
+        .await;
+    assert_eq!(outcome, BgCheckOutcome::Skipped);
+    assert!(mgr.core.with_pending(|p| p.is_none()));
+
+    let (outcome, prefetch) = mgr.commit_background_release("0.10.4".into(), rel).await;
+    assert_eq!(outcome, BgCheckOutcome::Ran);
+    assert!(prefetch.is_some());
+    assert!(matches!(
+        mgr.state_snapshot(),
+        UpdateStateDto::Available { .. }
+    ));
+    assert!(mgr.core.try_lock_operation().is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn background_prefetch_allows_lock_free_check_and_manual_adoption() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let (mgr, _rx) = test_manager(&dir);
