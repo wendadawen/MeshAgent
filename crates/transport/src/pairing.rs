@@ -241,6 +241,9 @@ mod tests {
         let decoded = PairingPayload::decode(&format!("  {code}\n")).expect("decode valid payload");
         assert_eq!(decoded, payload);
 
+        let mut grouped = code.clone();
+        grouped.insert(45, ' ');
+        assert_eq!(PairingPayload::decode(&grouped).unwrap(), payload);
         let debug_str = format!("{payload:?}");
         assert!(!debug_str.contains("secret-once"));
         assert!(debug_str.contains("[REDACTED]"));

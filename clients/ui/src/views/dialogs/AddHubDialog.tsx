@@ -18,8 +18,6 @@ const QrScanner = lazy(() =>
 );
 
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g;
-const PAIR_CODE_RE = /^ma1-\S+$/;
-
 function sanitizePairingCode(raw: string): string {
   return raw.replace(ZERO_WIDTH_RE, "").trim();
 }
@@ -108,10 +106,6 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     const clean = sanitizePairingCode(raw);
     if (!clean) {
       setError("请输入配对码");
-      return;
-    }
-    if (!PAIR_CODE_RE.test(clean)) {
-      setError("无效配对码，需以 ma1- 开头");
       return;
     }
     runPairAttempt(() => addHub(clean), "配对失败，请检查配对码后重试");

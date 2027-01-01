@@ -200,14 +200,16 @@ describe("设置页并发锁与跨 Hub 隔离", () => {
 });
 
 describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
-  it("AddHubDialog 拒绝非法配对码、剥离零宽字符、拦 IME Enter、迟到成功并支持重配对关窗", async () => {
+  it("AddHubDialog 原生校验分组配对码、剥离零宽字符、拦 IME Enter、迟到成功并支持重配对关窗", async () => {
     const addSpy = vi.spyOn(hubActions, "addHub").mockResolvedValue(true);
     const first = render(<AddHubDialog />);
     const input = screen.getByPlaceholderText("输入 ma1-… 配对码");
+    addSpy.mockResolvedValueOnce(false);
     fireEvent.change(input, { target: { value: "http://evil.example" } });
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
-    expect(screen.getByRole("alert").textContent).toContain("ma1-");
-    expect(addSpy).not.toHaveBeenCalled();
+    expect(addSpy).toHaveBeenCalledWith("http://evil.example");
+    expect((await screen.findByRole("alert")).textContent).toContain("配对失败");
+    addSpy.mockClear();
 
     // IME 上屏伴随 Enter 不误提交
     fireEvent.change(input, { target: { value: "ma1-ime" } });
@@ -216,9 +218,9 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(addSpy).not.toHaveBeenCalled();
 
-    fireEvent.change(input, { target: { value: "\u200bma1-abc\u200d123\ufeff " } });
+    fireEvent.change(input, { target: { value: "\u200bma1-ab c\u200d123\ufeff " } });
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
-    expect(addSpy).toHaveBeenCalledWith("ma1-abc123");
+    expect(addSpy).toHaveBeenCalledWith("ma1-ab c123");
     first.unmount();
 
     // 原生兑换完成前持续锁定，迟到的成功仍关窗。
