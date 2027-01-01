@@ -339,6 +339,7 @@ function decision(env: EventEnvelope) {
     type === "approval_requested" ||
     type === "approval_resolved" ||
     type === "question_requested" ||
+    type === "answer_pending" ||
     type === "question_resolved" ||
     type === "request_escalated"
   );

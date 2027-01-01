@@ -2,7 +2,7 @@ use super::extra::mock_params;
 use super::*;
 use crate::sessions::SwitchAgentParams;
 
-fn switch(id: &str, provider: ProviderKind) -> SwitchAgentParams {
+pub(super) fn switch(id: &str, provider: ProviderKind) -> SwitchAgentParams {
     SwitchAgentParams {
         session_id: id.to_owned(),
         provider,

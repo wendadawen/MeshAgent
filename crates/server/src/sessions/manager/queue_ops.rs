@@ -63,53 +63,38 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (removed, restored_summary) = live
-            .commit_queue_edit(
-                &self.engine,
-                |state| {
-                    let not_found = || SessionError::NotFound(queue_id.to_owned());
-                    let pos = state
-                        .queue
-                        .iter()
-                        .position(|item| item.id == queue_id)
-                        .ok_or_else(not_found)?;
-                    if state.gate == QueueGate::Promoting && pos == 0 {
-                        return Err(not_found());
+        live.commit_queue_edit(
+            &self.engine,
+            |state| {
+                let not_found = || SessionError::NotFound(queue_id.to_owned());
+                let pos = state
+                    .queue
+                    .iter()
+                    .position(|item| item.id == queue_id)
+                    .ok_or_else(not_found)?;
+                if state.gate == QueueGate::Promoting && pos == 0 {
+                    return Err(not_found());
+                }
+                let mut queue = queue_snapshot(&state.queue);
+                queue.remove(pos);
+                let held = state.gate == QueueGate::Held && !queue.is_empty();
+                Ok((queue, held, ()))
+            },
+            |state, ()| {
+                let removed = state.take_queued(queue_id);
+                if removed.is_ok() {
+                    state.clear_deferred_answer_owner(queue_id);
+                    if state.queue.is_empty()
+                        && state.system_queue.is_empty()
+                        && state.gate == QueueGate::Held
+                    {
+                        state.gate = QueueGate::Open;
                     }
-                    let mut queue = queue_snapshot(&state.queue);
-                    queue.remove(pos);
-                    let held = state.gate == QueueGate::Held && !queue.is_empty();
-                    Ok((queue, held, ()))
-                },
-                |state, ()| {
-                    let removed = state.take_queued(queue_id);
-                    let mut restored = None;
-                    if removed.is_ok() {
-                        if state.clear_deferred_answer_owner(queue_id) {
-                            let prev = state.session.pending_summary.clone();
-                            crate::sessions::pump::sync_pending_summary(state);
-                            if state.session.pending_summary != prev {
-                                state.session.updated_at = crate::util::now_ms();
-                                restored = Some(state.snapshot());
-                            }
-                        }
-                        if state.queue.is_empty()
-                            && state.system_queue.is_empty()
-                            && state.gate == QueueGate::Held
-                        {
-                            state.gate = QueueGate::Open;
-                        }
-                    }
-                    (removed, restored)
-                },
-            )
-            .await?;
-        if let Some((rev, session)) = restored_summary {
-            let _ = live
-                .persist_snapshot(&self.engine, rev, &session, None)
-                .await;
-        }
-        removed
+                }
+                removed
+            },
+        )
+        .await?
     }
 
     /// 原地修改排队中尚未发送的消息正文（不改变原排队位置与已附加图片；已提升队首不可改）。

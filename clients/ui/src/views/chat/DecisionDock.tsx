@@ -223,6 +223,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       requestId: string,
       isChildSource: boolean,
       action: () => Promise<boolean>,
+      optimistic = true,
     ): Promise<boolean> => {
       if (!isInteractive(useMesh.getState())) return false;
       const key = `${sid}:${requestId}`;
@@ -242,6 +243,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
         const ok = await action();
         if (
           ok &&
+          optimistic &&
           submitGenRef.current === gen &&
           scopeRef.current.hubId === expected.hubId &&
           scopeRef.current.sessionId === expected.sessionId
@@ -266,7 +268,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
 
   const handleSubmitAnswer = useCallback(
     (sid: string, requestId: string, isChildSource: boolean, text: string) =>
-      submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, text)),
+      submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, text), false),
     [submitDecision],
   );
 

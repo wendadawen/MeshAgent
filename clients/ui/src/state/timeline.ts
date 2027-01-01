@@ -305,6 +305,8 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
         stream.parts = parts;
         return { ...turn, lastStreamAt: null, timing: markPreBlocked(turn.timing), parts };
       });
+    case "answer_pending":
+      return resolveOrStash(t, ev.question_id, { kind: "delivery", pending: ev.pending });
     case "question_resolved":
       return resolveOrStash(t, ev.question_id, {
         kind: "question",

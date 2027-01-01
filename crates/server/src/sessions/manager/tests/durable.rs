@@ -147,3 +147,151 @@ async fn async_failures_hold_remaining_messages() -> TestResult {
     }
     Ok(())
 }
+
+fn ask() -> DriverEvent {
+    DriverEvent::QuestionRequested {
+        question_id: "q".into(),
+        items: vec![mesh_protocol::QuestionItem {
+            id: "p".into(),
+            prompt: "选哪个".into(),
+            options: vec![],
+            multi_select: false,
+        }],
+        deferred: true,
+    }
+}
+#[tokio::test]
+async fn ordinary_queue_never_answers_later_question() -> TestResult {
+    let (h, sid, ch) = manual_events().await?;
+    let mut rx = h.manager.subscribe();
+    h.manager
+        .send_message(&sid, "顺便改标题", vec![], false)
+        .await?;
+    ch.send(ask())?;
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |ev| matches!(ev, Event::TurnStarted { .. })).await?;
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
+    assert_eq!(h.manager.list_pending().await.1.len(), 1);
+    Ok(())
+}
+#[tokio::test]
+async fn queued_answer_restarts_and_reopens_on_cancel_or_failed_delivery() -> TestResult {
+    let (mut h, sid, ch) = manual_events().await?;
+    let mut rx = h.manager.subscribe();
+    ch.send(ask())?;
+    wait_event(&mut rx, |ev| matches!(ev, Event::QuestionRequested { .. })).await?;
+    h.manager.respond_question(&sid, "q", "乙").await?;
+    assert!(
+        h.manager
+            .get_session_detail(&sid, None)
+            .await?
+            .pending_questions
+            .is_empty()
+    );
+    let m = h.restart_manager().await;
+    h.store.reset_busy_sessions(222).await?;
+    let d = m.get_session_detail(&sid, None).await?;
+    assert!(d.pending_questions.is_empty());
+    assert!(m.list_pending().await.1.is_empty());
+    m.cancel_queued_message(&sid, &d.queue[0].id).await?;
+    assert_eq!(m.list_pending().await.1.len(), 1);
+    Ok(())
+}
+#[tokio::test]
+async fn answer_reopens_after_async_rejection() -> TestResult {
+    let (h, sid, ch) = manual_events().await?;
+    let mut rx = h.manager.subscribe();
+    ch.send(ask())?;
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
+    h.manager.respond_question(&sid, "q", "乙").await?;
+    ch.send(terminal(Some(ErrorCode::ProviderUnavailable)))?;
+    wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
+    assert_eq!(h.manager.list_pending().await.1.len(), 1);
+    h.manager.respond_question(&sid, "q", "甲").await?;
+    ch.send(terminal(None))?;
+    wait_event(
+        &mut rx,
+        |ev| matches!(ev,Event::QuestionResolved{answer,..} if answer=="甲"),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_deny_note_is_never_resent() -> TestResult {
+    let cfg = FakeDriverConfig {
+        native_steer: true,
+        uncertain_steer: true,
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    };
+    let log = cfg.log.clone();
+    let steer = cfg.steered.clone();
+    let h = TestHub::with_drivers("deny", vec![Arc::new(FakeDriver::from_config(cfg))]).await?;
+    let sid = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    let mut rx = h.manager.subscribe();
+    events::start_blocked(&h.manager, &mut rx, &sid, "block").await?;
+    h.manager
+        .respond_approval(
+            &sid,
+            "ap-1",
+            ApprovalDecision::Deny,
+            Some("修改说明".into()),
+        )
+        .await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    let live = h.manager.live_for(&sid).await?;
+    let _guard = live.action.lock().await;
+    assert_eq!(*steer.lock().await, ["修改说明"]);
+    assert_eq!(*log.lock().await, ["block"]);
+    Ok(())
+}
+#[tokio::test]
+async fn rejected_turn_keeps_handoff_for_next_attempt() -> crate::sessions::test_support::TestResult
+{
+    use mesh_providers::DriverEvent;
+    let cfg = FakeDriverConfig {
+        turn_hook: Some(Arc::new(|ctx| {
+            if ctx.text.ends_with("首次投递") {
+                ctx.emit(DriverEvent::ExternalId {
+                    external_id: "native".into(),
+                });
+                ctx.finish(false);
+                return Ok(true);
+            }
+            Ok(false)
+        })),
+        ..FakeDriverConfig::new(ProviderKind::Claude)
+    };
+    let log = cfg.log.clone();
+    let h = TestHub::with_drivers(
+        "handoff",
+        vec![
+            Arc::new(FakeDriver::from_config(FakeDriverConfig::new(
+                ProviderKind::Mock,
+            ))),
+            Arc::new(FakeDriver::from_config(cfg)),
+        ],
+    )
+    .await?;
+    let id = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    let mut rx = h.manager.subscribe();
+    for text in ["重要约束", "首次投递", "重试"] {
+        if text == "首次投递" {
+            h.manager
+                .switch_session_agent(super::agent_switch::switch(&id, ProviderKind::Claude))
+                .await?;
+        }
+        h.manager.send_message(&id, text, vec![], false).await?;
+        wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    }
+    assert!(log.lock().await[1].contains("重要约束"));
+    Ok(())
+}

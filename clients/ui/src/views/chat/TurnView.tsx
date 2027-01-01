@@ -99,7 +99,7 @@ function reuseUnchangedToolGroups(prev: RenderBlock[], next: RenderBlock[]): Ren
 
 function pending(part: Part) {
   return (
-    (part.kind === "question" && !part.cancelled && part.answer === null) ||
+    (part.kind === "question" && !part.answerPending && !part.cancelled && part.answer === null) ||
     (part.kind === "approval" && !part.cancelled && part.decision === null)
   );
 }
@@ -492,6 +492,8 @@ const PartView = memo(function PartView(props: {
     case "question":
       if (part.answer === null && !part.cancelled) {
         const promptPreview = part.items[0]?.prompt.trim() || "待回答问题";
+        if (part.answerPending)
+          return <span className={dockStyles.pendingAnchorText}>回答待发送 · {promptPreview}</span>;
         return (
           <button
             type="button"

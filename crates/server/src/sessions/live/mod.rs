@@ -24,6 +24,7 @@ pub(in crate::sessions) use persist::{
 
 /// 单轮收尾结算结果（供正常结束、启动失败与驱动异常退出三条路径共享，避免状态遗漏）。
 pub(in crate::sessions) struct FinishedTurn {
+    pub released_answer: Option<String>,
     pub session: Session,
     pub turn_id: String,
     pub model_label: String,
@@ -187,7 +188,10 @@ impl LiveState {
     ) -> Option<FinishedTurn> {
         let turn = self.current_turn.take()?;
         let done = ok && !interrupted;
-        self.clear_deferred_answer_owner(&turn.id);
+        let released_answer = self
+            .clear_deferred_answer_owner(&turn.id)
+            .then_some(turn.answering_question_id.clone())
+            .flatten();
         self.pending.clear();
         if done {
             self.consecutive_agent_exits = 0;
@@ -230,6 +234,7 @@ impl LiveState {
         self.mark_active(now);
         let (rev, session) = self.snapshot();
         Some(FinishedTurn {
+            released_answer,
             session,
             turn_id,
             model_label,

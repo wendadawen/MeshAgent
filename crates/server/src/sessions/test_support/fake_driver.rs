@@ -166,6 +166,9 @@ impl DriverSession for FakeSession {
             return Err(ProviderError::Unsupported("no steer".into()));
         }
         self.cfg.steered.lock().await.push(input.text.clone());
+        if self.cfg.uncertain_steer {
+            return Err(ProviderError::Process("回执超时".into()));
+        }
         Ok(())
     }
 

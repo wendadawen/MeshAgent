@@ -118,12 +118,16 @@ impl SessionManager {
                     }
                     Ok(SteerOutcome::NotSteered) => true,
                     Err(err) => {
-                        tracing::warn!(
-                            session_id,
-                            approval_id,
-                            "审批已拒绝落库，拒绝附言实时插话失败，降级排队: {err}"
-                        );
-                        true
+                        tracing::warn!(session_id, approval_id, "拒绝附言投递结果未知：{err}");
+                        crate::sessions::engine::publish(
+                            &self.engine,
+                            Some(session_id),
+                            Event::TextDelta {
+                                text: format!("\n\n审批已拒绝，附言送达情况未知，未重发。\n{note}"),
+                            },
+                        )
+                        .await?;
+                        false
                     }
                 };
             if should_enqueue
@@ -441,21 +445,6 @@ impl SessionManager {
                     Some(question_id),
                 )
                 .await?;
-                let snapshot = {
-                    let mut state = live.inner.lock().await;
-
-                    let prev = state.session.pending_summary.clone();
-                    crate::sessions::pump::sync_pending_summary(&mut state);
-                    (state.session.pending_summary != prev).then(|| {
-                        state.session.updated_at = now_ms();
-                        state.snapshot()
-                    })
-                };
-                if let Some((rev, session)) = snapshot {
-                    let _ = live
-                        .persist_snapshot(&self.engine, rev, &session, None)
-                        .await;
-                }
             } else {
                 let spec = TurnSpec::chat(answer, Vec::new(), is_top_level)
                     .with_answering_question(question_id);

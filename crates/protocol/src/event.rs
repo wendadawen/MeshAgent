@@ -137,6 +137,8 @@ pub enum Event {
     },
     /// Agent 发起提问请求。
     QuestionRequested { request: QuestionRequest },
+    /// 异步回答已占位或已释放，等待原生投递确认期间不重复提问。
+    AnswerPending { question_id: String, pending: bool },
     /// Agent 提问已回答。
     QuestionResolved {
         question_id: String,

@@ -279,25 +279,57 @@ impl LiveSession {
         apply: impl FnOnce(&mut LiveState, P) -> R,
     ) -> Result<R, SessionError> {
         let mut gate = self.persist_gate.lock().await;
-        let (session, queue, held, plan) = {
+        let (session, mut events, plan) = {
             let state = self.inner.lock().await;
             let (queue, held, plan) = build(&state)?;
-            (state.session.clone(), queue, held, plan)
+            let mut session = state.session.clone();
+            let mut occupied = state.in_flight_deferred_answers.clone();
+            let mut events = Vec::new();
+            occupied.retain(|qid, owner| {
+                let keep =
+                    state.turn_id() == Some(owner.as_str()) || queue.iter().any(|m| &m.id == owner);
+                if !keep {
+                    events.push(Event::AnswerPending {
+                        question_id: qid.clone(),
+                        pending: false,
+                    });
+                }
+                keep
+            });
+            if let Some((msg, Some(qid))) = incoming {
+                occupied.insert(qid.to_owned(), msg.id.clone());
+                events.push(Event::AnswerPending {
+                    question_id: qid.to_owned(),
+                    pending: true,
+                });
+            }
+            if !events.is_empty() {
+                session.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                    &state.pending,
+                    &state.pending_questions,
+                    &occupied,
+                );
+                session.updated_at = crate::util::now_ms();
+            }
+            events.push(Event::QueueUpdated { queue, held });
+            (session, events, plan)
         };
+        if events.len() > 1 {
+            events.push(Event::SessionUpdated {
+                session: Box::new(engine.enrich(session.clone()).await),
+            });
+        }
         let _guard = engine.publish_lock.lock().await;
         let saved = engine
             .store
-            .save_with_pending(
-                &session,
-                vec![Event::QueueUpdated { queue, held }],
-                clear_auto_continue_paused,
-                incoming,
-            )
+            .save_with_pending(&session, events, clear_auto_continue_paused, incoming)
             .await
             .map_err(engine::map_store)?;
         let out = {
             let mut state = self.inner.lock().await;
             let out = apply(&mut state, plan);
+            state.session.pending_summary = session.pending_summary;
+            state.session.updated_at = session.updated_at;
             *gate = state.advance_rev();
             out
         };

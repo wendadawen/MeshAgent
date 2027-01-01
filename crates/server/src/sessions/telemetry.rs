@@ -38,6 +38,8 @@ pub(super) struct ActiveTurn {
     pub compact: Option<CompactTurnState>,
     /// 本轮为回答某条指定 `deferred` 异步提问而启动（仅在 `deliver()` 成功后精确闭合该提问）。
     pub answering_question_id: Option<String>,
+    pub answer: Option<(String, mesh_protocol::DecisionActor)>,
+    pub handoff: Option<super::handoff::HandoffCommit>,
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
     started_at: Instant,
@@ -69,6 +71,8 @@ impl ActiveTurn {
                 ..CompactTurnState::default()
             }),
             answering_question_id: None,
+            answer: None,
+            handoff: None,
             git_base_sha: None,
             started_at: Instant::now(),
             wait_started_at: None,

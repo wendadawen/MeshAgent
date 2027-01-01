@@ -21,7 +21,7 @@ use crate::sessions::telemetry::context_boundary_with_limit;
 mod queue;
 mod reserve;
 
-use queue::resolve_deferred_questions;
+use queue::resolve_deferred_question;
 pub(super) use queue::{
     DeferredSteer, SteerOutcome, enqueue, enqueue_preserving_gate, enqueue_with_resume,
     launch_promoted_message, settle_after_turn, try_steer,
@@ -242,7 +242,11 @@ async fn launch(
         user_msg_seq,
         turn_started_seq,
         answering_question_id,
-        input: TurnInput { text, images },
+        input: TurnInput {
+            delivery_id: None,
+            text,
+            images,
+        },
         collab: saved.clone(),
     };
     if cold {
@@ -273,12 +277,13 @@ async fn deliver(
         kind,
         user_msg_seq,
         turn_started_seq,
+        turn_id,
         answering_question_id,
         input,
         collab,
         ..
     } = turn;
-    let raw_text = input.text.clone();
+    let raw_text = answering_question_id.as_ref().map(|_| input.text.clone());
     let is_collab = collab.is_some();
     let anchor_seq = user_msg_seq.or(turn_started_seq);
     let (text, handoff_commit) = match anchor_seq {
@@ -326,31 +331,61 @@ async fn deliver(
         }
         None => (input.text, None),
     };
+    let delivery_id = if handoff_commit.is_some() || answering_question_id.is_some() {
+        let mut state = live.inner.lock().await;
+        let active = state
+            .current_turn
+            .as_mut()
+            .filter(|t| t.id == turn_id)
+            .ok_or_else(|| ProviderError::Process("轮次已结束".into()))?;
+        active.handoff = handoff_commit;
+        active.answer = raw_text.map(|text| {
+            (
+                text,
+                if is_collab {
+                    DecisionActor::ParentSession
+                } else {
+                    DecisionActor::Human
+                },
+            )
+        });
+        Some(turn_id)
+    } else {
+        None
+    };
     driver
         .send_turn(TurnInput {
+            delivery_id,
             text,
             images: input.images,
         })
-        .await?;
-    if let Some(commit) = handoff_commit {
+        .await
+}
+
+/// 只确认同代同轮的输入。成功终态也能证明已送达。
+pub(super) async fn confirm_delivery(engine: &Engine, live: &LiveSession, expected: Option<&str>) {
+    let (handoff, answer) = {
+        let mut state = live.inner.lock().await;
+        let Some(turn) = state
+            .current_turn
+            .as_mut()
+            .filter(|t| expected.is_none_or(|id| t.id == id))
+        else {
+            return;
+        };
+        (
+            turn.handoff.take(),
+            turn.answer.take().zip(turn.answering_question_id.clone()),
+        )
+    };
+    if let Some(commit) = handoff {
         commit.commit(engine).await;
     }
-    if kind == TurnKind::Chat && !raw_text.trim().is_empty() {
-        let actor = if is_collab {
-            DecisionActor::ParentSession
-        } else {
-            DecisionActor::Human
-        };
-        resolve_deferred_questions(
-            engine,
-            live,
-            &raw_text,
-            actor,
-            answering_question_id.as_deref(),
-        )
-        .await;
+    if let Some(((text, actor), qid)) = answer {
+        if let Err(err) = resolve_deferred_question(engine, live, &text, actor, &qid).await {
+            tracing::error!(%qid,"回答已投递，保存失败：{err}");
+        }
     }
-    Ok(())
 }
 
 /// 冷启动后台流程：预热驱动后在 `action` 锁内投递；期间被打断（轮次已变）则放弃投递。
@@ -481,6 +516,15 @@ pub(super) async fn settle_turn(
     }
     let boundary = finished.emit_compact_boundary.then(|| {
         context_boundary_with_limit(ContextResetKind::Compact, finished.session.context_limit)
+    });
+    let boundary = boundary.or_else(|| {
+        finished
+            .released_answer
+            .as_ref()
+            .map(|qid| mesh_protocol::Event::AnswerPending {
+                question_id: qid.clone(),
+                pending: false,
+            })
     });
     crate::sessions::collab::settle_turn_atomic(engine, live, finished, boundary, outcome, collab)
         .await

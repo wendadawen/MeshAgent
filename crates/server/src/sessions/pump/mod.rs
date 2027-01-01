@@ -211,7 +211,24 @@ async fn handle_event(
     live: &Arc<LiveSession>,
     event: DriverEvent,
 ) -> Result<(), SessionError> {
+    if matches!(
+        &event,
+        DriverEvent::QuestionRequested { .. }
+            | DriverEvent::ApprovalRequested { .. }
+            | DriverEvent::ToolStarted { .. }
+            | DriverEvent::TurnFinished {
+                ok: true,
+                interrupted: false,
+                ..
+            }
+    ) {
+        crate::sessions::turn::confirm_delivery(engine, live, None).await;
+    }
     match event {
+        DriverEvent::InputAccepted { turn_id } => {
+            crate::sessions::turn::confirm_delivery(engine, live, Some(&turn_id)).await;
+            Ok(())
+        }
         DriverEvent::ProcessStateChanged { alive } => on_process_state(engine, live, alive).await,
         DriverEvent::ExternalId { external_id } => {
             apply_external_id(engine, live, external_id).await

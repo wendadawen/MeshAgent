@@ -307,6 +307,8 @@ function isValidOrphanDecision(v: unknown): boolean {
       return (
         isStr(v.answer) && isStr(v.by) && DECISION_ACTORS.has(v.by) && isFiniteNum(v.resolvedAt)
       );
+    case "delivery":
+      return isBool(v.pending);
     case "escalated":
       return true;
     default:

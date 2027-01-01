@@ -412,7 +412,12 @@ impl SessionManager {
                 queue_snapshot(&state.queue),
                 state.is_queue_held(),
                 state.pending.clone(),
-                state.pending_questions.clone(),
+                state
+                    .pending_questions
+                    .iter()
+                    .filter(|q| !state.in_flight_deferred_answers.contains_key(&q.id))
+                    .cloned()
+                    .collect(),
             )
         };
         let session = self.engine.enrich(session).await;
@@ -481,7 +486,7 @@ impl SessionManager {
                     &live,
                     text,
                     &images,
-                    crate::sessions::turn::DeferredSteer::AllUnowned,
+                    crate::sessions::turn::DeferredSteer::Ignore,
                 )
                 .await?
                 {
@@ -503,8 +508,18 @@ impl SessionManager {
                 .await;
             (queue_id.is_some(), queue_id)
         } else {
-            let spec =
+            let mut spec =
                 TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bumped_pinned_at);
+            // 空闲会话仅有一道待答题时，允许直接输入回复，目标在接收时冻结。
+            if !text.is_empty() && !text.starts_with('/') {
+                let state = live.inner.lock().await;
+                let mut targets = state.pending_questions.iter().filter(|q| {
+                    q.deferred && !state.in_flight_deferred_answers.contains_key(&q.id)
+                });
+                if let (Some(q), None) = (targets.next(), targets.next()) {
+                    spec = spec.with_answering_question(&q.id);
+                }
+            }
             launch_turn(&self.engine, &live, spec).await?;
             (false, None)
         };

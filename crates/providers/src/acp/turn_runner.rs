@@ -46,6 +46,12 @@ pub(super) async fn run_turn(
     cancel_grace: Duration,
 ) {
     let outcome = execute_turn(&state, &input, turn_gen, cancel_grace).await;
+    if outcome
+        .as_ref()
+        .is_ok_and(|(reason, _)| reason != "cancelled")
+    {
+        input.accepted(&state.events);
+    }
     {
         let mut steer = state.active_steer.lock().await;
         if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {

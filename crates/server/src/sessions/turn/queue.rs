@@ -30,8 +30,6 @@ pub(in crate::sessions) enum SteerOutcome {
 pub(in crate::sessions) enum DeferredSteer<'a> {
     /// 审批拒绝附言：不闭合任何异步提问。
     Ignore,
-    /// 普通用户插话：闭合所有未占用在途回答的异步提问。
-    AllUnowned,
     /// 显式回答某条异步提问：精准闭合目标提问，且不因文本以 `/` 开头而被误判为斜杠命令。
     AnswerQuestion(&'a str),
 }
@@ -68,6 +66,7 @@ pub(in crate::sessions) async fn try_steer(
         )
     };
     let input = TurnInput {
+        delivery_id: None,
         text: text.to_owned(),
         images: images.to_vec(),
     };
@@ -90,25 +89,18 @@ pub(in crate::sessions) async fn try_steer(
             if !steered_text.trim().is_empty() {
                 match deferred {
                     DeferredSteer::Ignore => {}
-                    DeferredSteer::AllUnowned => {
-                        resolve_deferred_questions(
-                            engine,
-                            live,
-                            &steered_text,
-                            DecisionActor::Human,
-                            None,
-                        )
-                        .await;
-                    }
                     DeferredSteer::AnswerQuestion(qid) => {
-                        resolve_deferred_questions(
+                        if let Err(err) = resolve_deferred_question(
                             engine,
                             live,
                             &steered_text,
                             DecisionActor::Human,
-                            Some(qid),
+                            qid,
                         )
-                        .await;
+                        .await
+                        {
+                            return Ok(SteerOutcome::SteeredPersistFailed(err));
+                        }
                     }
                 }
             }
@@ -318,82 +310,55 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next, err
     }
 }
 
-/// 在对话轮次真正投递给驱动（或成功插话）后，统一清除匹配的异步提问并同步刷新摘要与广播 `QuestionResolved`。
-/// 父会话代答时严禁越权清空已升级给人工的提问，指定 `target_question_id` 时仅闭合目标提问。
-pub(super) async fn resolve_deferred_questions(
+/// 只结清本次投递绑定的题目，父会话不能代答已升级给人的问题。
+pub(super) async fn resolve_deferred_question(
     engine: &Engine,
     live: &LiveSession,
     answer: &str,
     actor: DecisionActor,
-    target_question_id: Option<&str>,
-) {
-    // 纯图片消息不得以空串闭合待答异步提问。
+    qid: &str,
+) -> Result<(), SessionError> {
     if answer.trim().is_empty() {
-        return;
+        return Ok(());
     }
-    let is_parent = actor == DecisionActor::ParentSession;
-    let (removed, snapshot) = {
-        let mut state = live.inner.lock().await;
-        let mut removed = Vec::new();
-        let state_ref = &mut *state;
-        let in_flight = &state_ref.in_flight_deferred_answers;
-        state_ref.pending_questions.retain(|q| {
-            let allowed_actor = !is_parent || q.awaiting_parent;
-            let matched = match target_question_id {
-                Some(tid) => q.id == tid,
-                // 通用回复不误闭合已有在途/排队正式回答的异步提问。
-                None => !in_flight.contains_key(&q.id),
-            };
-            if q.deferred && allowed_actor && matched {
-                removed.push(q.id.clone());
-                false
-            } else {
-                true
+    live.commit_session_built_event(
+        engine,
+        |state| {
+            if !state.pending_questions.iter().any(|q| {
+                q.id == qid
+                    && q.deferred
+                    && (actor != DecisionActor::ParentSession || q.awaiting_parent)
+            }) {
+                return Ok(None);
             }
-        });
-        if removed.is_empty() {
-            return;
-        }
-        for qid in &removed {
+            let mut next = state.session.clone();
+            let mut questions = state.pending_questions.clone();
+            questions.retain(|q| q.id != qid);
+            next.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                &state.pending,
+                &questions,
+                &state.in_flight_deferred_answers,
+            );
+            next.updated_at = now_ms();
+            Ok(Some((
+                next,
+                Some(Event::QuestionResolved {
+                    question_id: qid.to_owned(),
+                    answer: answer.to_owned(),
+                    resolved_by: actor,
+                }),
+                questions,
+            )))
+        },
+        |state, next, questions| {
+            state.pending_questions = questions;
             state.in_flight_deferred_answers.remove(qid);
-        }
-        crate::sessions::pump::sync_pending_summary(&mut state);
-        state.session.updated_at = now_ms();
-        (removed, state.snapshot())
-    };
-    let (rev, session) = snapshot;
-    let mut iter = removed.into_iter();
-    if let Some(first_id) = iter.next() {
-        let event = Event::QuestionResolved {
-            question_id: first_id.clone(),
-            answer: answer.to_owned(),
-            resolved_by: actor,
-        };
-        if let Err(err) = live
-            .persist_snapshot(engine, rev, &session, Some(event))
-            .await
-        {
-            tracing::warn!(
-                session_id = %session.id,
-                question_id = %first_id,
-                "广播异步提问已解决事件失败: {err}"
-            );
-        }
-    }
-    for question_id in iter {
-        let event = Event::QuestionResolved {
-            question_id: question_id.clone(),
-            answer: answer.to_owned(),
-            resolved_by: actor,
-        };
-        if let Err(err) = engine::publish(engine, Some(&session.id), event).await {
-            tracing::warn!(
-                session_id = %session.id,
-                question_id,
-                "广播异步提问已解决事件失败: {err}"
-            );
-        }
-    }
+            state.session.pending_summary = next.pending_summary.clone();
+            state.session.updated_at = next.updated_at;
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 /// 所有终态走同一条续跑路径。连续投递失败时迭代消费已记账的轮次，避免递归和重复发送。

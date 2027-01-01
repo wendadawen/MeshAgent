@@ -134,6 +134,15 @@ pub(super) async fn reserve_turn(
         if has_stale_driver {
             session.process_alive = false;
         }
+        if let Some(qid) = &answering_question_id {
+            let mut occupied = state.in_flight_deferred_answers.clone();
+            occupied.insert(qid.clone(), turn_id.clone());
+            session.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                &state.pending,
+                &state.pending_questions,
+                &occupied,
+            );
+        }
         session.status = SessionStatus::Running;
         session.unread = false;
         session.updated_at = updated_at;
@@ -164,6 +173,14 @@ pub(super) async fn reserve_turn(
     events.push(Event::SessionUpdated {
         session: Box::new(enriched),
     });
+    if let Some(qid) = &answering_question_id
+        && queued_id.is_none()
+    {
+        events.push(Event::AnswerPending {
+            question_id: qid.clone(),
+            pending: true,
+        });
+    }
     if let Some(queue) = queue_after_open {
         events.push(Event::QueueUpdated { queue, held: false });
     }
@@ -212,6 +229,7 @@ pub(super) async fn reserve_turn(
             if open_gate {
                 state.gate = QueueGate::Open;
             }
+            state.session.pending_summary = session.pending_summary.clone();
             state.session.status = SessionStatus::Running;
             state.session.unread = false;
             state.session.updated_at = updated_at;

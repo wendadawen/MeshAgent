@@ -38,14 +38,14 @@ async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> 
         launch_next(&hub.manager.engine, &live, &next, None).await,
         Err(LaunchError::BeforeCommit(SessionError::InvalidInput(_)))
     ));
-    resolve_deferred_questions(
+    resolve_deferred_question(
         &hub.manager.engine,
         &live,
         "   ",
         DecisionActor::Human,
-        None,
+        "q-def",
     )
-    .await;
+    .await?;
     assert_eq!(live.inner.lock().await.pending_questions.len(), 1);
     hub.manager.shutdown_all().await;
     Ok(())

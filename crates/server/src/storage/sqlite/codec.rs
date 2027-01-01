@@ -126,6 +126,7 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
         Event::ApprovalRequested { .. } => "approval_requested",
         Event::ApprovalResolved { .. } => "approval_resolved",
         Event::QuestionRequested { .. } => "question_requested",
+        Event::AnswerPending { .. } => "answer_pending",
         Event::QuestionResolved { .. } => "question_resolved",
         Event::RequestEscalated { .. } => "request_escalated",
         Event::AgentSwitched { .. } => "agent_switched",

@@ -87,6 +87,7 @@ fn v50_103_812_semver_parsing_handles_prefixes_errors_and_prerelease() {
 #[test]
 fn v50_366_632_prompt_image_sanitization_and_strict_tool_status() {
     let blocks = build_prompt_blocks(&TurnInput {
+        delivery_id: None,
         text: "look".into(),
         images: vec![
             ImageAttachment {
