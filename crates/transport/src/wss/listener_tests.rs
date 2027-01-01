@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn full_unlock_queue_waits_for_capacity_and_control_rotation_recovers() {
     let (tx, mut rx) = mpsc::channel(1);
     let (slot_tx, slot_rx) = watch::channel(Some(tx.clone()));
@@ -43,13 +43,20 @@ async fn full_unlock_queue_waits_for_capacity_and_control_rotation_recovers() {
     let req3 = request_unlock(slot_rx.clone(), "闪断恢复".into());
     let (tx3, mut rx3) = mpsc::channel(1);
     let reconnect = async {
+        tokio::time::advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         slot_tx.send_replace(Some(tx3));
         let next = rx3.recv().await.expect("重连后应收到放行请求");
         assert_eq!(next.conn_id, "闪断恢复");
         next.ack.send(true).expect("确认放行");
     };
-    tokio::join!(req3, reconnect).0.expect("闪断重连应恢复放行");
+    tokio::time::timeout(UNLOCK_TIMEOUT, async {
+        tokio::join!(biased;req3, reconnect)
+    })
+    .await
+    .expect("限时恢复")
+    .0
+    .expect("闪断重连应恢复放行");
     slot_tx.send_replace(None);
     drop(slot_tx);
     assert!(matches!(

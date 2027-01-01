@@ -32,8 +32,6 @@ const ACCEPT_QUEUE_CAPACITY: usize = 64;
 const UNLOCK_QUEUE_CAPACITY: usize = 256;
 const MAX_PENDING_UNLOCKS: usize = 256;
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(8);
-/// 控制通道瞬断时放行请求最多等待重连的短宽限（短于测活与总超时，避免死中继长卡）。
-const UNLOCK_RECONNECT_WAIT: Duration = Duration::from_millis(1200);
 /// 控制通道回复 `Pong` 刷出超时（严格短于 `UNLOCK_TIMEOUT`，兼顾热点/上行拥塞抗抖与在途 Link 鉴权不超时）。
 const CONTROL_PONG_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_INFLIGHT_BRIDGES: usize = 64;
@@ -369,13 +367,15 @@ async fn hub_control_loop(
 }
 
 async fn request_unlock(mut slot: ActiveUnlockSlot, conn_id: String) -> Result<(), TransportError> {
+    let closed = || TransportError::Io("中继控制通道已关闭".into());
     tokio::time::timeout(UNLOCK_TIMEOUT, async {
         loop {
-            let current = slot.borrow_and_update().clone();
-            let tx = match current {
-                Some(tx) => tx,
-                None => wait_slot_ready(&mut slot).await?,
-            };
+            let tx = slot
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| closed())?
+                .clone()
+                .ok_or_else(closed)?;
             let (ack, rx) = oneshot::channel();
             if tx
                 .send(UnlockRequest {
@@ -385,43 +385,18 @@ async fn request_unlock(mut slot: ActiveUnlockSlot, conn_id: String) -> Result<(
                 .await
                 .is_err()
             {
-                wait_slot_change(&mut slot).await?;
+                slot.changed().await.map_err(|_| closed())?;
                 continue;
             }
             match rx.await {
                 Ok(true) => return Ok(()),
                 Ok(false) => return Err(TransportError::Io("中继拒绝放行大帧".into())),
-                Err(_) => wait_slot_change(&mut slot).await?,
+                Err(_) => slot.changed().await.map_err(|_| closed())?,
             }
         }
     })
     .await
     .map_err(|_| TransportError::Io("等待中继放行大帧超时".into()))?
-}
-
-async fn wait_slot_ready(
-    slot: &mut ActiveUnlockSlot,
-) -> Result<mpsc::Sender<UnlockRequest>, TransportError> {
-    let waited = tokio::time::timeout(UNLOCK_RECONNECT_WAIT, slot.wait_for(Option::is_some))
-        .await
-        .map_err(|_| TransportError::Io("中继控制通道已断开，无法投递放行请求".into()))?
-        .map_err(|_| TransportError::Io("中继控制通道已关闭，无法投递放行请求".into()))?;
-    waited
-        .clone()
-        .ok_or_else(|| TransportError::Io("中继控制通道已断开，无法投递放行请求".into()))
-}
-
-async fn wait_slot_change(slot: &mut ActiveUnlockSlot) -> Result<(), TransportError> {
-    let changed = slot
-        .has_changed()
-        .map_err(|_| TransportError::Io("等待放行确认时中继控制通道已关闭".into()))?;
-    if !changed {
-        tokio::time::timeout(UNLOCK_RECONNECT_WAIT, slot.changed())
-            .await
-            .map_err(|_| TransportError::Io("等待放行确认时中继控制通道断开".into()))?
-            .map_err(|_| TransportError::Io("等待放行确认时中继控制通道已关闭".into()))?;
-    }
-    Ok(())
 }
 
 async fn bridge_and_enqueue(
