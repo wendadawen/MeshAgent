@@ -132,6 +132,16 @@ pub(super) async fn handle_permission(
             let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
             return;
         }
+        if let Some((id, patch)) = parsed.preview
+            && let Some(prompt) = state
+                .active_prompt
+                .lock()
+                .await
+                .as_mut()
+                .filter(|p| p.owns(rpc, params))
+        {
+            prompt.approval_preview(id, Some(patch));
+        }
         let outcome = permission_outcome(
             ApprovalDecision::Allow,
             parsed.allow_option_id.as_deref(),
@@ -152,6 +162,7 @@ pub(super) async fn handle_permission(
         return;
     }
     let pending = PendingApproval {
+        preview: parsed.preview,
         rpc: Arc::clone(rpc),
         rpc_id: rpc_id.clone(),
         allow_option_id: parsed.allow_option_id,

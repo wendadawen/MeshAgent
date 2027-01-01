@@ -325,6 +325,7 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
         .insert_if(
             || true,
             PendingApproval {
+                preview: None,
                 rpc: Arc::clone(&rpc),
                 rpc_id: json!(201),
                 allow_option_id: Some("allow".into()),

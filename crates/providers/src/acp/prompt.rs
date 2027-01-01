@@ -119,13 +119,55 @@ impl ActivePrompt {
     }
 
     pub(super) fn owns(&self, rpc: &Arc<JsonRpcClient>, params: &Value) -> bool {
-        Arc::ptr_eq(&self.rpc, rpc) && str_field(params, "sessionId") == Some(&self.session_id)
+        self.owns_connection(rpc) && str_field(params, "sessionId") == Some(&self.session_id)
+    }
+    pub(super) fn owns_connection(&self, rpc: &Arc<JsonRpcClient>) -> bool {
+        Arc::ptr_eq(&self.rpc, rpc)
     }
     pub(super) fn connection_closed(&self) -> bool {
         self.rpc.is_closed()
     }
     pub(super) async fn stderr_snapshot(&self) -> String {
         self.rpc.stderr_snapshot().await
+    }
+
+    pub(super) fn approval_preview(&mut self, id: String, patch: Option<String>) {
+        if !self.completed_tools.contains(&id)
+            && (self.tools.contains_key(&id) || self.tools.len() < MAX_TRACKED_ITEMS)
+        {
+            self.tools.entry(id).or_default().preview = patch;
+        }
+    }
+
+    fn finish_events(&mut self, update: &Value, started: bool, preview: Option<String>) {
+        for mut event in map_tool_update(update, started) {
+            if let DriverEvent::ToolFinished {
+                ok: true,
+                output_summary,
+                ..
+            } = &mut event
+                && let Some(patch) = &preview
+                && !crate::diff_util::looks_like_unified_diff(output_summary)
+                && !update
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.iter().any(|b| str_field(b, "type") == Some("diff")))
+                && !update.get("rawOutput").is_some_and(|o| {
+                    o.get("changed") == Some(&Value::Bool(false))
+                        || ["diff", "patch"].iter().any(|k| {
+                            o.get(k)
+                                .is_some_and(|v| v.as_str().is_none_or(|s| s.is_empty()))
+                        })
+                })
+            {
+                let tail = crate::process::truncate_chars(
+                    output_summary,
+                    TOOL_PAYLOAD_GUARD_CHARS.saturating_sub(patch.len() + 12),
+                );
+                *output_summary = format!("审批预览\n{patch}\n{tail}");
+            }
+            self.forward(event);
+        }
     }
 
     pub(super) async fn update(&mut self, params: &Value) {
@@ -217,10 +259,7 @@ impl ActivePrompt {
                 self.pending_asks.remove(&id);
                 self.anon_started.retain(|x| x != &id);
                 let merged_update = acc.build_merged_update(&tagged_update);
-                let merged = build_merged_params(params, merged_update);
-                for event in map_session_update_with_state(&merged, already_started) {
-                    self.forward(event);
-                }
+                self.finish_events(&merged_update, already_started, acc.preview);
                 return;
             }
             _ => {}
@@ -232,13 +271,11 @@ impl ActivePrompt {
 
     fn finish_tool_call(&mut self, id: &str, update: Option<&Value>) {
         self.completed_tools.insert(id.to_owned());
-        self.tools.remove(id);
+        let preview = self.tools.remove(id).and_then(|t| t.preview);
         self.pending_asks.remove(id);
         self.anon_started.retain(|x| x != id);
         if let Some(u) = update {
-            for event in map_tool_update(u, true) {
-                self.forward(event);
-            }
+            self.finish_events(u, true, preview);
         }
     }
 

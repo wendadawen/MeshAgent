@@ -298,3 +298,22 @@ fn truncated_change_stops_before_splicing_trailing_context_and_later_edits() {
         "截断改动后不得继续拼接后续改动块:\n{diff}"
     );
 }
+
+#[test]
+fn preview_long_replacement_with_context_shows_changed_lines() {
+    let make = |ch: &str| format!("a\nb\nc\n{}\nd\ne\nf\n", ch.repeat(25000));
+    let patch = format_text_diff("d.js", Some(&make("a")), Some(&make("b"))).expect("patch");
+    assert!(patch.contains("\n-aaa") && patch.contains("\n+bbb"));
+    assert!(patch.len() <= MAX_DIFF_BYTES);
+}
+
+#[test]
+fn preview_newline_change_outside_first_edit_context() {
+    let patch = format_text_diff(
+        "d.js",
+        Some("a\n2\n3\n4\n5\n6\n7\n"),
+        Some("b\n2\n3\n4\n5\n6\n7"),
+    )
+    .expect("patch");
+    assert!(patch.contains("-7\n+7\n\\ No newline"), "{patch}");
+}

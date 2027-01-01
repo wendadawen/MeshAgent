@@ -559,3 +559,26 @@ fn build_prompt_blocks_caps_images_at_max_attachments() {
     let img_count = arr.iter().filter(|b| b["type"] == "image").count();
     assert_eq!(img_count, crate::session_kit::MAX_IMAGE_ATTACHMENTS);
 }
+
+#[test]
+fn preview_raw_patch_keeps_both_sides() {
+    let diff = format!(
+        "@@ -1,1000 +1,1000 @@\n{}{}",
+        format!("-{}\n", "a".repeat(64)).repeat(1000),
+        format!("+{}\n", "b".repeat(64)).repeat(1000)
+    );
+    let events = map_tool_update(
+        &json!({"toolCallId":"e","status":"completed","rawOutput":{"diff":diff}}),
+        true,
+    );
+    let [
+        DriverEvent::ToolFinished {
+            output_summary: patch,
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("patch")
+    };
+    assert!(patch.contains("\n-aaa") && patch.contains("\n+bbb"));
+}

@@ -37,6 +37,7 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct PendingApproval {
+    pub preview: Option<(String, String)>,
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
     pub allow_option_id: Option<String>,

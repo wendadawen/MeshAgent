@@ -425,7 +425,13 @@ pub(super) fn map_tool_update(update: &Value, tool_already_started: bool) -> Vec
         }),
     };
     let output_summary = chosen
-        .map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS))
+        .map(|s| {
+            if crate::diff_util::looks_like_unified_diff(&s) {
+                crate::line_diff::patch_preview(s)
+            } else {
+                truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS)
+            }
+        })
         .unwrap_or_default();
     let mut events = Vec::new();
     if !tool_already_started {

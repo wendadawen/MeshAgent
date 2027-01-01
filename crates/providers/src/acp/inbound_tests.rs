@@ -60,6 +60,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
         .await;
 
     let approval = |rpc: &Arc<crate::stdio::jsonrpc::JsonRpcClient>, id: u64| PendingApproval {
+        preview: None,
         rpc: Arc::clone(rpc),
         rpc_id: json!(id),
         allow_option_id: None,

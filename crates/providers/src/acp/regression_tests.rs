@@ -257,6 +257,7 @@ async fn resume_null_session_id_is_accepted_and_cancelled_approval_never_allows(
         .insert_if(
             || true,
             PendingApproval {
+                preview: None,
                 rpc: Arc::clone(&rpc2),
                 rpc_id: json!(7),
                 allow_option_id: Some("allow-once".into()),

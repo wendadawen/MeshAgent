@@ -437,10 +437,12 @@ pub(super) fn resolve_tool_result_output(
     } else {
         None
     };
-    truncate_chars(
-        preferred.as_deref().unwrap_or(&plain),
-        TOOL_PAYLOAD_GUARD_CHARS,
-    )
+    let output = preferred.unwrap_or(plain);
+    if looks_like_unified_diff(&output) {
+        crate::line_diff::patch_preview(output)
+    } else {
+        truncate_chars(&output, TOOL_PAYLOAD_GUARD_CHARS)
+    }
 }
 
 fn extract_tool_result_text(content: Option<&Value>, ok: bool) -> Option<String> {

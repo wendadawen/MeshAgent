@@ -234,6 +234,21 @@ impl DriverSession for AcpSession {
                 "当前轮次已打断或结束，已拒绝审批回包".into(),
             ));
         }
+        if let Some((id, patch)) = pending.preview
+            && let Some(prompt) = self
+                .state
+                .active_prompt
+                .lock()
+                .await
+                .as_mut()
+                .filter(|p| p.owns_connection(&pending.rpc))
+        {
+            prompt.approval_preview(
+                id,
+                (decision == ApprovalDecision::Allow && pending.allow_option_id.is_some())
+                    .then_some(patch),
+            );
+        }
         let outcome = permission_outcome(
             decision,
             pending.allow_option_id.as_deref(),

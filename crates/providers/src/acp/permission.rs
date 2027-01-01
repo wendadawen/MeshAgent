@@ -13,6 +13,7 @@ pub(crate) struct ParsedPermission {
     pub tool_name: String,
     pub summary: String,
     pub detail: Option<String>,
+    pub preview: Option<(String, String)>,
     pub allow_option_id: Option<String>,
     pub allow_is_always: bool,
     pub deny_option_id: Option<String>,
@@ -34,9 +35,22 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
     let summary = tool
         .and_then(extract_tool_input_summary)
         .unwrap_or_default();
-    let detail = tool
-        .and_then(extract_tool_content_text)
-        .map(|text| truncate_chars(&text, TOOL_PAYLOAD_GUARD_CHARS));
+    let preview = tool.and_then(|tool| {
+        Some((
+            crate::json_util::normalize_tool_id(tool.get("toolCallId"))?,
+            crate::diff_util::extract_acp_diff_content(tool)?,
+        ))
+    });
+    let detail = match (&preview, tool.and_then(extract_tool_content_text)) {
+        (Some((_, patch)), Some(text)) if text != *patch => Some(format!(
+            "{}\n{patch}",
+            truncate_chars(
+                &text,
+                TOOL_PAYLOAD_GUARD_CHARS.saturating_sub(patch.len() + 1)
+            )
+        )),
+        (_, text) => text.map(|s| truncate_chars(&s, TOOL_PAYLOAD_GUARD_CHARS)),
+    };
     let options = params
         .get("options")
         .and_then(Value::as_array)
@@ -58,6 +72,7 @@ pub(crate) fn parse_permission_request(params: &Value) -> ParsedPermission {
         tool_name,
         summary,
         detail,
+        preview,
         allow_option_id,
         allow_is_always,
         deny_option_id: pick_option_id(options, &["reject_once", "reject_always"]),
