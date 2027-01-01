@@ -149,8 +149,8 @@ impl DriverSession for AcpSession {
         let seq_before = self.state.permission_reply_seq.load(Ordering::Acquire);
         let blocks = build_prompt_blocks(input);
         let (turn_gen, rpc, session_id, done_tx) = {
-            let guard = self.state.active_steer.lock().await;
-            let Some(handle) = guard.as_ref() else {
+            let mut guard = self.state.active_steer.lock().await;
+            let Some(handle) = guard.as_mut() else {
                 return Err(ProviderError::Unsupported("当前轮次不接收原生插话".into()));
             };
             if !self.state.flags.running(handle.turn_gen) {
@@ -158,6 +158,10 @@ impl DriverSession for AcpSession {
             }
             if !Arc::ptr_eq(&handle.rpc, &live.rpc) || handle.rpc.is_closed() {
                 return Err(ProviderError::Unsupported("当前 ACP 连接已变更".into()));
+            }
+            if let Some(queue) = handle.following.as_mut() {
+                queue.push_back(blocks);
+                return Ok(());
             }
             let (done_tx, done_rx) = oneshot::channel();
             // 锁内仅登记等待槽并克隆句柄，立即释放 `active_steer` 再做 stdin 写 I/O，避免阻塞 interrupt/stop。
@@ -168,6 +172,7 @@ impl DriverSession for AcpSession {
                 let _ = done_tx.send(None);
                 return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
             }
+            handle.following = Some(Default::default());
             (
                 handle.turn_gen,
                 Arc::clone(&handle.rpc),

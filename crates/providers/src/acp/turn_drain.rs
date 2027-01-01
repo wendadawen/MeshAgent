@@ -1,6 +1,5 @@
 //! ACP 轮次用量累加、插话并发跟踪、审批/提问竞态重试与取消宽限期排空辅助。
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -68,14 +67,14 @@ pub(super) fn spawn_prompt_waiter(
     });
 }
 
-pub(super) fn has_midturn_retry(queue: &VecDeque<RetrySteer>) -> bool {
-    queue.front().is_some_and(|item| !item.wait_for_main_end)
+pub(super) fn has_midturn_retry(queue: &Option<RetrySteer>) -> bool {
+    queue.as_ref().is_some_and(|item| !item.wait_for_main_end)
 }
 
 /// 等待挂起审批/提问回包推进序号；若未收到对端交互请求（例如 CLI 内部审批），按有界退避兜底唤醒。
-pub(super) async fn wait_midturn_retry_trigger(state: &AcpState, queue: &VecDeque<RetrySteer>) {
+pub(super) async fn wait_midturn_retry_trigger(state: &AcpState, queue: &Option<RetrySteer>) {
     let min_seq = queue
-        .front()
+        .as_ref()
         .filter(|item| !item.wait_for_main_end)
         .map(|item| item.seq_before);
     let Some(min_seq) = min_seq else {
@@ -96,18 +95,34 @@ pub(super) async fn wait_midturn_retry_trigger(state: &AcpState, queue: &VecDequ
     }
 }
 
-/// 尝试将待重试的轮内插话重新投递至当前仍存活的 ACP 会话。
-pub(super) async fn flush_ready_retries(
+/// 前一条插话完成后才取出下一条，避免新输入绕过明确被拒收的前项。
+pub(super) async fn following_steer(state: &AcpState) -> Option<RetrySteer> {
+    let mut guard = state.active_steer.lock().await;
+    let handle = guard.as_mut()?;
+    let Some(blocks) = handle.following.as_mut()?.pop_front() else {
+        handle.following = None;
+        return None;
+    };
+    Some(RetrySteer {
+        blocks,
+        seq_before: state.permission_reply_seq.load(Ordering::Acquire),
+        retries: 0,
+        wait_for_main_end: false,
+    })
+}
+
+/// 发送队首插话或其重试。
+pub(super) async fn send_pending_steer(
     state: &AcpState,
     rpc: &Arc<JsonRpcClient>,
     session_id: &str,
     turn_gen: u64,
     allow_deferred: bool,
-    retry_queue: &mut VecDeque<RetrySteer>,
+    pending: &mut Option<RetrySteer>,
     inflight: &mut JoinSet<PromptOutcome>,
 ) -> Result<(), ProviderError> {
     if !state.flags.running(turn_gen) {
-        retry_queue.clear();
+        *pending = None;
         return Ok(());
     }
     if !allow_deferred && (!state.approvals.is_empty().await || !state.questions.is_empty().await) {
@@ -117,13 +132,13 @@ pub(super) async fn flush_ready_retries(
     if !allow_deferred && (!state.approvals.is_empty().await || !state.questions.is_empty().await) {
         return Ok(());
     }
-    while let Some(item) = retry_queue.pop_front() {
+    if let Some(item) = pending.take() {
         if item.wait_for_main_end && !allow_deferred {
-            retry_queue.push_front(item);
-            break;
+            *pending = Some(item);
+            return Ok(());
         }
         if !state.flags.running(turn_gen) {
-            retry_queue.clear();
+            *pending = None;
             return Ok(());
         }
         let seq_before = state.permission_reply_seq.load(Ordering::Acquire);
@@ -144,23 +159,12 @@ pub(super) async fn flush_ready_retries(
                 .await;
             }
         }
-        let next_retries = if allow_deferred {
-            MAX_STEER_INTERACTION_RETRIES
+        let retries = if allow_deferred {
+            MAX_STEER_INTERACTION_RETRIES + 1
         } else {
-            item.retries.saturating_add(1)
+            item.retries
         };
-        spawn_prompt_waiter(
-            inflight,
-            !allow_deferred,
-            item.blocks,
-            seq_before,
-            next_retries,
-            waiter,
-        );
-        // 主轮结束后逐条补发暂存插话，避免并发写出再次争抢。
-        if allow_deferred {
-            break;
-        }
+        spawn_prompt_waiter(inflight, true, item.blocks, seq_before, retries, waiter);
     }
     Ok(())
 }

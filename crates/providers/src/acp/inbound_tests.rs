@@ -196,6 +196,7 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
     );
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
     *state.active_steer.lock().await = Some(SteerHandle {
+        following: None,
         turn_gen,
         rpc: Arc::clone(&rpc),
         session_id: "s-int".into(),
@@ -262,6 +263,7 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
     let turn_gen2 = state2.flags.try_begin_turn().expect("begin2");
     let (steer_tx2, mut steer_rx2) = mpsc::unbounded_channel();
     *state2.active_steer.lock().await = Some(SteerHandle {
+        following: None,
         turn_gen: turn_gen2,
         rpc: Arc::clone(&rpc2),
         session_id: "s-stop".into(),

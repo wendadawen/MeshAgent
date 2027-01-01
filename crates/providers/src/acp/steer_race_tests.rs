@@ -403,6 +403,7 @@ async fn queued_model_change_does_not_reach_frozen_prompt() {
     let request = peer.recv().await;
     assert_eq!(request["params"]["modelId"], "model-beta");
 }
+
 fn message(text: &str) -> Value {
     json!({"method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
 }
@@ -437,4 +438,41 @@ async fn updates_after_last_response_are_not_delivered() {
         matches!(end, DriverEvent::TurnFinished { ok: true, .. }),
         "{end:?}"
     );
+}
+
+#[tokio::test]
+async fn retry_cannot_overtake_newer_correction() {
+    let (session, _, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, true).await;
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send");
+    let main = peer.recv().await;
+    session.steer(&TurnInput::text("A")).await.expect("send A");
+    let first = peer.recv().await;
+    peer.send(&json!({"id":first["id"],"error":{"code":-32000,"message":INTERACTION_BLOCKED_ERR}}))
+        .await;
+    peer.send(&message("ready")).await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TextDelta { .. }
+    ));
+    let submit = async {
+        session.steer(&TurnInput::text("B")).await.expect("send B");
+    };
+    let accept = async {
+        for expected in ["A", "B"] {
+            let req = peer.recv().await;
+            assert_eq!(req["params"]["prompt"][0]["text"], expected);
+            peer.send(&json!({"id":req["id"],"result":{"stopReason":"end_turn"}}))
+                .await;
+        }
+    };
+    tokio::join!(submit, accept);
+    peer.send(&json!({"id":main["id"],"result":{"stopReason":"end_turn"}}))
+        .await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
 }

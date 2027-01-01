@@ -53,6 +53,8 @@ pub(super) struct SteerSubmission {
 }
 
 pub(super) struct SteerHandle {
+    /// 有在途插话时保留后续输入的提交顺序。收到明确拒收时仍由队首重试。
+    pub following: Option<std::collections::VecDeque<Value>>,
     pub turn_gen: u64,
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,

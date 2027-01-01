@@ -1,6 +1,5 @@
 //! ACP 单轮执行器：准备常驻连接、派发 `session/prompt`、响应原生插话与收尾错误分类。
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -16,8 +15,8 @@ use super::map::{build_prompt_blocks, parse_prompt_usage, stop_reason_error};
 use super::prompt::ActivePrompt;
 use super::question_flow::cancel_pending_questions_for_turn;
 use super::turn_drain::{
-    MAX_STEER_INTERACTION_RETRIES, PromptOutcome, RetrySteer, cancel_and_drain,
-    flush_ready_retries, has_midturn_retry, is_steer_blocked_by_interaction, merge_turn_usage,
+    MAX_STEER_INTERACTION_RETRIES, PromptOutcome, RetrySteer, cancel_and_drain, following_steer,
+    has_midturn_retry, is_steer_blocked_by_interaction, merge_turn_usage, send_pending_steer,
     spawn_prompt_waiter, wait_midturn_retry_trigger,
 };
 use crate::session_kit::{
@@ -220,6 +219,7 @@ async fn execute_turn(
         let mut guard = state.active_steer.lock().await;
         if state.flags.running(turn_gen) {
             *guard = Some(SteerHandle {
+                following: None,
                 turn_gen,
                 rpc: Arc::clone(&live.rpc),
                 session_id: live.session_id.clone(),
@@ -238,7 +238,7 @@ async fn execute_turn(
 
     let mut incoming: JoinSet<Option<SteerSubmission>> = JoinSet::new();
     let mut inflight: JoinSet<PromptOutcome> = JoinSet::new();
-    let mut retry_queue: VecDeque<RetrySteer> = VecDeque::new();
+    let mut retry: Option<RetrySteer> = None;
     spawn_prompt_waiter(&mut inflight, false, Value::Null, 0, 0, first_waiter);
 
     let mut total_usage: Option<TurnUsage> = None;
@@ -248,16 +248,14 @@ async fn execute_turn(
 
     loop {
         if inflight.is_empty() && incoming.is_empty() {
-            if first_abnormal_reason.as_deref() == Some("cancelled") {
-                retry_queue.clear();
-            } else if !retry_queue.is_empty() {
-                flush_ready_retries(
+            if first_abnormal_reason.as_deref() != Some("cancelled") && retry.is_some() {
+                send_pending_steer(
                     state,
                     &live.rpc,
                     &live.session_id,
                     turn_gen,
                     true,
-                    &mut retry_queue,
+                    &mut retry,
                     &mut inflight,
                 )
                 .await?;
@@ -279,11 +277,10 @@ async fn execute_turn(
             break;
         }
 
-        let midturn_retry = has_midturn_retry(&retry_queue);
+        let midturn_retry = has_midturn_retry(&retry);
         tokio::select! {
             biased;
             _ = state.flags.wait_cancelled(turn_gen) => {
-                retry_queue.clear();
                 cancel_and_drain(
                     state,
                     &live.rpc,
@@ -305,9 +302,19 @@ async fn execute_turn(
                         live.rpc.drain_inbound_on_turn_end().await?;
                         merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
                         record_stop_reason(&res, &mut first_abnormal_reason, &mut missing_reason);
+                        if outcome.is_steer && first_abnormal_reason.is_none() {
+                            retry = following_steer(state).await;
+                            if retry.is_some() {
+                                send_pending_steer(
+                                    state, &live.rpc, &live.session_id, turn_gen, false, &mut retry, &mut inflight,
+                                ).await?;
+                            }
+                        }
                     }
                     Err(RpcFailure::Remote(ref err))
-                        if outcome.is_steer && is_steer_blocked_by_interaction(err) =>
+                        if outcome.is_steer
+                            && outcome.retries <= MAX_STEER_INTERACTION_RETRIES
+                            && is_steer_blocked_by_interaction(err) =>
                     {
                         let wait_for_main_end = outcome.retries >= MAX_STEER_INTERACTION_RETRIES;
                         debug!(
@@ -315,22 +322,22 @@ async fn execute_turn(
                             wait_for_main_end,
                             "ACP 原生插话命中审批/提问竞态，待交互解除后自动补发"
                         );
-                        retry_queue.push_back(RetrySteer {
+                        retry = Some(RetrySteer {
                             blocks: outcome.blocks,
                             seq_before: outcome.seq_before,
-                            retries: outcome.retries,
+                            retries: outcome.retries.saturating_add(1),
                             wait_for_main_end,
                         });
-                        if has_midturn_retry(&retry_queue)
+                        if has_midturn_retry(&retry)
                             && state.permission_reply_seq.load(Ordering::Acquire) > outcome.seq_before
                         {
-                            flush_ready_retries(
+                            send_pending_steer(
                                 state,
                                 &live.rpc,
                                 &live.session_id,
                                 turn_gen,
                                 false,
-                                &mut retry_queue,
+                                &mut retry,
                                 &mut inflight,
                             )
                             .await?;
@@ -338,7 +345,6 @@ async fn execute_turn(
                     }
                     Err(failure) => {
                         let _ = live.rpc.drain_inbound_on_turn_end().await;
-                        retry_queue.clear();
                         let mut steer = state.active_steer.lock().await;
                         if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
                             steer.take();
@@ -377,14 +383,14 @@ async fn execute_turn(
                     );
                 }
             }
-            () = wait_midturn_retry_trigger(state, &retry_queue), if midturn_retry => {
-                flush_ready_retries(
+            () = wait_midturn_retry_trigger(state, &retry), if midturn_retry => {
+                send_pending_steer(
                     state,
                     &live.rpc,
                     &live.session_id,
                     turn_gen,
                     false,
-                    &mut retry_queue,
+                    &mut retry,
                     &mut inflight,
                 )
                 .await?;
