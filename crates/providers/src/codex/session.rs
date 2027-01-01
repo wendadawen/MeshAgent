@@ -9,10 +9,9 @@ use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
-use tracing::debug;
 
 use crate::codex::conn::CodexState;
-use crate::codex::elicitation::reply_for_decision;
+use crate::codex::elicitation::{reply_for_cancel, reply_for_decision};
 use crate::codex::map::build_turn_input;
 use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
@@ -21,7 +20,9 @@ use crate::codex::turn::run_compact_with_live;
 use crate::codex::turn::{interrupt_live_turn, run_compact, run_turn};
 use crate::codex::usage::CodexUsageTracker;
 use crate::redact::redact_mcp_secrets;
-use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
+use crate::session_kit::{
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, spawn_warm_up, trim_non_empty,
+};
 use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
@@ -105,21 +106,13 @@ impl CodexSession {
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
 
-        let warm = Arc::downgrade(&state);
-        tokio::spawn(async move {
-            let Some(warm) = warm.upgrade() else {
-                return;
-            };
-            if warm.flags.is_stopped() {
-                return;
-            }
-            if let Err(err) = warm.ensure_ready().await {
-                debug!(
-                    "Codex 后台预热未就绪，将在首轮发送时重试: {}",
-                    redact_mcp_secrets(&err.to_string(), &warm.mcp_servers)
-                );
-            }
-        });
+        let _ = spawn_warm_up(
+            &state,
+            "Codex",
+            |s| s.flags.is_stopped(),
+            |s| &s.mcp_servers,
+            |warm| async move { warm.ensure_ready().await.map(|_| ()) },
+        );
         Ok((Self { state }, rx))
     }
 
@@ -221,6 +214,15 @@ impl DriverSession for CodexSession {
             .approvals
             .take(approval_id, "未找到待处理的审批请求")
             .await?;
+        if !self.state.flags.running(pending.turn_gen) {
+            let _ = pending
+                .rpc
+                .reply_ok(pending.rpc_id, reply_for_cancel(&pending.kind))
+                .await;
+            return Err(ProviderError::Process(
+                "当前轮次已打断或结束，已拒绝审批回包".into(),
+            ));
+        }
         pending
             .rpc
             .reply_ok(pending.rpc_id, reply_for_decision(&pending.kind, decision))
@@ -233,6 +235,15 @@ impl DriverSession for CodexSession {
             .questions
             .take(question_id, "未找到待回答的提问")
             .await?;
+        if !self.state.flags.running(pending.turn_gen) {
+            let _ = pending
+                .rpc
+                .reply_ok(pending.rpc_id, json!({ "answers": {} }))
+                .await;
+            return Err(ProviderError::Process(
+                "当前轮次已打断或结束，已取消提问回答".into(),
+            ));
+        }
         let mut answers = serde_json::Map::new();
         for (key, value) in crate::question::decode_answers_by_key(&pending.question_keys, answer) {
             answers.insert(key, json!({ "answers": [value] }));
@@ -296,19 +307,21 @@ impl DriverSession for CodexSession {
     ) -> Result<(), ProviderError> {
         let cleaned_effort = validate_codex_options(effort, thinking, context_tier)?;
         let trimmed_model = model.trim().to_string();
-        *self.state.model.lock().await = trimmed_model.clone();
-        *self.state.effort.lock().await = cleaned_effort.clone();
-        let prev_fast = {
-            let mut guard = self.state.fast.lock().await;
-            let prev = *guard;
-            *guard = fast;
-            prev
-        };
-        if prev_fast != fast {
+        {
             let _settings = self.state.settings_gate.lock().await;
-            if let Some(live) = self.state.conn.get_alive().await {
-                let latest_fast = *self.state.fast.lock().await;
-                let service_tier = if latest_fast { "fast" } else { "default" };
+            self.state.flags.ensure_running()?;
+            *self.state.model.lock().await = trimmed_model.clone();
+            *self.state.effort.lock().await = cleaned_effort.clone();
+            let prev_fast = {
+                let mut guard = self.state.fast.lock().await;
+                let prev = *guard;
+                *guard = fast;
+                prev
+            };
+            if prev_fast != fast
+                && let Some(live) = self.state.conn.get_alive().await
+            {
+                let service_tier = if fast { "fast" } else { "default" };
                 if let Err(err) = live
                     .rpc
                     .call(
@@ -318,10 +331,7 @@ impl DriverSession for CodexSession {
                     )
                     .await
                 {
-                    let mut guard = self.state.fast.lock().await;
-                    if *guard == latest_fast {
-                        *guard = prev_fast;
-                    }
+                    *self.state.fast.lock().await = prev_fast;
                     return Err(ProviderError::Process(redact_mcp_secrets(
                         &format!("Codex 更新 serviceTier={service_tier} 失败: {err}"),
                         &self.state.mcp_servers,
@@ -493,6 +503,9 @@ done
         impl crate::session_kit::LiveProcess for SpyProc {
             fn is_closed(&self) -> bool {
                 false
+            }
+            fn is_writable(&self) -> bool {
+                !self.is_closed()
             }
             fn pid(&self) -> Option<u32> {
                 Some(424242)

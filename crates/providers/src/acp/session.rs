@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::json;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
-use tracing::debug;
 
 use crate::acp::AcpAdapter;
 use crate::acp::conn::{AcpState, DesiredModel, SteerSubmission, SyncOutcome};
@@ -19,8 +18,9 @@ use crate::acp::question_flow::{
     cancel_pending_questions, cancel_pending_questions_for_turn, respond_pending_question,
 };
 use crate::acp::turn_runner::{CANCEL_NOTIFY_TIMEOUT, run_turn};
-use crate::redact::redact_mcp_secrets;
-use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, trim_non_empty};
+use crate::session_kit::{
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, spawn_warm_up, trim_non_empty,
+};
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
@@ -72,25 +72,17 @@ impl AcpSession {
             active_steer: Mutex::new(None),
         });
 
-        let warm = Arc::downgrade(&state);
-        let warm_handle = tokio::spawn(async move {
-            let Some(warm) = warm.upgrade() else {
-                return;
-            };
-            if warm.flags.is_stopped() {
-                return;
-            }
-            if let Err(err) = warm.ensure_ready().await {
-                debug!(
-                    "ACP 后台预热未就绪，将在首轮发送时重试: {}",
-                    redact_mcp_secrets(&err.to_string(), &warm.mcp_servers)
-                );
-            }
-        });
+        let warm_abort = spawn_warm_up(
+            &state,
+            "ACP",
+            |s| s.flags.is_stopped(),
+            |s| &s.mcp_servers,
+            |warm| async move { warm.ensure_ready().await.map(|_| ()) },
+        );
         *state
             .warm_task
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(warm_handle.abort_handle());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(warm_abort);
 
         Ok((
             Self {
@@ -224,6 +216,7 @@ impl DriverSession for AcpSession {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<(), ProviderError> {
+        let _gate = self.state.permission_reply_gate.lock().await;
         let pending = self
             .state
             .approvals

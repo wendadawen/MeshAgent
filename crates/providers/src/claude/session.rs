@@ -20,10 +20,9 @@ use crate::claude::control::{
 use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::ClaudeInitCache;
 use crate::claude::quota::ClaudeQuotaCache;
-use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{
     ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, append_stderr_detail,
-    classify_driver_error, redacted_error, spawn_cancel_grace, trim_non_empty,
+    classify_driver_error, redacted_error, spawn_cancel_grace, spawn_warm_up, trim_non_empty,
 };
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
@@ -107,21 +106,13 @@ impl ClaudeSession {
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
         // 与 ACP / Codex 对齐：后台静默预热常驻进程，降低首条消息等待耗时；仅持 Weak 避免阻断会话提前丢弃。
-        let warm = Arc::downgrade(&state);
-        tokio::spawn(async move {
-            let Some(warm) = warm.upgrade() else {
-                return;
-            };
-            if warm.flags.is_stopped() {
-                return;
-            }
-            if let Err(err) = warm.ensure_channel().await {
-                tracing::debug!(
-                    "Claude 后台预热未就绪，将在首轮发送时重试: {}",
-                    redact_mcp_secrets(&err.to_string(), &warm.mcp_servers)
-                );
-            }
-        });
+        let _ = spawn_warm_up(
+            &state,
+            "Claude",
+            |s| s.flags.is_stopped(),
+            |s| &s.mcp_servers,
+            |warm| async move { warm.ensure_channel().await.map(|_| ()) },
+        );
         Ok((Self { state }, rx))
     }
 
@@ -322,6 +313,18 @@ impl DriverSession for ClaudeSession {
             .await?;
         self.state
             .release_control_id(&pending.channel, &pending.request_id);
+        if !self.state.flags.running(pending.turn_gen) {
+            let reply = build_permission_response(
+                &pending.request_id,
+                ApprovalDecision::Deny,
+                &pending.input,
+                true,
+            );
+            let _ = pending.channel.send(&reply).await;
+            return Err(ProviderError::Process(
+                "当前轮次已打断或结束，已拒绝审批回包".into(),
+            ));
+        }
         let reply = build_permission_response(&pending.request_id, decision, &pending.input, false);
         pending.channel.send(&reply).await
     }
@@ -334,6 +337,18 @@ impl DriverSession for ClaudeSession {
             .await?;
         self.state
             .release_control_id(&pending.channel, &pending.request_id);
+        if !self.state.flags.running(pending.turn_gen) {
+            let reply = build_permission_response(
+                &pending.request_id,
+                ApprovalDecision::Deny,
+                &pending.input,
+                true,
+            );
+            let _ = pending.channel.send(&reply).await;
+            return Err(ProviderError::Process(
+                "当前轮次已打断或结束，已取消提问回答".into(),
+            ));
+        }
         let reply = build_question_response(
             &pending.request_id,
             &pending.input,
@@ -413,18 +428,18 @@ impl DriverSession for ClaudeSession {
         if self.state.flags.is_active() {
             return Ok(());
         }
-        let target = {
+        let (wire_model, target) = {
             let m = self.state.model_state.lock().await;
             if m.revision != my_rev {
                 return Ok(());
             }
             let wire_model = self.state.wire_model(&m.model, m.context_tier.as_deref());
-            (wire_model, m.effort.clone(), m.fast, m.thinking)
+            (wire_model, m.snapshot_target())
         };
         if let Some(ch) = self.state.channel.get_alive().await {
             let outcome = self
                 .state
-                .reconcile_live_selection(&ch, &target.0, target.1.as_deref(), target.2, target.3)
+                .reconcile_live_selection(&ch, &wire_model, my_rev, &target)
                 .await;
             match outcome {
                 Ok(ReconcileOutcome::NeedsRestart) => {
@@ -473,7 +488,9 @@ impl DriverSession for ClaudeSession {
         )
         .await;
         self.state.channel.shutdown().await;
-        let _ = self.state.abort_channel_sync();
+        if let Some(ch) = self.state.abort_channel_sync() {
+            ch.shutdown().await;
+        }
         // 摘空槽位后立即收尾活跃轮次，避免等待审批/提问期间 stop() 吞掉 TurnFinished。
         if let Some(turn_gen) = self.state.flags.current() {
             self.state

@@ -465,3 +465,48 @@ async fn noise_responder_rejects_unexpected_plaintext_junk_payload_in_msg1() {
         "响应方不得回复 msg2"
     );
 }
+
+#[tokio::test]
+async fn recv_aborts_pending_decode_immediately_when_channel_poisoned() {
+    let hub_kp = NoiseKeypair::generate().expect("hub kp");
+    let hub_pub = hub_kp.public_base64();
+    let MemPair {
+        client: c_raw,
+        server: s_raw,
+        server_closed: s_closed,
+    } = mem_pair();
+
+    let (_client, server) = tokio::join!(
+        handshake_pinned_initiator(
+            c_raw,
+            require_pinned_pub_key(Some(&hub_pub)).expect("校验公钥")
+        ),
+        handshake_responder(s_raw, &hub_kp)
+    );
+    let server = Arc::new(server.expect("server handshake"));
+
+    // 注入一个阻塞中的解压句柄，验证置毒/关闭必须立刻唤醒 recv() 返回 Closed 而不挂死。
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocking = tokio::task::spawn_blocking(move || {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        (FrameDecompressor::new(), Ok(b"never-returned".to_vec()))
+    });
+    started_rx.await.expect("blocking started");
+    server.recv_gate.lock().await.pending_decode = Some(blocking);
+
+    let recv_server = Arc::clone(&server);
+    let recv_task = tokio::spawn(async move { recv_server.recv().await });
+    tokio::task::yield_now().await;
+    server.close_now();
+
+    let res = tokio::time::timeout(Duration::from_secs(1), recv_task)
+        .await
+        .expect("置毒后 finish_pending 不得挂死 recv")
+        .expect("join recv");
+    assert!(matches!(res, Err(TransportError::Closed)));
+    assert!(s_closed.load(Ordering::Acquire));
+
+    let _ = release_tx.send(());
+}

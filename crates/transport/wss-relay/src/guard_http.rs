@@ -51,15 +51,18 @@ pub(crate) async fn drain_request_headers(
 }
 
 /// 在限定时间与字节内完整读取 HTTP 请求首行（直到 `\r\n`），杜绝 TCP 拆包绕过路由配置选择。
-pub(crate) async fn read_request_line(
-    stream: &mut TcpStream,
+pub(crate) async fn read_request_line<S: AsyncRead + Unpin>(
+    stream: &mut S,
     timeout: Duration,
 ) -> Result<(Vec<u8>, String), String> {
     let mut buf = Vec::with_capacity(128);
     let mut tmp = [0u8; 256];
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut prev_len = 0usize;
     loop {
-        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+        let search_start = prev_len.saturating_sub(1);
+        if let Some(rel) = buf[search_start..].windows(2).position(|w| w == b"\r\n") {
+            let pos = search_start + rel;
             if buf[..pos].iter().any(|&b| b == b'\r' || b == b'\n') {
                 return Err("HTTP 首行包含非法裸 CR/LF".to_owned());
             }
@@ -83,20 +86,26 @@ pub(crate) async fn read_request_line(
         if n == 0 {
             return Err("读取 HTTP 首行前连接关闭".to_owned());
         }
+        prev_len = buf.len();
         buf.extend_from_slice(&tmp[..n]);
     }
 }
 
 /// 在截止时间与 8 KiB 上限内将完整 HTTP 请求头读入 `prefix`，供 `/hub` 与 `/bridge` 在占用专属预握手池前先校验 `Origin` 与口令。
-pub(crate) async fn read_http_headers(
-    stream: &mut TcpStream,
+pub(crate) async fn read_http_headers<S: AsyncRead + Unpin>(
+    stream: &mut S,
     prefix: &mut Vec<u8>,
     deadline: tokio::time::Instant,
 ) -> Result<usize, String> {
     let mut tmp = [0u8; 512];
+    let mut prev_len = 0usize;
     loop {
-        if let Some(pos) = prefix.windows(4).position(|w| w == b"\r\n\r\n") {
-            return Ok(pos + 4);
+        let search_start = prev_len.saturating_sub(3);
+        if let Some(rel) = prefix[search_start..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            return Ok(search_start + rel + 4);
         }
         if prefix.len() >= MAX_HTTP_HEADER_BYTES {
             return Err("HTTP 请求头超出安全上限".to_owned());
@@ -109,6 +118,7 @@ pub(crate) async fn read_http_headers(
         if n == 0 {
             return Err("读取 HTTP 请求头前连接关闭".to_owned());
         }
+        prev_len = prefix.len();
         prefix.extend_from_slice(&tmp[..n]);
     }
 }
@@ -238,11 +248,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 }
 
 pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
-    while !*rx.borrow_and_update() {
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
+    let _ = mesh_transport::shared::wait_watch_true(rx).await;
 }
 
 async fn write_http_and_close(stream: &mut TcpStream, resp: &[u8], deadline: Instant) {

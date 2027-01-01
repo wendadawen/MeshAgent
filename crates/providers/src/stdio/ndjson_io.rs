@@ -12,9 +12,11 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 pub(super) const STDERR_DRAIN: Duration = Duration::from_millis(100);
 pub(super) const STDERR_CAP: usize = 8 * 1024;
 
+type BoundedFrame<T> = (T, usize, Option<OwnedSemaphorePermit>);
+
 /// 带帧数与总字节预算双重上限的异步入站发送端（仅用于进程内通道背压，防大帧洪泛 OOM）。
 pub(crate) struct BoundedTx<T> {
-    tx: mpsc::Sender<(T, Option<OwnedSemaphorePermit>)>,
+    tx: mpsc::Sender<BoundedFrame<T>>,
     budget: Arc<Semaphore>,
     max_bytes: usize,
 }
@@ -34,9 +36,10 @@ impl<T> BoundedTx<T> {
     pub(super) async fn send_with_permit(
         &self,
         item: T,
+        wire_bytes: usize,
         permit: Option<OwnedSemaphorePermit>,
-    ) -> Result<(), mpsc::error::SendError<(T, Option<OwnedSemaphorePermit>)>> {
-        self.tx.send((item, permit)).await
+    ) -> Result<(), mpsc::error::SendError<BoundedFrame<T>>> {
+        self.tx.send((item, wire_bytes, permit)).await
     }
 
     pub(super) async fn closed(&self) {
@@ -46,22 +49,25 @@ impl<T> BoundedTx<T> {
 
 /// 带字节预算自动归还的异步入站接收端：消费者取出消息并处理后释放对应信号量额度。
 pub(crate) struct BoundedRx<T> {
-    rx: mpsc::Receiver<(T, Option<OwnedSemaphorePermit>)>,
+    rx: mpsc::Receiver<BoundedFrame<T>>,
 }
 
 impl<T> BoundedRx<T> {
     pub(crate) async fn recv(&mut self) -> Option<T> {
-        self.rx.recv().await.map(|(item, _permit)| item)
+        self.rx.recv().await.map(|(item, _, _permit)| item)
+    }
+
+    /// 同步取出消息及其原始线缆字节长度，供上层 JSON-RPC 复用免除整棵 AST 二次遍历估算。
+    pub(crate) async fn recv_with_bytes(&mut self) -> Option<(T, usize)> {
+        self.rx
+            .recv()
+            .await
+            .map(|(item, wire_bytes, _permit)| (item, wire_bytes))
     }
 }
 
 #[cfg(test)]
-pub(crate) fn test_bounded_channel<T>(
-    cap: usize,
-) -> (
-    mpsc::Sender<(T, Option<OwnedSemaphorePermit>)>,
-    BoundedRx<T>,
-) {
+pub(crate) fn test_bounded_channel<T>(cap: usize) -> (mpsc::Sender<BoundedFrame<T>>, BoundedRx<T>) {
     let (tx, rx) = mpsc::channel(cap);
     (tx, BoundedRx { rx })
 }

@@ -96,8 +96,12 @@ pub(crate) fn build_thread_params(
 
 /// 构造 Codex `turn/start` 的 `input` 内容项列表（文本 + 最多 16 张已校验栅格图片，V50-367）。
 pub(crate) fn build_turn_input(input: &TurnInput) -> Value {
-    let mut items =
-        Vec::with_capacity(1 + input.images.len().min(crate::claude::MAX_IMAGE_ATTACHMENTS));
+    let mut items = Vec::with_capacity(
+        1 + input
+            .images
+            .len()
+            .min(crate::session_kit::MAX_IMAGE_ATTACHMENTS),
+    );
     if !input.text.is_empty() {
         items.push(json!({ "type": "text", "text": input.text }));
     }
@@ -105,9 +109,9 @@ pub(crate) fn build_turn_input(input: &TurnInput) -> Value {
         .images
         .iter()
         .filter_map(|img| {
-            crate::claude::sanitize_image_attachment(&img.mime_type, &img.data_base64)
+            crate::session_kit::sanitize_image_attachment(&img.mime_type, &img.data_base64)
         })
-        .take(crate::claude::MAX_IMAGE_ATTACHMENTS)
+        .take(crate::session_kit::MAX_IMAGE_ATTACHMENTS)
     {
         let url = format!("data:{mime};base64,{clean}");
         items.push(json!({ "type": "image", "url": url }));

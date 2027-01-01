@@ -18,6 +18,7 @@ use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure};
 use crate::traits::ProviderError;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MISMATCHED_SESSION_ID_ERR: &str = "ACP 续聊返回了不同的会话编号，已拒绝继续";
 
 pub(super) fn legacy_fallback_model(
     requested: &str,
@@ -82,9 +83,7 @@ async fn try_existing_session(
             if let Some(actual) = res.get("sessionId").filter(|v| !v.is_null())
                 && actual.as_str() != Some(existing_id)
             {
-                return Err(ProviderError::Process(
-                    "ACP 续聊返回了不同的会话编号，已拒绝继续".into(),
-                ));
+                return Err(ProviderError::Process(MISMATCHED_SESSION_ID_ERR.into()));
             }
             Ok(Ok(res))
         }

@@ -392,3 +392,62 @@ async fn merge_budget_matches_object_overhead_and_terminal_update_clears_anon_co
     }
     assert!(started_ids.contains(&"acp-tool-4".to_owned()));
 }
+
+#[tokio::test]
+async fn pending_ask_skips_text_when_structured_and_caps_fallback_text_at_guard() {
+    let (rpc, _in, _peer) = duplex_rpc(1024);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut prompt = ActivePrompt::new(rpc, "s-ask".into(), tx);
+
+    // 1) 已带结构化 rawInput.questions 的提问工具，流式正文绝不追加进 ask.text。
+    prompt
+        .update(&json!({
+            "sessionId": "s-ask",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "ask-structured",
+                "name": "AskUserQuestion",
+                "rawInput": { "questions": [{ "question": "选哪个？", "options": ["A", "B"] }] }
+            }
+        }))
+        .await;
+    // 2) 无 rawInput.questions 的提问工具，ask.text 累计严格受 TOOL_PAYLOAD_GUARD_CHARS 上限封顶。
+    prompt
+        .update(&json!({
+            "sessionId": "s-ask",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "ask-fallback",
+                "name": "AskQuestion"
+            }
+        }))
+        .await;
+
+    let big_chunk = "文".repeat(TOOL_PAYLOAD_GUARD_CHARS + 512);
+    prompt
+        .update(&json!({
+            "sessionId": "s-ask",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": big_chunk }
+            }
+        }))
+        .await;
+
+    let structured = prompt
+        .pending_asks
+        .get("ask-structured")
+        .expect("structured");
+    assert!(structured.raw_questions.is_some());
+    assert!(structured.text.is_empty(), "结构化提问不应累积回退文本");
+
+    let fallback = prompt.pending_asks.get("ask-fallback").expect("fallback");
+    assert!(fallback.raw_questions.is_none());
+    assert_eq!(fallback.text.chars().count(), TOOL_PAYLOAD_GUARD_CHARS);
+    assert_eq!(fallback.text_chars, TOOL_PAYLOAD_GUARD_CHARS);
+
+    // 非终态更新直接通过 ToolCallAcc O(1) 方法识别提问与问题列表。
+    let acc = prompt.tools.get("ask-structured").expect("acc");
+    assert!(acc.is_ask_question());
+    assert_eq!(acc.raw_questions().map(<[Value]>::len), Some(1));
+}

@@ -26,11 +26,18 @@ fn resolve_codex_item_id(item: &Value) -> String {
 }
 
 pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
+    map_tool_started_with_id(params, None)
+}
+
+pub(crate) fn map_tool_started_with_id(
+    params: &Value,
+    call_id_override: Option<String>,
+) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
         return Vec::new();
     };
     let kind = str_field(item, "type").unwrap_or("");
-    let call_id = resolve_codex_item_id(item);
+    let call_id = call_id_override.unwrap_or_else(|| resolve_codex_item_id(item));
     let (name, summary) = match kind {
         "commandExecution" => (
             "shell",
@@ -49,8 +56,18 @@ pub(crate) fn map_tool_started(params: &Value) -> Vec<DriverEvent> {
 }
 
 /// 映射工具完成帧；若为 `commandExecution` 且帧内缺省 `aggregatedOutput`，回退使用流式累计输出。
+#[cfg(test)]
 pub(crate) fn map_tool_completed_with_output(
     params: &Value,
+    buffered_output: Option<String>,
+) -> Vec<DriverEvent> {
+    map_tool_completed_with_id(params, None, buffered_output)
+}
+
+/// 映射工具完成帧，支持使用 `CodexTurnStream` 对匿名/数值工具统一的 `call_id`。
+pub(crate) fn map_tool_completed_with_id(
+    params: &Value,
+    call_id_override: Option<String>,
     buffered_output: Option<String>,
 ) -> Vec<DriverEvent> {
     let Some(item) = params.get("item") else {
@@ -63,7 +80,7 @@ pub(crate) fn map_tool_completed_with_output(
     ) {
         return Vec::new();
     }
-    let call_id = resolve_codex_item_id(item);
+    let call_id = call_id_override.unwrap_or_else(|| resolve_codex_item_id(item));
     let status = str_field(item, "status").unwrap_or("completed");
     let has_item_error = item.get("error").is_some_and(is_non_empty_error)
         || (kind == "mcpToolCall"

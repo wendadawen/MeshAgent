@@ -450,6 +450,7 @@ async fn handle_control_request(
             request_id: parsed_q.request_id,
             question_keys: parsed_q.parsed.keys,
             input: parsed_q.input,
+            turn_gen,
         };
         let Some(question_id) = state
             .questions
@@ -501,6 +502,7 @@ async fn handle_control_request(
         channel: Arc::clone(channel),
         request_id: parsed.request_id,
         input: parsed.input,
+        turn_gen,
     };
     let Some(approval_id) = state
         .approvals

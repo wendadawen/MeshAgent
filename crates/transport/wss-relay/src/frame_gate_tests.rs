@@ -263,15 +263,29 @@ async fn frame_gate_tracks_waiting_quota_and_defers_close_during_active_send() {
     );
     drop(handle.pop_completed());
 
-    // 活跃发送守卫持有期间，叠加 DeferCloseStream 后被动 Close 必须暂存而不阻塞数据帧，释放守卫后立刻递交。
-    let mut wrapped =
-        mesh_transport::shared::DeferCloseStream::with_control(gated, handle.defer_close(), true);
+    // 活跃发送守卫持有期间，FrameGate::data 内建被动 Close 延迟递交：半截 Close 不置位 peer_closing，
+    // 完整 Close 暂存而不阻塞数据帧，释放守卫后立刻递交。
     let send_guard = handle.defer_close().try_enter_send().expect("enter send");
     let close_wire = masked_frame(true, 0x08, &[0x03, 0xE8]);
-    tx.write_all(&close_wire).await.expect("write close");
+    tx.write_all(&close_wire[..2])
+        .await
+        .expect("write partial close hdr");
     let mut cbuf = [0u8; 32];
     assert!(
-        timeout(Duration::from_millis(50), wrapped.read(&mut cbuf))
+        timeout(Duration::from_millis(50), gated.read(&mut cbuf))
+            .await
+            .is_err(),
+        "半截 Close 不应递交"
+    );
+    assert!(
+        !handle.defer_close().is_peer_closing(),
+        "半截 Close 不得提前置位 peer_closing"
+    );
+    tx.write_all(&close_wire[2..])
+        .await
+        .expect("write rest of close");
+    assert!(
+        timeout(Duration::from_millis(50), gated.read(&mut cbuf))
             .await
             .is_err(),
         "活跃多片发送期间不得提前递交被动 Close"
@@ -282,11 +296,39 @@ async fn frame_gate_tracks_waiting_quota_and_defers_close_during_active_send() {
         "已收到被动 Close 后不得启动新发送"
     );
     drop(send_guard);
-    let cn = timeout(Duration::from_secs(1), wrapped.read(&mut cbuf))
+    let cn = timeout(Duration::from_secs(1), gated.read(&mut cbuf))
         .await
         .expect("发送结束后必须立即递交暂存 Close")
         .expect("read close");
     assert_eq!(&cbuf[..cn], close_wire.as_slice());
+}
+
+#[tokio::test]
+async fn frame_gate_batches_multiple_ready_frames_in_single_read() {
+    let quota = InflightQuota::default();
+    let (mut tx, rx) = duplex(16 * 1024);
+    let (mut gated, handle) =
+        FrameGate::data(rx, quota.clone(), MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES)
+            .skip_handshake_for_test_pair();
+    let f1 = masked_frame(true, 0x02, b"alpha");
+    let f2 = masked_frame(true, 0x01, b"beta-payload");
+    let f3 = masked_frame(true, 0x09, b"p"); // Ping
+    let expected = [f1.as_slice(), f2.as_slice(), f3.as_slice()].concat();
+    tx.write_all(&expected).await.expect("write batch");
+
+    let mut out = vec![0u8; 256];
+    let n = timeout(Duration::from_secs(1), gated.read(&mut out))
+        .await
+        .expect("batched read timeout")
+        .expect("read ok");
+    assert_eq!(&out[..n], expected.as_slice());
+    let p1 = handle.pop_completed().expect("f1 permit");
+    let p2 = handle.pop_completed().expect("f2 permit");
+    assert_eq!(p1.bytes_len(), 5);
+    assert_eq!(p2.bytes_len(), 12);
+    drop(p1);
+    drop(p2);
+    assert_eq!(quota.debug_state(), (quota.available_global(), 0, 0, false));
 }
 
 #[tokio::test]

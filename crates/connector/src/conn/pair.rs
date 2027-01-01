@@ -74,12 +74,21 @@ pub(crate) async fn redeem_pairing_once(
             return Err(err);
         }
     };
-    let res = send_redeem_code(active.as_ref(), code, link_name).await;
+    let res = exchange_pairing_command(
+        active.as_ref(),
+        Command::RedeemPairingCode {
+            code: code.to_owned(),
+            link_name: link_name.to_owned(),
+        },
+        PAIR_RPC_TIMEOUT,
+    )
+    .await;
     let _ = tokio::time::timeout(Duration::from_secs(1), active.close()).await;
     res
 }
 
-async fn handshake_pairing(
+/// 在临时配对通道上完成 `Hello -> Welcome` 匿名握手并校验协议版本。
+pub(crate) async fn handshake_pairing(
     channel: &dyn Channel,
     handshake_timeout: Duration,
 ) -> Result<(), ConnectorError> {
@@ -99,20 +108,15 @@ async fn handshake_pairing(
     }
 }
 
-async fn send_redeem_code(
+/// 在已握手的临时配对通道上发送配对命令并等待 `Reply::Paired { token }`。
+pub(crate) async fn exchange_pairing_command(
     channel: &dyn Channel,
-    code: &str,
-    link_name: &str,
+    command: Command,
+    rpc_timeout: Duration,
 ) -> Result<String, ConnectorError> {
-    let req = ClientFrame::Request {
-        id: 1,
-        command: Command::RedeemPairingCode {
-            code: code.to_owned(),
-            link_name: link_name.to_owned(),
-        },
-    };
-    let deadline = tokio::time::Instant::now() + PAIR_RPC_TIMEOUT;
-    send_json(channel, &req, PAIR_RPC_TIMEOUT).await?;
+    let req = ClientFrame::Request { id: 1, command };
+    let deadline = tokio::time::Instant::now() + rpc_timeout;
+    send_json(channel, &req, rpc_timeout).await?;
     loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remain.is_zero() {

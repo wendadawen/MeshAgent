@@ -14,7 +14,7 @@ use crate::acp::permission::{cancelled_outcome, parse_permission_request, permis
 use crate::acp::question_flow::{
     cancel_pending_questions, handle_elicitation, handle_interaction_question,
 };
-use crate::session_kit::{ConnClosed, on_conn_closed};
+use crate::session_kit::{ConnClosed, PendingInsert, on_rpc_closed};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::BoundedRx;
 use crate::traits::DriverEvent;
@@ -90,19 +90,19 @@ pub(super) async fn pump_inbound(
                 };
                 // ACP 回合由 `run_turn` 独占收尾（区分 `AgentConnection`），
                 // 此处绝不代结 `turn_gen`，避免旧连接延迟关闭误杀下一轮 `ensure_ready` 中的新回合。
-                let owned = on_conn_closed(
+                on_rpc_closed(
                     &state.conn,
+                    &rpc,
                     |cur| Arc::ptr_eq(&cur.rpc, &rpc),
                     closed,
                     |_, _, _| std::future::ready(()),
+                    || async {
+                        // 仅排空并取消仍归属退出连接 `rpc` 的审批与提问，防止误撤新连接请求。
+                        state.cancel_pending_approvals(Some(&rpc)).await;
+                        cancel_pending_questions(&state, Some(&rpc)).await;
+                    },
                 )
                 .await;
-                // 仅排空并取消仍归属退出连接 `rpc` 的审批与提问，防止误撤新连接请求。
-                state.cancel_pending_approvals(Some(&rpc)).await;
-                cancel_pending_questions(&state, Some(&rpc)).await;
-                if !owned {
-                    rpc.shutdown().await;
-                }
                 break;
             }
             RpcInbound::Notification { .. } => {}
@@ -159,13 +159,21 @@ pub(super) async fn handle_permission(
         deny_option_id: parsed.deny_option_id,
         turn_gen: state.flags.current(),
     };
-    let Some(approval_id) = state
+    let approval_id = match state
         .approvals
-        .insert_if(|| state.flags.is_active_uncancelled(), pending)
+        .insert_if_unique(
+            || state.flags.is_active_uncancelled(),
+            |existing| Arc::ptr_eq(&existing.rpc, rpc) && existing.rpc_id == rpc_id,
+            pending,
+        )
         .await
-    else {
-        let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-        return;
+    {
+        PendingInsert::Inserted(id) => id,
+        PendingInsert::Duplicate => return,
+        PendingInsert::Rejected => {
+            let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
+            return;
+        }
     };
     let _ = state.events.send(DriverEvent::ApprovalRequested {
         approval_id,

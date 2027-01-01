@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::claude::text_output::TextOutput;
 use crate::claude::usage::extract_model;
+use crate::session_kit::WriteStack;
 use crate::traits::DriverEvent;
 
 /// 单个流式 `input_json_delta` 缓冲上限（128 KiB），防异常流撑爆内存。
@@ -196,9 +197,10 @@ pub(super) struct ActiveStream {
     cache_read_tokens: u64,
     cache_creation_tokens: u64,
     output_tokens: u64,
-    text: Draft,
+    /// 未确认正文字符数（正文原文已由 `TextOutput` 维护，此处不重复缓存副本）。
+    pending_text_chars: usize,
     thinking: Draft,
-    write_stack: Vec<(StreamChannel, usize)>,
+    write_stack: WriteStack,
 }
 
 impl ActiveStream {
@@ -215,9 +217,9 @@ impl ActiveStream {
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
             output_tokens: 0,
-            text: Draft::default(),
+            pending_text_chars: 0,
             thinking: Draft::default(),
-            write_stack: Vec::new(),
+            write_stack: WriteStack::default(),
         }
     }
 
@@ -300,66 +302,28 @@ impl ActiveStream {
         self.input_tokens().saturating_add(self.output_tokens)
     }
 
-    fn record_write(&mut self, channel: StreamChannel, chars: usize) {
-        if chars == 0 {
-            return;
-        }
-        if let Some((last_ch, last_chars)) = self.write_stack.last_mut()
-            && *last_ch == channel
-        {
-            *last_chars = last_chars.saturating_add(chars);
-            return;
-        }
-        self.write_stack.push((channel, chars));
-    }
-
     pub(super) fn push_text(&mut self, text: &str) {
-        self.text.body.push_str(text);
-        self.record_write(StreamChannel::Text, text.chars().count());
+        let chars = text.chars().count();
+        self.pending_text_chars = self.pending_text_chars.saturating_add(chars);
+        self.write_stack.push(StreamChannel::Text, chars);
     }
 
     pub(super) fn push_thinking(&mut self, text: &str) {
         self.thinking.body.push_str(text);
-        self.record_write(StreamChannel::Thinking, text.chars().count());
+        self.write_stack
+            .push(StreamChannel::Thinking, text.chars().count());
     }
 
-    /// 推进已确认字符数并封口位于最后命中确认点之前的跨通道旧草稿：
-    /// 仅在命中 `ch == channel` 项时提交 `drop_prefix`，严禁因余量吞噬尾部异通道项，
-    /// 并返回被前置封口摘除的异通道字符数供调用方同步确认水位。
-    fn consume_confirmed(&mut self, channel: StreamChannel, mut confirmed_chars: usize) -> usize {
-        if confirmed_chars == 0 {
-            return 0;
-        }
-        let mut drop_prefix = 0usize;
-        let mut pending_other_chars = 0usize;
-        let mut sealed_other_chars = 0usize;
-        for idx in 0..self.write_stack.len() {
-            let (ch, chars) = self.write_stack[idx];
-            if ch != channel {
-                pending_other_chars = pending_other_chars.saturating_add(chars);
-                continue;
-            }
-            sealed_other_chars = sealed_other_chars.saturating_add(pending_other_chars);
-            pending_other_chars = 0;
-            if chars <= confirmed_chars {
-                confirmed_chars -= chars;
-                drop_prefix = idx + 1;
-                if confirmed_chars == 0 {
-                    break;
-                }
-            } else {
-                self.write_stack[idx].1 -= confirmed_chars;
-                drop_prefix = idx;
-                break;
-            }
-        }
-        if drop_prefix > 0 {
-            self.write_stack.drain(..drop_prefix);
-        }
+    /// 推进已确认字符数并封口位于最后命中确认点之前的跨通道旧草稿，返回被前置封口摘除的异通道字符数。
+    fn consume_confirmed(&mut self, channel: StreamChannel, confirmed_chars: usize) -> usize {
+        let sealed_other_chars = self.write_stack.consume_confirmed(channel, confirmed_chars);
         if sealed_other_chars > 0 {
             match channel {
                 StreamChannel::Text => self.thinking.advance_chars(sealed_other_chars),
-                StreamChannel::Thinking => self.text.advance_chars(sealed_other_chars),
+                StreamChannel::Thinking => {
+                    self.pending_text_chars =
+                        self.pending_text_chars.saturating_sub(sealed_other_chars);
+                }
             }
         }
         sealed_other_chars
@@ -379,22 +343,40 @@ impl ActiveStream {
             self.id = id.map(str::to_owned);
         }
         if newly_confirmed_text_chars > 0 {
-            self.text.advance_chars(newly_confirmed_text_chars);
+            self.pending_text_chars = self
+                .pending_text_chars
+                .saturating_sub(newly_confirmed_text_chars);
             let _ = self.consume_confirmed(StreamChannel::Text, newly_confirmed_text_chars);
         }
-        let thinking_blocks: Vec<&Value> = content
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
-            .collect();
-        let thinking_snapshot: String = thinking_blocks
-            .iter()
-            .filter_map(|block| block.get("thinking").and_then(Value::as_str))
-            .collect();
-        let mut newly_confirmed_thinking = self.thinking.confirm(&thinking_snapshot);
+        // 单块 thinking 快照零分配直借 `&str`，仅在多块并存时拼接临时缓冲。
+        let mut single: Option<&str> = None;
+        let mut merged: Option<String> = None;
+        let mut thinking_block_count = 0usize;
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("thinking") {
+                continue;
+            }
+            thinking_block_count += 1;
+            let Some(part) = block.get("thinking").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(buf) = merged.as_mut() {
+                buf.push_str(part);
+            } else if let Some(first) = single {
+                let mut buf = String::with_capacity(first.len() + part.len());
+                buf.push_str(first);
+                buf.push_str(part);
+                merged = Some(buf);
+            } else {
+                single = Some(part);
+            }
+        }
+        let thinking_snapshot = merged.as_deref().or(single).unwrap_or("");
+        let mut newly_confirmed_thinking = self.thinking.confirm(thinking_snapshot);
         // 多块同前缀 thinking（如块 0="思A长"、块 1="思A"）在单块快照抵达时，若已确认前缀后仍余完整匹配，则推进确认。
         if newly_confirmed_thinking == 0
-            && thinking_blocks.len() == 1
-            && let Some(snap) = thinking_blocks[0].get("thinking").and_then(Value::as_str)
+            && thinking_block_count == 1
+            && let Some(snap) = single
             && !snap.is_empty()
             && self.thinking.confirmed < self.thinking.body.len()
         {
@@ -409,41 +391,18 @@ impl ActiveStream {
     }
 
     pub(super) fn confirm_tool_boundary(&mut self) {
-        self.text.confirm_all();
+        self.pending_text_chars = 0;
         self.thinking.confirm_all();
         self.write_stack.clear();
     }
 
-    /// 判断 `channel` 的全部未落定草稿是否严格位于写入栈顶（未被其他通道压在下方）。
-    fn is_exclusively_at_top(&self, channel: StreamChannel) -> bool {
-        self.write_stack
-            .last()
-            .is_some_and(|(ch, _)| *ch == channel)
-            && self
-                .write_stack
-                .iter()
-                .filter(|(ch, _)| *ch == channel)
-                .count()
-                == 1
-    }
-
     /// 仅当 `channel` 独占 `write_stack` 栈顶且字符数足以覆盖时，才允许向前端发射回滚事件。
     pub(super) fn can_rollback_chars(&self, channel: StreamChannel, chars: usize) -> bool {
-        chars > 0
-            && self.is_exclusively_at_top(channel)
-            && self
-                .write_stack
-                .last()
-                .is_some_and(|&(_, top)| top >= chars)
+        self.write_stack.can_rollback_chars(channel, chars)
     }
 
     pub(super) fn rollback_events(&self) -> Vec<DriverEvent> {
-        self.write_stack
-            .iter()
-            .rev()
-            .filter(|(_, chars)| *chars > 0)
-            .map(|&(channel, chars)| DriverEvent::StreamRollback { channel, chars })
-            .collect()
+        self.write_stack.rollback_events()
     }
 
     pub(super) fn has_unconfirmed_draft(&self, output: &TextOutput) -> bool {
@@ -452,7 +411,7 @@ impl ActiveStream {
             && !self.has_final_output
             && (!self.write_stack.is_empty()
                 || output.pending_text_chars(self.id.as_deref()) > 0
-                || self.text.pending_chars() > 0
+                || self.pending_text_chars > 0
                 || self.thinking.pending_chars() > 0)
     }
 

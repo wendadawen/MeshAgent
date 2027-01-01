@@ -292,6 +292,11 @@ impl InflightQuota {
         inner.small_used = inner.small_used.saturating_sub(prev_small_bytes);
         inner.medium_used = inner.medium_used.saturating_sub(prev_medium_bytes);
         inner.jumbo_holder = true;
+        let freed_shared = prev_small_bytes > 0 || prev_medium_bytes > 0;
+        drop(inner);
+        if freed_shared {
+            self.core.notify.notify_waiters();
+        }
         Some((
             QuotaPermit {
                 core: Arc::clone(&self.core),

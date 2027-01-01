@@ -17,9 +17,8 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use mesh_transport::shared::{
-    CONTROL_WS_MESSAGE_BYTES, DeferCloseStream, LimitedStream, MAX_WS_FRAME_BYTES,
-    MAX_WS_MESSAGE_BYTES, accept_tcp, configure_tcp_keepalive, control_ws_config, unmap_ipv4,
-    ws_config as relay_ws_config,
+    CONTROL_WS_MESSAGE_BYTES, LimitedStream, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, accept_tcp,
+    configure_tcp_keepalive, control_ws_config, unmap_ipv4, ws_config as relay_ws_config,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -419,11 +418,11 @@ async fn handle_tcp(
     let prefixed = PrefixedStream::new(prefix, limited);
     let (gated, gate_handle) = if is_hub_route {
         (
-            DeferCloseStream::new(FrameGate::control(
+            FrameGate::control(
                 prefixed,
                 CONTROL_WS_MESSAGE_BYTES,
                 MAX_CONTROL_MESSAGE_FRAGMENTS,
-            )),
+            ),
             None,
         )
     } else {
@@ -433,15 +432,11 @@ async fn handle_tcp(
             MAX_WS_FRAME_BYTES,
             MAX_WS_MESSAGE_BYTES,
         );
-        let ctrl = handle.defer_close();
-        (
-            DeferCloseStream::with_control(gate, ctrl, false),
-            Some(handle),
-        )
+        (gate, Some(handle))
     };
 
     let mut chosen_route = None;
-    let mut ws = tokio::select! {
+    let ws = tokio::select! {
         biased;
         () = wait_shutdown(&mut shutdown_rx) => return Ok(()),
         res = tokio::time::timeout_at(
@@ -526,10 +521,9 @@ async fn handle_tcp(
             .map_err(|e| format!("WebSocket 握手失败: {e}"))?,
     };
 
-    // 握手与路由归类完成，立即释放预握手槽位并启用被动 Close 延迟层。
+    // 握手与路由归类完成，立即释放预握手槽位。
     drop(handshake_permit);
     drop(raw_ip_permit);
-    ws.get_mut().activate();
 
     let route = chosen_route.ok_or("缺少中继路由")?;
     match route {

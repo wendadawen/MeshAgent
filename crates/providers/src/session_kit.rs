@@ -19,6 +19,13 @@ pub(crate) use crate::conn_slot::{
 use crate::redact::redact_mcp_secrets;
 use crate::traits::{DriverEvent, ProviderError};
 
+#[path = "session_kit_extra.rs"]
+mod extra;
+pub(crate) use extra::{
+    MAX_IMAGE_ATTACHMENTS, WriteStack, on_rpc_closed, or_stopped, sanitize_image_attachment,
+    spawn_guarded_pump, spawn_warm_up,
+};
+
 /// `stop()` / `interrupt()` 排空待决审批/提问回调的有界超时。
 pub(crate) const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 

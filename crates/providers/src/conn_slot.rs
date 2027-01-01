@@ -13,9 +13,7 @@ use crate::traits::{DriverEvent, DriverProcessStatus, ProviderError};
 /// 具备存活探测、PID 查询与幂等关闭能力的底层常驻连接抽象。
 pub(crate) trait LiveProcess: Send + Sync {
     fn is_closed(&self) -> bool;
-    fn is_writable(&self) -> bool {
-        !self.is_closed()
-    }
+    fn is_writable(&self) -> bool;
     fn pid(&self) -> Option<u32>;
     /// 同步标记关闭并强杀仍未回收的底层进程组（仅用于 `Drop` 无 Tokio runtime 兜底）。
     fn abort_and_kill_sync(&self) {}
@@ -81,6 +79,15 @@ impl<T> Default for ConnSlot<T> {
 impl<T: LiveProcess> ConnSlot<T> {
     pub(crate) async fn get(&self) -> Option<Arc<T>> {
         self.inner.lock().await.conn.clone()
+    }
+
+    /// 单锁同时获取当前连接与其安装代号，减少高频流式路由的重复加锁。
+    pub(crate) async fn get_with_gen(&self) -> Option<(Arc<T>, u64)> {
+        let guard = self.inner.lock().await;
+        guard
+            .conn
+            .as_ref()
+            .map(|conn| (Arc::clone(conn), guard.generation))
     }
 
     pub(crate) async fn get_alive(&self) -> Option<Arc<T>> {

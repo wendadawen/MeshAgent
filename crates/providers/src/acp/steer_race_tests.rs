@@ -300,3 +300,72 @@ async fn cancel_while_rejected_steer_waiting_for_retry_drops_retry_and_exits_int
         }
     ));
 }
+
+#[tokio::test]
+async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
+    use std::sync::Arc;
+
+    use mesh_protocol::ApprovalDecision;
+
+    use super::conn::{AcpState, PendingApproval, StubAdapter};
+    use super::question_flow::PendingQuestion;
+    use super::session::AcpSession;
+    use crate::test_support::duplex_rpc;
+
+    let (rpc, _inbound, mut peer) = duplex_rpc(4096);
+    let (state, _events) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Ask, None);
+    let turn = state.flags.try_begin_turn().expect("begin");
+    let session = AcpSession::from_state_for_test(Arc::clone(&state));
+
+    let approval_id = state
+        .approvals
+        .insert_if(
+            || true,
+            PendingApproval {
+                rpc: Arc::clone(&rpc),
+                rpc_id: json!(201),
+                allow_option_id: Some("allow".into()),
+                allow_is_always: false,
+                deny_option_id: Some("deny".into()),
+                turn_gen: Some(turn),
+            },
+        )
+        .await
+        .expect("insert approval");
+    let question_id = state
+        .questions
+        .insert_if(
+            || true,
+            PendingQuestion::Interaction {
+                rpc: Arc::clone(&rpc),
+                rpc_id: json!(202),
+                options: vec![("opt-a".into(), "A".into())],
+                turn_gen: Some(turn),
+            },
+        )
+        .await
+        .expect("insert question");
+
+    let gate = state.permission_reply_gate.lock().await;
+    let a_fut = session.respond_approval(&approval_id, ApprovalDecision::Allow);
+    tokio::pin!(a_fut);
+    tokio::select! { biased;
+        _ = &mut a_fut => panic!("持有 permission_reply_gate 期间手动审批不得绕过"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(gate);
+    a_fut.await.expect("approval reply ok");
+    assert_eq!(peer.recv().await["id"], 201);
+
+    let gate = state.permission_reply_gate.lock().await;
+    let q_fut = session.respond_question(&question_id, "A");
+    tokio::pin!(q_fut);
+    tokio::select! { biased;
+        _ = &mut q_fut => panic!("持有 permission_reply_gate 期间手动提问回答不得绕过"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(gate);
+    q_fut.await.expect("question reply ok");
+    assert_eq!(peer.recv().await["id"], 202);
+    rpc.shutdown().await;
+}

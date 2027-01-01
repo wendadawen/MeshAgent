@@ -1,7 +1,6 @@
 //! Antigravity (`agy`) 官方额度探测：完全基于 `agy usage --json` 原生结构化输出。
 
-use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -32,52 +31,15 @@ fn classify_quota(fresh: &ProviderQuotaSnapshot) -> CacheAction<ProviderQuotaSna
     }
 }
 
-/// 实例级额度节流缓存（挂在 `AgyAdapter` 上，零全局静态态；严禁缓存失败或未登录态）。
-pub(super) struct AgyQuotaCache {
-    inner: EpochTtlCache<(), ProviderQuotaSnapshot>,
-}
+/// 实例级额度节流缓存类型别名（挂在 `AgyAdapter` 上，零全局静态态；严禁缓存失败或未登录态）。
+pub(super) type AgyQuotaCache = EpochTtlCache<(), ProviderQuotaSnapshot>;
 
-impl Default for AgyQuotaCache {
-    fn default() -> Self {
-        Self {
-            inner: EpochTtlCache::new(QUOTA_THROTTLE_TTL, None),
-        }
-    }
-}
-
-impl AgyQuotaCache {
-    /// 清空额度节流缓存（供强制刷新穿透）。
-    pub(super) async fn clear(&self) {
-        self.inner.clear().await;
-    }
-
-    async fn get_or_fetch_with_clock<C, F, Fut>(&self, now_fn: C, fetch: F) -> ProviderQuotaSnapshot
-    where
-        C: Fn() -> Instant,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = ProviderQuotaSnapshot>,
-    {
-        self.inner
-            .get_or_fetch_with_clock(&(), now_fn, fetch, classify_quota)
-            .await
-    }
-
-    #[cfg(test)]
-    async fn get_or_fetch_with<F, Fut>(&self, now: Instant, fetch: F) -> ProviderQuotaSnapshot
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = ProviderQuotaSnapshot>,
-    {
-        self.inner
-            .get_or_fetch_with(&(), now, fetch, classify_quota)
-            .await
-    }
+pub(super) fn new_quota_cache() -> AgyQuotaCache {
+    EpochTtlCache::new(QUOTA_THROTTLE_TTL, None, classify_quota)
 }
 
 pub(super) async fn probe_agy_quota(cache: &AgyQuotaCache) -> ProviderQuotaSnapshot {
-    cache
-        .get_or_fetch_with_clock(Instant::now, fetch_agy_quota)
-        .await
+    cache.get_or_fetch(&(), fetch_agy_quota).await
 }
 
 fn is_agy_logged_out_error(stdout: &str, stderr: &str) -> bool {
@@ -275,6 +237,8 @@ fn normalize_window(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -356,7 +320,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = AgyQuotaCache::default();
+        let cache = new_quota_cache();
         let calls = Arc::new(AtomicUsize::new(0));
         let t0 = Instant::now();
 
@@ -370,7 +334,7 @@ mod tests {
         let transient = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0, || async move {
+                .get_or_fetch_with(&(), t0, || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     transient_quota_failure()
                 })
@@ -383,7 +347,7 @@ mod tests {
         let logged_out = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(1), || async move {
+                .get_or_fetch_with(&(), t0 + Duration::from_secs(1), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     logged_out_quota()
                 })
@@ -396,7 +360,7 @@ mod tests {
         let first = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(2), || async move {
+                .get_or_fetch_with(&(), t0 + Duration::from_secs(2), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     make_snap("first")
                 })
@@ -408,7 +372,7 @@ mod tests {
         let second = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(61), || async move {
+                .get_or_fetch_with(&(), t0 + Duration::from_secs(61), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     make_snap("second")
                 })
@@ -421,7 +385,7 @@ mod tests {
         let out_after_ttl = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(62), || async move {
+                .get_or_fetch_with(&(), t0 + Duration::from_secs(62), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     logged_out_quota()
                 })
@@ -433,7 +397,7 @@ mod tests {
         let third = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_fetch_with(t0 + Duration::from_secs(63), || async move {
+                .get_or_fetch_with(&(), t0 + Duration::from_secs(63), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     make_snap("third")
                 })
@@ -448,6 +412,7 @@ mod tests {
         let c2 = Arc::clone(&clock);
         let _ = cache
             .get_or_fetch_with_clock(
+                &(),
                 move || *c1.lock().unwrap(),
                 move || async move {
                     *c2.lock().unwrap() = t0 + Duration::from_secs(210);
@@ -456,14 +421,14 @@ mod tests {
             )
             .await;
         let cached = cache
-            .get_or_fetch_with(t0 + Duration::from_secs(265), || async {
+            .get_or_fetch_with(&(), t0 + Duration::from_secs(265), || async {
                 make_snap("should-not-run")
             })
             .await;
         assert_eq!(cached.plan_label.as_deref(), Some("after-slow-fetch"));
         cache.clear().await;
         let bypassed = cache
-            .get_or_fetch_with(t0 + Duration::from_secs(266), || async {
+            .get_or_fetch_with(&(), t0 + Duration::from_secs(266), || async {
                 make_snap("fresh-after-clear")
             })
             .await;
@@ -472,10 +437,10 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_logout_not_swallowed_by_concurrent_transient_failure() {
-        let cache = std::sync::Arc::new(AgyQuotaCache::default());
+        let cache = std::sync::Arc::new(new_quota_cache());
         let t0 = Instant::now();
         let _ = cache
-            .get_or_fetch_with(t0, || async {
+            .get_or_fetch_with(&(), t0, || async {
                 ProviderQuotaSnapshot {
                     logged_in: true,
                     plan_label: Some("old-login".into()),
@@ -493,7 +458,7 @@ mod tests {
             let a_release = std::sync::Arc::clone(&a_release);
             async move {
                 cache
-                    .get_or_fetch_with(expired, move || async move {
+                    .get_or_fetch_with(&(), expired, move || async move {
                         a_started.notify_one();
                         a_release.notified().await;
                         logged_out_quota()
@@ -505,7 +470,7 @@ mod tests {
             .await
             .expect("A 启动");
         let b = cache
-            .get_or_fetch_with(expired, || async { transient_quota_failure() })
+            .get_or_fetch_with(&(), expired, || async { transient_quota_failure() })
             .await;
         assert!(b.transient_failure);
         a_release.notify_one();
@@ -515,7 +480,7 @@ mod tests {
             .expect("无 panic");
         assert!(a.confirmed_logged_out);
         assert!(
-            cache.inner.entry(&()).await.is_none(),
+            cache.entry(&()).await.is_none(),
             "并发瞬态失败不得吞掉明确的 confirmed_logged_out"
         );
     }

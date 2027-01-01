@@ -45,6 +45,10 @@ impl LiveProcess for SlowConn {
         self.shutdown_called.load(Ordering::SeqCst)
     }
 
+    fn is_writable(&self) -> bool {
+        !self.is_closed()
+    }
+
     fn pid(&self) -> Option<u32> {
         None
     }

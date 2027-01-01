@@ -8,6 +8,8 @@ mod android;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "http")]
+mod download;
+#[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "desktop")]
 mod install_record;
@@ -47,13 +49,14 @@ pub use mirror::{
 pub use state::{UpdaterCore, apply_config_in_dir, load_config_in_dir};
 #[cfg(feature = "http")]
 pub use ui_bundle::{
-    UiCheckRequest, UiPlatform, VerifiedUiRelease, check_ui_update, download_verified_ui_bundle,
-    install_ui_bundle_from_archive, verify_cached_ui_bundle,
+    UiCheckRequest, UiPlatform, VerifiedUiRelease, check_native_then_ui, check_ui_update,
+    download_verified_ui_bundle, install_ui_bundle_from_archive, merge_ui_check_outcome,
+    verify_cached_ui_bundle,
 };
 pub use ui_store::{
     ActiveUiRecord, MAX_UNCONFIRMED_UI_BOOTS, ResolvedUiBundle, UI_BUNDLES_DIR,
     cleanup_stale_ui_bundles, clear_active_ui_bundle, confirm_active_ui_bundle,
-    load_active_ui_bundle, serve_ui_bundle_file,
+    load_active_ui_bundle, serve_ui_bundle_file, serve_ui_bundle_file_in_canon_root,
 };
 #[cfg(feature = "http")]
 pub use util::is_newer_version;

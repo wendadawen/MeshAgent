@@ -47,6 +47,7 @@ impl<K, V> Default for CacheInner<K, V> {
 pub(super) struct EpochTtlCache<K, V> {
     ttl: Duration,
     cooldown: Option<Duration>,
+    classify: fn(&V) -> CacheAction<V>,
     inner: Mutex<CacheInner<K, V>>,
 }
 
@@ -55,10 +56,15 @@ where
     K: Eq + Hash + Clone,
     V: Clone + Default,
 {
-    pub(super) fn new(ttl: Duration, cooldown: Option<Duration>) -> Self {
+    pub(super) fn new(
+        ttl: Duration,
+        cooldown: Option<Duration>,
+        classify: fn(&V) -> CacheAction<V>,
+    ) -> Self {
         Self {
             ttl,
             cooldown,
+            classify,
             inner: Mutex::new(CacheInner::default()),
         }
     }
@@ -72,20 +78,28 @@ where
         guard.cooldowns.clear();
     }
 
+    /// 使用系统单调时钟查询或回源。
+    pub(super) async fn get_or_fetch<F, Fut>(&self, key: &K, fetch_fn: F) -> V
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = V>,
+    {
+        self.get_or_fetch_with_clock(key, Instant::now, fetch_fn)
+            .await
+    }
+
     /// 命中未过期缓存直接返回；处于冷却期返回 `V::default()`；否则锁外执行回源，
     /// 完成后以完成时刻回写并清理过期条目。
-    pub(super) async fn get_or_fetch_with_clock<C, F, Fut, A>(
+    pub(super) async fn get_or_fetch_with_clock<C, F, Fut>(
         &self,
         key: &K,
         now_fn: C,
         fetch_fn: F,
-        classify: A,
     ) -> V
     where
         C: Fn() -> Instant,
         F: FnOnce() -> Fut,
         Fut: Future<Output = V>,
-        A: FnOnce(&V) -> CacheAction<V>,
     {
         let before = now_fn();
         let (clear_epoch, my_epoch) = {
@@ -113,7 +127,7 @@ where
             return result;
         }
         self.prune_expired(&mut guard, finished_at);
-        match classify(&result) {
+        match (self.classify)(&result) {
             CacheAction::Store(value) => {
                 guard.cooldowns.remove(key);
                 guard.entries.insert(key.clone(), (finished_at, value));
@@ -169,20 +183,12 @@ where
     }
 
     #[cfg(test)]
-    pub(super) async fn get_or_fetch_with<F, Fut, A>(
-        &self,
-        key: &K,
-        now: Instant,
-        fetch_fn: F,
-        classify: A,
-    ) -> V
+    pub(super) async fn get_or_fetch_with<F, Fut>(&self, key: &K, now: Instant, fetch_fn: F) -> V
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V>,
-        A: FnOnce(&V) -> CacheAction<V>,
     {
-        self.get_or_fetch_with_clock(key, || now, fetch_fn, classify)
-            .await
+        self.get_or_fetch_with_clock(key, || now, fetch_fn).await
     }
 
     #[cfg(test)]
@@ -236,16 +242,11 @@ mod tests {
             let release = Arc::clone(&release);
             async move {
                 cache
-                    .get_or_fetch_with_clock(
-                        &key,
-                        Instant::now,
-                        move || async move {
-                            started.notify_one();
-                            release.notified().await;
-                            result
-                        },
-                        classify_opt,
-                    )
+                    .get_or_fetch_with_clock(&key, Instant::now, move || async move {
+                        started.notify_one();
+                        release.notified().await;
+                        result
+                    })
                     .await
             }
         });
@@ -260,6 +261,7 @@ mod tests {
         let cache = Arc::new(EpochTtlCache::new(
             Duration::from_secs(60),
             Some(Duration::from_secs(60)),
+            classify_opt,
         ));
         let (rel_store, task_store) = spawn_paused(&cache, "k-store", Some("stale")).await;
         let (rel_fail, task_fail) = spawn_paused(&cache, "k-fail", None).await;
@@ -283,16 +285,12 @@ mod tests {
         let cache = Arc::new(EpochTtlCache::new(
             Duration::from_secs(60),
             Some(Duration::from_secs(60)),
+            classify_opt,
         ));
         let key = "k-dual".to_owned();
         let (rel_a, task_a) = spawn_paused(&cache, &key, None).await;
         let res_b = cache
-            .get_or_fetch_with_clock(
-                &key,
-                Instant::now,
-                || async { Some("fresh".into()) },
-                classify_opt,
-            )
+            .get_or_fetch(&key, || async { Some("fresh".into()) })
             .await;
         assert_eq!(res_b.as_deref(), Some("fresh"));
         rel_a.notify_one();
@@ -309,15 +307,11 @@ mod tests {
         let cache = Arc::new(EpochTtlCache::new(
             Duration::from_secs(60),
             Some(Duration::from_secs(60)),
+            classify_opt,
         ));
         let (rel_a, task_a) = spawn_paused(&cache, "k-a", Some("v1")).await;
         let res_b = cache
-            .get_or_fetch_with_clock(
-                &"k-b".into(),
-                Instant::now,
-                || async { Some("v2".into()) },
-                classify_opt,
-            )
+            .get_or_fetch(&"k-b".into(), || async { Some("v2".into()) })
             .await;
         assert_eq!(res_b.as_deref(), Some("v2"));
         rel_a.notify_one();
@@ -337,15 +331,14 @@ mod tests {
 
     #[tokio::test]
     async fn prune_expired_cleans_stale_epoch_keys() {
-        let cache = EpochTtlCache::new(Duration::from_secs(60), Some(Duration::from_secs(60)));
+        let cache = EpochTtlCache::new(
+            Duration::from_secs(60),
+            Some(Duration::from_secs(60)),
+            classify_opt,
+        );
         let t0 = Instant::now();
         let _ = cache
-            .get_or_fetch_with(
-                &"old-key".to_owned(),
-                t0,
-                || async { Some("v1".into()) },
-                classify_opt,
-            )
+            .get_or_fetch_with(&"old-key".to_owned(), t0, || async { Some("v1".into()) })
             .await;
         assert_eq!(cache.inner.lock().await.applied_epochs.len(), 1);
         let _ = cache
@@ -353,7 +346,6 @@ mod tests {
                 &"new-key".to_owned(),
                 t0 + Duration::from_secs(61),
                 || async { Some("v2".into()) },
-                classify_opt,
             )
             .await;
         let inner = cache.inner.lock().await;

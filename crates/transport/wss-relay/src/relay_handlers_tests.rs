@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::super::{ActiveLink, HubEntry, RelayConfig, RelayState};
-use super::{HUB_NOTICE_QUEUE, hub_control};
+use super::{HUB_NOTICE_QUEUE, handle_hub, hub_control};
 use crate::guard::IpGuard;
 
 #[tokio::test]
@@ -92,4 +92,74 @@ async fn hub_control_notice_flood_does_not_starve_unlock() {
     let _ = state.shutdown.send(true);
     flood.abort();
     let _ = timeout(Duration::from_secs(2), ctrl_task).await;
+}
+
+#[tokio::test]
+async fn handle_hub_retries_slot_when_old_hub_exited_and_closes_cleanly_when_truly_full() {
+    // 1. 旧 Hub 已在握手与登记间隙退场归还槽位时，incoming_slot=None 应重试抢占成功。
+    let state = Arc::new(RelayState::new(RelayConfig::default()));
+    let (mut client_ws, server_io) = {
+        let (c, s) = duplex(16 * 1024);
+        (
+            WebSocketStream::from_raw_socket(c, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(s, Role::Server, None).await,
+        )
+    };
+    let h_state = Arc::clone(&state);
+    let task = tokio::spawn(handle_hub(server_io, "hub-retry".to_owned(), None, h_state));
+    timeout(Duration::from_secs(1), async {
+        while !state.lock_hubs().contains_key("hub-retry") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("旧 Hub 退场后应成功重试申请槽位并登记");
+    let _ = state.shutdown.send(true);
+    let got_close = timeout(Duration::from_secs(2), async {
+        while let Some(item) = client_ws.next().await {
+            if matches!(item, Ok(Message::Close(_))) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("shutdown close timeout");
+    assert!(got_close);
+    assert!(
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("join timeout")
+            .expect("task join")
+            .is_ok()
+    );
+
+    // 2. 槽位确实全满时，返回 hub busy 前必须通过 close_ws 向对端发送优雅 Close 帧。
+    let full_state = Arc::new(RelayState::new(RelayConfig::default()));
+    let mut held_slots = Vec::new();
+    while let Ok(p) = Arc::clone(&full_state.hub_control_slots).try_acquire_owned() {
+        held_slots.push(p);
+    }
+    let (c2, s2) = duplex(16 * 1024);
+    let mut client2 = WebSocketStream::from_raw_socket(c2, Role::Client, None).await;
+    let server2 = WebSocketStream::from_raw_socket(s2, Role::Server, None).await;
+    let full_task = tokio::spawn(handle_hub(
+        server2,
+        "hub-full".to_owned(),
+        None,
+        Arc::clone(&full_state),
+    ));
+    let peer_saw_close = timeout(Duration::from_secs(2), async {
+        matches!(client2.next().await, Some(Ok(Message::Close(_))))
+    })
+    .await
+    .expect("满载拒接应发送优雅 Close 帧");
+    assert!(peer_saw_close, "对端应收到 WS Close 帧而非静默断链");
+    let err = timeout(Duration::from_secs(2), full_task)
+        .await
+        .expect("full join timeout")
+        .expect("task join")
+        .expect_err("满载必须返回 hub busy");
+    assert_eq!(err, "hub busy");
+    drop(held_slots);
 }

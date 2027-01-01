@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::{SinkExt, StreamExt};
-use mesh_transport::shared::{
-    DeferCloseStream, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, send_fragmented,
-};
+use mesh_transport::shared::{MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, send_fragmented};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
 use tokio::sync::{Notify, watch};
 use tokio::time::{
@@ -122,24 +120,18 @@ async fn bidirectional_concurrent_slow_write_over_2s_drains_tail_without_truncat
         MAX_WS_MESSAGE_BYTES,
     );
     let link_defer = link_handle.defer_close();
-    let left_defer = DeferCloseStream::with_control(
-        left_gate.skip_handshake_for_test(),
-        link_defer.clone(),
-        true,
-    );
-    let left = WebSocketStream::from_raw_socket(left_defer, Role::Server, None).await;
+    let left =
+        WebSocketStream::from_raw_socket(left_gate.skip_handshake_for_test(), Role::Server, None)
+            .await;
     let (right_gate, hub_handle) = FrameGate::data(
         right_slow,
         quota.clone(),
         MAX_WS_FRAME_BYTES,
         MAX_WS_MESSAGE_BYTES,
     );
-    let right_defer = DeferCloseStream::with_control(
-        right_gate.skip_handshake_for_test(),
-        hub_handle.defer_close(),
-        true,
-    );
-    let right = WebSocketStream::from_raw_socket(right_defer, Role::Server, None).await;
+    let right =
+        WebSocketStream::from_raw_socket(right_gate.skip_handshake_for_test(), Role::Server, None)
+            .await;
     let link = WebSocketStream::from_raw_socket(link_io, Role::Client, None).await;
     let hub = WebSocketStream::from_raw_socket(hub_io, Role::Client, None).await;
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);

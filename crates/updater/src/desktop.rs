@@ -7,27 +7,27 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use futures_util::StreamExt;
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use crate::http::{DOWNLOAD_READ_TIMEOUT, build_client, fetch_bounded};
-use crate::mirror::{
-    ProbeOutcome, UpdaterConfig, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, has_unsafe_path_str, is_allowed_release_asset, probe_check_attempts,
-    system_proxy_url,
+use crate::download::{
+    DownloadVerifier, ManifestCheckSpec, StreamPartSpec, VerifiedDownloadSpec,
+    check_manifest_update, stream_download_verified,
 };
+#[cfg(test)]
+use crate::download::{MAX_MANIFEST_BYTES, MAX_SIG_BYTES, PartFileGuard, stream_download_to_part};
+#[cfg(test)]
+use crate::http::{build_client, fetch_bounded};
+use crate::mirror::{ProbeOutcome, UpdaterConfig, has_unsafe_path_str, is_allowed_release_asset};
 use crate::util::{
-    RegularFileError, STALE_TMP_MAX_AGE, download_progress_pct, is_metadata_stale,
-    is_newer_version, open_regular_single_link, parse_semver, strip_v_prefix, sync_parent_dir,
+    RegularFileError, STALE_TMP_MAX_AGE, is_metadata_stale, is_newer_version,
+    open_regular_single_link, parse_semver, strip_v_prefix,
 };
 use crate::verify::{decode_minisign_pair, verify_file_minisign, verify_minisign};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(18);
 const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(900);
-const MAX_MANIFEST_BYTES: usize = 128 * 1024;
-const MAX_SIG_BYTES: usize = 16 * 1024;
 /// 桌面端 Electron 更新归档上限（512 MiB，覆盖内置 Chromium 归档与未来增量空间）。
 const MAX_DESKTOP_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -164,16 +164,6 @@ fn verify_and_parse_desktop_manifest(
     )
 }
 
-struct DesktopCheckContext<'a> {
-    repo: &'a str,
-    platform: &'a str,
-    pubkey_base64: &'a str,
-    current_version: &'a str,
-    manifest_origin: &'a Url,
-    sig_origin: &'a Url,
-    proxy: Option<&'a Url>,
-}
-
 /// 检查桌面端是否有新版本：同步拉取 `latest.json` 与 `latest.json.sig`，先校验整份清单 minisign 签名再解析字段。
 pub async fn check_desktop_update(
     repo: &str,
@@ -182,66 +172,28 @@ pub async fn check_desktop_update(
     cfg: &UpdaterConfig,
 ) -> Result<ProbeOutcome<VerifiedDesktopRelease>, String> {
     parse_semver(current_version)?;
-    let manifest_origin = Url::parse(&format!(
-        "https://github.com/{repo}/releases/latest/download/latest.json"
-    ))
-    .map_err(|err| format!("构造更新清单地址失败: {err}"))?;
-    let sig_origin = Url::parse(&format!(
-        "https://github.com/{repo}/releases/latest/download/latest.json.sig"
-    ))
-    .map_err(|err| format!("构造更新清单签名地址失败: {err}"))?;
     let platform = current_desktop_platform();
-    let proxy = system_proxy_url();
-    let attempts = build_check_attempts(cfg, proxy.is_some());
-    let ctx = DesktopCheckContext {
-        repo,
-        platform,
-        pubkey_base64,
-        current_version,
-        manifest_origin: &manifest_origin,
-        sig_origin: &sig_origin,
-        proxy: proxy.as_ref(),
-    };
-    let ctx_ref = &ctx;
-
-    let mut outcome = probe_check_attempts(attempts, |prefix, use_proxy| async move {
-        try_check_desktop_source(ctx_ref, prefix.as_deref(), use_proxy).await
-    })
-    .await?;
-    if let ProbeOutcome::Found {
-        ref mut release,
-        ref winning_prefix,
-    } = outcome
-    {
-        release.winning_prefix = winning_prefix.clone();
-    }
-    Ok(outcome)
-}
-
-async fn try_check_desktop_source(
-    ctx: &DesktopCheckContext<'_>,
-    prefix: Option<&str>,
-    use_proxy: bool,
-) -> Result<Option<VerifiedDesktopRelease>, String> {
-    let client = build_client(
-        prefix,
-        use_proxy.then_some(ctx.proxy).flatten(),
-        Some(CHECK_TIMEOUT),
-        ctx.current_version,
-    )?;
-    let manifest_url = apply_mirror_prefix(prefix, ctx.manifest_origin);
-    let sig_url = apply_mirror_prefix(prefix, ctx.sig_origin);
-    let manifest_bytes = fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES).await?;
-    let sig_bytes = fetch_bounded(&client, &sig_url, MAX_SIG_BYTES).await?;
-    verify_and_parse_desktop_manifest(
-        ctx.repo,
-        ctx.platform,
-        ctx.pubkey_base64,
-        ctx.current_version,
-        &manifest_bytes,
-        &sig_bytes,
-        prefix,
+    check_manifest_update(
+        ManifestCheckSpec {
+            repo,
+            manifest_file: "latest.json",
+            user_agent_version: current_version,
+            cfg,
+        },
+        |manifest_bytes, sig_bytes, prefix| {
+            verify_and_parse_desktop_manifest(
+                repo,
+                platform,
+                pubkey_base64,
+                current_version,
+                manifest_bytes,
+                sig_bytes,
+                prefix,
+            )
+        },
+        |release, winning_prefix| release.winning_prefix = winning_prefix,
     )
+    .await
 }
 
 /// 对缓存目录中已落盘的常规单链接桌面更新包执行流式 minisign 验签。
@@ -273,30 +225,6 @@ fn target_archive_path(dest_dir: &Path, version: &str) -> Result<PathBuf, String
         return Err("更新版本号包含非法文件名字符".into());
     }
     Ok(dest_dir.join(format!("MeshAgent-v{safe_ver}.app.tar.gz")))
-}
-
-/// 临时 `.desktop-*.part` RAII 清理守卫：下载 Future 被取消或异常退出时自动删除残片。
-struct PartFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl PartFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PartFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 }
 
 /// 判定 `.desktop-{pid}-{nonce}.part` 是否属于本组件命名范围（含同 PID 复用残留）；陈旧性统一由 `STALE_TMP_MAX_AGE` 决定。
@@ -374,60 +302,34 @@ where
         Err(RegularFileError::NotFound | RegularFileError::Io(_)) => {}
     }
 
-    let proxy = system_proxy_url();
-    let candidates = build_download_attempts(
-        release.winning_prefix.as_deref(),
-        cfg,
-        proxy.is_some(),
-        &release.url,
-    );
-    let mut last_error = String::from("下载更新包失败");
-    for (url, prefix, use_proxy) in candidates {
-        let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
-        let part_path = dest_dir.join(format!(".desktop-{}-{nonce}.part", std::process::id()));
-        let mut part_guard = PartFileGuard::new(part_path.clone());
-        let active_proxy = use_proxy.then_some(proxy.as_ref()).flatten();
-        let client = match build_client(prefix.as_deref(), active_proxy, None, current_version) {
-            Ok(c) => c,
-            Err(err) => {
-                part_guard.disarm();
-                last_error = err;
-                continue;
-            }
-        };
-        on_progress(0);
-        match stream_download_and_verify(
-            &client,
-            &url,
-            &part_path,
+    let sig = release.signature.as_str();
+    stream_download_verified(
+        VerifiedDownloadSpec {
+            url: &release.url,
+            winning_prefix: release.winning_prefix.as_deref(),
+            user_agent_version: current_version,
+            cfg,
+            final_path: &final_path,
+            part: StreamPartSpec {
+                expected_size: None,
+                max_bytes: MAX_DESKTOP_ARCHIVE_BYTES,
+                max_duration: DOWNLOAD_MAX_DURATION,
+            },
+        },
+        DownloadVerifier::Minisign {
             pubkey_base64,
-            &release.signature,
-            &mut on_progress,
-        )
-        .await
-        {
-            Ok(()) => {
-                if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    part_guard.disarm();
-                    return Err(format!("原子落盘更新包失败: {err}"));
-                }
-                part_guard.disarm();
-                sync_parent_dir(&final_path).await;
-                on_progress(100);
-                return Ok(final_path);
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                part_guard.disarm();
-                tracing::warn!(url = %url, error = %err, "桌面更新包下载或验签失败，切换下一个源");
-                last_error = err;
-            }
-        }
-    }
-    Err(last_error)
+            signature_raw: sig,
+        },
+        || {
+            let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
+            dest_dir.join(format!(".desktop-{}-{nonce}.part", std::process::id()))
+        },
+        on_progress,
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn stream_download_and_verify<F>(
     client: &reqwest::Client,
     url: &Url,
@@ -439,81 +341,22 @@ async fn stream_download_and_verify<F>(
 where
     F: FnMut(u64),
 {
-    let (pk, sig) = decode_minisign_pair(pubkey_base64, signature_raw)?;
-    let mut verifier = pk
-        .verify_stream(&sig)
-        .map_err(|err| format!("初始化流式验签失败: {err}"))?;
-
-    let resp = tokio::time::timeout(DOWNLOAD_READ_TIMEOUT, client.get(url.clone()).send())
-        .await
-        .map_err(|_| "下载响应头超时".to_owned())?
-        .map_err(|err| format!("下载请求失败: {err}"))?;
-    let status = resp.status();
-    if status != reqwest::StatusCode::OK {
-        return Err(format!("下载源返回 HTTP {}", status.as_u16()));
-    }
-    let content_length = resp.content_length();
-    if content_length == Some(0) {
-        return Err("下载的安装包内容为空".into());
-    }
-    let total = content_length.unwrap_or(0);
-    if total > MAX_DESKTOP_ARCHIVE_BYTES {
-        return Err("安装包超出安全大小上限".into());
-    }
-
-    let mut open_opts = tokio::fs::OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    open_opts.mode(0o600);
-    let mut file = open_opts
-        .open(part_path)
-        .await
-        .map_err(|err| format!("创建临时安装包失败: {err}"))?;
-
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_percent: u64 = 0;
-    let deadline = tokio::time::Instant::now() + DOWNLOAD_MAX_DURATION;
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err("下载耗时超出安全上限".into());
-        }
-        let step = (deadline - now).min(DOWNLOAD_READ_TIMEOUT);
-        let next = tokio::time::timeout(step, stream.next())
-            .await
-            .map_err(|_| "读取安装包分块超时".to_owned())?;
-        let Some(chunk) = next else {
-            break;
-        };
-        let chunk = chunk.map_err(|err| format!("读取安装包数据失败: {err}"))?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > MAX_DESKTOP_ARCHIVE_BYTES {
-            return Err("安装包超出安全大小上限".into());
-        }
-        verifier.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|err| format!("写入临时安装包失败: {err}"))?;
-        if let Some(pct) = download_progress_pct(downloaded, total) {
-            let bounded = pct.min(99);
-            if bounded > last_percent {
-                last_percent = bounded;
-                on_progress(bounded);
-            }
-        }
-    }
-    if downloaded == 0 {
-        return Err("下载的安装包内容为空".into());
-    }
-    verifier
-        .finalize()
-        .map_err(|err| format!("更新包 minisign 签名校验失败: {err}"))?;
-    file.sync_all()
-        .await
-        .map_err(|err| format!("同步临时安装包失败: {err}"))?;
-    Ok(())
+    stream_download_to_part(
+        client,
+        url,
+        part_path,
+        StreamPartSpec {
+            expected_size: None,
+            max_bytes: MAX_DESKTOP_ARCHIVE_BYTES,
+            max_duration: DOWNLOAD_MAX_DURATION,
+        },
+        DownloadVerifier::Minisign {
+            pubkey_base64,
+            signature_raw,
+        },
+        on_progress,
+    )
+    .await
 }
 
 #[cfg(test)]

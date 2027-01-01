@@ -21,7 +21,7 @@ use crate::process::utf8_path;
 use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
     ConnSlot, DetachedConn, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags,
-    emit_turn_finished, publish_external_id,
+    emit_turn_finished, or_stopped, publish_external_id, spawn_guarded_pump,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure};
 use crate::traits::{DriverEvent, ProviderError};
@@ -33,12 +33,14 @@ pub(super) struct PendingApproval {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
     pub kind: CodexApprovalKind,
+    pub turn_gen: u64,
 }
 
 pub(super) struct PendingQuestion {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
     pub question_keys: Vec<String>,
+    pub turn_gen: u64,
 }
 
 pub(super) struct LiveCodex {
@@ -76,6 +78,10 @@ impl LiveCodex {
 impl LiveProcess for LiveCodex {
     fn is_closed(&self) -> bool {
         self.rpc.is_closed()
+    }
+
+    fn is_writable(&self) -> bool {
+        self.rpc.is_writable()
     }
 
     fn pid(&self) -> Option<u32> {
@@ -136,46 +142,30 @@ impl CodexState {
         let cwd_text = utf8_path(&self.cwd)?;
         let init_params = super::codex_init_params();
         let mut stopped_rx = self.stopped_tx.subscribe();
-        let (rpc, _, guard) = tokio::select! {
-            biased;
-            _ = wait_stopped(&self.flags, &mut stopped_rx) => {
-                return Err(ProviderError::Process("会话已停止".into()));
-            }
-            res = JsonRpcClient::launch_with_init(
-                JsonRpcLaunch {
-                    bin: &self.bin,
-                    args: &launch.args,
-                    cwd: &self.cwd,
-                    env: &launch.extra_env,
-                    init_params,
-                    timeout: INIT_TIMEOUT,
-                    redactor: Some(build_mcp_redactor(&self.mcp_servers)),
-                },
-                |rpc, inbound_rx| {
-                    let state = Arc::clone(self);
-                    let rpc_abort = Arc::clone(&rpc);
-                    let mut pump_stopped_rx = self.stopped_tx.subscribe();
-                    tokio::spawn(async move {
-                        let needs_abort = {
-                            let mut pump = std::pin::pin!(pump_inbound(state, rpc, inbound_rx));
-                            tokio::select! {
-                                biased;
-                                () = &mut pump => false,
-                                () = async {
-                                    let _ = pump_stopped_rx.wait_for(|&stopped| stopped).await;
-                                } => tokio::time::timeout(STOP_DRAIN_TIMEOUT, &mut pump)
-                                    .await
-                                    .is_err(),
-                            }
-                        };
-                        if needs_abort {
-                            rpc_abort.shutdown().await;
-                            rpc_abort.mark_inbound_drained();
-                        }
-                    });
-                },
-            ) => res?,
-        };
+        let launch_fut = JsonRpcClient::launch_with_init(
+            JsonRpcLaunch {
+                bin: &self.bin,
+                args: &launch.args,
+                cwd: &self.cwd,
+                env: &launch.extra_env,
+                init_params,
+                timeout: INIT_TIMEOUT,
+                redactor: Some(build_mcp_redactor(&self.mcp_servers)),
+            },
+            |rpc, inbound_rx| {
+                let state = Arc::clone(self);
+                let rpc_abort = Arc::clone(&rpc);
+                spawn_guarded_pump(
+                    self.stopped_tx.subscribe(),
+                    pump_inbound(state, rpc, inbound_rx),
+                    async move {
+                        rpc_abort.shutdown().await;
+                        rpc_abort.mark_inbound_drained();
+                    },
+                );
+            },
+        );
+        let (rpc, _, guard) = or_stopped(&self.flags, &mut stopped_rx, launch_fut).await?;
         let _ = rpc.notify("initialized", json!({})).await;
 
         // 打开或恢复线程前先清零旧线程用量基线，避免 `conn.install` 后立即到达的 `tokenUsage` 被覆盖。
@@ -185,25 +175,20 @@ impl CodexState {
         let fast = *self.fast.lock().await;
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
-        let (thread_id, reset_reason) = tokio::select! {
-            biased;
-            _ = wait_stopped(&self.flags, &mut stopped_rx) => {
-                rpc.shutdown().await;
-                guard.disarm();
-                return Err(ProviderError::Process("会话已停止".into()));
-            }
-            res = open_or_resume_thread(
-                &rpc,
-                OpenThreadReq {
-                    saved_id,
-                    cwd: &cwd_text,
-                    model: &model,
-                    policy,
-                    developer_instructions: self.system_prompt.as_deref(),
-                    fast,
-                    mcp_servers: &self.mcp_servers,
-                },
-            ) => match res {
+        let open_fut = open_or_resume_thread(
+            &rpc,
+            OpenThreadReq {
+                saved_id,
+                cwd: &cwd_text,
+                model: &model,
+                policy,
+                developer_instructions: self.system_prompt.as_deref(),
+                fast,
+                mcp_servers: &self.mcp_servers,
+            },
+        );
+        let (thread_id, reset_reason) =
+            match or_stopped(&self.flags, &mut stopped_rx, open_fut).await {
                 Ok(pair) => pair,
                 Err(err) => {
                     // thread/resume 返回错配 thread.id 时立即清除 external_id，避免后续重试死循环。
@@ -214,8 +199,7 @@ impl CodexState {
                     guard.disarm();
                     return Err(err);
                 }
-            }
-        };
+            };
 
         let live = Arc::new(LiveCodex {
             rpc: Arc::clone(&rpc),
@@ -357,13 +341,6 @@ impl CodexState {
         }
         Some((detached, bound_turn))
     }
-}
-
-async fn wait_stopped(flags: &TurnFlags, rx: &mut watch::Receiver<bool>) {
-    if flags.is_stopped() {
-        return;
-    }
-    let _ = rx.wait_for(|&stopped| stopped).await;
 }
 
 pub(super) struct OpenThreadReq<'a> {

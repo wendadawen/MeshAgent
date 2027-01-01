@@ -11,6 +11,7 @@ use crate::acp::elicitation::{
     encode_interaction_outcome, parse_elicitation_request, parse_interaction_question,
 };
 use crate::acp::permission::cancelled_outcome;
+use crate::session_kit::PendingInsert;
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::traits::{DriverEvent, ProviderError};
 
@@ -41,13 +42,21 @@ async fn enqueue_question(
         let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
         return;
     };
-    let Some(question_id) = state
+    let question_id = match state
         .questions
-        .insert_if(|| state.flags.is_active_uncancelled(), pending)
+        .insert_if_unique(
+            || state.flags.is_active_uncancelled(),
+            |existing| Arc::ptr_eq(existing.rpc(), rpc) && existing.rpc_id() == &rpc_id,
+            pending,
+        )
         .await
-    else {
-        let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
-        return;
+    {
+        PendingInsert::Inserted(id) => id,
+        PendingInsert::Duplicate => return,
+        PendingInsert::Rejected => {
+            let _ = rpc.reply_ok(rpc_id, cancel_reply).await;
+            return;
+        }
     };
     let _ = state.events.send(DriverEvent::QuestionRequested {
         question_id,
@@ -121,6 +130,7 @@ pub(super) async fn respond_pending_question(
     question_id: &str,
     answer: &str,
 ) -> Result<(), ProviderError> {
+    let _gate = state.permission_reply_gate.lock().await;
     let pending = state
         .questions
         .take(question_id, "未找到待回答的提问")
@@ -177,6 +187,12 @@ impl PendingQuestion {
     fn rpc(&self) -> &Arc<JsonRpcClient> {
         match self {
             Self::Elicitation { rpc, .. } | Self::Interaction { rpc, .. } => rpc,
+        }
+    }
+
+    fn rpc_id(&self) -> &Value {
+        match self {
+            Self::Elicitation { rpc_id, .. } | Self::Interaction { rpc_id, .. } => rpc_id,
         }
     }
 

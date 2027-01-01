@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use crate::acp::map::{sanitize_mcp_servers, version_at_least};
 use crate::acp::models::{sort_efforts, split_effort};
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
-use crate::agy::probe_cache::{BinaryFingerprint, CachedProbe, ProbeCache};
-use crate::agy::quota::AgyQuotaCache;
+use crate::agy::probe_cache::{BinaryFingerprint, CachedProbe, ProbeCache, new_probe_cache};
+use crate::agy::quota::{AgyQuotaCache, new_quota_cache};
 use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
 use crate::session_kit::{available_provider_info, unavailable_provider_info};
 use crate::traits::{ProviderError, ProviderQuotaSnapshot};
@@ -46,10 +46,18 @@ impl Default for AgyDriver {
     }
 }
 
-#[derive(Default)]
 struct AgyAdapter {
     probe_cache: ProbeCache,
     quota_cache: AgyQuotaCache,
+}
+
+impl Default for AgyAdapter {
+    fn default() -> Self {
+        Self {
+            probe_cache: new_probe_cache(),
+            quota_cache: new_quota_cache(),
+        }
+    }
 }
 
 pub(super) fn find_agy_bin() -> Option<PathBuf> {
@@ -135,7 +143,7 @@ async fn probe_agy_cli(probe_cache: &ProbeCache) -> (ProviderInfo, Vec<AcpModel>
     };
     let cached = if let Some(fp) = BinaryFingerprint::from_path(&bin) {
         probe_cache
-            .get_or_probe(&fp, || probe_agy_uncached(bin.clone()))
+            .get_or_fetch(&fp, || probe_agy_uncached(bin.clone()))
             .await
     } else {
         probe_agy_uncached(bin).await

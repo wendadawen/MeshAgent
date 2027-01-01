@@ -507,3 +507,71 @@ async fn s107_n4_seq_zero_events_do_not_starve_catchup_quiet_timeout() {
     drop(pool);
     let _ = task.await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn list_pending_failure_without_fallback_rearms_catchup_deadline() {
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Desktop));
+    let mut rpc_rx = pool.insert_test_slot("h-rearm", connected(10));
+    let engine = Arc::new(NotifyEngine::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(run_notify_consumer(
+        Arc::clone(&pool),
+        Arc::clone(&engine),
+        move |p, _| {
+            let _ = tx.send(p);
+            std::future::ready(())
+        },
+        |_| std::future::ready(()),
+    ));
+    tokio::task::yield_now().await;
+    pool.send_test_state("h-rearm", connected(10));
+    pool.send_test_envelope("h-rearm", 10, None, Event::BgTasksChanged);
+    tokio::task::yield_now().await;
+
+    // 触发待对账与正向跳号（无待发 fallback 摘要），使 ListPending 在途并开启 catchup_until=50。
+    pool.send_test_stream_lagged("h-rearm", 20);
+    let _first = tokio::time::timeout(Duration::from_secs(1), rpc_rx.recv())
+        .await
+        .expect("首次 ListPending")
+        .expect("rpc");
+    pool.send_test_state("h-rearm", connected(50));
+    let second = tokio::time::timeout(Duration::from_secs(1), rpc_rx.recv())
+        .await
+        .expect("跳号后重发 ListPending")
+        .expect("rpc");
+    assert!(engine.has_active_catchup("h-rearm"));
+
+    // 先推进超过 2s 静默窗口：catchup_sleep 触发但因 ListPending 仍在途被跳过并移除了定时项。
+    tokio::time::advance(Duration::from_millis(2500)).await;
+    tokio::task::yield_now().await;
+    assert!(engine.has_active_catchup("h-rearm"));
+
+    // 让 ListPending 失败且无 fallback 摘要：必须重新武装静默超时定时，避免 catchup_until 永久卡死。
+    let _ = second
+        .reply_tx
+        .send(Err(crate::traits::ConnectorError::Transport("boom".into())));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(2500)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !engine.has_active_catchup("h-rearm"),
+        "ListPending 失败且无 fallback 时必须重武装并收敛 catchup_until"
+    );
+
+    // 确认退出补齐抑制后，低于旧目标序号 50 的实时完工事件也能正常推送。
+    pool.send_test_envelope(
+        "h-rearm",
+        25,
+        Some("s1"),
+        finish("t-live", true, false, None),
+    );
+    let got = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("退出补齐窗口后应立即推送实时通知")
+        .expect("payload");
+    assert_eq!(got.body, "已完成");
+
+    pool.remove_test_slot("h-rearm");
+    drop(pool);
+    let _ = task.await;
+}

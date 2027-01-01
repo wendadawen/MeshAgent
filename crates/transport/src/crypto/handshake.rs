@@ -1,15 +1,94 @@
 //! Noise XX 三步握手与严格 Curve25519 DH（发起方与响应方共享分步读写辅助）。
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use snow::params::{CipherChoice, DHChoice, HashChoice, NoiseParams};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use snow::types::{Cipher, Dh, Hash, Random};
 use snow::{Builder, HandshakeState};
+use zeroize::Zeroizing;
 
-use super::{
-    EncryptedChannel, HANDSHAKE_BUF_LEN, HANDSHAKE_TIMEOUT, NOISE_PATTERN, NoiseKeypair,
-    decode_public_key,
-};
+use super::{EncryptedChannel, HANDSHAKE_BUF_LEN, HANDSHAKE_TIMEOUT, NOISE_KEY_LEN, NOISE_PATTERN};
 use crate::traits::{Channel, TransportError};
+
+fn decode_key32(encoded: &str, label: &str) -> Result<Vec<u8>, TransportError> {
+    let bytes = STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| TransportError::Codec(format!("解析 {label} 失败: {e}")))?;
+    if bytes.len() != NOISE_KEY_LEN {
+        return Err(TransportError::Codec(format!(
+            "{label} 长度非法: 期望 {NOISE_KEY_LEN} 字节，实际 {} 字节",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Curve25519 静态密钥对（Hub 持久化于 `secrets/noise.key`，Link 按连接或设备持有）。
+#[derive(Clone)]
+pub struct NoiseKeypair {
+    pub(super) private: Zeroizing<Vec<u8>>,
+    public: Vec<u8>,
+}
+
+impl std::fmt::Debug for NoiseKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoiseKeypair")
+            .field("public", &self.public_base64())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NoiseKeypair {
+    /// 生成新的随机 Curve25519 静态密钥对。
+    pub fn generate() -> Result<Self, TransportError> {
+        let kp = noise_builder()?
+            .generate_keypair()
+            .map_err(|e| TransportError::Codec(format!("生成 Noise 密钥对失败: {e}")))?;
+        Ok(Self {
+            private: Zeroizing::new(kp.private),
+            public: kp.public,
+        })
+    }
+
+    /// 从 Base64 编码的 32 字节私钥恢复完整密钥对（自动推导公钥）。
+    pub fn from_private_base64(encoded: &str) -> Result<Self, TransportError> {
+        let private = Zeroizing::new(decode_key32(encoded, "Noise 私钥")?);
+        let mut dh = curve25519_dh()?;
+        dh.set(&private);
+        let public = dh.pubkey().to_vec();
+        Ok(Self { private, public })
+    }
+
+    /// 导出 Base64 私钥用于安全持久化（返回 `Zeroizing<String>`，释放时自动覆写清零）。
+    pub fn private_base64(&self) -> Zeroizing<String> {
+        Zeroizing::new(STANDARD.encode(self.private.as_slice()))
+    }
+
+    /// 导出 Base64 公钥用于配对码与公钥钉扎校验。
+    pub fn public_base64(&self) -> String {
+        STANDARD.encode(&self.public)
+    }
+}
+
+/// 解析 Base64 编码的 32 字节 Hub 静态公钥（拒绝非规范编码与全部低阶弱公钥）。
+pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
+    let bytes = decode_key32(encoded, "Hub 公钥")?;
+    // 拒绝非规范 Curve25519 u 坐标（最高位为 1 或 u >= 2^255 - 19），防止钉扎校验出现歧义。
+    let non_canonical = (bytes[31] & 0x80) != 0
+        || (bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed);
+    if non_canonical {
+        return Err(TransportError::Codec(
+            "拒绝非规范编码的 Curve25519 公钥".into(),
+        ));
+    }
+    let mut dh = curve25519_dh()?;
+    dh.set(&[9u8; NOISE_KEY_LEN]);
+    let mut probe = Zeroizing::new([0u8; NOISE_KEY_LEN]);
+    dh.dh(&bytes, probe.as_mut_slice())
+        .map_err(|_| TransportError::Codec("拒绝低阶或无效的 Curve25519 公钥".into()))?;
+    Ok(bytes)
+}
 
 /// 严格 DH 包装器：依据 RFC 7748 §6.1 以无分支按位或累计拒绝全零共享密钥（拦截所有 12 个 Curve25519 低阶点）。
 struct StrictDh {

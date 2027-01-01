@@ -6,14 +6,15 @@ use std::time::Duration;
 use mesh_protocol::{ErrorCode, ImageAttachment, PermissionMode};
 use serde_json::json;
 
-use super::conn::ClaudeState;
+use super::conn::{ClaudeState, ModelTarget};
 use super::control::{
     CONTROL_ERROR_PREFIX, ClaudeLaunchArgs, EXIT_REASON_PREFIX, build_claude_args_with_options,
-    build_user_frame, is_question_tool, resume_session_missing, sanitize_image_attachment,
+    build_user_frame, is_question_tool, resume_session_missing,
 };
 use super::pump::handle_inbound_message;
 use super::session::ClaudeSession;
 use super::{validate_claude_auto_compact, validate_claude_tier_and_effort};
+use crate::session_kit::sanitize_image_attachment;
 use crate::test_support::duplex_ndjson;
 use crate::traits::{DriverEvent, DriverSession, ProviderError, TurnInput};
 
@@ -125,7 +126,12 @@ async fn v50_740_and_743_set_model_validation_and_rejection_rollback() {
     let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
     let (ch, _inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
-    state.model_state.lock().await.mark_current_target_good();
+    {
+        let mut m = state.model_state.lock().await;
+        let rev = m.revision;
+        let snap = m.snapshot_target();
+        m.mark_target_good_if_rev(rev, snap);
+    }
     let session = ClaudeSession::from_state(Arc::clone(&state));
 
     // V50-743：空闲态非法 `-` 前缀直接拒绝且不杀健康进程。
@@ -142,8 +148,15 @@ async fn v50_740_and_743_set_model_validation_and_rejection_rollback() {
         let state = Arc::clone(&state);
         let ch = Arc::clone(&ch);
         async move {
+            let target = ModelTarget {
+                model: "unknown-m".into(),
+                context_tier: None,
+                effort: None,
+                fast: false,
+                thinking: false,
+            };
             state
-                .reconcile_live_selection(&ch, "unknown-m", None, false, false)
+                .reconcile_live_selection(&ch, "unknown-m", 0, &target)
                 .await
         }
     });
@@ -289,9 +302,8 @@ async fn handle_control_request_releases_in_flight_ids_on_auto_allow_and_bad_que
 
 #[test]
 fn resume_session_missing_blocks_transient_and_auth_and_sanitize_image_utf8_safe() {
-    use crate::claude::control::{
-        EXIT_REASON_PREFIX, RESULT_ERROR_PREFIX, resume_session_missing, sanitize_image_attachment,
-    };
+    use crate::claude::control::{EXIT_REASON_PREFIX, RESULT_ERROR_PREFIX, resume_session_missing};
+    use crate::session_kit::sanitize_image_attachment;
 
     for msg in [
         format!("{RESULT_ERROR_PREFIX}: 429 session not found due to rate limit"),

@@ -362,3 +362,201 @@ async fn codex_validates_open_and_set_model_rolls_back_fast_and_resets_sticky_ov
         .expect("reset default");
     assert!(session.state.conn.get().await.is_none());
 }
+
+#[tokio::test]
+async fn codex_respond_approval_and_question_reject_cancelled_or_stale_turn() {
+    use crate::codex::conn::{PendingApproval, PendingQuestion};
+    use crate::codex::elicitation::CodexApprovalKind;
+    use mesh_protocol::ApprovalDecision;
+
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("t-stale").await;
+    let live = session.state.conn.get().await.expect("live");
+    let t1 = session.begin_turn_state().await.expect("t1");
+    let approval_id = session
+        .state
+        .approvals
+        .insert_if(
+            || true,
+            PendingApproval {
+                rpc: Arc::clone(&live.rpc),
+                rpc_id: json!(101),
+                kind: CodexApprovalKind::Standard,
+                turn_gen: t1,
+            },
+        )
+        .await
+        .expect("insert approval");
+    let question_id = session
+        .state
+        .questions
+        .insert_if(
+            || true,
+            PendingQuestion {
+                rpc: Arc::clone(&live.rpc),
+                rpc_id: json!(102),
+                question_keys: vec!["q1".into()],
+                turn_gen: t1,
+            },
+        )
+        .await
+        .expect("insert question");
+
+    // 模拟轮次被取消后并发用户点击审批/回答：严禁向子进程下发 accept/答案，必须回 cancel 并报错。
+    session.state.flags.mark_cancelled();
+    assert!(
+        session
+            .respond_approval(&approval_id, ApprovalDecision::Allow)
+            .await
+            .is_err()
+    );
+    let r1 = peer.recv().await;
+    assert_eq!(r1["id"], 101);
+    assert_eq!(r1["result"], json!({ "decision": "cancel" }));
+
+    assert!(session.respond_question(&question_id, "yes").await.is_err());
+    let r2 = peer.recv().await;
+    assert_eq!(r2["id"], 102);
+    assert_eq!(r2["result"], json!({ "answers": {} }));
+}
+
+#[tokio::test]
+async fn codex_unifies_numeric_tool_id_and_pairs_anonymous_tools_fifo() {
+    use crate::codex::routing::route_notification;
+
+    let (session, mut events, _peer) = CodexSession::setup_duplex_for_test("t-tools").await;
+    let live = session.state.conn.get().await.expect("live");
+    let turn_gen = session.begin_turn_state().await.expect("begin");
+    assert!(
+        session
+            .state
+            .conn
+            .bind_turn(&live, &session.state.flags, turn_gen)
+            .await
+            .is_some()
+    );
+    *session.state.active_turn_id.lock().await = Some("turn-tools".into());
+
+    // 1) 数值 tool ID 统一归一化为 "num:7"，支持输出增量回填与重复开始/完成去重。
+    let num_start = json!({
+        "threadId": "t-tools",
+        "turnId": "turn-tools",
+        "item": { "type": "commandExecution", "id": 7, "command": "echo hi" }
+    });
+    route_notification(
+        &session.state,
+        &live.rpc,
+        "item/started".into(),
+        num_start.clone(),
+    )
+    .await;
+    route_notification(&session.state, &live.rpc, "item/started".into(), num_start).await;
+    route_notification(
+        &session.state,
+        &live.rpc,
+        "item/commandExecution/outputDelta".into(),
+        json!({ "threadId": "t-tools", "turnId": "turn-tools", "itemId": 7, "delta": "hi\n" }),
+    )
+    .await;
+    let num_done = json!({
+        "threadId": "t-tools",
+        "turnId": "turn-tools",
+        "item": { "type": "commandExecution", "id": 7, "status": "completed" }
+    });
+    route_notification(
+        &session.state,
+        &live.rpc,
+        "item/completed".into(),
+        num_done.clone(),
+    )
+    .await;
+    route_notification(&session.state, &live.rpc, "item/completed".into(), num_done).await;
+
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ToolStarted { call_id, .. }) if call_id == "num:7"
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ToolFinished { call_id, ok: true, output_summary, .. })
+            if call_id == "num:7" && output_summary.trim() == "hi"
+    ));
+    assert!(events.try_recv().is_err());
+
+    // 2) 连续两个匿名工具（id 缺失）必须按 FIFO 顺序配对同一 call_id。
+    for cmd in ["cmd-1", "cmd-2"] {
+        route_notification(
+            &session.state,
+            &live.rpc,
+            "item/started".into(),
+            json!({
+                "threadId": "t-tools",
+                "turnId": "turn-tools",
+                "item": { "type": "commandExecution", "command": cmd }
+            }),
+        )
+        .await;
+    }
+    for out in ["out-1", "out-2"] {
+        route_notification(
+            &session.state,
+            &live.rpc,
+            "item/completed".into(),
+            json!({
+                "threadId": "t-tools",
+                "turnId": "turn-tools",
+                "item": { "type": "commandExecution", "status": "completed", "aggregatedOutput": out }
+            }),
+        )
+        .await;
+    }
+    let DriverEvent::ToolStarted { call_id: s1, .. } = events.try_recv().expect("s1") else {
+        panic!("expected ToolStarted 1");
+    };
+    let DriverEvent::ToolStarted { call_id: s2, .. } = events.try_recv().expect("s2") else {
+        panic!("expected ToolStarted 2");
+    };
+    assert_ne!(s1, s2);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ToolFinished { call_id, output_summary, .. })
+            if call_id == s1 && output_summary == "out-1"
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ToolFinished { call_id, output_summary, .. })
+            if call_id == s2 && output_summary == "out-2"
+    ));
+}
+
+#[tokio::test]
+async fn codex_set_model_checks_liveness_and_serializes_prev_fast_inside_lock() {
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("t-fast").await;
+    let session = Arc::new(session);
+
+    // t1 切 fast=true 失败回滚为 false，排在后面的 t2(fast=false) 进锁后应读到 prev_fast=false 不发多余 RPC。
+    let s1 = Arc::clone(&session);
+    let t1 = tokio::spawn(async move { s1.set_model("default", None, true, false, None).await });
+    let req1 = peer.recv().await;
+    assert_eq!(req1["method"], "thread/settings/update");
+    assert_eq!(req1["params"]["serviceTier"], "fast");
+
+    let s2 = Arc::clone(&session);
+    let t2 = tokio::spawn(async move { s2.set_model("default", None, false, false, None).await });
+    tokio::task::yield_now().await;
+
+    peer.send(&json!({ "id": req1["id"], "error": { "code": -32000, "message": "denied" } }))
+        .await;
+    assert!(t1.await.expect("t1 join").is_err());
+    assert!(t2.await.expect("t2 join").is_ok());
+    assert!(!*session.state.fast.lock().await);
+
+    // stop() 后调用 set_model 必须被锁内 ensure_running 拒绝且不修改 fast。
+    session.stop().await.expect("stop");
+    assert!(
+        session
+            .set_model("default", None, true, false, None)
+            .await
+            .is_err()
+    );
+    assert!(!*session.state.fast.lock().await);
+}

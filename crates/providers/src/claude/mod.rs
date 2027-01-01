@@ -2,7 +2,6 @@
 
 mod conn;
 mod control;
-pub(crate) use control::{MAX_IMAGE_ATTACHMENTS, sanitize_image_attachment};
 mod dynamic;
 pub(crate) mod map;
 mod probe;

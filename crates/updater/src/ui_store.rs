@@ -266,8 +266,10 @@ pub fn cleanup_stale_ui_bundles(app_data_dir: &Path, native_version: &str, proto
         {
             Some(rec.bundle_dir)
         } else {
-            // 宿主已升级到 >= 热更包版本或协议已变，顺手清理过时 active.json。
+            // 宿主已升级到 >= 热更包版本、宿主低于热更包最低要求，或协议已变，顺手清理过时 active.json。
             if compare_semver(&rec.version, native_version).is_some_and(|o| o.is_le())
+                || compare_semver(&rec.min_native_version, native_version)
+                    .is_some_and(|o| o.is_gt())
                 || rec.protocol_version != protocol_version
             {
                 clear_active_ui_bundle(app_data_dir);
@@ -285,7 +287,10 @@ pub fn cleanup_stale_ui_bundles(app_data_dir: &Path, native_version: &str, proto
             continue;
         }
         let path = entry.path();
-        if name.starts_with(".staging-") || name.starts_with(".active.json.") {
+        if name.starts_with(".staging-")
+            || name.starts_with(".old-")
+            || name.starts_with(".active.json.")
+        {
             let stale = fs::symlink_metadata(&path)
                 .ok()
                 .is_some_and(|m| is_metadata_stale(&m, now, STALE_TMP_MAX_AGE));
@@ -304,12 +309,13 @@ pub fn cleanup_stale_ui_bundles(app_data_dir: &Path, native_version: &str, proto
     }
 }
 
-/// 从已激活前端热更目录安全读取单个静态资源（防目录逃逸与软链），返回 `(bytes, mime, is_html)`。
-pub fn serve_ui_bundle_file(
-    bundle_dir: &Path,
+/// 从已规范化的前端热更根目录安全读取单个静态资源（防目录逃逸与软链），返回 `(bytes, mime, is_html)`。
+///
+/// 调用方可缓存 `fs::canonicalize(bundle_dir)` 结果，避免每次请求重复解析根目录软链。
+pub fn serve_ui_bundle_file_in_canon_root(
+    canon_root: &Path,
     request_path: &str,
 ) -> Option<(Vec<u8>, &'static str, bool)> {
-    let canon_root = fs::canonicalize(bundle_dir).ok()?;
     let raw_path = request_path.split(['?', '#']).next().unwrap_or("");
     let decoded = percent_decode_utf8(raw_path)?;
     if decoded.contains('\0') || decoded.contains('\\') || decoded.chars().any(char::is_control) {
@@ -341,7 +347,7 @@ pub fn serve_ui_bundle_file(
         candidate = canon_root.join("index.html");
     }
     let canon_target = fs::canonicalize(&candidate).ok()?;
-    if !canon_target.starts_with(&canon_root) {
+    if !canon_target.starts_with(canon_root) {
         return None;
     }
     let bytes = read_regular_sync(&canon_target, MAX_SERVED_ASSET_BYTES)?;
@@ -353,6 +359,15 @@ pub fn serve_ui_bundle_file(
     let mime = mime_for_ext(&ext);
     let is_html = ext == "html" || ext == "htm";
     Some((bytes, mime, is_html))
+}
+
+/// 从已激活前端热更目录安全读取单个静态资源（防目录逃逸与软链），返回 `(bytes, mime, is_html)`。
+pub fn serve_ui_bundle_file(
+    bundle_dir: &Path,
+    request_path: &str,
+) -> Option<(Vec<u8>, &'static str, bool)> {
+    let canon_root = fs::canonicalize(bundle_dir).ok()?;
+    serve_ui_bundle_file_in_canon_root(&canon_root, request_path)
 }
 
 fn percent_decode_utf8(input: &str) -> Option<String> {

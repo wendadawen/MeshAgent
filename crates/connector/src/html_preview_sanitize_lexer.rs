@@ -1,7 +1,7 @@
 //! HTML 预览清洗器底层状态机：RAWTEXT/RCDATA、`<script>` 双重转义、外来内容表与字符引用解码。
 
 use super::scan_tag_attrs;
-use crate::html_preview::is_html_ws;
+use crate::html_preview::{is_html_ws, matches_tag_name_at};
 
 const RAWTEXT_RCDATA_TAGS: [&[u8]; 8] = [
     b"style",
@@ -14,27 +14,47 @@ const RAWTEXT_RCDATA_TAGS: [&[u8]; 8] = [
     b"noscript",
 ];
 
-pub(super) const FOREIGN_TAG_COUNT: usize = 11;
+pub(super) const FOREIGN_TAG_COUNT: usize = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum ForeignTag {
     Svg = 0,
     Math = 1,
-    ForeignObject = 2,
-    Desc = 3,
-    Title = 4,
-    Mi = 5,
-    Mo = 6,
-    Mn = 7,
-    Ms = 8,
-    Mtext = 9,
-    AnnotationXml = 10,
+    Mglyph = 2,
+    Malignmark = 3,
+    ForeignObject = 4,
+    Desc = 5,
+    Title = 6,
+    Mi = 7,
+    Mo = 8,
+    Mn = 9,
+    Ms = 10,
+    Mtext = 11,
+    AnnotationXml = 12,
 }
 
 impl ForeignTag {
+    pub(super) fn is_foreign_content(self) -> bool {
+        matches!(
+            self,
+            Self::Svg | Self::Math | Self::Mglyph | Self::Malignmark
+        )
+    }
+
+    pub(super) fn is_math_foreign(self) -> bool {
+        matches!(self, Self::Math | Self::Mglyph | Self::Malignmark)
+    }
+
     pub(super) fn is_integration(self) -> bool {
-        !matches!(self, Self::Svg | Self::Math)
+        !self.is_foreign_content()
+    }
+
+    pub(super) fn is_math_text_integration(self) -> bool {
+        matches!(
+            self,
+            Self::Mi | Self::Mo | Self::Mn | Self::Ms | Self::Mtext
+        )
     }
 }
 
@@ -119,6 +139,10 @@ pub(super) fn foreign_tag_from_name(name: &[u8]) -> Option<ForeignTag> {
         Some(ForeignTag::Svg)
     } else if name.eq_ignore_ascii_case(b"math") {
         Some(ForeignTag::Math)
+    } else if name.eq_ignore_ascii_case(b"mglyph") {
+        Some(ForeignTag::Mglyph)
+    } else if name.eq_ignore_ascii_case(b"malignmark") {
+        Some(ForeignTag::Malignmark)
     } else if name.eq_ignore_ascii_case(b"foreignobject") {
         Some(ForeignTag::ForeignObject)
     } else if name.eq_ignore_ascii_case(b"desc") {
@@ -137,6 +161,16 @@ pub(super) fn foreign_tag_from_name(name: &[u8]) -> Option<ForeignTag> {
         Some(ForeignTag::Mtext)
     } else if name.eq_ignore_ascii_case(b"annotation-xml") {
         Some(ForeignTag::AnnotationXml)
+    } else {
+        None
+    }
+}
+
+pub(super) fn math_text_foreign_child(name: &[u8]) -> Option<ForeignTag> {
+    if name.eq_ignore_ascii_case(b"mglyph") {
+        Some(ForeignTag::Mglyph)
+    } else if name.eq_ignore_ascii_case(b"malignmark") {
+        Some(ForeignTag::Malignmark)
     } else {
         None
     }
@@ -214,12 +248,7 @@ pub(super) fn skip_rawtext_or_rcdata(bytes: &[u8], start: usize, tag: &[u8]) -> 
         };
         let lt = i + rel_lt;
         let name_pos = lt + 2;
-        if bytes[lt..].starts_with(b"</")
-            && let Some(rest) = bytes.get(name_pos..)
-            && rest.len() > tag.len()
-            && rest[..tag.len()].eq_ignore_ascii_case(tag)
-            && (is_html_ws(rest[tag.len()]) || matches!(rest[tag.len()], b'/' | b'>'))
-        {
+        if bytes[lt..].starts_with(b"</") && matches_tag_name_at(bytes, name_pos, tag) {
             return scan_tag_attrs(bytes, name_pos + tag.len(), |_, _| {})
                 .map_or(bytes.len(), |(end, _)| end);
         }
@@ -229,12 +258,7 @@ pub(super) fn skip_rawtext_or_rcdata(bytes: &[u8], start: usize, tag: &[u8]) -> 
 }
 
 fn match_script_tag_boundary(bytes: &[u8], pos: usize) -> bool {
-    let Some(rest) = bytes.get(pos..) else {
-        return false;
-    };
-    rest.len() > 6
-        && rest[..6].eq_ignore_ascii_case(b"script")
-        && (is_html_ws(rest[6]) || matches!(rest[6], b'/' | b'>'))
+    matches_tag_name_at(bytes, pos, b"script")
 }
 
 /// HTML5 §13.2.5.15–30 `<script>` 线性 escaped / double-escaped 状态机。

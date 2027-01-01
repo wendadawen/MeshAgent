@@ -1,7 +1,5 @@
 //! 局域网 WebSocket 接入监听器（支持 Noise XX 端到端加密、握手期读限额与浏览器 Origin 防护）。
 
-use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -15,7 +13,7 @@ use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 
 use crate::crypto::{NoiseKeypair, handshake_responder};
 use crate::shared::{
-    LimitedStream, accept_tcp, configure_tcp_keepalive, normalize_ip, unmap_ipv4, ws_config,
+    LimitedStream, PerIpCounter, PerIpPermit, accept_tcp, configure_tcp_keepalive, ws_config,
 };
 use crate::traits::{Channel, Listener, TransportError};
 use crate::ws::{PRE_AUTH_READ_LIMIT, WsChannel};
@@ -28,48 +26,6 @@ const MAX_INFLIGHT_PER_IP: usize = 16;
 const MAX_ACTIVE_PER_IP: usize = 32;
 /// WS 升级 + Noise XX 握手的合并总超时，消除分段叠加拉长占槽时间。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-
-struct PerIpPermit {
-    ip: IpAddr,
-    table: Arc<StdMutex<HashMap<IpAddr, usize>>>,
-}
-
-impl Drop for PerIpPermit {
-    fn drop(&mut self) {
-        let Ok(mut map) = self.table.lock() else {
-            return;
-        };
-        if let Some(count) = map.get_mut(&self.ip) {
-            if *count <= 1 {
-                map.remove(&self.ip);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
-
-fn try_enter_ip_limit(
-    table: &Arc<StdMutex<HashMap<IpAddr, usize>>>,
-    raw_ip: IpAddr,
-    limit: usize,
-) -> Result<Option<PerIpPermit>, ()> {
-    // 回环地址豁免单 IP 限额（仍受全局 MAX_INFLIGHT_HANDSHAKES 约束），防止本机空 TCP 探活阻断合法 Link。
-    if unmap_ipv4(raw_ip).is_loopback() {
-        return Ok(None);
-    }
-    let ip = normalize_ip(raw_ip);
-    let mut map = table.lock().map_err(|_| ())?;
-    let entry = map.entry(ip).or_insert(0);
-    if *entry >= limit {
-        return Err(());
-    }
-    *entry += 1;
-    Ok(Some(PerIpPermit {
-        ip,
-        table: Arc::clone(table),
-    }))
-}
 
 /// 局域网 WebSocket 加密监听器（强制 Noise XX 端到端加密与预认证读限额）。
 pub struct LanListener {
@@ -109,10 +65,8 @@ async fn accept_tcp_loop(
     tx: mpsc::Sender<Box<dyn Channel>>,
 ) {
     let handshakes = Arc::new(Semaphore::new(MAX_INFLIGHT_HANDSHAKES));
-    let per_ip_preauth: Arc<StdMutex<HashMap<IpAddr, usize>>> =
-        Arc::new(StdMutex::new(HashMap::new()));
-    let per_ip_active: Arc<StdMutex<HashMap<IpAddr, usize>>> =
-        Arc::new(StdMutex::new(HashMap::new()));
+    let per_ip_preauth = PerIpCounter::new();
+    let per_ip_active = PerIpCounter::new();
     // 托管所有在途预认证握手任务，监听器释放或通道关闭时立即统一取消，消除 6s 残留。
     let mut tasks = JoinSet::new();
     loop {
@@ -127,12 +81,13 @@ async fn accept_tcp_loop(
             }
         };
         let Ok(preauth_permit) =
-            try_enter_ip_limit(&per_ip_preauth, peer.ip(), MAX_INFLIGHT_PER_IP)
+            per_ip_preauth.try_acquire_non_loopback(peer.ip(), MAX_INFLIGHT_PER_IP)
         else {
             tracing::warn!(%peer, "单 IP 局域网并发握手已达上限，已拒绝新连接");
             continue;
         };
-        let Ok(active_permit) = try_enter_ip_limit(&per_ip_active, peer.ip(), MAX_ACTIVE_PER_IP)
+        let Ok(active_permit) =
+            per_ip_active.try_acquire_non_loopback(peer.ip(), MAX_ACTIVE_PER_IP)
         else {
             tracing::warn!(%peer, "单 IP 局域网活跃连接已达上限，已拒绝新连接");
             continue;
@@ -238,18 +193,19 @@ impl Listener for LanListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn loopback_exempt_and_non_loopback_enforces_preauth_and_active_caps() {
-        let table = Arc::new(StdMutex::new(HashMap::new()));
+        let table = PerIpCounter::new();
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mapped_lo: IpAddr = "::ffff:127.0.0.1".parse().expect("mapped lo");
         let v6_lo: IpAddr = "::1".parse().expect("v6 lo");
         for ip in [loopback, mapped_lo, v6_lo] {
             for _ in 0..20 {
                 assert!(
-                    try_enter_ip_limit(&table, ip, MAX_INFLIGHT_PER_IP)
+                    table
+                        .try_acquire_non_loopback(ip, MAX_INFLIGHT_PER_IP)
                         .expect("回环应豁免单 IP 上限")
                         .is_none()
                 );
@@ -260,17 +216,24 @@ mod tests {
         let mut held = Vec::new();
         for _ in 0..MAX_INFLIGHT_PER_IP {
             held.push(
-                try_enter_ip_limit(&table, lan_ip, MAX_INFLIGHT_PER_IP)
+                table
+                    .try_acquire_non_loopback(lan_ip, MAX_INFLIGHT_PER_IP)
                     .expect("限额内应允许")
                     .expect("非回环应持租约"),
             );
         }
         assert!(
-            try_enter_ip_limit(&table, lan_ip, MAX_INFLIGHT_PER_IP).is_err(),
+            table
+                .try_acquire_non_loopback(lan_ip, MAX_INFLIGHT_PER_IP)
+                .is_err(),
             "超过上限必须拒绝"
         );
         held.pop();
-        assert!(try_enter_ip_limit(&table, lan_ip, MAX_INFLIGHT_PER_IP).is_ok());
+        assert!(
+            table
+                .try_acquire_non_loopback(lan_ip, MAX_INFLIGHT_PER_IP)
+                .is_ok()
+        );
     }
 
     #[tokio::test]

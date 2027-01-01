@@ -164,8 +164,12 @@ pub(crate) fn attach_session_system_prompt(
 
 /// 构造 ACP `session/prompt` 内容块（与 Claude/Codex 对齐限制最多 `MAX_IMAGE_ATTACHMENTS` 张图片）。
 pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
-    let mut blocks =
-        Vec::with_capacity(1 + input.images.len().min(crate::claude::MAX_IMAGE_ATTACHMENTS));
+    let mut blocks = Vec::with_capacity(
+        1 + input
+            .images
+            .len()
+            .min(crate::session_kit::MAX_IMAGE_ATTACHMENTS),
+    );
     if !input.text.is_empty() {
         blocks.push(json!({ "type": "text", "text": input.text }));
     }
@@ -173,9 +177,9 @@ pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
         .images
         .iter()
         .filter_map(|img| {
-            crate::claude::sanitize_image_attachment(&img.mime_type, &img.data_base64)
+            crate::session_kit::sanitize_image_attachment(&img.mime_type, &img.data_base64)
         })
-        .take(crate::claude::MAX_IMAGE_ATTACHMENTS)
+        .take(crate::session_kit::MAX_IMAGE_ATTACHMENTS)
     {
         blocks.push(json!({
             "type": "image",

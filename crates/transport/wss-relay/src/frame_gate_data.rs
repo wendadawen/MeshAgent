@@ -164,6 +164,14 @@ impl FrameQuotaHandle {
     pub(crate) fn defer_close(&self) -> DeferCloseControl {
         self.defer_close.clone()
     }
+
+    pub(super) fn try_begin_emit_close(&self, waker: &std::task::Waker) -> bool {
+        self.defer_close.try_begin_emit_close(waker)
+    }
+
+    pub(super) fn note_read_progress(&self) {
+        self.defer_close.note_read_progress();
+    }
 }
 
 pub(super) struct DataGate {
@@ -247,16 +255,101 @@ impl DataGate {
         self.handle.clear_completed();
         self.frag_timer.finish();
     }
-}
 
-pub(super) fn find_header_end(tail: &[u8], tail_len: usize, chunk: &[u8]) -> Option<usize> {
-    let mut combined = Vec::with_capacity(tail_len + chunk.len());
-    combined.extend_from_slice(&tail[..tail_len]);
-    combined.extend_from_slice(chunk);
-    combined
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4 - tail_len)
+    /// 校验数据帧分片与总长度上限，启动分片计时器；返回 `true` 表示需进入配额申请，`false` 表示 0 字节帧可直接发射。
+    pub(super) fn prepare_data_frame(
+        &mut self,
+        frag_count: usize,
+        empty_frag_count: usize,
+        payload_len: usize,
+        fin: bool,
+        max_frags: usize,
+        max_empty_frags: usize,
+    ) -> io::Result<bool> {
+        if frag_count > max_frags {
+            return Err(invalid_data("数据通道单条消息分片数超出安全上限"));
+        }
+        if empty_frag_count > max_empty_frags {
+            return Err(invalid_data("数据通道连续空分片数超出安全上限"));
+        }
+        let projected = self.current_msg_bytes().saturating_add(payload_len);
+        if projected > self.max_message_bytes {
+            return Err(invalid_data("WebSocket 消息总长度超出安全上限"));
+        }
+        if !fin {
+            self.frag_timer.start_if_idle(Instant::now());
+        }
+        if payload_len == 0 {
+            if fin {
+                let finished = self.current_permit.take();
+                self.handle.push_completed(finished);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// 尝试为当前数据帧申请配额；若已写出前置帧（`wrote_any`）且暂时无配额，返回 `Ready(Ok(false))` 让外层先交付已写字节。
+    pub(super) fn poll_acquire_quota(
+        &mut self,
+        cx: &mut Context<'_>,
+        payload_len: usize,
+        fin: bool,
+        waited: &mut bool,
+        wrote_any: bool,
+    ) -> Poll<io::Result<bool>> {
+        loop {
+            let (cur_bytes, cur_small, cur_medium, cur_jumbo) = match self.current_permit.as_ref() {
+                Some(p) => (
+                    p.bytes_len(),
+                    p.small_len(),
+                    p.medium_len(),
+                    p.holds_jumbo(),
+                ),
+                None => (0, 0, 0, false),
+            };
+            if let Some((permit, promotion)) = self.quota.try_acquire_frame(
+                payload_len,
+                cur_bytes,
+                cur_small,
+                cur_medium,
+                cur_jumbo,
+            ) {
+                self.wait_notify = None;
+                self.set_waiting(false);
+                if *waited {
+                    self.frag_timer.resume_after_quota_wait(Instant::now());
+                }
+                self.record_frame_permit(permit, promotion, fin);
+                return Poll::Ready(Ok(true));
+            }
+            if wrote_any {
+                return Poll::Ready(Ok(false));
+            }
+            if self.wait_notify.is_none() {
+                let mut n = Box::pin(self.quota.notified_owned());
+                n.as_mut().enable();
+                self.wait_notify = Some(n);
+                continue;
+            }
+            if let Some(n) = self.wait_notify.as_mut() {
+                match n.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        self.set_waiting(true);
+                        if let Poll::Ready(reason) = self.frag_timer.poll_expired(cx, false) {
+                            self.abort_frag_timeout();
+                            return Poll::Ready(Err(timed_out(reason)));
+                        }
+                        *waited = true;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(()) => {
+                        self.wait_notify = None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn invalid_data(msg: &'static str) -> io::Error {

@@ -90,8 +90,12 @@ impl ClaudeModelState {
         self.thinking = target.thinking;
     }
 
-    pub(super) fn mark_current_target_good(&mut self) {
-        self.last_good_target = Some(self.snapshot_target());
+    /// 仅当当前目标修订号仍等于本次已验证修订号 `rev` 时更新 `last_good_target`，
+    /// 防止并发 `set_model` 切换后被旧握手/热切结果污染回滚基线。
+    pub(super) fn mark_target_good_if_rev(&mut self, rev: u64, target: ModelTarget) {
+        if self.revision == rev {
+            self.last_good_target = Some(target);
+        }
     }
 
     pub(super) fn set_target(

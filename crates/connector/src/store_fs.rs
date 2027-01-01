@@ -14,7 +14,29 @@ pub(super) const MAX_STORE_BYTES: u64 = 1024 * 1024;
 const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
 
 #[cfg(unix)]
-const O_NOFOLLOW_FLAG: i32 = {
+macro_rules! cfg_unix_open_flags {
+    ($(#[cfg($m:meta)] => $v:expr,)* _ => $err:literal $(,)?) => {
+        cfg_unix_open_flags!(@step $err; [] $(($m, $v))*)
+    };
+    (@step $err:literal; [$($prev:meta),*] ($cur:meta, $v:expr) $($rest:tt)*) => {{
+        #[cfg(all($cur, not(any($($prev),*))))]
+        {
+            $v
+        }
+        #[cfg(not(all($cur, not(any($($prev),*)))))]
+        {
+            cfg_unix_open_flags!(@step $err; [$($prev,)* $cur] $($rest)*)
+        }
+    }};
+    (@step $err:literal; [$($prev:meta),*]) => {{
+        compile_error!($err);
+        (0, 0)
+    }};
+}
+
+/// 各 Unix 目标平台的 `(O_NOFOLLOW, O_NONBLOCK)` 常量表（未知平台编译期显式拦截，绝不静默回退为 0）。
+#[cfg(unix)]
+const UNIX_OPEN_FLAGS: (i32, i32) = cfg_unix_open_flags! {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -22,33 +44,20 @@ const O_NOFOLLOW_FLAG: i32 = {
         target_os = "netbsd",
         target_os = "openbsd",
         target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
+    ))] => (0x0100, 0x0004),
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
             target_arch = "mips",
             target_arch = "mips32r6",
             target_arch = "mips64",
-            target_arch = "mips64r6",
-            target_arch = "sparc",
-            target_arch = "sparc64",
-            target_arch = "csky",
-            target_arch = "hexagon",
-            target_arch = "wasm32"
+            target_arch = "mips64r6"
         )
-    ))]
-    {
-        0o400_000
-    }
+    ))] => (0o400_000, 0o200),
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))] => (0o400_000, 0o40_000),
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(
@@ -58,82 +67,7 @@ const O_NOFOLLOW_FLAG: i32 = {
             target_arch = "powerpc64",
             target_arch = "m68k"
         )
-    ))]
-    {
-        0o100_000
-    }
-    // 注：rustc 无 alpha/parisc target_arch，未知 Unix 平台由下方 compile_error! 显式拦截，绝不回退为 0。
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "m68k",
-                target_arch = "mips",
-                target_arch = "mips32r6",
-                target_arch = "mips64",
-                target_arch = "mips64r6",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "csky",
-                target_arch = "hexagon",
-                target_arch = "wasm32"
-            )
-        )
-    )))]
-    {
-        compile_error!("未配置当前 Unix 目标平台的 O_NOFOLLOW 常量，禁止静默回退为 0");
-        0
-    }
-};
-
-#[cfg(unix)]
-const O_NONBLOCK_FLAG: i32 = {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "mips",
-            target_arch = "mips32r6",
-            target_arch = "mips64",
-            target_arch = "mips64r6"
-        )
-    ))]
-    {
-        0o200
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        0o40_000
-    }
+    ))] => (0o100_000, 0o4000),
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(
@@ -143,56 +77,12 @@ const O_NONBLOCK_FLAG: i32 = {
             target_arch = "riscv64",
             target_arch = "loongarch64",
             target_arch = "s390x",
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "m68k",
             target_arch = "csky",
             target_arch = "hexagon",
             target_arch = "wasm32"
         )
-    ))]
-    {
-        0o4000
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "m68k",
-                target_arch = "mips",
-                target_arch = "mips32r6",
-                target_arch = "mips64",
-                target_arch = "mips64r6",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "csky",
-                target_arch = "hexagon",
-                target_arch = "wasm32"
-            )
-        )
-    )))]
-    {
-        compile_error!("未配置当前 Unix 目标平台的 O_NONBLOCK 常量，禁止静默回退为 0");
-        0
-    }
+    ))] => (0o400_000, 0o4000),
+    _ => "未配置当前 Unix 目标平台的 O_NOFOLLOW / O_NONBLOCK 常量，禁止静默回退为 0",
 };
 
 /// 跨实例独占文件锁守卫：析构时显式释放 `unlock()`，避免句柄延迟回收延长锁占用。
@@ -211,12 +101,30 @@ pub(super) fn store_err(err: impl std::fmt::Display) -> ConnectorError {
 #[cfg(unix)]
 fn apply_no_follow(options: &mut OpenOptions, non_block: bool) {
     use std::os::unix::fs::OpenOptionsExt as _;
+    let (no_follow, non_block_flag) = UNIX_OPEN_FLAGS;
     let flags = if non_block {
-        O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG
+        no_follow | non_block_flag
     } else {
-        O_NOFOLLOW_FLAG
+        no_follow
     };
     options.custom_flags(flags);
+}
+
+/// 若已打开文件权限偏离 `0o600`（含特殊权限位），自愈收紧并刷新元数据，避免后续指纹校验读到过期模式或 ctime。
+#[cfg(unix)]
+pub(super) fn tighten_file_mode_0600(
+    file: &File,
+    meta: std::fs::Metadata,
+) -> Result<std::fs::Metadata, ConnectorError> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    if (meta.mode() & 0o7777) == 0o600 {
+        return Ok(meta);
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(store_err)?;
+    let refreshed = file.metadata().map_err(store_err)?;
+    ensure_regular_single_link(&refreshed)?;
+    Ok(refreshed)
 }
 
 #[cfg(unix)]
@@ -316,13 +224,7 @@ pub(super) fn lock_store_exclusive(path: &Path) -> Result<StoreLockGuard, Connec
     let meta = file.metadata().map_err(store_err)?;
     ensure_regular_single_link(&meta)?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-        if (meta.mode() & 0o7777) != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(store_err)?;
-        }
-    }
+    let _ = tighten_file_mode_0600(&file, meta)?;
     file.lock().map_err(store_err)?;
     Ok(StoreLockGuard(file))
 }

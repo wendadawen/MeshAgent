@@ -12,8 +12,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::jsonrpc_guard::{
     InboundQueueState, MAX_BUFFERED_INBOUND, MAX_BUFFERED_INBOUND_BYTES, PendingMap,
-    apply_redactor, dispatch_frame, estimate_inbound_bytes, spawn_inbound_forwarder,
-    trigger_channel_shutdown,
+    apply_redactor, dispatch_frame, spawn_inbound_forwarder, trigger_channel_shutdown,
 };
 pub(crate) use super::jsonrpc_guard::{JsonRpcLaunch, RpcFailure, RpcInbound, RpcResponseWaiter};
 use super::ndjson_io::{BoundedRx, bounded_channel};
@@ -93,7 +92,7 @@ impl JsonRpcClient {
         tokio::spawn(async move {
             let mut overflowed = false;
             let mut consumer_dead = false;
-            while let Some(msg) = incoming.recv().await {
+            while let Some((msg, wire_bytes)) = incoming.recv_with_bytes().await {
                 let current_seq = {
                     let q = queue_dispatch.lock().unwrap_or_else(|e| e.into_inner());
                     if q.dead {
@@ -109,7 +108,7 @@ impl JsonRpcClient {
                     current_seq,
                     &queue_dispatch,
                 ) {
-                    let bytes = estimate_inbound_bytes(&event);
+                    let bytes = wire_bytes.max(1);
                     let mut q = queue_dispatch.lock().unwrap_or_else(|e| e.into_inner());
                     if q.dead {
                         consumer_dead = true;

@@ -2,16 +2,16 @@
 
 #[path = "guard_http.rs"]
 mod http;
-#[path = "guard_sha256.rs"]
-mod sha256;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mesh_transport::shared::{is_valid_relay_id, normalize_ip, percent_decode, unmap_ipv4};
+use mesh_transport::shared::{
+    PerIpCounter, PerIpPermit, is_valid_relay_id, normalize_ip, percent_decode, unmap_ipv4,
+};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -67,8 +67,8 @@ impl ClientIpHeader {
 
 /// 定长摘要常量时间比较：双方先经 SHA-256 映射到 32 字节摘要再调用 `ConstantTimeEq`，消除口令长度时序泄漏。
 pub(crate) fn ct_eq(left: &str, right: &str) -> bool {
-    let lh = sha256::sha256(left.as_bytes());
-    let rh = sha256::sha256(right.as_bytes());
+    let lh = Sha256::digest(left.as_bytes());
+    let rh = Sha256::digest(right.as_bytes());
     bool::from(lh.ct_eq(&rh))
 }
 
@@ -183,9 +183,6 @@ pub(crate) fn resolve_client_ip_from_headers(
 
 #[derive(Default)]
 struct IpQuotaState {
-    raw_handshakes: HashMap<IpAddr, usize>,
-    active: HashMap<IpAddr, usize>,
-    unauth_active: HashMap<IpAddr, usize>,
     handshakes: HashMap<IpAddr, VecDeque<Instant>>,
     auth_fails: HashMap<IpAddr, VecDeque<Instant>>,
     last_prune: Option<Instant>,
@@ -194,49 +191,31 @@ struct IpQuotaState {
 /// 单 IP 并发/频控与口令失败跟踪器（纯内存短临界区，不跨 `.await` 持锁，定期惰性清理降低锁竞争）。
 #[derive(Default)]
 pub(crate) struct IpGuard {
+    raw_handshakes: PerIpCounter,
+    active: PerIpCounter,
+    unauth_active: PerIpCounter,
     inner: Mutex<IpQuotaState>,
 }
 
-pub(crate) struct RawHandshakePermit {
-    guard: Arc<IpGuard>,
-    ip: IpAddr,
-}
-
-impl Drop for RawHandshakePermit {
-    fn drop(&mut self) {
-        let mut state = self
-            .guard
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        dec_counter(&mut state.raw_handshakes, self.ip);
-    }
-}
+pub(crate) type RawHandshakePermit = PerIpPermit;
 
 /// 未解锁 `/link` 槽位释放句柄：收到 Hub `unlock` 时可提前归还预认证配额，断连时兜底归还。
 #[derive(Clone)]
 pub(crate) struct UnauthLease {
-    guard: Arc<IpGuard>,
-    ip: IpAddr,
-    released: Arc<AtomicBool>,
+    permit: Arc<Mutex<Option<PerIpPermit>>>,
 }
 
 impl UnauthLease {
     pub(crate) fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            let mut state = self
-                .guard
-                .inner
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            dec_counter(&mut state.unauth_active, self.ip);
-        }
+        self.permit
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
     }
 }
 
 pub(crate) struct IpConnPermit {
-    guard: Arc<IpGuard>,
-    ip: IpAddr,
+    _active: PerIpPermit,
     unauth: UnauthLease,
 }
 
@@ -249,21 +228,6 @@ impl IpConnPermit {
 impl Drop for IpConnPermit {
     fn drop(&mut self) {
         self.unauth.release();
-        let mut state = self
-            .guard
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        dec_counter(&mut state.active, self.ip);
-    }
-}
-
-fn dec_counter(map: &mut HashMap<IpAddr, usize>, ip: IpAddr) {
-    if let Some(cnt) = map.get_mut(&ip) {
-        *cnt = cnt.saturating_sub(1);
-        if *cnt == 0 {
-            map.remove(&ip);
-        }
     }
 }
 
@@ -327,20 +291,10 @@ impl IpGuard {
         if peer_ip.is_loopback() || is_trusted_proxy(peer_ip, trusted_proxies) {
             return Ok(None);
         }
-        let ip = normalize_ip(peer_ip);
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let cur = state.raw_handshakes.get(&ip).copied().unwrap_or(0);
-        if cur >= MAX_RAW_HANDSHAKES_PER_IP {
-            return Err("too many concurrent handshakes");
-        }
-        state.raw_handshakes.insert(ip, cur + 1);
-        Ok(Some(RawHandshakePermit {
-            guard: Arc::clone(self),
-            ip,
-        }))
+        self.raw_handshakes
+            .try_acquire(peer_ip, MAX_RAW_HANDSHAKES_PER_IP)
+            .map(Some)
+            .ok_or("too many concurrent handshakes")
     }
 
     pub(crate) fn try_enter_link(
@@ -348,20 +302,20 @@ impl IpGuard {
         raw_ip: IpAddr,
     ) -> Result<IpConnPermit, &'static str> {
         let ip = normalize_ip(raw_ip);
+        let active_permit = self
+            .active
+            .try_acquire(ip, MAX_LINK_CONNS_PER_IP)
+            .ok_or("too many concurrent connections")?;
+        let unauth_permit = self
+            .unauth_active
+            .try_acquire(ip, MAX_UNAUTH_LINKS_PER_IP)
+            .ok_or("too many pending unauthenticated links")?;
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let now = Instant::now();
         maybe_prune(&mut state, now);
-        let cur = state.active.get(&ip).copied().unwrap_or(0);
-        if cur >= MAX_LINK_CONNS_PER_IP {
-            return Err("too many concurrent connections");
-        }
-        let cur_unauth = state.unauth_active.get(&ip).copied().unwrap_or(0);
-        if cur_unauth >= MAX_UNAUTH_LINKS_PER_IP {
-            return Err("too many pending unauthenticated links");
-        }
         if let Some(q) = state.handshakes.get_mut(&ip) {
             prune_bucket(q, now);
             if q.len() >= MAX_LINK_HANDSHAKES_PER_IP {
@@ -370,16 +324,11 @@ impl IpGuard {
         }
         cap_buckets(&mut state.handshakes, ip, now, MAX_LINK_HANDSHAKES_PER_IP);
         state.handshakes.entry(ip).or_default().push_back(now);
-        state.active.insert(ip, cur + 1);
-        state.unauth_active.insert(ip, cur_unauth + 1);
         let unauth = UnauthLease {
-            guard: Arc::clone(self),
-            ip,
-            released: Arc::new(AtomicBool::new(false)),
+            permit: Arc::new(Mutex::new(Some(unauth_permit))),
         };
         Ok(IpConnPermit {
-            guard: Arc::clone(self),
-            ip,
+            _active: active_permit,
             unauth,
         })
     }

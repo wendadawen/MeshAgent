@@ -12,7 +12,7 @@ use crate::codex::elicitation::{
     parse_permissions_request, reply_for_cancel, reply_for_decision,
 };
 use crate::codex::map::{ParsedCodexApproval, parse_approval_request, parse_user_question};
-use crate::session_kit::{ConnClosed, PendingInsert, on_conn_closed};
+use crate::session_kit::{ConnClosed, PendingInsert, on_rpc_closed};
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcInbound};
 use crate::stdio::ndjson::BoundedRx;
 use crate::traits::DriverEvent;
@@ -71,20 +71,20 @@ pub(super) async fn pump_inbound(
                     flags: &state.flags,
                     events: &state.events,
                 };
-                let owned = on_conn_closed(
+                on_rpc_closed(
                     &state.conn,
+                    &rpc,
                     |cur| Arc::ptr_eq(&cur.rpc, &rpc),
                     closed,
                     |turn_gen, interrupted, error| {
                         state.finish_turn_for_conn(turn_gen, &rpc, false, interrupted, error)
                     },
+                    || async {
+                        let pending = state.take_pending(Some(&rpc)).await;
+                        CodexState::reply_cancelled(pending).await;
+                    },
                 )
                 .await;
-                let pending = state.take_pending(Some(&rpc)).await;
-                CodexState::reply_cancelled(pending).await;
-                if !owned {
-                    rpc.shutdown().await;
-                }
                 break;
             }
         }
@@ -113,6 +113,7 @@ pub(super) async fn handle_server_request(
                     rpc: Arc::clone(rpc),
                     rpc_id: rpc_id.clone(),
                     question_keys: q.keys,
+                    turn_gen,
                 },
             )
             .await
@@ -139,13 +140,13 @@ pub(super) async fn handle_server_request(
             return;
         };
         let kind = CodexApprovalKind::McpElicitation { accept_reply };
-        dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
+        dispatch_approval(state, rpc, rpc_id, parsed, kind, turn_gen).await;
         return;
     }
     if method == "item/permissions/requestApproval" {
         let (parsed, requested) = parse_permissions_request(params);
         let kind = CodexApprovalKind::Permissions { requested };
-        dispatch_approval(state, rpc, rpc_id, parsed, kind, active).await;
+        dispatch_approval(state, rpc, rpc_id, parsed, kind, turn_gen).await;
         return;
     }
     let Some(parsed) = parse_approval_request(method, params) else {
@@ -160,7 +161,7 @@ pub(super) async fn handle_server_request(
         rpc_id,
         parsed,
         CodexApprovalKind::Standard,
-        active,
+        turn_gen,
     )
     .await;
 }
@@ -171,8 +172,9 @@ async fn dispatch_approval(
     rpc_id: Value,
     parsed: ParsedCodexApproval,
     kind: CodexApprovalKind,
-    active: impl FnOnce() -> bool,
+    turn_gen: u64,
 ) {
+    let active = || state.flags.running(turn_gen);
     if *state.permission.lock().await == PermissionMode::Auto {
         let reply = if active() {
             reply_for_decision(&kind, ApprovalDecision::Allow)
@@ -192,6 +194,7 @@ async fn dispatch_approval(
                 rpc: Arc::clone(rpc),
                 rpc_id: rpc_id.clone(),
                 kind,
+                turn_gen,
             },
         )
         .await

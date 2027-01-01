@@ -75,9 +75,8 @@ pub(super) struct HubNotifyState {
     pub(super) done_suppressed_deferred: BoundedKeySet<RequestKey>,
     /// 子会话尚未上报但标记 `deferred=true` 的隐藏异步提问键，供 `RequestEscalated` 恢复属性。
     pub(super) hidden_deferred_questions: BoundedKeySet<RequestKey>,
-    /// 最近一次在线连接使用的链路类型与传输代际，用于识别在线态 Relay↔LAN 无感热切链。
+    /// 最近一次在线连接使用的链路类型，用于识别在线态 Relay↔LAN 无感热切链。
     pub(super) last_via: Option<ConnectionVia>,
-    pub(super) last_conn_gen: u64,
 }
 
 impl HubNotifyState {
@@ -104,19 +103,17 @@ impl HubNotifyState {
         }
     }
 
-    /// 结合在线态、链路类型与连接代际同步游标：在线态 Relay↔LAN 无感热切链不新开 `catchup_until` 抑制窗口。
+    /// 结合在线态与链路类型同步游标：在线态 Relay↔LAN 无感热切链不新开 `catchup_until` 抑制窗口。
     pub(super) fn on_connected_state(
         &mut self,
         latest_seq: u64,
         via: ConnectionVia,
-        conn_gen: u64,
         was_online: bool,
     ) -> ConnectedTransition {
         let reset = self.last_seen_seq > latest_seq || self.reconciled_seq > latest_seq;
         if reset {
             *self = Self::default();
             self.last_via = Some(via);
-            self.last_conn_gen = conn_gen;
             if latest_seq > 0 {
                 self.catchup_until = Some(latest_seq);
             }
@@ -124,7 +121,6 @@ impl HubNotifyState {
         }
         let hot_cutover = was_online && self.last_via.is_some_and(|prev| prev != via);
         self.last_via = Some(via);
-        self.last_conn_gen = conn_gen;
         let prev_catchup = self.catchup_until;
         let jumped = latest_seq > 0 && self.last_seen_seq < latest_seq;
         if hot_cutover {
@@ -152,7 +148,6 @@ impl HubNotifyState {
 
     pub(super) fn on_disconnected(&mut self) {
         self.last_via = None;
-        self.last_conn_gen = 0;
     }
 
     pub(super) fn observe_reply(&mut self, reply: &Reply) {

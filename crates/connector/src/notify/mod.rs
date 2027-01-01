@@ -119,13 +119,12 @@ impl NotifyEngine {
         hub_id: &str,
         latest_seq: u64,
         via: ConnectionVia,
-        conn_gen: u64,
         was_online: bool,
     ) -> ConnectedTransition {
         lock_unpoisoned(&self.hubs)
             .entry(hub_id.to_owned())
             .or_default()
-            .on_connected_state(latest_seq, via, conn_gen, was_online)
+            .on_connected_state(latest_seq, via, was_online)
     }
 
     fn on_disconnected(&self, hub_id: &str) {
@@ -150,7 +149,6 @@ impl NotifyEngine {
         hub_id: &str,
         latest_seq: u64,
         via: ConnectionVia,
-        conn_gen: u64,
         was_connected: bool,
     ) -> ConnectedTransition {
         let mut hubs = lock_unpoisoned(&self.hubs);
@@ -164,7 +162,6 @@ impl NotifyEngine {
             ConnectedTransition::Steady
         };
         state.last_via = Some(via);
-        state.last_conn_gen = conn_gen;
         transition
     }
 

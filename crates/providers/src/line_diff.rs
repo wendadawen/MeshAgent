@@ -385,7 +385,7 @@ impl HunkWriter<'_> {
         let mut eff_new_pos = new_pos;
         let mut del_stopped = false;
         let mut ins_stopped = false;
-        let truncated_change = false;
+        let mut truncated_change = false;
         let mut complete = true;
         for &op in hunk_ops {
             let emitted = ctx_used + del_used + ins_used;
@@ -446,6 +446,7 @@ impl HunkWriter<'_> {
                 }
                 EditOp::Delete(i) => {
                     if del_stopped || del_used >= del_budget {
+                        truncated_change = true;
                         complete = false;
                         continue;
                     }
@@ -471,11 +472,13 @@ impl HunkWriter<'_> {
                     } else {
                         // 超长中间行截断后立即停止本侧后续短行，保持 hunk 连续性；但仍允许另一侧按公平配额输出。
                         del_stopped = true;
+                        truncated_change = true;
                         complete = false;
                     }
                 }
                 EditOp::Insert(j) => {
                     if ins_stopped || ins_used >= ins_budget {
+                        truncated_change = true;
                         complete = false;
                         continue;
                     }
@@ -500,6 +503,7 @@ impl HunkWriter<'_> {
                         ins_b += cost;
                     } else {
                         ins_stopped = true;
+                        truncated_change = true;
                         complete = false;
                     }
                 }

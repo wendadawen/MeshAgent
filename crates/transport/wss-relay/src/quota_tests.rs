@@ -470,3 +470,108 @@ async fn zero_byte_data_frame_does_not_deduct_jumbo_reserve_when_shared_pool_ful
         (DEFAULT_GLOBAL_INFLIGHT_BYTES, 0, 0, false)
     );
 }
+
+#[tokio::test]
+async fn promotion_to_jumbo_notifies_waiters_blocked_on_shared_pool() {
+    const MIB: usize = 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    let quota = InflightQuota::default();
+
+    // 占满整个 28 MiB 共享池：3 条 8 MiB 中大池消息 + 4 条 1 MiB 小池消息。
+    let mut medium_holder = None;
+    let mut others = Vec::new();
+    for m in 0..3 {
+        let mut msg: Option<QuotaPermit> = None;
+        let (mut bytes, mut small, mut medium) = (0usize, 0usize, 0usize);
+        for _ in 0..(8 * MIB / CHUNK) {
+            let (p, prom) = quota
+                .try_acquire_frame(CHUNK, bytes, small, medium, false)
+                .expect("fill medium");
+            bytes += p.bytes_len();
+            match prom {
+                Promotion::None => {
+                    small += p.small_len();
+                    medium += p.medium_len();
+                }
+                Promotion::ToMedium => {
+                    medium += small + p.medium_len();
+                    small = 0;
+                    if let Some(cur) = msg.as_mut() {
+                        cur.mark_promoted_to_medium();
+                    }
+                }
+                Promotion::ToJumbo => unreachable!(),
+            }
+            if let Some(cur) = msg.as_mut() {
+                cur.merge(p);
+            } else {
+                msg = Some(p);
+            }
+        }
+        if m == 0 {
+            medium_holder = msg;
+        } else {
+            others.push(msg.expect("medium permit"));
+        }
+    }
+    for _ in 0..4 {
+        let (p, prom) = quota
+            .try_acquire_frame(MIB, 0, 0, 0, false)
+            .expect("fill small headroom");
+        assert_eq!(prom, Promotion::None);
+        others.push(p);
+    }
+    assert!(
+        quota.try_acquire_frame(CHUNK, 0, 0, 0, false).is_none(),
+        "共享池已满时小帧申请必须等待"
+    );
+
+    // 启动等待小帧配额的任务，先注册并激活 notified_owned 再发就绪信号。
+    let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
+    let wait_quota = quota.clone();
+    let waiter = tokio::spawn(async move {
+        let mut notified = Box::pin(wait_quota.notified_owned());
+        notified.as_mut().enable();
+        assert!(
+            wait_quota
+                .try_acquire_frame(CHUNK, 0, 0, 0, false)
+                .is_none()
+        );
+        let _ = armed_tx.send(());
+        notified.await;
+        wait_quota
+            .try_acquire_frame(CHUNK, 0, 0, 0, false)
+            .expect("ToJumbo 释放中大池字节后等待者必须立即获取小帧配额")
+    });
+    armed_rx.await.expect("waiter armed");
+
+    // 其中一条 8 MiB 中大消息收到下一片触发 ToJumbo，释放 8 MiB medium_used 并唤醒等待者。
+    let mut jumbo = medium_holder.expect("medium_holder");
+    let (p, prom) = quota
+        .try_acquire_frame(
+            CHUNK,
+            jumbo.bytes_len(),
+            jumbo.small_len(),
+            jumbo.medium_len(),
+            jumbo.holds_jumbo(),
+        )
+        .expect("promote to jumbo");
+    assert_eq!(prom, Promotion::ToJumbo);
+    jumbo.mark_promoted_to_jumbo();
+    jumbo.merge(p);
+
+    let (small_permit, small_prom) = timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("ToJumbo 必须及时唤醒共享池等待者")
+        .expect("join waiter");
+    assert_eq!(small_prom, Promotion::None);
+    assert_eq!(small_permit.bytes_len(), CHUNK);
+
+    drop(small_permit);
+    drop(jumbo);
+    drop(others);
+    assert_eq!(
+        quota.debug_state(),
+        (DEFAULT_GLOBAL_INFLIGHT_BYTES, 0, 0, false)
+    );
+}

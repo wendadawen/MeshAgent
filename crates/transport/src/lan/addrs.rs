@@ -21,7 +21,7 @@ const V4_PROBES: &[&str] = &[
 const V6_PROBES: &[&str] = &["[fd00::1]:80", "[fc00::1]:80", "[2001:db8::1]:80"];
 
 /// 探测当前平台 IPv6 套接字默认是否开启双栈（`IPV6_V6ONLY == false`）。
-fn probe_ipv6_dual_stack() -> bool {
+pub(super) fn probe_ipv6_dual_stack() -> bool {
     socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)
         .and_then(|sock| sock.only_v6())
         .map(|v6_only| !v6_only)

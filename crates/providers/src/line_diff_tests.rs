@@ -270,3 +270,31 @@ fn sanitizes_header_path_emits_no_newline_on_combined_edit_and_keeps_hunk_aligne
         "跳过前置 50K 上下文后行号必须前移:\n{diff}"
     );
 }
+
+#[test]
+fn truncated_change_stops_before_splicing_trailing_context_and_later_edits() {
+    // 第一段改动触发截断后，紧随其后的中段上下文与第二段改动不得被错位拼进同一个截断 hunk。
+    let mut old_lines: Vec<String> = (0..1300).map(|i| format!("old_block1_{i}")).collect();
+    let mut new_lines: Vec<String> = (0..1300).map(|i| format!("new_block1_{i}")).collect();
+    for mid in ["MID_CTX_1", "MID_CTX_2"] {
+        old_lines.push(mid.to_owned());
+        new_lines.push(mid.to_owned());
+    }
+    old_lines.push("SECOND_BLOCK_OLD".to_owned());
+    new_lines.push("SECOND_BLOCK_NEW".to_owned());
+
+    let diff = format_text_diff(
+        "spliced.txt",
+        Some(&old_lines.join("\n")),
+        Some(&new_lines.join("\n")),
+    )
+    .expect("diff");
+    assert!(
+        !diff.contains(" MID_CTX_1"),
+        "截断改动后不得继续拼接中段上下文:\n{diff}"
+    );
+    assert!(
+        !diff.contains("SECOND_BLOCK_OLD") && !diff.contains("SECOND_BLOCK_NEW"),
+        "截断改动后不得继续拼接后续改动块:\n{diff}"
+    );
+}

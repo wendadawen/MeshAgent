@@ -312,7 +312,7 @@ fn v50_367_369_image_limit_and_non_colliding_tool_ids() {
         images,
     });
     let arr = input.as_array().expect("input array");
-    assert_eq!(arr.len(), 1 + crate::claude::MAX_IMAGE_ATTACHMENTS);
+    assert_eq!(arr.len(), 1 + crate::session_kit::MAX_IMAGE_ATTACHMENTS);
 
     // V50-369: 数值与字符串/缺失工具 ID 互不碰撞。
     let extract_id = |item: serde_json::Value| {

@@ -118,8 +118,6 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
     }
     used_pct.and_then(|pct| {
         let remaining = used_to_remaining_opt(pct)?;
-        // 已命中有效 spend 比例时不得叠加 extra_usage 零上限提示，避免文案自相矛盾（V50-079）。
-        let note = (zero_spend_cap && spend_pct.is_none()).then(|| "已达零消费上限".into());
         Some(quota_bucket(
             "monthly_spend",
             "global",
@@ -127,7 +125,7 @@ fn parse_spend_bucket(rate_limits: &Value) -> Option<QuotaBucket> {
             "月度额外消费",
             Some(remaining),
             None,
-            note,
+            None,
         ))
     })
 }
@@ -365,7 +363,6 @@ impl ClaudeToolTracker {
                 &call_id,
                 ok,
                 pending_edit,
-                false,
                 shared_top_result,
                 &mut top_result_consumed,
             );
@@ -410,15 +407,11 @@ pub(super) fn resolve_tool_result_output(
     call_id: &str,
     ok: bool,
     pending_edit: Option<PendingEditTool>,
-    synthetic_untracked: bool,
     shared_top_result: Option<&Value>,
     top_result_consumed: &mut bool,
 ) -> String {
     let plain = extract_tool_result_text(block.get("content"), ok).unwrap_or_default();
-    let preferred = if ok
-        && !looks_like_unified_diff(&plain)
-        && (pending_edit.is_some() || synthetic_untracked)
-    {
+    let preferred = if ok && !looks_like_unified_diff(&plain) && pending_edit.is_some() {
         let expected_path = pending_edit.as_ref().and_then(|e| e.target_path.as_deref());
         let block_res = block.get("toolUseResult");
         let candidate = block_res.or_else(|| {

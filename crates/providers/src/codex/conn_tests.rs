@@ -257,6 +257,7 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
             rpc: Arc::clone(rpc),
             rpc_id: json!(id),
             kind: CodexApprovalKind::Standard,
+            turn_gen: t2,
         };
     let _ = state
         .approvals
@@ -274,6 +275,7 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(3),
                 question_keys: vec!["q".into()],
+                turn_gen: t2,
             },
         )
         .await;
@@ -336,6 +338,7 @@ async fn codex_pump_closed_ignores_new_turn_and_keeps_new_conn_pending() {
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(10),
                 kind: CodexApprovalKind::Standard,
+                turn_gen: t2,
             },
         )
         .await;
@@ -485,4 +488,39 @@ async fn r2_codex_remote_json_error_cancelled_reset_compact_keepalive_and_quota_
         Some(json!({ "config": { "base_url": "https://proxy.example.com/v1" } })),
     );
     assert!(proxy_no_plan.plan_label.is_none());
+}
+
+#[tokio::test]
+async fn live_codex_is_writable_reflects_broken_pipe_and_closed_rpc() {
+    use crate::session_kit::LiveProcess;
+    use crate::stdio::jsonrpc::JsonRpcClient;
+    use crate::stdio::ndjson::NdjsonChannel;
+
+    let ((w, r), (_pw, pr)) = (tokio::io::duplex(64), tokio::io::duplex(64));
+    drop(r);
+    let (ch, raw_rx) = NdjsonChannel::from_streams(w, pr);
+    let (rpc, _inbound) = JsonRpcClient::new(ch, raw_rx);
+    let rpc = Arc::new(rpc);
+    let live = Arc::new(super::LiveCodex {
+        rpc: Arc::clone(&rpc),
+        thread_id: "t-pipe".into(),
+        applied_override: Mutex::new((None, None)),
+    });
+    assert!(live.is_writable());
+
+    // 触发 BrokenPipe：stdout 仍保持排空（is_closed=false），但 is_writable() 必须立即转 false。
+    assert!(live.rpc.notify("ping", json!({})).await.is_err());
+    assert!(!live.is_closed());
+    assert!(!live.is_writable());
+
+    let slot: crate::session_kit::ConnSlot<super::LiveCodex> = Default::default();
+    slot.set(Arc::clone(&live)).await;
+    assert!(
+        slot.get_alive().await.is_none(),
+        "不可写 LiveCodex 不得被 ConnSlot 判定为存活"
+    );
+
+    live.rpc.shutdown().await;
+    assert!(live.is_closed());
+    assert!(!live.is_writable());
 }

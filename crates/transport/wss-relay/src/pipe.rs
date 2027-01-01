@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt, stream};
-use mesh_transport::shared::{DeferCloseStream, LimitedStream, send_fragmented};
+use mesh_transport::shared::{LimitedStream, send_fragmented};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, watch};
@@ -41,8 +41,7 @@ pub(crate) struct BridgeEnd {
     pub to_hub: u64,
 }
 
-pub(crate) type WsStream =
-    WebSocketStream<DeferCloseStream<FrameGate<PrefixedStream<LimitedStream<TcpStream>>>>>;
+pub(crate) type WsStream = WebSocketStream<FrameGate<PrefixedStream<LimitedStream<TcpStream>>>>;
 
 pub(crate) async fn close_ws(
     writer: &mut (impl SinkExt<Message, Error = WsError> + Unpin),

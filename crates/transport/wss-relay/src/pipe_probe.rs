@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mesh_transport::shared::{DeferCloseControl, WS_WRITE_TIMEOUT};
+use mesh_transport::shared::{DeferCloseControl, WS_WRITE_TIMEOUT, wait_watch_true};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Bytes;
@@ -236,13 +236,15 @@ pub(super) async fn on_ping_tick(
     }
 }
 
+async fn wait_watch_true_or_pending(rx: &mut watch::Receiver<bool>) {
+    if !wait_watch_true(rx).await {
+        std::future::pending::<()>().await;
+    }
+}
+
 pub(super) async fn wait_flag(rx: &mut Option<watch::Receiver<bool>>) {
     if let Some(rx) = rx.as_mut() {
-        while !*rx.borrow_and_update() {
-            if rx.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
+        wait_watch_true_or_pending(rx).await;
     } else {
         std::future::pending::<()>().await;
     }
@@ -252,17 +254,10 @@ pub(super) async fn wait_stop(
     shutdown: &mut Option<watch::Receiver<bool>>,
     peer_closed: &mut watch::Receiver<bool>,
 ) -> &'static str {
-    let wait_peer = async {
-        while !*peer_closed.borrow_and_update() {
-            if peer_closed.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
     tokio::select! {
         biased;
         () = wait_flag(shutdown) => "relay_shutdown",
-        () = wait_peer => "peer_closed",
+        () = wait_watch_true_or_pending(peer_closed) => "peer_closed",
     }
 }
 

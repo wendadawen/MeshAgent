@@ -3,9 +3,8 @@
 //! 仅缓存有效且非空的模型探测结果并施以有界 TTL（不超过 `ProviderRegistry` 周期），
 //! 失败时进入冷却期防止 1GB 单文件自解压风暴；短命令执行与禁自动更新统一复用 `crate::process`。
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use mesh_protocol::ModelInfo;
 
@@ -73,78 +72,18 @@ fn classify_probe(result: &CachedProbe) -> CacheAction<CachedProbe> {
     }
 }
 
-/// 实例级二进制指纹缓存与失败冷却管理器（挂在 `AgyAdapter` 实例上，零全局静态态）。
-pub(super) struct ProbeCache {
-    inner: EpochTtlCache<BinaryFingerprint, CachedProbe>,
-}
+/// 实例级二进制指纹缓存与失败冷却类型别名（挂在 `AgyAdapter` 实例上，零全局静态态）。
+pub(super) type ProbeCache = EpochTtlCache<BinaryFingerprint, CachedProbe>;
 
-impl Default for ProbeCache {
-    fn default() -> Self {
-        Self {
-            inner: EpochTtlCache::new(CACHE_TTL, Some(FAILURE_COOLDOWN)),
-        }
-    }
-}
-
-impl ProbeCache {
-    /// 清空全部指纹缓存与失败冷却（供强制刷新穿透）。
-    pub(super) async fn clear(&self) {
-        self.inner.clear().await;
-    }
-
-    /// 命中未过期指纹缓存直接返回；失败处于 60 秒冷却期内直接返回空；否则锁外执行探测后以完成时刻回写并清理过期条目。
-    pub(super) async fn get_or_probe<F, Fut>(
-        &self,
-        fingerprint: &BinaryFingerprint,
-        probe_fn: F,
-    ) -> CachedProbe
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = CachedProbe>,
-    {
-        self.inner
-            .get_or_fetch_with_clock(fingerprint, Instant::now, probe_fn, classify_probe)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn get_or_probe_with_clock<C, F, Fut>(
-        &self,
-        fingerprint: &BinaryFingerprint,
-        now_fn: C,
-        probe_fn: F,
-    ) -> CachedProbe
-    where
-        C: Fn() -> Instant,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = CachedProbe>,
-    {
-        self.inner
-            .get_or_fetch_with_clock(fingerprint, now_fn, probe_fn, classify_probe)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn get_or_probe_with<F, Fut>(
-        &self,
-        fingerprint: &BinaryFingerprint,
-        now: Instant,
-        probe_fn: F,
-    ) -> CachedProbe
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = CachedProbe>,
-    {
-        self.inner
-            .get_or_fetch_with(fingerprint, now, probe_fn, classify_probe)
-            .await
-    }
+pub(super) fn new_probe_cache() -> ProbeCache {
+    EpochTtlCache::new(CACHE_TTL, Some(FAILURE_COOLDOWN), classify_probe)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use super::*;
 
@@ -165,7 +104,7 @@ mod tests {
 
     #[tokio::test]
     async fn caches_with_bounded_ttl_and_rejects_empty_models() {
-        let cache = ProbeCache::default();
+        let cache = new_probe_cache();
         let calls = Arc::new(AtomicUsize::new(0));
         let fp1 = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy"), 1024, 100);
         let fp2 = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy"), 2048, 200);
@@ -180,7 +119,7 @@ mod tests {
         let first = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp1, t0, || async move {
+                .get_or_fetch_with(&fp1, t0, || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     usable_probe("1.5.26")
                 })
@@ -192,7 +131,7 @@ mod tests {
         let second = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp1, t0 + Duration::from_secs(59), || async move {
+                .get_or_fetch_with(&fp1, t0 + Duration::from_secs(59), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     CachedProbe::default()
                 })
@@ -204,7 +143,7 @@ mod tests {
         let expired = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp1, t0 + Duration::from_secs(60), || async move {
+                .get_or_fetch_with(&fp1, t0 + Duration::from_secs(60), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     usable_probe("1.5.27")
                 })
@@ -216,7 +155,7 @@ mod tests {
         let upgraded = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp2, t0 + Duration::from_secs(61), || async move {
+                .get_or_fetch_with(&fp2, t0 + Duration::from_secs(61), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     usable_probe("1.5.30")
                 })
@@ -228,7 +167,7 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_sixty_second_failure_cooldown() {
-        let cache = ProbeCache::default();
+        let cache = new_probe_cache();
         let calls = Arc::new(AtomicUsize::new(0));
         let fp = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy"), 1024, 100);
         let t0 = Instant::now();
@@ -236,7 +175,7 @@ mod tests {
         let failed = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp, t0, || async move {
+                .get_or_fetch_with(&fp, t0, || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     CachedProbe {
                         version: Some("1.5.26".into()),
@@ -251,7 +190,7 @@ mod tests {
         let suppressed = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp, t0 + Duration::from_secs(59), || async move {
+                .get_or_fetch_with(&fp, t0 + Duration::from_secs(59), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     usable_probe("1.5.26")
                 })
@@ -263,7 +202,7 @@ mod tests {
         let recovered = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp, t0 + Duration::from_secs(60), || async move {
+                .get_or_fetch_with(&fp, t0 + Duration::from_secs(60), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     usable_probe("1.5.26")
                 })
@@ -275,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn timestamps_recorded_after_probe_prunes_expired_and_clear_bypasses_cooldown() {
-        let cache = ProbeCache::default();
+        let cache = new_probe_cache();
         let fp_old = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-old"), 1, 1);
         let fp_new = BinaryFingerprint::new_for_test(PathBuf::from("/bin/agy-new"), 2, 2);
         let t0 = Instant::now();
@@ -284,7 +223,7 @@ mod tests {
         let c1 = Arc::clone(&clock);
         let c2 = Arc::clone(&clock);
         let _ = cache
-            .get_or_probe_with_clock(
+            .get_or_fetch_with_clock(
                 &fp_old,
                 move || *c1.lock().unwrap(),
                 move || async move {
@@ -298,7 +237,7 @@ mod tests {
         let hit = {
             let calls = Arc::clone(&calls);
             cache
-                .get_or_probe_with(&fp_old, t0 + Duration::from_secs(65), || async move {
+                .get_or_fetch_with(&fp_old, t0 + Duration::from_secs(65), || async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     CachedProbe::default()
                 })
@@ -308,13 +247,13 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let _ = cache
-            .get_or_probe_with(&fp_new, t0 + Duration::from_secs(120), || async {
+            .get_or_fetch_with(&fp_new, t0 + Duration::from_secs(120), || async {
                 CachedProbe::default()
             })
             .await;
-        assert!(cache.inner.entry(&fp_old).await.is_none());
-        assert!(cache.inner.has_cooldown(&fp_new).await);
+        assert!(cache.entry(&fp_old).await.is_none());
+        assert!(cache.has_cooldown(&fp_new).await);
         cache.clear().await;
-        assert!(cache.inner.cooldowns_empty().await);
+        assert!(cache.cooldowns_empty().await);
     }
 }

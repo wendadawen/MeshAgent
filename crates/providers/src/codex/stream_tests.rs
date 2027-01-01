@@ -261,7 +261,7 @@ fn oversized_prefix_drops_copy_but_keeps_rollback_count() {
         stream
             .active_text
             .as_ref()
-            .is_some_and(|draft| draft.prefix.is_none())
+            .is_some_and(|draft| draft.prefix_is_none())
     );
     let done = json!({"item":{"type":"agentMessage", "id":"x", "text":"完整正文"}});
     assert!(

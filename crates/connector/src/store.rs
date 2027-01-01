@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use crate::notify::target::{MAX_TITLE_CHARS, sanitize_notice_text};
+#[cfg(unix)]
+use crate::store_fs::tighten_file_mode_0600;
 use crate::store_fs::{
     MAX_STORE_BYTES, cleanup_stale_tmps, ensure_regular_single_link, ensure_safe_parent_dir,
     lock_store_exclusive, open_read_no_follow, quarantine_corrupt_file, store_err, write_private,
@@ -418,8 +420,8 @@ impl FileHubStore {
                 return Err(store_err("Hub 列表文件超出大小上限"));
             }
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let opened_meta = {
+                use std::os::unix::fs::MetadataExt;
                 if opened_meta.dev() != expected.dev || opened_meta.ino() != expected.ino {
                     if attempt == 0 {
                         *cache = None;
@@ -427,12 +429,9 @@ impl FileHubStore {
                     }
                     return Err(store_err("Hub 列表文件在读取期间被替换"));
                 }
-                // 使用 0o7777 掩码自愈剥离 setuid/setgid/sticky 等特殊权限位。
-                if (opened_meta.mode() & 0o7777) != 0o600 {
-                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .map_err(store_err)?;
-                }
-            }
+                // 自愈剥离非 0o600 权限位并刷新元数据快照，确保后续缓存指纹与落盘文件一致。
+                tighten_file_mode_0600(&file, opened_meta)?
+            };
             let mut bytes = Vec::new();
             file.take(MAX_STORE_BYTES + 1)
                 .read_to_end(&mut bytes)

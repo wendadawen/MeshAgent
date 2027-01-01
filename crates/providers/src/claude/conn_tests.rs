@@ -475,9 +475,14 @@ async fn handshake_failure_stays_isolated_and_reset_precedes_new_external_id() {
             channel: Arc::clone(&ok_ch),
             activate_tx: ok_act_tx,
             model: "sonnet".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
+            target_rev: 0,
+            target: ModelTarget {
+                model: "sonnet".into(),
+                context_tier: None,
+                effort: None,
+                fast: false,
+                thinking: false,
+            },
             reset_reason: Some("回退新建".into()),
         })
         .await

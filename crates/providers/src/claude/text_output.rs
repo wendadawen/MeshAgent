@@ -108,25 +108,24 @@ impl TextOutput {
         }
     }
 
-    /// 按 `(message_id, block_index)` 记录流式增量文本。
+    /// 按 `(message_id, block_index)` 记录流式增量文本（热路径零 key 克隆查找）。
     pub(super) fn record_delta(&mut self, block_index: usize, delta: &str) {
-        let blocks = if let Some(ref cur) = self.current {
-            self.messages.entry(cur.clone()).or_default()
+        if let Some(cur) = self.current.as_deref() {
+            if let Some(blocks) = self.messages.get_mut(cur) {
+                push_stream_delta(blocks, block_index, delta);
+            } else {
+                self.messages.insert(
+                    cur.to_owned(),
+                    vec![TextBlock {
+                        block_index: Some(block_index),
+                        text: delta.to_owned(),
+                        confirmed: 0,
+                        from_stream: true,
+                    }],
+                );
+            }
         } else {
-            &mut self.unnamed_blocks
-        };
-        if let Some(existing) = blocks
-            .iter_mut()
-            .find(|b| b.from_stream && b.block_index == Some(block_index))
-        {
-            existing.text.push_str(delta);
-        } else {
-            blocks.push(TextBlock {
-                block_index: Some(block_index),
-                text: delta.to_owned(),
-                confirmed: 0,
-                from_stream: true,
-            });
+            push_stream_delta(&mut self.unnamed_blocks, block_index, delta);
         }
         self.step_emitted = true;
         self.turn_emitted = true;
@@ -235,11 +234,11 @@ impl TextOutput {
             }
         }
 
-        let committed: String = blocks.iter().map(|b| &b.text[..b.confirmed]).collect();
-        if !committed.is_empty() {
-            self.last_committed_text = Some(committed);
-        }
         if is_reopened_id && delta_out.is_empty() && newly_confirmed_chars == 0 {
+            let committed: String = blocks.iter().map(|b| &b.text[..b.confirmed]).collect();
+            if !committed.is_empty() {
+                self.last_committed_text = Some(committed);
+            }
             // `begin(None)` 后收到旧 ID 的纯重复快照：保持步态未发射，避免吞掉 result 兜底正文。
             self.current = None;
             self.reopened_seen_id = None;
@@ -255,13 +254,13 @@ impl TextOutput {
         }
     }
 
-    /// 按字符顺序推进当前消息中 `from_stream` 文本块的已确认水位，并同步刷新 `last_committed_text`。
+    /// 按字符顺序推进当前消息中 `from_stream` 文本块的已确认水位。
     pub(super) fn advance_confirmed_chars(&mut self, id: Option<&str>, mut chars: usize) {
         if chars == 0 {
             return;
         }
-        let target_id = id.map(str::to_owned).or_else(|| self.current.clone());
-        let blocks = match target_id.as_deref() {
+        let target_id = id.or(self.current.as_deref());
+        let blocks = match target_id {
             Some(key) => self.messages.get_mut(key),
             None => Some(&mut self.unnamed_blocks),
         };
@@ -285,14 +284,10 @@ impl TextOutput {
                 chars = 0;
             }
         }
-        let committed: String = blocks.iter().map(|b| &b.text[..b.confirmed]).collect();
-        if !committed.is_empty() {
-            self.last_committed_text = Some(committed);
-        }
     }
 
     pub(super) fn confirm_all_current(&mut self) {
-        let blocks = if let Some(ref cur) = self.current {
+        let blocks = if let Some(cur) = self.current.as_deref() {
             self.messages.get_mut(cur)
         } else {
             Some(&mut self.unnamed_blocks)
@@ -300,10 +295,6 @@ impl TextOutput {
         if let Some(blocks) = blocks {
             for b in blocks.iter_mut() {
                 b.confirmed = b.text.len();
-            }
-            let committed: String = blocks.iter().map(|b| b.text.as_str()).collect();
-            if !committed.is_empty() {
-                self.last_committed_text = Some(committed);
             }
         }
     }
@@ -316,7 +307,9 @@ impl TextOutput {
         if !self.turn_emitted {
             return true;
         }
-        self.last_committed_text.as_deref().map(str::trim) != Some(body.trim())
+        let current = self.current_committed_text();
+        let last = current.as_deref().or(self.last_committed_text.as_deref());
+        last.map(str::trim) != Some(body.trim())
     }
 
     pub(super) fn pending_text_chars(&self, step_id: Option<&str>) -> usize {
@@ -369,6 +362,22 @@ impl TextOutput {
             self.last_committed_text = None;
         }
         step.rollback_events()
+    }
+}
+
+fn push_stream_delta(blocks: &mut Vec<TextBlock>, block_index: usize, delta: &str) {
+    if let Some(existing) = blocks
+        .iter_mut()
+        .find(|b| b.from_stream && b.block_index == Some(block_index))
+    {
+        existing.text.push_str(delta);
+    } else {
+        blocks.push(TextBlock {
+            block_index: Some(block_index),
+            text: delta.to_owned(),
+            confirmed: 0,
+            from_stream: true,
+        });
     }
 }
 

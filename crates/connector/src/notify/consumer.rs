@@ -38,14 +38,10 @@ pub(super) fn apply_connection_state(
 ) -> ConnectionAction {
     match state {
         ConnectionState::Connected {
-            latest_seq,
-            via,
-            conn_gen,
-            ..
+            latest_seq, via, ..
         } => {
             let became_connected = connected_hubs.insert(hub_id.to_owned());
-            match engine.on_connected_state(hub_id, *latest_seq, *via, *conn_gen, !became_connected)
-            {
+            match engine.on_connected_state(hub_id, *latest_seq, *via, !became_connected) {
                 ConnectedTransition::Steady => ConnectionAction::Connected { became_connected },
                 ConnectedTransition::Jumped => ConnectionAction::Jumped { became_connected },
                 ConnectedTransition::Reset => ConnectionAction::Reset,
@@ -75,15 +71,12 @@ pub(super) fn reconcile_connection_states(
             continue;
         }
         if let ConnectionState::Connected {
-            latest_seq,
-            via,
-            conn_gen,
-            ..
+            latest_seq, via, ..
         } = state
         {
             let was_connected = connected_hubs.contains(hub_id);
             connected_hubs.insert(hub_id.clone());
-            if engine.reconcile_connected(hub_id, *latest_seq, *via, *conn_gen, was_connected)
+            if engine.reconcile_connected(hub_id, *latest_seq, *via, was_connected)
                 == ConnectedTransition::Reset
             {
                 reset_hubs.push(hub_id.clone());
@@ -315,20 +308,32 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                                 )
                                 .await;
                             }
-                            sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
+                            if event_current(&owner, &hub_id, slot_gen, false) {
+                                sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
+                            } else {
+                                catchup_deadlines.remove(&hub_id);
+                            }
                         }
-                    } else if let Some(fallback) = engine.drain_catchup_for_hub(&hub_id)
-                        && event_current(&owner, &hub_id, slot_gen, false)
-                    {
-                        deliver_notice(
-                            &engine,
-                            &mut deliver,
-                            &hub_id,
-                            fallback,
-                            "补齐汇总通知发送失败",
-                        )
-                        .await;
-                        sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
+                    } else {
+                        if let Some(fallback) = engine.drain_catchup_for_hub(&hub_id)
+                            && event_current(&owner, &hub_id, slot_gen, false)
+                        {
+                            deliver_notice(
+                                &engine,
+                                &mut deliver,
+                                &hub_id,
+                                fallback,
+                                "补齐汇总通知发送失败",
+                            )
+                            .await;
+                        }
+                        if connected_hubs.contains(&hub_id)
+                            && event_current(&owner, &hub_id, slot_gen, false)
+                        {
+                            sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
+                        } else {
+                            catchup_deadlines.remove(&hub_id);
+                        }
                     }
                 }
                 continue;

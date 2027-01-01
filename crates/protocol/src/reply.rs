@@ -334,16 +334,7 @@ impl fmt::Debug for Reply {
             } => fmt_reply_struct!(f, "ServerLog", path, content, truncated, size_bytes),
             Self::HubStorage(v) => f.debug_tuple("HubStorage").field(v).finish(),
             Self::HubStorageCleanup(v) => f.debug_tuple("HubStorageCleanup").field(v).finish(),
-            Self::WebRemoteSnapshot(snap) => f
-                .debug_struct("WebRemoteSnapshot")
-                .field("available", &snap.available)
-                .field("tabs", &snap.tabs.len())
-                .field("active_tab_id", &snap.active_tab_id)
-                .field("url", &crate::redact::redact_url_for_debug(&snap.url))
-                .field("width", &snap.width)
-                .field("height", &snap.height)
-                .field("image_base64_len", &snap.image_base64.len())
-                .finish(),
+            Self::WebRemoteSnapshot(v) => f.debug_tuple("WebRemoteSnapshot").field(v).finish(),
         }
     }
 }

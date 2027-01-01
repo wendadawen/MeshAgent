@@ -409,7 +409,6 @@ fn v50_629_373_linear_auth_json_scan_and_non_string_error() {
         "t1",
         false,
         None,
-        false,
         None,
         &mut consumed,
     );
@@ -419,7 +418,6 @@ fn v50_629_373_linear_auth_json_scan_and_non_string_error() {
         "t2",
         false,
         None,
-        false,
         None,
         &mut consumed,
     );

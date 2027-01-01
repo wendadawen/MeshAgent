@@ -3,7 +3,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 use super::error_map::{parse_error_notification, parse_turn_completed_classified};
 use super::map::map_notification;
-use super::tools::map_tool_completed_with_output;
+use super::tools::{map_tool_completed_with_id, map_tool_started_with_id};
 use crate::session_kit::redacted_error;
 use crate::traits::DriverEvent;
 use mesh_protocol::ErrorCode;
@@ -13,21 +13,12 @@ use std::collections::VecDeque;
 use super::conn::CodexState;
 use crate::stdio::jsonrpc::JsonRpcClient;
 
-pub(super) async fn owns(
-    state: &CodexState,
-    rpc: &Arc<JsonRpcClient>,
-    conn_gen: u64,
-    method: &str,
-    params: &Value,
-) -> bool {
-    if same_thread_conn_gen(state, rpc, params).await != Some(conn_gen) {
-        return false;
-    }
+/// 在调用方已校验 `conn_gen` 归属当前连接及线程并持有 `start_gate` 锁的前提下，校验轮次归属。
+async fn owns_under_gate(state: &CodexState, conn_gen: u64, method: &str, params: &Value) -> bool {
     // 空闲期的额度基线只按线程归属处理，不能让它结束或开启下一轮。
     if !state.flags.is_active() {
         return method == "thread/tokenUsage/updated";
     }
-    let _start = state.start_gate.lock().await;
     if state.flags.current_for_conn(conn_gen).is_none() || state.flags.is_stopped() {
         return false;
     }
@@ -52,20 +43,9 @@ pub(super) async fn owns(
     current.as_deref() == Some(id)
 }
 
-/// 仅放行属于主线程且非原生子代理协作项的通知，确保子线程不会污染主会话流。
-async fn accept_parent_event(
-    state: &CodexState,
-    rpc: &Arc<JsonRpcClient>,
-    conn_gen: u64,
-    method: &str,
-    params: &Value,
-) -> bool {
-    if !owns(state, rpc, conn_gen, method, params).await {
-        return false;
-    }
-    let is_collab = matches!(method, "item/started" | "item/completed")
-        && params.pointer("/item/type").and_then(Value::as_str) == Some("collabAgentToolCall");
-    !is_collab
+fn is_collab_item(method: &str, params: &Value) -> bool {
+    matches!(method, "item/started" | "item/completed")
+        && params.pointer("/item/type").and_then(Value::as_str) == Some("collabAgentToolCall")
 }
 
 async fn deliver(
@@ -76,7 +56,7 @@ async fn deliver(
     params: Value,
     turn_gen: Option<u64>,
 ) {
-    if !accept_parent_event(state, rpc, conn_gen, &method, &params).await {
+    if is_collab_item(&method, &params) {
         return;
     }
     if state.flags.current_for_conn(conn_gen) != turn_gen {
@@ -197,12 +177,16 @@ async fn deliver(
         return;
     }
     if method == "item/started" {
-        let (rollbacks, allow_tool) = state.turn_stream.lock().await.on_item_started(&params);
+        let (rollbacks, allow_tool, resolved_id) = state
+            .turn_stream
+            .lock()
+            .await
+            .on_item_started_resolved(&params);
         for event in rollbacks {
             let _ = state.events.send(event);
         }
         if allow_tool {
-            for event in map_notification(&method, &params) {
+            for event in map_tool_started_with_id(&params, resolved_id) {
                 if matches!(event, DriverEvent::ToolStarted { .. }) {
                     rpc.observe_tool_start().await;
                 }
@@ -212,20 +196,21 @@ async fn deliver(
         return;
     }
     if method == "item/completed" {
-        let (events, allow_tool, buffered_output) = {
+        let (events, resolved_tool, buffered_output) = {
             let mut stream = state.turn_stream.lock().await;
             let events = stream.completion_events(&params);
-            let allow_tool = stream.claim_tool_completion(&params);
-            let output = allow_tool
+            let resolved_tool = stream.claim_tool_completion_resolved(&params);
+            let output = resolved_tool
+                .is_some()
                 .then(|| stream.take_command_output(&params))
                 .flatten();
-            (events, allow_tool, output)
+            (events, resolved_tool, output)
         };
         for event in events {
             let _ = state.events.send(event);
         }
-        if allow_tool {
-            for event in map_tool_completed_with_output(&params, buffered_output) {
+        if let Some(resolved_id) = resolved_tool {
+            for event in map_tool_completed_with_id(&params, resolved_id, buffered_output) {
                 let _ = state.events.send(event);
             }
         }
@@ -365,7 +350,7 @@ pub(super) async fn route_notification(
         return;
     }
     let turn_gen = state.flags.current_for_conn(conn_gen);
-    {
+    let owned = {
         let mut gate = state.start_gate.lock().await;
         if turn_gen != state.flags.current_for_conn(conn_gen) {
             return;
@@ -382,8 +367,11 @@ pub(super) async fn route_notification(
             reply_evicted_requests(rpc, evicted).await;
             return;
         }
+        owns_under_gate(state, conn_gen, &method, &params).await
+    };
+    if owned {
+        deliver(state, rpc, conn_gen, method, params, turn_gen).await;
     }
-    deliver(state, rpc, conn_gen, method, params, turn_gen).await;
 }
 
 pub(super) async fn route_request(
@@ -395,7 +383,7 @@ pub(super) async fn route_request(
 ) {
     if let Some(conn_gen) = same_thread_conn_gen(state, rpc, &params).await {
         let turn_gen = state.flags.current_for_conn(conn_gen);
-        {
+        let owned = {
             let mut gate = state.start_gate.lock().await;
             if turn_gen != state.flags.current_for_conn(conn_gen) {
                 drop(gate);
@@ -415,10 +403,9 @@ pub(super) async fn route_request(
                 reply_evicted_requests(rpc, evicted).await;
                 return;
             }
-        }
-        if owns(state, rpc, conn_gen, &method, &params).await
-            && let Some(turn_gen) = turn_gen
-        {
+            owns_under_gate(state, conn_gen, &method, &params).await
+        };
+        if owned && let Some(turn_gen) = turn_gen {
             super::inbound::handle_server_request(state, rpc, id, &method, &params, turn_gen).await;
             return;
         }
@@ -434,22 +421,31 @@ pub(super) async fn replay(
     turn_gen: u64,
 ) {
     loop {
-        let mut gate = state.start_gate.lock().await;
-        if state.flags.current_for_conn(conn_gen) != Some(turn_gen) {
-            return;
-        }
-        let Some(early) = gate.as_mut() else {
-            return;
+        let (frame, owned) = {
+            let mut gate = state.start_gate.lock().await;
+            if state.flags.current_for_conn(conn_gen) != Some(turn_gen) {
+                return;
+            }
+            let Some(early) = gate.as_mut() else {
+                return;
+            };
+            let Some((frame, size)) = early.frames.pop_front() else {
+                *gate = None;
+                return;
+            };
+            early.bytes = early.bytes.saturating_sub(size);
+            let (method, params) = match &frame {
+                EarlyFrame::Notification { method, params }
+                | EarlyFrame::Request { method, params, .. } => (method.as_str(), params),
+            };
+            let owned = owns_under_gate(state, conn_gen, method, params).await;
+            (frame, owned)
         };
-        let Some((frame, size)) = early.frames.pop_front() else {
-            *gate = None;
-            return;
-        };
-        early.bytes = early.bytes.saturating_sub(size);
-        drop(gate);
         match frame {
             EarlyFrame::Notification { method, params } => {
-                deliver(state, rpc, conn_gen, method, params, Some(turn_gen)).await;
+                if owned {
+                    deliver(state, rpc, conn_gen, method, params, Some(turn_gen)).await;
+                }
             }
             EarlyFrame::Request {
                 rpc: req_rpc,
@@ -457,7 +453,7 @@ pub(super) async fn replay(
                 method,
                 params,
             } => {
-                if owns(state, &req_rpc, conn_gen, &method, &params).await {
+                if owned {
                     super::inbound::handle_server_request(
                         state, &req_rpc, id, &method, &params, turn_gen,
                     )
@@ -477,13 +473,10 @@ async fn same_thread_conn_gen(
     rpc: &Arc<JsonRpcClient>,
     params: &Value,
 ) -> Option<u64> {
-    let live = state.conn.get().await?;
-    if !Arc::ptr_eq(&live.rpc, rpc)
-        || params.get("threadId").and_then(Value::as_str) != Some(live.thread_id.as_str())
-    {
-        return None;
-    }
-    state.conn.generation_of(&live).await
+    let (live, conn_gen) = state.conn.get_with_gen().await?;
+    (Arc::ptr_eq(&live.rpc, rpc)
+        && params.get("threadId").and_then(Value::as_str) == Some(live.thread_id.as_str()))
+    .then_some(conn_gen)
 }
 
 fn native_id<'a>(method: &str, params: &'a Value) -> Option<&'a str> {

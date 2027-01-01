@@ -124,7 +124,7 @@ pub(super) async fn pre_auth_hub_family(
 }
 
 pub(super) async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(
-    ws: tokio_tungstenite::WebSocketStream<S>,
+    mut ws: tokio_tungstenite::WebSocketStream<S>,
     node_id: String,
     incoming_slot: Option<OwnedSemaphorePermit>,
     state: Arc<RelayState>,
@@ -133,37 +133,69 @@ pub(super) async fn handle_hub<S: AsyncRead + AsyncWrite + Unpin>(
     let owner = tx.downgrade();
     let (stop, replaced) = oneshot::channel();
     let generation = state.next_hub_gen.fetch_add(1, Ordering::Relaxed);
-    let old_gen = {
+    let register_res: Result<Option<u64>, &'static str> = {
         let mut hubs = state.lock_hubs();
         let old = hubs.remove(&node_id);
-        let (resolved_slot, prev_gen) = match (incoming_slot, old) {
-            (Some(s), prev) => (
-                s,
-                prev.map(|p| {
+        match (incoming_slot, old) {
+            (Some(s), prev) => {
+                let prev_gen = prev.map(|p| {
                     let _ = p.stop.send(());
                     p.generation
-                }),
-            ),
+                });
+                hubs.insert(
+                    node_id.clone(),
+                    HubEntry {
+                        generation,
+                        slot: s,
+                        stop,
+                        tx,
+                    },
+                );
+                if let Some(old_gen) = prev_gen {
+                    let mut links = state.lock_links();
+                    cancel_orphan_pending_links(&mut links, &node_id, old_gen);
+                }
+                Ok(prev_gen)
+            }
             (None, Some(prev)) => {
                 let _ = prev.stop.send(());
-                (prev.slot, Some(prev.generation))
+                let prev_gen = prev.generation;
+                hubs.insert(
+                    node_id.clone(),
+                    HubEntry {
+                        generation,
+                        slot: prev.slot,
+                        stop,
+                        tx,
+                    },
+                );
+                let mut links = state.lock_links();
+                cancel_orphan_pending_links(&mut links, &node_id, prev_gen);
+                Ok(Some(prev_gen))
             }
-            (None, None) => return Err("hub busy".to_owned()),
-        };
-        hubs.insert(
-            node_id.clone(),
-            HubEntry {
-                generation,
-                slot: resolved_slot,
-                stop,
-                tx,
+            (None, None) => match Arc::clone(&state.hub_control_slots).try_acquire_owned() {
+                Ok(s) => {
+                    hubs.insert(
+                        node_id.clone(),
+                        HubEntry {
+                            generation,
+                            slot: s,
+                            stop,
+                            tx,
+                        },
+                    );
+                    Ok(None)
+                }
+                Err(_) => Err("hub busy"),
             },
-        );
-        if let Some(old_gen) = prev_gen {
-            let mut links = state.lock_links();
-            cancel_orphan_pending_links(&mut links, &node_id, old_gen);
         }
-        prev_gen
+    };
+    let old_gen = match register_res {
+        Ok(prev_gen) => prev_gen,
+        Err(msg) => {
+            close_ws(&mut ws, "hub").await;
+            return Err(msg.to_owned());
+        }
     };
     if let Some(prev_gen) = old_gen {
         warn!(%node_id, old_gen = prev_gen, new_gen = generation, "同 node_id 新 Hub 已替换旧控制连接");

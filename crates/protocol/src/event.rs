@@ -68,7 +68,7 @@ pub enum StreamChannel {
 }
 
 /// 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -224,9 +224,6 @@ pub enum Event {
         images: Vec<ImageAttachment>,
     },
 }
-
-#[path = "event_debug.rs"]
-mod debug;
 
 #[cfg(test)]
 mod tests {

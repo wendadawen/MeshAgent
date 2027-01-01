@@ -394,24 +394,74 @@ fn cap_buckets_prunes_expired_entries_before_evicting_banned_ip() {
 }
 
 #[test]
-fn sha256_and_ct_eq_match_nist_vectors_and_handle_length_differences() {
-    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    assert_eq!(
-        hex(sha256::sha256(b"")),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        hex(sha256::sha256(b"abc")),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    assert_eq!(
-        hex(sha256::sha256(
-            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-        )),
-        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-    );
+fn ct_eq_matches_equal_and_handles_length_differences() {
     assert!(ct_eq("super-secret-token", "super-secret-token"));
     assert!(!ct_eq("super-secret-token", "super-secret-tokeN"));
     assert!(!ct_eq("short", "much-longer-secret-token"));
     assert!(!ct_eq("", "non-empty"));
+    assert!(ct_eq("", ""));
+}
+
+#[tokio::test]
+async fn incremental_http_readers_handle_crlf_boundary_splits_across_reads() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. read_request_line：`\r` 与 `\n` 被拆到两次独立读取边界。
+    let (mut tx, mut rx) = tokio::io::duplex(64);
+    let writer = tokio::spawn(async move {
+        tx.write_all(b"GET /hub?node_id=n1 HTTP/1.1\r")
+            .await
+            .expect("part 1");
+        tokio::task::yield_now().await;
+        tx.write_all(b"\nHost: relay\r\n\r\n")
+            .await
+            .expect("part 2");
+    });
+    let (raw, line) = read_request_line(&mut rx, Duration::from_secs(1))
+        .await
+        .expect("read_request_line split");
+    writer.await.expect("join");
+    assert_eq!(line, "GET /hub?node_id=n1 HTTP/1.1");
+    assert!(raw.starts_with(b"GET /hub?node_id=n1 HTTP/1.1\r\n"));
+
+    // 2. read_http_headers：覆盖 `\r|\n\r\n`、`\r\n|\r\n`、`\r\n\r|\n` 与逐字节拆包边界。
+    let full = b"GET /hub HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\n\r\ntrailing";
+    let expected_end = full.len() - b"trailing".len();
+    for split_at in [expected_end - 3, expected_end - 2, expected_end - 1] {
+        let (mut tx, mut rx) = tokio::io::duplex(256);
+        let mut prefix = full[..split_at].to_vec();
+        let rest = full[split_at..].to_vec();
+        let w = tokio::spawn(async move {
+            tx.write_all(&rest).await.expect("write rest");
+        });
+        let end = read_http_headers(
+            &mut rx,
+            &mut prefix,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .expect("read_http_headers split");
+        w.await.expect("join");
+        assert_eq!(end, expected_end, "split_at={split_at}");
+        assert_eq!(&prefix[..end], &full[..expected_end]);
+    }
+
+    // 3. 逐字节写入，确保增量扫描在多次迭代中始终精准命中 `\r\n\r\n`。
+    let (mut tx, mut rx) = tokio::io::duplex(256);
+    let w = tokio::spawn(async move {
+        for &b in full {
+            tx.write_all(&[b]).await.expect("byte");
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut prefix = Vec::new();
+    let end = read_http_headers(
+        &mut rx,
+        &mut prefix,
+        tokio::time::Instant::now() + Duration::from_secs(1),
+    )
+    .await
+    .expect("byte-by-byte headers");
+    w.await.expect("join");
+    assert_eq!(end, expected_end);
 }

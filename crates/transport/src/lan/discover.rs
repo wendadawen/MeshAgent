@@ -16,9 +16,9 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 
-use crate::shared::unmap_ipv4;
+use crate::shared::{unmap_ipv4, wait_watch_true};
 
-use super::addrs::is_physical_lan_v4_iface;
+use super::addrs::{is_physical_lan_v4_iface, probe_ipv6_dual_stack};
 use super::{detect_lan_addrs, filter_remote_lan_addrs, is_allowed_lan_addr, lan_url};
 
 /// 同局域网 UDP 发现固定端口（与默认 WebSocket 监听端口 39771 相邻）。
@@ -48,18 +48,33 @@ struct ReplyPacket {
     addrs: Vec<String>,
 }
 
-/// Hub 侧局域网 UDP 发现应答器（仅在非回环监听时启动，只响应匹配本机 `node_id` 的探测包）。
+/// 判断给定监听地址是否实际暴露非回环 IPv4 监听能力（纯 IPv6 或仅 v6-only 通配监听不启动 IPv4 UDP 应答）。
+fn has_ipv4_listener(listen_sock: SocketAddr, v6_dual_stack: bool) -> bool {
+    if listen_sock.port() == 0 {
+        return false;
+    }
+    let ip = unmap_ipv4(listen_sock.ip());
+    if ip.is_loopback() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => v6.is_unspecified() && v6_dual_stack,
+    }
+}
+
+/// Hub 侧局域网 UDP 发现应答器（仅在非回环 IPv4 监听时启动，只响应匹配本机 `node_id` 的探测包）。
 pub struct LanDiscoveryResponder;
 
 impl LanDiscoveryResponder {
-    /// 当 `listen_addr` 为非回环监听地址时，在固定 UDP 发现端口启动后台应答任务；失败仅记告警不阻塞启动。
+    /// 当 `listen_addr` 具备非回环 IPv4 监听能力时，在固定 UDP 发现端口启动后台应答任务；失败仅记告警不阻塞启动。
     pub fn spawn(
         node_id: String,
         listen_addr: String,
         stop_rx: watch::Receiver<bool>,
     ) -> Option<JoinHandle<()>> {
         let listen_sock: SocketAddr = listen_addr.parse().ok()?;
-        if listen_sock.port() == 0 || unmap_ipv4(listen_sock.ip()).is_loopback() {
+        if !has_ipv4_listener(listen_sock, probe_ipv6_dual_stack()) {
             return None;
         }
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], LAN_DISCOVERY_PORT));
@@ -90,7 +105,7 @@ impl LanDiscoveryResponder {
             loop {
                 tokio::select! {
                     biased;
-                    _ = wait_stop(&mut stop_rx) => break,
+                    _ = wait_watch_true(&mut stop_rx) => break,
                     recv = socket.recv_from(&mut buf) => {
                         let Ok((len, peer)) = recv else {
                             continue;
@@ -317,11 +332,14 @@ fn probe_plans_from_interfaces(interfaces: &[Interface], port: u16) -> Vec<Probe
         if !is_allowed_lan_addr(SocketAddr::new(IpAddr::V4(v4.ip), port)) {
             continue;
         }
-        let bcast = v4.broadcast.unwrap_or_else(|| {
-            let ip_bits = u32::from(v4.ip);
-            let mask_bits = u32::from(v4.netmask);
-            Ipv4Addr::from(ip_bits | !mask_bits)
-        });
+        let bcast = v4
+            .broadcast
+            .filter(|ip| !ip.is_unspecified())
+            .unwrap_or_else(|| {
+                let ip_bits = u32::from(v4.ip);
+                let mask_bits = u32::from(v4.netmask);
+                Ipv4Addr::from(ip_bits | !mask_bits)
+            });
         if bcast.is_unspecified() || bcast.is_loopback() || bcast == v4.ip {
             continue;
         }
@@ -357,17 +375,6 @@ fn bind_reusable_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     sock.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_sock)
-}
-
-async fn wait_stop(stop_rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *stop_rx.borrow() {
-            return;
-        }
-        if stop_rx.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 fn is_valid_nonce(nonce: &str) -> bool {
@@ -510,6 +517,57 @@ mod tests {
                     ],
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn ipv6_only_listener_skips_v4_responder_and_zero_broadcast_falls_back_to_netmask() {
+        assert!(has_ipv4_listener(
+            "0.0.0.0:39771".parse().expect("v4"),
+            false
+        ));
+        assert!(has_ipv4_listener(
+            "[::ffff:192.168.1.9]:39771".parse().expect("mapped v4"),
+            false
+        ));
+        assert!(!has_ipv4_listener(
+            "[fd00::1]:39771".parse().expect("v6 ula"),
+            true
+        ));
+        assert!(!has_ipv4_listener(
+            "[::]:39771".parse().expect("v6 any"),
+            false
+        ));
+        assert!(has_ipv4_listener(
+            "[::]:39771".parse().expect("v6 any dual"),
+            true
+        ));
+        let (_tx, rx) = watch::channel(false);
+        assert!(
+            LanDiscoveryResponder::spawn("n1".into(), "[fd00::1]:39771".into(), rx).is_none(),
+            "纯 IPv6 监听不得启动 IPv4 UDP 发现应答器"
+        );
+
+        let ifaces = vec![Interface {
+            name: "wlan0".into(),
+            addr: IfAddr::V4(Ifv4Addr {
+                ip: Ipv4Addr::new(192, 168, 50, 12),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                prefixlen: 24,
+                broadcast: Some(Ipv4Addr::UNSPECIFIED),
+            }),
+            index: Some(1),
+            oper_status: IfOperStatus::Up,
+            is_p2p: false,
+            mac_addr: None,
+            #[cfg(windows)]
+            adapter_name: "wlan0".into(),
+        }];
+        let plans = probe_plans_from_interfaces(&ifaces, LAN_DISCOVERY_PORT);
+        assert_eq!(plans[0].bind_ip, Ipv4Addr::new(192, 168, 50, 12));
+        assert_eq!(
+            plans[0].targets[0],
+            SocketAddr::from(([192, 168, 50, 255], LAN_DISCOVERY_PORT))
         );
     }
 }

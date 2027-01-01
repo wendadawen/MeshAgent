@@ -4,7 +4,7 @@ use std::io;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mesh_transport::shared::{DeferCloseStream, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES};
+use mesh_transport::shared::{MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
@@ -63,12 +63,9 @@ async fn fragment_timeout_disconnects_stalled_jumbo_holder_despite_pong_replies(
         MAX_WS_MESSAGE_BYTES,
         timeouts,
     );
-    let left_defer = DeferCloseStream::with_control(
-        left_gate.skip_handshake_for_test(),
-        link_handle.defer_close(),
-        true,
-    );
-    let left = WebSocketStream::from_raw_socket(left_defer, Role::Server, None).await;
+    let left =
+        WebSocketStream::from_raw_socket(left_gate.skip_handshake_for_test(), Role::Server, None)
+            .await;
     let (right_gate, hub_handle) = FrameGate::data_with_timeouts(
         right_raw,
         quota.clone(),
@@ -76,12 +73,9 @@ async fn fragment_timeout_disconnects_stalled_jumbo_holder_despite_pong_replies(
         MAX_WS_MESSAGE_BYTES,
         timeouts,
     );
-    let right_defer = DeferCloseStream::with_control(
-        right_gate.skip_handshake_for_test(),
-        hub_handle.defer_close(),
-        true,
-    );
-    let right = WebSocketStream::from_raw_socket(right_defer, Role::Server, None).await;
+    let right =
+        WebSocketStream::from_raw_socket(right_gate.skip_handshake_for_test(), Role::Server, None)
+            .await;
     let mut hub = WebSocketStream::from_raw_socket(hub_io, Role::Client, None).await;
 
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -370,3 +370,53 @@ fn quarantine_skips_replaced_file_and_open_rejects_fifo_without_blocking()
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn chmod_self_heal_refreshes_opened_metadata_and_populates_cache_stamp()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "mesh-store-chmod-refresh-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("hubs-v4.json");
+    let entries = vec![hub("h-chmod", "tok-1")];
+    std::fs::write(&path, serde_json::to_vec(&entries)?)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+
+    // 直接验证原语：tighten_file_mode_0600 收紧权限后返回的元数据指纹与磁盘即时一致，无过期 mode/ctime。
+    let file = open_read_no_follow(&path)?;
+    let before = file.metadata()?;
+    assert_eq!(stamp_from_metadata(&before).mode, 0o644);
+    let refreshed = tighten_file_mode_0600(&file, before)?;
+    let disk_meta = std::fs::symlink_metadata(&path)?;
+    assert_eq!(
+        stamp_from_metadata(&refreshed),
+        stamp_from_metadata(&disk_meta)
+    );
+    assert_eq!(stamp_from_metadata(&refreshed).mode, 0o600);
+    drop(file);
+
+    // 端到端验证 FileHubStore::list() 遇到 0o1644 权限文件时收紧并写入匹配的新指纹缓存。
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o1644))?;
+    let store = FileHubStore::in_app_dir(&dir);
+    assert_eq!(store.list()?, entries);
+    let expected_stamp = stamp_from_metadata(&std::fs::symlink_metadata(&path)?);
+    assert_eq!(expected_stamp.mode, 0o600);
+    let cached_stamp = store
+        .write_lock
+        .lock()
+        .expect("lock")
+        .cache
+        .as_ref()
+        .and_then(|c| c.stamp);
+    assert_eq!(cached_stamp, Some(expected_stamp));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

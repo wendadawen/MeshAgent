@@ -438,3 +438,116 @@ async fn quota_invalidate_keeps_probe_epoch_and_missing_stop_reason_fails_turn()
     assert_eq!(err.code, ErrorCode::TurnFailed);
     let _ = JsonRpcClient::is_closed;
 }
+
+#[tokio::test]
+async fn acp_deduplicates_duplicate_rpc_id_approvals_and_questions() {
+    use super::elicitation::ElicitationEnvelope;
+    use super::inbound::handle_permission;
+    use super::question_flow::handle_elicitation;
+
+    let (rpc, _inbound, mut peer) = duplex_rpc(4096);
+    let (state, mut events) = AcpState::for_test(Arc::new(StubAdapter), PermissionMode::Ask, None);
+    let _turn = state.flags.try_begin_turn().expect("begin");
+
+    let perm_params = json!({
+        "sessionId": "s-dup",
+        "toolCall": { "title": "Bash", "kind": "execute" },
+        "options": [
+            { "optionId": "allow-1", "kind": "allow_once" },
+            { "optionId": "deny-1", "kind": "reject_once" }
+        ]
+    });
+    handle_permission(&state, &rpc, json!(77), &perm_params).await;
+    handle_permission(&state, &rpc, json!(77), &perm_params).await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::ApprovalRequested { .. })
+    ));
+    assert!(
+        events.try_recv().is_err(),
+        "重复 rpc_id 审批不得产生第二张卡"
+    );
+
+    let elicit_params = json!({
+        "sessionId": "s-dup",
+        "message": "请选择",
+        "requestedSchema": {
+            "type": "object",
+            "properties": { "choice": { "type": "string", "enum": ["A", "B"] } },
+            "required": ["choice"]
+        }
+    });
+    handle_elicitation(
+        &state,
+        &rpc,
+        json!(88),
+        &elicit_params,
+        ElicitationEnvelope::Flat,
+    )
+    .await;
+    handle_elicitation(
+        &state,
+        &rpc,
+        json!(88),
+        &elicit_params,
+        ElicitationEnvelope::Flat,
+    )
+    .await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(DriverEvent::QuestionRequested { .. })
+    ));
+    assert!(
+        events.try_recv().is_err(),
+        "重复 rpc_id 提问不得产生第二张卡"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), peer.recv())
+            .await
+            .is_err(),
+        "忽略重复请求时不得误发取消回包"
+    );
+    rpc.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_mismatched_session_id_clears_external_id() {
+    use super::conn::OpenSessionReq;
+
+    let (rpc, _inbound, mut peer) = duplex_rpc(4096);
+    let (state, _events) = AcpState::for_test(
+        Arc::new(StubAdapter),
+        PermissionMode::Auto,
+        Some("sid-want"),
+    );
+    let mcp = json!([]);
+    let open = state.open_session_with_rpc(
+        &rpc,
+        OpenSessionReq {
+            saved_id: Some("sid-want".into()),
+            cwd: "/tmp",
+            mcp_json: &mcp,
+            mcp_servers: &[],
+            prompt_mode: None,
+            system_prompt: None,
+            can_resume: true,
+            extra_meta: None,
+        },
+    );
+    let srv = async {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "session/resume");
+        peer.send(
+            &json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": "sid-other" } }),
+        )
+        .await;
+    };
+    let (res, ()) = tokio::join!(open, srv);
+    assert!(res.is_err());
+    assert_eq!(
+        state.external_id.lock().await.as_deref(),
+        None,
+        "返回错配 sessionId 时必须清空 external_id 防止死循环"
+    );
+    rpc.shutdown().await;
+}

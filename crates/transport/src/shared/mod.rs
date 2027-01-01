@@ -9,15 +9,15 @@ use serde::{Deserialize, Serialize};
 
 pub use defer_close::{
     DeferCloseControl, DeferCloseGuard, DeferCloseStream, MAX_WS_CLOSE_FRAME_BYTES,
-    is_valid_close_frame, parse_ws_header_need, parse_ws_payload_len,
+    find_http_header_end, is_valid_close_frame, parse_ws_header_need, parse_ws_payload_len,
 };
 #[cfg(feature = "full")]
 pub use net::jitter_backoff;
 pub use net::{
-    MAX_RELAY_ID_LEN, is_valid_relay_id, normalize_ip, percent_decode, percent_decode_strict,
-    unmap_ipv4,
+    MAX_RELAY_ID_LEN, PerIpCounter, PerIpPermit, is_valid_relay_id, normalize_ip, percent_decode,
+    percent_decode_strict, unmap_ipv4, wait_watch_true,
 };
-pub use stream::{LimitedStream, accept_tcp, configure_tcp_keepalive};
+pub use stream::{FrameReadBuf, LimitedStream, accept_tcp, configure_tcp_keepalive};
 #[cfg(feature = "full")]
 pub(crate) use ws_frame::send_fragmented_with_progress;
 pub use ws_frame::{

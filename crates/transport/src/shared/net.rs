@@ -1,6 +1,10 @@
 //! IP 归一化、URL 百分比解码与重连退避抖动工具。
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, Mutex as StdMutex};
+
+use tokio::sync::watch;
 
 #[cfg(feature = "full")]
 use std::collections::hash_map::RandomState;
@@ -72,6 +76,77 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// 等待 `watch::Receiver<bool>` 变为 `true`；收到 `true` 返回 `true`，发送端关闭返回 `false`。
+pub async fn wait_watch_true(rx: &mut watch::Receiver<bool>) -> bool {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// 按归一化 IP 统计并发活跃计数的轻量化限额表（无 `.await` 短锁，配对 RAII 租约自动清理归零项）。
+#[derive(Clone, Default)]
+pub struct PerIpCounter {
+    counts: Arc<StdMutex<HashMap<IpAddr, usize>>>,
+}
+
+/// `PerIpCounter` 颁发的单连接并发计数租约：析构时自动扣减并在归零后移除表项。
+pub struct PerIpPermit {
+    ip: IpAddr,
+    counts: Arc<StdMutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for PerIpPermit {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            if *count <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl PerIpCounter {
+    /// 创建空的单 IP 并发计数表。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 按归一化 IP 申请并发名额：当前计数达到 `limit` 时返回 `None`，否则加一并返回 RAII 租约。
+    pub fn try_acquire(&self, raw_ip: IpAddr, limit: usize) -> Option<PerIpPermit> {
+        let ip = normalize_ip(raw_ip);
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(ip).or_insert(0);
+        if *entry >= limit {
+            return None;
+        }
+        *entry += 1;
+        Some(PerIpPermit {
+            ip,
+            counts: Arc::clone(&self.counts),
+        })
+    }
+
+    /// 仅对非回环地址执行单 IP 并发限制：回环地址直接豁免返回 `Ok(None)`，超限返回 `Err`。
+    pub fn try_acquire_non_loopback(
+        &self,
+        raw_ip: IpAddr,
+        limit: usize,
+    ) -> Result<Option<PerIpPermit>, &'static str> {
+        if unmap_ipv4(raw_ip).is_loopback() {
+            return Ok(None);
+        }
+        self.try_acquire(raw_ip, limit)
+            .map(Some)
+            .ok_or("too many concurrent connections")
     }
 }
 
@@ -147,6 +222,47 @@ mod tests {
         assert!(!is_valid_relay_id("hub\n1"));
         assert!(!is_valid_relay_id("节点"));
         assert!(!is_valid_relay_id(&"a".repeat(MAX_RELAY_ID_LEN + 1)));
+    }
+
+    #[test]
+    fn per_ip_counter_enforces_limit_normalizes_ipv6_and_exempts_loopback() {
+        let counter = PerIpCounter::new();
+        for lo in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "::ffff:127.0.0.1".parse().expect("mapped lo"),
+            "::1".parse().expect("v6 lo"),
+        ] {
+            assert!(
+                counter
+                    .try_acquire_non_loopback(lo, 1)
+                    .expect("loopback exempt")
+                    .is_none()
+            );
+        }
+
+        let ip1: IpAddr = "2001:db8:abcd:0012::1".parse().expect("v6 1");
+        let ip2: IpAddr = "2001:db8:abcd:0012::2".parse().expect("v6 2");
+        let p1 = counter.try_acquire(ip1, 2).expect("p1");
+        let p2 = counter.try_acquire(ip2, 2).expect("p2");
+        assert!(counter.try_acquire(ip1, 2).is_none());
+        drop(p1);
+        let p3 = counter.try_acquire(ip2, 2).expect("p3 after drop");
+        drop(p2);
+        drop(p3);
+        assert!(counter.counts.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_watch_true_handles_true_and_closed_sender() {
+        let (tx, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move { wait_watch_true(&mut rx).await });
+        tx.send_replace(true);
+        assert!(task.await.expect("join"));
+
+        let (tx2, mut rx2) = watch::channel(false);
+        let task2 = tokio::spawn(async move { wait_watch_true(&mut rx2).await });
+        drop(tx2);
+        assert!(!task2.await.expect("join"));
     }
 
     #[cfg(feature = "full")]

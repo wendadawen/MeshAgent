@@ -1,18 +1,21 @@
 //! 事件列表的向前兼容反序列化：跳过未知未来事件与枚举变体，避免单条新事件击穿整个会话详情。
 //!
-//! - 流式解析信封头（`seq` / `ts` / `session_id`），未知未来事件在 `type` 为首键时直接以 `IgnoredAny` 零分配跳过；
-//! - 已知事件通过所有权移交（`OwnedRawDeserializer`）反序列化，避免借用 DOM 二次克隆字符串造成 2x 堆峰值；
-//! - 仅在信封头合法且满足「未知事件类型」或「含枚举字段的已知事件报出标准 `serde` `unknown variant`」时跳过，
-//!   防止静默吞掉已知事件的损坏字段。
+//! - 信封头（`seq` / `ts` / `session_id` / `event`）采用零分配字段枚举流式解析；
+//! - `type` 为首键且属于无枚举字段的常见已知事件时直接流式反序列化为 `Event`，零中间 DOM 缓冲；
+//! - `type` 为首键且为未知未来事件时直接以 `IgnoredAny` 零分配跳过；
+//! - 含枚举字段事件或 `type` 非首键时回落 `OwnedRawDeserializer` 移交所有权解析，并仅跳过合法未知事件或标准 `serde` `unknown variant`。
+
+#[path = "lossy_events_raw.rs"]
+mod raw;
 
 use std::fmt;
 
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+use self::raw::{MAX_RAW_DEPTH, OwnedRawDeserializer, RawSeed, RawValue};
 use crate::event::{Event, EventEnvelope};
-
-const MAX_RAW_DEPTH: u8 = 64;
+use crate::model::{ApprovalRequest, ImageAttachment, QuestionRequest, QueuedMessage};
 
 /// 已知 `Event` 变体 `type` 标签清单（与 `event.rs` 中 `Event` 严格一一对应）。
 const KNOWN_EVENT_TYPES: &[&str] = &[
@@ -62,289 +65,245 @@ fn is_serde_unknown_variant_err(msg: &str) -> bool {
         })
 }
 
-#[derive(Debug)]
-enum RawValue {
-    Null,
-    Bool(bool),
-    U64(u64),
-    I64(i64),
-    F64(f64),
-    String(String),
-    Seq(Vec<RawValue>),
-    Map(Vec<(String, RawValue)>),
-}
+/// 快速路径防重复 `"type"` 哨兵：未再出现 `"type"` 时走 `Default` 零开销，重复出现时立即报 `duplicate_field("type")`。
+#[derive(Default)]
+struct NoDupType;
 
-struct RawSeed(u8);
-
-impl<'de> DeserializeSeed<'de> for RawSeed {
-    type Value = RawValue;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        if self.0 == 0 {
-            return Err(de::Error::custom("事件载荷 JSON 嵌套层级超过上限"));
-        }
-        deserializer.deserialize_any(RawVisitor(self.0))
+impl<'de> Deserialize<'de> for NoDupType {
+    fn deserialize<D: Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Err(de::Error::duplicate_field("type"))
     }
 }
 
-struct RawVisitor(u8);
-
-impl<'de> Visitor<'de> for RawVisitor {
-    type Value = RawValue;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("任意合法 JSON 值")
-    }
-    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(RawValue::Bool(v))
-    }
-    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(RawValue::I64(v))
-    }
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(RawValue::U64(v))
-    }
-    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(RawValue::F64(v))
-    }
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(RawValue::String(v.to_owned()))
-    }
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-        Ok(RawValue::String(v))
-    }
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(RawValue::Null)
-    }
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(RawValue::Null)
-    }
-    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        RawSeed(self.0.saturating_sub(1)).deserialize(d)
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let next_depth = self.0.saturating_sub(1);
-        let mut items = Vec::new();
-        while let Some(elem) = seq.next_element_seed(RawSeed(next_depth))? {
-            items.push(elem);
+macro_rules! fast_body {
+    ($name:ident { $($(#[$meta:meta])* $field:ident : $ty:ty),* $(,)? }) => {
+        #[derive(Deserialize)]
+        struct $name {
+            #[serde(default, rename = "type")]
+            _dup_type: NoDupType,
+            $($(#[$meta])* $field: $ty,)*
         }
-        Ok(RawValue::Seq(items))
-    }
+    };
+}
 
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+fast_body!(TextBody { text: String });
+fast_body!(UserMessageBody {
+    text: String,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    images: Vec<ImageAttachment>,
+});
+fast_body!(QueueUpdatedBody {
+    queue: Vec<QueuedMessage>,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    held: bool,
+});
+fast_body!(ToolStartedBody {
+    call_id: String,
+    name: String,
+    input_summary: String,
+});
+fast_body!(ToolFinishedBody {
+    call_id: String,
+    ok: bool,
+    output_summary: String,
+    #[serde(default)]
+    input_summary: Option<String>,
+});
+fast_body!(ApprovalRequestedBody {
+    request: ApprovalRequest
+});
+fast_body!(QuestionRequestedBody {
+    request: QuestionRequest
+});
+fast_body!(RequestEscalatedBody { request_id: String });
+fast_body!(EmptyBody {});
+fast_body!(UserSteeredBody {
+    turn_id: String,
+    text: String,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    images: Vec<ImageAttachment>,
+});
+
+#[derive(Clone, Copy)]
+enum FastEventKind {
+    UserMessage,
+    QueueUpdated,
+    TextDelta,
+    ThinkingDelta,
+    ToolStarted,
+    ToolFinished,
+    ApprovalRequested,
+    QuestionRequested,
+    RequestEscalated,
+    BgTasksChanged,
+    UserSteered,
+}
+
+impl FastEventKind {
+    fn deserialize_body<'de, A>(self, map: A) -> Result<Event, A::Error>
     where
         A: MapAccess<'de>,
     {
-        let next_depth = self.0.saturating_sub(1);
-        let mut entries = Vec::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let val = map.next_value_seed(RawSeed(next_depth))?;
-            entries.push((key, val));
-        }
-        Ok(RawValue::Map(entries))
-    }
-}
-
-#[derive(Debug)]
-struct ReplayError(String);
-
-impl fmt::Display for ReplayError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ReplayError {}
-
-impl de::Error for ReplayError {
-    fn custom<T: fmt::Display>(msg: T) -> Self {
-        Self(msg.to_string())
-    }
-}
-
-/// 按值消费 `RawValue`：通过 `visit_string` 与 `StringDeserializer` 零拷贝移交堆内存，避免二次克隆。
-struct OwnedRawDeserializer(RawValue);
-
-impl<'de> Deserializer<'de> for OwnedRawDeserializer {
-    type Error = ReplayError;
-
-    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        match self.0 {
-            RawValue::Null => visitor.visit_unit(),
-            RawValue::Bool(b) => visitor.visit_bool(b),
-            RawValue::U64(n) => visitor.visit_u64(n),
-            RawValue::I64(n) => visitor.visit_i64(n),
-            RawValue::F64(n) => visitor.visit_f64(n),
-            RawValue::String(s) => visitor.visit_string(s),
-            RawValue::Seq(items) => visitor.visit_seq(OwnedSeqAccess(items.into_iter())),
-            RawValue::Map(entries) => visitor.visit_map(OwnedMapAccess {
-                iter: entries.into_iter(),
-                value: None,
-            }),
-        }
-    }
-
-    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        match self.0 {
-            RawValue::Null => visitor.visit_none(),
-            _ => visitor.visit_some(self),
-        }
-    }
-
-    fn deserialize_enum<V>(
-        self,
-        _name: &'static str,
-        _variants: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        match self.0 {
-            RawValue::String(s) => visitor.visit_enum(de::value::StringDeserializer::new(s)),
-            RawValue::Map(entries) => visitor.visit_enum(OwnedMapAccess {
-                iter: entries.into_iter(),
-                value: None,
-            }),
-            _ => self.deserialize_any(visitor),
-        }
-    }
-
-    fn deserialize_newtype_struct<V>(
-        self,
-        _name: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        visitor.visit_newtype_struct(self)
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
-        identifier ignored_any
-    }
-}
-
-struct OwnedSeqAccess(std::vec::IntoIter<RawValue>);
-
-impl<'de> SeqAccess<'de> for OwnedSeqAccess {
-    type Error = ReplayError;
-
-    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
-    where
-        T: DeserializeSeed<'de>,
-    {
-        match self.0.next() {
-            Some(item) => seed.deserialize(OwnedRawDeserializer(item)).map(Some),
-            None => Ok(None),
-        }
-    }
-}
-
-struct OwnedMapAccess {
-    iter: std::vec::IntoIter<(String, RawValue)>,
-    value: Option<RawValue>,
-}
-
-impl<'de> MapAccess<'de> for OwnedMapAccess {
-    type Error = ReplayError;
-
-    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
-    where
-        K: DeserializeSeed<'de>,
-    {
-        match self.iter.next() {
-            Some((key, val)) => {
-                self.value = Some(val);
-                seed.deserialize(de::value::StringDeserializer::new(key))
-                    .map(Some)
+        let de = de::value::MapAccessDeserializer::new(map);
+        match self {
+            Self::UserMessage => {
+                let body = UserMessageBody::deserialize(de)?;
+                Ok(Event::UserMessage {
+                    text: body.text,
+                    images: body.images,
+                })
             }
-            None => Ok(None),
+            Self::QueueUpdated => {
+                let body = QueueUpdatedBody::deserialize(de)?;
+                Ok(Event::QueueUpdated {
+                    queue: body.queue,
+                    held: body.held,
+                })
+            }
+            Self::TextDelta => {
+                let body = TextBody::deserialize(de)?;
+                Ok(Event::TextDelta { text: body.text })
+            }
+            Self::ThinkingDelta => {
+                let body = TextBody::deserialize(de)?;
+                Ok(Event::ThinkingDelta { text: body.text })
+            }
+            Self::ToolStarted => {
+                let body = ToolStartedBody::deserialize(de)?;
+                Ok(Event::ToolStarted {
+                    call_id: body.call_id,
+                    name: body.name,
+                    input_summary: body.input_summary,
+                })
+            }
+            Self::ToolFinished => {
+                let body = ToolFinishedBody::deserialize(de)?;
+                Ok(Event::ToolFinished {
+                    call_id: body.call_id,
+                    ok: body.ok,
+                    output_summary: body.output_summary,
+                    input_summary: body.input_summary,
+                })
+            }
+            Self::ApprovalRequested => {
+                let body = ApprovalRequestedBody::deserialize(de)?;
+                Ok(Event::ApprovalRequested {
+                    request: body.request,
+                })
+            }
+            Self::QuestionRequested => {
+                let body = QuestionRequestedBody::deserialize(de)?;
+                Ok(Event::QuestionRequested {
+                    request: body.request,
+                })
+            }
+            Self::RequestEscalated => {
+                let body = RequestEscalatedBody::deserialize(de)?;
+                Ok(Event::RequestEscalated {
+                    request_id: body.request_id,
+                })
+            }
+            Self::BgTasksChanged => {
+                let _ = EmptyBody::deserialize(de)?;
+                Ok(Event::BgTasksChanged)
+            }
+            Self::UserSteered => {
+                let body = UserSteeredBody::deserialize(de)?;
+                Ok(Event::UserSteered {
+                    turn_id: body.turn_id,
+                    text: body.text,
+                    images: body.images,
+                })
+            }
         }
     }
+}
 
-    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
-    where
-        V: DeserializeSeed<'de>,
-    {
-        let Some(val) = self.value.take() else {
-            return Err(de::Error::custom("内部映射状态缺失"));
-        };
-        seed.deserialize(OwnedRawDeserializer(val))
+enum FirstKey {
+    Type,
+    Other(String),
+}
+
+struct FirstKeySeed;
+
+impl<'de> DeserializeSeed<'de> for FirstKeySeed {
+    type Value = FirstKey;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<FirstKey, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = FirstKey;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("事件字段名")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<FirstKey, E> {
+                if v == "type" {
+                    Ok(FirstKey::Type)
+                } else {
+                    Ok(FirstKey::Other(v.to_owned()))
+                }
+            }
+            fn visit_string<E>(self, v: String) -> Result<FirstKey, E> {
+                if v == "type" {
+                    Ok(FirstKey::Type)
+                } else {
+                    Ok(FirstKey::Other(v))
+                }
+            }
+        }
+        deserializer.deserialize_identifier(V)
     }
 }
 
-impl<'de> de::EnumAccess<'de> for OwnedMapAccess {
-    type Error = ReplayError;
-    type Variant = Self;
-
-    fn variant_seed<V>(mut self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
-    where
-        V: DeserializeSeed<'de>,
-    {
-        let Some((key, val)) = self.iter.next() else {
-            return Err(de::Error::custom("枚举映射为空"));
-        };
-        self.value = Some(val);
-        let variant = seed.deserialize(de::value::StringDeserializer::new(key))?;
-        Ok((variant, self))
-    }
+enum FirstTypeVal {
+    Fast(FastEventKind),
+    EnumBearing(&'static str),
+    UnknownNonEmpty,
+    Empty,
 }
 
-impl<'de> de::VariantAccess<'de> for OwnedMapAccess {
-    type Error = ReplayError;
+struct FirstTypeValSeed;
 
-    fn unit_variant(self) -> Result<(), Self::Error> {
-        Ok(())
-    }
+impl<'de> DeserializeSeed<'de> for FirstTypeValSeed {
+    type Value = FirstTypeVal;
 
-    fn newtype_variant_seed<T>(mut self, seed: T) -> Result<T::Value, Self::Error>
-    where
-        T: DeserializeSeed<'de>,
-    {
-        let Some(val) = self.value.take() else {
-            return Err(de::Error::custom("枚举载荷缺失"));
-        };
-        seed.deserialize(OwnedRawDeserializer(val))
-    }
-
-    fn tuple_variant<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        let Some(val) = self.value else {
-            return Err(de::Error::custom("枚举载荷缺失"));
-        };
-        OwnedRawDeserializer(val).deserialize_seq(visitor)
-    }
-
-    fn struct_variant<V>(
-        self,
-        _fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error>
-    where
-        V: Visitor<'de>,
-    {
-        let Some(val) = self.value else {
-            return Err(de::Error::custom("枚举载荷缺失"));
-        };
-        OwnedRawDeserializer(val).deserialize_map(visitor)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<FirstTypeVal, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = FirstTypeVal;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("事件类型字符串")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<FirstTypeVal, E> {
+                let kind = match v {
+                    "user_message" => FirstTypeVal::Fast(FastEventKind::UserMessage),
+                    "queue_updated" => FirstTypeVal::Fast(FastEventKind::QueueUpdated),
+                    "text_delta" => FirstTypeVal::Fast(FastEventKind::TextDelta),
+                    "thinking_delta" => FirstTypeVal::Fast(FastEventKind::ThinkingDelta),
+                    "tool_started" => FirstTypeVal::Fast(FastEventKind::ToolStarted),
+                    "tool_finished" => FirstTypeVal::Fast(FastEventKind::ToolFinished),
+                    "approval_requested" => FirstTypeVal::Fast(FastEventKind::ApprovalRequested),
+                    "question_requested" => FirstTypeVal::Fast(FastEventKind::QuestionRequested),
+                    "request_escalated" => FirstTypeVal::Fast(FastEventKind::RequestEscalated),
+                    "bg_tasks_changed" => FirstTypeVal::Fast(FastEventKind::BgTasksChanged),
+                    "user_steered" => FirstTypeVal::Fast(FastEventKind::UserSteered),
+                    "hub_invalidated" => FirstTypeVal::EnumBearing("hub_invalidated"),
+                    "session_updated" => FirstTypeVal::EnumBearing("session_updated"),
+                    "collab_turn_updated" => FirstTypeVal::EnumBearing("collab_turn_updated"),
+                    "turn_started" => FirstTypeVal::EnumBearing("turn_started"),
+                    "stream_rollback" => FirstTypeVal::EnumBearing("stream_rollback"),
+                    "approval_resolved" => FirstTypeVal::EnumBearing("approval_resolved"),
+                    "question_resolved" => FirstTypeVal::EnumBearing("question_resolved"),
+                    "agent_switched" => FirstTypeVal::EnumBearing("agent_switched"),
+                    "context_updated" => FirstTypeVal::EnumBearing("context_updated"),
+                    "turn_finished" => FirstTypeVal::EnumBearing("turn_finished"),
+                    "" => FirstTypeVal::Empty,
+                    _ => FirstTypeVal::UnknownNonEmpty,
+                };
+                Ok(kind)
+            }
+        }
+        deserializer.deserialize_str(V)
     }
 }
 
@@ -399,44 +358,55 @@ impl<'de> Visitor<'de> for EventItemVisitor {
     where
         A: MapAccess<'de>,
     {
+        let Some(first_key) = map.next_key_seed(FirstKeySeed)? else {
+            return Err(de::Error::missing_field("type"));
+        };
+
         let mut entries = Vec::new();
         let mut event_kind: Option<String> = None;
         let mut dup_or_bad_type = false;
-        let mut first = true;
 
-        while let Some(key) = map.next_key::<String>()? {
-            if first && key == "type" {
-                let raw_val = map.next_value_seed(RawSeed(MAX_RAW_DEPTH))?;
-                if let RawValue::String(kind) = raw_val {
-                    if !kind.is_empty() && !KNOWN_EVENT_TYPES.contains(&kind.as_str()) {
-                        while let Some(is_type) = map.next_key_seed(IsTypeKeySeed)? {
-                            if is_type {
-                                return Err(de::Error::duplicate_field("type"));
-                            }
-                            let _ = map.next_value::<IgnoredAny>()?;
+        match first_key {
+            FirstKey::Type => match map.next_value_seed(FirstTypeValSeed)? {
+                FirstTypeVal::Fast(fast_kind) => {
+                    let event = fast_kind.deserialize_body(map)?;
+                    return Ok(EventParse::Parsed(Box::new(event)));
+                }
+                FirstTypeVal::UnknownNonEmpty => {
+                    while let Some(is_type) = map.next_key_seed(IsTypeKeySeed)? {
+                        if is_type {
+                            return Err(de::Error::duplicate_field("type"));
                         }
-                        return Ok(EventParse::Skip);
+                        let _ = map.next_value::<IgnoredAny>()?;
                     }
-                    event_kind = Some(kind.clone());
-                    entries.push((key, RawValue::String(kind)));
-                } else {
-                    dup_or_bad_type = true;
-                    entries.push((key, raw_val));
+                    return Ok(EventParse::Skip);
                 }
-            } else {
+                FirstTypeVal::EnumBearing(tag) => {
+                    event_kind = Some(tag.to_owned());
+                    entries.push(("type".to_owned(), RawValue::String(tag.to_owned())));
+                }
+                FirstTypeVal::Empty => {
+                    return Err(de::Error::unknown_variant("", KNOWN_EVENT_TYPES));
+                }
+            },
+            FirstKey::Other(key) => {
                 let val = map.next_value_seed(RawSeed(MAX_RAW_DEPTH))?;
-                if key == "type" {
-                    if event_kind.is_some() {
-                        dup_or_bad_type = true;
-                    } else if let RawValue::String(ref kind) = val {
-                        event_kind = Some(kind.clone());
-                    } else {
-                        dup_or_bad_type = true;
-                    }
-                }
                 entries.push((key, val));
             }
-            first = false;
+        }
+
+        while let Some(key) = map.next_key::<String>()? {
+            let val = map.next_value_seed(RawSeed(MAX_RAW_DEPTH))?;
+            if key == "type" {
+                if event_kind.is_some() {
+                    dup_or_bad_type = true;
+                } else if let RawValue::String(ref kind) = val {
+                    event_kind = Some(kind.clone());
+                } else {
+                    dup_or_bad_type = true;
+                }
+            }
+            entries.push((key, val));
         }
 
         match Event::deserialize(OwnedRawDeserializer(RawValue::Map(entries))) {
@@ -482,6 +452,17 @@ impl<'de> DeserializeSeed<'de> for EnvelopeItemSeed {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum EnvelopeField {
+    Seq,
+    Ts,
+    SessionId,
+    Event,
+    #[serde(other)]
+    Ignore,
+}
+
 struct EnvelopeItemVisitor;
 
 impl<'de> Visitor<'de> for EnvelopeItemVisitor {
@@ -500,33 +481,33 @@ impl<'de> Visitor<'de> for EnvelopeItemVisitor {
         let mut session_id: Option<Option<String>> = None;
         let mut event: Option<EventParse> = None;
 
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "seq" => {
+        while let Some(field) = map.next_key::<EnvelopeField>()? {
+            match field {
+                EnvelopeField::Seq => {
                     if seq.is_some() {
                         return Err(de::Error::duplicate_field("seq"));
                     }
                     seq = Some(map.next_value_seed(SafeU64Seed)?);
                 }
-                "ts" => {
+                EnvelopeField::Ts => {
                     if ts.is_some() {
                         return Err(de::Error::duplicate_field("ts"));
                     }
                     ts = Some(map.next_value()?);
                 }
-                "session_id" => {
+                EnvelopeField::SessionId => {
                     if session_id.is_some() {
                         return Err(de::Error::duplicate_field("session_id"));
                     }
                     session_id = Some(map.next_value()?);
                 }
-                "event" => {
+                EnvelopeField::Event => {
                     if event.is_some() {
                         return Err(de::Error::duplicate_field("event"));
                     }
                     event = Some(map.next_value_seed(EventItemSeed)?);
                 }
-                _ => {
+                EnvelopeField::Ignore => {
                     let _ = map.next_value::<IgnoredAny>()?;
                 }
             }
@@ -534,7 +515,7 @@ impl<'de> Visitor<'de> for EnvelopeItemVisitor {
 
         let seq = seq.ok_or_else(|| de::Error::missing_field("seq"))?;
         let ts = ts.ok_or_else(|| de::Error::missing_field("ts"))?;
-        let session_id = session_id.ok_or_else(|| de::Error::missing_field("session_id"))?;
+        let session_id = session_id.unwrap_or(None);
         let event = event.ok_or_else(|| de::Error::missing_field("event"))?;
 
         match event {

@@ -16,15 +16,17 @@ use crate::acp::map::{
 use crate::acp::models::{AcpModel, parse_legacy_default_model, parse_legacy_models};
 #[cfg(test)]
 pub(super) use crate::acp::open_session::StubAdapter;
-pub(super) use crate::acp::open_session::{OpenSessionReq, open_or_load_session};
+pub(super) use crate::acp::open_session::{
+    MISMATCHED_SESSION_ID_ERR, OpenSessionReq, open_or_load_session,
+};
 use crate::acp::permission::cancelled_outcome;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::question_flow::PendingQuestion;
 use crate::process::utf8_path;
 use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
-    ConnSlot, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished,
-    publish_external_id,
+    ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, or_stopped,
+    publish_external_id, spawn_guarded_pump,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
@@ -303,7 +305,7 @@ impl AcpState {
         let (rpc, init, guard) = or_stopped(&self.flags, &mut stopped_rx, launch_fut).await?;
         let extra_meta = self.adapter.session_meta(&init, &self.mcp_servers);
         let mcp_json = map_mcp_servers(&self.mcp_servers);
-        let open_fut = open_or_load_session(
+        let open_fut = self.open_session_with_rpc(
             &rpc,
             OpenSessionReq {
                 saved_id,
@@ -398,6 +400,21 @@ impl AcpState {
         Ok(live)
     }
 
+    pub(super) async fn open_session_with_rpc(
+        &self,
+        rpc: &JsonRpcClient,
+        req: OpenSessionReq<'_>,
+    ) -> Result<(String, Value, Option<String>), ProviderError> {
+        let res = open_or_load_session(rpc, req).await;
+        if let Err(ref err) = res
+            && err.to_string().contains(MISMATCHED_SESSION_ID_ERR)
+        {
+            // 续聊返回错配 sessionId 时立即清除 external_id，避免后续重试死循环。
+            *self.external_id.lock().await = None;
+        }
+        res
+    }
+
     pub(super) fn abort_warm_task(&self) {
         if let Some(handle) = self
             .warm_task
@@ -414,27 +431,16 @@ impl AcpState {
         rpc: Arc<JsonRpcClient>,
         inbound_rx: crate::stdio::ndjson::BoundedRx<crate::stdio::jsonrpc::RpcInbound>,
     ) {
-        let (state, rpc_abort, mut stopped_rx) = (
-            Arc::clone(self),
-            Arc::clone(&rpc),
+        let state = Arc::clone(self);
+        let rpc_abort = Arc::clone(&rpc);
+        spawn_guarded_pump(
             self.stopped_tx.subscribe(),
-        );
-        tokio::spawn(async move {
-            let needs_abort = {
-                let mut pump = std::pin::pin!(pump_inbound(state, rpc, inbound_rx));
-                tokio::select! {
-                    biased;
-                    () = &mut pump => false,
-                    () = async { let _ = stopped_rx.wait_for(|&s| s).await; } => {
-                        tokio::time::timeout(STOP_DRAIN_TIMEOUT, &mut pump).await.is_err()
-                    }
-                }
-            };
-            if needs_abort {
+            pump_inbound(state, rpc, inbound_rx),
+            async move {
                 rpc_abort.shutdown().await;
                 rpc_abort.mark_inbound_drained();
-            }
-        });
+            },
+        );
     }
 
     /// `AcpSession::drop` 入口：仅最后一个句柄释放时停机并异步清理连接与在途状态，断开强引用链。
@@ -491,22 +497,6 @@ impl AcpState {
         {
             let _ = item.rpc.reply_ok(item.rpc_id, cancelled_outcome()).await;
         }
-    }
-}
-
-async fn or_stopped<T>(
-    flags: &TurnFlags,
-    rx: &mut watch::Receiver<bool>,
-    fut: impl std::future::Future<Output = Result<T, ProviderError>>,
-) -> Result<T, ProviderError> {
-    tokio::select! {
-        biased;
-        () = async {
-            if !flags.is_stopped() {
-                let _ = rx.wait_for(|&stopped| stopped).await;
-            }
-        } => Err(ProviderError::Process("会话已停止".into())),
-        res = fut => res,
     }
 }
 

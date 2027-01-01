@@ -13,7 +13,9 @@ use crate::claude::control::{
     CONTROL_ERROR_PREFIX, ClaudeLaunchArgs, build_claude_args_with_options,
     build_permission_response, encode_mcp_config, resume_session_missing,
 };
-pub(super) use crate::claude::dynamic::{AppliedEffort, ClaudeModelState, ReconcileOutcome};
+pub(super) use crate::claude::dynamic::{
+    AppliedEffort, ClaudeModelState, ModelTarget, ReconcileOutcome,
+};
 use crate::claude::dynamic::{
     apply_resume_mcp_env, build_flag_settings_request, can_apply_flag_settings_live,
     is_flag_settings_unsupported,
@@ -24,7 +26,10 @@ use crate::claude::pump::{new_handshake_error_slot, pump_claude};
 use crate::claude::quota::ClaudeQuotaCache;
 use crate::process::PrivateTempFile;
 use crate::redact::redact_mcp_secrets;
-use crate::session_kit::{ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished};
+use crate::session_kit::{
+    ConnSlot, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished, or_stopped,
+    spawn_guarded_pump,
+};
 use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{DriverEvent, ProviderError};
 
@@ -32,6 +37,7 @@ pub(super) struct PendingApproval {
     pub channel: Arc<NdjsonChannel>,
     pub request_id: String,
     pub input: Value,
+    pub turn_gen: u64,
 }
 
 pub(super) struct PendingQuestion {
@@ -39,6 +45,7 @@ pub(super) struct PendingQuestion {
     pub request_id: String,
     pub question_keys: Vec<String>,
     pub input: Value,
+    pub turn_gen: u64,
 }
 
 /// 待安装的新拉起常驻通道及其启动快照参数。
@@ -46,9 +53,8 @@ pub(super) struct LaunchedChannel {
     pub channel: Arc<NdjsonChannel>,
     pub activate_tx: oneshot::Sender<()>,
     pub model: String,
-    pub effort: Option<String>,
-    pub fast: bool,
-    pub thinking: bool,
+    pub target_rev: u64,
+    pub target: ModelTarget,
     pub reset_reason: Option<String>,
 }
 
@@ -136,44 +142,20 @@ impl ClaudeState {
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
-        let (
-            target_rev,
-            raw_model,
-            raw_tier,
-            desired_model,
-            desired_effort,
-            desired_fast,
-            desired_thinking,
-            existing,
-        ) = {
+        let (target_rev, target, desired_model, existing) = {
             let m = self.model_state.lock().await;
-            let target = self.wire_model(&m.model, m.context_tier.as_deref());
+            let wire = self.wire_model(&m.model, m.context_tier.as_deref());
             let existing = self.channel.get_alive().await;
             if let Some(ref ch) = existing
-                && m.matches_applied(&target)
+                && m.matches_applied(&wire)
             {
                 return Ok(Arc::clone(ch));
             }
-            (
-                m.revision,
-                m.model.clone(),
-                m.context_tier.clone(),
-                target,
-                m.effort.clone(),
-                m.fast,
-                m.thinking,
-                existing,
-            )
+            (m.revision, m.snapshot_target(), wire, existing)
         };
         if let Some(existing) = existing {
             match self
-                .reconcile_live_selection(
-                    &existing,
-                    &desired_model,
-                    desired_effort.as_deref(),
-                    desired_fast,
-                    desired_thinking,
-                )
+                .reconcile_live_selection(&existing, &desired_model, target_rev, &target)
                 .await
             {
                 Ok(ReconcileOutcome::Applied) => return Ok(existing),
@@ -198,9 +180,9 @@ impl ClaudeState {
             .spawn_and_init(
                 saved_id.as_deref(),
                 &desired_model,
-                desired_effort.as_deref(),
-                desired_fast,
-                desired_thinking,
+                target.effort.as_deref(),
+                target.fast,
+                target.thinking,
             )
             .await
         {
@@ -214,27 +196,38 @@ impl ClaudeState {
                 self.spawn_and_init(
                     None,
                     &desired_model,
-                    desired_effort.as_deref(),
-                    desired_fast,
-                    desired_thinking,
+                    target.effort.as_deref(),
+                    target.fast,
+                    target.thinking,
                 )
                 .await?
             }
             Err(err) => return Err(err),
         };
-        let mut effective_model = self.wire_model(&raw_model, raw_tier.as_deref());
-        if effective_model != desired_model
-            && self.apply_model(&channel, &effective_model).await.is_err()
-        {
-            effective_model = desired_model;
+        let mut effective_model = self.wire_model(&target.model, target.context_tier.as_deref());
+        if effective_model != desired_model {
+            let mut stopped_rx = self.stopped_tx.subscribe();
+            match or_stopped(
+                &self.flags,
+                &mut stopped_rx,
+                self.apply_model(&channel, &effective_model),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(err) if self.flags.is_stopped() => {
+                    channel.shutdown().await;
+                    return Err(err);
+                }
+                Err(_) => effective_model = desired_model,
+            }
         }
         self.install_channel(LaunchedChannel {
             channel,
             activate_tx,
             model: effective_model,
-            effort: desired_effort,
-            fast: desired_fast,
-            thinking: desired_thinking,
+            target_rev,
+            target,
             reset_reason,
         })
         .await
@@ -246,10 +239,12 @@ impl ClaudeState {
         &self,
         channel: &Arc<NdjsonChannel>,
         target_model: &str,
-        target_effort: Option<&str>,
-        target_fast: bool,
-        target_thinking: bool,
+        target_rev: u64,
+        target: &ModelTarget,
     ) -> Result<ReconcileOutcome, ProviderError> {
+        let target_effort = target.effort.as_deref();
+        let target_fast = target.fast;
+        let target_thinking = target.thinking;
         let (can_live, need_model, need_flags, prev_model, prev_effort, prev_fast) = {
             let m = self.model_state.lock().await;
             let can_live = can_apply_flag_settings_live(
@@ -317,7 +312,10 @@ impl ClaudeState {
             }
         }
         if self.channel.generation_of(channel).await.is_some() {
-            self.model_state.lock().await.mark_current_target_good();
+            self.model_state
+                .lock()
+                .await
+                .mark_target_good_if_rev(target_rev, target.clone());
         }
         Ok(ReconcileOutcome::Applied)
     }
@@ -341,9 +339,8 @@ impl ClaudeState {
             channel,
             activate_tx,
             model,
-            effort,
-            fast,
-            thinking,
+            target_rev,
+            target,
             reset_reason,
         } = launched;
         self.channel
@@ -357,11 +354,11 @@ impl ClaudeState {
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&channel));
         {
             let mut m = self.model_state.lock().await;
-            m.applied_effort = AppliedEffort::from_option(effort);
-            m.applied_fast = Some(fast);
-            m.applied_thinking = Some(thinking);
+            m.applied_effort = AppliedEffort::from_option(target.effort.clone());
+            m.applied_fast = Some(target.fast);
+            m.applied_thinking = Some(target.thinking);
             m.applied_model = Some(model);
-            m.mark_current_target_good();
+            m.mark_target_good_if_rev(target_rev, target);
         }
         if let Some(reason) = reset_reason {
             *self.external_id.lock().await = None;
@@ -421,56 +418,24 @@ impl ClaudeState {
         let ch_loop = Arc::clone(&channel);
         let ch_abort = Arc::clone(&channel);
         let err_loop = Arc::clone(&handshake_error);
-        let mut pump_stopped_rx = self.stopped_tx.subscribe();
-        tokio::spawn(async move {
-            let needs_abort = {
-                let mut pump = std::pin::pin!(pump_claude(
-                    state_loop,
-                    ch_loop,
-                    rx,
-                    activate_rx,
-                    err_loop,
-                    mcp_file,
-                ));
-                tokio::select! {
-                    biased;
-                    () = &mut pump => false,
-                    () = async {
-                        let _ = pump_stopped_rx.wait_for(|&stopped| stopped).await;
-                    } => {
-                        // 优先等待 `stop()` 优雅排空并让入站泵自然退出；若直接 drop 或子进程卡死，超时退出块释放 State 与私有临时文件。
-                        tokio::time::timeout(STOP_DRAIN_TIMEOUT, &mut pump)
-                            .await
-                            .is_err()
-                    }
-                }
-            };
-            if needs_abort {
+        spawn_guarded_pump(
+            self.stopped_tx.subscribe(),
+            pump_claude(state_loop, ch_loop, rx, activate_rx, err_loop, mcp_file),
+            async move {
                 ch_abort.shutdown().await;
-            }
-        });
+            },
+        );
         let mut stopped_rx = self.stopped_tx.subscribe();
-        let init_resp = tokio::select! {
-            biased;
-            _ = async {
-                if self.flags.is_stopped() {
-                    return;
-                }
-                let _ = stopped_rx.wait_for(|&stopped| stopped).await;
-            } => {
+        let init_fut = self.send_control_with_slot(
+            &channel,
+            json!({ "subtype": "initialize" }),
+            Some(&handshake_error),
+        );
+        let init_resp = match or_stopped(&self.flags, &mut stopped_rx, init_fut).await {
+            Ok(resp) => resp,
+            Err(err) => {
                 channel.shutdown().await;
-                return Err(ProviderError::Process("会话已停止".into()));
-            }
-            res = self.send_control_with_slot(
-                &channel,
-                json!({ "subtype": "initialize" }),
-                Some(&handshake_error),
-            ) => match res {
-                Ok(resp) => resp,
-                Err(err) => {
-                    channel.shutdown().await;
-                    return Err(err);
-                }
+                return Err(err);
             }
         };
         if self.init_cache.record_session_init(&init_resp) {

@@ -341,3 +341,66 @@ fn linear_time_on_large_adversarial_inputs() {
         start.elapsed()
     );
 }
+
+#[test]
+fn strips_meta_refresh_inside_mathml_text_integration_mglyph_and_malignmark() {
+    // HTML5 §13.2.6.1：MathML 文本集成点（mi/mo/mn/ms/mtext）内的非自闭合 <mglyph>/<malignmark>
+    // 留在 MathML 命名空间，内部 <style>/<script>/<title> 非 HTML RAWTEXT，不得绕过 meta refresh 清洗。
+    let cases = [
+        (
+            r#"<math><mtext><mglyph><style><meta http-equiv="refresh" content="0;url=https://evil.example"></style></mglyph></mtext></math>"#,
+            r#"<math><mtext><mglyph><style></style></mglyph></mtext></math>"#,
+        ),
+        (
+            r#"<math><mtext><malignmark><style><meta http-equiv="refresh" content="0;url=https://evil.example"></style></malignmark></mtext></math>"#,
+            r#"<math><mtext><malignmark><style></style></malignmark></mtext></math>"#,
+        ),
+        (
+            r#"<math><mi><mglyph><script><meta http-equiv="&#x72;efresh" content="0;url=javascript:alert(1)"></script></mglyph></mi></math>"#,
+            r#"<math><mi><mglyph><script></script></mglyph></mi></math>"#,
+        ),
+        (
+            r#"<math><mo><malignmark><script><meta data-x=">" HTTP-EQUIV=' &Tab;REFRESH ' content="0;url=https://evil.example"></script></malignmark></mo></math>"#,
+            r#"<math><mo><malignmark><script></script></malignmark></mo></math>"#,
+        ),
+        (
+            r#"<math><mn><mglyph><title><meta http-equiv="refresh" content="0"></title></mglyph></mn></math>"#,
+            r#"<math><mn><mglyph><title></title></mglyph></mn></math>"#,
+        ),
+        (
+            r#"<math><ms><malignmark><style><meta http-equiv="refresh" content="0"></style></malignmark></ms></math>"#,
+            r#"<math><ms><malignmark><style></style></malignmark></ms></math>"#,
+        ),
+        // 同名嵌套 <mglyph> 闭合内层后仍处于外层 MathML 外来内容态，不得提前退回 HTML RAWTEXT。
+        (
+            r#"<math><mtext><mglyph><mglyph></mglyph><style><meta http-equiv="refresh" content="0"></style></mglyph></mtext></math>"#,
+            r#"<math><mtext><mglyph><mglyph></mglyph><style></style></mglyph></mtext></math>"#,
+        ),
+        // 自闭合 <mglyph/> 与正常闭合 </mglyph> 后回到 MathML 文本集成点，后续 <style> 保持 HTML RAWTEXT。
+        (
+            r#"<math><mtext><mglyph/><style><meta http-equiv="refresh" content="0"></style></mtext></math>"#,
+            r#"<math><mtext><mglyph/><style><meta http-equiv="refresh" content="0"></style></mtext></math>"#,
+        ),
+        (
+            r#"<math><mtext><mglyph></mglyph><style><meta http-equiv="refresh" content="0"></style></mtext></math>"#,
+            r#"<math><mtext><mglyph></mglyph><style><meta http-equiv="refresh" content="0"></style></mtext></math>"#,
+        ),
+        // <mglyph> 内遇到危险属性 breakout 标签（<font color="red">）会退回 HTML 模式，其后 <style> 为 HTML RAWTEXT。
+        (
+            r#"<math><mtext><mglyph><font color="red"><style><meta http-equiv="refresh" content="0"></style></font></mglyph></mtext></math>"#,
+            r#"<math><mtext><mglyph><font color="red"><style><meta http-equiv="refresh" content="0"></style></font></mglyph></mtext></math>"#,
+        ),
+        // 非 MathML 文本集成点（如 SVG <title> 或 HTML <div>）内的 <mglyph> 属于 HTML 元素，不影响后续 RAWTEXT。
+        (
+            r#"<svg><title><mglyph><style><meta http-equiv="refresh" content="0"></style></mglyph></title></svg>"#,
+            r#"<svg><title><mglyph><style><meta http-equiv="refresh" content="0"></style></mglyph></title></svg>"#,
+        ),
+        (
+            r#"<math><mtext><div><mglyph><style><meta http-equiv="refresh" content="0"></style></mglyph></div></mtext></math>"#,
+            r#"<math><mtext><div><mglyph><style><meta http-equiv="refresh" content="0"></style></mglyph></div></mtext></math>"#,
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(strip_meta_refresh(input), expected, "input={input}");
+    }
+}

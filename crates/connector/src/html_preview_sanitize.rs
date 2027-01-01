@@ -4,7 +4,7 @@
 //! 对齐 HTML5 §13.2.5.8 标签名终止、注释与 bogus 注释、RAWTEXT/RCDATA、`<script>` 双重转义状态机
 //! 及 `<svg>`/`<math>` 外来内容栈，防止预览文档通过刷新元标签吊销 `MessagePort` 或制造 IPC 风暴。
 
-use super::{find_comment_end, is_html_ws};
+use super::{is_html_ws, skip_comment_body, skip_to_gt};
 #[path = "html_preview_sanitize_lexer.rs"]
 mod lexer;
 
@@ -38,7 +38,7 @@ impl ForeignStack {
         matches!(
             self.segments.last(),
             Some(Segment::Foreign { frames, .. })
-                if matches!(frames.last(), Some(ForeignTag::Svg | ForeignTag::Math))
+                if frames.last().is_some_and(|tag| tag.is_foreign_content())
         )
     }
 
@@ -88,7 +88,7 @@ impl ForeignStack {
 
     fn breakout(&mut self) {
         if let Some(Segment::Foreign { frames, counts }) = self.segments.last_mut() {
-            while matches!(frames.last(), Some(ForeignTag::Svg | ForeignTag::Math)) {
+            while frames.last().is_some_and(|tag| tag.is_foreign_content()) {
                 if let Some(tag) = frames.pop() {
                     counts[tag as usize] = counts[tag as usize].saturating_sub(1);
                 }
@@ -244,6 +244,15 @@ pub(super) fn strip_meta_refresh(html: &str) -> String {
             if !tag.self_closing {
                 foreign.push_foreign(ForeignTag::Math);
             }
+        } else if foreign
+            .top_foreign()
+            .is_some_and(ForeignTag::is_math_text_integration)
+            && let Some(child) = lexer::math_text_foreign_child(tag.name)
+        {
+            // HTML5 §13.2.6.1：MathML 文本集成点内仅 `<mglyph>`/`<malignmark>` 留在 MathML 外来命名空间。
+            if !tag.self_closing {
+                foreign.push_foreign(child);
+            }
         } else if let Some(id) = lexer::html_special_tag_id(tag.name) {
             foreign.push_html_special(id);
         }
@@ -287,7 +296,10 @@ fn handle_foreign_open_tag(
     }
     let next = match foreign.top_foreign() {
         Some(ForeignTag::Svg) => lexer::svg_integration_tag(tag.name),
-        Some(ForeignTag::Math) => lexer::math_integration_tag(tag.name, tag.is_math_html_encoding),
+        Some(top) if top.is_math_foreign() => {
+            lexer::math_integration_tag(tag.name, tag.is_math_html_encoding)
+                .or_else(|| lexer::math_text_foreign_child(tag.name))
+        }
         _ => None,
     };
     if let Some(int_tag) = next {
@@ -306,13 +318,6 @@ fn append_kept(out: &mut Option<String>, html: &str, start: usize, end: usize) {
     }
 }
 
-fn skip_to_gt(bytes: &[u8], start: usize) -> usize {
-    bytes
-        .get(start..)
-        .and_then(|rest| rest.iter().position(|&b| b == b'>'))
-        .map_or(bytes.len(), |rel| start + rel + 1)
-}
-
 fn skip_cdata(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i + 2 < bytes.len() {
@@ -322,19 +327,6 @@ fn skip_cdata(bytes: &[u8], start: usize) -> usize {
         i += 1;
     }
     bytes.len()
-}
-
-fn skip_comment_body(bytes: &[u8], body: usize) -> usize {
-    let Some(rest) = bytes.get(body..) else {
-        return bytes.len();
-    };
-    if rest.starts_with(b">") {
-        body + 1
-    } else if rest.starts_with(b"->") {
-        body + 2
-    } else {
-        find_comment_end(bytes, body).unwrap_or(bytes.len())
-    }
 }
 
 /// HTML5 §13.2.5.8：标签名仅在 ASCII 空白、`/`、`>` 或 EOF 处结束，绝不在 `.`/`!`/`$` 等字符处截断。

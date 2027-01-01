@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(test)]
 use base64::Engine;
+#[cfg(test)]
 use base64::engine::general_purpose::STANDARD;
 use snow::{HandshakeState, StatelessTransportState};
 use tokio::sync::{Mutex, watch};
@@ -28,7 +30,9 @@ use crate::codec::{
 };
 use crate::traits::{Channel, TransportError};
 
-use handshake::{curve25519_dh, noise_builder};
+#[cfg(test)]
+use handshake::noise_builder;
+pub use handshake::{NoiseKeypair, decode_public_key};
 pub(crate) use handshake::{
     handshake_pinned_initiator, handshake_responder, require_pinned_pub_key,
 };
@@ -55,85 +59,6 @@ const fn cipher_limits(max_plain_bytes: usize) -> (usize, usize, usize) {
     let max_chunks = if max_chunks == 0 { 1 } else { max_chunks };
     let max_cipher = max_sealed_plain.saturating_add(max_chunks.saturating_mul(CHUNK_OVERHEAD));
     (max_sealed_plain, max_chunks, max_cipher)
-}
-
-fn decode_key32(encoded: &str, label: &str) -> Result<Vec<u8>, TransportError> {
-    let bytes = STANDARD
-        .decode(encoded.trim())
-        .map_err(|e| TransportError::Codec(format!("解析 {label} 失败: {e}")))?;
-    if bytes.len() != NOISE_KEY_LEN {
-        return Err(TransportError::Codec(format!(
-            "{label} 长度非法: 期望 {NOISE_KEY_LEN} 字节，实际 {} 字节",
-            bytes.len()
-        )));
-    }
-    Ok(bytes)
-}
-
-/// Curve25519 静态密钥对（Hub 持久化于 `secrets/noise.key`，Link 按连接或设备持有）。
-#[derive(Clone)]
-pub struct NoiseKeypair {
-    private: Zeroizing<Vec<u8>>,
-    public: Vec<u8>,
-}
-
-impl std::fmt::Debug for NoiseKeypair {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NoiseKeypair")
-            .field("public", &self.public_base64())
-            .finish_non_exhaustive()
-    }
-}
-
-impl NoiseKeypair {
-    /// 生成新的随机 Curve25519 静态密钥对。
-    pub fn generate() -> Result<Self, TransportError> {
-        let kp = noise_builder()?
-            .generate_keypair()
-            .map_err(|e| TransportError::Codec(format!("生成 Noise 密钥对失败: {e}")))?;
-        Ok(Self {
-            private: Zeroizing::new(kp.private),
-            public: kp.public,
-        })
-    }
-
-    /// 从 Base64 编码的 32 字节私钥恢复完整密钥对（自动推导公钥）。
-    pub fn from_private_base64(encoded: &str) -> Result<Self, TransportError> {
-        let private = Zeroizing::new(decode_key32(encoded, "Noise 私钥")?);
-        let mut dh = curve25519_dh()?;
-        dh.set(&private);
-        let public = dh.pubkey().to_vec();
-        Ok(Self { private, public })
-    }
-
-    /// 导出 Base64 私钥用于安全持久化（返回 `Zeroizing<String>`，释放时自动覆写清零）。
-    pub fn private_base64(&self) -> Zeroizing<String> {
-        Zeroizing::new(STANDARD.encode(self.private.as_slice()))
-    }
-
-    /// 导出 Base64 公钥用于配对码与公钥钉扎校验。
-    pub fn public_base64(&self) -> String {
-        STANDARD.encode(&self.public)
-    }
-}
-
-/// 解析 Base64 编码的 32 字节 Hub 静态公钥（拒绝非规范编码与全部低阶弱公钥）。
-pub fn decode_public_key(encoded: &str) -> Result<Vec<u8>, TransportError> {
-    let bytes = decode_key32(encoded, "Hub 公钥")?;
-    // 拒绝非规范 Curve25519 u 坐标（最高位为 1 或 u >= 2^255 - 19），防止钉扎校验出现歧义。
-    let non_canonical = (bytes[31] & 0x80) != 0
-        || (bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed);
-    if non_canonical {
-        return Err(TransportError::Codec(
-            "拒绝非规范编码的 Curve25519 公钥".into(),
-        ));
-    }
-    let mut dh = curve25519_dh()?;
-    dh.set(&[9u8; NOISE_KEY_LEN]);
-    let mut probe = Zeroizing::new([0u8; NOISE_KEY_LEN]);
-    dh.dh(&bytes, probe.as_mut_slice())
-        .map_err(|_| TransportError::Codec("拒绝低阶或无效的 Curve25519 公钥".into()))?;
-    Ok(bytes)
 }
 
 /// 解密后的明文帧缓冲及起始偏移（单分片帧通过 `offset = 1` 跳过分片标记，避免整帧前移拷贝）。
@@ -407,6 +332,24 @@ impl EncryptedChannel {
         self.inner.close_now();
         Err(err)
     }
+
+    async fn await_pending_decode(
+        &self,
+        gate: &mut RecvGateState,
+        poisoned_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Result<Vec<u8>, TransportError>>, TransportError> {
+        if gate.pending_decode.is_none() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = crate::shared::wait_watch_true(poisoned_rx) => {
+                let _ = self.inner.close().await;
+                Err(TransportError::Closed)
+            }
+            res = gate.finish_pending() => Ok(res),
+        }
+    }
 }
 
 struct PoisonOnDrop<'a> {
@@ -472,7 +415,10 @@ impl Channel for EncryptedChannel {
         if *poisoned_rx.borrow() {
             return Err(TransportError::Closed);
         }
-        if let Some(decoded) = gate.finish_pending().await {
+        if let Some(decoded) = self
+            .await_pending_decode(&mut gate, &mut poisoned_rx)
+            .await?
+        {
             return match decoded {
                 Ok(plain) => Ok(Some(plain)),
                 Err(err) => self.poison_and_close(err).await,
@@ -480,7 +426,7 @@ impl Channel for EncryptedChannel {
         }
         let recv_res = tokio::select! {
             biased;
-            _ = poisoned_rx.changed() => {
+            _ = crate::shared::wait_watch_true(&mut poisoned_rx) => {
                 let _ = self.inner.close().await;
                 return Err(TransportError::Closed);
             }
@@ -523,7 +469,10 @@ impl Channel for EncryptedChannel {
             }
             DecodeStep::Offloaded(handle) => {
                 gate.pending_decode = Some(handle);
-                match gate.finish_pending().await {
+                match self
+                    .await_pending_decode(&mut gate, &mut poisoned_rx)
+                    .await?
+                {
                     Some(res) => res,
                     None => Err(TransportError::Codec("缺少在途 Zstd 解压任务".into())),
                 }

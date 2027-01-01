@@ -2,36 +2,28 @@
 
 #![deny(clippy::large_futures)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use futures_util::StreamExt;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 use url::Url;
 
-use crate::http::{DOWNLOAD_READ_TIMEOUT, build_client, fetch_bounded};
-use crate::mirror::{
-    ProbeOutcome, UpdaterConfig, apply_mirror_prefix, build_check_attempts,
-    build_download_attempts, has_unsafe_path_str, is_allowed_release_asset, probe_check_attempts,
-    system_proxy_url,
+use crate::download::{
+    CachedSha256Spec, DownloadVerifier, ManifestCheckSpec, StreamPartSpec, VerifiedDownloadSpec,
+    check_manifest_update, stream_download_verified, verify_cached_file_in_dir,
 };
-#[cfg(test)]
-use crate::ui_tar::extract_ui_tar_gz;
+use crate::mirror::{ProbeOutcome, UpdaterConfig, has_unsafe_path_str, is_allowed_release_asset};
 pub use crate::ui_tar::install_ui_bundle_from_archive;
+#[cfg(test)]
+use crate::ui_tar::{extract_ui_tar_gz, parse_pax_path, parse_tar_size, validate_relative_entry};
 use crate::util::{
-    RegularFileError, STALE_TMP_MAX_AGE, download_progress_pct, is_metadata_stale,
-    is_newer_version, open_regular_single_link, parse_semver, strip_v_prefix, sync_parent_dir,
+    RegularFileError, STALE_TMP_MAX_AGE, is_metadata_stale, is_newer_version,
+    open_regular_single_link, parse_semver, strip_v_prefix,
 };
-use crate::verify::{is_valid_sha256_hex, verify_file_sha256, verify_minisign};
+use crate::verify::{is_valid_sha256_hex, verify_minisign};
 
-const CHECK_TIMEOUT: Duration = Duration::from_secs(18);
 const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(300);
-const MAX_MANIFEST_BYTES: usize = 128 * 1024;
-const MAX_SIG_BYTES: usize = 16 * 1024;
 /// 共享前端热更归档大小上限（64 MiB，实际产物体积约 5 MiB）。
 const MAX_UI_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -140,13 +132,6 @@ fn verify_and_parse_ui_manifest(
     }))
 }
 
-struct UiCheckCtx<'a> {
-    req: UiCheckRequest<'a>,
-    manifest_origin: &'a Url,
-    sig_origin: &'a Url,
-    proxy: Option<&'a Url>,
-}
-
 /// 检查是否存在兼容当前原生宿主的新版共享前端热更包（`ui-latest.json` + `.sig`）。
 pub async fn check_ui_update(
     req: UiCheckRequest<'_>,
@@ -154,55 +139,86 @@ pub async fn check_ui_update(
 ) -> Result<ProbeOutcome<VerifiedUiRelease>, String> {
     parse_semver(req.native_version)?;
     parse_semver(req.effective_version)?;
-    let manifest_origin = Url::parse(&format!(
-        "https://github.com/{}/releases/latest/download/ui-latest.json",
-        req.repo
-    ))
-    .map_err(|err| format!("构造前端热更清单地址失败: {err}"))?;
-    let sig_origin = Url::parse(&format!(
-        "https://github.com/{}/releases/latest/download/ui-latest.json.sig",
-        req.repo
-    ))
-    .map_err(|err| format!("构造前端热更签名地址失败: {err}"))?;
-    let proxy = system_proxy_url();
-    let attempts = build_check_attempts(cfg, proxy.is_some());
-    let ctx = UiCheckCtx {
-        req,
-        manifest_origin: &manifest_origin,
-        sig_origin: &sig_origin,
-        proxy: proxy.as_ref(),
-    };
-    let ctx_ref = &ctx;
-    let mut outcome = probe_check_attempts(attempts, |prefix, use_proxy| async move {
-        try_check_ui_source(ctx_ref, prefix.as_deref(), use_proxy).await
-    })
-    .await?;
-    if let ProbeOutcome::Found {
-        ref mut release,
-        ref winning_prefix,
-    } = outcome
-    {
-        release.winning_prefix = winning_prefix.clone();
-    }
-    Ok(outcome)
+    check_manifest_update(
+        ManifestCheckSpec {
+            repo: req.repo,
+            manifest_file: "ui-latest.json",
+            user_agent_version: req.effective_version,
+            cfg,
+        },
+        |manifest_bytes, sig_bytes, prefix| {
+            verify_and_parse_ui_manifest(&req, manifest_bytes, sig_bytes, prefix)
+        },
+        |release, winning_prefix| release.winning_prefix = winning_prefix,
+    )
+    .await
 }
 
-async fn try_check_ui_source(
-    ctx: &UiCheckCtx<'_>,
-    prefix: Option<&str>,
-    use_proxy: bool,
-) -> Result<Option<VerifiedUiRelease>, String> {
-    let client = build_client(
-        prefix,
-        use_proxy.then_some(ctx.proxy).flatten(),
-        Some(CHECK_TIMEOUT),
-        ctx.req.effective_version,
-    )?;
-    let manifest_url = apply_mirror_prefix(prefix, ctx.manifest_origin);
-    let sig_url = apply_mirror_prefix(prefix, ctx.sig_origin);
-    let manifest_bytes = fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES).await?;
-    let sig_bytes = fetch_bounded(&client, &sig_url, MAX_SIG_BYTES).await?;
-    verify_and_parse_ui_manifest(&ctx.req, &manifest_bytes, &sig_bytes, prefix)
+/// 将原生 `UpToDate` 结果与共享前端热更检查结果合并，正确保留两者的 `official_error`；
+/// 当 `preserve_ui_error` 为真（存在待装 UI 缓存）时，UI 探测瞬时报错也按 `official_error` 保留，防止误清缓存。
+pub fn merge_ui_check_outcome<P>(
+    native_official_error: Option<String>,
+    ui_result: Result<ProbeOutcome<VerifiedUiRelease>, String>,
+    preserve_ui_error: bool,
+    wrap_ui: impl FnOnce(VerifiedUiRelease) -> P,
+) -> ProbeOutcome<P> {
+    match ui_result {
+        Ok(ProbeOutcome::Found {
+            release,
+            winning_prefix,
+        }) => ProbeOutcome::Found {
+            release: wrap_ui(release),
+            winning_prefix,
+        },
+        Ok(ProbeOutcome::UpToDate {
+            official_error: ui_official_error,
+        }) => ProbeOutcome::UpToDate {
+            official_error: native_official_error.or(ui_official_error),
+        },
+        Err(err) => {
+            tracing::debug!(error = %err, "检查共享前端热更清单未命中，回落原生检查结果");
+            ProbeOutcome::UpToDate {
+                official_error: if preserve_ui_error {
+                    native_official_error.or(Some(err))
+                } else {
+                    native_official_error
+                },
+            }
+        }
+    }
+}
+
+/// 优先检查原生更新；若原生已是最新则继续检查共享前端热更包并合并 `official_error`。
+pub async fn check_native_then_ui<N, P, Fut>(
+    native_check: Fut,
+    ui_req: UiCheckRequest<'_>,
+    cfg: &UpdaterConfig,
+    preserve_ui_error: bool,
+    wrap_native: impl FnOnce(N) -> P,
+    wrap_ui: impl FnOnce(VerifiedUiRelease) -> P,
+) -> Result<ProbeOutcome<P>, String>
+where
+    Fut: std::future::Future<Output = Result<ProbeOutcome<N>, String>>,
+{
+    match native_check.await {
+        Ok(ProbeOutcome::Found {
+            release,
+            winning_prefix,
+        }) => Ok(ProbeOutcome::Found {
+            release: wrap_native(release),
+            winning_prefix,
+        }),
+        Ok(ProbeOutcome::UpToDate { official_error }) => {
+            let ui_result = check_ui_update(ui_req, cfg).await;
+            Ok(merge_ui_check_outcome(
+                official_error,
+                ui_result,
+                preserve_ui_error,
+                wrap_ui,
+            ))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn target_ui_archive_path(dest_dir: &Path, version: &str) -> Result<PathBuf, String> {
@@ -218,28 +234,6 @@ fn target_ui_archive_path(dest_dir: &Path, version: &str) -> Result<PathBuf, Str
     Ok(dest_dir.join(format!("MeshAgent-ui-v{safe_ver}.tar.gz")))
 }
 
-struct PartFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl PartFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PartFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// 校验缓存目录中已落盘的共享前端热更压缩包（防软链/硬链、定长与 SHA-256 校验）。
 pub async fn verify_cached_ui_bundle(
     path: &Path,
@@ -247,56 +241,58 @@ pub async fn verify_cached_ui_bundle(
     expected_sha256: &str,
     expected_size: u64,
 ) -> bool {
-    let expected_sha256 = expected_sha256.trim().to_owned();
-    if !is_valid_sha256_hex(&expected_sha256)
-        || expected_size == 0
-        || expected_size > MAX_UI_ARCHIVE_BYTES
-    {
-        return false;
-    }
-    let path_owned = path.to_path_buf();
-    let dir_owned = dest_dir.to_path_buf();
-    let Ok(true) = tokio::task::spawn_blocking(move || {
-        let Ok(canon_dir) = fs::canonicalize(&dir_owned) else {
-            return false;
-        };
-        let Some(parent) = path_owned.parent() else {
-            return false;
-        };
-        let Ok(canon_parent) = fs::canonicalize(parent) else {
-            return false;
-        };
-        canon_parent.starts_with(&canon_dir)
-            && path_owned
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(".tar.gz"))
-    })
+    verify_cached_file_in_dir(
+        path,
+        dest_dir,
+        CachedSha256Spec {
+            suffix: ".tar.gz",
+            expected_sha256,
+            expected_size,
+            max_bytes: MAX_UI_ARCHIVE_BYTES,
+            allow_unknown_size: false,
+        },
+    )
     .await
-    else {
-        return false;
-    };
-    let Ok((mut file, meta)) = open_regular_single_link(path).await else {
-        return false;
-    };
-    meta.len() == expected_size && verify_file_sha256(&mut file, &expected_sha256).await
 }
 
-async fn sweep_stale_ui_parts(dest_dir: &Path) {
+/// 清理超期未完成的 `.ui-*.part` 残片以及版本号不高于 `effective_version` 的历史 `MeshAgent-ui-v*.tar.gz` 归档。
+pub(crate) async fn cleanup_stale_ui_archives(
+    dest_dir: &Path,
+    effective_version: &str,
+    keep_file_name: Option<&str>,
+) {
     let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await else {
         return;
     };
+    let cur = parse_semver(effective_version).ok();
     let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(".ui-") || !name.ends_with(".part") {
+        if keep_file_name == Some(name.as_str()) {
             continue;
         }
         let path = entry.path();
-        if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
-            && meta.file_type().is_file()
-            && is_metadata_stale(&meta, now, STALE_TMP_MAX_AGE)
-        {
+        if name.starts_with(".ui-") && name.ends_with(".part") {
+            if let Ok(meta) = tokio::fs::symlink_metadata(&path).await
+                && meta.file_type().is_file()
+                && is_metadata_stale(&meta, now, STALE_TMP_MAX_AGE)
+            {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            continue;
+        }
+        let Some(ver) = name
+            .strip_prefix("MeshAgent-ui-v")
+            .and_then(|rest| rest.strip_suffix(".tar.gz"))
+        else {
+            continue;
+        };
+        let stale = match (parse_semver(ver).ok(), &cur) {
+            (Some(arch_ver), Some(cur_ver)) => arch_ver.cmp_precedence(cur_ver).is_le(),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if stale {
             let _ = tokio::fs::remove_file(&path).await;
         }
     }
@@ -331,8 +327,9 @@ where
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|err| format!("创建更新缓存目录失败: {err}"))?;
-    sweep_stale_ui_parts(dest_dir).await;
     let final_path = target_ui_archive_path(dest_dir, &release.version)?;
+    let keep_name = final_path.file_name().and_then(|n| n.to_str());
+    cleanup_stale_ui_archives(dest_dir, effective_version, keep_name).await;
     if verify_cached_ui_bundle(&final_path, dest_dir, &release.sha256, release.size).await {
         on_progress(100);
         return Ok(final_path);
@@ -344,151 +341,28 @@ where
         Err(RegularFileError::NotFound | RegularFileError::Io(_)) => {}
     }
 
-    let proxy = system_proxy_url();
-    let attempts = build_download_attempts(
-        release.winning_prefix.as_deref(),
-        cfg,
-        proxy.is_some(),
-        &release.url,
-    );
-    let mut last_error = String::from("下载前端热更包失败");
-    let mut last_emitted_pct = None;
-    let mut emit_progress = |pct: u64| {
-        if last_emitted_pct != Some(pct) {
-            last_emitted_pct = Some(pct);
-            on_progress(pct);
-        }
-    };
-
-    for (url, prefix, use_proxy) in attempts {
-        let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
-        let part_path = dest_dir.join(format!(".ui-{}-{nonce}.part", std::process::id()));
-        let mut part_guard = PartFileGuard::new(part_path.clone());
-        let client = match build_client(
-            prefix.as_deref(),
-            use_proxy.then_some(proxy.as_ref()).flatten(),
-            None,
-            effective_version,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                part_guard.disarm();
-                last_error = err;
-                continue;
-            }
-        };
-        emit_progress(0);
-        match stream_download_ui_and_hash(
-            &client,
-            &url,
-            &part_path,
-            release.size,
-            &mut emit_progress,
-        )
-        .await
-        {
-            Ok(actual_sha) if actual_sha.eq_ignore_ascii_case(&release.sha256) => {
-                if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    part_guard.disarm();
-                    return Err(format!("原子落盘前端热更包失败: {err}"));
-                }
-                part_guard.disarm();
-                sync_parent_dir(&final_path).await;
-                emit_progress(100);
-                return Ok(final_path);
-            }
-            Ok(_) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                part_guard.disarm();
-                last_error = "前端热更包完整性校验失败（SHA-256 不匹配）".into();
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                part_guard.disarm();
-                last_error = err;
-            }
-        }
-    }
-    Err(last_error)
-}
-
-async fn stream_download_ui_and_hash<F>(
-    client: &reqwest::Client,
-    url: &Url,
-    part_path: &Path,
-    expected_size: u64,
-    on_progress: &mut F,
-) -> Result<String, String>
-where
-    F: FnMut(u64),
-{
-    let resp = tokio::time::timeout(DOWNLOAD_READ_TIMEOUT, client.get(url.clone()).send())
-        .await
-        .map_err(|_| "下载前端热更包响应超时".to_owned())?
-        .map_err(|err| format!("下载前端热更包请求失败: {err}"))?;
-    if resp.status() != reqwest::StatusCode::OK {
-        return Err(format!("下载源返回 HTTP {}", resp.status().as_u16()));
-    }
-    if let Some(len) = resp.content_length()
-        && len != expected_size
-    {
-        return Err(format!(
-            "前端热更包大小与签名清单不匹配（预期 {expected_size} 字节，响应 {len} 字节）"
-        ));
-    }
-    let mut open_opts = tokio::fs::OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    open_opts.mode(0o600);
-    let mut file = open_opts
-        .open(part_path)
-        .await
-        .map_err(|err| format!("创建临时前端热更包失败: {err}"))?;
-    let mut hasher = Sha256::new();
-    let mut stream = resp.bytes_stream();
-    let mut downloaded = 0u64;
-    let mut last_percent = 0u64;
-    let deadline = tokio::time::Instant::now() + DOWNLOAD_MAX_DURATION;
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err("下载前端热更包超时".into());
-        }
-        let step = (deadline - now).min(DOWNLOAD_READ_TIMEOUT);
-        let next = tokio::time::timeout(step, stream.next())
-            .await
-            .map_err(|_| "读取前端热更包分块超时".to_owned())?;
-        let Some(chunk) = next else {
-            break;
-        };
-        let chunk = chunk.map_err(|err| format!("读取前端热更包数据失败: {err}"))?;
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if downloaded > expected_size {
-            return Err("前端热更包大小超出签名清单预期".into());
-        }
-        hasher.update(&chunk);
-        file.write_all(&chunk)
-            .await
-            .map_err(|err| format!("写入临时前端热更包失败: {err}"))?;
-        if let Some(pct) = download_progress_pct(downloaded, expected_size) {
-            let bounded = pct.min(99);
-            if bounded > last_percent {
-                last_percent = bounded;
-                on_progress(bounded);
-            }
-        }
-    }
-    if downloaded != expected_size {
-        return Err(format!(
-            "前端热更包下载不完整（预期 {expected_size} 字节，实际 {downloaded} 字节）"
-        ));
-    }
-    file.sync_all()
-        .await
-        .map_err(|err| format!("同步临时前端热更包失败: {err}"))?;
-    Ok(hex::encode(hasher.finalize()))
+    let expected_sha = release.sha256.as_str();
+    stream_download_verified(
+        VerifiedDownloadSpec {
+            url: &release.url,
+            winning_prefix: release.winning_prefix.as_deref(),
+            user_agent_version: effective_version,
+            cfg,
+            final_path: &final_path,
+            part: StreamPartSpec {
+                expected_size: Some(release.size),
+                max_bytes: MAX_UI_ARCHIVE_BYTES,
+                max_duration: DOWNLOAD_MAX_DURATION,
+            },
+        },
+        DownloadVerifier::Sha256(expected_sha),
+        || {
+            let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
+            dest_dir.join(format!(".ui-{}-{nonce}.part", std::process::id()))
+        },
+        on_progress,
+    )
+    .await
 }
 
 #[cfg(test)]

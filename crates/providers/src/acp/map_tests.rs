@@ -557,5 +557,5 @@ fn build_prompt_blocks_caps_images_at_max_attachments() {
     let blocks = build_prompt_blocks(&input);
     let arr = blocks.as_array().expect("blocks array");
     let img_count = arr.iter().filter(|b| b["type"] == "image").count();
-    assert_eq!(img_count, crate::claude::MAX_IMAGE_ATTACHMENTS);
+    assert_eq!(img_count, crate::session_kit::MAX_IMAGE_ATTACHMENTS);
 }

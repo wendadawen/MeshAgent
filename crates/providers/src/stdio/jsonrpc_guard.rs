@@ -36,19 +36,6 @@ pub(super) struct InboundQueueState {
     pub(super) consumer_dropped: bool,
 }
 
-pub(super) fn estimate_inbound_bytes(ev: &RpcInbound) -> usize {
-    match ev {
-        RpcInbound::Notification { method, params } => method
-            .len()
-            .saturating_add(crate::json_util::estimate_json_bytes(params)),
-        RpcInbound::Request { id, method, params } => method
-            .len()
-            .saturating_add(crate::json_util::estimate_json_bytes(id))
-            .saturating_add(crate::json_util::estimate_json_bytes(params)),
-        RpcInbound::Barrier(_) | RpcInbound::Closed { .. } => 0,
-    }
-}
-
 pub(super) fn spawn_inbound_forwarder(
     queue: Arc<Mutex<InboundQueueState>>,
     notify: Arc<Notify>,
@@ -103,7 +90,11 @@ pub(super) fn spawn_inbound_forwarder(
                         perm = inbound_tx.acquire_permit(bytes) => perm,
                     }
                 };
-                if inbound_tx.send_with_permit(event, permit).await.is_err() {
+                if inbound_tx
+                    .send_with_permit(event, bytes, permit)
+                    .await
+                    .is_err()
+                {
                     {
                         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.dead = true;
@@ -303,34 +294,38 @@ pub(super) fn dispatch_frame(
     current_seq: u64,
     queue: &Mutex<InboundQueueState>,
 ) -> Option<RpcInbound> {
-    if let Some(method) = msg.get("method").and_then(Value::as_str) {
-        let id = msg.get("id").filter(|val| !val.is_null()).cloned();
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let Value::Object(mut obj) = msg else {
+        return None;
+    };
+    if obj.get("method").and_then(Value::as_str).is_some() {
+        let method = match obj.remove("method") {
+            Some(Value::String(s)) => s,
+            _ => return None,
+        };
+        let id = obj.remove("id").filter(|val| !val.is_null());
+        let params = obj.remove("params").unwrap_or(Value::Null);
         return Some(match id {
             Some(req_id) => RpcInbound::Request {
                 id: req_id,
-                method: method.to_string(),
+                method,
                 params,
             },
-            None => RpcInbound::Notification {
-                method: method.to_string(),
-                params,
-            },
+            None => RpcInbound::Notification { method, params },
         });
     }
 
     let has_result_or_error =
-        msg.get("result").is_some() || msg.get("error").is_some_and(|v| !v.is_null());
+        obj.contains_key("result") || obj.get("error").is_some_and(|v| !v.is_null());
     // 非字符串/null 的 `method` 若同时无 `result`/`error`，视为畸形请求忽略而非响应。
-    if msg.get("method").is_some() && !has_result_or_error {
+    if obj.contains_key("method") && !has_result_or_error {
         return None;
     }
 
-    let id = msg.get("id").filter(|val| !val.is_null());
+    let id = obj.get("id").filter(|val| !val.is_null());
     let Some(resp_id) = id else {
         // 仅当 `id: null` 错误为协议级解析/请求错误（-32700/-32600）且仅有一个在途等待者时才归因失败，
         // 其余孤立错误帧仅记告警，避免无差别打断其它健康进行中的请求。
-        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+        if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
             let code = err.get("code").and_then(Value::as_i64);
             let is_parse_or_invalid = matches!(code, Some(-32700 | -32600));
             let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,16 +350,16 @@ pub(super) fn dispatch_frame(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key)?;
-    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+    if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
         let _ = waiter.send((Err(build_rpc_failure(err, redactor)), current_seq));
-    } else if let Some(result) = msg.get("result") {
+    } else if let Some(result) = obj.remove("result") {
         if track_turn_fence {
             queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .response_fence_seq = Some(current_seq);
         }
-        let _ = waiter.send((Ok(result.clone()), current_seq));
+        let _ = waiter.send((Ok(result), current_seq));
     } else {
         let _ = waiter.send((
             Err(RpcFailure::Local(ProviderError::Process(

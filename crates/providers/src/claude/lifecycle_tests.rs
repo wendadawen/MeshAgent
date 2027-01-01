@@ -78,9 +78,14 @@ async fn install_channel_records_applied_state_and_activates_pump() {
             channel: Arc::clone(&ch),
             activate_tx: activate,
             model: "opus[1m]".into(),
-            effort: Some("high".into()),
-            fast: true,
-            thinking: true,
+            target_rev: 0,
+            target: ModelTarget {
+                model: "opus".into(),
+                context_tier: Some("1m".into()),
+                effort: Some("high".into()),
+                fast: true,
+                thinking: true,
+            },
             reset_reason: None,
         })
         .await
@@ -211,12 +216,14 @@ async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
         channel: Arc::clone(ch),
         request_id: id.into(),
         input: json!({}),
+        turn_gen: t2,
     };
     let question = |ch: &Arc<NdjsonChannel>, id: &str| PendingQuestion {
         channel: Arc::clone(ch),
         request_id: id.into(),
         question_keys: vec!["k".into()],
         input: json!({}),
+        turn_gen: t2,
     };
     let _old_a = state
         .approvals

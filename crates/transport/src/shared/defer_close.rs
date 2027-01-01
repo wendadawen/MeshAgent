@@ -16,8 +16,12 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
+use super::stream::FrameReadBuf;
+
 /// RFC 6455 合法 `Close` 控制帧最大字节数（14 字节帧头 + 125 字节载荷）。
 pub const MAX_WS_CLOSE_FRAME_BYTES: usize = 14 + 125;
+/// 激活后批量入站读缓冲大小（16 KiB），单次 `poll_read` 可连续解析拼接多个就绪帧。
+const DEFER_CLOSE_READ_BUF_BYTES: usize = 16 * 1024;
 
 /// 按 RFC 6455 帧头前两字节计算完整帧头长度（2..=14 字节）。
 pub fn parse_ws_header_need(hdr: &[u8; 14]) -> usize {
@@ -188,7 +192,7 @@ enum StreamState {
 }
 
 /// 在跨分片滑动窗内定位 HTTP 升级头终止符 `\r\n\r\n` 的结束位置（位于 `chunk` 中的字节偏移）。
-fn find_http_header_end(tail: &[u8; 3], tail_len: usize, chunk: &[u8]) -> Option<usize> {
+pub fn find_http_header_end(tail: &[u8; 3], tail_len: usize, chunk: &[u8]) -> Option<usize> {
     let mut matched = [0u8; 4];
     let mut matched_len = 0usize;
     for &b in &tail[..tail_len] {
@@ -220,8 +224,7 @@ pub struct DeferCloseStream<S> {
     http_done: bool,
     http_tail: [u8; 3],
     http_tail_len: usize,
-    stash: Vec<u8>,
-    stash_pos: usize,
+    rbuf: FrameReadBuf,
     state: StreamState,
 }
 
@@ -238,8 +241,7 @@ impl<S> DeferCloseStream<S> {
             http_done: active,
             http_tail: [0; 3],
             http_tail_len: 0,
-            stash: Vec::new(),
-            stash_pos: 0,
+            rbuf: FrameReadBuf::new(DEFER_CLOSE_READ_BUF_BYTES),
             state: StreamState::Header {
                 hdr: [0; 14],
                 have: 0,
@@ -256,126 +258,115 @@ impl<S> DeferCloseStream<S> {
         self.active = true;
         self.http_done = true;
     }
+}
 
-    fn save_stash(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
+fn poll_fill_exact<S: AsyncRead + Unpin>(
+    inner: &mut S,
+    rbuf: &mut FrameReadBuf,
+    control: &DeferCloseControl,
+    cx: &mut Context<'_>,
+    dst: &mut [u8],
+    have: &mut usize,
+    wrote_any: bool,
+) -> Poll<io::Result<bool>> {
+    while *have < dst.len() {
+        let got = rbuf.take_into(&mut dst[*have..]);
+        if got > 0 {
+            *have += got;
+            continue;
         }
-        self.stash.clear();
-        self.stash.extend_from_slice(bytes);
-        self.stash_pos = 0;
-    }
-
-    fn poll_inner_read(
-        &mut self,
-        cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<usize>>
-    where
-        S: AsyncRead + Unpin,
-    {
-        if self.stash_pos < self.stash.len() {
-            let avail = &self.stash[self.stash_pos..];
-            let n = avail.len().min(out.remaining());
-            out.put_slice(&avail[..n]);
-            self.stash_pos += n;
-            if self.stash_pos >= self.stash.len() {
-                self.stash.clear();
-                self.stash_pos = 0;
-            }
-            return Poll::Ready(Ok(n));
+        if wrote_any {
+            return Poll::Ready(Ok(false));
         }
-        let before = out.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, out) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(out.filled().len() - before)),
+        match rbuf.poll_refill(inner, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Ok(0)) => return Poll::Ready(Ok(false)),
+            Poll::Ready(Ok(_)) => control.note_read_progress(),
         }
     }
+    Poll::Ready(Ok(true))
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if !self.active {
-            if !self.http_done {
-                let mut tmp = [0u8; 1024];
-                let cap = tmp.len().min(out.remaining());
-                let mut sub = ReadBuf::new(&mut tmp[..cap]);
-                let n = match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                    Poll::Ready(Ok(())) => sub.filled().len(),
+        let this = self.get_mut();
+        if !this.active {
+            if !this.http_done {
+                return match this.rbuf.poll_http_handshake(
+                    &mut this.inner,
+                    cx,
+                    out,
+                    &mut this.http_tail,
+                    &mut this.http_tail_len,
+                ) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    Poll::Ready(Ok((n, done))) => {
+                        if n > 0 {
+                            this.control.note_read_progress();
+                        }
+                        if done {
+                            this.http_done = true;
+                        }
+                        Poll::Ready(Ok(()))
+                    }
                 };
-                if n == 0 {
-                    return Poll::Ready(Ok(()));
-                }
-                self.control.note_read_progress();
-                let chunk = &tmp[..n];
-                if let Some(end) = find_http_header_end(&self.http_tail, self.http_tail_len, chunk)
-                {
-                    out.put_slice(&chunk[..end]);
-                    self.save_stash(&chunk[end..]);
-                    self.http_done = true;
-                    return Poll::Ready(Ok(()));
-                }
-                out.put_slice(chunk);
-                let mut merged = [0u8; 1027];
-                let tl = self.http_tail_len;
-                merged[..tl].copy_from_slice(&self.http_tail[..tl]);
-                merged[tl..tl + n].copy_from_slice(chunk);
-                let total = tl + n;
-                let keep = total.min(3);
-                self.http_tail[..keep].copy_from_slice(&merged[total - keep..total]);
-                self.http_tail_len = keep;
-                return Poll::Ready(Ok(()));
             }
-            return match self.poll_inner_read(cx, out) {
+            return match this.rbuf.poll_passthrough(&mut this.inner, cx, out) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
                 Poll::Ready(Ok(n)) => {
                     if n > 0 {
-                        self.control.note_read_progress();
+                        this.control.note_read_progress();
                     }
                     Poll::Ready(Ok(()))
                 }
             };
         }
 
+        let mut wrote_any = false;
         loop {
-            match self.state {
+            match this.state {
                 StreamState::Header {
                     mut hdr,
                     mut have,
                     mut need,
                 } => {
-                    let mut sub = ReadBuf::new(&mut hdr[have..need]);
-                    match self.poll_inner_read(cx, &mut sub) {
+                    match poll_fill_exact(
+                        &mut this.inner,
+                        &mut this.rbuf,
+                        &this.control,
+                        cx,
+                        &mut hdr[..need],
+                        &mut have,
+                        wrote_any,
+                    ) {
                         Poll::Pending => {
-                            self.state = StreamState::Header { hdr, have, need };
+                            this.state = StreamState::Header { hdr, have, need };
                             return Poll::Pending;
                         }
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
-                        Poll::Ready(Ok(n)) => {
-                            self.control.note_read_progress();
-                            have += n;
+                        Poll::Ready(Err(err)) => {
+                            this.state = StreamState::Header { hdr, have, need };
+                            return Poll::Ready(Err(err));
                         }
-                    }
-                    if have < need {
-                        self.state = StreamState::Header { hdr, have, need };
-                        continue;
+                        Poll::Ready(Ok(false)) => {
+                            this.state = StreamState::Header { hdr, have, need };
+                            return Poll::Ready(Ok(()));
+                        }
+                        Poll::Ready(Ok(true)) => {}
                     }
                     if have == 2 {
                         need = parse_ws_header_need(&hdr);
                         if need > 2 {
-                            self.state = StreamState::Header { hdr, have, need };
+                            this.state = StreamState::Header { hdr, have, need };
                             continue;
                         }
                     }
@@ -386,7 +377,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                         buf[..need].copy_from_slice(&hdr[..need]);
                         // 必须收齐完整 Close 载荷后再进入 WaitClose 调用 try_begin_emit_close 置位 peer_closing，
                         // 防止半截 Close 帧头提前拦截双端出站发送并挂死桥接。
-                        self.state = if payload_len == 0 {
+                        this.state = if payload_len == 0 {
                             StreamState::WaitClose { buf, len: need }
                         } else {
                             StreamState::BufferClose {
@@ -401,7 +392,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                     buf[..need].copy_from_slice(&hdr[..need]);
                     // 非法超长帧交给 tungstenite 自行报协议错误；这里仅透传当前已读帧头与剩余载荷。
                     let payload_remaining = usize::try_from(raw_len).unwrap_or(usize::MAX);
-                    self.state = StreamState::EmitBuf {
+                    this.state = StreamState::EmitBuf {
                         buf,
                         pos: 0,
                         len: need,
@@ -413,36 +404,47 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                     mut len,
                     need,
                 } => {
-                    let mut sub = ReadBuf::new(&mut buf[len..need]);
-                    match self.poll_inner_read(cx, &mut sub) {
+                    match poll_fill_exact(
+                        &mut this.inner,
+                        &mut this.rbuf,
+                        &this.control,
+                        cx,
+                        &mut buf[..need],
+                        &mut len,
+                        wrote_any,
+                    ) {
                         Poll::Pending => {
-                            self.state = StreamState::BufferClose { buf, len, need };
+                            this.state = StreamState::BufferClose { buf, len, need };
                             return Poll::Pending;
                         }
-                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
-                        Poll::Ready(Ok(n)) => {
-                            self.control.note_read_progress();
-                            len += n;
+                        Poll::Ready(Err(err)) => {
+                            this.state = StreamState::BufferClose { buf, len, need };
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(false)) => {
+                            this.state = StreamState::BufferClose { buf, len, need };
+                            return Poll::Ready(Ok(()));
+                        }
+                        Poll::Ready(Ok(true)) => {
+                            this.state = StreamState::WaitClose { buf, len };
                         }
                     }
-                    self.state = if len < need {
-                        StreamState::BufferClose { buf, len, need }
-                    } else {
-                        StreamState::WaitClose { buf, len }
-                    };
                 }
                 StreamState::WaitClose { buf, len } => {
-                    if self.control.try_begin_emit_close(cx.waker()) {
-                        self.state = StreamState::EmitBuf {
+                    if this.control.try_begin_emit_close(cx.waker()) {
+                        this.state = StreamState::EmitBuf {
                             buf,
                             pos: 0,
                             len,
                             payload_remaining: 0,
                         };
                     } else {
-                        self.state = StreamState::WaitClose { buf, len };
-                        return Poll::Pending;
+                        this.state = StreamState::WaitClose { buf, len };
+                        return if wrote_any {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            Poll::Pending
+                        };
                     }
                 }
                 StreamState::EmitBuf {
@@ -455,7 +457,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                     let n = avail.len().min(out.remaining());
                     out.put_slice(&avail[..n]);
                     pos += n;
-                    self.state = if pos < len {
+                    if n > 0 {
+                        wrote_any = true;
+                    }
+                    this.state = if pos < len {
                         StreamState::EmitBuf {
                             buf,
                             pos,
@@ -473,31 +478,66 @@ impl<S: AsyncRead + Unpin> AsyncRead for DeferCloseStream<S> {
                             remaining: payload_remaining,
                         }
                     };
-                    return Poll::Ready(Ok(()));
+                    if out.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
                 StreamState::PassthroughPayload { mut remaining } => {
-                    let cap = remaining.min(out.remaining());
-                    let slice = out.initialize_unfilled_to(cap);
-                    let mut sub = ReadBuf::new(slice);
-                    match self.poll_inner_read(cx, &mut sub) {
+                    let got = this.rbuf.take_into_read_buf(out, remaining);
+                    if got > 0 {
+                        wrote_any = true;
+                        remaining -= got;
+                        this.state = if remaining == 0 {
+                            StreamState::Header {
+                                hdr: [0; 14],
+                                have: 0,
+                                need: 2,
+                            }
+                        } else {
+                            StreamState::PassthroughPayload { remaining }
+                        };
+                        if out.remaining() == 0 {
+                            return Poll::Ready(Ok(()));
+                        }
+                        continue;
+                    }
+                    if wrote_any {
+                        this.state = StreamState::PassthroughPayload { remaining };
+                        return Poll::Ready(Ok(()));
+                    }
+                    if remaining >= this.rbuf.cap() && out.remaining() >= this.rbuf.cap() {
+                        let cap = remaining.min(out.remaining());
+                        let slice = out.initialize_unfilled_to(cap);
+                        let mut sub = ReadBuf::new(slice);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Ready(Ok(())) => {
+                                let n = sub.filled().len();
+                                if n == 0 {
+                                    return Poll::Ready(Ok(()));
+                                }
+                                this.control.note_read_progress();
+                                out.advance(n);
+                                remaining -= n;
+                                this.state = if remaining == 0 {
+                                    StreamState::Header {
+                                        hdr: [0; 14],
+                                        have: 0,
+                                        need: 2,
+                                    }
+                                } else {
+                                    StreamState::PassthroughPayload { remaining }
+                                };
+                                return Poll::Ready(Ok(()));
+                            }
+                        }
+                    }
+                    match this.rbuf.poll_refill(&mut this.inner, cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                         Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
-                        Poll::Ready(Ok(n)) => {
-                            self.control.note_read_progress();
-                            out.advance(n);
-                            remaining -= n;
-                            self.state = if remaining == 0 {
-                                StreamState::Header {
-                                    hdr: [0; 14],
-                                    have: 0,
-                                    need: 2,
-                                }
-                            } else {
-                                StreamState::PassthroughPayload { remaining }
-                            };
-                            return Poll::Ready(Ok(()));
-                        }
+                        Poll::Ready(Ok(_)) => this.control.note_read_progress(),
                     }
                 }
             }
@@ -524,66 +564,5 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for DeferCloseStream<S> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn partial_close_frame_does_not_set_peer_closing_until_complete() {
-        let (mut tx, rx) = duplex(64);
-        let mut stream = DeferCloseStream::new(rx);
-        stream.activate();
-        let ctrl = stream.control();
-        tx.write_all(&[0x88, 0x02]).await.expect("hdr");
-        let mut buf = [0u8; 16];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), stream.read(&mut buf))
-                .await
-                .is_err()
-        );
-        assert!(!ctrl.is_peer_closing() && ctrl.try_enter_send().is_some());
-        tx.write_all(&[0x03, 0xE8]).await.expect("payload");
-        let n = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
-            .await
-            .expect("timeout")
-            .expect("ok");
-        assert_eq!(&buf[..n], &[0x88, 0x02, 0x03, 0xE8]);
-        assert!(ctrl.is_peer_closing() && ctrl.last_read_progress().is_some());
-    }
-
-    #[tokio::test]
-    async fn coalesced_http_101_and_early_ws_frames_stay_frame_aligned_after_activate() {
-        let (mut tx, rx) = duplex(256);
-        let mut stream = DeferCloseStream::new(rx);
-        let ctrl = stream.control();
-        let http = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
-        let text_frame = [0x81u8, 0x02, b'o', b'k'];
-        let close_frame = [0x88u8, 0x02, 0x03, 0xE8];
-        let mut wire = [http.as_slice(), &text_frame, &close_frame].concat();
-        tx.write_all(&wire).await.expect("wire");
-        wire.clear();
-        let mut hdr_buf = [0u8; 256];
-        let n = stream.read(&mut hdr_buf).await.expect("http");
-        assert_eq!(&hdr_buf[..n], http);
-        stream.activate();
-        let guard = ctrl.try_enter_send().expect("send");
-        let mut ws_buf = [0u8; 16];
-        let mut got = Vec::new();
-        while got.len() < text_frame.len() {
-            let k = stream.read(&mut ws_buf).await.expect("text");
-            got.extend_from_slice(&ws_buf[..k]);
-        }
-        assert_eq!(got, text_frame);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), stream.read(&mut ws_buf))
-                .await
-                .is_err()
-        );
-        assert!(ctrl.is_peer_closing());
-        drop(guard);
-        let k = stream.read(&mut ws_buf).await.expect("close");
-        assert_eq!(&ws_buf[..k], &close_frame);
-    }
-}
+#[path = "defer_close_tests.rs"]
+mod tests;

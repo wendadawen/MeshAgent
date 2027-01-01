@@ -245,17 +245,17 @@ impl NdjsonChannel {
                 if trimmed.is_empty() {
                     continue;
                 }
+                let wire_bytes = trimmed.len().max(1);
                 let sanitized = sanitize_lone_surrogates(trimmed);
                 match serde_json::from_str::<Value>(sanitized.as_ref()) {
                     Ok(value) => {
-                        let cost = crate::json_util::estimate_json_bytes(&value).max(1);
                         let permit = tokio::select! {
                             biased;
                             _ = wait_closed(&mut shutdown_rx) => {
                                 cancelled = true;
                                 break;
                             }
-                            perm = tx.acquire_permit(cost) => perm,
+                            perm = tx.acquire_permit(wire_bytes) => perm,
                         };
                         let sent = tokio::select! {
                             biased;
@@ -263,7 +263,7 @@ impl NdjsonChannel {
                                 cancelled = true;
                                 break;
                             }
-                            res = tx.send_with_permit(value, permit) => res,
+                            res = tx.send_with_permit(value, wire_bytes, permit) => res,
                         };
                         if sent.is_err() {
                             break;

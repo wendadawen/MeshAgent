@@ -209,33 +209,38 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
         }
         // HTML5 将 `<?xml ...?>` 等处理指令按伪注释解析，跳过至首个 `>` 以保留后续标准模式 `<!DOCTYPE>`。
         if bytes[pos..].starts_with(b"<?") {
-            if let Some(gt) = bytes[pos + 2..].iter().position(|&b| b == b'>') {
-                pos += 2 + gt + 1;
-                continue;
-            }
-            return bytes.len();
+            pos = skip_to_gt(bytes, pos + 2);
+            continue;
         }
         if !bytes[pos..].starts_with(b"<!--") {
             // HTML5 将既非 `<!--` 也非 `<!doctype` 的 `<!...>` 视为 bogus comment，跳过以防破坏标准模式。
             if bytes[pos..].starts_with(b"<!") && match_doctype(bytes, pos).is_none() {
-                if let Some(gt) = bytes[pos + 2..].iter().position(|&b| b == b'>') {
-                    pos += 2 + gt + 1;
-                    continue;
-                }
-                return bytes.len();
+                pos = skip_to_gt(bytes, pos + 2);
+                continue;
             }
             return pos;
         }
-        let body = pos + 4;
-        if bytes[body..].starts_with(b">") {
-            pos = body + 1;
-        } else if bytes[body..].starts_with(b"->") {
-            pos = body + 2;
-        } else if let Some(end) = find_comment_end(bytes, body) {
-            pos = end;
-        } else {
-            return bytes.len();
-        }
+        pos = skip_comment_body(bytes, pos + 4);
+    }
+}
+
+fn skip_to_gt(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'>'))
+        .map_or(bytes.len(), |rel| start + rel + 1)
+}
+
+fn skip_comment_body(bytes: &[u8], body: usize) -> usize {
+    let Some(rest) = bytes.get(body..) else {
+        return bytes.len();
+    };
+    if rest.starts_with(b">") {
+        body + 1
+    } else if rest.starts_with(b"->") {
+        body + 2
+    } else {
+        find_comment_end(bytes, body).unwrap_or(bytes.len())
     }
 }
 
@@ -252,6 +257,14 @@ fn find_comment_end(bytes: &[u8], mut i: usize) -> Option<usize> {
     None
 }
 
+fn matches_tag_name_at(bytes: &[u8], pos: usize, name: &[u8]) -> bool {
+    bytes.get(pos..).is_some_and(|rest| {
+        rest.len() > name.len()
+            && rest[..name.len()].eq_ignore_ascii_case(name)
+            && (is_html_ws(rest[name.len()]) || matches!(rest[name.len()], b'/' | b'>'))
+    })
+}
+
 fn match_doctype(bytes: &[u8], pos: usize) -> Option<usize> {
     let rest = bytes.get(pos..)?;
     if rest.len() < 9 || !rest[..9].eq_ignore_ascii_case(b"<!doctype") {
@@ -262,77 +275,12 @@ fn match_doctype(bytes: &[u8], pos: usize) -> Option<usize> {
     Some(pos + gt + 1)
 }
 
-#[derive(Clone, Copy)]
-enum AttrState {
-    BeforeName,
-    Name,
-    AfterName,
-    BeforeValue,
-    Quoted(u8),
-    Unquoted,
-}
-
-/// 最小 HTML5 起始标签属性状态机：仅在 `beforeValue`（`=` + 可选空白后）遇到引号才进入引号态，
-/// 属性名与无引号属性值内的 `"`/`'` 绝不开引号，防止恶意未引号单引号把后续 `<script>` 吞进标签跳过桥接注入。
+/// 复用统一 HTML5 属性状态机匹配起始标签，防止恶意未引号单引号把后续 `<script>` 吞进标签跳过桥接注入。
 fn match_open_tag(bytes: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
-    let rest = bytes.get(pos..)?;
-    if rest.first().copied() != Some(b'<') || rest.len() <= name.len() + 1 {
+    if bytes.get(pos) != Some(&b'<') || !matches_tag_name_at(bytes, pos + 1, name) {
         return None;
     }
-    if !rest[1..1 + name.len()].eq_ignore_ascii_case(name) {
-        return None;
-    }
-    let boundary = rest[1 + name.len()];
-    if boundary == b'>' {
-        return Some(pos + 2 + name.len());
-    }
-    if !is_html_ws(boundary) && boundary != b'/' {
-        return None;
-    }
-    let mut i = pos + 1 + name.len();
-    let mut state = AttrState::BeforeName;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match state {
-            AttrState::BeforeName => match b {
-                b'>' => return Some(i + 1),
-                b if is_html_ws(b) || b == b'/' => {}
-                _ => state = AttrState::Name,
-            },
-            AttrState::Name => match b {
-                b'>' => return Some(i + 1),
-                b if is_html_ws(b) => state = AttrState::AfterName,
-                b'/' => state = AttrState::BeforeName,
-                b'=' => state = AttrState::BeforeValue,
-                _ => {}
-            },
-            AttrState::AfterName => match b {
-                b'>' => return Some(i + 1),
-                b if is_html_ws(b) => {}
-                b'/' => state = AttrState::BeforeName,
-                b'=' => state = AttrState::BeforeValue,
-                _ => state = AttrState::Name,
-            },
-            AttrState::BeforeValue => match b {
-                b'>' => return Some(i + 1),
-                b if is_html_ws(b) => {}
-                b'"' | b'\'' => state = AttrState::Quoted(b),
-                _ => state = AttrState::Unquoted,
-            },
-            AttrState::Quoted(q) => {
-                if b == q {
-                    state = AttrState::BeforeName;
-                }
-            }
-            AttrState::Unquoted => match b {
-                b'>' => return Some(i + 1),
-                b if is_html_ws(b) => state = AttrState::BeforeName,
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    None
+    sanitize::scan_tag_attrs(bytes, pos + 1 + name.len(), |_, _| {}).map(|(end, _)| end)
 }
 
 /// 注册成功后的预览句柄。

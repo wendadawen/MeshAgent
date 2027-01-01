@@ -243,7 +243,7 @@ async fn error_response_waits_for_queued_text_and_tool_completion() {
     // 在确认错误路径已送入栅栏前故意不启动消费者，消除任务调度顺序的影响。
     let (tx, queued) = crate::stdio::ndjson::test_bounded_channel(3);
     for _ in 0..3 {
-        tx.try_send((recv_inbound(&mut inbound).await, None))
+        tx.try_send((recv_inbound(&mut inbound).await, 0, None))
             .expect("入队");
     }
     drop(tx);

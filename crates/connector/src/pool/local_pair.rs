@@ -5,11 +5,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, ErrorPayload, PROTOCOL_VERSION, Reply, RpcResult, ServerFrame,
-};
+use mesh_protocol::{Command, ErrorCode, ErrorPayload};
 use mesh_transport::{Channel, Dialer, Endpoint};
 
+use crate::conn::pair::{exchange_pairing_command, handshake_pairing};
 use crate::traits::{ConnectionState, ConnectorError, HubConfig, NetworkMode};
 
 use super::HubPool;
@@ -212,72 +211,16 @@ async fn exchange_local_pair(
     link_name: &str,
     handshake_timeout: Duration,
 ) -> Result<String, ConnectorError> {
-    let hello = ClientFrame::Hello {
-        protocol_version: PROTOCOL_VERSION,
-        token: None,
-        since_seq: None,
-    };
-    send_json(channel, &hello, handshake_timeout).await?;
-    match recv_frame(channel, handshake_timeout).await? {
-        ServerFrame::Welcome {
-            protocol_version, ..
-        } => crate::conn::verify_protocol_version(protocol_version)
-            .map_err(ConnectorError::Remote)?,
-        ServerFrame::Rejected { error } => return Err(ConnectorError::Remote(error)),
-        _ => return Err(ConnectorError::Transport("本机配对握手响应无效".into())),
-    }
-    let req = ClientFrame::Request {
-        id: 1,
-        command: Command::PairLocalHost {
+    handshake_pairing(channel, handshake_timeout).await?;
+    exchange_pairing_command(
+        channel,
+        Command::PairLocalHost {
             secret: secret.to_owned(),
             link_name: link_name.to_owned(),
         },
-    };
-    let deadline = tokio::time::Instant::now() + LOCAL_PAIR_RPC_TIMEOUT;
-    send_json(channel, &req, LOCAL_PAIR_RPC_TIMEOUT).await?;
-    loop {
-        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remain.is_zero() {
-            return Err(ConnectorError::Timeout("本机配对超时".into()));
-        }
-        match recv_frame(channel, remain).await? {
-            ServerFrame::Response { id: 1, result } => match result {
-                RpcResult::Ok(reply) => match *reply {
-                    Reply::Paired { token } => return Ok(token),
-                    _ => return Err(ConnectorError::Transport("本机配对返回了意外响应".into())),
-                },
-                RpcResult::Err(err) => return Err(ConnectorError::Remote(err)),
-            },
-            ServerFrame::Rejected { error } => return Err(ConnectorError::Remote(error)),
-            _ => continue,
-        }
-    }
-}
-
-async fn send_json(
-    channel: &dyn Channel,
-    frame: &ClientFrame,
-    timeout: Duration,
-) -> Result<(), ConnectorError> {
-    let bytes = serde_json::to_vec(frame)
-        .map_err(|err| ConnectorError::Transport(format!("编码本机配对帧失败: {err}")))?;
-    tokio::time::timeout(timeout, channel.send(bytes))
-        .await
-        .map_err(|_| ConnectorError::Timeout("发送本机配对请求超时".into()))?
-        .map_err(|err| ConnectorError::Transport(err.to_string()))
-}
-
-async fn recv_frame(
-    channel: &dyn Channel,
-    timeout: Duration,
-) -> Result<ServerFrame, ConnectorError> {
-    let bytes = tokio::time::timeout(timeout, channel.recv())
-        .await
-        .map_err(|_| ConnectorError::Timeout("等待本机配对响应超时".into()))?
-        .map_err(|err| ConnectorError::Transport(err.to_string()))?
-        .ok_or_else(|| ConnectorError::Transport("本机配对期间连接被关闭".into()))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|err| ConnectorError::Transport(format!("解码本机配对帧失败: {err}")))
+        LOCAL_PAIR_RPC_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(test)]

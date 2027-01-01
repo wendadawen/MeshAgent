@@ -300,3 +300,192 @@ async fn stop_emits_turn_finished_while_waiting_and_set_model_reject_rolls_back(
         })
     ));
 }
+
+#[tokio::test]
+async fn claude_respond_approval_and_question_reject_cancelled_turn() {
+    use super::conn::{PendingApproval, PendingQuestion};
+    use crate::test_support::duplex_ndjson;
+    use mesh_protocol::ApprovalDecision;
+    use serde_json::json;
+
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Ask, None);
+    let (ch, _inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    let t1 = state.flags.try_begin_turn().expect("begin t1");
+
+    let approval_id = state
+        .approvals
+        .insert_if(
+            || true,
+            PendingApproval {
+                channel: Arc::clone(&ch),
+                request_id: "req-a1".into(),
+                input: json!({ "command": "ls" }),
+                turn_gen: t1,
+            },
+        )
+        .await
+        .expect("insert approval");
+    let question_id = state
+        .questions
+        .insert_if(
+            || true,
+            PendingQuestion {
+                channel: Arc::clone(&ch),
+                request_id: "req-q1".into(),
+                question_keys: vec!["q".into()],
+                input: json!({}),
+                turn_gen: t1,
+            },
+        )
+        .await
+        .expect("insert question");
+
+    state.flags.mark_cancelled();
+    assert!(
+        session
+            .respond_approval(&approval_id, ApprovalDecision::Allow)
+            .await
+            .is_err()
+    );
+    let r1 = peer.recv().await;
+    assert_eq!(r1["response"]["request_id"], "req-a1");
+    assert_eq!(r1["response"]["response"]["behavior"], "deny");
+    assert_eq!(r1["response"]["response"]["interrupt"], true);
+
+    assert!(session.respond_question(&question_id, "ok").await.is_err());
+    let r2 = peer.recv().await;
+    assert_eq!(r2["response"]["request_id"], "req-q1");
+    assert_eq!(r2["response"]["response"]["behavior"], "deny");
+    assert_eq!(r2["response"]["response"]["interrupt"], true);
+    ch.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_last_good_target_not_polluted_by_concurrent_target_switch() {
+    use super::conn::ModelTarget;
+    use super::pump::handle_inbound_message;
+    use crate::test_support::duplex_ndjson;
+    use serde_json::json;
+
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, _inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+
+    let target_v1 = ModelTarget {
+        model: "haiku".into(),
+        context_tier: None,
+        effort: None,
+        fast: false,
+        thinking: false,
+    };
+    let rev1 = state
+        .model_state
+        .lock()
+        .await
+        .set_target("haiku".into(), None, None, false, false);
+
+    // 1) 热切 rev1 期间并发切换为未验证的 "opus-unverified"（rev2）：rev1 完成后不得将 rev2 写入 last_good_target。
+    let reconcile_task = tokio::spawn({
+        let state = Arc::clone(&state);
+        let ch = Arc::clone(&ch);
+        let target_v1 = target_v1.clone();
+        async move {
+            state
+                .reconcile_live_selection(&ch, "haiku", rev1, &target_v1)
+                .await
+        }
+    });
+    let ctrl = peer.recv().await;
+    let req_id = ctrl["request_id"].as_str().expect("req_id").to_owned();
+    let rev2 = state.model_state.lock().await.set_target(
+        "opus-unverified".into(),
+        None,
+        None,
+        false,
+        false,
+    );
+    handle_inbound_message(
+        &state,
+        &ch,
+        &json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": req_id }
+        }),
+    )
+    .await;
+    assert!(reconcile_task.await.expect("join").is_ok());
+    assert!(
+        state.model_state.lock().await.last_good_target.is_none(),
+        "修订号已前进时旧热切绝不得污染 last_good_target"
+    );
+
+    // 2) 当修订号匹配时，仅写入已验证的 ModelTarget。
+    let target_v2 = state.model_state.lock().await.snapshot_target();
+    let reconcile2 = tokio::spawn({
+        let state = Arc::clone(&state);
+        let ch = Arc::clone(&ch);
+        let target_v2 = target_v2.clone();
+        async move {
+            state
+                .reconcile_live_selection(&ch, "opus-unverified", rev2, &target_v2)
+                .await
+        }
+    });
+    let ctrl2 = peer.recv().await;
+    let req_id2 = ctrl2["request_id"].as_str().expect("req_id2").to_owned();
+    handle_inbound_message(
+        &state,
+        &ch,
+        &json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": req_id2 }
+        }),
+    )
+    .await;
+    assert!(reconcile2.await.expect("join2").is_ok());
+    assert_eq!(
+        state.model_state.lock().await.last_good_target,
+        Some(target_v2)
+    );
+    ch.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_stop_shuts_down_handshake_channel_and_aborts_apply_model() {
+    use crate::session_kit::or_stopped;
+    use crate::test_support::duplex_ndjson;
+
+    let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let (ch, _inbound, mut peer) = duplex_ndjson(4096);
+    // 通道仅在 active_channel（模拟握手未入槽），stop() 必须主动 shutdown() 它。
+    *state.active_channel.lock().unwrap() = Some(Arc::downgrade(&ch));
+
+    let mut stopped_rx = state.stopped_tx.subscribe();
+    let apply_task = tokio::spawn({
+        let state = Arc::clone(&state);
+        let ch = Arc::clone(&ch);
+        async move {
+            or_stopped(
+                &state.flags,
+                &mut stopped_rx,
+                state.apply_model(&ch, "opus[1m]"),
+            )
+            .await
+        }
+    });
+    // 等待 set_model 控制帧已写出但对端不回包。
+    let req = peer.recv().await;
+    assert_eq!(req["request"]["subtype"], "set_model");
+
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    session.stop().await.expect("stop");
+    assert!(ch.is_closed(), "stop() 必须关闭握手期通道");
+    let err = tokio::time::timeout(Duration::from_secs(1), apply_task)
+        .await
+        .expect("apply_model 必须随 stop 立即返回")
+        .expect("join")
+        .expect_err("应返回停机错误");
+    assert!(err.to_string().contains("会话已停止"));
+}

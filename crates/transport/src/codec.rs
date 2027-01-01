@@ -22,6 +22,11 @@ const CODEC_RAW: u8 = 0x00;
 const CODEC_ZSTD: u8 = 0x01;
 /// 低于该阈值的短帧（如心跳、短指令）直接原文发送，避免压缩头与字典初始化开销。
 const COMPRESS_MIN_BYTES: usize = 512;
+/// 超过该阈值的大帧先做快速可压缩性探针（魔数快判 + 4 KiB 采样），避免对 32 MiB 不可压缩媒体做整帧试压与堆分配。
+const COMPRESS_PROBE_THRESHOLD: usize = 16 * 1024;
+const COMPRESS_PROBE_SAMPLE_BYTES: usize = 4 * 1024;
+const COMPRESS_PROBE_MIN_SAVING_BYTES: usize = 128;
+const COMPRESS_PROBE_MAX_OUT: usize = COMPRESS_PROBE_SAMPLE_BYTES - COMPRESS_PROBE_MIN_SAVING_BYTES;
 /// 压缩后净节省不足该字节数时回落原文，避免对已高度熵编码的小块做负增益压缩。
 const COMPRESS_MIN_SAVING_BYTES: usize = 32;
 /// 超过该阈值的压缩或解压作业卸载到 Tokio 阻塞线程池，避免阻塞异步执行器上的其他会话。
@@ -67,6 +72,29 @@ impl EncodedFrame {
     }
 }
 
+/// 通过常见已压缩媒体与归档魔数 O(1) 快速跳过明显不可压缩的大负载（零堆分配）。
+fn looks_already_compressed(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || (data.starts_with(b"RIFF") && &data[8..12] == b"WEBP")
+        || data.starts_with(b"PK\x03\x04")
+        || data.starts_with(&[0x1F, 0x8B, 0x08])
+        || data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || data.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00])
+        || (data.starts_with(b"BZh") && (b'1'..=b'9').contains(&data[3]))
+        || data.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+        || data.starts_with(b"wOF2")
+        || &data[4..8] == b"ftyp"
+        || data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+        || data.starts_with(b"OggS")
+        || data.starts_with(b"fLaC")
+}
+
 /// 单通道可复用 Zstd 压缩上下文（按需懒初始化，小帧直通不触发 2 MiB 上下文分配）。
 pub(crate) struct FrameCompressor {
     compressor: Option<zstd::bulk::Compressor<'static>>,
@@ -89,7 +117,9 @@ impl FrameCompressor {
                 payload.len()
             )));
         }
-        if payload.len() < COMPRESS_MIN_BYTES {
+        if payload.len() < COMPRESS_MIN_BYTES
+            || (payload.len() > COMPRESS_PROBE_THRESHOLD && looks_already_compressed(&payload))
+        {
             return Ok(EncodedFrame::Raw(payload));
         }
         // 目标缓冲上限直接锁定为满足净节省阈值，不可压缩帧提前触发 dstSize_tooSmall 回落原文。
@@ -104,6 +134,16 @@ impl FrameCompressor {
                 Err(_) => return Ok(EncodedFrame::Raw(payload)),
             },
         };
+        // 大帧先用栈缓冲对前 4 KiB 采样试压：无显著增益直接零分配回落原文，避免巨额堆分配与整帧试压开销。
+        if payload.len() > COMPRESS_PROBE_THRESHOLD {
+            let mut probe_out = [0u8; COMPRESS_PROBE_MAX_OUT];
+            if compressor
+                .compress_to_buffer(&payload[..COMPRESS_PROBE_SAMPLE_BYTES], &mut probe_out[..])
+                .is_err()
+            {
+                return Ok(EncodedFrame::Raw(payload));
+            }
+        }
         let mut compressed = Vec::with_capacity(max_useful);
         if compressor
             .compress_to_buffer(&payload, &mut compressed)
@@ -250,7 +290,9 @@ pub(crate) async fn encode_frame_async(
             payload.len()
         )));
     }
-    if payload.len() < COMPRESS_MIN_BYTES {
+    if payload.len() < COMPRESS_MIN_BYTES
+        || (payload.len() > COMPRESS_PROBE_THRESHOLD && looks_already_compressed(&payload))
+    {
         return Ok(EncodedFrame::Raw(payload));
     }
     if payload.len() > BLOCKING_OFFLOAD_BYTES {

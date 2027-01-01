@@ -12,15 +12,13 @@ use crate::question::{
     ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt, parse_structured_questions,
 };
 use crate::redact::redact_mcp_secrets;
+use crate::session_kit::{MAX_IMAGE_ATTACHMENTS, sanitize_image_attachment};
 use crate::traits::{ProviderError, TurnInput};
 
 /// 常驻进程退出或握手期 `result`/`control_response` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
 pub(super) const EXIT_REASON_PREFIX: &str = "Claude 常驻进程";
 pub(super) const RESULT_ERROR_PREFIX: &str = "Claude 续聊结果错误";
 pub(super) const CONTROL_ERROR_PREFIX: &str = "Claude 控制指令错误";
-
-/// 单条用户消息允许携带的最大图片附件数量（V50-367）。
-pub(crate) const MAX_IMAGE_ATTACHMENTS: usize = 16;
 
 /// 判定工具名是否属于交互提问工具（大小写不敏感，命中后绝不允许降级落入普通工具审批或 Auto 自动放行，V50-068）。
 pub(crate) fn is_question_tool(tool_name: &str) -> bool {
@@ -61,105 +59,6 @@ pub(crate) struct ParsedClaudeQuestion {
     pub request_id: String,
     pub parsed: ParsedQuestionSet,
     pub input: Value,
-}
-
-fn normalize_image_mime(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == ';')
-    {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
-        "image/png" => Some("image/png".to_owned()),
-        "image/jpg" | "image/jpeg" => Some("image/jpeg".to_owned()),
-        "image/gif" => Some("image/gif".to_owned()),
-        "image/webp" => Some("image/webp".to_owned()),
-        _ => None,
-    }
-}
-
-fn is_valid_base64(s: &str) -> bool {
-    if s.is_empty() || s.len() % 4 == 1 {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 || (pad > 0 && !bytes.len().is_multiple_of(4)) {
-        return false;
-    }
-    bytes[..bytes.len() - pad]
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-}
-
-/// 严格校验图片附件：仅放行安全栅格图片 MIME（拒绝 SVG/HTML/CRLF 注入，归一 `image/jpg`），
-/// 要求 `data:` URI 含逗号与合法 base64 正文（V50-238 / V50-367）。
-pub(crate) fn sanitize_image_attachment(
-    mime_type: &str,
-    raw_data: &str,
-) -> Option<(String, String)> {
-    let trimmed = raw_data.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (has_data_prefix, data_mime, payload) = if trimmed
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-    {
-        let rest = trimmed.get(5..)?;
-        let (header, body) = rest.split_once(',')?;
-        if header.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return None;
-        }
-        let mut segments = header.split(';');
-        let inferred_mime = segments.next().filter(|s| !s.is_empty());
-        let rest_segs: Vec<&str> = segments.collect();
-        let (last, extra) = rest_segs.split_last()?;
-        // 要求 `;base64` 位于末段、至多一个合法 `charset=` 参数，且拒绝空白/控制字符注入。
-        if !last.eq_ignore_ascii_case("base64")
-            || extra.len() > 1
-            || extra.iter().any(|s| {
-                !s.eq_ignore_ascii_case("charset=utf-8")
-                    && !s.eq_ignore_ascii_case("charset=us-ascii")
-            })
-        {
-            return None;
-        }
-        (true, inferred_mime, body)
-    } else {
-        (false, None, trimmed)
-    };
-    let clean: String = payload
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if !is_valid_base64(&clean) {
-        return None;
-    }
-    let normalized_data = match data_mime {
-        Some(raw) => Some(normalize_image_mime(raw)?),
-        None => None,
-    };
-    let explicit = {
-        let m = mime_type.trim();
-        if m.is_empty() {
-            None
-        } else {
-            Some(normalize_image_mime(m)?)
-        }
-    };
-    let mime = match (explicit, normalized_data) {
-        (Some(e), Some(d)) if e != d => return None,
-        (Some(e), _) => e,
-        (None, Some(d)) => d,
-        (None, None) if !has_data_prefix => "image/png".to_owned(),
-        (None, None) => return None,
-    };
-    Some((mime, clean))
 }
 
 /// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块，最多 16 张）。
@@ -446,32 +345,11 @@ pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
     let ProviderError::Process(detail) = err else {
         return false;
     };
-    let lowered = detail.to_lowercase();
-    if crate::json_util::is_transient_or_auth_error(&lowered) {
-        return false;
-    }
     let has_prefix = detail.starts_with(EXIT_REASON_PREFIX)
         || detail.starts_with(RESULT_ERROR_PREFIX)
         || detail.starts_with(CONTROL_ERROR_PREFIX);
     if !has_prefix {
         return false;
     }
-    [
-        "no conversation found",
-        "conversation not found",
-        "session not found",
-        "failed to load conversation",
-        "failed to load session",
-        "failed to read session",
-        "could not load session",
-        "could not load conversation",
-        "invalid jsonl",
-        "malformed jsonl",
-        "corrupt jsonl",
-    ]
-    .iter()
-    .any(|marker| lowered.contains(marker))
-        || (lowered.contains("jsonl") && lowered.contains("parse"))
-        || ((lowered.contains("session") || lowered.contains("conversation"))
-            && lowered.contains("corrupt"))
+    crate::json_util::is_missing_or_corrupt_session_error(&detail.to_lowercase())
 }

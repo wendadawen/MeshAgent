@@ -15,6 +15,7 @@ workspace = true
 futures-util.workspace = true                                                               # WebSocket 双向流转发
 mesh-transport = { path = "..", default-features = false, features = ["relay-core"] }       # 仅复用最小中继安全原语（不含 TLS/Noise/Zstd）
 serde_json.workspace = true                                                                 # 控制信令 JSON 编解码
+sha2.workspace = true                                                                       # 令牌 SHA-256 哈希
 subtle.workspace = true                                                                     # 常量时间口令校验
 tokio = { workspace = true, features = ["signal"] }                                         # 异步网络运行时与退出信号
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] } # 纯 WebSocket 服务端握手（由前置反代终结 TLS）
