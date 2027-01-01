@@ -574,6 +574,7 @@ async fn warm_up_retires_deferred_override_before_handoff() {
         .expect("原模型");
     live.record_override(Some("model-a".into()), Some("high".into()))
         .await;
+    assert!(session.ready_for_turn().await);
     session.begin_turn_for_test("turn").await;
     session
         .set_model("default", None, false, false, None)
@@ -583,6 +584,7 @@ async fn warm_up_retires_deferred_override_before_handoff() {
     assert!(!live.rpc.is_closed());
     let turn = session.state.flags.current().expect("活跃轮次");
     session.state.finish_turn(turn, true, false, None).await;
+    assert!(!session.ready_for_turn().await);
     // 重建时二进制不可用，须在 Hub 组装交接前暴露失败。
     assert!(session.warm_up().await.is_err());
     assert!(live.rpc.is_closed());
