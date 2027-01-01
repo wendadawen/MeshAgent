@@ -48,16 +48,8 @@ fn parse_cdp_target(item: &serde_json::Value) -> Option<CdpTargetInfo> {
             .map(str::to_owned),
         reclaimable: item["meshReclaimable"] == true,
         last_used: item["meshLastUsed"].as_u64().unwrap_or_default(),
-        title: item
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("新标签页")
-            .to_owned(),
-        url: item
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("about:blank")
-            .to_owned(),
+        title: item["title"].as_str().unwrap_or("新标签页").to_owned(),
+        url: item["url"].as_str().unwrap_or("about:blank").to_owned(),
         ws_url,
     })
 }
