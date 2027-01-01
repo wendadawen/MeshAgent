@@ -172,10 +172,12 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
 
     // 向 Git 索引批量注入 6500 条排在字母序最前的 `aaa_generated/item_XXXX.txt`，无需落盘 6500 个物理文件。
     let empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    let mut index_lines = String::with_capacity(6500 * 80);
+    // 超过普通 Git 管道的 2 MiB 限额。
+    let component = "a".repeat(160);
+    let mut index_lines = String::with_capacity(6500 * 420);
     for i in 0..6500 {
         index_lines.push_str(&format!(
-            "100644 {empty_blob} 0\taaa_generated/item_{i:04}.txt\n"
+            "100644 {empty_blob} 0\taaa_generated/{component}/{component}/item_{i:04}.txt\n"
         ));
     }
     let mut child = Command::new("git")
