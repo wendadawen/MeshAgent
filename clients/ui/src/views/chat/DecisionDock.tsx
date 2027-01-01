@@ -1,4 +1,3 @@
-import type { QuestionAnswer } from "../../protocol";
 // 输入舱上方的停靠待决区：集中展示当前会话与直属子会话的待审批/待提问，支持原地批准、切题与折叠。
 
 import {
@@ -14,6 +13,7 @@ import {
 } from "react";
 import { ApprovalCard, QuestionCard } from "../../components/DecisionCards";
 import { Icon } from "../../components/Icon";
+import type { QuestionAnswer } from "../../protocol";
 import { answer, decide, selectSession } from "../../state/actions";
 import { capabilities, currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { reportError } from "../../state/errors";
@@ -49,7 +49,7 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
     sessionId: string,
     requestId: string,
     isChildSource: boolean,
-    text: QuestionAnswer[],
+    answers: QuestionAnswer[],
   ) => Promise<boolean>;
 }) {
   const {
@@ -80,12 +80,12 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
       disabled={disabled}
       enableHotkeys={enableHotkeys}
       altKeyLabel={altKeyLabel}
-      onAnswer={async (text) => {
+      onAnswer={async (answers) => {
         const ok = await onSubmitAnswer(
           item.sessionId,
           item.requestId,
           item.sourceTitle !== null,
-          text,
+          answers,
         );
         if (ok) clearDraft();
         return ok;
@@ -266,8 +266,8 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   );
 
   const handleSubmitAnswer = useCallback(
-    (sid: string, requestId: string, isChildSource: boolean, text: QuestionAnswer[]) =>
-      submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, text)),
+    (sid: string, requestId: string, isChildSource: boolean, answers: QuestionAnswer[]) =>
+      submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, answers)),
     [submitDecision],
   );
 

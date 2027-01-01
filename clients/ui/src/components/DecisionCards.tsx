@@ -1,8 +1,13 @@
-import type { QuestionAnswer } from "../protocol";
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色），纯展示组件。
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
+import type {
+  ApprovalDecision,
+  QuestionAnswer,
+  DecisionActor,
+  QuestionItem,
+  QuestionOption,
+} from "../protocol";
 import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
 import { DecisionCommandPreview } from "./DecisionCommandPreview";
@@ -314,7 +319,7 @@ export function QuestionCard(props: {
         autoAdvanceMs={props.autoAdvanceMs}
         enableHotkeys={props.enableHotkeys}
         altKeyLabel={props.altKeyLabel}
-        onSubmit={(text) => run(() => props.onAnswer?.(text))}
+        onSubmit={(answers) => run(() => props.onAnswer?.(answers))}
       />
     </div>
   );

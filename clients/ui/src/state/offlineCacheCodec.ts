@@ -266,7 +266,12 @@ function isValidErrorPayload(v: unknown): boolean {
 }
 
 function isValidQuestionOption(v: unknown): boolean {
-  return isRecord(v) && isStr(v.id) && isStr(v.label);
+  return (
+    isRecord(v) &&
+    isStr(v.id) &&
+    isStr(v.label) &&
+    (v.description === undefined || isStr(v.description))
+  );
 }
 
 function isValidQuestionItem(v: unknown): boolean {
