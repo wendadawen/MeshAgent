@@ -431,10 +431,10 @@ async fn handle_read_child(
 
     let pending_questions: Vec<Value> = coord
         .sessions
-        .list_collab_pending_questions(Some(&parent.id))
+        .list_collab_pending_questions_for_child(child_id)
         .await
         .into_iter()
-        .filter(|q| q.child_id == child_id)
+        .filter(|q| q.parent_id == parent.id)
         .map(|q| {
             json!({
                 "request_id": q.request_id,

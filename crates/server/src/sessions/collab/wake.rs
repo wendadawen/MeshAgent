@@ -1,7 +1,6 @@
 //! 协作续跑、子提问权威查询与受限唤醒原语：校验授权/暂停/真人优先，严格按实际可见轮次确认回执。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, SessionStatus};
@@ -16,18 +15,6 @@ use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 use crate::util::{now_ms, truncate_chars};
 
 const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
-
-/// 直属未归档子会话中等待父会话处理的待决提问快照（直接查询内存活跃态 `lives`，无影子状态）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingCollabQuestion {
-    pub parent_id: String,
-    pub child_id: String,
-    pub child_title: String,
-    pub request_id: String,
-    pub prompt: String,
-    pub deferred: bool,
-    pub created_at: i64,
-}
 
 /// 父会话唤醒门禁结论。
 enum WakeGate {
@@ -181,140 +168,6 @@ impl SessionManager {
             .unwrap_or(true)
     }
 
-    /// 按单个已知 `child_id` 精确查询其未归档待父处理提问，避免回扫全表或其他兄弟子会话。
-    pub async fn list_collab_pending_questions_for_child(
-        &self,
-        child_id: &str,
-    ) -> Vec<PendingCollabQuestion> {
-        if let Some(live) = self.lives.lock().await.get(child_id).cloned() {
-            let state = live.inner.lock().await;
-            if state.session.archived || state.pending_questions.is_empty() {
-                return Vec::new();
-            }
-            let Some(ref pid) = state.session.parent_id else {
-                return Vec::new();
-            };
-            let mut items: Vec<PendingCollabQuestion> = state
-                .pending_questions
-                .iter()
-                .filter(|q| q.awaiting_parent)
-                .map(|q| PendingCollabQuestion {
-                    parent_id: pid.clone(),
-                    child_id: state.session.id.clone(),
-                    child_title: state.session.title.clone(),
-                    request_id: q.id.clone(),
-                    prompt: q.summary(),
-                    deferred: q.deferred,
-                    created_at: q.created_at,
-                })
-                .collect();
-            sort_pending_questions(&mut items);
-            return items;
-        }
-        let Ok(session) = self.stored_session(child_id).await else {
-            return Vec::new();
-        };
-        if session.archived {
-            return Vec::new();
-        }
-        let Some(ref pid) = session.parent_id else {
-            return Vec::new();
-        };
-        let deferred =
-            crate::sessions::records::load_pending_deferred_questions(&self.engine, child_id).await;
-        let mut items: Vec<PendingCollabQuestion> = deferred
-            .into_iter()
-            .filter(|q| q.awaiting_parent)
-            .map(|q| PendingCollabQuestion {
-                parent_id: pid.clone(),
-                child_id: session.id.clone(),
-                child_title: session.title.clone(),
-                request_id: q.id.clone(),
-                prompt: q.summary(),
-                deferred: q.deferred,
-                created_at: q.created_at,
-            })
-            .collect();
-        sort_pending_questions(&mut items);
-        items
-    }
-
-    /// 权威只读查询待父会话处理的子会话提问列表（先查内存活跃态 `lives`，再仅补扫含提问事件的冷子会话）：
-    /// - `parent_id = Some(pid)`：仅查该父会话下含提问事件的未归档直属子会话；
-    /// - `parent_id = None`：仅查存在提问事件的未归档子会话，消除 N+1 全表 `UNION ALL`。
-    ///
-    /// 按 `(created_at, child_id, request_id)` 升序排列。
-    pub async fn list_collab_pending_questions(
-        &self,
-        parent_id: Option<&str>,
-    ) -> Vec<PendingCollabQuestion> {
-        let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
-        let mut items = Vec::new();
-        let mut seen_ids = HashSet::with_capacity(snapshot.len());
-        for live in snapshot {
-            let state = live.inner.lock().await;
-            seen_ids.insert(state.session.id.clone());
-            if state.session.archived || state.pending_questions.is_empty() {
-                continue;
-            }
-            let Some(ref pid) = state.session.parent_id else {
-                continue;
-            };
-            if parent_id.is_some_and(|expected| expected != pid.as_str()) {
-                continue;
-            }
-            for q in state.pending_questions.iter().filter(|q| q.awaiting_parent) {
-                items.push(PendingCollabQuestion {
-                    parent_id: pid.clone(),
-                    child_id: state.session.id.clone(),
-                    child_title: state.session.title.clone(),
-                    request_id: q.id.clone(),
-                    prompt: q.summary(),
-                    deferred: q.deferred,
-                    created_at: q.created_at,
-                });
-            }
-        }
-        match self
-            .engine
-            .store
-            .list_child_sessions_with_questions(parent_id)
-            .await
-        {
-            Ok(sessions) => {
-                for session in sessions {
-                    if session.archived || seen_ids.contains(&session.id) {
-                        continue;
-                    }
-                    let Some(ref pid) = session.parent_id else {
-                        continue;
-                    };
-                    let deferred = crate::sessions::records::load_pending_deferred_questions(
-                        &self.engine,
-                        &session.id,
-                    )
-                    .await;
-                    for q in deferred.into_iter().filter(|q| q.awaiting_parent) {
-                        items.push(PendingCollabQuestion {
-                            parent_id: pid.clone(),
-                            child_id: session.id.clone(),
-                            child_title: session.title.clone(),
-                            request_id: q.id.clone(),
-                            prompt: q.summary(),
-                            deferred: q.deferred,
-                            created_at: q.created_at,
-                        });
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!("list_collab_pending_questions 扫描冷子会话失败: {err}");
-            }
-        }
-        sort_pending_questions(&mut items);
-        items
-    }
-
     /// 父会话唤醒统一门禁（调用方持父 `action` 锁）：顶层/归档/错误态/暂停/授权依次判定，
     /// 全部通过后：空闲且无待决项为 `Ready`；空闲却挂有待真人处理的 `pending_questions` 或搁置 `queue`
     /// 因不会自然产出 `TurnFinished`，返回 `Reject` 使子提问立即转人工且不消费协作回执；仅有活跃回合时返回 `Busy`。
@@ -462,16 +315,6 @@ impl SessionManager {
     }
 }
 
-fn sort_pending_questions(items: &mut [PendingCollabQuestion]) {
-    items.sort_by(|a, b| {
-        a.created_at
-            .cmp(&b.created_at)
-            .then_with(|| a.child_id.cmp(&b.child_id))
-            .then_with(|| a.request_id.cmp(&b.request_id))
-    });
-}
-
-/// 校验已驻留内存的子会话是否仍未归档、归属指定父会话且挂有对应 `awaiting_parent` 提问。
 async fn child_live_has_awaiting_question(
     child_live: &LiveSession,
     parent_id: &str,

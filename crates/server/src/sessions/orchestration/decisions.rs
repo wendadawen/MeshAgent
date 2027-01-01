@@ -258,6 +258,13 @@ impl SessionManager {
                         "该提问已升级给人处理，父会话无权再裁决".into(),
                     ));
                 }
+                if expected_parent.is_some() {
+                    crate::sessions::collab::check_parent_answer(
+                        item,
+                        answer,
+                        state.session.provider,
+                    )?;
+                }
                 if item.deferred && state.in_flight_deferred_answers.contains_key(question_id) {
                     return Err(SessionError::Busy);
                 }

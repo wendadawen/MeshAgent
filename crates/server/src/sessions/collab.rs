@@ -2,6 +2,7 @@
 
 mod followup;
 mod live;
+mod questions;
 mod read;
 mod wake;
 
@@ -21,8 +22,9 @@ use crate::util::now_ms;
 #[cfg(test)]
 pub(super) use live::publish_turn_finished;
 pub(in crate::sessions) use live::{publish_collab_turn_locked, settle_turn_atomic};
+pub use questions::PendingCollabQuestion;
+pub(super) use questions::check_parent_answer;
 pub use read::CollabTurnOutput;
-pub use wake::PendingCollabQuestion;
 
 pub const DELEGATED_MODELS_KEY: &str = "delegated_models";
 pub(super) const MAX_COLLAB_ERROR_CHARS: usize = 512;

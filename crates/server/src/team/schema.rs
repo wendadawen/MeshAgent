@@ -140,7 +140,7 @@ pub(super) fn tool_definitions() -> Value {
                     "child_id": { "type": "string" },
                     "request_id": { "type": "string" },
                     "action": { "type": "string", "enum": ["answer", "escalate"] },
-                    "answer": { "type": "string", "description": "Answer text when action is answer." }
+                    "answer": { "type": "string", "description": "选择题使用选项 ID 或原文。多题按 1. 答案、2. 答案逐行回答。信息不全时转交给人。" }
                 }
             },
             "annotations": annotations(false, false, false)
