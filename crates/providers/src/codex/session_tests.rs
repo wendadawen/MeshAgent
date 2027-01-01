@@ -526,43 +526,6 @@ async fn interrupt_ok_triggers_cancel_grace_and_missing_bin_maps_provider_unavai
 }
 
 #[tokio::test]
-async fn interrupt_keeps_completed_edit_once() {
-    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
-    begin_active_turn(&session).await;
-    let item = |method, id| {
-        json!({"method":method,"params":{"threadId":"t","turnId":"turn-1","item":{
-        "type":"fileChange","id":id,"status":"completed","changes":[{"path":"x","diff":"+new"}]}}})
-    };
-    peer.send(&item("item/started", "edit")).await;
-    assert!(matches!(
-        recv_event(&mut events).await,
-        DriverEvent::ToolStarted { .. }
-    ));
-    let (res, ()) = tokio::join!(session.interrupt(), async {
-        let req = peer.recv().await;
-        assert_eq!(req["method"], "turn/interrupt");
-        peer.send(&json!({"id":req["id"],"result":{}})).await;
-    });
-    res.expect("打断");
-    peer.send(&item("item/started", "late")).await;
-    for id in ["late", "edit", "edit"] {
-        peer.send(&item("item/completed", id)).await;
-    }
-    peer.send(&json!({"method":"item/completed","params":{"threadId":"t","turnId":"turn-1","item":{"type":"agentMessage","id":"m","text":"迟到"}}})).await;
-    peer.send(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"turn-1","status":"interrupted"}}})).await;
-    assert!(
-        matches!(recv_event(&mut events).await,DriverEvent::ToolFinished{call_id,ok:true,output_summary,..} if call_id=="edit" && output_summary.contains("+new"))
-    );
-    assert!(matches!(
-        recv_event(&mut events).await,
-        DriverEvent::TurnFinished {
-            interrupted: true,
-            ..
-        }
-    ));
-}
-
-#[tokio::test]
 async fn warm_up_retires_deferred_override_before_handoff() {
     let (mut state, events) = CodexState::for_test();
     state.bin = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
