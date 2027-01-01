@@ -184,7 +184,7 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
         .await?;
     let _ = store.latest_seq().await?;
 
-    // BUG-356: corrupt row in links / external_mcps must not break healthy rows.
+    // 损坏的名称导致完整列表报错，不影响单条健康记录和只投影哈希的查询。
     store
         .save_link(&StoredLink {
             info: mesh_protocol::LinkInfo {
@@ -199,10 +199,16 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
     sqlx::query("INSERT INTO links (id, name, token_hash, paired_at, last_seen_at) VALUES ('link-bad', X'FF', 'h-bad', 'nan', 1)")
         .execute(&raw_pool)
         .await?;
+    assert!(store.list_links().await.is_err());
+    assert_eq!(
+        store.get_link("link-ok").await?.ok_or("有效连接丢失")?.id,
+        "link-ok"
+    );
+    assert_eq!(store.list_link_token_hashes().await?.len(), 2);
+    assert!(store.delete_link("link-bad").await?);
     let links = store.list_links().await?;
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].id, "link-ok");
-    assert_eq!(store.list_link_token_hashes().await?.len(), 2);
 
     // BUG-921: case-insensitive duplicate external MCP name must be rejected.
     let mcp = ExternalMcpServer {
@@ -259,7 +265,7 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
 }
 
 #[tokio::test]
-async fn bug_770_and_891_skip_corrupt_tail_and_keep_newest_turn_user_message() -> TestResult {
+async fn offline_cleanup_removes_retired_tail_and_keeps_newest_turn_user_message() -> TestResult {
     let dir = TempDir::new("bug770-891")?;
     let store = SqliteStore::open(&dir.0).await?;
     let valid = store
@@ -272,7 +278,7 @@ async fn bug_770_and_891_skip_corrupt_tail_and_keep_newest_turn_user_message() -
         )
         .await?;
 
-    // BUG-770: 1000 corrupt/retired tail rows must be skipped smoothly in bounded batches.
+    // 当前库读到退役行应报错。旧库首次启动按批次清理，再打开仍保持原始高水位。
     let raw_pool =
         sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.0.join("mesh.db").display())).await?;
     let mut tx = raw_pool.begin().await?;
@@ -283,6 +289,19 @@ async fn bug_770_and_891_skip_corrupt_tail_and_keep_newest_turn_user_message() -
             .await?;
     }
     tx.commit().await?;
+    assert!(
+        store
+            .list_session_events_before("s1", None, 1)
+            .await
+            .is_err()
+    );
+    sqlx::query("DELETE FROM meta WHERE key='event_contract'")
+        .execute(&raw_pool)
+        .await?;
+    raw_pool.close().await;
+    store.close().await;
+    let store = SqliteStore::open(&dir.0).await?;
+    assert_eq!(store.latest_seq().await?, valid.seq + 1000);
     let latest = store.list_session_events_before("s1", None, 1).await?;
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].seq, valid.seq);
