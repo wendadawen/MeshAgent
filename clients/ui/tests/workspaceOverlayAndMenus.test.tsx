@@ -58,7 +58,13 @@ describe("工作区浮层、大纲与右键菜单回归", () => {
     const localHub = testHub("hub-local", "Local");
     const setVisible = vi.fn();
     const { bridge } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-local",
+      }),
       listHubs: async () => [localHub],
       getHubState: async () => testConnectedState("hub-local", "Local"),
       browser: {

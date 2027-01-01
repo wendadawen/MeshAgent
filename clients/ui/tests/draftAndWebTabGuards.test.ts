@@ -76,18 +76,40 @@ describe("第 4 轮前端守卫", () => {
     expect(normalizeDesktopBrowserUrl("https://example.com/a")).toBe("https://example.com/a");
   });
 
-  it("同机地址忽略大小写，并覆盖 127 网段与无端口回环", () => {
-    expect(isOnThisMachine(hub("WS://LOCALHOST/ws"))).toBe(true);
-    expect(isOnThisMachine(hub("ws://127.1.2.3:9/ws"))).toBe(true);
-    expect(isOnThisMachine(hub("wss://[::1]/ws"))).toBe(true);
-    expect(isOnThisMachine(hub("ws://192.168.1.8:39771/ws"))).toBe(false);
+  it("不同节点即使含回环也不能重启，停机后保留已确认的本机节点", async () => {
+    const { bridge } = createTestBridge({
+      capabilities: { canStartLocalHub: true },
+      localHubStatus: async () => ({ supported: true, running: false, pairingCode: null }),
+    });
+    const stop = vi.fn();
+    useMesh.setState({
+      localHub: { supported: true, running: true, pairingCode: null, nodeId: "other" },
+    });
+    expect(isOnThisMachine(hub("ws://127.1.2.3:9/ws"))).toBe(false);
+    await expect(restartLocalHubWith(bridge, stop, vi.fn(), () => true)).rejects.toMatchObject({
+      code: "local_hub_start_failed",
+    });
+    expect(stop).not.toHaveBeenCalled();
+    useMesh.setState({
+      localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub" },
+    });
+    await refreshLocalHubStatus(bridge, () => true);
+    expect(isOnThisMachine(hub("ws://192.168.1.8:4132/ws"))).toBe(true);
   });
 
   it("旧 Hub 超时未退出时中止重启，查询失败保留原状态", async () => {
+    useMesh.setState({
+      localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub" },
+    });
     const start = vi.fn(async () => undefined);
     const { bridge } = createTestBridge({
       capabilities: { canStartLocalHub: true },
-      localHubStatus: async () => ({ supported: true, running: true, pairingCode: null }),
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub",
+      }),
       startLocalHub: start,
     });
     vi.useFakeTimers();

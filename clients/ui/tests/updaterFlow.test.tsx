@@ -349,6 +349,7 @@ describe("updaterFlow", () => {
         },
       ],
       localHub: {
+        nodeId: "h1",
         supported: true,
         running: true,
         pairingCode: null,
@@ -465,6 +466,7 @@ describe("updaterFlow", () => {
           via: "lan",
         },
         localHub: {
+          nodeId: "h1",
           supported: true,
           running: true,
           pairingCode: null,

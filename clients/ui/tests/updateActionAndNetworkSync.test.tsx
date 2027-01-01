@@ -54,6 +54,7 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
       hubId: "h1",
       hubs: [testHub("h1", "Mac")],
       localHub: {
+        nodeId: "h1",
         supported: true,
         running: true,
         pairingCode: null,
@@ -102,6 +103,7 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
       hubId: "h1",
       hubs: [testHub("h1", "Mac")],
       localHub: {
+        nodeId: "h1",
         supported: true,
         running: true,
         pairingCode: null,

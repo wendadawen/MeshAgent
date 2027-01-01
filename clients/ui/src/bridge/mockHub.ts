@@ -306,6 +306,7 @@ export function createMockHub(
     localHubStatus: () => ({
       supported: true,
       running,
+      nodeId: MOCK_HUB_ID,
       pairingCode: running && !firstCodeUsed ? FIRST_CODE : null,
     }),
     startLocalHub: () => setRunning(true),

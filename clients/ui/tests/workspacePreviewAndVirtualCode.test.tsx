@@ -213,7 +213,13 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
     const setVisible = vi.fn();
     const localHub = testHub("hub-local", "Local");
     const { bridge } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-local",
+      }),
       listHubs: async () => [localHub],
       getHubState: async () => testConnectedState("hub-local", "Local"),
       browser: {

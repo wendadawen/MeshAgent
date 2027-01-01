@@ -171,6 +171,7 @@ describe("设置页、MCP、本机重启与更新文案", () => {
       hubName: "Local",
       hubs: [{ ...testHub("h1", "Local"), lanUrls: ["ws://127.0.0.1:4000/ws"] }],
       localHub: {
+        nodeId: "h1",
         supported: true,
         running: true,
         pairingCode: null,

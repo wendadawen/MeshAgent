@@ -12,13 +12,19 @@ export const EMPTY_LOCAL_HUB: LocalHubStatus = {
   canQuickConnect: false,
 };
 
-/** 地址指向本机回环的 Hub，就是与本 Link 同机的 Hub。 */
 export function isOnThisMachine(hub: HubEntry | undefined): boolean {
-  return (
-    hub?.lanUrls.some((url) =>
-      /^wss?:\/\/(?:127(?:\.\d{1,3}){3}|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(url),
-    ) ?? false
-  );
+  const { nodeId } = useMesh.getState().localHub;
+  return Boolean(nodeId && nodeId === hub?.hubId);
+}
+
+function recordLocalHub(status: LocalHubStatus) {
+  // 停机时发现文件已删除，保留本次运行中确认过的节点，供启动入口判断归属。
+  useMesh.setState(({ localHub }) => ({
+    localHub:
+      status.running || !status.supported
+        ? status
+        : { ...status, nodeId: status.nodeId ?? localHub.nodeId },
+  }));
 }
 
 /** 重新查询同机 Hub 是否在运行（Hub 可能被某个 Link 停止或自行退出）。 */
@@ -33,7 +39,7 @@ export async function refreshLocalHubStatus(
   }
   try {
     const status = await b.localHubStatus();
-    if (isCurrent()) useMesh.setState({ localHub: status });
+    if (isCurrent()) recordLocalHub(status);
   } catch {
     // 查询失败保留上次状态，避免打断启动或重启。
   }
@@ -110,15 +116,22 @@ export function restartLocalHubWith(
   isCurrent: () => boolean,
 ): Promise<void> {
   return runLocalHubLifecycle(b, connectHub, isCurrent, async () => {
+    const { hubId, localHub } = useMesh.getState();
+    if (!hubId || !localHub.running || hubId !== localHub.nodeId) {
+      throw fail("local_hub_start_failed", "只能重启本机 Hub");
+    }
     await stopHub();
     if (!isCurrent()) return;
     const deadline = Date.now() + STOP_WAIT_MS;
     while (Date.now() < deadline && isCurrent()) {
       const status = await b.localHubStatus();
       if (!isCurrent()) return;
+      if (status.nodeId && status.nodeId !== hubId) {
+        throw fail("local_hub_start_failed", "本机 Hub 已更换，已中止重启");
+      }
       if (!status.running) {
         // 停服确认后立即同步 running=false，防止随后 startLocalHub 失败时 UI 隐藏「启动」恢复按钮。
-        useMesh.setState({ localHub: status });
+        recordLocalHub(status);
         return;
       }
       await new Promise<void>((resolve) => window.setTimeout(resolve, 100));

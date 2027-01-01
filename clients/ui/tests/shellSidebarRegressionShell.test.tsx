@@ -556,6 +556,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     }
     const baseConn = testConnectedState("local-hub", "本机 Hub");
     useMesh.setState({
+      localHub: { supported: true, running: true, pairingCode: null, nodeId: "local-hub" },
       hubId: "local-hub",
       hubs: [
         {

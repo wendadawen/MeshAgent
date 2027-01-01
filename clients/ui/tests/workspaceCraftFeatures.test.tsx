@@ -328,7 +328,13 @@ describe("核心交互与工作区能力回归", () => {
     };
     const createTab = vi.fn(async () => "tab-5173");
     const { bridge, emit } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-a",
+      }),
       browser: {
         getState: async () => ({ tabs: [], activeId: null, visible: false }),
         subscribe: () => () => undefined,

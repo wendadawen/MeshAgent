@@ -64,6 +64,7 @@ async function setupMockBridge(opts: {
       updateHubNetwork: vi.fn(async () => opts.hub),
       localHubStatus: vi.fn(async () => ({
         supported: canStartLocalHub,
+        nodeId: LOCAL_HUB.hubId,
         running: true,
         pairingCode: null,
       })),

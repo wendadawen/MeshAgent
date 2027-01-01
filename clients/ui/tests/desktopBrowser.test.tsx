@@ -160,6 +160,7 @@ let stopConn: (() => void) | null = null;
 beforeEach(() => {
   useDesktopBrowser.setState({ tabs: [], activeId: null, visible: false, overlayCount: 0 });
   resetMeshState({
+    localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub-1" },
     hubId: "hub-1",
     hubs: [testHub("hub-1", "Hub 1")],
     mode: "chat",
@@ -252,7 +253,13 @@ describe("desktopBrowser 状态层与遮罩计数", () => {
       visible: false,
     });
     const { bridge, emit } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-1",
+      }),
       browser: fakeBrowser.api,
       listHubs: async () => [testHub("hub-1", "Hub 1")],
       connect: async () => {
@@ -267,6 +274,7 @@ describe("desktopBrowser 状态层与遮罩计数", () => {
     });
 
     stopConn = connection.startConnection(bridge);
+    await connection.refreshLocalHub();
     await waitFor(() => expect(useDesktopBrowser.getState().tabs).toHaveLength(1));
 
     setDesktopBrowserVisible(true);
@@ -300,11 +308,18 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
   it("无标签显示空态并隐藏原生视图；有标签时同步 bounds 并在遮罩/弹窗/卸载时隐藏", async () => {
     const fakeBrowser = createFakeBrowser();
     const { bridge } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-1",
+      }),
       browser: fakeBrowser.api,
       listHubs: async () => [testHub("hub-1", "Hub 1")],
     });
     stopConn = connection.startConnection(bridge);
+    await connection.refreshLocalHub();
 
     const { rerender, unmount } = render(<WebTab sessionId="s1" active />);
     await waitFor(() => expect(screen.getByText("暂无网页")).toBeTruthy());
@@ -381,11 +396,18 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     const s1 = testSession({ id: "s1", cwd: "/repo" });
     const fakeBrowser = createFakeBrowser();
     const { bridge } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-1",
+      }),
       browser: fakeBrowser.api,
       listHubs: async () => [testHub("hub-1", "Hub 1")],
     });
     stopConn = connection.startConnection(bridge);
+    await connection.refreshLocalHub();
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
 
     // 桌面端 Electron：无网页标签时顶栏保留「网页」入口
@@ -468,11 +490,18 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     const localA = testHub("hub-a", "本机 A");
     const fakeBrowser = createFakeBrowser();
     const { bridge } = createTestBridge({
-      capabilities: { canNativeBrowser: true },
+      capabilities: { canNativeBrowser: true, canStartLocalHub: true },
+      localHubStatus: async () => ({
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "hub-a",
+      }),
       browser: fakeBrowser.api,
       listHubs: async () => [localA, remoteHub],
     });
     stopConn = connection.startConnection(bridge);
+    await connection.refreshLocalHub();
 
     const sA = testSession({ id: "s1", archived: false });
     useMesh.setState({

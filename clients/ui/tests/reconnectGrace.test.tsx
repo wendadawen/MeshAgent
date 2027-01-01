@@ -273,7 +273,7 @@ describe("短闪断静默宽限与无感恢复", () => {
       hubs: [localHub],
       hubId: localHub.hubId,
       hubName: localHub.name,
-      localHub: { supported: true, running: false, pairingCode: null },
+      localHub: { nodeId: "hub-local", supported: true, running: false, pairingCode: null },
       connection: { state: "reconnecting", attempt: 1 },
       reconnectGrace: { via: "lan", meta: "局域网 · 4ms" },
     });

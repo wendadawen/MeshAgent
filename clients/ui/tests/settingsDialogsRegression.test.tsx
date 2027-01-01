@@ -91,7 +91,7 @@ describe("设置页并发锁与跨 Hub 隔离", () => {
       hubId: "h1",
       hubName: "Local",
       hubs: [{ ...testHub("h1", "Local"), lanUrls: ["ws://127.0.0.1:4000/ws"] }],
-      localHub: { supported: true, running: true, pairingCode: null },
+      localHub: { nodeId: "h1", supported: true, running: true, pairingCode: null },
       connection: connected("h1", "Local"),
     });
     const svc = render(<HubServicePage />);

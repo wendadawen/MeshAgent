@@ -67,7 +67,9 @@ describe("linkRouter", () => {
     expect(canOpenDownloadOnClient(local)).toBe(false);
     expect(canOpenDownloadOnClient("http://192.168.0.8/report.zip")).toBe(false);
     expect(canOpenDownloadOnClient("https://localhost.example.com/report.zip")).toBe(true);
-    useMesh.setState({ hubs: [{ ...hub, lanUrls: ["ws://127.0.0.1:39771/ws"] }] });
+    useMesh.setState({
+      localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub" },
+    });
     expect(canOpenDownloadOnClient(local)).toBe(true);
   });
 
@@ -152,7 +154,9 @@ describe("linkRouter", () => {
     expect(useMesh.getState().panels.s1).toBeUndefined();
     expect(useMesh.getState().toasts.some((t) => t.tone === "error")).toBe(true);
 
-    useMesh.setState({ hubs: [{ ...remoteHub, lanUrls: ["ws://127.0.0.1:39771/ws"] }] });
+    useMesh.setState({
+      localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub-r" },
+    });
     handleMarkdownLink("s1", "http://127.0.0.1:3000/dashboard");
     expect(open).toHaveBeenCalledWith(
       "http://127.0.0.1:3000/dashboard",

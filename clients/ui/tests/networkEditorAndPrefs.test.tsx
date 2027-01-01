@@ -150,7 +150,7 @@ describe("外部编辑器入口", () => {
       stop?.();
       stop = undefined;
       useMesh.setState((s) => ({
-        hubs: s.hubs.map((hub) => ({ ...hub, lanUrls: ["ws://192.168.1.5:39771/ws"] })),
+        localHub: { ...s.localHub, nodeId: "other" },
       }));
     });
     fireEvent.click(view.getByTitle("更多操作"));
