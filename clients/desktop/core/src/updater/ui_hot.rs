@@ -6,10 +6,12 @@ use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
     EMBEDDED_PUBKEY, ProbeOutcome, ResolvedUiBundle, UiCheckRequest, UiPlatform, UpdateKind,
     UpdateStateDto, UpdaterConfig, VerifiedDesktopRelease, VerifiedUiRelease, check_desktop_update,
-    check_ui_update, cleanup_stale_ui_bundles, confirm_active_ui_bundle,
-    download_verified_desktop_archive, download_verified_ui_bundle, github_repo,
-    install_ui_bundle_from_archive, verify_cached_desktop_archive, verify_cached_ui_bundle,
+    check_native_then_ui, cleanup_stale_ui_bundles, clear_active_ui_bundle,
+    confirm_active_ui_bundle, download_verified_desktop_archive, download_verified_ui_bundle,
+    github_repo, install_ui_bundle_from_archive, load_active_ui_bundle,
+    verify_cached_desktop_archive, verify_cached_ui_bundle,
 };
+use serde::Serialize;
 
 use crate::commands::HostEvent;
 
@@ -96,7 +98,51 @@ pub(super) async fn verify_pending_cached(
     }
 }
 
+/// Electron 启动期由 Rust 单一真源解析返回的初始热更前端目录描述。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InitialUiBundleDto {
+    pub dir: String,
+    pub version: String,
+    pub confirmed: bool,
+}
+
 impl UpdaterManager {
+    /// 启动期按 Rust 单一真源校验 `protocol_version` / SemVer / `boot_attempts` 并递增未确认启动计数。
+    pub fn resolve_initial_ui(&self) -> Option<InitialUiBundleDto> {
+        let resolved = load_active_ui_bundle(
+            &self.config.app_data_dir,
+            &self.config.app_version,
+            PROTOCOL_VERSION,
+            true,
+        );
+        let dto = resolved.as_ref().map(|b| InitialUiBundleDto {
+            dir: b.dir.to_string_lossy().into_owned(),
+            version: b.version.clone(),
+            confirmed: b.confirmed,
+        });
+        if let Ok(mut guard) = self.active_ui.lock() {
+            *guard = resolved;
+        }
+        dto
+    }
+
+    /// 渲染进程崩溃或首屏确认看门狗超时时，同步清理磁盘 `active.json` 与内存 `active_ui` 回落内置前端。
+    pub fn rollback_unconfirmed_ui(&self) -> bool {
+        let Ok(mut guard) = self.active_ui.lock() else {
+            return false;
+        };
+        let Some(active) = guard.as_ref() else {
+            return false;
+        };
+        if active.confirmed {
+            return false;
+        }
+        clear_active_ui_bundle(&self.config.app_data_dir);
+        *guard = None;
+        true
+    }
+
     /// 返回对外展示与前端热更比较用的生效版本号（已激活前端热更时为其版本，否则为原生壳版本）。
     pub fn effective_version(&self) -> String {
         self.active_ui
@@ -142,43 +188,27 @@ impl UpdaterManager {
         cfg: &UpdaterConfig,
     ) -> Result<ProbeOutcome<PendingDesktopRelease>, String> {
         let native_ver = self.config.app_version.clone();
-        match check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, cfg).await {
-            Ok(ProbeOutcome::Found {
-                release,
-                winning_prefix,
-            }) => Ok(ProbeOutcome::Found {
-                release: PendingDesktopRelease::Native(release),
-                winning_prefix,
-            }),
-            Ok(ProbeOutcome::UpToDate { official_error }) => {
-                let effective = self.effective_version();
-                let req = UiCheckRequest {
-                    repo: github_repo(),
-                    pubkey_base64: EMBEDDED_PUBKEY,
-                    platform: UiPlatform::Desktop,
-                    native_version: &native_ver,
-                    effective_version: &effective,
-                    protocol_version: PROTOCOL_VERSION,
-                };
-                match check_ui_update(req, cfg).await {
-                    Ok(ProbeOutcome::Found {
-                        release,
-                        winning_prefix,
-                    }) => Ok(ProbeOutcome::Found {
-                        release: PendingDesktopRelease::Ui(release),
-                        winning_prefix,
-                    }),
-                    Ok(ProbeOutcome::UpToDate { .. }) => {
-                        Ok(ProbeOutcome::UpToDate { official_error })
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "检查共享前端热更清单未命中，回落原生检查结果");
-                        Ok(ProbeOutcome::UpToDate { official_error })
-                    }
-                }
-            }
-            Err(err) => Err(err),
-        }
+        let effective = self.effective_version();
+        let has_pending_ui = self.core.with_pending(|p| {
+            p.is_some_and(|item| matches!(item.release, PendingDesktopRelease::Ui(_)))
+        });
+        let ui_req = UiCheckRequest {
+            repo: github_repo(),
+            pubkey_base64: EMBEDDED_PUBKEY,
+            platform: UiPlatform::Desktop,
+            native_version: &native_ver,
+            effective_version: &effective,
+            protocol_version: PROTOCOL_VERSION,
+        };
+        check_native_then_ui(
+            check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, cfg),
+            ui_req,
+            cfg,
+            has_pending_ui,
+            PendingDesktopRelease::Native,
+            PendingDesktopRelease::Ui,
+        )
+        .await
     }
 
     pub(super) async fn find_verified_pending_cache(

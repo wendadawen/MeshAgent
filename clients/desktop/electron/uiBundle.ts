@@ -1,175 +1,39 @@
-// 桌面端前端热更目录解析、防白屏启动计数回滚与热切路径安全校验（纯模块，零 Electron 运行时依赖）。
+// 桌面端前端热更目录安全边界校验、启动单一真源适配与首屏确认看门狗（纯模块，零 Electron 运行时依赖）。
 
 import fs from "node:fs";
 import path from "node:path";
+import { MIME_BY_EXT } from "./mainHelpers.js";
 
 const UI_BUNDLES_DIR = "ui-bundles";
 const ACTIVE_UI_FILE = "active.json";
-const MAX_UNCONFIRMED_BOOTS = 2;
-const SAFE_BUNDLE_DIR_RE = /^v[0-9A-Za-z._-]{1,139}$/;
+const ASSET_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+export const UI_CONFIRM_WATCHDOG_MS = 15_000;
 
-interface ActiveUiRecord {
+export interface InitialUiBundleDto {
+  dir: string;
   version: string;
-  min_native_version: string;
-  protocol_version: number;
-  bundle_dir: string;
   confirmed: boolean;
-  boot_attempts: number;
 }
 
-function parseSemverTuple(raw: string): [number, number, number, string] | null {
-  const clean = raw.trim().replace(/^[vV]/, "").split("+")[0] ?? "";
-  const match = clean.match(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/);
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] ?? ""];
-}
-
-function comparePrerelease(a: string, b: string): number {
-  if (a === b) return 0;
-  if (!a) return 1;
-  if (!b) return -1;
-  const pa = a.split(".");
-  const pb = b.split(".");
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i += 1) {
-    const sa = pa[i];
-    const sb = pb[i];
-    if (sa === undefined) return -1;
-    if (sb === undefined) return 1;
-    if (sa === sb) continue;
-    const na = /^\d+$/.test(sa);
-    const nb = /^\d+$/.test(sb);
-    if (na && nb) return Number(sa) < Number(sb) ? -1 : 1;
-    if (na) return -1;
-    if (nb) return 1;
-    return sa < sb ? -1 : 1;
-  }
-  return 0;
-}
-
-export function compareSemver(a: string, b: string): number | null {
-  const va = parseSemverTuple(a);
-  const vb = parseSemverTuple(b);
-  if (!va || !vb) return null;
-  for (let i = 0; i < 3; i += 1) {
-    if (va[i]! !== vb[i]!) return va[i]! < vb[i]! ? -1 : 1;
-  }
-  return comparePrerelease(va[3], vb[3]);
-}
-
-function isRegularNonEmptyFile(filePath: string): boolean {
-  try {
-    const st = fs.lstatSync(filePath);
-    return st.isFile() && !st.isSymbolicLink() && st.size > 0;
-  } catch {
-    return false;
-  }
+export interface ActiveUiState {
+  dir: string;
+  usingBundle: boolean;
+  confirmed: boolean;
 }
 
 function isRealDirWithIndex(dirPath: string): boolean {
   try {
     const st = fs.lstatSync(dirPath);
     if (!st.isDirectory() || st.isSymbolicLink()) return false;
-    return isRegularNonEmptyFile(path.join(dirPath, "index.html"));
+    const idx = fs.lstatSync(path.join(dirPath, "index.html"));
+    return idx.isFile() && !idx.isSymbolicLink() && idx.size > 0;
   } catch {
     return false;
   }
 }
 
-function readActiveRecord(activePath: string): ActiveUiRecord | null {
-  try {
-    const st = fs.lstatSync(activePath);
-    if (!st.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > 16_384) {
-      return null;
-    }
-    const parsed: unknown = JSON.parse(fs.readFileSync(activePath, "utf8"));
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const rec = parsed as Record<string, unknown>;
-    if (
-      typeof rec.version !== "string" ||
-      typeof rec.min_native_version !== "string" ||
-      typeof rec.protocol_version !== "number" ||
-      typeof rec.bundle_dir !== "string" ||
-      typeof rec.confirmed !== "boolean" ||
-      typeof rec.boot_attempts !== "number" ||
-      !Number.isInteger(rec.boot_attempts) ||
-      rec.boot_attempts < 0
-    ) {
-      return null;
-    }
-    return {
-      version: rec.version,
-      min_native_version: rec.min_native_version,
-      protocol_version: rec.protocol_version,
-      bundle_dir: rec.bundle_dir,
-      confirmed: rec.confirmed,
-      boot_attempts: rec.boot_attempts,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeJsonAtomic(filePath: string, value: ActiveUiRecord): void {
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    fs.renameSync(tmp, filePath);
-  } catch {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // ignore
-    }
-  }
-}
-
-export interface ActiveUiState {
-  dir: string;
-  usingBundle: boolean;
-}
-
-/** 启动期解析应加载的前端目录：校验版本与完整性，连续未确认启动超限自动回滚至内置前端。 */
-export function resolveInitialUiDistDir(
-  appDataDir: string,
-  bundledUiDistDir: string,
-  appVersion: string,
-): ActiveUiState {
-  const fallback: ActiveUiState = { dir: bundledUiDistDir, usingBundle: false };
-  const rootDir = path.join(appDataDir, UI_BUNDLES_DIR);
-  const activePath = path.join(rootDir, ACTIVE_UI_FILE);
-  const rec = readActiveRecord(activePath);
-  if (!rec) return fallback;
-  if (!SAFE_BUNDLE_DIR_RE.test(rec.bundle_dir) || rec.bundle_dir.includes("..")) {
-    return fallback;
-  }
-  const cmpNew = compareSemver(rec.version, appVersion);
-  const cmpMin = compareSemver(appVersion, rec.min_native_version);
-  if (cmpNew === null || cmpMin === null || cmpNew <= 0 || cmpMin < 0) {
-    return fallback;
-  }
-  const candidate = path.join(rootDir, rec.bundle_dir);
-  if (!isRealDirWithIndex(candidate)) return fallback;
-  if (!rec.confirmed) {
-    if (rec.boot_attempts >= MAX_UNCONFIRMED_BOOTS) {
-      try {
-        fs.rmSync(activePath, { force: true });
-      } catch {
-        // ignore
-      }
-      return fallback;
-    }
-    writeJsonAtomic(activePath, {
-      ...rec,
-      boot_attempts: rec.boot_attempts + 1,
-    });
-  }
-  return { dir: candidate, usingBundle: true };
-}
-
-/** 校验 `HostEvent::UiReload` 传入目录必须位于 `<appDataDir>/ui-bundles` 内且含有效 `index.html`。 */
+/** 校验 `mesh-desktop-core` 返回的热更目录必须位于 `<appDataDir>/ui-bundles` 内且含有效 `index.html`。 */
 export function validateReloadUiDistDir(
   appDataDir: string,
   bundledUiDistDir: string,
@@ -195,15 +59,251 @@ export function validateReloadUiDistDir(
   }
 }
 
-/** 渲染进程异常退出时，若当前热更包尚未确认稳定则立即撤销并回落内置前端。 */
-export function rollbackUnconfirmedUiBundle(appDataDir: string): boolean {
-  const activePath = path.join(appDataDir, UI_BUNDLES_DIR, ACTIVE_UI_FILE);
-  const rec = readActiveRecord(activePath);
-  if (!rec || rec.confirmed) return false;
+/** 将 `mesh-desktop-core` 单一真源（已校验 `protocol_version`、SemVer 与启动计数）解析结果转为活跃目录状态。 */
+export function resolveInitialUiFromCore(
+  appDataDir: string,
+  bundledUiDistDir: string,
+  coreResult: InitialUiBundleDto | null | undefined,
+): ActiveUiState {
+  const fallback: ActiveUiState = {
+    dir: bundledUiDistDir,
+    usingBundle: false,
+    confirmed: true,
+  };
+  if (!coreResult || typeof coreResult.dir !== "string") return fallback;
+  const validated = validateReloadUiDistDir(
+    appDataDir,
+    bundledUiDistDir,
+    coreResult.dir,
+  );
+  if (!validated || validated === bundledUiDistDir) return fallback;
+  return {
+    dir: validated,
+    usingBundle: true,
+    confirmed: coreResult.confirmed === true,
+  };
+}
+
+/** 当 Rust 核心不可达时的磁盘兜底清理（仅用于崩溃回滚保底）。 */
+export function clearActiveUiFileFallback(appDataDir: string): void {
   try {
-    fs.rmSync(activePath, { force: true });
+    fs.rmSync(path.join(appDataDir, UI_BUNDLES_DIR, ACTIVE_UI_FILE), {
+      force: true,
+    });
   } catch {
     // ignore
   }
-  return true;
+}
+
+export interface UiConfirmWatchdog {
+  arm: () => void;
+  disarm: () => void;
+  isArmed: () => boolean;
+}
+
+/** 未确认热更包首屏健康看门狗：限时内未收到前端确认自动触发回滚，避免白屏死锁。 */
+export function createUiConfirmWatchdog(
+  timeoutMs: number,
+  onTimeout: () => void,
+): UiConfirmWatchdog {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const disarm = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const arm = () => {
+    disarm();
+    timer = setTimeout(() => {
+      timer = null;
+      onTimeout();
+    }, timeoutMs);
+    timer.unref?.();
+  };
+  return {
+    arm,
+    disarm,
+    isArmed: () => timer !== null,
+  };
+}
+
+interface CachedAssetEntry {
+  body: Buffer;
+  contentType: string;
+}
+
+class BoundedAssetLru {
+  private readonly entries = new Map<string, CachedAssetEntry>();
+  private totalBytes = 0;
+  private boundRoot = "";
+
+  constructor(private readonly maxBytes: number) {}
+
+  resetIfRootChanged(rootDir: string): void {
+    if (this.boundRoot !== rootDir) {
+      this.boundRoot = rootDir;
+      this.entries.clear();
+      this.totalBytes = 0;
+    }
+  }
+
+  get(key: string): CachedAssetEntry | undefined {
+    const hit = this.entries.get(key);
+    if (!hit) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit;
+  }
+
+  set(key: string, entry: CachedAssetEntry): void {
+    const size = entry.body.length;
+    if (size > this.maxBytes) return;
+    const prev = this.entries.get(key);
+    if (prev) {
+      this.totalBytes -= prev.body.length;
+      this.entries.delete(key);
+    }
+    while (this.totalBytes + size > this.maxBytes) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      const evicted = this.entries.get(oldest.value);
+      this.entries.delete(oldest.value);
+      if (evicted) this.totalBytes -= evicted.body.length;
+    }
+    this.entries.set(key, entry);
+    this.totalBytes += size;
+  }
+}
+
+function isWithinRoot(canonRoot: string, canonTarget: string): boolean {
+  return (
+    canonTarget === canonRoot ||
+    canonTarget.startsWith(`${canonRoot}${path.sep}`)
+  );
+}
+
+/** 构造 `meshagent://app/` 异步安全静态资源处理器（零 Electron 运行时依赖，支持 /assets/* 有界 LRU 缓存与软链防逃逸）。 */
+export function createAppProtocolHandler(
+  getUiDistDir: () => string,
+  appCsp: string,
+  maxCacheBytes = ASSET_CACHE_MAX_BYTES,
+): (request: { url: string }) => Promise<Response> {
+  const assetCache = new BoundedAssetLru(maxCacheBytes);
+  let cachedRootRaw = "";
+  let cachedCanonRoot: string | null = null;
+
+  const resolveCanonRoot = async (resolvedRoot: string): Promise<string> => {
+    if (cachedRootRaw === resolvedRoot && cachedCanonRoot !== null) {
+      return cachedCanonRoot;
+    }
+    const canon = await fs.promises.realpath(resolvedRoot);
+    cachedRootRaw = resolvedRoot;
+    cachedCanonRoot = canon;
+    return canon;
+  };
+
+  return async (request: { url: string }): Promise<Response> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(request.url);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+    if (parsed.hostname !== "app") {
+      return new Response("Not Found", { status: 404 });
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(parsed.pathname);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+    if (decodedPath.includes("\0") || decodedPath.includes("\\")) {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const relPath =
+      decodedPath === "/" || decodedPath === ""
+        ? "index.html"
+        : decodedPath.replace(/^\/+/, "");
+    const resolvedRoot = path.resolve(getUiDistDir());
+    assetCache.resetIfRootChanged(resolvedRoot);
+    if (cachedRootRaw !== resolvedRoot) {
+      cachedCanonRoot = null;
+    }
+
+    const isImmutableAsset = relPath.startsWith("assets/");
+    if (isImmutableAsset) {
+      const cached = assetCache.get(relPath);
+      if (cached) {
+        return new Response(new Uint8Array(cached.body), {
+          status: 200,
+          headers: {
+            "Content-Type": cached.contentType,
+            "Content-Security-Policy": appCsp,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": IMMUTABLE_CACHE_CONTROL,
+          },
+        });
+      }
+    }
+
+    const lexicalPath = path.resolve(resolvedRoot, relPath);
+    if (!isWithinRoot(resolvedRoot, lexicalPath)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    try {
+      const canonRoot = await resolveCanonRoot(resolvedRoot);
+      let targetPath: string | null = null;
+      try {
+        const st = await fs.promises.stat(lexicalPath);
+        if (st.isFile()) {
+          const canonFile = await fs.promises.realpath(lexicalPath);
+          if (!isWithinRoot(canonRoot, canonFile)) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          targetPath = canonFile;
+        }
+      } catch {
+        // 文件缺失或并发清理竞态：继续按扩展名判断 404 或 SPA 回落
+      }
+
+      if (targetPath === null) {
+        if (path.extname(relPath) !== "") {
+          return new Response("Not Found", {
+            status: 404,
+            headers: {
+              "Content-Type": "text/plain; charset=utf-8",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
+        }
+        const indexPath = path.join(canonRoot, "index.html");
+        const canonIndex = await fs.promises.realpath(indexPath);
+        if (!isWithinRoot(canonRoot, canonIndex)) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        targetPath = canonIndex;
+      }
+
+      const body = await fs.promises.readFile(targetPath);
+      const ext = path.extname(targetPath).toLowerCase();
+      const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream";
+      const headers: Record<string, string> = {
+        "Content-Type": contentType,
+        "Content-Security-Policy": appCsp,
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (ext === ".html" || ext === ".htm") {
+        headers["Cache-Control"] = "no-store";
+      } else if (isImmutableAsset) {
+        headers["Cache-Control"] = IMMUTABLE_CACHE_CONTROL;
+        assetCache.set(relPath, { body, contentType });
+      }
+      return new Response(new Uint8Array(body), { status: 200, headers });
+    } catch {
+      return new Response("未找到前端构建产物", { status: 404 });
+    }
+  };
 }

@@ -348,18 +348,7 @@ impl LocalHub {
 
     /// 读取本机 Hub 当前运行态与实时活跃任务数（不触碰正在运行的进程）。
     pub async fn runtime_summary(&self) -> LocalHubRuntimeSummary {
-        let managed_pid = if let Ok(_guard) = self.start_lock.try_lock() {
-            let _ = self.reap_exited();
-            self.peek_managed_pid()
-        } else {
-            self.peek_managed_pid()
-        };
-        let Ok(dir) = self.data_dir() else {
-            return LocalHubRuntimeSummary::default();
-        };
-        let Some(meta) =
-            proc::read_ready_server(&dir, self.options.server_bin.as_deref(), managed_pid).await
-        else {
+        let Some((dir, meta)) = self.read_ready_server_meta().await else {
             return LocalHubRuntimeSummary::default();
         };
         let (active_sessions, active_bg_tasks, activity_known) =
@@ -426,6 +415,7 @@ impl LocalHub {
             None
         };
         let expected_bin = self.options.server_bin.clone();
+        stop::invalidate_pid_cache(expected_pid);
         let (leftover_child, stop_res) = tokio::task::spawn_blocking(move || {
             if let Some(mut child) = managed {
                 if child.id() == expected_pid {

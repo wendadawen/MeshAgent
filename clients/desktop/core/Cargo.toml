@@ -17,7 +17,7 @@ mesh-connector = { path = "../../../crates/connector" }
 mesh-protocol = { path = "../../../crates/protocol" }
 mesh-updater = { path = "../../../crates/updater", features = ["desktop"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "process"] }
 tracing.workspace = true

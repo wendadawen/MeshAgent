@@ -104,16 +104,37 @@ pub(super) async fn is_server_pid_valid(
 }
 
 /// 服务发现文件存在、记录的 PID 仍存活且确为目标 `mesh-server`、并且监听端口可连通时，返回完整元信息。
+/// 已核验的 `(pid, server.json 指纹)` 会命中身份缓存免除高频 `/bin/ps` + `/usr/sbin/lsof` 子进程开销；
+/// 一旦端口不可达立即驱逐缓存。
 pub(super) async fn read_ready_server(
     dir: &Path,
     expected_server_bin: Option<&Path>,
     managed_pid: Option<u32>,
 ) -> Option<ServerFile> {
-    let meta = read_server(dir).await?;
-    if !is_server_pid_valid(meta.pid, expected_server_bin, managed_pid).await {
-        return None;
+    let (meta, stamp) = read_server_with_stamp(dir).await?;
+    let cached =
+        super::stop::is_pid_verified_cached(meta.pid, stamp, expected_server_bin, managed_pid);
+    if !cached {
+        if !is_server_pid_valid(meta.pid, expected_server_bin, managed_pid).await {
+            return None;
+        }
+        super::stop::record_pid_verified(meta.pid, stamp, expected_server_bin, managed_pid);
     }
-    probe_tcp(&tcp_target(&meta)).await.then_some(meta)
+    if probe_tcp(&tcp_target(&meta)).await {
+        Some(meta)
+    } else {
+        super::stop::invalidate_pid_cache(meta.pid);
+        None
+    }
+}
+
+/// 读取 `server.json` 元数据指纹（仅单次 `symlink_metadata`，零文件内容读取与子进程开销）。
+pub(super) async fn read_server_file_stamp(dir: &Path) -> Option<super::stop::ServerFileStamp> {
+    let meta = tokio::fs::symlink_metadata(dir.join("server.json"))
+        .await
+        .ok()?;
+    (meta.file_type().is_file() && !meta.file_type().is_symlink())
+        .then(|| super::stop::ServerFileStamp::from_metadata(&meta))
 }
 
 /// 服务发现文件存在、记录的 PID 仍存活且确为本进程托管子进程或目标 `mesh-server`、并且监听端口可连通，才算 Hub 正在运行。
@@ -127,41 +148,36 @@ pub(super) async fn is_ready(
         .is_some()
 }
 
+pub(super) fn read_activity_blocking(dir: &Path, expected_pid: u32) -> Option<HubActivity> {
+    if dir_is_symlink(dir) || dir_is_symlink(&dir.join("runtime")) {
+        return None;
+    }
+    let text =
+        read_regular_file_capped(&dir.join(ACTIVITY_REL_PATH), MAX_ACTIVITY_JSON_BYTES).ok()?;
+    let dto = serde_json::from_str::<ActivityFileDto>(&text).ok()?;
+    (dto.pid == expected_pid).then_some(HubActivity {
+        active_sessions: dto.active_sessions,
+        active_bg_tasks: dto.active_bg_tasks,
+    })
+}
+
 /// 读取并核验属于指定 PID 的 `runtime/activity.json`（缺失、损坏、软链或 PID 失配时返回 `None`，由调用方保守处理）。
 pub(super) async fn read_activity(dir: &Path, expected_pid: u32) -> Option<HubActivity> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        if dir_is_symlink(&dir) {
-            return None;
-        }
-        let runtime_dir = dir.join("runtime");
-        if dir_is_symlink(&runtime_dir) {
-            return None;
-        }
-        let text =
-            read_regular_file_capped(&dir.join(ACTIVITY_REL_PATH), MAX_ACTIVITY_JSON_BYTES).ok()?;
-        let dto = serde_json::from_str::<ActivityFileDto>(&text).ok()?;
-        if dto.pid != expected_pid {
-            return None;
-        }
-        Some(HubActivity {
-            active_sessions: dto.active_sessions,
-            active_bg_tasks: dto.active_bg_tasks,
-        })
-    })
-    .await
-    .ok()
-    .flatten()
+    tokio::task::spawn_blocking(move || read_activity_blocking(&dir, expected_pid))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn invalid_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, err)
 }
 
-pub(super) fn read_regular_file_capped(
+fn read_regular_file_capped_with_meta(
     path: &Path,
     max_bytes: u64,
-) -> Result<String, std::io::Error> {
+) -> Result<(String, std::fs::Metadata), std::io::Error> {
     use std::io::Read;
     let link_meta = std::fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
@@ -187,26 +203,37 @@ pub(super) fn read_regular_file_capped(
     if buf.len() as u64 > max_bytes {
         return Err(invalid_data("文件超出大小上限"));
     }
-    String::from_utf8(buf).map_err(invalid_data)
+    let text = String::from_utf8(buf).map_err(invalid_data)?;
+    Ok((text, open_meta))
+}
+
+pub(super) fn read_regular_file_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, std::io::Error> {
+    read_regular_file_capped_with_meta(path, max_bytes).map(|(text, _)| text)
 }
 
 pub(super) fn dir_is_symlink(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
-pub(super) async fn read_pairing_code(dir: &Path) -> Option<String> {
-    let dir = dir.to_path_buf();
-    let text = tokio::task::spawn_blocking(move || {
-        if dir_is_symlink(&dir) {
-            return None;
-        }
-        read_regular_file_capped(&dir.join(PAIRING_FILE), MAX_PAIRING_CODE_BYTES).ok()
-    })
-    .await
-    .ok()
-    .flatten()?;
+pub(super) fn read_pairing_code_blocking(dir: &Path) -> Option<String> {
+    if dir_is_symlink(dir) {
+        return None;
+    }
+    let text = read_regular_file_capped(&dir.join(PAIRING_FILE), MAX_PAIRING_CODE_BYTES).ok()?;
     let code = text.trim();
     (!code.is_empty()).then(|| code.to_owned())
+}
+
+#[cfg(test)]
+pub(super) async fn read_pairing_code(dir: &Path) -> Option<String> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || read_pairing_code_blocking(&dir))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(super) async fn read_server_state(dir: &Path) -> ServerRead {
@@ -227,6 +254,26 @@ pub(super) async fn read_server_state(dir: &Path) -> ServerRead {
     })
     .await
     .unwrap_or(ServerRead::Missing)
+}
+
+async fn read_server_with_stamp(dir: &Path) -> Option<(ServerFile, super::stop::ServerFileStamp)> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if dir_is_symlink(&dir) {
+            return None;
+        }
+        let (text, open_meta) =
+            read_regular_file_capped_with_meta(&dir.join("server.json"), MAX_SERVER_JSON_BYTES)
+                .ok()?;
+        let parsed = serde_json::from_str::<ServerFile>(&text).ok()?;
+        Some((
+            parsed,
+            super::stop::ServerFileStamp::from_metadata(&open_meta),
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub(super) async fn read_server(dir: &Path) -> Option<ServerFile> {
@@ -409,186 +456,5 @@ pub(super) fn server_file_name() -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ServerFile, normalize_listen_addr};
-
-    #[test]
-    fn websocket_host_handles_case_query_fragment_and_userinfo() {
-        assert_eq!(
-            super::websocket_host("WS://127.0.0.1:8080/ws"),
-            Some("127.0.0.1:8080".into())
-        );
-        assert_eq!(
-            super::websocket_host("WSS://user:pass@127.0.0.1:8443?token=abc#frag"),
-            Some("127.0.0.1:8443".into())
-        );
-        assert_eq!(
-            super::websocket_host("ws://127.0.0.1:9000#onlyfrag"),
-            Some("127.0.0.1:9000".into())
-        );
-        assert_eq!(
-            super::websocket_host("ws://[::1]:9000?a=1"),
-            Some("[::1]:9000".into())
-        );
-        assert_eq!(super::websocket_host("ws://user@"), None);
-        assert_eq!(super::websocket_host("http://127.0.0.1:80"), None);
-    }
-
-    #[tokio::test]
-    async fn read_pairing_code_and_server_reject_symlinks_and_oversized_files() -> Result<(), String>
-    {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let outside = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let secret = outside.path().join("secret.txt");
-        std::fs::write(&secret, "TOPSECRET").map_err(|e| e.to_string())?;
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&secret, dir.path().join(super::PAIRING_FILE))
-                .map_err(|e| e.to_string())?;
-            assert_eq!(super::read_pairing_code(dir.path()).await, None);
-            std::fs::remove_file(dir.path().join(super::PAIRING_FILE))
-                .map_err(|e| e.to_string())?;
-
-            std::os::unix::fs::symlink(&secret, dir.path().join("server.json"))
-                .map_err(|e| e.to_string())?;
-            assert!(matches!(
-                super::read_server_state(dir.path()).await,
-                super::ServerRead::Corrupt
-            ));
-            std::fs::remove_file(dir.path().join("server.json")).map_err(|e| e.to_string())?;
-        }
-
-        // 超大 pairing.code 与 server.json 必须拒绝读取。
-        let huge_code = "A".repeat(super::MAX_PAIRING_CODE_BYTES as usize + 10);
-        std::fs::write(dir.path().join(super::PAIRING_FILE), huge_code)
-            .map_err(|e| e.to_string())?;
-        assert_eq!(super::read_pairing_code(dir.path()).await, None);
-
-        std::fs::write(dir.path().join(super::PAIRING_FILE), " 123456 \n")
-            .map_err(|e| e.to_string())?;
-        assert_eq!(
-            super::read_pairing_code(dir.path()).await,
-            Some("123456".into())
-        );
-
-        let huge_json = format!(
-            r#"{{"ws_url":"ws://127.0.0.1:1/ws","listen_addr":"127.0.0.1:1","pid":1,"pad":"{}"}}"#,
-            "x".repeat(super::MAX_SERVER_JSON_BYTES as usize + 10)
-        );
-        std::fs::write(dir.path().join("server.json"), huge_json).map_err(|e| e.to_string())?;
-        assert!(matches!(
-            super::read_server_state(dir.path()).await,
-            super::ServerRead::Corrupt
-        ));
-
-        std::fs::write(dir.path().join("server.json"), "{broken").map_err(|e| e.to_string())?;
-        assert!(matches!(
-            super::read_server_state(dir.path()).await,
-            super::ServerRead::Corrupt
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn maps_wildcard_addresses_to_loopback() {
-        assert_eq!(normalize_listen_addr("0.0.0.0:9"), "127.0.0.1:9");
-        assert_eq!(normalize_listen_addr("[::]:9"), "[::1]:9");
-        assert_eq!(normalize_listen_addr("127.0.0.1:9"), "127.0.0.1:9");
-    }
-
-    #[test]
-    fn server_file_requires_pid() -> Result<(), String> {
-        let without_pid = serde_json::from_str::<ServerFile>(
-            r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9"}"#,
-        );
-        assert!(without_pid.is_err());
-
-        let with_pid: ServerFile = serde_json::from_str(
-            r#"{"ws_url":"ws://127.0.0.1:9/ws","listen_addr":"127.0.0.1:9","pid":4242}"#,
-        )
-        .map_err(|e| e.to_string())?;
-        assert_eq!(with_pid.pid, 4242);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn executable_check_requires_execute_bit_on_unix() -> Result<(), String> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let plain = dir.path().join("plain-mesh-server");
-        std::fs::write(&plain, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644))
-            .map_err(|e| e.to_string())?;
-        assert!(!super::is_executable_file(&plain));
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        assert!(super::is_executable_file(&plain));
-        // path_binary_in 必须忽略空项与相对路径，仅命中绝对路径目录。
-        let bin = dir.path().join(super::server_file_name());
-        std::fs::write(&bin, b"#!/bin/sh\n").map_err(|e| e.to_string())?;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        let bad = std::env::join_paths([
-            std::path::Path::new(""),
-            std::path::Path::new("rel/bin"),
-            std::path::Path::new(r"\\server\share\bin"),
-        ])
-        .map_err(|e| e.to_string())?;
-        assert_eq!(super::path_binary_in(Some(bad.as_os_str())), None);
-        let good = std::env::join_paths([std::path::Path::new("rel/bin"), dir.path()])
-            .map_err(|e| e.to_string())?;
-        assert_eq!(super::path_binary_in(Some(good.as_os_str())), Some(bin));
-        for bad_target in ["", "rel/target", r"\\server\target"] {
-            assert_eq!(
-                super::cargo_debug_binary_in(Some(std::ffi::OsStr::new(bad_target))),
-                None
-            );
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn is_ready_rejects_stale_and_unrelated_alive_pid_and_waits_port_release()
-    -> Result<(), String> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| e.to_string())?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let server_json = dir.path().join("server.json");
-
-        // 1. 模拟崩溃残留 server.json 且端口被无关服务占用（PID 不存在）-> 绝不误判为 running。
-        let stale =
-            format!(r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":99999999}}"#);
-        std::fs::write(&server_json, stale).map_err(|e| e.to_string())?;
-        assert!(!super::is_ready(dir.path(), None, None).await);
-
-        // 2. PID 存活且端口可连，但进程可执行文件不是 mesh-server（复用假 PID）-> 必须拒绝。
-        let alive = format!(
-            r#"{{"ws_url":"ws://{addr}/ws","listen_addr":"{addr}","pid":{}}}"#,
-            std::process::id()
-        );
-        std::fs::write(&server_json, alive).map_err(|e| e.to_string())?;
-        assert!(!super::is_ready(dir.path(), None, None).await);
-
-        // 3. 存活 PID 且可执行路径与目标二进制一致 + 端口可连 -> 判定就绪；或属于本进程直接托管的存活子进程 PID -> 判定就绪。
-        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        assert!(super::is_ready(dir.path(), Some(&current_exe), None).await);
-        assert!(super::is_ready(dir.path(), None, Some(std::process::id())).await);
-
-        // 4. 端口持续占用时 wait_port_released 超时返回 false，释放后返回 true。
-        let addr_str = addr.to_string();
-        assert!(
-            !super::wait_port_released(&addr_str, std::time::Duration::from_millis(80)).await,
-            "端口仍被监听时必须返回 false"
-        );
-        drop(listener);
-        assert!(
-            super::wait_port_released(&addr_str, std::time::Duration::from_secs(1)).await,
-            "监听释放后应返回 true"
-        );
-        Ok(())
-    }
-}
+#[path = "proc_tests.rs"]
+mod tests;

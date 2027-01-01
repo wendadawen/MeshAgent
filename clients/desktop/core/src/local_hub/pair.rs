@@ -51,27 +51,39 @@ fn build_bundle(meta: &proc::ServerFile, secret: String) -> Option<LocalPairBund
     })
 }
 
+pub(super) fn read_local_pair_secret_blocking(dir: &Path) -> Option<String> {
+    if proc::dir_is_symlink(dir) || proc::dir_is_symlink(&dir.join("runtime")) {
+        return None;
+    }
+    let text = proc::read_regular_file_capped(
+        &dir.join(LOCAL_PAIR_SECRET_REL_PATH),
+        MAX_LOCAL_PAIR_SECRET_BYTES,
+    )
+    .ok()?;
+    non_empty_trimmed(Some(&text))
+}
+
+pub(super) fn quick_connect_from_meta(
+    meta: &proc::ServerFile,
+    secret: Option<String>,
+) -> (Option<String>, bool) {
+    let node_id = non_empty_trimmed(meta.node_id.as_deref());
+    let can_quick_connect = secret.is_some_and(|sec| build_bundle(meta, sec).is_some());
+    (node_id, can_quick_connect)
+}
+
 /// 安全读取 `data_dir/runtime/local-pair.secret`，拒绝软链目录、软链文件与超限文件。
 pub(super) async fn read_local_pair_secret(dir: &Path) -> Option<String> {
     let dir = dir.to_path_buf();
-    let text = tokio::task::spawn_blocking(move || {
-        if proc::dir_is_symlink(&dir) || proc::dir_is_symlink(&dir.join("runtime")) {
-            return None;
-        }
-        proc::read_regular_file_capped(
-            &dir.join(LOCAL_PAIR_SECRET_REL_PATH),
-            MAX_LOCAL_PAIR_SECRET_BYTES,
-        )
+    tokio::task::spawn_blocking(move || read_local_pair_secret_blocking(&dir))
+        .await
         .ok()
-    })
-    .await
-    .ok()
-    .flatten()?;
-    non_empty_trimmed(Some(&text))
+        .flatten()
 }
 
 impl LocalHub {
     /// 读取当前运行中同机 Hub 的 `node_id` 以及是否具备免配对码一键直连条件。
+    #[cfg(test)]
     pub(super) async fn quick_connect_info(&self, running: bool) -> (Option<String>, bool) {
         if !running {
             return (None, false);
@@ -82,12 +94,7 @@ impl LocalHub {
         let Some(meta) = proc::read_server(&dir).await else {
             return (None, false);
         };
-        let node_id = non_empty_trimmed(meta.node_id.as_deref());
-        let can_quick_connect = match read_local_pair_secret(&dir).await {
-            Some(secret) => build_bundle(&meta, secret).is_some(),
-            None => false,
-        };
-        (node_id, can_quick_connect)
+        quick_connect_from_meta(&meta, read_local_pair_secret(&dir).await)
     }
 
     /// 校验本机 Hub 在线并读取一键直连所需的完整凭据包（含 `node_id`、`pub_key`、回环 URL 与私钥）。

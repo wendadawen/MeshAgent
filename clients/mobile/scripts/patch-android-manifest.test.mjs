@@ -361,15 +361,16 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
     /@Volatile private var meshPluginLoadedOnce = false/,
   );
   assert.match(mainActivity, /captureNotificationIntent/);
+  assert.match(mainActivity, /extractTapNotifyId/);
   assert.match(mainActivity, /clearNotificationExtras/);
   assert.match(mainActivity, /candidate\.putExtra\(NOTIF_OBJ_EXTRA,/);
-  assert.match(mainActivity, /action != "tap"/);
+  assert.match(mainActivity, /getStringExtra\(NOTIF_ACTION_EXTRA\)\s*==\s*"tap"/);
   assert.match(mainActivity, /FIRST_ALERT_NOTIFICATION_ID = 50_000/);
   assert.match(mainActivity, /meshStalePurgedOnce\.compareAndSet\(false, true\)/);
   assert.match(mainActivity, /purgeStaleAlertNotifications\(\)/);
   assert.match(mainActivity, /nm\.activeNotifications/);
-  assert.match(mainActivity, /if \(!isValidTap\) \{\s*clearNotificationExtras\(candidate\)\s*\}/);
-  assert.match(mainActivity, /notifId < FIRST_ALERT_NOTIFICATION_ID \|\| action != "tap"/);
+  assert.match(mainActivity, /if \(notifId == null\) \{\s*clearNotificationExtras\(candidate\)\s*return false\s*\}/);
+  assert.match(mainActivity, /it >= FIRST_ALERT_NOTIFICATION_ID/);
   assert.match(mainActivity, /candidate\.replaceExtras\(null as Bundle\?\)/);
 
   const mobileCaps = JSON.parse(

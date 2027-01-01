@@ -349,6 +349,18 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
       ).result.browserContextId,
       "mesh-ctx-1",
     );
+    // 未启用 Target.setAutoAttach 时 Target.createTarget 必须即时返回，不得空等 1500ms。
+    const createStart = Date.now();
+    const created = await sendJsonRpc(browserWs, {
+      id: 41,
+      method: "Target.createTarget",
+      params: { url: "https://example.com/" },
+    });
+    assert.equal(created.result?.targetId, "owned-target");
+    assert.ok(
+      Date.now() - createStart < 800,
+      `未启用 autoAttach 不应等待 1500ms（实际 ${Date.now() - createStart}ms）`,
+    );
     assert.deepEqual(
       (
         await sendJsonRpc(browserWs, {

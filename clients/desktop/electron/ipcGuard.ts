@@ -36,12 +36,20 @@ export interface DesktopIpcDeps {
   tabManager: BrowserTabManager;
   blockedPorts: BlockedPortRegistry;
   onLocalHubStarted: () => void;
+  onUiConfirmed?: () => void;
 }
 
 /** 注册全部受 senderFrame 与来源校验保护的主窗口 IPC 通道。 */
 export function registerDesktopIpcHandlers(deps: DesktopIpcDeps): void {
-  const { win, devUrl, getCore, tabManager, blockedPorts, onLocalHubStarted } =
-    deps;
+  const {
+    win,
+    devUrl,
+    getCore,
+    tabManager,
+    blockedPorts,
+    onLocalHubStarted,
+    onUiConfirmed,
+  } = deps;
   const requireTrusted = (event: IpcMainInvokeEvent | IpcMainEvent): boolean =>
     isTrustedMainIpcSender(event, win, devUrl);
 
@@ -108,6 +116,8 @@ export function registerDesktopIpcHandlers(deps: DesktopIpcDeps): void {
         if (method === "mesh_start_local_hub") {
           blockedPorts.refreshHubPort();
           onLocalHubStarted();
+        } else if (method === "mesh_update_state") {
+          onUiConfirmed?.();
         }
         return { ok: true, value };
       } catch (error) {

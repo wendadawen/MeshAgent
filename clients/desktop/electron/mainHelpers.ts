@@ -1,7 +1,7 @@
 // Electron 主进程纯辅助函数（零运行时 Electron 依赖，可直接由 Node 单测覆盖）。
 
 import fs from "node:fs";
-import { APP_SCHEME, isAllowedMainUrl } from "./ipcPolicy.js";
+import { APP_SCHEME, hasCtrlOrOuterWs, isAllowedMainUrl } from "./ipcPolicy.js";
 import type { DesktopBrowserBounds } from "./types.js";
 
 export const PREVIEW_SCHEME = "meshpreview";
@@ -27,15 +27,6 @@ export const MIME_BY_EXT: Record<string, string> = {
 
 const MAX_COORD_ABS = 32_768;
 const MAX_DIMENSION = 32_768;
-
-function hasCtrlOrOuterWs(raw: string): boolean {
-  if (!raw || raw !== raw.trim()) return true;
-  for (let i = 0; i < raw.length; i += 1) {
-    const c = raw.charCodeAt(i);
-    if (c <= 0x20 || c === 0x7f) return true;
-  }
-  return false;
-}
 
 function isPreviewUrl(raw: string): boolean {
   if (hasCtrlOrOuterWs(raw)) return false;
@@ -140,6 +131,39 @@ export function isValidBrowserBounds(
     r.height > 0 &&
     r.height <= MAX_DIMENSION
   );
+}
+
+/** 纯 TS 解析 JPEG SOF0/SOF1/SOF2/SOF3 帧头宽高，免去全帧 RGBA 解码。 */
+export function parseJpegDimensions(
+  buf: Buffer,
+): { width: number; height: number } | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let i = 2;
+  while (i + 1 < buf.length) {
+    if (buf[i] !== 0xff) return null;
+    while (i < buf.length && buf[i] === 0xff) i += 1;
+    if (i >= buf.length) return null;
+    const marker = buf[i]!;
+    i += 1;
+    if (marker === 0xd9 || marker === 0xda) return null;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (i + 2 > buf.length) return null;
+    const segLen = buf.readUInt16BE(i);
+    if (segLen < 2 || i + segLen > buf.length) return null;
+    if (
+      (marker === 0xc0 ||
+        marker === 0xc1 ||
+        marker === 0xc2 ||
+        marker === 0xc3) &&
+      segLen >= 7
+    ) {
+      const height = buf.readUInt16BE(i + 3);
+      const width = buf.readUInt16BE(i + 5);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    i += segLen;
+  }
+  return null;
 }
 
 export async function readChromiumDebugPort(

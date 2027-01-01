@@ -184,54 +184,54 @@ pub async fn run_stdio_server(config: CoreConfig) {
     let state_loop = Arc::clone(&state);
     let tx_loop = frame_tx.clone();
     let closed_loop = writer_closed_tx.clone();
-    let line_rx = spawn_stdin_reader_thread();
+    let (line_rx, recycle_tx) = spawn_stdin_reader_thread();
     run_stdin_loop(line_rx, writer_closed_rx, move |line| {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return;
+        if !trimmed.is_empty() {
+            match serde_json::from_str::<RpcRequest>(trimmed) {
+                Ok(req) => match prepare_rpc(&state_loop, req) {
+                    PreparedRpc::Immediate(reply) => {
+                        let _ = try_send_frame(&tx_loop, WriterMsg::Frame(reply), &closed_loop);
+                    }
+                    PreparedRpc::ResetFileSaves { id, reset_gen } => {
+                        let state_ref = Arc::clone(&state_loop);
+                        let tx_ref = tx_loop.clone();
+                        let closed_ref = closed_loop.clone();
+                        tokio::spawn(async move {
+                            finish_window_reset(&state_ref, reset_gen).await;
+                            let _ = try_send_frame(
+                                &tx_ref,
+                                WriterMsg::Frame(OutboundFrame::ok_null(id)),
+                                &closed_ref,
+                            );
+                        });
+                    }
+                    PreparedRpc::BeginSave { req, save_epoch } => {
+                        let state_ref = Arc::clone(&state_loop);
+                        let tx_ref = tx_loop.clone();
+                        let closed_ref = closed_loop.clone();
+                        tokio::spawn(async move {
+                            let reply = dispatch_begin_save(state_ref, req, save_epoch).await;
+                            let _ = try_send_frame(&tx_ref, WriterMsg::Frame(reply), &closed_ref);
+                        });
+                    }
+                    PreparedRpc::Spawn(req) => {
+                        let state_ref = Arc::clone(&state_loop);
+                        let tx_ref = tx_loop.clone();
+                        let closed_ref = closed_loop.clone();
+                        tokio::spawn(async move {
+                            let reply = dispatch(state_ref, req).await;
+                            let _ = try_send_frame(&tx_ref, WriterMsg::Frame(reply), &closed_ref);
+                        });
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "忽略无法解析的桌面核心 RPC 行");
+                }
+            }
         }
-        let req = match serde_json::from_str::<RpcRequest>(trimmed) {
-            Ok(req) => req,
-            Err(err) => {
-                tracing::warn!(error = %err, "忽略无法解析的桌面核心 RPC 行");
-                return;
-            }
-        };
-        match prepare_rpc(&state_loop, req) {
-            PreparedRpc::Immediate(reply) => {
-                let _ = try_send_frame(&tx_loop, WriterMsg::Frame(reply), &closed_loop);
-            }
-            PreparedRpc::ResetFileSaves { id, reset_gen } => {
-                let state_ref = Arc::clone(&state_loop);
-                let tx_ref = tx_loop.clone();
-                let closed_ref = closed_loop.clone();
-                tokio::spawn(async move {
-                    finish_window_reset(&state_ref, reset_gen).await;
-                    let _ = try_send_frame(
-                        &tx_ref,
-                        WriterMsg::Frame(OutboundFrame::ok(id, serde_json::Value::Null)),
-                        &closed_ref,
-                    );
-                });
-            }
-            PreparedRpc::BeginSave { req, save_epoch } => {
-                let state_ref = Arc::clone(&state_loop);
-                let tx_ref = tx_loop.clone();
-                let closed_ref = closed_loop.clone();
-                tokio::spawn(async move {
-                    let reply = dispatch_begin_save(state_ref, req, save_epoch).await;
-                    let _ = try_send_frame(&tx_ref, WriterMsg::Frame(reply), &closed_ref);
-                });
-            }
-            PreparedRpc::Spawn(req) => {
-                let state_ref = Arc::clone(&state_loop);
-                let tx_ref = tx_loop.clone();
-                let closed_ref = closed_loop.clone();
-                tokio::spawn(async move {
-                    let reply = dispatch(state_ref, req).await;
-                    let _ = try_send_frame(&tx_ref, WriterMsg::Frame(reply), &closed_ref);
-                });
-            }
+        if line.capacity() <= STDIN_BUF_MAX_RETAIN {
+            let _ = recycle_tx.try_send(line);
         }
     })
     .await;
@@ -256,6 +256,9 @@ pub async fn run_stdio_server(config: CoreConfig) {
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 const FRAME_CHANNEL_CAPACITY: usize = 1024;
+const STDOUT_BUF_CAPACITY: usize = 64 * 1024;
+const STDIN_BUF_MAX_RETAIN: usize = 1024 * 1024;
+const WRITER_LINE_MAX_RETAIN: usize = 64 * 1024;
 
 enum WriterMsg {
     Frame(OutboundFrame),
@@ -282,42 +285,53 @@ fn try_send_frame(
     }
 }
 
-/// 独立 detached 线程读取 `stdin`，避免 `stdout` 提前关闭时 Tokio `BlockingPool` 永久挂死 `Runtime::drop`。
-fn spawn_stdin_reader_thread() -> mpsc::Receiver<String> {
+/// 独立 detached 线程读取 `stdin` 并复用行缓冲区，避免大载荷（512KB 文件分片）反复丢弃重分配。
+fn spawn_stdin_reader_thread() -> (mpsc::Receiver<String>, std::sync::mpsc::SyncSender<String>) {
     let (line_tx, line_rx) = mpsc::channel::<String>(64);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<String>(8);
     let _ = std::thread::Builder::new()
         .name("mesh-desktop-stdin".into())
         .spawn(move || {
             use std::io::BufRead as _;
             let stdin = std::io::stdin();
             let mut reader = stdin.lock();
-            let mut line = String::new();
             loop {
+                let mut line = recycle_rx.try_recv().unwrap_or_default();
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        if line_tx.blocking_send(std::mem::take(&mut line)).is_err() {
+                        if line_tx.blocking_send(line).is_err() {
                             break;
                         }
                     }
                 }
             }
         });
-    line_rx
+    (line_rx, recycle_tx)
 }
 
-fn write_frame_blocking<W: std::io::Write>(writer: &mut W, frame: &OutboundFrame) -> bool {
-    let Ok(mut line) = serde_json::to_string(frame) else {
+fn write_frame_buffered<W: std::io::Write>(
+    writer: &mut W,
+    line_buf: &mut Vec<u8>,
+    frame: &OutboundFrame,
+) -> bool {
+    line_buf.clear();
+    if serde_json::to_writer(&mut *line_buf, frame).is_err() {
         return true;
-    };
-    line.push('\n');
-    writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
+    }
+    line_buf.push(b'\n');
+    let ok = writer.write_all(line_buf).is_ok();
+    if line_buf.capacity() > WRITER_LINE_MAX_RETAIN {
+        line_buf.clear();
+        line_buf.shrink_to(WRITER_LINE_MAX_RETAIN);
+    }
+    ok
 }
 
-/// 独立 detached 线程写入 `stdout`，避免对端暂停消费且内核管道满时阻塞 Tokio `BlockingPool` 与 `Runtime::drop`。
+/// 独立 detached 线程写入 `stdout`：`BufWriter` 批量 `try_recv` 后统一 `flush()`，大幅降低高频事件 syscall 次数。
 fn spawn_writer_thread<W: std::io::Write + Send + 'static>(
-    mut writer: W,
+    writer: W,
     frame_rx: std::sync::mpsc::Receiver<WriterMsg>,
     closed_tx: watch::Sender<bool>,
 ) -> oneshot::Receiver<()> {
@@ -325,23 +339,52 @@ fn spawn_writer_thread<W: std::io::Write + Send + 'static>(
     let _ = std::thread::Builder::new()
         .name("mesh-desktop-stdout".into())
         .spawn(move || {
+            use std::io::Write as _;
+            let mut buf_writer = std::io::BufWriter::with_capacity(STDOUT_BUF_CAPACITY, writer);
+            let mut line_buf = Vec::with_capacity(4096);
             let mut broken = false;
+            let mut draining = false;
             while let Ok(msg) = frame_rx.recv() {
                 match msg {
                     WriterMsg::Frame(frame) => {
-                        if !write_frame_blocking(&mut writer, &frame) {
+                        if !write_frame_buffered(&mut buf_writer, &mut line_buf, &frame) {
                             broken = true;
                             break;
                         }
                     }
                     WriterMsg::Drain => break,
                 }
+                while let Ok(next) = frame_rx.try_recv() {
+                    match next {
+                        WriterMsg::Frame(frame) => {
+                            if !write_frame_buffered(&mut buf_writer, &mut line_buf, &frame) {
+                                broken = true;
+                                break;
+                            }
+                        }
+                        WriterMsg::Drain => {
+                            draining = true;
+                            break;
+                        }
+                    }
+                }
+                if broken || buf_writer.flush().is_err() {
+                    broken = true;
+                    break;
+                }
+                if draining {
+                    break;
+                }
             }
             if !broken {
                 while let Ok(WriterMsg::Frame(frame)) = frame_rx.try_recv() {
-                    if !write_frame_blocking(&mut writer, &frame) {
+                    if !write_frame_buffered(&mut buf_writer, &mut line_buf, &frame) {
+                        broken = true;
                         break;
                     }
+                }
+                if !broken {
+                    let _ = buf_writer.flush();
                 }
             }
             let _ = closed_tx.send(true);
@@ -422,10 +465,7 @@ mod tests {
         let writer_done = spawn_writer_thread(BrokenWriter, frame_rx, closed_tx);
         let stdin_task = tokio::spawn(run_stdin_loop(line_rx, closed_rx, |_| {}));
         frame_tx
-            .try_send(WriterMsg::Frame(OutboundFrame::ok(
-                1,
-                serde_json::Value::Null,
-            )))
+            .try_send(WriterMsg::Frame(OutboundFrame::ok_null(1)))
             .map_err(|e| e.to_string())?;
 
         tokio::time::timeout(std::time::Duration::from_secs(2), writer_done)
@@ -450,10 +490,7 @@ mod tests {
         let writer_done = spawn_writer_thread(SharedWriter(Arc::clone(&buf)), frame_rx, closed_tx);
         let stdin_task = tokio::spawn(run_stdin_loop(line_rx, closed_rx, |_| {}));
         frame_tx
-            .try_send(WriterMsg::Frame(OutboundFrame::ok(
-                7,
-                serde_json::Value::Null,
-            )))
+            .try_send(WriterMsg::Frame(OutboundFrame::ok_null(7)))
             .map_err(|e| e.to_string())?;
         frame_tx
             .try_send(WriterMsg::Drain)
@@ -498,19 +535,19 @@ mod tests {
         let stdin_task = tokio::spawn(run_stdin_loop(line_rx, closed_rx.clone(), |_| {}));
         assert!(try_send_frame(
             &frame_tx,
-            WriterMsg::Frame(OutboundFrame::ok(1, serde_json::Value::Null)),
+            WriterMsg::Frame(OutboundFrame::ok_null(1)),
             &closed_tx
         ));
         assert!(try_send_frame(
             &frame_tx,
-            WriterMsg::Frame(OutboundFrame::ok(2, serde_json::Value::Null)),
+            WriterMsg::Frame(OutboundFrame::ok_null(2)),
             &closed_tx
         ));
         assert!(!*closed_rx.borrow());
         // 满载第 3 帧立即返回 false 并触发关闭信号，绝不阻塞 worker。
         assert!(!try_send_frame(
             &frame_tx,
-            WriterMsg::Frame(OutboundFrame::ok(3, serde_json::Value::Null)),
+            WriterMsg::Frame(OutboundFrame::ok_null(3)),
             &closed_tx
         ));
         assert!(*closed_rx.borrow());
@@ -532,10 +569,7 @@ mod tests {
             let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(4);
             let (closed_tx, _closed_rx) = watch::channel(false);
             let writer_done = spawn_writer_thread(GatedWriter(release_rx), frame_rx, closed_tx);
-            let _ = frame_tx.try_send(WriterMsg::Frame(OutboundFrame::ok(
-                9,
-                serde_json::Value::Null,
-            )));
+            let _ = frame_tx.try_send(WriterMsg::Frame(OutboundFrame::ok_null(9)));
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(50), writer_done)
                     .await

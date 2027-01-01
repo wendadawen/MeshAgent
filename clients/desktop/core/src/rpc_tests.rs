@@ -43,6 +43,10 @@ fn test_state(dir: &std::path::Path) -> Result<DesktopState, String> {
     })
 }
 
+fn raw_params(val: serde_json::Value) -> Option<Box<RawValue>> {
+    serde_json::value::to_raw_value(&val).ok()
+}
+
 #[tokio::test]
 async fn window_reset_clears_html_preview_store() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -56,7 +60,8 @@ async fn window_reset_clears_html_preview_store() -> Result<(), String> {
         crate::commands::mesh_fetch_html_preview(&state, "GET", &preview_path).status,
         200
     );
-    reset_window_state(&state).await;
+    let reset_gen = begin_window_reset(&state);
+    finish_window_reset(&state, reset_gen).await;
     assert_eq!(
         crate::commands::mesh_fetch_html_preview(&state, "GET", &preview_path).status,
         404
@@ -90,7 +95,7 @@ async fn prepare_rpc_orders_window_reset_before_new_page_ready_and_preview() -> 
         RpcRequest {
             id: 1,
             method: "mesh_window_reset".into(),
-            params: Value::Null,
+            params: None,
         },
     ) else {
         return Err("mesh_window_reset 应返回 ResetFileSaves".into());
@@ -117,7 +122,7 @@ async fn prepare_rpc_orders_window_reset_before_new_page_ready_and_preview() -> 
         RpcRequest {
             id: 5,
             method: "mesh_begin_save_file".into(),
-            params: serde_json::json!({ "fileName": "new.bin" }),
+            params: raw_params(serde_json::json!({ "fileName": "new.bin" })),
         },
     )
     else {
@@ -132,7 +137,7 @@ async fn prepare_rpc_orders_window_reset_before_new_page_ready_and_preview() -> 
     else {
         return Err("新页面保存任务应创建成功".into());
     };
-    let new_token = new_token_val.as_u64().ok_or("missing save token")?;
+    let new_token: u64 = serde_json::from_str(new_token_val.get()).map_err(|e| e.to_string())?;
     let state = &state_arc;
     let PreparedRpc::Immediate(OutboundFrame::Response {
         ok: true,
@@ -143,14 +148,15 @@ async fn prepare_rpc_orders_window_reset_before_new_page_ready_and_preview() -> 
         RpcRequest {
             id: 2,
             method: "mesh_take_pending_notification".into(),
-            params: Value::Null,
+            params: None,
         },
     )
     else {
         return Err("take_pending 应立即成功返回".into());
     };
     assert_eq!(
-        serde_json::from_value::<Option<NotifyTarget>>(pending_val).map_err(|e| e.to_string())?,
+        serde_json::from_str::<Option<NotifyTarget>>(pending_val.get())
+            .map_err(|e| e.to_string())?,
         Some(target.clone())
     );
     let PreparedRpc::Immediate(OutboundFrame::Response {
@@ -162,13 +168,15 @@ async fn prepare_rpc_orders_window_reset_before_new_page_ready_and_preview() -> 
         RpcRequest {
             id: 3,
             method: "mesh_register_html_preview".into(),
-            params: serde_json::json!({ "html": "<p>new</p>" }),
+            params: raw_params(serde_json::json!({ "html": "<p>new</p>" })),
         },
     )
     else {
         return Err("register_html_preview 应立即成功返回".into());
     };
-    let new_id = handle_val["id"]
+    let handle_json: serde_json::Value =
+        serde_json::from_str(handle_val.get()).map_err(|e| e.to_string())?;
+    let new_id = handle_json["id"]
         .as_str()
         .ok_or("missing preview id")?
         .to_owned();
@@ -197,7 +205,7 @@ async fn prepare_rpc_orders_window_reset_before_new_page_ready_and_preview() -> 
             RpcRequest {
                 id: 4,
                 method: "mesh_revoke_html_preview".into(),
-                params: serde_json::json!({ "id": new_id }),
+                params: raw_params(serde_json::json!({ "id": new_id })),
             },
         ),
         PreparedRpc::Immediate(OutboundFrame::Response { ok: true, .. })

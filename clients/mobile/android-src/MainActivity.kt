@@ -100,11 +100,8 @@ class MainActivity : TauriActivity() {
         null
     }
 
-    private fun extractPendingNotifyId(): Int? {
-        val pending = meshPendingNotifyIntent
-        if (pending != null) return pending.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE).takeIf { it >= FIRST_ALERT_NOTIFICATION_ID }
-        return if (meshPluginsReady) null else extractTapNotifyId(intent)
-    }
+    private fun extractPendingNotifyId(): Int? =
+        extractTapNotifyId(meshPendingNotifyIntent) ?: if (meshPluginsReady) null else extractTapNotifyId(intent)
 
     // Android 端 tauri-plugin-notification 的 getActive() 会将非字符串 extra 序列化为 null，
     // 导致 Rust ActiveNotification(HashMap<String, String>) 反序列化 100% 失败；
@@ -290,8 +287,8 @@ class MainActivity : TauriActivity() {
             }
         }
         val launchIntent = intent
-        val hasLaunchTap = captureNotificationIntent(launchIntent)
-        val launchTapId = if (hasLaunchTap) launchIntent?.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE) ?: Int.MIN_VALUE else Int.MIN_VALUE
+        val launchTapId = if (captureNotificationIntent(launchIntent)) extractTapNotifyId(launchIntent) else null
+        val hasLaunchTap = launchTapId != null
         super.onWebViewCreate(webView)
         // Wry 仅在首次进程启动 setWebView 后同步执行 NotificationPlugin.load(webView)；
         // 进程保活期间重建 Activity 时 PluginManager 单例不会再次 load，需补派 launchIntent 后再清理 extra。
@@ -305,8 +302,8 @@ class MainActivity : TauriActivity() {
             meshPluginsReady = true
             val deferred = meshPendingNotifyIntent
             meshPendingNotifyIntent = null
-            val deferredTapId = deferred?.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE) ?: Int.MIN_VALUE
-            if (deferred != null && captureNotificationIntent(deferred)) {
+            val deferredTapId = if (captureNotificationIntent(deferred)) extractTapNotifyId(deferred) else null
+            if (deferred != null && deferredTapId != null) {
                 if (hasLaunchTap && launchIntent !== deferred) {
                     clearNotificationExtras(launchIntent)
                 }
@@ -360,26 +357,18 @@ class MainActivity : TauriActivity() {
     // 其余分支一律剥离全部通知 extra，防止导出 Activity 的外部 Intent 注入伪造 JSON 或撤回保活条/任意通知。
     private fun captureNotificationIntent(candidate: Intent?): Boolean {
         if (candidate == null) return false
-        val isValidTap = try {
-            if (Intent.ACTION_MAIN != candidate.action) {
-                false
-            } else {
-                val notifId = candidate.getIntExtra(NOTIF_ID_EXTRA, Int.MIN_VALUE)
-                val action = candidate.getStringExtra(NOTIF_ACTION_EXTRA)
-                if (notifId < FIRST_ALERT_NOTIFICATION_ID || action != "tap") {
-                    false
-                } else {
-                    candidate.putExtra(NOTIF_OBJ_EXTRA, "{\"id\":$notifId}")
-                    true
-                }
-            }
+        val notifId = extractTapNotifyId(candidate)
+        if (notifId == null) {
+            clearNotificationExtras(candidate)
+            return false
+        }
+        return try {
+            candidate.putExtra(NOTIF_OBJ_EXTRA, "{\"id\":$notifId}")
+            true
         } catch (_: Exception) {
+            clearNotificationExtras(candidate)
             false
         }
-        if (!isValidTap) {
-            clearNotificationExtras(candidate)
-        }
-        return isValidTap
     }
 
     private fun clearNotificationExtras(candidate: Intent?) {

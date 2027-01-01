@@ -6,6 +6,7 @@ use std::sync::Arc;
 use mesh_connector::{FileHubStore, HtmlPreviewStore, HubClient, build_http_preview_response};
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use serde::Serialize;
+use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
@@ -15,11 +16,11 @@ use crate::notify::{DesktopNotifier, NotificationRelay, NotifyTarget};
 use crate::updater::UpdaterManager;
 
 /// 桌面核心向 Electron 宿主推送的结构化事件（单行 NDJSON）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HostEvent {
     Bridge {
-        payload: serde_json::Value,
+        payload: Box<RawValue>,
     },
     NotifyShow {
         id: String,
@@ -61,8 +62,8 @@ impl HostEventSink {
     }
 
     pub fn emit_bridge<T: Serialize>(&self, payload: T) {
-        if let Ok(value) = serde_json::to_value(payload) {
-            self.send(HostEvent::Bridge { payload: value });
+        if let Ok(raw) = to_raw_value(&payload) {
+            self.send(HostEvent::Bridge { payload: raw });
         }
     }
 }
@@ -382,26 +383,9 @@ pub async fn mesh_start_local_hub(state: &DesktopState) -> CommandResult<()> {
         .map_err(|detail| ErrorPayload::new(ErrorCode::LocalHubStartFailed, detail))
 }
 
-/// 读取同机 Hub 发现文件中的 `node_id`（仅在同机 Hub 已就绪时返回），供 Electron 自动注册内置浏览器。
+/// 复用单次 `read_ready_server` 读取同机 Hub 的 `node_id`，供 Electron 自动注册内置浏览器。
 pub async fn mesh_local_hub_node_id(state: &DesktopState) -> CommandResult<Option<String>> {
-    let status = state.local_hub.status().await;
-    if !status.running {
-        return Ok(None);
-    }
-    let Ok(dir) = state.local_hub.data_dir() else {
-        return Ok(None);
-    };
-    #[derive(serde::Deserialize)]
-    struct DiscoveryNode {
-        node_id: String,
-    }
-    let node_id = tokio::fs::read(dir.join("server.json"))
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<DiscoveryNode>(&bytes).ok())
-        .map(|d| d.node_id)
-        .filter(|id| !id.trim().is_empty());
-    Ok(node_id)
+    Ok(state.local_hub.ready_node_id().await)
 }
 
 /// 校验外部链接：仅允许无内嵌凭据、无裸 `@`、无控制/BiDi 格式字符且主机名有效的 `http://`/`https://`。

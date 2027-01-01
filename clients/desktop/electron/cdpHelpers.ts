@@ -2,7 +2,7 @@
 
 import crypto from "node:crypto";
 import type { IncomingMessage } from "node:http";
-import type { RawData, WebSocket } from "ws";
+import { WebSocket, type RawData } from "ws";
 
 export const MAX_CDP_PAYLOAD_BYTES = 64 * 1024 * 1024;
 export const MAX_UPSTREAM_PAYLOAD_BYTES = 64 * 1024 * 1024;
@@ -207,4 +207,128 @@ export function isSafeCdpToken(val: string): boolean {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+export interface CdpWsPair {
+  upstreamWs: WebSocket;
+  isClosing: () => boolean;
+  closeClient: (code: number, reason: string) => void;
+  sendClient: (obj: unknown) => void;
+  sendUpstream: (raw: string) => boolean;
+  cleanup: () => void;
+  parseClientFrame: <T extends { id?: unknown }>(
+    data: RawData,
+    isBinary: boolean,
+  ) => (T & { id: number }) | null;
+}
+
+/** 创建客户端与上游 Chromium 间的双向 CDP WebSocket 骨架（统一背压、排队、解析与幂等清理）。 */
+export function createCdpWsPair(
+  clientWs: WebSocket,
+  upstreamWsUrl: string,
+  activeUpstreams: Set<WebSocket>,
+  onCleanup?: () => void,
+): CdpWsPair {
+  const upstreamWs = new WebSocket(upstreamWsUrl, {
+    maxPayload: MAX_UPSTREAM_PAYLOAD_BYTES,
+  });
+  activeUpstreams.add(upstreamWs);
+  const queue = new BoundedQueue();
+  let closing = false;
+  let cleaned = false;
+
+  const { closeClient, clearTimer: clearCloseTimer } = createCloseGuard(
+    clientWs,
+    () => {
+      closing = true;
+    },
+    () => cleanup(),
+  );
+
+  const cleanup = () => {
+    closing = true;
+    if (cleaned) return;
+    cleaned = true;
+    clearCloseTimer();
+    queue.clear();
+    onCleanup?.();
+    terminatePair(clientWs, upstreamWs, activeUpstreams);
+  };
+
+  const sendClient = (obj: unknown) => {
+    if (closing || clientWs.readyState !== WebSocket.OPEN) return;
+    if (clientWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+      closeClient(1011, "Client buffer overflow");
+      return;
+    }
+    clientWs.send(JSON.stringify(obj));
+  };
+
+  const sendUpstream = (raw: string): boolean => {
+    if (closing) return false;
+    if (upstreamWs.readyState === WebSocket.OPEN) {
+      if (upstreamWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+        closeClient(1011, "Upstream buffer overflow");
+        return false;
+      }
+      upstreamWs.send(raw);
+      return true;
+    }
+    if (upstreamWs.readyState === WebSocket.CONNECTING) {
+      if (!queue.push(raw)) {
+        closeClient(1011, "Pending message queue overflow");
+        return false;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const parseClientFrame = <T extends { id?: unknown }>(
+    data: RawData,
+    isBinary: boolean,
+  ): (T & { id: number }) | null => {
+    if (closing) return null;
+    if (isBinary) {
+      closeClient(1003, "Binary frames are not supported");
+      return null;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawDataToUtf8(data));
+    } catch {
+      closeClient(1007, "Invalid JSON frame");
+      return null;
+    }
+    if (!isPlainObject(parsed)) {
+      closeClient(1007, "Invalid CDP message");
+      return null;
+    }
+    if (!isSafeCdpId(parsed.id)) {
+      sendClient({
+        id: null,
+        error: { code: -32600, message: "Invalid request id" },
+      });
+      return null;
+    }
+    return parsed as T & { id: number };
+  };
+
+  upstreamWs.on("open", () => {
+    if (!closing) queue.flush(upstreamWs);
+  });
+  clientWs.on("close", cleanup);
+  clientWs.on("error", cleanup);
+  upstreamWs.on("close", cleanup);
+  upstreamWs.on("error", cleanup);
+
+  return {
+    upstreamWs,
+    isClosing: () => closing,
+    closeClient,
+    sendClient,
+    sendUpstream,
+    cleanup,
+    parseClientFrame,
+  };
 }

@@ -15,6 +15,7 @@ pub use pair::LocalPairBundle;
 
 #[cfg(windows)]
 pub(crate) use stop::CREATE_NO_WINDOW;
+pub(crate) use stop::ServerFileStamp;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -216,16 +217,75 @@ impl LocalHub {
         self.reject_if_updating()
     }
 
-    pub async fn status(&self) -> LocalHubStatus {
-        let summary = self.runtime_summary().await;
-        let pairing_code = if summary.running
-            && let Ok(dir) = self.data_dir()
-        {
-            proc::read_pairing_code(&dir).await
+    /// 轻量读取 `server.json` 文件元数据指纹，供后台巡检在文件未变时零开销跳过全量探活。
+    pub(crate) async fn server_file_stamp(&self) -> Option<ServerFileStamp> {
+        let dir = self.data_dir().ok()?;
+        proc::read_server_file_stamp(&dir).await
+    }
+
+    async fn read_ready_server_meta(&self) -> Option<(PathBuf, proc::ServerFile)> {
+        let managed_pid = if let Ok(_guard) = self.start_lock.try_lock() {
+            let _ = self.reap_exited();
+            self.peek_managed_pid()
         } else {
-            None
+            self.peek_managed_pid()
         };
-        let (node_id, can_quick_connect) = self.quick_connect_info(summary.running).await;
+        let dir = self.data_dir().ok()?;
+        let meta =
+            proc::read_ready_server(&dir, self.options.server_bin.as_deref(), managed_pid).await?;
+        Some((dir, meta))
+    }
+
+    /// 复用单次 `read_ready_server` 直接返回运行中同机 Hub 的 `node_id`（零重复读盘）。
+    pub async fn ready_node_id(&self) -> Option<String> {
+        let (_, meta) = self.read_ready_server_meta().await?;
+        meta.node_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub async fn status(&self) -> LocalHubStatus {
+        let Some((dir, meta)) = self.read_ready_server_meta().await else {
+            return LocalHubStatus {
+                supported: true,
+                running: false,
+                pairing_code: None,
+                node_id: None,
+                can_quick_connect: false,
+                version: None,
+                protocol_version: None,
+                embedded: false,
+                active_sessions: 0,
+                active_bg_tasks: 0,
+                auto_upgrade_pending: false,
+            };
+        };
+        let pid = meta.pid;
+        let (activity, pairing_code, secret) = tokio::task::spawn_blocking(move || {
+            (
+                proc::read_activity_blocking(&dir, pid),
+                proc::read_pairing_code_blocking(&dir),
+                pair::read_local_pair_secret_blocking(&dir),
+            )
+        })
+        .await
+        .unwrap_or((None, None, None));
+        let (active_sessions, active_bg_tasks, activity_known) = match activity {
+            Some(act) => (act.active_sessions, act.active_bg_tasks, true),
+            None => (0, 0, false),
+        };
+        let (node_id, can_quick_connect) = pair::quick_connect_from_meta(&meta, secret);
+        let summary = LocalHubRuntimeSummary {
+            running: true,
+            pid: Some(pid),
+            target: proc::tcp_target(&meta),
+            version: meta.version.clone(),
+            protocol_version: meta.protocol_version,
+            embedded: meta.embedded,
+            active_sessions,
+            active_bg_tasks,
+            activity_known,
+        };
         let auto_upgrade_pending = self
             .options
             .app_version
@@ -233,15 +293,15 @@ impl LocalHub {
             .is_some_and(|ver| summary.is_outdated_embedded(ver));
         LocalHubStatus {
             supported: true,
-            running: summary.running,
+            running: true,
             pairing_code,
             node_id,
             can_quick_connect,
-            version: summary.version,
-            protocol_version: summary.protocol_version,
-            embedded: summary.embedded,
-            active_sessions: summary.active_sessions,
-            active_bg_tasks: summary.active_bg_tasks,
+            version: meta.version,
+            protocol_version: meta.protocol_version,
+            embedded: meta.embedded,
+            active_sessions,
+            active_bg_tasks,
             auto_upgrade_pending,
         }
     }
@@ -460,7 +520,9 @@ impl LocalHub {
 
     fn take_managed_child(&self) -> Option<Child> {
         let child = self.child.lock().ok().and_then(|mut guard| guard.take())?;
-        self.last_managed_pid.store(child.id(), Ordering::Release);
+        let pid = child.id();
+        self.last_managed_pid.store(pid, Ordering::Release);
+        stop::invalidate_pid_cache(pid);
         Some(child)
     }
 
@@ -484,12 +546,16 @@ impl LocalHub {
         let exited = match child.as_mut() {
             Some(proc) => match proc.try_wait() {
                 Ok(Some(status)) => {
-                    self.last_managed_pid.store(proc.id(), Ordering::Release);
+                    let pid = proc.id();
+                    self.last_managed_pid.store(pid, Ordering::Release);
+                    stop::invalidate_pid_cache(pid);
                     Some(status)
                 }
                 Ok(None) => None,
                 Err(_) => {
-                    self.last_managed_pid.store(proc.id(), Ordering::Release);
+                    let pid = proc.id();
+                    self.last_managed_pid.store(pid, Ordering::Release);
+                    stop::invalidate_pid_cache(pid);
                     *child = None;
                     return Ok(None);
                 }

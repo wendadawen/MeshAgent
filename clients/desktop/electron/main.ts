@@ -12,40 +12,34 @@ import {
   powerMonitor,
   protocol,
 } from "electron";
-import {
-  BrowserTabManager,
-  resolveTargetInfoForWebContents,
-} from "./browserManager.js";
+import { BrowserTabManager } from "./browserManager.js";
 import { BlockedPortRegistry } from "./browserSecurity.js";
-import {
-  startCdpIsolationProxy,
-  type CdpIsolationProxyHandle,
-} from "./cdpProxy.js";
+import type { CdpIsolationProxyHandle } from "./cdpProxy.js";
 import { DesktopCoreClient, resolveCorePaths } from "./coreClient.js";
 import { HubBrowserSync } from "./hubBrowserSync.js";
 import {
   APP_SCHEME,
-  isAllowedMainUrl,
   registerDesktopIpcHandlers,
 } from "./ipcGuard.js";
-import {
-  FRAME_CHAIN_TRUNCATED_SENTINEL,
-  isAllowedMainSubframeUrl,
-  PREVIEW_SCHEME,
-  readChromiumDebugPort,
-} from "./mainHelpers.js";
+import { PREVIEW_SCHEME } from "./mainHelpers.js";
 import {
   createDesktopNetworkWatcher,
   installApplicationMenu,
+  installMainWindowNavGuards,
   registerDesktopProtocols,
   scheduleRelaunchAndQuit,
+  startCdpIsolationInBackground,
 } from "./mainShell.js";
-import { captureSessionSnapshot } from "./remoteSnapshot.js";
+import { closeSnapshotCdpPool } from "./remoteSnapshot.js";
 import type { HostEvent } from "./types.js";
 import {
-  resolveInitialUiDistDir,
-  rollbackUnconfirmedUiBundle,
+  clearActiveUiFileFallback,
+  createUiConfirmWatchdog,
+  resolveInitialUiFromCore,
+  UI_CONFIRM_WATCHDOG_MS,
   validateReloadUiDistDir,
+  type ActiveUiState,
+  type InitialUiBundleDto,
 } from "./uiBundle.js";
 import { WindowStateStore } from "./windowState.js";
 
@@ -199,6 +193,7 @@ app.on("before-quit", (event) => {
   windowStore?.flushNow();
   removeDevToolsPortFile();
   clearAllActiveNotifications();
+  closeSnapshotCdpPool();
   const hardExit = setTimeout(() => app.exit(0), QUIT_HARD_TIMEOUT_MS);
   void (async () => {
     try {
@@ -226,13 +221,11 @@ app
 
     const devUrl = !app.isPackaged ? (process.env.MESH_DEV_URL ?? null) : null;
     const bundledUiDistDir = resolveUiDistDir();
-    let activeUi = app.isPackaged
-      ? resolveInitialUiDistDir(
-          corePaths.appDataDir,
-          bundledUiDistDir,
-          app.getVersion(),
-        )
-      : { dir: bundledUiDistDir, usingBundle: false };
+    let activeUi: ActiveUiState = {
+      dir: bundledUiDistDir,
+      usingBundle: false,
+      confirmed: true,
+    };
     const blockedPorts = new BlockedPortRegistry();
 
     windowStore = new WindowStateStore(corePaths.appDataDir);
@@ -275,45 +268,7 @@ app
       blockedPorts,
     );
 
-    function collectFrameChainUrls(
-      frame: Electron.WebFrameMain | null | undefined,
-    ): string[] {
-      const urls: string[] = [];
-      let cur = frame ?? null;
-      for (let i = 0; i < 32; i += 1) {
-        if (!cur) return urls;
-        urls.push(cur.url);
-        cur = cur.parent;
-      }
-      if (cur) urls.push(FRAME_CHAIN_TRUNCATED_SENTINEL);
-      return urls;
-    }
-
-    // 主窗口顶层与子框架导航守卫：基于完整祖先帧链禁跳外网、跨源/不透明 blob 及两步逃逸。
-    win.webContents.on("will-navigate", (event, navUrl) => {
-      if (!isAllowedMainUrl(navUrl, devUrl)) event.preventDefault();
-    });
-    win.webContents.on("will-frame-navigate", (details) => {
-      const ok = details.isMainFrame
-        ? isAllowedMainUrl(details.url, devUrl)
-        : isAllowedMainSubframeUrl(
-            details.url,
-            devUrl,
-            collectFrameChainUrls(details.frame),
-          );
-      if (!ok) details.preventDefault();
-    });
-    win.webContents.on("will-redirect", (details) => {
-      const ok = details.isMainFrame
-        ? isAllowedMainUrl(details.url, devUrl)
-        : isAllowedMainSubframeUrl(
-            details.url,
-            devUrl,
-            collectFrameChainUrls(details.frame),
-          );
-      if (!ok) details.preventDefault();
-    });
-    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    installMainWindowNavGuards(win, devUrl);
     win.webContents.on("did-start-navigation", (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
         tabManager.setVisible(false);
@@ -321,15 +276,41 @@ app
       }
     });
     const targetUrl = devUrl ?? `${APP_SCHEME}://app/`;
+    const rollbackUiToBundled = (reloadNow: boolean): boolean => {
+      if (!activeUi.usingBundle || activeUi.confirmed) return false;
+      uiConfirmWatchdog.disarm();
+      activeUi = { dir: bundledUiDistDir, usingBundle: false, confirmed: true };
+      clearActiveUiFileFallback(corePaths.appDataDir);
+      void coreClient?.invoke("mesh_rollback_ui_bundle").catch(() => undefined);
+      if (reloadNow && !isQuitting && !win.isDestroyed()) {
+        void win.webContents.session
+          .clearCache()
+          .catch(() => undefined)
+          .finally(() => {
+            if (!isQuitting && !win.isDestroyed()) {
+              void win.loadURL(targetUrl).catch(() => undefined);
+            }
+          });
+      }
+      return true;
+    };
+    const uiConfirmWatchdog = createUiConfirmWatchdog(
+      UI_CONFIRM_WATCHDOG_MS,
+      () => {
+        if (isQuitting || win.isDestroyed()) return;
+        process.stderr.write(
+          "[MeshAgent] 热更前端首屏确认超时，自动回滚至内置前端\n",
+        );
+        rollbackUiToBundled(true);
+      },
+    );
     win.webContents.on("render-process-gone", (_event, details) => {
       if (isQuitting || win.isDestroyed() || details.reason === "clean-exit")
         return;
       process.stderr.write(
         `[MeshAgent] 主渲染进程异常退出（reason=${details.reason}）\n`,
       );
-      if (activeUi.usingBundle && rollbackUnconfirmedUiBundle(corePaths.appDataDir)) {
-        activeUi = { dir: bundledUiDistDir, usingBundle: false };
-      }
+      rollbackUiToBundled(false);
       tabManager.setVisible(false);
       void coreClient?.invoke("mesh_window_reset").catch(() => undefined);
       const now = Date.now();
@@ -403,6 +384,10 @@ app
       tabManager,
       blockedPorts,
       onLocalHubStarted: () => hubSync?.scheduleSync(),
+      onUiConfirmed: () => {
+        activeUi.confirmed = true;
+        uiConfirmWatchdog.disarm();
+      },
     });
 
     const bindCoreInstance = (core: DesktopCoreClient): void => {
@@ -479,7 +464,10 @@ app
             event.ui_dist_dir,
           );
           if (nextDir && !win.isDestroyed()) {
-            activeUi = { dir: nextDir, usingBundle: nextDir !== bundledUiDistDir };
+            const usingBundle = nextDir !== bundledUiDistDir;
+            activeUi = { dir: nextDir, usingBundle, confirmed: !usingBundle };
+            if (usingBundle) uiConfirmWatchdog.arm();
+            else uiConfirmWatchdog.disarm();
             void win.webContents.session
               .clearCache()
               .catch(() => undefined)
@@ -536,47 +524,34 @@ app
     powerMonitor.on("unlock-screen", wakeActiveConnections);
     startDesktopNetworkWatcher();
 
-    // 独立拉黑调试端口并删除端口文件，绝不因窗口 target 解析失败或超时而跳过。
-    let upstreamPort: number | null = null;
-    try {
-      upstreamPort = await readChromiumDebugPort(devToolsPortFile);
-      blockedPorts.setUpstreamPort(upstreamPort);
-    } catch (err) {
-      process.stderr.write(
-        `[MeshAgent] 读取 Chromium 调试端口失败: ${err instanceof Error ? err.message : String(err)}\n`,
+    // 打包态由 Rust 单一真源解析初始热更前端目录（含 protocol_version 与启动计数回滚校验）。
+    if (app.isPackaged && coreClient) {
+      const initialDto = await coreClient
+        .invoke<InitialUiBundleDto | null>("mesh_resolve_initial_ui", {}, 3000)
+        .catch(() => null);
+      activeUi = resolveInitialUiFromCore(
+        corePaths.appDataDir,
+        bundledUiDistDir,
+        initialDto,
       );
-    } finally {
-      removeDevToolsPortFile();
-    }
-    if (upstreamPort !== null) {
-      try {
-        const mainTargetInfo = await resolveTargetInfoForWebContents(
-          win.webContents,
-        );
-        tabManager.setMainTargetInfo(mainTargetInfo);
-        if (mainTargetInfo?.targetId) {
-          cdpProxy = await startCdpIsolationProxy(
-            upstreamPort,
-            tabManager,
-            captureSessionSnapshot,
-          );
-          blockedPorts.setCdpProxyPort(cdpProxy.port);
-          if (coreClient) {
-            hubSync = new HubBrowserSync(
-              coreClient,
-              cdpProxy.port,
-              cdpProxy.token,
-              blockedPorts,
-            );
-            hubSync.scheduleSync();
-          }
-        }
-      } catch (err) {
-        process.stderr.write(
-          `[MeshAgent] 内置浏览器隔离代理启动失败: ${err instanceof Error ? err.message : String(err)}\n`,
-        );
+      if (activeUi.usingBundle && !activeUi.confirmed) {
+        uiConfirmWatchdog.arm();
       }
     }
+
+    startCdpIsolationInBackground({
+      win,
+      devToolsPortFile,
+      removeDevToolsPortFile,
+      blockedPorts,
+      tabManager,
+      isQuitting: () => isQuitting,
+      getCore: () => coreClient,
+      onReady: (proxy, sync) => {
+        cdpProxy = proxy;
+        hubSync = sync;
+      },
+    });
 
     win.once("ready-to-show", () => {
       if (!win.isDestroyed()) win.show();

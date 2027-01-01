@@ -51,7 +51,6 @@ const CRATE_MAP = [
   ["crates/server/", "mesh-server"],
   ["clients/desktop/core/", "mesh-desktop-core"],
   ["clients/mobile/src-tauri/", "mesh-mobile"],
-  ["clients/tauri_shared.rs", "mesh-mobile"],
 ];
 
 async function main() {

@@ -582,7 +582,7 @@ jobs:
             ~/.cargo/git
             target
           # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，避免每版缓存未命中重传 ~800MB target；build.rs 会按 mtime 重注版本号。
-          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/build_version.rs', 'crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/tauri_shared.rs', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
+          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/build_version.rs', 'crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
           restore-keys: |
             rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             rust-android-v1-

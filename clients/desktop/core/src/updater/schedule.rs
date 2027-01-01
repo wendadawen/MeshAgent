@@ -130,7 +130,7 @@ const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const RESUME_MIN_GAP_SECS: u64 = 30 * 60;
 const OUTDATED_HUB_BOOT_GRACE: Duration = Duration::from_secs(4);
 const OUTDATED_HUB_POLL_FAST: Duration = Duration::from_secs(3);
-const OUTDATED_HUB_POLL_IDLE: Duration = Duration::from_secs(15);
+const OUTDATED_HUB_POLL_IDLE: Duration = Duration::from_secs(60);
 /// 旧版内嵌 Hub 必须连续空闲达到该时长才自动重启切新，避免撞上用户刚读完回复准备追问的瞬间。
 const OUTDATED_HUB_IDLE_HOLD: Duration = Duration::from_secs(10);
 const OUTDATED_HUB_MAX_RESTARTS: u8 = 2;
@@ -306,25 +306,35 @@ async fn run_background_tick(mgr: &Arc<UpdaterManager>) {
 }
 
 /// 监听热更新后仍在跑任务的旧版内嵌 Hub：仅在权威活跃快照确认归零且连续空闲满 `OUTDATED_HUB_IDLE_HOLD` 后切新；
+/// 非落后内嵌态时凭 `server.json` 元数据指纹短路，文件未变时零子进程/零 TCP 探活；
 /// 若重启后版本号仍未推进或连续失败达上限即熔断，待目标应用版本变化后自动复位。
 async fn watch_outdated_embedded_hub(mgr: Arc<UpdaterManager>) {
     tokio::time::sleep(OUTDATED_HUB_BOOT_GRACE).await;
     let mut idle_since: Option<Instant> = None;
     let mut guard = OutdatedRestartGuard::default();
+    let mut last_idle_stamp: Option<Option<crate::local_hub::ServerFileStamp>> = None;
     loop {
+        let current_stamp = mgr.local_hub.server_file_stamp().await;
+        if last_idle_stamp == Some(current_stamp) {
+            tokio::time::sleep(OUTDATED_HUB_POLL_IDLE).await;
+            continue;
+        }
         let summary = mgr.local_hub.runtime_summary().await;
         guard.observe_summary(&summary, &mgr.config.app_version);
         if !summary.is_outdated_embedded(&mgr.config.app_version) {
             idle_since = None;
+            last_idle_stamp = Some(current_stamp);
             tokio::time::sleep(OUTDATED_HUB_POLL_IDLE).await;
             continue;
         }
         let old_ver = summary.version.as_deref().unwrap_or("");
         if !guard.allow(old_ver, &mgr.config.app_version) {
             idle_since = None;
+            last_idle_stamp = Some(current_stamp);
             tokio::time::sleep(OUTDATED_HUB_POLL_IDLE).await;
             continue;
         }
+        last_idle_stamp = None;
         if !summary.is_idle_confirmed() {
             idle_since = None;
             tokio::time::sleep(OUTDATED_HUB_POLL_FAST).await;

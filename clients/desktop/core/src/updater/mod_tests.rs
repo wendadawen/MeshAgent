@@ -316,3 +316,102 @@ async fn background_prefetch_allows_lock_free_check_and_manual_adoption() -> Res
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_protocol()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mgr, _rx) = test_manager(&dir);
+
+    // 1. UI 检查返回 official_error 或 Err 时不得清空已有待装 UI 缓存。
+    let ui_url =
+        Url::parse("https://github.com/wendadawen/MeshAgent/releases/download/v0.10.5/ui.tar.gz")
+            .map_err(|e| e.to_string())?;
+    mgr.core.set_pending(Some(PendingDesktopUpdate {
+        release: PendingDesktopRelease::Ui(mesh_updater::VerifiedUiRelease {
+            version: "0.10.5".into(),
+            min_native_version: "0.10.4".into(),
+            protocol_version: PROTOCOL_VERSION,
+            url: ui_url,
+            sha256: "abc".into(),
+            size: 10,
+            notes: None,
+            winning_prefix: None,
+        }),
+        cached_path: None,
+    }));
+    let merged_warn = Ok(mesh_updater::merge_ui_check_outcome(
+        None,
+        Ok(ProbeOutcome::UpToDate {
+            official_error: Some("ui-timeout".into()),
+        }),
+        true,
+        PendingDesktopRelease::Ui,
+    ));
+    let kept = mgr
+        .apply_manual_check_outcome("0.10.4", merged_warn)
+        .await
+        .map_err(|e| e.detail)?;
+    assert!(matches!(kept, UpdateStateDto::Available { ref version, .. } if version == "0.10.5"));
+    assert!(mgr.core.with_pending(|p| p.is_some()));
+
+    let merged_err = Ok(mesh_updater::merge_ui_check_outcome(
+        None,
+        Err("ui-net-err".into()),
+        true,
+        PendingDesktopRelease::Ui,
+    ));
+    let kept2 = mgr
+        .apply_manual_check_outcome("0.10.4", merged_err)
+        .await
+        .map_err(|e| e.detail)?;
+    assert!(matches!(kept2, UpdateStateDto::Available { ref version, .. } if version == "0.10.5"));
+    assert!(mgr.core.with_pending(|p| p.is_some()));
+
+    // 无待装 UI 时 UI 错误回落原生 UpToDate。
+    assert!(matches!(
+        mesh_updater::merge_ui_check_outcome(
+            None,
+            Err("ui-net-err".into()),
+            false,
+            PendingDesktopRelease::Ui,
+        ),
+        ProbeOutcome::UpToDate {
+            official_error: None
+        }
+    ));
+
+    // 2. resolve_initial_ui 强制校验 protocol_version，并在 rollback_unconfirmed_ui 时同步清内存与磁盘。
+    let bundle_dir = mgr.config.app_data_dir.join("ui-bundles/v0.10.5");
+    std::fs::create_dir_all(&bundle_dir).map_err(|e| e.to_string())?;
+    std::fs::write(bundle_dir.join("index.html"), b"<html>hot</html>")
+        .map_err(|e| e.to_string())?;
+    let active_path = mgr.config.app_data_dir.join("ui-bundles/active.json");
+    let write_active = |proto: u16, confirmed: bool| -> Result<(), String> {
+        let json = serde_json::json!({
+            "version": "0.10.5",
+            "min_native_version": "0.10.4",
+            "protocol_version": proto,
+            "bundle_dir": "v0.10.5",
+            "confirmed": confirmed,
+            "boot_attempts": 0,
+        });
+        std::fs::write(&active_path, json.to_string()).map_err(|e| e.to_string())
+    };
+
+    write_active(PROTOCOL_VERSION + 1, true)?;
+    assert_eq!(mgr.resolve_initial_ui(), None);
+    assert_eq!(mgr.effective_version(), "0.10.4");
+
+    write_active(PROTOCOL_VERSION, false)?;
+    let init = mgr
+        .resolve_initial_ui()
+        .ok_or("应命中匹配协议版本的热更包")?;
+    assert!(!init.confirmed);
+    assert_eq!(mgr.effective_version(), "0.10.5");
+    assert!(mgr.rollback_unconfirmed_ui());
+    assert!(!active_path.exists());
+    assert_eq!(mgr.effective_version(), "0.10.4");
+    assert!(!mgr.rollback_unconfirmed_ui());
+    Ok(())
+}

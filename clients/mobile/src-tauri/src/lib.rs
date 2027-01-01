@@ -2,8 +2,6 @@
 
 pub mod commands;
 pub mod notify;
-#[path = "../../../tauri_shared.rs"]
-pub mod tauri_shared;
 pub mod ui_bundle;
 pub mod updater;
 
@@ -11,22 +9,45 @@ pub mod updater;
 use std::path::Path;
 use std::sync::Arc;
 
-use mesh_connector::notify::{NotifyEngine, run_notify_consumer};
+use mesh_connector::notify::{NotifyEngine, NotifyTarget, run_notify_consumer};
 use mesh_connector::{
-    BRIDGE_EVENT_NAME, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME, HtmlPreviewStore,
-    HubClient, HubPool, run_event_forwarder,
+    BRIDGE_EVENT_NAME, BridgeEventDto, ConnectionProfile, FileHubStore, HTML_PREVIEW_SCHEME,
+    HtmlPreviewStore, HubClient, HubPool, run_event_forwarder,
 };
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
-#[cfg(target_os = "android")]
-use crate::commands::ActivityRequestAction;
-use crate::commands::{ActivityMountState, MobileState};
-use crate::tauri_shared::{
-    build_html_preview_response, emit_notification_click, init_tracing, navigation_guard_plugin,
+use crate::commands::{
+    ActivityMountState, MobileState, build_html_preview_response, navigation_guard_plugin,
+    should_reset_on_window_destroyed,
 };
 use crate::ui_bundle::ActiveMobileUiBundle;
 use crate::updater::{UpdaterState, mobile_app_version, spawn_startup_cleanup};
+
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+}
+
+fn emit_notification_click(
+    app: &AppHandle,
+    target: NotifyTarget,
+    on_emit_failed: impl FnOnce(NotifyTarget),
+) {
+    if let Err(err) = app.emit(
+        BRIDGE_EVENT_NAME,
+        BridgeEventDto::NotificationClicked {
+            target: target.clone(),
+        },
+    ) {
+        tracing::warn!("转发通知点击事件失败，暂存待取: {err}");
+        on_emit_failed(target);
+    }
+}
 
 /// 注册原生通知点击监听：仅转发真实定位目标，绝不在点击时自动批准或执行命令。
 fn register_notification_action_listener(
@@ -76,13 +97,8 @@ fn select_main_window_config(
         .or_else(|| windows.first())
 }
 
-/// 解析主窗口真实配置标签（避免多处硬编码 `"main"` 导致配置改名后漂移）。
-#[cfg(any(target_os = "android", test))]
-fn main_window_label(windows: &[tauri::utils::config::WindowConfig]) -> Option<&str> {
-    select_main_window_config(windows).map(|w| w.label.as_str())
-}
-
-/// Android 前台保活期间宿主 Activity 销毁后重新拉起时，为新 `MainActivity` 重新挂载主窗口 WebView。
+/// Android 前台保活期间或后台冷启动后新 `MainActivity` 到达时，立即为其挂载 WebView。
+/// 若旧 `"main"` 仍未移除则分配独立标签（如 `main-<activity_id>`），绝不 `win.close()` 死等 `Destroyed`。
 #[cfg(target_os = "android")]
 fn attach_main_window_to_activity(handle: &AppHandle, activity_id: i32) {
     let windows = &handle.config().app.windows;
@@ -91,30 +107,64 @@ fn attach_main_window_to_activity(handle: &AppHandle, activity_id: i32) {
             activity_id,
             "移动端缺少主窗口配置，无法为新 MainActivity 挂载 WebView"
         );
-        if let Some(state) = handle.try_state::<MobileState>() {
+        return;
+    };
+    let existing_labels: std::collections::HashSet<String> =
+        handle.webview_windows().keys().cloned().collect();
+    let next_label = handle
+        .try_state::<MobileState>()
+        .and_then(|state| {
             state
                 .activity_mount
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_active_if(activity_id);
-        }
-        return;
-    };
-    if handle.get_webview_window(&cfg.label).is_some() {
+                .plan_window_label(&cfg.label, activity_id, &existing_labels)
+        })
+        .unwrap_or_else(|| {
+            if existing_labels.contains(&cfg.label) {
+                format!("{}-{activity_id}", cfg.label)
+            } else {
+                cfg.label.clone()
+            }
+        });
+    if existing_labels.contains(&next_label) {
         return;
     }
+
     let ui_store = handle
         .try_state::<ActiveMobileUiBundle>()
         .map(|s| s.inner().clone())
         .unwrap_or_default();
-    if let Err(err) = ui_bundle::build_main_window(handle, cfg, &ui_store, Some(activity_id)) {
-        tracing::error!(activity_id, "为新 MainActivity 挂载 WebView 失败: {err}");
-        if let Some(state) = handle.try_state::<MobileState>() {
-            state
-                .activity_mount
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_active_if(activity_id);
+    let native_ver = mobile_app_version(handle);
+    let data_dir = handle.path().app_data_dir().ok();
+    if let Some(dir) = data_dir.as_deref()
+        && ui_store.is_unconfirmed()
+    {
+        ui_store.record_unconfirmed_boot(dir, &native_ver);
+    }
+
+    let label_override = (next_label != cfg.label).then_some(next_label.as_str());
+    match ui_bundle::build_main_window(handle, cfg, &ui_store, label_override, Some(activity_id)) {
+        Ok(_) => {
+            if let Some(dir) = data_dir
+                && ui_store.is_unconfirmed()
+            {
+                ui_store.arm_confirm_watchdog(handle.clone(), dir);
+            }
+        }
+        Err(err) => {
+            tracing::error!(
+                activity_id,
+                label = %next_label,
+                "为新 MainActivity 挂载 WebView 失败: {err}"
+            );
+            if let Some(state) = handle.try_state::<MobileState>() {
+                state
+                    .activity_mount
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear_activity(activity_id);
+            }
         }
     }
 }
@@ -141,7 +191,7 @@ fn is_fatal_accept_error(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(9 | 22 | 38 | 88))
 }
 
-/// 在应用私有持久化数据目录建立仅本进程可访问的 Unix 域唤醒套接字（避免“清理缓存”删除导致后台失联）：
+/// 在应用私有持久化数据目录建立仅本进程可访问的 Unix 域唤醒套接字：
 /// Android 后台/息屏或 Activity 销毁导致 WebView JS 冻结时，原生网络监听仍可直接唤醒 `HubPool`。
 #[cfg(all(unix, any(target_os = "android", test)))]
 fn spawn_network_wake_listener(
@@ -171,7 +221,6 @@ fn spawn_network_wake_listener(
         Err(err) => return Err(err),
     }
     let sock_path = data_dir.join(NET_WAKE_SOCK_NAME);
-    // 必须使用 symlink_metadata 检测并清理旧文件或悬空软链，防止 bind() 跟随悬空软链落盘。
     match std::fs::symlink_metadata(&sock_path) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
             return Err(std::io::Error::new(
@@ -217,6 +266,19 @@ fn spawn_network_wake_listener(
     }))
 }
 
+fn dismiss_foreground_notifications(app: &AppHandle, state: &MobileState) {
+    let mut ids = state.notifier.dismiss_informational();
+    let refreshed = if let Some((hub, sid)) = state.active_session.current() {
+        let (sess_ids, refreshed) = state.notifier.dismiss_session(&hub, &sid);
+        ids.extend(sess_ids);
+        refreshed
+    } else {
+        Vec::new()
+    };
+    notify::cancel_ids(app, ids);
+    notify::refresh_summaries(app, refreshed);
+}
+
 /// 启动 MeshAgent 移动端应用（Android / iOS 统一入口）。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -235,10 +297,8 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let hubs = Arc::new(FileHubStore::in_app_dir(&data_dir));
             #[cfg(target_os = "android")]
-            {
-                if let Err(err) = spawn_network_wake_listener(&data_dir, Arc::clone(&pool)) {
-                    tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
-                }
+            if let Err(err) = spawn_network_wake_listener(&data_dir, Arc::clone(&pool)) {
+                tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
             }
             let notifier = Arc::new(NotifyEngine::new());
             let active_session = Arc::new(notify::ActiveSessionTracker::default());
@@ -248,19 +308,35 @@ pub fn run() {
                 client: HubClient::new(Arc::clone(&pool), Arc::clone(&hubs)),
                 notifier: Arc::clone(&notifier),
                 active_session: Arc::clone(&active_session),
+                #[cfg(target_os = "android")]
                 activity_mount: std::sync::Mutex::new(ActivityMountState::default()),
+                #[cfg(not(target_os = "android"))]
+                _activity_mount: std::sync::Mutex::new(ActivityMountState::default()),
             });
             notify::purge_stale_alerts(app.handle());
             app.manage(Arc::clone(&html_preview));
             app.manage(UpdaterState::default());
+
+            let native_ver = mobile_app_version(app.handle());
             let ui_store = ActiveMobileUiBundle::default();
-            ui_store.load_on_startup(&data_dir, &mobile_app_version(app.handle()));
+            ui_store.load_on_startup(&data_dir, &native_ver);
             app.manage(ui_store.clone());
+
             if let Some(cfg) = select_main_window_config(&app.config().app.windows) {
                 #[cfg(target_os = "android")]
-                let _ = ui_bundle::build_main_window(app.handle(), cfg, &ui_store, None)?;
+                let build_res = ui_bundle::build_main_window(app.handle(), cfg, &ui_store, None, None);
                 #[cfg(not(target_os = "android"))]
-                let _ = ui_bundle::build_main_window(app.handle(), cfg, &ui_store)?;
+                let build_res = ui_bundle::build_main_window(app.handle(), cfg, &ui_store, None);
+                match build_res {
+                    Ok(_) => {
+                        if ui_store.is_unconfirmed() {
+                            ui_store.arm_confirm_watchdog(app.handle().clone(), data_dir);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("启动期创建主窗口失败，将等待 ActivityRequested 挂载: {err}");
+                    }
+                }
             }
             register_notification_action_listener(
                 app.handle().clone(),
@@ -309,16 +385,7 @@ pub fn run() {
                 tauri::WindowEvent::Focused(focused) => {
                     state.active_session.set_focused(*focused);
                     if *focused && state.active_session.is_foreground() {
-                        let mut ids = state.notifier.dismiss_informational();
-                        let refreshed = if let Some((hub, sid)) = state.active_session.current() {
-                            let (sess_ids, refreshed) = state.notifier.dismiss_session(&hub, &sid);
-                            ids.extend(sess_ids);
-                            refreshed
-                        } else {
-                            Vec::new()
-                        };
-                        notify::cancel_ids(window.app_handle(), ids);
-                        notify::refresh_summaries(window.app_handle(), refreshed);
+                        dismiss_foreground_notifications(window.app_handle(), &state);
                     }
                 }
                 #[cfg(mobile)]
@@ -329,60 +396,28 @@ pub fn run() {
                 tauri::WindowEvent::Resumed => {
                     state.active_session.set_resumed(true);
                     if state.active_session.is_foreground() {
-                        let mut ids = state.notifier.dismiss_informational();
-                        let refreshed = if let Some((hub, sid)) = state.active_session.current() {
-                            let (sess_ids, refreshed) = state.notifier.dismiss_session(&hub, &sid);
-                            ids.extend(sess_ids);
-                            refreshed
-                        } else {
-                            Vec::new()
-                        };
-                        notify::cancel_ids(window.app_handle(), ids);
-                        notify::refresh_summaries(window.app_handle(), refreshed);
+                        dismiss_foreground_notifications(window.app_handle(), &state);
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    // Android 非配置变更销毁后，保活重建新 Activity 时 tao 会吞掉首次 Resumed；
-                    // 此处对齐 Default 将 resumed 置回 true，仅靠 focused=false 与 clear() 防止无焦点误静默。
-                    state.active_session.set_resumed(true);
-                    state.active_session.set_focused(false);
-                    state.active_session.clear();
-                    state.notifier.mark_not_ready();
-                    if let Some(preview) = window.app_handle().try_state::<Arc<HtmlPreviewStore>>()
-                    {
-                        preview.clear();
-                    }
                     #[cfg(target_os = "android")]
-                    if main_window_label(&window.app_handle().config().app.windows)
-                        == Some(window.label())
-                    {
-                        let pending = state
-                            .activity_mount
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .on_main_window_destroyed();
-                        if let Some(pending_id) = pending {
-                            let app = window.app_handle().clone();
-                            let label = window.label().to_owned();
-                            if let Err(err) = window.app_handle().run_on_main_thread(move || {
-                                let has_main = app.get_webview_window(&label).is_some();
-                                let next = app.try_state::<MobileState>().and_then(|s| {
-                                    s.activity_mount
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .take_pending_for_mount(has_main)
-                                });
-                                if let Some(next_id) = next {
-                                    attach_main_window_to_activity(&app, next_id);
-                                }
-                            }) {
-                                tracing::warn!("调度重建主窗口失败，清理 pending 防死锁: {err}");
-                                state
-                                    .activity_mount
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clear_pending_if(pending_id);
-                            }
+                    state
+                        .activity_mount
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_window_destroyed(window.label());
+                    let windows = window.app_handle().webview_windows();
+                    if should_reset_on_window_destroyed(
+                        window.label(),
+                        windows.keys().map(String::as_str),
+                    ) {
+                        state.active_session.set_resumed(true);
+                        state.active_session.set_focused(false);
+                        state.active_session.clear();
+                        state.notifier.mark_not_ready();
+                        if let Some(preview) = window.app_handle().try_state::<Arc<HtmlPreviewStore>>()
+                        {
+                            preview.clear();
                         }
                     }
                 }
@@ -442,51 +477,7 @@ pub fn run() {
             }
             #[cfg(target_os = "android")]
             tauri::RunEvent::ActivityRequested { activity_id, .. } => {
-                let Some(label) =
-                    main_window_label(&handle.config().app.windows).map(str::to_owned)
-                else {
-                    tracing::error!(activity_id, "移动端缺少主窗口配置，跳过挂载");
-                    return;
-                };
-                let existing = handle.get_webview_window(&label);
-                let action = handle
-                    .try_state::<MobileState>()
-                    .map(|state| {
-                        state
-                            .activity_mount
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .on_activity_requested(existing.is_some(), activity_id)
-                    })
-                    .unwrap_or(ActivityRequestAction::MountNow);
-                match action {
-                    ActivityRequestAction::MountNow => {
-                        attach_main_window_to_activity(handle, activity_id);
-                    }
-                    ActivityRequestAction::WaitForDestroy { close_existing } => {
-                        tracing::info!(
-                            activity_id,
-                            close_existing,
-                            "旧主窗口尚未销毁，暂存新 Activity 待销毁后重建挂载"
-                        );
-                        if close_existing
-                            && let Some(win) = existing
-                            && let Err(err) = win.close()
-                        {
-                            tracing::warn!(
-                                activity_id,
-                                "请求关闭旧主窗口失败，回滚 pending 防死锁: {err}"
-                            );
-                            if let Some(state) = handle.try_state::<MobileState>() {
-                                state
-                                    .activity_mount
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clear_pending_if(activity_id);
-                            }
-                        }
-                    }
-                }
+                attach_main_window_to_activity(handle, activity_id);
             }
             _ => {}
         }),
@@ -517,7 +508,6 @@ mod tests {
         let only_secondary = [secondary];
         let fallback = select_main_window_config(&only_secondary).expect("回退首项");
         assert_eq!(fallback.label, "secondary");
-        assert_eq!(main_window_label(&only_secondary), Some("secondary"));
 
         assert!(should_prevent_mobile_exit(None));
         assert!(!should_prevent_mobile_exit(Some(0)));
@@ -563,7 +553,6 @@ mod tests {
         assert!(!sock_path.exists(), "abort 后 SocketGuard 必须清理套接字");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 悬空符号链接必须被清理且绝不穿透创建目标套接字。
         let dangling_target =
             std::env::temp_dir().join(format!("mesh-mobile-wake-target-{}", std::process::id()));
         let _ = std::fs::remove_file(&dangling_target);
@@ -579,7 +568,6 @@ mod tests {
         );
         task2.abort();
 
-        // 符号链接缓存目录必须被拒绝。
         let sym_dir =
             std::env::temp_dir().join(format!("mesh-mobile-wake-symdir-{}", std::process::id()));
         let _ = std::fs::remove_file(&sym_dir);

@@ -12,11 +12,14 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(unix)]
 pub(super) use matcher::FileId;
-pub(super) use matcher::process_matches_server;
+pub(crate) use matcher::ServerFileStamp;
 #[cfg(test)]
 use matcher::{equal_paths, parse_lsof_txt_entry, paths_match_canonical_inner};
 #[cfg(all(test, target_os = "macos"))]
 use matcher::{file_id_of_path, process_executable_candidates, process_matches_target};
+pub(super) use matcher::{
+    invalidate_pid_cache, is_pid_verified_cached, process_matches_server, record_pid_verified,
+};
 use matcher::{match_embedded_executable, observe_pid_executable};
 
 use super::{EmbeddedStopPlan, LocalHub, StopEmbeddedError, VerifiedReused, lock_child, proc};
@@ -112,6 +115,7 @@ impl LocalHub {
             let mut skipped_pid = None;
             if let Some(mut child) = managed {
                 let child_pid = child.id();
+                invalidate_pid_cache(child_pid);
                 match terminate_child_gracefully(&mut child, graceful_timeout) {
                     TerminateOutcome::Stopped => return (None, Ok(true)),
                     TerminateOutcome::AlreadyExited => skipped_pid = Some(child_pid),
@@ -132,6 +136,7 @@ impl LocalHub {
             if skipped_pid == Some(pid) {
                 return (None, Ok(false));
             }
+            invalidate_pid_cache(pid);
             tracing::info!(pid, path = %expected_canon.display(), "升级前优雅停止复用态内嵌同机 Hub");
             match terminate_verified_pid(pid, graceful_timeout, || {
                 matcher::process_matches_target(

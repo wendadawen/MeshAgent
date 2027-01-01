@@ -4,21 +4,61 @@
 #![deny(clippy::large_futures)]
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, ProbeOutcome, UiCheckRequest, UiPlatform, UpdateKind, UpdateStateDto,
-    UpdaterCore, VerifiedAndroidRelease, VerifiedUiRelease, check_android_update, check_ui_update,
-    cleanup_stale_apks, download_verified_apk, github_repo, is_same_version, verify_cached_apk,
-    verify_cached_ui_bundle,
+    EMBEDDED_PUBKEY, ProbeOutcome, SetUpdateConfigInput, UPDATES_CACHE_DIR, UiCheckRequest,
+    UiPlatform, UpdateKind, UpdateStateDto, UpdaterConfig, UpdaterCore, VerifiedAndroidRelease,
+    VerifiedUiRelease, apply_config_in_dir, check_android_update, check_native_then_ui,
+    cleanup_stale_apks, download_verified_apk, github_repo, is_same_version, load_config_in_dir,
+    verify_cached_apk, verify_cached_ui_bundle,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::tauri_shared::{
-    MANUAL_UPDATE_LOCK_TIMEOUT, app_version, apply_update_config, load_update_config,
-    publish_update_error, publish_update_state, update_cache_dir, updater_busy_error,
-};
 use crate::ui_bundle::{ActiveMobileUiBundle, MobileUiInstallCtx, install_mobile_ui_bundle};
+
+const MANUAL_UPDATE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn updater_busy_error() -> ErrorPayload {
+    ErrorPayload::new(ErrorCode::RateLimited, "正在执行其他更新操作，请稍候重试")
+}
+
+fn update_cache_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_cache_dir()
+        .ok()
+        .map(|dir| dir.join(UPDATES_CACHE_DIR))
+}
+
+pub(crate) async fn load_update_config(app: &AppHandle) -> UpdaterConfig {
+    let dir = app.path().app_data_dir().ok();
+    load_config_in_dir(dir.as_deref()).await
+}
+
+pub(crate) fn publish_update_state<T>(
+    app: &AppHandle,
+    state: &UpdaterCore<T>,
+    next: UpdateStateDto,
+) -> UpdateStateDto {
+    state.publish(next, |event| {
+        let _ = app.emit(BRIDGE_EVENT_NAME, event);
+    })
+}
+
+pub(crate) fn publish_update_error<T>(
+    app: &AppHandle,
+    state: &UpdaterCore<T>,
+    current: String,
+    code: ErrorCode,
+    message: String,
+) -> ErrorPayload {
+    let message = state.publish_error(current, message, |event| {
+        let _ = app.emit(BRIDGE_EVENT_NAME, event);
+    });
+    ErrorPayload::new(code, message)
+}
 
 /// 移动端待安装更新目标：完整 Android APK 或 5MB 共享前端热更包。
 #[derive(Debug, Clone)]
@@ -66,10 +106,6 @@ pub struct PendingMobileUpdate {
 
 /// 移动端更新状态容器（直接别名 `mesh_updater::UpdaterCore`）。
 pub type UpdaterState = UpdaterCore<PendingMobileUpdate>;
-
-fn publish(app: &AppHandle, state: &UpdaterState, next: UpdateStateDto) -> UpdateStateDto {
-    publish_update_state(app, state, next)
-}
 
 fn pending_display_state(current: String, item: &PendingMobileUpdate) -> UpdateStateDto {
     let version = item.release.version().to_owned();
@@ -147,7 +183,7 @@ async fn apply_check_outcome(
 }
 
 pub(crate) fn mobile_app_version(app: &AppHandle) -> String {
-    let pkg = app_version(app);
+    let pkg = app.package_info().version.to_string();
     resolve_effective_version(pkg, option_env!("MESHAGENT_BUILD_VERSION"))
 }
 
@@ -180,16 +216,25 @@ pub fn mesh_update_state(
 }
 
 #[tauri::command]
-pub async fn mesh_update_config(app: AppHandle) -> mesh_updater::UpdaterConfig {
+pub async fn mesh_update_config(app: AppHandle) -> UpdaterConfig {
     load_update_config(&app).await
 }
 
 #[tauri::command]
 pub async fn mesh_set_update_config(
     app: AppHandle,
-    input: mesh_updater::SetUpdateConfigInput,
-) -> Result<mesh_updater::UpdaterConfig, ErrorPayload> {
-    apply_update_config(&app, input).await
+    input: SetUpdateConfigInput,
+) -> Result<UpdaterConfig, ErrorPayload> {
+    let dir = app.path().app_data_dir().ok();
+    apply_config_in_dir(dir.as_deref(), input)
+        .await
+        .map_err(|err| {
+            err.into_coded(
+                ErrorCode::InvalidInput,
+                ErrorCode::Storage,
+                ErrorPayload::new,
+            )
+        })
 }
 
 /// 启动时异步清理过期的 `.part` 与旧版 APK 缓存。
@@ -217,7 +262,7 @@ pub async fn mesh_update_check(
     else {
         return Err(updater_busy_error());
     };
-    publish(
+    publish_update_state(
         &app,
         &state,
         UpdateStateDto::Checking {
@@ -226,42 +271,29 @@ pub async fn mesh_update_check(
     );
 
     let cfg = load_update_config(&app).await;
-    let outcome =
-        match check_android_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, &cfg).await {
-            Ok(ProbeOutcome::Found {
-                release,
-                winning_prefix,
-            }) => Ok(ProbeOutcome::Found {
-                release: PendingMobileRelease::Native(release),
-                winning_prefix,
-            }),
-            Ok(ProbeOutcome::UpToDate { official_error }) => {
-                let req = UiCheckRequest {
-                    repo: github_repo(),
-                    pubkey_base64: EMBEDDED_PUBKEY,
-                    platform: UiPlatform::Android,
-                    native_version: &native_ver,
-                    effective_version: &effective_ver,
-                    protocol_version: PROTOCOL_VERSION,
-                };
-                match check_ui_update(req, &cfg).await {
-                    Ok(ProbeOutcome::Found {
-                        release,
-                        winning_prefix,
-                    }) => Ok(ProbeOutcome::Found {
-                        release: PendingMobileRelease::Ui(release),
-                        winning_prefix,
-                    }),
-                    Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => {
-                        Ok(ProbeOutcome::UpToDate { official_error })
-                    }
-                }
-            }
-            Err(err) => Err(err),
-        };
+    let has_pending_ui = state.with_pending(|p| {
+        p.is_some_and(|item| matches!(item.release, PendingMobileRelease::Ui(_)))
+    });
+    let ui_req = UiCheckRequest {
+        repo: github_repo(),
+        pubkey_base64: EMBEDDED_PUBKEY,
+        platform: UiPlatform::Android,
+        native_version: &native_ver,
+        effective_version: &effective_ver,
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let outcome = check_native_then_ui(
+        check_android_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, &cfg),
+        ui_req,
+        &cfg,
+        has_pending_ui,
+        PendingMobileRelease::Native,
+        PendingMobileRelease::Ui,
+    )
+    .await;
     let dest_dir = update_cache_dir(&app);
     let next = apply_check_outcome(&state, effective_ver, outcome, dest_dir.as_deref()).await;
-    Ok(publish(&app, &state, next))
+    Ok(publish_update_state(&app, &state, next))
 }
 
 /// 安装已发现的移动端更新：前端热更包直接原子解包并重载 WebView（返回 `None`）；APK 包下载落盘后交系统安装器。
@@ -334,15 +366,11 @@ async fn install_mobile_apk(
 ) -> Result<Option<String>, ErrorPayload> {
     if let Some(cached) = pending.cached_path.clone()
         && verify_cached_apk(&cached, dest_dir, &apk_release.sha256, apk_release.size).await
-        && let Some(path_str) = cached
-            .to_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        && let Some(path_str) = non_empty_path_str(&cached)
     {
         let next = pending_display_state(current, pending);
         state.set_pending(Some(pending.clone()));
-        publish(app, state, next);
+        publish_update_state(app, state, next);
         return Ok(Some(path_str));
     }
     pending.cached_path = None;
@@ -350,7 +378,7 @@ async fn install_mobile_apk(
     let version = apk_release.version.clone();
     let cfg = load_update_config(app).await;
     let downloaded = download_verified_apk(&apk_release, native_ver, &cfg, dest_dir, |percent| {
-        publish(
+        publish_update_state(
             app,
             state,
             UpdateStateDto::Downloading {
@@ -377,12 +405,7 @@ async fn install_mobile_apk(
         }
     };
 
-    let Some(path_str) = path
-        .to_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
+    let Some(path_str) = non_empty_path_str(&path) else {
         state.set_pending(Some(pending.clone()));
         return Err(publish_update_error(
             app,
@@ -396,8 +419,15 @@ async fn install_mobile_apk(
     pending.cached_path = Some(path);
     let next = pending_display_state(current, pending);
     state.set_pending(Some(pending.clone()));
-    publish(app, state, next);
+    publish_update_state(app, state, next);
     Ok(Some(path_str))
+}
+
+fn non_empty_path_str(path: &Path) -> Option<String> {
+    path.to_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -417,8 +447,23 @@ mod tests {
         })
     }
 
+    fn sample_ui_release(version: &str, sha256: &str, size: u64) -> PendingMobileRelease {
+        PendingMobileRelease::Ui(VerifiedUiRelease {
+            version: version.into(),
+            min_native_version: "1.0.0".into(),
+            protocol_version: PROTOCOL_VERSION,
+            url: "https://github.com/wendadawen/MeshAgent/releases/download/v1.0.1/ui.tar.gz"
+                .parse()
+                .expect("url"),
+            sha256: sha256.into(),
+            size,
+            notes: None,
+            winning_prefix: None,
+        })
+    }
+
     #[tokio::test]
-    async fn check_error_preserves_verified_pending_and_cached_apk() {
+    async fn check_error_and_ui_official_error_preserve_verified_pending_updates() {
         let dir = std::env::temp_dir().join(format!("mesh-mobile-upd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -430,7 +475,7 @@ mod tests {
         let state = UpdaterState::default();
         let release = sample_release("1.2.0", real_sha, bytes.len() as u64);
         state.set_pending(Some(PendingMobileUpdate {
-            release: release.clone(),
+            release,
             cached_path: Some(apk.clone()),
         }));
 
@@ -450,18 +495,48 @@ mod tests {
         .await;
         assert!(matches!(mirror_dto, UpdateStateDto::Ready { .. }));
 
-        let zero_size_rel = sample_release("1.2.0", real_sha, 0);
-        let found_zero = apply_check_outcome(
-            &state,
-            "1.0.0".into(),
-            Ok(ProbeOutcome::Found {
-                release: zero_size_rel,
-                winning_prefix: None,
+        // UI 检查返回 official_error 或 Err 时不得清空已有待装 UI 缓存。
+        let ui_rel = sample_ui_release("1.0.1", real_sha, bytes.len() as u64);
+        state.set_pending(Some(PendingMobileUpdate {
+            release: ui_rel,
+            cached_path: Some(apk.clone()),
+        }));
+        let merged_ui_warn = Ok(mesh_updater::merge_ui_check_outcome(
+            None,
+            Ok(ProbeOutcome::UpToDate {
+                official_error: Some("ui-timeout".into()),
             }),
-            Some(&dir),
-        )
-        .await;
-        assert!(matches!(found_zero, UpdateStateDto::Ready { .. }));
+            true,
+            PendingMobileRelease::Ui,
+        ));
+        let ui_warn_dto =
+            apply_check_outcome(&state, "1.0.0".into(), merged_ui_warn, Some(&dir)).await;
+        assert!(matches!(ui_warn_dto, UpdateStateDto::Ready { .. }));
+        assert!(state.with_pending(|p| p.is_some()));
+
+        let merged_ui_err = Ok(mesh_updater::merge_ui_check_outcome(
+            None,
+            Err("ui-net-err".into()),
+            true,
+            PendingMobileRelease::Ui,
+        ));
+        let ui_err_dto =
+            apply_check_outcome(&state, "1.0.0".into(), merged_ui_err, Some(&dir)).await;
+        assert!(matches!(ui_err_dto, UpdateStateDto::Ready { .. }));
+        assert!(state.with_pending(|p| p.is_some()));
+
+        // 无待装 UI 时 UI 错误回落原生 UpToDate。
+        assert!(matches!(
+            mesh_updater::merge_ui_check_outcome(
+                None,
+                Err("ui-net-err".into()),
+                false,
+                PendingMobileRelease::Ui,
+            ),
+            ProbeOutcome::UpToDate {
+                official_error: None
+            }
+        ));
 
         let up_to_date = apply_check_outcome(
             &state,

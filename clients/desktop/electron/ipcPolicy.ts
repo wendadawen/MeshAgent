@@ -38,8 +38,8 @@ export const ALLOWED_CORE_RPC_METHODS: ReadonlySet<string> = new Set([
   "mesh_set_update_config",
 ]);
 
-function hasCtrlOrOuterWs(raw: string): boolean {
-  if (raw !== raw.trim()) return true;
+export function hasCtrlOrOuterWs(raw: string): boolean {
+  if (!raw || raw !== raw.trim()) return true;
   for (let i = 0; i < raw.length; i += 1) {
     const c = raw.charCodeAt(i);
     if (c <= 0x20 || c === 0x7f) return true;

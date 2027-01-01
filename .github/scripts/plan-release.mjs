@@ -72,7 +72,7 @@ export function classifyChangedFiles(files, nonVersionCargoChanged = false) {
       mac = true;
       continue;
     }
-    if (f === "clients/tauri_shared.rs" || f.startsWith("clients/mobile/")) {
+    if (f.startsWith("clients/mobile/")) {
       android = true;
       continue;
     }

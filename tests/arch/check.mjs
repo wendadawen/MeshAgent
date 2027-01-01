@@ -466,7 +466,6 @@ function checkRustLintBypasses() {
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/desktop/core"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
-    path.join(ROOT, "clients/tauri_shared.rs"),
   ].filter((f) => fs.existsSync(f));
   for (const file of rsFiles) {
     const r = rel(file);
@@ -504,7 +503,7 @@ function checkKatexAbiConsistency() {
   }
 }
 
-// 6. 检查 E2E 模块注册完整，且全仓 Rust 测试代码（含 tauri_shared / *_support / 任意 #[cfg(...test...)] 块）禁止裸 sleep 同步
+// 6. 检查 E2E 模块注册完整，且全仓 Rust 测试代码（含 *_support / 任意 #[cfg(...test...)] 块）禁止裸 sleep 同步
 function checkTestHygiene() {
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {
@@ -526,8 +525,6 @@ function checkTestHygiene() {
     ...walkFiles(path.join(ROOT, "clients/desktop/core"), (f) => f.endsWith(".rs")),
     ...walkFiles(path.join(ROOT, "clients/mobile/src-tauri"), (f) => f.endsWith(".rs")),
   ]);
-  const sharedTauri = path.join(ROOT, "clients/tauri_shared.rs");
-  if (fs.existsSync(sharedTauri)) rsFiles.add(sharedTauri);
 
   const scanSlice = (r, slice, startLine) => {
     for (const lineNo of findTestSleepLines(slice, startLine)) {

@@ -1,14 +1,38 @@
-// Electron 桌面主进程原生菜单、重启辅助与自定义安全协议注册（从 main.ts 拆出以控制单文件体量）。
+// Electron 桌面主进程原生菜单、重启辅助、自定义安全协议注册与并行 CDP 代理引导（从 main.ts 拆出以控制单文件体量）。
 
 import { spawn } from "node:child_process";
-import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
-import { app, Menu, protocol, type MenuItemConstructorOptions } from "electron";
+import {
+  app,
+  Menu,
+  protocol,
+  type BrowserWindow,
+  type MenuItemConstructorOptions,
+} from "electron";
+import {
+  resolveTargetInfoForWebContents,
+  type BrowserTabManager,
+} from "./browserManager.js";
+import type { BlockedPortRegistry } from "./browserSecurity.js";
+import {
+  startCdpIsolationProxy,
+  type CdpIsolationProxyHandle,
+} from "./cdpProxy.js";
 import type { DesktopCoreClient } from "./coreClient.js";
-import { APP_SCHEME } from "./ipcPolicy.js";
-import { MIME_BY_EXT, PREVIEW_SCHEME } from "./mainHelpers.js";
+import { HubBrowserSync } from "./hubBrowserSync.js";
+import {
+  APP_SCHEME,
+  isAllowedMainUrl,
+} from "./ipcPolicy.js";
+import {
+  FRAME_CHAIN_TRUNCATED_SENTINEL,
+  isAllowedMainSubframeUrl,
+  PREVIEW_SCHEME,
+  readChromiumDebugPort,
+} from "./mainHelpers.js";
+import { captureSessionSnapshot } from "./remoteSnapshot.js";
 import type { PreviewResponseDto } from "./types.js";
+import { createAppProtocolHandler } from "./uiBundle.js";
 
 export function createDesktopNetworkWatcher(
   isQuitting: () => boolean,
@@ -124,47 +148,8 @@ export function registerDesktopProtocols(
   appCsp: string,
   getCore: () => DesktopCoreClient | null,
 ): void {
-  protocol.handle(APP_SCHEME, (request) => {
-    const parsed = new URL(request.url);
-    if (parsed.hostname !== "app") {
-      return new Response("Not Found", { status: 404 });
-    }
-    let decodedPath: string;
-    try {
-      decodedPath = decodeURIComponent(parsed.pathname);
-    } catch {
-      return new Response("Bad Request", { status: 400 });
-    }
-    const relPath =
-      decodedPath === "/" || decodedPath === ""
-        ? "index.html"
-        : decodedPath.replace(/^\/+/, "");
-    const resolvedRoot = path.resolve(getUiDistDir());
-    let filePath = path.resolve(resolvedRoot, relPath);
-    if (
-      filePath !== resolvedRoot &&
-      !filePath.startsWith(`${resolvedRoot}${path.sep}`)
-    ) {
-      return new Response("Forbidden", { status: 403 });
-    }
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      filePath = path.join(resolvedRoot, "index.html");
-    }
-    if (!fs.existsSync(filePath)) {
-      return new Response("未找到前端构建产物", { status: 404 });
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    const body = fs.readFileSync(filePath);
-    const headers: Record<string, string> = {
-      "Content-Type": MIME_BY_EXT[ext] ?? "application/octet-stream",
-      "Content-Security-Policy": appCsp,
-      "X-Content-Type-Options": "nosniff",
-    };
-    if (ext === ".html" || ext === ".htm") {
-      headers["Cache-Control"] = "no-store";
-    }
-    return new Response(body, { status: 200, headers });
-  });
+  const handleAppRequest = createAppProtocolHandler(getUiDistDir, appCsp);
+  protocol.handle(APP_SCHEME, (request) => handleAppRequest(request));
 
   protocol.handle(PREVIEW_SCHEME, async (request) => {
     const parsed = new URL(request.url);
@@ -194,4 +179,114 @@ export function registerDesktopProtocols(
       return new Response("Preview Error", { status: 500 });
     }
   });
+}
+
+/** 主窗口顶层与子框架导航守卫：基于完整祖先帧链禁跳外网、跨源/不透明 blob 及两步逃逸。 */
+export function installMainWindowNavGuards(
+  win: BrowserWindow,
+  devUrl: string | null,
+): void {
+  const collectFrameChainUrls = (
+    frame: Electron.WebFrameMain | null | undefined,
+  ): string[] => {
+    const urls: string[] = [];
+    let cur = frame ?? null;
+    for (let i = 0; i < 32; i += 1) {
+      if (!cur) return urls;
+      urls.push(cur.url);
+      cur = cur.parent;
+    }
+    if (cur) urls.push(FRAME_CHAIN_TRUNCATED_SENTINEL);
+    return urls;
+  };
+  win.webContents.on("will-navigate", (event, navUrl) => {
+    if (!isAllowedMainUrl(navUrl, devUrl)) event.preventDefault();
+  });
+  const guardSubframe = (details: {
+    url: string;
+    isMainFrame: boolean;
+    frame: Electron.WebFrameMain | null;
+    preventDefault: () => void;
+  }) => {
+    const ok = details.isMainFrame
+      ? isAllowedMainUrl(details.url, devUrl)
+      : isAllowedMainSubframeUrl(
+          details.url,
+          devUrl,
+          collectFrameChainUrls(details.frame),
+        );
+    if (!ok) details.preventDefault();
+  };
+  win.webContents.on("will-frame-navigate", guardSubframe);
+  win.webContents.on("will-redirect", guardSubframe);
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+}
+
+export interface BackgroundCdpInitDeps {
+  win: BrowserWindow;
+  devToolsPortFile: string;
+  removeDevToolsPortFile: () => void;
+  blockedPorts: BlockedPortRegistry;
+  tabManager: BrowserTabManager;
+  isQuitting: () => boolean;
+  getCore: () => DesktopCoreClient | null;
+  onReady: (proxy: CdpIsolationProxyHandle, sync: HubBrowserSync | null) => void;
+}
+
+/** 与主窗口 `loadURL` 并行异步初始化隔离 CDP 代理与 Hub 浏览器同步，消除冷启动首屏 100-5000ms 串行阻塞。 */
+export function startCdpIsolationInBackground(
+  deps: BackgroundCdpInitDeps,
+): void {
+  const {
+    win,
+    devToolsPortFile,
+    removeDevToolsPortFile,
+    blockedPorts,
+    tabManager,
+    isQuitting,
+    getCore,
+    onReady,
+  } = deps;
+  void (async () => {
+    let upstreamPort: number | null = null;
+    try {
+      upstreamPort = await readChromiumDebugPort(devToolsPortFile);
+      blockedPorts.setUpstreamPort(upstreamPort);
+    } catch (err) {
+      process.stderr.write(
+        `[MeshAgent] 读取 Chromium 调试端口失败: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    } finally {
+      removeDevToolsPortFile();
+    }
+    if (upstreamPort === null || isQuitting() || win.isDestroyed()) return;
+    try {
+      const mainTargetInfo = await resolveTargetInfoForWebContents(
+        win.webContents,
+      );
+      if (isQuitting() || win.isDestroyed()) return;
+      tabManager.setMainTargetInfo(mainTargetInfo);
+      if (!mainTargetInfo?.targetId) return;
+      const proxy = await startCdpIsolationProxy(
+        upstreamPort,
+        tabManager,
+        captureSessionSnapshot,
+      );
+      if (isQuitting() || win.isDestroyed()) {
+        await proxy.close();
+        return;
+      }
+      blockedPorts.setCdpProxyPort(proxy.port);
+      const core = getCore();
+      const sync = core
+        ? new HubBrowserSync(core, proxy.port, proxy.token, blockedPorts)
+        : null;
+      onReady(proxy, sync);
+      sync?.scheduleSync();
+    } catch (err) {
+      process.stderr.write(
+        `[MeshAgent] 内置浏览器隔离代理启动失败: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  })();
 }

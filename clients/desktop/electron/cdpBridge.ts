@@ -1,24 +1,19 @@
 // CDP 浏览器级 WebSocket 双向隔离桥（单页桥已拆至 cdpPageBridge.ts 并重导出）。
 
-import { WebSocket } from "ws";
+import type { WebSocket } from "ws";
 import type { BrowserTabManager } from "./browserManager.js";
 import { dispatchTopLevelControlMethod } from "./cdpBridgeTargets.js";
 import {
   ALLOWED_TOP_LEVEL_PASSTHROUGH_METHODS,
-  BoundedQueue,
-  createCloseGuard,
+  createCdpWsPair,
   FOCUS_GUARD_CDP_METHODS,
   isForbiddenSessionMethod,
   isPlainObject,
-  isSafeCdpId,
   MAX_PENDING_UPSTREAM,
   MAX_UPSTREAM_CHAIN_BYTES,
   MAX_UPSTREAM_CHAIN_ITEMS,
-  MAX_UPSTREAM_PAYLOAD_BYTES,
-  MAX_WS_BUFFERED_BYTES,
   PENDING_UPSTREAM_TTL_MS,
   rawDataToUtf8,
-  terminatePair,
   UPSTREAM_CHAIN_HARD_BYTES,
 } from "./cdpHelpers.js";
 import { bridgePageWs, type CdpMessage } from "./cdpPageBridge.js";
@@ -46,19 +41,13 @@ export function bridgeBrowserWs(
   ownerId: string | null,
   activeUpstreams: Set<WebSocket>,
 ): void {
-  const upstreamWs = new WebSocket(upstreamWsUrl, {
-    maxPayload: MAX_UPSTREAM_PAYLOAD_BYTES,
-  });
-  activeUpstreams.add(upstreamWs);
-  const queue = new BoundedQueue();
   const pendingUpstream = new Map<number, PendingEntry>();
   let nextUpstreamId = 1;
   const allowedSessionIds = new Set<string>();
   const sessionToTargetId = new Map<string, string>();
   const attachedTargetIds = new Set<string>();
   const attachedWaiters = new Map<string, () => void>();
-  let closing = false;
-  let cleaned = false;
+  let autoAttachEnabled = false;
   let upstreamChain: Promise<void> = Promise.resolve();
   let chainItems = 0;
   let chainBytes = 0;
@@ -74,13 +63,22 @@ export function bridgeBrowserWs(
   const pruneTimer = setInterval(() => prunePendingUpstream(), 15_000);
   pruneTimer.unref?.();
 
-  const { closeClient, clearTimer: clearCloseTimer } = createCloseGuard(
+  const pair = createCdpWsPair(
     clientWs,
+    upstreamWsUrl,
+    activeUpstreams,
     () => {
-      closing = true;
+      clearInterval(pruneTimer);
+      for (const done of attachedWaiters.values()) done();
+      attachedWaiters.clear();
+      attachedTargetIds.clear();
+      sessionToTargetId.clear();
+      pendingUpstream.clear();
+      allowedSessionIds.clear();
     },
-    () => cleanup(),
   );
+  const { upstreamWs, isClosing, closeClient, sendClient, sendUpstream } = pair;
+
   const closeOrphanTab = async (tab: {
     id: string;
     targetId: string | null;
@@ -90,33 +88,6 @@ export function bridgeBrowserWs(
     } else {
       await tabManager.closeTab(tab.id).catch(() => undefined);
     }
-  };
-  const sendClient = (obj: unknown) => {
-    if (closing || clientWs.readyState !== WebSocket.OPEN) return;
-    if (clientWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-      closeClient(1011, "Client buffer overflow");
-      return;
-    }
-    clientWs.send(JSON.stringify(obj));
-  };
-  const sendUpstream = (raw: string): boolean => {
-    if (closing) return false;
-    if (upstreamWs.readyState === WebSocket.OPEN) {
-      if (upstreamWs.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
-        closeClient(1011, "Upstream buffer overflow");
-        return false;
-      }
-      upstreamWs.send(raw);
-      return true;
-    }
-    if (upstreamWs.readyState === WebSocket.CONNECTING) {
-      if (!queue.push(raw)) {
-        closeClient(1011, "Pending message queue overflow");
-        return false;
-      }
-      return true;
-    }
-    return false;
   };
   const forwardUpstream = (
     msg: CdpMessage & { id: number },
@@ -167,7 +138,9 @@ export function bridgeBrowserWs(
     targetId: string | null,
     timeoutMs = 1500,
   ): Promise<void> => {
-    if (!targetId || attachedTargetIds.has(targetId)) return Promise.resolve();
+    if (!autoAttachEnabled || !targetId || attachedTargetIds.has(targetId)) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         attachedWaiters.delete(targetId);
@@ -179,21 +152,6 @@ export function bridgeBrowserWs(
         resolve();
       });
     });
-  };
-  const cleanup = () => {
-    closing = true;
-    if (cleaned) return;
-    cleaned = true;
-    clearCloseTimer();
-    clearInterval(pruneTimer);
-    queue.clear();
-    for (const done of attachedWaiters.values()) done();
-    attachedWaiters.clear();
-    attachedTargetIds.clear();
-    sessionToTargetId.clear();
-    pendingUpstream.clear();
-    allowedSessionIds.clear();
-    terminatePair(clientWs, upstreamWs, activeUpstreams);
   };
   const hasValidOuterSession = (msg: CdpMessage): boolean =>
     msg.sessionId === undefined ||
@@ -215,37 +173,9 @@ export function bridgeBrowserWs(
     return false;
   };
 
-  upstreamWs.on("open", () => {
-    if (closing) return;
-    queue.flush(upstreamWs);
-  });
-
   clientWs.on("message", async (data, isBinary) => {
-    if (closing) return;
-    if (isBinary) {
-      closeClient(1003, "Binary frames are not supported");
-      return;
-    }
-    let msg: CdpMessage;
-    try {
-      const parsed: unknown = JSON.parse(rawDataToUtf8(data));
-      if (!isPlainObject(parsed)) {
-        closeClient(1007, "Invalid CDP message");
-        return;
-      }
-      msg = parsed as CdpMessage;
-    } catch {
-      closeClient(1007, "Invalid JSON frame");
-      return;
-    }
-    if (!isSafeCdpId(msg.id)) {
-      sendClient({
-        id: null,
-        error: { code: -32600, message: "Invalid request id" },
-      });
-      return;
-    }
-    const validMsg = msg as CdpMessage & { id: number };
+    const validMsg = pair.parseClientFrame<CdpMessage>(data, isBinary);
+    if (!validMsg) return;
 
     if (validMsg.sessionId !== undefined) {
       if (
@@ -289,13 +219,13 @@ export function bridgeBrowserWs(
       tabManager,
       ownerId,
       allowedSessionIds,
-      isClosing: () => closing,
+      isClosing,
       sendClient,
       forwardUpstream,
       waitTargetAttached,
       closeOrphanTab,
     });
-    if (handled || closing) return;
+    if (handled || isClosing()) return;
     if (
       typeof method !== "string" ||
       !ALLOWED_TOP_LEVEL_PASSTHROUGH_METHODS.has(method)
@@ -306,14 +236,17 @@ export function bridgeBrowserWs(
       });
       return;
     }
-    if (method === "Target.setAutoAttach" && validMsg.params) {
-      validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
+    if (method === "Target.setAutoAttach") {
+      autoAttachEnabled = Boolean(validMsg.params?.autoAttach);
+      if (validMsg.params) {
+        validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
+      }
     }
     forwardUpstream(validMsg, "passthrough");
   });
 
   const handleUpstreamMessage = async (raw: string): Promise<void> => {
-    if (closing) return;
+    if (isClosing()) return;
     let msg: CdpMessage;
     try {
       const parsed: unknown = JSON.parse(raw);
@@ -381,7 +314,7 @@ export function bridgeBrowserWs(
         tabManager.hasPendingTabCreation()
       ) {
         await tabManager.waitPendingTabCreations();
-        if (closing) return;
+        if (isClosing()) return;
         allowed = tabManager.isTargetInfoAllowed(info);
       }
       if (allowed) {
@@ -442,7 +375,7 @@ export function bridgeBrowserWs(
   };
 
   upstreamWs.on("message", (data, isBinary) => {
-    if (closing) return;
+    if (isClosing()) return;
     if (isBinary) {
       closeClient(1003, "Binary frames are not supported");
       return;
@@ -474,7 +407,7 @@ export function bridgeBrowserWs(
         chainBytes -= size;
         if (
           upstreamPaused &&
-          !closing &&
+          !isClosing() &&
           chainItems <= MAX_UPSTREAM_CHAIN_ITEMS / 2 &&
           chainBytes <= MAX_UPSTREAM_CHAIN_BYTES / 2
         ) {
@@ -483,9 +416,4 @@ export function bridgeBrowserWs(
         }
       });
   });
-
-  clientWs.on("close", cleanup);
-  clientWs.on("error", cleanup);
-  upstreamWs.on("close", cleanup);
-  upstreamWs.on("error", cleanup);
 }

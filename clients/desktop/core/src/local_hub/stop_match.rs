@@ -1,9 +1,107 @@
 //! 同机 Hub 进程可执行文件路径核验、vnode 身份采集与热更新备份包（`.meshagent-backup-<pid>.app`）匹配。
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(any(target_os = "macos", windows))]
 use super::command_stdout;
+
+/// `server.json` 元数据指纹（`mtime` + `len` + Unix `(dev, ino)`），用于安全缓存只读状态查询中的 PID 身份核验。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServerFileStamp {
+    pub(in crate::local_hub) mtime_secs: u64,
+    pub(in crate::local_hub) mtime_nanos: u32,
+    pub(in crate::local_hub) len: u64,
+    #[cfg(unix)]
+    pub(in crate::local_hub) dev: u64,
+    #[cfg(unix)]
+    pub(in crate::local_hub) ino: u64,
+}
+
+impl ServerFileStamp {
+    pub(in crate::local_hub) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            mtime_secs,
+            mtime_nanos,
+            len: meta.len(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedPidEntry {
+    pid: u32,
+    stamp: ServerFileStamp,
+    expected_bin: Option<PathBuf>,
+    managed_pid: Option<u32>,
+}
+
+const MAX_PID_CACHE_ENTRIES: usize = 8;
+
+fn verified_pid_cache() -> &'static Mutex<Vec<VerifiedPidEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<VerifiedPidEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(in crate::local_hub) fn is_pid_verified_cached(
+    pid: u32,
+    stamp: ServerFileStamp,
+    expected_bin: Option<&Path>,
+    managed_pid: Option<u32>,
+) -> bool {
+    let Ok(guard) = verified_pid_cache().lock() else {
+        return false;
+    };
+    guard.iter().any(|entry| {
+        entry.pid == pid
+            && entry.stamp == stamp
+            && entry.expected_bin.as_deref() == expected_bin
+            && entry.managed_pid == managed_pid
+    })
+}
+
+pub(in crate::local_hub) fn record_pid_verified(
+    pid: u32,
+    stamp: ServerFileStamp,
+    expected_bin: Option<&Path>,
+    managed_pid: Option<u32>,
+) {
+    let Ok(mut guard) = verified_pid_cache().lock() else {
+        return;
+    };
+    guard.retain(|e| {
+        !(e.pid == pid && e.expected_bin.as_deref() == expected_bin && e.managed_pid == managed_pid)
+    });
+    if guard.len() >= MAX_PID_CACHE_ENTRIES {
+        guard.remove(0);
+    }
+    guard.push(VerifiedPidEntry {
+        pid,
+        stamp,
+        expected_bin: expected_bin.map(Path::to_path_buf),
+        managed_pid,
+    });
+}
+
+pub(in crate::local_hub) fn invalidate_pid_cache(pid: u32) {
+    if let Ok(mut guard) = verified_pid_cache().lock() {
+        guard.retain(|e| e.pid != pid);
+    }
+}
 
 /// Unix 文件身份（`dev`, `ino`），用于在 macOS `.app` 整体目录交换后仍精确核验原运行二进制。
 #[cfg(unix)]
