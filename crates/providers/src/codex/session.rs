@@ -366,6 +366,16 @@ impl DriverSession for CodexSession {
         Ok(())
     }
 
+    async fn ready_for_turn(&self) -> bool {
+        let Some(live) = self.state.conn.get_alive().await else {
+            return false;
+        };
+        let next = self.state.selection.lock().await;
+        !live
+            .needs_reset_for(&next.model, next.effort.as_deref())
+            .await
+    }
+
     async fn process_status(&self) -> DriverProcessStatus {
         self.state.conn.process_status().await
     }

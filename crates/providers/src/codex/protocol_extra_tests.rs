@@ -343,6 +343,43 @@ async fn command_output_delta_accumulates_bounded_utf8_and_backfills_tool_finish
 }
 
 #[tokio::test]
+async fn interrupt_keeps_completed_edit_once() {
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    session.begin_turn_for_test("turn-1").await;
+    let item = |method, id| {
+        json!({"method":method,"params":{"threadId":"t","turnId":"turn-1","item":{
+        "type":"fileChange","id":id,"status":"completed","changes":[{"path":"x","diff":"+new"}]}}})
+    };
+    peer.send(&item("item/started", "edit")).await;
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ToolStarted { .. }
+    ));
+    let (res, ()) = tokio::join!(session.interrupt(), async {
+        let req = peer.recv().await;
+        assert_eq!(req["method"], "turn/interrupt");
+        peer.send(&json!({"id":req["id"],"result":{}})).await;
+    });
+    res.expect("打断");
+    peer.send(&item("item/started", "late")).await;
+    for id in ["late", "edit", "edit"] {
+        peer.send(&item("item/completed", id)).await;
+    }
+    peer.send(&json!({"method":"item/completed","params":{"threadId":"t","turnId":"turn-1","item":{"type":"agentMessage","id":"m","text":"迟到"}}})).await;
+    peer.send(&json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"turn-1","status":"interrupted"}}})).await;
+    assert!(
+        matches!(recv_event(&mut events).await,DriverEvent::ToolFinished{call_id,ok:true,output_summary,..} if call_id=="edit" && output_summary.contains("+new"))
+    );
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::TurnFinished {
+            interrupted: true,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_request_drain() {
     use crate::codex::elicitation::build_mcp_elicitation_accept_reply;
     use crate::codex::routing::EarlyNotifications;
