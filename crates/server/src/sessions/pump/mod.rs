@@ -27,14 +27,21 @@ use crate::sessions::live::LiveSession;
 use crate::sessions::telemetry::on_context;
 use crate::sessions::turn::settle_after_turn;
 
+type PumpControl = (
+    Option<tokio::sync::oneshot::Sender<()>>,
+    tokio::sync::watch::Receiver<bool>,
+);
+
 /// 持续消费单个活跃驱动会话的事件流，直到驱动关闭。
 pub(in crate::sessions) async fn run_pump(
     mut rx: mpsc::UnboundedReceiver<DriverEvent>,
     engine: Engine,
     live: Arc<LiveSession>,
     generation: u64,
-    mut startup_ready: Option<tokio::sync::oneshot::Sender<()>>,
+    control: Option<PumpControl>,
 ) {
+    let (mut startup_ready, mut drain) =
+        control.unwrap_or_else(|| (None, live.draining.subscribe()));
     let mut batch = DeltaBatch::default();
     loop {
         if rx.is_empty()
@@ -44,6 +51,7 @@ pub(in crate::sessions) async fn run_pump(
         }
         tokio::select! {
             biased;
+            _=async {let _=drain.wait_for(|v|*v).await;}, if !rx.is_closed()=>{rx.close();}
             _ = wait_deadline(batch.deadline) => {
                 if !flush_batch(&engine, &live, &mut batch, generation).await {
                     return;
@@ -99,6 +107,9 @@ pub(in crate::sessions) async fn run_pump(
                 }
             }
         }
+    }
+    if *drain.borrow() {
+        return;
     }
     let _action = live.action.lock().await;
     if let Err(err) = on_driver_closed(&engine, &live, generation).await {

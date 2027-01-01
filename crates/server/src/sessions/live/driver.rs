@@ -303,6 +303,7 @@ impl LiveSession {
             )
         };
         let now = now_ms();
+        let drain = self.draining.subscribe();
         let post_check = {
             let mut state = self.inner.lock().await;
             if engine.is_shutting_down() {
@@ -359,7 +360,7 @@ impl LiveSession {
         let pump_engine = engine.clone();
         let live = Arc::clone(self);
         tokio::spawn(async move {
-            pump::run_pump(rx, pump_engine, live, generation, startup_tx).await;
+            pump::run_pump(rx, pump_engine, live, generation, Some((startup_tx, drain))).await;
         });
         if let Some((rev, session)) = session_to_emit
             && let Err(err) = self.persist_snapshot(engine, rev, &session, None).await

@@ -51,3 +51,73 @@ async fn restart_holds_edited_queue_with_images_until_explicit_resume() -> TestR
     assert_eq!(*h.log.lock().await, ["block", "继续"]);
     Ok(())
 }
+
+use mesh_protocol::{ErrorCode, ErrorPayload};
+use mesh_providers::DriverEvent;
+async fn manual_events() -> TestResult<(
+    TestHub,
+    String,
+    tokio::sync::mpsc::UnboundedSender<DriverEvent>,
+)> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let driver = FakeDriver::from_config(FakeDriverConfig {
+        turn_hook: Some(Arc::new(move |ctx| {
+            if let Some(ch) = ctx.clone_tx() {
+                let _ = tx.send(ch);
+            }
+            Ok(true)
+        })),
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    });
+    let h = TestHub::with_drivers("drain", vec![Arc::new(driver)]).await?;
+    let sid = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    h.manager.send_message(&sid, "运行", vec![], false).await?;
+    let ch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await?
+        .ok_or("未启动")?;
+    Ok((h, sid, ch))
+}
+fn terminal(code: Option<ErrorCode>) -> DriverEvent {
+    DriverEvent::TurnFinished {
+        ok: code.is_none(),
+        interrupted: false,
+        error: code.map(ErrorPayload::from),
+        usage: None,
+    }
+}
+#[tokio::test]
+async fn shutdown_drains_received_tail_before_detach() -> TestResult {
+    let (h, sid, ch) = manual_events().await?;
+    let live = h.manager.live_for(&sid).await?;
+    h.manager
+        .send_message(&sid, "下一条", vec![], false)
+        .await?;
+    let guard = live.action.lock().await;
+    ch.send(DriverEvent::TextDelta {
+        text: "最后一段".into(),
+    })?;
+    ch.send(terminal(None))?;
+    let stop = h.manager.shutdown_all();
+    tokio::pin!(stop);
+    let done = tokio::select! {biased; _=&mut stop=>true, _=tokio::task::yield_now()=>false};
+    drop(guard);
+    if !done {
+        stop.await;
+    }
+    let history = h.store.list_session_events_before(&sid, None, 100).await?;
+    assert!(
+        history
+            .iter()
+            .any(|env| matches!(&env.event, Event::TextDelta{text} if text=="最后一段"))
+    );
+    assert!(
+        history
+            .iter()
+            .any(|env| matches!(&env.event, Event::TurnFinished { ok: true, .. }))
+    );
+    assert_eq!(live.inner.lock().await.queue.len(), 1);
+    Ok(())
+}

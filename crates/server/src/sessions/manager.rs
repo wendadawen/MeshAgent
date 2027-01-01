@@ -284,6 +284,7 @@ impl SessionManager {
         if !snapshot.is_empty() {
             let mut tasks = tokio::task::JoinSet::new();
             for live in snapshot {
+                live.draining.send_replace(true);
                 let engine = self.engine.clone();
                 tasks.spawn(async move {
                     live.graceful_stop_for_shutdown(&engine).await;

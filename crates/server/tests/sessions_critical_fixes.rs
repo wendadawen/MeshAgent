@@ -393,6 +393,10 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
             text: "UNFINISHED-BEFORE-RESTART".into(),
             images: vec![],
         },
+        Event::TurnStarted {
+            turn_id: "original".into(),
+            kind: mesh_protocol::TurnKind::Chat,
+        },
         Event::TextDelta {
             text: "PARTIAL-OUTPUT-BEFORE-CRASH".into(),
         },
@@ -428,7 +432,7 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
     assert!(catchup.iter().any(|e| {
         e.session_id.as_deref() == Some("parent-busy")
             && matches!(&e.event, Event::TurnFinished { turn_id, ok: false, interrupted: true, error: Some(err), .. }
-                if turn_id == "recovered-500" && err.code == ErrorCode::AgentExited)
+                if turn_id == "original" && err.code == ErrorCode::AgentExited)
     }));
 
     let prompts = Arc::new(Mutex::new(Vec::new()));

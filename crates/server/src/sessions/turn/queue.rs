@@ -404,6 +404,10 @@ pub(in crate::sessions) async fn settle_after_turn(
     loop {
         let (next, dirty) = {
             let mut state = live.inner.lock().await;
+            if *live.draining.borrow() {
+                state.hold_if_nonempty();
+                return Ok(());
+            }
             if state.session.archived {
                 drop(state);
                 live.detach_if_idle_locked(engine, None).await;

@@ -375,6 +375,9 @@ fn complete_cold_turn(
             .ensure_driver_for_turn(&engine, Some(&turn.turn_id))
             .await;
         let _action = live.action.lock().await;
+        if *live.draining.borrow() {
+            return;
+        }
         let driver = {
             let mut state = live.inner.lock().await;
             if state.turn_id() != Some(turn.turn_id.as_str()) {

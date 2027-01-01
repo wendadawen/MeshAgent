@@ -405,17 +405,9 @@ fn is_disconnect_turn_finish(event: &Event) -> bool {
     match event {
         Event::TurnFinished {
             ok: false,
-            interrupted: false,
             error: Some(err),
             ..
         } => is_disconnect_error(err.code),
-        Event::TurnFinished {
-            turn_id,
-            ok: false,
-            interrupted: true,
-            error: Some(err),
-            ..
-        } => turn_id.starts_with("recovered-") && is_disconnect_error(err.code),
         _ => false,
     }
 }

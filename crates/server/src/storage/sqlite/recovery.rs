@@ -259,27 +259,38 @@ impl SqliteStore {
         let mut ids = Vec::with_capacity(recovered.len());
         let mut handled_set = HashSet::with_capacity(recovered.len());
         for (id, session_opt) in recovered {
-            let finish_event = Event::TurnFinished {
-                turn_id: format!("recovered-{now}"),
-                ok: false,
-                interrupted: true,
-                error: Some(ErrorPayload::new(
-                    ErrorCode::AgentExited,
-                    "Hub 重启，上轮运行已中断",
-                )),
-                duration_ms: 0,
-                wait_ms: 0,
-                model: None,
-                provider: None,
-                usage: None,
-                suppress_notify: false,
-                git_base_sha: None,
-                git_head_sha: None,
-            };
-            let prepared_finish =
-                encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;
-            let finish_env = insert_prepared_event(&mut *tx, Some(&id), prepared_finish).await?;
+            let tail:Option<String>=sqlx::query_scalar(
+              "SELECT payload_json FROM events WHERE session_id=? AND event_type IN ('turn_started','turn_finished') ORDER BY seq DESC LIMIT 1")
+                .bind(&id).fetch_optional(&mut *tx).await.map_err(query_err)?;
+            if let Some(Event::TurnStarted { turn_id, .. }) =
+                tail.and_then(|s| serde_json::from_str(&s).ok())
+            {
+                let finish_event = Event::TurnFinished {
+                    turn_id,
+                    ok: false,
+                    interrupted: true,
+                    error: Some(ErrorPayload::new(
+                        ErrorCode::AgentExited,
+                        "Hub 重启，上轮运行已中断",
+                    )),
+                    duration_ms: 0,
+                    wait_ms: 0,
+                    model: None,
+                    provider: None,
+                    usage: None,
+                    suppress_notify: false,
+                    git_base_sha: None,
+                    git_head_sha: None,
+                };
+                let prepared_finish =
+                    encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;
+                let finish_env =
+                    insert_prepared_event(&mut *tx, Some(&id), prepared_finish).await?;
 
+                envelopes.push((id.clone(), finish_env));
+            } else {
+                tracing::warn!(session_id=%id,"忙碌会话缺少未结束的轮次，仅复位状态");
+            }
             emit_queue_and_pending_cleanup(self, &mut tx, &id).await?;
 
             // 若会话快照解码成功，则以全局作用域落库最新 `Idle` 快照以便增量重连端立刻收敛。
@@ -297,7 +308,7 @@ impl SqliteStore {
             }
 
             handled_set.insert(id.clone());
-            envelopes.push((id.clone(), finish_env));
+
             ids.push(id);
         }
 

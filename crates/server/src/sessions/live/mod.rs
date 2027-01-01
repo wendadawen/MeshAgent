@@ -51,6 +51,7 @@ pub(in crate::sessions) struct LiveSession {
     pub action: Mutex<()>,
     /// 串行化底层 CLI 驱动拉起与预热，不占 `action` 锁，确保冷启动期间打断与排队立即响应。
     pub driver_init: Mutex<()>,
+    pub draining: tokio::sync::watch::Sender<bool>,
 }
 
 pub(in crate::sessions) struct LiveState {
@@ -321,6 +322,7 @@ impl LiveSession {
             persist_gate: Mutex::new(0),
             action: Mutex::new(()),
             driver_init: Mutex::new(()),
+            draining: tokio::sync::watch::Sender::new(false),
         }
     }
 
