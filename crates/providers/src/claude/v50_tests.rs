@@ -460,3 +460,38 @@ async fn context_window_uses_applied_tier_during_turn() {
         "{window:?}"
     );
 }
+
+#[tokio::test]
+async fn old_session_cannot_restore_previous_account_limits() {
+    use crate::claude::conn::{ClaudeState, tests::spawn_activated_pump};
+    use crate::test_support::{duplex_ndjson, recv_event};
+    let (state, mut events) = ClaudeState::for_test(mesh_protocol::PermissionMode::Auto, None);
+    let (ch, inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(ch.clone()).await;
+    state
+        .init_cache
+        .record_session_init(&json!({"account":{"workspaceId":"a"}}));
+    spawn_activated_pump(&state, &ch, inbound);
+    for id in ["old", "new"] {
+        peer.send(&json!({"rate_limit_info":{"rateLimitType":"five_hour","utilization":0.99}}))
+            .await;
+        peer.send(&json!({"type":"system","subtype":"init","session_id":id}))
+            .await;
+        assert!(matches!(
+            recv_event(&mut events).await,
+            DriverEvent::ExternalId { .. }
+        ));
+        let buckets = state.quota_cache.snapshot_with_timestamp(true).0;
+        if id == "old" {
+            assert_eq!(buckets.len(), 1);
+            assert!(
+                state
+                    .init_cache
+                    .record_session_init(&json!({"account":{"workspaceId":"b"}}))
+            );
+            state.quota_cache.clear();
+        } else {
+            assert!(buckets.is_empty());
+        }
+    }
+}

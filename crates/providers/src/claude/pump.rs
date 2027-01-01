@@ -230,17 +230,17 @@ pub(super) async fn pump_claude(
     handshake_error: Arc<HandshakeErrorSlot>,
     _mcp_file: Option<PrivateTempFile>,
 ) {
-    let mut activated = false;
+    let mut quota_generation = None;
     let mut pending_init: Option<Value> = None;
     loop {
-        let next = if activated {
+        let next = if quota_generation.is_some() {
             rx.recv().await
         } else {
             tokio::select! {
                 biased;
                 res = &mut activate_rx => {
                     if res.is_ok() {
-                        activated = true;
+                        quota_generation = Some(state.init_cache.quota_generation());
                         handshake_error.mark_drained();
                         if let Some(init_msg) = pending_init.take()
                             && !handle_inbound_message(&state, &channel, &init_msg).await
@@ -260,7 +260,7 @@ pub(super) async fn pump_claude(
         let Some(msg) = next else {
             break;
         };
-        if !activated {
+        let Some(generation) = quota_generation else {
             match str_field(&msg, "type") {
                 Some("control_response") => resolve_control_response(&state, &channel, &msg).await,
                 Some("system") if str_field(&msg, "subtype") == Some("init") => {
@@ -284,7 +284,8 @@ pub(super) async fn pump_claude(
                 _ => {}
             }
             continue;
-        }
+        };
+        state.observe_quota(&channel, generation, &msg).await;
         if !handle_inbound_message(&state, &channel, &msg).await {
             break;
         }
@@ -543,9 +544,6 @@ pub(super) async fn handle_inbound_message(
     if msg_type == Some("control_request") {
         handle_control_request(state, channel, conn_gen, msg).await;
         return true;
-    }
-    if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
-        state.quota_cache.record_msg(msg);
     }
     let turn_state = state.flags.current_and_cancelled_for_conn(conn_gen);
     let turn_gen = turn_state.map(|(g, _)| g);

@@ -106,6 +106,10 @@ impl SessionDriver for ClaudeDriver {
         )
     }
 
+    fn quota_generation(&self) -> u64 {
+        self.init_cache.quota_generation()
+    }
+
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         quota::probe_claude_quota(&self.quota_cache, &self.init_cache).await
     }

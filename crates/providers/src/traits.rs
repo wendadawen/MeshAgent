@@ -225,6 +225,10 @@ pub trait SessionDriver: Send + Sync {
     async fn invalidate_quota_caches(&self) {}
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
+    /// 本进程内的账号代次。不同代次的额度不能互相回填。
+    fn quota_generation(&self) -> u64 {
+        0
+    }
     /// 探测本机该厂商的登录态、套餐与官方剩余额度（各厂商独立封装在各自的 `quota.rs` 中，失败时安全降级）。
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         ProviderQuotaSnapshot::default()

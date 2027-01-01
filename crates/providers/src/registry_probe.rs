@@ -220,6 +220,7 @@ pub(super) fn apply_quota_probe(
             cache.insert(
                 kind,
                 CachedQuota {
+                    generation: 0,
                     checked_at,
                     disk_warm: false,
                     snapshot: snap.clone(),

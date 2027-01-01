@@ -40,28 +40,28 @@ pub(super) struct ProbeSnapshot {
 /// 归属于 `ClaudeDriver` 实例的账号切换与 `[1m]` 变体能力跟踪器。
 #[derive(Default)]
 pub(super) struct ClaudeInitCache {
-    last_account_key: Mutex<Option<String>>,
+    account: Mutex<(Option<String>, u64)>,
     suffix_1m_support: Mutex<HashMap<String, bool>>,
 }
 
 impl ClaudeInitCache {
-    /// 记录最新探测或会话握手返回的账号标识；检测到账号切换或退出为 `None` 时返回 `true`。
+    pub(super) fn quota_generation(&self) -> u64 {
+        self.account.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    /// 账号首次确认时也要淘汰归属未知的旧额度。
     pub(super) fn record_account(&self, account: Option<&InitAccount>) -> bool {
         let next_key = account.and_then(InitAccount::identity_key);
-        let Ok(mut guard) = self.last_account_key.lock() else {
+        let mut guard = self.account.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == next_key {
             return false;
-        };
-        let switched = match (&*guard, &next_key) {
-            (Some(prev), Some(next)) => prev != next,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        *guard = next_key;
-        if switched && let Ok(mut map) = self.suffix_1m_support.lock() {
-            // 账号切换时清空旧账号的 `[1m]` 映射，避免污染新账号（V50-988）。
+        }
+        guard.0 = next_key;
+        guard.1 = guard.1.wrapping_add(1);
+        if let Ok(mut map) = self.suffix_1m_support.lock() {
             map.clear();
         }
-        switched
+        true
     }
 
     /// 记录 `initialize` 探测到的各模型 `[1m]` 线协议后缀支持表（空结果也覆盖旧缓存，V50-988）。
@@ -93,9 +93,7 @@ impl ClaudeInitCache {
 
     /// 明确登出时清空账号与模型能力记录。
     pub(super) fn clear(&self) {
-        if let Ok(mut key) = self.last_account_key.lock() {
-            *key = None;
-        }
+        self.record_account(None);
         if let Ok(mut map) = self.suffix_1m_support.lock() {
             map.clear();
         }
