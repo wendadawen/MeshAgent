@@ -28,6 +28,14 @@ pub(crate) struct CachedQuota {
     pub snapshot: ProviderQuotaSnapshot,
 }
 
+impl CachedQuota {
+    pub fn prune(&mut self, kind: ProviderKind, now: i64) {
+        self.snapshot
+            .buckets
+            .retain(|bucket| crate::quota::quota_bucket_valid(kind, bucket, self.checked_at, now));
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DiskProviderCache {
     pub providers: HashMap<ProviderKind, (i64, ProviderInfo)>,
@@ -243,8 +251,7 @@ pub(crate) fn load_disk_cache(path: &Path) -> DiskProviderCache {
             if let Ok(mut quota) = serde_json::from_value::<ProviderQuota>(sanitized) {
                 quota.buckets.retain(|b| {
                     b.remaining_percent.is_none_or(|p| p <= 100)
-                        && b.resets_at
-                            .is_none_or(|ts| ts > now_ms && ts <= crate::quota::MAX_JS_EPOCH_MS)
+                        && crate::quota::quota_bucket_valid(quota.provider, b, checked_at, now_ms)
                 });
                 if quota.logged_in {
                     cache.quotas.insert(quota.provider, (checked_at, quota));

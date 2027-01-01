@@ -330,6 +330,7 @@ impl ProviderRegistry {
                 guard.get_mut(&kind).and_then(|entry| {
                     if entry.disk_warm {
                         entry.disk_warm = false;
+                        entry.prune(kind, crate::quota::now_epoch_ms());
                         Some(entry.snapshot.clone())
                     } else {
                         None
