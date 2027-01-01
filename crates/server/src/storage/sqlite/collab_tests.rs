@@ -1,7 +1,6 @@
-use super::test_support::{TempDir, append_text, sample_session, sample_turn};
+use super::test_support::{TempDir, append_text, sample_session, sample_turn as turn};
 use super::*;
 use mesh_protocol::{
-    CollabTurn,
     CollabTurnStatus::{self, Done, Interrupted, Running},
     Event,
 };
@@ -18,16 +17,6 @@ fn session(id: &str, parent_id: Option<&str>, archived: bool) -> Session {
     s.parent_id = parent_id.map(str::to_owned);
     s.created_at = 10;
     s
-}
-
-fn turn(
-    id: &str,
-    parent_id: &str,
-    child_id: &str,
-    round: u32,
-    status: CollabTurnStatus,
-) -> CollabTurn {
-    sample_turn(id, parent_id, child_id, round, status)
 }
 
 async fn seed(store: &SqliteStore, rows: &[(&str, Option<&str>, bool)]) -> Result<(), StoreError> {

@@ -208,7 +208,7 @@ impl SqliteStore {
                         query_err(err)
                     }
                 })?;
-                CollabTurn { ..turn.clone() }
+                turn.clone()
             }
             Some(row) => {
                 let existing = row.into_turn()?;
