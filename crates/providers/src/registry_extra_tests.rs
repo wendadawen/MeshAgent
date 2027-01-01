@@ -461,10 +461,10 @@ async fn expired_quota_is_filtered_for_stale_and_current_probe_fallback() {
         buckets: vec![bucket("weekly", now + 60000), bucket("daily", now + 60000)],
         ..Default::default()
     };
-    apply_quota_probe(&mut cache, kind, Ok(fresh), false);
+    apply_quota_probe(&mut cache, kind, 0, Ok(fresh), false);
     cache.get_mut(&kind).expect("缓存").snapshot.buckets[0].resets_at = Some(now);
     for stale in [true, false] {
-        let (out, _) = apply_quota_probe(&mut cache, kind, Ok(transient_quota_failure()), stale);
+        let (out, _) = apply_quota_probe(&mut cache, kind, 0, Ok(transient_quota_failure()), stale);
         assert_eq!(out.buckets.len(), 1);
         assert_eq!(out.buckets[0].id.as_deref(), Some("daily"));
     }

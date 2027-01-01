@@ -564,10 +564,8 @@ fn ensure_quota_flight(
             if invalidated {
                 cache.remove(&kind);
             }
-            let (snapshot, persist) = apply_quota_probe(&mut cache, kind, probed, is_stale);
-            if let Some(entry) = cache.get_mut(&kind) {
-                entry.generation = generation;
-            }
+            let (snapshot, persist) =
+                apply_quota_probe(&mut cache, kind, generation, probed, is_stale);
             (snapshot, persist || invalidated)
         },
     )
