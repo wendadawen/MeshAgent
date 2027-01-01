@@ -236,7 +236,16 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       created_at: 2_000,
       deferred: true,
       awaiting_parent: false,
-      items: [{ id: "i1", prompt: "确认部署？", options: [], multi_select: false }],
+      items: [
+        {
+          id: "i1",
+          prompt: "确认部署？",
+          options: [],
+          multi_select: false,
+          required: false,
+          allow_text: true,
+        },
+      ],
     };
     const newerPage = foldEvents(
       [

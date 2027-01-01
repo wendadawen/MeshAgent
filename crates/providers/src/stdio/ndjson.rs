@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,7 @@ type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct TurnProcesses {
     before: Arc<mesh_execution::Children>,
-    samples: ToolSamples,
+    samples: Option<ToolSamples>,
 }
 
 /// 仅驱动确认工具启动时消耗额度；密集并发工具共享一次快照。
@@ -79,13 +80,6 @@ impl Drop for WriteGuard<'_> {
         if self.armed {
             *self.guard = None;
             self.channel.abort_sync();
-            let child = Arc::clone(&self.channel.child);
-            let turn = Arc::clone(&self.channel.turn);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    reap_child(&child, &turn).await;
-                });
-            }
         }
     }
 }
@@ -93,7 +87,7 @@ impl Drop for WriteGuard<'_> {
 /// 常驻双向 NDJSON 通道句柄。
 pub(crate) struct NdjsonChannel {
     writer: Mutex<Option<BoxWriter>>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<StdMutex<Option<Child>>>,
     pid: Option<u32>,
     turn: Arc<Mutex<Option<TurnProcesses>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -197,7 +191,10 @@ impl NdjsonChannel {
         });
 
         let pid = child.as_ref().and_then(Child::id);
-        let child_slot = Arc::new(Mutex::new(child));
+        let child_slot = Arc::new(StdMutex::new(child));
+        if pid.is_some() {
+            watch_root(Arc::clone(&child_slot), shutdown_tx.clone());
+        }
         let closed_reader = Arc::clone(&closed);
         let shutdown_tx_reader = shutdown_tx.clone();
         let child_reaper = Arc::clone(&child_slot);
@@ -314,17 +311,21 @@ impl NdjsonChannel {
     }
 
     pub(crate) async fn begin_turn(&self) {
-        // 建立新基线期间若收到取消，不可沿用上一轮的快照。
-        self.turn.lock().await.take();
-        let before = mesh_execution::Children::capture(self.pid()).await;
-        let mut turn = self.turn.lock().await;
-        if self.is_closed() {
-            return;
-        }
-        *turn = before.map(|before| TurnProcesses {
-            before: Arc::new(before),
-            samples: ToolSamples::default(),
+        // 采样中或采样失败时保留停机名单，禁止拿上一轮基线打断本轮。
+        let previous = self.turn.lock().await.as_mut().map(|turn| {
+            turn.samples = None;
+            Arc::clone(&turn.before)
         });
+        let before = mesh_execution::Children::capture_turn(self.pid(), previous.as_deref()).await;
+        let mut turn = self.turn.lock().await;
+        if !self.is_closed()
+            && let Some(before) = before
+        {
+            *turn = Some(TurnProcesses {
+                before: Arc::new(before),
+                samples: Some(ToolSamples::default()),
+            });
+        }
     }
 
     /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；
@@ -334,6 +335,7 @@ impl NdjsonChannel {
             let mut guard = self.turn.lock().await;
             guard.as_mut().and_then(|turn| {
                 turn.samples
+                    .as_mut()?
                     .take(Instant::now())
                     .then(|| Arc::clone(&turn.before))
             })
@@ -344,7 +346,9 @@ impl NdjsonChannel {
     }
 
     fn clone_turn_baseline(slot: &Option<TurnProcesses>) -> Option<Arc<mesh_execution::Children>> {
-        slot.as_ref().map(|turn| Arc::clone(&turn.before))
+        slot.as_ref()
+            .filter(|t| t.samples.is_some())
+            .map(|turn| Arc::clone(&turn.before))
     }
 
     /// 只读克隆本轮子进程快照计算增量，不清空 `self.turn`，确保打断超时后二段强停仍可完整回收。
@@ -447,11 +451,7 @@ impl NdjsonChannel {
         let (closed, shutdown_tx) = (Arc::clone(&self.closed), self.shutdown_tx.clone());
         let (mut shutdown_rx, mut stderr_done) =
             (self.shutdown_tx.subscribe(), self.stderr_done.clone());
-        let (child, turn, grace) = (
-            Arc::clone(&self.child),
-            Arc::clone(&self.turn),
-            self.broken_pipe_grace,
-        );
+        let grace = self.broken_pipe_grace;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let done = async {
@@ -466,7 +466,6 @@ impl NdjsonChannel {
                 {
                     closed.store(true, Ordering::SeqCst);
                     let _ = shutdown_tx.send(true);
-                    reap_child(&child, &turn).await;
                 }
             });
         }
@@ -526,19 +525,51 @@ impl NdjsonChannel {
         {
             *guard = None;
         }
-        reap_child(&self.child, &self.turn).await;
+        if self.pid.is_some() {
+            let mut done = self.stderr_done.clone();
+            let _ = done.wait_for(|&drained| drained).await;
+        }
     }
 }
 
-/// 读端退出和主动关闭可能同时到达；只有取得子进程的一方能消耗本轮基线。
-async fn reap_child(child: &Mutex<Option<Child>>, turn: &Mutex<Option<TurnProcesses>>) {
-    let mut guard = child.lock().await;
-    if let Some(child) = guard.as_mut() {
-        let turn = turn.lock().await.take();
-        mesh_execution::terminate_with_turn(child, turn.as_ref().map(|t| t.before.as_ref())).await;
-        guard.take();
-    } else {
-        turn.lock().await.take();
+/// 等待根进程退出，与读管道并行。每次轮询后立即归还句柄，保留同步析构能力。
+fn watch_root(child: Arc<StdMutex<Option<Child>>>, shutdown: watch::Sender<bool>) {
+    let mut stop = shutdown.subscribe();
+    tokio::spawn(async move {
+        let exit = std::future::poll_fn(|cx| {
+            let mut guard = child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(child) = guard.as_mut() else {
+                return std::task::Poll::Ready(());
+            };
+            std::pin::pin!(child.wait()).poll(cx).map(|_| ())
+        });
+        tokio::select! {
+            biased;
+            _=wait_closed(&mut stop)=>return,
+            _=exit=>{}
+        }
+        // 只限制根进程已退后的尾帧排空时间，正常回合没有时限。
+        if tokio::time::timeout(BROKEN_PIPE_DRAIN_GRACE, wait_closed(&mut stop))
+            .await
+            .is_err()
+        {
+            let _ = shutdown.send(true);
+        }
+    });
+}
+
+/// 唯一异步收尾入口。根进程已 wait 时 execution 仅按已验证身份回收后代。
+async fn reap_child(child: &StdMutex<Option<Child>>, turn: &Mutex<Option<TurnProcesses>>) {
+    let owned = child
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let turn = turn.lock().await.take();
+    if let Some(mut child) = owned {
+        mesh_execution::terminate_with_turn(&mut child, turn.as_ref().map(|t| t.before.as_ref()))
+            .await;
     }
 }
 

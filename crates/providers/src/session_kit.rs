@@ -13,11 +13,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::auto_compact::auto_compact_spec;
-pub(crate) use crate::conn_slot::{
-    ConnClosed, ConnSlot, DetachedConn, LiveProcess, on_conn_closed,
-};
+pub(crate) use crate::conn_slot::{ConnClosed, ConnSlot, DetachedConn, on_conn_closed};
 use crate::redact::redact_mcp_secrets;
-use crate::traits::{DriverEvent, ProviderError};
+use crate::traits::{DriverEvent, ProviderError, TurnInput};
 
 #[path = "session_kit_extra.rs"]
 mod extra;
@@ -28,6 +26,15 @@ pub(crate) use extra::{
 
 /// `stop()` / `interrupt()` 排空待决审批/提问回调的有界超时。
 pub(crate) const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+
+impl TurnInput {
+    pub(crate) fn valid_images(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.images
+            .iter()
+            .filter_map(|img| sanitize_image_attachment(&img.mime_type, &img.data_base64))
+            .take(MAX_IMAGE_ATTACHMENTS)
+    }
+}
 
 /// 裁剪可选字符串，空白视为空。
 pub(crate) fn trim_non_empty(raw: Option<&str>) -> Option<String> {
@@ -465,6 +472,18 @@ impl<T> PendingMap<T> {
             .await
             .remove(id)
             .ok_or_else(|| ProviderError::InvalidInput(format!("{missing_prefix}: {id}")))
+    }
+
+    /// 只有编码成功才能取走待回答请求，校验失败可在原卡片上重试。
+    pub(crate) async fn take_question<R>(
+        &self,
+        id: &str,
+        encode: impl FnOnce(&T) -> Result<R, ProviderError>,
+    ) -> Result<(T, R), ProviderError> {
+        let mut items = self.items.lock().await;
+        let missing = || ProviderError::InvalidInput(format!("未找到待回答的提问: {id}"));
+        let reply = encode(items.get(id).ok_or_else(missing)?)?;
+        Ok((items.remove(id).ok_or_else(missing)?, reply))
     }
 
     pub(crate) async fn drain(&self) -> Vec<T> {

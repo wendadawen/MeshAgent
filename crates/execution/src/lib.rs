@@ -24,6 +24,10 @@ mod tree {
             None
         }
 
+        pub async fn capture_turn(_pid: Option<u32>, _previous: Option<&Self>) -> Option<Self> {
+            None
+        }
+
         pub async fn since(&self) -> Option<Self> {
             None
         }

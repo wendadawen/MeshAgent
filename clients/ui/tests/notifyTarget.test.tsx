@@ -248,6 +248,8 @@ describe("通知点击定位与跨主机导航", () => {
             prompt: "选择发布渠道？",
             options: [{ id: "o1", label: "内测" }],
             multi_select: false,
+            required: false,
+            allow_text: true,
           },
         ],
         created_at: 3,

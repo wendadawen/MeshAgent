@@ -445,9 +445,10 @@ it("Mock 可恢复真实待决，拒绝错号和错类型，按开轮模型和�
   await call({ type: "send_message", session_id, text: "问我", steer: false, images: [] });
   await vi.runAllTimersAsync();
   const approval_id = (await detail()).pending_approvals[0]!.id;
-  await expect(
-    call({ type: "respond_question", session_id, question_id: approval_id, answer: "x" }),
-  ).rejects.toMatchObject({ code: "not_found" });
+  const answer = [{ item_id: "q-0", option_ids: [], text: "确定" }];
+  const respond = (question_id: string) =>
+    call({ type: "respond_question", session_id, question_id, answer });
+  await expect(respond(approval_id)).rejects.toMatchObject({ code: "not_found" });
   await expect(
     call({ type: "respond_approval", session_id, approval_id: "错号", decision: "allow" }),
   ).rejects.toMatchObject({ code: "not_found" });
@@ -463,7 +464,7 @@ it("Mock 可恢复真实待决，拒绝错号和错类型，按开轮模型和�
     thinking: false,
     fast: false,
   });
-  await call({ type: "respond_question", session_id, question_id, answer: "确定" });
+  await respond(question_id);
   await vi.runAllTimersAsync();
   const result = await detail();
   expect(result.pending_questions).toEqual([]);

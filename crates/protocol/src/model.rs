@@ -338,6 +338,19 @@ pub struct ApprovalRequest {
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub description: Option<String>,
+}
+
+/// 仅传选项标识与用户输入，展示文案不参与回包。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnswer {
+    pub item_id: String,
+    pub option_ids: Vec<String>,
+    pub text: String,
 }
 
 /// 单个结构化子问题（支持单选、多选或自由补充，供各家 CLI 统一呈现）。
@@ -350,6 +363,10 @@ pub struct QuestionItem {
     pub options: Vec<QuestionOption>,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub multi_select: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub allow_text: bool,
 }
 
 /// Agent 发起的待回答提问请求。

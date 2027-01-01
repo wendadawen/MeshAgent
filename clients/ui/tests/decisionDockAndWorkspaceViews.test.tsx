@@ -104,6 +104,8 @@ describe("P0: DecisionDock 草稿保护、真实 PendingItem、缓存同步与�
                 prompt: "选择部署方式",
                 options: [{ id: "o1", label: "灰度" }],
                 multi_select: false,
+                required: false,
+                allow_text: true,
               },
             ],
           }),
@@ -115,7 +117,11 @@ describe("P0: DecisionDock 草稿保护、真实 PendingItem、缓存同步与�
     const answerSpy = vi.spyOn(actions, "answer").mockResolvedValueOnce(false);
     render(<DecisionDock session={session} />);
     fireEvent.click(screen.getByRole("button", { name: "回答" }));
-    await waitFor(() => expect(answerSpy).toHaveBeenCalledWith("s1", "q1", "我的手写方案"));
+    await waitFor(() =>
+      expect(answerSpy).toHaveBeenCalledWith("s1", "q1", [
+        { item_id: "i1", option_ids: [], text: "我的手写方案" },
+      ]),
+    );
     expect(getQuestionDraft("hub-1", "s1", "q1").singleDraft).toBe("我的手写方案");
 
     answerSpy.mockResolvedValueOnce(true);
@@ -159,12 +165,16 @@ describe("P0: DecisionDock 草稿保护、真实 PendingItem、缓存同步与�
               { id: "b", label: "指标" },
             ],
             multi_select: true,
+            required: false,
+            allow_text: true,
           },
           {
             id: "qi2",
             prompt: "确认环境",
             options: [{ id: "prod", label: "生产" }],
             multi_select: false,
+            required: false,
+            allow_text: true,
           },
         ],
       },

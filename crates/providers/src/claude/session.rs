@@ -339,11 +339,15 @@ impl DriverSession for ClaudeSession {
         pending.channel.send(&reply).await
     }
 
-    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
-        let pending = self
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
+        let (pending, values) = self
             .state
             .questions
-            .take(question_id, "未找到待回答的提问")
+            .take_question(question_id, |p| p.question.answers(answer))
             .await?;
         self.state
             .release_control_id(&pending.channel, &pending.request_id);
@@ -359,12 +363,7 @@ impl DriverSession for ClaudeSession {
                 "当前轮次已打断或结束，已取消提问回答".into(),
             ));
         }
-        let reply = build_question_response(
-            &pending.request_id,
-            &pending.input,
-            &pending.question_keys,
-            answer,
-        );
+        let reply = build_question_response(&pending.request_id, &pending.input, values);
         pending.channel.send(&reply).await
     }
 

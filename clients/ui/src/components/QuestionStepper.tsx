@@ -1,7 +1,7 @@
 // 多题提问 1/N 步进向导：单选 200ms 自动翻下一页（末题留给确认）、数字键 1–9 直选（纯展示）。
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import type { QuestionItem } from "../protocol";
+import type { QuestionAnswer, QuestionItem } from "../protocol";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
 import {
@@ -42,14 +42,16 @@ function hasValidLabel(label: string | undefined): label is string {
   return typeof label === "string" && label.trim().length > 0;
 }
 
-function buildItemAnswer(item: QuestionItem, draft: QuestionDraftState, key: string): string {
-  const selIds = readPickedIds(draft.picked, key);
-  const sel = selIds
-    .map((id) => item.options.find((o) => o.id === id)?.label)
-    .filter(hasValidLabel);
-  const extra = readCustomText(draft.customs, key).trim();
-  const parts = extra ? [...sel, extra] : sel;
-  return parts.join("、");
+function buildItemAnswer(
+  item: QuestionItem,
+  draft: QuestionDraftState,
+  key: string,
+): QuestionAnswer | null {
+  const option_ids = readPickedIds(draft.picked, key).filter((id) =>
+    item.options.some((o) => o.id === id && hasValidLabel(o.label)),
+  );
+  const text = item.allow_text ? readCustomText(draft.customs, key).trim() : "";
+  return option_ids.length || text ? { item_id: item.id, option_ids, text } : null;
 }
 
 /** 为重复 item.id 生成互不串扰的稳定内部键，同时对唯一 id 保持原键不变以兼容外层草稿持久化。 */
@@ -67,7 +69,7 @@ export function QuestionStepper(props: {
   draft: QuestionDraftState;
   onDraftChange: (patch: Partial<QuestionDraftState>) => void;
   submitting: boolean;
-  onSubmit: (answer: string) => void;
+  onSubmit: (answer: QuestionAnswer[]) => void;
   autoAdvanceMs?: number;
   /** 仅当为当前活跃待处理卡（如停靠或独立挂载）时绑定数字快捷键 1–9。 */
   enableHotkeys?: boolean;
@@ -155,7 +157,7 @@ export function QuestionStepper(props: {
       const option = targetItem.options.find((o) => o.id === optionId);
       if (!option || !hasValidLabel(option.label)) return;
       if (instantSingle) {
-        onSubmit(option.label);
+        onSubmit([{ item_id: targetItem.id, option_ids: [optionId], text: "" }]);
         return;
       }
       clearAdvanceTimer();
@@ -201,34 +203,21 @@ export function QuestionStepper(props: {
     ],
   );
 
-  const hasAnyAnswer = items.some(
-    (it, idx) => buildItemAnswer(it, draft, itemKeys[idx]!).length > 0,
-  );
-  const currentAnswered = item ? buildItemAnswer(item, draft, currentItemKey).length > 0 : false;
+  const answers = items.map((it, i) => buildItemAnswer(it, draft, itemKeys[i]!));
+  const canSubmit = answers.some(Boolean) && items.every((it, i) => !it.required || answers[i]);
+  const currentAnswered = Boolean(answers[safeStep]);
   const isLast = safeStep >= total - 1;
   const singleDraftText = typeof draft.singleDraft === "string" ? draft.singleDraft : "";
-
-  const submitSingle = useCallback(() => {
+  const submitSingle = () => {
     const text = singleDraftText.trim();
-    if (text && !submitting) onSubmit(text);
-  }, [singleDraftText, submitting, onSubmit]);
-
-  const submitAll = useCallback(() => {
-    if (!hasAnyAnswer || submitting) return;
+    if (item?.allow_text && text && !submitting)
+      onSubmit([{ item_id: item.id, option_ids: [], text }]);
+  };
+  const submitAll = () => {
+    if (!canSubmit || submitting) return;
     clearAdvanceTimer();
-    if (total === 1 && items[0]) {
-      const only = buildItemAnswer(items[0], draft, itemKeys[0]!);
-      if (only) onSubmit(only);
-      return;
-    }
-    const lines = items
-      .map((it, idx) => {
-        const ans = buildItemAnswer(it, draft, itemKeys[idx]!);
-        return ans ? `${idx + 1}. ${ans}` : null;
-      })
-      .filter((line): line is string => line !== null);
-    if (lines.length > 0) onSubmit(lines.join("\n"));
-  }, [hasAnyAnswer, submitting, clearAdvanceTimer, total, items, draft, itemKeys, onSubmit]);
+    onSubmit(answers.filter((a) => a !== null));
+  };
 
   useEffect(() => {
     if (!enableHotkeys || !item || submitting) return;
@@ -303,8 +292,8 @@ export function QuestionStepper(props: {
             {safeStep + 1} / {total}
           </span>
           <div className={styles.dots} role="tablist" aria-label="问题进度">
-            {items.map((it, idx) => {
-              const answered = buildItemAnswer(it, draft, itemKeys[idx]!).length > 0;
+            {items.map((_, idx) => {
+              const answered = answers[idx];
               const cls = [
                 styles.dot,
                 idx === safeStep ? styles.dotActive : "",
@@ -344,6 +333,7 @@ export function QuestionStepper(props: {
       >
         <div className={styles.question}>
           {item.prompt}
+          {item.required && total > 1 ? <span className={styles.multiTag}>必填</span> : null}
           {item.multi_select ? <span className={styles.multiTag}>多选</span> : null}
         </div>
 
@@ -369,7 +359,10 @@ export function QuestionStepper(props: {
                       {on ? <Icon name="check" size={11} /> : null}
                     </span>
                   )}
-                  <span className={styles.optLabel}>{o.label}</span>
+                  <span className={styles.optLabel}>
+                    {o.label}
+                    {o.description ? ` — ${o.description}` : null}
+                  </span>
                   {hotkey ? (
                     <kbd className={styles.kbd} aria-hidden="true">
                       {hotkey}
@@ -381,7 +374,7 @@ export function QuestionStepper(props: {
           </div>
         ) : null}
 
-        {instantSingle ? (
+        {!item.allow_text ? null : instantSingle ? (
           <div className={styles.customRow}>
             <input
               className={styles.input}
@@ -433,7 +426,7 @@ export function QuestionStepper(props: {
             onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
               if (ime.shouldIgnoreKeyDown(e)) return;
-              if (isPlainEnter(e) && isLast && hasAnyAnswer) {
+              if (isPlainEnter(e) && isLast && canSubmit) {
                 e.preventDefault();
                 submitAll();
               }
@@ -467,7 +460,7 @@ export function QuestionStepper(props: {
             <Button
               variant="primary"
               size="sm"
-              disabled={submitting || !hasAnyAnswer}
+              disabled={submitting || !canSubmit}
               onClick={submitAll}
             >
               提交回答

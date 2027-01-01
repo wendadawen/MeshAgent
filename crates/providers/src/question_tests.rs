@@ -28,14 +28,25 @@ fn parses_codex_async_and_claude_multi_questions() {
     assert_eq!(multi.items.len(), 2);
     assert!(!multi.items[0].multi_select);
     assert!(multi.items[1].multi_select);
-    assert_eq!(multi.items[0].options[0].label, "Docker — 容器部署");
-
-    let mapped = decode_answers_by_key(&multi.keys, "1. Docker\n2. Relay、Docs");
+    assert_eq!(multi.items[0].options[0].label, "Docker");
+    assert_eq!(
+        multi.items[0].options[0].description.as_deref(),
+        Some("容器部署")
+    );
+    let mapped = multi
+        .answers(&[
+            answer("q-0", &["opt-0"], ""),
+            answer("q-1", &["opt-0", "opt-1"], ""),
+        ])
+        .expect("reply");
     assert_eq!(
         mapped,
         vec![
-            ("选择部署方式".to_owned(), "Docker".to_owned()),
-            ("需要哪些模块？".to_owned(), "Relay、Docs".to_owned()),
+            ("选择部署方式".into(), vec!["Docker".to_owned()]),
+            (
+                "需要哪些模块？".into(),
+                vec!["Relay".to_owned(), "Docs".to_owned()]
+            )
         ]
     );
 }
@@ -124,50 +135,15 @@ fn numbered_question_headings_and_prose_lists_are_classified_accurately() {
 
 #[test]
 fn multi_question_answers_do_not_hijack_versions_times_or_embedded_lists() {
-    let keys = vec!["版本与时间".to_owned(), "发布方式".to_owned()];
-    let raw = "1. 升级到\n2.0.1\n10:30 发布\n3. 备注信息\n2. 灰度发布";
-    let mapped = decode_answers_by_key(&keys, raw);
-    assert_eq!(
-        mapped,
-        vec![
-            (
-                "版本与时间".to_owned(),
-                "升级到\n2.0.1\n10:30 发布\n3. 备注信息".to_owned(),
-            ),
-            ("发布方式".to_owned(), "灰度发布".to_owned()),
-        ]
-    );
-    assert_eq!(parse_answer_line("2.0.1", 10), None);
-    assert_eq!(parse_answer_line("10:30", 12), None);
-    assert_eq!(parse_answer_line("0. 无效题号", 2), None);
-    assert_eq!(parse_answer_line("3. 越界题号", 2), None);
-    assert_eq!(parse_answer_line("2.", 2), Some((2, "")));
-    assert_eq!(parse_answer_line("2:\t灰度", 2), Some((2, "灰度")));
-    assert_eq!(parse_answer_line("1、方案A", 2), Some((1, "方案A")));
-    assert_eq!(parse_answer_line("2、 方案B", 2), Some((2, "方案B")));
-
-    let no_leading_nl = decode_answers_by_key(&keys, "1.\n首行内容\n2、直接灰度");
-    assert_eq!(
-        no_leading_nl,
-        vec![
-            ("版本与时间".to_owned(), "首行内容".to_owned()),
-            ("发布方式".to_owned(), "直接灰度".to_owned()),
-        ]
-    );
-
-    // 缩进或重复编号的内嵌列表不得静默丢弃用户内容。
-    let embedded = "1. 方案A\n  1. 步骤一\n  2. 步骤二\n1. 补充说明\n2. 灰度发布";
-    let mapped_embedded = decode_answers_by_key(&keys, embedded);
-    assert_eq!(
-        mapped_embedded,
-        vec![
-            (
-                "版本与时间".to_owned(),
-                "方案A\n1. 步骤一\n2. 步骤二\n1. 补充说明".to_owned()
-            ),
-            ("发布方式".to_owned(), "灰度发布".to_owned()),
-        ]
-    );
+    let questions =
+        parse_structured_questions(&[json!({"question":"时间"}), json!({"question":"部署"})])
+            .expect("parsed");
+    let text = "升级到\n2.0.1\n10:30 发布\n3. 备注信息\n  1. 步骤一\n2. 步骤二";
+    let values = questions
+        .answers(&[answer("q-0", &[], text), answer("q-1", &[], "灰度发布")])
+        .expect("answers");
+    assert_eq!(values[0].1, [text]);
+    assert_eq!(values[1].1, ["灰度发布"]);
 }
 
 #[test]
@@ -193,19 +169,17 @@ fn structured_question_aliases_fall_back_past_null_and_empty_primary_keys() {
 #[test]
 fn v50_097_215_806_negated_multi_select_reply_question_and_large_keys() {
     assert!(!detect_multi_select_hint("以下方案请选择（不要多选）"));
-    assert!(has_numbered_answer_line(2, "1. host\n2. 8080"));
-    assert!(!has_numbered_answer_line(2, "db.internal"));
-
     let q = parse_numbered_question_text("请回复你要用哪个？\n- [1] A\n- [2] B").expect("question");
     assert_eq!(q.items[0].prompt, "请回复你要用哪个？");
 
-    let keys: Vec<String> = (1..=2000).map(|i| format!("k{i}")).collect();
-    let raw: String = (1..=2000)
-        .map(|i| format!("{i}. v{i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let decoded = decode_answers_by_key(&keys, &raw);
+    let raw: Vec<_> = (1..=2000)
+        .map(|i| json!({"question":format!("k{i}")}))
+        .collect();
+    let parsed = parse_structured_questions(&raw).expect("parsed");
+    let answers: Vec<_> = (1..=2000)
+        .map(|i| answer(&format!("q-{}", i - 1), &[], &format!("v{i}")))
+        .collect();
+    let decoded = parsed.answers(&answers).expect("answers");
     assert_eq!(decoded.len(), 2000);
-    assert_eq!(decoded[0], ("k1".to_owned(), "v1".to_owned()));
-    assert_eq!(decoded[1999], ("k2000".to_owned(), "v2000".to_owned()));
+    assert_eq!(decoded[1999], ("k2000".into(), vec!["v2000".into()]));
 }

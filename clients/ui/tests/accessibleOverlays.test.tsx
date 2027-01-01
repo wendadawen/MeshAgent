@@ -72,8 +72,22 @@ describe("纯展示组件 Portal、焦点陷阱与 ARIA 键盘导航", () => {
     render(
       <QuestionStepper
         items={[
-          { id: "q1", prompt: "第一题", options: [], multi_select: false },
-          { id: "q2", prompt: "第二题", options: [], multi_select: false },
+          {
+            id: "q1",
+            prompt: "第一题",
+            options: [],
+            multi_select: false,
+            required: false,
+            allow_text: true,
+          },
+          {
+            id: "q2",
+            prompt: "第二题",
+            options: [],
+            multi_select: false,
+            required: false,
+            allow_text: true,
+          },
         ]}
         draft={draft}
         onDraftChange={onDraft}
@@ -128,6 +142,8 @@ describe("纯展示组件 Portal、焦点陷阱与 ARIA 键盘导航", () => {
             id: "q1",
             prompt: "选一项",
             multi_select: true,
+            required: false,
+            allow_text: true,
             options: [
               { id: "a1", label: "同名项" },
               { id: "a2", label: "同名项" },

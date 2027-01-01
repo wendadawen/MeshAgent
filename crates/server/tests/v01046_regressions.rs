@@ -53,6 +53,8 @@ impl DriverSession for DeferredTestSession {
                     prompt: "确认旧进程怎么处理？".into(),
                     options: Vec::new(),
                     multi_select: false,
+                    required: false,
+                    allow_text: true,
                 }],
                 deferred: true,
             });

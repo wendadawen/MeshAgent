@@ -26,3 +26,8 @@ tracing.workspace = true            # 运行日志
 url.workspace = true                # 网关地址校验与规范化
 uuid.workspace = true               # 临时编号与请求标识
 webpki-roots.workspace = true       # 根证书集合（零系统证书库依赖）
+
+[[test]]
+name = "provider_exit"
+path = "../../tests/e2e/provider_exit.rs"
+harness = false

@@ -102,7 +102,7 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     }
     let path = Path::new(name);
     if has_path_components(name, path) {
-        return resolve_executable_path(path);
+        return resolve_executable_path(&std::path::absolute(path).ok()?);
     }
     let search = tool_search_path()?;
     find_binary_in_path(name, &search)
@@ -232,23 +232,6 @@ fn is_safe_base_dir(dir: &Path) -> bool {
         && dir.is_absolute()
 }
 
-/// 词法归一化绝对路径中的 `.` 与 `..`（不解析符号链接，保留 `/usr/bin` 与 `/bin` 的独立性）。
-fn normalize_abs_dir(dir: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 fn find_in_path_with_exts(
     name: &str,
     search_path: &OsStr,
@@ -260,7 +243,11 @@ fn find_in_path_with_exts(
     }
     let candidate = Path::new(name);
     if has_path_components(name, candidate) {
-        return resolve_candidate_with_exts(candidate, pathext, &check_file);
+        return resolve_candidate_with_exts(
+            &std::path::absolute(candidate).ok()?,
+            pathext,
+            &check_file,
+        );
     }
     std::env::split_paths(search_path)
         .filter(|dir| is_safe_base_dir(dir))
@@ -394,17 +381,20 @@ fn augment_path_with_env(
     let home = home.filter(|p| p.is_absolute());
     let local = home.map(|h| h.join(".local/bin"));
     let mut add = |dir: PathBuf| {
-        // 预先剔除无法拼入平台 PATH 或含控制字符的目录，并按词法归一化去重（如 `/usr/bin/../bin`）。
-        if !is_safe_base_dir(&dir) {
+        // 不折叠软链后的 ..，保留原始 PATH 的查找语义。
+        if !is_safe_base_dir(&dir) || std::env::join_paths([&dir]).is_err() || parts.contains(&dir)
+        {
             return;
         }
-        let norm = normalize_abs_dir(&dir);
-        if !norm.as_os_str().is_empty()
-            && std::env::join_paths([norm.as_os_str()]).is_ok()
-            && !parts.contains(&norm)
+        if dir.components().any(|c| c == Component::ParentDir)
+            && let Ok(real) = std::fs::canonicalize(&dir)
+            && parts
+                .iter()
+                .any(|p| std::fs::canonicalize(p).is_ok_and(|found| found == real))
         {
-            parts.push(norm);
+            return;
         }
+        parts.push(dir);
     };
     if prefer_local && let Some(local) = &local {
         add(local.clone());

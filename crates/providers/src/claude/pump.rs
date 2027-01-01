@@ -448,7 +448,7 @@ async fn handle_control_request(
         let pending = PendingQuestion {
             channel: Arc::clone(channel),
             request_id: parsed_q.request_id,
-            question_keys: parsed_q.parsed.keys,
+            question: parsed_q.parsed.clone(),
             input: parsed_q.input,
             turn_gen,
         };

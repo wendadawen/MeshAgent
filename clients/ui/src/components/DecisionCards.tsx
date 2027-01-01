@@ -1,7 +1,13 @@
 // 回答里需要人决策的卡片：审批卡（警示色）与提问卡（强调色），纯展示组件。
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ApprovalDecision, DecisionActor, QuestionItem, QuestionOption } from "../protocol";
+import type {
+  ApprovalDecision,
+  QuestionAnswer,
+  DecisionActor,
+  QuestionItem,
+  QuestionOption,
+} from "../protocol";
 import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
 import { DecisionCommandPreview } from "./DecisionCommandPreview";
@@ -210,7 +216,7 @@ export function QuestionCard(props: {
   enableHotkeys?: boolean;
   /** 聚焦输入框时数字快捷键的修饰键文案（按平台传 "⌥" 或 "Alt+"，默认 "Alt+"）。 */
   altKeyLabel?: string;
-  onAnswer?: (answer: string) => void | Promise<unknown>;
+  onAnswer?: (answer: QuestionAnswer[]) => void | Promise<unknown>;
 }) {
   const { busy: submitting, run } = useSubmitLock();
   const locked = submitting || Boolean(props.disabled);
@@ -234,6 +240,8 @@ export function QuestionCard(props: {
             prompt: props.prompt ?? "",
             options: props.options ?? [],
             multi_select: false,
+            required: false,
+            allow_text: true,
           },
         ];
   const itemsKey = `${props.sourceTitle ?? ""}\0${items
@@ -311,7 +319,7 @@ export function QuestionCard(props: {
         autoAdvanceMs={props.autoAdvanceMs}
         enableHotkeys={props.enableHotkeys}
         altKeyLabel={props.altKeyLabel}
-        onSubmit={(text) => run(() => props.onAnswer?.(text))}
+        onSubmit={(answers) => run(() => props.onAnswer?.(answers))}
       />
     </div>
   );

@@ -170,7 +170,7 @@ fn expand_live_tracked_blocks_same_second_peer_pid_reuse_and_skips_zombies() {
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &initial).expect("初始子树");
     let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
+    let mut ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
         .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
@@ -185,7 +185,7 @@ fn expand_live_tracked_blocks_same_second_peer_pid_reuse_and_skips_zombies() {
          104 100 100 S Mon Dec 5 10:00:02 2026\n\
          105 103 105 S Mon Dec 5 10:00:03 2026\n",
     );
-    let live = expand_live_tracked(&ctx, &mut tracked, &next);
+    let live = expand_live_tracked(&mut ctx, &mut tracked, &next);
     let pids: Vec<u32> = live.iter().map(|r| r.pid).collect();
     assert_eq!(pids, vec![103, 105]);
 }
@@ -339,7 +339,7 @@ async fn same_second_target_pid_reuse_by_peer_session_or_hub_never_killpgs_peer(
     // 同步验证：被 Hub(50) 直接同秒复用 PID 101 时同样不入 seeds、不入 unreused_leaders。
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &snap0).expect("初始子树");
     let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
+    let mut ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
         .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
@@ -349,7 +349,7 @@ async fn same_second_target_pid_reuse_by_peer_session_or_hub_never_killpgs_peer(
          101 50 101 S Mon Dec 5 10:00:02 2026\n\
          202 101 101 S Mon Dec 5 10:00:02 2026\n",
     );
-    let live = expand_live_tracked(&ctx, &mut tracked, &hub_reused);
+    let live = expand_live_tracked(&mut ctx, &mut tracked, &hub_reused);
     assert!(
         live.is_empty(),
         "Hub 直接同秒复用的目标 PID 绝不能被误纳入: {live:?}"
@@ -370,7 +370,7 @@ async fn replaced_root_same_root_sibling_reuse_and_pgid_mismatch_are_blocked() {
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &initial).expect("初始子树");
     let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
+    let mut ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
         .expect("ctx");
 
     // 1. root_pid(100) 被新会话替换（root_started 变化），其下复用 101 必须判为兄弟会话并驱逐。
@@ -381,7 +381,7 @@ async fn replaced_root_same_root_sibling_reuse_and_pgid_mismatch_are_blocked() {
          100 50 100 Ss Mon Dec 5 10:00:05 2026\n\
          101 100 101 S Mon Dec 5 10:00:02 2026\n",
     );
-    assert!(expand_live_tracked(&ctx, &mut tracked_a, &replaced_root).is_empty());
+    assert!(expand_live_tracked(&mut ctx, &mut tracked_a, &replaced_root).is_empty());
     assert!(!tracked_a.contains_key(&101));
 
     // 2. 同根兄弟 104 复用 101、直属原根仍存活却 ppid=1、以及原独立组长 pgid 变化，均必须拒绝并驱逐。
@@ -393,7 +393,7 @@ async fn replaced_root_same_root_sibling_reuse_and_pgid_mismatch_are_blocked() {
         let mut tracked_b: HashMap<u32, ProcessRecord> =
             subtree.iter().map(|r| (r.pid, r.clone())).collect();
         let rows = parse_process_records_with_stat(bad);
-        assert!(expand_live_tracked(&ctx, &mut tracked_b, &rows).is_empty());
+        assert!(expand_live_tracked(&mut ctx, &mut tracked_b, &rows).is_empty());
         assert!(!tracked_b.contains_key(&101));
     }
 
@@ -560,4 +560,23 @@ async fn verified_kill_reaps_term_ignoring_non_leader_subtree_without_hurting_ro
 
     crate::terminate(&mut agent).await;
     Ok(())
+}
+
+#[tokio::test]
+async fn sibling_orphan_during_confirm_is_never_signaled() {
+    let snap = |suffix: &str| {
+        Some(parse_process_records(&format!(
+            "50 1 50 owner\n100 50 100 root\n{suffix}"
+        )))
+    };
+    let mut ops = MockOps::new(vec![
+        snap("101 100 100 target\n102 100 100 sibling"),
+        snap("102 100 100 sibling\n103 102 100 worker"),
+        snap("103 1 100 worker"),
+    ]);
+    ops.die_on_kill.insert(103);
+    kill_process_tree_with(&ops, 50, 100, 101, ZERO_POLICY)
+        .await
+        .expect("kill");
+    assert_eq!(ops.calls(), [SignalCall::Pid(101, ProcessSignal::Term)]);
 }

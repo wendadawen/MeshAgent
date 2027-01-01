@@ -179,7 +179,7 @@ describe("R1-1B 纯展示组件交互、可访问性与浮层统一", () => {
 
     // 移除浮层后，macOS Option+1（e.key="¡", e.code="Digit1"）成功触发第 1 项
     fireEvent.keyDown(input, { key: "¡", code: "Digit1", altKey: true });
-    expect(onAnswer).toHaveBeenCalledWith("方案 A");
+    expect(onAnswer).toHaveBeenCalledWith([{ item_id: "q-0", option_ids: ["o1"], text: "" }]);
 
     cleanup();
     const onStepSubmit = vi.fn();
@@ -191,6 +191,8 @@ describe("R1-1B 纯展示组件交互、可访问性与浮层统一", () => {
             prompt: "输入补充",
             options: [{ id: "a", label: "选项一" }],
             multi_select: false,
+            required: false,
+            allow_text: true,
           },
         ]}
         draft={{ step: 0, picked: { q1: ["a"] }, customs: { q1: "中文" }, singleDraft: "" }}

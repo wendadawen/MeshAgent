@@ -483,7 +483,11 @@ mod tests {
             ) -> Result<(), ProviderError> {
                 Ok(())
             }
-            async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+            async fn respond_question(
+                &self,
+                _: &str,
+                _: &[mesh_protocol::QuestionAnswer],
+            ) -> Result<(), ProviderError> {
                 Ok(())
             }
             async fn set_model(

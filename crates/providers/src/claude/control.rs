@@ -10,11 +10,8 @@ use crate::claude::dynamic::build_launch_settings_json;
 use crate::claude::map::summarize_input;
 use crate::claude::result_class::classify_error_code;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::question::{
-    ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt, parse_structured_questions,
-};
+use crate::question::{ParsedQuestionSet, parse_question_or_prompt, parse_structured_questions};
 use crate::redact::redact_mcp_secrets;
-use crate::session_kit::{MAX_IMAGE_ATTACHMENTS, sanitize_image_attachment};
 use crate::traits::{ProviderError, TurnInput};
 
 /// 常驻进程退出或握手期 `result`/`control_response` 帧报错前缀，`resume_session_missing` 据此识别会话缺失类失败。
@@ -65,19 +62,14 @@ pub(crate) struct ParsedClaudeQuestion {
 
 /// 构造 Claude `stream-json` 用户消息帧（支持纯文本或文本 + 图片块，最多 16 张）。
 pub(crate) fn build_user_frame(input: &TurnInput) -> Value {
-    let images: Vec<(String, String)> = input
-        .images
-        .iter()
-        .filter_map(|img| sanitize_image_attachment(&img.mime_type, &img.data_base64))
-        .take(MAX_IMAGE_ATTACHMENTS)
-        .collect();
-    if images.is_empty() {
+    let mut images = input.valid_images().peekable();
+    if images.peek().is_none() {
         return json!({
             "type": "user",
             "message": { "role": "user", "content": input.text }
         });
     }
-    let mut blocks = Vec::with_capacity(1 + images.len());
+    let mut blocks = Vec::new();
     for (mime_type, data_base64) in images {
         blocks.push(json!({
             "type": "image",
@@ -122,14 +114,13 @@ pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion
 pub(crate) fn build_question_response(
     request_id: &str,
     original_input: &Value,
-    question_keys: &[String],
-    answer: &str,
+    values: Vec<(String, Vec<String>)>,
 ) -> Value {
     let mut updated = original_input.clone();
     if let Some(obj) = updated.as_object_mut() {
         let mut answers = serde_json::Map::new();
-        for (key, value) in decode_answers_by_key(question_keys, answer) {
-            answers.insert(key, Value::String(value));
+        for (key, value) in values {
+            answers.insert(key, Value::String(value.join("、")));
         }
         obj.insert("answers".into(), Value::Object(answers));
     }
@@ -354,5 +345,5 @@ pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
     if !has_prefix {
         return false;
     }
-    crate::json_util::is_missing_or_corrupt_session_error(&detail.to_lowercase())
+    crate::json_util::is_missing_or_corrupt_session_error(&detail.to_lowercase(), None)
 }

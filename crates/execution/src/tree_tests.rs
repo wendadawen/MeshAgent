@@ -39,7 +39,10 @@ fn observed_orphans_must_keep_their_identity_and_turn() {
             .since_snapshot(10, &parse("100 10 100 replacement\n103 1 103 tool"))
             .is_none()
     );
-    let next = Children::from_snapshot(100, 10, &after).expect("下一轮");
+    let next = Children::turn_snapshot(100, 10, &after, Some(&before)).expect("下一轮");
+    let shutdown = Children::shutdown_snapshot(100, 10, &after, Some(&next)).expect("休眠");
+    let plan = shutdown.reap_plan(10, &after);
+    assert!(plan.contains(&103) && !plan.contains(&104) && !plan.contains(&105));
     assert!(
         next.since_snapshot(10, &after)
             .expect("取消")

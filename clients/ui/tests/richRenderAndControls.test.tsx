@@ -328,12 +328,16 @@ describe("富文本渲染与通用交互控件回归", () => {
           { id: "b", label: "选项 B" },
         ],
         multi_select: false,
+        required: false,
+        allow_text: true,
       },
       {
         id: "q2",
         prompt: "第二题",
         options: [{ id: "c", label: "选项 C" }],
         multi_select: false,
+        required: false,
+        allow_text: true,
       },
     ];
 

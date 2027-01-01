@@ -43,7 +43,7 @@ pub(super) enum SessionOp {
     ResumeQueue,
     Interrupt(bool),
     RespondApproval(String, ApprovalDecision, Option<String>),
-    RespondQuestion(String, String),
+    RespondQuestion(String, Vec<mesh_protocol::QuestionAnswer>),
     SetPermission(PermissionMode),
     Rename(String),
     Pin(bool),
@@ -307,7 +307,16 @@ pub(super) async fn run_op(
         }
         SessionOp::RespondQuestion(qid, answer) => {
             *qid = validate_id(qid, "提问 ID")?.to_owned();
-            if answer.len() > MAX_MESSAGE_TEXT_BYTES {
+            if answer
+                .iter()
+                .map(|a| {
+                    a.item_id.len()
+                        + a.text.len()
+                        + a.option_ids.iter().map(String::len).sum::<usize>()
+                })
+                .sum::<usize>()
+                > MAX_MESSAGE_TEXT_BYTES
+            {
                 return Err(ErrorPayload::new(
                     ErrorCode::InvalidInput,
                     "回答内容超过单条消息大小上限",
@@ -368,7 +377,7 @@ pub(super) async fn run_op(
             }
             SessionOp::RespondQuestion(qid, answer) => {
                 s.sessions
-                    .respond_question(&session_id, &qid, &answer)
+                    .respond_question_items(&session_id, &qid, &answer, None)
                     .await?;
                 Reply::Ok
             }

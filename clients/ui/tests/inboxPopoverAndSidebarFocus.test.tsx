@@ -76,6 +76,8 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
             prompt: "请选择部署环境",
             options: [{ id: "staging", label: "预发" }],
             multi_select: false,
+            required: false,
+            allow_text: true,
           },
         ],
         deferred: true,

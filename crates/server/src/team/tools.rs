@@ -493,16 +493,25 @@ async fn handle_decide_request(
     let action = required_strict_str(args, "action")?;
     let reply = match action {
         "answer" => {
-            let answer = required_strict_str(args, "answer")?;
-            validate_text_len("answer", answer)?;
-            // 先校验归属与未归档状态再占槽，杜绝越权 child_id 占槽。
             verify_owned_active_child(coord, &parent.id, child_id).await?;
             let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
-            coord
-                .sessions
-                .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
-                .await
-                .map_err(|err| err.to_string())?;
+            if let Some(raw) = args.get("answer").filter(|v| v.is_array()) {
+                let answers: Vec<mesh_protocol::QuestionAnswer> =
+                    serde_json::from_value(raw.clone())
+                        .map_err(|_| "请按题目标识提交选项和文字".to_owned())?;
+                coord
+                    .sessions
+                    .respond_question_items(child_id, &request_id, &answers, Some(&parent.id))
+                    .await
+            } else {
+                let answer = required_strict_str(args, "answer")?;
+                validate_text_len("answer", answer)?;
+                coord
+                    .sessions
+                    .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
+                    .await
+            }
+            .map_err(|err| err.to_string())?;
             json!({ "status": "answered", "request_id": request_id })
         }
         "escalate" => {

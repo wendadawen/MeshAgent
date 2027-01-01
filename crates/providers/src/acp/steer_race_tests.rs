@@ -85,7 +85,10 @@ async fn steer_returns_unsupported_when_approval_or_question_is_pending() {
     assert!(matches!(err, ProviderError::Unsupported(_)));
 
     session
-        .respond_question(&question_id, "A")
+        .respond_question(
+            &question_id,
+            &[crate::question::answer("choice", &["A"], "")],
+        )
         .await
         .expect("answer");
     let q_reply = peer.recv().await;
@@ -322,6 +325,7 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
         .insert_if(
             || true,
             PendingApproval {
+                preview: None,
                 rpc: Arc::clone(&rpc),
                 rpc_id: json!(201),
                 allow_option_id: Some("allow".into()),
@@ -339,7 +343,7 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
             PendingQuestion::Interaction {
                 rpc: Arc::clone(&rpc),
                 rpc_id: json!(202),
-                options: vec![("opt-a".into(), "A".into())],
+                item: crate::acp::elicitation::parse_interaction_question(&serde_json::json!({"toolCall":{"toolCallId":"interaction_a"},"options":[{"optionId":"opt-a","name":"A"}]})).expect("item"),
                 turn_gen: Some(turn),
             },
         )
@@ -358,7 +362,8 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
     assert_eq!(peer.recv().await["id"], 201);
 
     let gate = state.permission_reply_gate.lock().await;
-    let q_fut = session.respond_question(&question_id, "A");
+    let answers = [crate::question::answer("interaction_a", &["opt-a"], "")];
+    let q_fut = session.respond_question(&question_id, &answers);
     tokio::pin!(q_fut);
     tokio::select! { biased;
         _ = &mut q_fut => panic!("持有 permission_reply_gate 期间手动提问回答不得绕过"),
@@ -368,4 +373,134 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
     q_fut.await.expect("question reply ok");
     assert_eq!(peer.recv().await["id"], 202);
     rpc.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_model_change_does_not_reach_frozen_prompt() {
+    let (session, state, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, false).await;
+    let gate = state.ready_gate.lock().await;
+    session
+        .send_turn(TurnInput::text("本轮"))
+        .await
+        .expect("send");
+    session
+        .set_model("model-beta", None, false, false, None)
+        .await
+        .expect("model");
+    drop(gate);
+    let request = peer.recv().await;
+    assert_eq!(request["method"], "session/prompt");
+    peer.send(&json!({"id":request["id"],"result":{"stopReason":"end_turn"}}))
+        .await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
+    session
+        .send_turn(TurnInput::text("下轮"))
+        .await
+        .expect("send");
+    let request = peer.recv().await;
+    assert_eq!(request["params"]["modelId"], "model-beta");
+}
+
+fn message(text: &str) -> Value {
+    json!({"method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+}
+
+#[tokio::test]
+async fn updates_after_last_response_are_not_delivered() {
+    let (session, _, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, true).await;
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send");
+    let main = peer.recv().await;
+    session
+        .steer(&TurnInput::text("steer"))
+        .await
+        .expect("send steer");
+    let steer = peer.recv().await;
+    let response = |req: &Value| json!({"id":req["id"],"result":{"stopReason":"end_turn"}});
+    let late_usage = json!({"method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"usage_update","used":500000,"size":1048576}}});
+    peer.send_raw(&format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        response(&main),
+        message("before"),
+        response(&steer),
+        message("after"),
+        late_usage
+    ))
+    .await;
+    assert!(matches!(recv_event(&mut rx).await,DriverEvent::TextDelta{text} if text=="before"));
+    let end = recv_event(&mut rx).await;
+    assert!(
+        matches!(end, DriverEvent::TurnFinished { ok: true, .. }),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_cannot_overtake_newer_correction() {
+    let (session, _, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, true).await;
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send");
+    let main = peer.recv().await;
+    session.steer(&TurnInput::text("A")).await.expect("send A");
+    let first = peer.recv().await;
+    peer.send(&json!({"id":first["id"],"error":{"code":-32000,"message":INTERACTION_BLOCKED_ERR}}))
+        .await;
+    peer.send(&message("ready")).await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TextDelta { .. }
+    ));
+    let submit = async {
+        session.steer(&TurnInput::text("B")).await.expect("send B");
+    };
+    let accept = async {
+        for expected in ["A", "B"] {
+            let req = peer.recv().await;
+            assert_eq!(req["params"]["prompt"][0]["text"], expected);
+            peer.send(&json!({"id":req["id"],"result":{"stopReason":"end_turn"}}))
+                .await;
+        }
+    };
+    tokio::join!(submit, accept);
+    peer.send(&json!({"id":main["id"],"result":{"stopReason":"end_turn"}}))
+        .await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
+}
+
+#[tokio::test]
+async fn failed_steer_preserves_settled_main_usage() {
+    let (session, _, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, true).await;
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send");
+    let main = peer.recv().await;
+    session
+        .steer(&TurnInput::text("extra"))
+        .await
+        .expect("steer");
+    let steer = peer.recv().await;
+    peer.send(&json!({"id":main["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":1200,"outputTokens":30}}})).await;
+    peer.send(&message("steering")).await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TextDelta { .. }
+    ));
+    peer.send(&json!({"id":steer["id"],"error":{"code":-32000,"message":"rate limit exceeded"}}))
+        .await;
+    let end = recv_event(&mut rx).await;
+    assert!(
+        matches!(end,DriverEvent::TurnFinished{ok:false,usage:Some(ref u),..} if u.total_tokens==1230),
+        "{end:?}"
+    );
 }

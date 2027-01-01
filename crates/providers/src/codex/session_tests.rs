@@ -1,4 +1,5 @@
 use super::*;
+use crate::codex::turn::run_compact_with_live;
 use crate::test_support::{TestPeer, recv_event};
 use mesh_protocol::ErrorCode;
 
@@ -523,4 +524,43 @@ async fn interrupt_ok_triggers_cancel_grace_and_missing_bin_maps_provider_unavai
         } => assert_eq!(err.code, ErrorCode::ProviderUnavailable),
         other => panic!("期望 ProviderUnavailable，实际 {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn multi_question_preserves_native_values_without_description() {
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    begin_active_turn(&session).await;
+    peer.send(&json!({"id":92,"method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"turn-1","questions":[
+        {"id":"mode","question":"模式","options":[{"label":"全量","description":"流程：\n1. 检查\n2. 打包"}]},
+        {"id":"publish","question":"是否发布","options":["否"]}
+    ]}})).await;
+    let DriverEvent::QuestionRequested {
+        question_id, items, ..
+    } = recv_event(&mut events).await
+    else {
+        panic!()
+    };
+    assert_eq!(
+        items[0].options[0].description.as_deref(),
+        Some("流程：\n1. 检查\n2. 打包")
+    );
+    let answer = [
+        crate::question::answer("q-1", &["opt-0"], ""),
+        crate::question::answer("q-0", &["opt-0"], ""),
+    ];
+    assert!(
+        session
+            .respond_question(&question_id, &[answer[0].clone(), answer[0].clone()])
+            .await
+            .is_err()
+    );
+    session
+        .respond_question(&question_id, &answer)
+        .await
+        .expect("answer");
+    let response = peer.recv().await;
+    assert_eq!(
+        response["result"]["answers"],
+        json!({"mode":{"answers":["全量"]},"publish":{"answers":["否"]}})
+    );
 }

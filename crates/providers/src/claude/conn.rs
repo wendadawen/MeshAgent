@@ -46,7 +46,7 @@ pub(super) struct PendingApproval {
 pub(super) struct PendingQuestion {
     pub channel: Arc<NdjsonChannel>,
     pub request_id: String,
-    pub question_keys: Vec<String>,
+    pub question: crate::question::ParsedQuestionSet,
     pub input: Value,
     pub turn_gen: u64,
 }

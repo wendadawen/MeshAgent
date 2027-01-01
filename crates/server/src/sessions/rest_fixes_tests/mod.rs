@@ -247,6 +247,8 @@ async fn deferred_question_survives_failed_turn_and_restores_on_cold_reload() ->
             prompt: "请选方案".into(),
             options: Vec::new(),
             multi_select: false,
+            required: false,
+            allow_text: true,
         }],
         deferred: true,
         awaiting_parent: false,

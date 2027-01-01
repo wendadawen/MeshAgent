@@ -47,6 +47,8 @@ fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
                 prompt: "请确认".into(),
                 options: Vec::new(),
                 multi_select: false,
+                required: false,
+                allow_text: true,
             }],
             deferred: true,
         });
@@ -327,6 +329,8 @@ async fn cold_child_deferred_awaiting_parent_question_wakes_and_escalates() -> T
             prompt: "冷态确认方案".into(),
             options: Vec::new(),
             multi_select: false,
+            required: false,
+            allow_text: true,
         }],
         deferred: true,
         awaiting_parent: true,

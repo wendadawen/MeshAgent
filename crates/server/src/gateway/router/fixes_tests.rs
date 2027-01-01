@@ -481,7 +481,11 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
                 Command::RespondQuestion {
                     session_id: active.id.clone(),
                     question_id: "q1".into(),
-                    answer: huge,
+                    answer: vec![mesh_protocol::QuestionAnswer {
+                        item_id: "q".into(),
+                        option_ids: vec![],
+                        text: huge
+                    }],
                 },
             )
             .await

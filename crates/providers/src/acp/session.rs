@@ -1,7 +1,7 @@
 //! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,6 +39,10 @@ impl AcpSession {
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let (events, rx) = mpsc::unbounded_channel();
         let (stopped_tx, _) = watch::channel(false);
+        let initial_model = DesiredModel {
+            model: spec.model,
+            effort: trim_non_empty(spec.effort.as_deref()),
+        };
         let state = Arc::new(AcpState {
             adapter,
             cached_models,
@@ -47,10 +51,7 @@ impl AcpSession {
             system_prompt: trim_non_empty(spec.system_prompt.as_deref()),
             events,
             external_id: Mutex::new(trim_non_empty(spec.external_id.as_deref())),
-            desired_model: Mutex::new(DesiredModel {
-                model: spec.model,
-                effort: trim_non_empty(spec.effort.as_deref()),
-            }),
+            desired_model: Mutex::new(initial_model.clone()),
             model_seq: AtomicU64::new(0),
             desired_model_seq: AtomicU64::new(0),
             known_models: Mutex::new(Vec::new()),
@@ -67,7 +68,6 @@ impl AcpSession {
             flags: TurnFlags::default(),
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
-            session_owners: AtomicUsize::new(1),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });
@@ -77,7 +77,7 @@ impl AcpSession {
             "ACP",
             |s| s.flags.is_stopped(),
             |s| &s.mcp_servers,
-            |warm| async move { warm.ensure_ready().await.map(|_| ()) },
+            move |warm| async move { warm.ensure_ready_for(&initial_model).await.map(|_| ()) },
         );
         *state
             .warm_task
@@ -95,7 +95,6 @@ impl AcpSession {
 
     #[cfg(test)]
     pub(super) fn from_state_for_test(state: Arc<AcpState>) -> Self {
-        state.session_owners.fetch_add(1, Ordering::SeqCst);
         Self {
             state,
             cancel_grace: Duration::from_secs(5),
@@ -111,11 +110,15 @@ impl AcpSession {
 #[async_trait]
 impl DriverSession for AcpSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let turn_gen = self.state.flags.try_begin_turn()?;
+        let (turn_gen, desired) = {
+            let model = self.state.desired_model.lock().await;
+            let version = self.state.model_seq.load(Ordering::SeqCst);
+            (self.state.flags.try_begin_turn()?, (version, model.clone()))
+        };
         let cancel_grace = self.cancel_grace;
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            run_turn(state, input, turn_gen, cancel_grace).await;
+            run_turn(state, input, turn_gen, cancel_grace, desired).await;
         });
         Ok(())
     }
@@ -144,8 +147,8 @@ impl DriverSession for AcpSession {
         let seq_before = self.state.permission_reply_seq.load(Ordering::Acquire);
         let blocks = build_prompt_blocks(input);
         let (turn_gen, rpc, session_id, done_tx) = {
-            let guard = self.state.active_steer.lock().await;
-            let Some(handle) = guard.as_ref() else {
+            let mut guard = self.state.active_steer.lock().await;
+            let Some(handle) = guard.as_mut() else {
                 return Err(ProviderError::Unsupported("当前轮次不接收原生插话".into()));
             };
             if !self.state.flags.running(handle.turn_gen) {
@@ -153,6 +156,10 @@ impl DriverSession for AcpSession {
             }
             if !Arc::ptr_eq(&handle.rpc, &live.rpc) || handle.rpc.is_closed() {
                 return Err(ProviderError::Unsupported("当前 ACP 连接已变更".into()));
+            }
+            if let Some(queue) = handle.following.as_mut() {
+                queue.push_back(blocks);
+                return Ok(());
             }
             let (done_tx, done_rx) = oneshot::channel();
             // 锁内仅登记等待槽并克隆句柄，立即释放 `active_steer` 再做 stdin 写 I/O，避免阻塞 interrupt/stop。
@@ -163,6 +170,7 @@ impl DriverSession for AcpSession {
                 let _ = done_tx.send(None);
                 return Err(ProviderError::Unsupported("当前轮次已打断或结束".into()));
             }
+            handle.following = Some(Default::default());
             (
                 handle.turn_gen,
                 Arc::clone(&handle.rpc),
@@ -234,6 +242,21 @@ impl DriverSession for AcpSession {
                 "当前轮次已打断或结束，已拒绝审批回包".into(),
             ));
         }
+        if let Some((id, patch)) = pending.preview
+            && let Some(prompt) = self
+                .state
+                .active_prompt
+                .lock()
+                .await
+                .as_mut()
+                .filter(|p| p.owns_connection(&pending.rpc))
+        {
+            prompt.approval_preview(
+                id,
+                (decision == ApprovalDecision::Allow && pending.allow_option_id.is_some())
+                    .then_some(patch),
+            );
+        }
         let outcome = permission_outcome(
             decision,
             pending.allow_option_id.as_deref(),
@@ -252,7 +275,11 @@ impl DriverSession for AcpSession {
         Ok(())
     }
 
-    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
         respond_pending_question(&self.state, question_id, answer).await
     }
 

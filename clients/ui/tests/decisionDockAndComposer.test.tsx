@@ -266,6 +266,8 @@ describe("停靠决策卡与子会话原地审批", () => {
               id: "i1",
               prompt: "选择方案",
               multi_select: false,
+              required: false,
+              allow_text: true,
               options: [
                 { id: "o1", label: "方案 A" },
                 { id: "o2", label: "方案 B" },
@@ -275,6 +277,8 @@ describe("停靠决策卡与子会话原地审批", () => {
               id: "i2",
               prompt: "是否加测试",
               multi_select: false,
+              required: false,
+              allow_text: true,
               options: [
                 { id: "t1", label: "是" },
                 { id: "t2", label: "否" },
@@ -370,6 +374,8 @@ describe("停靠决策卡与子会话原地审批", () => {
               prompt: "确认部署环境",
               options: [{ id: "o1", label: "测试" }],
               multi_select: false,
+              required: false,
+              allow_text: true,
             },
           ],
           answer: null,

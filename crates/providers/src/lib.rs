@@ -41,6 +41,7 @@ pub use auto_compact::{
 pub use claude::ClaudeDriver;
 pub use codex::CodexDriver;
 pub use mock::MockDriver;
+pub use question::question_summary;
 pub use registry::ProviderRegistry;
 pub use traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, ProviderQuotaSnapshot,

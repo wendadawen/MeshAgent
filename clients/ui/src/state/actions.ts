@@ -1,6 +1,12 @@
 // 会话相关的用户操作：每个操作只做一件事，失败统一弹出错误提示（发送与队列控制由 sessionSend.ts 承载）。
 
-import type { ApprovalDecision, Command, PermissionMode, ProviderKind } from "../protocol";
+import type {
+  ApprovalDecision,
+  QuestionAnswer,
+  Command,
+  PermissionMode,
+  ProviderKind,
+} from "../protocol";
 import { refreshCollabIfDirty } from "./collabRefresh";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
 import { stashCurrentNewChat } from "./drafts";
@@ -182,7 +188,11 @@ export function decide(
   );
 }
 
-export function answer(sessionId: string, questionId: string, text: string): Promise<boolean> {
+export function answer(
+  sessionId: string,
+  questionId: string,
+  answers: QuestionAnswer[],
+): Promise<boolean> {
   return withLock(
     inFlightRequests,
     `${currentHubEpoch()}:question:${sessionId}:${questionId}`,
@@ -195,7 +205,7 @@ export function answer(sessionId: string, questionId: string, text: string): Pro
             type: "respond_question",
             session_id: sessionId,
             question_id: questionId,
-            answer: text,
+            answer: answers,
           },
           true,
         );

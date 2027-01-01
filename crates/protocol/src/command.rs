@@ -9,7 +9,7 @@ use ts_rs::TS;
 use crate::error::ErrorPayload;
 use crate::model::{
     ApprovalDecision, ClaudeCacheTtlConfig, ExternalMcpServer, ImageAttachment, ModelSelection,
-    PermissionMode, ProviderKind,
+    PermissionMode, ProviderKind, QuestionAnswer,
 };
 use crate::reply::Reply;
 use crate::workspace::GitDiffScope;
@@ -255,7 +255,7 @@ pub enum Command {
     RespondQuestion {
         session_id: String,
         question_id: String,
-        answer: String,
+        answer: Vec<QuestionAnswer>,
     },
     /// 切换会话使用的模型族、推理强度、快速档与思考模式（运行中下一轮生效）。
     SetSessionModel {

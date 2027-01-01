@@ -327,6 +327,20 @@ export function createMockBridge(
           pending.request.id !== (isAppr ? command.approval_id : command.question_id)
         )
           throw mockError("not_found");
+        const reply = isAppr
+          ? command.decision
+          : command.answer
+              .flatMap((a) => {
+                const item =
+                  pending.type === "question_requested"
+                    ? pending.request.items.find((i) => i.id === a.item_id)
+                    : undefined;
+                return [
+                  ...a.option_ids.map((id) => item?.options.find((o) => o.id === id)?.label),
+                  a.text,
+                ].filter(Boolean);
+              })
+              .join("、");
         delete run.pending;
         push(
           command.session_id,
@@ -339,11 +353,11 @@ export function createMockBridge(
             : {
                 type: "question_resolved",
                 question_id: command.question_id,
-                answer: command.answer,
+                answer: reply,
                 resolved_by: "human",
               },
         );
-        run.resolve(isAppr ? command.decision : command.answer);
+        run.resolve(reply);
         return { type: "ok" };
       }
       case "set_session_model": {

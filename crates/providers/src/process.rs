@@ -12,6 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 use crate::traits::ProviderError;
+pub(crate) mod version;
+use version::extract_version_line;
 
 const CAPTURE_LIMIT: usize = 256 * 1024;
 /// 工具输入/输出原文入库护栏（64K 字符）：完整保留 CLI 原文输出，仅兜底极端异常。
@@ -130,7 +132,8 @@ fn find_in_agent_path(name: &str, search_path: &OsStr) -> Option<PathBuf> {
             (Some(std::path::Component::Normal(_)), None)
         );
         if !is_bare_name {
-            return resolve_windows_candidate(candidate, &extensions, is_regular_file);
+            let absolute = std::path::absolute(candidate).ok()?;
+            return resolve_windows_candidate(&absolute, &extensions, is_regular_file);
         }
         std::env::split_paths(search_path)
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -150,7 +153,7 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
             Some(name) if !name.is_empty() => find_in_agent_path(name, &path_var),
             Some(_) => None,
             None => {
-                let candidate = PathBuf::from(&raw);
+                let candidate = std::path::absolute(&raw).ok()?;
                 #[cfg(windows)]
                 {
                     let extensions =
@@ -387,29 +390,6 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-fn line_looks_like_version(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    if low.starts_with("warning:")
-        || low.starts_with("warn:")
-        || low.starts_with("notice:")
-        || low.starts_with("info:")
-    {
-        return false;
-    }
-    crate::acp::map::parse_semver(line).is_some()
-}
-
-fn extract_version_line(raw: &str, max_chars: usize) -> Option<String> {
-    let cleaned = strip_noise(raw);
-    let picked = cleaned
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && line_looks_like_version(line))
-        .or_else(|| cleaned.lines().map(str::trim).find(|line| !line.is_empty()))?;
-    let text = truncate_chars(picked, max_chars);
-    if text.is_empty() { None } else { Some(text) }
 }
 
 #[cfg(windows)]

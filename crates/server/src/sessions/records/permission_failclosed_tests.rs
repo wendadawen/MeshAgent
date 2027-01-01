@@ -37,7 +37,11 @@ impl DriverSession for GateRejectDriver {
     async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        _: &str,
+        _: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn set_model(
@@ -88,7 +92,11 @@ impl DriverSession for RecordPermDriver {
     async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        _: &str,
+        _: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn set_model(

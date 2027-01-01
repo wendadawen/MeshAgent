@@ -112,6 +112,8 @@ pub(super) fn question(id: &str, sid: &str, awaiting_parent: bool, deferred: boo
                 prompt: "私钥 token=secret-123".to_owned(),
                 options: Vec::new(),
                 multi_select: false,
+                required: false,
+                allow_text: true,
             }],
             deferred,
             awaiting_parent,

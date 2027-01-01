@@ -189,6 +189,8 @@ export function pendingItemToDocked(item: PendingItem, sourceTitle: string): Doc
               prompt: item.prompt,
               options: item.options,
               multi_select: false,
+              required: false,
+              allow_text: true,
             },
           ];
   return {

@@ -266,7 +266,12 @@ function isValidErrorPayload(v: unknown): boolean {
 }
 
 function isValidQuestionOption(v: unknown): boolean {
-  return isRecord(v) && isStr(v.id) && isStr(v.label);
+  return (
+    isRecord(v) &&
+    isStr(v.id) &&
+    isStr(v.label) &&
+    (v.description === undefined || isStr(v.description))
+  );
 }
 
 function isValidQuestionItem(v: unknown): boolean {
@@ -275,6 +280,8 @@ function isValidQuestionItem(v: unknown): boolean {
     isStr(v.id) &&
     isStr(v.prompt) &&
     isBool(v.multi_select) &&
+    isBool(v.required) &&
+    isBool(v.allow_text) &&
     Array.isArray(v.options) &&
     v.options.every(isValidQuestionOption)
   );

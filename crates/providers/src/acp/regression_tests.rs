@@ -10,9 +10,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::conn::{AcpState, DesiredModel, LiveConn, PendingApproval, StubAdapter};
-use super::map::{
-    map_mcp_servers, map_session_update_with_state, parse_prompt_usage, parse_semver,
-};
+use super::map::{map_mcp_servers, map_session_update_with_state, parse_prompt_usage};
 use super::open_session::{OpenSessionReq, open_or_load_session};
 use super::prompt::ActivePrompt;
 use super::question_flow::handle_elicitation;
@@ -20,6 +18,7 @@ use super::session::AcpSession;
 use super::turn_runner::run_turn;
 use super::{AcpAdapter, AcpDriver, AcpModel};
 use crate::process::TOOL_PAYLOAD_GUARD_CHARS;
+use crate::process::version::parse_semver;
 use crate::session_kit::TurnFlags;
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::test_support::duplex_rpc;
@@ -44,6 +43,16 @@ fn map_semver_mcp_servers_usage_and_mcp_error_regressions() {
     .expect("usage2");
     assert_eq!(u2.input_tokens, 200);
     assert_eq!(u2.total_tokens, 230);
+
+    for (cached, output, thought, total, expected_in, expected_out) in
+        [(30, 50, 30, 180, 130, 50), (300, 0, 20, 420, 400, 20)]
+    {
+        let u=parse_prompt_usage(&json!({"usage":{"inputTokens":100,"outputTokens":output,"cachedReadTokens":cached,"thoughtTokens":thought,"totalTokens":total}})).expect("usage");
+        assert_eq!(
+            (u.input_tokens, u.output_tokens, u.total_tokens),
+            (expected_in, expected_out, total)
+        );
+    }
 
     // BUG-312 / BUG-853: MCP 名称/命令裁剪、滤空、先到去重。
     let mapped = map_mcp_servers(&[
@@ -257,6 +266,7 @@ async fn resume_null_session_id_is_accepted_and_cancelled_approval_never_allows(
         .insert_if(
             || true,
             PendingApproval {
+                preview: None,
                 rpc: Arc::clone(&rpc2),
                 rpc_id: json!(7),
                 allow_option_id: Some("allow-once".into()),
@@ -407,6 +417,7 @@ async fn quota_invalidate_keeps_probe_epoch_and_missing_stop_reason_fails_turn()
         TurnInput::text("hi"),
         turn_gen,
         Duration::from_secs(1),
+        (0, state.desired_model.lock().await.clone()),
     ));
     let req = tokio::time::timeout(Duration::from_secs(1), peer.recv())
         .await

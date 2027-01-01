@@ -13,6 +13,7 @@ pub(super) const MAX_TOOL_ACC_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct ToolCallAcc {
+    pub(super) preview: Option<String>,
     pub(super) started_emitted: bool,
     kind: Option<String>,
     name: Option<String>,

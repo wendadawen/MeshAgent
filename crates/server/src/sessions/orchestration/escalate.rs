@@ -175,6 +175,8 @@ mod tests {
                     prompt: "请确认方案".into(),
                     options: Vec::new(),
                     multi_select: false,
+                    required: false,
+                    allow_text: true,
                 }],
                 deferred: true,
                 awaiting_parent: true,

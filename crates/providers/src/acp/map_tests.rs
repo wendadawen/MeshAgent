@@ -58,6 +58,10 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         resolve_model("model-alpha-xhigh", None, &param_models, true),
         Some(("model-alpha".into(), Some("xhigh".into())))
     );
+    assert_eq!(
+        resolve_model("model-alpha", Some("high"), &param_models, false),
+        None
+    );
     // 禁止双向跨型号错路由：缺失 v2 变体不得落到基础版，基础版缺失也不得落到 v2。
     let fallback_models = vec![AcpModel {
         id: "model-orchestrator".into(),
@@ -558,4 +562,27 @@ fn build_prompt_blocks_caps_images_at_max_attachments() {
     let arr = blocks.as_array().expect("blocks array");
     let img_count = arr.iter().filter(|b| b["type"] == "image").count();
     assert_eq!(img_count, crate::session_kit::MAX_IMAGE_ATTACHMENTS);
+}
+
+#[test]
+fn preview_raw_patch_keeps_both_sides() {
+    let diff = format!(
+        "@@ -1,1000 +1,1000 @@\n{}{}",
+        format!("-{}\n", "a".repeat(64)).repeat(1000),
+        format!("+{}\n", "b".repeat(64)).repeat(1000)
+    );
+    let events = map_tool_update(
+        &json!({"toolCallId":"e","status":"completed","rawOutput":{"diff":diff}}),
+        true,
+    );
+    let [
+        DriverEvent::ToolFinished {
+            output_summary: patch,
+            ..
+        },
+    ] = events.as_slice()
+    else {
+        panic!("patch")
+    };
+    assert!(patch.contains("\n-aaa") && patch.contains("\n+bbb"));
 }

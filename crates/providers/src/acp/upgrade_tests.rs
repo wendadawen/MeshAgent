@@ -15,12 +15,12 @@ use crate::acp::conn::{
 use crate::acp::map::{
     AcpSystemPromptMode, attach_session_system_prompt, detect_resume_capability,
     is_forwarded_child_tool_update, map_session_update_with_state, merge_session_meta,
-    parse_semver, version_at_least,
 };
 use crate::acp::parameters;
 use crate::acp::prompt::ActivePrompt;
 use crate::acp::session::AcpSession;
 use crate::agy::build_agy_session_meta;
+use crate::process::version::{parse_semver, version_at_least};
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::test_support::{TestPeer, duplex_rpc, recv_event};
 use crate::traits::{DriverEvent, DriverSession, ProviderError, TurnInput};

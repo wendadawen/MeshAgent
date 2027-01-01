@@ -90,6 +90,8 @@ impl DriverSession for FakeSession {
                     prompt: "挂死提问".into(),
                     options: Vec::new(),
                     multi_select: false,
+                    required: false,
+                    allow_text: true,
                 }],
                 deferred: false,
             });
@@ -118,6 +120,8 @@ impl DriverSession for FakeSession {
                         prompt: "请确认方案".into(),
                         options: Vec::new(),
                         multi_select: false,
+                        required: false,
+                        allow_text: true,
                     }],
                     deferred: false,
                 });
@@ -189,12 +193,19 @@ impl DriverSession for FakeSession {
         Ok(())
     }
 
-    async fn respond_question(&self, id: &str, answer: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        id: &str,
+        answer: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
         if let Some(inner) = &self.inner {
             return inner.respond_question(id, answer).await;
         }
         self.emit(DriverEvent::TextDelta {
-            text: format!("answered:{answer}"),
+            text: format!(
+                "answered:{}",
+                answer.first().map_or("", |a| a.text.as_str())
+            ),
         });
         self.emit(turn_finished(true, false, None));
         Ok(())

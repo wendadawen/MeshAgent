@@ -248,7 +248,7 @@ fn sanitizes_injected_headers_caps_structured_patch_and_rejects_dot_relative_mis
         ClaudeToolResultDiff::Patch(p) => p,
         other => panic!("expected Patch, got {other:?}"),
     };
-    assert!(patch.len() <= MAX_STRUCTURED_PATCH_BYTES);
+    assert!(patch.len() <= 48 * 1024);
     assert!(!patch.lines().any(|l| l == "+++ b/evil.rs"));
     assert!(!patch.lines().any(|l| l == "+++ b/forged.rs"));
 
@@ -270,4 +270,23 @@ fn sanitizes_injected_headers_caps_structured_patch_and_rejects_dot_relative_mis
     let no_hunk_std = "--- a/foo.rs\n+++ b/foo.rs\n-old\n+new";
     let res = normalize_file_patch("foo.rs", no_hunk_std);
     assert_eq!(res.matches("--- a/").count(), 1);
+}
+
+#[test]
+fn preview_structured_patch_keeps_both_sides() {
+    let lines = [
+        format!("-{}", "a".repeat(64)),
+        format!("+{}", "b".repeat(64)),
+    ]
+    .into_iter()
+    .flat_map(|line| std::iter::repeat_n(line, 800))
+    .collect::<Vec<_>>();
+    let result = json!({"filePath":"d.js","structuredPatch":[{"oldStart":1,"newStart":1,"oldLines":800,"newLines":800,"lines":lines}]});
+    let ClaudeToolResultDiff::Patch(p) = extract_claude_tool_result_diff(Some(&result), None, None)
+    else {
+        panic!("patch")
+    };
+    let n = p.matches("\n-aaa").count();
+    let m = p.matches("\n+bbb").count();
+    assert!(n > 0 && m > 0 && p.contains(&format!("@@ -1,{n} +1,{m} @@")) && p.len() <= 48 * 1024);
 }

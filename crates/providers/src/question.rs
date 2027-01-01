@@ -1,6 +1,7 @@
 //! 跨厂商结构化提问解析与多题回答映射（供 Codex / Claude / Agy 复用，零 I/O）。
 
-use mesh_protocol::{QuestionItem, QuestionOption};
+use crate::traits::ProviderError;
+use mesh_protocol::{QuestionAnswer, QuestionItem, QuestionOption};
 use serde_json::Value;
 
 /// 统一解析后的提问集合（完整子问题清单与回答键）。
@@ -37,6 +38,8 @@ pub(crate) fn parse_question_or_prompt(
             prompt,
             options: Vec::new(),
             multi_select: false,
+            required: false,
+            allow_text: true,
         }],
         keys: vec![key],
     })
@@ -85,6 +88,12 @@ pub(crate) fn parse_structured_questions(raw_questions: &[Value]) -> Option<Pars
         items.push(QuestionItem {
             id,
             prompt,
+            required: q.get("required").and_then(Value::as_bool).unwrap_or(false),
+            allow_text: options.is_empty()
+                || q.get("isOther")
+                    .or_else(|| q.get("allowText"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             options,
             multi_select,
         });
@@ -119,6 +128,8 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
                 id: format!("q-{idx}"),
                 prompt,
                 options: opts,
+                required: false,
+                allow_text: true,
                 multi_select,
             });
         } else {
@@ -150,6 +161,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
                 let opt_idx = current_options.len();
                 used_bracket_options = true;
                 current_options.push(QuestionOption {
+                    description: None,
                     id: format!("opt-{opt_idx}"),
                     label: opt_label.to_owned(),
                 });
@@ -178,6 +190,7 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
             if current_prompt.is_some() && !used_bracket_options {
                 let opt_idx = current_options.len();
                 current_options.push(QuestionOption {
+                    description: None,
                     id: format!("opt-{opt_idx}"),
                     label: opt_label.to_owned(),
                 });
@@ -224,56 +237,106 @@ pub(crate) fn parse_numbered_question_text(text: &str) -> Option<ParsedQuestionS
     build_question_set(items, keys)
 }
 
-/// 判断多题回答中是否至少包含一行合法的题号前缀（如 `1. ...` / `2、...`）。
-pub(crate) fn has_numbered_answer_line(expected_count: usize, raw_answer: &str) -> bool {
-    raw_answer
-        .trim()
-        .lines()
-        .filter(|raw| !raw.starts_with(char::is_whitespace))
-        .any(|raw| parse_answer_line(raw.trim(), expected_count).is_some())
+pub(crate) type CheckedAnswer<'a> = (usize, &'a QuestionAnswer, Vec<String>);
+
+/// 先核验题目、选项和自由文本，再按题目顺序交给各家原生协议编码。
+pub(crate) fn checked_answers<'a>(
+    items: &[QuestionItem],
+    answers: &'a [QuestionAnswer],
+) -> Result<Vec<CheckedAnswer<'a>>, ProviderError> {
+    use std::collections::HashMap;
+    let mut pending: HashMap<_, _> = answers.iter().map(|a| (a.item_id.as_str(), a)).collect();
+    if pending.len() != answers.len() {
+        return Err(ProviderError::InvalidInput("同一题不能重复提交".into()));
+    }
+    let mut result = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let invalid =
+            |detail: &str| ProviderError::InvalidInput(format!("第 {} 题{detail}", index + 1));
+        let Some(answer) = pending
+            .remove(item.id.as_str())
+            .filter(|a| !a.option_ids.is_empty() || !a.text.trim().is_empty())
+        else {
+            if item.required {
+                return Err(invalid("为必填项"));
+            }
+            continue;
+        };
+        if !item.multi_select && answer.option_ids.len() > 1 {
+            return Err(invalid("只能选择一项"));
+        }
+        let mut options: HashMap<_, _> = item.options.iter().map(|o| (&o.id, &o.label)).collect();
+        let mut values = Vec::new();
+        for id in &answer.option_ids {
+            values.push(
+                options
+                    .remove(id)
+                    .ok_or_else(|| invalid("包含无效或重复选项"))?
+                    .clone(),
+            );
+        }
+        let text = answer.text.trim();
+        if !text.is_empty() {
+            if !item.allow_text {
+                return Err(invalid("请从选项中选择"));
+            }
+            values.push(text.to_owned());
+        }
+        result.push((index, answer, values));
+    }
+    if !pending.is_empty() {
+        return Err(ProviderError::InvalidInput("回答的题目不存在".into()));
+    }
+    if result.is_empty() {
+        return Err(ProviderError::InvalidInput("回答不能为空".into()));
+    }
+    Ok(result)
 }
 
-/// 将前端提交的回答文本按题号映射回每个问题的 key（支持单题直填与多题 `1. ...` 分行回答）。
-pub(crate) fn decode_answers_by_key(keys: &[String], raw_answer: &str) -> Vec<(String, String)> {
-    let trimmed = raw_answer.trim();
-    if keys.is_empty() {
-        return vec![("answer".to_owned(), trimmed.to_owned())];
-    }
-    if keys.len() == 1 {
-        return vec![(keys[0].clone(), trimmed.to_owned())];
-    }
-    let mut numbered: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-    let mut last_idx: Option<usize> = None;
-    for raw_line in trimmed.lines() {
-        let is_indented = raw_line.starts_with(char::is_whitespace);
-        let s = raw_line.trim();
-        if !is_indented
-            && let Some((idx, rest)) = parse_answer_line(s, keys.len())
-            && let std::collections::hash_map::Entry::Vacant(slot) = numbered.entry(idx)
-        {
-            slot.insert(rest.to_owned());
-            last_idx = Some(idx);
-        } else if let Some(prev_idx) = last_idx
-            && !s.is_empty()
-            && let Some(last) = numbered.get_mut(&prev_idx)
-        {
-            if !last.is_empty() {
-                last.push('\n');
+/// 为历史记录与异步提问生成可读正文。同步提问始终使用原始结构化回答。
+pub fn question_summary(
+    items: &[QuestionItem],
+    answers: &[QuestionAnswer],
+) -> Result<String, ProviderError> {
+    Ok(checked_answers(items, answers)?
+        .into_iter()
+        .map(|(i, _, values)| {
+            let value = values.join("、");
+            if items.len() == 1 {
+                value
+            } else {
+                format!("{}. {value}", i + 1)
             }
-            last.push_str(s);
-        }
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+impl ParsedQuestionSet {
+    pub(crate) fn answers(
+        &self,
+        answers: &[QuestionAnswer],
+    ) -> Result<Vec<(String, Vec<String>)>, ProviderError> {
+        checked_answers(&self.items, answers)?
+            .into_iter()
+            .map(|(i, _, values)| {
+                self.keys
+                    .get(i)
+                    .cloned()
+                    .map(|key| (key, values))
+                    .ok_or_else(|| ProviderError::InvalidInput("缺少题目标识".into()))
+            })
+            .collect()
     }
-    let has_numbered = !numbered.is_empty();
-    let mut out = Vec::with_capacity(keys.len());
-    for (i, key) in keys.iter().enumerate() {
-        let ans = if !has_numbered {
-            trimmed.to_owned()
-        } else {
-            numbered.remove(&(i + 1)).unwrap_or_default()
-        };
-        out.push((key.clone(), ans));
+}
+
+#[cfg(test)]
+pub(crate) fn answer(id: &str, ids: &[&str], text: &str) -> QuestionAnswer {
+    QuestionAnswer {
+        item_id: id.into(),
+        option_ids: ids.iter().map(|s| s.to_string()).collect(),
+        text: text.into(),
     }
-    out
 }
 
 fn parse_options(arr: &[Value]) -> Vec<QuestionOption> {
@@ -296,10 +359,6 @@ fn parse_options(arr: &[Value]) -> Vec<QuestionOption> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != label);
-        let full_label = match desc {
-            Some(d) => format!("{label} — {d}"),
-            None => label.to_owned(),
-        };
         let id = item
             .get("id")
             .and_then(Value::as_str)
@@ -308,8 +367,9 @@ fn parse_options(arr: &[Value]) -> Vec<QuestionOption> {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("opt-{}", out.len()));
         out.push(QuestionOption {
+            description: desc.map(str::to_owned),
             id,
-            label: full_label,
+            label: label.to_owned(),
         });
     }
     out
@@ -442,32 +502,6 @@ fn parse_plain_numbered_option_line(line: &str) -> Option<&str> {
 #[cfg(test)]
 fn parse_numbered_option_line(line: &str) -> Option<&str> {
     parse_bracket_option_line(line).or_else(|| parse_plain_numbered_option_line(line))
-}
-
-fn parse_answer_line(line: &str, max_idx: usize) -> Option<(usize, &str)> {
-    let bytes = line.as_bytes();
-    let mut digits_end = 0;
-    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
-        digits_end += 1;
-    }
-    if digits_end == 0 || digits_end >= bytes.len() {
-        return None;
-    }
-    let tail = &line[digits_end..];
-    let after = if let Some(rest) = tail.strip_prefix('、') {
-        rest
-    } else {
-        let rest = tail.strip_prefix(['.', ')', ':'])?;
-        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-            return None;
-        }
-        rest
-    };
-    let idx: usize = line[..digits_end].parse().ok()?;
-    if idx == 0 || idx > max_idx {
-        return None;
-    }
-    Some((idx, after.trim()))
 }
 
 #[cfg(test)]

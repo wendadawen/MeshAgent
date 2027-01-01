@@ -28,7 +28,7 @@ fn expand_live_tracked_keeps_descendant_calling_setsid_after_target_exits() {
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &initial).expect("初始子树");
     let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
+    let mut ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &initial, &subtree_pids)
         .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
@@ -42,7 +42,7 @@ fn expand_live_tracked_keeps_descendant_calling_setsid_after_target_exits() {
          103 1 102 S Mon Dec 5 10:00:03 2026\n\
          104 100 100 S Mon Dec 5 10:00:02 2026\n",
     );
-    let live = expand_live_tracked(&ctx, &mut tracked, &next);
+    let live = expand_live_tracked(&mut ctx, &mut tracked, &next);
     let pids: HashSet<u32> = live.iter().map(|r| r.pid).collect();
     assert_eq!(pids, HashSet::from([102, 103]));
     assert!(tracked.contains_key(&102));
@@ -59,7 +59,7 @@ fn expand_live_tracked_keeps_descendant_calling_setsid_after_target_exits() {
          100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
          102 999 102 S Mon Dec 5 10:00:02 2026\n",
     );
-    assert!(expand_live_tracked(&ctx, &mut tracked_reused, &reused).is_empty());
+    assert!(expand_live_tracked(&mut ctx, &mut tracked_reused, &reused).is_empty());
     assert!(!tracked_reused.contains_key(&102));
 }
 
@@ -495,7 +495,7 @@ fn missing_initial_group_leader_blocks_bare_pgid_sweep() {
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &snap0).expect("初始子树");
     let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
+    let mut ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
         .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
@@ -504,7 +504,7 @@ fn missing_initial_group_leader_blocks_bare_pgid_sweep() {
          100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
          202 1 200 S Mon Dec 5 10:00:03 2026\n",
     );
-    assert!(expand_live_tracked(&ctx, &mut tracked, &snap1).is_empty());
+    assert!(expand_live_tracked(&mut ctx, &mut tracked, &snap1).is_empty());
 }
 
 #[test]
@@ -517,7 +517,7 @@ fn expand_live_tracked_blocks_double_pid_reuse_chain() {
     );
     let subtree = collect_verified_subtree_top_down(50, 100, 101, &snap0).expect("初始子树");
     let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
-    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
+    let mut ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
         .expect("ctx");
     let mut tracked: HashMap<u32, ProcessRecord> =
         subtree.into_iter().map(|r| (r.pid, r)).collect();
@@ -528,7 +528,7 @@ fn expand_live_tracked_blocks_double_pid_reuse_chain() {
          101 999 101 S Mon Dec 5 10:00:09 2026\n\
          102 101 102 S Mon Dec 5 10:00:02 2026\n",
     );
-    assert!(expand_live_tracked(&ctx, &mut tracked, &snap1).is_empty());
+    assert!(expand_live_tracked(&mut ctx, &mut tracked, &snap1).is_empty());
     assert!(!tracked.contains_key(&101));
     assert!(!tracked.contains_key(&102));
 }

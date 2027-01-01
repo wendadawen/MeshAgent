@@ -3,4 +3,4 @@
 /**
  * Agent 提问的快捷选项。
  */
-export type QuestionOption = { id: string, label: string, };
+export type QuestionOption = { id: string, label: string, description?: string, };

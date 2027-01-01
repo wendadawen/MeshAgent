@@ -383,6 +383,7 @@ async fn steer_closes_conn_when_main_turn_dropped_waiter_and_blocks_after_cancel
 
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
     *session.state.active_steer.lock().await = Some(SteerHandle {
+        following: None,
         turn_gen,
         rpc: Arc::clone(&rpc),
         session_id: "s-steer".into(),
@@ -422,7 +423,6 @@ async fn set_model_back_to_default_restores_remote_default_and_clears_applied() 
     );
     session.state.conn.set(Arc::clone(&live)).await;
 
-    // 先切至显式模型，再切回 "default"，必须向远端重设回 "base-default"。
     let (r1, ()) = tokio::join!(
         session.set_model("custom-pro", None, false, false, None),
         async {

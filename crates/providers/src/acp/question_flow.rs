@@ -26,7 +26,7 @@ pub(super) enum PendingQuestion {
     Interaction {
         rpc: Arc<JsonRpcClient>,
         rpc_id: Value,
-        options: Vec<(String, String)>,
+        item: QuestionItem,
         turn_gen: Option<u64>,
     },
 }
@@ -116,10 +116,10 @@ pub(super) async fn handle_interaction_question(
             let pending = PendingQuestion::Interaction {
                 rpc: Arc::clone(rpc),
                 rpc_id: rpc_id.clone(),
-                options: parsed.options,
+                item: parsed.clone(),
                 turn_gen,
             };
-            (parsed.items, pending)
+            (vec![parsed], pending)
         });
     enqueue_question(state, rpc, rpc_id, prepared, cancelled_outcome()).await;
 }
@@ -128,55 +128,28 @@ pub(super) async fn handle_interaction_question(
 pub(super) async fn respond_pending_question(
     state: &AcpState,
     question_id: &str,
-    answer: &str,
+    answer: &[mesh_protocol::QuestionAnswer],
 ) -> Result<(), ProviderError> {
     let _gate = state.permission_reply_gate.lock().await;
-    let pending = state
+    let (pending, reply) = state
         .questions
-        .take(question_id, "未找到待回答的提问")
+        .take_question(question_id, |pending| match pending {
+            PendingQuestion::Elicitation { parsed, .. } => parsed.encode_response(answer),
+            PendingQuestion::Interaction { item, .. } => encode_interaction_outcome(item, answer),
+        })
         .await?;
-    let still_active = state.flags.is_active_uncancelled()
-        && pending.turn_gen().is_none_or(|g| state.flags.running(g));
-    if !still_active {
-        match pending {
-            PendingQuestion::Elicitation {
-                rpc,
-                rpc_id,
-                parsed,
-                ..
-            } => {
-                let _ = rpc
-                    .reply_ok(rpc_id, elicitation_cancel_response(parsed.envelope))
-                    .await;
-            }
-            PendingQuestion::Interaction { rpc, rpc_id, .. } => {
-                let _ = rpc.reply_ok(rpc_id, cancelled_outcome()).await;
-            }
-        }
+    if !state.flags.is_active_uncancelled()
+        || pending.turn_gen().is_some_and(|g| !state.flags.running(g))
+    {
+        reply_cancelled_questions(vec![pending]).await;
         return Err(ProviderError::Process(
             "当前轮次已打断或结束，已取消提问回答".into(),
         ));
     }
-    let res = match pending {
-        PendingQuestion::Elicitation {
-            rpc,
-            rpc_id,
-            parsed,
-            ..
-        } => {
-            let reply = parsed.encode_response(answer);
-            rpc.reply_ok(rpc_id, reply).await
-        }
-        PendingQuestion::Interaction {
-            rpc,
-            rpc_id,
-            options,
-            ..
-        } => {
-            let reply = encode_interaction_outcome(&options, answer);
-            rpc.reply_ok(rpc_id, reply).await
-        }
-    };
+    let res = pending
+        .rpc()
+        .reply_ok(pending.rpc_id().clone(), reply)
+        .await;
     if res.is_ok() {
         state.mark_interaction_replied();
     }

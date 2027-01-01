@@ -96,6 +96,8 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
               prompt: "继续？",
               options: [{ id: "a", label: "继续" }],
               multi_select: false,
+              required: false,
+              allow_text: true,
             },
           ],
           deferred: false,

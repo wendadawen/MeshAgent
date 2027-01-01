@@ -75,14 +75,16 @@ fn v50_061_blocks_extended_high_risk_env_vars() {
 
 #[test]
 fn v50_073_074_736_083_084_error_classification_and_resume_matching() {
+    let missing = |err: &ProviderError| is_missing_or_corrupt_thread_error(err, "thr-500-429");
+    assert!(!missing(&ProviderError::Process(
+        "thread thread-other not found".into()
+    )));
     // V50-073: 合法含数字 thread ID (thr-500-429) 不得阻断缺失线程自愈。
-    assert!(is_missing_or_corrupt_thread_error(&ProviderError::Process(
+    assert!(missing(&ProviderError::Process(
         "thread thr-500-429 not found".into()
     )));
     // V50-074: 蛇形 thread_not_found 触发自愈。
-    assert!(is_missing_or_corrupt_thread_error(&ProviderError::Process(
-        "thread_not_found".into()
-    )));
+    assert!(missing(&ProviderError::Process("thread_not_found".into())));
     // V50-736: 与 error_map 统一的坏历史词表。
     for msg in [
         "failed to decrypt encrypted content",
@@ -90,14 +92,14 @@ fn v50_073_074_736_083_084_error_classification_and_resume_matching() {
         "invalidEncryptedContent",
     ] {
         assert!(
-            is_missing_or_corrupt_thread_error(&ProviderError::Process(msg.into())),
+            missing(&ProviderError::Process(msg.into())),
             "应触发回退重建: {msg}"
         );
     }
     // 真正的 HTTP 429 仍不得回退。
-    assert!(!is_missing_or_corrupt_thread_error(
-        &ProviderError::Process("HTTP 429 thread not found".into())
-    ));
+    assert!(!missing(&ProviderError::Process(
+        "HTTP 429 thread not found".into()
+    )));
 
     // V50-083: 字符串 "429" 与大小写不敏感错误码识别。
     assert_eq!(

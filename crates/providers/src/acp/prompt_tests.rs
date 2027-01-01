@@ -451,3 +451,42 @@ async fn pending_ask_skips_text_when_structured_and_caps_fallback_text_at_guard(
     assert!(acc.is_ask_question());
     assert_eq!(acc.raw_questions().map(<[Value]>::len), Some(1));
 }
+
+#[tokio::test]
+async fn preview_permission_diff_survives_success_without_final_patch() {
+    use crate::test_support::recv_event;
+    use crate::traits::{DriverSession, TurnInput};
+    let (session, _, mut rx, mut peer, _) =
+        crate::acp::upgrade_tests::setup_pair(mesh_protocol::PermissionMode::Auto, false).await;
+    session
+        .send_turn(TurnInput::text("edit"))
+        .await
+        .expect("send");
+    let _main = peer.recv().await;
+    let update =
+        |u: Value| json!({"method":"session/update","params":{"sessionId":"sid-1","update":u}});
+    peer.send(&update(
+        json!({"sessionUpdate":"tool_call","toolCallId":"e","kind":"edit"}),
+    ))
+    .await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::ToolStarted { .. }
+    ));
+    peer.send(&json!({"id":12,"method":"session/request_permission","params":{"sessionId":"sid-1","toolCall":{"kind":"edit","toolCallId":"e","content":[{"type":"text","text":"说明"},{"type":"diff","path":"src.rs","oldText":"a\n","newText":"b\n"}]},"options":[{"kind":"allow_once","optionId":"yes"}]}})).await;
+    assert_eq!(peer.recv().await["result"]["outcome"]["optionId"], "yes");
+    peer.send(&update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"e","status":"completed"}),
+    ))
+    .await;
+    let DriverEvent::ToolFinished {
+        ok, output_summary, ..
+    } = recv_event(&mut rx).await
+    else {
+        panic!("tool")
+    };
+    assert!(
+        ok && output_summary.contains("-a\n+b") && output_summary.contains("审批预览"),
+        "{output_summary}"
+    );
+}

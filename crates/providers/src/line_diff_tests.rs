@@ -200,6 +200,8 @@ fn respects_48k_guard_for_huge_single_lines_and_detects_crlf_and_trailing_newlin
         format_text_diff("bundle.min.js", Some(&huge_old), Some(&huge_new)).expect("edit diff");
     assert!(edited.len() <= MAX_DIFF_BYTES, "len={}", edited.len());
     assert!(edited.contains("\n-") && edited.contains("\n+"));
+    let nl = format_text_diff("long", Some(&(huge_old + "\n")), Some(&huge_new)).expect("patch");
+    assert!(nl.len() <= MAX_DIFF_BYTES && nl.contains("No newline"));
 
     // 2) 多 hunk 耗尽预算后剩余不足 1 KiB 时，half_bytes 不得翻倍撑破 48 KiB 护栏。
     let old_lines: Vec<String> = (0..1200).map(|i| format!("same_{i}")).collect();
@@ -297,4 +299,23 @@ fn truncated_change_stops_before_splicing_trailing_context_and_later_edits() {
         !diff.contains("SECOND_BLOCK_OLD") && !diff.contains("SECOND_BLOCK_NEW"),
         "截断改动后不得继续拼接后续改动块:\n{diff}"
     );
+}
+
+#[test]
+fn preview_long_replacement_with_context_shows_changed_lines() {
+    let make = |ch: &str| format!("a\nb\nc\n{}\nd\ne\nf\n", ch.repeat(25000));
+    let patch = format_text_diff("d.js", Some(&make("a")), Some(&make("b"))).expect("patch");
+    assert!(patch.contains("\n-aaa") && patch.contains("\n+bbb"));
+    assert!(patch.len() <= MAX_DIFF_BYTES);
+}
+
+#[test]
+fn preview_newline_change_outside_first_edit_context() {
+    let patch = format_text_diff(
+        "d.js",
+        Some("a\n2\n3\n4\n5\n6\n7\n"),
+        Some("b\n2\n3\n4\n5\n6\n7"),
+    )
+    .expect("patch");
+    assert!(patch.contains("-7\n+7\n\\ No newline"), "{patch}");
 }

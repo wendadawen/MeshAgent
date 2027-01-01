@@ -13,13 +13,12 @@ use crate::acp::elicitation::{
     ElicitationEnvelope, encode_interaction_outcome, is_interaction_permission,
     parse_elicitation_request,
 };
-use crate::acp::map::{
-    build_prompt_blocks, map_session_update_with_state, parse_semver, version_at_least,
-};
+use crate::acp::map::{build_prompt_blocks, map_session_update_with_state};
 use crate::acp::open_session::{OpenSessionReq, open_or_load_session};
 use crate::acp::parameters;
 use crate::acp::permission::parse_permission_request;
 use crate::acp::prompt::ActivePrompt;
+use crate::process::version::{parse_semver, version_at_least};
 use crate::test_support::duplex_rpc;
 use crate::traits::{DriverEvent, DriverSession, TurnInput};
 
@@ -177,7 +176,7 @@ fn v50_806_807_808_809_elicitation_and_interaction_edge_cases() {
         "有独立描述的 *_other 不应折叠"
     );
 
-    // V50-806: 多字段收到无编号单行回答必须返回 cancel，禁止广播填入全部字段。
+    // V50-806: 多字段缺失必填项时必须报错，禁止广播填入全部字段。
     let multi = parse_elicitation_request(
         &json!({
             "mode": "form",
@@ -193,9 +192,13 @@ fn v50_806_807_808_809_elicitation_and_interaction_edge_cases() {
         ElicitationEnvelope::Flat,
     )
     .expect("multi");
-    assert_eq!(multi.encode_response("db.internal")["action"], "cancel");
+    assert!(
+        multi
+            .encode_response(&[crate::question::answer("host", &[], "db.internal")])
+            .is_err()
+    );
 
-    // V50-807: 可选单选/多选无 *_other 收到非法选项时返回 cancel 而非空 accept。
+    // V50-807: 可选单选/多选无 *_other 收到非法选项时返回错误 而非空 accept。
     let opt_choice = parse_elicitation_request(
         &json!({
             "mode": "form",
@@ -209,16 +212,23 @@ fn v50_806_807_808_809_elicitation_and_interaction_edge_cases() {
         ElicitationEnvelope::Flat,
     )
     .expect("opt");
-    assert_eq!(opt_choice.encode_response("invalid")["action"], "cancel");
-
-    // V50-809: exact raw_answer 必须优先于 trimmed 匹配。
-    let opts = vec![
-        ("1".to_owned(), "First".to_owned()),
-        (" 1 ".to_owned(), "Second".to_owned()),
-    ];
+    assert!(
+        opt_choice
+            .encode_response(&[crate::question::answer(
+                &opt_choice.items[0].id,
+                &["invalid"],
+                ""
+            )])
+            .is_err()
+    );
+    let item=crate::acp::elicitation::parse_interaction_question(&json!({"toolCall":{"toolCallId":"interaction_1"},"options":[{"optionId":"1","name":"0"},{"optionId":" 1 ","name":"1"}]})).expect("item");
     assert_eq!(
-        encode_interaction_outcome(&opts, " 1 "),
-        json!({ "outcome": { "outcome": "selected", "optionId": " 1 " } })
+        encode_interaction_outcome(
+            &item,
+            &[crate::question::answer("interaction_1", &[" 1 "], "")]
+        )
+        .expect("reply"),
+        json!({"outcome":{"outcome":"selected","optionId":" 1 "}})
     );
 }
 
@@ -437,13 +447,25 @@ async fn open_or_load_session_preserves_saved_id_on_transient_errors_and_resets_
         "403 forbidden",
         "500 internal server error",
         "503 service unavailable",
+        "Failed to load session: database is locked",
+        "MCP server not found",
+        "Session sid-other not found",
+        "Method not found",
     ] {
         let (rpc, _in, mut peer) = duplex_rpc(2048);
         let srv = tokio::spawn(async move {
             let req = peer.recv().await;
             assert_eq!(req["method"], "session/load");
-            peer.send(&json!({ "id": req["id"], "error": { "code": -32000, "message": msg } }))
+            let code = if msg == "Method not found" {
+                -32601
+            } else {
+                -32000
+            };
+            peer.send(&json!({ "id": req["id"], "error": { "code": code, "message": msg } }))
                 .await;
+            if let Some(line) = peer.recv_line().await {
+                panic!("普通错误不得新建会话 {line}");
+            }
         });
         let err = open_or_load_session(
             &rpc,
@@ -461,8 +483,8 @@ async fn open_or_load_session_preserves_saved_id_on_transient_errors_and_resets_
         .await
         .expect_err("瞬态/鉴权错误不得回退新建会话");
         assert!(err.to_string().contains(msg), "got: {err}");
-        srv.await.expect("srv");
         rpc.shutdown().await;
+        srv.await.expect("srv");
     }
 
     // 明确会话缺失时才允许回退 session/new。

@@ -399,7 +399,9 @@ function InboxPopover(props: {
                   <div className={styles.ibxQ}>
                     <bdi>{safeBidiText(item.prompt)}</bdi>
                   </div>
-                  {item.options.length > 0 ? (
+                  {item.items.length === 1 &&
+                  !item.items[0]?.multi_select &&
+                  item.options.length > 0 ? (
                     <div className={styles.ibxOpts}>
                       {item.options.map((o) => (
                         <button
@@ -408,7 +410,11 @@ function InboxPopover(props: {
                           disabled={disabled}
                           className={styles.ibxOpt}
                           onClick={() =>
-                            submitItem(itemKey, () => answer(item.sessionId, item.id, o.label))
+                            submitItem(itemKey, () =>
+                              answer(item.sessionId, item.id, [
+                                { item_id: item.items[0]!.id, option_ids: [o.id], text: "" },
+                              ]),
+                            )
                           }
                         >
                           <bdi>{safeBidiText(o.label)}</bdi>

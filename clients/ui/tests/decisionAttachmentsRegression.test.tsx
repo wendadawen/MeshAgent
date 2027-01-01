@@ -44,6 +44,8 @@ const mkQuestion = (
   id,
   prompt,
   multi_select,
+  required: false,
+  allow_text: true,
   options: options.map(([oid, label]) => ({ id: oid, label })),
 });
 
@@ -136,6 +138,22 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
     expect(onDraftChange).not.toHaveBeenCalledWith({ step: 1 });
   });
 
+  it("必答题不能跳过，纯选项题不出现自由文本框", () => {
+    const onSubmit = vi.fn();
+    render(
+      <QuestionStepper
+        items={twoQuestions.map((q) => ({ ...q, required: true, allow_text: false }))}
+        draft={{ ...emptyDraft, step: 1, picked: { q2: ["c"] } }}
+        onDraftChange={noop}
+        submitting={false}
+        onSubmit={onSubmit}
+      />,
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "提交回答" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it("多题跳过不硬编码未选；aside/workspace/inert 隔离数字键；AltGr/repeat/空白选项均被拦截", () => {
     const onSubmit = vi.fn();
     const onDraft = vi.fn();
@@ -167,7 +185,10 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
       ),
     );
     fireEvent.click(screen.getByRole("button", { name: "提交回答" }));
-    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("1. 选项一\n3. 选项三");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith([
+      { item_id: "q1", option_ids: ["a1"], text: "" },
+      { item_id: "q3", option_ids: ["c1"], text: "" },
+    ]);
 
     onSubmit.mockClear();
     view.rerender(
@@ -201,7 +222,7 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
     expect(onSubmit).not.toHaveBeenCalled();
 
     fireEvent.keyDown(window, { key: "2" });
-    expect(onSubmit).toHaveBeenCalledWith("有效项");
+    expect(onSubmit).toHaveBeenCalledWith([{ item_id: "qs", option_ids: ["o2"], text: "" }]);
 
     onDraft.mockClear();
     view.rerender(

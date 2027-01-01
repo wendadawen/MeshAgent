@@ -160,6 +160,31 @@ impl Children {
         Self::from_snapshot(pid?, std::process::id(), &processes().await?)
     }
 
+    /// 将前一轮仍可验证的后代并入常驻基线。打断只看新增，停机回收并集。
+    pub async fn capture_turn(pid: Option<u32>, previous: Option<&Self>) -> Option<Self> {
+        Self::turn_snapshot(pid?, std::process::id(), &processes().await?, previous)
+    }
+
+    fn turn_snapshot(
+        pid: u32,
+        owner: u32,
+        all: &Processes,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let mut current = Self::from_snapshot(pid, owner, all)?;
+        if let Some(before) = previous.filter(|b| b.root == current.root) {
+            let known = before.for_exited_root();
+            current.members.extend(retain_tracked_members(
+                &known.members,
+                &current.root,
+                owner,
+                all,
+                &current.baseline,
+            ));
+        }
+        Some(current)
+    }
+
     async fn for_shutdown_with<F, Fut>(
         pid: u32,
         owner: u32,

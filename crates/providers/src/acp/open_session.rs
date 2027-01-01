@@ -87,6 +87,12 @@ async fn try_existing_session(
             }
             Ok(Ok(res))
         }
+        Err(RpcFailure::Remote(ProviderError::Unsupported(detail))) if method == "session/load" => {
+            Err(ProviderError::Unsupported(redact_mcp_secrets(
+                &detail,
+                req.mcp_servers,
+            )))
+        }
         Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
             Ok(Err(redact_mcp_secrets(&err.to_string(), req.mcp_servers)))
         }
@@ -117,7 +123,8 @@ pub(super) async fn open_or_load_session(
             Err(redacted) => {
                 // 仅明确属于会话缺失或历史损坏时才回退新建；429/401/403/5xx 等错误直接上抛保留 external_id。
                 let lower = redacted.to_ascii_lowercase();
-                if !crate::json_util::is_missing_or_corrupt_session_error(&lower) {
+                if !crate::json_util::is_missing_or_corrupt_session_error(&lower, Some(existing_id))
+                {
                     return Err(ProviderError::Process(redacted));
                 }
                 warn!("ACP session/load 会话缺失或已损坏，回退新建会话: {redacted}");

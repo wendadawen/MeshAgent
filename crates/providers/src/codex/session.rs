@@ -15,8 +15,6 @@ use crate::codex::elicitation::{reply_for_cancel, reply_for_decision};
 use crate::codex::map::build_turn_input;
 use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
-#[cfg(test)]
-use crate::codex::turn::run_compact_with_live;
 use crate::codex::turn::{interrupt_live_turn, run_compact, run_turn};
 use crate::codex::usage::CodexUsageTracker;
 use crate::redact::redact_mcp_secrets;
@@ -229,11 +227,15 @@ impl DriverSession for CodexSession {
             .await
     }
 
-    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
-        let pending = self
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
+        let (pending, values) = self
             .state
             .questions
-            .take(question_id, "未找到待回答的提问")
+            .take_question(question_id, |p| p.question.answers(answer))
             .await?;
         if !self.state.flags.running(pending.turn_gen) {
             let _ = pending
@@ -244,10 +246,10 @@ impl DriverSession for CodexSession {
                 "当前轮次已打断或结束，已取消提问回答".into(),
             ));
         }
-        let mut answers = serde_json::Map::new();
-        for (key, value) in crate::question::decode_answers_by_key(&pending.question_keys, answer) {
-            answers.insert(key, json!({ "answers": [value] }));
-        }
+        let answers: serde_json::Map<_, _> = values
+            .into_iter()
+            .map(|(key, value)| (key, json!({"answers":value})))
+            .collect();
         pending
             .rpc
             .reply_ok(pending.rpc_id, json!({ "answers": answers }))
@@ -501,7 +503,7 @@ done
         struct SpyProc {
             killed: AtomicBool,
         }
-        impl crate::session_kit::LiveProcess for SpyProc {
+        impl crate::conn_slot::LiveProcess for SpyProc {
             fn is_closed(&self) -> bool {
                 false
             }

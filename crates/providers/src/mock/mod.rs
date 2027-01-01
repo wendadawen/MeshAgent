@@ -311,7 +311,11 @@ mod tests {
         let DriverEvent::QuestionRequested { question_id, .. } = must_recv(&mut rx).await else {
             panic!("应发起提问");
         };
-        assert_sent(session.respond_question(&question_id, "方案A").await);
+        assert_sent(
+            session
+                .respond_question(&question_id, &[crate::question::answer("q-0", &["a"], "")])
+                .await,
+        );
         let answered = collect_turn(&mut rx).await;
         assert!(joined_text(&answered).contains("方案A"));
     }

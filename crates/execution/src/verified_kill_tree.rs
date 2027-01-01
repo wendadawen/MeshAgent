@@ -14,8 +14,8 @@ pub(super) struct TreeContext {
     pub(super) target_ancestors: HashSet<u32>,
     /// 初始快照中 `target.pgid` 对应组长的启动标识（用于识别快退后组长 PID 是否被复用）。
     pub(super) target_pgid_started: Option<String>,
-    /// 初始快照中同属 `target.pgid` 但不属于目标初始子树的基线成员（防止快退补扫误伤兄弟/旧孤儿）。
-    pub(super) baseline_same_group: HashSet<(u32, String)>,
+    /// 全程排除已确认的同组兄弟及其后代，避免父链消失后错误认领。
+    pub(super) other_members: HashSet<(u32, String)>,
 }
 
 impl TreeContext {
@@ -29,7 +29,7 @@ impl TreeContext {
         let by_pid: HashMap<u32, &ProcessRecord> = records.iter().map(|r| (r.pid, r)).collect();
         let root_started = by_pid.get(&root_pid)?.started.clone();
         let target_pgid_started = by_pid.get(&target.pgid).map(|r| r.started.clone());
-        let baseline_same_group = records
+        let other_members = records
             .iter()
             .filter(|r| {
                 r.pgid == target.pgid && r.pid != target.pid && !subtree_pids.contains(&r.pid)
@@ -54,7 +54,7 @@ impl TreeContext {
             target,
             target_ancestors,
             target_pgid_started,
-            baseline_same_group,
+            other_members,
         })
     }
 
@@ -270,7 +270,7 @@ pub(super) fn collect_verified_subtree_top_down(
 /// 基于最新全机快照通过不动点复核 `tracked` 成员身份、合并窗口期新派生后代与未复用同组孤儿，
 /// 并驱逐当前快照中已出现但未通过核验的 `tracked` 条目以防降级误杀。
 pub(super) fn expand_live_tracked(
-    ctx: &TreeContext,
+    ctx: &mut TreeContext,
     tracked: &mut HashMap<u32, ProcessRecord>,
     now: &[ProcessRecord],
 ) -> Vec<ProcessRecord> {
@@ -295,7 +295,15 @@ pub(super) fn expand_live_tracked(
     idx.expand_ppid_descendants(ctx, &mut seeds);
 
     // 非组长目标或已跟踪同组节点在 SIGTERM 宽限期内快退（含僵尸态 Z）时，补扫未复用同组孤儿。
-    let has_exited_same_group = ctx.target.pgid != ctx.target.pid
+    // 同组其他分支也有成员退出时，孤儿的来源无法确认，保留这些进程。
+    let peers_intact = ctx.other_members.iter().all(|(pid, started)| {
+        idx.inner
+            .by_pid
+            .get(pid)
+            .is_some_and(|r| !r.zombie && &r.started == started)
+    });
+    let has_exited_same_group = peers_intact
+        && ctx.target.pgid != ctx.target.pid
         && is_valid_user_pid(ctx.target.pgid)
         && !idx.inner.protected.contains(&ctx.target.pgid)
         && ctx.is_target_pgid_unreused(&idx)
@@ -314,15 +322,22 @@ pub(super) fn expand_live_tracked(
                 && rec.pid != ctx.root_pid
                 && is_valid_user_pid(rec.pid)
                 && !idx.inner.protected.contains(&rec.pid)
-                && !ctx
-                    .baseline_same_group
-                    .contains(&(rec.pid, rec.started.clone()))
+                && !ctx.other_members.contains(&(rec.pid, rec.started.clone()))
                 && !idx.is_under_peer(rec.pid, ctx, &seeds)
             {
                 seeds.insert(rec.pid);
             }
         }
         idx.expand_ppid_descendants(ctx, &mut seeds);
+    }
+
+    if let Some(group) = idx.inner.by_pgid.get(&ctx.target.pgid) {
+        ctx.other_members.extend(
+            group
+                .iter()
+                .filter(|r| !seeds.contains(&r.pid) && !tracked.contains_key(&r.pid))
+                .map(|r| (r.pid, r.started.clone())),
+        );
     }
 
     let mut unreused_leaders: Vec<u32> = tracked

@@ -50,7 +50,11 @@ impl DriverSession for PermDriver {
     async fn respond_approval(&self, _: &str, _: ApprovalDecision) -> Result<(), ProviderError> {
         Ok(())
     }
-    async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        _: &str,
+        _: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
         Ok(())
     }
     async fn set_model(
@@ -265,7 +269,11 @@ async fn cascade_fallback_resyncs_driver_installed_before_or_during_commit() -> 
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+        async fn respond_question(
+            &self,
+            _: &str,
+            _: &[mesh_protocol::QuestionAnswer],
+        ) -> Result<(), ProviderError> {
             Ok(())
         }
         async fn set_model(
@@ -423,7 +431,11 @@ async fn cascade_fallback_commit_error_still_resyncs_drifted_driver() -> TestRes
         ) -> Result<(), ProviderError> {
             Ok(())
         }
-        async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+        async fn respond_question(
+            &self,
+            _: &str,
+            _: &[mesh_protocol::QuestionAnswer],
+        ) -> Result<(), ProviderError> {
             Ok(())
         }
         async fn set_model(

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
@@ -25,8 +25,7 @@ use crate::acp::question_flow::PendingQuestion;
 use crate::process::utf8_path;
 use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
-    ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, or_stopped,
-    publish_external_id, spawn_guarded_pump,
+    ConnSlot, PendingMap, TurnFlags, emit_turn_finished, or_stopped, publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
@@ -37,6 +36,7 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct PendingApproval {
+    pub preview: Option<(String, String)>,
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
     pub allow_option_id: Option<String>,
@@ -52,6 +52,8 @@ pub(super) struct SteerSubmission {
 }
 
 pub(super) struct SteerHandle {
+    /// 有在途插话时保留后续输入的提交顺序。收到明确拒收时仍由队首重试。
+    pub following: Option<std::collections::VecDeque<Value>>,
     pub turn_gen: u64,
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,
@@ -124,25 +126,9 @@ impl LiveConn {
     }
 }
 
-impl LiveProcess for LiveConn {
-    fn is_closed(&self) -> bool {
-        self.rpc.is_closed()
-    }
-
-    fn is_writable(&self) -> bool {
-        self.rpc.is_writable()
-    }
-
-    fn pid(&self) -> Option<u32> {
-        self.rpc.pid()
-    }
-
-    fn abort_and_kill_sync(&self) {
-        self.rpc.abort_and_kill_sync();
-    }
-
-    async fn shutdown(&self) {
-        self.rpc.shutdown().await;
+impl AsRef<JsonRpcClient> for LiveConn {
+    fn as_ref(&self) -> &JsonRpcClient {
+        &self.rpc
     }
 }
 
@@ -217,8 +203,6 @@ pub(super) struct AcpState {
     pub stopped_tx: watch::Sender<bool>,
     /// 后台预热任务句柄，供 `stop()` / `Drop` 立即中止，杜绝泄漏握手子进程。
     pub warm_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
-    /// 当前存活的 `AcpSession` 句柄计数（仅最后一个持有者 `Drop` 时触发停机回收）。
-    pub session_owners: AtomicUsize,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
     pub active_steer: Mutex<Option<SteerHandle>>,
 }
@@ -277,6 +261,13 @@ impl AcpState {
 
     /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
+        let desired = self.desired_model.lock().await.clone();
+        self.ensure_ready_for(&desired).await
+    }
+    pub(super) async fn ensure_ready_for(
+        self: &Arc<Self>,
+        desired: &DesiredModel,
+    ) -> Result<Arc<LiveConn>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
         if let Some(existing) = self.conn.get_alive().await {
@@ -300,7 +291,12 @@ impl AcpState {
                 timeout: INIT_TIMEOUT,
                 redactor: Some(build_mcp_redactor(&self.mcp_servers)),
             },
-            |rpc, inbound_rx| self.spawn_guarded_pump(rpc, inbound_rx),
+            |rpc, inbound_rx| {
+                rpc.spawn_pump(
+                    self.stopped_tx.subscribe(),
+                    pump_inbound(Arc::clone(self), Arc::clone(&rpc), inbound_rx),
+                )
+            },
         );
         let (rpc, init, guard) = or_stopped(&self.flags, &mut stopped_rx, launch_fut).await?;
         let extra_meta = self.adapter.session_meta(&init, &self.mcp_servers);
@@ -376,7 +372,13 @@ impl AcpState {
             live_conn.default_model = default_model;
         }
         let live = Arc::new(live_conn);
-        if let Err(err) = or_stopped(&self.flags, &mut stopped_rx, self.sync_model(&live)).await {
+        if let Err(err) = or_stopped(
+            &self.flags,
+            &mut stopped_rx,
+            self.sync_model_to(&live, desired),
+        )
+        .await
+        {
             rpc.shutdown().await;
             guard.disarm();
             return Err(err);
@@ -426,41 +428,8 @@ impl AcpState {
         }
     }
 
-    fn spawn_guarded_pump(
-        self: &Arc<Self>,
-        rpc: Arc<JsonRpcClient>,
-        inbound_rx: crate::stdio::ndjson::BoundedRx<crate::stdio::jsonrpc::RpcInbound>,
-    ) {
-        let state = Arc::clone(self);
-        let rpc_abort = Arc::clone(&rpc);
-        spawn_guarded_pump(
-            self.stopped_tx.subscribe(),
-            pump_inbound(state, rpc, inbound_rx),
-            async move {
-                rpc_abort.shutdown().await;
-                rpc_abort.mark_inbound_drained();
-            },
-        );
-    }
-
     /// `AcpSession::drop` 入口：仅最后一个句柄释放时停机并异步清理连接与在途状态，断开强引用链。
     pub(super) fn on_session_drop(self: &Arc<Self>) {
-        let mut cur = self.session_owners.load(Ordering::SeqCst);
-        while cur > 0 {
-            let res = self.session_owners.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            match res {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        if cur > 1 {
-            return;
-        }
         self.flags.mark_stopped();
         let _ = self.stopped_tx.send(true);
         self.abort_warm_task();
@@ -537,7 +506,6 @@ impl AcpState {
             flags: TurnFlags::default(),
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
-            session_owners: AtomicUsize::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });

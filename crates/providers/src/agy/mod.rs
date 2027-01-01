@@ -11,11 +11,12 @@ use async_trait::async_trait;
 use mesh_protocol::{ExternalMcpServer, ModelInfo, ProviderInfo, ProviderKind};
 use serde_json::{Value, json};
 
-use crate::acp::map::{sanitize_mcp_servers, version_at_least};
+use crate::acp::map::sanitize_mcp_servers;
 use crate::acp::models::{sort_efforts, split_effort};
 use crate::acp::{AcpAdapter, AcpDriver, AcpModel};
 use crate::agy::probe_cache::{BinaryFingerprint, CachedProbe, ProbeCache, new_probe_cache};
 use crate::agy::quota::{AgyQuotaCache, new_quota_cache};
+use crate::process::version::version_at_least;
 use crate::process::{find_binary, probe_cli_version, run_short, strip_noise};
 use crate::session_kit::{available_provider_info, unavailable_provider_info};
 use crate::traits::{ProviderError, ProviderQuotaSnapshot};

@@ -60,6 +60,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
         .await;
 
     let approval = |rpc: &Arc<crate::stdio::jsonrpc::JsonRpcClient>, id: u64| PendingApproval {
+        preview: None,
         rpc: Arc::clone(rpc),
         rpc_id: json!(id),
         allow_option_id: None,
@@ -82,7 +83,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
             PendingQuestion::Interaction {
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(3),
-                options: vec![("a".into(), "A".into())],
+                item: crate::acp::elicitation::parse_interaction_question(&serde_json::json!({"toolCall":{"toolCallId":"interaction_a"},"options":[{"optionId":"a","name":"A"}]})).expect("item"),
                 turn_gen: None,
             },
         )
@@ -195,6 +196,7 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
     );
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
     *state.active_steer.lock().await = Some(SteerHandle {
+        following: None,
         turn_gen,
         rpc: Arc::clone(&rpc),
         session_id: "s-int".into(),
@@ -261,6 +263,7 @@ async fn steer_blocked_write_does_not_stall_interrupt_or_stop() {
     let turn_gen2 = state2.flags.try_begin_turn().expect("begin2");
     let (steer_tx2, mut steer_rx2) = mpsc::unbounded_channel();
     *state2.active_steer.lock().await = Some(SteerHandle {
+        following: None,
         turn_gen: turn_gen2,
         rpc: Arc::clone(&rpc2),
         session_id: "s-stop".into(),
@@ -424,6 +427,11 @@ async fn legacy_cold_resume_probes_catalog_and_parameterized_clear_effort_resets
         model: "gemini-2.5-flash".into(),
         effort: Some("high".into()),
     };
+    assert!(matches!(
+        state.sync_model_to(&live, &d2).await,
+        Err(ProviderError::InvalidInput(_))
+    ));
+    let d2 = DesiredModel { effort: None, ..d2 };
     let sync2 = state.sync_model_to(&live, &d2);
     let srv2 = async {
         let req = peer.recv().await;

@@ -64,32 +64,7 @@ fn extract_result_path(result: &Value) -> Option<&str> {
     })
 }
 
-const MAX_DIFF_PATH_BYTES: usize = 1024;
-const MAX_STRUCTURED_PATCH_BYTES: usize = 48 * 1024;
-
-/// 清洗并截断补丁文件路径，防止 `\n`/`\r`/`\0` 注入伪造 diff 文件头或撑破体量护栏。
-pub(crate) fn sanitize_diff_path(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if matches!(c, '\n' | '\r' | '\0') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.len() <= MAX_DIFF_PATH_BYTES {
-        return trimmed.to_owned();
-    }
-    let mut end = MAX_DIFF_PATH_BYTES;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    trimmed[..end].to_owned()
-}
+use crate::line_diff::{patch_preview, sanitize_diff_path};
 
 fn paths_refer_to_same_target(expected: &str, actual: &str) -> bool {
     let exp_dot_anchored = expected.trim().replace('\\', "/").starts_with("./");
@@ -153,7 +128,7 @@ pub(crate) fn extract_claude_tool_result_diff(
         if !hunks.is_empty() {
             let mut out = format!("--- a/{path}\n+++ b/{path}\n");
             let mut has_hunk = false;
-            'outer: for hunk in hunks {
+            for hunk in hunks {
                 let old_start = hunk.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
                 let old_lines = hunk.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
                 let new_start = hunk.get("newStart").and_then(Value::as_u64).unwrap_or(1);
@@ -162,9 +137,6 @@ pub(crate) fn extract_claude_tool_result_diff(
                     continue;
                 };
                 let hdr = format!("@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n");
-                if out.len().saturating_add(hdr.len()) > MAX_STRUCTURED_PATCH_BYTES {
-                    break;
-                }
                 out.push_str(&hdr);
                 for line in lines.iter().filter_map(Value::as_str) {
                     // 严禁行内换行注入伪造 `+++ b/forged.rs` 文件头，且严格守住 48 KiB 体积护栏。
@@ -178,24 +150,15 @@ pub(crate) fn extract_claude_tool_result_diff(
                             }
                         })
                         .collect();
-                    let rem = MAX_STRUCTURED_PATCH_BYTES.saturating_sub(out.len() + 1);
-                    if rem == 0 {
-                        has_hunk = true;
-                        break 'outer;
-                    }
-                    let mut end = safe_line.len().min(rem);
-                    while end > 0 && !safe_line.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    out.push_str(&safe_line[..end]);
+                    out.push_str(&safe_line);
                     out.push('\n');
                 }
                 has_hunk = true;
             }
             if has_hunk {
-                return ClaudeToolResultDiff::Patch(
+                return ClaudeToolResultDiff::Patch(patch_preview(
                     out.strip_suffix('\n').unwrap_or(&out).to_owned(),
-                );
+                ));
             }
         } else if str_field(result, "type") != Some("create") {
             empty_patch_non_create = true;
@@ -250,7 +213,7 @@ pub(crate) fn extract_claude_edit_input_diff(name: &str, input: &Value) -> Optio
                 )
             })
             .collect();
-        return (!parts.is_empty()).then(|| parts.join("\n"));
+        return (!parts.is_empty()).then(|| patch_preview(parts.join("\n")));
     }
     if name.eq_ignore_ascii_case("write") {
         let content = input.get("content").and_then(Value::as_str)?;
@@ -290,7 +253,7 @@ pub(crate) fn extract_acp_diff_content(update: &Value) -> Option<String> {
             sections.push(patch);
         }
     }
-    (!sections.is_empty()).then(|| sections.join("\n\n"))
+    (!sections.is_empty()).then(|| patch_preview(sections.join("\n\n")))
 }
 
 /// 判断 `--- ` / `+++ ` 文件头是否属于标准 unified diff（如 `a/`、`b/`、`/dev/null`），而非裸删改行。

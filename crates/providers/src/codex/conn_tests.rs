@@ -274,7 +274,11 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
             super::PendingQuestion {
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(3),
-                question_keys: vec!["q".into()],
+                question: crate::question::parse_question_or_prompt(
+                    &serde_json::json!({"prompt":"q"}),
+                    None,
+                )
+                .expect("prompt"),
                 turn_gen: t2,
             },
         )
@@ -492,7 +496,7 @@ async fn r2_codex_remote_json_error_cancelled_reset_compact_keepalive_and_quota_
 
 #[tokio::test]
 async fn live_codex_is_writable_reflects_broken_pipe_and_closed_rpc() {
-    use crate::session_kit::LiveProcess;
+    use crate::conn_slot::LiveProcess;
     use crate::stdio::jsonrpc::JsonRpcClient;
     use crate::stdio::ndjson::NdjsonChannel;
 

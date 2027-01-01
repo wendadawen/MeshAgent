@@ -163,7 +163,16 @@ export function testQuestionEvent(
     request: {
       id,
       session_id,
-      items: [{ id: "q-0", prompt: "继续？", options: [], multi_select: false }],
+      items: [
+        {
+          id: "q-0",
+          prompt: "继续？",
+          options: [],
+          multi_select: false,
+          required: false,
+          allow_text: true,
+        },
+      ],
       deferred: false,
       awaiting_parent: false,
       created_at: 1,
