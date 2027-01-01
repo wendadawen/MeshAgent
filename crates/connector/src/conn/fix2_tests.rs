@@ -111,6 +111,7 @@ async fn v50_310_fail_pending_preserves_rejected_unauthorized_code() {
     pending.insert(
         1,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },
@@ -344,6 +345,7 @@ async fn v50_146_pre_swap_name_rev_blocks_old_drain_hub_settings_rollback() {
     pending.insert(
         1,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },

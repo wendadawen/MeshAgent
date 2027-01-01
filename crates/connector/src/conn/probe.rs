@@ -462,7 +462,15 @@ mod cutover_tests {
             ..
         } = spawn_test_conn(dialer, auto_config(NetworkMode::LanOnly), timing);
         let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
-        let slow_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await;
+        let slow_rx = submit_rpc(
+            &rpc_tx,
+            epoch,
+            Command::RenameCurrentLink {
+                name: "新名".into(),
+            },
+            Duration::from_secs(30),
+        )
+        .await;
         let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
             panic!("预期慢 RPC");
         };

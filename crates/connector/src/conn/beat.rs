@@ -271,6 +271,13 @@ pub(super) struct ProbeState {
 }
 
 impl ProbeState {
+    pub(super) fn waiting_for_route(&self) -> bool {
+        matches!(self.beat, Beat::Pending(p) if p.race_at.is_some())
+            || self
+                .replacement
+                .as_ref()
+                .is_some_and(|task| !task.switchback)
+    }
     pub(super) fn new(connected_at: Instant) -> Self {
         Self {
             last_hb_ts: 0,

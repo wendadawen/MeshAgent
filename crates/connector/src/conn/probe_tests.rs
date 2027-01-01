@@ -23,6 +23,7 @@ async fn drain_healthy_conn_reaps_abandoned_waiter_before_timeout() {
     let pending = Pending::from([(
         7,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },
@@ -62,6 +63,7 @@ async fn drain_healthy_conn_updates_hub_names_on_hub_settings_reply_only_for_cur
     let pending = Pending::from([(
         9,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },
@@ -155,6 +157,7 @@ async fn drain_healthy_conn_ignores_hub_settings_reply_for_stale_gen() {
     let pending = Pending::from([(
         11,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },
@@ -341,6 +344,7 @@ async fn drain_healthy_conn_ignores_stale_hub_settings_after_new_conn_rename() {
     let pending = Pending::from([(
         21,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },

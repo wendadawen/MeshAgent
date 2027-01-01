@@ -434,7 +434,15 @@ async fn replacement_cutover_drains_inflight_rpc_cleanly() {
 
     let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
-    let rpc_reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
+    let rpc_reply_rx = submit_rpc(
+        &rpc_tx,
+        epoch,
+        Command::RenameCurrentLink {
+            name: "新名".into(),
+        },
+        Duration::from_secs(5),
+    )
+    .await;
     let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
         panic!("预期在途请求");
     };

@@ -1,6 +1,7 @@
 use crate::conn::{ConnTiming, ConnectionProfile, test_harness::*};
+use crate::pool::HubPool;
 use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
-use mesh_protocol::{ClientFrame, ServerFrame};
+use mesh_protocol::{ClientFrame, Command, ServerFrame};
 use std::sync::{Arc, atomic::Ordering};
 use tokio::time::{Duration, Instant, advance, timeout};
 
@@ -32,6 +33,66 @@ async fn lan_welcome_without_ack() {
     assert_eq!(dialer.relay_dials.load(Ordering::Relaxed), 1);
     let _ = c.cancel_tx.send(true);
     timeout(BOUND, c.join).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_keeps_new_rpc_until_route_is_ready() {
+    let (ch1, mut p1) = mock_pair("dead");
+    let (ch2, mut p2) = mock_pair("good");
+    let d = ScriptedDialer::single(ch1);
+    d.push_lan(DialStep::Ready(ch2));
+    let pool = Arc::new(HubPool::with_timing(d, mobile()));
+    let mut ev = pool.subscribe();
+    pool.connect(auto_config(NetworkMode::Auto)).await.unwrap();
+    finish_hello(&mut p1, 1).await;
+    let ClientFrame::Heartbeat { ts } = p1.next_frame().await else {
+        panic!()
+    };
+    p1.send(&ServerFrame::HeartbeatAck {
+        ts,
+        lan_addrs: vec![],
+    });
+    wait_state(&mut ev, |s| {
+        matches!(
+            s,
+            ConnectionState::Connected {
+                latency_ms: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    let p = pool.clone();
+    let read = tokio::spawn(async move { p.send_command("hub-r", Command::ListLinks).await });
+    assert!(matches!(p1.next_frame().await, ClientFrame::Request { .. }));
+    let start = Instant::now();
+    pool.connect(auto_config(NetworkMode::Auto)).await.unwrap();
+    assert!(matches!(
+        p1.next_frame().await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    let p = pool.clone();
+    let old = tokio::spawn(async move { p.send_command("hub-r", Command::StopHub).await });
+
+    finish_hello(&mut p2, 2).await;
+    wait_state(&mut ev, |s| {
+        matches!(s, ConnectionState::Connected { latest_seq: 2, .. })
+    })
+    .await;
+    let swapped = start.elapsed();
+    assert!(swapped < Duration::from_secs(1));
+    assert!(p1.try_next_raw().is_err());
+    for expected in [Command::ListLinks, Command::StopHub] {
+        let ClientFrame::Request { id, command } = p2.next_frame().await else {
+            panic!()
+        };
+        assert_eq!(command, expected);
+        p2.send(&empty_links_response(id));
+    }
+    assert!(timeout(BOUND, read).await.unwrap().unwrap().is_ok());
+    assert!(timeout(BOUND, old).await.unwrap().unwrap().is_ok());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    pool.disconnect("hub-r").await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -132,6 +193,70 @@ async fn lan_ready_after_headstart() {
     assert!(start.elapsed() - relay_at < Duration::from_secs(1));
     let _ = c.cancel_tx.send(true);
     timeout(BOUND, c.join).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_drain_survives_on_new_link_error() {
+    let (relay, mut r) = mock_pair("relay");
+    let (lan, mut l) = mock_pair("lan");
+    let d = Arc::new(ScriptedDialer::new());
+    d.push_lan(DialStep::Err("5G"));
+    d.push_relay(DialStep::Ready(relay));
+    d.push_lan(DialStep::Ready(lan));
+    let pool = Arc::new(HubPool::with_timing(d, mobile()));
+    let mut ev = pool.subscribe();
+    pool.connect(auto_config(NetworkMode::Auto)).await.unwrap();
+    finish_hello(&mut r, 1).await;
+    let ClientFrame::Heartbeat { ts } = r.next_frame().await else {
+        panic!()
+    };
+    r.send(&ServerFrame::HeartbeatAck {
+        ts,
+        lan_addrs: vec![],
+    });
+    wait_state(&mut ev, |s| {
+        matches!(
+            s,
+            ConnectionState::Connected {
+                latency_ms: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    let p = pool.clone();
+    let old = tokio::spawn(async move { p.send_command("hub-r", Command::ListLinks).await });
+    let ClientFrame::Request { id, .. } = r.next_frame().await else {
+        panic!()
+    };
+    pool.wake_active();
+    let ClientFrame::Heartbeat { ts } = r.next_frame().await else {
+        panic!()
+    };
+    r.send(&ServerFrame::HeartbeatAck {
+        ts,
+        lan_addrs: vec![],
+    });
+    finish_hello(&mut l, 1).await;
+    wait_state(&mut ev, |s| {
+        matches!(
+            s,
+            ConnectionState::Connected {
+                via: ConnectionVia::Lan,
+                ..
+            }
+        )
+    })
+    .await;
+    l.close_inbound();
+    wait_state(&mut ev, |s| {
+        matches!(s, ConnectionState::Reconnecting { .. })
+    })
+    .await;
+    r.send(&empty_links_response(id));
+    assert!(timeout(BOUND, old).await.unwrap().unwrap().is_ok());
+    r.wait_closed().await;
+    pool.disconnect("hub-r").await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

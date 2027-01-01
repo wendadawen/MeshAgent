@@ -21,6 +21,7 @@ pub(super) const MAX_PENDING_RPCS: usize = 256;
 pub(super) struct PendingWaiter {
     pub(super) reply_tx: oneshot::Sender<Result<mesh_protocol::Reply, ConnectorError>>,
     pub(super) submitted_at: Instant,
+    pub(super) retry: Option<OutboundRpc>,
 }
 
 pub(super) type Pending = HashMap<u64, PendingWaiter>;
@@ -76,6 +77,51 @@ impl HeartbeatSlot {
             }
             notified.await;
         }
+    }
+}
+
+pub(super) fn can_retry(command: &mesh_protocol::Command) -> bool {
+    use mesh_protocol::Command::*;
+    matches!(
+        command,
+        ListLinks
+            | ListSessions { .. }
+            | ListPending
+            | GetSession { .. }
+            | GetSessionHistory { .. }
+            | GetCollabSnapshot { .. }
+            | GetCollabTurnEvents { .. }
+            | SearchSessions { .. }
+            | ListDirs { .. }
+            | GetHubSettings
+            | WorkspaceListFiles { .. }
+            | WorkspaceReadFile { .. }
+            | WorkspaceReadFileChunk { .. }
+            | WorkspaceSearchFiles { .. }
+            | WorkspaceGitGraph { .. }
+            | WorkspaceGitDiff { .. }
+            | WorkspaceGitBranchDiff { .. }
+    )
+}
+
+/// 无应答替换只转移一次纯读。沿用原编号与绝对截止时间，旧通道的迟到应答不再有接收者。
+pub(super) fn transfer_reads(io: &ConnIo, old: &mut Pending, current: &mut Pending) {
+    let now = Instant::now();
+    for (id, mut waiter) in old.extract_if(|_, w| w.retry.is_some()) {
+        let Some(item) = waiter.retry.take() else {
+            continue;
+        };
+        if waiter.reply_tx.is_closed() {
+            continue;
+        }
+        if now >= item.deadline || io.outgoing.try_send(item).is_err() {
+            let _ = waiter.reply_tx.send(Err(ConnectorError::Timeout(
+                "请求已过期或发送队列已满".into(),
+            )));
+            continue;
+        }
+        waiter.submitted_at = now;
+        current.insert(id, waiter);
     }
 }
 

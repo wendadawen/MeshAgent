@@ -380,7 +380,7 @@ impl HubPool {
             return Err(ConnectorError::Disconnected(hub_id.to_owned()));
         }
         let deadline = tokio::time::Instant::now() + self.timing.request_timeout;
-        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
         let pending = PendingRpc {
             session_epoch: epoch,
             command,
@@ -398,21 +398,11 @@ impl HubPool {
         send_res
             .map_err(|_| ConnectorError::Timeout(hub_id.to_owned()))?
             .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?;
-        tokio::select! {
-            biased;
-            res = tokio::time::timeout_at(deadline, &mut reply_rx) => match res {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
-                Err(_) => Err(ConnectorError::Timeout(hub_id.to_owned())),
-            },
-            _ = wait_epoch_ended(&mut state_rx, epoch) => {
-                // 断线与响应可能同轮就绪，优先兑现已抵达的响应。
-                match reply_rx.try_recv() {
-                    Ok(result) => result,
-                    Err(_) => Err(ConnectorError::Disconnected(hub_id.to_owned())),
-                }
-            }
-        }
+        // 入队后由实际接单的通道结算。热切后的新主通道无权取消旧通道的排空。
+        tokio::time::timeout_at(deadline, reply_rx)
+            .await
+            .map_err(|_| ConnectorError::Timeout(hub_id.to_owned()))?
+            .map_err(|_| ConnectorError::Disconnected(hub_id.to_owned()))?
     }
 
     /// 订阅全部 Hub 的可靠事件和连接状态。

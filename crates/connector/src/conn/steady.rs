@@ -110,7 +110,8 @@ impl ConnMachine {
                 res = wait_replacement(&mut probe.replacement) => Wake::Cutover { switchback, res },
                 Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => Wake::DrainReaped,
                 _ = tokio::time::sleep_until(deadline) => Wake::Timer,
-                rpc = self.rpc_rx.recv() => Wake::Rpc(rpc),
+                // 唤醒后先确认新鲜下行或完成交接，尚未发送的操作留在原有有界队列里。
+                rpc = self.rpc_rx.recv(), if !probe.waiting_for_route() => Wake::Rpc(rpc),
                 incoming = io.incoming.recv() => Wake::Incoming(incoming),
             };
             // 系统休眠期间单调时钟停摆而壁钟继续前进：醒来时无条件重发探活并刷新截止与竞速。
@@ -304,6 +305,7 @@ impl ConnMachine {
                         }
                     };
                     let id = next_id;
+                    let retry = super::io::can_retry(&rpc.command);
                     let frame = ClientFrame::Request {
                         id,
                         command: rpc.command,
@@ -321,6 +323,10 @@ impl ConnMachine {
                     pending.insert(
                         id,
                         PendingWaiter {
+                            retry: retry.then(|| OutboundRpc {
+                                payload: payload.clone(),
+                                deadline: rpc.deadline,
+                            }),
                             reply_tx: rpc.reply_tx,
                             submitted_at,
                         },
@@ -356,7 +362,12 @@ impl ConnMachine {
                             let fresh_read = io.last_read_progress().is_some_and(|r| {
                                 r > p.read_progress_mark && p.fresh_after.is_none_or(|g| r > g)
                             });
-                            if !fresh_read && probe.replacement.is_none() {
+                            let uploading = io.write_started_at().is_some()
+                                && !io.is_writing_hb(p.hb_seq)
+                                && io
+                                    .last_write_progress()
+                                    .is_some_and(|w| w > p.progress_mark);
+                            if !fresh_read && !uploading && probe.replacement.is_none() {
                                 probe.replacement = Some(spawn_replacement(
                                     self.replacement_args(
                                         self.args.timing.handshake_timeout,
@@ -459,7 +470,10 @@ impl ConnMachine {
         target.probe.replacement = ready.continuation;
         let old_io = std::mem::replace(target.io, ready.io);
         reap_abandoned(target.pending);
-        let old_pending = std::mem::take(target.pending);
+        let mut old_pending = std::mem::take(target.pending);
+        if !switchback {
+            super::io::transfer_reads(target.io, &mut old_pending, target.pending);
+        }
         // 先捕获切链前修订号再合并新连接视图，避免新 Welcome 推高修订号后放行旧连接滞后改名回滚。
         let pre_swap_name_rev = self
             .args

@@ -57,6 +57,7 @@ async fn lost_session_discards_writer_backlog_instead_of_draining_it() {
     let pending = Pending::from([(
         1,
         PendingWaiter {
+            retry: None,
             reply_tx: reply,
             submitted_at: Instant::now(),
         },
@@ -141,6 +142,7 @@ fn inflight_silent_check_waits_after_rpc_submission_not_zero_ms() {
         (
             1,
             PendingWaiter {
+                retry: None,
                 reply_tx: tx1,
                 submitted_at: submitted,
             },
@@ -148,6 +150,7 @@ fn inflight_silent_check_waits_after_rpc_submission_not_zero_ms() {
         (
             2,
             PendingWaiter {
+                retry: None,
                 reply_tx: tx2,
                 submitted_at: submitted + Duration::from_secs(1),
             },
@@ -271,6 +274,7 @@ async fn cancelled_shutdown_with_pending_aborts_writer_before_failing_pending() 
     let pending = Pending::from([(
         1,
         PendingWaiter {
+            retry: None,
             reply_tx: reply,
             submitted_at: Instant::now(),
         },
