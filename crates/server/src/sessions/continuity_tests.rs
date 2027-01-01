@@ -287,8 +287,11 @@ fn rollback_skips_steer_but_stops_at_new_request() {
     ];
     let rendered = render_event_summary(&events, handoff_opts(4096));
     assert!(!rendered.contains("已确认答复"));
-    let mut separate=events.clone();
-    separate[1].event=Event::UserMessage{text:"新请求".into(),images:vec![]};
-    assert!(render_event_summary(&separate,handoff_opts(4096)).contains("已确认答复"));
+    let mut separate = events.clone();
+    separate[1].event = Event::UserMessage {
+        text: "新请求".into(),
+        images: vec![],
+    };
+    assert!(render_event_summary(&separate, handoff_opts(4096)).contains("已确认答复"));
     assert!(rendered.contains("插话新指令"));
 }

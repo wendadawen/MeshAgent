@@ -398,7 +398,8 @@ pub(super) fn render_event_summary<'a>(
 }
 
 /// 倒序略过被明确重试的旧输入，保留模型输出、工具记录和独立发送的同文请求。
-pub(super) fn collapse_retries(events: &mut Vec<EventEnvelope>) {
+pub(super) fn collapse_retries(events: &mut Vec<EventEnvelope>) -> bool {
+    let mut omitted = false;
     let mut retried = std::collections::HashSet::new();
     let mut omit = false;
     events.retain(|env| match &env.event {
@@ -410,9 +411,13 @@ pub(super) fn collapse_retries(events: &mut Vec<EventEnvelope>) {
             omit = retried.contains(turn_id);
             true
         }
-        Event::UserMessage { .. } => !std::mem::take(&mut omit),
+        Event::UserMessage { .. } => {
+            omitted |= omit;
+            !std::mem::take(&mut omit)
+        }
         _ => true,
     });
+    omitted
 }
 
 fn is_disconnect_error(code: ErrorCode) -> bool {
@@ -479,7 +484,7 @@ pub(super) async fn recover_disconnected_tail(
     if events.is_empty() {
         return None;
     }
-    collapse_retries(&mut events);
+    let retried = collapse_retries(&mut events);
     events.reverse();
 
     let boundary = events.iter().rposition(|env| match &env.event {
@@ -502,12 +507,13 @@ pub(super) async fn recover_disconnected_tail(
         return None;
     }
 
-    let mut has_user_request = match boundary {
-        Some(idx) => &events[idx + 1..],
-        None => &events[..],
-    }
-    .iter()
-    .any(|env| matches!(env.event, Event::UserMessage { .. }));
+    let mut has_user_request = retried
+        || match boundary {
+            Some(idx) => &events[idx + 1..],
+            None => &events[..],
+        }
+        .iter()
+        .any(|env| matches!(env.event, Event::UserMessage { .. }));
 
     // 长断流回合超过 256 事件窗口时，向上回查最近 1 条边界/用户消息补回轮首 UserMessage。
     if boundary.is_none()
