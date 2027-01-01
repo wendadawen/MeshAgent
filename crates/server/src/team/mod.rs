@@ -403,8 +403,7 @@ impl TeamCoordinator {
         tokens.book.revoke_all();
     }
 
-    /// 供内部测试或协作桥接直接调用工具入口。
-    #[cfg(test)]
+    /// 进程内同步领取工具结果，环回工具在响应写回后单独提交回执。
     pub async fn call_tool(
         self: &Arc<Self>,
         parent_id: &str,
