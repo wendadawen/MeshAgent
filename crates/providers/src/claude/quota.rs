@@ -2,6 +2,7 @@
 //! - 登录态来自官方 `claude auth status --json`（不触碰钥匙串与未公开内部接口）；
 //! - 5 小时 / 7 天官方限额窗口来自 Claude Code 对话流中原生上报的 `rate_limits` / `rate_limit_event`。
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -9,6 +10,9 @@ use mesh_protocol::QuotaBucket;
 use serde_json::Value;
 
 use crate::claude::find_claude_bin;
+use crate::claude::gateway_usage::{
+    GATEWAY_USAGE_TIMEOUT, GatewayUsageOutcome, probe_gateway_usage, resolve_custom_gateway_config,
+};
 use crate::claude::probe::{ClaudeInitCache, ProbeSnapshot, run_lightweight_probe};
 use crate::claude::usage::{
     CLAUDE_WINDOW_META, parse_reset_timestamp, parse_valid_utilization,
@@ -199,6 +203,10 @@ pub(super) async fn probe_claude_quota(
     };
     let deadline = tokio::time::Instant::now() + QUOTA_TOTAL_TIMEOUT;
     let auth_probe = run_short(&bin, &["auth", "status", "--json"], STATUS_TIMEOUT).await;
+    let config_dir = auth_probe
+        .as_ref()
+        .ok()
+        .and_then(|out| extract_auth_config_dir(&out.stdout));
     let (snapshot, skip_usage_probe) = apply_auth_probe(
         cache,
         auth_probe
@@ -211,8 +219,11 @@ pub(super) async fn probe_claude_quota(
         cache.clear();
         return snapshot;
     }
-    if !snapshot.logged_in || skip_usage_probe {
+    if !snapshot.logged_in {
         return snapshot;
+    }
+    if skip_usage_probe {
+        return try_probe_custom_gateway(snapshot, cache, config_dir.as_deref(), deadline).await;
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let probe = if !remaining.is_zero() {
@@ -220,7 +231,71 @@ pub(super) async fn probe_claude_quota(
     } else {
         None
     };
-    finalize_quota_after_probe(snapshot, cache, init_cache, probe)
+    let confirmed_unavailable = probe
+        .as_ref()
+        .is_some_and(|snap| snap.usage_confirmed_unavailable);
+    let snapshot = finalize_quota_after_probe(snapshot, cache, init_cache, probe);
+    if confirmed_unavailable {
+        return try_probe_custom_gateway(snapshot, cache, config_dir.as_deref(), deadline).await;
+    }
+    snapshot
+}
+
+fn apply_gateway_usage_outcome(
+    mut snapshot: ProviderQuotaSnapshot,
+    cache: &ClaudeQuotaCache,
+    outcome: GatewayUsageOutcome,
+) -> ProviderQuotaSnapshot {
+    match outcome {
+        GatewayUsageOutcome::Buckets(buckets) => {
+            cache.replace_usage(None, buckets.clone());
+            snapshot.buckets = buckets;
+            snapshot.checked_at = Some(now_epoch_ms());
+            snapshot.transient_failure = false;
+            snapshot.stale = None;
+            if matches!(
+                snapshot.plan_label.as_deref(),
+                None | Some("Claude 订阅") | Some("API 密钥")
+            ) {
+                snapshot.plan_label = Some("API 网关".into());
+            }
+        }
+        GatewayUsageOutcome::Unsupported => {
+            cache.clear();
+        }
+        GatewayUsageOutcome::TransientError => {
+            snapshot.transient_failure = true;
+            snapshot.checked_at = None;
+        }
+    }
+    snapshot
+}
+
+async fn try_probe_custom_gateway(
+    snapshot: ProviderQuotaSnapshot,
+    cache: &ClaudeQuotaCache,
+    config_dir: Option<&Path>,
+    deadline: tokio::time::Instant,
+) -> ProviderQuotaSnapshot {
+    let Some(gw_cfg) = resolve_custom_gateway_config(config_dir) else {
+        return snapshot;
+    };
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let timeout = remaining.min(GATEWAY_USAGE_TIMEOUT);
+    let outcome = probe_gateway_usage(&gw_cfg, timeout).await;
+    apply_gateway_usage_outcome(snapshot, cache, outcome)
+}
+
+fn extract_auth_config_dir(raw: &str) -> Option<PathBuf> {
+    let cleaned = crate::process::strip_noise(raw);
+    let val = crate::json_util::find_json_object(&cleaned, |v| {
+        v.get("loggedIn").is_some_and(Value::is_boolean)
+    })?;
+    val.get("configDirectory")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 /// 合并轻量探针结果与进程内流式额度缓存：

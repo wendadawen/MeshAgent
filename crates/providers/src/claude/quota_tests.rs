@@ -423,3 +423,53 @@ fn v50_629_373_linear_auth_json_scan_and_non_string_error() {
     );
     assert!(out_obj.contains("403"));
 }
+
+#[test]
+fn gateway_usage_outcome_updates_plan_cache_and_transient_flags() {
+    let cache = ClaudeQuotaCache::default();
+    let future_ms = now_epoch_ms() + 3_600_000;
+    assert_eq!(
+        extract_auth_config_dir(
+            r#"{"loggedIn":true,"configDirectory":"/tmp/custom-claude","authMethod":"oauth_token"}"#
+        ),
+        Some(PathBuf::from("/tmp/custom-claude"))
+    );
+
+    let base = ProviderQuotaSnapshot {
+        logged_in: true,
+        plan_label: Some("Claude 订阅".into()),
+        buckets: Vec::new(),
+        checked_at: Some(12345),
+        stale: None,
+        transient_failure: false,
+        confirmed_logged_out: false,
+    };
+    let gw_buckets = vec![crate::quota::quota_bucket(
+        "five_hour",
+        "global",
+        Some(300),
+        "5 小时",
+        Some(90),
+        Some(future_ms),
+        None,
+    )];
+    let ok = apply_gateway_usage_outcome(
+        base.clone(),
+        &cache,
+        GatewayUsageOutcome::Buckets(gw_buckets),
+    );
+    assert_eq!(ok.plan_label.as_deref(), Some("API 网关"));
+    assert_eq!(ok.buckets.len(), 1);
+    assert!(!ok.transient_failure);
+    assert_eq!(cache.snapshot_with_timestamp(true).0.len(), 1);
+
+    let unsupported =
+        apply_gateway_usage_outcome(base.clone(), &cache, GatewayUsageOutcome::Unsupported);
+    assert!(!unsupported.transient_failure);
+    assert!(unsupported.buckets.is_empty());
+    assert!(cache.snapshot_with_timestamp(true).0.is_empty());
+
+    let transient = apply_gateway_usage_outcome(base, &cache, GatewayUsageOutcome::TransientError);
+    assert!(transient.transient_failure);
+    assert!(transient.checked_at.is_none());
+}

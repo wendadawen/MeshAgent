@@ -3,6 +3,7 @@
 mod conn;
 mod control;
 mod dynamic;
+mod gateway_usage;
 pub(crate) mod map;
 mod probe;
 mod pump;
