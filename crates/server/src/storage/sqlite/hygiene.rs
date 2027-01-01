@@ -9,7 +9,11 @@ use crate::storage::StoreError;
 /// 每次仅处理调用开始时已有的空页，分批释放写锁，遇到其他写者直接让行。
 async fn run_compact(pool: &SqlitePool) -> Result<(), StoreError> {
     let mut conn = pool.acquire().await.map_err(query_err)?;
-    let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+    // 内存库没有可归还的磁盘空间，回收专用连接会销毁单连接内存库。
+    let free: i64 = sqlx::query_scalar(
+        "SELECT CASE WHEN file='' THEN 0 ELSE (SELECT freelist_count FROM pragma_freelist_count) END \
+         FROM pragma_database_list WHERE name='main'",
+    )
         .fetch_one(&mut *conn)
         .await
         .map_err(query_err)?;

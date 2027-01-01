@@ -343,3 +343,33 @@ async fn compact_yields_to_readers_and_writers_on_incremental_database() -> Resu
     store.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn compact_does_not_destroy_the_only_in_memory_connection() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    store
+        .save_session(&sample_session("keep", "保留", "", 1, false))
+        .await?;
+    store.shutdown_search().await;
+    for sql in [
+        "CREATE TABLE scratch(payload BLOB)",
+        "INSERT INTO scratch VALUES(zeroblob(524288))",
+        "DROP TABLE scratch",
+    ] {
+        sqlx::query(sql)
+            .execute(&store.pool)
+            .await
+            .map_err(query_err)?;
+    }
+    assert!(
+        sqlx::query_scalar::<_, i64>("PRAGMA freelist_count")
+            .fetch_one(&store.pool)
+            .await
+            .map_err(query_err)?
+            > 0
+    );
+    store.compact().await?;
+    assert!(store.session_exists("keep").await?);
+    store.close().await;
+    Ok(())
+}
