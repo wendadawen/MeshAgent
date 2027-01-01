@@ -262,9 +262,6 @@ impl SearchIndexer {
         };
         let job = match event {
             Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
-                if text.trim().is_empty() {
-                    return;
-                }
                 SearchJob::UserMessage(sid.to_owned(), seq, text.clone())
             }
             Event::TurnFinished { .. } => SearchJob::TurnFinished(sid.to_owned(), seq),

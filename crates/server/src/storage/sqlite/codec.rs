@@ -270,26 +270,12 @@ pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
     err.to_string().contains("UNIQUE constraint failed")
 }
 
-/// 容错读取 `meta.value`：当值被损坏为 `BLOB` 等非 UTF-8 文本类型时记录告警并按缺失处理。
-pub(super) async fn get_meta_lossy(
-    pool: &SqlitePool,
-    key: &str,
-) -> Result<Option<String>, StoreError> {
-    let row = sqlx::query("SELECT value FROM meta WHERE key = ?1")
+pub(super) async fn read_meta(pool: &SqlitePool, key: &str) -> Result<Option<String>, StoreError> {
+    sqlx::query_scalar("SELECT value FROM meta WHERE key=?")
         .bind(key)
         .fetch_optional(pool)
         .await
-        .map_err(query_err)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    match row.try_get::<String, _>("value") {
-        Ok(val) => Ok(Some(val)),
-        Err(err) => {
-            tracing::warn!(key, "meta 值类型损坏，按缺失处理：{err}");
-            Ok(None)
-        }
-    }
+        .map_err(query_err)
 }
 
 pub(super) async fn write_session_tx(

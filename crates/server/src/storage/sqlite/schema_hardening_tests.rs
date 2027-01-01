@@ -240,7 +240,7 @@ async fn agent_models_profiles_meta_blob_and_seq_max_diagnostics() -> Result<(),
         .execute(&store.pool)
         .await
         .map_err(query_err)?;
-    assert_eq!(store.get_meta("blob_key").await?, None);
+    assert!(store.get_meta("blob_key").await.is_err());
 
     sqlx::query("INSERT INTO events (seq, ts, session_id, event_type, payload_json) VALUES (?, 1, 's', 'text_delta', '{}')")
         .bind(i64::MAX)

@@ -201,6 +201,7 @@ pub(super) async fn run(pool: &SqlitePool, dir: &Path) -> Result<(), StoreError>
     let removed = clean_events(&mut tx).await?;
     clean_profiles(&mut tx).await?;
     for ddl in [
+        "DELETE FROM search_pending",
         "DELETE FROM session_search_fts",
         "DELETE FROM session_search_docs",
     ] {

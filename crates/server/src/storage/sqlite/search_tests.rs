@@ -247,38 +247,21 @@ fn extract_snippet_handles_unicode_lowercase_expansion_without_panic() {
 }
 
 #[test]
-fn bounded_text_tracks_char_count_and_overflow_across_push_cap_and_rollback() {
-    let mut text = BoundedText::default();
-    text.push_capped("你好世界🚀", 4);
-    assert_eq!((text.char_count, text.overflow_chars), (4, 1));
-    text.push_capped("超出部分", 4);
-    assert_eq!((text.char_count, text.overflow_chars), (4, 5));
-
-    // 非 Text 通道回滚应被忽略。
+fn long_turn_rolls_back_unicode_across_old_cutoff() {
+    let mut text = TurnText::default();
+    text.push(&"长".repeat(15996));
+    text.push("你好世界🚀");
+    text.push("超出部分");
     text.rollback(StreamChannel::Thinking, 3);
-    assert_eq!((text.char_count, text.overflow_chars), (4, 5));
-
-    // 1. 超上限后部分回滚：仅抵扣 overflow_chars，绝不误删已落定正文。
+    assert!(text.0.ends_with("你好世界🚀超出部分"));
     text.rollback(StreamChannel::Text, 3);
-    assert_eq!((text.char_count, text.overflow_chars), (4, 2));
-    assert_eq!(text.buf, "你好世界");
-
-    // 2. 跨上限边界回滚：先扣完剩余 2 个溢出字符，再精准裁切 buf 末尾 2 个多字节字符。
+    assert!(text.0.ends_with("你好世界🚀超"));
     text.rollback(StreamChannel::Text, 4);
-    assert_eq!((text.char_count, text.overflow_chars), (2, 0));
-    assert_eq!(text.buf, "你好");
-
-    // 3. 回滚后再追加至上限并溢出，char_count 与 overflow_chars 均准确。
-    text.push_capped("AB!?", 4);
-    assert_eq!((text.char_count, text.overflow_chars), (4, 2));
-    assert_eq!(text.into_string(), "你好AB");
-
-    // 4. 超大回滚直接清空 buf 与溢出计数。
-    let mut cleared = BoundedText::default();
-    cleared.push_capped("草稿溢出", 2);
-    cleared.rollback(StreamChannel::Text, u64::MAX);
-    assert_eq!((cleared.char_count, cleared.overflow_chars), (0, 0));
-    assert!(cleared.into_string().is_empty());
+    assert!(text.0.ends_with("你好"));
+    text.push("AB!?");
+    assert!(text.0.ends_with("你好AB!?"));
+    text.rollback(StreamChannel::Text, u64::MAX);
+    assert!(text.into_string().is_empty());
 }
 
 #[tokio::test]
@@ -555,5 +538,43 @@ async fn fts_handles_ext_b_nfd_japanese_voicing_and_zero_limit()
         store.search_sessions("hello", true, Some(1)).await?.len(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn search_resumes_committed_work_and_finds_long_tail() -> Result<(), StoreError> {
+    let dir = TempDir::new("fts-restart")?;
+    let s = SqliteStore::open(dir.path()).await?;
+    let mut session = sample_session("s", "原名", "", 10, false);
+    s.save_session(&session).await?;
+    s.wait_search_backfill().await;
+    s.shutdown_search().await;
+    session.title = "读回新标题".into();
+    let long = format!("startword {} endword", "x ".repeat(9000));
+    s.save_session_events(
+        &session,
+        vec![
+            Event::UserMessage {
+                text: long.clone(),
+                images: vec![],
+            },
+            Event::TurnStarted {
+                turn_id: "t".into(),
+                kind: TurnKind::Chat,
+            },
+            Event::TextDelta {
+                text: format!("{long} replytail"),
+            },
+            turn_finished_event("t", None),
+        ],
+    )
+    .await?;
+    s.close().await;
+    let s = SqliteStore::open(dir.path()).await?;
+    s.wait_search_backfill().await;
+    for q in ["startword", "读回新标题", "startword endword", "replytail"] {
+        assert_eq!(s.search_sessions(q, false, None).await?.len(), 1, "{q}");
+    }
+    s.close().await;
     Ok(())
 }

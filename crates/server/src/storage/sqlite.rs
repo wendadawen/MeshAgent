@@ -36,11 +36,12 @@ mod schema;
 mod search;
 mod search_backfill;
 mod search_flags;
+mod search_pending;
 mod search_tokens;
 mod search_worker;
 pub(super) mod stats;
 
-use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
+use codec::{SESSION_COLS, SessionRow, decode_session_rows, query_err, read_meta};
 
 type DbLock = crate::fs_util::ExclusiveFileLock;
 
@@ -309,7 +310,7 @@ impl SqliteStore {
     }
 
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        get_meta_lossy(&self.pool, key).await
+        read_meta(&self.pool, key).await
     }
 
     pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {

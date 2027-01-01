@@ -8,10 +8,10 @@ use mesh_protocol::Event;
 use sqlx::{Row, SqlitePool};
 use tokio::sync::oneshot;
 
-use super::codec::{as_i64, get_meta_lossy, query_err};
+use super::codec::{as_i64, query_err, read_meta};
 use super::search::{
-    BACKFILL_CURSOR_KEY, BACKFILL_DONE_KEY, BoundedText, MAX_INDEX_CHARS, SessionScope,
-    clear_backfill_markers_tx, collect_turn_text, delete_session_docs, index_finished_turn_text,
+    BACKFILL_CURSOR_KEY, BACKFILL_DONE_KEY, SessionScope, TurnText, clear_backfill_markers_tx,
+    collect_turn_text, decode_index_event, delete_session_docs, index_finished_turn_text,
     mark_backfill_done_tx, session_scope, set_meta_tx, upsert_doc_tx,
 };
 pub(super) use super::search_flags::{
@@ -29,7 +29,7 @@ pub(super) struct BackfillState {
     pub(super) top_ids: HashSet<String>,
     pub(super) dirty_after_resume: HashSet<String>,
     pub(super) cursor: i64,
-    pub(super) buffers: HashMap<String, BoundedText>,
+    pub(super) buffers: HashMap<String, TurnText>,
     pub(super) waiters: Vec<oneshot::Sender<()>>,
     pub(super) dropped_during_backfill: bool,
     pub(super) rescan_snapshot: Option<RescanSnapshot>,
@@ -70,7 +70,7 @@ fn evict_failed_meta(cache: &StdMutex<HashMap<String, String>>, sid: &str, faile
 }
 
 async fn backfill_single_session_events(pool: &SqlitePool, sid: &str) -> Result<(), StoreError> {
-    let (mut cursor, mut buf, mut docs) = (-1i64, BoundedText::default(), Vec::new());
+    let (mut cursor, mut buf, mut docs) = (-1i64, TurnText::default(), Vec::new());
     loop {
         let rows = sqlx::query(&format!(
             "SELECT seq, event_type, payload_json FROM events \
@@ -85,45 +85,22 @@ async fn backfill_single_session_events(pool: &SqlitePool, sid: &str) -> Result<
         .map_err(query_err)?;
         let exhausted = (rows.len() as i64) < BACKFILL_CHUNK;
         for row in rows {
-            let Ok(seq) = row.try_get::<i64, _>("seq") else {
-                continue;
-            };
+            let seq: i64 = row.try_get("seq").map_err(query_err)?;
             cursor = seq;
-            let (Ok(k), Ok(json)) = (
-                row.try_get::<String, _>("event_type"),
-                row.try_get::<String, _>("payload_json"),
-            ) else {
-                continue;
-            };
-            match k.as_str() {
-                "user_message" | "user_steered" => {
-                    if let Ok(Event::UserMessage { text, .. } | Event::UserSteered { text, .. }) =
-                        serde_json::from_str(&json)
-                        && !text.trim().is_empty()
-                    {
-                        docs.push((format!("msg:{seq}"), text));
-                    }
+            let kind: &str = row.try_get("event_type").map_err(query_err)?;
+            let json: &str = row.try_get("payload_json").map_err(query_err)?;
+            match decode_index_event(json, kind)? {
+                Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
+                    docs.push((format!("msg:{seq}"), text))
                 }
-                "turn_started" => buf = BoundedText::default(),
-                "text_delta" => {
-                    if let Ok(Event::TextDelta { text }) = serde_json::from_str(&json) {
-                        buf.push_capped(&text, MAX_INDEX_CHARS);
-                    }
-                }
-                "stream_rollback" => {
-                    if let Ok(Event::StreamRollback { channel, chars }) =
-                        serde_json::from_str(&json)
-                    {
-                        buf.rollback(channel, chars);
-                    }
-                }
-                "turn_finished" => {
-                    let text = std::mem::take(&mut buf).into_string();
-                    if !text.trim().is_empty() {
-                        docs.push((format!("turn:{seq}"), text));
-                    }
-                }
-                _ => {}
+                Event::TurnStarted { .. } => buf = TurnText::default(),
+                Event::TextDelta { text } => buf.push(&text),
+                Event::StreamRollback { channel, chars } => buf.rollback(channel, chars),
+                Event::TurnFinished { .. } => docs.push((
+                    format!("turn:{seq}"),
+                    std::mem::take(&mut buf).into_string(),
+                )),
+                _ => return Err(StoreError::Codec("搜索事件类型不符".into())),
             }
         }
         if exhausted {
@@ -360,7 +337,8 @@ pub(super) async fn maybe_reset_backfill_marker(pool: &SqlitePool, flags: &Worke
 }
 
 pub(super) async fn init_backfill(pool: &SqlitePool) -> Result<Option<BackfillState>, StoreError> {
-    if get_meta_lossy(pool, BACKFILL_DONE_KEY).await?.as_deref() == Some("1") {
+    super::search_pending::resume(pool).await?;
+    if read_meta(pool, BACKFILL_DONE_KEY).await?.as_deref() == Some("1") {
         return Ok(None);
     }
     let sessions: Vec<(String, String, String)> =
@@ -388,7 +366,7 @@ pub(super) async fn init_backfill(pool: &SqlitePool) -> Result<Option<BackfillSt
             .fetch_one(pool)
             .await
             .map_err(query_err)?;
-    let raw_cursor = get_meta_lossy(pool, BACKFILL_CURSOR_KEY)
+    let raw_cursor = read_meta(pool, BACKFILL_CURSOR_KEY)
         .await?
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(-1);
@@ -444,60 +422,18 @@ pub(super) async fn step_backfill_chunk(
     let mut last_seq = state.cursor;
     let mut docs: Vec<(String, String, String)> = Vec::new();
     for row in rows {
-        let Ok(seq) = row.try_get::<i64, _>("seq") else {
-            tracing::warn!("回填全文索引跳过 seq 列损坏的事件行");
-            continue;
-        };
+        let seq: i64 = row.try_get("seq").map_err(query_err)?;
         last_seq = seq;
-        let sid_opt: Option<String> = match row.try_get("session_id") {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(seq, "回填全文索引跳过 session_id 列损坏的事件行: {err}");
-                continue;
-            }
-        };
-        let Some(sid) = sid_opt.as_deref().filter(|s| state.top_ids.contains(*s)) else {
+        let sid_opt: Option<&str> = row.try_get("session_id").map_err(query_err)?;
+        let Some(sid) = sid_opt.filter(|s| state.top_ids.contains(*s)) else {
             continue;
         };
-        let (Ok(kind), Ok(json)) = (
-            row.try_get::<String, _>("event_type"),
-            row.try_get::<String, _>("payload"),
-        ) else {
-            tracing::warn!(seq, session_id = sid, "回填全文索引跳过列类型损坏的事件行");
-            continue;
-        };
-        match kind.as_str() {
-            "user_message" | "user_steered" => {
-                if let Ok(Event::UserMessage { text, .. } | Event::UserSteered { text, .. }) =
-                    serde_json::from_str::<Event>(&json)
-                    && !text.trim().is_empty()
-                {
-                    docs.push((sid.to_owned(), format!("msg:{seq}"), text));
-                }
-            }
+        let kind: &str = row.try_get("event_type").map_err(query_err)?;
+        let json: &str = row.try_get("payload").map_err(query_err)?;
+        match kind {
             "turn_started" => {
                 state.dirty_after_resume.remove(sid);
                 state.buffers.remove(sid);
-            }
-            "text_delta" => {
-                if !state.dirty_after_resume.contains(sid)
-                    && let Ok(Event::TextDelta { text }) = serde_json::from_str::<Event>(&json)
-                {
-                    state
-                        .buffers
-                        .entry(sid.to_owned())
-                        .or_default()
-                        .push_capped(&text, MAX_INDEX_CHARS);
-                }
-            }
-            "stream_rollback" => {
-                if !state.dirty_after_resume.contains(sid)
-                    && let Ok(Event::StreamRollback { channel, chars }) =
-                        serde_json::from_str::<Event>(&json)
-                    && let Some(buf) = state.buffers.get_mut(sid)
-                {
-                    buf.rollback(channel, chars);
-                }
             }
             "turn_finished" => {
                 let text = if state.dirty_after_resume.remove(sid) {
@@ -507,14 +443,29 @@ pub(super) async fn step_backfill_chunk(
                     state
                         .buffers
                         .remove(sid)
-                        .map(BoundedText::into_string)
+                        .map(TurnText::into_string)
                         .unwrap_or_default()
                 };
                 if !text.trim().is_empty() {
                     docs.push((sid.to_owned(), format!("turn:{seq}"), text));
                 }
             }
-            _ => {}
+            _ => match decode_index_event(json, kind)? {
+                Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
+                    docs.push((sid.to_owned(), format!("msg:{seq}"), text))
+                }
+                Event::TextDelta { text } => {
+                    if !state.dirty_after_resume.contains(sid) {
+                        state.buffers.entry(sid.to_owned()).or_default().push(&text);
+                    }
+                }
+                Event::StreamRollback { channel, chars } => {
+                    if let Some(buf) = state.buffers.get_mut(sid) {
+                        buf.rollback(channel, chars);
+                    }
+                }
+                _ => return Err(StoreError::Codec("搜索事件类型不符".into())),
+            },
         }
     }
     tokio::task::yield_now().await;

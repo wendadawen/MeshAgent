@@ -283,7 +283,7 @@ async fn fts_recovers_from_queue_overflow_in_process_and_corrupt_backfill_meta_o
         );
     }
 
-    // V50-957 + V50-958 + V50-959: 损坏 cursor=i64::MAX、done=BLOB、payload_json=BLOB 时仍回填健康事件。
+    // 读取错误不能跳行推进回填进度，修复数据后从未确认的文档恢复。
     let dir = TempDir::new("fts-corrupt-backfill")?;
     let s1 = SqliteStore::open(dir.path()).await?;
     s1.save_session(&sample_session("s-bf", "回填会话", "/tmp", 10, false))
@@ -334,8 +334,15 @@ async fn fts_recovers_from_queue_overflow_in_process_and_corrupt_backfill_meta_o
         .map_err(query_err)?;
     s1.set_meta(BACKFILL_CURSOR_KEY, &i64::MAX.to_string())
         .await?;
-    drop(s1);
-
+    assert!(super::search_pending::resume(&s1.pool).await.is_err());
+    sqlx::query("UPDATE events SET payload_json=? WHERE typeof(payload_json)='blob'")
+        .bind(r#"{"type":"user_message","text":"已修复","images":[]}"#)
+        .execute(&s1.pool)
+        .await
+        .map_err(query_err)?;
+    assert!(s1.get_meta(BACKFILL_DONE_KEY).await.is_err());
+    s1.set_meta(BACKFILL_DONE_KEY, "0").await?;
+    s1.close().await;
     let reopened = SqliteStore::open(dir.path()).await?;
     reopened.wait_search_backfill().await;
     assert_eq!(
