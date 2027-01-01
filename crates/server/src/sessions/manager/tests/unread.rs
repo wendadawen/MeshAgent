@@ -256,6 +256,8 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     let m = Arc::clone(&h.manager);
     let session = m.create_session(mock_params(None, None, None)).await?;
     let live = m.live_for(&session.id).await?;
+    // 在计时前创建冷启动目录，等待窗口只观察会话锁的交错。
+    m.engine.resolve_working_dir(&session).await?;
     // 预置未读状态并落盘，模拟一轮结束后等待用户阅读。
     {
         let mut state = live.inner.lock().await;
