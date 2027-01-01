@@ -331,7 +331,7 @@ pub(super) struct OpenThreadReq<'a> {
     pub mcp_servers: &'a [ExternalMcpServer],
 }
 
-pub(super) fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
+pub(super) fn is_missing_or_corrupt_thread_error(err: &ProviderError, thread_id: &str) -> bool {
     let ProviderError::Process(detail) = err else {
         return false;
     };
@@ -339,7 +339,7 @@ pub(super) fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
     if crate::json_util::is_transient_or_auth_error(&lower) {
         return false;
     }
-    crate::json_util::is_missing_or_corrupt_session_error(&lower)
+    crate::json_util::is_missing_or_corrupt_session_error(&lower, Some(thread_id))
         || crate::codex::error_map::is_corrupted_history_message(&lower)
 }
 
@@ -370,7 +370,7 @@ pub(super) async fn open_or_resume_thread(
                 return Ok((existing_id, None));
             }
             Err(RpcFailure::Remote(err))
-                if !rpc.is_closed() && is_missing_or_corrupt_thread_error(&err) =>
+                if !rpc.is_closed() && is_missing_or_corrupt_thread_error(&err, &existing_id) =>
             {
                 let redacted = redact_mcp_secrets(&err.to_string(), req.mcp_servers);
                 warn!("Codex thread/resume 线程缺失或已损坏，回退新建会话: {redacted}");

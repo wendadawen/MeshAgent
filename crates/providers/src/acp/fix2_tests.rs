@@ -449,6 +449,7 @@ async fn open_or_load_session_preserves_saved_id_on_transient_errors_and_resets_
         "503 service unavailable",
         "Failed to load session: database is locked",
         "MCP server not found",
+        "Session sid-other not found",
         "Method not found",
     ] {
         let (rpc, _in, mut peer) = duplex_rpc(2048);

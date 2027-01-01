@@ -345,5 +345,5 @@ pub(super) fn resume_session_missing(err: &ProviderError) -> bool {
     if !has_prefix {
         return false;
     }
-    crate::json_util::is_missing_or_corrupt_session_error(&detail.to_lowercase())
+    crate::json_util::is_missing_or_corrupt_session_error(&detail.to_lowercase(), None)
 }

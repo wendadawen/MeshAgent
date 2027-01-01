@@ -362,7 +362,7 @@ pub(crate) fn is_transient_or_auth_error(lower: &str) -> bool {
 }
 
 /// 判断远端恢复错误是否明确属于会话/线程缺失或历史损坏（供 Codex 与 ACP 共用单一真源）。
-pub(crate) fn is_missing_or_corrupt_session_error(lower: &str) -> bool {
+pub(crate) fn is_missing_or_corrupt_session_error(lower: &str, expected_id: Option<&str>) -> bool {
     if is_transient_or_auth_error(lower) {
         return false;
     }
@@ -398,10 +398,9 @@ pub(crate) fn is_missing_or_corrupt_session_error(lower: &str) -> bool {
             || tail.starts_with(&["is", "corrupt"])
             || tail.starts_with(&["is", "corrupted"])
             || i > 0 && matches!(words[i - 1], "unknown" | "corrupt" | "corrupted")
-            || tail
-                .first()
-                .is_some_and(|id| id.contains('-') || id.bytes().all(|c| c.is_ascii_hexdigit()))
-                && missing(&tail[1..])
+            || tail.first().is_some_and(|id| {
+                expected_id.is_some_and(|expected| id.eq_ignore_ascii_case(expected))
+            }) && missing(&tail[1..])
     })
 }
 
@@ -524,9 +523,10 @@ mod tests {
             "network is unreachable",
         ] {
             assert!(is_transient_or_auth_error(msg), "应识别为瞬态错误: {msg}");
-            assert!(!is_missing_or_corrupt_session_error(&format!(
-                "{msg}: session not found"
-            )));
+            assert!(!is_missing_or_corrupt_session_error(
+                &format!("{msg}: session not found"),
+                None
+            ));
         }
         // 反向断言：行号/字节号/非 HTTP 标识符以及布尔 timeout 字段/路径名不得误判为瞬态错误。
         assert!(!is_transient_or_auth_error("byte 503"));
@@ -556,7 +556,7 @@ mod tests {
                 "不得误判为瞬态错误: {real_missing}"
             );
             assert!(
-                is_missing_or_corrupt_session_error(real_missing),
+                is_missing_or_corrupt_session_error(real_missing, None),
                 "应识别为真缺失/损坏: {real_missing}"
             );
         }
