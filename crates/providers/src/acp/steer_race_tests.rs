@@ -403,3 +403,38 @@ async fn queued_model_change_does_not_reach_frozen_prompt() {
     let request = peer.recv().await;
     assert_eq!(request["params"]["modelId"], "model-beta");
 }
+fn message(text: &str) -> Value {
+    json!({"method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+}
+
+#[tokio::test]
+async fn updates_after_last_response_are_not_delivered() {
+    let (session, _, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, true).await;
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send");
+    let main = peer.recv().await;
+    session
+        .steer(&TurnInput::text("steer"))
+        .await
+        .expect("send steer");
+    let steer = peer.recv().await;
+    let response = |req: &Value| json!({"id":req["id"],"result":{"stopReason":"end_turn"}});
+    let late_usage = json!({"method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"usage_update","used":500000,"size":1048576}}});
+    peer.send_raw(&format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        response(&main),
+        message("before"),
+        response(&steer),
+        message("after"),
+        late_usage
+    ))
+    .await;
+    assert!(matches!(recv_event(&mut rx).await,DriverEvent::TextDelta{text} if text=="before"));
+    let end = recv_event(&mut rx).await;
+    assert!(
+        matches!(end, DriverEvent::TurnFinished { ok: true, .. }),
+        "{end:?}"
+    );
+}

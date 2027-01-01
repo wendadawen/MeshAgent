@@ -207,7 +207,6 @@ pub(super) async fn cancel_and_drain(
     let deadline = tokio::time::Instant::now() + cancel_grace;
     while !incoming.is_empty() {
         let Ok(joined) = tokio::time::timeout_at(deadline, incoming.join_next()).await else {
-            rpc.clear_turn_fence();
             rpc.shutdown().await;
             return;
         };
@@ -217,7 +216,6 @@ pub(super) async fn cancel_and_drain(
     }
     while !inflight.is_empty() {
         let Ok(joined) = tokio::time::timeout_at(deadline, inflight.join_next()).await else {
-            rpc.clear_turn_fence();
             rpc.shutdown().await;
             return;
         };
@@ -225,6 +223,5 @@ pub(super) async fn cancel_and_drain(
             merge_turn_usage(total_usage, parse_prompt_usage(&val));
         }
     }
-    rpc.clear_turn_fence();
     let _ = rpc.drain_inbound_on_turn_end().await;
 }

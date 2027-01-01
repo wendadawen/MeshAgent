@@ -36,7 +36,11 @@ pub(super) async fn pump_inbound(
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
-            RpcInbound::Notification { method, params } if method == "session/update" => {
+            RpcInbound::Notification {
+                method,
+                params,
+                during_prompt: true,
+            } if method == "session/update" => {
                 if state.flags.is_active_uncancelled()
                     && let Some(prompt) = state.active_prompt.lock().await.as_mut()
                     && prompt.owns(&rpc, &params)

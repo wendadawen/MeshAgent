@@ -27,9 +27,6 @@ pub(super) struct InboundQueueState {
     pub(super) buffered_bytes: usize,
     pub(super) next_seq: u64,
     pub(super) last_turn_response_seq: Option<u64>,
-    /// 当 `session/prompt` 成功响应先于迟到通知到达时，暂缓转发 `seq > anchor` 的入站帧，
-    /// 直至 `drain_inbound_on_turn_end()` 锚定栅栏后再放行（V50-633）。
-    pub(super) response_fence_seq: Option<u64>,
     pub(super) done: bool,
     pub(super) dead: bool,
     pub(super) overflowed: bool,
@@ -49,25 +46,16 @@ pub(super) fn spawn_inbound_forwarder(
             notified.as_mut().enable();
             let next = {
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                let fenced = matches!(
-                    (q.response_fence_seq, q.items.front()),
-                    (Some(anchor), Some((seq, ev, _)))
-                        if *seq > anchor && !matches!(ev, RpcInbound::Barrier(_) | RpcInbound::Closed { .. })
-                );
-                if fenced {
-                    None
-                } else {
-                    match q.items.pop_front() {
-                        Some((_, event, bytes)) => {
-                            q.buffered_bytes = q.buffered_bytes.saturating_sub(bytes);
-                            Some((event, bytes))
-                        }
-                        None if q.done => {
-                            q.dead = true;
-                            break;
-                        }
-                        None => None,
+                match q.items.pop_front() {
+                    Some((_, event, bytes)) => {
+                        q.buffered_bytes = q.buffered_bytes.saturating_sub(bytes);
+                        Some((event, bytes))
                     }
+                    None if q.done => {
+                        q.dead = true;
+                        break;
+                    }
+                    None => None,
                 }
             };
             if let Some((event, bytes)) = next {
@@ -143,7 +131,6 @@ pub(crate) struct RpcResponseWaiter {
     pub(super) pending: PendingMap,
     pub(super) key: String,
     pub(super) rx: oneshot::Receiver<(Result<Value, RpcFailure>, u64)>,
-    pub(super) inbound_state: Option<Arc<Mutex<InboundQueueState>>>,
 }
 
 impl Drop for RpcResponseWaiter {
@@ -158,17 +145,9 @@ impl Drop for RpcResponseWaiter {
 impl RpcResponseWaiter {
     /// 等待远端回执（不限时，由调用方按需叠加 `timeout`）。
     pub(crate) async fn wait(mut self) -> Result<Value, RpcFailure> {
-        let (result, resp_seq) = (&mut self.rx).await.map_err(|_| {
+        let (result, _) = (&mut self.rx).await.map_err(|_| {
             RpcFailure::Local(ProviderError::Process("JSON-RPC 等待响应时通道断开".into()))
         })?;
-        if result.is_ok()
-            && let Some(state) = &self.inbound_state
-        {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_turn_response_seq = Some(resp_seq);
-        }
         result
     }
 }
@@ -242,7 +221,11 @@ impl JsonRpcClient {
 #[derive(Debug)]
 pub(crate) enum RpcInbound {
     /// 远端单向通知（无 `id`）。
-    Notification { method: String, params: Value },
+    Notification {
+        method: String,
+        params: Value,
+        during_prompt: bool,
+    },
     /// 远端反向请求（有 `id` 与 `method`，例如 `session/request_permission`）。
     Request {
         id: Value,
@@ -310,7 +293,17 @@ pub(super) fn dispatch_frame(
                 method,
                 params,
             },
-            None => RpcInbound::Notification { method, params },
+            // 在读取帧时确定归属。等待入站泵处理时，后续响应可能已经到达。
+            None => RpcInbound::Notification {
+                during_prompt: method == "session/update"
+                    && pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .any(|(_, prompt)| *prompt),
+                method,
+                params,
+            },
         });
     }
 
@@ -346,19 +339,19 @@ pub(super) fn dispatch_frame(
         return None;
     };
     let key = id_key(resp_id);
-    let (waiter, track_turn_fence) = pending
+    let (waiter, is_prompt) = pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key)?;
+    if is_prompt {
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_turn_response_seq = Some(current_seq);
+    }
     if let Some(err) = obj.get("error").filter(|v| !v.is_null()) {
         let _ = waiter.send((Err(build_rpc_failure(err, redactor)), current_seq));
     } else if let Some(result) = obj.remove("result") {
-        if track_turn_fence {
-            queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .response_fence_seq = Some(current_seq);
-        }
         let _ = waiter.send((Ok(result), current_seq));
     } else {
         let _ = waiter.send((

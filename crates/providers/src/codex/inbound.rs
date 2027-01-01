@@ -54,7 +54,7 @@ pub(super) async fn pump_inbound(
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
-            RpcInbound::Notification { method, params } => {
+            RpcInbound::Notification { method, params, .. } => {
                 super::routing::route_notification(&state, &rpc, method, params).await;
             }
             RpcInbound::Request { id, method, params } => {

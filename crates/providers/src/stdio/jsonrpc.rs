@@ -165,7 +165,6 @@ impl JsonRpcClient {
                     q.items.clear();
                     q.buffered_bytes = 0;
                 }
-                q.response_fence_seq = None;
                 if !q.dead {
                     q.next_seq = q.next_seq.saturating_add(1);
                     let seq = q.next_seq;
@@ -201,15 +200,6 @@ impl JsonRpcClient {
         let _ = self.inbound_drained.send(true);
     }
 
-    /// 解除 `session/prompt` 响应后暂缓转发迟到通知的栅栏（用于取消收尾等不调用 `drain_inbound_on_turn_end` 的路径）。
-    pub(crate) fn clear_turn_fence(&self) {
-        let mut q = self.inbound_state.lock().unwrap_or_else(|e| e.into_inner());
-        q.response_fence_seq = None;
-        q.last_turn_response_seq = None;
-        drop(q);
-        self.inbound_notify.notify_one();
-    }
-
     /// 回合收尾专用排空：即使管道紧随回包 EOF，仍等在途尾部通知处理完毕再结束回合；
     /// 遇队列积压溢出或消费端失联立即失败关闭，绝不放任积压无限增长。
     pub(crate) async fn drain_inbound_on_turn_end(&self) -> Result<(), ProviderError> {
@@ -221,11 +211,7 @@ impl JsonRpcClient {
         }
         let action = {
             let mut q = self.inbound_state.lock().unwrap_or_else(|e| e.into_inner());
-            let resp_seq = q
-                .last_turn_response_seq
-                .take()
-                .or_else(|| q.response_fence_seq.take());
-            q.response_fence_seq = None;
+            let resp_seq = q.last_turn_response_seq.take();
             if q.overflowed {
                 DrainAction::Overflowed
             } else if q.consumer_dropped && !*self.inbound_drained.borrow() {
@@ -358,7 +344,7 @@ impl JsonRpcClient {
         &self,
         method: &str,
         params: Value,
-        track_turn_barrier: bool,
+        is_prompt: bool,
     ) -> Result<RpcResponseWaiter, ProviderError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let key = format!("n:{id}");
@@ -368,13 +354,12 @@ impl JsonRpcClient {
             if self.is_closed() {
                 return Err(ProviderError::Process("JSON-RPC 通道已关闭".into()));
             }
-            guard.insert(key.clone(), (tx, track_turn_barrier));
+            guard.insert(key.clone(), (tx, is_prompt));
         }
         let waiter = RpcResponseWaiter {
             pending: Arc::clone(&self.pending),
             key,
             rx,
-            inbound_state: track_turn_barrier.then(|| Arc::clone(&self.inbound_state)),
         };
         let frame = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
         self.channel.send(&frame).await?;
