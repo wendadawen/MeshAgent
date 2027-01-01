@@ -41,6 +41,24 @@ pub struct TurnInference {
     pub stream_ms: Option<u64>,
 }
 
+/// 主会话全部已闭合推理的统计，明细截断时用于计算整轮速度。
+/// 任一有输出的步骤缺失时长时，省略 `stream_ms`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct InferenceTotals {
+    pub steps: u32,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub output_tokens: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::deserialize_opt_safe_u64"
+    )]
+    #[cfg_attr(test, ts(type = "number", optional))]
+    pub stream_ms: Option<u64>,
+}
+
 /// 单轮推理 token 用量统计（用于回答页脚、会话详情与本地用量汇总）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
@@ -66,6 +84,9 @@ pub struct TurnUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub inferences: Option<Vec<TurnInference>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub inference_totals: Option<InferenceTotals>,
 }
 
 #[cfg(test)]
@@ -81,6 +102,7 @@ mod tests {
             total_tokens: 1620,
             cache_read_tokens: 900,
             cache_creation_tokens: 100,
+            inference_totals: None,
             inferences: Some(vec![
                 TurnInference {
                     model: Some("claude-sonnet".into()),

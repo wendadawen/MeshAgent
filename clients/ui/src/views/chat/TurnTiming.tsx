@@ -149,10 +149,10 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
             props.stepsOpen ? `${styles.stepsBtn} ${styles.stepsBtnOpen}` : styles.stepsBtn
           }
           aria-expanded={props.stepsOpen}
-          aria-label={`逐次推理明细：${inferences.steps.length} 步`}
+          aria-label={`逐次推理明细：${inferences.total} 步`}
           onClick={props.onToggleSteps}
         >
-          <span>{inferences.steps.length} 步</span>
+          <span>{inferences.total} 步</span>
           <Icon name={props.stepsOpen ? "chevD" : "chevR"} size={11} className={styles.chev} />
         </button>
       ) : null}
@@ -169,7 +169,7 @@ export const TurnInferenceTable = memo(function TurnInferenceTable(props: {
   return (
     <div className={styles.stepsCard} role="region" aria-label="逐次推理">
       <div className={styles.stepsHead}>
-        <span>逐次推理 · {inferences.steps.length}</span>
+        <span>逐次推理 · {inferences.total}</span>
         {inferences.capped ? <span className={styles.cap}>前 {MAX_TURN_INFERENCES} 步</span> : null}
       </div>
       <div className={styles.tableWrap}>
