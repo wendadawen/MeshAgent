@@ -242,6 +242,9 @@ describe("timelineCache、timeline 与 timing 回归", () => {
       tFin(4, "t2"),
     ];
     const cleanEvs = [tStart(1, "t1"), env(2, { type: "text_delta", text: "body" }), tFin(3, "t1")];
+    expect(
+      shouldMarkUnwatchedStale("s1", [env(6, { type: "text_delta", text: "hi" }), tFin(5, "t1")]),
+    ).toBe(true);
     expect(shouldMarkUnwatchedStale("s1", staleEvs)).toBe(true);
     expect(shouldMarkUnwatchedStale("s1", cleanEvs)).toBe(false);
 
@@ -401,6 +404,11 @@ describe("timelineCache、timeline 与 timing 回归", () => {
       durationMs: 2000,
       usage: mkUsage(80, { inferences: [zeroInf] }),
     });
+    const shortStep = { ...zeroInf, output_tokens: 200, stream_ms: 50 };
+    expect(
+      calcFinishedTokRate({ ...fallbackTurn, usage: mkUsage(200, { inferences: [shortStep] }) })
+        ?.rate,
+    ).toBe(100);
     expect(calcFinishedTokRate(fallbackTurn)).toEqual({ rate: 40, estimated: false });
     expect(
       calcFinishedTokRate(

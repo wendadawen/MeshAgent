@@ -12,6 +12,8 @@ import {
   commitCollabSnapshot,
   isChildSettledAndHandled,
   mergeCollabSnapshot,
+  canInterruptChild,
+  patchCollabOnSessionUpdated,
   partitionCollabChildren,
   summarizeCollab,
 } from "../src/state/collabModel";
@@ -181,6 +183,20 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       makeTurn("c1", "running", 100, null, "p1"),
     ]);
     const tKey = collabTurnKey("hub-a", "p1", "c1", "t-c1");
+    const [updated] = mergeCollabSnapshot(
+      [waitChild],
+      [
+        makeChild("c1", "waiting_approval", [
+          { ...makeTurn("c1", "done", 200, null, "p1"), turn_id: "done", end_seq: null },
+        ]),
+      ],
+    );
+    expect(updated?.turns.map((turn) => turn.turn_id)).toEqual(["done"]);
+    expect(updated?.status).toBe("waiting_approval");
+    expect(canInterruptChild({ ...parent, parent_id: "root" }, updated!)).toBe(true);
+    expect(patchCollabOnSessionUpdated({}, { p1: { loaded: true } }, childSess).markDirty).toBe(
+      "p1",
+    );
     expect(mergeCollabSnapshot([waitChild], [])).toEqual([]);
     const committed = commitCollabSnapshot("hub-a", [waitChild], [], {
       [tKey]: { events: [], hasMore: false, loading: false, loaded: true, error: null },

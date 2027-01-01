@@ -356,6 +356,17 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
   });
 
   it("timelineCache 后台乱序不吞消息、合成 pending-* 回合决议闭合、alertBatch 拦截归档提醒", () => {
+    const delta = (seq: number, text: string) => env(seq, "s1", { type: "text_delta", text });
+    const base = {
+      ...foldEvents([
+        env(1, "s1", { type: "turn_started", turn_id: "t1", kind: "chat" }),
+        delta(2, "A"),
+      ]),
+      loaded: true,
+    };
+    applyTimelineBatch("s1", base, [delta(10, "C")], false);
+    const visible = applyTimelineBatch("s1", base, [delta(5, "B")], true);
+    expect(visible.entries[0]).toMatchObject({ parts: [{ text: "ABC" }] });
     // 1. 后台会话乱序收到 seq=12 再 seq=11：保留 seq=11 且不提前推进 tl.lastSeq 过间隙
     forgetTimelines();
     const baseTl = {

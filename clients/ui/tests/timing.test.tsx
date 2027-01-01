@@ -534,6 +534,8 @@ describe("turn timing", () => {
         finish({ turn_id: "t2", duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) }),
       ),
     ]);
+    const exact = usage(9000, 640, { inferences: many.slice(0, MAX_TURN_INFERENCES) });
+    expect(calcTurnInferences({ ...cappedTurn, usage: exact }).capped).toBe(false);
     render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
     expect(

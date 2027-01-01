@@ -588,6 +588,7 @@ it("mergeRestoredSessions 在同 updated_at 下保护本地已读不回弹，新
   expect(mergedSameTs.sessions[0]?.unread).toBe(false);
 
   const newerUnread = { ...localRead, updated_at: 3000, unread: true };
+  expect(mergeRestoredSessions([], [staleUnread, newerUnread]).sessions).toEqual([newerUnread]);
   const mergedNewer = mergeRestoredSessions([localRead], [newerUnread]);
   expect(mergedNewer.sessions[0]?.unread).toBe(true);
 });
