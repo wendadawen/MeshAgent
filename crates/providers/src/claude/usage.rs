@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use mesh_protocol::{QuotaBucket, TurnUsage};
 use serde_json::Value;
 
+use super::stream::MAX_TRACKED_ITEMS;
 use crate::claude::dynamic::unwrap_control_payload;
 use crate::diff_util::{
     ClaudeToolResultDiff, extract_claude_edit_input_diff, extract_claude_edit_target_path,
@@ -222,13 +223,10 @@ impl PendingEditTool {
     }
 }
 
-/// 单轮追踪编辑工具补丁映射上限（避免超 64 并发编辑静默丢补丁，V50-991）。
-const MAX_PENDING_EDITS: usize = 512;
-
 /// 跟踪单轮已启动工具及编辑工具补丁映射，供 `ClaudeTurnParser` 映射 `tool_use` 与 `tool_result`。
 #[derive(Default)]
 pub(super) struct ClaudeToolTracker {
-    started_tools: HashSet<String>,
+    pending_tools: HashSet<String>,
     finished_tools: HashSet<String>,
     pending_edits: HashMap<String, PendingEditTool>,
     next_anon_id: u64,
@@ -237,7 +235,7 @@ pub(super) struct ClaudeToolTracker {
 
 impl ClaudeToolTracker {
     pub(super) fn clear(&mut self) {
-        self.started_tools.clear();
+        self.pending_tools.clear();
         self.finished_tools.clear();
         self.pending_edits.clear();
         self.next_anon_id = 0;
@@ -256,36 +254,35 @@ impl ClaudeToolTracker {
     pub(super) fn record_started(&mut self, block: &Value) -> Option<DriverEvent> {
         let (call_id, is_anon) = match normalize_tool_id(block.get("id")) {
             Some(id) => {
-                if !self.started_tools.contains(&id)
-                    && self.started_tools.len() >= MAX_PENDING_EDITS
+                if self.finished_tools.contains(&id)
+                    || (!self.pending_tools.contains(&id)
+                        && self.pending_tools.len() >= MAX_TRACKED_ITEMS)
                 {
                     return None;
                 }
                 (id, false)
             }
             None => {
-                if self.started_tools.len() >= MAX_PENDING_EDITS {
+                if self.pending_tools.len() >= MAX_TRACKED_ITEMS {
                     return None;
                 }
-                let max_probes = MAX_PENDING_EDITS * 2 + 8;
+                let max_probes = MAX_TRACKED_ITEMS * 2 + 8;
                 let id = (0..max_probes).find_map(|_| {
                     self.next_anon_id = self.next_anon_id.saturating_add(1);
                     let cand = format!("claude-tool-{}", self.next_anon_id);
-                    (!self.started_tools.contains(&cand) && !self.finished_tools.contains(&cand))
+                    (!self.pending_tools.contains(&cand) && !self.finished_tools.contains(&cand))
                         .then_some(cand)
                 })?;
                 (id, true)
             }
         };
         let name = str_field(block, "name").unwrap_or("tool").to_string();
-        let is_new = self.started_tools.insert(call_id.clone());
+        let is_new = self.pending_tools.insert(call_id.clone());
         if is_anon && is_new {
             self.anon_started.push_back(call_id.clone());
         }
         // content_block_start 可能仅带部分 input，后续完整 assistant 帧到来时须补齐 Edit 兜底 diff。
-        let can_track = self.pending_edits.contains_key(&call_id)
-            || self.pending_edits.len() < MAX_PENDING_EDITS;
-        if can_track && let Some(edit) = PendingEditTool::from_tool_block(&name, block) {
+        if let Some(edit) = PendingEditTool::from_tool_block(&name, block) {
             match self.pending_edits.entry(call_id.clone()) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(edit);
@@ -350,11 +347,10 @@ impl ClaudeToolTracker {
                 continue;
             };
             // 忽略孤立未启动的 tool_result 与重复终态帧，防毒化 seen_ids 或覆盖 Edit diff。
-            if !self.started_tools.contains(&call_id)
-                || !self.finished_tools.insert(call_id.clone())
-            {
+            if !self.pending_tools.remove(&call_id) {
                 continue;
             }
+            self.finished_tools.insert(call_id.clone());
             self.anon_started.retain(|x| x != &call_id);
             let ok = !crate::claude::result_class::value_is_truthy(block.get("is_error"));
             let pending_edit = self.pending_edits.remove(&call_id);
