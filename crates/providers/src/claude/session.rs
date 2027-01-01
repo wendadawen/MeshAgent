@@ -223,6 +223,8 @@ impl DriverSession for ClaudeSession {
                         .bind_turn(&channel, &state.flags, turn_gen)
                         .await
                     {
+                        let applied = state.model_state.lock().await.applied_model.clone();
+                        state.parser.lock().await.applied_model = applied;
                         *sent = turn_gen;
                         state.sent_turn_notify.notify_waiters();
                         Some(conn_gen)

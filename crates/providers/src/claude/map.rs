@@ -34,6 +34,7 @@ pub(crate) struct ClaudeTurnParser {
     active_stream: Option<ActiveStream>,
     inferences: Vec<TurnInference>,
     model: Option<String>,
+    pub(super) applied_model: Option<String>,
     compact: CompactTracker,
     last_result_meta: ResultClassification,
 }
@@ -75,6 +76,7 @@ impl ClaudeTurnParser {
         self.active_stream = None;
         self.inferences.clear();
         self.model = None;
+        self.applied_model = None;
         self.compact.reset_turn();
         self.last_result_meta = ResultClassification::default();
     }
@@ -482,7 +484,9 @@ impl ClaudeTurnParser {
         {
             turn_usage.inferences = Some(inferences);
         }
-        if let Some(limit) = parse_context_window(msg, self.model.as_deref()) {
+        if let Some(limit) =
+            parse_context_window(msg, self.model.as_deref(), self.applied_model.as_deref())
+        {
             out.push(match self.context.last_used() {
                 Some(used) => DriverEvent::ContextUpdated {
                     used,

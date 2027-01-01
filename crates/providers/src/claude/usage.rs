@@ -493,42 +493,42 @@ pub(super) fn parse_usage(usage: &Value) -> Option<TurnUsage> {
     })
 }
 
-fn strip_model_bracket_suffix(id: &str) -> &str {
-    match id.rsplit_once('[') {
-        Some((base, rest)) if rest.ends_with(']') && !base.is_empty() => base,
-        _ => id,
-    }
-}
+pub(super) fn parse_context_window(
+    msg: &Value,
+    model: Option<&str>,
+    applied: Option<&str>,
+) -> Option<u64> {
+    use super::dynamic::strip_context_suffix;
 
-pub(super) fn parse_context_window(msg: &Value, model: Option<&str>) -> Option<u64> {
     let models = msg.get("modelUsage")?.as_object()?;
-    let usage = model
-        .and_then(|id| {
+    let usage = if let Some(id) = model {
+        let (base, explicit_1m) = strip_context_suffix(id);
+        let mut family = models
+            .iter()
+            .filter(|(key, _)| strip_context_suffix(key).0.eq_ignore_ascii_case(base));
+        let (_, first) = family.next()?;
+        if explicit_1m || family.next().is_some() {
+            // 消息有后缀时优先；同族双档且消息无后缀时只信开轮时已应用的档位。
+            let want_1m = explicit_1m
+                || strip_context_suffix(
+                    applied.filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))?,
+                )
+                .1;
             models
-                .get(id)
-                .or_else(|| {
-                    // 先做保留 `[1m]`/`[1M]` 后缀的大小写不敏感精确匹配，防止回退误命中 200K 项（V50-078）。
-                    models
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(id))
-                        .map(|(_, v)| v)
-                })
-                .or_else(|| {
-                    let target = strip_model_bracket_suffix(id);
-                    if target != id {
-                        return None;
-                    }
-                    models
-                        .iter()
-                        .find(|(k, _)| strip_model_bracket_suffix(k).eq_ignore_ascii_case(target))
-                        .map(|(_, v)| v)
-                })
-        })
-        .or_else(|| {
-            (models.len() == 1)
-                .then(|| models.values().next())
-                .flatten()
-        })?;
+                .iter()
+                .find(|(key, _)| {
+                    let (name, tier) = strip_context_suffix(key);
+                    name.eq_ignore_ascii_case(base) && tier == want_1m
+                })?
+                .1
+        } else {
+            first
+        }
+    } else if models.len() == 1 {
+        models.values().next()?
+    } else {
+        return None;
+    };
     usage
         .get("contextWindow")
         .or_else(|| usage.get("context_window"))
