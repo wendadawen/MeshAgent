@@ -1,6 +1,6 @@
 //! `--resume` 续聊回退条件：仅会话明确缺失才新建并清 `external_id`，其余失败原样上抛。
 
-use std::os::unix::fs::PermissionsExt;
+use crate::test_support::install_shell_script;
 
 use uuid::Uuid;
 
@@ -42,7 +42,6 @@ impl Drop for FakeClaude {
 }
 
 /// 写入伪 `claude`：带 `--resume` 时按 `on_resume` 行为，否则应答 `initialize`；调用参数记入 `calls.log`。
-/// 创建后先执行一次 `--warmup` 空跑，避免 macOS 首次执行新脚本触发安全扫描挤占 500ms 握手超时窗口。
 fn fake_claude(on_resume: &str) -> FakeClaude {
     let dir = std::env::temp_dir().join(format!("meshagent-resume-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -50,9 +49,7 @@ fn fake_claude(on_resume: &str) -> FakeClaude {
     let log = dir.join("calls.log");
     let log_str = log.display();
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-printf '%s\n' "$*" >> "{log_str}"
+        r#"printf '%s\n' "$*" >> "{log_str}"
 case "$*" in *--resume*) {on_resume};; esac
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
@@ -61,13 +58,7 @@ printf '{{"type":"control_response","response":{{"subtype":"success","request_id
 while IFS= read -r _; do :; done
 "#
     );
-    std::fs::write(&bin, script).expect("写入伪 claude");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("授予执行权限");
-    let status = std::process::Command::new(&bin)
-        .arg("--warmup")
-        .status()
-        .expect("预热伪 claude 失败");
-    assert!(status.success(), "预热伪 claude 应正常退出: {status}");
+    install_shell_script(&bin, &script);
     FakeClaude { dir, bin, log }
 }
 

@@ -158,16 +158,15 @@ test("publish-release.sh --strict 在已由前置任务公开并删去 release-p
   try {
     const stubGh = path.join(tmpDir, "gh");
     fs.writeFileSync(
-      stubGh,
-      `#!/usr/bin/env bash
-if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+      `${stubGh}.sh`,
+      `if [ "$1" = "release" ] && [ "$2" = "view" ]; then
   cat "$STUB_RELEASE_JSON"
   exit 0
 fi
 exit 1
 `,
-      { mode: 0o755 },
     );
+    fs.symlinkSync(path.join(SCRIPTS_DIR, "../../tests/fixtures/run-script.sh"), stubGh);
     const runStrict = (payload) => {
       const jsonPath = path.join(tmpDir, "release.json");
       fs.writeFileSync(jsonPath, JSON.stringify(payload));

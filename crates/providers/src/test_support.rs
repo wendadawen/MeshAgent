@@ -128,3 +128,14 @@ pub(crate) fn test_model_info(id: &str, label: &str) -> ModelInfo {
         default_context_tier: None,
     }
 }
+
+/// 动态内容只作为数据，执行入口始终指向只读夹具。
+#[cfg(unix)]
+pub(crate) fn install_shell_script(bin: &std::path::Path, script: &str) {
+    let runner = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/run-script.sh"
+    );
+    std::fs::write(bin.with_extension("sh"), script).expect("写入测试脚本");
+    std::os::unix::fs::symlink(runner, bin).expect("链接固定入口");
+}

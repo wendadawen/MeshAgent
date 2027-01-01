@@ -121,13 +121,21 @@ async fn symlink_data_dir_is_rejected_and_new_dir_uses_0700() -> Result<(), Stri
 #[tokio::test]
 async fn start_reports_fast_exit_status_and_concurrent_stop_without_waiting_15s()
 -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
-    let fast_fail = dir.path().join("fast-fail");
-    std::fs::write(&fast_fail, b"#!/bin/sh\nexit 42\n").map_err(|err| err.to_string())?;
-    std::fs::set_permissions(&fast_fail, std::fs::Permissions::from_mode(0o700))
+    let script = |name: &str, body: &str| -> Result<_, String> {
+        let bin = dir.path().join(name);
+        std::fs::write(bin.with_extension("sh"), body).map_err(|err| err.to_string())?;
+        std::os::unix::fs::symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../tests/fixtures/run-script.sh"
+            ),
+            &bin,
+        )
         .map_err(|err| err.to_string())?;
+        Ok(bin)
+    };
+    let fast_fail = script("fast-fail", "exit 42")?;
 
     let hub = LocalHub::with_options(LocalHubOptions {
         data_dir: Some(dir.path().to_owned()),
@@ -194,10 +202,10 @@ async fn start_reports_fast_exit_status_and_concurrent_stop_without_waiting_15s(
     drop(busy_listener);
 
     // 验证 BUG-197：READY_WAIT 期间进入更新闸门必须立刻停止子进程并报错。
-    let sleeper = dir.path().join("sleeper");
-    std::fs::write(&sleeper, b"#!/bin/sh\nsleep 30\n").map_err(|err| err.to_string())?;
-    std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o700))
-        .map_err(|err| err.to_string())?;
+    let sleeper = script(
+        "sleeper",
+        r#"mkfifo "$MESHAGENT_HOME/hold" && read -r line < "$MESHAGENT_HOME/hold""#,
+    )?;
     let hub_gate = std::sync::Arc::new(LocalHub::with_options(LocalHubOptions {
         data_dir: Some(dir.path().to_owned()),
         server_bin: Some(sleeper.clone()),

@@ -241,7 +241,7 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
 #[cfg(unix)]
 mod signals {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
     use tokio::io::AsyncReadExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -269,10 +269,9 @@ mod signals {
         });
         let script = dir.join("mesh-server");
         std::fs::write(
-            &script,
+            script.with_extension("sh"),
             format!(
-                r#"#!/bin/sh
-cd "$MESHAGENT_HOME" || exit 1
+                r#"cd "$MESHAGENT_HOME" || exit 1
 mkfifo hold || exit 1
 exec 3<>hold
 exec 4>alive
@@ -282,7 +281,13 @@ read -r line <&3
 "#
             ),
         )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../tests/fixtures/run-script.sh"
+            ),
+            &script,
+        )?;
         let hub = LocalHub::with_options(LocalHubOptions {
             data_dir: Some(dir.to_owned()),
             server_bin: Some(script),
