@@ -556,3 +556,28 @@ async fn five_decisions_and_two_done() {
     q.shutdown();
     tokio::time::timeout(WAIT, join).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn tap_releases_gate() {
+    let (q, join) = MobileNotifyQueue::start(|_, _, _| true, |_| {});
+    let e = NotifyEngine::new();
+    for i in 0..40 {
+        let p = NotificationPayload {
+            target: NotifyTarget::new(
+                "h",
+                Some("s"),
+                NotifyTargetKind::Done,
+                Some(&format!("t{i}")),
+                None,
+            ),
+            ..plain_payload("提示")
+        };
+        assert!(q.deliver_async(&e, p, "验证").await);
+        let _ = q.consume_click(&e, FIRST_NOTIFICATION_ID + i, |_| true);
+        q.enqueue_remove(e.dismiss_informational());
+        q.enqueue_remove(e.dismiss_session("h", "s").0);
+    }
+    assert_eq!(q.gate.lock().unwrap().live_tokens.len(), 0);
+    q.shutdown();
+    tokio::time::timeout(WAIT, join).await.unwrap().unwrap();
+}

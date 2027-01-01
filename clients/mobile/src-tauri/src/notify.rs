@@ -222,6 +222,7 @@ pub async fn deliver(
 
 /// 将 Tauri 插件上报的点击动作交由共享通知引擎按进程内登记表核验与路由。
 pub fn handle_action_performed<F>(
+    queue: &MobileNotifyQueue,
     engine: &NotifyEngine,
     performed: &ActionPerformed,
     has_hub: F,
@@ -229,8 +230,11 @@ pub fn handle_action_performed<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let notif_id = performed.notification().map(ActiveNotification::id);
-    engine.resolve_click(performed.action_id(), notif_id, has_hub)
+    if performed.action_id() != mesh_connector::notify::TAP_ACTION_ID {
+        return None;
+    }
+    let id = performed.notification().map(ActiveNotification::id)?;
+    queue.consume_click(engine, id, has_hub)
 }
 
 fn show_notification(

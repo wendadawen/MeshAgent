@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mesh_connector::notify::{FIRST_NOTIFICATION_ID, NotificationPayload, NotifyEngine};
+use mesh_connector::notify::{
+    FIRST_NOTIFICATION_ID, NotificationPayload, NotifyEngine, NotifyTarget, TAP_ACTION_ID,
+};
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -195,6 +197,18 @@ impl MobileNotifyQueue {
             gate.pending_removes.extend(overflow_ids);
             self.wake.notify_one();
         }
+    }
+
+    // 与槽位登记保持 gate → engine 的同一锁序。先消费当前 ID，禁止旧点击在解锁后清掉复用槽。
+    pub(super) fn consume_click(
+        &self,
+        engine: &NotifyEngine,
+        id: i32,
+        has_hub: impl Fn(&str) -> bool,
+    ) -> Option<NotifyTarget> {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.invalidate(&[id]);
+        engine.resolve_click(TAP_ACTION_ID, Some(id), has_hub)
     }
 
     pub(super) fn enqueue_remove(&self, ids: Vec<i32>) {

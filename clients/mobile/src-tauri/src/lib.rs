@@ -63,9 +63,12 @@ fn register_notification_action_listener(
         let performed = performed.clone();
         // has_hub 即便缓存命中也要读取文件元数据，不能占用插件回调线程。
         tauri::async_runtime::spawn_blocking(move || {
-            if let Some(target) = notify::handle_action_performed(&notifier, &performed, |hub_id| {
-                hubs.has_hub(hub_id)
-            }) {
+            if let Some(target) = notify::handle_action_performed(
+                &emit_app.state::<notify::MobileNotifyQueue>(),
+                &notifier,
+                &performed,
+                |hub_id| hubs.has_hub(hub_id),
+            ) {
                 emit_notification_click(&emit_app, target, |stale| {
                     notifier.stash_failed_emit(stale);
                 });
