@@ -128,17 +128,18 @@ pub(super) async fn search_sessions(
     let mut hits = Vec::with_capacity(cap);
     if extra_terms.is_empty() {
         let rows = sqlx::query(
-            "WITH matched AS MATERIALIZED ( \
-                 SELECT f.rowid AS doc_rowid, f.session_id, s.updated_at, bm25(session_search_fts) AS rank \
-                 FROM session_search_fts f JOIN sessions s ON s.id = f.session_id \
-                 WHERE session_search_fts MATCH ?1 AND s.parent_id IS NULL AND (?2 <> 0 OR s.archived = 0)), \
-             top_hits AS ( \
-                 SELECT doc_rowid, session_id, updated_at, MIN(rank) AS best_rank \
-                 FROM matched GROUP BY session_id ORDER BY best_rank ASC, updated_at DESC LIMIT ?3) \
-             SELECT top_hits.session_id, s.title, s.cwd, s.archived, f.raw_text, top_hits.updated_at \
-             FROM top_hits JOIN sessions s ON s.id = top_hits.session_id \
-             JOIN session_search_fts f ON f.rowid = top_hits.doc_rowid \
-             ORDER BY top_hits.best_rank ASC, top_hits.updated_at DESC",
+            "WITH best AS (
+                SELECT d.session_id, f.rowid AS doc_id, MIN(f.rank) AS score
+                FROM session_search_fts f JOIN session_search_docs d ON d.doc_id=f.rowid
+                WHERE session_search_fts MATCH ?1 GROUP BY d.session_id
+             ), top_hits AS MATERIALIZED (
+                SELECT b.*,s.title,s.cwd,s.archived,s.updated_at FROM best b JOIN sessions s ON s.id=b.session_id
+                WHERE s.parent_id IS NULL AND (?2<>0 OR s.archived=0)
+                ORDER BY b.score,s.updated_at DESC,b.session_id LIMIT ?3
+             )
+             SELECT t.session_id,t.title,t.cwd,t.archived,t.updated_at,f.raw_text FROM top_hits t
+             JOIN session_search_fts f ON f.rowid=t.doc_id
+             ORDER BY t.score,t.updated_at DESC,t.session_id",
         )
         .bind(&fts_query)
         .bind(i64::from(include_archived))
@@ -147,12 +148,7 @@ pub(super) async fn search_sessions(
         .await
         .map_err(query_err)?;
         for row in rows {
-            if hits.len() >= cap {
-                break;
-            }
-            if let Some((hit, _)) = decode_search_row(&row, trimmed) {
-                hits.push(hit);
-            }
+            hits.push(decode_search_row(&row, trimmed).map_err(query_err)?.0);
         }
         return Ok(hits);
     }
@@ -172,17 +168,16 @@ pub(super) async fn search_sessions(
     .bind(EXTRA_TERMS_MAX_SCAN as i64)
     .fetch(pool);
     while let Some(row) = rows.try_next().await.map_err(query_err)? {
-        if let Some((hit, raw_text)) = decode_search_row(&row, trimmed) {
-            if seen_sessions.contains(&hit.session_id) {
-                continue;
-            }
-            let hay = normalize_for_match(&raw_text);
-            if extra_terms.iter().all(|term| hay.contains(term.as_str())) {
-                seen_sessions.insert(hit.session_id.clone());
-                hits.push(hit);
-                if hits.len() >= cap {
-                    break;
-                }
+        let (hit, raw_text) = decode_search_row(&row, trimmed).map_err(query_err)?;
+        if seen_sessions.contains(&hit.session_id) {
+            continue;
+        }
+        let hay = normalize_for_match(&raw_text);
+        if extra_terms.iter().all(|term| hay.contains(term.as_str())) {
+            seen_sessions.insert(hit.session_id.clone());
+            hits.push(hit);
+            if hits.len() >= cap {
+                break;
             }
         }
     }
@@ -192,29 +187,19 @@ pub(super) async fn search_sessions(
 fn decode_search_row(
     row: &sqlx::sqlite::SqliteRow,
     trimmed: &str,
-) -> Option<(SessionSearchHit, String)> {
-    // 逐行容错解码，单条损坏会话记录不得拖垮健康会话检索（BUG-357）。
-    let decoded = (|| -> Result<(SessionSearchHit, String), sqlx::Error> {
-        let cwd_raw: String = row.try_get("cwd")?;
-        let raw_text: String = row.try_get("raw_text")?;
-        let title: String = row.try_get("title")?;
-        let hit = SessionSearchHit {
-            session_id: row.try_get("session_id")?,
-            title,
-            cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
-            archived: row.try_get::<i64, _>("archived")? != 0,
-            snippet: extract_snippet(&raw_text, trimmed),
-            updated_at: row.try_get("updated_at")?,
-        };
-        Ok((hit, raw_text))
-    })();
-    match decoded {
-        Ok(pair) => Some(pair),
-        Err(err) => {
-            tracing::warn!("跳过损坏的搜索命中行：{err}");
-            None
-        }
-    }
+) -> Result<(SessionSearchHit, String), sqlx::Error> {
+    let cwd_raw: String = row.try_get("cwd")?;
+    let raw_text: String = row.try_get("raw_text")?;
+    let title: String = row.try_get("title")?;
+    let hit = SessionSearchHit {
+        session_id: row.try_get("session_id")?,
+        title,
+        cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
+        archived: row.try_get::<i64, _>("archived")? != 0,
+        snippet: extract_snippet(&raw_text, trimmed),
+        updated_at: row.try_get("updated_at")?,
+    };
+    Ok((hit, raw_text))
 }
 
 pub(super) enum SessionScope {
