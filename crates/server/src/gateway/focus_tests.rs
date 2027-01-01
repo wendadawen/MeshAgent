@@ -172,6 +172,8 @@ fn register_conn_supersedes_focus_evicts_oldest_zombie_and_blocks_confirmed_resu
         }
     ));
     let r2 = reg.register_conn(c2, "link-a").expect("c2 registered");
+    assert!(!reg.should_skip_body_stream(c1, Some("s1")));
+    reg.confirm_takeover(c2, "link-a");
     assert!(reg.should_skip_body_stream(c1, Some("s1")));
     assert!(reg.should_skip_body_stream(c1, Some("s2")));
     assert!(!reg.is_watching_session(c1, Some("s1")));
@@ -252,10 +254,11 @@ fn aborted_unconfirmed_probe_restores_surviving_connection_focus_without_poisoni
 
     // 唤醒探活连接仅完成 Hello/Welcome 注册，尚未接管便被客户端取消断开。
     reg.register_conn(probe, "desktop-1").expect("probe");
+    assert!(!reg.should_skip_body_stream(live, Some("s1")));
     assert!(!reg.has_other_desktop_viewing(mobile, Some("s1")));
     reg.remove(probe);
 
-    // 唯一存活的健康连接自动恢复焦点与后续 SetFocus 能力，不被探活永久毒化。
+    // 探测取消前后，活动连接的焦点和后续设置能力保持不变。
     assert!(reg.has_other_desktop_viewing(mobile, Some("s1")));
     assert!(!reg.should_skip_body_stream(live, Some("s1")));
     assert!(reg.should_skip_body_stream(live, Some("s2")));

@@ -25,6 +25,7 @@ struct LinkQuota {
     emergency_inflight: Arc<Semaphore>,
     heavy_inflight: Arc<Semaphore>,
     active_conns: usize,
+    confirmed_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +39,6 @@ struct FocusState {
 
 struct ConnMeta {
     link_id: String,
-    superseded: bool,
-    confirmed_takeover: bool,
     registered_seq: u64,
     evict_tx: watch::Sender<bool>,
 }
@@ -55,9 +54,7 @@ pub(super) struct RegisteredConn {
 #[derive(Default)]
 struct FocusInner {
     conns: HashMap<Uuid, FocusState>,
-    stashed_focus: HashMap<Uuid, FocusState>,
     conn_meta: HashMap<Uuid, ConnMeta>,
-    link_latest: HashMap<String, Uuid>,
     link_quotas: HashMap<String, LinkQuota>,
     next_seq: u64,
 }
@@ -68,80 +65,43 @@ impl FocusInner {
         self.next_seq
     }
 
-    fn evict_conn(&mut self, victim_id: Uuid) {
-        self.conns.remove(&victim_id);
-        self.stashed_focus.remove(&victim_id);
-        if let Some(meta) = self.conn_meta.remove(&victim_id) {
-            let _ = meta.evict_tx.send(true);
-            if self
-                .link_latest
-                .get(&meta.link_id)
-                .is_some_and(|latest| *latest == victim_id)
-            {
-                self.link_latest.remove(&meta.link_id);
-            }
-            if let Some(quota) = self.link_quotas.get_mut(&meta.link_id) {
-                quota.active_conns = quota.active_conns.saturating_sub(1);
+    fn remove(&mut self, id: Uuid) -> Option<ConnMeta> {
+        self.conns.remove(&id);
+        let meta = self.conn_meta.remove(&id)?;
+        if let Some(quota) = self.link_quotas.get_mut(&meta.link_id) {
+            quota.active_conns -= 1;
+            if quota.active_conns == 0 {
+                self.link_quotas.remove(&meta.link_id);
             }
         }
+        Some(meta)
     }
 
-    fn drop_stashed_for_link(&mut self, link_id: &str, keep_conn: Uuid) {
-        let drop_ids: Vec<Uuid> = self
-            .conn_meta
-            .iter()
-            .filter(|(id, m)| **id != keep_conn && m.link_id == link_id)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in drop_ids {
-            self.stashed_focus.remove(&id);
-        }
+    fn superseded(&self, id: Uuid) -> bool {
+        self.conn_meta.get(&id).is_some_and(|m| {
+            self.link_quotas
+                .get(&m.link_id)
+                .is_some_and(|q| m.registered_seq < q.confirmed_seq)
+        })
     }
 
-    /// 将 `conn_id` 激活为该 Link 当前最新连接：暂存并清空旧连接焦点归属且标记 `superseded`；
-    /// 若该新连接仅为未接管即中止的探活连接，断开时将由 `remove` 还原唯一存活连接状态。
-    fn activate_conn(
-        &mut self,
-        conn_id: Uuid,
-        link_id: &str,
-        evict_tx: Option<watch::Sender<bool>>,
-    ) {
-        if let Some(prev_id) = self.link_latest.insert(link_id.to_owned(), conn_id)
-            && prev_id != conn_id
-        {
-            if let Some(prev_state) = self.conns.get_mut(&prev_id) {
-                if prev_state.active || prev_state.session_id.is_some() {
-                    self.stashed_focus.insert(prev_id, prev_state.clone());
-                }
-                prev_state.active = false;
-                prev_state.session_id = None;
-            }
-            if let Some(prev_meta) = self.conn_meta.get_mut(&prev_id) {
-                prev_meta.superseded = true;
-            }
+    /// 登记仅占配额。收到真实指令才推进接管序号，旧连接断开不回退。
+    fn confirm(&mut self, id: Uuid, link: &str) -> bool {
+        let Some(meta) = self.conn_meta.get(&id).filter(|m| m.link_id == link) else {
+            return false;
+        };
+        let Some(q) = self.link_quotas.get_mut(link) else {
+            return false;
+        };
+        if meta.registered_seq < q.confirmed_seq {
+            return false;
         }
-        for (id, state) in &mut self.conns {
-            if *id != conn_id && state.link_id.as_deref() == Some(link_id) {
-                state.active = false;
-                state.session_id = None;
-            }
+        if meta.registered_seq > q.confirmed_seq {
+            q.confirmed_seq = meta.registered_seq;
+            self.conns
+                .retain(|key, state| *key == id || state.link_id.as_deref() != Some(link));
         }
-        if let Some(meta) = self.conn_meta.get_mut(&conn_id) {
-            meta.superseded = false;
-            return;
-        }
-        let seq = self.next_registered_seq();
-        let tx = evict_tx.unwrap_or_else(|| watch::channel(false).0);
-        self.conn_meta.insert(
-            conn_id,
-            ConnMeta {
-                link_id: link_id.to_owned(),
-                superseded: false,
-                confirmed_takeover: false,
-                registered_seq: seq,
-                evict_tx: tx,
-            },
-        );
+        true
     }
 }
 
@@ -168,22 +128,30 @@ fn normalize_stream(stream: StreamFilter) -> StreamFilter {
 
 impl FocusRegistry {
     /// 新认证连接上线时登记其所属 Link：若已满 `MAX_CONNS_PER_LINK` 则主动淘汰最老已取代连接，
-    /// 分配共享并发信号量并临时接管焦点。
+    /// 优先淘汰未接管的探测连接，保留当前连接。
     pub(super) fn register_conn(&self, conn_id: Uuid, link_id: &str) -> Option<RegisteredConn> {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
         let at_cap = inner
             .link_quotas
             .get(link_id)
             .is_some_and(|q| q.active_conns >= MAX_CONNS_PER_LINK);
+        if inner.conn_meta.contains_key(&conn_id) {
+            return None;
+        }
         if at_cap {
+            let confirmed = inner.link_quotas.get(link_id)?.confirmed_seq;
             let victim = inner
                 .conn_meta
                 .iter()
-                .filter(|(id, m)| m.link_id == link_id && **id != conn_id)
-                .min_by_key(|(_, m)| (!m.superseded, m.registered_seq))
+                .filter(|(id, m)| {
+                    m.link_id == link_id && **id != conn_id && m.registered_seq != confirmed
+                })
+                .min_by_key(|(_, m)| m.registered_seq)
                 .map(|(id, _)| *id);
             if let Some(victim_id) = victim {
-                inner.evict_conn(victim_id);
+                if let Some(meta) = inner.remove(victim_id) {
+                    let _ = meta.evict_tx.send(true);
+                }
             }
         }
         let quota = inner
@@ -194,6 +162,7 @@ impl FocusRegistry {
                 emergency_inflight: Arc::new(Semaphore::new(LINK_MAX_EMERGENCY_INFLIGHT_RPCS)),
                 heavy_inflight: Arc::new(Semaphore::new(LINK_MAX_HEAVY_INFLIGHT_RPCS)),
                 active_conns: 0,
+                confirmed_seq: 0,
             });
         if quota.active_conns >= MAX_CONNS_PER_LINK {
             return None;
@@ -203,7 +172,15 @@ impl FocusRegistry {
         let emergency_inflight = Arc::clone(&quota.emergency_inflight);
         let heavy_inflight = Arc::clone(&quota.heavy_inflight);
         let (evict_tx, evict_rx) = watch::channel(false);
-        inner.activate_conn(conn_id, link_id, Some(evict_tx));
+        let registered_seq = inner.next_registered_seq();
+        inner.conn_meta.insert(
+            conn_id,
+            ConnMeta {
+                registered_seq,
+                link_id: link_id.to_owned(),
+                evict_tx,
+            },
+        );
         Some(RegisteredConn {
             inflight,
             emergency_inflight,
@@ -214,22 +191,7 @@ impl FocusRegistry {
 
     /// 收到该连接发出的任意已鉴权指令时确认其正式接管，彻底封禁旧连接回退复活。
     pub(crate) fn confirm_takeover(&self, conn_id: Uuid, link_id: &str) {
-        let mut inner = crate::util::lock_unpoisoned(&self.inner);
-        let is_active = inner
-            .conn_meta
-            .get(&conn_id)
-            .is_some_and(|m| !m.superseded && m.link_id == link_id)
-            && inner
-                .link_latest
-                .get(link_id)
-                .is_some_and(|latest| *latest == conn_id);
-        if !is_active {
-            return;
-        }
-        if let Some(meta) = inner.conn_meta.get_mut(&conn_id) {
-            meta.confirmed_takeover = true;
-        }
-        inner.drop_stashed_for_link(link_id, conn_id);
+        crate::util::lock_unpoisoned(&self.inner).confirm(conn_id, link_id);
     }
 
     /// 按所属 Link 更新指定连接的聚焦会话、前后台状态与高频流过滤模式；
@@ -244,24 +206,9 @@ impl FocusRegistry {
         stream: StreamFilter,
     ) -> bool {
         let mut inner = crate::util::lock_unpoisoned(&self.inner);
-        match inner.conn_meta.get(&conn_id) {
-            Some(meta) if meta.superseded => return false,
-            Some(meta) if meta.link_id == link_id => {
-                if inner
-                    .link_latest
-                    .get(link_id)
-                    .is_some_and(|latest| *latest != conn_id)
-                {
-                    return false;
-                }
-            }
-            // 未注册或已被淘汰/移除的连接严禁强行复活劫持焦点或破坏 `active_conns` 配额计数。
-            _ => return false,
+        if !inner.confirm(conn_id, link_id) {
+            return false;
         }
-        if let Some(meta) = inner.conn_meta.get_mut(&conn_id) {
-            meta.confirmed_takeover = true;
-        }
-        inner.drop_stashed_for_link(link_id, conn_id);
         let cleaned = session_id
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
@@ -303,44 +250,8 @@ impl FocusRegistry {
         );
     }
 
-    /// 连接断开时清理其聚焦状态、连接元数据与共享配额引用计数；
-    /// 若断开的是从未接管即被取消的探活连接，则自动恢复同 Link 最新存活连接，杜绝永久毒化。
     pub(crate) fn remove(&self, conn_id: Uuid) {
-        let mut inner = crate::util::lock_unpoisoned(&self.inner);
-        inner.conns.remove(&conn_id);
-        inner.stashed_focus.remove(&conn_id);
-        if let Some(meta) = inner.conn_meta.remove(&conn_id) {
-            let was_latest = inner
-                .link_latest
-                .get(&meta.link_id)
-                .is_some_and(|latest| *latest == conn_id);
-            if was_latest {
-                inner.link_latest.remove(&meta.link_id);
-                if !meta.confirmed_takeover {
-                    let survivor = inner
-                        .conn_meta
-                        .iter()
-                        .filter(|(_, m)| m.link_id == meta.link_id)
-                        .max_by_key(|(_, m)| m.registered_seq)
-                        .map(|(id, _)| *id);
-                    if let Some(prev_id) = survivor {
-                        if let Some(prev_meta) = inner.conn_meta.get_mut(&prev_id) {
-                            prev_meta.superseded = false;
-                        }
-                        inner.link_latest.insert(meta.link_id.clone(), prev_id);
-                        if let Some(restored) = inner.stashed_focus.remove(&prev_id) {
-                            inner.conns.insert(prev_id, restored);
-                        }
-                    }
-                }
-            }
-            if let Some(quota) = inner.link_quotas.get_mut(&meta.link_id) {
-                quota.active_conns = quota.active_conns.saturating_sub(1);
-                if quota.active_conns == 0 {
-                    inner.link_quotas.remove(&meta.link_id);
-                }
-            }
-        }
+        crate::util::lock_unpoisoned(&self.inner).remove(conn_id);
     }
 
     fn has_other_desktop_viewing_locked(inner: &FocusInner, conn_id: Uuid, sid: &str) -> bool {
@@ -360,6 +271,9 @@ impl FocusRegistry {
                 && state.desktop
                 && state.active
                 && state.session_id.as_deref() == Some(sid)
+                // 切链确认前仍转发正文，但不能以可能已经半开的桌面连接抑制移动通知。
+                && inner.conn_meta.get(other_id).is_none_or(|old|!inner.conn_meta.values().any(|m|
+                    m.link_id==old.link_id && m.registered_seq>old.registered_seq))
         })
     }
 
@@ -400,16 +314,6 @@ impl FocusRegistry {
         }
     }
 
-    fn is_superseded(inner: &FocusInner, conn_id: Uuid) -> bool {
-        inner.conn_meta.get(&conn_id).is_some_and(|meta| {
-            meta.superseded
-                && inner
-                    .link_latest
-                    .get(&meta.link_id)
-                    .is_some_and(|latest| *latest != conn_id)
-        })
-    }
-
     /// 当前连接是否显式订阅了指定会话的实时流（`StreamFilter::Session` 且未被同 Link 新连接取代）。
     /// 用于对用户正在直视的子会话放行完整提问与正文流，同时保持未显式聚焦的子会话后台静音。
     pub(crate) fn is_watching_session(&self, conn_id: Uuid, session_id: Option<&str>) -> bool {
@@ -417,7 +321,7 @@ impl FocusRegistry {
             return false;
         };
         let inner = crate::util::lock_unpoisoned(&self.inner);
-        if Self::is_superseded(&inner, conn_id) {
+        if inner.superseded(conn_id) {
             return false;
         }
         matches!(
@@ -433,7 +337,7 @@ impl FocusRegistry {
         };
         let inner = crate::util::lock_unpoisoned(&self.inner);
         // 若同 Link 已有更新的活跃连接，对排空中的旧连接静默正文流，避免重复推送与带宽浪费。
-        if Self::is_superseded(&inner, conn_id) {
+        if inner.superseded(conn_id) {
             return true;
         }
         let Some(state) = inner.conns.get(&conn_id) else {
