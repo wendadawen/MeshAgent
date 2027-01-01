@@ -49,6 +49,7 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
     requestId: string,
     isChildSource: boolean,
     text: string,
+    deferred: boolean,
   ) => Promise<boolean>;
 }) {
   const {
@@ -85,6 +86,7 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
           item.requestId,
           item.sourceTitle !== null,
           text,
+          Boolean(item.part.deferred),
         );
         if (ok) clearDraft();
         return ok;
@@ -267,8 +269,8 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   );
 
   const handleSubmitAnswer = useCallback(
-    (sid: string, requestId: string, isChildSource: boolean, text: string) =>
-      submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, text), false),
+    (sid: string, requestId: string, isChildSource: boolean, text: string, deferred: boolean) =>
+      submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, text), !deferred),
     [submitDecision],
   );
 

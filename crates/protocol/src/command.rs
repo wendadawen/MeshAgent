@@ -197,6 +197,9 @@ pub enum Command {
         steer: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
+        turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
         idempotency_key: Option<String>,
     },
     /// 立即发送排队中的指定消息：空闲态直接发送；忙态打断当前轮次，收尾后立刻启动。
@@ -218,9 +221,19 @@ pub enum Command {
     /// 恢复因打断或续跑失败而处于搁置态的排队队列（空闲态立即出队启动）。
     ResumeQueue { session_id: String },
     /// 打断当前正在执行的轮次。
-    InterruptSession { session_id: String },
+    InterruptSession {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        turn_id: Option<String>,
+    },
     /// 停止全部：打断顶层主会话及其全部直属且未归档子会话（不影响后台任务）。
-    InterruptSessionAll { session_id: String },
+    InterruptSessionAll {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        turn_id: Option<String>,
+    },
     /// 只读分页读取某轮协作的受限事件快照（严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
     GetCollabTurnEvents {
         parent_id: String,

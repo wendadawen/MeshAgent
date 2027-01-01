@@ -42,6 +42,7 @@ async fn send_message_validates_images_and_bounds_aligned_with_frame_budget() ->
             Some(&principal),
             "local",
             Command::SendMessage {
+                turn_id: None,
                 session_id: session.id.clone(),
                 text,
                 images,

@@ -385,6 +385,25 @@ fn message_accepted(reply: Reply) -> Result<(bool, Option<String>), String> {
     }
 }
 
+pub async fn observed_turn(pool: &HubPool, hub: &str, sid: &str) -> Result<Option<String>, String> {
+    let Reply::SessionDetail { events, .. } = rpc(
+        pool,
+        hub,
+        Command::GetSession {
+            session_id: sid.to_owned(),
+            limit: None,
+        },
+    )
+    .await?
+    else {
+        return Err("缺少会话详情".into());
+    };
+    Ok(events.into_iter().rev().find_map(|env| match env.event {
+        Event::TurnStarted { turn_id, .. } => Some(turn_id),
+        _ => None,
+    }))
+}
+
 pub async fn send_text(
     pool: &HubPool,
     hub_id: &str,
@@ -400,6 +419,11 @@ pub async fn send_text(
             text: text.to_owned(),
             images: Vec::new(),
             steer,
+            turn_id: if steer {
+                observed_turn(pool, hub_id, session_id).await?
+            } else {
+                None
+            },
             idempotency_key: None,
         },
     )

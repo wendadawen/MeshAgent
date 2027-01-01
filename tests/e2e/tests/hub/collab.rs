@@ -314,6 +314,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
             &pool,
             hub,
             Command::InterruptSessionAll {
+                turn_id: None,
                 session_id: parent_id.clone()
             }
         )
@@ -332,6 +333,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         &pool,
         hub,
         Command::InterruptSessionAll {
+            turn_id: None,
             session_id: parent_id,
         },
         ErrorCode::SessionIdle,
@@ -342,6 +344,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         &pool,
         hub,
         Command::InterruptSession {
+            turn_id: crate::common::observed_turn(&pool, hub, &other_parent).await?,
             session_id: other_parent,
         },
     )
@@ -384,6 +387,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         [
             turn_events_cmd(&ask_p, &ask_of_ask, &turn_id, None, Some(50)),
             Command::InterruptSessionAll {
+                turn_id: None,
                 session_id: auto_p.clone(),
             },
         ],
@@ -430,6 +434,7 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
             &peer_pool,
             peer_hub,
             Command::InterruptSessionAll {
+                turn_id: crate::common::observed_turn(&peer_pool, peer_hub, &auto_p).await?,
                 session_id: auto_p.clone()
             }
         )

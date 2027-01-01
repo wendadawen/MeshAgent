@@ -437,8 +437,25 @@ impl SessionManager {
         &self,
         session_id: &str,
         text: &str,
+        images: Vec<ImageAttachment>,
+        steer: bool,
+    ) -> Result<(bool, Option<String>), SessionError> {
+        let target = if steer {
+            self.observed_turn(session_id).await?
+        } else {
+            None
+        };
+        self.send_observed(session_id, text, images, steer, target.as_deref())
+            .await
+    }
+
+    pub(crate) async fn send_observed(
+        &self,
+        session_id: &str,
+        text: &str,
         mut images: Vec<ImageAttachment>,
         steer: bool,
+        expected: Option<&str>,
     ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
         let text = text.trim();
@@ -457,6 +474,11 @@ impl SessionManager {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
+            }
+            if steer && (expected.is_none() || expected != state.turn_id()) {
+                return Err(SessionError::InvalidInput(
+                    "当前轮次已结束，插话未发送".into(),
+                ));
             }
             check_agy_deferred_images(&state, &images)?;
             let busy = is_busy(state.session.status);

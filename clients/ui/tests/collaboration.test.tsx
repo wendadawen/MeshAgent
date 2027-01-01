@@ -248,6 +248,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       expect(invokeSpy).toHaveBeenCalledWith(MOCK_HUB_ID, {
         type: "interrupt_session",
         session_id: "s-collab-4",
+        turn_id: "ct-4-2",
       }),
     );
     expect(invokeSpy.mock.calls.map(([, c]) => c.type)).not.toContain("send_message");

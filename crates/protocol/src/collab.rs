@@ -190,6 +190,7 @@ mod tests {
         assert_eq!(
             stop_all,
             Command::InterruptSessionAll {
+                turn_id: None,
                 session_id: "p1".into()
             }
         );

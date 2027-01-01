@@ -17,7 +17,7 @@ use crate::sessions::turn::launch_promoted_message;
 /// `interrupt_session_all` 第一阶段（父锁内确认并确立暂停）的阶段结果。
 pub(super) struct PreparedInterruptAll {
     first_err: Option<SessionError>,
-    busy_children: Vec<Arc<LiveSession>>,
+    busy_children: Vec<(Arc<LiveSession>, String)>,
     /// 父会话原本空闲或打断父会话失败（不触发父 `TurnFinished(interrupted)`）却确立了暂停时，阶段二须及时上报待父子提问。
     escalate_parent_id: Option<String>,
 }
@@ -77,9 +77,33 @@ impl SessionManager {
 
     /// 仅打断当前会话的当前执行；顶层会话同步持久化暂停协作自动继续，直到用户主动继续。
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let target = self.observed_turn(session_id).await?;
+        self.interrupt_observed(session_id, target.as_deref()).await
+    }
+    pub(super) async fn observed_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .live_for(session_id)
+            .await?
+            .inner
+            .lock()
+            .await
+            .turn_id()
+            .map(str::to_owned))
+    }
+    pub(crate) async fn interrupt_observed(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+    ) -> Result<(), SessionError> {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
+        if expected.is_none() || live.inner.lock().await.turn_id() != expected {
+            return Err(SessionError::Idle);
+        }
         let is_top_level = live.inner.lock().await.session.parent_id.is_none();
         control_locked(
             &self.engine,
@@ -100,9 +124,13 @@ impl SessionManager {
         let Some(live) = self.existing_owned_child_live(parent_id, child_id).await? else {
             return Err(SessionError::Idle);
         };
+        let target = live.inner.lock().await.turn_id().map(str::to_owned);
         live.touch().await;
         let _action = live.action.lock().await;
         Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
+        if target.is_none() || live.inner.lock().await.turn_id() != target.as_deref() {
+            return Err(SessionError::Idle);
+        }
         self.ensure_active_top_parent(parent_id).await?;
         control_locked(&self.engine, &live, Control::Stop { pause: false }).await
     }
@@ -168,7 +196,16 @@ impl SessionManager {
     /// 若已确认忙碌的子项在打断前自然完成，仍保留暂停直到用户主动继续且结果可查；
     /// 释放父锁后不再写回暂停标记，绝不覆盖并发的用户恢复或后续停止。
     pub async fn interrupt_session_all(&self, session_id: &str) -> Result<(), SessionError> {
-        let prepared = self.prepare_interrupt_all(session_id).await?;
+        let target = self.observed_turn(session_id).await?;
+        self.interrupt_all_observed(session_id, target.as_deref())
+            .await
+    }
+    pub(crate) async fn interrupt_all_observed(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let prepared = self.prepare_interrupt_all(session_id, expected).await?;
         self.finish_interrupt_all(prepared).await
     }
 
@@ -176,10 +213,14 @@ impl SessionManager {
     pub(super) async fn prepare_interrupt_all(
         &self,
         session_id: &str,
+        expected: Option<&str>,
     ) -> Result<PreparedInterruptAll, SessionError> {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
+        if live.inner.lock().await.turn_id() != expected {
+            return Err(SessionError::Idle);
+        }
         let (archived, is_top_level, busy) = {
             let state = live.inner.lock().await;
             (
@@ -217,7 +258,7 @@ impl SessionManager {
             for child in self.live_busy_attached_children(session_id).await {
                 if !busy_children
                     .iter()
-                    .any(|existing| Arc::ptr_eq(existing, &child))
+                    .any(|existing| Arc::ptr_eq(&existing.0, &child.0))
                 {
                     busy_children.push(child);
                 }
@@ -259,18 +300,21 @@ impl SessionManager {
             let busy_ids: HashSet<String> = prepared
                 .busy_children
                 .iter()
-                .map(|child| child.id.clone())
+                .map(|(child, _)| child.id.clone())
                 .collect();
             // 先立即上报空闲子会话的待父提问，避免等待慢子进程打断。
             self.escalate_paused_parent_questions(parent_id, &busy_ids)
                 .await;
         }
         let mut tasks = tokio::task::JoinSet::new();
-        for child_live in prepared.busy_children {
+        for (child_live, turn_id) in prepared.busy_children {
             let engine = self.engine.clone();
             tasks.spawn(async move {
                 child_live.touch().await;
                 let _child_action = child_live.action.lock().await;
+                if child_live.inner.lock().await.turn_id() != Some(turn_id.as_str()) {
+                    return Err(SessionError::Idle);
+                }
                 control_locked(&engine, &child_live, Control::Stop { pause: false }).await
             });
         }
@@ -341,7 +385,10 @@ impl SessionManager {
     }
 
     /// 扫描当前仍直属、未归档且处于运行/等待态的活跃子会话（仅短持 `lives` 与叶子 `inner` 锁）。
-    async fn live_busy_attached_children(&self, parent_id: &str) -> Vec<Arc<LiveSession>> {
+    async fn live_busy_attached_children(
+        &self,
+        parent_id: &str,
+    ) -> Vec<(Arc<LiveSession>, String)> {
         let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
         let mut busy_children = Vec::new();
         for live in snapshot {
@@ -350,7 +397,9 @@ impl SessionManager {
                 && !state.session.archived
                 && is_busy(state.session.status)
             {
-                busy_children.push(Arc::clone(&live));
+                if let Some(id) = state.turn_id() {
+                    busy_children.push((Arc::clone(&live), id.to_owned()));
+                }
             }
         }
         busy_children

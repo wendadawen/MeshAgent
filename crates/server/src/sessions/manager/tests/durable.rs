@@ -295,3 +295,27 @@ async fn rejected_turn_keeps_handoff_for_next_attempt() -> crate::sessions::test
     assert!(log.lock().await[1].contains("重要约束"));
     Ok(())
 }
+
+#[tokio::test]
+async fn waiting_controls_never_cross_turn_boundary() -> TestResult {
+    use crate::sessions::pump::on_turn_finished;
+    let (h, sid, _ch) = manual_events().await?;
+    let m = &h.manager;
+    m.send_message(&sid, "下一轮", vec![], false).await?;
+    let live = m.live_for(&sid).await?;
+    let lock = live.action.lock().await;
+    let stop = m.interrupt_session(&sid);
+    let steer = m.send_message(&sid, "插话", vec![], true);
+    tokio::pin!(stop, steer);
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    assert!(futures_util::poll!(&mut steer).is_pending());
+    on_turn_finished(&m.engine, &live, true, false, None, None).await?;
+    let next = live.inner.lock().await.turn_id().map(str::to_owned);
+    drop(lock);
+    assert!(stop.await.is_err());
+    assert!(steer.await.is_err());
+    let state = live.inner.lock().await;
+    assert_eq!(state.turn_id(), next.as_deref());
+    assert!(!state.interrupting() && state.queue.is_empty());
+    Ok(())
+}

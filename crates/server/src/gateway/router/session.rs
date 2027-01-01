@@ -41,7 +41,7 @@ pub(super) enum SessionOp {
     CancelQueue(String),
     UpdateQueue(String, String),
     ResumeQueue,
-    Interrupt(bool),
+    Interrupt(bool, Option<String>),
     RespondApproval(String, ApprovalDecision, Option<String>),
     RespondQuestion(String, String),
     SetPermission(PermissionMode),
@@ -239,7 +239,7 @@ pub(super) async fn send_message(
     session_id: String,
     text: String,
     mut images: Vec<ImageAttachment>,
-    opts: (bool, Option<String>),
+    opts: (bool, Option<String>, Option<String>),
 ) -> Result<Reply, ErrorPayload> {
     let session_id = validate_id(&session_id, "会话 ID")?.to_owned();
     if text.len() > MAX_MESSAGE_TEXT_BYTES {
@@ -252,13 +252,13 @@ pub(super) async fn send_message(
     if text.trim().is_empty() && images.is_empty() {
         return Err(ErrorPayload::new(ErrorCode::InvalidInput, "消息不能为空"));
     }
-    let (steer, idempotency_key) = opts;
+    let (steer, turn_id, idempotency_key) = opts;
     let key = idem_key(
         idempotency_key.as_deref(),
         &format!("send:{link_id}:{session_id}"),
     )?;
     let fp = if key.is_some() {
-        idem_fingerprint(&("send", &session_id, &text, &images, steer))?
+        idem_fingerprint(&("send", &session_id, &text, &images, steer, &turn_id))?
     } else {
         String::new()
     };
@@ -267,7 +267,7 @@ pub(super) async fn send_message(
         s.auth.link(&link_id).await?;
         let (queued, queue_id) = s
             .sessions
-            .send_message(&session_id, &text, images, steer)
+            .send_observed(&session_id, &text, images, steer, turn_id.as_deref())
             .await?;
         Ok(Reply::MessageAccepted { queued, queue_id })
     })
@@ -352,12 +352,16 @@ pub(super) async fn run_op(
                 s.sessions.resume_queue(&session_id).await?;
                 Reply::Ok
             }
-            SessionOp::Interrupt(false) => {
-                s.sessions.interrupt_session(&session_id).await?;
+            SessionOp::Interrupt(false, turn_id) => {
+                s.sessions
+                    .interrupt_observed(&session_id, turn_id.as_deref())
+                    .await?;
                 Reply::Ok
             }
-            SessionOp::Interrupt(true) => {
-                s.sessions.interrupt_session_all(&session_id).await?;
+            SessionOp::Interrupt(true, turn_id) => {
+                s.sessions
+                    .interrupt_all_observed(&session_id, turn_id.as_deref())
+                    .await?;
                 Reply::Ok
             }
             SessionOp::RespondApproval(aid, decision, reason) => {

@@ -210,6 +210,7 @@ async fn dispatch_inner(
             text,
             images,
             steer,
+            turn_id,
             idempotency_key,
         } => {
             session::send_message(
@@ -218,7 +219,7 @@ async fn dispatch_inner(
                 session_id,
                 text,
                 images,
-                (steer, idempotency_key),
+                (steer, turn_id, idempotency_key),
             )
             .await
         }
@@ -254,11 +255,29 @@ async fn dispatch_inner(
         C::ResumeQueue { session_id } => {
             session::run_op(state, link_id, session_id, SessionOp::ResumeQueue).await
         }
-        C::InterruptSession { session_id } => {
-            session::run_op(state, link_id, session_id, SessionOp::Interrupt(false)).await
+        C::InterruptSession {
+            session_id,
+            turn_id,
+        } => {
+            session::run_op(
+                state,
+                link_id,
+                session_id,
+                SessionOp::Interrupt(false, turn_id),
+            )
+            .await
         }
-        C::InterruptSessionAll { session_id } => {
-            session::run_op(state, link_id, session_id, SessionOp::Interrupt(true)).await
+        C::InterruptSessionAll {
+            session_id,
+            turn_id,
+        } => {
+            session::run_op(
+                state,
+                link_id,
+                session_id,
+                SessionOp::Interrupt(true, turn_id),
+            )
+            .await
         }
         C::GetCollabTurnEvents {
             parent_id,
