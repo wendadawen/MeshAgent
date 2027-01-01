@@ -190,47 +190,6 @@ fn v50_327_and_839_stream_resync_preserves_backup_until_list_pending_fails() {
 }
 
 #[test]
-fn v50_840_summary_merge_keeps_approval_kind_total_count_and_refreshes_on_resolve() {
-    let n = NotifyEngine::new();
-    let mut ap_keys = HashMap::new();
-    for i in 1..=5 {
-        ap_keys.insert((Some(format!("sa{i}")), format!("a{i}")), false);
-    }
-    let summary_ap = NotifyTarget::hub_summary("h1", NotifyTargetKind::Approval).expect("t");
-    let (sid, _) = n
-        .register_summary_target(summary_ap, ap_keys)
-        .expect("register");
-    let mut q_keys = HashMap::new();
-    q_keys.insert((Some("sq1".into()), "q1".into()), true);
-    q_keys.insert((Some("sq2".into()), "q2".into()), true);
-    let (_scope, total, kind) = n
-        .scope_summary_keys("h1", NotifyTargetKind::Question, q_keys)
-        .expect("scope");
-    assert_eq!(total, 7);
-    assert_eq!(kind, NotifyTargetKind::Approval);
-    let (reused, _) = n
-        .register_sent_target(
-            NotifyTarget::hub_summary("h1", NotifyTargetKind::Question).expect("t"),
-        )
-        .expect("reused");
-    assert_eq!(reused, sid);
-    // 解决 1 条审批后应返回刷新后的 6 条汇总。
-    let (refreshed, dismissed) = n.process_envelope(
-        "h1",
-        &env(
-            10,
-            Some("sa1"),
-            Event::ApprovalResolved {
-                approval_id: "a1".into(),
-                decision: ApprovalDecision::Allow,
-            },
-        ),
-    );
-    assert!(dismissed.is_empty());
-    assert_eq!(refreshed[0].body, "有 6 条待处理的审批或提问");
-}
-
-#[test]
 fn v50_149_turn_started_and_collab_turn_advance_last_seq_against_stale_detail() {
     let n = NotifyEngine::new();
     n.observe_reply(

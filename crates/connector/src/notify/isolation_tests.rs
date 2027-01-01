@@ -129,17 +129,45 @@ fn non_summary_register_blocks_resolved_or_archived_and_dismiss_refreshes_summar
         "已解决审批不得登记幽灵通知"
     );
 
-    // 汇总含 2 个会话共 2 条请求（1 审批 + 1 提问）：打开审批会话后应返回剩余 1 条的刷新载荷且类型收敛为 Question。
-    let keys = HashMap::from([
-        ((Some("s-a".into()), "ap-1".into()), false),
-        ((Some("s-q".into()), "q-1".into()), true),
-    ]);
+    // 合并两类请求时保留审批优先级和原槽，解决一条后只更新计数。
+    let approvals = (1..=5)
+        .map(|i| ((Some("s-a".into()), format!("a{i}")), false))
+        .collect();
     let (sum_id, _) = n
         .register_summary_target(
-            NotifyTarget::hub_summary("h1", NotifyTargetKind::Approval).expect("summary"),
-            keys,
+            NotifyTarget::hub_summary("h1", NotifyTargetKind::Approval).expect("审批汇总"),
+            approvals,
         )
-        .expect("summary id");
+        .expect("登记汇总");
+    let questions = HashMap::from([
+        ((Some("s-q".into()), "q1".into()), true),
+        ((Some("s-a".into()), "q2".into()), true),
+    ]);
+    let (_scope, total, kind) = n
+        .scope_summary_keys("h1", NotifyTargetKind::Question, questions)
+        .expect("合并提问");
+    assert_eq!((total, kind), (7, NotifyTargetKind::Approval));
+    let (reused, _) = n
+        .register_sent_target(
+            NotifyTarget::hub_summary("h1", NotifyTargetKind::Question).expect("提问汇总"),
+        )
+        .expect("复用汇总");
+    assert_eq!(reused, sum_id);
+    let (refreshed, dismissed) = n.process_envelope(
+        "h1",
+        &env(
+            10,
+            Some("s-a"),
+            Event::ApprovalResolved {
+                approval_id: "a1".into(),
+                decision: ApprovalDecision::Allow,
+            },
+        ),
+    );
+    assert!(dismissed.is_empty());
+    assert_eq!(refreshed[0].body, "有 6 条待处理的审批或提问");
+
+    // 打开审批会话后只剩另一会话的一条提问。
     let (dismiss_ids, refreshed) = n.dismiss_session("h1", "s-a");
     assert!(dismiss_ids.is_empty());
     assert_eq!(refreshed.len(), 1);
