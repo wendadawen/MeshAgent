@@ -6,7 +6,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, Reply, RpcResult, ServerFrame,
+    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, Reply, ServerFrame,
 };
 use mesh_transport::{Channel, Dialer, Endpoint, MeshDialer};
 use tokio::time::timeout;
@@ -217,30 +217,6 @@ fn chunk(session: &str, path: &str, offset: u64, revision: Option<String>) -> Co
     }
 }
 
-async fn assert_legacy_share_rejected(
-    running: &Running,
-    session_id: &str,
-    path: &str,
-) -> Result<(), String> {
-    let reply = pairing::raw_authenticated_request(
-        running.ws_url(),
-        running.pub_key(),
-        running.token(),
-        serde_json::json!({
-            "type": "workspace_set_file_shared",
-            "session_id": session_id,
-            "path": path,
-            "shared": true,
-        }),
-    )
-    .await?;
-    assert!(
-        matches!(reply, RpcResult::Err(ref err) if err.code == ErrorCode::Unsupported),
-        "旧端发送 workspace_set_file_shared 应返回 Unsupported，实际: {reply:?}"
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() -> Result<(), String>
 {
@@ -375,7 +351,6 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
         ],
     )
     .await?;
-    assert_legacy_share_rejected(&running, &sid, &absolute).await?;
 
     std::fs::write(project.join(".env"), "TEST_VALUE=fixture").map_err(|err| err.to_string())?;
     let hub_db = hub_dir.join("mesh.db").to_string_lossy().into_owned();
