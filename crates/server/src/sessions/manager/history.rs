@@ -246,7 +246,11 @@ mod tests {
                 input_summary: None,
             });
         }
-        let saved = hub.store.save_session_events(&session, batch).await?;
+        let mut saved = hub
+            .store
+            .list_session_events_before(&session.id, None, 100)
+            .await?;
+        saved.extend(hub.store.save_session_events(&session, batch).await?);
         let mut cursor = None;
         let mut left = saved.len();
         while left > 0 {
