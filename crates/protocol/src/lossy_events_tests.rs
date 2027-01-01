@@ -291,6 +291,13 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
                 created_at: 6,
             },
         },
+        Event::TurnRetried {
+            turn_id: "turn-1".into(),
+        },
+        Event::AnswerPending {
+            question_id: "qu-1".into(),
+            pending: true,
+        },
         Event::QuestionResolved {
             question_id: "qu-1".into(),
             answer: "yes".into(),

@@ -261,9 +261,10 @@ async function sendMessageWithKey(
   steer: boolean,
   draftSnapshot?: Draft,
   explicitKey?: string,
+  retryOf?: string,
 ): Promise<{ ok: boolean; uncertain: boolean }> {
   clearNotificationTarget();
-  const turnId = steer ? observedTurnId(sessionId) : undefined;
+  const turnId = steer ? observedTurnId(sessionId) : retryOf;
   const body = text.trim();
   if (!body && images.length === 0) return { ok: false, uncertain: false };
   const epoch = currentHubEpoch();
@@ -339,8 +340,11 @@ export async function send(
   images: ImageAttachment[],
   steer = false,
   draftSnapshot?: Draft,
+  retryOf?: string,
 ): Promise<boolean> {
-  return (await sendMessageWithKey(sessionId, text, images, steer, draftSnapshot)).ok;
+  return (
+    await sendMessageWithKey(sessionId, text, images, steer, draftSnapshot, undefined, retryOf)
+  ).ok;
 }
 
 export const inFlightQueueOps = new Set<string>();

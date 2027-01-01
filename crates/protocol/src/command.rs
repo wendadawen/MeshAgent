@@ -188,7 +188,7 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// 发送消息；忙时 `steer = true` 请求原生插话，明确不支持时排队，绝不中断当前轮。
+    /// 发送消息。turn_id 指向插话对象，非插话时指向要重试的失败轮次。
     SendMessage {
         session_id: String,
         text: String,

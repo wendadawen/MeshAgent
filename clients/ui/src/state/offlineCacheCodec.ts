@@ -67,6 +67,7 @@ const SETTLED_TIMELINE_EVENTS: ReadonlySet<EventEnvelope["event"]["type"]> = new
   "turn_finished",
   "agent_switched",
   "approval_resolved",
+  "answer_pending",
   "question_resolved",
 ]);
 

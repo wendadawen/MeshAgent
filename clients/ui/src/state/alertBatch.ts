@@ -253,6 +253,10 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
 
           if (ev.type === "approval_resolved") {
             markResolved(cleanId(ev.approval_id));
+          } else if (ev.type === "answer_pending" && ev.pending) {
+            const key = makeKey(sid, ev.question_id);
+            state.catchupPending.delete(key);
+            livePending.delete(key);
           } else if (ev.type === "question_resolved") {
             markResolved(cleanId(ev.question_id));
           } else if (ev.type === "session_updated") {

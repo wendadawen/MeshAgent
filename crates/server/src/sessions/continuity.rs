@@ -13,6 +13,8 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 2048;
 
 /// 摘要渲染所需的正文与工具事件白名单（在 SQLite 层跳过 `thinking_delta`/`session_updated` 等高频非正文事件）。
 pub(super) const SUMMARY_EVENT_TYPES: &[&str] = &[
+    "turn_finished",
+    "turn_retried",
     "user_message",
     "user_steered",
     "text_delta",
@@ -23,6 +25,7 @@ pub(super) const SUMMARY_EVENT_TYPES: &[&str] = &[
 
 /// 断流续聊扫描事件白名单：正文与工具事件加上边界事件。
 const RECOVERY_EVENT_TYPES: &[&str] = &[
+    "turn_retried",
     "user_message",
     "user_steered",
     "text_delta",
@@ -394,6 +397,24 @@ pub(super) fn render_event_summary<'a>(
     join_tail_bounded(blocks, opts.max_bytes)
 }
 
+/// 倒序略过被明确重试的旧输入，保留模型输出、工具记录和独立发送的同文请求。
+pub(super) fn collapse_retries(events: &mut Vec<EventEnvelope>) {
+    let mut retried = std::collections::HashSet::new();
+    let mut omit = false;
+    events.retain(|env| match &env.event {
+        Event::TurnRetried { turn_id } => {
+            retried.insert(turn_id.clone());
+            false
+        }
+        Event::TurnFinished { turn_id, .. } => {
+            omit = retried.contains(turn_id);
+            true
+        }
+        Event::UserMessage { .. } => !std::mem::take(&mut omit),
+        _ => true,
+    });
+}
+
 fn is_disconnect_error(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -458,6 +479,7 @@ pub(super) async fn recover_disconnected_tail(
     if events.is_empty() {
         return None;
     }
+    collapse_retries(&mut events);
     events.reverse();
 
     let boundary = events.iter().rposition(|env| match &env.event {

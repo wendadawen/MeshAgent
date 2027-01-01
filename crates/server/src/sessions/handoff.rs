@@ -234,6 +234,7 @@ pub(super) async fn prepare_cross_agent_handoff(
             _ => break,
         }
     }
+    crate::sessions::continuity::collapse_retries(&mut delta);
     delta.reverse();
     let refs: Vec<&EventEnvelope> = delta.iter().collect();
     let body = render_handoff_delta(&refs);

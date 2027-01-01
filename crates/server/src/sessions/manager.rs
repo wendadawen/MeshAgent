@@ -487,6 +487,9 @@ impl SessionManager {
                     "当前轮次已结束，插话未发送".into(),
                 ));
             }
+            if !steer && expected.is_some() && is_busy(state.session.status) {
+                return Err(SessionError::Busy);
+            }
             check_agy_deferred_images(&state, &images)?;
             let busy = is_busy(state.session.status);
             if busy {
@@ -544,6 +547,10 @@ impl SessionManager {
         } else {
             let mut spec =
                 TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bumped_pinned_at);
+            if let Some(id) = expected {
+                self.validate_retry(session_id, id).await?;
+                spec.retry_of = Some(id.to_owned());
+            }
             // 空闲会话仅有一道待答题时，允许直接输入回复，目标在接收时冻结。
             if !text.is_empty() && !text.starts_with('/') {
                 let state = live.inner.lock().await;

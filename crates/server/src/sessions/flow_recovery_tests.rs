@@ -256,3 +256,29 @@ async fn recover_disconnected_tail_recovers_user_message_beyond_256_events() -> 
     manager.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_retries_inject_request_once() -> TestResult {
+    let cfg = FakeDriverConfig::new(ProviderKind::Mock);
+    let fail = cfg.fail_open.clone();
+    let log = cfg.log.clone();
+    let hub = TestHub::with_drivers("retry", vec![Arc::new(FakeDriver::from_config(cfg))]).await?;
+    let s = hub
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?;
+    let mut rx = hub.manager.subscribe();
+    let mut retry = None;
+    for attempt in 0..6 {
+        fail.store(attempt < 5, Ordering::SeqCst);
+        hub.manager
+            .send_observed(&s.id, "仅输出一次", vec![], false, retry.as_deref())
+            .await?;
+        let ev = wait_event(&mut rx, |e| matches!(e.event, Event::TurnFinished { .. })).await?;
+        if let Event::TurnFinished { turn_id, ok, .. } = ev.event {
+            assert_eq!(ok, attempt == 5);
+            retry = Some(turn_id);
+        }
+    }
+    assert_eq!(log.lock().await[0].matches("仅输出一次").count(), 1);
+    Ok(())
+}

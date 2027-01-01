@@ -75,6 +75,30 @@ impl StatsCache {
 }
 
 impl SessionManager {
+    pub(super) async fn validate_retry(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Result<(), SessionError> {
+        let previous = self
+            .engine
+            .store
+            .summary_events_desc(
+                session_id,
+                None,
+                None,
+                &["turn_finished", "agent_switched"],
+                1,
+            )
+            .await
+            .map_err(engine::map_store)?
+            .pop();
+        if !matches!(previous.map(|e|e.event),Some(Event::TurnFinished{turn_id,ok:false,interrupted:false,..}) if turn_id==id)
+        {
+            return Err(SessionError::InvalidInput("重试的轮次已变化".into()));
+        }
+        Ok(())
+    }
     /// 队列与历史共用页尾水位，避免撤回事件已入库但内存尚未提交时读到旧队列。
     pub(super) async fn queue_at(
         &self,

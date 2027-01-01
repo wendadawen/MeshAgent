@@ -271,7 +271,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
                 const token = retryTokenRef.current;
                 const req = continueTurn
                   ? send(props.sessionId, resumeText, [])
-                  : send(props.sessionId, retry.text, retry.images);
+                  : send(props.sessionId, retry.text, retry.images, false, undefined, turn.turnId);
                 void Promise.resolve(req)
                   .catch(() => undefined)
                   .finally(() => {

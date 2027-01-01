@@ -21,6 +21,7 @@ use crate::util::now_ms;
 /// 占位并落盘一轮的参数（尚未向驱动投递）。
 pub(super) struct ReserveSpec<'a> {
     pub(super) queued_id: Option<String>,
+    pub(super) retry_of: Option<String>,
     pub(super) kind: TurnKind,
     /// 需落盘为 `UserMessage` 的文本与附件；`None` 表示不展示用户消息。
     pub(super) user_payload: Option<(&'a str, Vec<ImageAttachment>)>,
@@ -51,6 +52,7 @@ pub(super) async fn reserve_turn(
     spec: ReserveSpec<'_>,
 ) -> Result<Reserved, LaunchError> {
     let ReserveSpec {
+        retry_of,
         queued_id,
         kind,
         user_payload,
@@ -185,6 +187,9 @@ pub(super) async fn reserve_turn(
     }
     if let Some(queue) = queue_after_open {
         events.push(Event::QueueUpdated { queue, held: false });
+    }
+    if let Some(turn_id) = retry_of {
+        events.push(Event::TurnRetried { turn_id });
     }
     if let Some((text, images)) = user_payload {
         events.push(Event::UserMessage {
