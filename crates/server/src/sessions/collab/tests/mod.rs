@@ -2,6 +2,7 @@
 
 mod continue_and_read;
 mod deferred_question;
+mod followup;
 mod live;
 mod probe_cache;
 mod settle;

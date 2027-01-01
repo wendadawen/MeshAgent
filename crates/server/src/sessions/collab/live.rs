@@ -69,6 +69,19 @@ pub(in crate::sessions) async fn settle_turn_atomic(
     if let Some(ref mut s) = enriched {
         engine.enrich_session(s).await;
     }
+    let waiting = collab.is_some()
+        && ok
+        && !interrupted
+        && (live
+            .inner
+            .lock()
+            .await
+            .pending_questions
+            .iter()
+            .any(|q| q.deferred)
+            || engine
+                .waiting_for_background(session_id, &finished.turn_id)
+                .await);
     let guard = engine.publish_lock.lock().await;
     let (saved, tf_seq) = if let Some(enriched_session) = enriched {
         let mut events = Vec::with_capacity(3);
@@ -112,7 +125,7 @@ pub(in crate::sessions) async fn settle_turn_atomic(
                 end_seq: tf_seq,
                 err_detail: err_detail.as_deref(),
                 child_archived: finished.session.archived,
-                force_handled: meta.force_handled,
+                force_handled: meta.force_handled || waiting,
             };
             finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
         }

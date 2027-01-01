@@ -28,6 +28,8 @@ pub(super) struct SessionSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PersistedTask {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) dispatch_id: Option<String>,
     pub(super) id: String,
     pub(super) name: String,
     pub(super) kind: BgTaskKind,

@@ -77,6 +77,12 @@ impl BackgroundTaskManager {
         slot: Option<SpawnSlotGuard>,
         mut driver: PendingDriver,
     ) -> Result<BgTaskInfo, WorkspaceError> {
+        if !matches!(&driver, PendingDriver::Command(spec) if !spec.notify_on_finish)
+            && let Some(source) = self.dispatch_source.get()
+        {
+            let dispatch_id = source(session_id.to_owned()).await;
+            crate::util::lock_unpoisoned(&task.state).dispatch_id = dispatch_id;
+        }
         let io_lock = self.io_locks.get_or_create(session_id);
         let io_guard = io_lock.lock_owned().await;
 
@@ -281,13 +287,16 @@ impl BackgroundTaskManager {
             {
                 return true;
             }
+            let dispatch_id = crate::util::lock_unpoisoned(&task.state)
+                .dispatch_id
+                .clone();
             let cb = crate::util::lock_unpoisoned(&self.on_wake).clone();
             let mut stopping = self.stopping.subscribe();
             let result = match cb {
                 Some(cb) => tokio::select! {
                     biased;
                     _ = stopping.wait_for(|&stopped| stopped) => return true,
-                    result = async { cb(BgWakeNotice { session_id: sid.to_owned(), message }).await } => result,
+                    result = async { cb(BgWakeNotice { session_id: sid.to_owned(), message, dispatch_id }).await } => result,
                 },
                 None => Err("尚未装配会话唤醒回调".into()),
             };

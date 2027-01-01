@@ -1,5 +1,6 @@
 //! 对话内协作会话层接口：独立派工授权、按轮次持久化启动与终态、显式确认与合并自动继续。
 
+mod followup;
 mod live;
 mod read;
 mod wake;
@@ -269,6 +270,18 @@ impl SessionManager {
         turn_id: Uuid,
         text: &str,
     ) -> Result<CollabTurn, SessionError> {
+        self.dispatch_child(parent_id, child_id, turn_id, text, TurnKind::Chat)
+            .await
+    }
+
+    async fn dispatch_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Uuid,
+        text: &str,
+        kind: TurnKind,
+    ) -> Result<CollabTurn, SessionError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(SessionError::InvalidInput("派发内容不能为空".into()));
@@ -371,7 +384,7 @@ impl SessionManager {
         let dispatch = self
             .next_collab_dispatch(parent_id, child_id, turn_id)
             .await?;
-        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
+        let spec = TurnSpec::collab(kind, text, dispatch);
         let launched = launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
         launched
             .collab
@@ -426,21 +439,9 @@ impl SessionManager {
         child_id: &str,
         turn_id: Uuid,
     ) -> Result<CollabDispatch, SessionError> {
-        let turn_id_str = turn_id.to_string();
-        let Some(round) = self
-            .engine
-            .store
-            .next_collab_round(parent_id, child_id, &turn_id_str)
+        self.engine
+            .next_dispatch(parent_id, child_id, turn_id)
             .await
-            .map_err(engine::map_store)?
-        else {
-            return Err(SessionError::InvalidInput("协作轮次 ID 已存在".into()));
-        };
-        Ok(CollabDispatch {
-            parent_id: parent_id.to_owned(),
-            turn_id,
-            round,
-        })
     }
 
     /// 按父会话与明确终态 `turn_id` 列表幂等标记已处理（`Running` 轮次与其他父会话轮次绝不被消费），
@@ -459,3 +460,27 @@ impl SessionManager {
 
 #[cfg(test)]
 mod tests;
+
+impl Engine {
+    async fn next_dispatch(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Uuid,
+    ) -> Result<CollabDispatch, SessionError> {
+        let turn_id_str = turn_id.to_string();
+        let Some(round) = self
+            .store
+            .next_collab_round(parent_id, child_id, &turn_id_str)
+            .await
+            .map_err(engine::map_store)?
+        else {
+            return Err(SessionError::InvalidInput("协作轮次 ID 已存在".into()));
+        };
+        Ok(CollabDispatch {
+            parent_id: parent_id.to_owned(),
+            turn_id,
+            round,
+        })
+    }
+}

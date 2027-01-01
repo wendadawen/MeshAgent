@@ -180,6 +180,7 @@ impl SessionManager {
             browser_mcp_enabled: Arc::new(AtomicBool::new(true)),
             extra_mcps: Arc::new(RwLock::new(None)),
             auto_approve_tool: Arc::new(RwLock::new(None)),
+            background: Default::default(),
             idle_exempt: Arc::new(RwLock::new(None)),
             data_dir,
         };

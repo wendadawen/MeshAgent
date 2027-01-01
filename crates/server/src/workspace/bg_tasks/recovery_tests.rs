@@ -166,6 +166,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
     )
     .map_err(|e| e.to_string())?;
     snap.tasks.push(PersistedTask {
+        dispatch_id: None,
         id: "bg-stale1".into(),
         name: "长跑构建".into(),
         kind: BgTaskKind::Command,
@@ -182,6 +183,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         wake_pending: None,
     });
     snap.tasks.push(PersistedTask {
+        dispatch_id: None,
         id: "tmr-overdue1".into(),
         name: "巡检提醒".into(),
         kind: BgTaskKind::Timer,
@@ -355,6 +357,7 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
             ro.path(),
             "s1",
             vec![PersistedTask {
+                dispatch_id: None,
                 id: "tmr-ro".into(),
                 name: "只读逾期".into(),
                 kind: BgTaskKind::Timer,
@@ -446,6 +449,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
         version: SNAPSHOT_VERSION,
         session_id: "s-big".into(),
         tasks: vec![PersistedTask {
+            dispatch_id: None,
             id: "bg-huge".into(),
             name: "超大".into(),
             kind: BgTaskKind::Command,
@@ -487,6 +491,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
     assert!(big_log.len() > MAX_PERSISTED_LOG_BYTES);
     let tasks = (0..(MAX_FINISHED_PER_SESSION + 5))
         .map(|i| PersistedTask {
+            dispatch_id: None,
             id: format!("bg-fin-{i}"),
             name: format!("历史-{i}"),
             kind: BgTaskKind::Command,

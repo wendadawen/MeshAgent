@@ -20,6 +20,7 @@ fn spawn_sleeper() -> Result<Child, String> {
 fn stale_cmd(id: &str, pid: u32, pid_start: Option<String>) -> PersistedTask {
     let now = clock::now_ms();
     PersistedTask {
+        dispatch_id: None,
         id: id.into(),
         name: id.into(),
         kind: BgTaskKind::Command,

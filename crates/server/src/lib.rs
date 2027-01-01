@@ -25,7 +25,7 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::fs_util::{DataDirLock, acquire_data_dir_lock};
 use crate::gateway::{GatewayConfig, GatewayDeps};
-use crate::sessions::{SessionError, SessionManager};
+use crate::sessions::SessionManager;
 use crate::storage::SqliteStore;
 use crate::team::TeamCoordinator;
 use crate::workspace::{
@@ -357,22 +357,7 @@ async fn start_server_inner(
     let (ephemeral_tx, _) = tokio::sync::broadcast::channel(512);
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), config.data_dir.clone());
     rollback.bg_tasks = Some(Arc::clone(&bg_tasks));
-    let sessions_for_wake = Arc::downgrade(&sessions);
-    bg_tasks.set_wake_callback(Arc::new(move |notice| {
-        let Some(s) = sessions_for_wake.upgrade() else {
-            return Box::pin(async { Ok(()) });
-        };
-        Box::pin(async move {
-            match s.send_system_message(&notice.session_id, notice.message).await {
-                Ok(_) => Ok(()),
-                Err(SessionError::Archived | SessionError::NotFound(_)) => {
-                    tracing::info!(session_id = %notice.session_id, "会话已归档或不存在，结束后台任务唤醒投递");
-                    Ok(())
-                }
-                Err(err) => Err(err.to_string()),
-            }
-        })
-    }));
+    sessions.bind_background_tasks(&bg_tasks);
     let bg_for_idle = Arc::downgrade(&bg_tasks);
     sessions
         .set_idle_exempt_provider(Arc::new(move || {

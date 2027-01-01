@@ -221,6 +221,7 @@ async fn resolve_working_dir_rejects_symlinked_sessions_dir() -> TestResult {
         browser_mcp_enabled: Arc::new(AtomicBool::new(false)),
         extra_mcps: Arc::new(tokio::sync::RwLock::new(None)),
         auto_approve_tool: Arc::new(tokio::sync::RwLock::new(None)),
+        background: Default::default(),
         idle_exempt: Arc::new(tokio::sync::RwLock::new(None)),
         data_dir: hub.work_dir.join("data-root"),
     };

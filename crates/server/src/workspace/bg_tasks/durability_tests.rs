@@ -284,6 +284,7 @@ async fn restore_delivers_overdue_in_background_and_skips_closed_or_stopping() -
     let data = TestDir::new("restore-async-closed");
     let now = crate::util::now_ms();
     let overdue_rec = |id: &str| PersistedTask {
+        dispatch_id: None,
         id: id.into(),
         name: id.into(),
         kind: BgTaskKind::Timer,

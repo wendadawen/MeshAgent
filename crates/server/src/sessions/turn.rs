@@ -159,6 +159,7 @@ struct PendingTurn {
     user_msg_seq: Option<u64>,
     turn_started_seq: Option<u64>,
     answering_question_id: Option<String>,
+    actor: DecisionActor,
     input: TurnInput,
     collab: Option<CollabTurn>,
 }
@@ -219,6 +220,15 @@ async fn launch(
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
+    let actor = if collab.is_some() {
+        DecisionActor::ParentSession
+    } else {
+        DecisionActor::Human
+    };
+    let collab = match (collab, answering_question_id.as_deref()) {
+        (None, Some(qid)) => engine.answer_dispatch(live, qid).await?,
+        (dispatch, _) => dispatch,
+    };
     let cold = mode == LaunchMode::Cold;
     let user_payload = record_user_message.then(|| (text.as_str(), images.clone()));
     let Reserved {
@@ -248,6 +258,7 @@ async fn launch(
         user_msg_seq,
         turn_started_seq,
         answering_question_id,
+        actor,
         input: TurnInput { text, images },
         collab: saved.clone(),
     };
@@ -281,11 +292,11 @@ async fn deliver(
         turn_started_seq,
         answering_question_id,
         input,
-        collab,
+        actor,
         ..
     } = turn;
     let raw_text = input.text.clone();
-    let is_collab = collab.is_some();
+
     let anchor_seq = user_msg_seq.or(turn_started_seq);
     let (text, handoff_commit) = match anchor_seq {
         Some(seq) => {
@@ -342,11 +353,6 @@ async fn deliver(
         commit.commit(engine).await;
     }
     if kind == TurnKind::Chat && !raw_text.trim().is_empty() {
-        let actor = if is_collab {
-            DecisionActor::ParentSession
-        } else {
-            DecisionActor::Human
-        };
         resolve_deferred_questions(
             engine,
             live,
