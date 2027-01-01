@@ -184,3 +184,17 @@ test("仅最终任务可改动正式版本，必须等待 CI 和所有构建", (
   assert.match(ci, /node --test \.github\/scripts\//);
   for (const src of [ci, workflow]) assert.doesNotMatch(src, /restore-git-mtime|^ +target$/m);
 });
+
+test("本机包不等云端 Mac，由最终任务直接读取临时草稿和签名", () => {
+  const workflow = fs.readFileSync(path.join(SCRIPTS_DIR, "../workflows/release.yml"), "utf8");
+  const [build, publish] = workflow.split("\n  publish:");
+  assert.match(
+    build,
+    /release-macos:[\s\S]*?if: needs\.prepare\.outputs\.need_mac == 'true' && needs\.prepare\.outputs\.mac_input == ''/,
+  );
+  assert.doesNotMatch(build, /mac-input\.mjs --download/);
+  assert.match(
+    publish,
+    /mac-input\.mjs --download[\s\S]*signer sign "\$ARTIFACT"[\s\S]*publish-release\.mjs/,
+  );
+});

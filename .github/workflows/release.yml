@@ -36,6 +36,11 @@ permissions:
   actions: read
   checks: read
 
+# 本机包到达后替换同提交的排队构建。不同提交仅在最终写同一标签时互斥。
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: ${{ startsWith(inputs.mac_input, format('mac-input-{0}-', github.sha)) }}
+
 jobs:
   prepare:
     name: 按提交和上次发布的组件版本规划
@@ -135,19 +140,13 @@ jobs:
           overwrite: true
 
   release-macos:
-    name: 生成并签名 Mac 更新包
+    name: 在云端 Mac 打包
     needs: prepare
-    if: needs.prepare.outputs.need_mac == 'true'
-    # 本机包到达后仅替换同一提交的 Mac 构建，不在云端 Mac 队列后等待。
-    concurrency:
-      group: mac-${{ github.sha }}
-      cancel-in-progress: ${{ needs.prepare.outputs.mac_input != '' }}
-    runs-on: ${{ needs.prepare.outputs.mac_input && 'ubuntu-latest' || 'macos-latest' }}
+    if: needs.prepare.outputs.need_mac == 'true' && needs.prepare.outputs.mac_input == ''
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      TAG: ${{ needs.prepare.outputs.tag }}
-      MAC_INPUT: ${{ needs.prepare.outputs.mac_input }}
       MESHAGENT_GITHUB_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
@@ -157,57 +156,18 @@ jobs:
           cache: npm
           cache-dependency-path: clients/package-lock.json
       - uses: actions/cache@v4
-        if: env.MAC_INPUT == ''
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: 在云端 Mac 打包
-        if: env.MAC_INPUT == ''
         run: |
           npm --prefix clients ci --prefer-offline --no-audit --no-fund
           make release UI_BUILD_SCRIPT=bundle
           test "$(env -u MESHAGENT_APP_VERSION target/release/mesh-server --version)" = "$VERSION"
           mkdir artifacts
           cp target/release/bundle/dmg/*.dmg target/release/bundle/macos/MeshAgent.app.tar.gz artifacts/
-      - name: 在 Linux 接收本机包
-        if: env.MAC_INPUT != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          npm --prefix clients ci --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
-          mkdir artifacts
-          node .github/scripts/mac-input.mjs --download
-      - name: 校验归档、签名并生成清单
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          test -n "$TAURI_SIGNING_PRIVATE_KEY"
-          ARTIFACT="$PWD/artifacts/MeshAgent.app.tar.gz"
-          dmg_name=$(basename artifacts/*.dmg)
-          tar -tzf "$ARTIFACT" | grep -x "MeshAgent.app/Contents/Resources/bin/mesh-server"
-          tar -tzf "$ARTIFACT" | grep -x "MeshAgent.app/Contents/Resources/bin/mesh-desktop-core"
-          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | python3 -c '
-          import os, plistlib, sys
-          info = plistlib.loads(sys.stdin.buffer.read())
-          actual = info.get("CFBundleShortVersionString")
-          expected = os.environ["VERSION"]
-          if actual != expected:
-              sys.stderr.write(f"::error::MeshAgent.app.tar.gz 内 CFBundleShortVersionString ({actual!r}) 与目标版本 ({expected!r}) 不一致\n")
-              sys.exit(1)
-          '
-          case "$dmg_name" in
-            *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
-            *_x64.dmg) PLATFORM="darwin-x86_64" ;;
-            *) echo "::error::无法识别 DMG 架构后缀: ${dmg_name}"; exit 1 ;;
-          esac
-          npm --prefix clients/mobile run tauri -- signer sign "$ARTIFACT"
-          test -s "${ARTIFACT}.sig"
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG//+/%2B}/MeshAgent.app.tar.gz"
-          node .github/scripts/write-release-manifest.mjs macos "$VERSION" "$PLATFORM" "$url" "$ARTIFACT" artifacts/latest.json
-          npm --prefix clients/mobile run tauri -- signer sign "$PWD/artifacts/latest.json"
       - uses: actions/upload-artifact@v4
         with:
           name: release-mac
@@ -433,7 +393,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.prepare.result == 'success' && needs.ci.result == 'success' &&
       needs.release-ui.result == (needs.prepare.outputs.need_ui == 'true' && 'success' || 'skipped') &&
-      needs.release-macos.result == (needs.prepare.outputs.need_mac == 'true' && 'success' || 'skipped') &&
+      needs.release-macos.result == (needs.prepare.outputs.need_mac == 'true' && needs.prepare.outputs.mac_input == '' && 'success' || 'skipped') &&
       needs.release-wss-relay.result == (needs.prepare.outputs.need_relay == 'true' && 'success' || 'skipped') &&
       needs.release-android.result == (needs.prepare.outputs.need_android == 'true' && 'success' || 'skipped')
     concurrency:
@@ -444,13 +404,64 @@ jobs:
       actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      MAC_INPUT: ${{ needs.prepare.outputs.mac_input }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
+        if: env.MAC_INPUT == '' || needs.prepare.outputs.need_ui == 'true' || needs.prepare.outputs.need_android == 'true' || needs.prepare.outputs.need_relay == 'true'
         with:
           pattern: release-*
           merge-multiple: true
           path: artifacts
+      - name: 接收同一提交的本机包
+        if: env.MAC_INPUT != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p artifacts
+          node .github/scripts/mac-input.mjs --download
+      - uses: actions/setup-node@v4
+        if: needs.prepare.outputs.need_mac == 'true'
+        with:
+          node-version-file: clients/package.json
+          cache: npm
+          cache-dependency-path: clients/package-lock.json
+      - name: 安装签名工具
+        if: needs.prepare.outputs.need_mac == 'true'
+        run: npm --prefix clients ci --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
+      - name: 校验归档、签名并生成清单
+        if: needs.prepare.outputs.need_mac == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          ARTIFACT="$PWD/artifacts/MeshAgent.app.tar.gz"
+          dmg_name=$(basename artifacts/*.dmg)
+          tar -tzf "$ARTIFACT" | grep -x "MeshAgent.app/Contents/Resources/bin/mesh-server"
+          tar -tzf "$ARTIFACT" | grep -x "MeshAgent.app/Contents/Resources/bin/mesh-desktop-core"
+          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | python3 -c '
+          import os, plistlib, sys
+          info = plistlib.loads(sys.stdin.buffer.read())
+          actual = info.get("CFBundleShortVersionString")
+          expected = os.environ["VERSION"]
+          if actual != expected:
+              sys.stderr.write(f"::error::MeshAgent.app.tar.gz 内 CFBundleShortVersionString ({actual!r}) 与目标版本 ({expected!r}) 不一致\n")
+              sys.exit(1)
+          '
+          case "$dmg_name" in
+            *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
+            *_x64.dmg) PLATFORM="darwin-x86_64" ;;
+            *) echo "::error::无法识别 DMG 架构后缀: ${dmg_name}"; exit 1 ;;
+          esac
+          npm --prefix clients/mobile run tauri -- signer sign "$ARTIFACT"
+          test -s "${ARTIFACT}.sig"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG//+/%2B}/MeshAgent.app.tar.gz"
+          node .github/scripts/write-release-manifest.mjs macos "$VERSION" "$PLATFORM" "$url" "$ARTIFACT" artifacts/latest.json
+          npm --prefix clients/mobile run tauri -- signer sign "$PWD/artifacts/latest.json"
       - name: 验签、核对上传结果并公开
         env:
           GH_TOKEN: ${{ github.token }}
@@ -464,5 +475,4 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          MAC_INPUT: ${{ needs.prepare.outputs.mac_input }}
         run: node .github/scripts/mac-input.mjs --clean
