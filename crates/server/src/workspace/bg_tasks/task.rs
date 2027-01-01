@@ -464,39 +464,6 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
     drained
 }
 
-/// 从组长已由 `wait()` 回收后的单次进程快照中提取同进程组遗留后代：
-/// - 若快照中仍存在 `row.pid == leader_pid`，说明 `leader_pid` 已被内核复用（POSIX 保证进程组尚未清空前内核绝不复用其 PGID 对应的 PID），原进程组必已无存活成员，直接返回空列表避免误杀；
-/// - 若不存在 `row.pid == leader_pid`，则所有 `row.pgid == leader_pid` 的存活进程均属刚退出进程组的遗留后代。
-#[cfg(any(unix, test))]
-#[cfg(test)]
-pub(super) fn collect_unreused_group_descendants(
-    leader_pid: u32,
-    rows: &[mesh_execution::ProcessSnapshot],
-) -> Vec<(u32, String)> {
-    if leader_pid <= 1 || rows.iter().any(|row| row.pid == leader_pid) {
-        return Vec::new();
-    }
-    let mut selected = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for row in rows {
-        if row.pgid == leader_pid && selected.insert(row.pid) {
-            out.push((row.pid, row.started.clone()));
-        }
-    }
-    // 沿已命中的同 PGID 子进程向下 BFS 补全尚未被 PID 1 收养的 setsid 孙进程。
-    let mut cursor = 0usize;
-    while cursor < out.len() {
-        let parent_pid = out[cursor].0;
-        cursor += 1;
-        for row in rows {
-            if row.ppid == parent_pid && selected.insert(row.pid) {
-                out.push((row.pid, row.started.clone()));
-            }
-        }
-    }
-    out
-}
-
 pub(super) async fn snapshot_group_descendants(leader_pid: Option<u32>) -> Vec<(u32, String)> {
     match leader_pid {
         Some(pid) => mesh_execution::snapshot_group_descendants_lite(pid).await,
