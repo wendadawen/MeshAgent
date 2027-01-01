@@ -50,8 +50,6 @@ pub(crate) fn detect_resume_capability(init_result: &Value) -> bool {
         .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
 }
 
-pub(crate) use super::{parse_semver, version_at_least};
-
 /// 判断 `session/update` 是否为子代理转发到父会话流的内部工具事件（`<childUuid>:<toolCallId>`）。
 pub(crate) fn is_forwarded_child_tool_update(params: &Value) -> bool {
     let Some(update) = params.get("update") else {
@@ -173,14 +171,7 @@ pub(crate) fn build_prompt_blocks(input: &TurnInput) -> Value {
     if !input.text.is_empty() {
         blocks.push(json!({ "type": "text", "text": input.text }));
     }
-    for (mime, clean) in input
-        .images
-        .iter()
-        .filter_map(|img| {
-            crate::session_kit::sanitize_image_attachment(&img.mime_type, &img.data_base64)
-        })
-        .take(crate::session_kit::MAX_IMAGE_ATTACHMENTS)
-    {
+    for (mime, clean) in input.valid_images() {
         blocks.push(json!({
             "type": "image",
             "data": clean,

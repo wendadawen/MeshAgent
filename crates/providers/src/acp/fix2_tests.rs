@@ -13,13 +13,12 @@ use crate::acp::elicitation::{
     ElicitationEnvelope, encode_interaction_outcome, is_interaction_permission,
     parse_elicitation_request,
 };
-use crate::acp::map::{
-    build_prompt_blocks, map_session_update_with_state, parse_semver, version_at_least,
-};
+use crate::acp::map::{build_prompt_blocks, map_session_update_with_state};
 use crate::acp::open_session::{OpenSessionReq, open_or_load_session};
 use crate::acp::parameters;
 use crate::acp::permission::parse_permission_request;
 use crate::acp::prompt::ActivePrompt;
+use crate::process::version::{parse_semver, version_at_least};
 use crate::test_support::duplex_rpc;
 use crate::traits::{DriverEvent, DriverSession, TurnInput};
 

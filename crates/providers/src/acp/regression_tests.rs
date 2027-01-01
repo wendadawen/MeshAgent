@@ -10,9 +10,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::conn::{AcpState, DesiredModel, LiveConn, PendingApproval, StubAdapter};
-use super::map::{
-    map_mcp_servers, map_session_update_with_state, parse_prompt_usage, parse_semver,
-};
+use super::map::{map_mcp_servers, map_session_update_with_state, parse_prompt_usage};
 use super::open_session::{OpenSessionReq, open_or_load_session};
 use super::prompt::ActivePrompt;
 use super::question_flow::handle_elicitation;
@@ -20,6 +18,7 @@ use super::session::AcpSession;
 use super::turn_runner::run_turn;
 use super::{AcpAdapter, AcpDriver, AcpModel};
 use crate::process::TOOL_PAYLOAD_GUARD_CHARS;
+use crate::process::version::parse_semver;
 use crate::session_kit::TurnFlags;
 use crate::stdio::jsonrpc::JsonRpcClient;
 use crate::test_support::duplex_rpc;

@@ -12,6 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 use crate::traits::ProviderError;
+pub(crate) mod version;
+use version::extract_version_line;
 
 const CAPTURE_LIMIT: usize = 256 * 1024;
 /// 工具输入/输出原文入库护栏（64K 字符）：完整保留 CLI 原文输出，仅兜底极端异常。
@@ -388,29 +390,6 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
-}
-
-fn line_looks_like_version(line: &str) -> bool {
-    let low = line.to_ascii_lowercase();
-    if low.starts_with("warning:")
-        || low.starts_with("warn:")
-        || low.starts_with("notice:")
-        || low.starts_with("info:")
-    {
-        return false;
-    }
-    crate::acp::map::parse_semver(line).is_some()
-}
-
-fn extract_version_line(raw: &str, max_chars: usize) -> Option<String> {
-    let cleaned = strip_noise(raw);
-    let picked = cleaned
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && line_looks_like_version(line))
-        .or_else(|| cleaned.lines().map(str::trim).find(|line| !line.is_empty()))?;
-    let text = truncate_chars(picked, max_chars);
-    if text.is_empty() { None } else { Some(text) }
 }
 
 #[cfg(windows)]

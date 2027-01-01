@@ -105,14 +105,7 @@ pub(crate) fn build_turn_input(input: &TurnInput) -> Value {
     if !input.text.is_empty() {
         items.push(json!({ "type": "text", "text": input.text }));
     }
-    for (mime, clean) in input
-        .images
-        .iter()
-        .filter_map(|img| {
-            crate::session_kit::sanitize_image_attachment(&img.mime_type, &img.data_base64)
-        })
-        .take(crate::session_kit::MAX_IMAGE_ATTACHMENTS)
-    {
+    for (mime, clean) in input.valid_images() {
         let url = format!("data:{mime};base64,{clean}");
         items.push(json!({ "type": "image", "url": url }));
     }
