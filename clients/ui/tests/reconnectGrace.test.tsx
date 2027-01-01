@@ -147,15 +147,19 @@ describe("短闪断静默宽限与无感恢复", () => {
     );
     expect(useMesh.getState().toasts.some((t) => t.text.includes("已重连"))).toBe(false);
 
-    // 3. 宽限期内升级至第 2 次且最终满宽限仍未恢复 -> 到点立即展示第 2 次横幅，恢复后弹出“已重连”
-    setConn({ state: "reconnecting", attempt: 1 });
+    // 短暂恢复后再次断开，共享原来还剩的 4700ms。
+    setConn({ state: "reconnecting", attempt: 2 });
     act(() => {
       vi.advanceTimersByTime(1000);
     });
     setConn({ state: "reconnecting", attempt: 2 });
     expect(screen.queryByText(/重连中/)).toBeNull();
     act(() => {
-      vi.advanceTimersByTime(RECONNECT_GRACE_MS - 1000);
+      vi.advanceTimersByTime(RECONNECT_GRACE_MS - 1301);
+    });
+    expect(screen.queryByText(/重连中/)).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(1);
     });
     expect(screen.getByText(/重连中（2）/)).toBeTruthy();
     expect(screen.getByTestId("hub-meta").textContent).toBe("重连第 2 次");

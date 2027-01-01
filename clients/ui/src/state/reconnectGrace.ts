@@ -1,4 +1,4 @@
-// 闪断静默宽限窗口：已连上后首次短断连在宽限期内隐藏重连横幅、稳住指示与发送交互，超时或重试升级后再显式提示。
+// 闪断静默宽限窗口：已连上后首次短断连在宽限期内隐藏重连横幅、稳住指示与发送交互，超时后再显式提示。
 
 import type { HubConnectionState } from "../bridge/interface";
 import { useMesh, type MeshState, type ReconnectGrace } from "./store";
@@ -33,7 +33,7 @@ export function isQuietReconnecting(
   return state.connection.state === "reconnecting" && state.reconnectGrace !== null;
 }
 
-/** 界面可交互态：已连接，或正处于首次闪断 3 秒静默宽限期内。 */
+/** 界面可交互态：已连接，或正处于闪断静默宽限期内。 */
 export function isInteractive(state: Pick<MeshState, "connection" | "reconnectGrace">): boolean {
   return state.connection.state === "connected" || isQuietReconnecting(state);
 }
@@ -56,19 +56,20 @@ export function transitionReconnectGrace(
 ): { prevGrace: ReconnectGrace | null; nextGrace: ReconnectGrace | null } {
   const prevGrace = useMesh.getState().reconnectGrace;
   if (nextConn.state === "reconnecting") {
-    if (prevConn.state === "connected" && nextConn.attempt === 1) {
+    if (prevConn.state === "connected") {
       const viaLabel = prevConn.via === "relay" ? "中继" : "局域网";
       const meta = prevConn.latencyMs !== null ? `${viaLabel} · ${prevConn.latencyMs}ms` : viaLabel;
-      clearGraceTimer();
-      graceTimer = window.setTimeout(() => {
-        graceTimer = 0;
-        if (!isCurrent()) return;
-        const cur = useMesh.getState();
-        if (cur.connection.state === "reconnecting" && cur.reconnectGrace !== null) {
-          useMesh.setState({ reconnectGrace: null });
-          onExpire?.();
-        }
-      }, RECONNECT_GRACE_MS);
+      // 短暂连上再断开仍复用第一次中断的截止点，退避次数不参与展示。
+      if (!graceTimer)
+        graceTimer = window.setTimeout(() => {
+          graceTimer = 0;
+          if (!isCurrent()) return;
+          const cur = useMesh.getState();
+          if (cur.connection.state === "reconnecting" && cur.reconnectGrace !== null) {
+            useMesh.setState({ reconnectGrace: null });
+            onExpire?.();
+          }
+        }, RECONNECT_GRACE_MS);
       return { prevGrace, nextGrace: { via: prevConn.via, meta } };
     }
     if (prevConn.state === "reconnecting" && prevGrace !== null) {
@@ -77,7 +78,7 @@ export function transitionReconnectGrace(
     clearGraceTimer();
     return { prevGrace, nextGrace: null };
   }
-  clearGraceTimer();
+  if (nextConn.state !== "connected") clearGraceTimer();
   return { prevGrace, nextGrace: null };
 }
 
