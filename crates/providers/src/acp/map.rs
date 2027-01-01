@@ -223,42 +223,23 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
         .or_else(|| usage.get("total_tokens"))
         .and_then(Value::as_u64);
     let cached_total = cache_read_tokens.saturating_add(cache_creation_tokens);
-    // Agy 等 ACP 驱动将 `inputTokens` 上报为未命中缓存的纯增量输入（`raw_input + cached + output == total`
-    // 或含独立 `thoughtTokens` 口径 `raw_input + cached + output + thought == total`），
-    // 需还原为协议约定的总输入口径（缓存字段作为 `input_tokens` 子集）；已含缓存口径的驱动则保持不变。
-    let thought_is_separate = raw_output > 0
-        && thought_tokens > 0
-        && explicit_total.is_some_and(|t| {
-            t == raw_input
-                .saturating_add(cached_total)
-                .saturating_add(raw_output)
-                .saturating_add(thought_tokens)
-                || t == raw_input
-                    .saturating_add(raw_output)
-                    .saturating_add(thought_tokens)
-        });
-    let output_tokens = if raw_output > 0 {
-        if thought_is_separate {
-            raw_output.saturating_add(thought_tokens)
-        } else {
-            raw_output
-        }
-    } else {
-        thought_tokens
-    };
-    let split_base = raw_input
-        .saturating_add(cached_total)
-        .saturating_add(raw_output);
-    let split_with_thought =
-        (raw_output > 0 && thought_tokens > 0).then(|| split_base.saturating_add(thought_tokens));
-    let input_tokens = if cached_total > 0
-        && (explicit_total == Some(split_base)
-            || split_with_thought.is_some_and(|t| explicit_total == Some(t)))
-    {
-        raw_input.saturating_add(cached_total)
-    } else {
-        raw_input.max(cached_total)
-    };
+    // 同时选择一套输入和输出口径。多解时优先 agy 的增量输入、含思考输出。
+    let input_with_cache = raw_input.saturating_add(cached_total);
+    let output_with_thought = raw_output.saturating_add(thought_tokens);
+    let lower_bound = (raw_input.max(cached_total), raw_output.max(thought_tokens));
+    let (input_tokens, output_tokens) = [
+        (input_with_cache, raw_output),
+        (input_with_cache, output_with_thought),
+        (raw_input, raw_output),
+        (raw_input, output_with_thought),
+    ]
+    .into_iter()
+    .find(|&(input, output)| {
+        input >= cached_total
+            && output >= thought_tokens
+            && explicit_total == Some(input.saturating_add(output))
+    })
+    .unwrap_or(lower_bound);
     let computed_total = input_tokens.saturating_add(output_tokens);
     let total_tokens = explicit_total.unwrap_or(computed_total).max(computed_total);
     if total_tokens == 0 && input_tokens == 0 && output_tokens == 0 {

@@ -45,6 +45,16 @@ fn map_semver_mcp_servers_usage_and_mcp_error_regressions() {
     assert_eq!(u2.input_tokens, 200);
     assert_eq!(u2.total_tokens, 230);
 
+    for (cached, output, thought, total, expected_in, expected_out) in
+        [(30, 50, 30, 180, 130, 50), (300, 0, 20, 420, 400, 20)]
+    {
+        let u=parse_prompt_usage(&json!({"usage":{"inputTokens":100,"outputTokens":output,"cachedReadTokens":cached,"thoughtTokens":thought,"totalTokens":total}})).expect("usage");
+        assert_eq!(
+            (u.input_tokens, u.output_tokens, u.total_tokens),
+            (expected_in, expected_out, total)
+        );
+    }
+
     // BUG-312 / BUG-853: MCP 名称/命令裁剪、滤空、先到去重。
     let mapped = map_mcp_servers(&[
         ExternalMcpServer {

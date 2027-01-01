@@ -45,7 +45,8 @@ pub(super) async fn run_turn(
     cancel_grace: Duration,
     desired: (u64, DesiredModel),
 ) {
-    let outcome = execute_turn(&state, &input, turn_gen, cancel_grace, &desired).await;
+    let mut usage = None;
+    let outcome = execute_turn(&state, &input, turn_gen, cancel_grace, &desired, &mut usage).await;
     {
         let mut steer = state.active_steer.lock().await;
         if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
@@ -60,23 +61,21 @@ pub(super) async fn run_turn(
     .await;
 
     let cancelled = state.flags.was_cancelled(turn_gen);
-    let (ok, interrupted, error, usage) = match outcome {
-        Ok((stop_reason, usage)) if stop_reason == "cancelled" || cancelled => {
-            (false, true, None, usage)
-        }
-        Ok((stop_reason, usage)) => match stop_reason_error(&stop_reason) {
-            Some(err) => (false, false, Some(err), usage),
+    let (ok, interrupted, error) = match outcome {
+        Ok(stop_reason) if stop_reason == "cancelled" || cancelled => (false, true, None),
+        Ok(stop_reason) => match stop_reason_error(&stop_reason) {
+            Some(err) => (false, false, Some(err)),
             None => {
                 if let Some(p) = prompt {
                     p.finish();
                 }
-                (true, false, None, usage)
+                (true, false, None)
             }
         },
-        Err(_) if cancelled => (false, true, None, None),
+        Err(_) if cancelled => (false, true, None),
         Err(AcpTurnError::RemoteRpc(err)) => {
             let error = redacted_error(ErrorCode::TurnFailed, &err.to_string(), &state.mcp_servers);
-            (false, false, Some(error), None)
+            (false, false, Some(error))
         }
         Err(AcpTurnError::Driver(err)) => {
             // 未进入 prompt 阶段时的远端 RPC 拒绝（如 session/new -32602）不可因槽位为空误判 AgentExited。
@@ -97,7 +96,7 @@ pub(super) async fn run_turn(
                 ErrorCode::TurnFailed,
                 &state.mcp_servers,
             );
-            (false, false, Some(error), None)
+            (false, false, Some(error))
         }
     };
     // 若本轮在 Ask 模式下批准过 `allow_always`，或轮中从 Auto 切回 Ask，必须在释放 turn_active 前关闭连接清除永久放行缓存。
@@ -187,15 +186,16 @@ async fn execute_turn(
     turn_gen: u64,
     cancel_grace: Duration,
     desired: &(u64, DesiredModel),
-) -> Result<(String, Option<TurnUsage>), AcpTurnError> {
+    total_usage: &mut Option<TurnUsage>,
+) -> Result<String, AcpTurnError> {
     let live = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
-            return Ok(("cancelled".into(), None));
+            return Ok("cancelled".into());
         }
         res = prepare_live_for_turn(state, turn_gen,desired) => match res? {
             Some(live) => live,
-            None => return Ok(("cancelled".into(), None)),
+            None => return Ok("cancelled".into()),
         },
     };
     *state.active_prompt.lock().await = Some(ActivePrompt::new(
@@ -205,7 +205,7 @@ async fn execute_turn(
     ));
     let blocks = build_prompt_blocks(input);
     if !state.flags.running(turn_gen) {
-        return Ok(("cancelled".into(), None));
+        return Ok("cancelled".into());
     }
     let first_waiter = live
         .rpc
@@ -241,7 +241,6 @@ async fn execute_turn(
     let mut retry: Option<RetrySteer> = None;
     spawn_prompt_waiter(&mut inflight, false, Value::Null, 0, 0, first_waiter);
 
-    let mut total_usage: Option<TurnUsage> = None;
     let mut first_abnormal_reason: Option<String> = None;
     let mut missing_reason = false;
     let mut steer_closed = false;
@@ -288,10 +287,10 @@ async fn execute_turn(
                     &mut incoming,
                     &mut inflight,
                     &mut steer_rx,
-                    &mut total_usage,
+                    total_usage,
                 )
                 .await;
-                return Ok(("cancelled".into(), total_usage));
+                return Ok("cancelled".into());
             }
             Some(joined) = inflight.join_next(), if !inflight.is_empty() => {
                 let Ok(outcome) = joined else {
@@ -299,8 +298,8 @@ async fn execute_turn(
                 };
                 match outcome.res {
                     Ok(res) => {
+                        merge_turn_usage(total_usage, parse_prompt_usage(&res));
                         live.rpc.drain_inbound_on_turn_end().await?;
-                        merge_turn_usage(&mut total_usage, parse_prompt_usage(&res));
                         record_stop_reason(&res, &mut first_abnormal_reason, &mut missing_reason);
                         if outcome.is_steer && first_abnormal_reason.is_none() {
                             retry = following_steer(state).await;
@@ -399,12 +398,12 @@ async fn execute_turn(
     }
 
     if let Some(abnormal) = first_abnormal_reason {
-        return Ok((abnormal, total_usage));
+        return Ok(abnormal);
     }
     if missing_reason {
         return Err(AcpTurnError::Driver(ProviderError::Process(
             "ACP session/prompt 响应缺少有效的 stopReason 字段".into(),
         )));
     }
-    Ok(("end_turn".to_owned(), total_usage))
+    Ok("end_turn".to_owned())
 }

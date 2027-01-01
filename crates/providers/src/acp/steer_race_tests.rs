@@ -476,3 +476,31 @@ async fn retry_cannot_overtake_newer_correction() {
         DriverEvent::TurnFinished { ok: true, .. }
     ));
 }
+
+#[tokio::test]
+async fn failed_steer_preserves_settled_main_usage() {
+    let (session, _, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, true).await;
+    session
+        .send_turn(TurnInput::text("main"))
+        .await
+        .expect("send");
+    let main = peer.recv().await;
+    session
+        .steer(&TurnInput::text("extra"))
+        .await
+        .expect("steer");
+    let steer = peer.recv().await;
+    peer.send(&json!({"id":main["id"],"result":{"stopReason":"end_turn","usage":{"inputTokens":1200,"outputTokens":30}}})).await;
+    peer.send(&message("steering")).await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TextDelta { .. }
+    ));
+    peer.send(&json!({"id":steer["id"],"error":{"code":-32000,"message":"rate limit exceeded"}}))
+        .await;
+    let end = recv_event(&mut rx).await;
+    assert!(
+        matches!(end,DriverEvent::TurnFinished{ok:false,usage:Some(ref u),..} if u.total_tokens==1230),
+        "{end:?}"
+    );
+}
