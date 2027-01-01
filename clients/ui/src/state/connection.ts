@@ -75,6 +75,8 @@ export {
   isHubEpoch,
   isHubGen,
   isIgnoringBatteryOptimizations,
+  notificationsEnabled,
+  openNotificationSettings,
   isWindowFullScreen,
   openExternalUrl,
   openLocalPath,

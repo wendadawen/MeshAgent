@@ -78,6 +78,7 @@ pub struct VerifiedDesktopRelease {
     pub version: String,
     pub url: Url,
     pub signature: String,
+    pub size: Option<u64>,
     pub notes: Option<String>,
     pub protocol_version: Option<u16>,
     pub winning_prefix: Option<String>,
@@ -98,6 +99,7 @@ struct DesktopManifest {
 struct DesktopPlatformEntry {
     url: String,
     signature: String,
+    size: Option<u64>,
 }
 
 fn parse_desktop_manifest(
@@ -124,6 +126,12 @@ fn parse_desktop_manifest(
     if !is_allowed_release_asset(repo, &asset_url) {
         return Err("更新清单中的安装包地址不属于官方发布仓库".into());
     }
+    if entry
+        .size
+        .is_some_and(|size| size == 0 || size > MAX_DESKTOP_ARCHIVE_BYTES)
+    {
+        return Err("更新清单中的安装包大小无效".into());
+    }
     let sig = entry.signature.trim();
     if sig.is_empty() {
         return Err("更新清单缺少安装包签名".into());
@@ -140,6 +148,7 @@ fn parse_desktop_manifest(
         version: strip_v_prefix(&manifest.version).to_owned(),
         url: asset_url,
         signature: sig.to_owned(),
+        size: entry.size,
         notes,
         protocol_version: manifest.protocol_version,
         winning_prefix: prefix.map(str::to_owned),
@@ -208,11 +217,15 @@ pub async fn verify_cached_desktop_archive(
     path: &Path,
     pubkey_base64: &str,
     signature_raw: &str,
+    expected_size: Option<u64>,
 ) -> bool {
     let Ok((mut file, meta)) = open_regular_single_link(path).await else {
         return false;
     };
-    if meta.len() == 0 || meta.len() > MAX_DESKTOP_ARCHIVE_BYTES {
+    if meta.len() == 0
+        || meta.len() > MAX_DESKTOP_ARCHIVE_BYTES
+        || expected_size.is_some_and(|size| size != meta.len())
+    {
         return false;
     }
     verify_file_minisign(&mut file, pubkey_base64, signature_raw)
@@ -298,7 +311,9 @@ where
     let final_path = target_archive_path(dest_dir, &release.version)?;
 
     // 若本地缓存已存在且通过 minisign 验签，直接复用。
-    if verify_cached_desktop_archive(&final_path, pubkey_base64, &release.signature).await {
+    if verify_cached_desktop_archive(&final_path, pubkey_base64, &release.signature, release.size)
+        .await
+    {
         on_progress(100);
         return Ok(final_path);
     }
@@ -321,7 +336,7 @@ where
             final_path: &final_path,
             part_path,
             part: StreamPartSpec {
-                expected_size: None,
+                expected_size: release.size,
                 max_bytes: MAX_DESKTOP_ARCHIVE_BYTES,
                 max_duration: DOWNLOAD_MAX_DURATION,
             },

@@ -344,11 +344,13 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(mainActivity, /ApkUpdater\(this, webView\)/);
   assert.match(mainActivity, /AndroidHostBridge\(this, webView\)/);
   assert.match(mainActivity, /host\.startNetworkMonitor\(\)/);
-  assert.equal(
-    mainActivity.match(/meshBridgeDispatcher\?\.destroy\(\)/g)?.length,
-    2,
-  );
-  assert.equal(mainActivity.match(/meshHost\?\.destroy\(\)/g)?.length, 2);
+  const detach = mainActivity.slice(mainActivity.indexOf("private fun detachWebView()"),mainActivity.indexOf("override fun onDestroy()"));
+  assert.match(detach,/meshBridgeDispatcher\?\.destroy\(\)[\s\S]*meshUpdater\?\.destroy\(\)[\s\S]*meshHost\?\.destroy\(\)/);
+  assert.match(detach,/meshPluginsReady = false/);
+  for (const entry of ["handleRendererProcessGone", "onWebViewCreate", "onDestroy"]) {
+    assert.match(mainActivity.split("fun "+entry+"(")[1].split("\n    }")[0], /detachWebView\(\)/);
+  }
+  assert.match(mainActivity,/meshWebView !== webView\) return@post\s*wrapWebViewClients\(webView\)\s*meshPluginsReady = true/);
   assert.match(mainActivity, /KeepAliveService\.refreshNotification/);
   assert.match(mainActivity, /mesh-host-resume/);
   assert.match(mainActivity, /setRendererPriorityPolicy\(priority, false\)/);
@@ -497,8 +499,8 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(hostBridge, /activity\.isFinishing \|\| activity\.isDestroyed/);
   assert.match(hostBridge, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.match(hostBridge, /activity\.runOnUiThread/);
-  assert.match(hostBridge, /CountDownLatch\(1\)/);
-  assert.match(hostBridge, /latch\.await\(timeoutMs, TimeUnit\.MILLISECONDS\)/);
+  assert.match(hostBridge, /FutureTask<T>/);
+  assert.match(hostBridge, /task\.get\(timeoutMs, TimeUnit\.MILLISECONDS\)/);
   assert.match(hostBridge, /Thread\.currentThread\(\)\.interrupt\(\)/);
   assert.match(
     hostBridge,
@@ -533,7 +535,7 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(fileSaver, /MAX_NAME_BYTES = 240/);
   assert.match(fileSaver, /truncateUtf8/);
   assert.match(fileSaver, /truncateUtf8\([\s\S]*?\)\.trimEnd \{ it == '\.' \|\| it\.isWhitespace\(\) \}/);
-  assert.match(fileSaver, /createNewFile\(\)/);
+  assert.match(fileSaver, /resolver\.insert\(MediaStore\.Downloads\.EXTERNAL_CONTENT_URI, values\)/);
   assert.match(fileSaver, /MediaStore\.Downloads\.IS_PENDING/);
 
   const dispatcher = readAndroidKotlinCode("AndroidBridgeDispatcher.kt");
@@ -588,8 +590,8 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   );
   assert.ok(
     resumeBlock.indexOf("savePendingApk(null)") !== -1 &&
-      resumeBlock.indexOf("savePendingApk(null)") <
-        resumeBlock.indexOf("!canInstallPackages()"),
-    "onHostResume 应在检查未授权前清理 pending_apk_path",
+      resumeBlock.indexOf("savePendingApk(null)") > resumeBlock.indexOf("!canInstallPackages()") &&
+      resumeBlock.indexOf("savePendingApk(null)") < resumeBlock.indexOf("worker.execute"),
+    "onHostResume 仅在拒绝授权时提前清理安装路径",
   );
 });

@@ -4,13 +4,10 @@ import android.app.Activity
 import android.content.ContentUris
 import android.content.ContentValues
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.MimeTypeMap
-import java.io.File
-import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
@@ -19,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android 分片文件下载保存器：
- * Android 10+ 写入 MediaStore `IS_PENDING` 并在完成后原子发布；旧版写应用下载目录 `.part` 并无覆盖重命名。
+ * 只写入公共下载目录，完成后通过 MediaStore 原子发布。
  */
 internal class AndroidFileSaver(
     private val activity: Activity,
@@ -28,19 +25,8 @@ internal class AndroidFileSaver(
         private const val MAX_SAVE_CHUNK_CHARS = 512 * 1024
         private const val MAX_PENDING_SAVES = 8
         private const val MAX_NAME_BYTES = 240
-        private const val MAX_FILE_NAME_BYTES = 255
         private const val MAX_EXT_BYTES = 32
         private const val STALE_PENDING_AGE_SECS = 3600L
-        private val COMPOUND_EXTS = listOf(
-            ".tar.gz",
-            ".tar.bz2",
-            ".tar.xz",
-            ".tar.zst",
-            ".tar.lz",
-            ".tar.lzma",
-            ".tar.sz",
-            ".tar.z",
-        )
         private val staleCleanedOnce = AtomicBoolean(false)
         private val saveCleanup = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "mesh-save-cleanup").apply { isDaemon = true }
@@ -55,15 +41,13 @@ internal class AndroidFileSaver(
     private class PendingSave(
         val displayName: String,
         val stream: OutputStream,
-        val uri: Uri?,
-        val file: File?,
+        val uri: Uri,
         val ioLock: Any = Any(),
         var closed: Boolean = false,
     )
 
     // 锁序约定：savesLock 仅短暂保护 map 与世代号，严禁在持有 entry.ioLock 时反取 savesLock。
     private val savesLock = Any()
-    private val publishLock = Any()
     private var savesGeneration = 0L
     private var destroyed = false
     private val pendingSaves = mutableMapOf<String, PendingSave>()
@@ -91,40 +75,26 @@ internal class AndroidFileSaver(
             ?: "application/octet-stream"
         return try {
             val token = UUID.randomUUID().toString()
-            val entry = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = activity.contentResolver
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                    put(MediaStore.Downloads.MIME_TYPE, safeMime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return "err:无法在系统下载目录创建文件"
-                val stream = try {
-                    resolver.openOutputStream(uri)
-                } catch (e: Exception) {
-                    resolver.delete(uri, null, null)
-                    return "err:打开输出流失败：${e.message ?: "未知错误"}"
-                }
-                if (stream == null) {
-                    resolver.delete(uri, null, null)
-                    return "err:无法写入目标文件"
-                }
-                PendingSave(safeName, stream, uri, null)
-            } else {
-                val dir = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: activity.filesDir
-                if (!dir.exists()) dir.mkdirs()
-                val part = File.createTempFile(".meshagent-download-", ".part", dir)
-                val stream = try {
-                    FileOutputStream(part)
-                } catch (e: Exception) {
-                    part.delete()
-                    throw e
-                }
-                PendingSave(safeName, stream, null, part)
+            val resolver = activity.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, safeMime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
             }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return "err:无法在系统下载目录创建文件"
+            val stream = try {
+                resolver.openOutputStream(uri)
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                return "err:打开输出流失败：${e.message ?: "未知错误"}"
+            }
+            if (stream == null) {
+                resolver.delete(uri, null, null)
+                return "err:无法写入目标文件"
+            }
+            val entry = PendingSave(safeName, stream, uri)
             val rejectReason = synchronized(savesLock) {
                 when {
                     destroyed -> "err:页面已关闭"
@@ -187,25 +157,14 @@ internal class AndroidFileSaver(
             return try {
                 entry.stream.flush()
                 entry.stream.close()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && entry.uri != null) {
-                    val doneValues = ContentValues().apply {
-                        put(MediaStore.Downloads.IS_PENDING, 0)
-                    }
-                    if (activity.contentResolver.update(entry.uri, doneValues, null, null) != 1) {
-                        throw java.io.IOException("无法发布下载文件")
-                    }
-                    val actualName = queryDisplayName(entry.uri) ?: entry.displayName
-                    "ok:$actualName"
-                } else if (entry.file != null) {
-                    val target = publishLocalFileNoOverwrite(
-                        entry.file,
-                        entry.file.parentFile ?: activity.filesDir,
-                        entry.displayName,
-                    )
-                    "ok:${target.name}"
-                } else {
-                    "ok:${entry.displayName}"
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
                 }
+                if (activity.contentResolver.update(entry.uri, doneValues, null, null) != 1) {
+                    throw java.io.IOException("无法发布下载文件")
+                }
+                val actualName = queryDisplayName(entry.uri) ?: entry.displayName
+                "ok:$actualName"
             } catch (e: Exception) {
                 cleanupPendingSaveLocked(entry)
                 "err:完成文件保存失败：${e.message ?: "未知错误"}"
@@ -245,48 +204,31 @@ internal class AndroidFileSaver(
         }
     }
 
-    /** 进程启动后异步清理一次超过 1 小时的本应用 `IS_PENDING=1` 或 `.part` 遗留残片。 */
+    /** 进程启动后异步清理一次超过 1 小时的本应用 `IS_PENDING=1` 遗留残片。 */
     private fun cleanupStalePendingAsync() {
         if (!staleCleanedOnce.compareAndSet(false, true)) return
         val appCtx = activity.applicationContext
         saveCleanup.execute {
             val cutoffSecs = (System.currentTimeMillis() / 1000L) - STALE_PENDING_AGE_SECS
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    val resolver = appCtx.contentResolver
-                    val queryUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
-                    val projection = arrayOf(MediaStore.MediaColumns._ID)
-                    val selection =
-                        "${MediaStore.Downloads.IS_PENDING} = 1 AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.MediaColumns.DATE_MODIFIED} < ?"
-                    val args = arrayOf(appCtx.packageName, cutoffSecs.toString())
-                    val staleIds = mutableListOf<Long>()
-                    resolver.query(queryUri, projection, selection, args, null)?.use { cursor ->
-                        while (cursor.moveToNext()) staleIds.add(cursor.getLong(0))
-                    }
-                    for (id in staleIds) {
-                        val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
-                        try {
-                            resolver.delete(uri, null, null)
-                        } catch (_: Exception) {
-                        }
-                    }
-                } catch (_: Exception) {
+            try {
+                val resolver = appCtx.contentResolver
+                val queryUri = MediaStore.setIncludePending(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+                val projection = arrayOf(MediaStore.MediaColumns._ID)
+                val selection =
+                    "${MediaStore.Downloads.IS_PENDING} = 1 AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.MediaColumns.DATE_MODIFIED} < ?"
+                val args = arrayOf(appCtx.packageName, cutoffSecs.toString())
+                val staleIds = mutableListOf<Long>()
+                resolver.query(queryUri, projection, selection, args, null)?.use { cursor ->
+                    while (cursor.moveToNext()) staleIds.add(cursor.getLong(0))
                 }
-            } else {
-                try {
-                    val dir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: appCtx.filesDir
-                    val cutoffMs = cutoffSecs * 1000L
-                    dir.listFiles()?.forEach { f ->
-                        if (f.isFile
-                            && f.name.startsWith(".meshagent-download-")
-                            && f.name.endsWith(".part")
-                            && f.lastModified() in 1 until cutoffMs
-                        ) {
-                            f.delete()
-                        }
+                for (id in staleIds) {
+                    val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                    try {
+                        resolver.delete(uri, null, null)
+                    } catch (_: Exception) {
                     }
-                } catch (_: Exception) {
                 }
+            } catch (_: Exception) {
             }
         }
     }
@@ -319,17 +261,9 @@ internal class AndroidFileSaver(
             entry.stream.close()
         } catch (_: Exception) {
         }
-        if (entry.uri != null) {
-            try {
-                activity.contentResolver.delete(entry.uri, null, null)
-            } catch (_: Exception) {
-            }
-        }
-        if (entry.file != null) {
-            try {
-                entry.file.delete()
-            } catch (_: Exception) {
-            }
+        try {
+            activity.contentResolver.delete(entry.uri, null, null)
+        } catch (_: Exception) {
         }
     }
 
@@ -398,54 +332,5 @@ internal class AndroidFileSaver(
         return truncateUtf8(cleaned, MAX_NAME_BYTES)
             .trimEnd { it == '.' || it.isWhitespace() }
             .ifEmpty { "download" }
-    }
-
-    private fun splitStemExt(name: String): Pair<String, String> {
-        val lower = name.lowercase(Locale.ROOT)
-        for (ext in COMPOUND_EXTS) {
-            if (name.length > ext.length && lower.endsWith(ext)) {
-                val split = name.length - ext.length
-                return name.substring(0, split) to name.substring(split)
-            }
-        }
-        val dot = name.lastIndexOf('.')
-        return if (dot > 0) name.substring(0, dot) to name.substring(dot) else name to ""
-    }
-
-    private fun buildBoundedCandidate(stem: String, suffix: String, ext: String): String {
-        val fixedBytes = suffix.toByteArray(Charsets.UTF_8).size + ext.toByteArray(Charsets.UTF_8).size
-        val maxStemBytes = (MAX_FILE_NAME_BYTES - fixedBytes).coerceAtLeast(1)
-        val boundedStem = truncateUtf8(stem, maxStemBytes)
-            .trimEnd { it == '.' || it.isWhitespace() }
-            .ifEmpty { "download" }
-        val candidate = "$boundedStem$suffix$ext"
-        return if (candidate.toByteArray(Charsets.UTF_8).size <= MAX_FILE_NAME_BYTES) {
-            candidate
-        } else {
-            truncateUtf8(candidate, MAX_FILE_NAME_BYTES)
-                .trimEnd { it == '.' || it.isWhitespace() }
-                .ifEmpty { "download" }
-        }
-    }
-
-    private fun publishLocalFileNoOverwrite(part: File, dir: File, name: String): File {
-        val (stem, ext) = splitStemExt(name)
-        synchronized(publishLock) {
-            for (i in 0..999) {
-                val suffix = if (i == 0) "" else " ($i)"
-                val candidate = buildBoundedCandidate(stem, suffix, ext)
-                val target = File(dir, candidate)
-                // createNewFile 对应 O_CREAT | O_EXCL，原子抢占新文件名避免覆盖已有文件。
-                if (!target.createNewFile()) continue
-                if (part.renameTo(target)) return target
-                target.delete()
-                throw java.io.IOException("无法发布下载文件")
-            }
-            val fallback = File(dir, buildBoundedCandidate(stem, "_${System.currentTimeMillis()}", ext))
-            if (!fallback.createNewFile()) throw java.io.IOException("同名文件过多")
-            if (part.renameTo(fallback)) return fallback
-            fallback.delete()
-            throw java.io.IOException("无法发布下载文件")
-        }
     }
 }

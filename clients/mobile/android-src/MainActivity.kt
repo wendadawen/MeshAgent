@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.http.SslError
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +13,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.ViewGroup
+import android.widget.Button
 import android.webkit.ClientCertRequest
 import android.webkit.HttpAuthHandler
 import android.webkit.RenderProcessGoneDetail
@@ -31,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : TauriActivity() {
@@ -46,9 +47,11 @@ class MainActivity : TauriActivity() {
         private const val STATE_PENDING_NOTIFY_ID = "meshPendingNotifyId"
         private const val BACK_PRESS_TIMEOUT_MS = 700L
         private const val RENDERER_CRASH_WINDOW_MS = 10_000L
+        private const val MAX_RENDERER_RETRIES = 2
         private val meshStalePurgedOnce = AtomicBoolean(false)
         @Volatile private var meshPluginLoadedOnce = false
-        @Volatile private var meshLastRendererCrashAtMs = 0L
+        private var meshLastRendererCrashAtMs = 0L
+        private var rendererFailures = 0
     }
 
     private var meshUpdater: ApkUpdater? = null
@@ -57,7 +60,6 @@ class MainActivity : TauriActivity() {
     private var meshBackCallback: OnBackPressedCallback? = null
     private var meshWebChromeClient: MeshWebChromeClient? = null
     private var meshWebView: WebView? = null
-    private var meshWebViewCreated = false
     private var meshPluginsReady = false
     private var meshPendingNotifyIntent: Intent? = null
     private var meshPendingBackTimeout: Runnable? = null
@@ -65,12 +67,23 @@ class MainActivity : TauriActivity() {
     private val meshMainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 只转交已过滤的整数 ID，定位目标由 Rust 按已发记录认领。
+        val launchId = extractTapNotifyId(intent)
+            ?: savedInstanceState?.getInt(STATE_PENDING_NOTIFY_ID)?.takeIf { it >= FIRST_ALERT_NOTIFICATION_ID }
+        clearNotificationExtras(intent)
+        if (launchId != null) setIntent(buildSyntheticTapIntent(launchId))
         if (meshStalePurgedOnce.compareAndSet(false, true)) {
+            // Rust 启动时按私有已发记录认领一次。普通启动先删除上次未取走的 ID。
+            try {
+                val launchFile = File(dataDir, "notify-launch-id")
+                if (launchFile.exists() && !launchFile.delete()) {
+                    launchFile.writeText("")
+                }
+                if (launchId != null) launchFile.writeText(launchId.toString())
+            } catch (err: Exception) {
+                Log.w(TAG, "暂存启动通知编号失败", err)
+            }
             purgeStaleAlertNotifications()
-        }
-        val savedNotifyId = savedInstanceState?.getInt(STATE_PENDING_NOTIFY_ID, Int.MIN_VALUE) ?: Int.MIN_VALUE
-        if (savedNotifyId >= FIRST_ALERT_NOTIFICATION_ID) {
-            meshPendingNotifyIntent = buildSyntheticTapIntent(savedNotifyId)
         }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -135,8 +148,8 @@ class MainActivity : TauriActivity() {
                     clearNotificationExtras(meshPendingNotifyIntent)
                 }
                 // 插件尚未完成 load()：onWebViewCreate 前仅在已有暂存意图时覆盖，之后到达的点击暂存单槽补派。
-                meshPendingNotifyIntent = if (meshWebViewCreated || meshPendingNotifyIntent != null) Intent(intent) else null
-            } else if (!meshWebViewCreated && meshPendingNotifyIntent == null && previousIntent !== intent) {
+                meshPendingNotifyIntent = if (meshWebView != null || meshPendingNotifyIntent != null) Intent(intent) else null
+            } else if (meshWebView == null && meshPendingNotifyIntent == null && previousIntent !== intent) {
                 // 非 tap 新 intent（如保活条/桌面图标）到达时，保留尚未消费的启动通知点击。
                 val prevId = extractTapNotifyId(previousIntent)
                 if (prevId != null) {
@@ -173,25 +186,13 @@ class MainActivity : TauriActivity() {
     }
 
     private fun wrapWebViewClients(webView: WebView) {
-        val origClient = if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_VIEW_CLIENT)) {
-            try { WebViewCompat.getWebViewClient(webView) } catch (_: Exception) { null }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            webView.webViewClient
-        } else {
-            null
-        }
-        if (origClient != null && origClient !is MeshWebViewClient) {
+        val origClient = webView.webViewClient
+        if (origClient !is MeshWebViewClient) {
             webView.webViewClient = MeshWebViewClient(origClient) { deadView ->
                 handleRendererProcessGone(deadView)
             }
         }
-        val origChrome = if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_CHROME_CLIENT)) {
-            try { WebViewCompat.getWebChromeClient(webView) } catch (_: Exception) { null }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            webView.webChromeClient
-        } else {
-            null
-        }
+        val origChrome = webView.webChromeClient
         if (origChrome != null && origChrome !is MeshWebChromeClient) {
             val host = meshHost ?: return
             val wrapped = MeshWebChromeClient(origChrome, this, host)
@@ -200,60 +201,52 @@ class MainActivity : TauriActivity() {
         }
     }
 
+    private val recoverRenderer = Runnable {
+        if (meshRendererRecoveryScheduled && meshWebView == null && !isFinishing && !isDestroyed) {
+            recreate()
+        }
+    }
+
     private fun handleRendererProcessGone(deadView: WebView) {
         if (meshWebView !== deadView || meshRendererRecoveryScheduled) return
         meshRendererRecoveryScheduled = true
         val now = SystemClock.elapsedRealtime()
-        val recentCrash = meshLastRendererCrashAtMs != 0L && now - meshLastRendererCrashAtMs < RENDERER_CRASH_WINDOW_MS
+        rendererFailures = if (now - meshLastRendererCrashAtMs >= RENDERER_CRASH_WINDOW_MS) 1 else rendererFailures + 1
         meshLastRendererCrashAtMs = now
-        Log.w(TAG, "WebView 渲染进程已终止，阻止宿主进程连带退出 (recentCrash=$recentCrash)")
+        Log.w(TAG, "网页渲染进程已退出，连续第 $rendererFailures 次")
         meshMainHandler.post {
-            cancelPendingBackTimeout()
-            meshWebChromeClient?.cancelPending()
-            meshWebChromeClient = null
-            removeBridgeListener(deadView)
-            if (meshWebView === deadView) {
-                meshWebView = null
-            }
-            meshBackCallback?.remove()
-            meshBackCallback = null
-            val oldDispatcher = meshBridgeDispatcher
-            val oldUpdater = meshUpdater
-            val oldHost = meshHost
-            meshBridgeDispatcher = null
-            meshUpdater = null
-            meshHost = null
-            oldDispatcher?.destroy()
-            oldUpdater?.destroy()
-            oldHost?.destroy()
+            if (meshWebView !== deadView || isFinishing || isDestroyed) return@post
+            detachWebView()
             try {
                 (deadView.parent as? ViewGroup)?.removeView(deadView)
                 deadView.destroy()
             } catch (_: Exception) {
                 // 渲染进程已崩溃，忽略销毁过程中的异常
             }
-            if (!isFinishing && !isDestroyed && !recentCrash) {
-                recreate()
+            if (rendererFailures <= MAX_RENDERER_RETRIES) {
+                meshMainHandler.postDelayed(recoverRenderer, if (rendererFailures == 1) 0L else 1_000L)
+            } else {
+                val retry = Button(this).apply {
+                    text = "重新加载"
+                    setOnClickListener {
+                        isEnabled = false
+                        rendererFailures = 0
+                        recreate()
+                    }
+                }
+                setContentView(android.widget.FrameLayout(this).apply {
+                    addView(retry, android.widget.FrameLayout.LayoutParams(-2, -2, android.view.Gravity.CENTER))
+                })
             }
         }
     }
 
     override fun onWebViewCreate(webView: WebView) {
-        removeBridgeListener(meshWebView)
-        if (meshWebView !== webView) {
-            removeBridgeListener(webView)
-        }
-        cancelPendingBackTimeout()
-        meshWebChromeClient?.cancelPending()
-        meshWebChromeClient = null
-        meshBackCallback?.remove()
-        meshBackCallback = null
-        meshBridgeDispatcher?.destroy()
-        meshUpdater?.destroy()
-        meshHost?.destroy()
+        if (meshWebView !== webView) removeBridgeListener(webView)
+        detachWebView()
+        meshMainHandler.removeCallbacks(recoverRenderer)
         meshRendererRecoveryScheduled = false
         meshWebView = webView
-        meshWebViewCreated = true
         applyRendererPriority(webView, WebView.RENDERER_PRIORITY_IMPORTANT)
         val updater = ApkUpdater(this, webView)
         val host = AndroidHostBridge(this, webView)
@@ -295,10 +288,8 @@ class MainActivity : TauriActivity() {
         webView.post {
             val wasPluginLoaded = meshPluginLoadedOnce
             meshPluginLoadedOnce = true
-            if (isFinishing || isDestroyed) return@post
-            if (meshWebView === webView) {
-                wrapWebViewClients(webView)
-            }
+            if (isFinishing || isDestroyed || meshWebView !== webView) return@post
+            wrapWebViewClients(webView)
             meshPluginsReady = true
             val deferred = meshPendingNotifyIntent
             meshPendingNotifyIntent = null
@@ -399,7 +390,7 @@ class MainActivity : TauriActivity() {
 
     // 切入后台时保持 WebView 渲染进程与前台保活服务同级绑定，避免系统瞬间降权回收导致切回白屏。
     private fun applyRendererPriority(webView: WebView?, priority: Int) {
-        if (webView == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (webView == null) return
         try {
             webView.setRendererPriorityPolicy(priority, false)
         } catch (_: Exception) {
@@ -441,8 +432,7 @@ class MainActivity : TauriActivity() {
         meshHost?.onRequestPermissionsResult(requestCode, grantResults)
     }
 
-    override fun onDestroy() {
-        KeepAliveService.setForeground(false)
+    private fun detachWebView() {
         cancelPendingBackTimeout()
         meshWebChromeClient?.cancelPending()
         meshWebChromeClient = null
@@ -456,9 +446,14 @@ class MainActivity : TauriActivity() {
         meshUpdater = null
         meshHost = null
         meshWebView = null
-        meshWebViewCreated = false
         meshPluginsReady = false
+    }
+
+    override fun onDestroy() {
+        KeepAliveService.setForeground(false)
+        detachWebView()
         meshPendingNotifyIntent = null
+        meshMainHandler.removeCallbacks(recoverRenderer)
         meshRendererRecoveryScheduled = false
         super.onDestroy()
     }
@@ -560,7 +555,7 @@ private class MeshWebViewClient(
         threatType: Int,
         callback: SafeBrowsingResponse?,
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && view != null && request != null && callback != null) {
+        if (view != null && request != null && callback != null) {
             delegate.onSafeBrowsingHit(view, request, threatType, callback)
         }
     }

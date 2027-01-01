@@ -65,3 +65,13 @@ test("buildTauriArgs 仅在未传入 --config 时注入版本覆盖", () => {
   assert.doesNotMatch(scriptCode, /shell\s*:/);
   assert.match(scriptCode, /process\.execPath/);
 });
+
+test("初始化成功后和开发、构建前均同步原生桥", async () => {
+  const { runAndroid } = await import("./run-tauri.mjs");
+  for (const cmd of ["init", "dev", "build"]) {
+    const calls = [];
+    await runAndroid(["android", cmd], async ([name, sub]) => calls.push(name === "icon" ? name : sub), () => calls.push("patch"));
+    assert.deepEqual(calls, cmd === "init" ? ["init", "icon", "patch"] : ["patch", cmd]);
+  }
+  await assert.rejects(runAndroid(["android", "init"], async () => {throw Error("失败")}, () => assert.fail()), /失败/);
+});

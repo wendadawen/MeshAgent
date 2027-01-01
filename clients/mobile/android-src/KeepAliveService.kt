@@ -241,7 +241,6 @@ class KeepAliveService : Service() {
         }
 
         private fun ensureChannel(nm: NotificationManager) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             if (nm.getNotificationChannel(CHANNEL_ID) != null) return
             val channel = NotificationChannel(
                 CHANNEL_ID,

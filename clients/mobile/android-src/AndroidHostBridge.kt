@@ -3,6 +3,7 @@ package dev.meshagent.mobile
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -36,10 +37,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /** 在主线程同步执行短操作：主线程直调，子线程限时等待并正确恢复中断标志。 */
 internal fun <T> runOnUiThreadBlocking(
@@ -51,28 +52,22 @@ internal fun <T> runOnUiThreadBlocking(
 ): T {
     if (activity.isFinishing || activity.isDestroyed) return onUnavailable
     if (Looper.myLooper() == Looper.getMainLooper()) return block()
-    val result = AtomicReference(onUnavailable)
-    val latch = CountDownLatch(1)
-    try {
-        activity.runOnUiThread {
-            try {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    result.set(block())
-                }
-            } finally {
-                latch.countDown()
-            }
-        }
-    } catch (_: Exception) {
-        return onUnavailable
+    val task = FutureTask<T> {
+        if (activity.isFinishing || activity.isDestroyed) onUnavailable else block()
     }
-    val completed = try {
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    return try {
+        activity.runOnUiThread(task)
+        task.get(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: TimeoutException) {
+        task.cancel(false)
+        onTimeout
     } catch (_: InterruptedException) {
+        task.cancel(false)
         Thread.currentThread().interrupt()
-        return onUnavailable
+        onUnavailable
+    } catch (_: Exception) {
+        onUnavailable
     }
-    return if (completed) result.get() else onTimeout
 }
 
 /**
@@ -94,9 +89,7 @@ class AndroidHostBridge(
 
     private val fileSaver = AndroidFileSaver(activity)
     private val networkMonitorHeld = AtomicBoolean(false)
-    private val permPrefs by lazy {
-        activity.getSharedPreferences(PERM_PREFS, Context.MODE_PRIVATE)
-    }
+    private val permPrefs = activity.getSharedPreferences(PERM_PREFS, Context.MODE_PRIVATE)
     private var activePermissionReq: Int? = null
     private var pendingCameraPermission = false
     private var pendingNotifPermission = false
@@ -128,10 +121,10 @@ class AndroidHostBridge(
                 pendingNotifPermission = true
                 return@runOnUiThread
             }
-            permPrefs.edit().putBoolean(KEY_NOTIF_PROMPTED_ONCE, true).apply()
             activePermissionReq = REQ_NOTIFICATIONS
             try {
                 ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+                permPrefs.edit().putBoolean(KEY_NOTIF_PROMPTED_ONCE, true).apply()
             } catch (err: Exception) {
                 Log.w(TAG, "发起通知权限请求失败: ${err.message}")
                 activePermissionReq = null
@@ -139,6 +132,15 @@ class AndroidHostBridge(
             }
         }
     }
+
+    fun notificationsEnabled(): Boolean {
+        val manager = activity.getSystemService(NotificationManager::class.java) ?: return false
+        return manager.areNotificationsEnabled() && manager.getNotificationChannel("default")?.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    fun openNotificationSettings() = activity.startActivity(
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName),
+    )
 
     private fun hasCameraPermission(): Boolean = ContextCompat.checkSelfPermission(
         activity,

@@ -5,13 +5,14 @@ const TEST_SIG: &str = "untrusted comment: signature from minisign secret key\nR
 
 #[test]
 fn parse_desktop_manifest_validates_repo_version_and_signature() {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "version": "0.9.0",
         "protocol_version": 5,
         "notes": "Electron 真浏览器升级",
         "platforms": {
             "darwin-aarch64": {
                 "url": "https://github.com/wendadawen/MeshAgent/releases/download/v0.9.0/MeshAgent.app.tar.gz",
+                "size": 1234,
                 "signature": TEST_SIG
             }
         }
@@ -27,9 +28,23 @@ fn parse_desktop_manifest_validates_repo_version_and_signature() {
     )
     .expect("parse ok")
     .expect("found newer");
+    assert_eq!(parsed.size, Some(1234));
     assert_eq!(parsed.version, "0.9.0");
     assert_eq!(parsed.protocol_version, Some(5));
     assert_eq!(parsed.notes.as_deref(), Some("Electron 真浏览器升级"));
+
+    body["platforms"]["darwin-aarch64"]["size"] = 0.into();
+    assert!(
+        parse_desktop_manifest(
+            "wendadawen/MeshAgent",
+            "darwin-aarch64",
+            TEST_PUBKEY,
+            "0.8.56",
+            &serde_json::to_vec(&body).unwrap(),
+            None
+        )
+        .is_err()
+    );
 
     // 非官方仓库下载链接必须被拒绝。
     let evil = serde_json::json!({
@@ -123,6 +138,7 @@ async fn download_verified_desktop_archive_rejects_downgrade() {
         )
         .unwrap(),
         signature: TEST_SIG.into(),
+        size: None,
         notes: None,
         protocol_version: Some(5),
         winning_prefix: None,
@@ -148,11 +164,12 @@ async fn verify_cached_desktop_archive_checks_prehashed_minisign() {
     let _ = tokio::fs::create_dir_all(&dir).await;
     let good = dir.join("good.tar.gz");
     tokio::fs::write(&good, b"test").await.expect("write");
-    assert!(verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG).await);
+    assert!(verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG, Some(4)).await);
+    assert!(!verify_cached_desktop_archive(&good, TEST_PUBKEY, TEST_SIG, Some(5)).await);
 
     let bad = dir.join("bad.tar.gz");
     tokio::fs::write(&bad, b"tampered").await.expect("write");
-    assert!(!verify_cached_desktop_archive(&bad, TEST_PUBKEY, TEST_SIG).await);
+    assert!(!verify_cached_desktop_archive(&bad, TEST_PUBKEY, TEST_SIG, None).await);
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
@@ -241,6 +258,7 @@ async fn part_file_guard_cleans_on_cancel_and_public_entry_checks_repo_url() {
         version: "0.9.0".into(),
         url: Url::parse("https://evil.example.com/MeshAgent.app.tar.gz").unwrap(),
         signature: TEST_SIG.into(),
+        size: None,
         notes: None,
         protocol_version: Some(5),
         winning_prefix: None,
@@ -396,8 +414,13 @@ async fn http_loopback_verifies_manifest_sig_and_downloads_signed_archive() {
     .expect("download and minisign verify ok");
     assert_eq!(progress, [0, 99, 100]);
     assert!(
-        verify_cached_desktop_archive(&final_path, LOOPBACK_PUBKEY_REAL_B64, &release.signature)
-            .await
+        verify_cached_desktop_archive(
+            &final_path,
+            LOOPBACK_PUBKEY_REAL_B64,
+            &release.signature,
+            release.size
+        )
+        .await
     );
     assert_eq!(
         tokio::fs::read(&final_path).await.expect("read"),

@@ -1,13 +1,12 @@
 // 按组件发版计划脚本单元测试：验证纯前端热更、服务端单端、跨协议与 Cargo.toml 非版本变更矩阵。
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  inspectVersion,
   classifyChangedFiles,
   computeReleasePlan,
   hasNonVersionCargoTomlChanges,
@@ -39,15 +38,12 @@ test("classifyChangedFiles 精准隔离前端、桌面、移动与中继依赖�
     android: false,
     relay: false,
   });
-  assert.deepEqual(
-    classifyChangedFiles(["crates/server/src/gateway/mod.rs", "clients/ui/src/App.tsx"]),
-    {
-      ui: true,
-      mac: true,
-      android: false,
-      relay: false,
-    },
-  );
+  assert.deepEqual(classifyChangedFiles(["crates/server/src/gateway/mod.rs", "clients/ui/src/App.tsx"]), {
+    ui: true,
+    mac: true,
+    android: false,
+    relay: false,
+  });
   assert.deepEqual(classifyChangedFiles(["crates/connector/src/conn.rs"]), {
     ui: false,
     mac: true,
@@ -86,7 +82,7 @@ test("computeReleasePlan 纯前端发版仅构建 UI 热更包并透传前序双
   });
   assert.equal(plan.need_ui, true);
   assert.equal(plan.need_mac, false);
-  assert.equal(plan.need_mac_sign, false);
+  assert.equal(plan.mac_input, "");
   assert.equal(plan.need_android, false);
   assert.equal(plan.need_relay, false);
   assert.equal(plan.carry_mac_from, "v0.10.40");
@@ -126,11 +122,11 @@ test("computeReleasePlan 服务端+前端改版跳过 Android APK 但产出 UI �
   assert.equal(plan.carry_android_from, "v0.10.40");
 });
 
-test("computeReleasePlan sign_only 模式与主 push 保持相同 required_assets 且仅补签本机 Mac 包", () => {
+test("computeReleasePlan 本机包走云端签名并构建其他必需组件", () => {
   const plan = computeReleasePlan({
     version: "0.10.42",
     tag: "v0.10.42",
-    macMode: "sign_only",
+    macInput: "mac-input",
     forceMac: true,
     existingAssets: ["MeshAgent_0.10.42_aarch64.dmg", "MeshAgent.app.tar.gz"],
     prev: {
@@ -145,76 +141,60 @@ test("computeReleasePlan sign_only 模式与主 push 保持相同 required_asset
     },
     changed: { ui: true, mac: true, android: false, relay: false },
   });
-  assert.equal(plan.need_mac_sign, true);
-  assert.equal(plan.need_mac, false);
-  assert.equal(plan.need_ui, false);
+  assert.equal(plan.mac_input, "mac-input");
+  assert.equal(plan.need_mac, true);
+  assert.equal(plan.need_ui, true);
   assert.equal(plan.need_android, false);
   assert.ok(plan.required_assets.includes("MeshAgent-ui-v0.10.42.tar.gz"));
   assert.ok(plan.required_assets.includes("MeshAgent.app.tar.gz.sig"));
 });
 
-test("publish-release.sh --strict 在已由前置任务公开并删去 release-plan.json 时不误报跳过端缺失", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mesh-publish-test-"));
-  try {
-    const stubGh = path.join(tmpDir, "gh");
-    fs.writeFileSync(
-      stubGh,
-      `#!/usr/bin/env bash
-if [ "$1" = "release" ] && [ "$2" = "view" ]; then
-  cat "$STUB_RELEASE_JSON"
-  exit 0
-fi
-exit 1
-`,
-      { mode: 0o755 },
-    );
-    const runStrict = (payload) => {
-      const jsonPath = path.join(tmpDir, "release.json");
-      fs.writeFileSync(jsonPath, JSON.stringify(payload));
-      return spawnSync("bash", [path.join(SCRIPTS_DIR, "publish-release.sh"), "--strict"], {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          PATH: `${tmpDir}:${process.env.PATH ?? ""}`,
-          STUB_RELEASE_JSON: jsonPath,
-          GH_TOKEN: "test-token",
-          REPO: "example/repo",
-          TAG: "v0.10.43",
-          VERSION: "0.10.43",
-        },
-      });
-    };
+test("已发布版本只读，手动强制也不可重建", () => {
+  const run = (cmd) => (cmd === "git" ? "" : JSON.stringify([{ tagName: "v1.0.0", isDraft: false }]));
+  assert.throws(() => inspectVersion("v1.0.0", "a".repeat(40), run), /已公开/);
+});
 
-    const publishedPartial = runStrict({
-      isDraft: false,
-      assets: [
-        "latest.json",
-        "latest.json.sig",
-        "android-latest.json",
-        "android-latest.json.sig",
-        "ui-latest.json",
-        "ui-latest.json.sig",
-        "MeshAgent.app.tar.gz",
-        "MeshAgent.app.tar.gz.sig",
-        "MeshAgent_0.10.43_aarch64.dmg",
-        "MeshAgent-v0.10.43-android-arm64.apk",
-      ].map((name) => ({ name })),
-    });
-    assert.equal(publishedPartial.status, 0, publishedPartial.stderr);
+test("重跑不复用草稿同名资产", () => {
+  const plan = computeReleasePlan({
+    version: "1.0.0",
+    tag: "v1.0.0",
+    existingAssets: [
+      "MeshAgent-ui-v1.0.0.tar.gz",
+      "MeshAgent-ui-v1.0.0.tar.gz.sig",
+      "ui-latest.json",
+      "ui-latest.json.sig",
+    ],
+  });
+  assert.equal(plan.need_ui, true);
+});
 
-    const incompleteDraft = runStrict({
-      isDraft: true,
-      assets: [
-        "latest.json",
-        "latest.json.sig",
-        "android-latest.json",
-        "android-latest.json.sig",
-        "ui-latest.json",
-        "ui-latest.json.sig",
-      ].map((name) => ({ name })),
-    });
-    assert.notEqual(incompleteDraft.status, 0);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+test("仅最终任务可改动正式版本，必须等待 CI 和所有构建", () => {
+  const workflow = fs.readFileSync(path.join(SCRIPTS_DIR, "../workflows/release.yml"), "utf8");
+  const [build, publish] = workflow.split("\n  publish:");
+  assert.doesNotMatch(
+    build,
+    /gh release (edit|upload)|publish-release|contents: write|restore-git-mtime|release-fast-cleanup/,
+  );
+  assert.match(
+    publish,
+    /needs: \[prepare, ci, release-ui, release-macos, release-wss-relay, release-android\]/,
+  );
+  assert.match(publish, /needs.ci.result == 'success'/);
+  const ci = fs.readFileSync(path.join(SCRIPTS_DIR, "../workflows/ci.yml"), "utf8");
+  assert.match(ci, /node --test \.github\/scripts\//);
+  for (const src of [ci, workflow]) assert.doesNotMatch(src, /restore-git-mtime|^ +target$/m);
+});
+
+test("本机包不等云端 Mac，由最终任务直接读取临时草稿和签名", () => {
+  const workflow = fs.readFileSync(path.join(SCRIPTS_DIR, "../workflows/release.yml"), "utf8");
+  const [build, publish] = workflow.split("\n  publish:");
+  assert.match(
+    build,
+    /release-macos:[\s\S]*?if: needs\.prepare\.outputs\.need_mac == 'true' && needs\.prepare\.outputs\.mac_input == ''/,
+  );
+  assert.doesNotMatch(build, /mac-input\.mjs --download/);
+  assert.match(
+    publish,
+    /mac-input\.mjs --download[\s\S]*signer sign "\$ARTIFACT"[\s\S]*publish-release\.mjs/,
+  );
 });

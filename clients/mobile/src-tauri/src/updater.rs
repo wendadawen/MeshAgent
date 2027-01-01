@@ -169,11 +169,10 @@ async fn apply_check_outcome(
             dto
         }
         Ok(ProbeOutcome::UpToDate { official_error }) => {
-            if official_error.is_some()
-                && let Some(dto) = state
+            if let Some(message) = official_error {
+                return state
                     .with_pending(|p| p.map(|item| pending_display_state(current.clone(), item)))
-            {
-                return dto;
+                    .unwrap_or(UpdateStateDto::Error { current, message });
             }
             state.set_pending(None);
             UpdateStateDto::UpToDate { current }
@@ -271,9 +270,6 @@ pub async fn mesh_update_check(
     );
 
     let cfg = load_update_config(&app).await;
-    let has_pending_ui = state.with_pending(|p| {
-        p.is_some_and(|item| matches!(item.release, PendingMobileRelease::Ui(_)))
-    });
     let ui_req = UiCheckRequest {
         repo: github_repo(),
         pubkey_base64: EMBEDDED_PUBKEY,
@@ -286,7 +282,6 @@ pub async fn mesh_update_check(
         check_android_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, &cfg),
         ui_req,
         &cfg,
-        has_pending_ui,
         PendingMobileRelease::Native,
         PendingMobileRelease::Ui,
     )
@@ -506,7 +501,6 @@ mod tests {
             Ok(ProbeOutcome::UpToDate {
                 official_error: Some("ui-timeout".into()),
             }),
-            true,
             PendingMobileRelease::Ui,
         ));
         let ui_warn_dto =
@@ -517,7 +511,6 @@ mod tests {
         let merged_ui_err = Ok(mesh_updater::merge_ui_check_outcome(
             None,
             Err("ui-net-err".into()),
-            true,
             PendingMobileRelease::Ui,
         ));
         let ui_err_dto =
@@ -525,18 +518,27 @@ mod tests {
         assert!(matches!(ui_err_dto, UpdateStateDto::Ready { .. }));
         assert!(state.with_pending(|p| p.is_some()));
 
-        // 无待装 UI 时 UI 错误回落原生 UpToDate。
+        // 无待装项也必须报告检查失败。
         assert!(matches!(
             mesh_updater::merge_ui_check_outcome(
                 None,
                 Err("ui-net-err".into()),
-                false,
                 PendingMobileRelease::Ui,
             ),
             ProbeOutcome::UpToDate {
-                official_error: None
+                official_error: Some(_)
             }
         ));
+        let failed = apply_check_outcome(
+            &UpdaterState::default(),
+            "1.2.0".into(),
+            Ok(ProbeOutcome::UpToDate {
+                official_error: Some("timeout".into()),
+            }),
+            None,
+        )
+        .await;
+        assert!(matches!(failed, UpdateStateDto::Error { .. }));
 
         let up_to_date = apply_check_outcome(
             &state,

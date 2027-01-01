@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.webkit.WebView
@@ -42,6 +41,7 @@ class ApkUpdater(
 
     @Volatile
     private var destroyed = false
+    private var resuming = false
 
     // 跳转系统未知来源权限页后 Android 可能立即杀掉宿主进程，必须同步 commit() 落盘防丢状态。
     @SuppressLint("ApplySharedPref")
@@ -74,41 +74,44 @@ class ApkUpdater(
             }
             return "permission:请在系统设置中允许 MeshAgent 安装应用，授权后返回将自动继续"
         }
-        savePendingApk(null)
         return launchSystemInstaller(apk)
     }
 
     fun onHostResume() {
-        if (destroyed) return
+        if (destroyed || resuming) return
         val pending = loadPendingApk() ?: return
-        // 无论是否已授权，回到前台后立即消费并清理 pending_apk_path，避免未授权返回后下次意外重触发。
-        savePendingApk(null)
         if (!canInstallPackages()) {
+            savePendingApk(null)
             reportResumeError("未授予安装未知应用权限，已取消自动继续安装")
             return
         }
+        resuming = true
         try {
             worker.execute {
-                if (destroyed) return@execute
-                val apk = try {
-                    resolveAllowedApk(pending)
-                } catch (err: Exception) {
-                    reportResumeError(err.message ?: "待安装的更新包已失效，请重新下载")
-                    return@execute
+                val result = runCatching {
+                    val apk = resolveAllowedApk(pending)
+                    verifyApkIdentity(apk)?.let { throw IllegalArgumentException(it) }
+                    apk
                 }
-                val verifyErr = verifyApkIdentity(apk)
-                if (verifyErr != null) {
-                    apk.delete()
-                    reportResumeError(verifyErr)
-                    return@execute
-                }
-                if (destroyed) return@execute
-                val launchErr = launchSystemInstaller(apk)
-                if (launchErr.isNotEmpty()) {
-                    reportResumeError(launchErr)
+                activity.runOnUiThread {
+                    resuming = false
+                    if (destroyed || activity.isDestroyed || activity.isFinishing || loadPendingApk() != pending) {
+                        return@runOnUiThread
+                    }
+                    val apk = result.getOrElse {
+                        savePendingApk(null)
+                        reportResumeError(it.message ?: "待安装的更新包已失效，请重新下载")
+                        return@runOnUiThread
+                    }
+                    val error = launchSystemInstaller(apk)
+                    if (error.isNotEmpty()) {
+                        savePendingApk(null)
+                        reportResumeError(error)
+                    }
                 }
             }
         } catch (err: RejectedExecutionException) {
+            resuming = false
             Log.w(TAG, "恢复 APK 安装任务提交失败：执行器已关闭", err)
         }
     }
@@ -160,49 +163,20 @@ class ApkUpdater(
 
     @Suppress("DEPRECATION")
     private fun readArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pm.getPackageArchiveInfo(
-                apkPath,
-                PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
-            )
-        } else {
-            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
-        }
+        pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
 
     @Suppress("DEPRECATION")
     private fun readInstalledPackageInfo(pm: PackageManager, pkg: String): PackageInfo? =
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pm.getPackageInfo(
-                    pkg,
-                    PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
-                )
-            } else {
-                pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
-            }
-        } catch (_: Exception) {
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+        } catch (_: PackageManager.NameNotFoundException) {
             null
         }
 
     private fun extractCertSha256(info: PackageInfo): Set<String> {
-        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingCerts = info.signingInfo?.let { signingInfo ->
-                if (signingInfo.hasMultipleSigners()) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    signingInfo.signingCertificateHistory
-                }
-            }
-            if (!signingCerts.isNullOrEmpty()) {
-                signingCerts
-            } else {
-                @Suppress("DEPRECATION")
-                info.signatures ?: emptyArray()
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures ?: emptyArray()
-        }
+        val signing = info.signingInfo ?: return emptySet()
+        val sigs = if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+        if (sigs.isNullOrEmpty()) return emptySet()
         val md = MessageDigest.getInstance("SHA-256")
         return sigs.map { sig ->
             md.reset()
@@ -222,6 +196,7 @@ class ApkUpdater(
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 activity.startActivity(intent)
+                savePendingApk(null)
                 ""
             } catch (err: Exception) {
                 "无法调起系统安装器：${err.message ?: "未知错误"}"
@@ -230,10 +205,9 @@ class ApkUpdater(
     }
 
     private fun canInstallPackages(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
+        activity.packageManager.canRequestPackageInstalls()
 
     private fun openUnknownSourcesSettings(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
         if (destroyed) return false
         return runOnUiThreadBlocking(activity, 5_000L, false, false) {
             if (destroyed) return@runOnUiThreadBlocking false

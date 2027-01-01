@@ -58,6 +58,11 @@ class AndroidBridgeDispatcher(
                 true
             }
             "deviceModel" -> runSync(id, replyProxy) { host.deviceModel() }
+            "notificationsEnabled" -> runSync(id, replyProxy) { host.notificationsEnabled() }
+            "openNotificationSettings" -> runSync(id, replyProxy) {
+                host.openNotificationSettings()
+                true
+            }
             "isIgnoringBatteryOptimizations" -> runSync(id, replyProxy) {
                 host.isIgnoringBatteryOptimizations()
             }

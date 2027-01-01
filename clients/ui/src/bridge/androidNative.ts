@@ -377,6 +377,12 @@ export async function openAndroidExternal(url: string): Promise<boolean> {
 }
 
 /** 查询当前应用是否已豁免 Android 电池优化；非 Android 宿主返回 true，查询失败按未豁免（false）处理。 */
+export const androidNotificationsEnabled = () => callBridge<boolean>("notificationsEnabled");
+
+export async function openAndroidNotificationSettings(): Promise<void> {
+  await callBridge<boolean>("openNotificationSettings");
+}
+
 export async function isAndroidIgnoringBatteryOptimizations(): Promise<boolean> {
   if (!hasAndroidBridge()) return true;
   try {

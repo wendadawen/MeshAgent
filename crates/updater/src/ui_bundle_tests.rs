@@ -448,7 +448,6 @@ fn merge_ui_check_outcome_preserves_official_errors_and_found_release() {
         Ok(ProbeOutcome::UpToDate {
             official_error: Some("ui official timeout".into()),
         }),
-        false,
         |r| r,
     );
     assert!(matches!(
@@ -461,7 +460,6 @@ fn merge_ui_check_outcome_preserves_official_errors_and_found_release() {
         Ok(ProbeOutcome::UpToDate {
             official_error: Some("ui official timeout".into()),
         }),
-        false,
         |r| r,
     );
     assert!(matches!(
@@ -472,7 +470,6 @@ fn merge_ui_check_outcome_preserves_official_errors_and_found_release() {
     let fallback_on_err: ProbeOutcome<VerifiedUiRelease> = merge_ui_check_outcome(
         Some("native err".into()),
         Err("404 ui-latest.json".into()),
-        false,
         |r| r,
     );
     assert!(matches!(
@@ -481,7 +478,7 @@ fn merge_ui_check_outcome_preserves_official_errors_and_found_release() {
     ));
 
     let preserve_ui_err: ProbeOutcome<VerifiedUiRelease> =
-        merge_ui_check_outcome(None, Err("ui-net-err".into()), true, |r| r);
+        merge_ui_check_outcome(None, Err("ui-net-err".into()), |r| r);
     assert!(matches!(
         preserve_ui_err,
         ProbeOutcome::UpToDate { official_error: Some(ref msg) } if msg == "ui-net-err"

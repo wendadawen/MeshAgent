@@ -35,7 +35,7 @@ help:
 	@echo "  make dev                编译后台并开发模式启动桌面端"
 	@echo "  make build              本地打包 macOS 桌面应用 MeshAgent.app（内嵌后台）"
 	@echo "  make release            正式发版打包 macOS 安装包与自动更新签名"
-	@echo "  make release-mac-upload 按变更决定是否本机打包上传 Mac 包并触发云端秒签（纯前端改版自动跳过）"
+	@echo "  make release-mac-upload 按变更决定是否本机打包上传 Mac 包并触发云端签名（纯前端改版自动跳过）"
 	@echo "  make setup-mac-cert     在本机钥匙串创建固定代码签名证书（使升级后权限与白名单保持稳定）"
 	@echo "  make fmt                格式化全部后端与前端代码"
 	@echo "  make check-fast         本机变更范围快检（~20s，仅回归受影响的包与端）"
@@ -86,37 +86,17 @@ release:
 	VERSION="$$VERSION" TARGET_DIR="$$TARGET_DIR" npm --prefix clients/desktop run pack:mac -- --release
 	@echo "发版产物目录：$$TARGET_DIR/release/bundle/"
 
-# 本机 Mac 按需打包并并行上传未签名安装包至 Draft Release，由云端 Linux 秒签补齐 .sig/latest.json；
-# 纯前端热更发版（Mac 原生代码未变动且未设 FORCE_MAC=1）直接跳过，推送 main 后约 30 秒由云端自动公开。
+# 本机包作为绑定提交与摘要的独立输入，正式草稿仅由最终发布任务写入。
 release-mac-upload: UI_BUILD_SCRIPT = bundle
 release-mac-upload: export VERSION := $(VERSION)
 release-mac-upload:
 	@set -e; \
-		plan=$$(FORCE_MAC="$${FORCE_MAC:-0}" node .github/scripts/plan-release.mjs --local-check-mac); \
-		need_mac=$$(printf '%s\n' "$$plan" | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(String(Boolean(d.need_mac)));'); \
-		if [ "$$need_mac" != "true" ]; then \
-			echo "本次 v$$VERSION 仅涉及前端热更，无需打包上传 311MB Mac 整包；推送 main 后约 30 秒自动全端生效（如需强制重打请传 FORCE_MAC=1）"; \
-			exit 0; \
-		fi; \
+		sha=$$(node .github/scripts/plan-release.mjs --local-check-mac); \
+		if [ "$$sha" = skip ]; then echo "本次无需重打 Mac 包"; exit 0; fi; \
+		test -z "$$(git status --porcelain)" || { echo "请先提交本机改动"; exit 1; }; \
+		unset MESHAGENT_APP_VERSION TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; \
 		$(MAKE) release UI_BUILD_SCRIPT=$(UI_BUILD_SCRIPT); \
-		tag="v$$VERSION"; \
-		dmg=$$(ls "$$TARGET_DIR/release/bundle/dmg"/MeshAgent_*.dmg 2>/dev/null | head -n 1); \
-		tarball="$$TARGET_DIR/release/bundle/macos/MeshAgent.app.tar.gz"; \
-		test -s "$$dmg" && test -s "$$tarball" || { echo "错误：未找到本机打包生成的 DMG 或 MeshAgent.app.tar.gz" >&2; exit 1; }; \
-		if ! gh release view "$$tag" >/dev/null 2>&1; then \
-			gh release create "$$tag" --draft --target "$$(git rev-parse HEAD)" --title "MeshAgent $$tag" --generate-notes \
-				|| gh release view "$$tag" >/dev/null 2>&1; \
-		elif [ "$$(gh release view "$$tag" --json isDraft --jq .isDraft 2>/dev/null || echo true)" = "false" ]; then \
-			echo "Release $$tag 已正式公开，跳过本机覆盖上传以防破坏云端签名"; \
-			exit 0; \
-		fi; \
-		gh release upload "$$tag" "$$tarball" --clobber & p1=$$!; \
-		gh release upload "$$tag" "$$dmg" --clobber & p2=$$!; \
-		s=0; wait $$p1 || s=1; wait $$p2 || s=1; [ "$$s" -eq 0 ] || exit "$$s"; \
-		if [ "$${TRIGGER_RELEASE:-1}" = "1" ]; then \
-			gh workflow run release.yml -f mac_mode=sign_only -f force_mac=true; \
-		fi; \
-		echo "已并行上传本机 Mac 发版包至 v$$VERSION，云端补签流程已接管"
+		node .github/scripts/mac-input.mjs "$$sha"
 
 # 在本机 macOS 登录钥匙串中创建并信任固定代码签名证书（仅信任 codeSign 策略）
 setup-mac-cert:
@@ -153,7 +133,7 @@ check-rust:
 test:
 	node --test tests/arch/*.test.mjs
 	node tests/arch/check.mjs
-	node --test .github/scripts/*.test.mjs
+	node --test .github/scripts/*.test.mjs scripts/*.test.mjs
 	node --test clients/mobile/scripts/*.test.mjs
 	node --test clients/desktop/scripts/*.test.mjs
 	cargo fmt --all -- --check

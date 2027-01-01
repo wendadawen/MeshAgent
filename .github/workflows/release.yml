@@ -1,6 +1,3 @@
-# GitHub Actions 正式发版流水线（在 main 分支更新根 Cargo.toml 版本号自动触发，或手动运行 workflow_dispatch；
-# 始终运行在 main 引用上，使 macOS / Android / Linux 的 Rust、npm 与 Gradle 缓存 100% 跨版本复用）
-
 name: Release
 
 on:
@@ -9,15 +6,10 @@ on:
     paths: ["Cargo.toml"]
   workflow_dispatch:
     inputs:
-      mac_mode:
-        description: "Mac 发版方式（auto: 已传本机包则云端秒签，否则云端打包；sign_only: 仅补签已上传的本机 Mac 包；cloud: 未签齐时走云端打包；force_mac=true 且非 sign_only 时强制云端重打）"
+      mac_input:
+        description: "本机上传命令自动传入。留空按需云端打包"
         required: false
-        type: choice
-        options:
-          - auto
-          - sign_only
-          - cloud
-        default: auto
+        type: string
       force_ui:
         description: "强制重打共享前端热更包"
         required: false
@@ -40,27 +32,27 @@ on:
         default: false
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
+  actions: read
+  checks: read
 
+# 本机包到达后替换同提交的排队构建。不同提交仅在最终写同一标签时互斥。
 concurrency:
-  # sign_only（本机上传后云端秒签）独立并发组，与 push 触发的 Android/Linux 主发版并行执行，消除双流水线互相排队阻塞。
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_mode == 'sign_only' && 'release-mac-sign' || 'release' }}
-  cancel-in-progress: false
+  group: release-${{ github.sha }}
+  cancel-in-progress: ${{ startsWith(inputs.mac_input, format('mac-input-{0}-', github.sha)) }}
 
 jobs:
   prepare:
-    name: 校验版本并准备 Release
+    name: 按提交和上次发布的组件版本规划
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      plan: ${{ steps.meta.outputs.plan }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      mac_mode: ${{ steps.meta.outputs.mac_mode }}
-      force_mac: ${{ steps.meta.outputs.force_mac }}
+      mac_input: ${{ steps.meta.outputs.mac_input }}
       need_ui: ${{ steps.meta.outputs.need_ui }}
       need_mac: ${{ steps.meta.outputs.need_mac }}
-      need_mac_sign: ${{ steps.meta.outputs.need_mac_sign }}
       need_relay: ${{ steps.meta.outputs.need_relay }}
       need_android: ${{ steps.meta.outputs.need_android }}
       min_desktop_version: ${{ steps.meta.outputs.min_desktop_version }}
@@ -69,154 +61,42 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: 校验版本、按组件变更规划产物并透传未变动端清单
-        id: meta
+      - id: meta
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          MAC_MODE: ${{ inputs.mac_mode || 'auto' }}
+          MAC_INPUT: ${{ inputs.mac_input }}
           FORCE_UI: ${{ inputs.force_ui }}
           FORCE_MAC: ${{ inputs.force_mac }}
           FORCE_RELAY: ${{ inputs.force_relay }}
           FORCE_ANDROID: ${{ inputs.force_android }}
-        run: |
-          version=$(awk '
-            BEGIN { r=1 }
-            /^[[:space:]]*\[workspace\.metadata\.meshagent\][[:space:]]*(#.*)?$/ { r=0; s=1; next }
-            /^[[:space:]]*\[/ { r=0; s=0; next }
-            (s && /^[[:space:]]*version[[:space:]]*=/) || (r && /^[[:space:]]*workspace\.metadata\.meshagent\.version[[:space:]]*=/) {
-              v=$0; sub(/\r$/, "", v); sub(/^[^=]*=[[:space:]]*/, "", v)
-              if (v ~ /^"[^"]*"([[:space:]]*(#.*)?)?$/) { sub(/^"/, "", v); sub(/".*$/, "", v); print v; exit }
-              if (v ~ /^\047[^\047]*\047([[:space:]]*(#.*)?)?$/) { sub(/^\047/, "", v); sub(/\047.*$/, "", v); print v; exit }
-            }
-          ' Cargo.toml)
-          test -n "$version" || { echo "无法从根 Cargo.toml 读取 [workspace.metadata.meshagent].version"; exit 1; }
-          printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || {
-            echo "::error::根 Cargo.toml 版本号格式非法（必须符合 SemVer）: ${version}"
-            exit 1
-          }
+        run: node .github/scripts/plan-release.mjs
 
-          if [ "$REF_TYPE" = "tag" ]; then
-            tag="$REF_NAME"
-            test "v${version}" = "$tag" || { echo "配置版本 v${version} 与标签 ${tag} 不一致"; exit 1; }
-          else
-            tag="v${version}"
-          fi
-          asset_version="${version//+/.}"
-
-          refresh_release_state() {
-            local meta
-            meta=$(gh release view "$tag" --json isDraft,assets 2>/dev/null || true)
-            if [ -n "$meta" ]; then
-              is_draft=$(printf '%s\n' "$meta" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
-              [ -n "$is_draft" ] || is_draft="true"
-              existing=$(printf '%s\n' "$meta" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
-            else
-              is_draft="true"
-              existing=""
-            fi
-          }
-          has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
-          has_asset_glob() {
-            local name
-            while IFS= read -r name; do
-              case "$name" in
-                $1) return 0 ;;
-              esac
-            done <<< "$existing"
-            return 1
-          }
-
-          refresh_release_state
-          if [ "$MAC_MODE" = "sign_only" ]; then
-            for _ in 1 2 3; do
-              if (has_asset_glob "MeshAgent_${version}_?*.dmg" || has_asset_glob "MeshAgent_${asset_version}_?*.dmg") \
-                && has_asset "MeshAgent.app.tar.gz"; then
-                break
-              fi
-              sleep 5
-              refresh_release_state
-            done
-          fi
-
-          plan_file=$(mktemp)
-          trap 'rm -f "$plan_file"' EXIT
-          VERSION="$version" TAG="$tag" REPO="$REPO" IS_DRAFT="$is_draft" EXISTING_ASSETS="$existing" \
-            node .github/scripts/plan-release.mjs --plan-out "$plan_file" --github-output "$GITHUB_OUTPUT"
-          cat "$plan_file"
-
-          need_mac=$(jq -r '.need_mac' "$plan_file")
-          need_mac_sign=$(jq -r '.need_mac_sign' "$plan_file")
-          need_relay=$(jq -r '.need_relay' "$plan_file")
-          need_android=$(jq -r '.need_android' "$plan_file")
-          need_ui=$(jq -r '.need_ui' "$plan_file")
-          has_mac_raw=$(jq -r '.has_mac_raw' "$plan_file")
-          has_mac_signed=$(jq -r '.has_mac_signed' "$plan_file")
-          carry_mac_from=$(jq -r '.carry_mac_from' "$plan_file")
-          carry_android_from=$(jq -r '.carry_android_from' "$plan_file")
-          carry_ui_from=$(jq -r '.carry_ui_from' "$plan_file")
-
-          if [ "$MAC_MODE" = "sign_only" ] && [ "$is_draft" = "true" ] && [ "$has_mac_raw" != "true" ] && [ "$has_mac_signed" != "true" ]; then
-            echo "::error::mac_mode=sign_only 要求 Release ${tag} 已上传 MeshAgent_${asset_version}_*.dmg 与 MeshAgent.app.tar.gz"
-            exit 1
-          fi
-
-          tag_sha=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | tail -n 1 | awk '{print $1}')
-          if [ -n "$tag_sha" ] && [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "$tag_sha" != "$GITHUB_SHA" ]; then
-            if [ "$need_mac" = "true" ] || [ "$need_mac_sign" = "true" ] || [ "$need_relay" = "true" ] || [ "$need_android" = "true" ] || [ "$need_ui" = "true" ]; then
-              echo "::error::标签 ${tag} 已指向历史提交 ${tag_sha}，与当前提交 ${GITHUB_SHA} 不一致；请先递增 Cargo.toml 版本号后再发版，或改用 workflow_dispatch 手动触发"
-              exit 1
-            fi
-            echo "标签 ${tag} 已指向提交 ${tag_sha} 且所需产物齐全，跳过本次发版"
-          fi
-
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --draft --target "${GITHUB_SHA}" --title "MeshAgent $tag" --generate-notes \
-              || gh release view "$tag" >/dev/null 2>&1
-          fi
-
-          if [ "$is_draft" = "true" ]; then
-            carry_dir=$(mktemp -d)
-            trap 'rm -rf "$plan_file" "$carry_dir"' EXIT
-            cp "$plan_file" "$carry_dir/release-plan.json"
-            upload_list=("$carry_dir/release-plan.json")
-            carry_pair() {
-              local src_tag="$1" f1="$2" f2="$3"
-              [ -n "$src_tag" ] || return 0
-              if ! has_asset "$f1" || ! has_asset "$f2"; then
-                gh release download "$src_tag" --repo "$REPO" --pattern "$f1" --pattern "$f2" --dir "$carry_dir" --clobber
-                upload_list+=("$carry_dir/$f1" "$carry_dir/$f2")
-              fi
-            }
-            carry_pair "$carry_mac_from" "latest.json" "latest.json.sig"
-            carry_pair "$carry_android_from" "android-latest.json" "android-latest.json.sig"
-            carry_pair "$carry_ui_from" "ui-latest.json" "ui-latest.json.sig"
-            gh release upload "$tag" "${upload_list[@]}" --clobber
-          fi
+  ci:
+    name: 确认同一提交已通过 CI
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: node .github/scripts/plan-release.mjs --ci
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   release-ui:
-    name: 打包发布共享前端热更包
+    name: 打包共享前端热更包
     needs: prepare
     if: needs.prepare.outputs.need_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: clients/ui/dist
-          key: ui-dist-v1-${{ hashFiles('clients/ui/**', 'clients/package-lock.json') }}
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
           cache: npm
           cache-dependency-path: clients/package-lock.json
-      - name: 构建、签名并上传 5MB 共享前端热更包
+      - name: 构建并签名界面包
         env:
-          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -231,13 +111,9 @@ jobs:
             exit 1
           }
           npm --prefix clients ci --prefer-offline --workspace=@meshagent/ui --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
-          if [ ! -f "clients/ui/dist/index.html" ]; then
-            npm --prefix clients/ui run bundle
-          else
-            echo "命中 ui-dist 缓存，跳过前端重新打包"
-          fi
-          work_dir=$(mktemp -d)
-          trap 'rm -rf "$work_dir"' EXIT
+          npm --prefix clients/ui run bundle
+          work_dir="$PWD/artifacts"
+          mkdir -p "$work_dir"
           asset_version="${VERSION//+/.}"
           tar_name="MeshAgent-ui-v${asset_version}.tar.gz"
           tar_path="${work_dir}/${tar_name}"
@@ -254,239 +130,55 @@ jobs:
           npm --prefix clients/mobile run tauri -- signer sign "$manifest_path"
           test -s "${tar_path}.sig" && test -s "${manifest_path}.sig"
           ls -lh "$tar_path" "${tar_path}.sig" "$manifest_path" "${manifest_path}.sig"
-          gh release upload "$TAG" "$tar_path" "${tar_path}.sig" "$manifest_path" "${manifest_path}.sig" --clobber
-          bash .github/scripts/publish-release.sh --try
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ui
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
 
   release-macos:
-    name: 打包发布 macOS
+    name: 在云端 Mac 打包
     needs: prepare
-    if: needs.prepare.outputs.need_mac == 'true'
+    if: needs.prepare.outputs.need_mac == 'true' && needs.prepare.outputs.mac_input == ''
     runs-on: macos-latest
     timeout-minutes: 45
     env:
-      CARGO_INCREMENTAL: "0"
+      VERSION: ${{ needs.prepare.outputs.version }}
+      MESHAGENT_GITHUB_REPO: ${{ github.repository }}
     steps:
-      - name: 检查是否已由本机包补签完成
-        id: precheck
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          FORCE_MAC: ${{ needs.prepare.outputs.force_mac }}
-        run: |
-          if [ "$FORCE_MAC" = "true" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          info=$(gh release view "$TAG" --repo "$REPO" --json isDraft,assets 2>/dev/null || true)
-          if [ -n "$info" ]; then
-            is_draft=$(printf '%s\n' "$info" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
-            [ -n "$is_draft" ] || is_draft="true"
-            assets=$(printf '%s\n' "$info" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
-          else
-            is_draft="true"
-            assets=""
-          fi
-          asset_version="${VERSION//+/.}"
-          has_asset() { printf '%s\n' "$assets" | grep -F -qx "$1"; }
-          has_dmg="false"
-          while IFS= read -r name; do
-            case "$name" in
-              "MeshAgent_${VERSION}_"?*.dmg|"MeshAgent_${asset_version}_"?*.dmg) has_dmg="true"; break ;;
-            esac
-          done <<< "$assets"
-          if [ "$is_draft" = "false" ] || { [ "$has_dmg" = "true" ] && has_asset "MeshAgent.app.tar.gz" && has_asset "MeshAgent.app.tar.gz.sig" && has_asset "latest.json" && has_asset "latest.json.sig"; }; then
-            echo "Release ${TAG} 的 macOS 产物已就绪，跳过云端重复打包"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v4
-        if: steps.precheck.outputs.skip != 'true'
+      - uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
-      - name: 还原源码提交时间戳以复用工作区缓存
-        if: steps.precheck.outputs.skip != 'true'
-        run: python3 .github/scripts/restore-git-mtime.py
-      - if: steps.precheck.outputs.skip != 'true'
-        run: rustup show active-toolchain
+          node-version-file: clients/package.json
+          cache: npm
+          cache-dependency-path: clients/package-lock.json
       - uses: actions/cache@v4
-        if: steps.precheck.outputs.skip != 'true'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，依赖变更由 Cargo.lock 覆盖，build.rs 会按 mtime 自动重注版本号。
-          key: rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/build.rs', 'clients/desktop/core/tests/**', 'clients/desktop/electron/**', 'clients/desktop/scripts/**', 'clients/desktop/icons/**') }}
-          restore-keys: |
-            rust-mac-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            rust-mac-v2-
-      - uses: actions/setup-node@v4
-        if: steps.precheck.outputs.skip != 'true'
-        with:
-          node-version-file: clients/package.json
-          cache: npm
-          cache-dependency-path: clients/package-lock.json
-      - name: 签名打包、生成更新清单并上传
-        if: steps.precheck.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          FORCE_MAC: ${{ needs.prepare.outputs.force_mac }}
-          MESHAGENT_GITHUB_REPO: ${{ github.repository }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: 在云端 Mac 打包
         run: |
-          test -n "$TAURI_SIGNING_PRIVATE_KEY" || {
-            echo "::error::正式发版缺少 TAURI_SIGNING_PRIVATE_KEY"
-            exit 1
-          }
-          # 后台关闭 Spotlight 避免打包 DMG 时偶发卸载冲突，不阻塞主构建链路。
-          (sudo -n mdutil -a -i off </dev/null >/dev/null 2>&1 || true) &
           npm --prefix clients ci --prefer-offline --no-audit --no-fund
-          make release UI_BUILD_SCRIPT=bundle RELEASE_CARGO_FLAGS=--locked
-          test -x target/release/bundle/macos/MeshAgent.app/Contents/Resources/bin/mesh-server
-          test -x target/release/bundle/macos/MeshAgent.app/Contents/Resources/bin/mesh-desktop-core
-          ARTIFACT="target/release/bundle/macos/MeshAgent.app.tar.gz"
-          test -s "$ARTIFACT" && test -s "${ARTIFACT}.sig"
-          PLATFORM=$([ "$(uname -m)" = "arm64" ] && echo "darwin-aarch64" || echo "darwin-x86_64")
-          node .github/scripts/write-release-manifest.mjs macos \
-            "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "target/release/bundle/latest.json"
-          npm --prefix clients/mobile run tauri -- signer sign "$PWD/target/release/bundle/latest.json"
-          test -s target/release/bundle/latest.json.sig
-          shopt -s nullglob
-          files=(
-            target/release/bundle/dmg/*.dmg
-            target/release/bundle/macos/*.app.tar.gz
-            target/release/bundle/macos/*.app.tar.gz.sig
-            target/release/bundle/latest.json
-            target/release/bundle/latest.json.sig
-          )
-          test "${#files[@]}" -eq 5
-          ls -lh "${files[@]}"
-          if [ "$FORCE_MAC" != "true" ] \
-            && [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft' 2>/dev/null || true)" = "false" ]; then
-            echo "Release ${TAG} 已公开，跳过覆盖上传"
-            rm -rf target/release/bundle target/release/incremental
-            exit 0
-          fi
-          gh release upload "$TAG" "${files[@]}" --clobber
-          bash .github/scripts/publish-release.sh --try
-          rm -rf target/release/bundle target/release/incremental
-
-  sign-macos:
-    name: 补签并生成 macOS 更新清单
-    needs: prepare
-    if: needs.prepare.outputs.need_mac_sign == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+          make release UI_BUILD_SCRIPT=bundle
+          test "$(env -u MESHAGENT_APP_VERSION target/release/mesh-server --version)" = "$VERSION"
+          mkdir artifacts
+          cp target/release/bundle/dmg/*.dmg target/release/bundle/macos/MeshAgent.app.tar.gz artifacts/
+      - uses: actions/upload-artifact@v4
         with:
-          node-version-file: clients/package.json
-          cache: npm
-          cache-dependency-path: clients/package-lock.json
-      - name: 校验已上传 Mac 归档、补签并上传清单
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET_SHA: ${{ github.sha }}
-          SELF_RUN_ID: ${{ github.run_id }}
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/
-        run: |
-          test -n "$TAURI_SIGNING_PRIVATE_KEY" || {
-            echo "::error::正式发版缺少 TAURI_SIGNING_PRIVATE_KEY"
-            exit 1
-          }
-          npm --prefix clients ci --prefer-offline --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
-          work_dir=$(mktemp -d)
-          trap 'rm -rf "$work_dir"' EXIT
-          asset_version="${VERSION//+/.}"
-          snapshot_tar_meta() {
-            gh release view "$TAG" --json assets --jq \
-              '.assets[] | select(.name == "MeshAgent.app.tar.gz") | "\(.id)|\(.size)|\(.updatedAt)|\(.digest // "")"'
-          }
-          tar_meta_before=$(snapshot_tar_meta)
-          test -n "$tar_meta_before" || {
-            echo "::error::Release ${TAG} 缺少 MeshAgent.app.tar.gz"
-            exit 1
-          }
-          dmg_names=$(gh release view "$TAG" --json assets | jq -r \
-            --arg prefix "MeshAgent_${asset_version}_" \
-            '.assets[].name | select(startswith($prefix) and endswith(".dmg"))')
-          dmg_count=$(printf '%s\n' "$dmg_names" | sed '/^$/d' | wc -l | tr -d ' ')
-          test "$dmg_count" -eq 1 || {
-            echo "::error::预期恰好 1 个 MeshAgent_${asset_version}_*.dmg，实际找到 ${dmg_count} 个"
-            exit 1
-          }
-          dmg_name=$(printf '%s\n' "$dmg_names" | sed '/^$/d' | head -n 1)
-          gh release download "$TAG" \
-            --pattern "MeshAgent.app.tar.gz" \
-            --dir "$work_dir"
-          ARTIFACT="${work_dir}/MeshAgent.app.tar.gz"
-          test -s "$ARTIFACT"
-          IFS='|' read -r _tar_id tar_size _tar_updated tar_digest <<< "$tar_meta_before"
-          actual_size=$(stat -c%s "$ARTIFACT")
-          test "$actual_size" = "$tar_size" || {
-            echo "::error::下载的 MeshAgent.app.tar.gz 大小 (${actual_size}) 与 Release 记录 (${tar_size}) 不一致，疑似并发覆盖"
-            exit 1
-          }
-          case "$tar_digest" in
-            sha256:*)
-              expected_sha="${tar_digest#sha256:}"
-              actual_sha=$(sha256sum "$ARTIFACT" | awk '{print $1}')
-              test "$actual_sha" = "$expected_sha" || {
-                echo "::error::下载的 MeshAgent.app.tar.gz SHA-256 与 Release 记录不一致，疑似并发覆盖"
-                exit 1
-              }
-              ;;
-          esac
-          # 核验本机上传的归档确实包含双内置二进制且 Info.plist 版本号与目标发版一致，杜绝误签旧包。
-          tar -tzf "$ARTIFACT" | grep -qx "MeshAgent.app/Contents/Resources/bin/mesh-server"
-          tar -tzf "$ARTIFACT" | grep -qx "MeshAgent.app/Contents/Resources/bin/mesh-desktop-core"
-          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | python3 -c '
-          import os, plistlib, sys
-          info = plistlib.loads(sys.stdin.buffer.read())
-          actual = info.get("CFBundleShortVersionString")
-          expected = os.environ["VERSION"]
-          if actual != expected:
-              sys.stderr.write(f"::error::MeshAgent.app.tar.gz 内 CFBundleShortVersionString ({actual!r}) 与目标版本 ({expected!r}) 不一致\n")
-              sys.exit(1)
-          '
-          case "$dmg_name" in
-            *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
-            *_x64.dmg) PLATFORM="darwin-x86_64" ;;
-            *) echo "::error::无法识别 DMG 架构后缀: ${dmg_name}"; exit 1 ;;
-          esac
-          npm --prefix clients/mobile run tauri -- signer sign "$ARTIFACT"
-          test -s "${ARTIFACT}.sig"
-          node .github/scripts/write-release-manifest.mjs macos \
-            "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "${work_dir}/latest.json"
-          npm --prefix clients/mobile run tauri -- signer sign "${work_dir}/latest.json"
-          test -s "${work_dir}/latest.json.sig"
-          # 上传前复核远端归档元数据未发生变化，消除本机 --clobber 上传与云端补签的竞态。
-          tar_meta_after=$(snapshot_tar_meta)
-          test "$tar_meta_after" = "$tar_meta_before" || {
-            echo "::error::签名期间 MeshAgent.app.tar.gz 被并发更新（${tar_meta_before} -> ${tar_meta_after}），中止上传以防签名错配"
-            exit 1
-          }
-          ls -lh "${ARTIFACT}.sig" "${work_dir}/latest.json" "${work_dir}/latest.json.sig"
-          gh release upload "$TAG" "${ARTIFACT}.sig" "${work_dir}/latest.json" "${work_dir}/latest.json.sig" --clobber
-          bash .github/scripts/publish-release.sh --try --cancel-obsolete-macos
+          name: release-mac
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
 
   release-wss-relay:
-    name: 打包发布 Linux WSS 中继
+    name: 打包 Linux WSS 中继
     needs: prepare
     if: needs.prepare.outputs.need_relay == 'true'
     runs-on: ubuntu-latest
@@ -495,24 +187,14 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 还原源码提交时间戳以复用工作区缓存
-        run: python3 .github/scripts/restore-git-mtime.py
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，依赖变更由 Cargo.lock 覆盖，避免每次发版重传缓存。
-          key: rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/transport/**') }}
-          restore-keys: |
-            rust-relay-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            rust-relay-v1-
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: 编译静态二进制并上传
         env:
-          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -527,18 +209,24 @@ jobs:
           cargo build --release --locked --target x86_64-unknown-linux-musl -p mesh-wss-relay
           bin="target/x86_64-unknown-linux-musl/release/mesh-wss-relay"
           test -x "$bin"
-          out_dir="target/release/bundle/wss-relay"
+          test "$("$bin" --version)" = "mesh-wss-relay $VERSION"
+          out_dir="artifacts"
           mkdir -p "$out_dir"
           asset_version="${VERSION//+/.}"
           tarball="mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz"
           tar -C target/x86_64-unknown-linux-musl/release -czf "${out_dir}/${tarball}" mesh-wss-relay
           (cd "$out_dir" && sha256sum "$tarball" > "${tarball}.sha256")
-          gh release upload "$TAG" "${out_dir}/${tarball}" "${out_dir}/${tarball}.sha256" --clobber
-          bash .github/scripts/publish-release.sh --try
-          rm -rf target/release/bundle target/x86_64-unknown-linux-musl/release/incremental target/release/incremental
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-relay
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
 
   release-android:
-    name: 打包发布 Android APK
+    name: 打包 Android APK
     needs: prepare
     if: needs.prepare.outputs.need_android == 'true'
     runs-on: ubuntu-latest
@@ -547,10 +235,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 还原源码提交时间戳以复用工作区缓存
-        run: python3 .github/scripts/restore-git-mtime.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -592,28 +276,13 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，避免每版缓存未命中重传 ~800MB target；build.rs 会按 mtime 重注版本号。
-          key: rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/build_version.rs', 'crates/protocol/**', 'crates/transport/src/**', 'crates/transport/Cargo.toml', 'crates/connector/**', 'crates/updater/**', 'clients/mobile/src-tauri/src/**', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/build.rs', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/capabilities/**') }}
-          restore-keys: |
-            rust-android-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
-            rust-android-v1-
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.gradle/caches
+            ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
-            clients/mobile/src-tauri/gen/android
-          # 不把根 Cargo.toml 纳入 key：常规发版仅递增版本号，tauri android build 会直接同步 tauri.properties，
-          # 保留 gen/android 避免删掉 wry/tauri 生成的 Kotlin 触发 40s+ 全量重编与 800MB 缓存重传。
-          key: ${{ runner.os }}-android-gradle-v9-${{ hashFiles('Cargo.lock', 'clients/package-lock.json', 'clients/mobile/src-tauri/tauri.conf.json', 'clients/mobile/src-tauri/Cargo.toml', 'clients/mobile/src-tauri/icons/**', 'clients/mobile/src-tauri/capabilities/**', 'clients/mobile/scripts/patch-android-manifest.mjs', 'clients/mobile/android-src/**') }}
-          restore-keys: |
-            ${{ runner.os }}-android-gradle-v9-
-      - uses: actions/cache@v4
-        id: ui-dist-cache
-        with:
-          path: clients/ui/dist
-          key: ui-dist-v1-${{ hashFiles('clients/ui/**', 'clients/package-lock.json') }}
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'clients/package-lock.json') }}
       - uses: actions/setup-node@v4
         with:
           node-version-file: clients/package.json
@@ -621,7 +290,6 @@ jobs:
           cache-dependency-path: clients/package-lock.json
       - name: 构建、签名并上传 Android APK
         env:
-          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -651,43 +319,12 @@ jobs:
           org.gradle.workers.max=4
           EOF
 
-          # 并发拉取 Android Rust target、安装移动端/前端依赖（跳过 desktop/electron）与按需构建前端；
-          # 须等 rustup 完成工具链与 target 安装后再跑 android:init，避免 cargo/rustc 并发触发 rustup 写冲突。
-          rustup target add aarch64-linux-android & p_rustup=$!
-          npm --prefix clients ci --prefer-offline --workspace=@meshagent/ui --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund & p_npm=$!
-          s=0; wait "$p_npm" || s=1; [ "$s" -eq 0 ] || { wait "$p_rustup" || true; exit "$s"; }
-
-          (
-            if [ ! -f "clients/ui/dist/index.html" ]; then
-              npm --prefix clients/ui run bundle
-            else
-              echo "命中 ui-dist 缓存，跳过前端重新打包"
-            fi
-          ) & p2=$!
-
-          wait "$p_rustup" || { wait "$p2" || true; exit 1; }
-
+          rustup target add aarch64-linux-android
+          npm --prefix clients ci --prefer-offline --workspace=@meshagent/ui --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
           GEN_DIR="clients/mobile/src-tauri/gen/android"
-          CONF_HASH=$(find clients/mobile/src-tauri/tauri.conf.json clients/mobile/src-tauri/icons clients/mobile/src-tauri/capabilities clients/mobile/src-tauri/Cargo.toml clients/mobile/scripts/patch-android-manifest.mjs clients/mobile/android-src Cargo.lock clients/package-lock.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')
-          (
-            if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
-              rm -rf "$GEN_DIR"
-              npm --prefix clients/mobile run android:init -- --ci --skip-targets-install --config "{\"version\":\"$VERSION\"}"
-              npm --prefix clients/mobile run android:icons
-              printf '%s\n' "$CONF_HASH" > "$GEN_DIR/.mesh-init-stamp"
-            fi
-            node clients/mobile/scripts/patch-android-manifest.mjs
-          ) & p1=$!
-          s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
-
-          for attempt in 1 2; do
-            if npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}" -- --locked; then
-              break
-            fi
-            [ "$attempt" -eq 2 ] && exit 1
-            echo "Android Gradle 构建首次失败，15 秒后重试一次..."
-            sleep 15
-          done
+          npm --prefix clients/mobile run android:init -- --ci --skip-targets-install
+          npm --prefix clients/ui run bundle
+          npm --prefix clients/mobile run android:build -- --target aarch64 --config "{\"version\":\"$VERSION\",\"build\":{\"beforeBuildCommand\":\"\"}}" -- --locked
           grep -Fxq "tauri.android.versionName=$VERSION" "$GEN_DIR/app/tauri.properties" || {
             echo "::error::Android tauri.properties 版本号未同步为 $VERSION"
             exit 1
@@ -719,12 +356,11 @@ jobs:
             --out "$SIGNED" dist-apk/aligned.apk
           rm -f dist-apk/release.keystore
           "$BUILD_TOOLS/apksigner" verify "$SIGNED"
-          if [ -x "$BUILD_TOOLS/aapt2" ]; then
-            "$BUILD_TOOLS/aapt2" dump badging "$SIGNED" | grep -Fq "versionName='$VERSION'" || {
-              echo "::error::APK 清单 versionName 与目标版本 $VERSION 不一致"
-              exit 1
-            }
-          fi
+          "$BUILD_TOOLS/aapt2" dump badging "$SIGNED" > dist-apk/badging
+          grep -Fq "versionName='$VERSION'" dist-apk/badging || {
+            echo "::error::APK 清单 versionName 与目标版本 $VERSION 不一致"
+            exit 1
+          }
           unzip -l "$SIGNED" | grep -q "lib/arm64-v8a/libmesh_mobile_lib.so" || {
             echo "::error::APK 内缺少 lib/arm64-v8a/libmesh_mobile_lib.so"
             exit 1
@@ -740,68 +376,103 @@ jobs:
           npm --prefix clients/mobile run tauri -- signer sign "$MANIFEST"
           test -s "${MANIFEST}.sig"
           ls -lh "$SIGNED" "$MANIFEST" "${MANIFEST}.sig"
-          gh release upload "$TAG" "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" --clobber
-          bash .github/scripts/publish-release.sh --try
-          rm -rf dist-apk "$GEN_DIR/app/build/outputs" "$GEN_DIR/build" "$GEN_DIR/app/src/main/assets" "$GEN_DIR/app/src/main/jniLibs" target/aarch64-linux-android/release/incremental target/release/incremental
-
-  release-fast-cleanup:
-    name: 检查快速公开并清理冗余排队
-    needs: [prepare, release-ui, release-wss-relay, release-android, sign-macos]
-    if: >-
-      always() &&
-      needs.prepare.result == 'success' &&
-      needs.prepare.outputs.need_mac == 'true' &&
-      needs.prepare.outputs.force_mac != 'true' &&
-      (needs.release-ui.result == 'success' || needs.release-ui.result == 'skipped') &&
-      (needs.release-wss-relay.result == 'success' || needs.release-wss-relay.result == 'skipped') &&
-      (needs.release-android.result == 'success' || needs.release-android.result == 'skipped') &&
-      (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
+          mkdir artifacts
+          mv "$SIGNED" "$MANIFEST" "${MANIFEST}.sig" artifacts/
+      - uses: actions/upload-artifact@v4
         with:
-          sparse-checkout: .github/scripts
-      - name: 若所需端均已齐则公开并取消冗余云端 macOS 排队
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET_SHA: ${{ github.sha }}
-          SELF_RUN_ID: ${{ github.run_id }}
-        run: bash .github/scripts/publish-release.sh --try --cancel-self-obsolete-macos
+          name: release-android
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
 
   publish:
-    name: 正式发布 Release
-    needs: [prepare, release-ui, release-macos, sign-macos, release-wss-relay, release-android]
+    name: 校验本次全部产物并公开
+    needs: [prepare, ci, release-ui, release-macos, release-wss-relay, release-android]
     if: >-
-      always() &&
-      needs.prepare.result == 'success' &&
-      !(needs.prepare.outputs.mac_mode == 'sign_only' && needs.sign-macos.result == 'success' && needs.release-ui.result == 'skipped' && needs.release-wss-relay.result == 'skipped' && needs.release-android.result == 'skipped') &&
-      (needs.release-ui.result == 'success' || needs.release-ui.result == 'skipped') &&
-      (needs.release-macos.result == 'success' || needs.release-macos.result == 'skipped') &&
-      (needs.sign-macos.result == 'success' || needs.sign-macos.result == 'skipped') &&
-      (needs.release-wss-relay.result == 'success' || needs.release-wss-relay.result == 'skipped') &&
-      (needs.release-android.result == 'success' || needs.release-android.result == 'skipped')
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.ci.result == 'success' &&
+      needs.release-ui.result == (needs.prepare.outputs.need_ui == 'true' && 'success' || 'skipped') &&
+      needs.release-macos.result == (needs.prepare.outputs.need_mac == 'true' && needs.prepare.outputs.mac_input == '' && 'success' || 'skipped') &&
+      needs.release-wss-relay.result == (needs.prepare.outputs.need_relay == 'true' && 'success' || 'skipped') &&
+      needs.release-android.result == (needs.prepare.outputs.need_android == 'true' && 'success' || 'skipped')
+    concurrency:
+      group: publish-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      MAC_INPUT: ${{ needs.prepare.outputs.mac_input }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: env.MAC_INPUT == '' || needs.prepare.outputs.need_ui == 'true' || needs.prepare.outputs.need_android == 'true' || needs.prepare.outputs.need_relay == 'true'
         with:
-          sparse-checkout: .github/scripts
-      - name: 校验草稿并原子公开为 Latest
+          pattern: release-*
+          merge-multiple: true
+          path: artifacts
+      - name: 接收同一提交的本机包
+        if: env.MAC_INPUT != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          MAC_MODE: ${{ needs.prepare.outputs.mac_mode }}
-          TARGET_SHA: ${{ github.sha }}
-          SELF_RUN_ID: ${{ github.run_id }}
         run: |
-          if [ "$MAC_MODE" = "sign_only" ]; then
-            bash .github/scripts/publish-release.sh --try --cancel-obsolete-macos
-          else
-            bash .github/scripts/publish-release.sh --strict
-          fi
+          mkdir -p artifacts
+          node .github/scripts/mac-input.mjs --download
+      - uses: actions/setup-node@v4
+        if: needs.prepare.outputs.need_mac == 'true'
+        with:
+          node-version-file: clients/package.json
+          cache: npm
+          cache-dependency-path: clients/package-lock.json
+      - name: 安装签名工具
+        if: needs.prepare.outputs.need_mac == 'true'
+        run: npm --prefix clients ci --workspace=@meshagent/mobile --include-workspace-root=false --no-audit --no-fund
+      - name: 校验归档、签名并生成清单
+        if: needs.prepare.outputs.need_mac == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          ARTIFACT="$PWD/artifacts/MeshAgent.app.tar.gz"
+          dmg_name=$(basename artifacts/*.dmg)
+          tar -tzf "$ARTIFACT" | grep -x "MeshAgent.app/Contents/Resources/bin/mesh-server"
+          tar -tzf "$ARTIFACT" | grep -x "MeshAgent.app/Contents/Resources/bin/mesh-desktop-core"
+          tar -xOf "$ARTIFACT" MeshAgent.app/Contents/Info.plist | python3 -c '
+          import os, plistlib, sys
+          info = plistlib.loads(sys.stdin.buffer.read())
+          actual = info.get("CFBundleShortVersionString")
+          expected = os.environ["VERSION"]
+          if actual != expected:
+              sys.stderr.write(f"::error::MeshAgent.app.tar.gz 内 CFBundleShortVersionString ({actual!r}) 与目标版本 ({expected!r}) 不一致\n")
+              sys.exit(1)
+          '
+          case "$dmg_name" in
+            *_aarch64.dmg) PLATFORM="darwin-aarch64" ;;
+            *_x64.dmg) PLATFORM="darwin-x86_64" ;;
+            *) echo "::error::无法识别 DMG 架构后缀: ${dmg_name}"; exit 1 ;;
+          esac
+          npm --prefix clients/mobile run tauri -- signer sign "$ARTIFACT"
+          test -s "${ARTIFACT}.sig"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG//+/%2B}/MeshAgent.app.tar.gz"
+          node .github/scripts/write-release-manifest.mjs macos "$VERSION" "$PLATFORM" "$url" "$ARTIFACT" artifacts/latest.json
+          npm --prefix clients/mobile run tauri -- signer sign "$PWD/artifacts/latest.json"
+      - name: 验签、核对上传结果并公开
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign
+          node .github/scripts/publish-release.mjs
+      - name: 清理本机临时输入
+        if: needs.prepare.outputs.mac_input != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/mac-input.mjs --clean

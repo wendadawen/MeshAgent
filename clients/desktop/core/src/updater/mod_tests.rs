@@ -44,6 +44,7 @@ fn test_release(version: &str) -> Result<PendingDesktopRelease, String> {
         version: version.into(),
         url,
         signature: "sig".into(),
+        size: None,
         notes: Some("notes".into()),
         protocol_version: Some(PROTOCOL_VERSION),
         winning_prefix: None,
@@ -376,7 +377,6 @@ async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_prot
         Ok(ProbeOutcome::UpToDate {
             official_error: Some("ui-timeout".into()),
         }),
-        true,
         PendingDesktopRelease::Ui,
     ));
     let kept = mgr
@@ -389,7 +389,6 @@ async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_prot
     let merged_err = Ok(mesh_updater::merge_ui_check_outcome(
         None,
         Err("ui-net-err".into()),
-        true,
         PendingDesktopRelease::Ui,
     ));
     let kept2 = mgr
@@ -399,16 +398,15 @@ async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_prot
     assert!(matches!(kept2, UpdateStateDto::Available { ref version, .. } if version == "0.10.5"));
     assert!(mgr.core.with_pending(|p| p.is_some()));
 
-    // 无待装 UI 时 UI 错误回落原生 UpToDate。
+    // 无待装项也必须报告检查失败。
     assert!(matches!(
         mesh_updater::merge_ui_check_outcome(
             None,
             Err("ui-net-err".into()),
-            false,
             PendingDesktopRelease::Ui,
         ),
         ProbeOutcome::UpToDate {
-            official_error: None
+            official_error: Some(_)
         }
     ));
 

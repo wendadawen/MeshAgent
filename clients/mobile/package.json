@@ -6,7 +6,6 @@
   "scripts": {
     "tauri": "tauri",
     "android:init": "node scripts/run-tauri.mjs android init",
-    "android:icons": "tauri icon src-tauri/icons/icon-manifest.json",
     "android:dev": "node scripts/run-tauri.mjs android dev",
     "android:build": "node scripts/run-tauri.mjs android build --apk"
   },
