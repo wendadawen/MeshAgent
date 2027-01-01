@@ -361,6 +361,7 @@ async fn spawn_slot_reservation_blocks_over_limit_before_shell_and_releases_on_d
         );
     }
     assert!(h.mgr.reserve_spawn_slot("s1").await.is_err());
+    assert!(!h.mgr.stop_if_idle(|| panic!("在途启动不得停机")));
     assert!(
         h.mgr
             .spawn_command(
@@ -382,6 +383,14 @@ async fn spawn_slot_reservation_blocks_over_limit_before_shell_and_releases_on_d
     extra.release();
     drop(slots);
     assert_eq!(h.mgr.reserved_spawns.count("s1"), 0);
+    assert!(!h.mgr.stop_if_idle(|| false));
+    h.mgr
+        .reserve_spawn_slot("s1")
+        .await
+        .map_err(|err| err.to_string())?
+        .release();
+    assert!(h.mgr.stop_if_idle(|| true));
+    assert!(h.mgr.reserve_spawn_slot("s1").await.is_err());
     Ok(())
 }
 
