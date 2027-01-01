@@ -157,11 +157,10 @@ pub async fn check_ui_update(
 }
 
 /// 将原生 `UpToDate` 结果与共享前端热更检查结果合并，正确保留两者的 `official_error`；
-/// 当 `preserve_ui_error` 为真（存在待装 UI 缓存）时，UI 探测瞬时报错也按 `official_error` 保留，防止误清缓存。
+/// 任一清单无法确认时保留错误，由客户端决定展示已有待装项或报错。
 pub fn merge_ui_check_outcome<P>(
     native_official_error: Option<String>,
     ui_result: Result<ProbeOutcome<VerifiedUiRelease>, String>,
-    preserve_ui_error: bool,
     wrap_ui: impl FnOnce(VerifiedUiRelease) -> P,
 ) -> ProbeOutcome<P> {
     match ui_result {
@@ -178,13 +177,9 @@ pub fn merge_ui_check_outcome<P>(
             official_error: native_official_error.or(ui_official_error),
         },
         Err(err) => {
-            tracing::debug!(error = %err, "检查共享前端热更清单未命中，回落原生检查结果");
+            tracing::debug!(error = %err, "无法确认共享前端热更清单");
             ProbeOutcome::UpToDate {
-                official_error: if preserve_ui_error {
-                    native_official_error.or(Some(err))
-                } else {
-                    native_official_error
-                },
+                official_error: native_official_error.or(Some(err)),
             }
         }
     }
@@ -195,7 +190,6 @@ pub async fn check_native_then_ui<N, P, Fut>(
     native_check: Fut,
     ui_req: UiCheckRequest<'_>,
     cfg: &UpdaterConfig,
-    preserve_ui_error: bool,
     wrap_native: impl FnOnce(N) -> P,
     wrap_ui: impl FnOnce(VerifiedUiRelease) -> P,
 ) -> Result<ProbeOutcome<P>, String>
@@ -212,12 +206,7 @@ where
         }),
         Ok(ProbeOutcome::UpToDate { official_error }) => {
             let ui_result = check_ui_update(ui_req, cfg).await;
-            Ok(merge_ui_check_outcome(
-                official_error,
-                ui_result,
-                preserve_ui_error,
-                wrap_ui,
-            ))
+            Ok(merge_ui_check_outcome(official_error, ui_result, wrap_ui))
         }
         Err(err) => Err(err),
     }

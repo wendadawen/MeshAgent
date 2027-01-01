@@ -189,9 +189,6 @@ impl UpdaterManager {
     ) -> Result<ProbeOutcome<PendingDesktopRelease>, String> {
         let native_ver = self.config.app_version.clone();
         let effective = self.effective_version();
-        let has_pending_ui = self.core.with_pending(|p| {
-            p.is_some_and(|item| matches!(item.release, PendingDesktopRelease::Ui(_)))
-        });
         let ui_req = UiCheckRequest {
             repo: github_repo(),
             pubkey_base64: EMBEDDED_PUBKEY,
@@ -204,7 +201,6 @@ impl UpdaterManager {
             check_desktop_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, cfg),
             ui_req,
             cfg,
-            has_pending_ui,
             PendingDesktopRelease::Native,
             PendingDesktopRelease::Ui,
         )
