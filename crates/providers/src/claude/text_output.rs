@@ -209,13 +209,17 @@ impl TextOutput {
                     });
                     delta_out.push_str(snap);
                 } else {
+                    // 已确认部分不可回滚。仅用同一前缀之后的新尾部替换草稿。
+                    let Some(tail) = snap.strip_prefix(&blk.text[..prev_confirmed]) else {
+                        continue;
+                    };
                     if blk.from_stream && prev_confirmed < blk.text.len() {
                         let replaced = blk.text[prev_confirmed..].chars().count();
                         newly_confirmed_chars = newly_confirmed_chars.saturating_add(replaced);
                         // 快照完全替换流式草稿时须先回滚旧草稿，避免正文拼接重复（V50-372）。
                         rollback_chars = rollback_chars.saturating_add(replaced);
                     }
-                    delta_out.push_str(snap);
+                    delta_out.push_str(tail);
                     blk.text = snap.to_owned();
                     blk.confirmed = blk.text.len();
                 }
