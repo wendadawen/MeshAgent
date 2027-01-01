@@ -59,7 +59,10 @@ fn preview_file(file: &str, bytes: usize, lines: usize) -> String {
         .filter_map(|(i, _)| (i == 0 || file.as_bytes()[i - 1] == b'\n').then_some(i))
         .collect();
     let Some(&first) = starts.first() else {
-        let mut end = file.floor_char_boundary(bytes);
+        let mut end = bytes.min(file.len());
+        while !file.is_char_boundary(end) {
+            end -= 1;
+        }
         if end < file.len() {
             end = file[..end].rfind('\n').map_or(0, |i| i + 1);
         }
