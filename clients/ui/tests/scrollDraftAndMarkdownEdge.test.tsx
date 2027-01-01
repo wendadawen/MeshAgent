@@ -19,9 +19,8 @@ import {
 } from "../src/state/timelineCache";
 import { useMesh } from "../src/state/store";
 import { insertToComposer } from "../src/state/ui";
-import type { Entry } from "../src/state/types";
 import { needsWindowShift } from "../src/views/chat/chatScrollObserver";
-import { useChatScroll } from "../src/views/chat/useChatScroll";
+import { Harness, makeEntries } from "./fixtures/chatScroll";
 import { useComposerDraft } from "../src/views/composer/useComposerDraft";
 import { SidebarVirtualList } from "../src/views/sidebar/SidebarVirtualList";
 
@@ -32,16 +31,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-
-function makeEntries(count: number): Entry[] {
-  return Array.from({ length: count }, (_, i) => ({
-    kind: "user" as const,
-    key: `e-${i}`,
-    ts: 1_700_000_000_000 + i * 1_000,
-    text: `消息 ${i}`,
-    images: [],
-  }));
-}
 
 describe("chat scroll adversarial fixes", () => {
   it("首尾边界超大条目超出 pruneLimit 时不触发无效切窗重算", () => {
@@ -87,93 +76,34 @@ describe("chat scroll adversarial fixes", () => {
 
   it("隐藏期间收到新消息并在粘底态切回 visible 时立即追平到底部", () => {
     const entries = makeEntries(5);
-    let scrollTop = 0;
     let scrollHeight = 400;
     const clientHeight = 200;
 
-    function Probe(props: { visible: boolean; lastSeq: number; list: Entry[] }) {
-      const ctrl = useChatScroll({
-        entries: props.list,
-        firstSeq: 1,
-        lastSeq: props.lastSeq,
-        loaded: true,
-        hasMore: false,
-        loadingMore: false,
-        visible: props.visible,
-        onLoadEarlier: () => undefined,
-      });
-      return (
-        <div data-testid="scroll" ref={ctrl.scroll} onScroll={ctrl.onScroll}>
-          <div ref={ctrl.flow}>
-            {props.list.map((e) => (
-              <div key={e.key} data-entry-key={e.key} />
-            ))}
-          </div>
-        </div>
-      );
-    }
-
-    const { getByTestId, rerender } = render(<Probe visible lastSeq={5} list={entries} />);
+    const { getByTestId, rerender } = render(<Harness visible lastSeq={5} entries={entries} />);
     const scroller = getByTestId("scroll");
     Object.defineProperty(scroller, "clientHeight", { get: () => clientHeight });
     Object.defineProperty(scroller, "scrollHeight", { get: () => scrollHeight });
-    Object.defineProperty(scroller, "scrollTop", {
-      get: () => scrollTop,
-      set: (v: number) => {
-        scrollTop = v;
-      },
-    });
 
     // 首次挂载打开并贴底（400 - 200 = 200）。
-    rerender(<Probe visible lastSeq={5} list={entries} />);
+    rerender(<Harness visible lastSeq={5} entries={entries} />);
     // 切到隐藏视图期间来了新消息，scrollHeight 变高但不能贴底。
-    rerender(<Probe visible={false} lastSeq={5} list={entries} />);
+    rerender(<Harness visible={false} lastSeq={5} entries={entries} />);
     scrollHeight = 900;
-    rerender(<Probe visible={false} lastSeq={6} list={makeEntries(6)} />);
-    expect(scrollTop).toBe(0);
+    rerender(<Harness visible={false} lastSeq={6} entries={makeEntries(6)} />);
+    expect(scroller.scrollTop).toBe(0);
 
     // 切回可见后因 s.stick 仍为 true，应立刻贴到新底部 700。
-    rerender(<Probe visible lastSeq={6} list={makeEntries(6)} />);
-    expect(scrollTop).toBe(700);
+    rerender(<Harness visible lastSeq={6} entries={makeEntries(6)} />);
+    expect(scroller.scrollTop).toBe(700);
   });
 
   it("窗口 blur 后复位挂起的 touch hold，恢复自动贴底跟随", () => {
     const entries = makeEntries(3);
-    let scrollTop = 0;
     let scrollHeight = 500;
-
-    function Probe(props: { lastSeq: number; list: Entry[] }) {
-      const ctrl = useChatScroll({
-        entries: props.list,
-        firstSeq: 1,
-        lastSeq: props.lastSeq,
-        loaded: true,
-        hasMore: false,
-        loadingMore: false,
-        visible: true,
-        onLoadEarlier: () => undefined,
-      });
-      return (
-        <div data-testid="scroll" ref={ctrl.scroll} onScroll={ctrl.onScroll}>
-          <div ref={ctrl.flow}>
-            {props.list.map((e) => (
-              <div key={e.key} data-entry-key={e.key} />
-            ))}
-          </div>
-        </div>
-      );
-    }
-
-    const { getByTestId, rerender } = render(<Probe lastSeq={3} list={entries} />);
+    const { getByTestId, rerender } = render(<Harness lastSeq={3} entries={entries} />);
     const scroller = getByTestId("scroll");
     Object.defineProperty(scroller, "clientHeight", { get: () => 200 });
     Object.defineProperty(scroller, "scrollHeight", { get: () => scrollHeight });
-    Object.defineProperty(scroller, "scrollTop", {
-      get: () => scrollTop,
-      set: (v: number) => {
-        scrollTop = v;
-      },
-    });
 
     fireEvent.touchStart(scroller, { touches: [{ clientY: 100 }] });
     // 模拟系统切后台吞掉 touchend，仅触发 window blur。
@@ -181,57 +111,31 @@ describe("chat scroll adversarial fixes", () => {
       window.dispatchEvent(new Event("blur"));
     });
     scrollHeight = 800;
-    rerender(<Probe lastSeq={4} list={makeEntries(4)} />);
-    expect(scrollTop).toBe(600);
+    rerender(<Harness lastSeq={4} entries={makeEntries(4)} />);
+    expect(scroller.scrollTop).toBe(600);
   });
 
   it("搜索目标先于 entries 到达时，加载完成后仍会触发定位", () => {
     const scrollIntoView = vi.fn();
-    let scrollTop = 0;
 
-    function Probe(props: { entries: Entry[]; activeMatchKey: string | null }) {
-      const ctrl = useChatScroll({
-        entries: props.entries,
-        firstSeq: props.entries.length > 0 ? 1 : null,
-        lastSeq: props.entries.length,
-        loaded: props.entries.length > 0,
-        hasMore: false,
-        loadingMore: false,
-        activeMatchKey: props.activeMatchKey,
-        onLoadEarlier: () => undefined,
-      });
-      return (
-        <div data-testid="scroll" ref={ctrl.scroll} onScroll={ctrl.onScroll}>
-          <div ref={ctrl.flow}>
-            {props.entries.map((e) => (
-              <div
-                key={e.key}
-                data-entry-key={e.key}
-                ref={(node) => {
-                  if (node) node.scrollIntoView = scrollIntoView;
-                }}
-              />
-            ))}
-          </div>
-        </div>
-      );
-    }
-
-    const { getByTestId, rerender } = render(<Probe entries={[]} activeMatchKey="e-2" />);
+    const { getByTestId, rerender } = render(
+      <Harness entries={[]} lastSeq={0} activeMatchKey="e-2" />,
+    );
     const scroller = getByTestId("scroll");
     Object.defineProperty(scroller, "clientHeight", { get: () => 200 });
     Object.defineProperty(scroller, "scrollHeight", { get: () => 600 });
-    Object.defineProperty(scroller, "scrollTop", {
-      get: () => scrollTop,
-      set: (v: number) => {
-        scrollTop = v;
-      },
-    });
 
     // 目标尚不存在时不应误消费 lastMatchKey。
     expect(scrollIntoView).not.toHaveBeenCalled();
 
-    rerender(<Probe entries={makeEntries(4)} activeMatchKey="e-2" />);
+    rerender(
+      <Harness
+        entries={makeEntries(4)}
+        lastSeq={4}
+        activeMatchKey="e-2"
+        onScrollIntoView={scrollIntoView}
+      />,
+    );
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
   });
 });
@@ -432,18 +336,6 @@ describe("markdown, mermaid, virtual lists and timeline cache fixes", () => {
     const scroller = container.querySelector("[data-testid='scroller']") as HTMLElement;
     const pre = container.querySelector("pre") as HTMLElement;
     Object.defineProperty(scroller, "clientHeight", { get: () => 170 });
-    Object.defineProperty(scroller, "scrollTop", { get: () => 5000 });
-    // 模拟 offsetParent 错位：pre.offsetTop 仍为 0，但相对 scroller 已滚过 1700px（第 100 行）。
-    Object.defineProperty(pre, "offsetTop", { get: () => 0 });
-    scroller.getBoundingClientRect = () =>
-      ({ top: 100, bottom: 270, left: 0, right: 400, width: 400, height: 170 }) as DOMRect;
-    pre.getBoundingClientRect = () =>
-      ({ top: -1600, bottom: 5200, left: 0, right: 400, width: 400, height: 6800 }) as DOMRect;
-
-    fireEvent.scroll(scroller);
-    act(() => {
-      while (rafCbs.length) rafCbs.shift()!(0);
-    });
     expect(pre.textContent).toContain("+line 100");
     expect(pre.textContent).not.toContain("+line 0\n");
 

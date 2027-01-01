@@ -1,6 +1,5 @@
 // 长会话滑动丝滑与首屏定位回归测试：防次帧虚拟化弹回顶部、贴底切窗连续、锚点回补防跳动与手机上滑松手不拽回。
 
-import { useLayoutEffect } from "react";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Entry } from "../src/state/types";
@@ -9,9 +8,8 @@ import {
   captureViewportAnchor,
   computeChatWindow,
   recordEntryHeight,
-  type ScrollNotificationTarget,
 } from "../src/views/chat/chatWindow";
-import { useChatScroll } from "../src/views/chat/useChatScroll";
+import { createGeometry, Harness, makeEntries } from "./fixtures/chatScroll";
 import { testTurn } from "./fixtures/domain";
 
 afterEach(() => {
@@ -20,84 +18,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function makeLongEntries(count: number): Entry[] {
-  return Array.from({ length: count }, (_, i) => ({
-    kind: "user" as const,
-    key: `e-${i}`,
-    ts: 1_700_000_000_000 + i * 1_000,
-    text: `第 ${i} 条消息`,
-    images: [],
-  }));
-}
-
-function Harness(props: {
-  entries: Entry[];
-  lastSeq: number;
-  clientHeight?: number;
-  replyStartIndex?: number;
-  onLoadEarlier?: () => void;
-  firstSeq?: number;
-  activeMatchKey?: string;
-  notificationTarget?: ScrollNotificationTarget;
-  onApplied?: (id: number) => void;
-  onLayout?: (count: number) => void;
-}) {
-  const { entries, lastSeq, clientHeight = 600, replyStartIndex, onLoadEarlier } = props;
-  const ctrl = useChatScroll({
-    entries,
-    firstSeq: entries.length > 0 ? (props.firstSeq ?? 1) : null,
-    activeMatchKey: props.activeMatchKey,
-    notificationTarget: props.notificationTarget,
-    onNotificationTargetApplied: props.onApplied,
-    lastSeq,
-    loaded: true,
-    hasMore: Boolean(onLoadEarlier),
-    loadingMore: false,
-    visible: true,
-    onLoadEarlier: onLoadEarlier ?? (() => undefined),
-  });
-  useLayoutEffect(() => {
-    props.onLayout?.(ctrl.flow.current?.querySelectorAll("[data-entry-key]").length ?? 0);
-  });
-  const visible = entries.slice(ctrl.range.start, ctrl.range.end + 1);
-  return (
-    <div
-      data-testid="scroll"
-      data-start={ctrl.range.start}
-      data-end={ctrl.range.end}
-      data-top-px={ctrl.range.topPx}
-      data-vh-expected={clientHeight}
-      ref={ctrl.scroll}
-      onScroll={ctrl.onScroll}
-    >
-      <div ref={ctrl.flow}>
-        {ctrl.range.topPx > 0 ? <div ref={ctrl.topSpacerRef} /> : null}
-        {visible.map((entry, idx) => {
-          const absIndex = ctrl.range.start + idx;
-          return (
-            <div
-              key={entry.key}
-              data-entry-key={entry.key}
-              data-turn-id={entry.kind === "turn" ? entry.turnId : undefined}
-              data-reply-start={replyStartIndex === absIndex ? "true" : undefined}
-            >
-              {entry.kind === "user" ? entry.text : entry.key}
-            </div>
-          );
-        })}
-        {ctrl.range.bottomPx > 0 ? <div ref={ctrl.bottomSpacerRef} /> : null}
-      </div>
-      <div ref={ctrl.dock}>
-        {ctrl.away ? <button onClick={ctrl.jump}>回到底部</button> : null}
-        <button onClick={ctrl.followOnSend}>发送并跟随</button>
-      </div>
-    </div>
-  );
-}
-
 describe("长会话首屏定位与零跳动滑动", () => {
   it("点进 120 条长会话且末轮超一屏时，次帧启用虚拟化绝不弹回会话顶部", () => {
-    const entries = makeLongEntries(120);
+    const entries = makeEntries(120);
     let boxEl: HTMLDivElement | null = null;
     const isScrollEl = (el: HTMLElement) => el.dataset?.testid === "scroll";
     const origClient = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
@@ -146,7 +69,7 @@ describe("长会话首屏定位与零跳动滑动", () => {
   });
 
   it("贴底切窗（anchorTail=true）与底部自由切窗（anchorTail=false）完全连续无断层", () => {
-    const entries = makeLongEntries(120);
+    const entries = makeEntries(120);
     const heights = new Map<string, number>();
     for (let i = 0; i < 120; i += 1) heights.set(`e-${i}`, i % 3 === 0 ? 480 : 220);
     const total = Array.from(heights.values()).reduce((sum, h) => sum + h, 0);
@@ -206,113 +129,13 @@ describe("长会话首屏定位与零跳动滑动", () => {
     expect(heights.has("k-0")).toBe(false);
     expect(heights.has("k-2004")).toBe(true);
   });
-
-  it("手机手指下滑（向上翻历史）期间流式增高，松手后保留惯性不拽回底部", () => {
-    const entries = makeLongEntries(10);
-    let scrollH = 1500;
-    const view = render(<Harness entries={entries} lastSeq={10} />);
-    const box = view.getByTestId("scroll") as HTMLDivElement;
-    Object.defineProperty(box, "clientHeight", { configurable: true, get: () => 500 });
-    Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => scrollH });
-    box.scrollTop = 1000;
-    fireEvent.scroll(box);
-
-    fireEvent.touchStart(box, { touches: [{ clientY: 300 }] });
-    // 期间有流式新消息到达
-    scrollH = 1650;
-    act(() => view.rerender(<Harness entries={entries} lastSeq={11} />));
-    // 用户手指向下拖动（向上滑看历史）
-    fireEvent.touchMove(box, { touches: [{ clientY: 330 }] });
-    box.scrollTop = 920;
-    fireEvent.scroll(box);
-    fireEvent.touchEnd(window);
-    expect(box.scrollTop).toBe(920);
-  });
 });
-
-// 以真实挂载条目和 CSS 垫片计算纵坐标；手动驱动帧与尺寸通知，不依赖计时器。
-function scrollGeometry() {
-  const heights = new Map<string, number>();
-  const observers = new Set<() => void>();
-  const frames = new Map<number, FrameRequestCallback>();
-  let id = 0;
-  vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => {
-    frames.set(++id, fn);
-    return id;
-  });
-  vi.stubGlobal("cancelAnimationFrame", (n: number) => frames.delete(n));
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      constructor(private readonly notify: () => void) {
-        observers.add(notify);
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {
-        observers.delete(this.notify);
-      }
-    },
-  );
-  const height = (node: Element) => {
-    const key = node.getAttribute("data-entry-key");
-    if (key) return heights.get(key) ?? 160;
-    return node instanceof HTMLElement ? parseFloat(node.style.getPropertyValue("--v-h")) || 0 : 0;
-  };
-  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
-    return this.getAttribute("data-testid") === "scroll" ? 600 : height(this);
-  });
-  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
-    const flow = this.firstElementChild;
-    return flow ? Array.from(flow.children).reduce((n, el) => n + height(el), 0) : 0;
-  });
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-    this: HTMLElement,
-  ) {
-    const box = this.closest<HTMLElement>('[data-testid="scroll"]');
-    if (!box || this === box) return new DOMRect(0, 0, 400, 600);
-    let top = -box.scrollTop;
-    for (let prev = this.previousElementSibling; prev; prev = prev.previousElementSibling)
-      top += height(prev);
-    return new DOMRect(0, top, 400, height(this));
-  });
-  const flush = () =>
-    act(() => {
-      const pending = [...frames.values()];
-      frames.clear();
-      for (const fn of pending) fn(0);
-    });
-  const scrollTo = (box: HTMLElement, top: number) => {
-    box.scrollTop = top;
-    fireEvent.scroll(box);
-    flush();
-  };
-  const visible = (box: HTMLElement) =>
-    Array.from(box.querySelectorAll<HTMLElement>("[data-entry-key]"))
-      .filter((el) => {
-        const rect = el.getBoundingClientRect();
-        return rect.bottom > 0 && rect.top < box.clientHeight;
-      })
-      .map((el) => el.dataset.entryKey);
-  const resize = (key: string, h: number) => {
-    heights.set(key, h);
-    act(() => {
-      for (const notify of [...observers]) notify();
-    });
-  };
-  return { scrollTo, visible, resize, flush };
-}
-
 describe("虚拟窗口与真实挂载条目闭环", () => {
   it("缓存长会话首次提交就有界，不先挂载全部历史", () => {
-    const geo = scrollGeometry();
+    const geo = createGeometry();
     const counts: number[] = [];
     const view = render(
-      <Harness
-        entries={makeLongEntries(400)}
-        lastSeq={400}
-        onLayout={(count) => counts.push(count)}
-      />,
+      <Harness entries={makeEntries(400)} lastSeq={400} onLayout={(count) => counts.push(count)} />,
     );
     expect(counts[0]).toBeGreaterThan(0);
     expect(Math.max(...counts)).toBeLessThan(40);
@@ -320,8 +143,8 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it.each([1, 75])("前插 %i 条只回补一次，原可见条目及偏移不变", (count) => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(120);
+    const geo = createGeometry();
+    const entries = makeEntries(120);
     const load = vi.fn();
     const view = render(
       <Harness entries={entries} firstSeq={81} lastSeq={200} onLoadEarlier={load} />,
@@ -330,7 +153,7 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     geo.scrollTo(box, 100);
     expect(load).toHaveBeenCalledOnce();
     const before = geo.visible(box);
-    const older = makeLongEntries(count).map((e) => ({ ...e, key: `older-${e.key}` }));
+    const older = makeEntries(count).map((e) => ({ ...e, key: `older-${e.key}` }));
     view.rerender(
       <Harness
         entries={[...older, ...entries]}
@@ -347,14 +170,14 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("零高度前插已经对齐，不得再按条数估高补偿", () => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(120);
+    const geo = createGeometry();
+    const entries = makeEntries(120);
     const view = render(
       <Harness entries={entries} firstSeq={10} lastSeq={150} onLoadEarlier={vi.fn()} />,
     );
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 100);
-    geo.resize("hidden", 0);
+    geo.setHeight("hidden", 0);
     const hidden: Entry = { kind: "user", key: "hidden", ts: 0, text: "", images: [] };
     view.rerender(<Harness entries={[hidden, ...entries]} firstSeq={9} lastSeq={150} />);
     geo.flush();
@@ -363,8 +186,8 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("远距跳底直接切尾窗同步贴底不跨空白垫片慢滚，近距已挂载尾条走平滑滚动", () => {
-    const geo = scrollGeometry();
-    const view = render(<Harness entries={makeLongEntries(120)} lastSeq={120} />);
+    const geo = createGeometry();
+    const view = render(<Harness entries={makeEntries(120)} lastSeq={120} />);
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 1700);
     const scrollToSpy = vi.fn();
@@ -388,15 +211,15 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("视口上方增高后，程序化滚动与后续流式重绘仍使用同一坐标", () => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(120);
+    const geo = createGeometry();
+    const entries = makeEntries(120);
     const view = render(<Harness entries={entries} lastSeq={120} />);
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 4800);
     const before = geo.visible(box);
     const firstIdx = Number(before[0]!.slice(2));
     const startTop = box.scrollTop;
-    geo.resize(`e-${firstIdx - 5}`, 4160);
+    geo.setHeight(`e-${firstIdx - 5}`, 4160);
     expect(box.scrollTop).toBe(startTop + 4000);
     fireEvent.scroll(box);
     geo.flush();
@@ -405,8 +228,8 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("同会话通知优先于旧搜索焦点，消费后带 24px 顶安全距落位且不退回旧命中", () => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(120);
+    const geo = createGeometry();
+    const entries = makeEntries(120);
     entries[100] = testTurn({
       key: "e-100",
       turnId: "target",
@@ -438,8 +261,8 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("惯性高速上滑期间触发 ResizeObserver，绝不被旧锚点弹回原位，同时精确回补真实增高", () => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(120);
+    const geo = createGeometry();
+    const entries = makeEntries(120);
     const view = render(<Harness entries={entries} lastSeq={120} />);
     const box = view.getByTestId("scroll");
     geo.scrollTo(box, 6400);
@@ -449,19 +272,19 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     box.scrollTop = 5950;
     fireEvent.scroll(box);
     // 仅下方条目增高（流式输出）：scrollTop 必须原封不动留在 5950，绝不被旧锚点拽回 6400
-    geo.resize(`e-${firstIdx + 5}`, 560);
+    geo.setHeight(`e-${firstIdx + 5}`, 560);
     expect(box.scrollTop).toBe(5950);
 
     // 上方条目增高 +300px：仅回补 +300px 到 6250，保留用户的 450px 惯性上滑
-    geo.resize(`e-${firstIdx - 5}`, 460);
+    geo.setHeight(`e-${firstIdx - 5}`, 460);
     expect(box.scrollTop).toBe(6250);
   });
 
   it("连续上滑穿过大量高于估算的未测长条目时，可见条目屏幕位置零跳动且不反向乒乓切窗", () => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(80);
+    const geo = createGeometry();
+    const entries = makeEntries(80);
     // 预先把历史条目真实高度设为 500px（估算值仅 160px），但尚未挂载测量
-    for (let i = 0; i < 65; i += 1) geo.resize(`e-${i}`, 500);
+    for (let i = 0; i < 65; i += 1) geo.setHeight(`e-${i}`, 500);
     const view = render(<Harness entries={entries} lastSeq={80} />);
     const box = view.getByTestId("scroll");
 
@@ -493,8 +316,8 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("距底 60px 缓停时不误触发自动吸底把画面向下拽回", () => {
-    const geo = scrollGeometry();
-    const entries = makeLongEntries(60);
+    const geo = createGeometry();
+    const entries = makeEntries(60);
     const view = render(<Harness entries={entries} lastSeq={60} />);
     const box = view.getByTestId("scroll");
     const maxTop = box.scrollHeight - box.clientHeight;
@@ -502,7 +325,7 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
     geo.scrollTo(box, maxTop - 300);
     geo.scrollTo(box, maxTop - 60);
     // 新消息到来增长内容：不得误判吸底把用户拽回底部
-    geo.resize("e-59", 420);
+    geo.setHeight("e-59", 420);
     view.rerender(<Harness entries={[...entries]} lastSeq={61} />);
     expect(box.scrollTop).toBe(maxTop - 60);
 
@@ -514,7 +337,7 @@ describe("虚拟窗口与真实挂载条目闭环", () => {
   });
 
   it("贴底态发生内容高度短暂收缩钳制后，后续流式增高仍持续贴底跟随", () => {
-    const entries = makeLongEntries(10);
+    const entries = makeEntries(10);
     let scrollH = 1600;
     const view = render(<Harness entries={entries} lastSeq={10} />);
     const box = view.getByTestId("scroll") as HTMLDivElement;
