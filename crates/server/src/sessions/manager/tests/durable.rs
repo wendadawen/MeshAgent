@@ -206,16 +206,23 @@ async fn answer_reopens_after_async_rejection() -> TestResult {
     ch.send(terminal(None))?;
     wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
     h.manager.respond_question(&sid, "q", "乙").await?;
+    ch.send(DriverEvent::InputAccepted {
+        turn_id: "上一轮".into(),
+    })?;
     ch.send(terminal(Some(ErrorCode::ProviderUnavailable)))?;
     wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
     assert_eq!(h.manager.list_pending().await.1.len(), 1);
     h.manager.respond_question(&sid, "q", "甲").await?;
-    ch.send(terminal(None))?;
+    let turn_id = h.manager.observed_turn(&sid).await?.ok_or("未启动回答")?;
+    ch.send(DriverEvent::InputAccepted { turn_id })?;
     wait_event(
         &mut rx,
         |ev| matches!(ev,Event::QuestionResolved{answer,..} if answer=="甲"),
     )
     .await?;
+    ch.send(terminal(Some(ErrorCode::TurnFailed)))?;
+    wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
+    assert!(h.manager.list_pending().await.1.is_empty());
     Ok(())
 }
 
@@ -355,6 +362,23 @@ async fn internal_send_uses_link_limits() -> TestResult {
     assert!(matches!(
         h.manager.send_message(&id, &msg, vec![], false).await,
         Err(crate::sessions::SessionError::InvalidInput(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_releases_unconfirmed_answer_for_live_catchup() -> TestResult {
+    let (h, sid, ch) = manual_events().await?;
+    let mut rx = h.manager.subscribe();
+    ch.send(ask())?;
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    h.manager.respond_question(&sid, "q", "乙").await?;
+    let before = h.store.latest_seq().await?;
+    h.store.reset_busy_sessions(123).await?;
+    let recovered = h.store.list_events_since(before, 20).await?;
+    assert!(recovered.iter().any(
+        |e| matches!(&e.event,Event::AnswerPending{question_id,pending:false} if question_id=="q")
     ));
     Ok(())
 }

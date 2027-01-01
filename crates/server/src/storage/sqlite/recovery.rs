@@ -291,6 +291,36 @@ impl SqliteStore {
             } else {
                 tracing::warn!(session_id=%id,"忙碌会话缺少未结束的轮次，仅复位状态");
             }
+            // 仍在待发队列中的回答继续占位。其余未确认的投递随原轮中断，增量重连端也要重新开放答题。
+            let released:Vec<String>=sqlx::query_scalar(
+                "SELECT payload_json FROM events WHERE seq IN (
+                   SELECT MAX(seq) FROM events WHERE session_id=?1
+                     AND event_type IN ('answer_pending','question_resolved') AND json_valid(payload_json)
+                   GROUP BY json_extract(payload_json,'$.question_id')
+                 ) AND event_type='answer_pending' AND NOT EXISTS (
+                   SELECT 1 FROM pending_messages p WHERE p.session_id=?1
+                     AND p.question_id=json_extract(events.payload_json,'$.question_id')
+                 )")
+                .bind(&id).fetch_all(&mut *tx).await.map_err(query_err)?;
+            for raw in released {
+                if let Ok(Event::AnswerPending {
+                    question_id,
+                    pending: true,
+                }) = serde_json::from_str(&raw)
+                {
+                    let prepared = encode_for_storage(
+                        &self.pool,
+                        &self.blob_tracker,
+                        None,
+                        Event::AnswerPending {
+                            question_id,
+                            pending: false,
+                        },
+                    )
+                    .await?;
+                    insert_prepared_event(&mut *tx, Some(&id), prepared).await?;
+                }
+            }
             emit_queue_and_pending_cleanup(self, &mut tx, &id).await?;
 
             // 若会话快照解码成功，则以全局作用域落库最新 `Idle` 快照以便增量重连端立刻收敛。
