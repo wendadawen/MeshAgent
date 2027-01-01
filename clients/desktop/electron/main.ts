@@ -112,6 +112,10 @@ interface ActiveNotification {
 }
 
 let isQuitting = false;
+let quitReady = false;
+let wantsWindow = true;
+let firstPaint = false;
+let restoreMaximized = false;
 let mainWindow: BrowserWindow | null = null;
 let coreClient: DesktopCoreClient | null = null;
 let cdpProxy: CdpIsolationProxyHandle | null = null;
@@ -170,9 +174,15 @@ function clearAllActiveNotifications(): void {
 }
 
 function revealMainWindow(): void {
+  if (isQuitting) return;
+  wantsWindow = true;
   hideGeneration += 1;
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!firstPaint || !mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
+  if (restoreMaximized) {
+    restoreMaximized = false;
+    mainWindow.maximize();
+  }
   mainWindow.show();
   mainWindow.focus();
   mainWindow.webContents.send("mesh:host-resume");
@@ -183,9 +193,10 @@ app.on("second-instance", () => revealMainWindow());
 app.on("activate", () => revealMainWindow());
 
 app.on("before-quit", (event) => {
+  if (quitReady) return;
+  event.preventDefault();
   if (isQuitting) return;
   isQuitting = true;
-  event.preventDefault();
   clearCoreTimers();
   if (netWatchTimer !== null) {
     clearInterval(netWatchTimer);
@@ -198,11 +209,20 @@ app.on("before-quit", (event) => {
   const hardExit = setTimeout(() => app.exit(0), QUIT_HARD_TIMEOUT_MS);
   void (async () => {
     try {
+      // 正常关窗触发渲染器 pagehide，草稿同步落盘后再停核心。
+      const win = mainWindow;
+      if (win && !win.isDestroyed()) {
+        await new Promise<void>((resolve) => {
+          win.once("closed", resolve);
+          win.close();
+        });
+      }
       await hubSync?.unregister();
       await Promise.all([cdpProxy?.close(), coreClient?.shutdown()]);
     } finally {
       clearTimeout(hardExit);
-      app.exit(0);
+      quitReady = true;
+      app.quit();
     }
   })();
 });
@@ -239,8 +259,8 @@ app
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
-      minWidth: 860,
-      minHeight: 560,
+      minWidth: bounds.minWidth,
+      minHeight: bounds.minHeight,
       title: "MeshAgent",
       ...(process.platform === "darwin"
         ? {
@@ -258,7 +278,7 @@ app
     });
     mainWindow = win;
     windowStore.attach(win);
-    if (bounds.maximized) win.maximize();
+    restoreMaximized = bounds.maximized;
 
     const tabManager = new BrowserTabManager(
       win,
@@ -365,6 +385,7 @@ app
       windowStore?.flushNow();
       if (process.platform === "darwin" && !isQuitting) {
         event.preventDefault();
+        wantsWindow = false;
         if (win.isFullScreen()) {
           const gen = ++hideGeneration;
           win.once("leave-full-screen", () => {
@@ -557,7 +578,8 @@ app
     });
 
     win.once("ready-to-show", () => {
-      if (!win.isDestroyed()) win.show();
+      firstPaint = true;
+      if (wantsWindow) revealMainWindow();
     });
     await win.loadURL(targetUrl);
   })
