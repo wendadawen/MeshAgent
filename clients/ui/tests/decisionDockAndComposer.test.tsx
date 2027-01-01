@@ -237,9 +237,9 @@ describe("停靠决策卡与子会话原地审批", () => {
       }),
     );
 
-    // 协作区显示子会话名称和运行耗时。
+    // 协作区子会话行展示真实标题与运行耗时。
     fireEvent.click(screen.getByRole("button", { name: /协作/ }));
-    expect(screen.getByText("修复单测")).toBeTruthy();
+    expect(screen.getByText(child.title)).toBeTruthy();
     expect(screen.getByText(/1[0-9]s/)).toBeTruthy();
   });
 

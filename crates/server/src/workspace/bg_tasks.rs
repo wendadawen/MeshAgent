@@ -42,6 +42,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct BgWakeNotice {
     pub session_id: String,
     pub message: String,
+    pub dispatch_id: Option<String>,
 }
 
 /// 唤醒回调（由 `lib.rs` 注入，调用 `sessions.send_system_message`，严禁 `workspace` 反向依赖 `sessions`）。
@@ -51,6 +52,8 @@ type BgWakeCallback = Arc<
         + Sync,
 >;
 
+type DispatchSource =
+    Arc<dyn Fn(String) -> futures_util::future::BoxFuture<'static, Option<String>> + Send + Sync>;
 /// Hub 托管后台命令与定时唤醒管理器。
 pub struct BackgroundTaskManager {
     store: SnapshotStore,
@@ -65,6 +68,7 @@ pub struct BackgroundTaskManager {
     io_locks: KeyedLocks,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     on_wake: Arc<StdMutex<Option<BgWakeCallback>>>,
+    dispatch_source: std::sync::OnceLock<DispatchSource>,
     // 每个驱动与重试协程持有订阅直到收尾结束，保证停机能等待所有在途提交。
     stopping: watch::Sender<bool>,
 }
@@ -80,7 +84,22 @@ impl BackgroundTaskManager {
             io_locks: KeyedLocks::default(),
             ephemeral_tx,
             on_wake: Arc::new(StdMutex::new(None)),
+            dispatch_source: Default::default(),
             stopping: watch::channel(false).0,
+        })
+    }
+
+    pub(crate) fn set_dispatch_source(&self, source: DispatchSource) {
+        let _ = self.dispatch_source.set(source);
+    }
+
+    pub(crate) async fn waiting_for_dispatch(&self, sid: &str, turn_id: &str) -> bool {
+        self.tasks.lock().await.get(sid).is_some_and(|b| {
+            b.items.iter().any(|t| {
+                let state = lock_unpoisoned(&t.state);
+                state.dispatch_id.as_deref() == Some(turn_id)
+                    && (state.status == BgTaskStatus::Running || state.wake_pending.is_some())
+            })
         })
     }
 

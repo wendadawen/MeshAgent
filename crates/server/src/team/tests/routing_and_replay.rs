@@ -488,9 +488,9 @@ async fn recover_after_lag_revokes_archived_parent_tokens_and_coalesces_concurre
 
     // 并发触发多次 recover_after_lag：单飞合并执行，且差集吊销已归档父会话令牌、保留活跃父令牌。
     tokio::join!(
-        recover_after_lag(&h.coord),
-        recover_after_lag(&h.coord),
-        recover_after_lag(&h.coord)
+        recover_after_lag(&h.coord, 0),
+        recover_after_lag(&h.coord, 0),
+        recover_after_lag(&h.coord, 0)
     );
     assert!(
         !archived_file.exists(),

@@ -6,7 +6,7 @@ use ts_rs::TS;
 
 use crate::{ProviderKind, SessionStatus};
 
-/// 单会话默认同时运行（含等待审批）的子代理上限。
+/// 每个父会话的自动派工并发上限，含等待审批，不含用户直聊。
 pub const DEFAULT_MAX_RUNNING_CHILDREN: u32 = 32;
 /// 单会话同时运行子代理上限允许配置的最大值。
 pub const MAX_RUNNING_CHILDREN_LIMIT: u32 = 256;
@@ -122,6 +122,7 @@ mod tests {
             turns: vec![turn.clone()],
         };
         let raw = serde_json::to_string(&child)?;
+        assert!(!raw.contains("\"summary\""));
         let decoded: CollabChild = serde_json::from_str(&raw)?;
         assert_eq!(decoded, child);
 

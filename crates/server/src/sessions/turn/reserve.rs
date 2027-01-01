@@ -3,15 +3,14 @@
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, CollabTurnStatus, ErrorCode, ErrorPayload, Event, ImageAttachment, SessionStatus,
-    TurnKind,
+    CollabTurn, CollabTurnStatus, Event, ImageAttachment, SessionStatus, TurnKind,
 };
 use mesh_providers::DriverSession;
 use uuid::Uuid;
 
-use super::{LaunchError, fail_committed_launch};
+use super::LaunchError;
 use crate::sessions::SessionError;
-use crate::sessions::collab::{CollabDispatch, publish_collab_turn_locked};
+use crate::sessions::collab::CollabDispatch;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, spawn_stop_driver};
 use crate::sessions::queue_state::QueueGate;
@@ -205,15 +204,35 @@ pub(super) async fn reserve_turn(
     // 在单把 `publish_lock` 内以单事务原子落盘会话快照、按需解除暂停标记与启动事件，
     // 落盘成功后再精准提交本轮修改的字段，避免失败回滚或整结构覆盖踩掉并发 `mark_session_read`。
     let (saved_collab, user_msg_seq, started_seq) = {
-        let guard = engine.publish_lock.lock().await;
+        let _guard = engine.publish_lock.lock().await;
         if engine.is_shutting_down() {
             return Err(SessionError::Busy.into());
         }
-        let envelopes = engine
-            .store
-            .save_session_events_and_resume(&session, events, clear_auto_continue_paused)
-            .await
-            .map_err(engine::map_store)?;
+        let mut running = collab.map(|dispatch| CollabTurn {
+            turn_id: turn_id.clone(),
+            parent_id: dispatch.parent_id,
+            child_id: session_id.clone(),
+            round: dispatch.round,
+            status: CollabTurnStatus::Running,
+            start_seq: None,
+            end_seq: None,
+            error: None,
+            handled_at: None,
+            created_at: now_ms(),
+            finished_at: None,
+        });
+        let envelopes = if let Some(turn) = running.as_ref() {
+            engine
+                .store
+                .save_turn_events(&session, true, events, &[], Some(turn))
+                .await
+        } else {
+            engine
+                .store
+                .save_session_events_and_resume(&session, events, clear_auto_continue_paused)
+                .await
+        }
+        .map_err(engine::map_store)?;
         let stale_driver = {
             let mut state = live.inner.lock().await;
             // 冷启动事务提交时同步摘除旧脏驱动并递增 driver_gen，令旧事件泵立即失效，绝不误杀新冷启动轮次。
@@ -260,56 +279,17 @@ pub(super) async fn reserve_turn(
             .iter()
             .find(|env| matches!(env.event, Event::UserMessage { .. }))
             .map(|env| env.seq);
-        let started_seq = envelopes.last().map(|env| env.seq);
-        let upserted = match collab {
-            Some(dispatch) => {
-                let running = CollabTurn {
-                    turn_id: turn_id.clone(),
-                    parent_id: dispatch.parent_id,
-                    child_id: session_id.clone(),
-                    round: dispatch.round,
-                    status: CollabTurnStatus::Running,
-                    start_seq: started_seq,
-                    end_seq: None,
-                    error: None,
-                    handled_at: None,
-                    created_at: now_ms(),
-                    finished_at: None,
-                };
-                Some(
-                    engine
-                        .store
-                        .upsert_collab_turn(&running)
-                        .await
-                        .map_err(engine::map_store),
-                )
-            }
-            None => None,
-        };
-        // 启动事件已随事务落盘：无论协作记录写入成败都必须广播，客户端才不会错过本轮开始。
+        let started_seq = envelopes
+            .iter()
+            .find(|env| matches!(env.event, Event::TurnStarted { .. }))
+            .map(|env| env.seq);
+        if let Some(turn) = running.as_mut() {
+            turn.start_seq = started_seq;
+        }
         for env in envelopes {
             let _ = engine.events.send(env);
         }
-        match upserted {
-            None => (None, user_msg_seq, started_seq),
-            Some(Ok(saved)) => {
-                if let Err(err) = publish_collab_turn_locked(engine, &guard, saved.clone()).await {
-                    tracing::warn!(
-                        parent_id = %saved.parent_id,
-                        child_id = %saved.child_id,
-                        turn_id = %saved.turn_id,
-                        "广播协作开始事件失败: {err}"
-                    );
-                }
-                (Some(saved), user_msg_seq, started_seq)
-            }
-            Some(Err(err)) => {
-                drop(guard);
-                let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
-                fail_committed_launch(engine, live, None, error, true).await;
-                return Err(LaunchError::Committed(err));
-            }
-        }
+        (running, user_msg_seq, started_seq)
     };
     Ok(Reserved {
         driver,

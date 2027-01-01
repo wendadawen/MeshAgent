@@ -4,9 +4,10 @@ mod hardening;
 mod question_lifecycle;
 mod receipts;
 mod refresh;
+mod restore;
 mod routing_and_replay;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -147,17 +148,16 @@ pub(super) async fn make_manual_coordinator(
         delegation_enabled: Arc::new(AtomicBool::new(true)),
         delegation_refresh: Mutex::new(true),
         lag_recovery_running: AtomicBool::new(false),
-        lag_recovery_pending: AtomicBool::new(false),
+        lag_recovery_pending: std::sync::atomic::AtomicU64::new(u64::MAX),
         escalation_timeout,
         questions: std::sync::Mutex::new(crate::team::questions::QuestionTrack::default()),
         parent_wake_locks: crate::util::KeyedLocks::default(),
-        spawn_locks: crate::util::KeyedLocks::default(),
-        inflight_spawns: std::sync::Mutex::new(HashMap::new()),
         dedup: crate::team::dedup::SpawnDedup::default(),
         on_child_archived: std::sync::Mutex::new(None),
         stopping: AtomicBool::new(false),
         shutdown: Arc::new(Notify::new()),
     });
+    coord.start_question_clock();
     hub.manager
         .set_extra_mcp_provider(coord.extra_mcp_provider())
         .await;

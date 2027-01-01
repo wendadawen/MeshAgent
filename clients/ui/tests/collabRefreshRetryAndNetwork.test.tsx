@@ -316,11 +316,7 @@ describe("CollabRows pendingForceRefreshRef 边界行为", () => {
       .mockResolvedValue(undefined);
     const parent = testSession({ id: "p1", title: "主会话" });
     const turnKey = collabTurnKey("h1", "p1", "c-1", "t-1");
-    const baseChild = makeChild("running");
-    const childWithoutSummary: CollabChild = {
-      ...baseChild,
-      turns: [{ ...baseChild.turns[0]!, error: null }],
-    };
+    const child = makeChild("running");
     useMesh.setState({
       collabTurnEvents: {
         [turnKey]: {
@@ -339,7 +335,7 @@ describe("CollabRows pendingForceRefreshRef 边界行为", () => {
         <ChildRow
           hubId="h1"
           parent={parent}
-          child={childWithoutSummary}
+          child={child}
           open
           openTurns={{ "t-1": true }}
           connected

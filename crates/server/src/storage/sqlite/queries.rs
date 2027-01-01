@@ -1,14 +1,19 @@
 //! 切换 Agent 档案、统计遥测查询、回合启动合批落盘与启动恢复事务。
 
 use futures_util::TryStreamExt;
-use mesh_protocol::{Event, EventEnvelope, Session};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, EventEnvelope, Session};
 
 use super::SqliteStore;
 use super::attachments::{BlobCleanupGuard, PreparedEvent, encode_for_storage};
 use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session_tx};
 use crate::storage::{AgentProfile, StoreError};
 
-enum SessionTxExtra {
+enum SessionTxExtra<'a> {
+    Turn {
+        collab: Option<&'a CollabTurn>,
+        snapshot: bool,
+        receipts: &'a [String],
+    },
     None,
     AgentProfiles(Option<String>),
     ClearAutoContinuePaused,
@@ -104,7 +109,7 @@ impl SqliteStore {
         &self,
         session: &Session,
         events: Vec<Event>,
-        extra: SessionTxExtra,
+        extra: SessionTxExtra<'_>,
         incoming: Option<(&mesh_protocol::QueuedMessage, Option<&str>)>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
@@ -145,9 +150,27 @@ impl SqliteStore {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(query_err)?;
-            write_session_tx(&mut tx, session).await?;
+            if !matches!(
+                extra,
+                SessionTxExtra::Turn {
+                    snapshot: false,
+                    ..
+                }
+            ) {
+                write_session_tx(&mut tx, session).await?;
+            }
+            let mut receipts = &[][..];
+            let mut collab = None;
             match extra {
                 SessionTxExtra::None => {}
+                SessionTxExtra::Turn {
+                    receipts: ids,
+                    collab: record,
+                    ..
+                } => {
+                    receipts = ids;
+                    collab = record;
+                }
                 SessionTxExtra::AgentProfiles(profiles_json) => {
                     sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
                         .bind(profiles_json)
@@ -181,6 +204,21 @@ impl SqliteStore {
                 }
                 envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
             }
+            if let Some(mut turn) = collab.cloned() {
+                let seq = envelopes.last().map(|e| e.seq);
+                if turn.status == CollabTurnStatus::Running {
+                    turn.start_seq = seq;
+                } else {
+                    turn.end_seq = seq;
+                }
+                let saved = Self::upsert_turn_tx(&mut tx, &turn).await?;
+                envelopes.push(self.collab_event_tx(&mut tx, saved).await?);
+            }
+            let changed =
+                Self::ack_tx(&mut tx, &session.id, receipts, crate::util::now_ms()).await?;
+            for turn in changed {
+                envelopes.push(self.collab_event_tx(&mut tx, turn).await?);
+            }
             tx.commit().await.map_err(query_err)?;
             Ok(envelopes)
         }
@@ -197,6 +235,47 @@ impl SqliteStore {
                 Err(err)
             }
         }
+    }
+
+    async fn collab_event_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        mut turn: mesh_protocol::CollabTurn,
+    ) -> Result<EventEnvelope, StoreError> {
+        let pid = turn.parent_id.clone();
+        turn.error = None;
+        let prepared = encode_for_storage(
+            &self.pool,
+            &self.blob_tracker,
+            None,
+            Event::CollabTurnUpdated { turn },
+        )
+        .await?;
+        insert_prepared_event(&mut **tx, Some(&pid), prepared).await
+    }
+
+    pub(crate) async fn save_turn_events(
+        &self,
+        session: &Session,
+        snapshot: bool,
+        events: Vec<Event>,
+        receipts: &[String],
+        collab: Option<&CollabTurn>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let envelopes = self
+            .write_session_and_events(
+                session,
+                events,
+                SessionTxExtra::Turn {
+                    snapshot,
+                    receipts,
+                    collab,
+                },
+                None,
+            )
+            .await?;
+        self.enqueue_search_batch(session, &envelopes);
+        Ok(envelopes)
     }
 
     /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。

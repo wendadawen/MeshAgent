@@ -13,7 +13,6 @@ pub(super) const MAX_TOOL_JSON_BYTES: usize = 512 * 1024;
 const MAX_READ_ERROR_BYTES: usize = 4 * 1024;
 const MAX_READ_PROMPT_BYTES: usize = 4 * 1024;
 const MAX_LIST_TITLE_BYTES: usize = 256;
-const MAX_LIST_ERROR_BYTES: usize = 512;
 const MAX_LIST_PROMPT_BYTES: usize = 2 * 1024;
 /// 超限时单个子项最多保留的最新待决提问条数，避免单个异常子项挤占全部列表配额。
 const MAX_LIST_PENDING_QUESTIONS: usize = 8;
@@ -129,13 +128,6 @@ fn trim_child_summary_fields(item: &mut Value) {
             arr.drain(..drop_n);
         }
         cap_question_prompts(qs, MAX_LIST_PROMPT_BYTES);
-    }
-    if let Some(turns) = obj.get_mut("turns").and_then(Value::as_array_mut) {
-        for turn in turns {
-            if let Some(err) = turn.get_mut("error") {
-                cap_string_prefix(err, MAX_LIST_ERROR_BYTES);
-            }
-        }
     }
 }
 
@@ -347,7 +339,7 @@ mod tests {
                     "status": status,
                     "archived": false,
                     "unhandled_count": unhandled_count,
-                    "turns": [{ "turn_id": "t1", "error": "错".repeat(300) }],
+                    "turns": [{ "turn_id": "t1", "status": "error" }],
                     "pending_questions": pending_questions,
                 })
             })

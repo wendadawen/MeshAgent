@@ -2,7 +2,6 @@
 use super::PendingTurn;
 use super::queue::resolve_deferred_question;
 use crate::sessions::{continuity, engine::Engine, handoff, live::LiveSession};
-use mesh_protocol::DecisionActor;
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use std::sync::Arc;
 
@@ -44,11 +43,10 @@ pub(super) async fn deliver(
         turn_id,
         answering_question_id,
         input,
-        collab,
+        actor,
         ..
     } = turn;
     let raw_text = answering_question_id.as_ref().map(|_| input.text.clone());
-    let is_collab = collab.is_some();
     let anchor_seq = user_msg_seq.or(turn_started_seq);
     let (text, handoff_commit) = match anchor_seq {
         Some(seq) => {
@@ -109,16 +107,7 @@ pub(super) async fn deliver(
             .filter(|t| t.id == turn_id)
             .ok_or_else(|| ProviderError::Process("轮次已结束".into()))?;
         active.handoff = handoff_commit;
-        active.answer = raw_text.map(|text| {
-            (
-                text,
-                if is_collab {
-                    DecisionActor::ParentSession
-                } else {
-                    DecisionActor::Human
-                },
-            )
-        });
+        active.answer = raw_text.map(|text| (text, actor));
         Some(turn_id)
     } else {
         None

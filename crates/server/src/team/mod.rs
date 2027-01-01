@@ -13,7 +13,7 @@ mod schema;
 mod tools;
 mod validate;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -52,8 +52,7 @@ pub(super) fn compact_inline(text: &str, max_chars: usize) -> String {
 
 #[derive(Default)]
 pub(super) struct TeamTokens {
-    book: TokenBook<()>,
-    issued_parents: HashSet<String>,
+    book: TokenBook<Arc<StdMutex<()>>>,
     /// 已归档/吊销的父会话封闭集，防止并发 `mcp_for_session` 重签泄漏 `team-*.token`。
     revoked_parents: HashSet<String>,
     closed: bool,
@@ -75,16 +74,12 @@ pub struct TeamCoordinator {
     delegation_refresh: Mutex<bool>,
     /// `recover_after_lag` 单飞合并标记：防止广播滞后风暴并发重扫，同时确保滞后尾波补跑一次。
     lag_recovery_running: AtomicBool,
-    lag_recovery_pending: AtomicBool,
+    lag_recovery_pending: std::sync::atomic::AtomicU64,
     escalation_timeout: Duration,
     /// 统一托管待决提问去重键与兜底上报定时器状态（同步单锁，永不跨 `.await` 持锁）。
     questions: StdMutex<questions::QuestionTrack>,
     /// 按 `parent_id` 串行化提问唤醒与自动续跑，防止并发 `try_continue_parent` 抢跑或重复唤醒。
     parent_wake_locks: crate::util::KeyedLocks,
-    /// 按 `parent_id` 串行化子会话槽位检查与占位，消除并发派工 TOCTOU。
-    spawn_locks: crate::util::KeyedLocks,
-    /// 记录按父会话维度正在创建/首轮派发中的 `child_id` 引用计数，避免并发同 `child_id` 退场时误删共享占位击穿上限。
-    inflight_spawns: StdMutex<HashMap<String, HashMap<String, usize>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
     dedup: SpawnDedup,
     /// 派发失败回收子会话时触发的外部资源清理回调（吊销 `bg_mcp`、停 `bg_tasks`、摘除 `web_preview`）。
@@ -92,30 +87,6 @@ pub struct TeamCoordinator {
     /// 持久停机闩锁：避免 `Notify::notify_waiters()` 先于监听/新派工到达而丢失停机信号（V50-360）。
     stopping: AtomicBool,
     shutdown: Arc<Notify>,
-}
-
-/// 在途子会话派发槽位守卫：离开作用域自动释放占位，确保成功或失败都不会泄漏名额。
-pub(super) struct SpawnReservation {
-    coord: Arc<TeamCoordinator>,
-    parent_id: String,
-    child_id: String,
-}
-
-impl Drop for SpawnReservation {
-    fn drop(&mut self) {
-        let mut guard = crate::util::lock_unpoisoned(&self.coord.inflight_spawns);
-        if let Some(map) = guard.get_mut(&self.parent_id) {
-            if let Some(count) = map.get_mut(&self.child_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    map.remove(&self.child_id);
-                }
-            }
-            if map.is_empty() {
-                guard.remove(&self.parent_id);
-            }
-        }
-    }
 }
 
 impl TeamCoordinator {
@@ -172,12 +143,10 @@ impl TeamCoordinator {
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             delegation_refresh: Mutex::new(initial_enabled),
             lag_recovery_running: AtomicBool::new(false),
-            lag_recovery_pending: AtomicBool::new(false),
+            lag_recovery_pending: std::sync::atomic::AtomicU64::new(u64::MAX),
             escalation_timeout,
             questions: StdMutex::new(questions::QuestionTrack::default()),
             parent_wake_locks: crate::util::KeyedLocks::default(),
-            spawn_locks: crate::util::KeyedLocks::default(),
-            inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
             stopping: AtomicBool::new(false),
@@ -195,24 +164,16 @@ impl TeamCoordinator {
                 Arc::new(move |req: BridgeRequest| {
                     let w = w.clone();
                     async move {
-                        let Some(c) = w.upgrade() else {
-                            return BridgeResponse {
-                                ok: false,
-                                text: "协作服务已停止".into(),
-                            };
-                        };
-                        match c.resolve_parent_by_token(&req.token) {
-                            Some(parent_id) => {
-                                match c.call_tool(&parent_id, &req.tool, &req.arguments).await {
-                                    Ok(text) => BridgeResponse { ok: true, text },
-                                    Err(text) => BridgeResponse { ok: false, text },
+                        let reply = match w.upgrade() {
+                            Some(c) => match c.resolve_parent_by_token(&req.token) {
+                                Some(pid) => {
+                                    tools::prepare_tool(&c, &pid, &req.tool, &req.arguments).await
                                 }
-                            }
-                            None => BridgeResponse {
-                                ok: false,
-                                text: "协作鉴权失败或会话令牌已失效".into(),
+                                None => Err("协作鉴权失败或会话令牌已失效".into()),
                             },
-                        }
+                            None => Err("协作服务已停止".into()),
+                        };
+                        reply.unwrap_or_else(|text| BridgeResponse { ok: false, text }.into())
                     }
                 })
             };
@@ -222,6 +183,7 @@ impl TeamCoordinator {
             }
         });
 
+        coord.start_question_clock();
         let ev_weak = Arc::downgrade(&coord);
         tokio::spawn(async move {
             events::run_event_loop(ev_weak, event_rx, ev_stop).await;
@@ -260,9 +222,12 @@ impl TeamCoordinator {
 
     /// 返回给 `SessionManager` 注入的会话级内置 MCP 提供器（供独立单测与集成测试复用）。
     pub fn extra_mcp_provider(self: &Arc<Self>) -> ExtraMcpProvider {
-        let coord = Arc::clone(self);
+        let coord = Arc::downgrade(self);
         Arc::new(move |session: &Session, _cwd: &Path, _browser: bool| {
-            coord.mcp_for_session(session)
+            coord
+                .upgrade()
+                .map(|c| c.mcp_for_session(session))
+                .unwrap_or_default()
         })
     }
 
@@ -274,11 +239,27 @@ impl TeamCoordinator {
         })
     }
 
+    /// 监听端口已绑定，忙态已复位且 MCP 和后台任务均已就绪。
+    pub(crate) async fn restore(self: &Arc<Self>) {
+        events::recover_after_lag(self, 0).await;
+    }
+
     /// 串行刷新全局派工授权并在锁内读取最新配置；
     /// 仅在内置协作 MCP 挂载状态（有授权 ↔ 无授权）真实变化时触发会话重载。
     pub async fn refresh_delegation(&self) -> bool {
         let mut mounted_enabled = self.delegation_refresh.lock().await;
         let enabled = self.probe_delegation(*mounted_enabled).await;
+        // 撤权期间的普通对话也会清除暂停位。重新挂载前先冻结这段时间留下的待办。
+        if ((!enabled
+            && matches!(
+                self.sessions.has_configured_delegated_models().await,
+                Ok(false)
+            ))
+            || (!*mounted_enabled && enabled))
+            && let Err(err) = self.sessions.pause_pending_collaboration().await
+        {
+            tracing::warn!("暂停未投递成果失败：{err}");
+        }
         self.apply_delegation_flag(enabled);
         if *mounted_enabled != enabled {
             self.sessions.mark_all_mcp_dirty().await;
@@ -325,7 +306,6 @@ impl TeamCoordinator {
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             tokens.book.revoke_all();
-            tokens.issued_parents.clear();
         }
     }
 
@@ -359,18 +339,22 @@ impl TeamCoordinator {
 
     /// 为指定顶层父会话签发或复用独立令牌，并原子落盘至 `<data_dir>/runtime/`（`0o600`）。
     fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
-        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
-        if tokens.closed
-            || self.is_stopping()
-            || tokens.revoked_parents.contains(parent_id)
-            || !self.delegation_enabled.load(Ordering::SeqCst)
-        {
-            return None;
-        }
         let runtime_dir = ensure_runtime_subdir(&self.data_dir, None).ok()?;
-        let path = tokens.book.ensure(parent_id, &runtime_dir, "team-", ())?;
-        tokens.issued_parents.insert(parent_id.to_owned());
-        Some(path)
+        let lease = {
+            let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
+            if tokens.closed
+                || self.is_stopping()
+                || tokens.revoked_parents.contains(parent_id)
+                || !self.delegation_enabled.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            tokens.book.prepare_file(parent_id, &runtime_dir, "team-")?
+        };
+        lease.write_if_current(|| {
+            let tokens = crate::util::lock_unpoisoned(&self.tokens);
+            !self.is_stopping() && lease.is_current(&tokens.book, parent_id)
+        })
     }
 
     /// 恢复未归档父会话时解除其令牌封闭标记，允许后续轮次重新签发。
@@ -396,8 +380,8 @@ impl TeamCoordinator {
     /// 返回当前已签发令牌的父会话 ID 快照（供事件滞后恢复差集清理残留凭据文件）。
     pub(super) fn issued_token_parents(&self) -> Vec<String> {
         crate::util::lock_unpoisoned(&self.tokens)
-            .issued_parents
-            .iter()
+            .book
+            .keys()
             .cloned()
             .collect()
     }
@@ -408,7 +392,6 @@ impl TeamCoordinator {
         let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
         tokens.revoked_parents.insert(parent_id.to_owned());
         tokens.book.revoke(parent_id);
-        tokens.issued_parents.remove(parent_id);
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件，并在停机态永久封锁签发。
@@ -418,67 +401,20 @@ impl TeamCoordinator {
             tokens.closed = true;
         }
         tokens.book.revoke_all();
-        tokens.issued_parents.clear();
     }
 
-    /// 为并发派发（`spawn_child` / `send_to_child` / 代答提问）串行检查并预留运行槽位，
-    /// 按运行中子会话与在途槽位去重并集计数，消除 TOCTOU 击穿并发上限。
-    pub(super) async fn reserve_spawn_slot(
-        self: &Arc<Self>,
-        parent_id: &str,
-        child_id: &str,
-    ) -> Result<SpawnReservation, String> {
-        if self.is_stopping() {
-            return Err("协作服务正在关闭，拒绝新派工".into());
-        }
-        let lock = self.spawn_locks.get_or_create(parent_id);
-        let result = {
-            let _guard = lock.lock().await;
-            let running = self
-                .sessions
-                .running_child_ids(parent_id)
-                .await
-                .map_err(|err| err.to_string())?;
-            let mut inflight = crate::util::lock_unpoisoned(&self.inflight_spawns);
-            let entry = inflight.entry(parent_id.to_owned()).or_default();
-            let already_counted =
-                entry.contains_key(child_id) || running.iter().any(|id| id == child_id);
-            let active_count = entry
-                .keys()
-                .map(String::as_str)
-                .chain(running.iter().map(String::as_str))
-                .collect::<HashSet<_>>()
-                .len();
-            let max_running = self.sessions.max_running_children();
-            if !already_counted && active_count >= max_running {
-                if entry.is_empty() {
-                    inflight.remove(parent_id);
-                }
-                Err(format!(
-                    "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再创建"
-                ))
-            } else {
-                *entry.entry(child_id.to_owned()).or_insert(0) += 1;
-                Ok(SpawnReservation {
-                    coord: Arc::clone(self),
-                    parent_id: parent_id.to_owned(),
-                    child_id: child_id.to_owned(),
-                })
-            }
-        };
-        drop(lock);
-        self.spawn_locks.prune(parent_id);
-        result
-    }
-
-    /// 供内部测试或协作桥接直接调用工具入口。
+    /// 进程内同步领取工具结果，环回工具在响应写回后单独提交回执。
     pub async fn call_tool(
         self: &Arc<Self>,
         parent_id: &str,
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<String, String> {
-        tools::call_tool(self, parent_id, tool, args).await
+        let reply = tools::prepare_tool(self, parent_id, tool, args).await?;
+        if let Some(confirm) = reply.delivered {
+            confirm.await;
+        }
+        Ok(reply.response.text)
     }
 
     /// 返回本机协作 MCP 回环监听端口（供 SSRF 禁访端口表注册，V50-946）。
@@ -494,6 +430,7 @@ impl TeamCoordinator {
     /// 先置位持久停机闩锁，再广播停机通知并清理令牌（V50-360）。
     pub fn begin_shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.clear_all_question_keys();
         self.shutdown.notify_waiters();
         self.cleanup_all_tokens();
     }

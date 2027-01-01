@@ -1,13 +1,15 @@
 //! 对话内协作会话层接口：独立派工授权、按轮次持久化启动与终态、显式确认与合并自动继续。
 
+mod followup;
 mod live;
+mod questions;
 mod read;
 mod wake;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::{CollabTurn, ModelInfo, PermissionMode, ProviderKind, Session, TurnKind};
+use mesh_protocol::{CollabTurn, ModelInfo, PermissionMode, ProviderKind, TurnKind};
 use uuid::Uuid;
 
 use crate::sessions::SessionError;
@@ -17,11 +19,10 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 use crate::util::now_ms;
 
-#[cfg(test)]
-pub(super) use live::publish_turn_finished;
 pub(in crate::sessions) use live::{publish_collab_turn_locked, settle_turn_atomic};
+pub use questions::PendingCollabQuestion;
+pub(super) use questions::check_parent_answer;
 pub use read::CollabTurnOutput;
-pub use wake::PendingCollabQuestion;
 
 pub const DELEGATED_MODELS_KEY: &str = "delegated_models";
 pub(super) const MAX_COLLAB_ERROR_CHARS: usize = 512;
@@ -56,10 +57,17 @@ impl<'a> CollabFinish<'a> {
 }
 
 /// 父会话并发派工槽位 RAII 守卫：预热与启动期间占据 `MAX_RUNNING_CHILDREN` 名额，退出自动释放。
-pub(super) struct DispatchSlotGuard {
+pub(crate) struct DispatchSlotGuard {
     slots: Arc<StdMutex<HashMap<String, HashSet<String>>>>,
     parent_id: String,
     child_id: String,
+}
+
+pub(super) enum DispatchSource<'a> {
+    Spawn(DispatchSlotGuard),
+    Message,
+    Background,
+    Answer(&'a str, i64),
 }
 
 impl Drop for DispatchSlotGuard {
@@ -269,6 +277,33 @@ impl SessionManager {
         turn_id: Uuid,
         text: &str,
     ) -> Result<CollabTurn, SessionError> {
+        self.dispatch_child(parent_id, child_id, turn_id, text, DispatchSource::Message)
+            .await
+    }
+
+    pub(crate) async fn dispatch_spawn(
+        &self,
+        slot: DispatchSlotGuard,
+        text: &str,
+    ) -> Result<CollabTurn, SessionError> {
+        self.dispatch_child(
+            &slot.parent_id.clone(),
+            &slot.child_id.clone(),
+            Uuid::new_v4(),
+            text,
+            DispatchSource::Spawn(slot),
+        )
+        .await
+    }
+
+    pub(super) async fn dispatch_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Uuid,
+        text: &str,
+        source: DispatchSource<'_>,
+    ) -> Result<CollabTurn, SessionError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(SessionError::InvalidInput("派发内容不能为空".into()));
@@ -289,9 +324,20 @@ impl SessionManager {
         }
         let live = self.live_for(child_id).await?;
         // 先校验权限并占父级并发槽位，再于 `child.action` 锁外预热驱动，避免阻塞 `SessionReset` 与击穿上限。
-        let _slot_guard = self
-            .acquire_child_dispatch_slot(parent_id, &preview)
-            .await?;
+        let kind = if matches!(source, DispatchSource::Background) {
+            TurnKind::System
+        } else {
+            TurnKind::Chat
+        };
+        let answer = if let DispatchSource::Answer(qid, at) = &source {
+            Some((*qid, *at))
+        } else {
+            None
+        };
+        let _slot_guard = match source {
+            DispatchSource::Spawn(slot) => slot,
+            _ => self.reserve_dispatch_slot(parent_id, child_id).await?,
+        };
         live.touch().await;
         // 派工方需同步得知拉起失败，锁序固定为 `archive_locks[parent_id] -> child.action`（与归档完全一致），
         // 消除 ensure_driver 后被并发回收的空窗，并串行阻断父归档插入 reserve_turn 与 upsert_collab_turn 之间。
@@ -353,7 +399,23 @@ impl SessionManager {
             if is_busy(state.session.status) {
                 return Err(SessionError::Busy);
             }
-            if state.pending_questions.iter().any(|q| q.deferred) {
+            if kind == TurnKind::System
+                && (state.gate == crate::sessions::queue_state::QueueGate::Held
+                    || !state.queue.is_empty())
+            {
+                return Err(SessionError::Busy);
+            }
+            if let Some((qid, at)) = answer {
+                if state.in_flight_deferred_answers.contains_key(qid) {
+                    return Err(SessionError::Busy);
+                }
+                let q = state
+                    .pending_questions
+                    .iter()
+                    .find(|q| q.id == qid && q.created_at == at && q.awaiting_parent && q.deferred)
+                    .ok_or_else(|| SessionError::NotFound(format!("提问不存在: {qid}")))?;
+                check_parent_answer(q, text, state.session.provider)?;
+            } else if state.pending_questions.iter().any(|q| q.deferred) {
                 return Err(SessionError::InvalidInput(
                     "请先处理子会话的待回答问题".into(),
                 ));
@@ -369,41 +431,43 @@ impl SessionManager {
             ));
         }
         let dispatch = self
-            .next_collab_dispatch(parent_id, child_id, turn_id)
+            .engine
+            .next_dispatch(parent_id, child_id, turn_id)
             .await?;
-        let spec = TurnSpec::collab(TurnKind::Chat, text, dispatch);
+        let mut spec = TurnSpec::collab(kind, text, dispatch);
+        if let Some((qid, _)) = answer {
+            spec = spec.with_answering_question(qid);
+        }
         let launched = launch_turn_as(&self.engine, &live, spec, LaunchMode::Warm).await?;
         launched
             .collab
             .ok_or_else(|| SessionError::Storage("协作轮次启动记录缺失".into()))
     }
 
-    /// 原子校验父子派工权限与 `running_child_ids ∪ dispatch_slots` 上限并占位，防并发击穿 `MAX_RUNNING_CHILDREN`。
-    pub(super) async fn acquire_child_dispatch_slot(
+    /// 先快照预热中的占位，再查运行轮。即使预热在查询期间结束也不会漏计。
+    pub(crate) async fn reserve_dispatch_slot(
         &self,
         parent_id: &str,
-        child_snapshot: &Session,
+        child_id: &str,
     ) -> Result<DispatchSlotGuard, SessionError> {
-        let parent = self.ensure_active_top_parent(parent_id).await?;
-        if parent.permission != PermissionMode::Auto
-            && child_snapshot.permission == PermissionMode::Auto
-        {
-            return Err(SessionError::InvalidInput(
-                "Ask 模式父会话无权向 Auto 模式子会话派发指令".into(),
-            ));
+        let lock = self.dispatch_slot_locks.get_or_create(parent_id);
+        let _guard = lock.lock().await;
+        let mut active = crate::util::lock_unpoisoned(&self.dispatch_slots)
+            .get(parent_id)
+            .cloned()
+            .unwrap_or_default();
+        if active.contains(child_id) {
+            return Err(SessionError::Busy);
         }
-        let slot_lock = self.dispatch_slot_locks.get_or_create(parent_id);
-        let _lock = slot_lock.lock().await;
-        let mut active: HashSet<String> = self
-            .running_child_ids(parent_id)
-            .await?
-            .into_iter()
-            .collect();
-        if let Some(reserved) = crate::util::lock_unpoisoned(&self.dispatch_slots).get(parent_id) {
-            active.extend(reserved.iter().cloned());
-        }
+        active.extend(
+            self.engine
+                .store
+                .running_collab_children(parent_id)
+                .await
+                .map_err(engine::map_store)?,
+        );
         let max_running = self.max_running_children();
-        if !active.contains(&child_snapshot.id) && active.len() >= max_running {
+        if !active.contains(child_id) && active.len() >= max_running {
             return Err(SessionError::InvalidInput(format!(
                 "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再派发"
             )));
@@ -411,35 +475,11 @@ impl SessionManager {
         crate::util::lock_unpoisoned(&self.dispatch_slots)
             .entry(parent_id.to_owned())
             .or_default()
-            .insert(child_snapshot.id.clone());
+            .insert(child_id.to_owned());
         Ok(DispatchSlotGuard {
             slots: Arc::clone(&self.dispatch_slots),
             parent_id: parent_id.to_owned(),
-            child_id: child_snapshot.id.clone(),
-        })
-    }
-
-    /// 由持有子会话操作锁的派工和父代答路径共用。
-    pub(super) async fn next_collab_dispatch(
-        &self,
-        parent_id: &str,
-        child_id: &str,
-        turn_id: Uuid,
-    ) -> Result<CollabDispatch, SessionError> {
-        let turn_id_str = turn_id.to_string();
-        let Some(round) = self
-            .engine
-            .store
-            .next_collab_round(parent_id, child_id, &turn_id_str)
-            .await
-            .map_err(engine::map_store)?
-        else {
-            return Err(SessionError::InvalidInput("协作轮次 ID 已存在".into()));
-        };
-        Ok(CollabDispatch {
-            parent_id: parent_id.to_owned(),
-            turn_id,
-            round,
+            child_id: child_id.to_owned(),
         })
     }
 
@@ -459,3 +499,27 @@ impl SessionManager {
 
 #[cfg(test)]
 mod tests;
+
+impl Engine {
+    async fn next_dispatch(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        turn_id: Uuid,
+    ) -> Result<CollabDispatch, SessionError> {
+        let turn_id_str = turn_id.to_string();
+        let Some(round) = self
+            .store
+            .next_collab_round(parent_id, child_id, &turn_id_str)
+            .await
+            .map_err(engine::map_store)?
+        else {
+            return Err(SessionError::InvalidInput("协作轮次 ID 已存在".into()));
+        };
+        Ok(CollabDispatch {
+            parent_id: parent_id.to_owned(),
+            turn_id,
+            round,
+        })
+    }
+}

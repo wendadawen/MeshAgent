@@ -277,7 +277,62 @@ impl<Meta> Default for TokenBook<Meta> {
     }
 }
 
+/// 每代令牌独立文件，旧写入迟到也无法覆盖或删除重签的文件。
+pub(crate) struct TokenFile {
+    path: PathBuf,
+    value: String,
+    gate: Arc<StdMutex<()>>,
+}
+
+impl TokenFile {
+    pub(crate) fn is_current(&self, book: &TokenBook<Arc<StdMutex<()>>>, key: &str) -> bool {
+        book.entries
+            .get(key)
+            .is_some_and(|e| Arc::ptr_eq(&self.gate, &e.meta))
+    }
+    pub(crate) fn write_if_current(&self, current: impl Fn() -> bool) -> Option<PathBuf> {
+        let _gate = lock_unpoisoned(&self.gate);
+        if !current() {
+            return None;
+        }
+        write_private_atomic(&self.path, self.value.as_bytes()).ok()?;
+        if !current() {
+            remove_token_file(&self.path);
+            return None;
+        }
+        Some(self.path.clone())
+    }
+}
+
+impl TokenBook<Arc<StdMutex<()>>> {
+    pub(crate) fn prepare_file(
+        &mut self,
+        key: &str,
+        dir: &Path,
+        prefix: &str,
+    ) -> Option<TokenFile> {
+        let entry = self.entries.entry(key.to_owned()).or_insert_with(|| {
+            let value = crate::util::random_token();
+            let file = Some(dir.join(token_file_name(prefix, &value)));
+            TokenEntry {
+                value,
+                file,
+                meta: Arc::default(),
+            }
+        });
+        Some(TokenFile {
+            value: entry.value.clone(),
+            gate: entry.meta.clone(),
+            path: entry.file.clone()?,
+        })
+    }
+}
+
 impl<Meta> TokenBook<Meta> {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
     fn upsert_entry(
         &mut self,
         key: &str,

@@ -332,6 +332,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     const runningTurn = child4?.turns[1];
     if (!child4 || !runningTurn) throw new Error("缺少运行中的模拟协作轮次");
 
+    // 实时升级不覆盖正在编辑的草稿。
     useMesh.setState({
       drafts: { [COLLAB_PARENT_ID]: { text: "正在编辑的草稿", images: [] } },
     });
@@ -366,7 +367,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     const timelineBefore = useMesh.getState().timelines[COLLAB_PARENT_ID];
     const seq = useMesh.getState().lastSeq + 10;
 
-    // 1) 实时 collab_turn_updated 升级 running -> done -> handled，保留草稿，零 get_session
+    // 1) 实时 collab_turn_updated 升级 running -> done -> handled，零 get_session
     const doneTurn: CollabTurn = {
       ...runningTurn,
       status: "done",

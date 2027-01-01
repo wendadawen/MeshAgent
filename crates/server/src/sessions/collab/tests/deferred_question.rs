@@ -54,7 +54,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
         h.manager
             .mark_collab_turns_handled(&parent_id, &[t1.to_string()])
             .await?,
-        1
+        0
     );
 
     assert_eq!(
@@ -102,7 +102,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
         h.manager
             .mark_collab_turns_handled(&parent_id, &[r2.turn_id])
             .await?,
-        1
+        0
     );
 
     // 3. 驱动重建失败时不得提前丢弃待回答提问；恢复后父代答完成可被按轮读取与合并续跑承接。
@@ -160,7 +160,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
     assert_eq!(consumed[0].round, 3);
     wait_turn_finished(&mut rx, &parent_id, None).await?;
 
-    // 4. 提问上报给人后由人工回答：走普通用户直聊，不伪造父派发协作轮次。
+    // 4. 提问上报给人后由人工回答：按问题续派并保留人工回答身份。
     let t4 = Uuid::new_v4();
     h.manager
         .dispatch_collab_turn(&parent_id, &child_id, t4, "[DEFERRED_Q]")
@@ -205,13 +205,28 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
         .manager
         .list_collab_turns(&parent_id, Some(&child_id), false)
         .await?;
-    assert_eq!(turns.len(), 4);
+    assert_eq!(turns.len(), 5);
     let latest = h
         .manager
         .read_collab_turn(&parent_id, &child_id, None, None)
         .await?;
-    assert_eq!(latest.turn.turn_id, t4.to_string());
-    assert!(!latest.text.contains("HUMAN_DIRECT_ANSWER"));
+    assert_eq!(latest.turn.round, 5);
+    assert_eq!(latest.text, "out:HUMAN_DIRECT_ANSWER");
+    let detail = h.manager.get_session_detail(&child_id, None).await?;
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|e| matches!(&e.event, Event::QuestionResolved {
+        resolved_by: mesh_protocol::DecisionActor::Human, answer, ..
+    } if answer == "HUMAN_DIRECT_ANSWER"))
+    );
+    let batch = h
+        .manager
+        .try_collab_continue_batch(&parent_id, |items| batch_prompt("wake", items))
+        .await?;
+    assert_eq!(batch.iter().map(|t| t.round).collect::<Vec<_>>(), [5]);
+    wait_turn_finished(&mut rx, &parent_id, None).await?;
     Ok(())
 }
 
@@ -294,6 +309,15 @@ async fn collab_continue_only_checks_configured_authorization_without_probing_mo
     // 厂商可用但未列出该模型：交集为空，且不属于“探测失败”。
     let (probed, probe_failed) = h.manager.delegated_models_with_probe_state().await?;
     assert!(probed.is_empty() && !probe_failed);
+    assert!(
+        h.manager
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("revoked", items))
+            .await?
+            .is_empty()
+    );
+    h.manager
+        .set_delegated_models(mock_delegation_map(&["mock-a"]))
+        .await;
     let consumed = h
         .manager
         .try_collab_continue_batch(&parent_id, |items| batch_prompt("wake", items))

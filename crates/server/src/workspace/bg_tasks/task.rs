@@ -31,6 +31,7 @@ pub(super) struct TaskState {
     pub(super) exit_code: Option<i32>,
     pub(super) finished_at: Option<i64>,
     pub(super) log: LogBuf,
+    pub(super) dispatch_id: Option<String>,
     pub(super) wake_pending: Option<String>,
     // 停机仅让驱动退出；持久态和保留策略仍按 Running 处理。
     shutdown_exit: bool,
@@ -88,6 +89,7 @@ impl ManagedTask {
                 exit_code: None,
                 finished_at: None,
                 log: LogBuf::default(),
+                dispatch_id: None,
                 wake_pending: None,
                 shutdown_exit: false,
                 awake_guard: None,
@@ -128,6 +130,7 @@ impl ManagedTask {
                 exit_code: record.exit_code,
                 finished_at: record.finished_at,
                 log,
+                dispatch_id: record.dispatch_id,
                 wake_pending,
                 shutdown_exit: false,
                 awake_guard: None,
@@ -159,6 +162,7 @@ impl ManagedTask {
             fire_at: self.fire_at,
             log: log.to_owned(),
             log_truncated,
+            dispatch_id: guard.dispatch_id.clone(),
             wake_pending: guard.wake_pending.clone(),
         }
     }

@@ -15,7 +15,7 @@ impl SessionManager {
         session_id: &str,
         request_id: &str,
     ) -> Result<bool, SessionError> {
-        self.escalate_request_inner(session_id, request_id, None)
+        self.escalate_request_inner(session_id, request_id, None, None)
             .await
     }
 
@@ -26,7 +26,7 @@ impl SessionManager {
         child_id: &str,
         request_id: &str,
     ) -> Result<bool, SessionError> {
-        self.escalate_request_inner(child_id, request_id, Some(parent_id))
+        self.escalate_request_inner(child_id, request_id, Some(parent_id), None)
             .await
     }
 
@@ -52,11 +52,21 @@ impl SessionManager {
         }
     }
 
+    pub(crate) async fn escalate_question_generation(
+        &self,
+        sid: &str,
+        qid: &str,
+        created_at: i64,
+    ) -> Result<bool, SessionError> {
+        self.escalate_request_inner(sid, qid, None, Some(created_at))
+            .await
+    }
     async fn escalate_request_inner(
         &self,
         session_id: &str,
         request_id: &str,
         expected_parent: Option<&str>,
+        created_at: Option<i64>,
     ) -> Result<bool, SessionError> {
         let live = if let Some(parent_id) = expected_parent {
             let Some(live) = self
@@ -73,6 +83,17 @@ impl SessionManager {
         if let Some(parent_id) = expected_parent {
             Self::check_owned_child(&live.inner.lock().await.session, parent_id)?;
             self.ensure_active_top_parent(parent_id).await?;
+        }
+        if let Some(at) = created_at
+            && !live
+                .inner
+                .lock()
+                .await
+                .pending_questions
+                .iter()
+                .any(|q| q.id == request_id && q.created_at == at && q.awaiting_parent)
+        {
+            return Ok(false);
         }
         let mut escalated = false;
         // 仅在 SQLite 事务提交成功后才修改内存 `awaiting_parent` 与 `pending_summary`，

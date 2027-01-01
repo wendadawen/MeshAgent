@@ -16,56 +16,14 @@ const MAX_TITLE_CHARS: usize = MAX_SESSION_TITLE_CHARS;
 
 /// 拒绝 ASCII/C1 控制符、零宽格式符与双向文本覆写符。
 pub(super) fn has_forbidden_text_char(text: &str) -> bool {
-    text.chars().any(|ch| {
-        ch.is_control()
-            || matches!(
-                ch,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{115F}'
-                    | '\u{1160}'
-                    | '\u{17B4}'
-                    | '\u{17B5}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{3164}'
-                    | '\u{FEFF}'
-                    | '\u{FFA0}'
-            )
-    })
+    text.chars().any(crate::sessions::is_unsafe_display_char)
 }
 
 /// 剥离控制符/BiDi/零宽字符，用于由任务摘要自动生成的默认子会话标题。
 pub(super) fn strip_forbidden_text_chars(text: &str) -> String {
     text.chars()
-        .filter(|&ch| !has_forbidden_text_char_single(ch))
+        .filter(|&ch| !crate::sessions::is_unsafe_display_char(ch))
         .collect()
-}
-
-fn has_forbidden_text_char_single(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{115F}'
-                | '\u{1160}'
-                | '\u{17B4}'
-                | '\u{17B5}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{3164}'
-                | '\u{FEFF}'
-                | '\u{FFA0}'
-        )
 }
 
 pub(super) fn validate_explicit_title(title: &str) -> Result<String, String> {
@@ -209,10 +167,10 @@ pub(super) async fn archive_failed_child(
 ) {
     let archived = match coord
         .sessions
-        .archive_owned_child(parent_id, child_id)
+        .archive_unstarted_child(parent_id, child_id)
         .await
     {
-        Ok(()) => true,
+        Ok(archived) => archived,
         Err(archive_err) => {
             tracing::warn!(child_id, "归档派发失败的孤儿子会话失败: {archive_err}");
             // 仅在底层确已落盘为 archived=true 时才吊销附属资源，避免写库失败误杀存活子会话。

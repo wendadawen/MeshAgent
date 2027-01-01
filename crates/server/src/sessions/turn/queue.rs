@@ -47,6 +47,13 @@ pub(in crate::sessions) async fn try_steer(
     }
     let (session_id, turn_id, driver, context) = {
         let state = live.inner.lock().await;
+        // 直聊中的派工答复另起一轮，避免答案和结论混入无关对话。
+        if matches!(deferred, DeferredSteer::AnswerQuestion(_))
+            && state.session.parent_id.is_some()
+            && !state.dispatched()
+        {
+            return Ok(SteerOutcome::NotSteered);
+        }
         if state.session.status != SessionStatus::Running
             || state.gate != QueueGate::Open
             || state.cold_launching()

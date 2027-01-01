@@ -38,6 +38,7 @@ pub(crate) use manager::{MAX_MESSAGE_IMAGES_BASE64_BYTES, validate_message_image
 pub use orchestration::CreateChildParams;
 pub use prompt::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
 pub(crate) use queue_state::MAX_MESSAGE_TEXT_BYTES;
+pub(crate) use records::is_unsafe_display_char;
 pub use records::{
     CreateParams as CreateSessionParams, MAX_SESSION_TITLE_CHARS, normalize_model_options,
     reject_system_dir,

@@ -11,17 +11,7 @@ use crate::sessions::turn::TurnOutcome;
 use crate::storage::StoreError;
 use crate::util::{now_ms, truncate_chars};
 
-/// 协作轮次终态参数：由回合终态推导，供 `finalize_collab_turn` 一次性回写。
-struct TurnEnd<'a> {
-    status: CollabTurnStatus,
-    end_seq: Option<u64>,
-    err_detail: Option<&'a str>,
-    child_archived: bool,
-    force_handled: bool,
-}
-
-/// 原子收尾回合：在单把 `persist_gate` + `publish_lock` 内落盘 `[boundary?, SessionUpdated, TurnFinished]`，
-/// 彻底封堵并发 `mark_session_read` 插入二者之间导致已读会话误弹完成通知；并仅在事件落盘成功后回写协作终态。
+/// 会话终态、协作边界、父轮回执及对应增量一起提交。失败只重试数据库事务。
 pub(in crate::sessions) async fn settle_turn_atomic(
     engine: &Engine,
     live: &crate::sessions::live::LiveSession,
@@ -65,239 +55,128 @@ pub(in crate::sessions) async fn settle_turn_atomic(
         CollabTurnStatus::Error
     };
     let session_id = finished.session.id.as_str();
-    let mut enriched = (!stale_snapshot).then(|| finished.session.clone());
+    let mut snapshot = finished.session.clone();
+    let mut transfers = Vec::new();
+    if interrupted && collab.is_some() {
+        let mut state = live.inner.lock().await;
+        for q in &mut state.pending_questions {
+            if q.deferred && q.awaiting_parent {
+                q.awaiting_parent = false;
+                transfers.push(Event::RequestEscalated {
+                    request_id: q.id.clone(),
+                });
+            }
+        }
+        crate::sessions::pump::sync_pending_summary(&mut state);
+        snapshot
+            .pending_summary
+            .clone_from(&state.session.pending_summary);
+    }
+    let mut enriched = (!stale_snapshot).then(|| snapshot.clone());
     if let Some(ref mut s) = enriched {
         engine.enrich_session(s).await;
     }
-    let guard = engine.publish_lock.lock().await;
-    let (saved, tf_seq) = if let Some(enriched_session) = enriched {
-        let mut events = Vec::with_capacity(3);
-        events.extend(boundary);
+    let waiting = collab.is_some()
+        && ok
+        && !interrupted
+        && (live
+            .inner
+            .lock()
+            .await
+            .pending_questions
+            .iter()
+            .any(|q| q.deferred)
+            || engine
+                .waiting_for_background(session_id, &finished.turn_id)
+                .await);
+
+    let mut events = Vec::with_capacity(3);
+    events.extend(boundary);
+    events.extend(transfers);
+    if let Some(session) = enriched {
         events.push(Event::SessionUpdated {
-            session: Box::new(enriched_session),
+            session: Box::new(session),
         });
-        events.push(turn_finished);
-        let saved = engine
+    }
+
+    events.push(turn_finished);
+    let receipts = if ok && !interrupted {
+        finished.receipts.as_slice()
+    } else {
+        &[]
+    };
+    let turn = if let Some(meta) = collab {
+        let existing = engine
             .store
-            .save_session_events(&finished.session, events)
+            .get_collab_turn(meta.parent_id, session_id, Some(&finished.turn_id))
             .await
             .map_err(engine::map_store)?;
-        *last = finished.rev;
-        let tf_seq = saved.last().map(|e| e.seq);
-        (saved, tf_seq)
-    } else {
-        let mut saved = Vec::with_capacity(2);
-        if let Some(b) = boundary {
-            saved.push(
-                engine
-                    .store
-                    .append_event(Some(session_id), b)
-                    .await
-                    .map_err(engine::map_store)?,
-            );
+        if let Some(mut turn) = existing.filter(|t| t.status == CollabTurnStatus::Running) {
+            let parent_archived = engine
+                .store
+                .get_session(meta.parent_id)
+                .await
+                .map_err(engine::map_store)?
+                .is_none_or(|p| p.archived);
+            let now = now_ms();
+            turn.status = status;
+            turn.finished_at = Some(now);
+            if waiting || meta.force_handled || interrupted || snapshot.archived || parent_archived
+            {
+                turn.handled_at = Some(now);
+            }
+            if status == CollabTurnStatus::Error {
+                turn.error = err_detail
+                    .map(|s| truncate_chars(&s, MAX_COLLAB_ERROR_CHARS))
+                    .filter(|s| !s.is_empty());
+            }
+            Some(turn)
+        } else {
+            None
         }
-        let tf = engine
-            .store
-            .append_event(Some(session_id), turn_finished)
-            .await
-            .map_err(engine::map_store)?;
-        let tf_seq = Some(tf.seq);
-        saved.push(tf);
-        (saved, tf_seq)
-    };
-    let collab_res = match collab {
-        Some(meta) => {
-            let end = TurnEnd {
-                status,
-                end_seq: tf_seq,
-                err_detail: err_detail.as_deref(),
-                child_archived: finished.session.archived,
-                force_handled: meta.force_handled,
-            };
-            finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
-        }
-        None => Ok(None),
-    };
-    for envelope in saved {
-        let _ = engine.events.send(envelope);
-    }
-    match collab_res {
-        Ok(Some(turn)) => {
-            publish_collab_turn_locked(engine, &guard, turn).await?;
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(
-                child_id = session_id,
-                turn_id = %finished.turn_id,
-                "回写协作轮次终态失败: {err}"
-            );
-            return Err(err);
-        }
-    }
-    Ok(())
-}
-
-/// 在单把 `publish_lock` 内落盘 `TurnFinished`、先回写协作终态再广播事件（供协作单测直调）。
-#[cfg(test)]
-pub(in crate::sessions) async fn publish_turn_finished(
-    engine: &Engine,
-    finished: &FinishedTurn,
-    outcome: TurnOutcome,
-    collab: Option<CollabFinish<'_>>,
-) -> Result<EventEnvelope, SessionError> {
-    let TurnOutcome {
-        ok,
-        interrupted,
-        error,
-        usage,
-        git_base_sha,
-        git_head_sha,
-    } = outcome;
-    let err_detail = error.as_ref().map(|e| e.detail.clone());
-    let event = Event::TurnFinished {
-        turn_id: finished.turn_id.clone(),
-        ok,
-        interrupted,
-        error,
-        duration_ms: finished.duration_ms,
-        wait_ms: finished.wait_ms,
-        model: Some(finished.model_label.clone()),
-        provider: Some(finished.provider),
-        usage,
-        suppress_notify: false,
-        git_base_sha,
-        git_head_sha,
-    };
-    let status = if interrupted {
-        CollabTurnStatus::Interrupted
-    } else if ok {
-        CollabTurnStatus::Done
-    } else {
-        CollabTurnStatus::Error
-    };
-    let session_id = finished.session.id.as_str();
-    let guard = engine.publish_lock.lock().await;
-    let envelope = engine
-        .store
-        .append_event(Some(session_id), event)
-        .await
-        .map_err(engine::map_store)?;
-    let collab_res = match collab {
-        Some(meta) => {
-            let end = TurnEnd {
-                status,
-                end_seq: Some(envelope.seq),
-                err_detail: err_detail.as_deref(),
-                child_archived: finished.session.archived,
-                force_handled: meta.force_handled,
-            };
-            finalize_collab_turn(engine, meta.parent_id, session_id, &finished.turn_id, end).await
-        }
-        None => Ok(None),
-    };
-    let _ = engine.events.send(envelope.clone());
-    match collab_res {
-        Ok(Some(turn)) => {
-            publish_collab_turn_locked(engine, &guard, turn).await?;
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(
-                child_id = session_id,
-                turn_id = %finished.turn_id,
-                "回写协作轮次终态失败: {err}"
-            );
-            return Err(err);
-        }
-    }
-    Ok(envelope)
-}
-
-/// 按精确 `(parent_id, child_id, turn_id)` 将进行中协作轮次推进到终态；已终态或并发闭合冲突安全忽略。
-async fn finalize_collab_turn(
-    engine: &Engine,
-    parent_id: &str,
-    child_id: &str,
-    turn_id: &str,
-    end: TurnEnd<'_>,
-) -> Result<Option<CollabTurn>, SessionError> {
-    let TurnEnd {
-        status,
-        end_seq,
-        err_detail,
-        child_archived,
-        force_handled,
-    } = end;
-    if status == CollabTurnStatus::Running {
-        return Ok(None);
-    }
-    let Some(existing) = engine
-        .store
-        .get_collab_turn(parent_id, child_id, Some(turn_id))
-        .await
-        .map_err(engine::map_store)?
-    else {
-        return Ok(None);
-    };
-    if existing.status != CollabTurnStatus::Running {
-        return Ok(None);
-    }
-    let parent_archived = engine
-        .store
-        .get_session(parent_id)
-        .await
-        .map_err(engine::map_store)?
-        .is_none_or(|p| p.archived);
-    let now = now_ms();
-    let handled_at = if force_handled
-        || status == CollabTurnStatus::Interrupted
-        || child_archived
-        || parent_archived
-    {
-        Some(now)
-    } else {
-        existing.handled_at
-    };
-    let clamped_end = match (existing.start_seq, end_seq) {
-        (Some(start), Some(end)) if end < start => Some(start),
-        (_, end) => end,
-    };
-    let error = if status == CollabTurnStatus::Error {
-        err_detail
-            .map(|d| truncate_chars(d, MAX_COLLAB_ERROR_CHARS))
-            .filter(|d| !d.is_empty())
     } else {
         None
     };
-    let updated = CollabTurn {
-        status,
-        end_seq: clamped_end,
-        error,
-        handled_at,
-        finished_at: Some(now),
-        ..existing
-    };
-    match engine.store.upsert_collab_turn(&updated).await {
-        Ok(saved) => Ok(Some(saved)),
-        Err(StoreError::Conflict(reason)) => {
-            if status != CollabTurnStatus::Interrupted && (child_archived || parent_archived) {
-                tracing::warn!(
-                    parent_id,
-                    child_id,
-                    turn_id,
-                    ?status,
-                    child_archived,
-                    parent_archived,
-                    %reason,
-                    "归档并发阻断协作终态落盘（若存储层未放行已归档收尾，轮次可能被后续归档标为 Interrupted）"
-                );
-            } else {
-                tracing::debug!(parent_id, child_id, turn_id, %reason, "协作轮次已被并发闭合，跳过覆盖");
+    let mut attempt = 0;
+    loop {
+        let guard = engine.publish_lock.lock().await;
+        let result = engine
+            .store
+            .save_turn_events(
+                &snapshot,
+                !stale_snapshot,
+                events.clone(),
+                receipts,
+                turn.as_ref(),
+            )
+            .await;
+        match result {
+            Ok(saved) => {
+                if !stale_snapshot {
+                    *last = finished.rev;
+                }
+                for envelope in saved {
+                    let _ = engine.events.send(envelope);
+                }
+                return Ok(());
             }
-            Ok(None)
+            Err(StoreError::Query(err))
+                if (turn.is_some() || !receipts.is_empty())
+                    && !engine
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                drop(guard);
+                // 保留同一轮的提交权，免得存储恢复后只剩 Running，或父轮再次执行。
+                // 重试期间不占全局发布锁，停机时最后一次落盘失败则明确返回。
+                if attempt == 0 {
+                    tracing::warn!(session_id, %err, "协作收尾事务已回滚，稍后重试");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20 << attempt)).await;
+                attempt = (attempt + 1).min(6);
+            }
+            Err(err) => return Err(engine::map_store(err)),
         }
-        Err(err) => Err(engine::map_store(err)),
     }
 }
 

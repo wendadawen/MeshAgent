@@ -22,10 +22,10 @@ use model::validate_optional_cli_token;
 pub(in crate::sessions) use model::{
     ResolvedModel, normalize_model_params, resolve_provider_model,
 };
+pub(crate) use validate::is_unsafe_display_char;
 pub use validate::{MAX_SESSION_TITLE_CHARS, reject_system_dir};
 pub(in crate::sessions) use validate::{
-    bounded_not_found, is_unsafe_display_char, load_pending_deferred_questions,
-    validate_session_id, validate_session_title,
+    bounded_not_found, load_pending_deferred_questions, validate_session_id, validate_session_title,
 };
 
 /// 创建新会话的完整参数。

@@ -22,17 +22,18 @@ use crate::workspace::bg_tasks::guard::{
     DEFAULT_MCP_OUTPUT_MAX_BYTES, validate_request_id, with_next_hint,
 };
 
+use crate::workspace::loopback_mcp::{BridgeReply, BridgeResponse};
 const DEFAULT_TITLE_CHARS: usize = 24;
 /// `mesh_team_list_children` 每个子会话最多返回的最近轮次数（更早的只计入 `total_turns`）。
 const LIST_CHILD_RECENT_TURNS: usize = 20;
 
 /// 统一执行单个协作 MCP 工具调用，严格校验父子归属关系、单层边界与全局派工授权。
-pub(super) async fn call_tool(
+pub(super) async fn prepare_tool(
     coord: &Arc<TeamCoordinator>,
     parent_id: &str,
     tool: &str,
     args: &Value,
-) -> Result<String, String> {
+) -> Result<BridgeReply, String> {
     if coord.is_stopping() {
         return Err("协作服务正在关闭，拒绝工具调用".into());
     }
@@ -47,17 +48,34 @@ pub(super) async fn call_tool(
     if parent.parent_id.is_some() {
         return Err("子会话不能再调用协作 MCP 拉起孙会话".into());
     }
+    let mut delivered = None;
     let result = match tool {
         "mesh_team_list_models" => handle_list_models(coord).await?,
         "mesh_team_list_children" => handle_list_children(coord, &parent).await?,
         "mesh_team_spawn_child" => handle_spawn_child(coord, &parent, args).await?,
         "mesh_team_send_to_child" => handle_send_to_child(coord, &parent, args).await?,
-        "mesh_team_read_child" => handle_read_child(coord, &parent, args).await?,
+        "mesh_team_read_child" => {
+            let (body, receipt) = handle_read_child(coord, &parent, args).await?;
+            if let Some(id) = receipt {
+                let sessions = Arc::clone(&coord.sessions);
+                delivered = Some(Box::pin(async move {
+                    if let Err(err) = sessions.mark_collab_turns_handled(&parent.id, &[id]).await {
+                        tracing::warn!("确认协作读取失败：{err}");
+                    }
+                })
+                    as futures_util::future::BoxFuture<'static, ()>);
+            }
+            body
+        }
         "mesh_team_stop_child" => handle_stop_child(coord, &parent, args).await?,
         "mesh_team_decide_request" => handle_decide_request(coord, &parent, args).await?,
         other => return Err(format!("未知协作工具: {other}")),
     };
-    serde_json::to_string_pretty(&result).map_err(|err| err.to_string())
+    let text = serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?;
+    Ok(BridgeReply {
+        response: BridgeResponse { ok: true, text },
+        delivered,
+    })
 }
 
 /// 查询当前全局授权并可用的厂商模型表，并按结果同步协调器的授权标志。
@@ -156,7 +174,6 @@ async fn handle_list_children(
                         "round": t.round,
                         "status": t.status,
                         "handled": t.handled_at.is_some(),
-                        "error": t.error,
                         "created_at": t.created_at,
                         "finished_at": t.finished_at,
                     })
@@ -169,6 +186,7 @@ async fn handle_list_children(
                 "model": child.model,
                 "status": child.status,
                 "archived": child.archived,
+                "active_bg_tasks": child.active_bg_tasks,
                 "unhandled_count": unhandled_count,
                 "total_turns": total_turns,
                 "turns": turns,
@@ -275,7 +293,11 @@ async fn handle_spawn_child(
     };
 
     let child_id = Uuid::new_v4().to_string();
-    let _spawn_slot = coord.reserve_spawn_slot(&parent.id, &child_id).await?;
+    let slot = coord
+        .sessions
+        .reserve_dispatch_slot(&parent.id, &child_id)
+        .await
+        .map_err(map_dispatch_error)?;
     // 落盘前复核父会话最新权限与归档状态，收窄并发降级 TOCTOU 窗口。
     let latest_parent = coord
         .sessions
@@ -316,14 +338,10 @@ async fn handle_spawn_child(
     {
         orphan_guard.disarm();
         archive_failed_child(coord, &parent.id, &child.id).await;
-        return Err("父会话权限已变更或已归档，新建子会话已作废并归档".into());
+        return Err("父会话权限已变更或已归档，无法继续派工".into());
     }
 
-    let turn = match coord
-        .sessions
-        .dispatch_collab_turn(&parent.id, &child.id, Uuid::new_v4(), task)
-        .await
-    {
+    let turn = match coord.sessions.dispatch_spawn(slot, task).await {
         Ok(turn) => {
             orphan_guard.disarm();
             turn
@@ -332,7 +350,7 @@ async fn handle_spawn_child(
             orphan_guard.disarm();
             archive_failed_child(coord, &parent.id, &child.id).await;
             return Err(format!(
-                "{}（child_id: {}，该子会话已作废并归档）",
+                "{}（child_id: {}）",
                 map_dispatch_error(err),
                 child.id
             ));
@@ -385,7 +403,7 @@ async fn handle_send_to_child(
     validate_text_len("message", message)?;
     // 先校验归属与未归档状态再占槽，杜绝伪造/他父 child_id 占槽并遮蔽越权报错。
     verify_owned_active_child(coord, &parent.id, child_id).await?;
-    let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
+
     let turn = coord
         .sessions
         .dispatch_collab_turn(&parent.id, child_id, Uuid::new_v4(), message)
@@ -403,7 +421,7 @@ async fn handle_read_child(
     coord: &Arc<TeamCoordinator>,
     parent: &Session,
     args: &Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<String>), String> {
     let child_id = required_strict_str(args, "child_id")?;
     let turn_id = optional_strict_str(args, "turn_id")?;
     let max_chars = optional_positive_usize(args, "max_chars")?;
@@ -418,23 +436,19 @@ async fn handle_read_child(
     // 按 JSON 转义后字节数保留尾部结论，防止控制符 6× 膨胀绕过 max_bytes。
     let (bounded_text, byte_truncated) = truncate_json_escaped_tail(&output.text, max_bytes);
 
-    let mut handled = output.turn.handled_at.is_some();
+    let handled = output.turn.handled_at.is_some();
     let has_readable_body = output.text.is_empty() || !bounded_text.is_empty();
-    if !handled && output.turn.status != CollabTurnStatus::Running && has_readable_body {
-        coord
-            .sessions
-            .mark_collab_turns_handled(&parent.id, std::slice::from_ref(&output.turn.turn_id))
-            .await
-            .map_err(|err| err.to_string())?;
-        handled = true;
-    }
+    let receipt =
+        (!handled && output.turn.status != CollabTurnStatus::Running && has_readable_body)
+            .then(|| output.turn.turn_id.clone());
+    let handled = handled || receipt.is_some();
 
     let pending_questions: Vec<Value> = coord
         .sessions
-        .list_collab_pending_questions(Some(&parent.id))
+        .list_collab_pending_questions_for_child(child_id)
         .await
         .into_iter()
-        .filter(|q| q.child_id == child_id)
+        .filter(|q| q.parent_id == parent.id)
         .map(|q| {
             json!({
                 "request_id": q.request_id,
@@ -443,19 +457,22 @@ async fn handle_read_child(
         })
         .collect();
 
-    Ok(bound_read_child_payload(
-        json!({
-            "child_id": output.turn.child_id,
-            "turn_id": output.turn.turn_id,
-            "round": output.turn.round,
-            "status": output.turn.status,
-            "handled": handled,
-            "text": bounded_text,
-            "truncated": output.truncated || byte_truncated,
-            "error": output.error,
-            "pending_questions": pending_questions,
-        }),
-        MAX_TOOL_JSON_BYTES,
+    Ok((
+        bound_read_child_payload(
+            json!({
+                "child_id": output.turn.child_id,
+                "turn_id": output.turn.turn_id,
+                "round": output.turn.round,
+                "status": output.turn.status,
+                "handled": handled,
+                "text": bounded_text,
+                "truncated": output.truncated || byte_truncated,
+                "error": output.error,
+                "pending_questions": pending_questions,
+            }),
+            MAX_TOOL_JSON_BYTES,
+        ),
+        receipt,
     ))
 }
 
@@ -494,7 +511,6 @@ async fn handle_decide_request(
     let reply = match action {
         "answer" => {
             verify_owned_active_child(coord, &parent.id, child_id).await?;
-            let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
             if let Some(raw) = args.get("answer").filter(|v| v.is_array()) {
                 let answers: Vec<mesh_protocol::QuestionAnswer> =
                     serde_json::from_value(raw.clone())

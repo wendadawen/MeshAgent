@@ -243,8 +243,16 @@ impl LiveSession {
             .list_external_mcps()
             .await
             .map_err(|err| SessionError::Storage(err.to_string()))?;
-        if let Some(provider) = engine.extra_mcps.read().await.as_ref() {
-            let extra = provider(&session, &cwd, engine.browser_mcp_enabled());
+        let extra_provider = engine.extra_mcps.read().await.clone();
+        if let Some(provider) = extra_provider {
+            let snapshot = session.clone();
+            let directory = cwd.clone();
+            let browser = engine.browser_mcp_enabled();
+            let extra =
+                tokio::task::spawn_blocking(move || provider(&snapshot, &directory, browser))
+                    .await
+                    .map_err(|err| SessionError::Provider(format!("加载内置工具失败：{err}")))?;
+
             if !extra.is_empty() {
                 let reserved: std::collections::HashSet<String> = extra
                     .iter()

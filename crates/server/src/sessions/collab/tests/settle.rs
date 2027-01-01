@@ -158,8 +158,7 @@ async fn driver_exit_reopens_driver_and_runs_user_then_system() -> TestResult {
 }
 
 #[tokio::test]
-async fn rejected_collab_upsert_finishes_reserved_turn_and_runs_pending_system_work() -> TestResult
-{
+async fn rejected_collab_upsert_rolls_back_start_and_preserves_system_work() -> TestResult {
     let h = setup().await?;
     let (_, child) = create_parent_and_child(&h, "子会话").await?;
     let m = &h.manager;
@@ -183,17 +182,9 @@ async fn rejected_collab_upsert_finishes_reserved_turn_and_runs_pending_system_w
                 .is_err()
         );
     }
-    let failed = wait_turn_finished(&mut rx, &child, Some(&tid.to_string())).await?;
-    assert!(matches!(
-        failed.event,
-        Event::TurnFinished {
-            ok: false,
-            interrupted: false,
-            ..
-        }
-    ));
-    // 出错后可重新发起系统轮次。
-    assert_eq!(m.get_session(&child).await?.status, SessionStatus::Error);
+    let page = m.get_session_detail(&child, None).await?;
+    assert!(!page.events.iter().any(|e|matches!(&e.event,Event::TurnStarted{turn_id,..}|Event::TurnFinished{turn_id,..} if *turn_id==tid.to_string())));
+    assert_eq!(page.session.status, SessionStatus::Idle);
     assert!(h.sent.lock().await.is_empty());
     m.send_system_message(&child, "系统提醒".into()).await?;
     let done = wait_turn_finished(&mut rx, &child, None).await?;
@@ -438,7 +429,7 @@ async fn restore_parent_skips_zero_turn_orphan_child_and_archive_owned_child_han
 }
 
 #[tokio::test]
-async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails() -> TestResult {
+async fn failed_collab_commit_rolls_back_session_and_finish_event() -> TestResult {
     let h = setup().await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "子会话").await?;
     let turn_id = Uuid::new_v4().to_string();
@@ -458,9 +449,10 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
         })
         .await?;
     let child_session = h.manager.get_session(&child_id).await?;
-    h.store.set_fail_append_event_for_test(true);
+    h.store.test_collab_sql("CREATE TRIGGER reject_finish BEFORE UPDATE ON collab_turns WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT,'finish'); END").await?;
     let finished = crate::sessions::live::FinishedTurn {
         released_answer: None,
+        receipts: Vec::new(),
         rev: 1,
         session: child_session,
         turn_id: turn_id.clone(),
@@ -479,9 +471,14 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
         git_base_sha: None,
         git_head_sha: None,
     };
-    let res = crate::sessions::collab::publish_turn_finished(
+    let live = h.manager.live_for(&child_id).await?;
+    // 停机的最后一次提交仍必须执行真实事务，失败时向上传递错误并完整回滚。
+    h.manager.shutdown_all().await;
+    let res = crate::sessions::collab::settle_turn_atomic(
         &h.manager.engine,
+        &live,
         &finished,
+        None,
         outcome,
         Some(crate::sessions::collab::CollabFinish {
             parent_id: &parent_id,
@@ -489,8 +486,18 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
         }),
     )
     .await;
-    h.store.set_fail_append_event_for_test(false);
-    assert!(res.is_err(), "append_event 失败必须向上报错");
+    h.store
+        .test_collab_sql("DROP TRIGGER reject_finish")
+        .await?;
+    let events = h
+        .store
+        .list_session_events_range_by_types(&child_id, None, None, &["turn_finished"], 10)
+        .await?;
+    assert!(events.is_empty(), "失败事务不得留下孤立的结束事件");
+    assert!(
+        matches!(res,Err(crate::sessions::SessionError::Storage(ref detail)) if detail.contains("finish")),
+        "触发器导致的事务失败必须向上报错"
+    );
     let turn = h
         .store
         .get_collab_turn(&parent_id, &child_id, Some(&turn_id))

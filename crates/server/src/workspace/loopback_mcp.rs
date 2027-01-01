@@ -48,6 +48,19 @@ pub struct BridgeResponse {
     pub text: String,
 }
 
+/// 仅在响应写回成功后提交读取回执。超时或断连直接丢弃未执行的确认。
+pub(crate) struct BridgeReply {
+    pub response: BridgeResponse,
+    pub delivered: Option<futures_util::future::BoxFuture<'static, ()>>,
+}
+impl From<BridgeResponse> for BridgeReply {
+    fn from(response: BridgeResponse) -> Self {
+        Self {
+            response,
+            delivered: None,
+        }
+    }
+}
 impl BridgeResponse {
     fn err(text: impl Into<String>) -> Self {
         Self {
@@ -137,7 +150,8 @@ pub async fn serve_loopback_rpc<F, Fut>(
     handler: Arc<F>,
 ) where
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = BridgeResponse> + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: Into<BridgeReply> + Send + 'static,
 {
     serve_loopback_rpc_with_quota(
         listener,
@@ -159,7 +173,8 @@ async fn serve_loopback_rpc_with_quota<F, Fut>(
     handler: Arc<F>,
 ) where
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = BridgeResponse> + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: Into<BridgeReply> + Send + 'static,
 {
     tokio::pin!(shutdown);
     loop {
@@ -205,7 +220,8 @@ async fn handle_conn<F, Fut>(
     permit: OwnedSemaphorePermit,
 ) where
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = BridgeResponse> + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: Into<BridgeReply> + Send + 'static,
 {
     handle_conn_with_quota(
         stream,
@@ -227,7 +243,8 @@ async fn handle_conn_with_quota<F, Fut>(
     quota: Arc<LoopbackQuota>,
 ) where
     F: Fn(BridgeRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = BridgeResponse> + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: Into<BridgeReply> + Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + conn_timeout;
     // 未鉴权连接独立限流 + 短首行超时，防止半开连接占满全部 64 并发许可构成 DoS（BUG-462）。
@@ -288,7 +305,9 @@ async fn handle_conn_with_quota<F, Fut>(
                 }
             });
             match tokio::time::timeout_at(deadline, done_rx).await {
-                Ok(Ok(resp)) => resp,
+                Ok(Ok(resp)) => {
+                    return write_resp(&mut writer, Into::<BridgeReply>::into(resp)).await;
+                }
                 Ok(Err(_)) => {
                     warn!("环回 MCP 工具执行异常中断");
                     BridgeResponse::err("工具执行异常中断")
@@ -307,16 +326,26 @@ async fn handle_conn_with_quota<F, Fut>(
     write_resp(&mut writer, resp).await;
 }
 
-async fn write_resp(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: BridgeResponse) {
+async fn write_resp(writer: &mut tokio::net::tcp::OwnedWriteHalf, reply: impl Into<BridgeReply>) {
+    let BridgeReply {
+        response: resp,
+        delivered,
+    } = reply.into();
     let Ok(mut payload) = serde_json::to_string(&resp) else {
         return;
     };
     payload.push('\n');
-    let _ = tokio::time::timeout(WRITE_RESP_TIMEOUT, async {
-        let _ = writer.write_all(payload.as_bytes()).await;
-        let _ = writer.flush().await;
-    })
-    .await;
+    if matches!(
+        tokio::time::timeout(WRITE_RESP_TIMEOUT, async {
+            writer.write_all(payload.as_bytes()).await?;
+            writer.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    ) && let Some(confirm) = delivered
+    {
+        confirm.await;
+    }
 }
 
 /// 桥接客户端等待超时（`conn_timeout + 5s`），确保客户端晚于服务端超时并收到明确回包。

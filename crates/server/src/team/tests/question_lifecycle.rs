@@ -84,18 +84,39 @@ pub(super) fn scripted_mock_driver(release: Arc<Notify>) -> Arc<dyn SessionDrive
                 let deferred = text.contains("[deferred_question]");
                 emit(DriverEvent::QuestionRequested {
                     question_id: format!("q-script-{}", Uuid::new_v4()),
-                    items: vec![QuestionItem {
-                        id: "q1".into(),
-                        prompt: "请确认继续方案？".into(),
-                        options: vec![QuestionOption {
-                            description: None,
-                            id: "a".into(),
-                            label: "继续".into(),
-                        }],
-                        multi_select: false,
-                        required: false,
-                        allow_text: true,
-                    }],
+                    items: vec![
+                        QuestionItem {
+                            id: "q1".into(),
+                            prompt: "请确认继续方案？".into(),
+                            options: vec![QuestionOption {
+                                id: "a".into(),
+                                label: "继续".into(),
+                                description: None,
+                            }],
+                            multi_select: false,
+                            required: false,
+                            allow_text: true,
+                        },
+                        QuestionItem {
+                            id: "q2".into(),
+                            prompt: "请选择检查项".into(),
+                            options: vec![
+                                QuestionOption {
+                                    id: "lint".into(),
+                                    label: "静态检查".into(),
+                                    description: None,
+                                },
+                                QuestionOption {
+                                    id: "unit".into(),
+                                    label: "单测".into(),
+                                    description: None,
+                                },
+                            ],
+                            multi_select: true,
+                            required: false,
+                            allow_text: true,
+                        },
+                    ],
                     deferred,
                 });
                 if deferred {
@@ -315,6 +336,43 @@ async fn child_failure_driver_exit_and_sync_finish_clear_while_deferred_survives
         |ev| matches!(ev, Event::TurnFinished { turn_id, ok: true, .. } if turn_id == &def_turn),
     )
     .await?;
+    wait_child_has_question(&h.coord, &parent.id, &def_child, &def_q.id).await?;
+    let pending = h
+        .manager
+        .list_collab_pending_questions_for_child(&def_child)
+        .await;
+    let wake = crate::team::prompts::format_question_wake_prompt(&pending[0], 90);
+    let list = h
+        .call_json(&parent.id, "mesh_team_list_children", &json!({}))
+        .await?;
+    let read = h
+        .call_json(
+            &parent.id,
+            "mesh_team_read_child",
+            &json!({"child_id":def_child}),
+        )
+        .await?;
+    for text in [wake, list.to_string(), read.to_string()] {
+        for part in [
+            "1. 请确认继续方案",
+            "单选",
+            "继续",
+            "2. 请选择检查项",
+            "多选",
+            "lint",
+            "静态检查",
+            "unit",
+            "单测",
+        ] {
+            assert!(text.contains(part), "{part} 缺失 {text}");
+        }
+    }
+    assert!(
+        h.manager
+            .respond_owned_child_question(&parent.id, &def_child, &def_q.id, "继续")
+            .await
+            .is_err()
+    );
     wait_child_has_question(&h.coord, &parent.id, &def_child, &def_q.id).await?;
     Ok(())
 }

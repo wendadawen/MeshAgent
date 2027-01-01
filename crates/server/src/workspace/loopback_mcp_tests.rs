@@ -65,6 +65,35 @@ fn token_book_issues_reuses_resolves_and_revokes() -> Result<(), std::io::Error>
     assert!(book.resolve(&token).is_none() && !a.exists() && b.exists());
     book.revoke_all();
     assert!(book.is_empty() && !b.exists());
+
+    let mut book = TokenBook::default();
+    let lease = book
+        .prepare_file("parent", &dir.0, "team-")
+        .ok_or(std::io::ErrorKind::Other)?;
+    let path = lease
+        .write_if_current(|| lease.is_current(&book, "parent"))
+        .ok_or(std::io::ErrorKind::Other)?;
+    std::fs::remove_file(&path)?;
+    assert_eq!(
+        lease.write_if_current(|| lease.is_current(&book, "parent")),
+        Some(path.clone())
+    );
+    book.revoke("parent");
+    let replacement = book
+        .prepare_file("parent", &dir.0, "team-")
+        .ok_or(std::io::ErrorKind::Other)?;
+    assert!(
+        lease
+            .write_if_current(|| lease.is_current(&book, "parent"))
+            .is_none()
+    );
+    assert!(!path.exists());
+    assert!(
+        replacement
+            .write_if_current(|| replacement.is_current(&book, "parent"))
+            .is_some()
+    );
+    book.revoke_all();
     Ok(())
 }
 

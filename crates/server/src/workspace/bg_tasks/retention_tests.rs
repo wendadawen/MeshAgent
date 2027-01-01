@@ -13,6 +13,7 @@ fn read_snapshot(data_dir: &Path, session_id: &str) -> Result<SessionSnapshot, S
 
 fn finished_cmd_record(id: &str, started_at: i64, finished_at: i64) -> PersistedTask {
     PersistedTask {
+        dispatch_id: None,
         id: id.into(),
         name: id.into(),
         kind: BgTaskKind::Command,
@@ -39,6 +40,7 @@ fn timer_record(
     fire_at: i64,
 ) -> PersistedTask {
     PersistedTask {
+        dispatch_id: None,
         id: id.into(),
         name: id.into(),
         kind: BgTaskKind::Timer,
@@ -353,6 +355,7 @@ async fn restart_at_history_cap_keeps_interrupted_cmd_skips_cancelled_and_orders
     // 1. 混合恢复：遗留运行中命令 + 逾期定时器 + 已取消定时器 + 未来定时器 + 19 条历史任务。
     let mut mixed = vec![
         PersistedTask {
+            dispatch_id: None,
             id: "bg-long-stale".into(),
             name: "长跑构建".into(),
             kind: BgTaskKind::Command,

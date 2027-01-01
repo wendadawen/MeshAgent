@@ -93,7 +93,8 @@ pub(super) struct Engine {
     pub extra_mcps: Arc<RwLock<Option<ExtraMcpProvider>>>,
     /// 可选的内置工具免审校验器（由 `team` 在装配层注入）。
     pub auto_approve_tool: Arc<RwLock<Option<ToolAutoApproveChecker>>>,
-    /// 可选的空闲休眠豁免会话提供器（由装配层接入 `BackgroundTaskManager::active_task_session_ids`）。
+    pub background:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::workspace::BackgroundTaskManager>>>,
     pub idle_exempt: Arc<RwLock<Option<IdleExemptProvider>>>,
     pub data_dir: PathBuf,
 }

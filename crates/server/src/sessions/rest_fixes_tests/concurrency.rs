@@ -143,7 +143,8 @@ async fn max_seq_bounds_in_history_and_collab_events_do_not_error() -> TestResul
         .await?;
     let evs = m
         .list_collab_turn_events(&parent.id, &child.id, &tid, Some(i64::MAX as u64), 10)
-        .await?;
+        .await?
+        .0;
     assert!(evs.is_empty());
     m.shutdown_all().await;
     Ok(())

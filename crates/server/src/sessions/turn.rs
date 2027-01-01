@@ -5,7 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    CollabTurn, ContextResetKind, ErrorCode, ErrorPayload, ImageAttachment, TurnKind, TurnUsage,
+    CollabTurn, ContextResetKind, DecisionActor, ErrorCode, ErrorPayload, ImageAttachment,
+    TurnKind, TurnUsage,
 };
 use mesh_providers::{ProviderError, TurnInput};
 
@@ -152,6 +153,7 @@ struct PendingTurn {
     user_msg_seq: Option<u64>,
     turn_started_seq: Option<u64>,
     answering_question_id: Option<String>,
+    actor: DecisionActor,
     input: TurnInput,
     collab: Option<CollabTurn>,
 }
@@ -214,6 +216,15 @@ async fn launch(
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
+    let actor = if collab.is_some() {
+        DecisionActor::ParentSession
+    } else {
+        DecisionActor::Human
+    };
+    let collab = match (collab, answering_question_id.as_deref()) {
+        (None, Some(qid)) => engine.answer_dispatch(live, qid).await?,
+        (dispatch, _) => dispatch,
+    };
     let cold = mode == LaunchMode::Cold;
     // Git 仓库先提交用户输入，探测 HEAD 和投递均在回执之后执行。
     let background = if cold {
@@ -262,6 +273,7 @@ async fn launch(
         user_msg_seq,
         turn_started_seq,
         answering_question_id,
+        actor,
         input: TurnInput {
             delivery_id: None,
             text,

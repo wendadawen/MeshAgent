@@ -24,6 +24,7 @@ pub(super) async fn run_event_loop(
     mut rx: broadcast::Receiver<EventEnvelope>,
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) {
+    let mut last_seq = 0;
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let next = tokio::select! {
@@ -34,14 +35,17 @@ pub(super) async fn run_event_loop(
             break;
         };
         match next {
-            Ok(env) => handle_event(&c, env).await,
+            Ok(env) => {
+                last_seq = last_seq.max(env.seq);
+                handle_event(&c, env).await;
+            }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 warn!(
                     skipped,
                     "协作事件订阅出现滞后，按存储真源补挂待决提问的唤醒/上报"
                 );
                 let c = Arc::clone(&c);
-                tokio::spawn(async move { recover_after_lag(&c).await });
+                tokio::spawn(async move { recover_after_lag(&c, last_seq).await });
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -140,8 +144,10 @@ fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
 }
 
 /// 事件滞后后以存储真源补挂（single-flight 防重入合并）。
-pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
-    coord.lag_recovery_pending.store(true, Ordering::SeqCst);
+pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>, since: u64) {
+    coord
+        .lag_recovery_pending
+        .fetch_min(since, Ordering::SeqCst);
     loop {
         if coord
             .lag_recovery_running
@@ -157,18 +163,33 @@ pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
             }
         }
         let guard = ResetRunning(&coord.lag_recovery_running);
-        while coord.lag_recovery_pending.swap(false, Ordering::SeqCst) {
-            recover_after_lag_once(coord).await;
+        loop {
+            let after = coord.lag_recovery_pending.swap(u64::MAX, Ordering::SeqCst);
+            if after == u64::MAX {
+                break;
+            }
+            recover_after_lag_once(coord, after).await;
         }
         drop(guard);
-        if !coord.lag_recovery_pending.load(Ordering::SeqCst) {
+        if coord.lag_recovery_pending.load(Ordering::SeqCst) == u64::MAX {
             return;
         }
     }
 }
 
-async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
+async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>, after: u64) {
     let issued_parents = coord.issued_token_parents();
+    if coord.is_stopping() {
+        return;
+    }
+    let pending = coord.sessions.list_collab_pending_questions(None).await;
+    for item in &pending {
+        coord.track_question(&(
+            item.child_id.clone(),
+            item.request_id.clone(),
+            item.created_at,
+        ));
+    }
     if !coord.refresh_delegation().await {
         coord.clear_all_question_keys();
         escalate_pending_questions(coord, None).await;
@@ -192,6 +213,11 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
     for item in pending {
         try_wake_question(coord, &item).await;
     }
+    let candidates = coord
+        .sessions
+        .pending_collab_parents(after)
+        .await
+        .unwrap_or_default();
     if let Ok(sessions) = coord.sessions.list_sessions(false).await {
         let active_parents: Vec<Session> = sessions
             .into_iter()
@@ -222,12 +248,7 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
                 escalate_pending_questions(coord, Some(&parent.id)).await;
                 continue;
             }
-            if let Ok(turns) = coord
-                .sessions
-                .list_collab_turns(&parent.id, None, true)
-                .await
-                && turns.iter().any(|t| t.status != CollabTurnStatus::Running)
-            {
+            if candidates.contains(&parent.id) && !coord.is_stopping() {
                 try_continue_parent(coord, &parent.id).await;
             }
         }

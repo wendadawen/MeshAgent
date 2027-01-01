@@ -115,7 +115,8 @@ impl LiveCtx {
             .h
             .manager
             .list_collab_turn_events(&self.parent, cid, tid, since, 100)
-            .await?)
+            .await?
+            .0)
     }
 
     async fn dispatch(
@@ -248,6 +249,7 @@ async fn live_events_and_list_snapshots_strip_payloads_while_turn_read_keeps_err
     for turn in ctx.collab_since(base_seq).await? {
         assert!(turn.error.is_none());
         let raw = serde_json::to_string(&turn)?;
+        assert!(!raw.contains("\"summary\""));
         assert!(!raw.contains("SECRET_BODY_ALPHA") && !raw.contains("子任务执行失败"));
     }
     let listed = ctx
@@ -258,6 +260,7 @@ async fn live_events_and_list_snapshots_strip_payloads_while_turn_read_keeps_err
     let children = ctx.children().await?;
     for turn in listed.iter().chain(children[0].turns.iter()) {
         assert!(turn.error.is_none());
+        assert!(serde_json::to_value(turn)?.get("summary").is_none());
     }
     assert_eq!(
         ctx.read_turn(&child_id, Some(&t_fail))
@@ -524,6 +527,7 @@ async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestRe
     for tid in [&t_done, &t_err] {
         let fin = crate::sessions::live::FinishedTurn {
             released_answer: None,
+            receipts: Vec::new(),
             session: child_session.clone(),
             turn_id: tid.clone(),
             model_label: "mock".into(),
@@ -542,9 +546,12 @@ async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestRe
             git_base_sha: None,
             git_head_sha: None,
         };
-        let _ = crate::sessions::collab::publish_turn_finished(
+        let live = ctx.h.manager.live_for(&child_id).await?;
+        crate::sessions::collab::settle_turn_atomic(
             &ctx.h.manager.engine,
+            &live,
             &fin,
+            None,
             out,
             Some(crate::sessions::collab::CollabFinish {
                 parent_id: &ctx.parent,
