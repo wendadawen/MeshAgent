@@ -496,7 +496,7 @@ async fn r2_codex_remote_json_error_cancelled_reset_compact_keepalive_and_quota_
 
 #[tokio::test]
 async fn live_codex_is_writable_reflects_broken_pipe_and_closed_rpc() {
-    use crate::session_kit::LiveProcess;
+    use crate::conn_slot::LiveProcess;
     use crate::stdio::jsonrpc::JsonRpcClient;
     use crate::stdio::ndjson::NdjsonChannel;
 

@@ -40,7 +40,7 @@ impl SlowConn {
     }
 }
 
-impl LiveProcess for SlowConn {
+impl crate::conn_slot::LiveProcess for SlowConn {
     fn is_closed(&self) -> bool {
         self.shutdown_called.load(Ordering::SeqCst)
     }

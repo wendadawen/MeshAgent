@@ -13,9 +13,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::auto_compact::auto_compact_spec;
-pub(crate) use crate::conn_slot::{
-    ConnClosed, ConnSlot, DetachedConn, LiveProcess, on_conn_closed,
-};
+pub(crate) use crate::conn_slot::{ConnClosed, ConnSlot, DetachedConn, on_conn_closed};
 use crate::redact::redact_mcp_secrets;
 use crate::traits::{DriverEvent, ProviderError, TurnInput};
 

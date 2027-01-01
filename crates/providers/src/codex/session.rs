@@ -503,7 +503,7 @@ done
         struct SpyProc {
             killed: AtomicBool,
         }
-        impl crate::session_kit::LiveProcess for SpyProc {
+        impl crate::conn_slot::LiveProcess for SpyProc {
             fn is_closed(&self) -> bool {
                 false
             }
