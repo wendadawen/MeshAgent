@@ -8,13 +8,7 @@ import { usePrefs } from "../src/state/prefs";
 import { setBridge } from "../src/state/rpc";
 import { connectHub, startConnection } from "../src/state/connection";
 import { announceAlerts } from "../src/state/notify";
-import {
-  cancelAllCacheWrites,
-  clearHubOfflineCache,
-  readShellCache,
-  setOfflineCacheBackend,
-  writeShellCacheNow,
-} from "../src/state/offlineCache";
+import { cancelAllCacheWrites, setOfflineCacheBackend } from "../src/state/offlineCache";
 import { clearCollabRefreshes, refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { downloadWorkspaceFile } from "../src/state/downloads";
 import {
@@ -32,7 +26,7 @@ import { testConnectedState } from "./fixtures/bridge";
 import { loadingBuffers, useMesh } from "../src/state/store";
 import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
-import { resetMeshState } from "./fixtures/domain";
+import { resetMeshState, testApprovalEvent } from "./fixtures/domain";
 import {
   HUB_A,
   HUB_B,
@@ -55,13 +49,11 @@ function setWindowFocus(focused: boolean, hidden = false) {
   });
 }
 
-describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分流", () => {
-  let mem: ReturnType<typeof createMemoryOfflineCacheBackend>;
+describe("漏帧恢复、重连与通知分流", () => {
   let stopConn: (() => void) | null = null;
 
   beforeEach(() => {
-    mem = createMemoryOfflineCacheBackend();
-    setOfflineCacheBackend(mem);
+    setOfflineCacheBackend(createMemoryOfflineCacheBackend());
     resetMeshState();
     usePrefs.setState({ lastHubId: null });
     setWindowFocus(true, false);
@@ -190,7 +182,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     expect(useMesh.getState().toasts).toHaveLength(0);
   });
 
-  it("loaded=false 禁止合并/翻页，删 Hub 阻止在途写复活", async () => {
+  it("loaded=false 禁止合并/翻页", async () => {
     forgetTimelines();
     const unloaded = {
       ...foldEvents(
@@ -221,21 +213,54 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     useMesh.setState({ activeId: "s1", timelines: { s1: unloaded } });
     await loadEarlier("s1");
     expect(historySpy).not.toHaveBeenCalled();
+  });
 
-    // IndexedDB 在途异步写入遇 clearHubOfflineCache 绝不复活已删 Hub
-    const writeGate = deferred<void>();
-    const slowBackend = createMemoryOfflineCacheBackend();
-    const origWriteShell = slowBackend.writeShell;
-    slowBackend.writeShell = async (snap) => {
-      await writeGate.promise;
-      await origWriteShell(snap);
-    };
-    setOfflineCacheBackend(slowBackend);
-    const inFlight = writeShellCacheNow("hub-race", [s1], "s1");
-    const clearing = clearHubOfflineCache("hub-race");
-    writeGate.resolve();
-    await Promise.all([inFlight, clearing]);
-    expect(await readShellCache("hub-race")).toBeNull();
+  it("后台批次溢出时立即标旧并取消翻页", () => {
+    const base = { ...EMPTY_TIMELINE, loaded: true, loadingMore: true };
+    const overflow = Array.from({ length: 260 }, (_, i) =>
+      env(i + 1, "bg", { type: "text_delta", text: "x" }),
+    );
+    expect(applyTimelineBatch("bg", base, overflow, false)).toMatchObject({
+      loaded: false,
+      loadingMore: false,
+    });
+  });
+
+  it("stream_lagged 调用 discardCatchup 丢弃半截补齐审批，杜绝弹出僵尸审批 Toast", async () => {
+    // 集成验证 connection.ts::onStreamLagged 不刷出半截 catchupPending
+    const s1 = sess("s1", "当前会话");
+    const s2 = sess("s2", "后台会话");
+    const h = makeHarness({ hubs: [HUB_A], sessionsByHub: { "hub-a": [s1, s2] } });
+    stopConn = startConnection(h.bridge);
+    await waitFor(() => {
+      const st = useMesh.getState();
+      expect(st.connection.state).toBe("connected");
+      expect(st.sessions).toHaveLength(2);
+    });
+    useMesh.setState({ activeId: "s1", mode: "chat" });
+    const notifySpy = vi.spyOn(h.bridge, "notify");
+
+    // 模拟断线重连进入 catchup 窗口（latestSeq = 100），仅收到 seq=40 的半截审批后触发 stream_lagged
+    h.emit({
+      kind: "state_changed",
+      hubId: "hub-a",
+      connection: { state: "reconnecting", attempt: 1 },
+    });
+    h.emit({
+      kind: "state_changed",
+      hubId: "hub-a",
+      connection: testConnectedState("hub-a", "Hub A", { latestSeq: 100 }),
+    });
+    h.emit({
+      kind: "envelope_batch",
+      hubId: "hub-a",
+      envelopes: [env(40, "s2", testApprovalEvent("ap-zombie", "s2", { created_at: 40 }))],
+    });
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
+    h.emit({ kind: "stream_lagged", hubId: "hub-a" });
+    expect(useMesh.getState().toasts).toHaveLength(0);
+    expect(notifySpy).not.toHaveBeenCalled();
   });
 
   it("重连刷新 localHub、connectHub 守卫乱序 getHubState、stream_lagged 密封水位与 Toast 续期/显式超时", async () => {

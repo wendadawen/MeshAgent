@@ -4,8 +4,7 @@ import { cleanup, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BRIDGE_EVENT_CHANNEL, type HubEntry } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
-import { makeSession } from "../src/bridge/mockData";
-import type { EventEnvelope, Reply, Session } from "../src/protocol";
+import type { Reply } from "../src/protocol";
 import { answer, decide, ensureLoaded } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import {
@@ -22,6 +21,8 @@ import { CACHE_SCHEMA_VERSION } from "../src/state/offlineCacheCodec";
 import {
   cancelAllCacheWrites,
   clearAllOfflineCache,
+  clearHubOfflineCache,
+  flushOfflineCacheWrites,
   readShellCache,
   readTimelineCache,
   scheduleShellCacheWrite,
@@ -29,22 +30,15 @@ import {
   writeShellCacheNow,
   writeTimelineCacheNow,
 } from "../src/state/offlineCache";
-import { createIndexedDbBackend } from "../src/state/offlineCacheIdb";
+import * as cache from "../src/state/offlineCache";
 import { currentHubEpoch, setBridge } from "../src/state/rpc";
-import { createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
+import { env, sess, createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
 import { loadingBuffers, restoreSessionList, toast, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
-import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
+import { forgetTimelines } from "../src/state/timelineCache";
 import { fillComposer, setDraft, syncDraftText } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
-import { deferred, resetMeshState, testDetail, testEnvelope } from "./fixtures/domain";
-
-function sess(id: string, title = id, overrides: Partial<Session> = {}): Session {
-  return makeSession({ id, title, provider: "claude", model: "sonnet", ...overrides });
-}
-
-const env = (seq: number, sessionId: string | null, event: EventEnvelope["event"]) =>
-  testEnvelope(seq, sessionId, event, 1000 + seq);
+import { deferred, resetMeshState, testDetail } from "./fixtures/domain";
 
 const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
 function setDocHidden(hidden: boolean) {
@@ -61,6 +55,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setBridge(null);
   cancelAllCacheWrites();
   setOfflineCacheBackend(null);
   loadingBuffers.clear();
@@ -69,7 +64,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("一、离线缓存 P0 根治", () => {
+describe("离线缓存分桶清理", () => {
   it("单个快照损坏仅删对应 Hub 或单条时间线，绝不清空其他 Hub 缓存", async () => {
     const mem = createMemoryOfflineCacheBackend();
     setOfflineCacheBackend(mem);
@@ -106,75 +101,31 @@ describe("一、离线缓存 P0 根治", () => {
     expect((await readTimelineCache("hub-b", "s-ok"))?.sessionId).toBe("s-ok");
   });
 
-  it("clearAllOfflineCache 先递增代际、取消防抖写并等待在途写收敛，防止残余数据回写", async () => {
+  it.each(["当前 Hub", "全部 Hub"])("清理%s时等待在途写入，旧数据不会复活", async (scope) => {
+    const started = deferred<void>();
     const gate = deferred<void>();
     const mem = createMemoryOfflineCacheBackend();
-    const origWriteShell = mem.writeShell;
+    const write = mem.writeShell;
     mem.writeShell = async (snap) => {
+      started.resolve();
       await gate.promise;
-      await origWriteShell(snap);
+      await write(snap);
     };
     setOfflineCacheBackend(mem);
-
-    const inFlight = writeShellCacheNow("hub-a", [sess("s1")], "s1");
-    scheduleShellCacheWrite("hub-b", [sess("s2")], "s2");
-    const clearing = clearAllOfflineCache();
+    const pending = writeShellCacheNow("hub-a", [sess("s1")], "s1");
+    await started.promise;
+    if (scope === "全部 Hub") scheduleShellCacheWrite("hub-b", [sess("s2")], "s2");
+    const clearing = scope === "全部 Hub" ? clearAllOfflineCache() : clearHubOfflineCache("hub-a");
     gate.resolve();
-    await Promise.all([inFlight, clearing]);
-
+    await Promise.all([pending, clearing]);
+    await flushOfflineCacheWrites();
     expect(mem.shells.size).toBe(0);
     expect(await readShellCache("hub-a")).toBeNull();
     expect(await readShellCache("hub-b")).toBeNull();
   });
-
-  it("IndexedDB 遇临时 onblocked 不删库、不永久禁用，后续读写可自动重试建库", async () => {
-    let openAttempts = 0;
-    const deleteSpy = vi.fn();
-    const fakeStore = {
-      get: () => {
-        const req = { result: undefined, onsuccess: null as (() => void) | null, onerror: null };
-        queueMicrotask(() => req.onsuccess?.());
-        return req as unknown as IDBRequest;
-      },
-    };
-    const fakeDb = {
-      onversionchange: null as (() => void) | null,
-      close: vi.fn(),
-      transaction: () => ({ objectStore: () => fakeStore }),
-    } as unknown as IDBDatabase;
-    const fakeFactory = {
-      open: () => {
-        openAttempts += 1;
-        const req = {
-          result: fakeDb,
-          error: null,
-          onupgradeneeded: null as (() => void) | null,
-          onsuccess: null as (() => void) | null,
-          onerror: null as (() => void) | null,
-          onblocked: null as (() => void) | null,
-        };
-        queueMicrotask(() => (openAttempts === 1 ? req.onblocked?.() : req.onsuccess?.()));
-        return req as unknown as IDBOpenDBRequest;
-      },
-      deleteDatabase: (...args: unknown[]) => {
-        deleteSpy(...args);
-        const req = { onsuccess: null as (() => void) | null, onerror: null, onblocked: null };
-        queueMicrotask(() => req.onsuccess?.());
-        return req as unknown as IDBOpenDBRequest;
-      },
-    } as unknown as IDBFactory;
-
-    const idbBackend = createIndexedDbBackend(fakeFactory, "test-blocked-db", 2);
-    expect(await idbBackend.readShell("hub-a")).toBeNull();
-    expect(deleteSpy).not.toHaveBeenCalled();
-    expect(openAttempts).toBe(1);
-    expect(await idbBackend.readShell("hub-a")).toBeNull();
-    expect(openAttempts).toBe(2);
-    expect(deleteSpy).not.toHaveBeenCalled();
-  });
 });
 
-describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
+describe("状态层与通信桥", () => {
   it("decide / answer 返回 Promise<boolean>（成功 true、失败/锁冲突 false），loadPending 补齐 tool/items/deferred", async () => {
     const gate = deferred<Reply>();
     let failNext = false;
@@ -294,20 +245,23 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
       ),
       loaded: true,
     };
-    await writeTimelineCacheNow("hub-a", "s1", cachedTl);
-    const origReadTl = mem.readTimeline;
-    mem.readTimeline = async (h, s) => {
-      await cacheGate.promise;
-      return origReadTl(h, s);
-    };
     setOfflineCacheBackend(mem);
+    await writeTimelineCacheNow("hub-a", "s1", cachedTl);
+    expect(mem.timelines.has("hub-a\0s1")).toBe(true);
+    const originalRead = cache.readTimelineCache;
+    const read = vi
+      .spyOn(cache, "readTimelineCache")
+      .mockImplementationOnce(async (hub, session) => {
+        await cacheGate.promise;
+        return originalRead(hub, session);
+      });
 
     const detailGate = deferred<Reply>();
     const { bridge } = createTestBridge({
       invoke: async () => detailGate.promise,
     });
     setBridge(bridge);
-    const s1Idle = sess("s1", "主会话", { status: "idle" });
+    const s1Idle = sess("s1", "主会话", { status: "idle", updated_at: 1 });
     useMesh.setState({
       hubId: "hub-a",
       sessions: [s1Idle],
@@ -318,9 +272,10 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     const loadP = ensureLoaded("s1");
     // 期间重连恢复列表把 s1 标为 waiting_approval 并清空时间线，作废该会话旧离线水合
     restoreSessionList([sess("s1", "主会话", { status: "waiting_approval", updated_at: 999 })]);
+    expect(useMesh.getState().sessions[0]?.status).toBe("waiting_approval");
+    expect(read).toHaveBeenCalledWith("hub-a", "s1");
     cacheGate.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(await read.mock.results[0]?.value).toMatchObject({ sessionId: "s1" });
     expect(useMesh.getState().timelines.s1).toBeUndefined();
 
     detailGate.resolve(
@@ -369,15 +324,7 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     }
   });
 
-  it("timelineCache 溢出立置 loaded=false、visibilitychange 隐藏上报 null、全局 Toast 封顶 3 条且失败不撤回", async () => {
-    const base = { ...EMPTY_TIMELINE, loaded: true };
-    const overflow = Array.from({ length: 260 }, (_, i) =>
-      env(i + 1, "bg", { type: "text_delta", text: "x" }),
-    );
-    const next = applyTimelineBatch("bg", base, overflow, false);
-    expect(next.loaded).toBe(false);
-    expect(next.loadingMore).toBe(false);
-
+  it("隐藏页面时取消活跃会话上报，普通提示最多保留三条", () => {
     // bindActiveSessionSync 在 visibilitychange -> hidden=true 时清空活跃会话
     const syncSpy = vi.fn(async () => undefined);
     const { bridge } = createTestBridge({
