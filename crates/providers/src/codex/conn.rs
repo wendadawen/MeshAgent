@@ -142,8 +142,8 @@ impl CodexState {
         self.flags.ensure_running()?;
         let selection = self.selection.lock().await.clone();
         if let Some((existing, generation)) = self.conn.get_with_gen().await
-            && !existing.is_closed()
-            && existing.is_writable()
+            && !existing.rpc.is_closed()
+            && existing.rpc.is_writable()
         {
             // 运行中清空的显式覆盖留到下次预热处理，避免发消息时才发现需要重建。
             if self.flags.current_for_conn(generation).is_some()
