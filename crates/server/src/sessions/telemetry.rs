@@ -40,6 +40,7 @@ pub(super) struct ActiveTurn {
     pub answering_question_id: Option<String>,
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
+    pub receipts: Vec<String>,
     started_at: Instant,
     wait_started_at: Option<Instant>,
     wait_accumulated_ms: u64,
@@ -68,6 +69,7 @@ impl ActiveTurn {
                 pre_used: session.context_used,
                 ..CompactTurnState::default()
             }),
+            receipts: Vec::new(),
             answering_question_id: None,
             git_base_sha: None,
             started_at: Instant::now(),

@@ -319,7 +319,7 @@ async fn try_collab_continue_serializes_merges_four_by_two_and_obeys_all_guards(
     let winners: Vec<&Vec<_>> = results.iter().filter(|v| !v.is_empty()).collect();
     assert_eq!(winners.len(), 1);
     assert_eq!(winners[0].len(), 6);
-    assert!(winners[0].iter().all(|t| t.handled_at.is_some()));
+    assert!(winners[0].iter().all(|t| t.handled_at.is_none()));
     assert!(
         winners[0]
             .iter()

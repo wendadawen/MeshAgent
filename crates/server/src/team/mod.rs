@@ -195,24 +195,16 @@ impl TeamCoordinator {
                 Arc::new(move |req: BridgeRequest| {
                     let w = w.clone();
                     async move {
-                        let Some(c) = w.upgrade() else {
-                            return BridgeResponse {
-                                ok: false,
-                                text: "协作服务已停止".into(),
-                            };
-                        };
-                        match c.resolve_parent_by_token(&req.token) {
-                            Some(parent_id) => {
-                                match c.call_tool(&parent_id, &req.tool, &req.arguments).await {
-                                    Ok(text) => BridgeResponse { ok: true, text },
-                                    Err(text) => BridgeResponse { ok: false, text },
+                        let reply = match w.upgrade() {
+                            Some(c) => match c.resolve_parent_by_token(&req.token) {
+                                Some(pid) => {
+                                    tools::prepare_tool(&c, &pid, &req.tool, &req.arguments).await
                                 }
-                            }
-                            None => BridgeResponse {
-                                ok: false,
-                                text: "协作鉴权失败或会话令牌已失效".into(),
+                                None => Err("协作鉴权失败或会话令牌已失效".into()),
                             },
-                        }
+                            None => Err("协作服务已停止".into()),
+                        };
+                        reply.unwrap_or_else(|text| BridgeResponse { ok: false, text }.into())
                     }
                 })
             };
@@ -472,13 +464,18 @@ impl TeamCoordinator {
     }
 
     /// 供内部测试或协作桥接直接调用工具入口。
+    #[cfg(test)]
     pub async fn call_tool(
         self: &Arc<Self>,
         parent_id: &str,
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<String, String> {
-        tools::call_tool(self, parent_id, tool, args).await
+        let reply = tools::prepare_tool(self, parent_id, tool, args).await?;
+        if let Some(confirm) = reply.delivered {
+            confirm.await;
+        }
+        Ok(reply.response.text)
     }
 
     /// 返回本机协作 MCP 回环监听端口（供 SSRF 禁访端口表注册，V50-946）。

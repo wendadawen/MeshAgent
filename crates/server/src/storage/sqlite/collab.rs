@@ -411,58 +411,19 @@ impl SqliteStore {
         child_id: Option<&str>,
         unhandled_only: bool,
     ) -> Result<Vec<CollabTurn>, StoreError> {
-        let rows = match (child_id, unhandled_only) {
-            (Some(cid), false) => {
-                let sql = format!(
-                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-                     WHERE parent_id = ?1 AND child_id = ?2 \
-                     ORDER BY created_at ASC, round ASC, turn_id ASC"
-                );
-                sqlx::query(&sql)
-                    .bind(parent_id)
-                    .bind(cid)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            }
-            (Some(cid), true) => {
-                let sql = format!(
-                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-                     WHERE parent_id = ?1 AND child_id = ?2 AND handled_at IS NULL \
-                     ORDER BY created_at ASC, round ASC, turn_id ASC"
-                );
-                sqlx::query(&sql)
-                    .bind(parent_id)
-                    .bind(cid)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            }
-            (None, false) => {
-                let sql = format!(
-                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-                     WHERE parent_id = ?1 \
-                     ORDER BY created_at ASC, round ASC, turn_id ASC"
-                );
-                sqlx::query(&sql)
-                    .bind(parent_id)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            }
-            (None, true) => {
-                let sql = format!(
-                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-                     WHERE parent_id = ?1 AND handled_at IS NULL \
-                     ORDER BY created_at ASC, round ASC, turn_id ASC"
-                );
-                sqlx::query(&sql)
-                    .bind(parent_id)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            }
-        };
+        let mut sql = format!("SELECT {COLLAB_TURN_COLS} FROM collab_turns WHERE parent_id = ?1");
+        if child_id.is_some() {
+            sql.push_str(" AND child_id = ?2");
+        }
+        if unhandled_only {
+            sql.push_str(" AND handled_at IS NULL");
+        }
+        sql.push_str(" ORDER BY created_at ASC, round ASC, turn_id ASC");
+        let mut query = sqlx::query(&sql).bind(parent_id);
+        if let Some(id) = child_id {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(query_err)?;
         let mut turns = Vec::with_capacity(rows.len());
         for row in rows {
             let decoded = CollabTurnRow::from_row(&row)
@@ -488,6 +449,22 @@ impl SqliteStore {
         turn_ids: &[String],
         now: i64,
     ) -> Result<Vec<CollabTurn>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        let updated = Self::ack_tx(&mut tx, parent_id, turn_ids, now).await?;
+        tx.commit().await.map_err(query_err)?;
+        Ok(updated)
+    }
+
+    pub(super) async fn ack_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        parent_id: &str,
+        turn_ids: &[String],
+        now: i64,
+    ) -> Result<Vec<CollabTurn>, StoreError> {
         if turn_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -497,11 +474,6 @@ impl SqliteStore {
              WHERE turn_id = ?2 AND parent_id = ?3 AND handled_at IS NULL AND status <> 'running' \
              RETURNING {COLLAB_TURN_COLS}"
         );
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(query_err)?;
         let mut updated = Vec::new();
         for turn_id in turn_ids {
             if turn_id.trim().is_empty() || !seen.insert(turn_id.as_str()) {
@@ -511,14 +483,13 @@ impl SqliteStore {
                 .bind(now)
                 .bind(turn_id)
                 .bind(parent_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await
                 .map_err(query_err)?;
             if let Some(row) = row {
                 updated.push(row.into_turn()?);
             }
         }
-        tx.commit().await.map_err(query_err)?;
         Ok(updated)
     }
 

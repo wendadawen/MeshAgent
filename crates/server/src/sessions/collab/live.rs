@@ -83,41 +83,29 @@ pub(in crate::sessions) async fn settle_turn_atomic(
                 .waiting_for_background(session_id, &finished.turn_id)
                 .await);
     let guard = engine.publish_lock.lock().await;
-    let (saved, tf_seq) = if let Some(enriched_session) = enriched {
-        let mut events = Vec::with_capacity(3);
-        events.extend(boundary);
+    let mut events = Vec::with_capacity(3);
+    events.extend(boundary);
+    if let Some(session) = enriched {
         events.push(Event::SessionUpdated {
-            session: Box::new(enriched_session),
+            session: Box::new(session),
         });
-        events.push(turn_finished);
-        let saved = engine
-            .store
-            .save_session_events(&finished.session, events)
-            .await
-            .map_err(engine::map_store)?;
-        *last = finished.rev;
-        let tf_seq = saved.last().map(|e| e.seq);
-        (saved, tf_seq)
+    }
+    let finish_index = events.len();
+    events.push(turn_finished);
+    let receipts = if ok && !interrupted {
+        finished.receipts.as_slice()
     } else {
-        let mut saved = Vec::with_capacity(2);
-        if let Some(b) = boundary {
-            saved.push(
-                engine
-                    .store
-                    .append_event(Some(session_id), b)
-                    .await
-                    .map_err(engine::map_store)?,
-            );
-        }
-        let tf = engine
-            .store
-            .append_event(Some(session_id), turn_finished)
-            .await
-            .map_err(engine::map_store)?;
-        let tf_seq = Some(tf.seq);
-        saved.push(tf);
-        (saved, tf_seq)
+        &[]
     };
+    let saved = engine
+        .store
+        .save_turn_finish(&finished.session, !stale_snapshot, events, receipts)
+        .await
+        .map_err(engine::map_store)?;
+    if !stale_snapshot {
+        *last = finished.rev;
+    }
+    let tf_seq = saved.get(finish_index).map(|e| e.seq);
     let collab_res = match collab {
         Some(meta) => {
             let end = TurnEnd {

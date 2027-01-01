@@ -1,18 +1,18 @@
 //! 协作续跑、子提问权威查询与受限唤醒原语：校验授权/暂停/真人优先，严格按实际可见轮次确认回执。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use mesh_protocol::{CollabTurn, CollabTurnStatus, SessionStatus};
 
 use crate::sessions::SessionError;
-use crate::sessions::collab::{PendingCollabTurn, live};
+use crate::sessions::collab::PendingCollabTurn;
 use crate::sessions::engine;
 use crate::sessions::live::LiveSession;
 use crate::sessions::manager::SessionManager;
 use crate::sessions::queue_state::QueueGate;
 use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
-use crate::util::{now_ms, truncate_chars};
+use crate::util::truncate_chars;
 
 const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 
@@ -50,19 +50,8 @@ impl SessionManager {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        let (raw_prompt, explicit_ids) = format_batch(&pending);
-        let trimmed = raw_prompt.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let bounded_prompt = truncate_chars(trimmed, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
-        let mut confirmed_ids =
-            resolve_confirmed_turn_ids(&pending, &explicit_ids, &bounded_prompt);
-        if confirmed_ids.is_empty() {
-            return Ok(Vec::new());
-        }
         live.touch().await;
-        // 同步预热须在 `live.action` 锁外执行，返回后复核门禁并与当前有效未处理轮次求交集再续跑。
+        // 同步预热须在 `live.action` 锁外执行，返回后复核门禁后以同一份快照生成提示与回执。
         drop(_action);
         let _action = live.ensure_driver_and_lock(&self.engine).await?;
         if !matches!(
@@ -71,13 +60,17 @@ impl SessionManager {
         ) {
             return Ok(Vec::new());
         }
-        let fresh_ids: HashSet<String> = self
-            .collect_valid_unhandled_turns(parent_id)
-            .await?
-            .into_iter()
-            .map(|p| p.turn.turn_id)
-            .collect();
-        confirmed_ids.retain(|id| fresh_ids.contains(id));
+        let pending = self.collect_valid_unhandled_turns(parent_id).await?;
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (raw_prompt, explicit_ids) = format_batch(&pending);
+        let trimmed = raw_prompt.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bounded_prompt = truncate_chars(trimmed, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
+        let confirmed_ids = resolve_confirmed_turn_ids(&pending, &explicit_ids, &bounded_prompt);
         if confirmed_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -88,7 +81,16 @@ impl SessionManager {
             LaunchMode::Warm,
         )
         .await?;
-        live::mark_and_publish_handled(&self.engine, parent_id, &confirmed_ids, now_ms()).await
+        // 仍持父 action，事件泵尚不能收尾。仅本轮成功时提交这批回执。
+        let selected = pending
+            .into_iter()
+            .filter(|p| confirmed_ids.contains(&p.turn.turn_id))
+            .map(|p| p.turn)
+            .collect();
+        let mut state = live.inner.lock().await;
+        let turn = state.current_turn.as_mut().ok_or(SessionError::Idle)?;
+        turn.receipts = confirmed_ids;
+        Ok(selected)
     }
 
     /// 受限协作提问唤醒原语：绝不写 `UserMessage`、绝不写入 `system_queue`。

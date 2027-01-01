@@ -41,3 +41,107 @@ async fn timer_keeps_dispatch_and_returns_only_followup() -> TestResult {
     bg.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_parent_keeps_batch_until_success() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "待确认").await?;
+    let mut rx = h.manager.subscribe();
+    h.manager
+        .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "结果")
+        .await?;
+    wait_turn_finished(&mut rx, &cid, None).await?;
+    let batch = h
+        .manager
+        .try_collab_continue_batch(&pid, |items| batch_prompt("[FAIL]", items))
+        .await?;
+    assert_eq!(batch.len(), 1);
+    let failed = wait_turn_finished(&mut rx, &pid, None).await?;
+    assert!(matches!(
+        failed.event,
+        Event::TurnFinished { ok: false, .. }
+    ));
+    assert_eq!(
+        h.manager.list_collab_turns(&pid, None, true).await?.len(),
+        1
+    );
+    h.manager.send_message(&pid, "继续", vec![], false).await?;
+    wait_turn_finished(&mut rx, &pid, None).await?;
+    let again = h
+        .manager
+        .try_collab_continue_batch(&pid, |items| batch_prompt("wake", items))
+        .await?;
+    assert_eq!(again, batch);
+    wait_turn_finished(&mut rx, &pid, None).await?;
+    assert!(
+        h.manager
+            .list_collab_turns(&pid, None, true)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn warmup_rebuilds_prompt_after_partial_read() -> TestResult {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let cfg = FakeDriverConfig {
+        open_gate: Some((entered.clone(), release.clone())),
+        models: vec!["mock-a".into()],
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    };
+    let log = cfg.log.clone();
+    let h = TestHub::with_drivers("partial", vec![Arc::new(FakeDriver::from_config(cfg))]).await?;
+    h.set_delegated(mock_delegation_map(&["mock-a"])).await?;
+    let pid = h
+        .create_session(
+            ProviderKind::Mock,
+            Some("mock-a"),
+            None,
+            Some(PermissionMode::Auto),
+        )
+        .await?
+        .id;
+    let cid = h
+        .create_child(&pid, "子", "mock-a", PermissionMode::Auto)
+        .await?
+        .id;
+    let mut ids = vec![];
+    for round in 1..=2 {
+        let id = Uuid::new_v4().to_string();
+        h.store
+            .upsert_collab_turn(&mesh_protocol::CollabTurn {
+                turn_id: id.clone(),
+                parent_id: pid.clone(),
+                child_id: cid.clone(),
+                round,
+                status: CollabTurnStatus::Done,
+                start_seq: Some(1),
+                end_seq: Some(2),
+                summary: None,
+                error: None,
+                handled_at: None,
+                created_at: 1,
+                finished_at: Some(2),
+            })
+            .await?;
+        ids.push(id);
+    }
+    let wake = h
+        .manager
+        .try_collab_continue_batch(&pid, |items| batch_prompt("wake", items));
+    let read = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await?;
+        h.manager.mark_collab_turns_handled(&pid, &ids[..1]).await?;
+        release.notify_one();
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (batch, done) = tokio::join!(wake, read);
+    done?;
+    assert_eq!(batch?.len(), 1);
+    let sent = log.lock().await;
+    assert!(sent[0].contains(&ids[1]) && !sent[0].contains(&ids[0]));
+    Ok(())
+}

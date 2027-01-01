@@ -413,6 +413,8 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
         .await
         .map_err(err)?;
     assert!(!first_batch.is_empty() && first_batch.len() < 450);
+    assert!(first_batch.iter().all(|turn| turn.handled_at.is_none()));
+    wait_turn_done(&mut rx, &parent.id, false).await?;
     assert_eq!(
         unhandled_len(&h.manager, &parent.id, None).await?,
         450 - first_batch.len()
@@ -427,5 +429,78 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
     }
     assert_eq!(unhandled_len(&h.manager, &parent.id, None).await?, 0);
     assert_eq!(count_user_messages(&h.manager, &parent.id).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_read_never_consumes_result() -> Result<(), String> {
+    use crate::workspace::loopback_mcp::{
+        BridgeRequest, arm_shutdown, forward_tool_call, serve_loopback_rpc,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let hub = super::TestHub::with_drivers(
+        "late-read",
+        vec![Arc::new(mesh_providers::MockDriver::new())],
+    )
+    .await?;
+    let coord = super::make_manual_coordinator(&hub, Duration::from_secs(5)).await?;
+    let pid = hub
+        .create_session(
+            ProviderKind::Mock,
+            Some("mock-fast"),
+            None,
+            Some(PermissionMode::Auto),
+        )
+        .await?
+        .id;
+    let mut rx = hub.manager.subscribe();
+    let (cid, tid) = super::spawn_mock_child(&coord, &pid, "子", "结果").await?;
+    wait_turn_ok(&mut rx, &cid, &tid).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(err)?;
+    let addr = listener.local_addr().map_err(err)?;
+    let shutdown = Arc::new(Notify::new());
+    let go = Arc::new(Notify::new());
+    let done = Arc::new(Notify::new());
+    let gate = go.clone();
+    let signal = done.clone();
+    let parent = pid.clone();
+    let handler = Arc::new(move |req: BridgeRequest| {
+        let (coord, parent, gate, signal) =
+            (coord.clone(), parent.clone(), gate.clone(), signal.clone());
+        async move {
+            gate.notified().await;
+            let reply =
+                crate::team::tools::prepare_tool(&coord, &parent, &req.tool, &req.arguments)
+                    .await
+                    .unwrap();
+            signal.notify_one();
+            reply
+        }
+    });
+    tokio::spawn(serve_loopback_rpc(
+        listener,
+        arm_shutdown(&shutdown),
+        Duration::from_millis(100),
+        handler,
+    ));
+    let resp = forward_tool_call(
+        addr,
+        "test",
+        "mesh_team_read_child".into(),
+        json!({"child_id":cid}),
+        Duration::from_secs(5),
+        "测试",
+    )
+    .await;
+    assert!(!resp.ok && resp.text.contains("超时"));
+    go.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .map_err(err)?;
+    shutdown.notify_waiters();
+    assert_eq!(unhandled_len(&hub.manager, &pid, None).await?, 1);
     Ok(())
 }

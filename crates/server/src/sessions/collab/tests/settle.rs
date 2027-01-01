@@ -474,6 +474,7 @@ async fn publish_turn_finished_does_not_mark_collab_done_when_event_append_fails
     let child_session = h.manager.get_session(&child_id).await?;
     h.store.set_fail_append_event_for_test(true);
     let finished = crate::sessions::live::FinishedTurn {
+        receipts: Vec::new(),
         rev: 1,
         session: child_session,
         turn_id: turn_id.clone(),

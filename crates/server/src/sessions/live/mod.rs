@@ -33,6 +33,7 @@ pub(in crate::sessions) struct FinishedTurn {
     pub rev: u64,
     pub emit_compact_boundary: bool,
     pub git_base_sha: Option<String>,
+    pub receipts: Vec<String>,
 }
 
 pub(in crate::sessions) type SessionSnapshot = (u64, Session);
@@ -198,6 +199,7 @@ impl LiveState {
         self.mark_active(now);
         let (rev, session) = self.snapshot();
         Some(FinishedTurn {
+            receipts: turn.receipts,
             session,
             turn_id,
             model_label,

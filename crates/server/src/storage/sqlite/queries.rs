@@ -9,7 +9,11 @@ use super::attachments::{BlobCleanupGuard, PreparedEvent, encode_for_storage};
 use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_session_tx};
 use crate::storage::{AgentProfile, StoreError};
 
-enum SessionTxExtra {
+enum SessionTxExtra<'a> {
+    Finish {
+        snapshot: bool,
+        receipts: &'a [String],
+    },
     None,
     AgentProfiles(Option<String>),
     ClearAutoContinuePaused,
@@ -68,7 +72,7 @@ impl SqliteStore {
         &self,
         session: &Session,
         events: Vec<Event>,
-        extra: SessionTxExtra,
+        extra: SessionTxExtra<'_>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
         // 进编码循环前即用 BlobCleanupGuard 逐条托管，确保任意 await 点取消都能自动回收已落盘附件。
@@ -108,9 +112,19 @@ impl SqliteStore {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(query_err)?;
-            write_session_tx(&mut tx, session).await?;
+            if !matches!(
+                extra,
+                SessionTxExtra::Finish {
+                    snapshot: false,
+                    ..
+                }
+            ) {
+                write_session_tx(&mut tx, session).await?;
+            }
+            let mut receipts = &[][..];
             match extra {
                 SessionTxExtra::None => {}
+                SessionTxExtra::Finish { receipts: ids, .. } => receipts = ids,
                 SessionTxExtra::AgentProfiles(profiles_json) => {
                     sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
                         .bind(profiles_json)
@@ -134,6 +148,11 @@ impl SqliteStore {
             for prepared in prepared_events {
                 envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
             }
+            let changed =
+                Self::ack_tx(&mut tx, &session.id, receipts, crate::util::now_ms()).await?;
+            for turn in changed {
+                envelopes.push(self.collab_event_tx(&mut tx, turn).await?);
+            }
             tx.commit().await.map_err(query_err)?;
             Ok(envelopes)
         }
@@ -150,6 +169,41 @@ impl SqliteStore {
                 Err(err)
             }
         }
+    }
+
+    async fn collab_event_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        mut turn: mesh_protocol::CollabTurn,
+    ) -> Result<EventEnvelope, StoreError> {
+        let pid = turn.parent_id.clone();
+        turn.error = None;
+        let prepared = encode_for_storage(
+            &self.pool,
+            &self.blob_tracker,
+            None,
+            Event::CollabTurnUpdated { turn },
+        )
+        .await?;
+        insert_prepared_event(&mut **tx, Some(&pid), prepared).await
+    }
+
+    pub(crate) async fn save_turn_finish(
+        &self,
+        session: &Session,
+        snapshot: bool,
+        events: Vec<Event>,
+        receipts: &[String],
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let envelopes = self
+            .write_session_and_events(
+                session,
+                events,
+                SessionTxExtra::Finish { snapshot, receipts },
+            )
+            .await?;
+        self.enqueue_search_batch(session, &envelopes);
+        Ok(envelopes)
     }
 
     /// 在单个 `BEGIN IMMEDIATE` 事务内原子写入会话快照、各 Agent 线程档案与切换事件。
