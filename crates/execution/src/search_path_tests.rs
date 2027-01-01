@@ -201,6 +201,14 @@ fn is_executable_and_find_binary_respect_unix_exec_bit_and_symlinks() -> std::io
     symlink(&real_exec, &link_exec)?;
     assert!(is_executable(&real_exec));
     assert!(is_executable(&link_exec));
+    std::fs::create_dir_all(dir2.join("lib"))?;
+    symlink(dir2.join("lib"), root.join("active"))?;
+    let linked = root.join("active/..");
+    let path = augment_path(Some(linked.as_os_str()), None, false).expect("path");
+    assert_eq!(
+        std::fs::canonicalize(find_binary_in_path("mycli", &path).expect("软链后的父目录"))?,
+        std::fs::canonicalize(&real_exec)?
+    );
 
     let search = std::env::join_paths([&dir1, &dir2]).map_err(std::io::Error::other)?;
     assert_eq!(

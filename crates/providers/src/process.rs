@@ -130,7 +130,8 @@ fn find_in_agent_path(name: &str, search_path: &OsStr) -> Option<PathBuf> {
             (Some(std::path::Component::Normal(_)), None)
         );
         if !is_bare_name {
-            return resolve_windows_candidate(candidate, &extensions, is_regular_file);
+            let absolute = std::path::absolute(candidate).ok()?;
+            return resolve_windows_candidate(&absolute, &extensions, is_regular_file);
         }
         std::env::split_paths(search_path)
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -150,7 +151,7 @@ pub(crate) fn find_binary(env_override: Option<&str>, candidates: &[&str]) -> Op
             Some(name) if !name.is_empty() => find_in_agent_path(name, &path_var),
             Some(_) => None,
             None => {
-                let candidate = PathBuf::from(&raw);
+                let candidate = std::path::absolute(&raw).ok()?;
                 #[cfg(windows)]
                 {
                     let extensions =

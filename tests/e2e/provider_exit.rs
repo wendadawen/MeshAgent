@@ -31,7 +31,11 @@ fn main() -> Result<()> {
         _ => {
             let status = Command::new(&exe)
                 .arg("run")
-                .env("MESHAGENT_AGY_BIN", &exe)
+                .current_dir(exe.parent().ok_or("测试目录")?)
+                .env(
+                    "MESHAGENT_AGY_BIN",
+                    std::path::Path::new(".").join(exe.file_name().ok_or("入口")?),
+                )
                 .status()?;
             if !status.success() {
                 return Err("模拟 CLI 退出回归失败".into());
@@ -70,7 +74,7 @@ fn mock_cli() -> Result<()> {
 async fn run() -> Result<()> {
     let (session, mut rx) = AgyDriver::default()
         .open(SessionLaunchSpec {
-            cwd: env::current_dir()?,
+            cwd: env::current_dir()?.join(".."),
             model: "test".into(),
             effort: None,
             thinking: false,
