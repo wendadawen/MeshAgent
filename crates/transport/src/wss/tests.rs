@@ -324,7 +324,7 @@ async fn real_tls_wss_relay_handshake_and_noise_exchange() {
 }
 
 #[tokio::test]
-async fn relay_disconnect_wakes_pending_unlock() {
+async fn relay_shutdown_wakes_pending_unlock() {
     exercise_tls_unlock(None).await;
 }
 
@@ -502,6 +502,8 @@ async fn exercise_tls_unlock(ack: Option<bool>) {
             .expect("发送放行回执");
     } else {
         control.close(None).await.expect("关闭控制通道");
+        // 控制通道闪断允许换代，监督器退出时必须立即唤醒等待者。
+        drop(hub_listener);
     }
     let result = timeout(Duration::from_secs(2), unlock)
         .await
