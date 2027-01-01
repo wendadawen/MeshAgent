@@ -201,52 +201,53 @@ impl SessionManager {
         turn_id: &str,
         after_seq: Option<u64>,
         limit: u32,
-    ) -> Result<Vec<EventEnvelope>, SessionError> {
+    ) -> Result<(Vec<EventEnvelope>, bool), SessionError> {
         let turn = self
             .resolve_owned_turn(parent_id, child_id, Some(turn_id))
             .await?;
         let Some(start) = readable_start(&turn) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         if after_seq.is_some_and(|seq| seq >= i64::MAX as u64) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let end_seq = self.resolve_running_end_seq(&turn, start).await?;
         let effective_start = start.max(after_seq.unwrap_or(0).saturating_add(1));
         if effective_start > i64::MAX as u64 || end_seq.is_some_and(|end| effective_start > end) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let page_limit = limit.clamp(1, MAX_COLLAB_TURN_EVENTS_LIMIT);
         let raw = self
             .engine
             .store
-            .list_session_events_range(child_id, Some(effective_start), end_seq, page_limit)
+            .list_session_events_range(child_id, Some(effective_start), end_seq, page_limit + 1)
             .await
             .map_err(engine::map_store)?;
         let mut bounded = Vec::with_capacity(raw.len());
         let mut total_bytes = 0usize;
         for env in raw {
-            let est_bytes = serde_json::to_vec(&env).map_or(0, |b| b.len());
-            if !bounded.is_empty()
-                && total_bytes.saturating_add(est_bytes) > MAX_COLLAB_TURN_EVENTS_BYTES
-            {
+            let boundary = classify_turn_event(&env.event, &turn.turn_id);
+            if matches!(boundary, TurnBoundary::NextTurn) {
                 break;
             }
-            total_bytes = total_bytes.saturating_add(est_bytes);
-            if end_seq.is_some() {
-                bounded.push(env);
-                continue;
+            if bounded.len() >= page_limit as usize {
+                return Ok((bounded, true));
             }
-            match classify_turn_event(&env.event, &turn.turn_id) {
-                TurnBoundary::NextTurn => break,
-                TurnBoundary::Finished => {
-                    bounded.push(env);
-                    break;
-                }
-                TurnBoundary::Continue => bounded.push(env),
+            let bytes = serde_json::to_vec(&env)
+                .map_err(|e| SessionError::Storage(e.to_string()))?
+                .len();
+            if !bounded.is_empty()
+                && total_bytes.saturating_add(bytes) > MAX_COLLAB_TURN_EVENTS_BYTES
+            {
+                return Ok((bounded, true));
+            }
+            total_bytes = total_bytes.saturating_add(bytes);
+            bounded.push(env);
+            if matches!(boundary, TurnBoundary::Finished) {
+                break;
             }
         }
-        Ok(bounded)
+        Ok((bounded, false))
     }
 
     /// 当协作轮次尚未落盘 `end_seq`（如 `Running` 竞态）时，扫描边界事件确定真实截断上界，

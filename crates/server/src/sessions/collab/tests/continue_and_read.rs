@@ -161,7 +161,8 @@ async fn read_is_bounded_readonly_and_running_turn_is_not_consumed() -> TestResu
     let evs = h
         .manager
         .list_collab_turn_events(&parent_id, &child_id, &t1.to_string(), None, 50)
-        .await?;
+        .await?
+        .0;
     assert!(!evs.is_empty());
     let children = h.manager.list_collab_children(&parent_id).await?;
     assert_eq!(children.len(), 1);

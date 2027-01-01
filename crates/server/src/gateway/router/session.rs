@@ -414,20 +414,10 @@ pub(super) async fn get_collab_turn_events(
     let page_limit = limit
         .unwrap_or(DEFAULT_COLLAB_TURN_EVENTS_LIMIT)
         .clamp(1, MAX_COLLAB_TURN_EVENTS_PAGE_LIMIT);
-    let mut events = state
+    let (events, has_more) = state
         .sessions
-        .list_collab_turn_events(
-            parent_id,
-            child_id,
-            turn_id,
-            after_seq,
-            page_limit.saturating_add(1),
-        )
+        .list_collab_turn_events(parent_id, child_id, turn_id, after_seq, page_limit)
         .await?;
-    let has_more = events.len() > page_limit as usize;
-    if has_more {
-        events.truncate(page_limit as usize);
-    }
     Ok(Reply::CollabTurnEvents { events, has_more })
 }
 

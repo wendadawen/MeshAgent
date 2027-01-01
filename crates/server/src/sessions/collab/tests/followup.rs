@@ -289,3 +289,87 @@ async fn recovery_keeps_exact_completed_child_and_interrupts_only_open_turns() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn replay_byte_cap_keeps_next_page_and_stops_before_direct_chat() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "回看").await?;
+    let mut rx = h.manager.subscribe();
+    let turn = h
+        .manager
+        .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "[BLOCK]")
+        .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    let tid = &turn.turn_id;
+    h.store
+        .append_event(
+            Some(&cid),
+            Event::UserSteered {
+                turn_id: tid.clone(),
+                text: "插图".into(),
+                images: vec![mesh_protocol::ImageAttachment {
+                    name: "test.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: "A".repeat(9 * 1024 * 1024),
+                }],
+            },
+        )
+        .await?;
+    h.store
+        .append_event(
+            Some(&cid),
+            Event::TextDelta {
+                text: "最终结论".into(),
+            },
+        )
+        .await?;
+    h.manager
+        .respond_approval(&cid, "ap-1", mesh_protocol::ApprovalDecision::Allow, None)
+        .await?;
+    let end = wait_turn_finished(&mut rx, &cid, None).await?;
+    h.manager
+        .send_message(&cid, "无关直聊", vec![], false)
+        .await?;
+    wait_turn_finished(&mut rx, &cid, None).await?;
+    let mut cursor = None;
+    let mut pages = Vec::new();
+    loop {
+        let (events, more) = h
+            .manager
+            .list_collab_turn_events(&pid, &cid, tid, cursor, 200)
+            .await?;
+        let last = events.last().ok_or("游标必须前进")?.seq;
+        assert!(last > cursor.unwrap_or_default() && last <= end.seq);
+        cursor = Some(last);
+        pages.push(events);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(pages.len(), 3);
+    assert!(matches!(pages[1].as_slice(),[e] if matches!(e.event,Event::UserSteered{..})));
+    assert!(
+        pages[2]
+            .iter()
+            .any(|e| matches!(&e.event,Event::TextDelta{text} if text=="最终结论"))
+    );
+    assert_eq!(cursor, Some(end.seq));
+    let first_seq = pages[0][0].seq;
+    let (first, more) = h
+        .manager
+        .list_collab_turn_events(&pid, &cid, tid, None, 1)
+        .await?;
+    assert_eq!(first[0].seq, first_seq);
+    assert!(more);
+    let (last, more) = h
+        .manager
+        .list_collab_turn_events(&pid, &cid, tid, Some(end.seq - 1), 1)
+        .await?;
+    assert_eq!(last.len(), 1);
+    assert!(!more);
+    Ok(())
+}

@@ -115,7 +115,8 @@ impl LiveCtx {
             .h
             .manager
             .list_collab_turn_events(&self.parent, cid, tid, since, 100)
-            .await?)
+            .await?
+            .0)
     }
 
     async fn dispatch(

@@ -84,7 +84,8 @@ async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_s
     assert_eq!(children[0].turns[0].status, CollabTurnStatus::Done);
     let events = m
         .list_collab_turn_events(&parent.id, &child, &tid.to_string(), None, 50)
-        .await?;
+        .await?
+        .0;
     assert!(!events.is_empty());
 
     // 用户主动继续后解除暂停，未处理结果可正常被承接而不悬空。
