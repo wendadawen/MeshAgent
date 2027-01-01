@@ -4,8 +4,6 @@ use std::collections::{HashSet, VecDeque};
 
 use mesh_protocol::{ErrorCode, Event, QuestionRequest, Reply};
 
-use crate::traits::ConnectionVia;
-
 use super::dismiss::approval_body;
 use super::session_cache::{BoundedKeyMap, BoundedKeySet, SessionCache};
 use super::target::{MAX_BODY_CHARS, sanitize_notice_text};
@@ -75,8 +73,9 @@ pub(super) struct HubNotifyState {
     pub(super) done_suppressed_deferred: BoundedKeySet<RequestKey>,
     /// 子会话尚未上报但标记 `deferred=true` 的隐藏异步提问键，供 `RequestEscalated` 恢复属性。
     pub(super) hidden_deferred_questions: BoundedKeySet<RequestKey>,
-    /// 最近一次在线连接使用的链路类型，用于识别在线态 Relay↔LAN 无感热切链。
-    pub(super) last_via: Option<ConnectionVia>,
+    pub(super) connection: Option<u64>,
+    pub(super) resuming: bool,
+    pub(super) completions: VecDeque<(String, Option<NotificationPayload>)>,
 }
 
 impl HubNotifyState {
@@ -103,51 +102,37 @@ impl HubNotifyState {
         }
     }
 
-    /// 结合在线态与链路类型同步游标：在线态 Relay↔LAN 无感热切链不新开 `catchup_until` 抑制窗口。
     pub(super) fn on_connected_state(
         &mut self,
         latest_seq: u64,
-        via: ConnectionVia,
+        conn_gen: u64,
         was_online: bool,
     ) -> ConnectedTransition {
-        let reset = self.last_seen_seq > latest_seq || self.reconciled_seq > latest_seq;
-        if reset {
-            *self = Self::default();
-            self.last_via = Some(via);
-            if latest_seq > 0 {
-                self.catchup_until = Some(latest_seq);
-            }
-            return ConnectedTransition::Reset;
-        }
-        let hot_cutover = was_online && self.last_via.is_some_and(|prev| prev != via);
-        self.last_via = Some(via);
-        let prev_catchup = self.catchup_until;
-        let jumped = latest_seq > 0 && self.last_seen_seq < latest_seq;
-        if hot_cutover {
-            if let Some(existing) = self.catchup_until {
-                self.catchup_until = Some(existing.max(latest_seq));
-            }
-            return if jumped {
+        // 热切有独立物理代。原通道仍在消费事件，无需打开新的历史窗口。
+        if was_online
+            && self.connection.is_some_and(|old| old != conn_gen)
+            && self.catchup_until.is_none()
+            && latest_seq >= self.last_seen_seq.max(self.reconciled_seq)
+        {
+            self.connection = Some(conn_gen);
+            return if latest_seq > self.last_seen_seq {
                 ConnectedTransition::Jumped
             } else {
                 ConnectedTransition::Steady
             };
         }
-        if jumped {
-            self.catchup_until = Some(latest_seq);
-        } else if self.catchup_pending.is_empty() {
-            self.catchup_until = None;
-            self.catchup_deferred.clear();
+        if !was_online {
+            self.resuming = self.connection.is_some();
         }
-        if jumped && prev_catchup != Some(latest_seq) {
-            ConnectedTransition::Jumped
-        } else {
-            ConnectedTransition::Steady
-        }
+        let transition = self.on_connected(latest_seq);
+        self.connection = Some(conn_gen);
+        transition
     }
 
     pub(super) fn on_disconnected(&mut self) {
-        self.last_via = None;
+        self.connection = None;
+        self.resuming = false;
+        self.completions.clear();
     }
 
     pub(super) fn observe_reply(&mut self, reply: &Reply) {
@@ -213,6 +198,8 @@ impl HubNotifyState {
                 self.resync_backup_pending.push_back((key, item));
             }
         }
+        self.resuming = false;
+        self.completions.clear();
         self.last_seen_seq = latest_seq;
         self.catchup_until = None;
         self.catchup_deferred.clear();

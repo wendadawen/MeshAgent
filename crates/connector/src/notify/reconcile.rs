@@ -86,16 +86,8 @@ impl HubNotifyState {
                 self.record_catchup_request(seq, session_id, id, true, deferred);
             }
             Event::TurnFinished {
-                turn_id,
-                ok,
-                interrupted,
-                ..
+                ok, interrupted, ..
             } => {
-                let clean_turn = turn_id.trim();
-                if !clean_turn.is_empty() {
-                    self.handled_turns
-                        .insert((sid, clean_turn.to_owned()), MAX_DEDUP_KEYS);
-                }
                 if let Some(target) = session_id {
                     self.drop_session_pending(target, *ok && !*interrupted, seq);
                 }
@@ -130,14 +122,20 @@ impl HubNotifyState {
         self.catchup_deferred.clear();
     }
 
-    pub(super) fn finish_catchup(
-        &mut self,
-        hub_id: &str,
-        prefs: NotifyPrefs,
-    ) -> Option<BuiltNotice> {
+    pub(super) fn finish_catchup(&mut self, hub_id: &str, prefs: NotifyPrefs) -> Vec<BuiltNotice> {
         self.catchup_until = None;
         self.catchup_deferred.clear();
-        self.drain_summary(hub_id, prefs)
+        let mut out: Vec<_> = self
+            .completions
+            .drain(..)
+            .filter_map(|(_, payload)| payload)
+            .map(|payload| BuiltNotice {
+                payload,
+                summary_keys: None,
+            })
+            .collect();
+        out.extend(self.drain_summary(hub_id, prefs));
+        out
     }
 
     /// 用 `ListPending` 快照对账未决审批与提问：

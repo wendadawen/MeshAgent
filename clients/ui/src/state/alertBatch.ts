@@ -15,6 +15,9 @@ interface PendingDecision {
 
 interface HubAlertState {
   lastSeenSeq: number;
+  connectedOnce: boolean;
+  // 首次接入不补报历史。续传时先记录未读快照，再收敛同会话的最后一次完成。
+  completions: Map<string, Alert | null> | null;
   /** 补齐截止序号；为 null 时表示已进入实时模式。 */
   catchupUntil: number | null;
   /** 进入本次补齐窗口前的已确认水位，用于未收敛离开 Hub 时安全回退游标。 */
@@ -51,6 +54,8 @@ interface AlertBatcher {
 
 const emptyHubState = (): HubAlertState => ({
   lastSeenSeq: 0,
+  connectedOnce: false,
+  completions: null,
   catchupUntil: null,
   catchupBaseSeq: null,
   catchupPending: new Map(),
@@ -121,6 +126,11 @@ function dropSessionDeferred(deferred: Set<string>, sid: string) {
   }
 }
 
+function flushCompletions(state: HubAlertState, out: Alert[]) {
+  if (!state.completions) return;
+  for (const alert of state.completions.values()) if (alert) out.push(alert);
+  state.completions.clear();
+}
 function flushPendingMap(
   state: HubAlertState,
   pending: Map<string, PendingDecision>,
@@ -172,6 +182,8 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
         hubs.set(cleanHub, state);
       }
       if (!enteredConnected) return;
+      if (state.connectedOnce) state.completions ??= new Map();
+      state.connectedOnce = true;
       if (latestSeq > state.lastSeenSeq || state.catchupPending.size > 0) {
         if (state.catchupBaseSeq === null) state.catchupBaseSeq = state.lastSeenSeq;
         state.catchupUntil = latestSeq;
@@ -251,6 +263,12 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             );
           };
 
+          if (ev.type === "session_updated") {
+            if (!ev.session.unread || ev.session.archived) state.completions?.delete(sid);
+            else if (inCatchup && state.completions)
+              setBounded(state.completions, sid, null, limit);
+          } else if (ev.type === "turn_started") state.completions?.delete(sid);
+
           if (ev.type === "approval_resolved") {
             markResolved(cleanId(ev.approval_id));
           } else if (ev.type === "question_resolved") {
@@ -291,11 +309,14 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
               dropSessionPending(state.catchupPending, sid, keepDeferred);
               dropSessionPending(livePending, sid, keepDeferred);
               if (!keepDeferred) dropSessionDeferred(state.deferredRequests, sid);
-              if (!inCatchup && !ev.interrupted && !state.archivedSessions.has(sid)) {
+              if (!ev.interrupted && !state.archivedSessions.has(sid)) {
                 const alert = alertIndex.get(
                   alertKey(sid, ev.ok ? "done" : "failed", turnId ?? ""),
                 );
-                if (alert) out.push(alert);
+                if (alert && !inCatchup) {
+                  state.completions?.delete(sid);
+                  out.push(alert);
+                } else if (alert && state.completions?.has(sid)) state.completions.set(sid, alert);
               }
             }
           }
@@ -306,6 +327,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
         }
       }
 
+      if (state.catchupUntil === null) flushCompletions(state, out);
       flushPendingMap(state, livePending, out, limit);
       return out;
     },
@@ -324,16 +346,22 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
     hasPendingCatchup(hubId) {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
-      return Boolean(state && state.catchupUntil !== null && state.catchupPending.size > 0);
+      return Boolean(
+        state &&
+        state.catchupUntil !== null &&
+        (state.catchupPending.size > 0 ||
+          (state.completions && [...state.completions.values()].some(Boolean))),
+      );
     },
 
     flushCatchup(hubId) {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state || state.catchupUntil === null) return [];
-      // 仅刷出当前已攒到的未决审批/提问，保持 catchupUntil 水位防护直至收齐或新连接接管，
+      // 刷出未决审批、提问和续传中的未读结果，保持 catchupUntil 水位防护直至收齐或新连接接管，
       // 避免弱网静默超时提前放行后续迟到的历史 turn_finished 暴发。
       const out: Alert[] = [];
+      flushCompletions(state, out);
       flushPendingMap(state, state.catchupPending, out, limit);
       return out;
     },
@@ -361,6 +389,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       state.catchupUntil = null;
       state.catchupBaseSeq = null;
       state.catchupAddedTurns.clear();
+      state.completions = null;
       state.catchupPending.clear();
     },
 
@@ -373,6 +402,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
         state.catchupUntil = null;
         state.catchupBaseSeq = null;
         state.catchupAddedTurns.clear();
+        state.completions = null;
         state.catchupPending.clear();
       }
     },
@@ -381,6 +411,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       const cleanHub = cleanId(hubId);
       const state = cleanHub ? hubs.get(cleanHub) : undefined;
       if (!state) return;
+      state.connectedOnce = false;
       // 离开 Hub 时同步清空 catchupPending 防止切回弹出幽灵通知，并同步回退水位与本轮补齐记录的 handledTurns。
       if (state.catchupUntil !== null && state.catchupBaseSeq !== null) {
         state.lastSeenSeq = state.catchupBaseSeq;
@@ -391,6 +422,7 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       state.catchupUntil = null;
       state.catchupBaseSeq = null;
       state.catchupAddedTurns.clear();
+      state.completions = null;
       state.catchupPending.clear();
     },
 

@@ -38,10 +38,12 @@ pub(super) fn apply_connection_state(
 ) -> ConnectionAction {
     match state {
         ConnectionState::Connected {
-            latest_seq, via, ..
+            latest_seq,
+            conn_gen,
+            ..
         } => {
             let became_connected = connected_hubs.insert(hub_id.to_owned());
-            match engine.on_connected_state(hub_id, *latest_seq, *via, !became_connected) {
+            match engine.on_connected_state(hub_id, *latest_seq, *conn_gen, !became_connected) {
                 ConnectedTransition::Steady => ConnectionAction::Connected { became_connected },
                 ConnectedTransition::Jumped => ConnectionAction::Jumped { became_connected },
                 ConnectedTransition::Reset => ConnectionAction::Reset,
@@ -51,7 +53,9 @@ pub(super) fn apply_connection_state(
         | ConnectionState::Disconnected { .. }
         | ConnectionState::Reconnecting { .. } => {
             connected_hubs.remove(hub_id);
-            engine.on_disconnected(hub_id);
+            if !matches!(state, ConnectionState::Reconnecting { .. }) {
+                engine.on_disconnected(hub_id);
+            }
             ConnectionAction::Disconnected
         }
     }
@@ -71,12 +75,14 @@ pub(super) fn reconcile_connection_states(
             continue;
         }
         if let ConnectionState::Connected {
-            latest_seq, via, ..
+            latest_seq,
+            conn_gen,
+            ..
         } = state
         {
             let was_connected = connected_hubs.contains(hub_id);
             connected_hubs.insert(hub_id.clone());
-            if engine.reconcile_connected(hub_id, *latest_seq, *via, was_connected)
+            if engine.reconcile_connected(hub_id, *latest_seq, *conn_gen, was_connected)
                 == ConnectedTransition::Reset
             {
                 reset_hubs.push(hub_id.clone());
@@ -348,9 +354,8 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     {
                         continue;
                     }
-                    if let Some(summary) = engine.finish_catchup_timeout(&hub_id)
-                        && hub_alive(&owner, &hub_id)
-                    {
+                    for summary in engine.finish_catchup_timeout(&hub_id) {
+                        if !hub_alive(&owner,&hub_id){break;}
                         deliver_notice(
                             &engine,
                             &mut deliver,

@@ -30,19 +30,45 @@ pub(super) fn process_envelope_in_state(
         if envelope.seq <= target_seq {
             state.apply_state_event(envelope.seq, sid, &envelope.event);
             state.track_catchup_event(envelope.seq, sid, &envelope.event);
-            if let Event::TurnFinished { turn_id, .. } = &envelope.event {
-                let _ = state.sessions.take_finished_turn(sid, turn_id);
+            if let Some(sid) = sid {
+                match &envelope.event {
+                    Event::SessionUpdated { session } => {
+                        if !session.unread || session.archived {
+                            state.completions.retain(|(key, _)| key != sid);
+                        } else if state.resuming
+                            && !state.completions.iter().any(|(key, _)| key == sid)
+                        {
+                            if state.completions.len() >= super::MAX_VISIBLE_NOTIFICATIONS {
+                                state.completions.pop_front();
+                            }
+                            state.completions.push_back((sid.to_owned(), None));
+                        }
+                    }
+                    Event::TurnStarted { .. } => state.completions.retain(|(key, _)| key != sid),
+                    Event::TurnFinished { .. } => {
+                        let notice = state.handle_live_event(
+                            hub_id,
+                            prefs,
+                            envelope.seq,
+                            Some(sid),
+                            &envelope.event,
+                        );
+                        if let Some((_, slot)) =
+                            state.completions.iter_mut().find(|(key, _)| key == sid)
+                            && notice.is_some()
+                        {
+                            *slot = notice;
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if envelope.seq >= target_seq
-                && let Some(summary) = state.finish_catchup(hub_id, prefs)
-            {
-                out.push(summary);
+            if envelope.seq >= target_seq {
+                out.extend(state.finish_catchup(hub_id, prefs));
             }
             return (out, dismiss_ids, true);
         }
-        if let Some(summary) = state.finish_catchup(hub_id, prefs) {
-            out.push(summary);
-        }
+        out.extend(state.finish_catchup(hub_id, prefs));
     }
     state.apply_state_event(envelope.seq, sid, &envelope.event);
     if let Some(payload) =

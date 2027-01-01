@@ -19,8 +19,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
 
-use crate::traits::ConnectionVia;
-
 use self::dismiss::process_envelope_in_state;
 use self::ring::SentTargetRing;
 use self::state::{ConnectedTransition, HubNotifyState, RequestKey};
@@ -117,18 +115,18 @@ impl NotifyEngine {
             .on_connected(latest_seq)
     }
 
-    /// 结合在线态与链路类型同步游标（无感热切链不重置 `catchup_until`）。
+    /// 结合在线态与物理连接代同步游标（无感热切链不重置 `catchup_until`）。
     fn on_connected_state(
         &self,
         hub_id: &str,
         latest_seq: u64,
-        via: ConnectionVia,
+        conn_gen: u64,
         was_online: bool,
     ) -> ConnectedTransition {
         lock_unpoisoned(&self.hubs)
             .entry(hub_id.to_owned())
             .or_default()
-            .on_connected_state(latest_seq, via, was_online)
+            .on_connected_state(latest_seq, conn_gen, was_online)
     }
 
     fn on_disconnected(&self, hub_id: &str) {
@@ -152,7 +150,7 @@ impl NotifyEngine {
         &self,
         hub_id: &str,
         latest_seq: u64,
-        via: ConnectionVia,
+        conn_gen: u64,
         was_connected: bool,
     ) -> ConnectedTransition {
         let mut hubs = lock_unpoisoned(&self.hubs);
@@ -165,7 +163,7 @@ impl NotifyEngine {
         } else {
             ConnectedTransition::Steady
         };
-        state.last_via = Some(via);
+        state.connection = Some(conn_gen);
         transition
     }
 
@@ -182,11 +180,12 @@ impl NotifyEngine {
     }
 
     /// 补齐窗口静默超时收敛：解除 `catchup_until` 抑制并释放滞留的未决审批/提问汇总。
-    fn finish_catchup_timeout(&self, hub_id: &str) -> Option<BuiltNotice> {
+    fn finish_catchup_timeout(&self, hub_id: &str) -> Vec<BuiltNotice> {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
-        let state = hubs.get_mut(hub_id)?;
-        state.catchup_until?;
+        let Some(state) = hubs.get_mut(hub_id).filter(|s| s.catchup_until.is_some()) else {
+            return Vec::new();
+        };
         state.finish_catchup(hub_id, prefs)
     }
 

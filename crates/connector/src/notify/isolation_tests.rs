@@ -193,3 +193,45 @@ fn parent_collab_real_order() {
         assert_eq!(count, 1);
     }
 }
+
+#[test]
+fn gap_single_finish() {
+    use super::{apply_connection_state, tests::send};
+    use crate::traits::ConnectionState;
+    use mesh_protocol::SessionStatus;
+    use std::collections::HashSet;
+    for ok in [false, true] {
+        let n = NotifyEngine::new();
+        let mut live = HashSet::new();
+        apply_connection_state(&mut live, &n, "h1", &connected(0));
+        let mut s = session("s1", "任务", None);
+        s.status = SessionStatus::Running;
+        let update = |s| mesh_protocol::Event::SessionUpdated {
+            session: Box::new(s),
+        };
+        send(&n, "h1", 10, Some("s1"), update(s.clone()));
+        apply_connection_state(
+            &mut live,
+            &n,
+            "h1",
+            &ConnectionState::Reconnecting { attempt: 1 },
+        );
+        apply_connection_state(&mut live, &n, "h1", &connected(12));
+        s.status = if ok {
+            SessionStatus::Idle
+        } else {
+            SessionStatus::Error
+        };
+        s.unread = true;
+        send(&n, "h1", 11, Some("s1"), update(s));
+        assert_eq!(
+            send(&n, "h1", 12, Some("s1"), finish("t1", ok, false, None)).len(),
+            1
+        );
+        assert!(n.drain_catchups().is_empty());
+        assert_eq!(
+            send(&n, "h1", 13, Some("s1"), finish("t2", ok, false, None)).len(),
+            1
+        );
+    }
+}

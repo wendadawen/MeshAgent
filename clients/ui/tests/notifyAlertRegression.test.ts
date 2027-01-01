@@ -77,6 +77,25 @@ function setDocFocusState(focused: boolean, hidden = false) {
 }
 
 describe("alertBatch 纯状态机收敛、水位与回退", () => {
+  it("重连只补报每个会话最后一个仍未读的结果，跨批已读和旧轮次不再弹窗", () => {
+    const b = createAlertBatcher();
+    b.onConnected("hub-a", 0, true);
+    b.onConnected("hub-a", 6, true);
+    const update = (seq: number, sid: string, unread = true) =>
+      env(seq, sid, { type: "session_updated", session: testSession({ id: sid, unread }) });
+    expect(
+      run(
+        b,
+        [update(1, "s1"), finEv(2, "s1", "t1"), update(3, "s2"), finEv(4, "s2", "t2")],
+        [al("s1", "done", "t1"), al("s2", "done", "t2")],
+      ),
+    ).toEqual([]);
+    expect(
+      run(b, [update(5, "s2", false), finEv(6, "s1", "t3", false)], [al("s1", "failed", "t3")]),
+    ).toEqual([tgt("s1", "failed", "t3")]);
+    expect(run(b, [finEv(7, "s1", "t3", false)], [al("s1", "failed", "t3")])).toEqual([]);
+  });
+
   it("同批已解决与同/跨批重复均不打扰；按 Hub/会话/请求 ID 隔离并保留正常轮次后的异步提问", () => {
     const b = createAlertBatcher();
     const ap2 = al("s2", "approval", "ap-2");
