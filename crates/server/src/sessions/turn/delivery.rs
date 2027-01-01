@@ -6,6 +6,26 @@ use mesh_protocol::DecisionActor;
 use mesh_providers::{DriverSession, ProviderError, TurnInput};
 use std::sync::Arc;
 
+/// 只给切换或重建过的原生会话补题干，时间线仍记录用户原文。
+pub(super) fn question_context(
+    state: &crate::sessions::live::LiveState,
+    id: &str,
+    reset: bool,
+) -> Option<String> {
+    if !reset && state.session.agent_models.is_empty() {
+        return None;
+    }
+    let q = state.pending_questions.iter().find(|q| q.id == id)?;
+    let mut context = String::from("[正在回答的问题]");
+    for item in &q.items {
+        context.push_str(&format!("\n{}", item.prompt));
+        for (idx, opt) in item.options.iter().enumerate() {
+            context.push_str(&format!("\n{}. {}", idx + 1, opt.label));
+        }
+    }
+    Some(crate::util::truncate_chars(&context, 4096))
+}
+
 /// 送交驱动前为落盘了 `UserMessage` 的轮次补入跨 Agent 交接与断流续接上下文；
 /// 跨 Agent 交接游标等收到原生回执后再推进。
 pub(super) async fn deliver(
@@ -63,17 +83,8 @@ pub(super) async fn deliver(
             }
             if let Some(id) = &answering_question_id {
                 let state = live.inner.lock().await;
-                if (commit.is_some() || !state.session.agent_models.is_empty())
-                    && let Some(q) = state.pending_questions.iter().find(|q| &q.id == id)
-                {
-                    let mut context = String::from("[正在回答的问题]");
-                    for item in &q.items {
-                        context.push_str(&format!("\n{}", item.prompt));
-                        for (idx, opt) in item.options.iter().enumerate() {
-                            context.push_str(&format!("\n{}. {}", idx + 1, opt.label));
-                        }
-                    }
-                    sections.push(crate::util::truncate_chars(&context, 4096));
+                if let Some(context) = question_context(&state, id, commit.is_some()) {
+                    sections.push(context);
                 }
             }
             let composed = if sections.is_empty() {
@@ -144,9 +155,9 @@ pub(in crate::sessions) async fn confirm_delivery(
     if let Some(commit) = handoff {
         commit.commit(engine).await;
     }
-    if let Some(((text, actor), qid)) = answer {
-        if let Err(err) = resolve_deferred_question(engine, live, &text, actor, &qid).await {
-            tracing::error!(%qid,"回答已投递，保存失败：{err}");
-        }
+    if let Some(((text, actor), qid)) = answer
+        && let Err(err) = resolve_deferred_question(engine, live, &text, actor, &qid).await
+    {
+        tracing::error!(%qid,"回答已投递，保存失败：{err}");
     }
 }

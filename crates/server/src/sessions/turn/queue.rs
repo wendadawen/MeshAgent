@@ -45,7 +45,7 @@ pub(in crate::sessions) async fn try_steer(
     if !matches!(deferred, DeferredSteer::AnswerQuestion(_)) && text.trim_start().starts_with('/') {
         return Ok(SteerOutcome::NotSteered);
     }
-    let (session_id, turn_id, driver) = {
+    let (session_id, turn_id, driver, context) = {
         let state = live.inner.lock().await;
         if state.session.status != SessionStatus::Running
             || state.gate != QueueGate::Open
@@ -62,22 +62,30 @@ pub(in crate::sessions) async fn try_steer(
             state.session.id.clone(),
             turn_id.to_owned(),
             Arc::clone(driver),
+            match deferred {
+                DeferredSteer::AnswerQuestion(id) => {
+                    super::delivery::question_context(&state, id, false)
+                }
+                DeferredSteer::Ignore => None,
+            },
         )
     };
     let input = TurnInput {
         delivery_id: None,
-        text: text.to_owned(),
+        text: context.map_or_else(
+            || text.to_owned(),
+            |q| format!("{q}\n\n[用户最新消息]\n{text}"),
+        ),
         images: images.to_vec(),
     };
     match driver.steer(&input).await {
         Ok(()) => {
-            let steered_text = input.text.clone();
             if let Err(err) = engine::publish(
                 engine,
                 Some(&session_id),
                 Event::UserSteered {
                     turn_id,
-                    text: input.text,
+                    text: text.to_owned(),
                     images: input.images,
                 },
             )
@@ -85,23 +93,11 @@ pub(in crate::sessions) async fn try_steer(
             {
                 return Ok(SteerOutcome::SteeredPersistFailed(err));
             }
-            if !steered_text.trim().is_empty() {
-                match deferred {
-                    DeferredSteer::Ignore => {}
-                    DeferredSteer::AnswerQuestion(qid) => {
-                        if let Err(err) = resolve_deferred_question(
-                            engine,
-                            live,
-                            &steered_text,
-                            DecisionActor::Human,
-                            qid,
-                        )
-                        .await
-                        {
-                            return Ok(SteerOutcome::SteeredPersistFailed(err));
-                        }
-                    }
-                }
+            if let DeferredSteer::AnswerQuestion(qid) = deferred
+                && let Err(err) =
+                    resolve_deferred_question(engine, live, text, DecisionActor::Human, qid).await
+            {
+                return Ok(SteerOutcome::SteeredPersistFailed(err));
             }
             Ok(SteerOutcome::Steered)
         }

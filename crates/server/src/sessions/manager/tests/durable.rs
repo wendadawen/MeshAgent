@@ -367,6 +367,63 @@ async fn internal_send_uses_link_limits() -> TestResult {
 }
 
 #[tokio::test]
+async fn switched_agent_receives_question_when_steering_answer() -> TestResult {
+    let cfg = FakeDriverConfig {
+        native_steer: true,
+        turn_hook: Some(Arc::new(|ctx| {
+            ctx.emit(DriverEvent::ToolStarted {
+                call_id: "tool".into(),
+                name: "test".into(),
+                input_summary: String::new(),
+            });
+            Ok(true)
+        })),
+        ..FakeDriverConfig::new(ProviderKind::Claude)
+    };
+    let log = cfg.steered.clone();
+    let first = FakeDriverConfig {
+        turn_hook: Some(Arc::new(|ctx| {
+            ctx.emit(ask());
+            ctx.finish(true);
+            Ok(true)
+        })),
+        ..FakeDriverConfig::new(ProviderKind::Mock)
+    };
+    let h = TestHub::with_drivers(
+        "steer-answer",
+        vec![
+            Arc::new(FakeDriver::from_config(first)),
+            Arc::new(FakeDriver::from_config(cfg)),
+        ],
+    )
+    .await?;
+    let id = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    let mut rx = h.manager.subscribe();
+    h.manager.send_message(&id, "选择", vec![], false).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    h.manager
+        .switch_session_agent(super::agent_switch::switch(&id, ProviderKind::Claude))
+        .await?;
+    h.manager.send_message(&id, "/检查", vec![], false).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::ToolStarted { .. })).await?;
+    h.manager.respond_question(&id, "q", "乙").await?;
+    assert!(log.lock().await[0].contains("选哪个"));
+    assert!(
+        h.manager
+            .get_session_detail(&id, None)
+            .await?
+            .events
+            .iter()
+            .any(|ev| matches!(&ev.event,Event::UserSteered{text,..} if text=="乙"))
+    );
+    h.manager.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn crash_releases_unconfirmed_answer_for_live_catchup() -> TestResult {
     let (h, sid, ch) = manual_events().await?;
     let mut rx = h.manager.subscribe();
