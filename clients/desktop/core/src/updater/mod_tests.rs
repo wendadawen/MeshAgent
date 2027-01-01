@@ -44,6 +44,7 @@ fn test_release(version: &str) -> Result<PendingDesktopRelease, String> {
         version: version.into(),
         url,
         signature: "sig".into(),
+        size: None,
         notes: Some("notes".into()),
         protocol_version: Some(PROTOCOL_VERSION),
         winning_prefix: None,

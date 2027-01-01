@@ -78,6 +78,7 @@ pub struct VerifiedDesktopRelease {
     pub version: String,
     pub url: Url,
     pub signature: String,
+    pub size: Option<u64>,
     pub notes: Option<String>,
     pub protocol_version: Option<u16>,
     pub winning_prefix: Option<String>,
@@ -98,6 +99,7 @@ struct DesktopManifest {
 struct DesktopPlatformEntry {
     url: String,
     signature: String,
+    size: Option<u64>,
 }
 
 fn parse_desktop_manifest(
@@ -124,6 +126,12 @@ fn parse_desktop_manifest(
     if !is_allowed_release_asset(repo, &asset_url) {
         return Err("更新清单中的安装包地址不属于官方发布仓库".into());
     }
+    if entry
+        .size
+        .is_some_and(|size| size == 0 || size > MAX_DESKTOP_ARCHIVE_BYTES)
+    {
+        return Err("更新清单中的安装包大小无效".into());
+    }
     let sig = entry.signature.trim();
     if sig.is_empty() {
         return Err("更新清单缺少安装包签名".into());
@@ -140,6 +148,7 @@ fn parse_desktop_manifest(
         version: strip_v_prefix(&manifest.version).to_owned(),
         url: asset_url,
         signature: sig.to_owned(),
+        size: entry.size,
         notes,
         protocol_version: manifest.protocol_version,
         winning_prefix: prefix.map(str::to_owned),
@@ -321,7 +330,7 @@ where
             final_path: &final_path,
             part_path,
             part: StreamPartSpec {
-                expected_size: None,
+                expected_size: release.size,
                 max_bytes: MAX_DESKTOP_ARCHIVE_BYTES,
                 max_duration: DOWNLOAD_MAX_DURATION,
             },

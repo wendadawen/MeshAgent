@@ -251,7 +251,8 @@ export function UpdateBanner() {
         <span className={styles.msg}>
           <Icon name="spin" size={13} spin />
           <span>
-            正在下载 v{update.version}（{update.percent}%）
+            正在下载 v{update.version}
+            {update.percent > 0 ? `（${update.percent}%）` : "…"}
           </span>
         </span>
       </div>

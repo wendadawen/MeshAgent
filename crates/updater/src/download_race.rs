@@ -17,11 +17,10 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::download_part::{
-    DownloadVerifier, INTERRUPTED_MSG, OpenDownload, PartError, PartFileGuard, PartWriter,
-    ResumePoint, StreamPartSpec, validate_response_head,
+    DownloadVerifier, INTERRUPTED_MSG, OpenDownload, PartError, PartWriter, ResumePoint,
+    StreamPartSpec, validate_response_head,
 };
 use crate::http::DOWNLOAD_READ_TIMEOUT;
-use crate::util::sync_parent_dir;
 
 /// 单个候选源在竞速期率先攒满 1 MiB 即直接胜出（避免 CDN 极小首包突发误判，同时把总瞬时内存控制在 ≤ 4 MiB）。
 pub(crate) const RACE_WIN_BYTES: usize = 1024 * 1024;
@@ -85,7 +84,7 @@ enum RaceCmd {
 }
 
 enum RaceEvent {
-    FirstByte,
+    FirstByte(usize, bool),
     Ready(usize),
     Failed(usize, String),
 }
@@ -127,9 +126,7 @@ async fn run_racer(mut ctx: RacerCtx) {
             return;
         }
     };
-    let total = head.total;
-    let mut skip = head.skip;
-    let max_allowed = total.unwrap_or(ctx.spec.max_bytes).saturating_sub(offset);
+    let max_allowed = head.end.unwrap_or(ctx.spec.max_bytes) - head.start;
     let mut buf = Vec::with_capacity(ctx.win_bytes.min(64 * 1024));
     let mut reached_eof = false;
 
@@ -140,7 +137,7 @@ async fn run_racer(mut ctx: RacerCtx) {
                 if let Some(RaceCmd::Promote(reply)) = cmd {
                     let _ = reply.send(OpenDownload {
                         idx: ctx.idx,
-                        total,
+                        head,
                         buffered: buf,
                         remaining: Some(resp),
                     });
@@ -148,15 +145,7 @@ async fn run_racer(mut ctx: RacerCtx) {
                 return;
             }
             next = resp.chunk() => match next {
-                Ok(Some(mut chunk)) => {
-                    if skip > 0 {
-                        let drop_len = usize::try_from(skip).unwrap_or(usize::MAX).min(chunk.len());
-                        skip -= drop_len as u64;
-                        chunk = chunk.split_off(drop_len);
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                    }
+                Ok(Some(chunk)) => {
                     let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
                     if next_len > max_allowed {
                         let msg = "安装包大小超出签名清单预期".into();
@@ -167,9 +156,9 @@ async fn run_racer(mut ctx: RacerCtx) {
                     buf.extend_from_slice(&chunk);
                     ctx.received.store(buf.len(), Ordering::Release);
                     if was_empty && !buf.is_empty() {
-                        let _ = ctx.evt_tx.send(RaceEvent::FirstByte).await;
+                        let _ = ctx.evt_tx.send(RaceEvent::FirstByte(ctx.idx, head.start < offset)).await;
                     }
-                    if buf.len() >= ctx.win_bytes {
+                    if buf.len() >= ctx.win_bytes || head.end == Some(head.start + next_len) {
                         let _ = ctx.evt_tx.send(RaceEvent::Ready(ctx.idx)).await;
                         break;
                     }
@@ -179,8 +168,8 @@ async fn run_racer(mut ctx: RacerCtx) {
                         let _ = ctx.evt_tx.send(RaceEvent::Failed(ctx.idx, "下载的安装包内容为空".into())).await;
                         return;
                     }
-                    let got = offset + buf.len() as u64;
-                    if let Some(expected) = total && got != expected {
+                    let got = head.start + buf.len() as u64;
+                    if let Some(expected) = head.end && got != expected {
                         let msg = format!("安装包下载不完整（预期 {expected} 字节，实际 {got} 字节）");
                         let _ = ctx.evt_tx.send(RaceEvent::Failed(ctx.idx, msg)).await;
                         return;
@@ -201,7 +190,7 @@ async fn run_racer(mut ctx: RacerCtx) {
     if let Some(RaceCmd::Promote(reply)) = ctx.cmd_rx.recv().await {
         let _ = reply.send(OpenDownload {
             idx: ctx.idx,
-            total,
+            head,
             buffered: buf,
             remaining: (!reached_eof).then_some(resp),
         });
@@ -232,7 +221,11 @@ async fn try_promote(idx: usize, cleanup: &mut RaceCleanup) -> Option<OpenDownlo
     Some(winner)
 }
 
-fn pick_best_received(failed: &[bool], received: &[Arc<AtomicUsize>]) -> Option<usize> {
+fn pick_best_received(
+    failed: &[bool],
+    received: &[Arc<AtomicUsize>],
+    full: &[bool],
+) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, (&is_failed, counter)) in failed.iter().zip(received.iter()).enumerate() {
         if is_failed {
@@ -242,7 +235,7 @@ fn pick_best_received(failed: &[bool], received: &[Arc<AtomicUsize>]) -> Option<
         if bytes == 0 {
             continue;
         }
-        if best.is_none_or(|(_, best_bytes)| bytes > best_bytes) {
+        if best.is_none_or(|(i, best_bytes)| (!full[idx], bytes) > (!full[i], best_bytes)) {
             best = Some((idx, bytes));
         }
     }
@@ -284,6 +277,7 @@ pub(crate) async fn race_download_candidates(
 
     let mut cleanup = RaceCleanup { cmd_txs };
     let mut failed = vec![false; count];
+    let mut full = vec![false; count];
     let mut alive = count;
     let mut last_error = String::from("下载安装包失败");
     let mut window_deadline: Option<Instant> = None;
@@ -294,12 +288,16 @@ pub(crate) async fn race_download_candidates(
         let in_window = window_deadline.is_some();
         tokio::select! {
             evt = evt_rx.recv() => match evt {
-                Some(RaceEvent::FirstByte) => {
+                Some(RaceEvent::FirstByte(idx, fallback)) => {
+                    full[idx] = fallback;
                     if window_deadline.is_none() {
                         window_deadline = Some(Instant::now() + cfg.window);
                     }
                 }
                 Some(RaceEvent::Ready(idx)) => {
+                    if full[idx] && alive > 1 {
+                        continue;
+                    }
                     if let Some(res) = try_promote(idx, &mut cleanup).await {
                         return Ok(res);
                     }
@@ -329,7 +327,7 @@ pub(crate) async fn race_download_candidates(
                     cleanup.cancel_all();
                     return Err("下载响应头超时".into());
                 }
-                while let Some(best_idx) = pick_best_received(&failed, &received) {
+                while let Some(best_idx) = pick_best_received(&failed, &received, &full) {
                     if let Some(res) = try_promote(best_idx, &mut cleanup).await {
                         return Ok(res);
                     }
@@ -418,17 +416,9 @@ impl RaceDownloadOpts {
     }
 }
 
-async fn commit_part(part_path: &Path, final_path: &Path) -> Result<(), String> {
-    if let Err(err) = tokio::fs::rename(part_path, final_path).await {
-        let _ = tokio::fs::remove_file(part_path).await;
-        return Err(format!("落盘安装包失败: {err}"));
-    }
-    sync_parent_dir(final_path).await;
-    Ok(())
-}
-
 struct ProgressDedupe<F> {
     last: Option<u64>,
+    restarting: bool,
     on_progress: F,
 }
 
@@ -436,12 +426,17 @@ impl<F: FnMut(u64)> ProgressDedupe<F> {
     fn new(on_progress: F) -> Self {
         Self {
             last: None,
+            restarting: false,
             on_progress,
         }
     }
 
     fn emit(&mut self, pct: u64) {
-        if self.last != Some(pct) {
+        // 丢弃分片后改为不定进度，避免百分比从 99 跳回个位数。
+        if pct == 0 && self.last.is_some() {
+            self.restarting = true;
+        }
+        if self.last != Some(pct) && (!self.restarting || pct == 0 || pct == 100) {
             self.last = Some(pct);
             (self.on_progress)(pct);
         }
@@ -459,7 +454,6 @@ async fn download_from_group<F: FnMut(u64)>(
     group: &[DownloadCandidate],
     writer: &mut PartWriter,
     opts: RaceDownloadOpts,
-    deadline: Instant,
     verifier: DownloadVerifier<'_>,
     progress: &mut ProgressDedupe<F>,
 ) -> Result<(), GroupError> {
@@ -471,13 +465,30 @@ async fn download_from_group<F: FnMut(u64)>(
         let raced = race_download_candidates(group, opts.part, before, opts.race).await;
         let result = match raced {
             Ok(winner) => {
+                if before.offset > 0 && before.total.is_some() && winner.head.total != before.total
+                {
+                    if winner.head.start != 0 && group.len() > 1 {
+                        break PartError::Corrupt("下载源整包长度不同，改为单源下载".into());
+                    }
+                    if progress.restarting && winner.head.start != 0 {
+                        break PartError::Interrupted("下载源反复更改整包长度".into());
+                    }
+                    if let Err(err) = writer.reset().await {
+                        break PartError::Fatal(err);
+                    }
+                    progress.emit(0);
+                    used.fill(false);
+                    if winner.head.start != 0 {
+                        continue;
+                    }
+                }
                 let url = &group[winner.idx].url;
                 used[winner.idx] = true;
                 tracing::info!(%url, offset = before.offset, "更新并行测速胜出，锁定最快下载源");
                 let policy = (group.len() > 1 && slow_switches < MAX_SLOW_SWITCHES)
                     .then_some(opts.low_speed);
                 writer
-                    .append(winner, deadline, policy, &mut |pct| progress.emit(pct))
+                    .append(winner, policy, &mut |pct| progress.emit(pct))
                     .await
             }
             Err(err) => Err(PartError::Interrupted(err)),
@@ -501,7 +512,7 @@ async fn download_from_group<F: FnMut(u64)>(
             continue;
         }
         idle_retries += 1;
-        if offset == 0 || idle_retries > MAX_IDLE_RETRIES || Instant::now() >= deadline {
+        if offset == 0 || idle_retries > MAX_IDLE_RETRIES {
             break PartError::Interrupted(err);
         }
         tokio::time::sleep(opts.idle_retry_delay).await;
@@ -526,48 +537,56 @@ where
 {
     let deadline = Instant::now() + opts.part.max_duration;
     let mut progress = ProgressDedupe::new(on_progress);
-    let mut part_guard = PartFileGuard::new(part_path.clone());
-    let mut writer = PartWriter::create(&part_path, opts.part).await?;
-    let mut last_error = String::from("没有可用的更新下载源");
-    let mut groups = VecDeque::from([candidates]);
+    let transfer = async {
+        let mut writer = PartWriter::create(&part_path, opts.part).await?;
+        let mut last_error = String::from("没有可用的更新下载源");
+        let mut groups = VecDeque::from([candidates]);
 
-    while let Some(group) = groups.pop_front() {
-        progress.emit(0);
-        let failed =
-            match download_from_group(&group, &mut writer, opts, deadline, verifier, &mut progress)
-                .await
-            {
-                Ok(()) => {
-                    drop(writer);
-                    part_guard.disarm();
-                    commit_part(&part_path, final_path).await?;
-                    progress.emit(100);
-                    return Ok(final_path.to_path_buf());
+        while let Some(group) = groups.pop_front() {
+            progress.emit(0);
+            let failed =
+                match download_from_group(&group, &mut writer, opts, verifier, &mut progress).await
+                {
+                    Ok(()) => return Ok(writer),
+                    Err(failed) => failed,
+                };
+            last_error = match failed.error {
+                PartError::Fatal(err) => return Err(err),
+                PartError::Corrupt(err) => {
+                    tracing::warn!(error = %err, "更新包校验失败，改为逐源单独重新下载");
+                    if group.len() > 1 {
+                        groups.extend(
+                            group
+                                .into_iter()
+                                .enumerate()
+                                .filter(|(idx, _)| failed.sole_source != Some(*idx))
+                                .map(|(_, cand)| vec![cand]),
+                        );
+                    }
+                    err
                 }
-                Err(failed) => failed,
+                PartError::Interrupted(err) | PartError::Slow(err) => err,
             };
-        last_error = match failed.error {
-            PartError::Fatal(err) => return Err(err),
-            PartError::Corrupt(err) => {
-                tracing::warn!(error = %err, "更新包校验失败，改为逐源单独重新下载");
-                if group.len() > 1 {
-                    groups.extend(
-                        group
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(idx, _)| failed.sole_source != Some(*idx))
-                            .map(|(_, cand)| vec![cand]),
-                    );
-                }
-                err
+            if !groups.is_empty() {
+                writer.reset().await?;
             }
-            PartError::Interrupted(err) | PartError::Slow(err) => err,
-        };
-        if !groups.is_empty() {
-            writer.reset().await?;
         }
+        Err(last_error)
+    };
+    // 截止时间覆盖创建、全部竞速、退避与校验。通过后提交不可再由计时器打断。
+    let timeout = "下载耗时超出安全上限";
+    if opts.part.max_duration.is_zero() {
+        return Err(timeout.into());
     }
-    Err(last_error)
+    let writer = tokio::time::timeout_at(deadline, transfer)
+        .await
+        .map_err(|_| timeout)??;
+    if Instant::now() >= deadline {
+        return Err(timeout.into());
+    }
+    writer.commit(final_path).await?;
+    progress.emit(100);
+    Ok(final_path.to_owned())
 }
 
 #[cfg(test)]

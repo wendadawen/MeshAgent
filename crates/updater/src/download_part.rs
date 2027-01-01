@@ -3,11 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use crate::util::sync_parent_dir;
 use reqwest::header::CONTENT_RANGE;
 use reqwest::{Response, StatusCode};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::time::Instant;
 
 use crate::download_race::{LowSpeedPolicy, LowSpeedWatch};
 use crate::http::DOWNLOAD_READ_TIMEOUT;
@@ -84,93 +83,131 @@ pub(crate) enum PartError {
 /// 竞速胜出并已打开的下载流：携带竞速期已收字节与原 HTTP 连接。
 pub(crate) struct OpenDownload {
     pub(crate) idx: usize,
-    pub(crate) total: Option<u64>,
+    pub(crate) head: ResponseHead,
     pub(crate) buffered: Vec<u8>,
     pub(crate) remaining: Option<Response>,
 }
 
-/// 已校验的响应头：`skip` 为源忽略 `Range` 返回整包时需要丢弃的前缀字节数。
+/// 仅清单大小具有权威性。每次重新取整包时按新响应估算长度。
 pub(crate) struct ResponseHead {
+    pub(crate) start: u64,
     pub(crate) total: Option<u64>,
-    pub(crate) skip: u64,
+    pub(crate) end: Option<u64>,
 }
 
-fn parse_content_range(raw: &str) -> Option<(u64, Option<u64>)> {
+fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
     let (range, total) = raw.trim().strip_prefix("bytes ")?.split_once('/')?;
-    let (start, _) = range.split_once('-')?;
-    let total = match total.trim() {
+    let (start, end) = range.split_once('-')?;
+    let total = match total {
         "*" => None,
         n => Some(n.parse().ok()?),
     };
-    Some((start.trim().parse().ok()?, total))
+    let end = end.parse::<u64>().ok()?.checked_add(1)?;
+    Some((start.parse().ok()?, end, total))
 }
 
-/// 校验下载响应头：首段须为 200；续传须为起点与总大小一致的 206，或可跳过前缀的 200。
 pub(crate) fn validate_response_head(
     resp: &Response,
     spec: StreamPartSpec,
     resume: ResumePoint,
 ) -> Result<ResponseHead, String> {
-    let status = resp.status();
-    let (declared, skip) = if status == StatusCode::OK {
-        (resp.content_length(), resume.offset)
-    } else if status == StatusCode::PARTIAL_CONTENT && resume.offset > 0 {
-        let (start, total) = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range)
-            .ok_or("下载源返回的续传范围无效")?;
-        if start != resume.offset {
-            return Err("下载源返回的续传起点不一致".into());
+    let (start, end, declared) = match resp.status() {
+        StatusCode::OK => (0, None, resp.content_length()),
+        StatusCode::PARTIAL_CONTENT if resume.offset > 0 => {
+            let (start, end, declared) = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or("下载源返回的续传范围无效")?;
+            if start != resume.offset
+                || end <= start
+                || resp.content_length().is_some_and(|len| len != end - start)
+            {
+                return Err("下载源返回的续传范围与实际长度不一致".into());
+            }
+            (start, Some(end), declared)
         }
-        (total, 0)
-    } else {
-        return Err(format!("下载源返回 HTTP {}", status.as_u16()));
+        status => return Err(format!("下载源返回 HTTP {}", status.as_u16())),
     };
     if declared == Some(0) {
         return Err("下载的安装包内容为空".into());
     }
-    let known = spec.expected_size.or(resume.total);
-    if let (Some(expected), Some(len)) = (known, declared)
+    if let (Some(expected), Some(len)) = (spec.expected_size, declared)
         && len != expected
     {
         return Err(format!(
             "安装包大小与签名清单不匹配（预期 {expected} 字节，响应 {len} 字节）"
         ));
     }
-    let total = known.or(declared);
+    let total = spec
+        .expected_size
+        .or(declared)
+        .or_else(|| if start > 0 { resume.total } else { None });
     if total.is_some_and(|t| t > spec.max_bytes) {
         return Err("安装包超出安全大小上限".into());
     }
-    Ok(ResponseHead { total, skip })
+    if end.is_some_and(|n| n > total.unwrap_or(spec.max_bytes)) {
+        return Err("续传范围超出安装包大小".into());
+    }
+    Ok(ResponseHead {
+        start,
+        total,
+        end: end.or(total),
+    })
 }
 
 /// 跨下载源复用的分片写入器。
 pub(crate) struct PartWriter {
     file: tokio::fs::File,
+    guard: PartFileGuard,
     spec: StreamPartSpec,
     resume: ResumePoint,
 }
 
 impl PartWriter {
     pub(crate) async fn create(path: &Path, spec: StreamPartSpec) -> Result<Self, String> {
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let file = opts
-            .open(path)
-            .await
-            .map_err(|err| format!("创建临时安装包失败: {err}"))?;
-        Ok(Self {
-            file,
-            spec,
-            resume: ResumePoint {
-                offset: 0,
-                total: spec.expected_size,
-            },
+        let path = path.to_owned();
+        // 独占创建和取得清理权在同一任务完成，等待者取消也会析构返回值。
+        tokio::task::spawn_blocking(move || {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts
+                .open(&path)
+                .map_err(|err| format!("创建临时安装包失败: {err}"))?;
+            Ok(Self {
+                file: tokio::fs::File::from_std(file),
+                guard: PartFileGuard::new(path),
+                spec,
+                resume: ResumePoint {
+                    offset: 0,
+                    total: spec.expected_size,
+                },
+            })
         })
+        .await
+        .map_err(|err| format!("创建临时安装包异常: {err}"))?
+    }
+
+    pub(crate) async fn commit(self, path: &Path) -> Result<(), String> {
+        drop(self.file);
+        let mut guard = self.guard;
+        let dest = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            std::fs::rename(&guard.path, dest)?;
+            guard.disarm();
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .map_err(|e| format!("提交安装包异常: {e}"))?
+        .map_err(|e| format!("落盘安装包失败: {e}"))?;
+        sync_parent_dir(path).await;
+        Ok(())
     }
 
     pub(crate) fn resume_point(&self) -> ResumePoint {
@@ -224,37 +261,69 @@ impl PartWriter {
     pub(crate) async fn append(
         &mut self,
         open: OpenDownload,
-        deadline: Instant,
         low_speed: Option<LowSpeedPolicy>,
         on_progress: &mut impl FnMut(u64),
     ) -> Result<(), PartError> {
-        self.resume.total = self.resume.total.or(open.total);
-        self.write(&open.buffered, on_progress).await?;
-        let mut watch = low_speed.map(LowSpeedWatch::new);
-        if let Some(resp) = open.remaining {
-            let mut stream = resp.bytes_stream();
-            while !self.is_complete() {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(PartError::Fatal("下载耗时超出安全上限".into()));
-                }
-                let max_step = watch.as_ref().map_or(DOWNLOAD_READ_TIMEOUT, |w| {
-                    DOWNLOAD_READ_TIMEOUT.min(w.stall_timeout())
-                });
-                let step = (deadline - now).min(max_step);
-                let Ok(next) = tokio::time::timeout(step, stream.next()).await else {
-                    return Err(PartError::Interrupted("读取安装包分块超时".into()));
+        let head = open.head;
+        // 200 的旧前缀在胜出后流式跳过，持续收包时不占用响应头等待时间。
+        let mut skip = self.resume.offset - head.start;
+        self.resume.total = head.total;
+        let mut watch = None;
+        let mut stream = open.remaining;
+        let mut first = Some(open.buffered);
+        loop {
+            let chunk;
+            let buffered;
+            let bytes: &[u8] = if let Some(buf) = first.take() {
+                buffered = buf;
+                &buffered
+            } else {
+                let Some(resp) = stream.as_mut() else { break };
+                let step = watch
+                    .as_ref()
+                    .map_or(DOWNLOAD_READ_TIMEOUT, |w: &LowSpeedWatch| {
+                        DOWNLOAD_READ_TIMEOUT.min(w.stall_timeout())
+                    });
+                let Some(data) = tokio::time::timeout(step, resp.chunk())
+                    .await
+                    .map_err(|_| PartError::Interrupted("读取安装包分块超时".into()))?
+                    .map_err(|err| {
+                        tracing::debug!(error = %err, "更新下载流中断");
+                        PartError::Interrupted(INTERRUPTED_MSG.into())
+                    })?
+                else {
+                    break;
                 };
-                let Some(chunk) = next else { break };
-                let chunk = chunk.map_err(|err| {
-                    tracing::debug!(error = %err, "更新下载流中断");
-                    PartError::Interrupted(INTERRUPTED_MSG.into())
-                })?;
-                self.write(&chunk, on_progress).await?;
-                if let Some(watch) = watch.as_mut() {
-                    watch.record(chunk.len() as u64).map_err(PartError::Slow)?;
-                }
+                chunk = data;
+                &chunk
+            };
+            let drop_len = skip.min(bytes.len() as u64);
+            skip -= drop_len;
+            let bytes = &bytes[usize::try_from(drop_len).unwrap_or(bytes.len())..];
+            if bytes.is_empty() {
+                continue;
             }
+            if head
+                .end
+                .is_some_and(|end| self.resume.offset + bytes.len() as u64 > end)
+            {
+                return Err(PartError::Corrupt("续传内容超出声明范围".into()));
+            }
+            self.write(bytes, on_progress).await?;
+            if self.is_complete() {
+                return Ok(());
+            }
+            if head.end == Some(self.resume.offset) {
+                break;
+            }
+            if let Some(watch) = watch.as_mut() {
+                watch.record(bytes.len() as u64).map_err(PartError::Slow)?;
+            } else {
+                watch = low_speed.map(LowSpeedWatch::new);
+            }
+        }
+        if skip != 0 || head.end.is_some_and(|end| self.resume.offset != end) {
+            return Err(PartError::Interrupted("安装包下载不完整".into()));
         }
         match self.resume {
             ResumePoint { offset: 0, .. } => {

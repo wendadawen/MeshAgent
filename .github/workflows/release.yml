@@ -356,7 +356,7 @@ jobs:
           test -s "$ARTIFACT" && test -s "${ARTIFACT}.sig"
           PLATFORM=$([ "$(uname -m)" = "arm64" ] && echo "darwin-aarch64" || echo "darwin-x86_64")
           node .github/scripts/write-release-manifest.mjs macos \
-            "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "target/release/bundle/latest.json"
+            "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "$ARTIFACT" "target/release/bundle/latest.json"
           npm --prefix clients/mobile run tauri -- signer sign "$PWD/target/release/bundle/latest.json"
           test -s target/release/bundle/latest.json.sig
           shopt -s nullglob
@@ -472,7 +472,7 @@ jobs:
           npm --prefix clients/mobile run tauri -- signer sign "$ARTIFACT"
           test -s "${ARTIFACT}.sig"
           node .github/scripts/write-release-manifest.mjs macos \
-            "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "${ARTIFACT}.sig" "${work_dir}/latest.json"
+            "$VERSION" "$PLATFORM" "${RELEASE_BASE_URL}MeshAgent.app.tar.gz" "$ARTIFACT" "${work_dir}/latest.json"
           npm --prefix clients/mobile run tauri -- signer sign "${work_dir}/latest.json"
           test -s "${work_dir}/latest.json.sig"
           # 上传前复核远端归档元数据未发生变化，消除本机 --clobber 上传与云端补签的竞态。

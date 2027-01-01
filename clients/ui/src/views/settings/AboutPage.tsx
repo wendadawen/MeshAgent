@@ -76,7 +76,7 @@ export function AboutPage() {
       case "waiting_idle":
         return `${appVer} · 已预约空闲后自动更新至 v${update.version}（${update.activeWork} 个任务运行中）`;
       case "downloading":
-        return `正在下载 v${update.version}（${update.percent}%）`;
+        return `正在下载 v${update.version}${update.percent > 0 ? `（${update.percent}%）` : "…"}`;
       case "installing":
         return isUiHotUpdate
           ? `正在应用界面更新 v${update.version}…`
