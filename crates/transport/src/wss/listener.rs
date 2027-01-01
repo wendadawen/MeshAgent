@@ -49,40 +49,30 @@ struct UnlockRequest {
     ack: oneshot::Sender<bool>,
 }
 
-/// 单飞管理在途大帧放行回执：同一 `conn_id` 并发请求合并等待同一回执，避免伪报拒绝。
+/// 每代控制通道只登记本代的回执，外层加密通道已串行化同一连接的放行。
 #[derive(Default)]
 struct PendingUnlocks {
-    waiters: HashMap<String, Vec<oneshot::Sender<bool>>>,
+    waiters: HashMap<String, oneshot::Sender<bool>>,
 }
 
 impl PendingUnlocks {
-    /// 返回 `true` 表示需要向中继发送新的 `unlock` 指令；`false` 表示已合并或已拒绝。
     fn register(&mut self, conn_id: &str, ack: oneshot::Sender<bool>) -> bool {
         if ack.is_closed() {
             return false;
         }
         // 清除已超时或取消的等待者，避免未返回回执的中继耗尽名额。
-        self.waiters.retain(|_, list| {
-            list.retain(|w| !w.is_closed());
-            !list.is_empty()
-        });
-        if let Some(list) = self.waiters.get_mut(conn_id) {
-            list.push(ack);
-            return false;
-        }
-        if self.waiters.len() >= MAX_PENDING_UNLOCKS {
+        self.waiters.retain(|_, waiter| !waiter.is_closed());
+        if self.waiters.len() >= MAX_PENDING_UNLOCKS || self.waiters.contains_key(conn_id) {
             let _ = ack.send(false);
             return false;
         }
-        self.waiters.insert(conn_id.to_owned(), vec![ack]);
+        self.waiters.insert(conn_id.to_owned(), ack);
         true
     }
 
     fn resolve(&mut self, conn_id: &str, ok: bool) {
-        if let Some(list) = self.waiters.remove(conn_id) {
-            for ack in list {
-                let _ = ack.send(ok);
-            }
+        if let Some(ack) = self.waiters.remove(conn_id) {
+            let _ = ack.send(ok);
         }
     }
 }

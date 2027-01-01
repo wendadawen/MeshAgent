@@ -58,6 +58,13 @@ async fn full_unlock_queue_waits_for_capacity_and_control_rotation_recovers() {
     .0
     .expect("闪断重连应恢复放行");
     slot_tx.send_replace(None);
+    let start = Instant::now();
+    assert!(
+        request_unlock(slot_rx.clone(), "持续离线".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(start.elapsed(), UNLOCK_TIMEOUT);
     drop(slot_tx);
     assert!(matches!(
         request_unlock(slot_rx, "通道已断".into()).await,
@@ -66,20 +73,22 @@ async fn full_unlock_queue_waits_for_capacity_and_control_rotation_recovers() {
 }
 
 #[test]
-fn pending_unlocks_coalesces_concurrent_requests_for_same_conn() {
+fn pending_unlock_preserves_original_waiter_and_reclaims_cancellations() {
     let mut pending = PendingUnlocks::default();
-    let (tx1, mut rx1) = oneshot::channel();
-    let (tx2, mut rx2) = oneshot::channel();
-    assert!(pending.register("cid-same", tx1), "首次请求应触发外发");
-    assert!(
-        !pending.register("cid-same", tx2),
-        "同连接并发请求应单飞合并，不得重复外发或立即失败"
-    );
-    assert!(rx2.try_recv().is_err(), "合并等待者不应被提前伪报拒绝");
-
-    pending.resolve("cid-same", true);
-    assert_eq!(rx1.try_recv(), Ok(true));
-    assert_eq!(rx2.try_recv(), Ok(true));
+    let (tx, mut rx) = oneshot::channel();
+    assert!(pending.register("active", tx));
+    let (dup, mut duplicate) = oneshot::channel();
+    assert!(!pending.register("active", dup));
+    assert_eq!(duplicate.try_recv(), Ok(false));
+    let (cancelled, old) = oneshot::channel();
+    assert!(pending.register("retry", cancelled));
+    drop(old);
+    let (retry, mut fresh) = oneshot::channel();
+    assert!(pending.register("retry", retry));
+    pending.resolve("active", true);
+    pending.resolve("retry", false);
+    assert_eq!(rx.try_recv(), Ok(true));
+    assert_eq!(fresh.try_recv(), Ok(false));
 }
 
 #[tokio::test]
