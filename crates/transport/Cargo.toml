@@ -55,5 +55,6 @@ zeroize = { workspace = true, optional = true }       # 私钥与明文安全擦
 zstd = { workspace = true, optional = true }          # 加密前明文帧 Zstd 压缩
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] } # 单测虚拟时钟
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] } # 真 TLS 端到端单测
 rcgen = "0.13"                                                                              # 单测生成本地自签证书

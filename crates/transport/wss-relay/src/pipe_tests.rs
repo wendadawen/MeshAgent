@@ -47,7 +47,7 @@ async fn blocked_writer_does_not_block_reverse_traffic_or_forward_ping() {
     .expect("反向通信被慢写阻塞");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dead_link_under_one_way_hub_flood_is_reaped_by_ping_probe() {
     let (mut link_raw, left_raw) = duplex(1024);
     let left = WebSocketStream::from_raw_socket(left_raw, Role::Server, None).await;

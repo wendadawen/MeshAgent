@@ -55,3 +55,14 @@ test("V50-177: findTestSleepLines 拦截跨行 sleep、sleep_ms、导入别名�
   ].join("\n");
   assert.deepEqual(findTestSleepLines(src, 0), [3, 5, 6, 7, 8, 9]);
 });
+
+test("单测中的 interval 只能由虚拟时钟驱动", () => {
+  const src = `#[tokio::test(start_paused = true)]
+async fn virtual_clock() { let t = interval(d); }
+#[tokio::test]
+async fn real_clock() {
+    let a = tokio::time::interval(d);
+    let b = interval_at(now, d);
+}`;
+  assert.deepEqual(findTestSleepLines(src), [5, 6]);
+});

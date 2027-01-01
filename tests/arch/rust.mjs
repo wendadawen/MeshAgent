@@ -366,13 +366,26 @@ function hasValidAllowSleepReason(rawLine) {
 }
 
 /** 扫描 Rust 测试切片中未经 `allow-sleep: <理由>` 豁免的裸 `sleep` / `sleep_until` / `sleep_ms` 及别名调用行号。 */
-export function findTestSleepLines(slice, startLine = 0) {
+export function findTestSleepLines(slice, startLine = 0, unitTest = true) {
   const rawLines = slice.split("\n");
   const code = maskRustNonCode(slice, true);
   const aliases = [...collectSleepAliases(code)].map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const names = ["sleep(?:_until|_ms)?", ...aliases].join("|");
   const callRe = new RegExp(`(?<!\\bfn\\s+)\\b(?:${names})\\s*\\(`, "g");
   const hits = new Set();
+  // 集成测试可轮询外部进程，单测的周期性写入和限速必须使用虚拟时钟。
+  if (unitTest) {
+    const paused = [];
+    const attr = /#\s*\[\s*tokio::test\s*\([^)]*\bstart_paused\s*=\s*true\b[^)]*\)\s*\][^{]*\{/g;
+    for (const m of code.matchAll(attr)) {
+      paused.push([m.index, skipBalanced(code, m.index + m[0].length - 1, "{", "}")]);
+    }
+    for (const m of code.matchAll(/(?<!\bfn\s+)\binterval(?:_at)?\s*\(/g)) {
+      if (!paused.some(([start, end]) => start <= m.index && m.index < end)) {
+        hits.add(startLine + code.slice(0, m.index).split("\n").length);
+      }
+    }
+  }
   for (const m of code.matchAll(callRe)) {
     const lineIdx = code.slice(0, m.index).split("\n").length - 1;
     if (!hasValidAllowSleepReason(rawLines[lineIdx] ?? "")) {

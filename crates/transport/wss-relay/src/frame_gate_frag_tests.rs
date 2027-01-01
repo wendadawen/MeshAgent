@@ -45,7 +45,7 @@ async fn drain_frame<R: AsyncReadExt + Unpin>(reader: &mut R, len: usize, buf: &
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fragment_timeout_disconnects_stalled_jumbo_holder_despite_pong_replies() {
     let quota = InflightQuota::default();
     let initial = quota.available_global();
@@ -103,7 +103,7 @@ async fn fragment_timeout_disconnects_stalled_jumbo_holder_despite_pong_replies(
     }
     timeout(Duration::from_secs(2), async {
         while !quota.debug_state().3 {
-            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -140,7 +140,7 @@ async fn fragment_timeout_disconnects_stalled_jumbo_holder_despite_pong_replies(
     hub_drain.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn control_pong_with_payload_and_empty_continuation_do_not_renew_progress() {
     let quota = InflightQuota::default();
     let initial = quota.available_global();
@@ -203,7 +203,7 @@ async fn control_pong_with_payload_and_empty_continuation_do_not_renew_progress(
     spam.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fragment_payload_bytes_renew_progress_but_total_cap_stops_trickle() {
     let quota = InflightQuota::default();
     let initial = quota.available_global();
@@ -259,7 +259,7 @@ async fn fragment_payload_bytes_renew_progress_but_total_cap_stops_trickle() {
     trickle.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_fin0_and_stalled_final_fin1_payload_timeout_and_release_quota() {
     let quota = InflightQuota::default();
     let initial = quota.available_global();
@@ -325,7 +325,7 @@ async fn empty_fin0_and_stalled_final_fin1_payload_timeout_and_release_quota() {
     assert!(h2.pop_completed().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn quota_wait_exempts_progress_timeout_until_total_cap() {
     let quota = InflightQuota::new(128 * 1024, 64 * 1024);
     let held = quota.try_acquire(64 * 1024).expect("hold half quota");

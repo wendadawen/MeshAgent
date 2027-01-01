@@ -120,7 +120,7 @@ mod tests {
     use super::*;
     use futures_util::sink;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn progress_renews_frame_timeout_but_not_message_deadline() {
         // 用周期性开放的写窗口模拟慢链路；整条消息跨越多个单帧预算。
         let step = Duration::from_millis(250);
@@ -157,7 +157,7 @@ mod tests {
         assert!(err.to_string().contains("总超时"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_flush_expires_with_one_frame_budget() {
         let mut sink = Box::pin(sink::unfold((), |_, _: Message| {
             std::future::pending::<io::Result<()>>()

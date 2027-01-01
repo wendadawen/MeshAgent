@@ -142,7 +142,7 @@ async fn wake_probe_reply_cancels_inflight_replacement_dial() {
     let _ = timeout(BOUND, join).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn inflight_silent_rpc_triggers_throttled_active_probe() {
     let dialer = Arc::new(ScriptedDialer::new());
     let (ch1, mut peer1) = mock_pair("lan");
@@ -186,7 +186,7 @@ async fn inflight_silent_rpc_triggers_throttled_active_probe() {
         panic!("持续静默冷却到期后应再次探活");
     };
     assert!(
-        first_probe_at.elapsed() >= Duration::from_millis(90),
+        first_probe_at.elapsed() >= timing.inflight_probe_cooldown,
         "探活必须受最小间隔节流，实际间隔: {:?}",
         first_probe_at.elapsed()
     );

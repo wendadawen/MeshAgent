@@ -527,8 +527,8 @@ function checkTestHygiene() {
   ]);
 
   const scanSlice = (r, slice, startLine) => {
-    for (const lineNo of findTestSleepLines(slice, startLine)) {
-      fail("test-no-sleep", `${r}:${lineNo} 禁止在 Rust 测试中使用固定 sleep`);
+    for (const lineNo of findTestSleepLines(slice, startLine, r.includes("/src/"))) {
+      fail("test-no-sleep", `${r}:${lineNo} 禁止固定等待，单测 interval 须使用虚拟时钟`);
     }
   };
 
