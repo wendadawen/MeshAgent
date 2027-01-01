@@ -257,9 +257,10 @@ impl LiveSession {
                     .dispatched()
                     .then(|| state.session.parent_id.clone())
                     .flatten();
+                // 配置同步失败需要先暂停，再与驱动自行退出共用同一轮次计数。
                 let fin = state
-                    .finish_turn_state(false, false)
-                    .map(|finished| (finished, collab_parent));
+                    .finish_with_queue(false, false, Some(mesh_protocol::ErrorCode::AgentExited))
+                    .map(|(finished, _)| (finished, collab_parent));
                 (fin, broadcast_held, None)
             } else if super::is_busy(state.session.status) {
                 let broadcast_held = state.hold_if_nonempty();
