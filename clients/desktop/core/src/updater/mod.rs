@@ -6,6 +6,7 @@ mod schedule;
 mod ui_hot;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -95,6 +96,7 @@ pub struct UpdaterManager {
     pub(crate) active_ui: Mutex<Option<ResolvedUiBundle>>,
     deferred: Mutex<DeferredSlot>,
     prefetch: PrefetchSlot,
+    probe_epoch: AtomicU64,
 }
 
 impl UpdaterManager {
@@ -113,6 +115,7 @@ impl UpdaterManager {
             active_ui: Mutex::new(initial_ui),
             deferred: Mutex::new(DeferredSlot::default()),
             prefetch: PrefetchSlot::default(),
+            probe_epoch: AtomicU64::default(),
         });
         schedule::start_background_scheduler(Arc::clone(&mgr));
         mgr
@@ -162,6 +165,17 @@ impl UpdaterManager {
         &self,
         input: SetUpdateConfigInput,
     ) -> Result<UpdaterConfig, ErrorPayload> {
+        let Some(_guard) = self
+            .core
+            .lock_operation_timeout(MANUAL_UPDATE_LOCK_TIMEOUT)
+            .await
+        else {
+            return Err(ErrorPayload::new(
+                ErrorCode::RateLimited,
+                "正在更新，请稍后重试",
+            ));
+        };
+        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         apply_config_in_dir(Some(self.config.app_data_dir.as_path()), input)
             .await
             .map_err(|err| {
@@ -200,13 +214,14 @@ impl UpdaterManager {
         current: &str,
         outcome: Result<ProbeOutcome<PendingDesktopRelease>, String>,
     ) -> Result<UpdateStateDto, ErrorPayload> {
+        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         match outcome {
             Ok(ProbeOutcome::Found { release, .. }) => {
                 let notes = release.notes();
                 let version = release.version().to_owned();
                 let protocol_version = release.protocol_version();
                 let update_kind = Some(release.update_kind());
-                self.prefetch.cancel_if_different(&version);
+                self.prefetch.cancel_if_different(&release);
                 let cached = self.find_verified_pending_cache(&release).await;
                 let ready = cached.is_some();
                 self.replace_pending(Some(PendingDesktopUpdate {
@@ -286,6 +301,7 @@ impl UpdaterManager {
                 "正在执行其他更新操作，请稍候重试",
             ));
         };
+        self.probe_epoch.fetch_add(1, Ordering::Relaxed);
         let from_watcher = from_watcher_gen.is_some();
         match from_watcher_gen {
             Some(generation) => {
@@ -434,9 +450,17 @@ impl UpdaterManager {
 
     /// 后台联网检查全程不占 `core.operation`，仅在写入结果时短暂加锁，不阻塞用户手动检查或立即更新。
     pub(super) async fn check_and_prefetch_background(self: &Arc<Self>) -> BgCheckOutcome {
-        if self.has_active_deferred_watcher() || self.core.try_lock_operation().is_none() {
+        let Some(_guard) = self.core.try_lock_operation() else {
+            return BgCheckOutcome::Skipped;
+        };
+        if self.has_active_deferred_watcher() {
             return BgCheckOutcome::Skipped;
         }
+        let epoch = self
+            .probe_epoch
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        drop(_guard);
         let cfg = self.get_config().await;
         if !cfg.auto_check {
             return BgCheckOutcome::Skipped;
@@ -446,24 +470,28 @@ impl UpdaterManager {
             Ok(ProbeOutcome::Found { release, .. }) => release,
             Ok(ProbeOutcome::UpToDate { .. }) | Err(_) => return BgCheckOutcome::Ran,
         };
-        let (outcome, prefetch) = self.commit_background_release(current, release).await;
-        if let Some(release) = prefetch {
+        self.commit_background_release(epoch, current, release, |release| {
             PrefetchSlot::spawn_background(Arc::clone(self), release, cfg);
-        }
-        outcome
+        })
+        .await
     }
 
-    /// 提交后台检查结果：检查期间用户已开始操作、已预约或版本已变化时放弃，返回需要预下载的版本。
-    pub(super) async fn commit_background_release(
+    /// 只在当前代次仍有效时提交结果并登记预下载，实际下载不持锁。
+    async fn commit_background_release(
         &self,
+        epoch: u64,
         current: String,
         release: PendingDesktopRelease,
-    ) -> (BgCheckOutcome, Option<PendingDesktopRelease>) {
+        prefetch: impl FnOnce(PendingDesktopRelease),
+    ) -> BgCheckOutcome {
         let Some(_guard) = self.core.try_lock_operation() else {
-            return (BgCheckOutcome::Skipped, None);
+            return BgCheckOutcome::Skipped;
         };
-        if self.has_active_deferred_watcher() || self.effective_version() != current {
-            return (BgCheckOutcome::Skipped, None);
+        if self.probe_epoch.load(Ordering::Relaxed) != epoch
+            || self.has_active_deferred_watcher()
+            || self.effective_version() != current
+        {
+            return BgCheckOutcome::Skipped;
         }
         if matches!(release, PendingDesktopRelease::Native(_)) {
             let suppressed = load_install_record_in_dir(Some(self.config.app_data_dir.as_path()))
@@ -481,12 +509,12 @@ impl UpdaterManager {
                     current,
                     message: format_suppressed_message(release.version()),
                 });
-                return (BgCheckOutcome::Ran, None);
+                return BgCheckOutcome::Ran;
             }
         }
         let version = release.version().to_owned();
-        if self.has_ready_for(&version) || self.prefetch.is_downloading_version(&version) {
-            return (BgCheckOutcome::Ran, None);
+        if self.has_ready_for(&release) || self.prefetch.is_downloading(&release) {
+            return BgCheckOutcome::Ran;
         }
         self.replace_pending(Some(PendingDesktopUpdate {
             release: release.clone(),
@@ -499,7 +527,8 @@ impl UpdaterManager {
             protocol_version: release.protocol_version(),
             update_kind: Some(release.update_kind()),
         });
-        (BgCheckOutcome::Ran, Some(release))
+        prefetch(release);
+        BgCheckOutcome::Ran
     }
 
     fn restored_pending_state(&self, current: &str) -> UpdateStateDto {
@@ -538,10 +567,11 @@ impl UpdaterManager {
         self.publish(self.restored_pending_state(current))
     }
 
-    fn has_ready_for(&self, version: &str) -> bool {
+    fn has_ready_for(&self, release: &PendingDesktopRelease) -> bool {
         self.core.with_pending(|p| {
             p.as_ref().is_some_and(|item| {
-                is_same_version(item.release.version(), version)
+                item.release.update_kind() == release.update_kind()
+                    && is_same_version(item.release.version(), release.version())
                     && item.cached_path.as_ref().is_some_and(|f| f.is_file())
             })
         })

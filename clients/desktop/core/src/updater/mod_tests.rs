@@ -69,6 +69,7 @@ fn test_manager(dir: &tempfile::TempDir) -> (Arc<UpdaterManager>, mpsc::Receiver
         active_ui: Mutex::new(None),
         deferred: Mutex::new(Default::default()),
         prefetch: Default::default(),
+        probe_epoch: Default::default(),
     });
     (mgr, rx)
 }
@@ -305,19 +306,41 @@ async fn background_result_yields_to_user_operation_and_version_change() -> Resu
 
     // 用户操作持锁或检查期间版本已变化时，后台结果不得覆盖状态。
     let guard = mgr.core.try_lock_operation().ok_or("应能加锁")?;
-    let (outcome, prefetch) = mgr
-        .commit_background_release("0.10.4".into(), rel.clone())
+    let mut prefetch = None;
+    let outcome = mgr
+        .commit_background_release(0, "0.10.4".into(), rel.clone(), |r| prefetch = Some(r))
         .await;
     assert_eq!(outcome, BgCheckOutcome::Skipped);
     assert!(prefetch.is_none());
     drop(guard);
-    let (outcome, _) = mgr
-        .commit_background_release("0.10.3".into(), rel.clone())
+    let outcome = mgr
+        .commit_background_release(0, "0.10.3".into(), rel.clone(), |r| prefetch = Some(r))
         .await;
     assert_eq!(outcome, BgCheckOutcome::Skipped);
     assert!(mgr.core.with_pending(|p| p.is_none()));
 
-    let (outcome, prefetch) = mgr.commit_background_release("0.10.4".into(), rel).await;
+    mgr.apply_manual_check_outcome(
+        "0.10.4",
+        Ok(ProbeOutcome::Found {
+            release: test_release("0.10.6")?,
+            winning_prefix: None,
+        }),
+    )
+    .await
+    .map_err(|e| e.detail)?;
+    let stale = mgr
+        .commit_background_release(0, "0.10.4".into(), rel.clone(), |r| prefetch = Some(r))
+        .await;
+    assert_eq!(stale, BgCheckOutcome::Skipped);
+    assert!(prefetch.is_none());
+    assert!(
+        matches!(mgr.state_snapshot(),UpdateStateDto::Available{version,..} if version=="0.10.6")
+    );
+    let outcome = mgr
+        .commit_background_release(1, "0.10.4".into(), test_release("0.10.7")?, |r| {
+            prefetch = Some(r)
+        })
+        .await;
     assert_eq!(outcome, BgCheckOutcome::Ran);
     assert!(prefetch.is_some());
     assert!(matches!(
@@ -335,11 +358,11 @@ async fn background_prefetch_allows_lock_free_check_and_manual_adoption() -> Res
     let done_tx = mgr.prefetch.insert_for_test("0.10.5", 42);
     // 预下载进行期间，core.operation 必须保持空闲，手动检查/安装不得被卡死。
     assert!(mgr.core.try_lock_operation().is_some());
-    assert!(mgr.prefetch.is_downloading_version("0.10.5"));
+    assert!(mgr.prefetch.is_downloading(&test_release("0.10.5")?));
 
     let adopted = mgr
         .prefetch
-        .try_adopt("0.10.5")
+        .try_adopt(&test_release("0.10.5")?)
         .ok_or("should adopt matching prefetch")?;
     assert_eq!(adopted.percent, 42);
     let fake_path = dir.path().join("MeshAgent-v0.10.5.app.tar.gz");

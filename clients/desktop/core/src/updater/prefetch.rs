@@ -13,11 +13,18 @@ use super::{PendingDesktopUpdate, UpdaterManager};
 struct ActivePrefetch {
     id: u64,
     version: String,
+    kind: mesh_updater::UpdateKind,
     percent: AtomicU64,
     /// 前台 `install_manual` 接管后置为 `true`，回调开始实时向 UI 上报 `Downloading`。
     foreground: AtomicBool,
     cancel_tx: watch::Sender<bool>,
     done_rx: watch::Receiver<Option<Result<PathBuf, String>>>,
+}
+
+impl ActivePrefetch {
+    fn matches(&self, release: &PendingDesktopRelease) -> bool {
+        self.kind == release.update_kind() && is_same_version(&self.version, release.version())
+    }
 }
 
 #[derive(Default)]
@@ -64,11 +71,11 @@ impl AdoptedPrefetch {
 }
 
 impl PrefetchSlot {
-    pub(super) fn is_downloading_version(&self, version: &str) -> bool {
+    pub(super) fn is_downloading(&self, release: &PendingDesktopRelease) -> bool {
         self.active
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|p| is_same_version(&p.version, version)))
+            .and_then(|guard| guard.as_ref().map(|p| p.matches(release)))
             .unwrap_or(false)
     }
 
@@ -80,11 +87,9 @@ impl PrefetchSlot {
         }
     }
 
-    pub(super) fn cancel_if_different(&self, version: &str) {
+    pub(super) fn cancel_if_different(&self, release: &PendingDesktopRelease) {
         if let Ok(mut guard) = self.active.lock()
-            && guard
-                .as_ref()
-                .is_some_and(|p| !is_same_version(&p.version, version))
+            && guard.as_ref().is_some_and(|p| !p.matches(release))
             && let Some(prev) = guard.take()
         {
             let _ = prev.cancel_tx.send(true);
@@ -92,10 +97,10 @@ impl PrefetchSlot {
     }
 
     /// 若后台预下载正拉取同一版本，则切换为前台接管模式并共享进度与最终结果。
-    pub(super) fn try_adopt(&self, version: &str) -> Option<AdoptedPrefetch> {
+    pub(super) fn try_adopt(&self, release: &PendingDesktopRelease) -> Option<AdoptedPrefetch> {
         let guard = self.active.lock().ok()?;
         let entry = guard.as_ref()?;
-        if !is_same_version(&entry.version, version) {
+        if !entry.matches(release) {
             return None;
         }
         entry.foreground.store(true, Ordering::Release);
@@ -127,6 +132,7 @@ impl PrefetchSlot {
             *guard = Some(Arc::new(ActivePrefetch {
                 id,
                 version: version.to_owned(),
+                kind: mesh_updater::UpdateKind::Native,
                 percent: AtomicU64::new(percent),
                 foreground: AtomicBool::new(false),
                 cancel_tx,
@@ -150,10 +156,7 @@ impl PrefetchSlot {
             let Ok(mut guard) = mgr.prefetch.active.lock() else {
                 return;
             };
-            if guard
-                .as_ref()
-                .is_some_and(|p| is_same_version(&p.version, &version))
-            {
+            if guard.as_ref().is_some_and(|p| p.matches(&release)) {
                 return;
             }
             if let Some(prev) = guard.take() {
@@ -165,6 +168,7 @@ impl PrefetchSlot {
             let entry = Arc::new(ActivePrefetch {
                 id,
                 version: version.clone(),
+                kind: release.update_kind(),
                 percent: AtomicU64::new(0),
                 foreground: AtomicBool::new(false),
                 cancel_tx,
@@ -211,7 +215,7 @@ impl PrefetchSlot {
             mgr.prefetch.clear_if_id(entry.id);
             let _ = done_tx.send(Some(res.clone()));
             if !cancelled && !entry.foreground.load(Ordering::Acquire) {
-                mgr.finalize_background_prefetch(&version, res);
+                mgr.finalize_background_prefetch(&entry, res);
             }
         });
     }
@@ -233,8 +237,8 @@ impl UpdaterManager {
             return Ok(cached.clone());
         }
         // 若后台预下载正在拉取同一版本，直接前台接管并共享进度，避免重复下载整包。
-        self.prefetch.cancel_if_different(&version);
-        if let Some(adopted) = self.prefetch.try_adopt(&version) {
+        self.prefetch.cancel_if_different(&pending.release);
+        if let Some(adopted) = self.prefetch.try_adopt(&pending.release) {
             self.publish(UpdateStateDto::Downloading {
                 current: current.to_owned(),
                 version: version.clone(),
@@ -276,9 +280,9 @@ impl UpdaterManager {
         Ok(path)
     }
 
-    pub(super) fn finalize_background_prefetch(
+    fn finalize_background_prefetch(
         &self,
-        version: &str,
+        entry: &ActivePrefetch,
         result: Result<PathBuf, String>,
     ) {
         let Some(_guard) = self.core.try_lock_operation() else {
@@ -289,7 +293,7 @@ impl UpdaterManager {
                 let mut updated = None;
                 self.core.with_pending(|p| {
                     if let Some(item) = p
-                        && is_same_version(item.release.version(), version)
+                        && entry.matches(&item.release)
                     {
                         updated = Some((
                             item.release.clone(),
@@ -320,7 +324,7 @@ impl UpdaterManager {
                     },
                     UpdateStateDto::Ready {
                         current,
-                        version: version.to_owned(),
+                        version: entry.version.clone(),
                         notes,
                         protocol_version,
                         update_kind,
