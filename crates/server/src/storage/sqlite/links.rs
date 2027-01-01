@@ -7,8 +7,12 @@ use super::SqliteStore;
 use super::codec::{LINK_COLS, LINK_INFO_COLS, codec_err, is_unique_violation, query_err};
 use crate::storage::{StoreError, StoredLink};
 
-fn link_info(row:&sqlx::sqlite::SqliteRow)->Result<LinkInfo,StoreError>{
-    Ok(LinkInfo{id:row.try_get("id").map_err(query_err)?,name:row.try_get("name").map_err(query_err)?,last_seen_at:row.try_get("last_seen_at").map_err(query_err)?})
+fn link_info(row: &sqlx::sqlite::SqliteRow) -> Result<LinkInfo, StoreError> {
+    Ok(LinkInfo {
+        id: row.try_get("id").map_err(query_err)?,
+        name: row.try_get("name").map_err(query_err)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(query_err)?,
+    })
 }
 
 impl SqliteStore {
@@ -60,7 +64,11 @@ impl SqliteStore {
         else {
             return Ok(None);
         };
-        Ok(Some(StoredLink{info:link_info(&row)?,token_hash:row.try_get("token_hash").map_err(query_err)?,paired_at:row.try_get("paired_at").map_err(query_err)?}))
+        Ok(Some(StoredLink {
+            info: link_info(&row)?,
+            token_hash: row.try_get("token_hash").map_err(query_err)?,
+            paired_at: row.try_get("paired_at").map_err(query_err)?,
+        }))
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
@@ -72,8 +80,11 @@ impl SqliteStore {
         rows.iter().map(link_info).collect()
     }
 
-    pub async fn list_link_token_hashes(&self)->Result<Vec<(String,String)>,StoreError>{
-        sqlx::query_as("SELECT id,token_hash FROM links ORDER BY paired_at ASC").fetch_all(&self.pool).await.map_err(query_err)
+    pub async fn list_link_token_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        sqlx::query_as("SELECT id,token_hash FROM links ORDER BY paired_at ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_err)
     }
 
     pub async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
@@ -112,9 +123,15 @@ impl SqliteStore {
         Ok(result.rows_affected() > 0)
     }
 
-    pub async fn list_external_mcps(&self)->Result<Vec<ExternalMcpServer>,StoreError>{
-        let rows:Vec<(String,String)>=sqlx::query_as("SELECT name,payload_json FROM external_mcps ORDER BY name").fetch_all(&self.pool).await.map_err(query_err)?;
-        rows.into_iter().map(|(_,payload)|serde_json::from_str(&payload).map_err(codec_err)).collect()
+    pub async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT name,payload_json FROM external_mcps ORDER BY name")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(query_err)?;
+        rows.into_iter()
+            .map(|(_, payload)| serde_json::from_str(&payload).map_err(codec_err))
+            .collect()
     }
 
     pub async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
