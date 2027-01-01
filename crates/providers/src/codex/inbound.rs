@@ -112,7 +112,7 @@ pub(super) async fn handle_server_request(
                 PendingQuestion {
                     rpc: Arc::clone(rpc),
                     rpc_id: rpc_id.clone(),
-                    question_keys: q.keys,
+                    question: q.clone(),
                     turn_gen,
                 },
             )

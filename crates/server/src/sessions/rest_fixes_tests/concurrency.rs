@@ -394,7 +394,7 @@ async fn stop_driver_bounded_returns_when_driver_hangs() -> TestResult {
         async fn respond_question(
             &self,
             _question_id: &str,
-            _answer: &str,
+            _answer: &[mesh_protocol::QuestionAnswer],
         ) -> Result<(), mesh_providers::ProviderError> {
             Ok(())
         }

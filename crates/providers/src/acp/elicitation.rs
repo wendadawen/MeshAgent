@@ -5,15 +5,12 @@ use std::collections::{HashMap, HashSet};
 use mesh_protocol::{QuestionItem, QuestionOption};
 use serde_json::{Map, Value, json};
 
-use crate::acp::elicitation_match::{
-    match_choice, natural_key_cmp, parse_boolean_answer, parse_multi_choice_answer,
-    parse_number_answer, split_single_with_other,
-};
-use crate::acp::permission::{
-    allows_builtin_auto_match, cancelled_outcome, has_diff_content, has_shell_input,
-};
+use crate::acp::elicitation_match::{natural_key_cmp, parse_number_answer};
+use crate::acp::permission::{allows_builtin_auto_match, has_diff_content, has_shell_input};
 use crate::json_util::str_field;
-use crate::question::{decode_answers_by_key, has_numbered_answer_line};
+use crate::question::checked_answers;
+use crate::traits::ProviderError;
+use mesh_protocol::QuestionAnswer;
 
 /// ACP 上游提问回包信封格式（上游 ACP 草案 `session/elicitation` 与正式规范 `elicitation/create` 并存）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,8 +40,6 @@ enum FieldKind {
 struct ElicitationField {
     key: String,
     other_key: Option<String>,
-    required: bool,
-    other_required: bool,
     kind: FieldKind,
 }
 
@@ -54,14 +49,6 @@ pub(crate) struct ParsedElicitation {
     pub items: Vec<QuestionItem>,
     pub envelope: ElicitationEnvelope,
     fields: Vec<ElicitationField>,
-}
-
-/// 解析后的 `interaction_*` 权限转提问请求。
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedInteraction {
-    pub items: Vec<QuestionItem>,
-    /// `(option_id, display_label)` 列表，用于回传精准 `optionId`。
-    pub options: Vec<(String, String)>,
 }
 
 /// 判断 `session/request_permission` 是否为 `agy` 原生交互提问：
@@ -84,7 +71,7 @@ pub(crate) fn is_interaction_permission(params: &Value) -> bool {
 }
 
 /// 将 `interaction_*` 权限请求映射为同步提问结构。
-pub(crate) fn parse_interaction_question(params: &Value) -> Option<ParsedInteraction> {
+pub(crate) fn parse_interaction_question(params: &Value) -> Option<QuestionItem> {
     if !is_interaction_permission(params) {
         return None;
     }
@@ -97,7 +84,6 @@ pub(crate) fn parse_interaction_question(params: &Value) -> Option<ParsedInterac
         return None;
     }
     let mut seen_ids = HashSet::new();
-    let mut options = Vec::with_capacity(raw_options.len());
     let mut q_options = Vec::with_capacity(raw_options.len());
     for opt in raw_options {
         let opt_id = str_field(opt, "optionId")?;
@@ -109,8 +95,8 @@ pub(crate) fn parse_interaction_question(params: &Value) -> Option<ParsedInterac
             .filter(|s| !s.is_empty())
             .unwrap_or(opt_id)
             .to_owned();
-        options.push((opt_id.to_owned(), label.clone()));
         q_options.push(QuestionOption {
+            description: None,
             id: opt_id.to_owned(),
             label,
         });
@@ -122,38 +108,26 @@ pub(crate) fn parse_interaction_question(params: &Value) -> Option<ParsedInterac
         .filter(|s| !s.is_empty())
         .unwrap_or("请选择一项")
         .to_owned();
-    Some(ParsedInteraction {
-        items: vec![QuestionItem {
-            id: tool_call_id,
-            prompt,
-            options: q_options,
-            multi_select: false,
-        }],
-        options,
+    Some(QuestionItem {
+        id: tool_call_id,
+        prompt,
+        options: q_options,
+        multi_select: false,
+        required: true,
+        allow_text: false,
     })
 }
 
-/// 将用户回答映射回 `interaction_*` 的 `optionId` 回包；取消或空回答返回 `cancelled`。
-pub(crate) fn encode_interaction_outcome(options: &[(String, String)], raw_answer: &str) -> Value {
-    if raw_answer.trim().is_empty() {
-        return cancelled_outcome();
-    }
-    let trimmed = raw_answer.trim();
-    // 优先精确匹配原始 optionId（保留含首尾空白的不透明 ID），再回退到 trim 与标签匹配。
-    let matched = options
-        .iter()
-        .find(|(id, _)| id == raw_answer)
-        .or_else(|| options.iter().find(|(id, _)| id == trimmed))
-        .or_else(|| options.iter().find(|(_, label)| label == trimmed))
-        .or_else(|| {
-            options
-                .iter()
-                .find(|(_, label)| label.eq_ignore_ascii_case(trimmed))
-        });
-    match matched {
-        Some((opt_id, _)) => json!({ "outcome": { "outcome": "selected", "optionId": opt_id } }),
-        None => cancelled_outcome(),
-    }
+pub(crate) fn encode_interaction_outcome(
+    item: &QuestionItem,
+    answer: &[QuestionAnswer],
+) -> Result<Value, ProviderError> {
+    checked_answers(std::slice::from_ref(item), answer)?;
+    let option_id = answer
+        .first()
+        .and_then(|a| a.option_ids.first())
+        .ok_or_else(|| ProviderError::InvalidInput("请选择一项".into()))?;
+    Ok(json!({"outcome":{"outcome":"selected","optionId":option_id}}))
 }
 
 /// 构造 `elicitation` 取消回包。
@@ -212,6 +186,7 @@ pub(crate) fn parse_elicitation_request(
                 raw_fields.get(base),
                 Some(FieldKind::SingleChoice(_) | FieldKind::MultiChoice(_))
             )
+            && !required_keys.contains(key.as_str())
             && is_other_text_field(&props[key])
         {
             folded_other.insert(key.clone());
@@ -248,10 +223,12 @@ pub(crate) fn parse_elicitation_request(
             FieldKind::Boolean => (
                 vec![
                     QuestionOption {
+                        description: None,
                         id: "true".into(),
                         label: "是".into(),
                     },
                     QuestionOption {
+                        description: None,
                         id: "false".into(),
                         label: "否".into(),
                     },
@@ -261,20 +238,17 @@ pub(crate) fn parse_elicitation_request(
             FieldKind::SingleChoice(choices) => (to_question_options(choices), false),
             FieldKind::MultiChoice(choices) => (to_question_options(choices), true),
         };
-        let other_required = other_key
-            .as_deref()
-            .is_some_and(|k| required_keys.contains(k));
         items.push(QuestionItem {
             id: key.to_owned(),
             prompt,
+            required: required_keys.contains(key),
+            allow_text: options.is_empty() || other_key.is_some(),
             options,
             multi_select,
         });
         fields.push(ElicitationField {
             key: key.to_owned(),
             other_key,
-            required: required_keys.contains(key),
-            other_required,
             kind,
         });
     }
@@ -289,103 +263,41 @@ pub(crate) fn parse_elicitation_request(
 }
 
 impl ParsedElicitation {
-    /// 将用户回答编码为 ACP `elicitation` 响应体；空回答或必填未满足时返回 `cancel`。
-    pub(crate) fn encode_response(&self, raw_answer: &str) -> Value {
-        if raw_answer.trim().is_empty() {
-            return elicitation_cancel_response(self.envelope);
-        }
-        let keys: Vec<String> = self.fields.iter().map(|f| f.key.clone()).collect();
-        // 多字段表单收到无编号回答时严禁把同一值广播填入所有字段。
-        if keys.len() > 1 && !has_numbered_answer_line(keys.len(), raw_answer) {
-            return elicitation_cancel_response(self.envelope);
-        }
-        let decoded = decode_answers_by_key(&keys, raw_answer);
-        let mut answer_map: HashMap<&str, &str> = HashMap::with_capacity(decoded.len());
-        for (k, v) in &decoded {
-            answer_map.insert(k.as_str(), v.as_str());
-        }
-
+    pub(crate) fn encode_response(
+        &self,
+        answers: &[QuestionAnswer],
+    ) -> Result<Value, ProviderError> {
         let mut content = Map::new();
-        for field in &self.fields {
-            let raw = answer_map
-                .get(field.key.as_str())
-                .copied()
-                .map(str::trim)
-                .unwrap_or("");
-            if raw.is_empty() || raw == "未选" {
-                if field.required || field.other_required {
-                    return elicitation_cancel_response(self.envelope);
-                }
-                continue;
-            }
-            match &field.kind {
-                FieldKind::Text => {
-                    content.insert(field.key.clone(), Value::String(raw.to_owned()));
-                }
-                FieldKind::Boolean => {
-                    let Some(flag) = parse_boolean_answer(raw) else {
-                        return elicitation_cancel_response(self.envelope);
-                    };
-                    content.insert(field.key.clone(), Value::Bool(flag));
-                }
-                FieldKind::Number { integer } => {
-                    let Some(num) = parse_number_answer(raw, *integer) else {
-                        return elicitation_cancel_response(self.envelope);
-                    };
-                    content.insert(field.key.clone(), Value::Number(num));
-                }
-                FieldKind::SingleChoice(choices) => {
-                    if let Some(const_val) = match_choice(choices, raw) {
-                        content.insert(field.key.clone(), Value::String(const_val.to_owned()));
-                    } else if let Some((const_val, extra)) =
-                        split_single_with_other(choices, raw, field.other_key.is_some())
-                    {
-                        content.insert(field.key.clone(), Value::String(const_val.to_owned()));
-                        if let Some(other_key) = &field.other_key {
-                            content.insert(other_key.clone(), Value::String(extra));
-                        }
-                    } else if let Some(other_key) = &field.other_key {
-                        content.insert(other_key.clone(), Value::String(raw.to_owned()));
-                    } else {
-                        return elicitation_cancel_response(self.envelope);
-                    }
-                }
-                FieldKind::MultiChoice(choices) => {
-                    let (selected, extra) = parse_multi_choice_answer(choices, raw);
-                    if !extra.is_empty() && field.other_key.is_none() {
-                        return elicitation_cancel_response(self.envelope);
-                    }
-                    if !selected.is_empty() {
-                        content.insert(field.key.clone(), Value::Array(selected));
-                    }
-                    if !extra.is_empty()
-                        && let Some(other_key) = &field.other_key
-                    {
-                        content.insert(other_key.clone(), Value::String(extra));
-                    }
-                    let has_primary = content.contains_key(&field.key);
-                    let has_other = field
-                        .other_key
-                        .as_deref()
-                        .is_some_and(|k| content.contains_key(k));
-                    if field.required && !has_primary && !has_other {
-                        return elicitation_cancel_response(self.envelope);
-                    }
-                }
-            }
-            if field.other_required
-                && field
-                    .other_key
-                    .as_deref()
-                    .is_some_and(|k| !content.contains_key(k))
+        for (index, answer, _) in checked_answers(&self.items, answers)? {
+            let field = &self.fields[index];
+            let text = answer.text.trim();
+            if !text.is_empty()
+                && let Some(key) = &field.other_key
             {
-                return elicitation_cancel_response(self.envelope);
+                content.insert(key.clone(), json!(text));
             }
+            let value = match &field.kind {
+                FieldKind::Text => json!(text),
+                FieldKind::Number { integer } => {
+                    Value::Number(parse_number_answer(text, *integer).ok_or_else(|| {
+                        ProviderError::InvalidInput(format!(
+                            "第 {} 题请输入{}",
+                            index + 1,
+                            if *integer { "整数" } else { "数字" }
+                        ))
+                    })?)
+                }
+                _ if answer.option_ids.is_empty() => continue,
+                FieldKind::Boolean => Value::Bool(answer.option_ids[0] == "true"),
+                FieldKind::SingleChoice(_) => json!(answer.option_ids[0]),
+                FieldKind::MultiChoice(_) => json!(answer.option_ids),
+            };
+            content.insert(field.key.clone(), value);
         }
-        wrap_envelope(
+        Ok(wrap_envelope(
             self.envelope,
-            json!({ "action": "accept", "content": content }),
-        )
+            json!({"action":"accept","content":content}),
+        ))
     }
 }
 
@@ -509,6 +421,7 @@ fn to_question_options(choices: &[ChoiceSpec]) -> Vec<QuestionOption> {
     choices
         .iter()
         .map(|c| QuestionOption {
+            description: None,
             id: c.const_val.clone(),
             label: c.label.clone(),
         })

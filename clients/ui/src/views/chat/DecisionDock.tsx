@@ -1,3 +1,4 @@
+import type { QuestionAnswer } from "../../protocol";
 // 输入舱上方的停靠待决区：集中展示当前会话与直属子会话的待审批/待提问，支持原地批准、切题与折叠。
 
 import {
@@ -48,7 +49,7 @@ const DockedQuestionItem = memo(function DockedQuestionItem(props: {
     sessionId: string,
     requestId: string,
     isChildSource: boolean,
-    text: string,
+    text: QuestionAnswer[],
   ) => Promise<boolean>;
 }) {
   const {
@@ -265,7 +266,7 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
   );
 
   const handleSubmitAnswer = useCallback(
-    (sid: string, requestId: string, isChildSource: boolean, text: string) =>
+    (sid: string, requestId: string, isChildSource: boolean, text: QuestionAnswer[]) =>
       submitDecision(sid, requestId, isChildSource, () => answer(sid, requestId, text)),
     [submitDecision],
   );

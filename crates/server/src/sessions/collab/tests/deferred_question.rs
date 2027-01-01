@@ -326,6 +326,8 @@ async fn queued_reply_resolves_deferred_question_after_launch_next_delivery() ->
                     prompt: "请确认排队回复".into(),
                     options: Vec::new(),
                     multi_select: false,
+                    required: false,
+                    allow_text: true,
                 }],
                 deferred: true,
             });

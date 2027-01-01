@@ -1,9 +1,22 @@
 //! 审批与提问裁决及升级：支持人工审批纠偏、父代答异步提问锁外探测与待父请求升级。
 
+use mesh_protocol::QuestionAnswer;
 use mesh_protocol::{
     ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, SessionStatus, TurnKind,
 };
 use uuid::Uuid;
+
+enum Submission<'a> {
+    Text(&'a str),
+    Items(&'a [QuestionAnswer]),
+}
+
+fn answer_error(error: mesh_providers::ProviderError) -> SessionError {
+    match error {
+        mesh_providers::ProviderError::InvalidInput(message) => SessionError::InvalidInput(message),
+        other => provider_err(other),
+    }
+}
 
 use crate::sessions::SessionError;
 use crate::sessions::live::{MAX_LAUNCH_RETRIES, is_busy, provider_err};
@@ -158,8 +171,13 @@ impl SessionManager {
         question_id: &str,
         answer: &str,
     ) -> Result<(), SessionError> {
-        self.respond_question_inner(session_id, question_id, answer, None)
-            .await
+        self.respond_question_inner(
+            session_id,
+            question_id,
+            Submission::Text(answer.trim()),
+            None,
+        )
+        .await
     }
 
     /// 受限入口：在子会话 `action` 锁内复核 `parent_id` 归属后代答子会话提问（不持双锁）。
@@ -170,7 +188,23 @@ impl SessionManager {
         question_id: &str,
         answer: &str,
     ) -> Result<(), SessionError> {
-        self.respond_question_inner(child_id, question_id, answer, Some(parent_id))
+        self.respond_question_inner(
+            child_id,
+            question_id,
+            Submission::Text(answer.trim()),
+            Some(parent_id),
+        )
+        .await
+    }
+
+    pub(crate) async fn respond_question_items(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answers: &[QuestionAnswer],
+        parent: Option<&str>,
+    ) -> Result<(), SessionError> {
+        self.respond_question_inner(session_id, question_id, Submission::Items(answers), parent)
             .await
     }
 
@@ -178,10 +212,9 @@ impl SessionManager {
         &self,
         session_id: &str,
         question_id: &str,
-        answer: &str,
+        submission: Submission<'_>,
         expected_parent: Option<&str>,
     ) -> Result<(), SessionError> {
-        let answer = answer.trim();
         let actor = if expected_parent.is_some() {
             DecisionActor::ParentSession
         } else {
@@ -202,10 +235,12 @@ impl SessionManager {
         if expected_parent.is_none() && live.inner.lock().await.session.archived {
             return Err(SessionError::Archived);
         }
-        if answer.is_empty() {
-            return Err(SessionError::InvalidInput("回答不能为空".into()));
+        if let Submission::Text(text) = submission {
+            if text.is_empty() {
+                return Err(SessionError::InvalidInput("回答不能为空".into()));
+            }
+            check_message_text_bytes(text)?;
         }
-        check_message_text_bytes(answer)?;
         live.touch().await;
         // 父代答异步提问涉及 CLI 模型授权探测，必须在获取 `child.action` 前完成，避免阻塞打断与归档。
         let mut checked_delegated: Option<(ProviderKind, String)> =
@@ -237,7 +272,7 @@ impl SessionManager {
             } else {
                 None
             };
-        let (_action, driver, is_deferred, is_top_level) = loop {
+        let (_action, driver, is_deferred, is_top_level, items) = loop {
             let action = live.action.lock().await;
             let inspect = {
                 let state = live.inner.lock().await;
@@ -276,12 +311,13 @@ impl SessionManager {
                         state.driver.clone(),
                         item.deferred,
                         state.session.parent_id.is_none(),
+                        item.items.clone(),
                     ))
                 }
             };
             match inspect {
-                Ok((driver, is_deferred, is_top_level)) => {
-                    break (action, driver, is_deferred, is_top_level);
+                Ok((driver, is_deferred, is_top_level, items)) => {
+                    break (action, driver, is_deferred, is_top_level, items);
                 }
                 Err((provider, model)) => {
                     drop(action);
@@ -297,6 +333,28 @@ impl SessionManager {
                 }
             }
         };
+        let single;
+        let summary;
+        let (answers, answer) = match submission {
+            Submission::Text(text) if is_deferred => (&[][..], text),
+            Submission::Text(text) => {
+                let [item] = items.as_slice() else {
+                    return Err(SessionError::InvalidInput("多题请逐题提交回答".into()));
+                };
+                single = [QuestionAnswer {
+                    item_id: item.id.clone(),
+                    option_ids: Vec::new(),
+                    text: text.into(),
+                }];
+                (&single[..], text)
+            }
+            Submission::Items(answers) => {
+                summary =
+                    mesh_providers::question_summary(&items, answers).map_err(answer_error)?;
+                (answers, summary.as_str())
+            }
+        };
+        check_message_text_bytes(answer)?;
         if let Some(parent_id) = expected_parent {
             let parent = self.ensure_active_top_parent(parent_id).await?;
             let child_perm = live.inner.lock().await.session.permission;
@@ -468,9 +526,9 @@ impl SessionManager {
             return Err(SessionError::Provider("会话驱动未就绪".into()));
         };
         driver
-            .respond_question(question_id, answer)
+            .respond_question(question_id, answers)
             .await
-            .map_err(provider_err)?;
+            .map_err(answer_error)?;
         // 仅在 SQLite 落盘成功后同步移除内存待决提问与切回 Running/Idle，避免失败后内存/DB 永久分裂。
         live.commit_session_event(
             &self.engine,

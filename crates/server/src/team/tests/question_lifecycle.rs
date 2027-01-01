@@ -88,10 +88,13 @@ pub(super) fn scripted_mock_driver(release: Arc<Notify>) -> Arc<dyn SessionDrive
                         id: "q1".into(),
                         prompt: "请确认继续方案？".into(),
                         options: vec![QuestionOption {
+                            description: None,
                             id: "a".into(),
                             label: "继续".into(),
                         }],
                         multi_select: false,
+                        required: false,
+                        allow_text: true,
                     }],
                     deferred,
                 });

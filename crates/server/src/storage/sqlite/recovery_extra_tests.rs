@@ -89,6 +89,8 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
                         prompt: "继续吗？".into(),
                         options: vec![],
                         multi_select: false,
+                        required: false,
+                        allow_text: true,
                     }],
                     deferred: false,
                     awaiting_parent: false,

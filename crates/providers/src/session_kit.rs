@@ -467,6 +467,18 @@ impl<T> PendingMap<T> {
             .ok_or_else(|| ProviderError::InvalidInput(format!("{missing_prefix}: {id}")))
     }
 
+    /// 只有编码成功才能取走待回答请求，校验失败可在原卡片上重试。
+    pub(crate) async fn take_question<R>(
+        &self,
+        id: &str,
+        encode: impl FnOnce(&T) -> Result<R, ProviderError>,
+    ) -> Result<(T, R), ProviderError> {
+        let mut items = self.items.lock().await;
+        let missing = || ProviderError::InvalidInput(format!("未找到待回答的提问: {id}"));
+        let reply = encode(items.get(id).ok_or_else(missing)?)?;
+        Ok((items.remove(id).ok_or_else(missing)?, reply))
+    }
+
     pub(crate) async fn drain(&self) -> Vec<T> {
         self.items
             .lock()

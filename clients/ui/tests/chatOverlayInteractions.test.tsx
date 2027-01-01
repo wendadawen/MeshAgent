@@ -87,6 +87,8 @@ describe("P0/P1 对话与浮层核心修复", () => {
               prompt: "请选择方案",
               options: [{ id: "o1", label: "方案A" }],
               multi_select: false,
+              required: false,
+              allow_text: true,
             },
           ],
           answer: null,
@@ -511,6 +513,8 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
               { id: "o-2", label: "暂不停止" },
             ],
             multi_select: false,
+            required: false,
+            allow_text: true,
           },
         ],
         deferred: false,
@@ -540,6 +544,10 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
     const optBtn = await screen.findByRole("button", { name: longOpt });
     expect(optBtn.className).not.toMatch(/\bbtn\b|\bxs\b/);
     fireEvent.click(optBtn);
-    await waitFor(() => expect(answerSpy).toHaveBeenCalledWith("s-q-long", "q-long", longOpt));
+    await waitFor(() =>
+      expect(answerSpy).toHaveBeenCalledWith("s-q-long", "q-long", [
+        { item_id: "i-1", option_ids: ["o-1"], text: "" },
+      ]),
+    );
   });
 });

@@ -281,10 +281,13 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
                     id: "i1".into(),
                     prompt: "pick".into(),
                     options: vec![QuestionOption {
+                        description: None,
                         id: "o1".into(),
                         label: "yes".into(),
                     }],
                     multi_select: false,
+                    required: false,
+                    allow_text: true,
                 }],
                 deferred: false,
                 awaiting_parent: false,

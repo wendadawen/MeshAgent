@@ -140,7 +140,7 @@ pub(super) fn tool_definitions() -> Value {
                     "child_id": { "type": "string" },
                     "request_id": { "type": "string" },
                     "action": { "type": "string", "enum": ["answer", "escalate"] },
-                    "answer": { "type": "string", "description": "Answer text when action is answer." }
+                    "answer": {"description":"单题自由文本，或按题目标识提交选项和文字。","oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","required":["item_id","option_ids","text"],"properties":{"item_id":{"type":"string"},"option_ids":{"type":"array","items":{"type":"string"}},"text":{"type":"string"}}}}]}
                 }
             },
             "annotations": annotations(false, false, false)

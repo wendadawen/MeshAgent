@@ -440,7 +440,16 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         seq + 8,
         "s-collab-4",
         testQuestionEvent("q-1", "s-collab-4", {
-          items: [{ id: "qi-1", prompt: "请选择方案", options: [], multi_select: false }],
+          items: [
+            {
+              id: "qi-1",
+              prompt: "请选择方案",
+              options: [],
+              multi_select: false,
+              required: false,
+              allow_text: true,
+            },
+          ],
           created_at: 1028,
         }),
       ),

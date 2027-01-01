@@ -391,6 +391,8 @@ async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary
                         prompt: "请选择迁移方案".into(),
                         options: Vec::new(),
                         multi_select: false,
+                        required: false,
+                        allow_text: true,
                     }],
                     deferred: true,
                 });

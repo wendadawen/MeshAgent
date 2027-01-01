@@ -72,6 +72,19 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     let q_ask_id = wait_question_request(&mut rx, &q_ask_child, Some(true))
         .await?
         .id;
+    assert!(
+        h.coord
+            .call_tool(
+                &ask_parent.id,
+                "mesh_team_decide_request",
+                &json!({
+                    "child_id":q_ask_child,"request_id":q_ask_id,"action":"answer",
+                    "answer":[{"item_id":"q-0","option_ids":["无效"],"text":""}]
+                })
+            )
+            .await
+            .is_err()
+    );
     h.coord
         .call_tool(
             &ask_parent.id,
@@ -80,7 +93,7 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
                 "child_id": q_ask_child,
                 "request_id": q_ask_id,
                 "action": "answer",
-                "answer": "采用方案A"
+                "answer": [{"item_id":"q-0","option_ids":["a"],"text":""}]
             }),
         )
         .await?;
@@ -88,9 +101,9 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
         matches!(
             ev,
             Event::QuestionResolved {
-                resolved_by: DecisionActor::ParentSession,
+                resolved_by: DecisionActor::ParentSession,answer,
                 ..
-            }
+            } if answer=="方案A"
         )
     })
     .await?;

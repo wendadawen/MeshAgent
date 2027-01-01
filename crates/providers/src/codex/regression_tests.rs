@@ -395,7 +395,11 @@ async fn codex_respond_approval_and_question_reject_cancelled_or_stale_turn() {
             PendingQuestion {
                 rpc: Arc::clone(&live.rpc),
                 rpc_id: json!(102),
-                question_keys: vec!["q1".into()],
+                question: crate::question::parse_question_or_prompt(
+                    &serde_json::json!({"prompt":"q1"}),
+                    None,
+                )
+                .expect("prompt"),
                 turn_gen: t1,
             },
         )
@@ -414,7 +418,12 @@ async fn codex_respond_approval_and_question_reject_cancelled_or_stale_turn() {
     assert_eq!(r1["id"], 101);
     assert_eq!(r1["result"], json!({ "decision": "cancel" }));
 
-    assert!(session.respond_question(&question_id, "yes").await.is_err());
+    assert!(
+        session
+            .respond_question(&question_id, &[crate::question::answer("q-0", &[], "yes")])
+            .await
+            .is_err()
+    );
     let r2 = peer.recv().await;
     assert_eq!(r2["id"], 102);
     assert_eq!(r2["result"], json!({ "answers": {} }));

@@ -82,7 +82,7 @@ async fn pump_closed_cancels_only_closing_conn_pending_approvals_and_questions()
             PendingQuestion::Interaction {
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(3),
-                options: vec![("a".into(), "A".into())],
+                item: crate::acp::elicitation::parse_interaction_question(&serde_json::json!({"toolCall":{"toolCallId":"interaction_a"},"options":[{"optionId":"a","name":"A"}]})).expect("item"),
                 turn_gen: None,
             },
         )

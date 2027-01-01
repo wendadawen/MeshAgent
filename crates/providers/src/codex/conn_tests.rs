@@ -274,7 +274,11 @@ async fn thread_closed_and_old_rpc_exit_preserve_new_turn_and_new_conn_pending()
             super::PendingQuestion {
                 rpc: Arc::clone(&new_rpc),
                 rpc_id: json!(3),
-                question_keys: vec!["q".into()],
+                question: crate::question::parse_question_or_prompt(
+                    &serde_json::json!({"prompt":"q"}),
+                    None,
+                )
+                .expect("prompt"),
                 turn_gen: t2,
             },
         )

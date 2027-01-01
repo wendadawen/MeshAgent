@@ -205,7 +205,16 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
         12,
         "s-notify",
         testQuestionEvent("q-9", "s-notify", {
-          items: [{ id: "q-0", prompt: "请确认机密配置", options: [], multi_select: false }],
+          items: [
+            {
+              id: "q-0",
+              prompt: "请确认机密配置",
+              options: [],
+              multi_select: false,
+              required: false,
+              allow_text: true,
+            },
+          ],
           created_at: 1002,
         }),
         1002,
@@ -451,7 +460,16 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
         12,
         "p-main",
         testQuestionEvent("qs-1", "p-main", {
-          items: [{ id: "q-0", prompt: "确认？", options: [], multi_select: false }],
+          items: [
+            {
+              id: "q-0",
+              prompt: "确认？",
+              options: [],
+              multi_select: false,
+              required: false,
+              allow_text: true,
+            },
+          ],
           created_at: 2_012,
         }),
         2_012,

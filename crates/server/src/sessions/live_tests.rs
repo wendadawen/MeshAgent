@@ -263,6 +263,8 @@ async fn deferred_question_allows_driver_detach_and_rebuild_without_evicting_ses
             prompt: "请确认".into(),
             options: Vec::new(),
             multi_select: false,
+            required: false,
+            allow_text: true,
         }],
         deferred,
         awaiting_parent: false,

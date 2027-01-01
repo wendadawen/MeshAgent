@@ -139,11 +139,16 @@ impl DriverSession for MockSession {
         }
     }
 
-    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
+        let answer = crate::question_summary(&run::question_items(), answer)?;
         let mut slot = self.shared.question.lock().await;
         match slot.take() {
             Some((id, tx)) if id == question_id => tx
-                .send(answer.to_string())
+                .send(answer)
                 .map_err(|_| ProviderError::Process("提问请求已失效".into())),
             Some(other) => {
                 *slot = Some(other);

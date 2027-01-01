@@ -275,6 +275,8 @@ function isValidQuestionItem(v: unknown): boolean {
     isStr(v.id) &&
     isStr(v.prompt) &&
     isBool(v.multi_select) &&
+    isBool(v.required) &&
+    isBool(v.allow_text) &&
     Array.isArray(v.options) &&
     v.options.every(isValidQuestionOption)
   );

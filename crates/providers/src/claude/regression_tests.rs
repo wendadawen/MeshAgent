@@ -335,7 +335,11 @@ async fn claude_respond_approval_and_question_reject_cancelled_turn() {
             PendingQuestion {
                 channel: Arc::clone(&ch),
                 request_id: "req-q1".into(),
-                question_keys: vec!["q".into()],
+                question: crate::question::parse_question_or_prompt(
+                    &serde_json::json!({"prompt":"q"}),
+                    None,
+                )
+                .expect("prompt"),
                 input: json!({}),
                 turn_gen: t1,
             },
@@ -355,7 +359,12 @@ async fn claude_respond_approval_and_question_reject_cancelled_turn() {
     assert_eq!(r1["response"]["response"]["behavior"], "deny");
     assert_eq!(r1["response"]["response"]["interrupt"], true);
 
-    assert!(session.respond_question(&question_id, "ok").await.is_err());
+    assert!(
+        session
+            .respond_question(&question_id, &[crate::question::answer("q-0", &[], "ok")])
+            .await
+            .is_err()
+    );
     let r2 = peer.recv().await;
     assert_eq!(r2["response"]["request_id"], "req-q1");
     assert_eq!(r2["response"]["response"]["behavior"], "deny");

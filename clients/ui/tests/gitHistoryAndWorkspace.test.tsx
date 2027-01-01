@@ -404,6 +404,8 @@ describe("工作区套件、提问卡片与服务日志", () => {
             id: "q-0",
             prompt: "选择部署方式",
             multi_select: false,
+            required: false,
+            allow_text: true,
             options: [
               { id: "o1", label: "Caddy" },
               { id: "o2", label: "Nginx" },
@@ -413,6 +415,8 @@ describe("工作区套件、提问卡片与服务日志", () => {
             id: "q-1",
             prompt: "包含哪些模块？",
             multi_select: true,
+            required: false,
+            allow_text: true,
             options: [
               { id: "o3", label: "Relay" },
               { id: "o4", label: "Docs" },
@@ -430,7 +434,10 @@ describe("工作区套件、提问卡片与服务日志", () => {
     fireEvent.click(getByText("Relay"));
     fireEvent.click(getByText("Docs"));
     fireEvent.click(getByText("提交回答"));
-    expect(onAnswer).toHaveBeenCalledWith("1. Caddy\n2. Relay、Docs");
+    expect(onAnswer).toHaveBeenCalledWith([
+      { item_id: "q-0", option_ids: ["o1"], text: "" },
+      { item_id: "q-1", option_ids: ["o3", "o4"], text: "" },
+    ]);
   });
 
   it("Markdown 对抗边界：Shell $$、嵌套 4 反引号围栏、引用块单行 $$、邻接公式与孤立 PUA", async () => {

@@ -214,8 +214,17 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
                       { id: "o2", label: "Vue" },
                     ],
                     multi_select: true,
+                    required: false,
+                    allow_text: true,
                   },
-                  { id: "i2", prompt: "备注", options: [], multi_select: false },
+                  {
+                    id: "i2",
+                    prompt: "备注",
+                    options: [],
+                    multi_select: false,
+                    required: false,
+                    allow_text: true,
+                  },
                 ],
                 deferred: true,
                 awaiting_parent: false,
@@ -240,9 +249,11 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
     // 失败返回 false，成功返回 true
     failNext = true;
     expect(await decide("s1", "ap-2", "deny")).toBe(false);
-    expect(await answer("s1", "q-1", "答案")).toBe(false);
+    expect(await answer("s1", "q-1", [{ item_id: "i1", option_ids: [], text: "答案" }])).toBe(
+      false,
+    );
     failNext = false;
-    expect(await answer("s1", "q-1", "答案")).toBe(true);
+    expect(await answer("s1", "q-1", [{ item_id: "i1", option_ids: [], text: "答案" }])).toBe(true);
 
     // loadPending 完整保留 tool、items（含 multi_select）与 deferred；单题多选不暴露快捷单点选项
     const pending = await loadPending();
@@ -273,6 +284,8 @@ describe("二、状态层 P1/P2 与 Bridge 契约对齐", () => {
                   { id: "b", label: "节点 B" },
                 ],
                 multi_select: true,
+                required: false,
+                allow_text: true,
               },
             ],
           },

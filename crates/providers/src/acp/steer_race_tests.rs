@@ -85,7 +85,10 @@ async fn steer_returns_unsupported_when_approval_or_question_is_pending() {
     assert!(matches!(err, ProviderError::Unsupported(_)));
 
     session
-        .respond_question(&question_id, "A")
+        .respond_question(
+            &question_id,
+            &[crate::question::answer("choice", &["A"], "")],
+        )
         .await
         .expect("answer");
     let q_reply = peer.recv().await;
@@ -339,7 +342,7 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
             PendingQuestion::Interaction {
                 rpc: Arc::clone(&rpc),
                 rpc_id: json!(202),
-                options: vec![("opt-a".into(), "A".into())],
+                item: crate::acp::elicitation::parse_interaction_question(&serde_json::json!({"toolCall":{"toolCallId":"interaction_a"},"options":[{"optionId":"opt-a","name":"A"}]})).expect("item"),
                 turn_gen: Some(turn),
             },
         )
@@ -358,7 +361,8 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
     assert_eq!(peer.recv().await["id"], 201);
 
     let gate = state.permission_reply_gate.lock().await;
-    let q_fut = session.respond_question(&question_id, "A");
+    let answers = [crate::question::answer("interaction_a", &["opt-a"], "")];
+    let q_fut = session.respond_question(&question_id, &answers);
     tokio::pin!(q_fut);
     tokio::select! { biased;
         _ = &mut q_fut => panic!("持有 permission_reply_gate 期间手动提问回答不得绕过"),

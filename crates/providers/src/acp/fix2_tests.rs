@@ -177,7 +177,7 @@ fn v50_806_807_808_809_elicitation_and_interaction_edge_cases() {
         "有独立描述的 *_other 不应折叠"
     );
 
-    // V50-806: 多字段收到无编号单行回答必须返回 cancel，禁止广播填入全部字段。
+    // V50-806: 多字段缺失必填项时必须报错，禁止广播填入全部字段。
     let multi = parse_elicitation_request(
         &json!({
             "mode": "form",
@@ -193,9 +193,13 @@ fn v50_806_807_808_809_elicitation_and_interaction_edge_cases() {
         ElicitationEnvelope::Flat,
     )
     .expect("multi");
-    assert_eq!(multi.encode_response("db.internal")["action"], "cancel");
+    assert!(
+        multi
+            .encode_response(&[crate::question::answer("host", &[], "db.internal")])
+            .is_err()
+    );
 
-    // V50-807: 可选单选/多选无 *_other 收到非法选项时返回 cancel 而非空 accept。
+    // V50-807: 可选单选/多选无 *_other 收到非法选项时返回错误 而非空 accept。
     let opt_choice = parse_elicitation_request(
         &json!({
             "mode": "form",
@@ -209,16 +213,23 @@ fn v50_806_807_808_809_elicitation_and_interaction_edge_cases() {
         ElicitationEnvelope::Flat,
     )
     .expect("opt");
-    assert_eq!(opt_choice.encode_response("invalid")["action"], "cancel");
-
-    // V50-809: exact raw_answer 必须优先于 trimmed 匹配。
-    let opts = vec![
-        ("1".to_owned(), "First".to_owned()),
-        (" 1 ".to_owned(), "Second".to_owned()),
-    ];
+    assert!(
+        opt_choice
+            .encode_response(&[crate::question::answer(
+                &opt_choice.items[0].id,
+                &["invalid"],
+                ""
+            )])
+            .is_err()
+    );
+    let item=crate::acp::elicitation::parse_interaction_question(&json!({"toolCall":{"toolCallId":"interaction_1"},"options":[{"optionId":"1","name":"0"},{"optionId":" 1 ","name":"1"}]})).expect("item");
     assert_eq!(
-        encode_interaction_outcome(&opts, " 1 "),
-        json!({ "outcome": { "outcome": "selected", "optionId": " 1 " } })
+        encode_interaction_outcome(
+            &item,
+            &[crate::question::answer("interaction_1", &[" 1 "], "")]
+        )
+        .expect("reply"),
+        json!({"outcome":{"outcome":"selected","optionId":" 1 "}})
     );
 }
 

@@ -158,7 +158,7 @@ pub trait DriverSession: Send + Sync {
     async fn respond_question(
         &self,
         _question_id: &str,
-        _answer: &str,
+        _answer: &[mesh_protocol::QuestionAnswer],
     ) -> Result<(), ProviderError> {
         Err(ProviderError::Unsupported(
             "当前驱动不支持交互式提问回调".into(),

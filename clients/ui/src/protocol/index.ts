@@ -31,6 +31,7 @@ export type { PermissionMode } from "./generated/PermissionMode";
 export type { ProviderInfo } from "./generated/ProviderInfo";
 export type { ProviderKind } from "./generated/ProviderKind";
 export type { ProviderQuota } from "./generated/ProviderQuota";
+export type { QuestionAnswer } from "./generated/QuestionAnswer";
 export type { QuestionItem } from "./generated/QuestionItem";
 export type { QuestionOption } from "./generated/QuestionOption";
 export type { QuestionRequest } from "./generated/QuestionRequest";

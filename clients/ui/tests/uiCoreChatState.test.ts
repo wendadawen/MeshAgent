@@ -348,8 +348,8 @@ describe("UI state 核心缺陷回归", () => {
 
     const a1 = decide("s1", "ap-1", "allow");
     const a2 = decide("s1", "ap-1", "deny");
-    const q1 = answer("s1", "q-1", "确认");
-    const q2 = answer("s1", "q-1", "重复");
+    const q1 = answer("s1", "q-1", [{ item_id: "i1", option_ids: [], text: "确认" }]);
+    const q2 = answer("s1", "q-1", [{ item_id: "i1", option_ids: [], text: "重复" }]);
     expect(apprN).toBe(1);
     expect(quesN).toBe(1);
     apprD.resolve({ type: "ok" });

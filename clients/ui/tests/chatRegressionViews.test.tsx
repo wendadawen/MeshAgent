@@ -344,7 +344,14 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
           id: "q1",
           ts: 3000,
           items: [
-            { id: "qi", prompt: "异步", options: [{ id: "o1", label: "A" }], multi_select: false },
+            {
+              id: "qi",
+              prompt: "异步",
+              options: [{ id: "o1", label: "A" }],
+              multi_select: false,
+              required: false,
+              allow_text: true,
+            },
           ],
           deferred: true,
           answer: null,

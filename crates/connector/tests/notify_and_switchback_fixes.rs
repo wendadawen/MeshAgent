@@ -576,6 +576,8 @@ async fn bug_764_reconnect_reconciles_vanished_deferred_questions_after_hub_rest
             prompt: "confirm?".into(),
             options: vec![],
             multi_select: false,
+            required: false,
+            allow_text: true,
         }],
         deferred: true,
         awaiting_parent: false,

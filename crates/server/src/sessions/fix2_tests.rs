@@ -223,10 +223,13 @@ async fn archive_resolves_deferred_clears_inflight_and_cascades_grandchildren() 
             id: "i1".into(),
             prompt: "选一个".into(),
             options: vec![mesh_protocol::QuestionOption {
+                description: None,
                 id: "a".into(),
                 label: "A".into(),
             }],
             multi_select: false,
+            required: false,
+            allow_text: true,
         }],
         deferred: true,
         awaiting_parent: false,

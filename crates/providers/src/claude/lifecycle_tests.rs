@@ -221,7 +221,11 @@ async fn old_channel_exit_keeps_new_turn_and_new_conn_pending_requests() {
     let question = |ch: &Arc<NdjsonChannel>, id: &str| PendingQuestion {
         channel: Arc::clone(ch),
         request_id: id.into(),
-        question_keys: vec!["k".into()],
+        question: crate::question::parse_question_or_prompt(
+            &serde_json::json!({"prompt":"k"}),
+            None,
+        )
+        .expect("prompt"),
         input: json!({}),
         turn_gen: t2,
     };

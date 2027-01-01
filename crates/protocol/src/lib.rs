@@ -34,9 +34,9 @@ pub use model::{
     ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
     HubStorageCleanupResult, HubStorageStats, ImageAttachment, LinkInfo, MAX_TURN_INFERENCES,
     ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
-    ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
-    ServerInfo, Session, SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus,
-    TurnInference, TurnUsage,
+    ProviderQuota, QuestionAnswer, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
+    QuotaBucket, ServerInfo, Session, SessionProcessInfo, SessionSearchHit, SessionStats,
+    SessionStatus, TurnInference, TurnUsage,
 };
 pub use reply::Reply;
 pub use serde_util::MAX_SAFE_JS_INT;
@@ -62,10 +62,10 @@ mod ts_export {
         GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile, HubScope,
         HubSettings, HubStorageCleanupResult, HubStorageStats, ImageAttachment, LinkInfo,
         ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
-        ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
-        QuotaBucket, RemoteBrowserSnapshot, RemoteBrowserTab, Reply, ServerInfo, Session,
-        SessionProcessEntry, SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus,
-        StreamChannel, StreamFilter, TurnInference, TurnKind, TurnUsage,
+        ProviderKind, ProviderQuota, QuestionAnswer, QuestionItem, QuestionOption, QuestionRequest,
+        QueuedMessage, QuotaBucket, RemoteBrowserSnapshot, RemoteBrowserTab, Reply, ServerInfo,
+        Session, SessionProcessEntry, SessionProcessInfo, SessionSearchHit, SessionStats,
+        SessionStatus, StreamChannel, StreamFilter, TurnInference, TurnKind, TurnUsage,
     };
 
     #[test]
@@ -115,6 +115,7 @@ mod ts_export {
             DecisionActor,
             ApprovalDecision,
             ApprovalRequest,
+            QuestionAnswer,
             QuestionOption,
             QuestionItem,
             QuestionRequest,

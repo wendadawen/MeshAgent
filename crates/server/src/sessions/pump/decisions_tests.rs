@@ -225,7 +225,11 @@ async fn auto_approval_failure_during_interrupt_or_stale_keeps_driver_alive() ->
         ) -> Result<(), ProviderError> {
             Err(ProviderError::Process(self.err_msg.into()))
         }
-        async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
+        async fn respond_question(
+            &self,
+            _: &str,
+            _: &[mesh_protocol::QuestionAnswer],
+        ) -> Result<(), ProviderError> {
             Ok(())
         }
         async fn set_model(

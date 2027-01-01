@@ -39,7 +39,7 @@ pub(super) struct PendingApproval {
 pub(super) struct PendingQuestion {
     pub rpc: Arc<JsonRpcClient>,
     pub rpc_id: Value,
-    pub question_keys: Vec<String>,
+    pub question: crate::question::ParsedQuestionSet,
     pub turn_gen: u64,
 }
 

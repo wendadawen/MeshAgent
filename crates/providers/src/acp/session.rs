@@ -252,7 +252,11 @@ impl DriverSession for AcpSession {
         Ok(())
     }
 
-    async fn respond_question(&self, question_id: &str, answer: &str) -> Result<(), ProviderError> {
+    async fn respond_question(
+        &self,
+        question_id: &str,
+        answer: &[mesh_protocol::QuestionAnswer],
+    ) -> Result<(), ProviderError> {
         respond_pending_question(&self.state, question_id, answer).await
     }
 

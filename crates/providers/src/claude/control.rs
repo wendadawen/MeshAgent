@@ -10,9 +10,7 @@ use crate::claude::dynamic::build_launch_settings_json;
 use crate::claude::map::summarize_input;
 use crate::claude::result_class::classify_error_code;
 use crate::process::{TOOL_PAYLOAD_GUARD_CHARS, truncate_chars};
-use crate::question::{
-    ParsedQuestionSet, decode_answers_by_key, parse_question_or_prompt, parse_structured_questions,
-};
+use crate::question::{ParsedQuestionSet, parse_question_or_prompt, parse_structured_questions};
 use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{MAX_IMAGE_ATTACHMENTS, sanitize_image_attachment};
 use crate::traits::{ProviderError, TurnInput};
@@ -122,14 +120,13 @@ pub(crate) fn parse_control_question(msg: &Value) -> Option<ParsedClaudeQuestion
 pub(crate) fn build_question_response(
     request_id: &str,
     original_input: &Value,
-    question_keys: &[String],
-    answer: &str,
+    values: Vec<(String, Vec<String>)>,
 ) -> Value {
     let mut updated = original_input.clone();
     if let Some(obj) = updated.as_object_mut() {
         let mut answers = serde_json::Map::new();
-        for (key, value) in decode_answers_by_key(question_keys, answer) {
-            answers.insert(key, Value::String(value));
+        for (key, value) in values {
+            answers.insert(key, Value::String(value.join("、")));
         }
         obj.insert("answers".into(), Value::Object(answers));
     }
