@@ -47,18 +47,10 @@ impl ConnMachine {
         pending: &mut Pending,
         continuation: Option<super::probe::ReplacementTask>,
     ) -> (SessionEnd, ConnectionVia, bool) {
-        // 消费拨号/握手期间的挂起切网信号：若有切网则清降级冷却并在进入中继态时立即触发直连探优。
         let mut connected_at = Instant::now();
-        let net_changed_during_dial = self.consume_pending_net_wake(connected_at);
-        if view.via == ConnectionVia::Relay {
-            self.switchback
-                .on_entered_relay(connected_at, &self.args.timing);
-            if std::mem::take(&mut self.lan_urls_updated) || net_changed_during_dial {
-                self.switchback.on_lan_urls_updated(connected_at);
-            }
-        } else {
-            self.lan_urls_updated = false;
-            self.switchback.on_entered_lan();
+        // 进入在线前消耗残留的同网活动。切网信号保留给在线循环，优先丢弃旧网络候选。
+        if self.wake_rx.borrow_and_update().net_seq != self.seen_net_seq {
+            self.wake_rx.mark_changed();
         }
         let mut next_id = 1u64;
         let mut last_inbound_at = None;
@@ -231,8 +223,7 @@ impl ConnMachine {
                     let hb_interval = self.args.timing.heartbeat_interval;
                     match item {
                         Some(Ok(IncomingItem { received_at, frame })) => {
-                            let effect =
-                                self.on_frame(*frame, &mut view, pending, io, &mut probe.beat);
+                            let effect = self.on_frame(*frame, &mut view, pending, io, &mut probe);
                             if matches!(
                                 effect,
                                 Ok(InboundEffect::Activity | InboundEffect::HeartbeatAcked)
@@ -252,14 +243,6 @@ impl ConnMachine {
                                 ),
                                 Ok(InboundEffect::None) => {}
                                 Err(end) => break end,
-                            }
-                            if std::mem::take(&mut self.lan_urls_updated)
-                                && view.via == ConnectionVia::Relay
-                            {
-                                if switchback {
-                                    probe.replacement = None;
-                                }
-                                self.switchback.on_lan_urls_updated(Instant::now());
                             }
                         }
                         Some(Err(end)) => break end,
@@ -501,20 +484,6 @@ impl ConnMachine {
         // 切链后重置建连计时起点，避免新链路秒断误用旧连接时长跳过降级与退避。
         *target.connected_at = swapped_at;
         target.probe.beat = Beat::Idle(swapped_at + self.args.timing.probe_race_delay);
-        if switchback {
-            self.lan_urls_updated = false;
-            self.switchback
-                .on_switched_to_lan(swapped_at, &self.args.timing);
-        } else if target.view.via == ConnectionVia::Relay {
-            self.switchback
-                .on_entered_relay(swapped_at, &self.args.timing);
-            if std::mem::take(&mut self.lan_urls_updated) {
-                self.switchback.on_lan_urls_updated(swapped_at);
-            }
-        } else {
-            self.lan_urls_updated = false;
-            self.switchback.on_entered_lan();
-        }
     }
 }
 

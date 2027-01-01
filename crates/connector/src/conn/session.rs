@@ -12,7 +12,7 @@ use tokio::time::Instant;
 
 use crate::traits::{ConnectionState, ConnectionVia};
 
-use super::beat::Beat;
+use super::beat::{Beat, ProbeState};
 use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
 use super::probe::connect_candidate;
 use super::{ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, SessionEnd, until_cancelled};
@@ -122,14 +122,12 @@ pub(super) async fn handshake_conn_io(
 }
 
 impl ConnMachine {
-    pub(super) fn consume_pending_net_wake(&mut self, now: Instant) -> bool {
+    fn consume_pending_net_wake(&mut self, now: Instant) {
         let next_seq = self.wake_rx.borrow_and_update().net_seq;
         if next_seq != self.seen_net_seq {
             self.seen_net_seq = next_seq;
             self.switchback.on_network_changed(now);
-            return true;
         }
-        false
     }
 
     pub(super) async fn run_session(&mut self) -> SessionEnd {
@@ -193,6 +191,14 @@ impl ConnMachine {
             view.latency_ms = None;
             self.record_hub_name(&view.server.name);
         }
+        let now = Instant::now();
+        match view.via {
+            ConnectionVia::Relay => self.switchback.on_entered_relay(now, &self.args.timing),
+            ConnectionVia::Lan if previous.is_some_and(|old| old.via == ConnectionVia::Relay) => {
+                self.switchback.on_switched_to_lan(now, &self.args.timing)
+            }
+            ConnectionVia::Lan => self.switchback.on_entered_lan(),
+        }
         self.record_hub_lan_urls(&view.lan_urls);
         self.bump_live_conn_gen();
         self.publish_connected(&view);
@@ -205,22 +211,24 @@ impl ConnMachine {
         view: &mut LiveView,
         pending: &mut Pending,
         io: &ConnIo,
-        beat: &mut Beat,
+        probe: &mut ProbeState,
     ) -> Result<InboundEffect, SessionEnd> {
         match frame {
             ServerFrame::HeartbeatAck { ts, lan_addrs } => {
-                let mut updated_lan = false;
-                if !lan_addrs.is_empty() {
-                    let fresh: Vec<String> = mesh_transport::filter_remote_lan_addrs(lan_addrs)
-                        .into_iter()
-                        .map(|addr| mesh_transport::lan_url(&addr))
-                        .collect();
-                    if !fresh.is_empty() {
-                        self.record_hub_lan_urls(&fresh);
-                        updated_lan = true;
-                    }
+                let fresh: Vec<String> = mesh_transport::filter_remote_lan_addrs(lan_addrs)
+                    .into_iter()
+                    .map(|addr| mesh_transport::lan_url(&addr))
+                    .collect();
+                let updated_lan = !fresh.is_empty() && self.record_hub_lan_urls(&fresh);
+                if updated_lan
+                    && probe
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|task| task.switchback)
+                {
+                    probe.replacement = None;
                 }
-                let matched_sent_at = match beat {
+                let matched_sent_at = match &probe.beat {
                     Beat::Pending(p) if ts == p.token_ts => {
                         Some(io.hb_sent_at(p.hb_seq).unwrap_or(p.sent_at))
                     }
@@ -229,7 +237,7 @@ impl ConnMachine {
                 if let Some(sent_at) = matched_sent_at {
                     view.latency_ms =
                         Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    *beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
+                    probe.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                     self.publish_connected(view);
                     return Ok(InboundEffect::HeartbeatAcked);
                 }

@@ -188,8 +188,6 @@ struct ConnMachine {
     backoff: Duration,
     /// 跨单次会话持久化的「中继 → 局域网」回切冷却与失败退避状态。
     switchback: SwitchbackState,
-    /// 本轮握手/切链刚收到新的局域网地址，进入中继稳态后应立即发起一轮直连探优。
-    lan_urls_updated: bool,
     /// 跨单次会话保留的旧健康连接排空任务集（仅在主动取消或拒绝退出时中止）。
     drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
@@ -225,7 +223,6 @@ pub(crate) fn spawn_conn(
             attempt: 0,
             backoff,
             switchback: SwitchbackState::default(),
-            lan_urls_updated: false,
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
@@ -409,8 +406,7 @@ impl ConnMachine {
             return false;
         }
         self.args.config.lan_urls = merged.clone();
-        self.switchback.clear_degradation();
-        self.lan_urls_updated = true;
+        self.switchback.on_lan_urls_updated(Instant::now());
         self.args
             .hub_lan_urls
             .lock()
