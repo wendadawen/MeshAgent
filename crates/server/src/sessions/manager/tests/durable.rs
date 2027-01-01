@@ -319,3 +319,18 @@ async fn waiting_controls_never_cross_turn_boundary() -> TestResult {
     assert!(!state.interrupting() && state.queue.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn internal_send_uses_link_limits() -> TestResult {
+    let h = harness().await?;
+    let id = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    let msg = "字".repeat(180_000);
+    assert!(matches!(
+        h.manager.send_message(&id, &msg, vec![], false).await,
+        Err(crate::sessions::SessionError::InvalidInput(_))
+    ));
+    Ok(())
+}

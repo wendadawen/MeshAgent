@@ -39,15 +39,13 @@ const MAX_HISTORY_PAGE_LIMIT: u32 = 2000;
 const HISTORY_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// 单条消息最多允许携带的图片附件数。
 const MAX_IMAGES_PER_MESSAGE: usize = 16;
-/// 单张图片 Base64 最大字节数（16 MiB）。
-const MAX_SINGLE_IMAGE_BASE64_BYTES: usize = 16 * 1024 * 1024;
-/// 单条消息所有图片 Base64 总字节上限（24 MiB，对齐出站 `FRAME_BUDGET = 32 MiB - 64 KiB`）。
-const MAX_TOTAL_IMAGES_BASE64_BYTES: usize = 24 * 1024 * 1024;
-/// 内部外置附件引用前缀，严禁客户端伪造传入。
-const FORGED_BLOB_REF_PREFIX: &str = "mesh-blob:sha256:";
+/// 图片总量为传输帧中的文本转义和其他字段留出余量。
+pub(crate) const MAX_MESSAGE_IMAGES_BASE64_BYTES: usize = 16 * 1024 * 1024;
 
 /// 校验并规整用户提交的图片附件列表，封堵空图绕过、伪造内部引用、非法 MIME、折行 Base64 与文件名穿越。
-fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, SessionError> {
+pub(crate) fn validate_message_images(
+    images: &mut [ImageAttachment],
+) -> Result<usize, SessionError> {
     if images.len() > MAX_IMAGES_PER_MESSAGE {
         return Err(SessionError::InvalidInput(format!(
             "单条消息最多支持 {MAX_IMAGES_PER_MESSAGE} 张图片"
@@ -56,63 +54,43 @@ fn validate_message_images(images: &mut [ImageAttachment]) -> Result<usize, Sess
     let mut total_bytes = 0usize;
     for img in images {
         let name = img.name.trim();
-        if name.chars().count() > 255
+        if img.name.len() > 255 * 4 + 64
+            || name.chars().count() > 255
+            || name.contains("..")
             || name == "."
-            || name == ".."
             || name.contains('/')
             || name.contains('\\')
-            || name
+            || img
+                .name
                 .chars()
                 .any(crate::sessions::records::is_unsafe_display_char)
         {
             return Err(SessionError::InvalidInput("图片文件名无效".into()));
         }
         let mime = img.mime_type.trim().to_ascii_lowercase();
-        if mime.is_empty()
-            || mime.len() > 128
+        if img.mime_type.len() > 64
             || mime.chars().any(char::is_control)
             || !matches!(
                 mime.as_str(),
-                "image/png"
-                    | "image/jpeg"
-                    | "image/jpg"
-                    | "image/webp"
-                    | "image/gif"
-                    | "image/bmp"
-                    | "image/tiff"
-                    | "image/heic"
-                    | "image/heif"
-                    | "image/avif"
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
             )
         {
             return Err(SessionError::InvalidInput("不支持的图片 MIME 类型".into()));
         }
-        if img
-            .data_base64
-            .trim_start()
-            .starts_with(FORGED_BLOB_REF_PREFIX)
-        {
-            return Err(SessionError::InvalidInput(
-                "图片数据包含非法内部引用前缀".into(),
-            ));
+        img.name = name.to_owned();
+        if img.data_base64.len() > MAX_MESSAGE_IMAGES_BASE64_BYTES + 64 {
+            return Err(SessionError::InvalidInput("图片大小超出上限".into()));
         }
-        if img.data_base64.is_empty() {
-            return Err(SessionError::InvalidInput("图片数据不能为空".into()));
-        }
-        if img.data_base64.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(SessionError::InvalidInput(
-                "图片 Base64 数据不能包含空白或换行".into(),
-            ));
-        }
-        if img.data_base64.len() > MAX_SINGLE_IMAGE_BASE64_BYTES {
-            return Err(SessionError::InvalidInput("单张图片大小超出上限".into()));
-        }
-        validate_base64_non_empty(&img.data_base64)?;
-        total_bytes = total_bytes.saturating_add(img.data_base64.len());
-        if total_bytes > MAX_TOTAL_IMAGES_BASE64_BYTES {
+        let data = img.data_base64.trim();
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_MESSAGE_IMAGES_BASE64_BYTES {
             return Err(SessionError::InvalidInput(
                 "消息图片总大小超出传输上限".into(),
             ));
+        }
+        validate_base64_non_empty(data)?;
+        if data.len() != img.data_base64.len() {
+            img.data_base64 = data.to_owned();
         }
         img.mime_type = mime;
     }
@@ -465,11 +443,11 @@ impl SessionManager {
         expected: Option<&str>,
     ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
+        check_message_text_bytes(text)?;
         let text = text.trim();
         if text.is_empty() && images.is_empty() {
             return Err(SessionError::InvalidInput("消息不能为空".into()));
         }
-        check_message_text_bytes(text)?;
         let images_bytes = validate_message_images(&mut images)?;
         let images_count = images.len();
         let live = self.live_for(session_id).await?;

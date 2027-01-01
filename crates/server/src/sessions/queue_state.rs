@@ -11,8 +11,8 @@ use crate::sessions::live::{LiveSession, LiveState};
 /// 单批合并的系统唤醒字符上限；积压超长时自动分批，不截断已入队消息（入队总条数受 `MAX_SYSTEM_QUEUE` 保护）。
 const MAX_WAKE_BATCH_CHARS: usize = 12_000;
 const WAKE_SEPARATOR: &str = "\n\n";
-/// 单条消息正文最大字节数（2 MiB，防止超大文本击穿单帧预算）。
-pub(in crate::sessions) const MAX_MESSAGE_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// 单条消息正文最大字节数（512 KiB，防止超大文本击穿单帧预算）。
+pub(crate) const MAX_MESSAGE_TEXT_BYTES: usize = 512 * 1024;
 /// 单会话排队消息文本总字节上限（4 MiB，防止 `GetSession` / `QueueUpdated` 锁死）。
 pub(in crate::sessions) const MAX_QUEUE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// 单会话排队用户消息最大条数（与 `MAX_SYSTEM_QUEUE` 对齐，防止大量仅图/空壳消息堆放大）。

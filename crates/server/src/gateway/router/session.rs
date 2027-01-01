@@ -16,10 +16,7 @@ use crate::gateway::idempotency::{
 };
 use crate::gateway::{AppState, workspace};
 use crate::sessions::{CreateSessionParams, SwitchAgentParams};
-use validate::{
-    MAX_MESSAGE_TEXT_BYTES, validate_and_normalize_images, validate_child_delegated_model,
-    validate_session_title,
-};
+use validate::{MAX_MESSAGE_TEXT_BYTES, validate_child_delegated_model, validate_session_title};
 
 const DEFAULT_COLLAB_TURN_EVENTS_LIMIT: u32 = 200;
 /// 严格小于会话层单页上限（500），保证 `page_limit + 1` 探针能准确计算 `has_more`。
@@ -238,20 +235,10 @@ pub(super) async fn send_message(
     link_id: &str,
     session_id: String,
     text: String,
-    mut images: Vec<ImageAttachment>,
+    images: Vec<ImageAttachment>,
     opts: (bool, Option<String>, Option<String>),
 ) -> Result<Reply, ErrorPayload> {
     let session_id = validate_id(&session_id, "会话 ID")?.to_owned();
-    if text.len() > MAX_MESSAGE_TEXT_BYTES {
-        return Err(ErrorPayload::new(
-            ErrorCode::InvalidInput,
-            "消息正文超过单条消息大小上限",
-        ));
-    }
-    validate_and_normalize_images(&mut images)?;
-    if text.trim().is_empty() && images.is_empty() {
-        return Err(ErrorPayload::new(ErrorCode::InvalidInput, "消息不能为空"));
-    }
     let (steer, turn_id, idempotency_key) = opts;
     let key = idem_key(
         idempotency_key.as_deref(),
