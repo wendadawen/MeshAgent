@@ -532,6 +532,13 @@ fn contains_turn_id(text: &str, turn_id: &str) -> bool {
     false
 }
 
+fn parent_question_prompt(q: &mesh_protocol::QuestionRequest) -> String {
+    if q.items.len() == 1 && q.items[0].options.is_empty() {
+        return q.summary();
+    }
+    serde_json::to_string(&q.items).unwrap_or_else(|_| q.summary())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,11 +589,4 @@ mod tests {
         // 显式 ID 数超过待处理总数（重复或越界注入）一律不确认，绝不扩大确认范围。
         assert!(resolve_confirmed_turn_ids(&items, &flood, "turn-1 turn-x").is_empty());
     }
-}
-
-fn parent_question_prompt(q: &mesh_protocol::QuestionRequest) -> String {
-    if q.items.len() == 1 && q.items[0].options.is_empty() {
-        return q.summary();
-    }
-    serde_json::to_string(&q.items).unwrap_or_else(|_| q.summary())
 }
