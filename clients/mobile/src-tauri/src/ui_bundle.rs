@@ -27,6 +27,10 @@ const ASSET_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ASSET_CACHE_MAX_KEY_LEN: usize = 512;
 const UI_CONFIRM_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(15);
 
+async fn watchdog_wait() {
+    tokio::time::sleep(UI_CONFIRM_WATCHDOG_TIMEOUT).await
+}
+
 type CachedAsset = (Arc<[u8]>, &'static str, bool);
 
 #[derive(Default)]
@@ -198,11 +202,9 @@ impl ActiveMobileUiBundle {
     /// 启动有界首屏确认看门狗：超时前未收到前端 `mesh_update_state` 确认则自动回滚至内置前端并重载 WebView。
     pub fn arm_confirm_watchdog(&self, app: AppHandle, data_dir: PathBuf) {
         let reload_app = app.clone();
-        self.spawn_confirm_watchdog(
-            data_dir,
-            tokio::time::sleep(UI_CONFIRM_WATCHDOG_TIMEOUT),
-            move || reload_main_webview(&reload_app),
-        );
+        self.spawn_confirm_watchdog(data_dir, watchdog_wait(), move || {
+            reload_main_webview(&reload_app)
+        });
     }
 
     fn spawn_confirm_watchdog<F, R>(&self, data_dir: PathBuf, wait_fut: F, on_rollback: R)
@@ -526,6 +528,12 @@ mod tests {
         apply_override_from_loaded(&loaded, "/assets/missing.js", &mut missing_resp);
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_setup_can_schedule_watchdog() {
+        let _ = tauri::async_runtime::handle();
+        drop(watchdog_wait());
     }
 
     #[tokio::test]
