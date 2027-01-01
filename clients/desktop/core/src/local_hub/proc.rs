@@ -123,7 +123,7 @@ pub(super) async fn read_ready_server(
     if probe_tcp(&tcp_target(&meta)).await {
         Some(meta)
     } else {
-        super::stop::invalidate_pid_cache(meta.pid);
+        super::stop::invalidate_pid_cache_for_stamp(meta.pid, stamp);
         None
     }
 }

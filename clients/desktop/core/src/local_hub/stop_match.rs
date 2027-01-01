@@ -50,7 +50,7 @@ struct VerifiedPidEntry {
     managed_pid: Option<u32>,
 }
 
-const MAX_PID_CACHE_ENTRIES: usize = 8;
+const MAX_PID_CACHE_ENTRIES: usize = 32;
 
 fn verified_pid_cache() -> &'static Mutex<Vec<VerifiedPidEntry>> {
     static CACHE: OnceLock<Mutex<Vec<VerifiedPidEntry>>> = OnceLock::new();
@@ -84,7 +84,10 @@ pub(in crate::local_hub) fn record_pid_verified(
         return;
     };
     guard.retain(|e| {
-        !(e.pid == pid && e.expected_bin.as_deref() == expected_bin && e.managed_pid == managed_pid)
+        !(e.pid == pid
+            && e.stamp == stamp
+            && e.expected_bin.as_deref() == expected_bin
+            && e.managed_pid == managed_pid)
     });
     if guard.len() >= MAX_PID_CACHE_ENTRIES {
         guard.remove(0);
@@ -100,6 +103,12 @@ pub(in crate::local_hub) fn record_pid_verified(
 pub(in crate::local_hub) fn invalidate_pid_cache(pid: u32) {
     if let Ok(mut guard) = verified_pid_cache().lock() {
         guard.retain(|e| e.pid != pid);
+    }
+}
+
+pub(in crate::local_hub) fn invalidate_pid_cache_for_stamp(pid: u32, stamp: ServerFileStamp) {
+    if let Ok(mut guard) = verified_pid_cache().lock() {
+        guard.retain(|e| !(e.pid == pid && e.stamp == stamp));
     }
 }
 

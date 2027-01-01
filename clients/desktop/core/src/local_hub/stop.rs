@@ -18,7 +18,8 @@ use matcher::{equal_paths, parse_lsof_txt_entry, paths_match_canonical_inner};
 #[cfg(all(test, target_os = "macos"))]
 use matcher::{file_id_of_path, process_executable_candidates, process_matches_target};
 pub(super) use matcher::{
-    invalidate_pid_cache, is_pid_verified_cached, process_matches_server, record_pid_verified,
+    invalidate_pid_cache, invalidate_pid_cache_for_stamp, is_pid_verified_cached,
+    process_matches_server, record_pid_verified,
 };
 use matcher::{match_embedded_executable, observe_pid_executable};
 
@@ -136,16 +137,19 @@ impl LocalHub {
             if skipped_pid == Some(pid) {
                 return (None, Ok(false));
             }
-            invalidate_pid_cache(pid);
             tracing::info!(pid, path = %expected_canon.display(), "升级前优雅停止复用态内嵌同机 Hub");
-            match terminate_verified_pid(pid, graceful_timeout, || {
+            let outcome = terminate_verified_pid(pid, graceful_timeout, || {
                 matcher::process_matches_target(
                     pid,
                     &expected_canon,
                     #[cfg(unix)]
                     file_id,
                 )
-            }) {
+            });
+            if outcome != TerminateOutcome::SkippedMismatch {
+                invalidate_pid_cache(pid);
+            }
+            match outcome {
                 TerminateOutcome::Stopped => (None, Ok(true)),
                 TerminateOutcome::AlreadyExited => (None, Ok(false)),
                 TerminateOutcome::SkippedMismatch => (
