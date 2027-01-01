@@ -84,10 +84,7 @@ impl SessionManager {
                 let removed = state.take_queued(queue_id);
                 if removed.is_ok() {
                     state.clear_deferred_answer_owner(queue_id);
-                    if state.queue.is_empty()
-                        && state.system_queue.is_empty()
-                        && state.gate == QueueGate::Held
-                    {
+                    if state.queue.is_empty() && state.gate == QueueGate::Held {
                         state.gate = QueueGate::Open;
                     }
                 }
@@ -158,7 +155,7 @@ impl SessionManager {
             (
                 is_busy(state.session.status),
                 state.session.parent_id.is_none(),
-                !state.queue.is_empty() || !state.system_queue.is_empty(),
+                !state.queue.is_empty(),
             )
         };
         if has_work {

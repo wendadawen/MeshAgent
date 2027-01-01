@@ -321,6 +321,30 @@ async fn waiting_controls_never_cross_turn_boundary() -> TestResult {
 }
 
 #[tokio::test]
+async fn busy_system_wakes_are_rejected_without_blocking_switch() -> TestResult {
+    let h = harness().await?;
+    let id = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    let m = &h.manager;
+    let mut rx = m.subscribe();
+    events::start_blocked(m, &mut rx, &id, "block").await?;
+    for i in 0..33 {
+        assert!(matches!(
+            m.send_system_message(&id, format!("通知{i}")).await,
+            Err(crate::sessions::SessionError::Busy)
+        ));
+    }
+    m.interrupt_session(&id).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    m.switch_session_agent(super::agent_switch::switch(&id, ProviderKind::Claude))
+        .await?;
+    assert_eq!(*h.log.lock().await, ["block"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn internal_send_uses_link_limits() -> TestResult {
     let h = harness().await?;
     let id = h

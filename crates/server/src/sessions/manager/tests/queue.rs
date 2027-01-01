@@ -26,7 +26,7 @@ async fn start_blocked(
     system: bool,
 ) -> TestResult {
     if system {
-        assert!(!m.send_system_message(sid, "block".into()).await?);
+        m.send_system_message(sid, "block".into()).await?;
         events::wait_session_event(rx, sid, |e| matches!(e, Event::ApprovalRequested { .. }))
             .await?;
     } else {
@@ -86,69 +86,59 @@ async fn assert_state(
 }
 
 #[tokio::test]
-async fn user_queue_drains_before_system_queue() -> TestResult {
+async fn user_queue_drains_while_system_wakes_return_busy() -> TestResult {
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
 
-    // 常规轮次阻塞期间同时积压系统提醒与用户排队，结束后先清完用户排队再跑系统提醒。
     start_blocked(m, &mut rx, &sid, false).await?;
-    assert!(m.send_system_message(&sid, "sys-1".into()).await?);
     queue_user(m, &sid, "user-1", false).await?;
-    assert!(m.send_system_message(&sid, "sys-2".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "sys-1".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     queue_user(m, &sid, "user-2", false).await?;
-    assert_state(m, &sid, None, &["user-1", "user-2"]).await?;
-
     m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
-    // 积压的多条系统唤醒合并为同一轮，不再逐条各占一轮。
-    let kinds = collect_turns(&mut rx, false, 4).await?;
     assert_eq!(
-        *h.log.lock().await,
-        ["block", "user-1", "user-2", "sys-1\n\nsys-2"]
+        collect_turns(&mut rx, false, 3).await?,
+        [TurnKind::Chat, TurnKind::Chat]
     );
-    assert_eq!(kinds, [TurnKind::Chat, TurnKind::Chat, TurnKind::System]);
-
-    // 系统轮次运行期间又有用户排队和新的系统提醒，结束后同样先执行用户输入。
+    assert_eq!(*h.log.lock().await, ["block", "user-1", "user-2"]);
     start_blocked(m, &mut rx, &sid, true).await?;
-    assert!(m.send_system_message(&sid, "sys-after".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "sys-after".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     queue_user(m, &sid, "user-urgent", true).await?;
     m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
-    let kinds = collect_turns(&mut rx, false, 3).await?;
+    assert_eq!(collect_turns(&mut rx, false, 2).await?, [TurnKind::Chat]);
     assert_eq!(
         *h.log.lock().await,
-        [
-            "block",
-            "user-1",
-            "user-2",
-            "sys-1\n\nsys-2",
-            "block",
-            "user-urgent",
-            "sys-after"
-        ]
+        ["block", "user-1", "user-2", "block", "user-urgent"]
     );
-    assert_eq!(kinds, [TurnKind::Chat, TurnKind::System]);
-    assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> TestResult {
+async fn interrupt_holds_queue_until_resume_then_accepts_system_wake() -> TestResult {
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
 
     start_blocked(m, &mut rx, &sid, false).await?;
     let held_id = queue_user(m, &sid, "user-held", false).await?;
-    assert!(m.send_system_message(&sid, "timer-queued".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "timer-queued".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
 
     m.interrupt_session(&sid).await?;
     assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
     assert_eq!(h.interrupts.load(Ordering::SeqCst), 1);
-    // 手动 Stop 同时搁置用户队列与系统唤醒队列，绝不在收尾时立刻拉起新 CLI 轮次。
+
     assert_eq!(*h.log.lock().await, ["block"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 搁置态下新到达的系统提醒必须返回 Busy，绝不绕过 QueueGate::Held 乱序抢跑或击穿用户暂停队列。
     assert!(matches!(
         m.send_system_message(&sid, "timer-after-stop".into()).await,
         Err(crate::sessions::SessionError::Busy)
@@ -156,24 +146,17 @@ async fn interrupt_keeps_user_queue_held_while_system_reminders_survive() -> Tes
     assert_eq!(*h.log.lock().await, ["block"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 用户手动立即发送被搁置的排队消息后解闸：先以普通对话轮次执行，再顺序补跑此前搁置的系统提醒。
     m.promote_queued_message(&sid, &held_id).await?;
-    assert_eq!(
-        collect_turns(&mut rx, false, 2).await?,
-        [TurnKind::Chat, TurnKind::System]
-    );
-    assert_eq!(*h.log.lock().await, ["block", "user-held", "timer-queued"]);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::Chat]);
+    assert_eq!(*h.log.lock().await, ["block", "user-held"]);
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
 
-    // 解闸空闲后再次到达的新系统提醒正常执行。
-    assert!(
-        !m.send_system_message(&sid, "timer-after-stop".into())
-            .await?
-    );
+    m.send_system_message(&sid, "timer-after-stop".into())
+        .await?;
     assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_eq!(
         *h.log.lock().await,
-        ["block", "user-held", "timer-queued", "timer-after-stop"]
+        ["block", "user-held", "timer-after-stop"]
     );
     assert_state(m, &sid, Some(SessionStatus::Idle), &[]).await?;
     Ok(())
@@ -185,35 +168,30 @@ async fn system_wake_during_healthy_turn_under_held_gate_returns_busy_instead_of
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
 
-    // 1. 先让会话因打断进入 Held，保留旧的用户排队消息与系统提醒。
     start_blocked(m, &mut rx, &sid, false).await?;
     let held_id = queue_user(m, &sid, "user-held", false).await?;
-    assert!(m.send_system_message(&sid, "timer-queued".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "timer-queued".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     m.interrupt_session(&sid).await?;
     assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
 
-    // 2. 空闲搁置态到达的新唤醒 W3 必须显式返回 Busy，防止绕过 QueueGate::Held 乱序抢跑。
+    // 空闲搁置态到达的新唤醒 W3 必须显式返回 Busy，防止绕过 QueueGate::Held 乱序抢跑。
     assert!(matches!(
         m.send_system_message(&sid, "wake-w3".into()).await,
         Err(crate::sessions::SessionError::Busy)
     ));
     assert_state(m, &sid, Some(SessionStatus::Idle), &["user-held"]).await?;
 
-    // 3. 用户显式提升后，旧队列与旧系统提醒按序完成并解除搁置。
     m.promote_queued_message(&sid, &held_id).await?;
-    assert_eq!(
-        collect_turns(&mut rx, false, 2).await?,
-        [TurnKind::Chat, TurnKind::System]
-    );
-    assert_eq!(*h.log.lock().await, ["block", "user-held", "timer-queued"]);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::Chat]);
+    assert_eq!(*h.log.lock().await, ["block", "user-held"]);
 
-    // 4. 解闸空闲后重试 W3 立即可执行。
-    assert!(!m.send_system_message(&sid, "wake-w3".into()).await?);
+    // 解闸空闲后重试 W3 立即可执行。
+    m.send_system_message(&sid, "wake-w3".into()).await?;
     assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
-    assert_eq!(
-        *h.log.lock().await,
-        ["block", "user-held", "timer-queued", "wake-w3"]
-    );
+    assert_eq!(*h.log.lock().await, ["block", "user-held", "wake-w3"]);
     Ok(())
 }
 
@@ -228,7 +206,7 @@ async fn system_wake_during_empty_queue_interrupting_window_returns_busy() -> Te
     {
         let mut state = live.inner.lock().await;
         assert_eq!(state.gate, QueueGate::Open);
-        assert!(state.queue.is_empty() && state.system_queue.is_empty());
+        assert!(state.queue.is_empty());
         state
             .current_turn
             .as_mut()
@@ -241,12 +219,11 @@ async fn system_wake_during_empty_queue_interrupting_window_returns_busy() -> Te
         m.send_system_message(&sid, "wake-in-window".into()).await,
         Err(crate::sessions::SessionError::Busy)
     ));
-    assert!(live.inner.lock().await.system_queue.is_empty());
 
     // 3. 回合完成打断收尾后（空队列保持 Open），重试唤醒立即可正常执行。
     m.interrupt_session(&sid).await?;
     assert!(collect_turns(&mut rx, true, 0).await?.is_empty());
-    assert!(!m.send_system_message(&sid, "wake-in-window".into()).await?);
+    m.send_system_message(&sid, "wake-in-window".into()).await?;
     assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::System]);
     assert_eq!(*h.log.lock().await, ["block", "wake-in-window"]);
 
@@ -394,8 +371,7 @@ async fn held_queue_survives_driver_reaping_and_resumes_only_on_user_input() -> 
 }
 
 #[tokio::test]
-async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_system_queue()
--> TestResult {
+async fn stopping_cold_turn_with_installed_driver_settles_locally_and_rejects_wake() -> TestResult {
     let h = harness().await?;
     let (m, (sid, mut rx)) = (&h.manager, open_session(&h).await?);
     m.wake_session(&sid).await?;
@@ -414,7 +390,10 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_syst
         assert!(state.driver.is_some() && state.cold_launching());
     }
     let held = queue_user(m, &sid, "待处理", false).await?;
-    assert!(m.send_system_message(&sid, "系统提醒".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "系统提醒".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
     let release = async {
         let result = collect_turns(&mut rx, true, 0).await;
         drop(init);
@@ -424,24 +403,19 @@ async fn stopping_cold_turn_with_installed_driver_settles_locally_and_holds_syst
     stopped?;
     interrupted?;
     assert_eq!(h.interrupts.load(Ordering::SeqCst), 0);
-    // 手动 Stop 后不得立刻续跑 system_queue，两条排队消息都应保持搁置直到用户后续主动发消息。
+
     assert!(h.log.lock().await.is_empty());
     assert_state(m, &sid, Some(SessionStatus::Idle), &["待处理"]).await?;
     {
         let state = live.inner.lock().await;
         assert_eq!(state.gate, QueueGate::Held);
-        assert_eq!(state.system_queue.len(), 1);
     }
-    // 撤回用户排队消息时仍有搁置的系统唤醒，闸门保持 Held。
+    // 撤回最后一条用户消息即解除搁置。
     assert_eq!(m.cancel_queued_message(&sid, &held).await?.text, "待处理");
-    assert_eq!(live.inner.lock().await.gate, QueueGate::Held);
-    // 用户后续发新消息才解闸，待新消息完成后顺序续跑被搁置的系统提醒。
+    assert_eq!(live.inner.lock().await.gate, QueueGate::Open);
     m.send_message(&sid, "主动恢复", Vec::new(), false).await?;
-    assert_eq!(
-        collect_turns(&mut rx, false, 2).await?,
-        [TurnKind::Chat, TurnKind::System]
-    );
-    assert_eq!(*h.log.lock().await, ["主动恢复", "系统提醒"]);
+    assert_eq!(collect_turns(&mut rx, false, 1).await?, [TurnKind::Chat]);
+    assert_eq!(*h.log.lock().await, ["主动恢复"]);
     let state = live.inner.lock().await;
     assert!(state.gate == QueueGate::Open && !state.cold_launching() && state.turn_id().is_none());
     drop(state);

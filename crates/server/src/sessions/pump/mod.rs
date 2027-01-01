@@ -6,7 +6,7 @@ mod lifecycle;
 
 use std::sync::Arc;
 
-use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event, SessionStatus};
+use mesh_protocol::{ContextResetKind, ErrorCode, ErrorPayload, Event};
 use mesh_providers::DriverEvent;
 use tokio::sync::{MutexGuard, mpsc};
 
@@ -186,17 +186,7 @@ async fn abort_pump(engine: &Engine, live: &LiveSession, generation: u64, err: S
         commit_turn(engine, live, false, false, Some(error), None)
             .await
             .map(|_| ())
-    } else if let Some((mut rev, mut session)) = offline {
-        // 空闲态存在未消化系统唤醒时切为 Error，避免会话永久停留 Idle 且无法被空闲回收。
-        {
-            let mut state = live.inner.lock().await;
-            if !state.system_queue.is_empty() && state.session.status != SessionStatus::Error {
-                state.session.status = SessionStatus::Error;
-                let (next_rev, next_session) = state.snapshot();
-                rev = next_rev;
-                session = next_session;
-            }
-        };
+    } else if let Some((rev, session)) = offline {
         live.persist_snapshot(engine, rev, &session, None).await
     } else {
         return;

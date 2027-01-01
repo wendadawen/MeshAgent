@@ -21,21 +21,18 @@ async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> 
             created_at: 1,
         });
     }
-    let next = Next::User {
-        msg: QueuedMessage {
-            id: "m1".into(),
-            text: "附带图片".into(),
-            images: vec![ImageAttachment {
-                name: "a.png".into(),
-                mime_type: "image/png".into(),
-                data_base64: "YQ==".into(),
-            }],
-            queued_at: 1,
-        },
-        resume: true,
+    let next = QueuedMessage {
+        id: "m1".into(),
+        text: "附带图片".into(),
+        images: vec![ImageAttachment {
+            name: "a.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: "YQ==".into(),
+        }],
+        queued_at: 1,
     };
     assert!(matches!(
-        launch_next(&hub.manager.engine, &live, &next, None).await,
+        launch_next(&hub.manager.engine, &live, next, true).await,
         Err(LaunchError::BeforeCommit(SessionError::InvalidInput(_)))
     ));
     resolve_deferred_question(

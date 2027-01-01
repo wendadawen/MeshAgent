@@ -66,7 +66,10 @@ async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped(
     m.send_message(&sid, "block", Vec::new(), false).await?;
     wait_event(&mut rx, |e| matches!(e, Event::ApprovalRequested { .. })).await?;
     m.send_message(&sid, "待续跑", Vec::new(), false).await?;
-    assert!(m.send_system_message(&sid, "系统提醒".into()).await?);
+    assert!(matches!(
+        m.send_system_message(&sid, "系统提醒".into()).await,
+        Err(crate::sessions::SessionError::Busy)
+    ));
 
     // 停机屏障已立：收尾续跑在入库前即被拒绝（尚未提交任何轮次），不能静默卡死。
     m.engine.shutting_down.store(true, Ordering::SeqCst);
@@ -83,8 +86,8 @@ async fn queue_launch_failure_holds_queue_marks_error_and_lets_driver_be_reaped(
         let state = live.inner.lock().await;
         assert_eq!(state.gate, QueueGate::Held);
         assert_eq!(state.queue.len(), 1);
-        assert_eq!(state.system_queue.len(), 1);
-        // 搁置队列与 Error 态下的系统唤醒都不再占用驱动，空闲回收不会被永远挡住。
+
+        // 搁置队列不再占用驱动。
         assert!(state.can_detach_driver());
     }
     assert_eq!(m.reap_idle_drivers(Duration::ZERO).await, 1);

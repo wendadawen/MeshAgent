@@ -14,8 +14,7 @@ use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::queue_state::{
-    Next, QueueGate, check_agy_deferred_images, check_queue_enqueue_budget, queue_snapshot,
-    queued_meta,
+    QueueGate, check_agy_deferred_images, check_queue_enqueue_budget, queue_snapshot, queued_meta,
 };
 use crate::util::now_ms;
 
@@ -208,53 +207,39 @@ pub(in crate::sessions) async fn launch_promoted_message(
     msg: QueuedMessage,
     resume: bool,
 ) -> Result<(), SessionError> {
-    let msg_id = msg.id.clone();
-    let answering_question_id = live
-        .inner
-        .lock()
-        .await
-        .in_flight_deferred_answers
-        .iter()
-        .find_map(|(qid, owner)| (owner == &msg_id).then(|| qid.clone()));
-    let next = Next::User { msg, resume };
-    let result = launch_next(engine, live, &next, answering_question_id.as_deref()).await;
+    let result = launch_next(engine, live, msg, resume).await;
     after_launch(engine, live, result).await
 }
 
-/// 启动收尾后选出的下一项；出队和轮次占位同事务。
 async fn launch_next(
     engine: &Engine,
     live: &Arc<LiveSession>,
-    next: &Next,
-    answering_question_id: Option<&str>,
+    msg: QueuedMessage,
+    resume: bool,
 ) -> Result<(), LaunchError> {
-    let spec = match next {
-        Next::User { msg, resume } => {
-            {
-                let state = live.inner.lock().await;
-                check_agy_deferred_images(&state, &msg.images)?;
-            }
-            let mut spec = TurnSpec::chat(&msg.text, msg.images.clone(), *resume);
-            spec.queued_id = Some(msg.id.clone());
-            if let Some(qid) = answering_question_id {
-                spec = spec.with_answering_question(qid);
-            }
-            spec
-        }
-        Next::System(text) => TurnSpec::system(text),
-        Next::Idle => return Ok(()),
+    let qid = {
+        let state = live.inner.lock().await;
+        check_agy_deferred_images(&state, &msg.images)?;
+        state
+            .in_flight_deferred_answers
+            .iter()
+            .find_map(|(qid, owner)| (owner == &msg.id).then(|| qid.clone()))
     };
+    let mut spec = TurnSpec::chat(&msg.text, msg.images, resume);
+    spec.queued_id = Some(msg.id);
+    if let Some(id) = qid {
+        spec = spec.with_answering_question(&id);
+    }
     launch_auto(engine, live, spec).await?;
     Ok(())
 }
 
-/// 续跑在入库前失败：先在 `live.inner` 内原样放回队首并搁置闸门（防撕裂态与死循环重试），
+/// 续跑在入库前失败：保留原队首并搁置，
 /// 再广播 `QueueUpdated`、置 `Error`+`unread` 并补发 `TurnFinished(ok=false)`。
-async fn park_failed_launch(engine: &Engine, live: &LiveSession, next: Next, err: &SessionError) {
+async fn park_failed_launch(engine: &Engine, live: &LiveSession, err: &SessionError) {
     let (session_id, queue, held) = {
         let mut state = live.inner.lock().await;
-        state.restore(next);
-        if !state.queue.is_empty() || !state.system_queue.is_empty() {
+        if !state.queue.is_empty() {
             state.gate = QueueGate::Held;
         }
         (
@@ -378,28 +363,18 @@ pub(in crate::sessions) async fn settle_after_turn(
                 live.detach_if_idle_locked(engine, None).await;
                 return Ok(());
             }
-            (state.take_next(), state.mcp_dirty)
+            (state.next_queued(), state.mcp_dirty)
         };
-        if matches!(next, Next::Idle) {
+        let Some((msg, resume)) = next else {
             if dirty {
                 live.detach_if_idle_locked(engine, None).await;
             }
             return Ok(());
-        }
-        let answering_qid = match &next {
-            Next::User { msg, .. } => live
-                .inner
-                .lock()
-                .await
-                .in_flight_deferred_answers
-                .iter()
-                .find_map(|(qid, owner)| (owner == &msg.id).then(|| qid.clone())),
-            _ => None,
         };
-        match launch_next(engine, live, &next, answering_qid.as_deref()).await {
+        match launch_next(engine, live, msg, resume).await {
             Ok(()) => return Ok(()),
             Err(LaunchError::BeforeCommit(err)) => {
-                park_failed_launch(engine, live, next, &err).await;
+                park_failed_launch(engine, live, &err).await;
                 return Err(err);
             }
             Err(LaunchError::Committed(err)) => {

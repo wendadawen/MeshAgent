@@ -60,8 +60,6 @@ pub(in crate::sessions) struct LiveState {
     session_rev: u64,
     pub driver: Option<Arc<dyn DriverSession>>,
     pub queue: VecDeque<QueuedMessage>,
-    /// 系统唤醒专用队列：不混入用户排队消息胶囊、出队保持 `TurnKind::System`，并与用户队列共用暂停闸门。
-    pub system_queue: VecDeque<String>,
     pub pending: Vec<ApprovalRequest>,
     pub pending_questions: Vec<QuestionRequest>,
     /// 当前回合的全部运行期状态；结束或回滚时整体 `take()` / 置空，不会残留零散字段。
@@ -169,9 +167,7 @@ impl LiveState {
             match code {
                 Some(ErrorCode::AgentExited | ErrorCode::TurnFailed) => {
                     self.consecutive_agent_exits = self.consecutive_agent_exits.saturating_add(1);
-                    stopping
-                        || self.consecutive_agent_exits >= 2
-                        || (self.queue.is_empty() && !self.system_queue.is_empty())
+                    stopping || self.consecutive_agent_exits >= 2
                 }
                 Some(ErrorCode::InvalidInput | ErrorCode::Unsupported) => stopping,
                 _ => true,
@@ -256,7 +252,7 @@ impl LiveState {
         self.current_turn = Some(turn);
     }
 
-    /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/阻塞提问、无活跃排队或系统队列）。
+    /// 驱动当前是否处于可安全休眠卸载的空闲态（无运行中回合、无待处理审批/阻塞提问、无活跃排队）。
     pub(in crate::sessions) fn can_detach_driver(&self) -> bool {
         !is_busy(self.session.status)
             && self.current_turn.is_none()
@@ -271,7 +267,6 @@ impl LiveState {
             && !is_busy(self.session.status)
             && self.current_turn.is_none()
             && self.queue.is_empty()
-            && self.system_queue.is_empty()
             && self.pending.is_empty()
             && self.pending_questions.is_empty()
             && self.in_flight_deferred_answers.is_empty()
@@ -342,7 +337,6 @@ impl LiveSession {
                 session_rev: 0,
                 driver: None,
                 queue: VecDeque::new(),
-                system_queue: VecDeque::new(),
                 pending: Vec::new(),
                 pending_questions: Vec::new(),
                 current_turn: None,

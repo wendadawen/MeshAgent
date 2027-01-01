@@ -2,39 +2,7 @@
 
 use super::*;
 
-fn queued(items: &[&str]) -> VecDeque<String> {
-    items.iter().map(|s| (*s).to_owned()).collect()
-}
-
-#[test]
-fn wake_backlog_merges_into_one_turn_in_order() {
-    let mut queue = queued(&["任务 A 完成", "任务 B 完成", "任务 C 失败"]);
-    let merged = drain_wake_batch(&mut queue);
-    assert_eq!(
-        merged.as_deref(),
-        Some("任务 A 完成\n\n任务 B 完成\n\n任务 C 失败")
-    );
-    assert!(queue.is_empty());
-    assert!(drain_wake_batch(&mut queue).is_none());
-}
-
-#[test]
-fn oversized_backlog_splits_into_batches_without_dropping_the_oldest() {
-    let big = "甲".repeat(MAX_WAKE_BATCH_CHARS - 3);
-    let mut queue = queued(&[&big, "紧随其后", "第三条"]);
-    // 首批只含最旧一条（再并入任何一条都会超限），其余顺序保留给下一批。
-    assert!(drain_wake_batch(&mut queue).is_some_and(|first| first == big));
-    assert_eq!(
-        drain_wake_batch(&mut queue).as_deref(),
-        Some("紧随其后\n\n第三条")
-    );
-
-    // 单条自身超限也必须完整成批，不截断不丢失。
-    let huge = "乙".repeat(MAX_WAKE_BATCH_CHARS + 5);
-    let mut queue = queued(&[&huge, "后续"]);
-    assert!(drain_wake_batch(&mut queue).is_some_and(|first| first == huge));
-    assert_eq!(drain_wake_batch(&mut queue).as_deref(), Some("后续"));
-}
+use mesh_protocol::SessionStatus;
 
 #[test]
 fn validate_base64_non_empty_enforces_strict_rfc4648() {

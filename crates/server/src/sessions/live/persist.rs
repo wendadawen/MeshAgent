@@ -45,7 +45,6 @@ impl LiveSession {
             let taken = if archiving {
                 let _ = state.finish_turn_state(false, true);
                 state.queue.clear();
-                state.system_queue.clear();
                 state.pending.clear();
                 state.pending_questions.clear();
                 state.in_flight_deferred_answers.clear();

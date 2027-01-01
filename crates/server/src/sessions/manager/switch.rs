@@ -65,10 +65,7 @@ impl SessionManager {
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if is_busy(state.session.status)
-                || !state.queue.is_empty()
-                || !state.system_queue.is_empty()
-            {
+            if is_busy(state.session.status) || !state.queue.is_empty() {
                 return Err(SessionError::Busy);
             }
             state.session.clone()
