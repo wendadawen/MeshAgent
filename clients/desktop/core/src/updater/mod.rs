@@ -62,7 +62,7 @@ pub(crate) fn decide_install_strategy(
     target_protocol_version: Option<u16>,
     opts: InstallOptions,
 ) -> InstallStrategy {
-    if !summary.running || opts.force_hub_restart {
+    if summary.state == crate::local_hub::HubState::Stopped || opts.force_hub_restart {
         return InstallStrategy::StopAndRestartHub;
     }
     let active_work = summary.active_work().max(opts.local_sessions_busy);
@@ -358,7 +358,7 @@ impl UpdaterManager {
                 force_hub_restart: false,
                 defer_if_busy: true,
                 // 活跃状态未知时保留前端传入的活跃会话数，严禁默认当 0 误杀任务。
-                local_sessions_busy: if summary.running && !summary.activity_known {
+                local_sessions_busy: if !summary.activity_known {
                     opts.local_sessions_busy
                 } else {
                     0
@@ -367,8 +367,30 @@ impl UpdaterManager {
         } else {
             opts
         };
-        let strategy = decide_install_strategy(&summary, protocol_version, effective_opts);
-        if let InstallStrategy::DeferUntilIdle { active_work } = strategy {
+        let result = match decide_install_strategy(&summary, protocol_version, effective_opts) {
+            InstallStrategy::DeferUntilIdle { active_work } => Ok(Some(active_work)),
+            _ => {
+                self.publish(UpdateStateDto::Installing {
+                    current: current.clone(),
+                    version: version.clone(),
+                    update_kind: Some(UpdateKind::Native),
+                });
+                execute_archive_install(
+                    &self.local_hub,
+                    &self.config.app_data_dir,
+                    &app_bundle,
+                    &archive_path,
+                    &self.config.app_version,
+                    &version,
+                    install::InstallPolicy {
+                        options: effective_opts,
+                        protocol: protocol_version,
+                    },
+                )
+                .await
+            }
+        };
+        if let Ok(Some(active_work)) = result {
             self.core.set_pending(Some(PendingDesktopUpdate {
                 release: pending.release,
                 cached_path: Some(archive_path),
@@ -388,24 +410,7 @@ impl UpdaterManager {
             return Ok(());
         }
 
-        let preserve_running_hub = matches!(strategy, InstallStrategy::PreserveRunningHub);
-        self.publish(UpdateStateDto::Installing {
-            current: current.clone(),
-            version: version.clone(),
-            update_kind: Some(UpdateKind::Native),
-        });
-
-        if let Err(err) = execute_archive_install(
-            &self.local_hub,
-            &self.config.app_data_dir,
-            &app_bundle,
-            &archive_path,
-            &self.config.app_version,
-            &version,
-            preserve_running_hub,
-        )
-        .await
-        {
+        if let Err(err) = result {
             self.core.set_pending(Some(PendingDesktopUpdate {
                 release: pending.release,
                 cached_path: Some(archive_path),

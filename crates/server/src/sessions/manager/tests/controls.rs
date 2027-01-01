@@ -284,3 +284,18 @@ async fn archive_and_restore_cascade_attached_children_and_guard_ownership() -> 
     m.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_switch_rejects_running_and_late_turns() -> TestResult {
+    let h = harness().await?;
+    let (m, mut rx) = (&h.manager, h.manager.subscribe());
+    let sid = m.create_session(mock_params(h.cwd(), None, None)).await?.id;
+    start_blocked(m, &mut rx, &sid).await?;
+    assert!(!m.stop_if_idle(|| panic!("仍有任务")).await);
+    m.interrupt_session(&sid).await?;
+    wait_done(&mut rx, &sid, true).await?;
+    assert!(!m.stop_if_idle(|| false).await);
+    assert!(m.stop_if_idle(|| true).await);
+    assert!(m.send_message(&sid, "late", vec![], false).await.is_err());
+    Ok(())
+}

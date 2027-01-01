@@ -177,6 +177,9 @@ pub(super) async fn reserve_turn(
     // 落盘成功后再精准提交本轮修改的字段，避免失败回滚或整结构覆盖踩掉并发 `mark_session_read`。
     let (saved_collab, user_msg_seq, started_seq) = {
         let guard = engine.publish_lock.lock().await;
+        if engine.is_shutting_down() {
+            return Err(SessionError::Busy.into());
+        }
         let envelopes = engine
             .store
             .save_session_events_and_resume(&session, events, clear_auto_continue_paused)

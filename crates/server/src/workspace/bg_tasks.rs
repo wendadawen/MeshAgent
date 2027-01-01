@@ -112,8 +112,24 @@ impl BackgroundTaskManager {
 
     /// 返回当前会被 Hub 重启中断的运行中后台命令总数（含在途启动名额；持久化定时器与待投递唤醒重启后自动恢复）。
     pub async fn active_task_count(&self) -> usize {
-        let mut count = self.reserved_spawns.total_count();
         let guard = self.tasks.lock().await;
+        self.command_count(&guard)
+    }
+
+    /// 与 reserve_spawn_slot 共用任务锁，启动名额和已启动命令在同一临界区核对。
+    pub(crate) fn stop_if_idle(&self, commit: impl FnOnce() -> bool) -> bool {
+        let Ok(guard) = self.tasks.try_lock() else {
+            return false;
+        };
+        if self.command_count(&guard) != 0 || !commit() {
+            return false;
+        }
+        self.begin_shutdown();
+        true
+    }
+
+    fn command_count(&self, guard: &HashMap<String, SessionTasks>) -> usize {
+        let mut count = self.reserved_spawns.total_count();
         for bucket in guard.values() {
             count += bucket
                 .items

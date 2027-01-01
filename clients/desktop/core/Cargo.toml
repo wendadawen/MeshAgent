@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+rustix = { version = "1", features = ["fs"] }
 mesh-connector = { path = "../../../crates/connector" }
 mesh-protocol = { path = "../../../crates/protocol" }
 mesh-updater = { path = "../../../crates/updater", features = ["desktop"] }

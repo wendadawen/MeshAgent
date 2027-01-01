@@ -23,7 +23,7 @@ fn busy_summary(
     activity_known: bool,
 ) -> LocalHubRuntimeSummary {
     LocalHubRuntimeSummary {
-        running: true,
+        state: crate::local_hub::HubState::Running,
         pid: Some(4242),
         target: "127.0.0.1:39771".into(),
         version: Some("0.10.4".into()),
@@ -142,7 +142,10 @@ fn install_strategy_and_deferred_poll_treat_unknown_activity_as_busy() {
         eval_deferred_poll(&confirmed_busy, InstallOptions::default()),
         Some(3)
     );
-    let stopped = LocalHubRuntimeSummary::default();
+    let stopped = LocalHubRuntimeSummary {
+        state: crate::local_hub::HubState::Stopped,
+        ..Default::default()
+    };
     assert_eq!(
         eval_deferred_poll(&stopped, InstallOptions::default()),
         None
@@ -444,5 +447,32 @@ async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_prot
     assert!(!active_path.exists());
     assert_eq!(mgr.effective_version(), "0.10.4");
     assert!(!mgr.rollback_unconfirmed_ui());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_probe_never_authorizes_automatic_stop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let hub = LocalHub::with_options(crate::local_hub::LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let lock = std::fs::File::create(dir.path().join(mesh_protocol::HUB_LOCK_FILE))?;
+    lock.lock()?;
+    let summary = hub.runtime_summary().await;
+    let opts = InstallOptions {
+        defer_if_busy: true,
+        local_sessions_busy: 2,
+        ..Default::default()
+    };
+    assert!(!summary.is_idle_confirmed());
+    assert_eq!(eval_deferred_poll(&summary, opts), Some(2));
+    assert_eq!(
+        decide_install_strategy(&summary, Some(PROTOCOL_VERSION), opts),
+        InstallStrategy::DeferUntilIdle { active_work: 2 }
+    );
+    lock.unlock()?;
+    assert!(hub.runtime_summary().await.is_idle_confirmed());
     Ok(())
 }

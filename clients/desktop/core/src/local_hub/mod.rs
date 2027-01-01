@@ -7,15 +7,14 @@ mod pair;
 mod proc;
 mod stop;
 
-pub use activity::LocalHubRuntimeSummary;
 use activity::{
     DataLockWait, ensure_private_data_dir, reject_symlink_data_dir, remove_server_file_if_safe,
 };
+pub use activity::{HubState, LocalHubRuntimeSummary};
 pub use pair::LocalPairBundle;
 
 #[cfg(windows)]
 pub(crate) use stop::CREATE_NO_WINDOW;
-pub(crate) use stop::ServerFileStamp;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -219,12 +218,6 @@ impl LocalHub {
         self.reject_if_updating()
     }
 
-    /// 轻量读取 `server.json` 文件元数据指纹，供后台巡检在文件未变时零开销跳过全量探活。
-    pub(crate) async fn server_file_stamp(&self) -> Option<ServerFileStamp> {
-        let dir = self.data_dir().ok()?;
-        proc::read_server_file_stamp(&dir).await
-    }
-
     async fn read_ready_server_meta(&self) -> Option<(PathBuf, proc::ServerFile)> {
         let managed_pid = if let Ok(_guard) = self.start_lock.try_lock() {
             let _ = self.reap_exited();
@@ -279,7 +272,7 @@ impl LocalHub {
         };
         let (node_id, can_quick_connect) = pair::quick_connect_from_meta(&meta, secret);
         let summary = LocalHubRuntimeSummary {
-            running: true,
+            state: HubState::Running,
             pid: Some(pid),
             target: proc::tcp_target(&meta),
             version: meta.version.clone(),
@@ -442,14 +435,13 @@ impl LocalHub {
             tracing::info!(path = %binary.display(), "已启动同机 Hub");
         }
 
-        let spawned_this_call = expected_pid.is_some();
         let deadline = tokio::time::Instant::now() + READY_WAIT;
         while tokio::time::Instant::now() < deadline {
             if self.is_updating() {
                 if self.is_ready(&dir).await {
                     return Err(UPDATE_ABORT_MSG.into());
                 }
-                if self.is_stopping_for_update() || spawned_this_call {
+                if self.is_stopping_for_update() {
                     self.stop_managed_async().await;
                 }
                 return Err(UPDATE_ABORT_MSG.into());

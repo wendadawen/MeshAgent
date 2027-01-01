@@ -6,6 +6,8 @@ mod discovery;
 mod errors;
 mod focus;
 mod idempotency;
+#[cfg(unix)]
+mod idle_stop;
 mod mcp;
 mod router;
 mod settings;
@@ -369,10 +371,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         version: info.version.clone(),
         embedded: discovery::is_embedded_hub(),
     });
-    discovery
-        .write(&current.name, &detached_tasks, &stop_rx, Some(&cancel_flag))
-        .await?;
-
     let stop_request = Arc::new(Notify::new());
     let bg_shutdown = Arc::clone(&bg_tasks);
     let state = Arc::new(AppState {
@@ -404,6 +402,17 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         lan_addrs: LanAddrsSnapshot::new(filter_remote_lan_addrs(lan_addrs)),
         on_session_unarchived,
     });
+    #[cfg(unix)]
+    idle_stop::listen(&data_dir, &state);
+    state
+        .discovery
+        .write(
+            &current.name,
+            &state.detached_tasks,
+            &stop_rx,
+            Some(&cancel_flag),
+        )
+        .await?;
     let mut activity_task = activity::spawn_activity_tracker(
         activity::ActivityTarget {
             path: activity_path,
