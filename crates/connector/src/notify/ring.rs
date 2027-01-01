@@ -47,6 +47,11 @@ impl Default for SentTargetRing {
 }
 
 impl SentTargetRing {
+    pub(super) fn has_visible_decisions(&self, hub_id: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.visible && e.target.hub_id == hub_id && !Self::is_informational(e.target.kind)
+        })
+    }
     fn is_informational(kind: NotifyTargetKind) -> bool {
         matches!(kind, NotifyTargetKind::Done | NotifyTargetKind::Failed)
     }

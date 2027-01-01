@@ -154,6 +154,51 @@ fn non_summary_register_blocks_resolved_or_archived_and_dismiss_refreshes_summar
     assert!(final_refresh.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn switch_hub_stale_pending() {
+    use super::tests::approval;
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
+    let _initial = pool.insert_test_slot("h", connected(1));
+    let n = Arc::new(NotifyEngine::new());
+    let (mut rx, task) = spawn_consumer(&pool, &n).await;
+    pool.send_test_state("h", connected(1));
+    pool.send_test_envelope("h", 2, Some("s"), approval("a", "s", "Read", None));
+    let notice = recv_note(&mut rx, "首条审批").await;
+    let _ = n.register_sent_target(notice.target.unwrap()).unwrap();
+    pool.remove_test_slot("h");
+    pool.send_test_state(
+        "h",
+        crate::traits::ConnectionState::Disconnected { reason: None },
+    );
+    tokio::task::yield_now().await;
+    let mut now = pool.insert_test_slot("h", connected(10));
+    pool.send_test_state("h", crate::traits::ConnectionState::Connecting);
+    pool.send_test_state("h", connected(10));
+    n.observe_reply(
+        "h",
+        &Reply::Sessions {
+            sessions: vec![session("s", "s", None)],
+        },
+    );
+    let rpc = tokio::time::timeout(Duration::from_secs(1), now.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(rpc.command, Command::ListPending));
+    rpc.reply_tx
+        .send(Ok(Reply::Pending {
+            approvals: vec![],
+            questions: vec![],
+        }))
+        .unwrap();
+    tokio::task::yield_now().await;
+    pool.send_test_envelope("h", 11, Some("fence"), finish("fence", true, false, None));
+    let _ = recv_note(&mut rx, "等待消费者处理完毕").await;
+    assert!(now.try_recv().is_err());
+    assert!(n.dismiss_session("h", "s").0.is_empty());
+    shutdown_consumer(pool, &["h"], task).await;
+}
+
 #[test]
 fn parent_collab_real_order() {
     use super::tests::send;

@@ -467,27 +467,14 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     continue;
                 }
                 match apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state) {
-                    ConnectionAction::Connected { became_connected } => {
-                        if became_connected {
-                            // 重连时若仍有残留异步提问，触发 ListPending 对账清理 Hub 重启后已消失的提问。
-                            if engine.has_active_deferred_questions(&hub_id) {
-                                needs_reconcile.insert(hub_id.clone());
-                            }
-                            if needs_reconcile.contains(&hub_id) {
-                                spawn_pending_reconcile(
-                                    &mut reconcile_tasks,
-                                    &mut reconcile_gens,
-                                    &mut next_epoch,
-                                    &owner,
-                                    &engine,
-                                    hub_id.clone(),
-                                );
-                            }
-                        }
+                    ConnectionAction::Connected {
+                        became_connected: false,
+                    } => {
                         sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                     }
-                    ConnectionAction::Jumped { became_connected } => {
-                        if became_connected && engine.has_active_deferred_questions(&hub_id) {
+                    ConnectionAction::Connected { became_connected }
+                    | ConnectionAction::Jumped { became_connected } => {
+                        if became_connected && engine.needs_pending_check(&hub_id) {
                             needs_reconcile.insert(hub_id.clone());
                         }
                         if needs_reconcile.contains(&hub_id) {

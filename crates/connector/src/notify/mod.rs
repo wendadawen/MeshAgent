@@ -167,10 +167,11 @@ impl NotifyEngine {
         transition
     }
 
-    fn has_active_deferred_questions(&self, hub_id: &str) -> bool {
+    fn needs_pending_check(&self, hub_id: &str) -> bool {
         lock_unpoisoned(&self.hubs)
             .get(hub_id)
             .is_some_and(HubNotifyState::has_any_active_deferred_questions)
+            || lock_unpoisoned(&self.sent_targets).has_visible_decisions(hub_id)
     }
 
     fn has_active_catchup(&self, hub_id: &str) -> bool {
