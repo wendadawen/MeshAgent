@@ -198,6 +198,10 @@ pub trait DriverSession: Send + Sync {
             pid: None,
         }
     }
+    /// 当前连接可否直接接收下一轮，不需要重新握手或替换进程。
+    async fn ready_for_turn(&self) -> bool {
+        self.process_status().await.alive
+    }
     /// 主动预热并建立底层常驻 CLI 子进程连接（已在运行则直接返回）。
     async fn warm_up(&self) -> Result<(), ProviderError> {
         Ok(())

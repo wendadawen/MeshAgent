@@ -483,6 +483,13 @@ impl DriverSession for ClaudeSession {
         self.send_turn(TurnInput::text("/compact")).await
     }
 
+    async fn ready_for_turn(&self) -> bool {
+        let model = self.state.model_state.lock().await;
+        let wire = self
+            .state
+            .wire_model(&model.model, model.context_tier.as_deref());
+        model.matches_applied(&wire) && self.state.channel.get_alive().await.is_some()
+    }
     async fn process_status(&self) -> DriverProcessStatus {
         self.state.channel.process_status().await
     }

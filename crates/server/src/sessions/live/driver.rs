@@ -51,11 +51,16 @@ impl LiveSession {
         let session = self.inner.lock().await.session.clone();
         let auto_compact = engine.resolved_auto_compact(&session).await;
         let claude_cache_ttl = engine.resolved_claude_cache_ttl(&session).await;
-        if self
-            .inner
-            .lock()
-            .await
-            .driver_matches_config(&auto_compact, &claude_cache_ttl)
+        let driver = {
+            let state = self.inner.lock().await;
+            state.driver.clone().filter(|_| {
+                state.driver_matches_config(&auto_compact, &claude_cache_ttl)
+                    && (state.session.process_alive || state.session.external_id.is_none())
+            })
+        };
+        if let Some(driver) = driver
+            && self.driver_init.try_lock().is_ok()
+            && driver.ready_for_turn().await
         {
             return Ok(false);
         }
@@ -71,23 +76,15 @@ impl LiveSession {
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        self.ensure_driver_inner(engine, None, false, false)
+        self.ensure_driver_inner(engine, None, false)
     }
 
-    /// 手动唤醒专用：在装入驱动前强制执行 `warm_up()`，预热失败立即回收驱动绝不残留坏句柄（可由调用方持 `action` 锁）。
+    /// 手动唤醒及压缩均在操作锁外预热并等待启动事件。
     pub(in crate::sessions) fn ensure_driver_warm<'a>(
         self: &'a Arc<Self>,
         engine: &'a Engine,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        self.ensure_driver_inner(engine, None, true, false)
-    }
-
-    /// 压缩专用：在未持 `action` 锁的前提下预热驱动并等待启动期事件（如 `SessionReset`）泵完。
-    pub(in crate::sessions) fn ensure_driver_warm_settled<'a>(
-        self: &'a Arc<Self>,
-        engine: &'a Engine,
-    ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        self.ensure_driver_inner(engine, None, true, true)
+        self.ensure_driver_inner(engine, None, true)
     }
 
     /// 带可选冷启动轮次绑定地拉起驱动：若绑定轮次已停止或替换，立即取消而不重试。
@@ -96,8 +93,7 @@ impl LiveSession {
         engine: &'a Engine,
         expected_turn_id: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
-        let wait_startup = expected_turn_id.is_some();
-        self.ensure_driver_inner(engine, expected_turn_id, false, wait_startup)
+        self.ensure_driver_inner(engine, expected_turn_id, false)
     }
 
     fn ensure_driver_inner<'a>(
@@ -105,14 +101,29 @@ impl LiveSession {
         engine: &'a Engine,
         expected_turn_id: Option<&'a str>,
         force_warm_up: bool,
-        wait_startup: bool,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + 'a>> {
         Box::pin(async move {
+            let mut drain = self.draining.subscribe();
+            let mut cancelled = if let Some(id) = expected_turn_id {
+                let state = self.inner.lock().await;
+                let sender = state
+                    .current_turn
+                    .as_ref()
+                    .filter(|t| t.id == id)
+                    .and_then(|t| t.initializing.as_ref())
+                    .ok_or(SessionError::Idle)?;
+                Some(sender.subscribe())
+            } else {
+                None
+            };
             for _ in 0..=MAX_LAUNCH_RETRIES {
-                if self
-                    .ensure_driver_once(engine, expected_turn_id, force_warm_up, wait_startup)
-                    .await?
-                {
+                let ready = tokio::select! {
+                    biased;
+                    _=async{let _=drain.wait_for(|v|*v).await;}=>return Err(shutting_down_err()),
+                    _=async{if let Some(rx)=cancelled.as_mut(){let _=rx.changed().await;}}, if cancelled.is_some()=>return Err(SessionError::Idle),
+                    result=self.ensure_driver_once(engine,expected_turn_id,force_warm_up)=>result?,
+                };
+                if ready {
                     return Ok(());
                 }
             }
@@ -128,7 +139,6 @@ impl LiveSession {
         engine: &Engine,
         expected_turn_id: Option<&str>,
         force_warm_up: bool,
-        wait_startup: bool,
     ) -> Result<bool, SessionError> {
         let _init = self.driver_init.lock().await;
         if engine.is_shutting_down() {
@@ -187,7 +197,7 @@ impl LiveSession {
                 }
                 if !clamped_to_ask && state.driver_matches_config(&auto_compact, &claude_cache_ttl)
                 {
-                    if !force_warm_up {
+                    if !force_warm_up && session.external_id.is_none() {
                         PreLaunch::Ready
                     } else if let Some(driver) = state.driver.clone() {
                         PreLaunch::Warm(driver, state.driver_gen)
@@ -209,22 +219,15 @@ impl LiveSession {
         let (taken, start_gen) = match pre {
             PreLaunch::Ready => return Ok(true),
             PreLaunch::Warm(driver, gen_before) => {
-                if driver.process_status().await.alive {
+                if driver.ready_for_turn().await {
                     return Ok(true);
                 }
-                if let Err(err) = driver.warm_up().await {
-                    let taken = {
-                        let mut state = self.inner.lock().await;
-                        if state.driver_gen == gen_before && state.can_detach_driver() {
-                            state.take_driver()
-                        } else {
-                            (None, None)
-                        }
-                    };
-                    self.retire_and_persist(engine, taken, true).await;
-                    return Err(provider_err(err));
+                let mut state = self.inner.lock().await;
+                if state.driver_gen != gen_before {
+                    return Ok(false);
                 }
-                return Ok(true);
+                let taken = state.take_driver();
+                (taken, state.driver_gen)
             }
             PreLaunch::Relaunch(taken, start_gen) => (*taken, start_gen),
         };
@@ -350,7 +353,7 @@ impl LiveSession {
                 return outcome;
             }
         };
-        let (startup_tx, startup_rx) = if wait_startup && !rx.is_empty() {
+        let (startup_tx, startup_rx) = if !rx.is_empty() {
             let (tx, wait_rx) = tokio::sync::oneshot::channel();
             (Some(tx), Some(wait_rx))
         } else {
@@ -367,11 +370,10 @@ impl LiveSession {
         {
             tracing::warn!(session_id = %session.id, "持久化驱动上线快照失败: {err}");
         }
-        drop(_init);
         if let Some(wait_rx) = startup_rx {
             let _ = wait_rx.await;
         }
-        Ok(true)
+        Ok(self.inner.lock().await.driver_gen == generation)
     }
 }
 

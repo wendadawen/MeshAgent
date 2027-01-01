@@ -22,7 +22,7 @@ pub(super) struct ActiveTurn {
     /// 仅本轮由父会话派发。子会话本身不代表本轮消息的来源。
     pub dispatched: bool,
     /// 本轮是否正处于冷启动后台预热阶段（尚未发往底层驱动），用于区分正常冷启动打断与驱动异常丢失。
-    pub cold_launching: bool,
+    pub initializing: Option<tokio::sync::watch::Sender<()>>,
     /// 本轮是否已发出第一段优雅打断信号；再次触发停止时直接升级为 Force Stop 强停解锁。
     pub interrupting: bool,
     /// 本轮打断调用已失败或超时（底层未确认）；此时若驱动异常 EOF，须按崩溃上报而非静默视为正常打断。
@@ -59,7 +59,7 @@ impl ActiveTurn {
             id,
             kind,
             dispatched,
-            cold_launching,
+            initializing: cold_launching.then(|| tokio::sync::watch::Sender::new(())),
             interrupting: false,
             interrupt_unconfirmed: false,
             queue_resumed_during_interrupt: false,

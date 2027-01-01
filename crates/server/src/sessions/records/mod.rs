@@ -521,7 +521,7 @@ impl SessionManager {
                     )));
                 }
             }
-            live.ensure_driver_warm_settled(&self.engine).await?;
+            live.ensure_driver_warm(&self.engine).await?;
             let action = live.action.lock().await;
             let current_provider = {
                 let state = live.inner.lock().await;

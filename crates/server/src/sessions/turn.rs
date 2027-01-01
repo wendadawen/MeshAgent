@@ -263,7 +263,7 @@ async fn launch(
 }
 
 /// 送交驱动前为落盘了 `UserMessage` 的轮次补入跨 Agent 交接与断流续接上下文；
-/// 跨 Agent 交接游标仅在 `driver.send_turn()` 返回 `Ok(())` 后推进，避免失败或首轮断流丢失上下文。
+/// 跨 Agent 交接游标等收到原生回执后再推进。
 async fn deliver(
     engine: &Engine,
     live: &LiveSession,
@@ -415,7 +415,7 @@ fn complete_cold_turn(
                 return;
             }
             if let Some(active) = state.current_turn.as_mut() {
-                active.cold_launching = false;
+                active.initializing = None;
             }
             state.driver.clone()
         };

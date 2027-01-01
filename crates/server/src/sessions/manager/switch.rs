@@ -420,7 +420,7 @@ impl SessionManager {
                         let next_label = state
                             .current_turn
                             .as_ref()
-                            .is_some_and(|turn| turn.cold_launching)
+                            .is_some_and(|turn| turn.initializing.is_some())
                             .then(|| engine::format_model_label(&state.session));
                         if let Some(turn) = state.current_turn.as_mut() {
                             if let Some(label) = next_label {

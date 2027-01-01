@@ -258,7 +258,7 @@ impl DriverSession for FakeSession {
             return inner.process_status().await;
         }
         DriverProcessStatus {
-            alive: false,
+            alive: true,
             pid: None,
         }
     }

@@ -117,7 +117,9 @@ impl LiveState {
     }
 
     pub(in crate::sessions) fn cold_launching(&self) -> bool {
-        self.current_turn.as_ref().is_some_and(|t| t.cold_launching)
+        self.current_turn
+            .as_ref()
+            .is_some_and(|t| t.initializing.is_some())
     }
 
     pub(in crate::sessions) fn interrupting(&self) -> bool {
