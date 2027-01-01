@@ -28,6 +28,7 @@ const JPEG_HEADER_BASE64_PREFIX_CHARS = 88 * 1024; // ~66 KiB 解码前缀，足
 const inFlightSnapshots = new Map<string, Promise<RemoteSnapshotPayload>>();
 
 export interface RemoteSnapshotTab {
+  crashed: boolean;
   id: string;
   title: string;
   url: string;
@@ -373,6 +374,7 @@ export async function captureSessionSnapshot(
     title: t.title,
     url: t.url,
     active: t.active,
+    crashed: t.crashed,
   }));
 
   if (sessionTabs.length === 0) {
@@ -403,7 +405,7 @@ export async function captureSessionSnapshot(
   const task = (async (): Promise<RemoteSnapshotPayload> => {
     const deadline = Date.now() + TOTAL_SNAPSHOT_TIMEOUT_MS;
     let frame: EncodedFrame | null = null;
-    if (target.targetId) {
+    if (!target.crashed && target.targetId) {
       const cdpBudget = Math.min(CDP_CAPTURE_TIMEOUT_MS, deadline - Date.now());
       const cdpBase64 = await captureViaCdp(
         upstreamPort,
@@ -416,7 +418,7 @@ export async function captureSessionSnapshot(
       }
     }
 
-    if (!frame) {
+    if (!frame && !target.crashed) {
       const fallbackBudget = deadline - Date.now();
       const fallbackImg = await captureViaWebContents(target, fallbackBudget);
       if (fallbackImg) {
@@ -438,10 +440,17 @@ export async function captureSessionSnapshot(
     };
   })();
 
+  const wc = target.webContents;
+  const onGone = () => {
+    cdpPagePool.get(`${upstreamPort}\0${target.targetId}`)?.destroy();
+    if (inFlightSnapshots.get(flightKey) === task) inFlightSnapshots.delete(flightKey);
+  };
+  wc.once("render-process-gone", onGone);
   inFlightSnapshots.set(flightKey, task);
   try {
     return await task;
   } finally {
+    wc.off("render-process-gone", onGone);
     if (inFlightSnapshots.get(flightKey) === task) {
       inFlightSnapshots.delete(flightKey);
     }

@@ -32,6 +32,7 @@ export interface RemoteSessionTab {
   title: string;
   url: string;
   active: boolean;
+  crashed: boolean;
   webContents: Electron.WebContents;
 }
 
@@ -230,6 +231,7 @@ export class BrowserTabManager {
       title: tab.title || tab.url || "新标签页",
       url: tab.url,
       active: tab.id === activeId,
+      crashed: tab.crashed,
       webContents: tab.view.webContents,
     }));
   }
@@ -254,6 +256,7 @@ export class BrowserTabManager {
         title: tab.title || tab.url || "新标签页",
         url: tab.url,
         loading: tab.loading,
+        crashed: tab.crashed,
         canGoBack: tab.canGoBack,
         canGoForward: tab.canGoForward,
       })),
@@ -278,7 +281,7 @@ export class BrowserTabManager {
         this.visible &&
         hasArea &&
         tab.sessionId === this.currentSessionId &&
-        tab.id === shownId;
+        !tab.crashed && tab.id === shownId;
       tab.view.setVisible(show);
       if (show) {
         tab.view.setBounds({ x, y, width, height });
@@ -324,6 +327,7 @@ export class BrowserTabManager {
       getSessionTabCount: (sid) =>
         this.tabs.filter((t) => t.sessionId === sid).length,
       onUserFocus: () => { tab.reclaimable = false; },
+      onHealthChanged: () => { this.applyLayout(); this.emitState(); },
       onMetaChanged: () => this.emitState(),
       onDestroyed: (tabId) => {
         const idx = this.tabs.findIndex((item) => item.id === tabId);
@@ -439,6 +443,7 @@ export class BrowserTabManager {
         title: targetUrl === "about:blank" ? "新标签页" : targetUrl,
         url: targetUrl,
         loading: false,
+        crashed: false,
         canGoBack: false,
         canGoForward: false,
       };

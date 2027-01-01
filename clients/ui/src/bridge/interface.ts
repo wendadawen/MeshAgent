@@ -200,6 +200,7 @@ export interface SaveFileInput {
 
 /** 原生 Chromium 浏览器单个标签页快照（由 Electron 桌面端主进程管理）。 */
 export interface DesktopBrowserTab {
+  crashed: boolean;
   id: string;
   sessionId?: string | null;
   title: string;

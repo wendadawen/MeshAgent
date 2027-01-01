@@ -123,3 +123,24 @@ test("后台首帧有有效尺寸，并发命令全部完成才恢复节流", as
   other();
   assert.equal(view.throttled,true);
 });
+
+test("网页崩溃后隐藏失效视图，手动刷新才恢复",async()=>{
+  const {tabs}=setup();
+  tabs.setBounds({x:10,y:20,width:320,height:240});
+  tabs.setVisible(true);
+  await tabs.createTab();
+  const view=views[0];
+  const wc=view.webContents;
+  let reload=0;
+  wc.reload=()=>{reload++};
+  wc.emit("render-process-gone",{}, {reason:"crashed"});
+  assert.equal(view.visible,false);
+  assert.equal(tabs.snapshot().tabs[0].crashed,true);
+  assert.equal(tabs.getSessionTabsForRemote("s")[0].crashed,true);
+  assert.equal(reload,0);
+  tabs.navAction("reload");
+  assert.equal(reload,1);
+  wc.emit("did-finish-load");
+  assert.equal(view.visible,true);
+  assert.equal(tabs.snapshot().tabs[0].crashed,false);
+});

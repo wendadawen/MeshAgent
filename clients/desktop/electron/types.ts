@@ -1,6 +1,7 @@
 // Electron 桌面端主进程与预加载脚本共享的强类型契约。
 
 export interface DesktopBrowserTab {
+  crashed: boolean;
   id: string;
   sessionId: string | null;
   title: string;

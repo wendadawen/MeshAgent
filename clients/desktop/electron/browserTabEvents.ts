@@ -89,6 +89,7 @@ export interface TabEventContext {
   title: string;
   url: string;
   loading: boolean;
+  crashed: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
 }
@@ -100,6 +101,7 @@ export interface TabEventCallbacks {
   getSessionTabCount: (sessionId: string | null) => number;
   onUserFocus: () => void;
   onMetaChanged: () => void;
+  onHealthChanged: () => void;
   onDestroyed: (tabId: string) => void;
   onOpenPopup: (
     url: string,
@@ -138,9 +140,15 @@ export function attachTabListeners(
   wc.on("did-navigate", syncMeta);
   wc.on("did-navigate-in-page", syncMeta);
   wc.on("page-title-updated", syncMeta);
+  wc.on("did-finish-load", () => {
+    if (!tab.crashed) return;
+    tab.crashed = false;
+    cb.onHealthChanged();
+  });
   wc.on("render-process-gone", () => {
     tab.loading = false;
-    cb.onMetaChanged();
+    tab.crashed = true;
+    cb.onHealthChanged();
   });
   wc.on("destroyed", () => cb.onDestroyed(tab.id));
 

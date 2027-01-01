@@ -73,6 +73,7 @@ function createFakeBrowser(initial?: Partial<DesktopBrowserState>) {
           loading: false,
           canGoBack: false,
           canGoForward: false,
+          crashed: false,
         },
       ],
     };
@@ -246,6 +247,7 @@ describe("desktopBrowser 状态层与遮罩计数", () => {
           loading: false,
           canGoBack: true,
           canGoForward: false,
+          crashed: false,
         },
       ],
       activeId: "t1",
@@ -341,6 +343,20 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
       height: 600,
     });
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true);
+
+    const panel = vp.parentElement!;
+    panel.dataset.workspacePanel = "true";
+    const transition = (type: string) => {
+      fireEvent(panel, Object.assign(new Event(type), { propertyName: "transform" }));
+    };
+    rerender(<WebTab sessionId="s1" active={false} />);
+    rerender(<WebTab sessionId="s1" active />);
+    transition("transitionrun");
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false);
+    fakeBrowser.setBounds.mockClear();
+    transition("transitionend");
+    expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true);
+    expect(fakeBrowser.setBounds).toHaveBeenCalledWith(expect.objectContaining({ x: 320 }));
 
     // 打开浮层（Popover/Dialog/OverlayMask）时自动隐藏原生视图，关闭后立即恢复。
     let releaseMask: (() => void) | null = null;

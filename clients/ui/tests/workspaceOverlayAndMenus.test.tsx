@@ -72,6 +72,7 @@ describe("工作区浮层、大纲与右键菜单回归", () => {
               loading: false,
               canGoBack: false,
               canGoForward: false,
+              crashed: false,
             },
           ],
           activeId: "t1",

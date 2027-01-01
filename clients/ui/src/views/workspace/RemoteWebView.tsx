@@ -356,6 +356,10 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
             <Icon name="globe" size={20} className={styles.emptyIcon} />
             <div className={styles.emptyTitle}>暂无网页</div>
           </div>
+        ) : activeTab?.crashed ? (
+          <div className={styles.empty}>
+            <div className={styles.emptyTitle}>网页已崩溃，请在桌面端刷新</div>
+          </div>
         ) : visibleFrame && imgBrokenSrc !== visibleFrame.src ? (
           <img
             className={styles.frameImg}

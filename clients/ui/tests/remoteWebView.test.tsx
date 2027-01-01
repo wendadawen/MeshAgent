@@ -21,6 +21,7 @@ function makeSnapshot(patch: Partial<RemoteBrowserSnapshot> = {}): RemoteBrowser
         title: "文档中心",
         url: "https://docs.example.com/guide",
         active: true,
+        crashed: false,
       },
     ],
     active_tab_id: "tab-1",
@@ -137,6 +138,12 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     reply = makeSnapshot({ available: true, tabs: [], active_tab_id: undefined, image_base64: "" });
     fireEvent.click(screen.getByRole("button", { name: "刷新画面" }));
     await waitFor(() => expect(screen.getByText("暂无网页")).toBeTruthy());
+    reply = makeSnapshot({
+      tabs: makeSnapshot().tabs.map((t) => ({ ...t, crashed: true })),
+      image_base64: "",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "刷新画面" }));
+    await waitFor(() => expect(screen.getByText("网页已崩溃，请在桌面端刷新")).toBeTruthy());
   });
 
   it("切换标签或空帧时清空旧画面绝不串图，返回后精准更新目标标签画面", async () => {
@@ -144,8 +151,20 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     const tab2Deferred = deferred<Reply>();
     let tab2Empty = false;
     const tabs = [
-      { id: "tab-1", title: "标签一", url: "https://one.example.com", active: true },
-      { id: "tab-2", title: "标签二", url: "https://two.example.com", active: false },
+      {
+        id: "tab-1",
+        title: "标签一",
+        url: "https://one.example.com",
+        active: true,
+        crashed: false,
+      },
+      {
+        id: "tab-2",
+        title: "标签二",
+        url: "https://two.example.com",
+        active: false,
+        crashed: false,
+      },
     ];
     const { snapshotCalls } = bootMobileBridge((cmd) => {
       if (cmd.tab_id === "tab-2") {

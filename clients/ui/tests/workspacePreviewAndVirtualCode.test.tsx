@@ -227,6 +227,7 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
               loading: false,
               canGoBack: false,
               canGoForward: false,
+              crashed: false,
             },
           ],
           activeId: "t1",
