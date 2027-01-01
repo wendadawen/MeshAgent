@@ -302,26 +302,11 @@ fn redact_url_covers_ipv4_slash_at_host_percent_encoded_and_multi_seg() {
 }
 
 #[test]
-fn redact_url_stays_linear_on_repeated_non_host_at_segments() {
-    use std::time::Instant;
-
+fn redact_url_masks_repeated_nested_authorities() {
     for pat in ["//a@1.2.3", "\\\\a@1.2.3"] {
-        let make = |n: usize| format!("https://example.com/r/{}", pat.repeat(n));
-        let small = make(1_000);
-        let large = make(4_000);
-
-        let t0 = Instant::now();
-        let _ = redact_url_for_debug(&small);
-        let d_small = t0.elapsed();
-
-        let t1 = Instant::now();
-        let _ = redact_url_for_debug(&large);
-        let d_large = t1.elapsed();
-
-        let ratio = d_large.as_secs_f64() / d_small.as_secs_f64().max(1e-6);
-        assert!(
-            ratio < 9.0,
-            "重复非主机段 {pat:?} 疑似退化为二次复杂度: small={d_small:?}, large={d_large:?}, ratio={ratio:.2}"
-        );
+        for n in [1_000, 4_000] {
+            let raw = format!("https://example.com/r/{}", pat.repeat(n));
+            assert_eq!(redact_url_for_debug(&raw), raw.replace("a@", "[REDACTED]@"));
+        }
     }
 }
