@@ -137,6 +137,15 @@ pub(super) fn apply_quota_probe(
     is_stale: bool,
 ) -> (ProviderQuotaSnapshot, bool) {
     let now_ms = now_epoch_ms();
+    if let Some(prev) = cache.get_mut(&kind) {
+        prev.prune(kind, now_ms);
+    }
+    let probed = probed.map(|mut snap| {
+        let checked_at = snap.checked_at.unwrap_or(now_ms);
+        snap.buckets
+            .retain(|bucket| crate::quota::quota_bucket_valid(kind, bucket, checked_at, now_ms));
+        snap
+    });
     if is_stale {
         let snap = match probed {
             Ok(mut snap) => {

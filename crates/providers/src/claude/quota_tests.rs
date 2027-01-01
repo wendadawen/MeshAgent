@@ -293,7 +293,7 @@ fn tracks_per_bucket_updated_at_and_evicts_no_reset_after_ttl() {
             .iter_mut()
             .find(|e| e.bucket.id.as_deref() == Some("custom_no_reset"))
             .expect("custom bucket");
-        entry.updated_at = now_ms - NO_RESET_BUCKET_TTL_MS;
+        entry.updated_at = now_ms - crate::quota::NO_RESET_BUCKET_TTL_MS;
     }
     let (after, _) = cache.snapshot_with_timestamp(true);
     assert!(

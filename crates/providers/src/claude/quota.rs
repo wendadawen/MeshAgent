@@ -29,8 +29,6 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 流式限额缓存新鲜窗：与注册表探测周期一致（60s），超时回退保留 `stale: Some(true)` 不覆写磁盘新快照。
 const STREAM_FRESH_WINDOW_MS: i64 = 60_000;
-/// 无 `resets_at` 额度桶的兜底最大存活期（5 分钟），避免缺少重置时间的桶永不过期。
-const NO_RESET_BUCKET_TTL_MS: i64 = 5 * 60 * 1000;
 
 struct CachedBucket {
     bucket: QuotaBucket,
@@ -121,9 +119,13 @@ impl ClaudeQuotaCache {
             return (Vec::new(), None);
         }
         let now_ms = now_epoch_ms();
-        guard.buckets.retain(|entry| match entry.bucket.resets_at {
-            Some(ts) => ts > now_ms,
-            None => now_ms.saturating_sub(entry.updated_at) < NO_RESET_BUCKET_TTL_MS,
+        guard.buckets.retain(|entry| {
+            crate::quota::quota_bucket_valid(
+                mesh_protocol::ProviderKind::Claude,
+                &entry.bucket,
+                entry.updated_at,
+                now_ms,
+            )
         });
         let oldest = guard.buckets.iter().map(|entry| entry.updated_at).min();
         let buckets = guard
