@@ -439,10 +439,12 @@ pub(super) fn trim_history_bytes(
     for (idx, event) in events.iter().enumerate().rev() {
         let newest = idx + 1 == events.len();
         bytes.0 += usize::from(!newest);
-        bytes.0 = bytes.0.saturating_add(hydrated_bytes(dir, event)?);
+        let event_bytes = hydrated_bytes(dir, event)?;
+        bytes.0 = bytes.0.saturating_add(event_bytes);
         if bytes.0 > budget {
             // 完整大图提问只与尚未超预算的同轮尾部同页，不能带入上一轮或放宽整轮工具输出。
-            let keep_image = !newest
+            let keep_image = event_bytes > budget
+                && !newest
                 && !saw_user
                 && bytes.0 <= 16 * 1024 * 1024
                 && matches!(&event.event,Event::UserMessage{images,..} if !images.is_empty());
