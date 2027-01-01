@@ -149,7 +149,6 @@ async fn warmup_rebuilds_prompt_after_partial_read() -> TestResult {
                 status: CollabTurnStatus::Done,
                 start_seq: Some(1),
                 end_seq: Some(2),
-                summary: None,
                 error: None,
                 handled_at: None,
                 created_at: 1,

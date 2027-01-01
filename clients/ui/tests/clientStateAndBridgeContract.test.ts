@@ -401,7 +401,6 @@ describe("client 状态与桥接终审回归", () => {
       status: "running",
       start_seq: 1,
       end_seq: null,
-      summary: null,
       error: null,
       handled_at: null,
       created_at: 100,

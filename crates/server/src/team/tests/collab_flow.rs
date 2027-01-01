@@ -265,7 +265,6 @@ fn continue_prompt_scales_without_truncation_dropping_tasks() {
                     },
                     start_seq: Some(1),
                     end_seq: Some(2),
-                    summary: None,
                     error: (r == 10).then(|| long_error.clone()),
                     handled_at: None,
                     created_at: 1,

@@ -6,7 +6,7 @@ use ts_rs::TS;
 
 use crate::{ProviderKind, SessionStatus};
 
-/// 单会话默认同时运行（含等待审批）的子代理上限。
+/// 每个父会话的自动派工并发上限，含等待审批，不含用户直聊。
 pub const DEFAULT_MAX_RUNNING_CHILDREN: u32 = 32;
 /// 单会话同时运行子代理上限允许配置的最大值。
 pub const MAX_RUNNING_CHILDREN_LIMIT: u32 = 256;
@@ -43,9 +43,6 @@ pub struct CollabTurn {
     )]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub end_seq: Option<u64>,
-    /// 有界短摘要，不落全量正文。
-    #[serde(default)]
-    pub summary: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
@@ -109,7 +106,6 @@ mod tests {
             status: CollabTurnStatus::Done,
             start_seq: Some(10),
             end_seq: Some(25),
-            summary: Some("已完成检查".into()),
             error: None,
             handled_at: Some(1_700_000_200),
             created_at: 1_700_000_000,
@@ -126,6 +122,7 @@ mod tests {
             turns: vec![turn.clone()],
         };
         let raw = serde_json::to_string(&child)?;
+        assert!(!raw.contains("\"summary\""));
         let decoded: CollabChild = serde_json::from_str(&raw)?;
         assert_eq!(decoded, child);
 
@@ -139,7 +136,6 @@ mod tests {
         )?;
         assert_eq!(minimal_turn.start_seq, None);
         assert_eq!(minimal_turn.end_seq, None);
-        assert_eq!(minimal_turn.summary, None);
         assert_eq!(minimal_turn.error, None);
         assert_eq!(minimal_turn.handled_at, None);
         assert_eq!(minimal_turn.finished_at, None);

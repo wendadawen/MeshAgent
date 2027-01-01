@@ -25,7 +25,6 @@ impl CollabTurnRow {
             status: parse_enum(&self.status)?,
             start_seq: opt_u64(self.start_seq, "start_seq")?,
             end_seq: opt_u64(self.end_seq, "end_seq")?,
-            summary: None,
             error: self.error,
             handled_at: self.handled_at,
             created_at: self.created_at,

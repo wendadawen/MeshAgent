@@ -50,10 +50,7 @@ impl SqliteStore {
                         query_err(err)
                     }
                 })?;
-                CollabTurn {
-                    summary: None,
-                    ..turn.clone()
-                }
+                turn.clone()
             }
             Some(row) => {
                 let existing = row.into_turn()?;
@@ -152,7 +149,6 @@ impl SqliteStore {
                     status: turn.status,
                     start_seq,
                     end_seq,
-                    summary: None,
                     error,
                     handled_at,
                     created_at: existing.created_at,

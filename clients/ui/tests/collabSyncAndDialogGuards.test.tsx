@@ -52,7 +52,6 @@ function makeChild(): CollabChild {
         status: "running",
         start_seq: 1,
         end_seq: null,
-        summary: "摘要",
         error: null,
         handled_at: null,
         created_at: Date.now() - 1000,

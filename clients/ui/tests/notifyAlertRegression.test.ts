@@ -445,7 +445,6 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
       status: "running" as const,
       start_seq: 1,
       end_seq: null,
-      summary: null,
       error: null,
       handled_at: null,
       created_at: freshChild.updated_at + 100,

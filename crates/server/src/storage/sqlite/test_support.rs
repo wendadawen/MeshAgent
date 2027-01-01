@@ -89,7 +89,6 @@ pub(super) fn sample_turn(
         status,
         start_seq: None,
         end_seq: None,
-        summary: None,
         error: None,
         handled_at: None,
         created_at: 100 + i64::from(round),

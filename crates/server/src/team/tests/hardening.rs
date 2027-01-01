@@ -262,7 +262,6 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_dynami
                 status: mesh_protocol::CollabTurnStatus::Done,
                 start_seq: Some(1),
                 end_seq: Some(2),
-                summary: None,
                 error: None,
                 handled_at: Some(10),
                 created_at: 5,

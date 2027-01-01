@@ -135,7 +135,6 @@ async fn max_seq_bounds_in_history_and_collab_events_do_not_error() -> TestResul
             status: CollabTurnStatus::Running,
             start_seq: Some(1),
             end_seq: None,
-            summary: None,
             error: None,
             handled_at: None,
             created_at: 1,

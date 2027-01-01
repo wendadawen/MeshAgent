@@ -54,7 +54,6 @@ function makeTurn(
     status,
     start_seq: 1,
     end_seq: status === "running" ? null : 2,
-    summary: null,
     error: null,
     handled_at: handled,
     created_at: ts,

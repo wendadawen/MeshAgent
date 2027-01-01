@@ -506,7 +506,6 @@ async fn bug889_archive_parent_broadcasts_collab_turn_updated() -> TestResult {
             status: CollabTurnStatus::Running,
             start_seq: Some(1),
             end_seq: None,
-            summary: None,
             error: None,
             handled_at: None,
             created_at: 10,

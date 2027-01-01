@@ -240,7 +240,6 @@ mod tests {
             status: CollabTurnStatus::Done,
             start_seq: Some(11),
             end_seq: Some(29),
-            summary: None,
             error: None,
             handled_at: Some(1_700_000_500),
             created_at: 1_700_000_100,
@@ -251,7 +250,7 @@ mod tests {
         assert_eq!(value["type"], "collab_turn_updated");
         assert_eq!(value["turn"]["turn_id"], "turn-42");
         assert_eq!(value["turn"]["parent_id"], "parent-1");
-        assert!(value["turn"]["summary"].is_null());
+        assert!(value["turn"].get("summary").is_none());
 
         let decoded: Event = serde_json::from_value(value)?;
         assert_eq!(decoded, Event::CollabTurnUpdated { turn });

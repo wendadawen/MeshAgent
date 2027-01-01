@@ -216,7 +216,6 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
                 status: CollabTurnStatus::Running,
                 start_seq: Some(1),
                 end_seq: None,
-                summary: None,
                 error: None,
                 handled_at: None,
                 created_at: 1,

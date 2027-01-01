@@ -429,7 +429,6 @@ async fn respond_owned_child_question_allocates_round_after_driver_warmup() -> T
             status: CollabTurnStatus::Done,
             start_seq: Some(1),
             end_seq: Some(1),
-            summary: None,
             error: None,
             handled_at: Some(10),
             created_at: 10,
