@@ -428,7 +428,7 @@ async fn telemetry_guards_auto_compact_manual_spike_clamp_and_contradictory_usag
                 total_tokens: 100,
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
-                inferences: None,
+                ..TurnUsage::default()
             }),
             suppress_notify: false,
             git_base_sha: None,

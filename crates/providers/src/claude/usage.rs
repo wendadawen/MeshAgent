@@ -489,7 +489,7 @@ pub(super) fn parse_usage(usage: &Value) -> Option<TurnUsage> {
         total_tokens: total,
         cache_read_tokens: cache_read,
         cache_creation_tokens: cache_creation,
-        inferences: None,
+        ..TurnUsage::default()
     })
 }
 

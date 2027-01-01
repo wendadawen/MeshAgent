@@ -9,6 +9,7 @@ import { addUsage } from "../src/state/timelineHelpers";
 import {
   MAX_TURN_INFERENCES,
   calcTurnInferences,
+  calcFinishedTokRate,
   calcTurnTiming,
   formatTtft,
 } from "../src/state/timing";
@@ -534,6 +535,16 @@ describe("turn timing", () => {
         finish({ turn_id: "t2", duration_ms: 1000, usage: usage(9000, 640, { inferences: many }) }),
       ),
     ]);
+    const longTurn = {
+      ...cappedTurn,
+      usage: {
+        ...usage(9000, 2000),
+        inferences: many.slice(0, MAX_TURN_INFERENCES),
+        inference_totals: { steps: 65, output_tokens: 1650, stream_ms: 42000 },
+      },
+    };
+    expect(calcFinishedTokRate(longTurn)?.rate).toBeCloseTo(1650 / 42);
+    expect(calcTurnInferences(longTurn)).toMatchObject({ total: 65, capped: true });
     render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
     expect(

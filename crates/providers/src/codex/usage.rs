@@ -113,7 +113,7 @@ fn add_usage(a: &TurnUsage, b: &TurnUsage) -> TurnUsage {
         total_tokens,
         cache_read_tokens,
         cache_creation_tokens: 0,
-        inferences: None,
+        ..TurnUsage::default()
     }
 }
 
@@ -148,7 +148,7 @@ fn parse_usage_obj(obj: &Value) -> Option<TurnUsage> {
         total_tokens,
         cache_read_tokens,
         cache_creation_tokens: 0,
-        inferences: None,
+        ..TurnUsage::default()
     })
 }
 
@@ -171,7 +171,7 @@ fn sub_usage(end: &TurnUsage, start: &TurnUsage) -> TurnUsage {
         total_tokens,
         cache_read_tokens,
         cache_creation_tokens: 0,
-        inferences: None,
+        ..TurnUsage::default()
     }
 }
 
@@ -209,7 +209,7 @@ mod tests {
                 total_tokens: 5900,
                 cache_read_tokens: 3500,
                 cache_creation_tokens: 0,
-                inferences: None,
+                ..TurnUsage::default()
             })
         );
 
@@ -241,7 +241,7 @@ mod tests {
                 total_tokens: 12400,
                 cache_read_tokens: 9600,
                 cache_creation_tokens: 0,
-                inferences: None,
+                ..TurnUsage::default()
             })
         );
     }
