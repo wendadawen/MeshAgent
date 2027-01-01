@@ -5,7 +5,6 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 pub(crate) const MAX_TITLE_CHARS: usize = 120;
 pub(super) const MAX_BODY_CHARS: usize = 240;
@@ -84,8 +83,6 @@ pub(crate) fn sanitize_notice_text(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// 写入通知插件 `extra` 的导航目标键名（仅含白名单定位 ID）。
-pub const EXTRA_TARGET_KEY: &str = "meshTarget";
 /// 系统通知主体点击动作标识。
 pub const TAP_ACTION_ID: &str = "tap";
 
@@ -179,18 +176,6 @@ impl NotifyTarget {
             self.turn_id.as_deref(),
             self.request_id.as_deref(),
         )
-    }
-
-    /// 校验后编码为插件 `extra` JSON 载荷；非法目标返回 `None` 以退化为普通通知。
-    pub fn into_extra_value(self) -> Option<Value> {
-        serde_json::to_value(self.sanitize()?).ok()
-    }
-
-    /// 从插件 `extra[EXTRA_TARGET_KEY]` 白名单解析并清洗目标，忽略任意多余键。
-    pub fn from_extra_value(value: &Value) -> Option<Self> {
-        serde_json::from_value::<Self>(value.clone())
-            .ok()
-            .and_then(Self::sanitize)
     }
 }
 

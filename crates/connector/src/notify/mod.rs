@@ -27,8 +27,8 @@ pub use self::consumer::run_notify_consumer;
 #[cfg(test)]
 use self::consumer::{ConnectionAction, apply_connection_state, reconcile_connection_states};
 pub use self::target::{
-    EXTRA_TARGET_KEY, FIRST_NOTIFICATION_ID, MAX_VISIBLE_NOTIFICATIONS, NotificationRelay,
-    NotifyTarget, NotifyTargetKind, TAP_ACTION_ID,
+    FIRST_NOTIFICATION_ID, MAX_VISIBLE_NOTIFICATIONS, NotificationRelay, NotifyTarget,
+    NotifyTargetKind, TAP_ACTION_ID,
 };
 
 /// 与前端 `NotifySyncPrefs` 对齐的通知偏好开关。
@@ -85,7 +85,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type InflightSummary = Option<(String, NotifyTargetKind, HashMap<RequestKey, bool>)>;
 
-/// 多 Hub 原生通知引擎：按 Hub 隔离会话归属、标题、补齐窗口、点击定位映射与事件去重，纯内存、零额外 RPC。
+/// 多 Hub 原生通知引擎：按 Hub 隔离会话归属、标题、补齐窗口、点击定位映射与事件去重，可选持久化已展示的点击定位。
 /// 锁序严格固定为 `hubs` → `sent_targets`（`inflight_summary` 独立短锁不嵌套），确保零死锁。
 #[derive(Default)]
 pub struct NotifyEngine {
@@ -99,6 +99,18 @@ pub struct NotifyEngine {
 impl NotifyEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 从应用私有目录取回上次进程实际展示过的点击目标。
+    pub fn in_app_dir(dir: &std::path::Path) -> Self {
+        Self {
+            sent_targets: Mutex::new(SentTargetRing::open(dir)),
+            ..Self::default()
+        }
+    }
+
+    pub fn confirm_display(&self, id: i32) {
+        lock_unpoisoned(&self.sent_targets).confirm_display(id);
     }
 
     /// 同步前端通知开关。
@@ -236,8 +248,8 @@ impl NotifyEngine {
 
     /// 消费平台通知点击动作：仅放行 `tap`，绝不自动批准或执行命令。
     ///
-    /// 安全边界：仅信任进程内 `sent_targets` 登记且未消费的真实通知 ID，绝不采信外部 Intent
-    /// 自带 `extra` 覆写目标、跨 Hub 引导或重放已消费 ID；冷杀后映射为空则安全退化。
+    /// 安全边界：仅信任 `sent_targets` 登记且未消费的真实通知 ID，绝不采信外部 Intent
+    /// 自带 `extra` 覆写目标、跨 Hub 引导或重放已消费 ID。
     /// 单一消费：前端未就绪时仅写入 `pending` 并返回 `None`；前端已就绪时仅返回 `Some(target)` 供实时转发。
     pub fn resolve_click<F>(
         &self,

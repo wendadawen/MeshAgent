@@ -303,7 +303,7 @@ pub fn run() {
             if let Err(err) = spawn_network_wake_listener(&data_dir, Arc::clone(&pool)) {
                 tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
             }
-            let notifier = Arc::new(NotifyEngine::new());
+            let notifier = Arc::new(notify::load_engine(&data_dir,|id|hubs.has_hub(id)));
             let active_session = Arc::new(notify::ActiveSessionTracker::default());
             app.manage(notify::MobileNotifyQueue::spawn(app.handle().clone()));
             app.manage(MobileState {

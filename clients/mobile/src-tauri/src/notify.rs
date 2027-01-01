@@ -220,7 +220,20 @@ pub async fn deliver(
     let _ = queue.inner().deliver_async(&engine, payload, context).await;
 }
 
-/// 将 Tauri 插件上报的点击动作交由共享通知引擎按进程内登记表核验与路由。
+/// 首次创建 Activity 时交接的只有点击 ID。前端就绪前由引擎保管核验过的导航目标。
+pub fn load_engine(dir: &std::path::Path, has_hub: impl Fn(&str) -> bool) -> NotifyEngine {
+    let engine = NotifyEngine::in_app_dir(dir);
+    let tap = dir.join("notify-launch-id");
+    if let Ok(raw) = std::fs::read_to_string(&tap) {
+        let _ = std::fs::remove_file(&tap);
+        if let Ok(id) = raw.trim().parse::<i32>() {
+            let _ = engine.resolve_click(mesh_connector::notify::TAP_ACTION_ID, Some(id), has_hub);
+        }
+    }
+    engine
+}
+
+/// 将插件点击交由共享通知引擎按已发登记核验与路由。
 pub fn handle_action_performed<F>(
     queue: &MobileNotifyQueue,
     engine: &NotifyEngine,
@@ -281,6 +294,28 @@ fn show_notification(
 mod tests {
     use super::*;
     use mesh_connector::notify::NotifyTargetKind;
+
+    #[test]
+    fn cold_start_claims_launch_id_before_webview() {
+        let dir = std::env::temp_dir().join(format!("mesh-mobile-tap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launch = dir.join("notify-launch-id");
+        let target =
+            NotifyTarget::new("h", Some("s"), NotifyTargetKind::Done, Some("t"), None).unwrap();
+        for paired in [true, false] {
+            let first = load_engine(&dir, |_| true);
+            let (id, _) = first.register_sent_target(target.clone()).unwrap();
+            first.confirm_display(id);
+            std::fs::write(&launch, id.to_string()).unwrap();
+            drop(first);
+            let next = load_engine(&dir, |hub| paired && hub == "h");
+            assert!(!launch.exists());
+            assert_eq!(next.take_pending(), paired.then(|| target.clone()));
+            assert!(next.take_pending().is_none());
+            assert!(next.resolve_click("tap", Some(id), |_| true).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn active_session_silences_only_matching_foreground_notifications() {

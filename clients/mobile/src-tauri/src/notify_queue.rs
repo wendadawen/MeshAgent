@@ -308,7 +308,15 @@ impl MobileNotifyQueue {
             (id, token)
         };
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(ShowOutcome::Shown)) => true,
+            Ok(Ok(ShowOutcome::Shown)) => {
+                if let Some(id) = id {
+                    let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    if gate.live_tokens.get(&id) == Some(&token) {
+                        engine.confirm_display(id);
+                    }
+                }
+                true
+            }
             Ok(Ok(ShowOutcome::Suppressed)) => false,
             Ok(Ok(ShowOutcome::Failed)) => {
                 if let Some(id) = id {
