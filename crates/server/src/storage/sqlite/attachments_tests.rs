@@ -31,6 +31,22 @@ async fn history_preflights_blob_lengths_before_reading_any_image() -> TestResul
         original.push(store.append_event(Some("s"), ev).await?);
     }
     assert_eq!(store.list_events_since(0, 4).await?, original);
+    let batch = store
+        .catchup_candidates(0, Some(original[1].seq), 16)
+        .await?;
+    assert_eq!(batch.len(), 2);
+    assert!(batch.iter().all(|e| store.needs_images(e)));
+    let cost = serde_json::to_vec(&mesh_protocol::ServerFrame::Event {
+        envelope: original[0].clone(),
+    })?
+    .len();
+    assert!(
+        store
+            .catchup_images(batch.clone(), cost - 1)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(store.catchup_images(batch, cost).await?, original[..1]);
     let mut recent = store.list_recent_events(None, 4).await?;
     recent.reverse();
     assert_eq!(recent, original);

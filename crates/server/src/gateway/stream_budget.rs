@@ -1,12 +1,9 @@
-//! 出站数据队列的估算字节预算与背压写句柄（防慢消费 Link 并发拉取大历史占满内存）。
+//! 出站数据队列的编码字节预算与背压写句柄（防慢消费 Link 并发拉取大历史占满内存）。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use mesh_protocol::{
-    ErrorPayload, Event, EventEnvelope, ImageAttachment, QueuedMessage, Reply, RpcResult,
-    ServerFrame,
-};
+use mesh_protocol::{ErrorPayload, ServerFrame};
 use mesh_transport::Channel;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -14,169 +11,13 @@ use crate::gateway::stream_sync::send_frame;
 
 const CONTROL_QUEUE_CAP: usize = 64;
 const DATA_QUEUE_CAP: usize = 64;
-/// 单条连接出站数据队列估算字节上限（32 MiB）；队列空时允许单个超预算帧直通以防死锁。
+/// 单条连接出站数据队列编码字节上限（32 MiB）；队列空时允许单个超预算帧直通以防死锁。
 pub(super) const DATA_QUEUE_BYTE_BUDGET: usize = 32 * 1024 * 1024;
-
-fn add_capped(total: &mut usize, delta: usize, cap: usize) -> bool {
-    *total = total.saturating_add(delta).min(cap);
-    *total >= cap
-}
-
-fn add_images(total: &mut usize, images: &[ImageAttachment], cap: usize) -> bool {
-    images
-        .iter()
-        .any(|i| add_capped(total, 64 + i.name.len() + i.data_base64.len(), cap))
-}
-
-fn add_queue(total: &mut usize, queue: &[QueuedMessage], cap: usize) -> bool {
-    queue
-        .iter()
-        .any(|m| add_capped(total, 96 + m.text.len(), cap) || add_images(total, &m.images, cap))
-}
-
-fn add_event(total: &mut usize, env: &EventEnvelope, cap: usize) -> bool {
-    if add_capped(total, 96, cap) {
-        return true;
-    }
-    match &env.event {
-        Event::TextDelta { text } | Event::ThinkingDelta { text } => {
-            add_capped(total, text.len(), cap)
-        }
-        Event::ToolStarted {
-            input_summary,
-            name,
-            ..
-        } => add_capped(total, name.len() + input_summary.len(), cap),
-        Event::ToolFinished {
-            output_summary,
-            input_summary,
-            ..
-        } => add_capped(
-            total,
-            output_summary.len() + input_summary.as_ref().map_or(0, String::len),
-            cap,
-        ),
-        Event::UserMessage { text, images } | Event::UserSteered { text, images, .. } => {
-            add_capped(total, text.len(), cap) || add_images(total, images, cap)
-        }
-        Event::QueueUpdated { queue, .. } => add_queue(total, queue, cap),
-        Event::SessionUpdated { session } => add_capped(
-            total,
-            256 + session.title.len() + session.pending_summary.as_ref().map_or(0, String::len),
-            cap,
-        ),
-        _ => false,
-    }
-}
-
-fn add_reply(total: &mut usize, reply: &Reply, cap: usize) -> bool {
-    match reply {
-        Reply::SessionDetail {
-            events,
-            queue,
-            collab,
-            pending_approvals,
-            pending_questions,
-            ..
-        } => {
-            add_capped(
-                total,
-                512 + collab.len() * 128
-                    + pending_approvals.len() * 256
-                    + pending_questions.len() * 256,
-                cap,
-            ) || add_queue(total, queue, cap)
-                || events.iter().any(|env| add_event(total, env, cap))
-        }
-        Reply::SessionHistoryPage { events, .. } | Reply::CollabTurnEvents { events, .. } => {
-            events.iter().any(|env| add_event(total, env, cap))
-        }
-        Reply::Sessions { sessions } => sessions.iter().any(|s| {
-            add_capped(
-                total,
-                256 + s.title.len() + s.pending_summary.as_ref().map_or(0, String::len),
-                cap,
-            )
-        }),
-        Reply::SearchSessions { hits } => hits
-            .iter()
-            .any(|h| add_capped(total, 192 + h.snippet.len(), cap)),
-        Reply::QueuedMessage { message } => {
-            add_capped(total, 96 + message.text.len(), cap)
-                || add_images(total, &message.images, cap)
-        }
-        Reply::WorkspaceFile(f) => add_capped(
-            total,
-            192 + f.content.len() + f.data_base64.as_ref().map_or(0, String::len),
-            cap,
-        ),
-        Reply::FileChunk(c) => add_capped(total, 192 + c.data_base64.len(), cap),
-        Reply::WorkspaceGitDiff { diff, .. } => add_capped(total, 192 + diff.len(), cap),
-        Reply::WorkspaceGitCommit(d) => add_capped(
-            total,
-            256 + d.message.len() + d.diff.len() + d.files.len() * 96,
-            cap,
-        ),
-        Reply::WorkspaceGitBranchDiff(d) => {
-            add_capped(total, 256 + d.diff.len() + d.files.len() * 96, cap)
-        }
-        Reply::BgTaskLog { log, .. } => add_capped(total, 128 + log.len(), cap),
-        Reply::ServerLog { content, path, .. } => {
-            add_capped(total, 128 + path.len() + content.len(), cap)
-        }
-        Reply::WebRemoteSnapshot(s) => add_capped(
-            total,
-            256 + s.title.len() + s.url.len() + s.image_base64.len(),
-            cap,
-        ),
-        _ => false,
-    }
-}
 
 pub(super) use crate::gateway::stream_sync::is_heavy_read_command;
 
-fn strings_len(items: &[String]) -> usize {
-    items.iter().map(String::len).sum()
-}
-
-/// 零拷贝快速估算单条事件封包出站字节数（供背压写句柄与断线补齐预算共用，消除克隆与 JSON 重序列化）。
-pub(super) fn estimate_event_bytes(envelope: &EventEnvelope) -> usize {
-    let mut total = 64usize;
-    let _ = add_event(&mut total, envelope, usize::MAX);
-    total.max(1)
-}
-
-/// 快速估算单帧出站内存成本，上限钳制为 `cap`（至少为 1 字节）。
-pub(super) fn estimate_frame_bytes(frame: &ServerFrame, cap: usize) -> usize {
-    let cap = cap.max(1);
-    let mut total = 64usize.min(cap);
-    let _ = match frame {
-        ServerFrame::Event { envelope } => add_event(&mut total, envelope, cap),
-        ServerFrame::Response {
-            result: RpcResult::Ok(reply),
-            ..
-        } => add_reply(&mut total, reply, cap),
-        ServerFrame::Response {
-            result: RpcResult::Err(error),
-            ..
-        }
-        | ServerFrame::Rejected { error } => add_capped(&mut total, error.detail.len(), cap),
-        ServerFrame::Welcome {
-            server, lan_addrs, ..
-        } => add_capped(
-            &mut total,
-            server.name.len()
-                + server.data_dir.len()
-                + server.log_path.len()
-                + strings_len(lan_addrs),
-            cap,
-        ),
-        ServerFrame::HeartbeatAck { lan_addrs, .. } => {
-            add_capped(&mut total, strings_len(lan_addrs), cap)
-        }
-        ServerFrame::StreamResync { .. } => false,
-    };
-    total.clamp(1, cap)
+fn frame_cost(frame: &ServerFrame, cap: usize) -> usize {
+    crate::util::json_serialized_len(frame).clamp(1, cap.max(1))
 }
 
 enum Terminal {
@@ -244,7 +85,7 @@ struct WriterState {
     terminal_rx: oneshot::Receiver<Terminal>,
 }
 
-/// 连接独占出站写句柄：控制通道优先、心跳合并为单槽、数据通道受条数与估算字节预算双重背压保护。
+/// 连接独占出站写句柄：控制通道优先、心跳合并为单槽、数据通道受条数与编码字节预算双重背压保护。
 #[derive(Clone)]
 pub(super) struct OutboundWriter {
     control_tx: mpsc::Sender<OutboundItem>,
@@ -319,7 +160,7 @@ impl OutboundWriter {
     }
 
     async fn acquire_budget(&self, frame: &ServerFrame) -> Option<BudgetPermit> {
-        let cost = estimate_frame_bytes(frame, self.data_budget_cap) as u32;
+        let cost = frame_cost(frame, self.data_budget_cap) as u32;
         let permit = Arc::clone(&self.data_budget)
             .acquire_many_owned(cost)
             .await
@@ -405,7 +246,7 @@ impl OutboundWriter {
 
     pub(super) fn try_reserve_data(
         &self,
-        estimated_bytes: usize,
+        encoded_bytes: usize,
     ) -> Result<DataPermit<'_>, mpsc::error::TrySendError<()>> {
         let permit = match self.data_tx.try_reserve() {
             Ok(permit) => permit,
@@ -416,7 +257,7 @@ impl OutboundWriter {
                 return Err(mpsc::error::TrySendError::Closed(()));
             }
         };
-        let cost = estimated_bytes.clamp(1, self.data_budget_cap) as u32;
+        let cost = encoded_bytes.clamp(1, self.data_budget_cap) as u32;
         match Arc::clone(&self.data_budget).try_acquire_many_owned(cost) {
             Ok(raw_permit) => {
                 // 仅在本次放行字节数不小于已记录阻塞水位时清零，防止小帧冲掉大帧背压导致主循环自旋。
@@ -435,7 +276,7 @@ impl OutboundWriter {
     }
 
     pub(super) fn try_send_data(&self, frame: ServerFrame) -> SendState {
-        let cost = estimate_frame_bytes(&frame, self.data_budget_cap);
+        let cost = frame_cost(&frame, self.data_budget_cap);
         match self.try_reserve_data(cost) {
             Ok(permit) => {
                 permit.send(frame);

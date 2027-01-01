@@ -65,6 +65,61 @@ impl SqliteStore {
         .await
     }
 
+    pub(crate) async fn catchup_candidates(
+        &self,
+        since: u64,
+        through: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let Some(start) = since.checked_add(1).and_then(|seq| i64::try_from(seq).ok()) else {
+            return Ok(Vec::new());
+        };
+        self.event_page(
+            None,
+            start,
+            through
+                .and_then(|seq| i64::try_from(seq).ok())
+                .unwrap_or(i64::MAX),
+            PageOptions {
+                order: Order::Asc,
+                hydrate_blobs: false,
+                event_types: None,
+                limit,
+            },
+        )
+        .await
+    }
+
+    pub(crate) fn needs_images(&self, env: &EventEnvelope) -> bool {
+        self.attachments_dir.is_some() && attachments::has_blob(&env.event)
+    }
+
+    /// 调用方已按焦点与剩余条数筛选。先用文件长度结算可发送的前缀，再按页复用图片。
+    pub(crate) async fn catchup_images(
+        &self,
+        mut batch: Vec<EventEnvelope>,
+        mut remaining: usize,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let dir = self.attachments_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut keep = 0;
+            for env in &batch {
+                let bytes =
+                    hydrated_bytes(dir.as_deref(), env)?.saturating_add(event_frame_overhead());
+                let Some(left) = remaining.checked_sub(bytes) else {
+                    break;
+                };
+                remaining = left;
+                keep += 1;
+            }
+            batch.truncate(keep);
+            attachments::hydrate_events(dir.as_deref(), &mut batch);
+            Ok(batch)
+        })
+        .await
+        .map_err(super::fs_err)?
+    }
+
     pub async fn list_recent_events(
         &self,
         before_seq: Option<u64>,
@@ -321,6 +376,36 @@ impl SqliteStore {
     }
 }
 
+fn event_frame_overhead() -> usize {
+    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let envelope = EventEnvelope {
+            seq: 0,
+            ts: 0,
+            session_id: None,
+            event: Event::BgTasksChanged,
+        };
+        let len = crate::util::json_serialized_len(&envelope);
+        crate::util::json_serialized_len(&mesh_protocol::ServerFrame::Event { envelope }) - len
+    });
+    *BYTES
+}
+
+fn hydrated_bytes(dir: Option<&Path>, env: &EventEnvelope) -> Result<usize, StoreError> {
+    let mut bytes = crate::util::CountingWriter(0);
+    serde_json::to_writer(&mut bytes, env).map_err(super::codec::codec_err)?;
+    if let Some(dir) = dir {
+        attachments::for_each_event_image(&env.event, |image| {
+            if let Some(len) = attachments::verified_blob_base64_len(dir, &image.data_base64) {
+                bytes.0 = bytes
+                    .0
+                    .saturating_sub(image.data_base64.len())
+                    .saturating_add(len);
+            }
+        });
+    }
+    Ok(bytes.0)
+}
+
 /// 直接统计 JSON 编码字节，不为内联图片再分配一份缓冲。至少保留最新事件以便游标推进，
 /// 且不把最新回合的 `UserMessage`（含大图）从该回合头部截断丢弃（BUG-891）。
 pub(super) fn trim_history_bytes(
@@ -335,20 +420,7 @@ pub(super) fn trim_history_bytes(
     for (idx, event) in events.iter().enumerate().rev() {
         let newest = idx + 1 == events.len();
         bytes.0 += usize::from(!newest);
-        serde_json::to_writer(&mut bytes, event)
-            .map_err(|err| StoreError::Codec(format!("历史事件编码失败：{err}")))?;
-        if let Some(dir) = dir {
-            attachments::for_each_event_image(&event.event, |image| {
-                if let Some(hydrated_len) =
-                    attachments::verified_blob_base64_len(dir, &image.data_base64)
-                {
-                    bytes.0 = bytes
-                        .0
-                        .saturating_sub(image.data_base64.len())
-                        .saturating_add(hydrated_len);
-                }
-            });
-        }
+        bytes.0 = bytes.0.saturating_add(hydrated_bytes(dir, event)?);
         if bytes.0 > budget {
             let cut = last_user_idx
                 .filter(|&u| u <= idx)
