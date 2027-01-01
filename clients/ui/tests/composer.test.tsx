@@ -18,18 +18,11 @@ import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
 import type { ImageAttachment, Reply } from "../src/protocol";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
-import { resetMeshState } from "./fixtures/domain";
+import { deferred, resetMeshState } from "./fixtures/domain";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
   Object.defineProperty(new File(["x"], name, { type: "image/png" }), "size", { value: size });
-const deferred = <T,>() => {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-};
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -385,13 +378,14 @@ it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与�
   fireEvent.compositionStart(input);
   input.value = "同帧上屏";
   const end = createEvent.compositionEnd(input);
-  const enter = createEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-  Object.defineProperty(end, "timeStamp", { value: 1000 });
-  Object.defineProperty(enter, "timeStamp", { value: 1001 });
-  fireEvent(input, end);
-  fireEvent(input, enter);
+  const pressEnter = (timeStamp: number) => {
+    const event = createEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+    fireEvent(input, Object.defineProperty(event, "timeStamp", { value: timeStamp }));
+  };
+  fireEvent(input, Object.defineProperty(end, "timeStamp", { value: 1000 }));
+  pressEnter(1001);
   expect(connection.invoke).not.toHaveBeenCalled();
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  pressEnter(1002);
   expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ type: "send_message", text: "同帧上屏" }),
   );
