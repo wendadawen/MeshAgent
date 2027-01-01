@@ -138,7 +138,7 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction() -> TestR
     assert!(blob_path.is_file(), "prune_orphan_attachments 误删活跃活图");
 
     let env = crate::storage::sqlite::codec::insert_prepared_event(
-        &mut *store.pool.acquire().await?,
+        store.pool.acquire().await?,
         Some("s-race"),
         prep_b,
     )
@@ -185,7 +185,7 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances() -> TestResult {
     let live_path = prep_b.created_blobs[0].1.clone();
     let seen_gen = store1.blob_tracker.commit_gen();
     let _env = crate::storage::sqlite::codec::insert_prepared_event(
-        &mut *store1.pool.acquire().await?,
+        store1.pool.acquire().await?,
         Some("s-t"),
         prep_b,
     )

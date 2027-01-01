@@ -372,7 +372,7 @@ pub(super) async fn write_session<'a>(
 
 /// 纯 SQL 写入已预编码的事件（不含磁盘 I/O 与 base64 解码，供事务内直接调用）。
 pub(super) async fn insert_prepared_event(
-    db: &mut sqlx::SqliteConnection,
+    mut db: impl std::ops::DerefMut<Target = sqlx::SqliteConnection>,
     session_id: Option<&str>,
     prepared: super::attachments::PreparedEvent,
 ) -> Result<EventEnvelope, StoreError> {
@@ -403,7 +403,7 @@ pub(super) async fn insert_prepared_event(
         session_id: session_id.map(str::to_owned),
         event: prepared.event,
     };
-    super::stats::update(db, &envelope).await?;
+    super::stats::update(&mut db, &envelope).await?;
     Ok(envelope)
 }
 
@@ -429,7 +429,7 @@ pub(super) async fn write_event(
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
-        let event = insert_prepared_event(&mut tx, session_id, prepared).await?;
+        let event = insert_prepared_event(&mut *tx, session_id, prepared).await?;
         tx.commit().await.map_err(query_err)?;
         Ok(event)
     }

@@ -322,7 +322,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(seen, [first.clone()]);
+        assert_eq!(seen, std::slice::from_ref(&first));
         store
             .scan_session_telemetry_events("s", first.seq + 1, last.seq, &mut |event| {
                 seen.push(event)
