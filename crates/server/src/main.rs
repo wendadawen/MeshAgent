@@ -13,6 +13,7 @@ const SERVER_FLAGS: &[&str] = &[
     "--data-dir",
     "--name",
     "--enable-mock",
+    "--mock-only",
     "--help",
     "--version",
 ];
@@ -124,7 +125,7 @@ fn required_value_str<'a>(
 
 fn print_server_help() {
     println!(
-        "用法：mesh-server [--bind 地址] [--data-dir 目录] [--name 名称] [--enable-mock] [--version] [--help]"
+        "用法：mesh-server [--bind 地址] [--data-dir 目录] [--name 名称] [--enable-mock | --mock-only] [--version] [--help]"
     );
     println!("子命令：mcp-bridge、browser-mcp、bg-mcp");
 }
@@ -213,6 +214,7 @@ fn parse_config_os(
             "--enable-mock" => {
                 drivers = DriverSet::NativeAndMock;
             }
+            "--mock-only" => drivers = DriverSet::MockOnly,
             _ => return Err(format!("未知参数：{arg}")),
         }
     }
@@ -458,6 +460,9 @@ mod tests {
         }
         let cfg = parse_config(&["--name".into(), " 测试 ".into()]).unwrap();
         assert_eq!(cfg.node_name, "测试");
+        let args = ["--mock-only", "--name", "测试", "--data-dir", "."].map(OsString::from);
+        let isolated = parse_config_os(&args, None).unwrap().unwrap();
+        assert_eq!(isolated.drivers, DriverSet::MockOnly);
     }
 
     #[tokio::test]
