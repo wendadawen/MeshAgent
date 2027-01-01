@@ -58,12 +58,27 @@ impl StatsCache {
             #[cfg(test)]
             self.gap_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            store
-                .scan_session_telemetry_events(id, next.as_of_seq, before_page, &mut |env| {
-                    telemetry::extend_session_stats(&mut next, std::slice::from_ref(&env));
-                })
-                .await
-                .map_err(engine::map_store)?;
+            // 提交中的新一轮可能在读页之后落盘。只有统计未超出本页水位时才能直接采用。
+            if let Some(snapshot) = store.session_stats(id).await.map_err(engine::map_store)? {
+                if snapshot.as_of_seq <= tail {
+                    next = snapshot;
+                } else {
+                    store
+                        .scan_session_telemetry_events(
+                            id,
+                            next.as_of_seq,
+                            before_page,
+                            &mut |env| {
+                                telemetry::extend_session_stats(
+                                    &mut next,
+                                    std::slice::from_ref(&env),
+                                );
+                            },
+                        )
+                        .await
+                        .map_err(engine::map_store)?;
+                }
+            }
         }
         // 新页通常已经覆盖了命中缓存后的所有增量，无需第二次读库。
         telemetry::extend_session_stats(&mut next, events);

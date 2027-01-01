@@ -4,6 +4,9 @@ pub mod sqlite;
 
 pub use sqlite::SqliteStore;
 pub(crate) use sqlite::read_active_session_ids_readonly;
+#[cfg(test)]
+pub(crate) use sqlite::stats::MAX_CONTEXT_SAMPLES;
+pub(crate) use sqlite::stats::extend_session_stats;
 
 use mesh_protocol::{LinkInfo, ModelPref, ProviderKind};
 use serde::{Deserialize, Serialize};

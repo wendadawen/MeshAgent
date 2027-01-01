@@ -50,33 +50,54 @@ fn backup(dir: &Path) -> Result<(), StoreError> {
 
 async fn clean_events(tx: &mut Transaction<'_, Sqlite>) -> Result<u64, StoreError> {
     let mut cursor = -1;
+    let mut stats = std::collections::HashMap::<String, mesh_protocol::SessionStats>::new();
     let mut removed = 0;
     loop {
-        let page: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT seq,payload_json FROM events WHERE seq>? ORDER BY seq LIMIT 256",
+        let page: Vec<(i64, i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT seq,ts,session_id,payload_json FROM events WHERE seq>? ORDER BY seq LIMIT 256",
         )
         .bind(cursor)
         .fetch_all(&mut **tx)
         .await
         .map_err(query_err)?;
         if page.is_empty() {
+            for (sid, snapshot) in stats {
+                super::stats::save(tx, &sid, &snapshot).await?;
+            }
             return Ok(removed);
         }
-        for (seq, payload) in page {
+        for (seq, ts, session_id, payload) in page {
             cursor = seq;
-            if let Err(err) = serde_json::from_str::<Event>(&payload) {
-                // 只移除格式完整但当前契约不再支持的事件。截断或非 JSON 的内容留待修复。
-                if !err.is_data() || serde_json::from_str::<serde_json::Value>(&payload).is_err() {
-                    return Err(StoreError::Codec(format!(
-                        "事件 {seq} 数据损坏，已取消清理：{err}"
-                    )));
+            match serde_json::from_str::<Event>(&payload) {
+                Ok(event) => {
+                    if let Some(sid) = session_id
+                        && super::stats::counted(&event)
+                    {
+                        let env = mesh_protocol::EventEnvelope {
+                            seq: seq as u64,
+                            ts,
+                            session_id: None,
+                            event,
+                        };
+                        super::stats::extend_session_stats(stats.entry(sid).or_default(), &[env]);
+                    }
                 }
-                removed += sqlx::query("DELETE FROM events WHERE seq=?")
-                    .bind(seq)
-                    .execute(&mut **tx)
-                    .await
-                    .map_err(query_err)?
-                    .rows_affected();
+                Err(err) => {
+                    // 只移除格式完整但当前契约不再支持的事件。截断或非 JSON 的内容留待修复。
+                    if !err.is_data()
+                        || serde_json::from_str::<serde_json::Value>(&payload).is_err()
+                    {
+                        return Err(StoreError::Codec(format!(
+                            "事件 {seq} 数据损坏，已取消清理：{err}"
+                        )));
+                    }
+                    removed += sqlx::query("DELETE FROM events WHERE seq=?")
+                        .bind(seq)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(query_err)?
+                        .rows_affected();
+                }
             }
         }
     }

@@ -121,9 +121,12 @@ async fn rollback_and_prune_skip_blobs_held_by_concurrent_transaction() -> TestR
     assert_eq!(store.prune_orphan_attachments().await?, 0);
     assert!(blob_path.is_file(), "prune_orphan_attachments 误删活跃活图");
 
-    let env =
-        crate::storage::sqlite::codec::insert_prepared_event(&store.pool, Some("s-race"), prep_b)
-            .await?;
+    let env = crate::storage::sqlite::codec::insert_prepared_event(
+        &mut *store.pool.acquire().await?,
+        Some("s-race"),
+        prep_b,
+    )
+    .await?;
     let loaded = store.list_session_events_before("s-race", None, 10).await?;
     assert_eq!((loaded.len(), loaded[0].seq), (1, env.seq));
     assert_user_image_b64(&loaded[0].event, &b64);
@@ -165,9 +168,12 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances() -> TestResult {
     let prep_b = encode_event(&store1, &att1, ev1).await?;
     let live_path = prep_b.created_blobs[0].1.clone();
     let seen_gen = store1.blob_tracker.commit_gen();
-    let _env =
-        crate::storage::sqlite::codec::insert_prepared_event(&store1.pool, Some("s-t"), prep_b)
-            .await?;
+    let _env = crate::storage::sqlite::codec::insert_prepared_event(
+        &mut *store1.pool.acquire().await?,
+        Some("s-t"),
+        prep_b,
+    )
+    .await?;
     assert!(
         !remove_blob_if_inactive(&store1.blob_tracker, &att1, &digest, &live_path, seen_gen)?,
         "代际已推进时绝不可误删并发刚提交的活图"

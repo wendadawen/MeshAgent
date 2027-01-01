@@ -38,6 +38,7 @@ mod search_backfill;
 mod search_flags;
 mod search_tokens;
 mod search_worker;
+pub(super) mod stats;
 
 use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
 
@@ -274,6 +275,7 @@ impl SqliteStore {
         drop(conn);
         if !read_only {
             codec::ensure_indexes(pool).await?;
+            stats::ensure_table(pool).await?;
             search::ensure_search_fts(pool).await?;
         }
         Ok(())
