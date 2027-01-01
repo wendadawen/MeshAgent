@@ -2,6 +2,7 @@
 // 实现 120Hz 原生渲染、原子级 browserContextId 隔离、独立内存上下文与完整安全防线。
 
 import { session, type BrowserWindow, WebContentsView } from "electron";
+import { PageWork } from "./pageWork.js";
 import { BrowserTargetScope } from "./browserContexts.js";
 import {
   BlockedPortRegistry,
@@ -35,7 +36,7 @@ export interface RemoteSessionTab {
 }
 
 interface ManagedTab extends TabEventContext {
-  attachedToWindow: boolean;
+  work: PageWork;
   reclaimable: boolean;
   lastUsed: number;
 }
@@ -66,7 +67,6 @@ export class BrowserTabManager {
   private bounds: DesktopBrowserBounds = { x: 0, y: 0, width: 1, height: 1 };
   private visible = false;
   private seq = 1;
-  private preserveMainFocusUntil = 0;
   private readonly scope: BrowserTargetScope;
   private readonly pendingCreations = new Set<Promise<void>>();
   private closeAllEpoch = 0;
@@ -174,24 +174,11 @@ export class BrowserTabManager {
     return true;
   }
 
-  guardMainFocus(durationMs = 450): void {
-    if (this.win.isDestroyed()) return;
-    if (this.win.webContents.isFocused()) {
-      this.preserveMainFocusUntil = Math.max(
-        this.preserveMainFocusUntil,
-        Date.now() + durationMs,
-      );
-    }
-  }
-
-  private restoreMainFocusIfGuarded(): void {
-    if (
-      Date.now() < this.preserveMainFocusUntil &&
-      !this.win.isDestroyed() &&
-      !this.win.webContents.isFocused()
-    ) {
-      this.win.webContents.focus();
-    }
+  beginCommand(targetId: string, method: string): (() => void) | undefined {
+    const tab = this.tabs.find((t) => t.targetId === targetId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    tab.lastUsed = Date.now();
+    return tab.work.begin(method);
   }
 
   private getSessionEpoch(sessionId: string | null): number {
@@ -297,7 +284,6 @@ export class BrowserTabManager {
         tab.view.setBounds({ x, y, width, height });
       }
     }
-    this.restoreMainFocusIfGuarded();
   }
 
   setActiveSession(sessionId: string | null): void {
@@ -337,7 +323,7 @@ export class BrowserTabManager {
       getCurrentSessionId: () => this.currentSessionId,
       getSessionTabCount: (sid) =>
         this.tabs.filter((t) => t.sessionId === sid).length,
-      restoreMainFocusIfGuarded: () => this.restoreMainFocusIfGuarded(),
+      onUserFocus: () => { tab.reclaimable = false; },
       onMetaChanged: () => this.emitState(),
       onDestroyed: (tabId) => {
         const idx = this.tabs.findIndex((item) => item.id === tabId);
@@ -388,7 +374,6 @@ export class BrowserTabManager {
     installBrowserPartitionSecurity(session.fromPartition(partition), () =>
       this.blockedPorts.ports(),
     );
-    if (options.fromAutomation) this.guardMainFocus(600);
     const targetUrl = sanitizeNavigationUrl(rawUrl, this.blockedPorts.ports());
     const id = `tab-${this.seq++}`;
     const closeEpoch = this.closeAllEpoch;
@@ -400,8 +385,10 @@ export class BrowserTabManager {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        focusOnNavigation: false,
       },
     });
+    view.setVisible(false);
     const wc = view.webContents;
     let targetId: string | null = null;
     let attachedToWindow = false;
@@ -434,7 +421,6 @@ export class BrowserTabManager {
 
       this.win.contentView.addChildView(view);
       attachedToWindow = true;
-      view.setVisible(false);
 
       const tab: ManagedTab = {
         id,
@@ -443,7 +429,7 @@ export class BrowserTabManager {
         partition,
         requestedContextId,
         view,
-        attachedToWindow,
+        work: new PageWork(view, this.win),
         reclaimable: Boolean(options.fromAutomation),
         lastUsed: Date.now(),
         title: targetUrl === "about:blank" ? "新标签页" : targetUrl,
@@ -470,7 +456,6 @@ export class BrowserTabManager {
     }
 
     wc.loadURL(targetUrl).catch(() => undefined);
-    this.restoreMainFocusIfGuarded();
     return { id, targetId, url: targetUrl };
   }
 
@@ -481,10 +466,9 @@ export class BrowserTabManager {
     return this.select(tab);
   }
 
-  activateByTargetId(targetId: string, fromAutomation = false): boolean {
+  activateByTargetId(targetId: string): boolean {
     const tab = this.tabs.find((item) => item.targetId === targetId);
     if (!tab) return false;
-    if (fromAutomation) this.guardMainFocus(450);
     return this.select(tab);
   }
 
@@ -545,7 +529,8 @@ export class BrowserTabManager {
     const idx = this.tabs.findIndex((item) => item.id === id);
     if (idx < 0) return false;
     const [tab] = this.tabs.splice(idx, 1);
-    this.cleanupView(tab.view, tab.attachedToWindow, tab.targetId);
+    tab.work.dispose();
+    this.cleanupView(tab.view, tab.work.attached, tab.targetId);
     const key = sessionMapKey(tab.sessionId);
     if (this.activeBySession.get(key) === id) {
       const sibling =

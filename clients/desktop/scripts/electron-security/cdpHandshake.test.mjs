@@ -120,7 +120,7 @@ test("cdpBridge: 真实 playwright-core connectOverCDP 握手成功且绝不向 
     hasPendingTabCreation: () => false,
     waitPendingTabCreations: async () => undefined,
     getBlockedPorts: () => new Set(),
-    guardMainFocus: () => undefined,
+    beginCommand: () => undefined,
     revokeTarget: () => undefined,
     closeTabByTargetId: async () => true,
     closeTab: async () => undefined,

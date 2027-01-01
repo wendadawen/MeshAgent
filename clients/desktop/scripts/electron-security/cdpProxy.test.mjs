@@ -212,7 +212,7 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
     revokeTarget: () => undefined,
     hasPendingTabCreation: () => false,
     waitPendingTabCreations: async () => undefined,
-    guardMainFocus: () => undefined,
+    beginCommand: () => undefined,
     createTab: async () => ({
       id: "tab-1",
       targetId: "owned-target",

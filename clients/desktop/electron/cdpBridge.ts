@@ -6,7 +6,6 @@ import { dispatchTopLevelControlMethod } from "./cdpBridgeTargets.js";
 import {
   ALLOWED_TOP_LEVEL_PASSTHROUGH_METHODS,
   createCdpWsPair,
-  FOCUS_GUARD_CDP_METHODS,
   isForbiddenSessionMethod,
   isPlainObject,
   MAX_PENDING_UPSTREAM,
@@ -32,6 +31,7 @@ interface PendingEntry {
   kind: PendingKind;
   targetId?: string;
   createdAt: number;
+  finish?: () => void;
 }
 
 export function bridgeBrowserWs(
@@ -56,6 +56,7 @@ export function bridgeBrowserWs(
   const prunePendingUpstream = (now = Date.now()) => {
     for (const [id, entry] of pendingUpstream) {
       if (now - entry.createdAt >= PENDING_UPSTREAM_TTL_MS) {
+        entry.finish?.();
         pendingUpstream.delete(id);
       }
     }
@@ -73,6 +74,7 @@ export function bridgeBrowserWs(
       attachedWaiters.clear();
       attachedTargetIds.clear();
       sessionToTargetId.clear();
+      for (const entry of pendingUpstream.values()) entry.finish?.();
       pendingUpstream.clear();
       allowedSessionIds.clear();
     },
@@ -105,12 +107,16 @@ export function bridgeBrowserWs(
     const upstreamId = nextUpstreamId++;
     pendingUpstream.set(upstreamId, {
       clientId: msg.id,
+      finish: targetId && msg.sessionId && msg.method ? tabManager.beginCommand(targetId, msg.method) : undefined,
       kind,
       targetId,
       createdAt: Date.now(),
     });
     const ok = sendUpstream(JSON.stringify({ ...msg, id: upstreamId }));
-    if (!ok) pendingUpstream.delete(upstreamId);
+    if (!ok) {
+      pendingUpstream.get(upstreamId)?.finish?.();
+      pendingUpstream.delete(upstreamId);
+    }
     return ok;
   };
   const sendInternalDetach = (sessionId: string) => {
@@ -198,7 +204,7 @@ export function bridgeBrowserWs(
       }
       if (validMsg.method === "Page.bringToFront") {
         const target = sessionToTargetId.get(validMsg.sessionId);
-        if (target) tabManager.activateByTargetId(target, true);
+        if (target) tabManager.activateByTargetId(target);
         sendClient({
           id: validMsg.id,
           sessionId: validMsg.sessionId,
@@ -209,10 +215,7 @@ export function bridgeBrowserWs(
       if (validMsg.method === "Target.setAutoAttach" && validMsg.params) {
         validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
       }
-      if (validMsg.method && FOCUS_GUARD_CDP_METHODS.has(validMsg.method)) {
-        tabManager.guardMainFocus();
-      }
-      forwardUpstream(validMsg, "passthrough");
+      forwardUpstream(validMsg, "passthrough", sessionToTargetId.get(validMsg.sessionId));
       return;
     }
 
@@ -267,6 +270,7 @@ export function bridgeBrowserWs(
       const pending = pendingUpstream.get(msg.id);
       if (!pending) return;
       pendingUpstream.delete(msg.id);
+      pending.finish?.();
       if (pending.kind === "internal") return;
       if (pending.kind === "getTargets") {
         if (msg.result?.targetInfos) {

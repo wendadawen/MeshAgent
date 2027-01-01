@@ -219,7 +219,7 @@ export async function dispatchTopLevelControlMethod(
       });
       return true;
     }
-    tabManager.activateByTargetId(targetId, true);
+    tabManager.activateByTargetId(targetId);
     sendClient({ id: validMsg.id, result: {} });
     return true;
   }

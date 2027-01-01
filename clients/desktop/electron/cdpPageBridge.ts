@@ -4,7 +4,7 @@ import type { WebSocket } from "ws";
 import type { BrowserTabManager, CdpTargetInfoLike } from "./browserManager.js";
 import {
   createCdpWsPair,
-  FOCUS_GUARD_CDP_METHODS,
+  MAX_PENDING_UPSTREAM,
   isForbiddenSessionMethod,
   isPlainObject,
   rawDataToUtf8,
@@ -39,7 +39,11 @@ export function bridgePageWs(
   activeUpstreams: Set<WebSocket>,
   targetId: string,
 ): void {
-  const pair = createCdpWsPair(clientWs, upstreamWsUrl, activeUpstreams);
+  const pending = new Map<number, () => void>();
+  const pair = createCdpWsPair(clientWs, upstreamWsUrl, activeUpstreams, () => {
+    for (const finish of pending.values()) finish();
+    pending.clear();
+  });
   const { upstreamWs, isClosing, closeClient, sendClient, sendUpstream } = pair;
 
   clientWs.on("message", (data, isBinary) => {
@@ -60,14 +64,17 @@ export function bridgePageWs(
       return;
     }
     if (msg.method === "Page.bringToFront") {
-      tabManager.activateByTargetId(targetId, true);
+      tabManager.activateByTargetId(targetId);
       sendClient({ id: msg.id, result: {} });
       return;
     }
-    if (msg.method && FOCUS_GUARD_CDP_METHODS.has(msg.method)) {
-      tabManager.guardMainFocus();
+    if (pending.has(msg.id) || pending.size >= MAX_PENDING_UPSTREAM) {
+      sendClient({id:msg.id, error:{code:-32000, message:"网页请求重复或过多"}});
+      return;
     }
-    sendUpstream(JSON.stringify(msg));
+    const finish = msg.method && tabManager.beginCommand(targetId, msg.method);
+    if (finish) pending.set(msg.id, finish);
+    if (!sendUpstream(JSON.stringify(msg))) closeClient(1011, "CDP send failed");
   });
 
   upstreamWs.on("message", (data, isBinary) => {
@@ -83,6 +90,10 @@ export function bridgePageWs(
       msg = parsed as CdpMessage;
     } catch {
       return;
+    }
+    if (typeof msg.id === "number") {
+      pending.get(msg.id)?.();
+      pending.delete(msg.id);
     }
     if (typeof msg.result?.sessionId === "string") return;
     if (msg.sessionId !== undefined) return;

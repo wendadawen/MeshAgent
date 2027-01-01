@@ -148,7 +148,7 @@ test("cdpBridge & cdpPageBridge: 非法 id 拒收、pendingUpstream 上限与单
     revokeTarget: (id) => revoked.push(id),
     hasPendingTabCreation: () => false,
     waitPendingTabCreations: async () => undefined,
-    guardMainFocus: () => undefined,
+    beginCommand: () => undefined,
     createTab: async () => ({
       id: "tab-1",
       targetId: "owned-target",
@@ -383,7 +383,7 @@ test("cdpBridge: 扁平会话允许 Target.setAutoAttach 并过滤非法 session
     revokeTarget: (id) => revoked.push(id),
     hasPendingTabCreation: () => false,
     waitPendingTabCreations: async () => undefined,
-    guardMainFocus: () => undefined,
+    beginCommand: () => undefined,
     createTab: async () => ({
       id: "tab-1",
       targetId: "owned-target",

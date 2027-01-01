@@ -98,7 +98,7 @@ export interface TabEventCallbacks {
   getBlockedPorts: () => ReadonlySet<number>;
   getCurrentSessionId: () => string | null;
   getSessionTabCount: (sessionId: string | null) => number;
-  restoreMainFocusIfGuarded: () => void;
+  onUserFocus: () => void;
   onMetaChanged: () => void;
   onDestroyed: (tabId: string) => void;
   onOpenPopup: (
@@ -126,7 +126,7 @@ export function attachTabListeners(
     cb.onMetaChanged();
   };
 
-  wc.on("focus", () => cb.restoreMainFocusIfGuarded());
+  wc.on("focus", () => cb.onUserFocus());
   wc.on("did-start-loading", () => {
     tab.loading = true;
     syncMeta();

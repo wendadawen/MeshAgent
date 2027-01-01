@@ -9,6 +9,7 @@ const views = [];
 class FakeView {
   constructor({ webPreferences }) {
     views.push(this);
+    this.preferences = webPreferences;
     this.webContents = Object.assign(new EventEmitter(), {
       debugger: {
         isAttached: () => true,
@@ -88,3 +89,24 @@ test("手动页和用户选中的页不能被配额回收",async()=>{
   assert.equal(tabs.targetMetadata("page-a").meshReclaimable,false);
   assert.equal(tabs.getSessionTabsForRemote("s").find(t=>t.active).id,a.id);
 });
+
+test("自动化输入只隔离目标页，用户主动聚焦网页后不会被拉回",async()=>{
+  const {tabs,win} = setup();
+  const attached = new Set();
+  win.contentView.addChildView=v=>attached.add(v);
+  win.contentView.removeChildView=v=>attached.delete(v);
+  let pulled = 0;
+  win.webContents.focus=()=>{pulled++};
+  await tabs.createTab(undefined,{fromAutomation:true});
+  const view = views[0];
+  win.webContents.isFocused=()=>false;
+  view.webContents.emit("focus");
+  assert.equal(pulled,0);
+  win.webContents.isFocused=()=>true;
+  const done = tabs.beginCommand("page-a","Input.dispatchKeyEvent");
+  assert.ok(!attached.has(view));
+  done();
+  assert.ok(attached.has(view));
+  assert.equal(view.preferences.focusOnNavigation,false);
+});
+

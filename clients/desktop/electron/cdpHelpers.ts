@@ -27,14 +27,6 @@ export function isSafeCdpId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value);
 }
 
-export const FOCUS_GUARD_CDP_METHODS = new Set([
-  "Input.dispatchMouseEvent",
-  "Input.dispatchKeyEvent",
-  "Input.insertText",
-  "DOM.focus",
-  "Page.navigate",
-]);
-
 /** 仅允许直接透传的只读/发现类顶层 CDP 方法（严禁放行 attachToBrowserTarget 或 Browser.set* / grant* / crash*）。 */
 export const ALLOWED_TOP_LEVEL_PASSTHROUGH_METHODS = new Set([
   "Browser.getVersion",
