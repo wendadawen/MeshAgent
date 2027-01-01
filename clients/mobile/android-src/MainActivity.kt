@@ -31,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : TauriActivity() {
@@ -73,6 +74,16 @@ class MainActivity : TauriActivity() {
         clearNotificationExtras(intent)
         if (launchId != null) setIntent(buildSyntheticTapIntent(launchId))
         if (meshStalePurgedOnce.compareAndSet(false, true)) {
+            // Rust 启动时按私有已发记录认领一次。普通启动先删除上次未取走的 ID。
+            try {
+                val launchFile = File(dataDir, "notify-launch-id")
+                if (launchFile.exists() && !launchFile.delete()) {
+                    launchFile.writeText("")
+                }
+                if (launchId != null) launchFile.writeText(launchId.toString())
+            } catch (err: Exception) {
+                Log.w(TAG, "暂存启动通知编号失败", err)
+            }
             purgeStaleAlertNotifications()
         }
         enableEdgeToEdge()

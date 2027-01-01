@@ -18,9 +18,17 @@ test("渲染连续失败时限制自动重试，保留手动恢复并取消旧�
 });
 
 test("先提取启动通知，再清理旧卡片，恢复时最新点击优先", () => {
-  const create = activity.slice(activity.indexOf("override fun onCreate("), activity.indexOf("override fun onSaveInstanceState"));
+  const create = activity.slice(
+    activity.indexOf("override fun onCreate("),
+    activity.indexOf("override fun onSaveInstanceState"),
+  );
   assert.match(create, /extractTapNotifyId\(intent\)\s*\?: savedInstanceState/);
   assert.match(create, /buildSyntheticTapIntent[\s\S]*purgeStaleAlertNotifications/);
+  assert.match(
+    create,
+    /meshStalePurgedOnce\.compareAndSet[\s\S]*File\(dataDir, "notify-launch-id"\)[\s\S]*launchFile\.delete\(\)[\s\S]*launchFile\.writeText\(launchId\.toString\(\)\)[\s\S]*purgeStaleAlertNotifications\(\)[\s\S]*super\.onCreate/,
+  );
+  assert.doesNotMatch(create, /getStringExtra|hubId|sessionId/);
 });
 
 test("热点关闭和共享接口清空也唤醒，粘性广播只初始化", () => {
@@ -28,7 +36,10 @@ test("热点关闭和共享接口清空也唤醒，粘性广播只初始化", ()
   assert.match(monitor, /WIFI_AP_STATE_DISABLED = 11/);
   assert.match(monitor, /!isInitialStickyBroadcast/);
   assert.doesNotMatch(monitor, /changed && active\.isNotEmpty/);
-  assert.match(monitor, /onLost[\s\S]*notifyNetworkChanged\(appCtx\)[\s\S]*override fun onLinkPropertiesChanged/);
+  assert.match(
+    monitor,
+    /onLost[\s\S]*notifyNetworkChanged\(appCtx\)[\s\S]*override fun onLinkPropertiesChanged/,
+  );
 });
 
 test("最低系统支持公共下载目录，删除私有目录回退", () => {
@@ -56,4 +67,3 @@ test("系统关闭应用或默认通知渠道后能进入系统设置", () => {
   assert.match(host, /Settings.ACTION_APP_NOTIFICATION_SETTINGS/);
   assert.match(host, /POST_NOTIFICATIONS\), REQ_NOTIFICATIONS\)\s*permPrefs/);
 });
-
