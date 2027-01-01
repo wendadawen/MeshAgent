@@ -1,52 +1,41 @@
-//! Hub 轻量防休眠守卫（**仅 macOS 生效**，其他平台自动降级为 no-op）。
-//!
-//! 位于 `workspace` 底座，零跨层依赖；`sessions` 与 `bg_tasks` 各自持有 RAII 租约守卫：
-//! - macOS 下按活跃引用计数拉起/释放 `/usr/bin/caffeinate -i -w <hub_pid>`（异常退出时系统自动回收，零泄漏）；
-//! - 活跃计数归零后保留 60 秒释放宽限期，宽限期内再次进入活跃态则取消释放且不重启子进程；
-//! - Hub 关闭或守卫析构时立即回收。
-
+//! 进程共享一份防休眠租约。最后一次释放有宽限期，意外退出时由同一个守卫重建。
+use crate::util::lock_unpoisoned;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-
 use tokio::task::JoinHandle;
 
-use crate::util::lock_unpoisoned;
+// 等待子进程退出；丢弃等待任务时同时回收子进程。
+type AwakeHandle = futures_util::future::BoxFuture<'static, ()>;
+type AwakeSpawner = Arc<dyn Fn() -> Option<AwakeHandle> + Send + Sync>;
 
-/// 活跃计数归零后的默认释放宽限期（60 秒）。
-const DEFAULT_RELEASE_GRACE: Duration = Duration::from_secs(60);
-
-/// 单个底层系统防休眠句柄（释放时必须同步回收，避免僵尸进程）。
-trait AwakeHandle: Send {
-    /// 非阻塞探测底层防休眠进程是否仍然存活；已提前退出时返回 `false` 以便回收重建。
-    fn is_alive(&mut self) -> bool {
-        true
-    }
-
-    fn release(self: Box<Self>);
-}
-
-/// 可注入的防休眠启动器（生产 macOS 使用 `/usr/bin/caffeinate`，单测注入 mock）。
-type AwakeSpawner = Arc<dyn Fn() -> Option<Box<dyn AwakeHandle>> + Send + Sync>;
-
+#[derive(Default)]
 struct Inner {
     active: usize,
-    held: Option<Box<dyn AwakeHandle>>,
-    spawning: bool,
-    release_gen: u64,
-    release_task: Option<JoinHandle<()>>,
+    held: Option<AwakeHandle>,
+    worker: Option<JoinHandle<()>>,
+    release: Option<JoinHandle<()>>,
 }
 
 impl Inner {
-    fn cancel_release(&mut self) -> u64 {
-        self.release_gen = self.release_gen.wrapping_add(1);
-        if let Some(task) = self.release_task.take() {
+    fn cancel_release(&mut self) {
+        if let Some(task) = self.release.take() {
             task.abort();
         }
-        self.release_gen
+    }
+    fn stop(&mut self) {
+        self.cancel_release();
+        if let Some(task) = self.worker.take() {
+            task.abort();
+        }
+        self.held = None;
+    }
+    fn current_worker(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|task| task.id() == tokio::task::id())
     }
 }
 
-/// 进程级轻量防休眠守卫。
 pub struct KeepAwake {
     inner: Arc<Mutex<Inner>>,
     spawner: AwakeSpawner,
@@ -55,7 +44,6 @@ pub struct KeepAwake {
     spawn_settled: Arc<tokio::sync::Notify>,
 }
 
-/// 单项活跃工作（运行中会话或后台任务/定时器）持有的 RAII 租约守卫。
 pub struct KeepAwakeGuard {
     owner: Arc<KeepAwake>,
 }
@@ -65,295 +53,169 @@ impl Drop for KeepAwakeGuard {
         self.owner.release_one();
     }
 }
-
 impl Drop for KeepAwake {
     fn drop(&mut self) {
-        if let Some(h) = self.take_handle(true) {
-            h.release();
-        }
+        lock_unpoisoned(&self.inner).stop();
     }
 }
 
 impl KeepAwake {
-    /// 构造带自定义启动器与释放宽限期的守卫实例（便于单测确定性验证）。
     fn with_spawner(spawner: AwakeSpawner, grace: Duration) -> Arc<Self> {
         Arc::new(Self {
-            inner: Arc::new(Mutex::new(Inner {
-                active: 0,
-                held: None,
-                spawning: false,
-                release_gen: 0,
-                release_task: None,
-            })),
+            inner: Default::default(),
             spawner,
             grace,
             #[cfg(test)]
-            spawn_settled: Arc::new(tokio::sync::Notify::new()),
+            spawn_settled: Default::default(),
         })
     }
-
-    /// 获取进程内全局共享的防休眠守卫单例。
     pub fn global() -> &'static Arc<Self> {
         static GLOBAL: OnceLock<Arc<KeepAwake>> = OnceLock::new();
-        GLOBAL.get_or_init(|| Self::with_spawner(default_spawner(), DEFAULT_RELEASE_GRACE))
+        GLOBAL
+            .get_or_init(|| Self::with_spawner(Arc::new(spawn_caffeinate), Duration::from_secs(60)))
     }
-
-    /// 获取一份活跃租约守卫；释放该守卫时自动递减计数。
-    /// 子进程派生与清理均在锁外执行，且位于 Tokio 运行时时卸载到 `spawn_blocking`。
     pub fn acquire(self: &Arc<Self>) -> KeepAwakeGuard {
-        let (stale, need_spawn) = {
-            let mut state = lock_unpoisoned(&self.inner);
-            state.active = state.active.saturating_add(1);
-            state.cancel_release();
-            let dead = state.held.as_mut().is_some_and(|handle| !handle.is_alive());
-            let stale = if dead { state.held.take() } else { None };
-            let need_spawn = state.held.is_none() && !state.spawning;
-            if need_spawn {
-                state.spawning = true;
-            }
-            (stale, need_spawn)
-        };
-        if let Some(h) = stale {
-            release_off_runtime(h);
-        }
-        if need_spawn {
-            let guard = SpawningResetGuard::new(Arc::clone(&self.inner));
+        let mut state = lock_unpoisoned(&self.inner);
+        state.active += 1;
+        state.cancel_release();
+        if state.worker.as_ref().is_none_or(|task| task.is_finished()) {
+            let inner = self.inner.clone();
+            let spawner = self.spawner.clone();
             #[cfg(test)]
-            let settled = Arc::clone(&self.spawn_settled);
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let spawner = Arc::clone(&self.spawner);
-                rt.spawn_blocking(move || {
-                    complete_spawn(guard, &spawner);
-                    #[cfg(test)]
-                    settled.notify_waiters();
-                });
-            } else {
-                complete_spawn(guard, &self.spawner);
-                #[cfg(test)]
-                settled.notify_waiters();
-            }
+            let settled = self.spawn_settled.clone();
+            state.worker = Some(tokio::spawn(async move {
+                let mut delay = Duration::from_secs(1);
+                loop {
+                    let start = tokio::time::Instant::now();
+                    let launch = spawner.clone();
+                    let handle = tokio::task::spawn_blocking(move || launch())
+                        .await
+                        .ok()
+                        .flatten();
+                    {
+                        let mut guard = lock_unpoisoned(&inner);
+                        if !guard.current_worker() || guard.active == 0 {
+                            return;
+                        }
+                        guard.held = handle;
+                        #[cfg(test)]
+                        settled.notify_waiters();
+                    }
+                    // 句柄归守卫所有，释放时可以同步中止等待，无需轮询进程。
+                    std::future::poll_fn(|cx| {
+                        let mut guard = lock_unpoisoned(&inner);
+                        if !guard.current_worker() {
+                            return std::task::Poll::Ready(());
+                        }
+                        match guard.held.as_mut() {
+                            Some(handle) => handle.as_mut().poll(cx),
+                            None => std::task::Poll::Ready(()),
+                        }
+                    })
+                    .await;
+                    {
+                        let mut guard = lock_unpoisoned(&inner);
+                        if !guard.current_worker() {
+                            return;
+                        }
+                        guard.held = None;
+                        if guard.active == 0 {
+                            guard.worker = None;
+                            return;
+                        }
+                    }
+                    if start.elapsed() >= Duration::from_secs(60) {
+                        delay = Duration::from_secs(1);
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            }));
         }
         KeepAwakeGuard {
-            owner: Arc::clone(self),
+            owner: self.clone(),
         }
     }
 
-    /// 若当前无活跃租约，立即取消宽限期并释放底层防休眠句柄（异步线程下卸载到阻塞池，避免阻塞 Tokio 工作线程）。
     pub fn flush_if_idle(&self) {
-        if let Some(h) = self.take_handle(false) {
-            release_off_runtime(h);
-        }
-    }
-
-    fn take_handle(&self, force: bool) -> Option<Box<dyn AwakeHandle>> {
         let mut state = lock_unpoisoned(&self.inner);
-        if !force && state.active > 0 {
-            return None;
+        if state.active == 0 {
+            state.stop();
         }
-        state.cancel_release();
-        state.held.take()
     }
-
-    /// 当前活跃计数（用于诊断与单测断言）。
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
         lock_unpoisoned(&self.inner).active
     }
-
-    /// 当前是否持有底层防休眠锁（用于诊断与单测断言）。
     #[cfg(test)]
     pub(crate) fn is_holding(&self) -> bool {
         lock_unpoisoned(&self.inner).held.is_some()
     }
 
     fn release_one(&self) {
-        let immediate = {
-            let mut state = lock_unpoisoned(&self.inner);
-            state.active = state.active.saturating_sub(1);
-            if state.active > 0 || state.held.is_none() {
-                return;
+        let mut state = lock_unpoisoned(&self.inner);
+        state.active -= 1;
+        if state.active > 0 {
+            return;
+        }
+        if state.held.is_none() || self.grace.is_zero() {
+            state.stop();
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + self.grace;
+        let inner = self.inner.clone();
+        state.release = Some(tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            let mut guard = lock_unpoisoned(&inner);
+            if guard.active == 0
+                && guard
+                    .release
+                    .as_ref()
+                    .is_some_and(|task| task.id() == tokio::task::id())
+            {
+                guard.release = None;
+                guard.stop();
             }
-            let release_gen = state.cancel_release();
-            if self.grace.is_zero() {
-                state.held.take()
-            } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let inner = Arc::clone(&self.inner);
-                // 同步计算宽限截止时间，避免虚拟时钟或调度延迟导致倒计时延后。
-                let deadline = tokio::time::Instant::now() + self.grace;
-                state.release_task = Some(rt.spawn(async move {
-                    tokio::time::sleep_until(deadline).await;
-                    let handle = {
-                        let mut locked = lock_unpoisoned(&inner);
-                        if locked.active == 0 && locked.release_gen == release_gen {
-                            locked.release_task = None;
-                            locked.held.take()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(h) = handle {
-                        let _ = tokio::task::spawn_blocking(move || h.release()).await;
-                    }
-                }));
-                None
-            } else {
-                // 无 Tokio 运行时时直接同步释放，绝不泄漏防休眠锁。
-                state.held.take()
-            }
-        };
-        if let Some(h) = immediate {
-            release_off_runtime(h);
-        }
-    }
-}
-
-/// 确保即使 `spawn_blocking` 在运行时退出时被直接丢弃或 panic，`spawning` 也会复位为 `false`。
-struct SpawningResetGuard {
-    inner: Arc<Mutex<Inner>>,
-    disarmed: bool,
-}
-
-impl SpawningResetGuard {
-    fn new(inner: Arc<Mutex<Inner>>) -> Self {
-        Self {
-            inner,
-            disarmed: false,
-        }
-    }
-}
-
-impl Drop for SpawningResetGuard {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            let mut state = crate::util::lock_unpoisoned(&self.inner);
-            state.spawning = false;
-        }
-    }
-}
-
-fn complete_spawn(mut guard: SpawningResetGuard, spawner: &AwakeSpawner) {
-    let spawned = spawner();
-    let extra = {
-        let mut state = crate::util::lock_unpoisoned(&guard.inner);
-        state.spawning = false;
-        guard.disarmed = true;
-        if state.active > 0 && state.held.is_none() {
-            state.held = spawned;
-            None
-        } else {
-            spawned
-        }
-    };
-    if let Some(h) = extra {
-        h.release();
-    }
-}
-
-fn release_off_runtime(handle: Box<dyn AwakeHandle>) {
-    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-        rt.spawn_blocking(move || handle.release());
-    } else {
-        handle.release();
+        }));
     }
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-mod platform {
-    use super::{AwakeHandle, AwakeSpawner};
-    use std::process::{Child, Command, Stdio};
-    use std::sync::Arc;
-
-    struct CaffeinateHandle {
-        child: Option<Child>,
-    }
-
-    impl CaffeinateHandle {
-        fn stop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
-    impl AwakeHandle for CaffeinateHandle {
-        fn is_alive(&mut self) -> bool {
-            let Some(child) = self.child.as_mut() else {
-                return false;
-            };
-            match child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) | Err(_) => {
-                    self.child = None;
-                    false
-                }
-            }
-        }
-
-        fn release(mut self: Box<Self>) {
-            self.stop();
-        }
-    }
-
-    impl Drop for CaffeinateHandle {
-        fn drop(&mut self) {
-            self.stop();
-        }
-    }
-
-    pub(super) fn default_spawner() -> AwakeSpawner {
-        Arc::new(|| {
-            let pid = std::process::id().to_string();
-            match Command::new("/usr/bin/caffeinate")
-                .args(["-i", "-w", &pid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => {
-                    tracing::debug!(hub_pid = %pid, caffeinate_pid = child.id(), "已开启 Mac 防休眠守卫");
-                    Some(Box::new(CaffeinateHandle { child: Some(child) }) as Box<dyn AwakeHandle>)
-                }
-                Err(err) => {
-                    tracing::warn!("启动 /usr/bin/caffeinate 失败，已降级跳过防休眠: {err}");
-                    None
-                }
-            }
-        })
-    }
+fn spawn_caffeinate() -> Option<AwakeHandle> {
+    use std::process::Stdio;
+    let mut child = tokio::process::Command::new("/usr/bin/caffeinate")
+        .args(["-i", "-w", &std::process::id().to_string()])
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| tracing::warn!(%err,"启动防休眠进程失败"))
+        .ok()?;
+    Some(Box::pin(async move {
+        let result = child.wait().await;
+        tracing::warn!(?result, "防休眠进程提前退出");
+    }))
 }
-
 #[cfg(not(all(target_os = "macos", not(test))))]
-mod platform {
-    use super::AwakeSpawner;
-    use std::sync::Arc;
-
-    pub(super) fn default_spawner() -> AwakeSpawner {
-        Arc::new(|| None)
-    }
+fn spawn_caffeinate() -> Option<AwakeHandle> {
+    Some(Box::pin(std::future::pending()))
 }
-
-use self::platform::default_spawner;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     struct MockHandle {
-        alive: Arc<AtomicBool>,
+        exit: Arc<tokio::sync::Notify>,
         releases: Arc<AtomicUsize>,
         released_tx: mpsc::UnboundedSender<()>,
     }
 
-    impl AwakeHandle for MockHandle {
-        fn is_alive(&mut self) -> bool {
-            self.alive.load(Ordering::SeqCst)
-        }
-
-        fn release(self: Box<Self>) {
+    impl Drop for MockHandle {
+        fn drop(&mut self) {
             self.releases.fetch_add(1, Ordering::SeqCst);
             let _ = self.released_tx.send(());
         }
@@ -363,26 +225,29 @@ mod tests {
         ka: Arc<KeepAwake>,
         spawns: Arc<AtomicUsize>,
         releases: Arc<AtomicUsize>,
-        alive: Arc<AtomicBool>,
+        exit: Arc<tokio::sync::Notify>,
         released_rx: mpsc::UnboundedReceiver<()>,
     }
 
     fn mock_keep_awake(grace: Duration) -> MockKit {
         let spawns = Arc::new(AtomicUsize::new(0));
         let releases = Arc::new(AtomicUsize::new(0));
-        let alive = Arc::new(AtomicBool::new(true));
+        let exit = Arc::new(tokio::sync::Notify::new());
         let (rtx, released_rx) = mpsc::unbounded_channel();
         let sp = Arc::clone(&spawns);
         let rl = Arc::clone(&releases);
-        let al = Arc::clone(&alive);
+        let al = exit.clone();
         let ka = KeepAwake::with_spawner(
             Arc::new(move || {
-                al.store(true, Ordering::SeqCst);
                 sp.fetch_add(1, Ordering::SeqCst);
-                Some(Box::new(MockHandle {
-                    alive: Arc::clone(&al),
+                let handle = MockHandle {
+                    exit: al.clone(),
                     releases: Arc::clone(&rl),
                     released_tx: rtx.clone(),
+                };
+                Some(Box::pin(async move {
+                    handle.exit.notified().await;
+                    drop(handle);
                 }))
             }),
             grace,
@@ -391,7 +256,7 @@ mod tests {
             ka,
             spawns,
             releases,
-            alive,
+            exit,
             released_rx,
         }
     }
@@ -474,14 +339,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dead_handle_is_reclaimed_and_respawned_on_next_acquire() {
+    async fn dead_handle_restarts_without_another_acquire() {
         let mut kit = mock_keep_awake(Duration::from_secs(60));
         let g1 = kit.ka.acquire();
         wait_holding(&kit).await;
         assert_eq!(kit.spawns.load(Ordering::SeqCst), 1);
 
         // 模拟底层 caffeinate 子进程被外部杀死。
-        kit.alive.store(false, Ordering::SeqCst);
+        kit.exit.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while kit.spawns.load(Ordering::SeqCst) < 2 {
+                kit.ka.spawn_settled.notified().await;
+            }
+        })
+        .await
+        .unwrap();
         let g2 = kit.ka.acquire();
         assert!(kit.released_rx.recv().await.is_some());
         wait_holding(&kit).await;
