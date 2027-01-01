@@ -313,7 +313,7 @@ fn summarize(
         return if active_via == Some(ConnectionVia::Lan) {
             format!("局域网直连正常（{ms} ms）")
         } else {
-            format!("局域网可直连（{ms} ms），即将自动切回直连")
+            format!("局域网可达（{ms} ms）")
         };
     }
     if !lan_routes.is_empty() {

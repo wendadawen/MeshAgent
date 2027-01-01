@@ -10,7 +10,7 @@ use mesh_protocol::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
+use crate::traits::{ConnectionState, ConnectionVia};
 
 use super::beat::Beat;
 use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
@@ -122,17 +122,6 @@ pub(super) async fn handshake_conn_io(
 }
 
 impl ConnMachine {
-    fn has_relay_fallback(&self) -> bool {
-        self.args.config.network_mode == NetworkMode::Auto
-            && self
-                .args
-                .config
-                .relay_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-    }
-
     pub(super) fn consume_pending_net_wake(&mut self, now: Instant) -> bool {
         let next_seq = self.wake_rx.borrow_and_update().net_seq;
         if next_seq != self.seen_net_seq {
@@ -145,9 +134,7 @@ impl ConnMachine {
 
     pub(super) async fn run_session(&mut self) -> SessionEnd {
         let result = loop {
-            if self.consume_pending_net_wake(Instant::now()) {
-                self.fallback_used = false;
-            }
+            self.consume_pending_net_wake(Instant::now());
             let args = self.replacement_args(self.args.timing.handshake_timeout, false);
             let cancel = self.cancel_rx.clone();
             // 同一网络上的前台活动复用在途候选。watch 合并期间的多次切网，只重拨最新一代。
@@ -160,19 +147,8 @@ impl ConnMachine {
         };
         let mut ready = match result {
             Ok(ready) => ready,
-            Err((end, via)) => {
-                if via == Some(ConnectionVia::Lan) && matches!(end, SessionEnd::Lost(_)) {
-                    self.switchback.degrade(&self.args.timing);
-                    if !self.fallback_used && self.has_relay_fallback() {
-                        self.fallback_used = true;
-                        return SessionEnd::FallbackRelay;
-                    }
-                }
-                return end;
-            }
+            Err(end) => return end,
         };
-
-        self.fallback_used = false;
         self.session_seq = self.session_seq.wrapping_add(1).max(1);
         let view = self.commit_welcome(
             None,
@@ -181,7 +157,9 @@ impl ConnMachine {
             ready.base_name_rev,
         );
         let mut pending = Pending::new();
-        let (end, via, healthy) = self.steady(&mut ready.io, view, &mut pending).await;
+        let (end, via, healthy) = self
+            .steady(&mut ready.io, view, &mut pending, ready.continuation)
+            .await;
         if via == ConnectionVia::Lan {
             if healthy {
                 self.switchback.clear_degradation();

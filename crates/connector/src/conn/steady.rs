@@ -45,6 +45,7 @@ impl ConnMachine {
         io: &mut ConnIo,
         mut view: LiveView,
         pending: &mut Pending,
+        continuation: Option<super::probe::ReplacementTask>,
     ) -> (SessionEnd, ConnectionVia, bool) {
         // 消费拨号/握手期间的挂起切网信号：若有切网则清降级冷却并在进入中继态时立即触发直连探优。
         let mut connected_at = Instant::now();
@@ -63,6 +64,7 @@ impl ConnMachine {
         let mut last_inbound_at = None;
         let mut last_inflight_probe_at: Option<Instant> = None;
         let mut probe = ProbeState::new(connected_at);
+        probe.replacement = continuation;
         let mut cancel_rx = self.cancel_rx.clone();
         let hub_id = self.hub_id().to_owned();
         let mut last_tick = (SystemTime::now(), connected_at);
@@ -180,6 +182,14 @@ impl ConnMachine {
                 } => {
                     // 排空旧连接统一使用完整 request_timeout，避免唤醒替换误杀在途慢写 RPC。
                     let drain_timeout = self.args.timing.request_timeout;
+                    // 同时首次接入的候选没有续传游标。两条线路水位不一致时按已接收游标重新握手，避免漏过中间事件。
+                    if switchback
+                        && ready.aligned_last_seq.is_some()
+                        && ready.view.latest_seq != view.latest_seq
+                    {
+                        self.switchback.on_lan_urls_updated(Instant::now());
+                        continue;
+                    }
                     last_inbound_at = None;
                     last_inflight_probe_at = None;
                     self.swap_ready_conn(
@@ -347,11 +357,13 @@ impl ConnMachine {
                                 r > p.read_progress_mark && p.fresh_after.is_none_or(|g| r > g)
                             });
                             if !fresh_read && probe.replacement.is_none() {
-                                probe.replacement =
-                                    Some(spawn_replacement(self.replacement_args(
+                                probe.replacement = Some(spawn_replacement(
+                                    self.replacement_args(
                                         self.args.timing.handshake_timeout,
                                         false,
-                                    )));
+                                    ),
+                                    self.cancel_rx.clone(),
+                                ));
                             }
                         }
                         Beat::Idle(next) if tick >= *next => {
@@ -397,6 +409,7 @@ impl ConnMachine {
                     } else if switchback_at.is_some_and(|at| tick >= at) && can_switchback {
                         probe.replacement = Some(spawn_replacement(
                             self.replacement_args(self.args.timing.switchback_probe_timeout, true),
+                            self.cancel_rx.clone(),
                         ));
                     }
                 }
@@ -443,6 +456,7 @@ impl ConnMachine {
         drain_timeout: Duration,
     ) {
         let hub_id = self.hub_id().to_owned();
+        target.probe.replacement = ready.continuation;
         let old_io = std::mem::replace(target.io, ready.io);
         reap_abandoned(target.pending);
         let old_pending = std::mem::take(target.pending);

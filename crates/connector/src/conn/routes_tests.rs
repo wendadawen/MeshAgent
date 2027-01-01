@@ -11,8 +11,7 @@ use tokio::time::Instant;
 use crate::traits::{ConnectionVia, HubConfig, NetworkMode};
 
 use super::{
-    DialError, build_endpoints, dial_candidates, dial_candidates_with_head_start,
-    dial_lan_candidates,
+    DialError, build_endpoints, dial_candidates, dial_candidates_with_head_start, dial_route,
 };
 
 struct DummyChannel(String);
@@ -283,10 +282,16 @@ async fn zero_relay_udp_discovery_connects_fresh_lan_ip_with_pinned_key() {
     // Relay -> LAN 探优即使历史 lan_urls 为空也能靠 UDP 发现直连。
     let mut relay_only_hist = auto_cfg();
     relay_only_hist.lan_urls.clear();
-    let (ch2, via2) = dial_lan_candidates(&dialer, &relay_only_hist, Duration::from_secs(2), None)
-        .await
-        .ok()
-        .expect("中继回切探优应通过 UDP 发现直连新内网 IP");
+    let (ch2, via2) = dial_route(
+        &dialer,
+        &relay_only_hist,
+        ConnectionVia::Lan,
+        Duration::from_secs(2),
+        None,
+    )
+    .await
+    .ok()
+    .expect("中继回切探优应通过 UDP 发现直连新内网 IP");
     assert_eq!(via2, ConnectionVia::Lan);
     assert_eq!(ch2.peer_label(), "ws://192.168.145.43:39771/ws");
 }

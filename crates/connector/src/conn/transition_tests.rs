@@ -83,6 +83,58 @@ async fn soft_wake_keeps_lan_return() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lan_ready_after_headstart() {
+    use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
+    use std::sync::Mutex;
+    struct D {
+        lan: Mutex<Option<Box<MockChannel>>>,
+        relay: Mutex<Option<Box<MockChannel>>>,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl Dialer for D {
+        async fn connect(&self, e: &Endpoint) -> Result<Box<dyn Channel>, TransportError> {
+            match e {
+                Endpoint::LanWs { .. } => {
+                    self.release.notified().await;
+                    Ok(self.lan.lock().unwrap().take().unwrap())
+                }
+                _ => Ok(self.relay.lock().unwrap().take().unwrap()),
+            }
+        }
+    }
+    let (relay, mut r) = mock_pair("relay");
+    let (lan, mut l) = mock_pair("lan");
+    let d = Arc::new(D {
+        lan: Mutex::new(Some(lan)),
+        relay: Mutex::new(Some(relay)),
+        release: tokio::sync::Notify::new(),
+    });
+    let start = Instant::now();
+    let mut cfg = auto_config(NetworkMode::Auto);
+    cfg.lan_urls = vec!["ws://192.168.1.2:9000/ws".to_owned()];
+    let mut c = spawn_test_conn(d.clone(), cfg, mobile());
+    connect_and_ack(&mut r, &mut c.events, &c.state_rx, 1).await;
+    let relay_at = start.elapsed();
+    advance(Duration::from_millis(100)).await;
+    d.release.notify_one();
+    finish_hello(&mut l, 1).await;
+    wait_state(&mut c.events, |s| {
+        matches!(
+            s,
+            ConnectionState::Connected {
+                via: ConnectionVia::Lan,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(start.elapsed() - relay_at < Duration::from_secs(1));
+    let _ = c.cancel_tx.send(true);
+    timeout(BOUND, c.join).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn rewake_first_attempt() {
     let (lan, mut l) = mock_pair("lan");
     let (lan2, mut l2) = mock_pair("lan");
@@ -105,6 +157,15 @@ async fn rewake_first_attempt() {
     .await;
     let _ = c.cancel_tx.send(true);
     timeout(BOUND, c.join).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn diag_no_slot() {
+    let (lan, _l) = mock_pair("lan");
+    let mut cfg = auto_config(NetworkMode::LanOnly);
+    cfg.relay_url = None;
+    let report = crate::diagnose::diagnose_hub(ScriptedDialer::single(lan), &cfg, None).await;
+    assert!(!report.summary.contains("切回"));
 }
 
 #[tokio::test(start_paused = true)]

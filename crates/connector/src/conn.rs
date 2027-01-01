@@ -167,8 +167,6 @@ pub(crate) struct ConnArgs {
 #[derive(Debug)]
 enum SessionEnd {
     Cancelled,
-    /// 局域网握手后黑洞立刻切向健康中继（不累加退避、不污染切网唤醒防抖）。
-    FallbackRelay,
     /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
     Rejected(ErrorPayload),
     /// 连接意外中断，退避后重连（原因只记日志）。
@@ -197,7 +195,6 @@ struct ConnMachine {
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
     live_conn_gen: u64,
-    fallback_used: bool,
 }
 
 enum BackoffOutcome {
@@ -232,7 +229,6 @@ pub(crate) fn spawn_conn(
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
-            fallback_used: false,
         };
         machine.run().await;
     })
@@ -250,13 +246,6 @@ impl ConnMachine {
             }
             match self.run_session().await {
                 SessionEnd::Cancelled => break,
-                SessionEnd::FallbackRelay => {
-                    tracing::debug!(
-                        hub = %self.args.config.hub_id,
-                        "局域网握手异常，冷却局域网并立即回退健康中继"
-                    );
-                    self.fail_queued();
-                }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
                     reason = Some(error);
@@ -273,7 +262,6 @@ impl ConnMachine {
                     match self.wait_backoff().await {
                         BackoffOutcome::Cancelled => break,
                         BackoffOutcome::Elapsed => {
-                            self.fallback_used = false;
                             self.backoff = self
                                 .backoff
                                 .saturating_mul(2)
@@ -281,7 +269,6 @@ impl ConnMachine {
                         }
                         BackoffOutcome::Woke(network_changed) => {
                             self.backoff = self.args.timing.backoff_initial;
-                            self.fallback_used = false;
                             if network_changed {
                                 self.switchback.on_network_changed(Instant::now());
                             }
