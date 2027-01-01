@@ -44,10 +44,10 @@ impl DesktopNotifier {
     pub fn show(self: &Arc<Self>, title: String, body: String, target: Option<NotifyTarget>) {
         let clean_target = target.and_then(NotifyTarget::sanitize);
         let notifier = Arc::clone(self);
+        let captured_epoch = clean_target
+            .as_ref()
+            .map(|t| notifier.slots().hub_epoch(&t.hub_id));
         tokio::spawn(async move {
-            let captured_epoch = clean_target
-                .as_ref()
-                .map(|t| notifier.slots().hub_epoch(&t.hub_id));
             if let Some(target) = &clean_target {
                 let hubs = Arc::clone(&notifier.hubs);
                 let hub_id = target.hub_id.clone();
@@ -58,8 +58,9 @@ impl DesktopNotifier {
                     return;
                 }
             }
+            // 分配与同步写入宿主事件队列保持同一顺序，避免已读撤回越过尚未发出的展示。
+            let mut slots = notifier.slots();
             let (id, evicted) = {
-                let mut slots = notifier.slots();
                 if let (Some(target), Some(epoch)) = (&clean_target, captured_epoch)
                     && slots.hub_epoch(&target.hub_id) != epoch
                 {
