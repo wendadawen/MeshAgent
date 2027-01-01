@@ -4,6 +4,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import process from "node:process";
+import { pathToFileURL } from "node:url";
 
 function runSync(cmd, args) {
   execFileSync(cmd, args, { stdio: "inherit" });
@@ -53,6 +54,17 @@ const CRATE_MAP = [
   ["clients/mobile/src-tauri/", "mesh-mobile"],
 ];
 
+export function rustCommands(crates) {
+  const pkgArgs = [...crates].flatMap((c) => ["-p", c]);
+  if (crates.has("mesh-updater")) {
+    pkgArgs.push("--features", "mesh-updater/desktop,mesh-updater/android");
+  }
+  return [
+    ["clippy", "--locked", ...pkgArgs, "--all-targets", "--", "-D", "warnings"],
+    ["test", "--locked", ...pkgArgs, "--lib"],
+  ];
+}
+
 async function main() {
   const files = collectChangedFiles();
   console.log(`[check-fast] 检测到 ${files.length} 个变动文件`);
@@ -60,9 +72,13 @@ async function main() {
   // 1. 始终执行极速架构守卫与格式检查（~3s）
   runSync("node", ["tests/arch/check.mjs"]);
   const touchUi = files.some((f) => f.startsWith("clients/ui/"));
-  const touchDesktopElectron = files.some((f) => f.startsWith("clients/desktop/electron/") || f.startsWith("clients/desktop/scripts/"));
-  const touchMobileScripts = files.some((f) => f.startsWith("clients/mobile/scripts/") || f.startsWith("clients/mobile/android-src/"));
-  const touchReleaseScripts = files.some((f) => f.startsWith(".github/scripts/"));
+  const touchDesktopElectron = files.some(
+    (f) => f.startsWith("clients/desktop/electron/") || f.startsWith("clients/desktop/scripts/"),
+  );
+  const touchMobileScripts = files.some(
+    (f) => f.startsWith("clients/mobile/scripts/") || f.startsWith("clients/mobile/android-src/"),
+  );
+  const touchReleaseScripts = files.some((f) => f.startsWith(".github/"));
   const crates = new Set();
   for (const f of files) {
     for (const [prefix, crate] of CRATE_MAP) {
@@ -78,6 +94,8 @@ async function main() {
   if (touchRust) runSync("cargo", ["fmt", "--all", "--", "--check"]);
 
   const tasks = [];
+  if (files.some((f) => f.startsWith("scripts/")))
+    tasks.push(runAsync("node", ["--test", "scripts/*.test.mjs"]));
   if (touchReleaseScripts) {
     tasks.push(runAsync("node", ["--test", ".github/scripts/*.test.mjs"]));
   }
@@ -99,12 +117,8 @@ async function main() {
     );
   }
   if (crates.size > 0) {
-    const pkgArgs = [...crates].flatMap((c) => ["-p", c]);
-    tasks.push(
-      runAsync("cargo", ["clippy", "--locked", ...pkgArgs, "--all-targets", "--", "-D", "warnings"]).then(() =>
-        runAsync("cargo", ["test", "--locked", ...pkgArgs, "--lib"]),
-      ),
-    );
+    const [clippy, test] = rustCommands(crates);
+    tasks.push(runAsync("cargo", clippy).then(() => runAsync("cargo", test)));
   }
 
   if (tasks.length === 0) {
@@ -115,7 +129,8 @@ async function main() {
   console.log("[check-fast] 全部受影响检查与单测通过。");
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });

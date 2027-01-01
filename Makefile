@@ -133,7 +133,7 @@ check-rust:
 test:
 	node --test tests/arch/*.test.mjs
 	node tests/arch/check.mjs
-	node --test .github/scripts/*.test.mjs
+	node --test .github/scripts/*.test.mjs scripts/*.test.mjs
 	node --test clients/mobile/scripts/*.test.mjs
 	node --test clients/desktop/scripts/*.test.mjs
 	cargo fmt --all -- --check
