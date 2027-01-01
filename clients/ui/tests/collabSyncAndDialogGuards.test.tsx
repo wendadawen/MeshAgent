@@ -355,8 +355,8 @@ describe("CollabRows loading 期间标 stale 后自动补拉，真正 error 不�
   });
 });
 
-describe("AddHubDialog busy 关闭守卫与超时重入隔离", () => {
-  it("配对期间禁用关闭、拦截返回键与 Escape；超时后可重试并忽略旧回包", async () => {
+describe("AddHubDialog busy 关闭守卫与重试", () => {
+  it("配对期间禁用关闭、拦截返回键与 Escape；原生失败后才可重试", async () => {
     vi.useFakeTimers();
     const first = deferred<boolean>();
     const second = deferred<boolean>();
@@ -382,19 +382,15 @@ describe("AddHubDialog busy 关闭守卫与超时重入隔离", () => {
     });
     expect(closeSpy).not.toHaveBeenCalled();
 
-    // 20s 超时解锁后重试，旧尝试迟到返回 true 不得误关弹窗。
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(20_000);
-    });
-    expect(screen.getByRole("alert").textContent).toContain("超时");
+    await act(async () => vi.advanceTimersByTimeAsync(20_001));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.keyDown(screen.getByPlaceholderText("输入 ma1-… 配对码"), { key: "Enter" });
+    expect(addSpy).toHaveBeenCalledTimes(1);
+    await act(async () => first.resolve(false));
+    expect(screen.getByRole("alert").textContent).toContain("配对失败");
+    expect(closeSpy).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
     expect(addSpy).toHaveBeenCalledTimes(2);
-
-    await act(async () => {
-      first.resolve(true);
-      await Promise.resolve();
-    });
-    expect(closeSpy).not.toHaveBeenCalled();
 
     await act(async () => {
       second.resolve(true);
