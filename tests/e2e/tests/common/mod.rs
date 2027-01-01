@@ -378,9 +378,9 @@ pub fn session_from(reply: Reply) -> Result<Session, String> {
     }
 }
 
-fn message_accepted(reply: Reply) -> Result<(bool, Option<String>), String> {
+fn message_accepted(reply: Reply) -> Result<bool, String> {
     match reply {
-        Reply::MessageAccepted { queued, queue_id } => Ok((queued, queue_id)),
+        Reply::MessageAccepted { queued } => Ok(queued),
         other => Err(format!("期望消息受理，实际 {other:?}")),
     }
 }
@@ -410,7 +410,7 @@ pub async fn send_text(
     session_id: &str,
     text: &str,
     steer: bool,
-) -> Result<(bool, Option<String>), String> {
+) -> Result<bool, String> {
     let reply = rpc(
         pool,
         hub_id,

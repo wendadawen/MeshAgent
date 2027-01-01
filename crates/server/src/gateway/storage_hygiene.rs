@@ -339,10 +339,11 @@ fn read_active_sessions(data_dir: &Path) -> Option<HashSet<String>> {
     .flatten()
 }
 
-/// 清理 `browser-output/`：仅删除不属于任何活跃会话的陈旧子目录；DB 状态未知时仅按 TTL 清理过期文件。
+/// 清理 `browser-output/`：仅删除不属于任何活跃会话的陈旧子目录；无法确认归属时保留下载。
 fn clean_browser_output(
     dir: &Path,
     active: Option<&HashSet<String>>,
+    expired_only: bool,
     now: SystemTime,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> u64 {
@@ -350,7 +351,7 @@ fn clean_browser_output(
         return 0;
     }
     let Some(ids) = active else {
-        return prune_dir(dir, Some((now, BROWSER_OUTPUT_TTL)), cancel).1;
+        return 0;
     };
     let mut keep = HashSet::with_capacity(ids.len().saturating_mul(2));
     for id in ids {
@@ -364,7 +365,14 @@ fn clean_browser_output(
         }
         if m.is_dir() {
             if !e.file_name().to_str().is_some_and(|n| keep.contains(n)) {
-                acc = acc.saturating_add(prune_dir(&p, None, cancel).1);
+                acc = acc.saturating_add(
+                    prune_dir(
+                        &p,
+                        expired_only.then_some((now, BROWSER_OUTPUT_TTL)),
+                        cancel,
+                    )
+                    .1,
+                );
             }
         } else {
             acc = acc.saturating_add(u64::from(
@@ -391,12 +399,14 @@ fn startup_sweep_at(
     if cancel() || !is_safe_root_dir(data_dir) {
         return SweepReport::default();
     }
-    let removed_output_files = prune_dir(
+    let active = read_active_sessions(data_dir);
+    let removed_output_files = clean_browser_output(
         &data_dir.join(BROWSER_OUTPUT_DIR),
-        Some((now, BROWSER_OUTPUT_TTL)),
+        active.as_ref(),
+        true,
+        now,
         cancel,
-    )
-    .1;
+    );
     let removed_legacy_bg_tokens = if cancel() {
         false
     } else {
@@ -558,7 +568,7 @@ fn cleanup_with_options(
         }
         n = n.saturating_add(clean_scope(p, PARTITION_CACHE_DIRS, false, cancel));
     }
-    let out = clean_browser_output(&d.join(BROWSER_OUTPUT_DIR), active, now, cancel);
+    let out = clean_browser_output(&d.join(BROWSER_OUTPUT_DIR), active, false, now, cancel);
     let bg = if cancel() {
         0
     } else {

@@ -245,7 +245,6 @@ describe("CollabRows 展开运行中子会话与运行中轮次主动补拉", ()
           status: "running",
           start_seq: 1,
           end_seq: null,
-          summary: "运行中",
           error: null,
           handled_at: null,
           created_at: Date.now() - 1000,

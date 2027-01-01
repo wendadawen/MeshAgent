@@ -66,7 +66,6 @@ async fn failed_driver_event_ends_turn_once_and_parks_queued_work() -> TestResul
             id: "queued".into(),
             text: "续跑".into(),
             images: vec![],
-            queued_at: 1,
         });
         state.driver_gen
     };

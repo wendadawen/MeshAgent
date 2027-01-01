@@ -1,19 +1,13 @@
 //! 会话全量统计与上下文变化曲线聚合（以 Hub SQLite 为唯一真值源，确保桌面端、移动端与网页端完全一致）。
 
-use std::collections::VecDeque;
 use std::time::Instant;
 
-use mesh_protocol::{
-    ContextResetKind, ContextSample, Event, EventEnvelope, ProviderKind, Session, SessionStats,
-    TurnKind, TurnUsage,
-};
+use mesh_protocol::{ContextResetKind, Event, ProviderKind, Session, TurnKind};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::LiveSession;
 use crate::util::now_ms;
-
-const MAX_CONTEXT_SAMPLES: usize = 200;
 
 /// 单个回合的运行期状态：回合开始时整体创建，收尾或回滚时整体丢弃。
 pub(super) struct ActiveTurn {
@@ -239,58 +233,11 @@ pub(super) async fn on_context(
     live.persist_snapshot(engine, rev, &session, event).await
 }
 
-/// 累计实际观测与明确的边界事件。重叠的首页、回放和重复调用均按严格递增的序号去重。
-pub(super) fn extend_session_stats(stats: &mut SessionStats, events: &[EventEnvelope]) {
-    let mut peak = stats.context_peak.unwrap_or_default();
-    let mut compactions = stats.context_compactions.unwrap_or_default();
-    let mut history = VecDeque::from(std::mem::take(&mut stats.context_history));
-    for env in events {
-        if env.seq <= stats.as_of_seq {
-            continue;
-        }
-        stats.as_of_seq = env.seq;
-        let (used, limit, measured, reset) = match &env.event {
-            Event::TurnFinished { usage, .. } => {
-                stats.turn_count = stats.turn_count.saturating_add(1);
-                if let Some(usage) = usage {
-                    stats.has_usage = true;
-                    add_usage(&mut stats.total_usage, usage);
-                }
-                continue;
-            }
-            Event::AgentSwitched { .. } => (0, 0, Some(false), Some(ContextResetKind::Switch)),
-            Event::ContextUpdated {
-                used,
-                limit,
-                measured,
-                reset,
-            } if *measured != Some(false) || reset.is_some() => (*used, *limit, *measured, *reset),
-            _ => continue,
-        };
-        if measured != Some(false) {
-            peak = peak.max(used);
-        }
-        if reset == Some(ContextResetKind::Compact) {
-            compactions = compactions.saturating_add(1);
-        }
-        push_sample(
-            &mut history,
-            ContextSample {
-                seq: env.seq,
-                ts: env.ts,
-                used,
-                limit,
-                reset,
-                measured,
-            },
-            peak,
-        );
-    }
-
-    stats.context_history = history.into();
-    stats.context_peak = Some(peak);
-    stats.context_compactions = Some(compactions);
-}
+#[cfg(test)]
+use crate::storage::MAX_CONTEXT_SAMPLES;
+pub(super) use crate::storage::extend_session_stats;
+#[cfg(test)]
+use mesh_protocol::{EventEnvelope, SessionStats, TurnUsage};
 
 #[cfg(test)]
 fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionStats {
@@ -298,45 +245,6 @@ fn build_session_stats(events: &[EventEnvelope], page_last_seq: u64) -> SessionS
     extend_session_stats(&mut stats, events);
     stats.as_of_seq = stats.as_of_seq.max(page_last_seq);
     stats
-}
-
-fn add_usage(total: &mut TurnUsage, usage: &TurnUsage) {
-    total.input_tokens = total.input_tokens.saturating_add(usage.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
-    // 驱动上报矛盾统计（如 total_tokens < input_tokens）时按 input+output 下界校正，避免污染累计总数。
-    let normalized_total = usage
-        .total_tokens
-        .max(usage.input_tokens.saturating_add(usage.output_tokens));
-    total.total_tokens = total.total_tokens.saturating_add(normalized_total);
-    total.cache_read_tokens = total
-        .cache_read_tokens
-        .saturating_add(usage.cache_read_tokens);
-    total.cache_creation_tokens = total
-        .cache_creation_tokens
-        .saturating_add(usage.cache_creation_tokens);
-}
-
-/// 达到上限时优先淘汰最旧的普通采样点，保留压缩边界（`Compact`）与历史峰值点。
-fn push_sample(history: &mut VecDeque<ContextSample>, point: ContextSample, peak: u64) {
-    if let Some(prev) = history.back()
-        && prev.reset.is_none()
-        && point.reset.is_none()
-        && prev.used == point.used
-        && prev.limit == point.limit
-    {
-        return;
-    }
-    history.push_back(point);
-    if history.len() > MAX_CONTEXT_SAMPLES {
-        let drop_idx = history
-            .iter()
-            .position(|p| {
-                p.reset != Some(ContextResetKind::Compact)
-                    && !(p.measured != Some(false) && peak > 0 && p.used == peak)
-            })
-            .unwrap_or(0);
-        let _ = history.remove(drop_idx);
-    }
 }
 
 #[cfg(test)]

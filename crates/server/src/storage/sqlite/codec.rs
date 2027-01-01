@@ -64,6 +64,7 @@ sqlite_row!(EVENT_COLS, EventRow {
     ts: i64,
     session_id: Option<String>,
     payload_json: String,
+    event_type: String,
 });
 
 sqlite_row!(COLLAB_TURN_COLS, CollabTurnRow {
@@ -185,24 +186,12 @@ pub(super) fn opt_u64(value: Option<i64>, label: &str) -> Result<Option<u64>, St
     value.map(|item| as_u64(item, label)).transpose()
 }
 
-/// 列表查询的逐行容错解码：单行损坏（类型不符、枚举未知等）只记录告警并跳过，不拖垮整次列表与启动。
-pub(super) fn decode_session_rows(rows: Vec<SqliteRow>) -> Vec<Session> {
+pub(super) fn decode_session_rows(rows: Vec<SqliteRow>) -> Result<Vec<Session>, StoreError> {
     rows.into_iter()
-        .filter_map(|row| {
-            let decoded = SessionRow::from_row(&row)
-                .map_err(query_err)
-                .and_then(SessionRow::into_session);
-            match decoded {
-                Ok(session) => Some(session),
-                Err(err) => {
-                    let id: Option<String> = row.try_get("id").ok();
-                    tracing::warn!(
-                        session_id = id.as_deref().unwrap_or("?"),
-                        "跳过无法解码的会话行：{err}"
-                    );
-                    None
-                }
-            }
+        .map(|row| {
+            SessionRow::from_row(&row)
+                .map_err(query_err)?
+                .into_session()
         })
         .collect()
 }
@@ -256,22 +245,21 @@ impl SessionRow {
 }
 
 impl EventRow {
-    pub(super) fn decode(self) -> Option<EventEnvelope> {
-        let seq = self.seq;
-        self.into_envelope().unwrap_or_else(|err| {
-            tracing::warn!(seq, "跳过无法解码的历史事件：{err}");
-            None
-        })
-    }
-
-    fn into_envelope(self) -> Result<Option<EventEnvelope>, StoreError> {
-        let event = serde_json::from_str::<Event>(&self.payload_json).map_err(codec_err)?;
-        Ok(Some(EventEnvelope {
+    pub(super) fn decode(self) -> Result<EventEnvelope, StoreError> {
+        let event = serde_json::from_str::<Event>(&self.payload_json)
+            .map_err(|err| StoreError::Codec(format!("事件 {} 无法解码：{err}", self.seq)))?;
+        if event_type_name(&event) != Some(self.event_type.as_str()) {
+            return Err(StoreError::Codec(format!(
+                "事件 {} 类型与内容不符",
+                self.seq
+            )));
+        }
+        Ok(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
             ts: self.ts,
             session_id: self.session_id,
             event,
-        }))
+        })
     }
 }
 
@@ -284,26 +272,12 @@ pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
     err.to_string().contains("UNIQUE constraint failed")
 }
 
-/// 容错读取 `meta.value`：当值被损坏为 `BLOB` 等非 UTF-8 文本类型时记录告警并按缺失处理。
-pub(super) async fn get_meta_lossy(
-    pool: &SqlitePool,
-    key: &str,
-) -> Result<Option<String>, StoreError> {
-    let row = sqlx::query("SELECT value FROM meta WHERE key = ?1")
+pub(super) async fn read_meta(pool: &SqlitePool, key: &str) -> Result<Option<String>, StoreError> {
+    sqlx::query_scalar("SELECT value FROM meta WHERE key=?")
         .bind(key)
         .fetch_optional(pool)
         .await
-        .map_err(query_err)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    match row.try_get::<String, _>("value") {
-        Ok(val) => Ok(Some(val)),
-        Err(err) => {
-            tracing::warn!(key, "meta 值类型损坏，按缺失处理：{err}");
-            Ok(None)
-        }
-    }
+        .map_err(query_err)
 }
 
 pub(super) async fn write_session_tx(
@@ -399,9 +373,9 @@ pub(super) async fn write_session<'a>(
 }
 
 /// 纯 SQL 写入已预编码的事件（不含磁盘 I/O 与 base64 解码，供事务内直接调用）。
-pub(super) async fn insert_prepared_event<'a>(
-    db: impl Executor<'a, Database = Sqlite>,
-    session_id: Option<&'a str>,
+pub(super) async fn insert_prepared_event(
+    mut db: impl std::ops::DerefMut<Target = sqlx::SqliteConnection>,
+    session_id: Option<&str>,
     prepared: super::attachments::PreparedEvent,
 ) -> Result<EventEnvelope, StoreError> {
     let ts = crate::util::now_ms();
@@ -412,7 +386,7 @@ pub(super) async fn insert_prepared_event<'a>(
     .bind(session_id)
     .bind(prepared.event_type)
     .bind(prepared.payload)
-    .execute(db)
+    .execute(&mut *db)
     .await
     .map_err(|err| {
         let msg = err.to_string();
@@ -425,12 +399,14 @@ pub(super) async fn insert_prepared_event<'a>(
         }
     })?;
     let seq = as_u64(result.last_insert_rowid(), "seq")?;
-    Ok(EventEnvelope {
+    let envelope = EventEnvelope {
         seq,
         ts,
         session_id: session_id.map(str::to_owned),
         event: prepared.event,
-    })
+    };
+    super::stats::update(&mut db, &envelope).await?;
+    Ok(envelope)
 }
 
 /// 单条事件落盘：先在库外完成附件编码与落盘，再执行 SQL 写入；写入失败或异步取消时回收本次新建附件。
@@ -450,7 +426,17 @@ pub(super) async fn write_event(
         std::mem::take(&mut prepared.created_blobs),
         std::mem::take(&mut prepared.blob_guards),
     );
-    match insert_prepared_event(pool, session_id, prepared).await {
+    let result = async {
+        let mut tx = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        let event = insert_prepared_event(&mut *tx, session_id, prepared).await?;
+        tx.commit().await.map_err(query_err)?;
+        Ok(event)
+    }
+    .await;
+    match result {
         Ok(env) => {
             cleanup.commit();
             Ok(env)

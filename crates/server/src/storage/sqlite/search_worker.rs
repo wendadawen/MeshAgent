@@ -29,6 +29,7 @@ pub(super) enum SearchJob {
     DeleteSession(String),
     UserMessage(String, u64, String),
     TurnFinished(String, u64),
+    #[cfg(test)]
     Wake,
     Flush(bool, oneshot::Sender<()>),
 }
@@ -168,6 +169,7 @@ impl SearchIndexer {
     }
 
     /// 标记需要将新晋升顶层会话及其事件补建入全文搜索索引，并唤醒空闲中的工作器。
+    #[cfg(test)]
     pub(super) fn mark_events_dirty(&self) {
         self.flags.mark_events_dirty();
         if let Some(tx) = self.sender() {
@@ -262,9 +264,6 @@ impl SearchIndexer {
         };
         let job = match event {
             Event::UserMessage { text, .. } | Event::UserSteered { text, .. } => {
-                if text.trim().is_empty() {
-                    return;
-                }
                 SearchJob::UserMessage(sid.to_owned(), seq, text.clone())
             }
             Event::TurnFinished { .. } => SearchJob::TurnFinished(sid.to_owned(), seq),

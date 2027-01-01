@@ -1,272 +1,16 @@
-//! 协作控制停止竞态与归属/归档边界测试：`interrupt_session_all` 完成重叠、锁内归属复核与禁单归档子会话。
+//! 协作控制停止竞态与归属/归档边界测试：锁内归属复核与禁单归档子会话。
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{CollabTurnStatus, Event, PermissionMode, ProviderKind, SessionStatus};
+use mesh_protocol::{Event, PermissionMode, ProviderKind, SessionStatus};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::super::extra::mock_params;
 use super::{TestResult, question_hub, spawn_child, start_blocked, wait_done, wait_ev};
-use crate::sessions::test_support::events::batch_prompt;
 use crate::sessions::test_support::mock_delegation_map;
 use crate::sessions::{CreateChildParams, SessionError};
-
-async fn start_dispatched_ask(
-    m: &crate::sessions::SessionManager,
-    rx: &mut tokio::sync::broadcast::Receiver<mesh_protocol::EventEnvelope>,
-    parent_id: &str,
-    child_id: &str,
-) -> TestResult<Uuid> {
-    let tid = Uuid::new_v4();
-    m.dispatch_collab_turn(parent_id, child_id, tid, "ask")
-        .await?;
-    wait_ev(rx, child_id, |e| {
-        matches!(e, Event::QuestionRequested { .. })
-    })
-    .await?;
-    Ok(tid)
-}
-
-#[tokio::test]
-async fn stop_all_keeps_pause_and_readable_result_when_last_child_finishes_mid_stop() -> TestResult
-{
-    let hub = question_hub(None).await?;
-    hub.set_delegated(mock_delegation_map(&["fake-model"]))
-        .await?;
-    let (m, store) = (&hub.manager, &hub.store);
-    let mut rx = m.subscribe();
-    let cwd = hub.cwd();
-
-    let parent = m
-        .create_session(mock_params(cwd.clone(), None, None))
-        .await?;
-    let child = spawn_child(m, &parent.id, "最后子项", cwd).await?;
-    let tid = start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
-    assert_eq!(
-        m.get_session(&child).await?.status,
-        SessionStatus::WaitingApproval
-    );
-
-    // 阶段一：父锁内已确认存在运行中子项并确立暂停，随后释放父锁。
-    let prepared = m
-        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
-        .await?;
-    assert!(store.is_auto_continue_paused(&parent.id).await?);
-
-    // 阶段一与阶段二之间：最后子项先自然完成，且尝试自动续跑被暂停拦截。
-    m.respond_question(&child, "q-1", "子项已完成结果").await?;
-    wait_done(&mut rx, &child, false).await?;
-    let blocked = m
-        .try_collab_continue_batch(&parent.id, |items| batch_prompt("merge", items))
-        .await?;
-    assert!(blocked.is_empty());
-
-    // 阶段二：遍历子项发现均已空闲，仍返回 Ok 并保持暂停、不回滚、不误唤醒，结果完整可查。
-    m.finish_interrupt_all(prepared).await?;
-    assert!(store.is_auto_continue_paused(&parent.id).await?);
-    assert_eq!(m.get_session(&parent.id).await?.status, SessionStatus::Idle);
-    assert!(
-        m.try_collab_continue_batch(&parent.id, |items| batch_prompt("late", items))
-            .await?
-            .is_empty()
-    );
-
-    let output = m
-        .read_collab_turn(&parent.id, &child, Some(&tid.to_string()), None)
-        .await?;
-    assert_eq!(output.turn.status, CollabTurnStatus::Done);
-    assert!(output.turn.handled_at.is_none());
-    assert!(output.text.contains("子项已完成结果"));
-    let children = m.list_collab_children(&parent.id).await?;
-    assert_eq!(children.len(), 1);
-    assert_eq!(children[0].turns.len(), 1);
-    assert_eq!(children[0].turns[0].status, CollabTurnStatus::Done);
-    let events = m
-        .list_collab_turn_events(&parent.id, &child, &tid.to_string(), None, 50)
-        .await?;
-    assert!(!events.is_empty());
-
-    // 用户主动继续后解除暂停，未处理结果可正常被承接而不悬空。
-    m.send_message(&parent.id, "用户继续", Vec::new(), false)
-        .await?;
-    wait_done(&mut rx, &parent.id, false).await?;
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-    let consumed = m
-        .try_collab_continue_batch(&parent.id, |items| batch_prompt("resumed", items))
-        .await?;
-    assert_eq!(consumed.len(), 1);
-    assert_eq!(consumed[0].turn_id, tid.to_string());
-    wait_done(&mut rx, &parent.id, false).await?;
-    assert!(
-        m.try_collab_continue_batch(&parent.id, |items| batch_prompt("again", items))
-            .await?
-            .is_empty()
-    );
-
-    m.shutdown_all().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn stop_all_natural_finish_preserves_later_user_resume_and_stop() -> TestResult {
-    let hub = question_hub(None).await?;
-    hub.set_delegated(mock_delegation_map(&["fake-model"]))
-        .await?;
-    let (m, store) = (&hub.manager, &hub.store);
-    let mut rx = m.subscribe();
-    let cwd = hub.cwd();
-
-    let parent = m
-        .create_session(mock_params(cwd.clone(), None, None))
-        .await?;
-    let child = spawn_child(m, &parent.id, "子项", cwd).await?;
-
-    // 场景 A：阶段一置暂停后，用户发消息恢复且最后子项自然完成 -> 阶段二不覆盖恢复。
-    start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    let prepared = m
-        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
-        .await?;
-    m.send_message(&parent.id, "user-resume", Vec::new(), false)
-        .await?;
-    wait_done(&mut rx, &parent.id, false).await?;
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-
-    m.respond_question(&child, "q-1", "done-a").await?;
-    wait_done(&mut rx, &child, false).await?;
-    m.finish_interrupt_all(prepared).await?;
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-
-    // 场景 B：阶段一置暂停后，用户先恢复再发起单会话停止，最后子项自然完成 -> 阶段二不覆盖后来的停止。
-    start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    let prepared = m
-        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
-        .await?;
-    m.send_message(&parent.id, "ask", Vec::new(), false).await?;
-    wait_ev(&mut rx, &parent.id, |e| {
-        matches!(e, Event::QuestionRequested { .. })
-    })
-    .await?;
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-    m.interrupt_session(&parent.id).await?;
-    wait_done(&mut rx, &parent.id, true).await?;
-    assert!(store.is_auto_continue_paused(&parent.id).await?);
-
-    m.respond_question(&child, "q-1", "done-b").await?;
-    wait_done(&mut rx, &child, false).await?;
-    m.finish_interrupt_all(prepared).await?;
-    assert!(store.is_auto_continue_paused(&parent.id).await?);
-    assert!(
-        m.try_collab_continue_batch(&parent.id, |items| { batch_prompt("blocked", items) })
-            .await?
-            .is_empty()
-    );
-
-    // 场景 C：阶段一置暂停后，用户通过提升排队消息恢复且最后子项自然完成 -> 阶段二不覆盖恢复。
-    m.send_message(&parent.id, "ask", Vec::new(), false).await?;
-    wait_ev(&mut rx, &parent.id, |e| {
-        matches!(e, Event::QuestionRequested { .. })
-    })
-    .await?;
-    let (queued, qid) = m
-        .send_message(&parent.id, "promoted-resume", Vec::new(), false)
-        .await?;
-    assert!(queued);
-    let qid = qid.ok_or("缺少排队消息 ID")?;
-    m.interrupt_session(&parent.id).await?;
-    wait_done(&mut rx, &parent.id, true).await?;
-    store.set_auto_continue_paused(&parent.id, false).await?;
-
-    start_dispatched_ask(m, &mut rx, &parent.id, &child).await?;
-    let prepared = m
-        .prepare_interrupt_all(&parent.id, m.observed_turn(&parent.id).await?.as_deref())
-        .await?;
-    m.promote_queued_message(&parent.id, &qid).await?;
-    wait_done(&mut rx, &parent.id, false).await?;
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-
-    m.respond_question(&child, "q-1", "done-c").await?;
-    wait_done(&mut rx, &child, false).await?;
-    m.finish_interrupt_all(prepared).await?;
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-
-    m.shutdown_all().await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn stop_all_idle_with_unhandled_result_and_parent_interrupt_failure() -> TestResult {
-    let hub = question_hub(None).await?;
-    hub.set_delegated(mock_delegation_map(&["fake-model"]))
-        .await?;
-    let (m, store) = (&hub.manager, &hub.store);
-    let mut rx = m.subscribe();
-    let cwd = hub.cwd();
-
-    let parent = m
-        .create_session(mock_params(cwd.clone(), None, None))
-        .await?;
-    let child = spawn_child(m, &parent.id, "空闲子项", cwd.clone()).await?;
-    let other = m.create_session(mock_params(cwd, None, None)).await?;
-
-    // 制造一条已完成未处理的协作结果，并让无关独立会话保持忙碌。
-    m.dispatch_collab_turn(&parent.id, &child, Uuid::new_v4(), "done-before-stop")
-        .await?;
-    wait_done(&mut rx, &child, false).await?;
-    m.send_message(&other.id, "ask", Vec::new(), false).await?;
-    wait_ev(&mut rx, &other.id, |e| {
-        matches!(e, Event::QuestionRequested { .. })
-    })
-    .await?;
-
-    // 父与直属子均空闲时：返回 Idle、不触碰暂停标记、不误停独立会话。
-    assert!(matches!(
-        m.interrupt_session_all(&parent.id).await,
-        Err(SessionError::Idle)
-    ));
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-    assert_eq!(
-        m.get_session(&other.id).await?.status,
-        SessionStatus::WaitingApproval
-    );
-
-    // 父忙碌、无忙碌子且父驱动不可用导致打断失败：原未暂停时父锁内回滚；原已暂停时保留暂停。
-    m.send_message(&parent.id, "ask", Vec::new(), false).await?;
-    wait_ev(&mut rx, &parent.id, |e| {
-        matches!(e, Event::QuestionRequested { .. })
-    })
-    .await?;
-    let parent_live = m
-        .lives
-        .lock()
-        .await
-        .get(&parent.id)
-        .cloned()
-        .ok_or("缺少父会话 live")?;
-    let saved_driver = parent_live.inner.lock().await.driver.take();
-    assert!(matches!(
-        m.interrupt_session_all(&parent.id).await,
-        Err(SessionError::Provider(_))
-    ));
-    assert!(!store.is_auto_continue_paused(&parent.id).await?);
-    assert_eq!(
-        m.get_session(&parent.id).await?.status,
-        SessionStatus::WaitingApproval
-    );
-
-    store.set_auto_continue_paused(&parent.id, true).await?;
-    assert!(matches!(
-        m.interrupt_session_all(&parent.id).await,
-        Err(SessionError::Provider(_))
-    ));
-    assert!(store.is_auto_continue_paused(&parent.id).await?);
-    parent_live.inner.lock().await.driver = saved_driver;
-
-    m.shutdown_all().await;
-    Ok(())
-}
 
 #[tokio::test]
 async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> TestResult {
@@ -308,13 +52,13 @@ async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> Te
         );
     }
 
-    // `interrupt_session_all` 仅停直属子会话，不影响无关独立会话。
+    // 停止直属子会话不影响无关独立会话。
     let m_bg = Arc::clone(m);
-    let pid = parent_a.id.clone();
-    let stop_all = tokio::spawn(async move { m_bg.interrupt_session_all(&pid).await });
+    let (pid, cid) = (parent_a.id.clone(), child_a.clone());
+    let stop = tokio::spawn(async move { m_bg.interrupt_owned_child(&pid, &cid).await });
     tokio::time::timeout(Duration::from_secs(3), entered.notified()).await?;
     release.notify_one();
-    stop_all.await??;
+    stop.await??;
     wait_done(&mut rx, &child_a, true).await?;
     assert_eq!(m.get_session(&child_a).await?.status, SessionStatus::Idle);
     assert_eq!(

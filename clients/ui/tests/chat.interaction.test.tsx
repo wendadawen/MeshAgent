@@ -429,7 +429,6 @@ describe("ChatView & Sidebar core interactions", () => {
       id: "q1",
       text: "待删除的排队消息",
       images: [{ name: "a.png", mime_type: "image/png", data_base64: "AA==" }],
-      queued_at: 100,
     };
     const cancelSpy = vi.spyOn(actionsMod, "cancelQueued").mockResolvedValue(queuedItem);
     useMesh.setState({

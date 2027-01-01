@@ -106,7 +106,7 @@ it("同批创建、忙闲切换与归档依次生效，通知只看当时状态"
   useMesh.setState({
     sessions: [parent],
     hubId: "h",
-    queues: { s: [{ id: "m", text: "队列", images: [], queued_at: 1 }] },
+    queues: { s: [{ id: "m", text: "队列", images: [] }] },
   });
   const done: Event = testTurnFinished("t", true, { duration_ms: 1 });
   const alerts = ingest([

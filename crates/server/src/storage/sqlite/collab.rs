@@ -24,7 +24,6 @@ impl CollabTurnRow {
             status: parse_enum(&self.status)?,
             start_seq: opt_u64(self.start_seq, "start_seq")?,
             end_seq: opt_u64(self.end_seq, "end_seq")?,
-            summary: None,
             error: self.error,
             handled_at: self.handled_at,
             created_at: self.created_at,
@@ -126,7 +125,7 @@ impl SqliteStore {
             .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        Ok(decode_session_rows(rows))
+        decode_session_rows(rows)
     }
 
     pub async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
@@ -209,10 +208,7 @@ impl SqliteStore {
                         query_err(err)
                     }
                 })?;
-                CollabTurn {
-                    summary: None,
-                    ..turn.clone()
-                }
+                turn.clone()
             }
             Some(row) => {
                 let existing = row.into_turn()?;
@@ -311,7 +307,6 @@ impl SqliteStore {
                     status: turn.status,
                     start_seq,
                     end_seq,
-                    summary: None,
                     error,
                     handled_at,
                     created_at: existing.created_at,

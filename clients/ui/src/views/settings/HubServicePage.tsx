@@ -38,11 +38,6 @@ function formatStorageBreakdown(stats: HubStorageStats): string {
   ].join(" · ");
 }
 
-function cleanupToastText(reclaimedBytes: number, purgedZombieSessions: number): string {
-  const base = reclaimedBytes > 0 ? `已释放 ${formatBytes(reclaimedBytes)}` : "无可释放缓存";
-  return purgedZombieSessions > 0 ? `${base} · 清理 ${purgedZombieSessions} 条无效会话` : base;
-}
-
 /** Hub 服务页的「存储空间」卡片：展示数据目录分项占用并提供安全的一键瘦身操作。 */
 export function StorageCard(props: { online: boolean }) {
   const { online } = props;
@@ -97,7 +92,9 @@ export function StorageCard(props: { online: boolean }) {
       setLoading(false);
       setLoadFailed(false);
       setStats(res.storage);
-      toast(cleanupToastText(res.reclaimed_bytes, res.purged_zombie_sessions));
+      toast(
+        res.reclaimed_bytes > 0 ? `已释放 ${formatBytes(res.reclaimed_bytes)}` : "无可释放缓存",
+      );
     });
   };
 

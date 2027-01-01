@@ -215,11 +215,6 @@ pub fn ensure_live_covered(
     Ok(())
 }
 
-pub fn queue_contains(env: &EventEnvelope, session_id: &str, queue_id: &str) -> bool {
-    env.session_id.as_deref() == Some(session_id)
-        && matches!(&env.event, Event::QueueUpdated { queue, .. } if queue.iter().any(|item| item.id == queue_id))
-}
-
 pub fn queue_without(env: &EventEnvelope, session_id: &str, queue_id: &str) -> bool {
     env.session_id.as_deref() == Some(session_id)
         && matches!(&env.event, Event::QueueUpdated { queue, .. } if queue.iter().all(|item| item.id != queue_id))

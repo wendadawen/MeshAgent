@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use crate::gateway::AppState;
 use crate::gateway::auth::Principal;
-use crate::gateway::stream_sync::{ChildSessionCache, VisibleLatest, visible_latest_seq};
+use crate::gateway::stream_sync::ChildSessionCache;
 
 /// 未认证连接最长存活时长与单帧大小上限（仅用于单次兑换配对码）。
 const UNAUTH_CONN_TTL: Duration = Duration::from_secs(8);
@@ -163,7 +163,6 @@ pub(super) async fn confirm_saved(state: &AppState, peer: &str, frame: ClientFra
 pub(super) struct SyncCursor {
     pub(super) last_sent: u64,
     pub(super) catchup_until: Option<u64>,
-    pub(super) initial_raw_seq: Option<u64>,
     pub(super) force_resync: bool,
 }
 
@@ -222,9 +221,6 @@ pub(super) fn settle_catchup_step(
                 .catchup_until
                 .is_some_and(|target| sync.last_sent >= target))
     {
-        if let Some(raw) = sync.initial_raw_seq.take() {
-            sync.last_sent = sync.last_sent.max(raw);
-        }
         *catchup = crate::gateway::stream_sync::CatchupPage::default();
         sync.catchup_until = None;
     }
@@ -307,18 +303,15 @@ async fn handshake_inner(
 
     let events = principal.as_ref().map(|_| state.sessions.subscribe());
     let ephemeral = principal.as_ref().map(|_| state.ephemeral_tx.subscribe());
-    let mut child_cache = ChildSessionCache::default();
-    let (server, raw_seq, visible, link) = if let Some(auth_principal) = principal.as_ref() {
+    let child_cache = ChildSessionCache::default();
+    let (server, raw_seq, link) = if let Some(auth_principal) = principal.as_ref() {
         let raw_seq = state.store.latest_seq().await.map_err(|e| Some(e.into()))?;
-        let visible = visible_latest_seq(state, &mut child_cache, raw_seq)
-            .await
-            .map_err(|e| Some(e.into()))?;
         let link = state
             .auth
             .link(&auth_principal.link_id)
             .await
             .map_err(|e| Some(e.into()))?;
-        (state.server_info().await, raw_seq, visible, Some(link))
+        (state.server_info().await, raw_seq, Some(link))
     } else {
         // 未认证连接最小化暴露，不泄漏 node_id、主机名、本机路径与真实事件活动序号。
         (
@@ -331,11 +324,10 @@ async fn handshake_inner(
                 log_path: String::new(),
             },
             0,
-            VisibleLatest::Seq(0),
             None,
         )
     };
-    let (welcome_seq, sync) = build_sync_cursor(principal.is_some(), since_seq, raw_seq, visible);
+    let (welcome_seq, sync) = build_sync_cursor(principal.is_some(), since_seq, raw_seq);
     let (lan_addrs_rev, lan_addrs) = if principal.is_some() {
         state.remote_lan_addrs_snapshot()
     } else {
@@ -360,80 +352,24 @@ async fn handshake_inner(
     })
 }
 
-/// 根据认证态、客户端断线游标与尾部可见性计算 `Welcome.latest_seq` 和补齐游标。
-pub(super) fn build_sync_cursor(
+/// 握手和已交付事件共用全局水位。连接自己的过滤和字节预算只在补齐时判定。
+fn build_sync_cursor(
     authenticated: bool,
     since_seq: Option<u64>,
-    raw_seq: u64,
-    visible: VisibleLatest,
+    latest: u64,
 ) -> (u64, SyncCursor) {
     if !authenticated {
         return (0, SyncCursor::default());
     }
-    match visible {
-        VisibleLatest::Seq(visible_seq) => {
-            let sync = match since_seq {
-                Some(since) if since < visible_seq => SyncCursor {
-                    last_sent: since,
-                    catchup_until: Some(visible_seq),
-                    initial_raw_seq: Some(raw_seq),
-                    force_resync: false,
-                },
-                Some(since) if since > raw_seq => SyncCursor {
-                    last_sent: raw_seq,
-                    catchup_until: Some(visible_seq),
-                    initial_raw_seq: Some(raw_seq),
-                    force_resync: true,
-                },
-                _ => SyncCursor {
-                    last_sent: raw_seq,
-                    catchup_until: None,
-                    initial_raw_seq: None,
-                    force_resync: false,
-                },
-            };
-            // 客户端可能因订阅子会话而收到过默认不可见的尾部正文：对外水位不得低于它已确认的合法进度，
-            // 否则会被误判为 Hub 重建。
-            let acked = since_seq.filter(|&since| since <= raw_seq).unwrap_or(0);
-            (visible_seq.max(acked), sync)
-        }
-        VisibleLatest::Oversized(oversized_seq) => {
-            // 尾部存在超过单帧上限的可见父事件：游标早于该事件或超前于服务端时，
-            // 显式下发 `StreamResync { latest_seq: raw_seq }`，绝不静默跳过尾部大事件。
-            let sync = match since_seq {
-                Some(since) if since < oversized_seq || since > raw_seq => SyncCursor {
-                    last_sent: raw_seq,
-                    catchup_until: Some(raw_seq),
-                    initial_raw_seq: Some(raw_seq),
-                    force_resync: true,
-                },
-                _ => SyncCursor {
-                    last_sent: raw_seq,
-                    catchup_until: None,
-                    initial_raw_seq: None,
-                    force_resync: false,
-                },
-            };
-            (raw_seq, sync)
-        }
-        VisibleLatest::Exhausted => {
-            let sync = match since_seq {
-                Some(_) => SyncCursor {
-                    last_sent: raw_seq,
-                    catchup_until: Some(raw_seq),
-                    initial_raw_seq: Some(raw_seq),
-                    force_resync: true,
-                },
-                None => SyncCursor {
-                    last_sent: raw_seq,
-                    catchup_until: None,
-                    initial_raw_seq: None,
-                    force_resync: false,
-                },
-            };
-            (raw_seq, sync)
-        }
-    }
+    let since = since_seq.unwrap_or(latest);
+    (
+        latest,
+        SyncCursor {
+            last_sent: since.min(latest),
+            catchup_until: (since != latest).then_some(latest),
+            force_resync: since > latest,
+        },
+    )
 }
 
 async fn read_hello(
@@ -492,38 +428,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn welcome_never_reports_below_client_progress_unless_hub_was_rebuilt() {
-        let welcome = |since| build_sync_cursor(true, since, 20, VisibleLatest::Seq(12)).0;
-        // 尾部 13..=20 是默认过滤的子会话正文，已订阅该子会话的客户端可能已收到 18。
-        assert_eq!(welcome(Some(18)), 18);
-        assert_eq!(welcome(Some(5)), 12);
-        assert_eq!(welcome(None), 12);
-        // 游标超前于真实库尾才是重建。
-        let (seq, sync) = build_sync_cursor(true, Some(30), 20, VisibleLatest::Seq(12));
-        assert_eq!(seq, 12);
-        assert!(sync.force_resync);
-    }
-
-    #[test]
-    fn oversized_tail_forces_resync_only_when_cursor_missed_it_or_is_ahead() {
-        let (welcome, sync) = build_sync_cursor(true, Some(10), 19, VisibleLatest::Oversized(16));
-        assert_eq!(welcome, 19);
-        assert!(sync.force_resync);
-        assert_eq!(sync.catchup_until, Some(19));
-
-        // 游标已越过超大父事件（尾部仅剩不可见子事件）时不再循环触发重同步。
-        let (welcome_done, sync_done) =
-            build_sync_cursor(true, Some(16), 19, VisibleLatest::Oversized(16));
-        assert_eq!(welcome_done, 19);
-        assert!(!sync_done.force_resync);
-        assert_eq!(sync_done.catchup_until, None);
-        assert_eq!(sync_done.last_sent, 19);
-
-        let (welcome_ahead, sync_ahead) =
-            build_sync_cursor(true, Some(25), 19, VisibleLatest::Oversized(16));
-        assert_eq!(welcome_ahead, 19);
-        assert!(sync_ahead.force_resync);
-        assert_eq!(sync_ahead.catchup_until, Some(19));
+    fn handshake_uses_global_watermark_even_for_filtered_or_oversized_tail() {
+        for since in [0, 10, 16, 18, 19, 25] {
+            let (welcome, sync) = build_sync_cursor(true, Some(since), 19);
+            assert_eq!(welcome, 19);
+            assert_eq!(sync.last_sent, since.min(19));
+            assert_eq!(sync.catchup_until, (since != 19).then_some(19));
+            assert_eq!(sync.force_resync, since > 19);
+        }
+        assert_eq!(
+            build_sync_cursor(false, Some(10), 19),
+            (0, SyncCursor::default())
+        );
     }
 
     #[test]

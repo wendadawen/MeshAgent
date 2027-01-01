@@ -328,6 +328,4 @@ pub struct RemoteBrowserSnapshot {
     pub image_base64: String,
     pub width: u32,
     pub height: u32,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub captured_at: i64,
 }

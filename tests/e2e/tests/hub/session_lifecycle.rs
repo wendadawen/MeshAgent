@@ -67,22 +67,26 @@ async fn verify_queue_interrupt(
     hub_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
-    let (queued, _) = send_text(pool, hub_id, session_id, "[slow]", false).await?;
+    let queued = send_text(pool, hub_id, session_id, "[slow]", false).await?;
     if queued {
         return Err("空闲时 [slow] 不应排队".into());
     }
     wait_turn_started(events, session_id, "[slow]", EVENT_TIMEOUT).await?;
-    let (queued, queue_id) = send_text(pool, hub_id, session_id, "请排队", false).await?;
+    let queued = send_text(pool, hub_id, session_id, "请排队", false).await?;
     if !queued {
         return Err("执行中的普通消息应返回 queued=true".into());
     }
-    let Some(queue_id) = queue_id else {
-        return Err("排队结果缺少 queue_id".into());
+    let update=wait_for_event(events,EVENT_TIMEOUT,|env|{
+        env.session_id.as_deref()==Some(session_id)&&matches!(&env.event, Event::QueueUpdated{queue,..} if queue.iter().any(|q|q.text=="请排队"))
+    }).await?;
+    let Event::QueueUpdated { queue, .. } = update.event else {
+        return Err("未收到排队更新".into());
     };
-    wait_for_event(events, EVENT_TIMEOUT, |env| {
-        queue_contains(env, session_id, &queue_id)
-    })
-    .await?;
+    let queue_id = queue
+        .into_iter()
+        .find(|q| q.text == "请排队")
+        .ok_or("找不到待撤回项")?
+        .id;
     rpc(
         pool,
         hub_id,
@@ -129,7 +133,7 @@ async fn verify_approval(
         },
     )
     .await?;
-    let (queued, _) = send_text(pool, hub_id, session_id, "[need_approval]", false).await?;
+    let queued = send_text(pool, hub_id, session_id, "[need_approval]", false).await?;
     if queued {
         return Err("空闲会话的审批消息不应排队".into());
     }
@@ -201,7 +205,7 @@ async fn verify_daily(
         },
     )
     .await?;
-    let (queued, _) = send_text(pool, hub_id, session_id, "探测模型", false).await?;
+    let queued = send_text(pool, hub_id, session_id, "探测模型", false).await?;
     if queued {
         return Err("切换模型后的消息不应排队".into());
     }
@@ -227,7 +231,6 @@ async fn verify_daily(
             hub_id,
             Command::ListSessions {
                 include_archived: false,
-                query: Some("e2e-renamed-marker".into()),
             },
         )
         .await?,
@@ -235,7 +238,7 @@ async fn verify_daily(
     match found.iter().find(|session| session.id == session_id) {
         Some(session) if session.title == "e2e-renamed-marker" => {}
         Some(session) => return Err(format!("标题未更新: {}", session.title)),
-        None => return Err("按标题搜索未找到会话".into()),
+        None => return Err("列表未找到已更名的会话".into()),
     }
 
     let (before_compact, _) = session_events(pool, hub_id, session_id).await?;
@@ -315,7 +318,6 @@ async fn verify_daily(
             hub_id,
             Command::ListSessions {
                 include_archived: false,
-                query: Some("e2e-renamed-marker".into()),
             },
         )
         .await?,
@@ -329,7 +331,6 @@ async fn verify_daily(
             hub_id,
             Command::ListSessions {
                 include_archived: true,
-                query: Some("e2e-renamed-marker".into()),
             },
         )
         .await?,
@@ -364,7 +365,6 @@ async fn verify_pairing(
             Command::GetHubSettings,
             Command::ListSessions {
                 include_archived: true,
-                query: None,
             },
         ],
     )
@@ -440,7 +440,6 @@ async fn verify_pairing(
             "e2e-peer",
             Command::ListSessions {
                 include_archived: true,
-                query: None,
             },
         )
         .await?,
@@ -506,7 +505,7 @@ async fn verify_lifecycle(data_dir: &Path, running: &Running, cwd: &Path) -> Res
     let (pool, mut events) = running.connect("e2e-admin").await?;
     verify_baseline(&pool, "e2e-admin").await?;
     let session_id = create_session(&pool, "e2e-admin", cwd).await?;
-    let (queued, _) = send_text(&pool, "e2e-admin", &session_id, "你好 MeshAgent", false).await?;
+    let queued = send_text(&pool, "e2e-admin", &session_id, "你好 MeshAgent", false).await?;
     if queued {
         return Err("空闲会话首条消息不应排队".into());
     }

@@ -192,7 +192,7 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
     for item in pending {
         try_wake_question(coord, &item).await;
     }
-    if let Ok(sessions) = coord.sessions.list_sessions(false, None).await {
+    if let Ok(sessions) = coord.sessions.list_sessions(false).await {
         let active_parents: Vec<Session> = sessions
             .into_iter()
             .filter(|s| s.parent_id.is_none())

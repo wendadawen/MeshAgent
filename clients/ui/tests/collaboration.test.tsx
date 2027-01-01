@@ -232,7 +232,9 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
         session_id: COLLAB_PARENT_ID,
       }),
     );
-    expect(invokeSpy.mock.calls.some(([, c]) => c.type === "interrupt_session_all")).toBe(false);
+    expect(
+      invokeSpy.mock.calls.map(([, cmd]) => cmd).filter((cmd) => cmd.type === "interrupt_session"),
+    ).toEqual([{ type: "interrupt_session", session_id: COLLAB_PARENT_ID }]);
 
     // 父空闲子仍忙（s-collab-4 运行中）：协作区不展示易误触的「停止全部」，展开后仅支持对单项子会话停止。
     invokeSpy.mockClear();
@@ -330,23 +332,9 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     const runningTurn = child4?.turns[1];
     if (!child4 || !runningTurn) throw new Error("缺少运行中的模拟协作轮次");
 
-    // 预置已有 summary 与正在编辑的草稿，验证实时升级不丢摘要、不覆草稿。
-    useMesh.setState((s) => ({
-      collabs: {
-        ...s.collabs,
-        [COLLAB_PARENT_ID]: (s.collabs[COLLAB_PARENT_ID] ?? []).map((c) =>
-          c.child_id === "s-collab-4"
-            ? {
-                ...c,
-                turns: c.turns.map((t) =>
-                  t.turn_id === runningTurn.turn_id ? { ...t, summary: "已有摘要" } : t,
-                ),
-              }
-            : c,
-        ),
-      },
+    useMesh.setState({
       drafts: { [COLLAB_PARENT_ID]: { text: "正在编辑的草稿", images: [] } },
-    }));
+    });
 
     const unknownTurn: CollabTurn = {
       ...runningTurn,
@@ -355,7 +343,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       round: 1,
       status: "done",
       end_seq: runningTurn.start_seq! + 1,
-      summary: null,
       handled_at: null,
     };
     const invokeSpy = vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, cmd) => {
@@ -379,12 +366,11 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     const timelineBefore = useMesh.getState().timelines[COLLAB_PARENT_ID];
     const seq = useMesh.getState().lastSeq + 10;
 
-    // 1) 实时 collab_turn_updated 升级 running -> done -> handled，保留已有 summary，零 get_session
+    // 1) 实时 collab_turn_updated 升级 running -> done -> handled，保留草稿，零 get_session
     const doneTurn: CollabTurn = {
       ...runningTurn,
       status: "done",
       end_seq: (runningTurn.start_seq ?? 0) + 10,
-      summary: null,
       handled_at: null,
     };
     const handledTurn: CollabTurn = { ...doneTurn, handled_at: 3000 };
@@ -392,7 +378,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       ...runningTurn,
       status: "running",
       end_seq: null,
-      summary: null,
       handled_at: null,
     };
     expect(
@@ -419,7 +404,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
       status: "done",
       end_seq: doneTurn.end_seq,
       handled_at: 3000,
-      summary: "已有摘要",
     });
     expect(useMesh.getState().timelines[COLLAB_PARENT_ID]).toBe(timelineBefore);
     expect(useMesh.getState().drafts[COLLAB_PARENT_ID]?.text).toBe("正在编辑的草稿");
@@ -569,7 +553,6 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
                   status: "done",
                   start_seq: 1,
                   end_seq: 2,
-                  summary: "本轮巡检完成",
                   error: null,
                   handled_at: 1000,
                   created_at: 500,

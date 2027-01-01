@@ -79,7 +79,7 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       onInvoke: (_hubId, cmd) => {
         if (cmd.type === "create_session") return { type: "session", ...created };
         if (cmd.type === "send_message") {
-          return { type: "message_accepted", queued: false, queue_id: null };
+          return { type: "message_accepted", queued: false };
         }
         if (cmd.type === "switch_session_agent") {
           return {
@@ -479,7 +479,7 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       env(15, "s1", {
         type: "queue_updated",
         held: true,
-        queue: [{ id: "q1", text: "待发", images: [], queued_at: 1 }],
+        queue: [{ id: "q1", text: "待发", images: [] }],
       }),
     ]);
     expect(getQueueSeq("s1")).toBe(15);

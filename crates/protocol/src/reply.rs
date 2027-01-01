@@ -76,13 +76,11 @@ pub enum Reply {
     },
     /// 向前翻页只发送事件与游标终止标记，不带实时状态或全量统计。
     SessionHistoryPage {
-        #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         has_more: bool,
     },
     SessionDetail {
         session: Box<Session>,
-        #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         /// 是否还有更早的历史事件可继续向前翻页。
         #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
@@ -110,14 +108,12 @@ pub enum Reply {
     },
     /// 单轮协作的只读受限事件快照分页结果。
     CollabTurnEvents {
-        #[serde(deserialize_with = "crate::lossy_events::deserialize_event_envelopes_lossy")]
         events: Vec<EventEnvelope>,
         #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         has_more: bool,
     },
     MessageAccepted {
         queued: bool,
-        queue_id: Option<String>,
     },
     /// 撤回排队消息后返回包含原始图片附件的完整排队项，供前端无损还原至输入框。
     QueuedMessage {
@@ -282,8 +278,8 @@ impl fmt::Debug for Reply {
             Self::CollabTurnEvents { events, has_more } => {
                 fmt_reply_struct!(f, "CollabTurnEvents", events, has_more)
             }
-            Self::MessageAccepted { queued, queue_id } => {
-                fmt_reply_struct!(f, "MessageAccepted", queued, queue_id)
+            Self::MessageAccepted { queued } => {
+                fmt_reply_struct!(f, "MessageAccepted", queued)
             }
             Self::QueuedMessage { message } => fmt_reply_struct!(f, "QueuedMessage", message),
             Self::Processes { processes } => fmt_reply_struct!(f, "Processes", processes),

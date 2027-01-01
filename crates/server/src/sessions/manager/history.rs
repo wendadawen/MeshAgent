@@ -58,12 +58,27 @@ impl StatsCache {
             #[cfg(test)]
             self.gap_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            store
-                .scan_session_telemetry_events(id, next.as_of_seq, before_page, &mut |env| {
-                    telemetry::extend_session_stats(&mut next, std::slice::from_ref(&env));
-                })
-                .await
-                .map_err(engine::map_store)?;
+            // 提交中的新一轮可能在读页之后落盘。只有统计未超出本页水位时才能直接采用。
+            if let Some(snapshot) = store.session_stats(id).await.map_err(engine::map_store)? {
+                if snapshot.as_of_seq <= tail {
+                    next = snapshot;
+                } else {
+                    store
+                        .scan_session_telemetry_events(
+                            id,
+                            next.as_of_seq,
+                            before_page,
+                            &mut |env| {
+                                telemetry::extend_session_stats(
+                                    &mut next,
+                                    std::slice::from_ref(&env),
+                                );
+                            },
+                        )
+                        .await
+                        .map_err(engine::map_store)?;
+                }
+            }
         }
         // 新页通常已经覆盖了命中缓存后的所有增量，无需第二次读库。
         telemetry::extend_session_stats(&mut next, events);
@@ -165,17 +180,17 @@ impl SessionManager {
         let page_limit = limit
             .unwrap_or(DEFAULT_HISTORY_PAGE_LIMIT)
             .clamp(1, MAX_HISTORY_PAGE_LIMIT);
-        let mut raw = self
+        let (mut raw, mut has_more) = self
             .engine
             .store
-            .history_candidates(id, before_seq, page_limit + 1)
+            .history_window(id, before_seq, page_limit, HISTORY_PAGE_BYTES)
             .await
             .map_err(engine::map_store)?;
-        let mut has_more = raw.len() > page_limit as usize;
         if has_more {
-            raw.remove(0);
             // 若 300 条页内完全落在单条超长回合中间（无任何边界），受控向前补查至首个边界（上限 2000 条），避免翻页腰斩。
+            let mut bytes = crate::util::json_serialized_len(&raw);
             while has_more
+                && bytes < HISTORY_PAGE_BYTES
                 && raw.len() < MAX_HISTORY_PAGE_LIMIT as usize
                 && !raw.iter().any(|env| is_page_boundary(&env.event))
                 && let Some(oldest_seq) = raw.first().map(|e| e.seq)
@@ -183,16 +198,14 @@ impl SessionManager {
                 // 物理读至少 64 条，按原逻辑页大小选取包含最近边界的那一组，避免 limit=1 逐条查库。
                 let step = (MAX_HISTORY_PAGE_LIMIT - raw.len() as u32)
                     .min(page_limit * 64_u32.div_ceil(page_limit));
-                let mut older = self
+                let (mut older, more) = self
                     .engine
                     .store
-                    .history_candidates(id, Some(oldest_seq), step.saturating_add(1))
+                    .history_window(id, Some(oldest_seq), step, HISTORY_PAGE_BYTES - bytes)
                     .await
                     .map_err(engine::map_store)?;
-                has_more = older.len() > step as usize;
-                if has_more {
-                    older.remove(0);
-                }
+                has_more = more;
+                bytes += crate::util::json_serialized_len(&older);
                 if older.is_empty() {
                     has_more = false;
                     break;
@@ -225,45 +238,12 @@ impl SessionManager {
         } else {
             None
         };
-        let first_raw_seq = raw.first().map(|e| e.seq);
-        let tail_raw_seq = raw.last().map(|e| e.seq);
-        let last_boundary_seq = raw
-            .iter()
-            .rev()
-            .find(|env| is_page_boundary(&env.event))
-            .map(|e| e.seq);
-        let (mut events, mut trimmed) = self
+        let (mut events, trimmed) = self
             .engine
             .store
             .finish_history_page(raw, HISTORY_PAGE_BYTES)
             .await
             .map_err(engine::map_store)?;
-        // 若首页最新回合的 UserMessage 因包含大图被 2 MiB 预算裁掉（只剩 TurnStarted..TurnFinished），
-        // 放宽单回合预算至 16 MiB（仍远低于 32 MiB 帧上限）以完整保留最新提问与图片。
-        if trimmed
-            && let Some(bseq) = last_boundary_seq
-            && let Some(tail_seq) = tail_raw_seq
-            && !events.iter().any(|env| is_page_boundary(&env.event))
-            && events.first().is_some_and(|e| e.seq > bseq)
-        {
-            const MAX_SINGLE_TURN_HISTORY_BYTES: usize = 16 * 1024 * 1024;
-            let turn_raw = self
-                .engine
-                .store
-                .list_session_events_range(id, Some(bseq), Some(tail_seq), MAX_HISTORY_PAGE_LIMIT)
-                .await
-                .map_err(engine::map_store)?;
-            let (turn_events, turn_trimmed) = self
-                .engine
-                .store
-                .finish_history_page(turn_raw, MAX_SINGLE_TURN_HISTORY_BYTES)
-                .await
-                .map_err(engine::map_store)?;
-            if turn_events.first().is_some_and(|e| e.seq == bseq) {
-                events = turn_events;
-                trimmed = turn_trimmed || first_raw_seq.is_some_and(|first| bseq > first);
-            }
-        }
         // 若字节裁剪切在旧回合中间，对齐到最近完整回合边界；若最新单回合已超预算则保留已裁剪尾部。
         if trimmed && events.len() > 1 {
             align_page_to_boundary(&mut events);
@@ -296,4 +276,52 @@ fn is_page_boundary(event: &Event) -> bool {
         event,
         Event::UserMessage { .. } | Event::AgentSwitched { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh_protocol::{ImageAttachment, ProviderKind};
+    #[tokio::test]
+    async fn oversized_turn_pages_reassemble_original_prompt_images_and_tools()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hub = crate::sessions::test_support::TestHub::with_mock("long-page").await?;
+        let session = hub
+            .create_session(ProviderKind::Mock, None, Some("历史翻页"), None)
+            .await?;
+        let mut batch = vec![Event::UserMessage {
+            text: "问".repeat(50000),
+            images: vec![ImageAttachment {
+                name: "a.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: "YWJj".repeat(100),
+            }],
+        }];
+        for i in 0..180 {
+            batch.push(Event::ToolFinished {
+                call_id: i.to_string(),
+                ok: true,
+                output_summary: "答".repeat(65536),
+                input_summary: None,
+            });
+        }
+        let mut saved = hub
+            .store
+            .list_session_events_before(&session.id, None, 100)
+            .await?;
+        saved.extend(hub.store.save_session_events(&session, batch).await?);
+        let mut cursor = None;
+        let mut left = saved.len();
+        while left > 0 {
+            let (page, more, _) = hub.manager.history_page(&session.id, cursor, None).await?;
+            assert!(crate::util::json_serialized_len(&page) <= HISTORY_PAGE_BYTES);
+            assert!(!page.is_empty() && page.len() <= left);
+            assert_eq!(page, saved[left - page.len()..left]);
+            cursor = Some(page[0].seq);
+            left -= page.len();
+            assert_eq!(more, left > 0);
+        }
+        hub.manager.shutdown_all().await;
+        Ok(())
+    }
 }

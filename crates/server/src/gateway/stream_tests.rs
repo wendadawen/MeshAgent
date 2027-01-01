@@ -203,7 +203,7 @@ async fn control_preempts_data_and_revocation_never_poisons_inflight_send() {
 }
 
 #[tokio::test]
-async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
+async fn welcome_global_latest_seq_and_small_batch_catchup_with_heartbeat() {
     let (_dir, state) = test_app_state().await.unwrap();
     let (_, token) = pair_link(&state, "客户端").await;
     let parent = new_test_session(&state).await;
@@ -228,7 +228,13 @@ async fn welcome_visible_latest_seq_and_small_batch_catchup_with_heartbeat() {
     assert!(prev.len() == 2 && prev[0].seq > prev[1].seq && prev[0].seq < seqs[2]);
 
     let (c1, in1, mut out1, w1) = connect(&state, None, token.clone(), Some(visible_seq)).await;
-    assert_eq!(w1, visible_seq);
+    assert_eq!(w1, raw_seq);
+    assert_eq!(
+        next_frame(&mut out1).await,
+        ServerFrame::StreamResync {
+            latest_seq: raw_seq
+        }
+    );
     send_hb(&in1, 11).await;
     assert!(matches!(
         next_frame(&mut out1).await,
@@ -505,7 +511,6 @@ async fn force_resync_survives_full_data_queue_and_emits_stream_resync_once_free
     let mut sync = SyncCursor {
         last_sent: 10,
         catchup_until: Some(10),
-        initial_raw_seq: None,
         force_resync: true,
     };
     let mut catchup = CatchupPage::default();

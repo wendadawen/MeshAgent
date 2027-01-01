@@ -213,10 +213,7 @@ mod tests {
         let Reply::Session(session) = *reply else {
             panic!("预期 Reply::Session");
         };
-        assert_eq!(
-            state.store.list_sessions(false, None).await.unwrap().len(),
-            1
-        );
+        assert_eq!(state.store.list_sessions(false).await.unwrap().len(), 1);
 
         // 2. SendMessage 断连取消后后台完成写入、封存幂等并跑完回合，重放不产生重复消息。
         let mut events = state.sessions.subscribe();

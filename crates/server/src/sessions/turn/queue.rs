@@ -162,7 +162,6 @@ async fn enqueue_inner(
         id: id.clone(),
         text,
         images,
-        queued_at: now_ms(),
     };
     let preview = queued_meta(&message);
     live.commit_queue_edit_with_resume(

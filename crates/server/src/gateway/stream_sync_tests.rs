@@ -22,7 +22,6 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
     let msg = QueuedMessage {
         id: "q".into(),
         text: "正文".into(),
-        queued_at: 2,
         images: vec![img],
     };
     let ev_frame = |event| ServerFrame::Event {
@@ -34,20 +33,15 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
             held: false,
         }),
         512,
-        true,
     )
     .unwrap()
     .unwrap();
-    let ServerFrame::Event { envelope } = serde_json::from_slice(&bytes).unwrap() else {
-        unreachable!()
-    };
-    let Event::QueueUpdated { queue, .. } = envelope.event else {
-        unreachable!()
-    };
-    assert_eq!(envelope.seq, 47);
-    assert!(queue[0].images[0].name == "图.png" && queue[0].images[0].data_base64.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<ServerFrame>(&bytes).unwrap(),
+        ServerFrame::StreamResync { latest_seq: 47 }
+    );
     assert!(
-        fit_frame(ev_frame(Event::BgTasksChanged), 1, true)
+        fit_frame(ev_frame(Event::BgTasksChanged), 1)
             .unwrap()
             .is_none()
     );
@@ -57,7 +51,6 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
             text: "a".repeat(1024),
         }),
         128,
-        true,
     )
     .unwrap()
     .unwrap();
@@ -71,7 +64,7 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
         id: 92,
         result: RpcResult::Err(ErrorPayload::new(ErrorCode::Storage, "\0".repeat(128))),
     };
-    let bytes = fit_frame(resp, 256, true).unwrap().unwrap();
+    let bytes = fit_frame(resp, 256).unwrap().unwrap();
     let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
     assert!(
         matches!(decoded, ServerFrame::Response { id: 92, result: RpcResult::Err(e) } if e.code == ErrorCode::Workspace && e.detail == "响应内容超过单帧传输上限")
@@ -126,40 +119,20 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
 
     let s = &state.store;
     let vis = s.append_event(Some(&parent.id), delta("ok")).await.unwrap();
-    // 即使尾部存在超过旧 2048 条上限的海量子会话正文，SQL 层直接过滤，仍精确返回顶层可见水位。
+    // 即使尾部连续 2100 条均为子会话事件，握手也不读取或过滤其中任意一条。
     let hidden = vec![delta(&"h".repeat(128)); 2100];
     s.save_session_events(&child, hidden).await.unwrap();
-    let tail_child_seq = s.latest_seq().await.unwrap();
-    assert_eq!(
-        visible_latest_seq_with_budget(&state, &mut cache, tail_child_seq, 256)
-            .await
-            .unwrap(),
-        VisibleLatest::Seq(vis.seq)
-    );
-
-    // 尾部存在超单帧预算的可见父事件（即使其后仍有不可见子事件）时，
-    // 必须显式返回 `Oversized(huge.seq)`，绝不静默跳回 `vis.seq` 吞帧。
-    let big = delta(&"x".repeat(512));
-    let huge = s.append_event(Some(&parent.id), big).await.unwrap();
-    let after_child = s
+    assert_eq!(s.latest_seq().await.unwrap(), vis.seq + 2100);
+    let huge = s
+        .append_event(Some(&parent.id), delta(&"x".repeat(512)))
+        .await
+        .unwrap();
+    let tail = s
         .append_event(Some(&child.id), delta("tail-child"))
         .await
         .unwrap();
-    let got = visible_latest_seq_with_budget(&state, &mut cache, after_child.seq, 256)
-        .await
-        .unwrap();
-    assert_eq!(got, VisibleLatest::Oversized(huge.seq));
-    // 缓存命中时返回同一结果，且与 `(top_seq, budget)` 对齐。
-    assert_eq!(
-        *state.visible_latest_cache.lock().await,
-        Some((huge.seq, 256, VisibleLatest::Oversized(huge.seq)))
-    );
-    assert_eq!(
-        visible_latest_seq_with_budget(&state, &mut cache, after_child.seq, 256)
-            .await
-            .unwrap(),
-        VisibleLatest::Oversized(huge.seq)
-    );
+    assert_eq!(s.latest_seq().await.unwrap(), huge.seq + 1);
+    assert_eq!(tail.seq, huge.seq + 1);
 }
 
 #[tokio::test]

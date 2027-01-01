@@ -63,15 +63,6 @@ export function resolveChildState(child: CollabChild, metadataOnly = false): Chi
   return "done";
 }
 
-function childPreview(child: CollabChild): { text: string; isError: boolean } | null {
-  const lastTurn = child.turns.at(-1);
-  const err = lastTurn?.error?.trim();
-  if (err) return { text: err, isError: true };
-  const summary = lastTurn?.summary?.trim();
-  if (summary) return { text: summary, isError: false };
-  return null;
-}
-
 /** 将 1s 计时器下沉至叶节点，避免协作列表父级和已完成行每秒重渲染。 */
 const ChildElapsed = memo(function ChildElapsed(props: {
   child: CollabChild;
@@ -177,7 +168,7 @@ export const ChildRow = memo(function ChildRow(props: {
       : rawBadgeText;
   const modelText = modelLabel(models, child.model, null, false);
   const titleText = child.title || "未命名协作";
-  const preview = childPreview(child);
+  const preview = child.turns.at(-1)?.error?.trim();
   const canStop = canInterruptChild(parent, child);
   const isLive =
     !child.archived && (state === "running" || state === "waiting" || state === "preparing");
@@ -272,15 +263,8 @@ export const ChildRow = memo(function ChildRow(props: {
             </span>
           ) : null}
           {!minimal && preview ? (
-            <span
-              className={
-                preview.isError
-                  ? `${styles.childPreview} ${styles.childPreviewErr}`
-                  : styles.childPreview
-              }
-              title={preview.text}
-            >
-              {preview.text}
+            <span className={`${styles.childPreview} ${styles.childPreviewErr}`} title={preview}>
+              {preview}
             </span>
           ) : null}
         </button>
@@ -367,7 +351,7 @@ const TurnRow = memo(function TurnRow(props: {
   const key = hubId ? collabTurnKey(hubId, parentId, child.child_id, turn.turn_id) : null;
   const state = useMesh((s) => (key ? s.collabTurnEvents[key] : undefined));
   const [statusText, statusTone] = resolveStateView(turn.status);
-  const preview = turn.summary?.trim() || turn.error?.trim() || "";
+  const preview = turn.error?.trim() || "";
 
   // 取消 !state?.error 永锁：依赖展开/重连/失效边沿触发拉取；仅在真正 error（非重开/重连）或达有界上限时截停，
   // 对 error === null && !loaded 的 stream_lagged 恢复与 loading 期间标 stale 均正常补拉，切换 key 时重置全部 ref。

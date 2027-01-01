@@ -166,28 +166,14 @@ export function createMockBridge(
               matchEv?.event.type === "user_message" || matchEv?.event.type === "text_delta"
                 ? sliceUtf16Safe(matchEv.event.text, 120)
                 : metaText.trim();
-            return {
-              session_id: s.id,
-              title: s.title,
-              cwd: s.cwd,
-              archived: s.archived,
-              snippet,
-              updated_at: s.updated_at,
-            };
+            return { session_id: s.id, snippet };
           })
           .filter((x): x is NonNullable<typeof x> => x !== null)
           .slice(0, safeLimit);
         return { type: "search_sessions", hits };
       }
       case "list_sessions": {
-        const query = command.query?.trim().toLowerCase() ?? "";
-        const filtered = sessions.filter((s) => {
-          if (!command.include_archived && s.archived) return false;
-          if (!query) return true;
-          return (
-            s.title.toLowerCase().includes(query) || (s.cwd?.toLowerCase().includes(query) ?? false)
-          );
-        });
+        const filtered = sessions.filter((s) => command.include_archived || !s.archived);
         return { type: "sessions", sessions: filtered.map((s) => ({ ...s })) };
       }
       case "list_pending":
@@ -289,7 +275,7 @@ export function createMockBridge(
         if (run) {
           run.promoted.push(item);
           stop(command.session_id);
-          return { type: "message_accepted", queued: false, queue_id: null };
+          return { type: "message_accepted", queued: false };
         }
         return send(command.session_id, item.text, item.images, false);
       }
@@ -438,8 +424,7 @@ export function createMockBridge(
         }
         return { type: "session", ...s };
       }
-      case "interrupt_session":
-      case "interrupt_session_all": {
+      case "interrupt_session": {
         const s = need(command.session_id);
         if (s.archived) throw mockError("session_archived");
         if (!stop(s.id)) throw mockError("session_idle");

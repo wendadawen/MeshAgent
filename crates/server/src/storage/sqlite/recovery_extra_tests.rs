@@ -38,7 +38,6 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
                     id: "q1".into(),
                     text: "pending".into(),
                     images: vec![],
-                    queued_at: 1,
                 }],
                 held: true,
             },
@@ -147,7 +146,7 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
 }
 
 #[tokio::test]
-async fn telemetry_scan_skips_corrupt_sql_column_types() -> Result<(), StoreError> {
+async fn telemetry_scan_rejects_corrupt_sql_column_types() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let ev = Event::ContextUpdated {
         used: 100,
@@ -167,12 +166,13 @@ async fn telemetry_scan_skips_corrupt_sql_column_types() -> Result<(), StoreErro
     let good2 = store.append_event(Some("s"), ev).await?;
 
     let mut seen = Vec::new();
-    store
-        .scan_session_telemetry_events("s", 0, i64::MAX as u64, &mut |e| {
-            seen.push(e.seq);
-        })
-        .await?;
-    assert_eq!(seen, vec![good1.seq, good2.seq]);
+    assert!(
+        store
+            .scan_session_telemetry_events("s", 0, good2.seq, &mut |e| seen.push(e.seq))
+            .await
+            .is_err()
+    );
+    assert_eq!(seen, vec![good1.seq]);
     Ok(())
 }
 
@@ -208,12 +208,22 @@ async fn pagination_handles_seq_zero_negative_seq_clamping_type_mismatch_and_man
     .await
     .map_err(query_err)?;
 
+    assert!(store.list_events_since(0, 10).await.is_err());
+    assert!(
+        store
+            .list_session_events_range_by_types("s1", Some(0), None, &["text_delta"], 10)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE events SET event_type='thinking_delta' WHERE seq>?")
+        .bind(e1.seq as i64)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
     let since_zero = store.list_events_since(0, 10).await?;
     assert_eq!(since_zero.first().map(|e| e.seq), Some(0));
 
-    let vis = store.recent_visible_event_seqs(u64::MAX, 10).await?;
-    assert!(vis.contains(&e1.seq) && vis.contains(&0));
-    assert!(!vis.iter().any(|&s| s > i64::MAX as u64));
+    assert!(since_zero.iter().all(|env| env.seq <= i64::MAX as u64));
 
     let filtered = store
         .list_session_events_range_by_types("s1", Some(0), None, &["text_delta"], 10)
@@ -238,8 +248,7 @@ async fn pagination_handles_seq_zero_negative_seq_clamping_type_mismatch_and_man
 }
 
 #[tokio::test]
-async fn trim_history_bytes_keeps_latest_turn_user_message_when_reply_exceeds_budget()
--> Result<(), StoreError> {
+async fn history_budget_returns_question_on_next_page_without_loss() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let _old = store
         .append_event(
@@ -272,8 +281,13 @@ async fn trim_history_bytes_keeps_latest_turn_user_message_when_reply_exceeds_bu
     assert!(trimmed);
     assert_eq!(
         page.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        vec![last_user.seq, huge_reply.seq]
+        vec![huge_reply.seq]
     );
+    let next = store
+        .history_candidates("s1", Some(huge_reply.seq), 10)
+        .await?;
+    let (next, _) = store.finish_history_page(next, 500).await?;
+    assert_eq!(next.last(), Some(&last_user));
     Ok(())
 }
 

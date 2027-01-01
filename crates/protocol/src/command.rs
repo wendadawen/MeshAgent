@@ -130,11 +130,8 @@ pub enum Command {
         #[cfg_attr(test, ts(optional))]
         after: Option<String>,
     },
-    /// 查询会话列表（支持按关键词搜索与控制是否含归档会话）。
-    ListSessions {
-        include_archived: bool,
-        query: Option<String>,
-    },
+    /// 查询会话列表。
+    ListSessions { include_archived: bool },
     /// 跨会话全文搜索（基于 Hub SQLite FTS5 索引标题、路径与对话正文）。
     SearchSessions {
         query: String,
@@ -227,13 +224,6 @@ pub enum Command {
     ResumeQueue { session_id: String },
     /// 打断当前正在执行的轮次。
     InterruptSession {
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(test, ts(optional))]
-        turn_id: Option<String>,
-    },
-    /// 停止全部：打断顶层主会话及其全部直属且未归档子会话（不影响后台任务）。
-    InterruptSessionAll {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]

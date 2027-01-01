@@ -211,9 +211,7 @@ fn parse_config_os(
                     SERVER_FLAGS,
                 )?)?)
             }
-            "--enable-mock" => {
-                drivers = DriverSet::NativeAndMock;
-            }
+            "--enable-mock" => drivers = DriverSet::NativeAndMock,
             "--mock-only" => drivers = DriverSet::MockOnly,
             _ => return Err(format!("未知参数：{arg}")),
         }
@@ -486,6 +484,14 @@ mod tests {
         for name in ["-h", "--foo"] {
             let cfg = parse_config(&["--name".into(), name.into()]).unwrap();
             assert_eq!(cfg.node_name, name);
+        }
+        for (arg, expected) in [
+            ("--mock-only", DriverSet::MockOnly),
+            ("--enable-mock", DriverSet::NativeAndMock),
+        ] {
+            let args = [arg, "--data-dir", "test", "--name", "test"].map(OsString::from);
+            let cfg = parse_config_os(&args, None).unwrap().unwrap();
+            assert_eq!(cfg.drivers, expected);
         }
         assert!(parse_config(&["--bind".into(), "not-a-valid-addr".into()]).is_err());
         assert!(parse_config(&["--bind".into(), "127.0.0.1:99999".into()]).is_err());

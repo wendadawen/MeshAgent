@@ -342,7 +342,6 @@ pub(in crate::sessions) fn queued_meta(msg: &QueuedMessage) -> QueuedMessage {
     QueuedMessage {
         id: msg.id.clone(),
         text: msg.text.clone(),
-        queued_at: msg.queued_at,
         images: msg
             .images
             .iter()

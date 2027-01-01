@@ -7,6 +7,14 @@ use super::SqliteStore;
 use super::codec::{LINK_COLS, LINK_INFO_COLS, codec_err, is_unique_violation, query_err};
 use crate::storage::{StoreError, StoredLink};
 
+fn link_info(row: &sqlx::sqlite::SqliteRow) -> Result<LinkInfo, StoreError> {
+    Ok(LinkInfo {
+        id: row.try_get("id").map_err(query_err)?,
+        name: row.try_get("name").map_err(query_err)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(query_err)?,
+    })
+}
+
 impl SqliteStore {
     pub async fn save_link(&self, link: &StoredLink) -> Result<(), StoreError> {
         sqlx::query(
@@ -40,20 +48,7 @@ impl SqliteStore {
         else {
             return Ok(None);
         };
-        let decoded = (|| {
-            Ok::<_, sqlx::Error>(LinkInfo {
-                id: row.try_get("id")?,
-                name: row.try_get("name")?,
-                last_seen_at: row.try_get("last_seen_at")?,
-            })
-        })();
-        match decoded {
-            Ok(info) => Ok(Some(info)),
-            Err(err) => {
-                tracing::warn!(link_id, "跳过列类型损坏的 Link 记录：{err}");
-                Ok(None)
-            }
-        }
+        link_info(&row).map(Some)
     }
 
     pub async fn find_link_by_token_hash(
@@ -69,24 +64,11 @@ impl SqliteStore {
         else {
             return Ok(None);
         };
-        let decoded = (|| {
-            Ok::<_, sqlx::Error>(StoredLink {
-                info: LinkInfo {
-                    id: row.try_get("id")?,
-                    name: row.try_get("name")?,
-                    last_seen_at: row.try_get("last_seen_at")?,
-                },
-                token_hash: row.try_get("token_hash")?,
-                paired_at: row.try_get("paired_at")?,
-            })
-        })();
-        match decoded {
-            Ok(link) => Ok(Some(link)),
-            Err(err) => {
-                tracing::warn!("跳过列类型损坏的 Link 鉴权记录：{err}");
-                Ok(None)
-            }
-        }
+        Ok(Some(StoredLink {
+            info: link_info(&row)?,
+            token_hash: row.try_get("token_hash").map_err(query_err)?,
+            paired_at: row.try_get("paired_at").map_err(query_err)?,
+        }))
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, StoreError> {
@@ -95,43 +77,14 @@ impl SqliteStore {
             .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            // 逐行容错解码，单条损坏记录不得拖垮整表（BUG-356）。
-            let decoded = (|| {
-                Ok::<_, sqlx::Error>(LinkInfo {
-                    id: row.try_get("id")?,
-                    name: row.try_get("name")?,
-                    last_seen_at: row.try_get("last_seen_at")?,
-                })
-            })();
-            match decoded {
-                Ok(info) => out.push(info),
-                Err(err) => tracing::warn!("跳过损坏的 Link 记录：{err}"),
-            }
-        }
-        Ok(out)
+        rows.iter().map(link_info).collect()
     }
 
-    /// 返回全部未撤销 Link 的 `(link_id, token_hash)` 列表，供鉴权层构建常驻哈希索引（逐行容错）。
     pub async fn list_link_token_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let rows = sqlx::query("SELECT id, token_hash FROM links ORDER BY paired_at ASC")
+        sqlx::query_as("SELECT id,token_hash FROM links ORDER BY paired_at ASC")
             .fetch_all(&self.pool)
             .await
-            .map_err(query_err)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            match (
-                row.try_get::<String, _>("id"),
-                row.try_get::<String, _>("token_hash"),
-            ) {
-                (Ok(id), Ok(hash)) => out.push((id, hash)),
-                (Err(err), _) | (_, Err(err)) => {
-                    tracing::warn!("跳过损坏的 Link 鉴权哈希记录：{err}");
-                }
-            }
-        }
-        Ok(out)
+            .map_err(query_err)
     }
 
     pub async fn touch_link(&self, link_id: &str, seen_at: i64) -> Result<(), StoreError> {
@@ -187,32 +140,15 @@ impl SqliteStore {
         Ok(result.rows_affected() > 0)
     }
 
-    /// 逐行容错反序列化外部 MCP 配置：单行类型损坏或 JSON 损坏仅记录告警并跳过（BUG-356）。
     pub async fn list_external_mcps(&self) -> Result<Vec<ExternalMcpServer>, StoreError> {
-        let rows = sqlx::query("SELECT name, payload_json FROM external_mcps ORDER BY name ASC")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(query_err)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let (name, payload) = match (
-                row.try_get::<String, _>("name"),
-                row.try_get::<String, _>("payload_json"),
-            ) {
-                (Ok(n), Ok(p)) => (n, p),
-                (Err(err), _) | (_, Err(err)) => {
-                    tracing::warn!("跳过列类型损坏的外部 MCP 记录：{err}");
-                    continue;
-                }
-            };
-            match serde_json::from_str(&payload) {
-                Ok(server) => out.push(server),
-                Err(err) => {
-                    tracing::warn!(mcp_name = %name, "跳过无法解码的外部 MCP 配置：{err}");
-                }
-            }
-        }
-        Ok(out)
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT name,payload_json FROM external_mcps ORDER BY name")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(query_err)?;
+        rows.into_iter()
+            .map(|(_, payload)| serde_json::from_str(&payload).map_err(codec_err))
+            .collect()
     }
 
     pub async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {

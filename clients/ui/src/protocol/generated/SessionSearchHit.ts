@@ -3,4 +3,4 @@
 /**
  * 跨会话全文搜索命中条目（由 Hub SQLite FTS5 索引实时返回）。
  */
-export type SessionSearchHit = { session_id: string, title: string, cwd: string | null, archived: boolean, snippet: string, updated_at: number, };
+export type SessionSearchHit = { session_id: string, snippet: string, };

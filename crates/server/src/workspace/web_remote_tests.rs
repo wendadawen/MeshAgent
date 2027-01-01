@@ -52,7 +52,6 @@ async fn forwards_auth_query_clamps_and_parses_snapshot() {
         image_base64: "AQID".into(),
         width: 800,
         height: 600,
-        captured_at: 1_700_000_000_000,
     };
     let body = serde_json::to_vec(&payload).expect("serialize");
     let body_clone = body.clone();
@@ -106,7 +105,6 @@ async fn rejects_oversized_base64_and_invalid_mime() {
             image_base64: b64,
             width: 100,
             height: 100,
-            captured_at: 1,
         })
         .expect("serialize");
 
@@ -181,7 +179,6 @@ async fn deduplicates_concurrent_identical_snapshot_requests() {
         image_base64: "AQID".into(),
         width: 640,
         height: 360,
-        captured_at: 42,
     })
     .expect("serialize");
 
@@ -246,7 +243,6 @@ async fn transient_timeout_does_not_poison_desktop_browser_registration() {
         image_base64: "AQID".into(),
         width: 320,
         height: 240,
-        captured_at: 99,
     })
     .expect("serialize");
 

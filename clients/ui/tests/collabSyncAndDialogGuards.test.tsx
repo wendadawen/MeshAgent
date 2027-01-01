@@ -52,7 +52,6 @@ function makeChild(): CollabChild {
         status: "running",
         start_seq: 1,
         end_seq: null,
-        summary: "摘要",
         error: null,
         handled_at: null,
         created_at: Date.now() - 1000,
@@ -482,7 +481,6 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
   it("StorageCard online 抖动不复位在途 cleanupLock，切换 Hub 才复位", async () => {
     const gate = deferred<{
       reclaimed_bytes: number;
-      purged_zombie_sessions: number;
       storage: HubStorageStats;
     }>();
     vi.spyOn(hubStorage, "loadHubStorage").mockResolvedValue(makeStats());
@@ -503,7 +501,7 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
       useMesh.setState({ hubId: "h2" });
     });
     await waitFor(() => expect(screen.getByRole("button", { name: "清理" })).toBeTruthy());
-    gate.resolve({ reclaimed_bytes: 0, purged_zombie_sessions: 0, storage: makeStats() });
+    gate.resolve({ reclaimed_bytes: 0, storage: makeStats() });
   });
 
   it("McpPage 环境变量 textarea 禁用自动填充与拼写检查", () => {

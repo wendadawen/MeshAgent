@@ -95,7 +95,7 @@ async fn small_frame_never_clears_or_shrinks_large_blocked_bytes() {
 
     // 2. 小帧 200 成功发送 -> 不得清零 1500，has_data_capacity 仍为 false（防主循环自旋）。
     assert!(matches!(
-        writer.try_send_data(text_event(2, 16)),
+        writer.try_send_data(text_event(2, 96)),
         SendState::Sent
     ));
     assert!(!writer.has_data_capacity());
@@ -157,7 +157,6 @@ fn heavy_read_commands_include_workspace_search_and_git_graph() {
     }));
     assert!(!super::is_heavy_read_command(&Command::ListSessions {
         include_archived: false,
-        query: None,
     }));
 }
 

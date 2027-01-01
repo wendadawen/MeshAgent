@@ -71,10 +71,9 @@ impl fmt::Debug for Command {
                 fmt_cmd_struct!(f, "ProbeProviderQuotas", provider)
             }
             Self::ListDirs { path, .. } => fmt_cmd_struct!(f, "ListDirs", path),
-            Self::ListSessions {
-                include_archived,
-                query,
-            } => fmt_cmd_struct!(f, "ListSessions", include_archived, query),
+            Self::ListSessions { include_archived } => {
+                fmt_cmd_struct!(f, "ListSessions", include_archived)
+            }
             Self::SearchSessions {
                 query,
                 include_archived,
@@ -156,12 +155,6 @@ impl fmt::Debug for Command {
                 turn_id,
             } => {
                 fmt_cmd_struct!(f, "InterruptSession", session_id, turn_id)
-            }
-            Self::InterruptSessionAll {
-                session_id,
-                turn_id,
-            } => {
-                fmt_cmd_struct!(f, "InterruptSessionAll", session_id, turn_id)
             }
             Self::GetCollabTurnEvents {
                 parent_id,

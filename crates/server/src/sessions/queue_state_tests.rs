@@ -25,7 +25,6 @@ fn queue_enqueue_budget_enforces_count_and_image_base64_caps() {
             id: format!("q-{i}"),
             text: String::new(),
             images: Vec::new(),
-            queued_at: i as i64,
         });
     }
     assert!(check_queue_enqueue_budget(&queue, 0, 0).is_err());
@@ -39,7 +38,6 @@ fn queue_enqueue_budget_enforces_count_and_image_base64_caps() {
             mime_type: "image/png".into(),
             data_base64: "A".repeat(MAX_QUEUE_IMAGES_BASE64_BYTES),
         }],
-        queued_at: 1,
     });
     assert!(check_queue_enqueue_budget(&queue, 0, 4).is_err());
     assert!(check_queue_enqueue_budget(&queue, 0, 0).is_ok());
@@ -65,13 +63,11 @@ async fn commit_queue_edit_leaves_memory_clean_when_sqlite_write_fails()
             id: "q-1".into(),
             text: "第一条".into(),
             images: Vec::new(),
-            queued_at: 1,
         });
         st.queue.push_back(QueuedMessage {
             id: "q-2".into(),
             text: "第二条".into(),
             images: Vec::new(),
-            queued_at: 2,
         });
     }
 
@@ -135,7 +131,6 @@ async fn commit_queue_edit_leaves_memory_clean_when_sqlite_write_fails()
                     id: target_id.into(),
                     text: "新消息".into(),
                     images: Vec::new(),
-                    queued_at: 3,
                 });
                 Ok((snap, false, target_id))
             },
@@ -144,7 +139,6 @@ async fn commit_queue_edit_leaves_memory_clean_when_sqlite_write_fails()
                     id: tid.into(),
                     text: "新消息".into(),
                     images: Vec::new(),
-                    queued_at: 3,
                 });
             },
         )

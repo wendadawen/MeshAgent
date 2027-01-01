@@ -4,8 +4,4 @@ import type { CollabTurnStatus } from "./CollabTurnStatus";
 /**
  * 单次父派工协作轮次快照（以 `start_seq..=end_seq` 引用子会话事件区间，不落全量正文）。
  */
-export type CollabTurn = { turn_id: string, parent_id: string, child_id: string, round: number, status: CollabTurnStatus, start_seq: number | null, end_seq: number | null, 
-/**
- * 有界短摘要，不落全量正文。
- */
-summary: string | null, error: string | null, handled_at: number | null, created_at: number, finished_at: number | null, };
+export type CollabTurn = { turn_id: string, parent_id: string, child_id: string, round: number, status: CollabTurnStatus, start_seq: number | null, end_seq: number | null, error: string | null, handled_at: number | null, created_at: number, finished_at: number | null, };

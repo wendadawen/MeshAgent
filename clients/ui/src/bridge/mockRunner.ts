@@ -153,7 +153,7 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
     const run = runs.get(sid);
     if (!run) {
       startTurn(sid, text, images);
-      return { type: "message_accepted", queued: false, queue_id: null };
+      return { type: "message_accepted", queued: false };
     }
     const session = find(sid);
     if (
@@ -163,11 +163,11 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       PROVIDERS.find((p) => p.kind === session.provider)?.native_steer
     ) {
       push(sid, { type: "user_steered", turn_id: run.turnId, text, images });
-      return { type: "message_accepted", queued: false, queue_id: null };
+      return { type: "message_accepted", queued: false };
     }
-    const item = { id: `q${Date.now()}-${++itemSeq}`, text, images, queued_at: Date.now() };
+    const item = { id: `q${Date.now()}-${++itemSeq}`, text, images };
     setQueue(sid, [...(queues.get(sid) ?? []), item]);
-    return { type: "message_accepted", queued: true, queue_id: item.id };
+    return { type: "message_accepted", queued: true };
   }
 
   return { runs, stop, send };

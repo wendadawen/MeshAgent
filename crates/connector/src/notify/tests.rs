@@ -56,7 +56,6 @@ fn queue_ev(ids: &[&str]) -> Event {
                 id: (*id).to_owned(),
                 text: "续".into(),
                 images: Vec::new(),
-                queued_at: 1,
             })
             .collect(),
         held: false,

@@ -415,7 +415,7 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
     const qUpd = (seq: number, queue: QueuedMessage[], held: boolean) =>
       env(seq, "s1", { type: "queue_updated", queue, held });
     const s1 = testSession({ id: "s1", title: "定时巡检" });
-    const q1: QueuedMessage = { id: "q-1", text: "搁置消息", images: [], queued_at: 100 };
+    const q1: QueuedMessage = { id: "q-1", text: "搁置消息", images: [] };
     useMesh.setState({ hubId: "hub-1", sessions: [s1], activeId: "other", mode: "chat" });
 
     expect(
@@ -464,7 +464,6 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
       status: "running" as const,
       start_seq: 1,
       end_seq: null,
-      summary: null,
       error: null,
       handled_at: null,
       created_at: freshChild.updated_at + 100,

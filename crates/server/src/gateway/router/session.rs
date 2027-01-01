@@ -38,7 +38,7 @@ pub(super) enum SessionOp {
     CancelQueue(String),
     UpdateQueue(String, String),
     ResumeQueue,
-    Interrupt(bool, Option<String>),
+    Interrupt(Option<String>),
     RespondApproval(String, ApprovalDecision, Option<String>),
     RespondQuestion(String, Vec<mesh_protocol::QuestionAnswer>),
     SetPermission(PermissionMode),
@@ -53,12 +53,8 @@ pub(super) enum SessionOp {
 pub(super) async fn list_sessions(
     state: &AppState,
     include_archived: bool,
-    query: Option<String>,
 ) -> Result<Reply, ErrorPayload> {
-    let sessions = state
-        .sessions
-        .list_sessions(include_archived, query.as_deref())
-        .await?;
+    let sessions = state.sessions.list_sessions(include_archived).await?;
     Ok(Reply::Sessions { sessions })
 }
 
@@ -253,11 +249,11 @@ pub(super) async fn send_message(
     let link_id = link_id.to_owned();
     run_detached_idempotent(state, key, fp, |s| async move {
         s.auth.link(&link_id).await?;
-        let (queued, queue_id) = s
+        let (queued, _) = s
             .sessions
             .send_observed(&session_id, &text, images, steer, turn_id.as_deref())
             .await?;
-        Ok(Reply::MessageAccepted { queued, queue_id })
+        Ok(Reply::MessageAccepted { queued })
     })
     .await
 }
@@ -328,9 +324,8 @@ pub(super) async fn run_op(
         s.auth.link(&link_id).await?;
         let reply = match op {
             SessionOp::PromoteQueue(qid) => {
-                let (queued, queue_id) =
-                    s.sessions.promote_queued_message(&session_id, &qid).await?;
-                Reply::MessageAccepted { queued, queue_id }
+                let (queued, _) = s.sessions.promote_queued_message(&session_id, &qid).await?;
+                Reply::MessageAccepted { queued }
             }
             SessionOp::CancelQueue(qid) => {
                 let msg = s.sessions.cancel_queued_message(&session_id, &qid).await?;
@@ -349,15 +344,9 @@ pub(super) async fn run_op(
                 s.sessions.resume_queue(&session_id).await?;
                 Reply::Ok
             }
-            SessionOp::Interrupt(false, turn_id) => {
+            SessionOp::Interrupt(turn_id) => {
                 s.sessions
                     .interrupt_observed(&session_id, turn_id.as_deref())
-                    .await?;
-                Reply::Ok
-            }
-            SessionOp::Interrupt(true, turn_id) => {
-                s.sessions
-                    .interrupt_all_observed(&session_id, turn_id.as_deref())
                     .await?;
                 Reply::Ok
             }

@@ -69,7 +69,6 @@ function makeSnapshot(patch: Partial<RemoteBrowserSnapshot> = {}): RemoteBrowser
     image_base64: "AQIDBA==",
     width: 800,
     height: 600,
-    captured_at: 1_700_000_000_000,
     ...patch,
   };
 }

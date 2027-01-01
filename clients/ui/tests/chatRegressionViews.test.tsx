@@ -469,7 +469,6 @@ describe("Collaboration / CollabRows / DecisionDock 回归", () => {
           status: "done",
           start_seq: 1,
           end_seq: 2,
-          summary: "ok",
           error: null,
           created_at: 1000,
           finished_at: 2000,

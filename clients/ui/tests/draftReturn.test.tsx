@@ -258,7 +258,7 @@ describe("draftReturn 草稿往返保护", () => {
 
     // 3. 排队删除在途切到 B：不写入 B 同名会话草稿，也不覆盖原 Hub A 草稿。
     useMesh.setState({
-      queues: { "same-id": [{ id: "q1", text: "待删除内容", images: [IMG_NEW_A], queued_at: 1 }] },
+      queues: { "same-id": [{ id: "q1", text: "待删除内容", images: [IMG_NEW_A] }] },
     });
     const view = render(<Composer session={sA} />);
     fireEvent.click(screen.getByTitle("删除排队消息"));
@@ -266,7 +266,7 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     cancelD.resolve({
       type: "queued_message",
-      message: { id: "q1", text: "待删除内容", images: [IMG_NEW_A], queued_at: 1 },
+      message: { id: "q1", text: "待删除内容", images: [IMG_NEW_A] },
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -315,7 +315,7 @@ describe("draftReturn 草稿往返保护", () => {
     cancelD = deferred<Reply>();
     selectSession("same-id");
     useMesh.setState({
-      queues: { "same-id": [{ id: "q2", text: "已删主机排队", images: [], queued_at: 2 }] },
+      queues: { "same-id": [{ id: "q2", text: "已删主机排队", images: [] }] },
     });
     render(<Composer session={sA} />);
     fireEvent.click(screen.getByTitle("删除排队消息"));
@@ -324,7 +324,7 @@ describe("draftReturn 草稿往返保护", () => {
     expect(JSON.stringify(window.localStorage)).not.toContain("A 草稿");
     cancelD.resolve({
       type: "queued_message",
-      message: { id: "q2", text: "已删主机排队", images: [], queued_at: 2 },
+      message: { id: "q2", text: "已删主机排队", images: [] },
     });
     await Promise.resolve();
     await Promise.resolve();

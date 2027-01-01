@@ -94,7 +94,6 @@ function makeMultiHubBridge(nodes: HubNode[], onGetSettings?: (hubId: string) =>
         const list = await n.mock.invoke(MOCK_HUB_ID, {
           type: "list_sessions",
           include_archived: true,
-          query: null,
         });
         const s =
           list.type === "sessions"

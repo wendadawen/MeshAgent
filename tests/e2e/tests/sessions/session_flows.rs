@@ -161,17 +161,14 @@ async fn steer_does_not_stop_or_replay() -> TestResult {
     send_text(&pool, "hub", &sid, "开始", false).await?;
     let first = wait_text_delta(&mut rx, &sid, "", EVENT_TIMEOUT).await?;
     assert_eq!(first, "已就绪");
-    assert!(send_text(&pool, "hub", &sid, "排队的请求", false).await?.0);
+    assert!(send_text(&pool, "hub", &sid, "排队的请求", false).await?);
     assert!(
         send_text(&pool, "hub", &sid, "错误回执", true)
             .await
             .is_err(),
         "不能拿错误回执当成功或自动重发"
     );
-    assert_eq!(
-        send_text(&pool, "hub", &sid, "换个角度", true).await?,
-        (false, None)
-    );
+    assert!(!send_text(&pool, "hub", &sid, "换个角度", true).await?);
     let mut seen = Vec::new();
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     loop {
@@ -199,7 +196,7 @@ async fn steer_does_not_stop_or_replay() -> TestResult {
     assert_eq!(joined_text(&queued), "已就绪");
     send_text(&pool, "hub", &sid, "再次开始", false).await?;
     wait_text_delta(&mut rx, &sid, "", EVENT_TIMEOUT).await?;
-    assert!(send_text(&pool, "hub", &sid, "旧版", true).await?.0);
+    assert!(send_text(&pool, "hub", &sid, "旧版", true).await?);
     wait_for_event(&mut rx, EVENT_TIMEOUT, |env| is_user(env, &sid, "旧版")).await?;
     pool.disconnect("hub").await?;
     hub.shutdown_async().await;

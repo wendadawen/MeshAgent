@@ -67,7 +67,6 @@ function mergeCollabTurn(prev: CollabTurn | undefined, next: CollabTurn): Collab
         : (prev.end_seq ?? next.end_seq ?? null),
     handled_at: prev.handled_at ?? next.handled_at,
     finished_at: prev.finished_at ?? next.finished_at,
-    summary: next.summary ?? prev.summary,
     error: prev.status === "done" ? prev.error : (next.error ?? prev.error),
   };
   return prev.round === merged.round &&
@@ -76,7 +75,6 @@ function mergeCollabTurn(prev: CollabTurn | undefined, next: CollabTurn): Collab
     prev.end_seq === merged.end_seq &&
     prev.handled_at === merged.handled_at &&
     prev.finished_at === merged.finished_at &&
-    prev.summary === merged.summary &&
     prev.error === merged.error
     ? prev
     : merged;

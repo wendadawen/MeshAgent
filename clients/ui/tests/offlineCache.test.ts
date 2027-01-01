@@ -330,7 +330,6 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
           created_at: 1,
           handled_at: null,
           finished_at: null,
-          summary: null,
           error: null,
         },
       ),
@@ -505,7 +504,6 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       created_at: 1,
       handled_at: null,
       finished_at: null,
-      summary: null,
       error: null,
     };
     const next = applyCollabTurnUpdated(

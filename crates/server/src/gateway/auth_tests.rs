@@ -182,7 +182,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> TestResu
             port: 9333,
             token: None,
         },
-        Command::InterruptSessionAll {
+        Command::InterruptSession {
             turn_id: None,
             session_id: "p1".into(),
         },

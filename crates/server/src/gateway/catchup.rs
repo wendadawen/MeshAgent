@@ -7,8 +7,7 @@ use mesh_protocol::{EventEnvelope, ServerFrame};
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::{
-    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, estimate_event_bytes,
-    should_skip_for_conn,
+    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, should_skip_for_conn,
 };
 use crate::storage::StoreError;
 
@@ -86,7 +85,9 @@ impl CatchupBudget {
 
     #[cfg(test)]
     fn try_consume(&mut self, envelope: &EventEnvelope) -> bool {
-        self.try_consume_bytes(estimate_event_bytes(envelope))
+        self.try_consume_bytes(crate::util::json_serialized_len(&ServerFrame::Event {
+            envelope: envelope.clone(),
+        }))
     }
 }
 
@@ -94,6 +95,7 @@ impl CatchupBudget {
 pub(in crate::gateway) struct CatchupPage<'a> {
     // select! 被心跳等分支抢占后，从同一查询恢复；避免重复读页及遗留附件阻塞任务。
     loading: Option<BoxFuture<'a, Result<Vec<EventEnvelope>, StoreError>>>,
+    images: Option<BoxFuture<'a, Result<Vec<EventEnvelope>, StoreError>>>,
     /// 仅缓存静态不可变的子会话正文过滤结论，绝不缓存动态可变的 `focus.should_skip_body_stream`。
     rows: VecDeque<(EventEnvelope, Option<bool>)>,
     pending_resync: Option<u64>,
@@ -109,6 +111,7 @@ impl<'a> CatchupPage<'a> {
     /// 标记需要直接发送显式 `StreamResync`（例如客户端携带了超前于服务端的 `since_seq`）。
     pub(in crate::gateway) fn schedule_resync(&mut self, target_seq: u64) {
         self.rows.clear();
+        self.images = None;
         self.loading = None;
         self.pending_resync = Some(target_seq);
         self.exhausted = true;
@@ -146,7 +149,11 @@ impl<'a> CatchupPage<'a> {
         }
         if self.rows.is_empty() {
             let query = self.loading.get_or_insert_with(|| {
-                Box::pin(state.store.list_events_since(cursor, CATCHUP_CHUNK_LIMIT))
+                Box::pin(
+                    state
+                        .store
+                        .catchup_candidates(cursor, target_seq, CATCHUP_CHUNK_LIMIT),
+                )
             });
             let result = query.await;
             self.loading = None;
@@ -181,6 +188,7 @@ impl<'a> CatchupPage<'a> {
                 }
             }
         }
+        let initial = cursor;
         while let Some((env, skip_child)) = self.rows.front() {
             if target_seq.is_some_and(|t| env.seq > t) {
                 self.rows.clear();
@@ -189,6 +197,7 @@ impl<'a> CatchupPage<'a> {
             }
             let skip = should_skip_for_conn(state, conn_id, env, *skip_child == Some(true));
             if skip {
+                self.images = None;
                 if !self.budget.try_scan() {
                     return self.trigger_resync(writer, state, cursor, target_seq).await;
                 }
@@ -199,31 +208,81 @@ impl<'a> CatchupPage<'a> {
                 self.skipped_tail = true;
                 continue;
             }
-            // 零拷贝估算单事件字节并共用同一结果做背压预留与补齐预算记账，避免克隆与二次序列化。
-            let est = estimate_event_bytes(env);
-            let permit = match writer.try_reserve_data(est) {
-                Ok(permit) => permit,
-                Err(TrySendError::Full(_)) => return (cursor, true, false),
-                Err(TrySendError::Closed(_)) => return (cursor, false, true),
-            };
-            if !self.budget.try_consume_bytes(est) {
-                drop(permit);
-                return self.trigger_resync(writer, state, cursor, target_seq).await;
+            if state.store.needs_images(env) {
+                // 交付过的游标先返回给主循环，避免在等待磁盘时被心跳抢占。
+                if cursor != initial {
+                    return (cursor, true, false);
+                }
+                let query = self.images.get_or_insert_with(|| {
+                    let cap = (self.budget.max_events - self.budget.sent_events)
+                        .min(self.budget.max_scanned - self.budget.scanned_events);
+                    let batch = self
+                        .rows
+                        .iter()
+                        .take(cap)
+                        .take_while(|(e, child)| {
+                            state.store.needs_images(e)
+                                && !should_skip_for_conn(state, conn_id, e, *child == Some(true))
+                        })
+                        .map(|(e, _)| e.clone())
+                        .collect();
+                    Box::pin(
+                        state
+                            .store
+                            .catchup_images(batch, self.budget.max_bytes - self.budget.sent_bytes),
+                    )
+                });
+                let result = query.await;
+                self.images = None;
+                match result {
+                    Ok(images) if images.is_empty() => {
+                        return self.trigger_resync(writer, state, cursor, target_seq).await;
+                    }
+                    Ok(images) => {
+                        for (row, hydrated) in self.rows.iter_mut().zip(images) {
+                            row.0 = hydrated;
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err,"补齐图片读取失败");
+                        return (cursor, false, true);
+                    }
+                }
             }
-            let Some((mut envelope, _)) = self.rows.pop_front() else {
-                drop(permit);
+            let Some((mut envelope, child)) = self.rows.pop_front() else {
                 break;
             };
-            cursor = envelope.seq;
-            self.skipped_tail = false;
             if let Some(id) = conn_id {
                 state.focus.apply_suppress_notify(id, &mut envelope);
             }
-            permit.send(ServerFrame::Event { envelope });
+            let seq = envelope.seq;
+            let frame = ServerFrame::Event { envelope };
+            let cost = crate::util::json_serialized_len(&frame);
+            let mut budget = self.budget.clone();
+            if !budget.try_consume_bytes(cost) {
+                if let ServerFrame::Event { envelope } = frame {
+                    self.rows.push_front((envelope, child));
+                }
+                return self.trigger_resync(writer, state, cursor, target_seq).await;
+            }
+            match writer.try_reserve_data(cost) {
+                Ok(permit) => permit.send(frame),
+                Err(TrySendError::Full(_)) => {
+                    if let ServerFrame::Event { envelope } = frame {
+                        self.rows.push_front((envelope, child));
+                    }
+                    return (cursor, true, false);
+                }
+                Err(TrySendError::Closed(_)) => return (cursor, false, true),
+            }
+            self.budget = budget;
+            cursor = seq;
+            self.skipped_tail = false;
         }
         // 补齐到达 target_seq 但末尾事件被过滤跳过时，补发 StreamResync 锚点确保客户端收敛补齐窗口。
         if let Some(target) = target_seq
-            && self.skipped_tail
+            && (self.skipped_tail || cursor < target)
             && (self.exhausted || cursor >= target)
         {
             self.skipped_tail = false;

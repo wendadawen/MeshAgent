@@ -317,12 +317,11 @@ impl SessionManager {
     pub async fn list_sessions(
         &self,
         include_archived: bool,
-        query: Option<&str>,
     ) -> Result<Vec<Session>, SessionError> {
         let mut sessions = self
             .engine
             .store
-            .list_sessions(include_archived, query)
+            .list_sessions(include_archived)
             .await
             .map_err(engine::map_store)?;
         let mut pending = HashMap::new();

@@ -1,6 +1,5 @@
-//! 会话控制原语：排队提升、普通停止、停止全部与协作自动继续暂停/恢复。
+//! 会话控制原语：排队提升、普通停止与协作自动继续暂停/恢复。
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,14 +12,6 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::on_turn_finished;
 use crate::sessions::queue_state::{QueueGate, queue_snapshot};
 use crate::sessions::turn::launch_promoted_message;
-
-/// `interrupt_session_all` 第一阶段（父锁内确认并确立暂停）的阶段结果。
-pub(super) struct PreparedInterruptAll {
-    first_err: Option<SessionError>,
-    busy_children: Vec<(Arc<LiveSession>, String)>,
-    /// 父会话原本空闲或打断父会话失败（不触发父 `TurnFinished(interrupted)`）却确立了暂停时，阶段二须及时上报待父子提问。
-    escalate_parent_id: Option<String>,
-}
 
 impl SessionManager {
     /// 返回当前正在执行或等待审批的非归档会话总数（覆盖主会话与全部子会话）。
@@ -191,182 +182,6 @@ impl SessionManager {
         Ok(parent)
     }
 
-    /// 停止全部：先在父 `action` 锁内按真实状态确认父或未归档直属子会话存在运行中工作，
-    /// 再确立暂停并打断父会话；释放父锁后逐一打断已确认及新出现的忙碌直属子会话。
-    /// 若已确认忙碌的子项在打断前自然完成，仍保留暂停直到用户主动继续且结果可查；
-    /// 释放父锁后不再写回暂停标记，绝不覆盖并发的用户恢复或后续停止。
-    pub async fn interrupt_session_all(&self, session_id: &str) -> Result<(), SessionError> {
-        let target = self.observed_turn(session_id).await?;
-        self.interrupt_all_observed(session_id, target.as_deref())
-            .await
-    }
-    pub(crate) async fn interrupt_all_observed(
-        &self,
-        session_id: &str,
-        expected: Option<&str>,
-    ) -> Result<(), SessionError> {
-        let prepared = self.prepare_interrupt_all(session_id, expected).await?;
-        self.finish_interrupt_all(prepared).await
-    }
-
-    /// 停止全部阶段一：在父 `action` 锁内确认运行中工作、确立暂停并打断父会话（如有）。
-    pub(super) async fn prepare_interrupt_all(
-        &self,
-        session_id: &str,
-        expected: Option<&str>,
-    ) -> Result<PreparedInterruptAll, SessionError> {
-        let live = self.live_for(session_id).await?;
-        live.touch().await;
-        let _action = live.action.lock().await;
-        if live.inner.lock().await.turn_id() != expected {
-            return Err(SessionError::Idle);
-        }
-        let (archived, is_top_level, busy) = {
-            let state = live.inner.lock().await;
-            (
-                state.session.archived,
-                state.session.parent_id.is_none(),
-                is_busy(state.session.status),
-            )
-        };
-        if archived {
-            return Err(SessionError::Archived);
-        }
-        if !is_top_level {
-            // 单层子会话无下属，按单会话打断处理。
-            control_locked(&self.engine, &live, Control::Stop { pause: false }).await?;
-            return Ok(PreparedInterruptAll {
-                first_err: None,
-                busy_children: Vec::new(),
-                escalate_parent_id: None,
-            });
-        }
-        let mut busy_children = self.live_busy_attached_children(session_id).await;
-        if !busy && busy_children.is_empty() {
-            return Err(SessionError::Idle);
-        }
-        let newly_paused = self
-            .engine
-            .store
-            .try_pause_auto_continue(session_id)
-            .await
-            .map_err(engine::map_store)?;
-        let mut first_err = None;
-        if busy {
-            // 暂停已由上方在父锁内确立；此处仅打断父执行，并在释放父锁前合并打断期间新出现的忙碌子项。
-            let res = control_locked(&self.engine, &live, Control::Stop { pause: false }).await;
-            for child in self.live_busy_attached_children(session_id).await {
-                if !busy_children
-                    .iter()
-                    .any(|existing| Arc::ptr_eq(&existing.0, &child.0))
-                {
-                    busy_children.push(child);
-                }
-            }
-            if let Err(err) = res {
-                if busy_children.is_empty() {
-                    // 仅当打断根本未进入 `interrupting` 态（如无驱动）时才回滚暂停；
-                    // 若已置 `interrupting` 后打断调用失败/超时，底层仍可能以 `interrupted=true` 收尾，须保留暂停。
-                    if newly_paused && !live.inner.lock().await.interrupting() {
-                        let _ = self
-                            .engine
-                            .store
-                            .set_auto_continue_paused(session_id, false)
-                            .await;
-                    }
-                    return Err(err);
-                }
-                if !matches!(err, SessionError::Idle) {
-                    first_err = Some(err);
-                }
-            }
-        }
-        let escalate_parent_id = (!busy || first_err.is_some()).then(|| session_id.to_owned());
-        Ok(PreparedInterruptAll {
-            first_err,
-            busy_children,
-            escalate_parent_id,
-        })
-    }
-
-    /// 停止全部阶段二：释放父锁后并发打断全部已确认忙碌的直属子会话；父空闲确立暂停时及时上报 `awaiting_parent` 子提问。
-    pub(super) async fn finish_interrupt_all(
-        &self,
-        prepared: PreparedInterruptAll,
-    ) -> Result<(), SessionError> {
-        let mut first_err = prepared.first_err;
-        let escalate_parent = prepared.escalate_parent_id;
-        if let Some(parent_id) = escalate_parent.as_deref() {
-            let busy_ids: HashSet<String> = prepared
-                .busy_children
-                .iter()
-                .map(|(child, _)| child.id.clone())
-                .collect();
-            // 先立即上报空闲子会话的待父提问，避免等待慢子进程打断。
-            self.escalate_paused_parent_questions(parent_id, &busy_ids)
-                .await;
-        }
-        let mut tasks = tokio::task::JoinSet::new();
-        for (child_live, turn_id) in prepared.busy_children {
-            let engine = self.engine.clone();
-            tasks.spawn(async move {
-                child_live.touch().await;
-                let _child_action = child_live.action.lock().await;
-                if child_live.inner.lock().await.turn_id() != Some(turn_id.as_str()) {
-                    return Err(SessionError::Idle);
-                }
-                control_locked(&engine, &child_live, Control::Stop { pause: false }).await
-            });
-        }
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(Ok(()) | Err(SessionError::Idle | SessionError::Archived)) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(err) => tracing::warn!("并发打断子会话任务异常退出: {err}"),
-            }
-        }
-        if let Some(parent_id) = escalate_parent.as_deref() {
-            // 兜底上报未能被打断或仍留有异步提问的子会话待父提问。
-            self.escalate_paused_parent_questions(parent_id, &HashSet::new())
-                .await;
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
-    async fn escalate_paused_parent_questions(
-        &self,
-        parent_id: &str,
-        skip_children: &HashSet<String>,
-    ) {
-        if !self.is_auto_continue_paused(parent_id).await {
-            return;
-        }
-        for q in self.list_collab_pending_questions(Some(parent_id)).await {
-            if skip_children.contains(&q.child_id) {
-                continue;
-            }
-            // 逐项上报前复核父会话暂停态，若期间用户已恢复自动继续则中止上报。
-            if !self.is_auto_continue_paused(parent_id).await {
-                return;
-            }
-            if let Err(err) = self.escalate_request(&q.child_id, &q.request_id).await {
-                tracing::warn!(
-                    parent_id,
-                    child_id = %q.child_id,
-                    request_id = %q.request_id,
-                    "父会话暂停后上报待父子提问失败: {err}"
-                );
-            }
-        }
-    }
-
     /// 用户主动发消息或提升排队消息后，解除顶层会话的协作自动继续暂停标记（调用方持有 `live.action`）。
     pub(in crate::sessions) async fn clear_auto_continue_paused(
         &self,
@@ -382,26 +197,6 @@ impl SessionManager {
             .await
             .map_err(engine::map_store)?;
         Ok(())
-    }
-
-    /// 扫描当前仍直属、未归档且处于运行/等待态的活跃子会话（仅短持 `lives` 与叶子 `inner` 锁）。
-    async fn live_busy_attached_children(
-        &self,
-        parent_id: &str,
-    ) -> Vec<(Arc<LiveSession>, String)> {
-        let snapshot: Vec<Arc<LiveSession>> = self.lives.lock().await.values().cloned().collect();
-        let mut busy_children = Vec::new();
-        for live in snapshot {
-            let state = live.inner.lock().await;
-            if state.session.parent_id.as_deref() == Some(parent_id)
-                && !state.session.archived
-                && is_busy(state.session.status)
-                && let Some(id) = state.turn_id()
-            {
-                busy_children.push((Arc::clone(&live), id.to_owned()));
-            }
-        }
-        busy_children
     }
 }
 

@@ -385,8 +385,8 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
         }),
     );
     const queue = [
-      { id: "q1", text: "第一条", images: [], queued_at: 1 },
-      { id: "q2", text: "第二条", images: [], queued_at: 2 },
+      { id: "q1", text: "第一条", images: [] },
+      { id: "q2", text: "第二条", images: [] },
     ];
     const tray = render(
       <QueueTray
@@ -482,8 +482,8 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
   });
 
   it("QueueTray 远端删除保存中条目即刻解锁；S1→S2→S1 重保同 id 时旧 RPC 不误清保存锁", async () => {
-    const q1 = { id: "q1", text: "第一条", images: [], queued_at: 1 };
-    const q2 = { id: "q2", text: "第二条", images: [], queued_at: 2 };
+    const q1 = { id: "q1", text: "第一条", images: [] };
+    const q2 = { id: "q2", text: "第二条", images: [] };
     let resolveOld!: (ok: boolean) => void;
     let resolveNew!: (ok: boolean) => void;
     const onEdit = vi

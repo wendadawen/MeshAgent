@@ -453,12 +453,7 @@ pub(super) async fn handle_client_inner(
             } else {
                 None
             };
-            let emergency = matches!(
-                command,
-                Command::InterruptSession { .. }
-                    | Command::InterruptSessionAll { .. }
-                    | Command::StopHub
-            );
+            let emergency = matches!(command, Command::InterruptSession { .. } | Command::StopHub);
             let permits = if emergency {
                 emergency_inflight
             } else {

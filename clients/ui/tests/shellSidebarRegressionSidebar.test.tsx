@@ -410,11 +410,7 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
       .mockImplementation(async () =>
         Array.from({ length: 16 }, (_, i) => ({
           session_id: i === 0 ? "cjk-1" : `hit-${i}`,
-          title: i === 0 ? "普通会话" : `无关标题${i}`,
-          cwd: null,
-          archived: false,
           snippet: `命中 ${i}`,
-          updated_at: 1000 - i,
         })),
       );
     useMesh.setState({
@@ -501,11 +497,7 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
     let resolveFirst!: (
       hits: {
         session_id: string;
-        title: string;
-        cwd: null;
-        archived: boolean;
         snippet: string;
-        updated_at: number;
       }[],
     ) => void;
     const searchSpy = vi
@@ -514,21 +506,13 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
       .mockResolvedValueOnce([
         {
           session_id: "s-fresh",
-          title: "新库",
-          cwd: null,
-          archived: false,
           snippet: "新命中",
-          updated_at: 2,
         },
       ])
       .mockResolvedValueOnce([
         {
           session_id: "s-lim",
-          title: "限额",
-          cwd: null,
-          archived: false,
           snippet: "限额命中",
-          updated_at: 3,
         },
       ]);
 
@@ -552,11 +536,7 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
       resolveFirst([
         {
           session_id: "s-old",
-          title: "旧库",
-          cwd: null,
-          archived: false,
           snippet: "旧命中",
-          updated_at: 1,
         },
       ]);
       await vi.advanceTimersByTimeAsync(200);

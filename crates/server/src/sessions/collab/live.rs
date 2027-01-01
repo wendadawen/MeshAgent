@@ -273,7 +273,6 @@ async fn finalize_collab_turn(
     let updated = CollabTurn {
         status,
         end_seq: clamped_end,
-        summary: None,
         error,
         handled_at,
         finished_at: Some(now),
@@ -302,10 +301,9 @@ async fn finalize_collab_turn(
     }
 }
 
-/// 剥离协作轮次中的正文摘要与原始错误字符串，仅保留父对话所需的状态与序号边界；
+/// 剥离协作轮次中的原始错误字符串，仅保留父对话所需的状态与序号边界；
 /// 原始错误详情仅在授权后按轮读取或回放时获取。
 pub(super) fn strip_collab_turn_payload(mut turn: CollabTurn) -> CollabTurn {
-    turn.summary = None;
     turn.error = None;
     turn
 }

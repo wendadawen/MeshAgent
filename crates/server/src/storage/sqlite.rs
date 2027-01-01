@@ -22,9 +22,11 @@ use crate::storage::StoreError;
 
 mod attachments;
 mod attachments_io;
+mod cleanup;
 mod codec;
 mod collab;
 mod hygiene;
+mod integrity;
 pub(crate) use hygiene::read_active_session_ids_readonly;
 mod links;
 mod pages;
@@ -35,10 +37,12 @@ mod schema;
 mod search;
 mod search_backfill;
 mod search_flags;
+mod search_pending;
 mod search_tokens;
 mod search_worker;
+pub(super) mod stats;
 
-use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
+use codec::{SESSION_COLS, SessionRow, decode_session_rows, query_err, read_meta};
 
 type DbLock = crate::fs_util::ExclusiveFileLock;
 
@@ -51,6 +55,7 @@ pub struct SqliteStore {
     compact_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     compact_state: std::sync::Mutex<CompactState>,
     db_lock: std::sync::Mutex<Option<DbLock>>,
+    idle_check: tokio::sync::Mutex<Option<integrity::IdleCheck>>,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -140,24 +145,15 @@ impl SqliteStore {
                 store.close().await;
                 return Err(err);
             }
-            // 先清理历史已移除厂商的僵尸会话及关联事件，再回收因此失去引用的孤儿图片附件，最后再启动后台搜索工作器。
-            match hygiene::purge_invalid_provider_sessions_pool(&store.pool).await {
-                Ok((0, 0)) => {}
-                Ok((purged, detached_children)) => {
-                    tracing::info!(
-                        purged,
-                        detached_children,
-                        "已自动清理无效厂商历史会话及关联孤儿记录"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!("启动清理无效厂商历史会话失败: {err}");
-                }
+            if let Err(err) = cleanup::run(&store.pool, data_dir).await {
+                store.close().await;
+                return Err(err);
             }
             if let Err(err) = store.prune_orphan_attachments().await {
                 tracing::warn!("启动清理孤儿图片附件失败: {err}");
             }
             store.search = search_worker::SearchIndexer::spawn(store.pool.clone());
+            *store.idle_check.get_mut() = Some(integrity::IdleCheck::spawn(&store.pool));
         }
         Ok(store)
     }
@@ -226,6 +222,7 @@ impl SqliteStore {
             compact_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             compact_state: std::sync::Mutex::new(CompactState::default()),
             db_lock: std::sync::Mutex::new(db_lock),
+            idle_check: tokio::sync::Mutex::default(),
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -258,7 +255,7 @@ impl SqliteStore {
             .map_err(|err| StoreError::Init(err.to_string()))?;
         codec::init_or_verify_schema(&mut conn, read_only).await?;
         if !memory {
-            codec::verify_integrity(&mut conn).await?;
+            integrity::startup(&mut conn, read_only).await?;
         }
         if !memory && !read_only {
             let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
@@ -280,6 +277,7 @@ impl SqliteStore {
         drop(conn);
         if !read_only {
             codec::ensure_indexes(pool).await?;
+            stats::ensure_table(pool).await?;
             search::ensure_search_fts(pool).await?;
         }
         Ok(())
@@ -299,14 +297,21 @@ impl SqliteStore {
     /// 服务彻底停机或集成测试移交库锁前调用：先结束后台压缩任务并优雅排空关闭后台搜索工作器，
     /// 再关闭 SQLite 连接池，最后释放数据库实例锁（`db_lock`），防止释放锁后后台任务并发写库。
     pub async fn close(&self) {
+        let mut check = self.idle_check.lock().await;
         self.shutdown_compact().await;
         self.search.shutdown().await;
-        self.pool.close().await;
+        if let Some(task) = check.take() {
+            if let Err(error) = task.close(&self.pool).await {
+                tracing::warn!(%error,"未能记录正常停机，下次启动将重新校验");
+            }
+        } else {
+            self.pool.close().await;
+        }
         let _ = crate::util::lock_unpoisoned(&self.db_lock).take();
     }
 
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        get_meta_lossy(&self.pool, key).await
+        read_meta(&self.pool, key).await
     }
 
     pub async fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
@@ -404,15 +409,7 @@ impl SqliteStore {
         Ok(max_val)
     }
 
-    pub async fn list_sessions(
-        &self,
-        include_archived: bool,
-        query: Option<&str>,
-    ) -> Result<Vec<Session>, StoreError> {
-        let needle = query
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_lowercase);
+    pub async fn list_sessions(&self, include_archived: bool) -> Result<Vec<Session>, StoreError> {
         let order = "ORDER BY CASE WHEN last_user_message_at > 0 THEN last_user_message_at ELSE updated_at END DESC, created_at DESC, id ASC";
         let rows = if include_archived {
             let sql = format!("SELECT {SESSION_COLS} FROM sessions {order}");
@@ -422,20 +419,7 @@ impl SqliteStore {
             sqlx::query(&sql).fetch_all(&self.pool).await
         }
         .map_err(query_err)?;
-        let sessions = decode_session_rows(rows);
-        let Some(needle) = needle else {
-            return Ok(sessions);
-        };
-        Ok(sessions
-            .into_iter()
-            .filter(|session| {
-                session.title.to_lowercase().contains(&needle)
-                    || session
-                        .cwd
-                        .as_deref()
-                        .is_some_and(|cwd| cwd.to_lowercase().contains(&needle))
-            })
-            .collect())
+        decode_session_rows(rows)
     }
 
     pub async fn append_event(
@@ -484,3 +468,6 @@ mod search_rescan_tests;
 mod test_support;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cleanup_tests;

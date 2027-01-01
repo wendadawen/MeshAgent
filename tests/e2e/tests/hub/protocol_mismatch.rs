@@ -301,7 +301,6 @@ async fn gateway_rejects_v4_hello_and_malformed_first_frames_with_protocol_misma
         "e2e-v5-healthy",
         Command::ListSessions {
             include_archived: false,
-            query: None,
         },
         Reply::Sessions { sessions } => sessions
     );
@@ -357,7 +356,6 @@ async fn assert_hub_pool_protocol_mismatch(
             hub_id,
             Command::ListSessions {
                 include_archived: false,
-                query: None,
             },
         )
         .await

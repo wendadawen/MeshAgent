@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use chrono::Utc;
 use mesh_protocol::RemoteBrowserSnapshot;
 use tokio::sync::{Semaphore, watch};
 
@@ -92,10 +91,6 @@ fn outcome_to_result(outcome: SnapshotOutcome) -> Result<RemoteBrowserSnapshot, 
     }
 }
 
-fn now_millis_i64() -> i64 {
-    Utc::now().timestamp_millis()
-}
-
 fn unavailable_snapshot() -> RemoteBrowserSnapshot {
     RemoteBrowserSnapshot {
         available: false,
@@ -107,7 +102,6 @@ fn unavailable_snapshot() -> RemoteBrowserSnapshot {
         image_base64: String::new(),
         width: 0,
         height: 0,
-        captured_at: now_millis_i64(),
     }
 }
 

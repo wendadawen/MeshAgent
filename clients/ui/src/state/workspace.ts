@@ -217,12 +217,11 @@ export async function loadHubStorage(): Promise<HubStorageStats> {
   };
 }
 
-/** 执行 Hub 存储一键瘦身（清理安全缓存、快照与僵尸会话并压缩数据库）。 */
+/** 执行 Hub 存储一键瘦身（清理安全缓存与快照，增量回收数据库空闲页）。 */
 export async function cleanupHubStorage(): Promise<HubStorageCleanupResult> {
   const reply = await call({ type: "cleanup_hub_storage" }, "hub_storage_cleanup");
   return {
     reclaimed_bytes: reply.reclaimed_bytes,
-    purged_zombie_sessions: reply.purged_zombie_sessions,
     storage: reply.storage,
   };
 }

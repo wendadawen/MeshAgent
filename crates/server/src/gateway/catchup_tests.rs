@@ -432,3 +432,60 @@ async fn catchup_queries_focus_live_preserves_budget_on_full_and_applies_suppres
     tokio::time::timeout(Duration::from_secs(2), task).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn catchup_counts_full_wire_bytes_before_loading_images()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_dir, state) = test_app_state().await?;
+    let s = new_test_session(&state).await;
+    let from = state.store.latest_seq().await?;
+    let env = state
+        .store
+        .append_event(
+            Some(&s.id),
+            Event::UserMessage {
+                text: "\u{1b}".repeat(512),
+                images: vec![mesh_protocol::ImageAttachment {
+                    name: "img".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: "AAAA".repeat(150),
+                }],
+            },
+        )
+        .await?;
+    let exact = serde_json::to_vec(&ServerFrame::Event {
+        envelope: env.clone(),
+    })?
+    .len();
+    let mut cache = ChildSessionCache::default();
+    for budget in [exact - 1, exact] {
+        let (writer, mut rx, task) = test_catchup_writer(2);
+        let mut page = CatchupPage {
+            budget: CatchupBudget::new(2, budget),
+            ..Default::default()
+        };
+        let result = page
+            .step_to(&writer, &state, &mut cache, None, from, Some(env.seq))
+            .await;
+        assert_eq!(result, (env.seq, true, true));
+        let got = rx.try_recv()?.frame;
+        if budget < exact {
+            assert_eq!(
+                got,
+                ServerFrame::StreamResync {
+                    latest_seq: env.seq
+                }
+            );
+        } else {
+            assert_eq!(
+                got,
+                ServerFrame::Event {
+                    envelope: env.clone()
+                }
+            );
+        }
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(2), task).await??;
+    }
+    Ok(())
+}

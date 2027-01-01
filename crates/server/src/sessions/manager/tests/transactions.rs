@@ -10,7 +10,7 @@ async fn failed_creation_leaves_no_empty_row() -> TestResult {
             .await
             .is_err()
     );
-    assert!(h.store.list_sessions(true, None).await?.is_empty());
+    assert!(h.store.list_sessions(true).await?.is_empty());
     Ok(())
 }
 
@@ -119,9 +119,7 @@ async fn cold_summary_includes_oldest_unanswered_after_128_pairs() -> TestResult
     h.store.save_session_events(&s, events).await?;
     let m = h.restart_manager().await;
     assert_eq!(
-        m.list_sessions(false, None).await?[0]
-            .pending_summary
-            .as_deref(),
+        m.list_sessions(false).await?[0].pending_summary.as_deref(),
         Some("待处理")
     );
     assert_eq!(m.list_pending().await.1[0].id, "0");

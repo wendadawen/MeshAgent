@@ -282,7 +282,6 @@ async fn ensure_driver_fail_closed_and_clamps_cold_launch_and_pending_work() -> 
             id: "q-1".into(),
             text: "待发".into(),
             images: Vec::new(),
-            queued_at: 1,
         });
     }
     child_live.ensure_driver(&m.engine).await?;
