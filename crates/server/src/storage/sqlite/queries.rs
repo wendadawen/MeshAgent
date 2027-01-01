@@ -31,11 +31,13 @@ impl SqliteStore {
             .await
             .map_err(query_err)?;
         for session in sessions {
-            let change=sqlx::query("UPDATE sessions SET pinned_at=? WHERE id=? AND pinned_at IS NOT NULL AND archived=0 AND parent_id IS NULL")
-                .bind(session.pinned_at).bind(&session.id).execute(&mut *tx).await.map_err(query_err)?;
-            if change.rows_affected() != 1 {
+            let eligible:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND pinned_at IS NOT NULL AND archived=0 AND parent_id IS NULL)")
+                .bind(&session.id).fetch_one(&mut *tx).await.map_err(query_err)?;
+            if !eligible {
                 return Err(StoreError::Conflict("置顶会话已变化".into()));
             }
+            // 推进的是整个会话的版本，一并提交先前已写入内存、尚未排到提交锁的变更。
+            write_session_tx(&mut tx, session).await?;
             let prepared = encode_for_storage(
                 &self.pool,
                 &self.blob_tracker,

@@ -156,3 +156,49 @@ async fn detail_queue_matches_committed_history_during_memory_update() -> TestRe
     assert!(detail.queue.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn reorder_commits_pending_finish_before_advancing_revision() -> TestResult {
+    let h = harness().await?;
+    let m = &h.manager;
+    let mut ids = Vec::new();
+    for n in [1, 2] {
+        let mut s = h
+            .create_session(ProviderKind::Mock, None, None, None)
+            .await?;
+        s.pinned_at = Some(n);
+        h.store.save_session(&s).await?;
+        ids.push(s.id);
+    }
+    let live = m.live_for(&ids[0]).await?;
+    let (rev, session) = {
+        let mut state = live.inner.lock().await;
+        state.session.unread = true;
+        state.snapshot()
+    };
+    let changed = m.reorder_pinned_sessions(&ids).await?;
+    live.persist_snapshot(&m.engine, rev, &session, None)
+        .await?;
+    let stored = m.stored_session(&ids[0]).await?;
+    assert_eq!(stored.pinned_at, changed[0].pinned_at);
+    assert!(stored.unread);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_read_does_not_hide_unread_in_memory() -> TestResult {
+    let h = harness().await?;
+    let mut s = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?;
+    s.unread = true;
+    h.store.save_session(&s).await?;
+    h.store.reject_session_update_for_test(&s.id).await?;
+    let before = h.store.latest_seq().await?;
+    for _ in 0..2 {
+        assert!(h.manager.mark_session_read(&s.id).await.is_err());
+        assert!(h.manager.get_session(&s.id).await?.unread);
+    }
+    assert_eq!(h.store.latest_seq().await?, before);
+    Ok(())
+}
