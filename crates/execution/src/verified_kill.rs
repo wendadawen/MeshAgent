@@ -154,7 +154,7 @@ mod imp {
             .cloned()
             .ok_or_else(|| not_found_error(target_pid))?;
         let initial_pids: HashSet<u32> = initial_subtree.iter().map(|rec| rec.pid).collect();
-        let ctx =
+        let mut ctx =
             TreeContext::from_snapshot(owner, root_pid, target, &initial_snapshot, &initial_pids)
                 .ok_or_else(|| not_found_error(target_pid))?;
 
@@ -201,7 +201,7 @@ mod imp {
         // 阶段 2：在有界宽限期内用单次全机快照重扫整棵子树，发现新后代并尽早退出等待。
         let mut latest = poll_snapshot_until(
             ops,
-            &ctx,
+            &mut ctx,
             &mut tracked,
             (policy.term_grace, policy.poll_step),
             |live| live.is_empty(),
@@ -210,7 +210,7 @@ mod imp {
         if matches!(&latest, Some((_, live)) if live.is_empty()) {
             // 防止非原子全机快照（macOS allproc / Linux /proc）在目标快退派生孙进程瞬间漏扫，复扫一次确认真正清空。
             if let Some(confirm_now) = ops.snapshot().await {
-                let confirm_live = expand_live_tracked(&ctx, &mut tracked, &confirm_now);
+                let confirm_live = expand_live_tracked(&mut ctx, &mut tracked, &confirm_now);
                 if confirm_live.is_empty() {
                     return Ok(());
                 }
@@ -232,7 +232,7 @@ mod imp {
                 Some(pair) => pair,
                 None => match ops.snapshot().await {
                     Some(now) => {
-                        let live = expand_live_tracked(&ctx, &mut tracked, &now);
+                        let live = expand_live_tracked(&mut ctx, &mut tracked, &now);
                         (now, live)
                     }
                     None => {
@@ -282,7 +282,7 @@ mod imp {
             };
             latest = poll_snapshot_until(
                 ops,
-                &ctx,
+                &mut ctx,
                 &mut tracked,
                 (policy.kill_grace, policy.poll_step),
                 |next| {
@@ -310,7 +310,7 @@ mod imp {
             let cleared = ops
                 .snapshot()
                 .await
-                .is_some_and(|now| expand_live_tracked(&ctx, &mut tracked, &now).is_empty());
+                .is_some_and(|now| expand_live_tracked(&mut ctx, &mut tracked, &now).is_empty());
             if !cleared {
                 return first_term_err.map_or(Ok(()), Err);
             }
@@ -320,7 +320,7 @@ mod imp {
 
     async fn poll_snapshot_until<O: TreeKillOps>(
         ops: &O,
-        ctx: &TreeContext,
+        ctx: &mut TreeContext,
         tracked: &mut HashMap<u32, ProcessRecord>,
         timing: (Duration, Duration),
         stop_when: impl Fn(&[ProcessRecord]) -> bool,
