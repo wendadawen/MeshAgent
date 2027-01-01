@@ -41,7 +41,7 @@ type BoxWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 struct TurnProcesses {
     before: Arc<mesh_execution::Children>,
-    samples: ToolSamples,
+    samples: Option<ToolSamples>,
 }
 
 /// 仅驱动确认工具启动时消耗额度；密集并发工具共享一次快照。
@@ -311,17 +311,21 @@ impl NdjsonChannel {
     }
 
     pub(crate) async fn begin_turn(&self) {
-        // 建立新基线期间若收到取消，不可沿用上一轮的快照。
-        self.turn.lock().await.take();
-        let before = mesh_execution::Children::capture(self.pid()).await;
-        let mut turn = self.turn.lock().await;
-        if self.is_closed() {
-            return;
-        }
-        *turn = before.map(|before| TurnProcesses {
-            before: Arc::new(before),
-            samples: ToolSamples::default(),
+        // 采样中或采样失败时保留停机名单，禁止拿上一轮基线打断本轮。
+        let previous = self.turn.lock().await.as_mut().map(|turn| {
+            turn.samples = None;
+            Arc::clone(&turn.before)
         });
+        let before = mesh_execution::Children::capture_turn(self.pid(), previous.as_deref()).await;
+        let mut turn = self.turn.lock().await;
+        if !self.is_closed()
+            && let Some(before) = before
+        {
+            *turn = Some(TurnProcesses {
+                before: Arc::new(before),
+                samples: Some(ToolSamples::default()),
+            });
+        }
     }
 
     /// 驱动只提供采样时机，进程归属由执行层验证，不接收协议中的 PID；
@@ -331,6 +335,7 @@ impl NdjsonChannel {
             let mut guard = self.turn.lock().await;
             guard.as_mut().and_then(|turn| {
                 turn.samples
+                    .as_mut()?
                     .take(Instant::now())
                     .then(|| Arc::clone(&turn.before))
             })
@@ -341,7 +346,9 @@ impl NdjsonChannel {
     }
 
     fn clone_turn_baseline(slot: &Option<TurnProcesses>) -> Option<Arc<mesh_execution::Children>> {
-        slot.as_ref().map(|turn| Arc::clone(&turn.before))
+        slot.as_ref()
+            .filter(|t| t.samples.is_some())
+            .map(|turn| Arc::clone(&turn.before))
     }
 
     /// 只读克隆本轮子进程快照计算增量，不清空 `self.turn`，确保打断超时后二段强停仍可完整回收。
