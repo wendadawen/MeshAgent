@@ -483,6 +483,8 @@ async fn failed_collab_commit_rolls_back_session_and_finish_event() -> TestResul
         git_head_sha: None,
     };
     let live = h.manager.live_for(&child_id).await?;
+    // 停机的最后一次提交仍必须执行真实事务，失败时向上传递错误并完整回滚。
+    h.manager.shutdown_all().await;
     let res = crate::sessions::collab::settle_turn_atomic(
         &h.manager.engine,
         &live,
@@ -503,7 +505,10 @@ async fn failed_collab_commit_rolls_back_session_and_finish_event() -> TestResul
         .list_session_events_range_by_types(&child_id, None, None, &["turn_finished"], 10)
         .await?;
     assert!(events.is_empty(), "失败事务不得留下孤立的结束事件");
-    assert!(res.is_err(), "事务失败必须向上报错");
+    assert!(
+        matches!(res,Err(crate::sessions::SessionError::Storage(ref detail)) if detail.contains("finish")),
+        "触发器导致的事务失败必须向上报错"
+    );
     let turn = h
         .store
         .get_collab_turn(&parent_id, &child_id, Some(&turn_id))

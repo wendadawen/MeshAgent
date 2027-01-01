@@ -401,3 +401,75 @@ async fn replay_byte_cap_keeps_next_page_and_stops_before_direct_chat() -> TestR
     assert!(!more);
     Ok(())
 }
+
+#[tokio::test]
+async fn retry_receipts_after_rollback_without_another_parent_turn() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "等待回执").await?;
+    let mut rx = h.manager.subscribe();
+    let result = h
+        .manager
+        .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "结论")
+        .await?;
+    wait_turn_finished(&mut rx, &cid, None).await?;
+    let live = h.manager.live_for(&pid).await?;
+    let finished = crate::sessions::live::FinishedTurn {
+        session: h.manager.get_session(&pid).await?,
+        receipts: vec![result.turn_id],
+        turn_id: Uuid::new_v4().to_string(),
+        model_label: "mock-a".into(),
+        provider: ProviderKind::Mock,
+        duration_ms: 1,
+        wait_ms: 0,
+        rev: 0,
+        emit_compact_boundary: false,
+        git_base_sha: None,
+    };
+    let outcome = crate::sessions::turn::TurnOutcome {
+        ok: true,
+        interrupted: false,
+        error: None,
+        usage: None,
+        git_base_sha: None,
+        git_head_sha: None,
+    };
+    h.store.test_collab_sql("CREATE TRIGGER reject_receipt BEFORE UPDATE OF handled_at ON collab_turns BEGIN SELECT RAISE(ABORT,'receipt'); END").await?;
+    let engine = &h.manager.engine;
+    let gate = engine.publish_lock.lock().await;
+    let commit =
+        crate::sessions::collab::settle_turn_atomic(engine, &live, &finished, None, outcome, None);
+    // 发布锁按 FIFO 授予。先让收尾进入等待，再排入故障恢复，保证恢复发生在首个事务回滚后。
+    let repair = async {
+        drop(gate);
+        let _barrier = engine.publish_lock.lock().await;
+        assert!(
+            h.store
+                .list_session_events_range_by_types(&pid, None, None, &["turn_finished"], 1)
+                .await?
+                .is_empty()
+        );
+        h.store
+            .test_collab_sql("DROP TRIGGER reject_receipt")
+            .await?;
+        Ok::<_, crate::storage::StoreError>(())
+    };
+    let (committed, repaired) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(biased;commit,repair)
+    })
+    .await?;
+    committed?;
+    repaired?;
+    let events = h
+        .store
+        .list_session_events_range_by_types(&pid, None, None, &["turn_finished"], 5)
+        .await?;
+    assert_eq!(events.len(), 1);
+    assert!(
+        h.manager
+            .list_collab_turns(&pid, None, true)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}

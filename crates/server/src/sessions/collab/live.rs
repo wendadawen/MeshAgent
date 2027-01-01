@@ -161,12 +161,19 @@ pub(in crate::sessions) async fn settle_turn_atomic(
                 return Ok(());
             }
             Err(StoreError::Query(err))
-                if (turn.is_some() || !receipts.is_empty()) && attempt < 5 =>
+                if (turn.is_some() || !receipts.is_empty())
+                    && !engine
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst) =>
             {
                 drop(guard);
-                tracing::warn!(session_id,attempt,%err,"协作收尾事务已回滚，稍后重试");
+                // 保留同一轮的提交权，免得存储恢复后只剩 Running，或父轮再次执行。
+                // 重试期间不占全局发布锁，停机时最后一次落盘失败则明确返回。
+                if attempt == 0 {
+                    tracing::warn!(session_id, %err, "协作收尾事务已回滚，稍后重试");
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(20 << attempt)).await;
-                attempt += 1;
+                attempt = (attempt + 1).min(6);
             }
             Err(err) => return Err(engine::map_store(err)),
         }
