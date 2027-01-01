@@ -45,7 +45,7 @@ impl AppliedEffort {
     }
 }
 
-/// 最近一次已成功应用的目标模型快照，用于延迟 `set_model` 失败后回滚恢复（V50-740）。
+/// 本次应用的目标配置快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ModelTarget {
     pub model: String,
@@ -68,7 +68,6 @@ pub(super) struct ClaudeModelState {
     pub applied_fast: Option<bool>,
     pub applied_thinking: Option<bool>,
     pub applied_model: Option<String>,
-    pub last_good_target: Option<ModelTarget>,
 }
 
 impl ClaudeModelState {
@@ -88,14 +87,6 @@ impl ClaudeModelState {
         self.effort = target.effort;
         self.fast = target.fast;
         self.thinking = target.thinking;
-    }
-
-    /// 仅当当前目标修订号仍等于本次已验证修订号 `rev` 时更新 `last_good_target`，
-    /// 防止并发 `set_model` 切换后被旧握手/热切结果污染回滚基线。
-    pub(super) fn mark_target_good_if_rev(&mut self, rev: u64, target: ModelTarget) {
-        if self.revision == rev {
-            self.last_good_target = Some(target);
-        }
     }
 
     pub(super) fn set_target(

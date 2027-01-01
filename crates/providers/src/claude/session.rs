@@ -96,7 +96,6 @@ impl ClaudeSession {
                 applied_fast: None,
                 applied_thinking: None,
                 applied_model: None,
-                last_good_target: None,
             }),
             permission: Mutex::new(spec.permission),
             channel: ConnSlot::default(),
@@ -449,7 +448,7 @@ impl DriverSession for ClaudeSession {
         if let Some(ch) = self.state.channel.get_alive().await {
             let outcome = self
                 .state
-                .reconcile_live_selection(&ch, &wire_model, my_rev, &target)
+                .reconcile_live_selection(&ch, &wire_model, &target)
                 .await;
             match outcome {
                 Ok(ReconcileOutcome::NeedsRestart) => {
