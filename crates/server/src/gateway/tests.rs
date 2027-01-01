@@ -187,7 +187,17 @@ async fn startup_resets_stale_busy_state_before_restored_wakes() {
     let (_dir, state) = test_app_state().await.unwrap();
     let mut session = new_test_session(&state).await;
     session.status = SessionStatus::Running;
-    state.store.save_session(&session).await.unwrap();
+    state
+        .store
+        .save_session_events(
+            &session,
+            vec![mesh_protocol::Event::TurnStarted {
+                turn_id: "running".into(),
+                kind: mesh_protocol::TurnKind::Chat,
+            }],
+        )
+        .await
+        .unwrap();
     let sessions = SessionManager::new(
         state.store.clone(),
         state.providers.clone(),
