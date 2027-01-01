@@ -8,7 +8,7 @@ use crate::sessions::SessionError;
 use crate::sessions::collab::CollabFinish;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
-use crate::sessions::queue_state::QueueGate;
+
 use crate::sessions::telemetry::context_boundary;
 use crate::sessions::turn::{TurnOutcome, settle_after_turn, settle_turn};
 use crate::util::now_ms;
@@ -128,23 +128,13 @@ pub(super) async fn commit_turn(
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
     let (collab_parent, finished, broadcast_held) = {
         let mut state = live.inner.lock().await;
-        let resumed_during_interrupt = state
-            .current_turn
-            .as_ref()
-            .is_some_and(|turn| turn.queue_resumed_during_interrupt);
-        // 打断收尾时兜底置位暂停闸门，防止打断期间新进的系统唤醒在同次收尾立刻续跑；
-        // 若用户在打断收尾期间已显式入队或恢复队列（或处于 Promoting），不再翻回 Held。
-        let broadcast_held =
-            if interrupted && state.gate == QueueGate::Open && !resumed_during_interrupt {
-                state.hold_if_nonempty()
-            } else {
-                false
-            };
         let collab_parent = state
             .dispatched()
             .then(|| state.session.parent_id.clone())
             .flatten();
-        let Some(finished) = state.finish_turn_state(ok, interrupted) else {
+        let Some((finished, broadcast_held)) =
+            state.finish_with_queue(ok, interrupted, error.as_ref().map(|err| err.code))
+        else {
             return Ok(false);
         };
         (collab_parent, finished, broadcast_held)
@@ -170,7 +160,7 @@ pub(super) async fn on_driver_closed(
     live: &Arc<LiveSession>,
     generation: u64,
 ) -> Result<(), SessionError> {
-    let (idle, broadcast_held, was_interrupting) = {
+    let (idle, was_interrupting) = {
         let mut state = live.inner.lock().await;
         if state.driver_gen != generation {
             return Ok(());
@@ -189,40 +179,23 @@ pub(super) async fn on_driver_closed(
                 crate::sessions::pump::sync_pending_summary(&mut state);
                 state.session.status = SessionStatus::Error;
                 state.session.updated_at = now_ms();
-                (Some(state.snapshot()), false, false)
+                (Some(state.snapshot()), false)
             } else if state.interrupting() && !state.interrupt_unconfirmed() {
                 // 用户主动打断且驱动已确认后直接 EOF 退出属于正常打断收尾；
                 // 打断超时或失败未确认时不得吞掉崩溃，仍按 AgentExited 上报。
-                (None, false, true)
+                (None, true)
             } else {
-                state.consecutive_agent_exits = state.consecutive_agent_exits.saturating_add(1);
-                // 用户已发起非提升停止（interrupting && !Promoting）但驱动异常退出时，强制搁置非空队列；
-                // 第 2 次及以上连续 AgentExited 触发队列熔断；首次普通崩溃保留用户队列自动恢复，仅在仅余系统唤醒队列时搁置。
-                let broadcast_held = if (state.interrupting() && state.gate != QueueGate::Promoting)
-                    || state.consecutive_agent_exits >= 2
-                {
-                    state.hold_if_nonempty()
-                } else if state.queue.is_empty() && !state.system_queue.is_empty() {
-                    state.gate = QueueGate::Held;
-                    false
-                } else {
-                    false
-                };
-                (None, broadcast_held, false)
+                (None, false)
             }
         } else if was_alive {
             state.session.updated_at = now_ms();
-            (Some(state.snapshot()), false, false)
+            (Some(state.snapshot()), false)
         } else {
             return Ok(());
         }
     };
     if let Some((rev, session)) = idle {
         return live.persist_snapshot(engine, rev, &session, None).await;
-    }
-    if broadcast_held {
-        live.broadcast_queue_state(engine, "连续进程异常退出熔断时")
-            .await;
     }
     if was_interrupting {
         return on_turn_finished(engine, live, false, true, None, None).await;

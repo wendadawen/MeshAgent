@@ -121,3 +121,29 @@ async fn shutdown_drains_received_tail_before_detach() -> TestResult {
     assert_eq!(live.inner.lock().await.queue.len(), 1);
     Ok(())
 }
+#[tokio::test]
+async fn async_failures_hold_remaining_messages() -> TestResult {
+    for (code, count) in [
+        (ErrorCode::AgentExited, 2),
+        (ErrorCode::ProviderUnavailable, 1),
+    ] {
+        let (h, sid, ch) = manual_events().await?;
+        let mut rx = h.manager.subscribe();
+        for text in ["B", "C", "D"] {
+            h.manager.send_message(&sid, text, vec![], false).await?;
+        }
+        for i in 0..count {
+            ch.send(terminal(Some(code)))?;
+            wait_event(&mut rx, |ev| matches!(ev, Event::TurnFinished { .. })).await?;
+            if i + 1 < count {
+                wait_event(&mut rx, |ev| matches!(ev, Event::TurnStarted { .. })).await?;
+            }
+        }
+        let live = h.manager.live_for(&sid).await?;
+        let _guard = live.action.lock().await;
+        let state = live.inner.lock().await;
+        assert!(state.is_queue_held());
+        assert_eq!(state.queue.len(), 4 - count);
+    }
+    Ok(())
+}

@@ -31,10 +31,7 @@ use reserve::{ReserveSpec, Reserved, reserve_turn};
 /// 只有入库前失败才允许将消息放回；已提交的启动失败按是否属于驱动不可用决定搁置停步或续跑下一项。
 enum LaunchError {
     BeforeCommit(SessionError),
-    Committed {
-        err: SessionError,
-        driver_unavailable: bool,
-    },
+    Committed(SessionError),
 }
 
 impl From<SessionError> for LaunchError {
@@ -51,15 +48,8 @@ async fn after_launch<T>(
     match result {
         Ok(value) => Ok(value),
         Err(LaunchError::BeforeCommit(err)) => Err(err),
-        Err(LaunchError::Committed {
-            err,
-            driver_unavailable,
-        }) => {
-            if driver_unavailable {
-                if live.inner.lock().await.mcp_dirty {
-                    live.detach_if_idle_locked(engine, None).await;
-                }
-            } else if let Err(next) = settle_after_turn(engine, live).await {
+        Err(LaunchError::Committed(err)) => {
+            if let Err(next) = settle_after_turn(engine, live).await {
                 tracing::warn!("启动失败后续跑队列出错：{next}");
             }
             Err(err)
@@ -454,13 +444,9 @@ async fn finish_launch(
         ProviderError::Unsupported(_) => ErrorCode::Unsupported,
         ProviderError::Unavailable(_) | ProviderError::Process(_) => ErrorCode::ProviderUnavailable,
     };
-    let driver_unavailable = is_driver_unavailable_code(code);
     let error = ErrorPayload::new(code, err.to_string());
     fail_committed_launch(engine, live, collab, error, force_handled).await;
-    Err(LaunchError::Committed {
-        err: provider_err(err),
-        driver_unavailable,
-    })
+    Err(LaunchError::Committed(provider_err(err)))
 }
 
 /// 回合终态参数（`TurnFinished` 事件载荷）。
@@ -516,22 +502,11 @@ async fn fail_committed_launch(
         } else {
             (None, None)
         };
-        let broadcast_held = driver_unavailable && state.hold_if_nonempty();
-        // 启动失败不应吞掉上一轮遗留的异步提问（`deferred`），收尾后原样恢复并同步刷新待处理摘要。
-        let kept: Vec<_> = state
-            .pending_questions
-            .iter()
-            .filter(|q| q.deferred)
-            .cloned()
-            .collect();
-        let mut finished = state.finish_turn_state(false, false);
-        if let Some(fin) = finished.as_mut()
-            && !kept.is_empty()
-        {
-            state.pending_questions = kept;
-            crate::sessions::pump::sync_pending_summary(&mut state);
-            fin.session.pending_summary = state.session.pending_summary.clone();
-        }
+        let (finished, broadcast_held) =
+            match state.finish_with_queue(false, false, Some(error.code)) {
+                Some((finished, held)) => (Some(finished), held),
+                None => (None, false),
+            };
         (finished, taken, broadcast_held)
     };
     let Some(finished) = finished else {

@@ -148,6 +148,37 @@ impl LiveState {
         }
     }
 
+    /// 只在取走当前轮次时决定续跑，终态后再收到 EOF 不重复计数。
+    pub(in crate::sessions) fn finish_with_queue(
+        &mut self,
+        ok: bool,
+        interrupted: bool,
+        code: Option<mesh_protocol::ErrorCode>,
+    ) -> Option<(FinishedTurn, bool)> {
+        use mesh_protocol::ErrorCode;
+        let turn = self.current_turn.as_ref()?;
+        let hold = if interrupted {
+            self.gate == QueueGate::Open && !turn.queue_resumed_during_interrupt
+        } else if ok {
+            false
+        } else {
+            let stopping = turn.interrupting && self.gate != QueueGate::Promoting;
+            match code {
+                Some(ErrorCode::AgentExited | ErrorCode::TurnFailed) => {
+                    self.consecutive_agent_exits = self.consecutive_agent_exits.saturating_add(1);
+                    stopping
+                        || self.consecutive_agent_exits >= 2
+                        || (self.queue.is_empty() && !self.system_queue.is_empty())
+                }
+                Some(ErrorCode::InvalidInput | ErrorCode::Unsupported) => stopping,
+                _ => true,
+            }
+        };
+        let changed = hold && self.hold_if_nonempty();
+        self.finish_turn_state(ok, interrupted)
+            .map(|turn| (turn, changed))
+    }
+
     /// 统一收尾本轮状态：整体取走 `current_turn`，清空审批/提问并切换会话状态。
     pub(in crate::sessions) fn finish_turn_state(
         &mut self,

@@ -280,10 +280,7 @@ pub(super) async fn reserve_turn(
                 drop(guard);
                 let error = ErrorPayload::new(ErrorCode::TurnFailed, err.to_string());
                 fail_committed_launch(engine, live, None, error, true).await;
-                return Err(LaunchError::Committed {
-                    err,
-                    driver_unavailable: false,
-                });
+                return Err(LaunchError::Committed(err));
             }
         }
     };

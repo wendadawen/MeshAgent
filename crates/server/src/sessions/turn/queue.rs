@@ -437,28 +437,8 @@ pub(in crate::sessions) async fn settle_after_turn(
                 park_failed_launch(engine, live, next, &err).await;
                 return Err(err);
             }
-            Err(LaunchError::Committed {
-                err,
-                driver_unavailable,
-            }) => {
-                if let Next::User { msg, .. } = &next {
-                    let restore = {
-                        let mut state = live.inner.lock().await;
-                        state.clear_deferred_answer_owner(&msg.id).then(|| {
-                            crate::sessions::pump::sync_pending_summary(&mut state);
-                            state.session.updated_at = now_ms();
-                            state.snapshot()
-                        })
-                    };
-                    if let Some((rev, session)) = restore {
-                        let _ = live.persist_snapshot(engine, rev, &session, None).await;
-                    }
-                }
-                if driver_unavailable {
-                    tracing::warn!("排队轮次因驱动不可用投递失败，暂停消费剩余队列：{err}");
-                    if live.inner.lock().await.mcp_dirty {
-                        live.detach_if_idle_locked(engine, None).await;
-                    }
+            Err(LaunchError::Committed(err)) => {
+                if live.inner.lock().await.is_queue_held() {
                     return Err(err);
                 }
                 tracing::warn!("排队轮次投递失败，继续处理下一项：{err}");
