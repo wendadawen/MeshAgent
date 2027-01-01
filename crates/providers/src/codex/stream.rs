@@ -298,18 +298,19 @@ impl CodexTurnStream {
     pub(super) fn claim_tool_completion_resolved(
         &mut self,
         params: &Value,
+        require_started: bool,
     ) -> Option<Option<String>> {
-        let Some(item) = params.get("item") else {
-            return Some(None);
-        };
+        let item = &params["item"];
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
         if !is_tool_item(kind) {
-            return Some(None);
+            return (!require_started).then_some(None);
         }
         // 缺失前置 item/started 时完成帧仍必须封口草稿，防跨工具回滚。
         self.seal_all_drafts();
         if let Some(call_id) = normalize_tool_id(item.get("id")) {
-            if self.completed_tools.contains(&call_id) {
+            if (require_started && !self.started_tools.contains(&call_id))
+                || self.completed_tools.contains(&call_id)
+            {
                 return None;
             }
             self.completed_tools.insert(call_id.clone());
@@ -317,10 +318,11 @@ impl CodexTurnStream {
             self.anon_tools.retain(|x| x != &call_id);
             return Some(Some(call_id));
         }
-        let call_id = self
-            .anon_tools
-            .pop_front()
-            .unwrap_or_else(|| self.alloc_anon_tool_id());
+        let call_id = match self.anon_tools.pop_front() {
+            Some(id) => id,
+            None if require_started => return None,
+            None => self.alloc_anon_tool_id(),
+        };
         self.completed_tools.insert(call_id.clone());
         self.started_tools.remove(&call_id);
         Some(Some(call_id))
@@ -329,7 +331,7 @@ impl CodexTurnStream {
     /// 消费工具完成去重权：重复的 `item/completed` 返回 `false`，杜绝双发 `ToolFinished`。
     #[cfg(test)]
     pub(super) fn claim_tool_completion(&mut self, params: &Value) -> bool {
-        self.claim_tool_completion_resolved(params).is_some()
+        self.claim_tool_completion_resolved(params, false).is_some()
     }
 
     pub(super) fn completion_events(&mut self, params: &Value) -> Vec<DriverEvent> {

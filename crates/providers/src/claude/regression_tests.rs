@@ -490,3 +490,45 @@ async fn claude_stop_shuts_down_handshake_channel_and_aborts_apply_model() {
         .expect_err("应返回停机错误");
     assert!(err.to_string().contains("会话已停止"));
 }
+
+#[tokio::test]
+async fn interrupt_keeps_completed_edit_once() {
+    use crate::test_support::{duplex_ndjson, recv_event};
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    let (ch, inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+    super::conn::tests::spawn_activated_pump(&state, &ch, inbound);
+    session
+        .send_turn(TurnInput::text("edit"))
+        .await
+        .expect("发送");
+    assert_eq!(peer.recv().await["type"], "user");
+    let start = |id| {
+        json!({"type":"assistant","message":{"content":[
+        {"type":"tool_use","id":id,"name":"Edit","input":{"file_path":"x","old_string":"old","new_string":"new"}}]}})
+    };
+    peer.send(&start("edit")).await;
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ToolStarted { .. }
+    ));
+    session.interrupt().await.expect("打断");
+    assert_eq!(peer.recv().await["request"]["subtype"], "interrupt");
+    peer.send(&start("late")).await;
+    for id in ["late", "edit", "edit"] {
+        peer.send(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":false}]}})).await;
+    }
+    peer.send(&json!({"type":"result","subtype":"success","result":"迟到"}))
+        .await;
+    assert!(
+        matches!(recv_event(&mut events).await,DriverEvent::ToolFinished{call_id,ok:true,output_summary,..} if call_id=="edit" && output_summary.contains("+new"))
+    );
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::TurnFinished {
+            interrupted: true,
+            ..
+        }
+    ));
+}

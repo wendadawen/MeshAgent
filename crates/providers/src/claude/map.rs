@@ -99,6 +99,12 @@ impl ClaudeTurnParser {
             .unwrap_or_default()
     }
 
+    pub(super) fn finish_cancelled_tools(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        // 未发出开始事件的工具不能在打断后补登。
+        self.pending_tool_blocks.clear();
+        self.push(msg).0
+    }
+
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         self.push_at(msg, Instant::now())
     }

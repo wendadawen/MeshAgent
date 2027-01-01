@@ -553,14 +553,18 @@ pub(super) async fn handle_inbound_message(
     let is_init = msg_type == Some("system") && str_field(msg, "subtype") == Some("init");
     if !is_init
         && (turn_gen.is_none()
-            || (cancelled && msg_type != Some("result"))
+            || (cancelled && !matches!(msg_type, Some("result" | "user")))
             || Some(*state.sent_turn.lock().await) != turn_gen
             || state.flags.current_for_conn(conn_gen) != turn_gen)
     {
         return true;
     }
-    let (events, finish) = state.parser.lock().await.push(msg);
-    if !cancelled || is_init {
+    let (events, finish) = if cancelled && msg_type == Some("user") {
+        (state.parser.lock().await.finish_cancelled_tools(msg), None)
+    } else {
+        state.parser.lock().await.push(msg)
+    };
+    if !cancelled || is_init || msg_type == Some("user") {
         for event in events {
             if let DriverEvent::ExternalId { external_id } = &event {
                 *state.external_id.lock().await = Some(external_id.clone());
