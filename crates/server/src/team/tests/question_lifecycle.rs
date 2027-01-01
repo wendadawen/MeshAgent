@@ -292,13 +292,14 @@ async fn child_failure_driver_exit_and_sync_finish_clear_while_deferred_survives
         })
         .await?;
         wait_child_no_questions(&h.coord, &parent.id, &cid, title).await?;
+        // read_child 会消费协作回执，须先等父会话自动续跑完成，否则抢先读取会使续跑不再发生。
+        wait_turn_done(&mut rx, &parent.id, false).await?;
         assert!(
             read_child_pending_ids(&h.coord, &parent.id, &cid)
                 .await?
                 .is_empty(),
             "{title} 终态后 read_child 不得残留待处理提问"
         );
-        wait_turn_done(&mut rx, &parent.id, false).await?;
     }
 
     let (def_child, def_turn) = h
