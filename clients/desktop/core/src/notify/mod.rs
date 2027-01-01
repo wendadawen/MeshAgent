@@ -41,7 +41,13 @@ impl DesktopNotifier {
 
     /// 校验已配对 Hub 白名单并占用槽位后，向 Electron 发送系统通知展示指令；
     /// 在槽位锁域内核验 Hub 代际、会话未归档且请求未解决，杜绝幽灵弹窗。
-    pub fn show(self: &Arc<Self>, title: String, body: String, target: Option<NotifyTarget>) {
+    pub fn show(
+        self: &Arc<Self>,
+        title: String,
+        body: String,
+        target: Option<NotifyTarget>,
+        silent: bool,
+    ) {
         let clean_target = target.and_then(NotifyTarget::sanitize);
         let notifier = Arc::clone(self);
         let captured_epoch = clean_target
@@ -80,6 +86,7 @@ impl DesktopNotifier {
                 id,
                 title,
                 body,
+                silent,
                 target: clean_target,
             });
         });

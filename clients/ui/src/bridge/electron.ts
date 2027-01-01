@@ -56,6 +56,7 @@ const dispatchHostResume = (info?: HostResumeInfo) => {
 };
 
 export function createElectronBridge(): ClientBridge {
+  let silent = true;
   const host = window.__MESH_ELECTRON__;
   if (!host) {
     throw localHostError("未检测到 Electron 宿主桥", "宿主环境未就绪");
@@ -157,9 +158,11 @@ export function createElectronBridge(): ClientBridge {
     localHubStatus: () => call<LocalHubStatus>("mesh_local_hub_status"),
     startLocalHub: () => callLocal<void>("mesh_start_local_hub", undefined, "无法启动本机 Hub"),
     notify: (title: string, body: string, target?: NotifyTarget) =>
-      call<void>("mesh_notify", target ? { title, body, target } : { title, body }),
+      call<void>("mesh_notify", { title, body, silent, ...(target ? { target } : {}) }),
     takePendingNotification: () => call<NotifyTarget | null>("mesh_take_pending_notification"),
-    syncNotifyPrefs: (_prefs: NotifySyncPrefs) => Promise.resolve(),
+    syncNotifyPrefs: async (prefs: NotifySyncPrefs) => {
+      silent = !prefs.sound;
+    },
     dismissSessionNotifications: (hubId: string, sessionId: string) =>
       call<void>("mesh_dismiss_session_notifications", { hubId, sessionId }),
     isIgnoringBatteryOptimizations: () => Promise.resolve(true),

@@ -135,6 +135,7 @@ async fn deliver_notice<F, Fut>(
         }
         None => None,
     };
+    notice.payload.silent |= !super::lock_unpoisoned(&engine.prefs).sound;
     deliver(notice.payload, context).await;
 }
 

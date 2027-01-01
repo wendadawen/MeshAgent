@@ -20,8 +20,7 @@ let sharedAudioCtx: AudioContext | null = null;
 /** 同步本 Link 通知开关到原生宿主并监听后续变更，返回取消订阅函数。 */
 export function bindNotifyPrefs(bridge: ClientBridge): () => void {
   const push = () => {
-    const { done, failed, approval } = usePrefs.getState().notify;
-    void bridge.syncNotifyPrefs({ done, failed, approval }).catch(() => undefined);
+    void bridge.syncNotifyPrefs(usePrefs.getState().notify).catch(() => undefined);
   };
   push();
   return usePrefs.subscribe((state, prev) => {
@@ -126,11 +125,8 @@ export function bindNotifyToastCleanup(bridge?: ClientBridge | null): () => void
 /** 按本 Link 的通知开关决定是否发系统原生通知与提示音（前台聚焦时仅以侧栏与待处理状态展示，不再弹打扰浮窗）。 */
 export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
   if (alerts.length === 0) return;
-  // 移动端由 Rust 原生层直接消费连接事件并发送系统通知，前端仅保留提示音避免重复弹出。
-  const native =
-    bridge?.capabilities.canNativeNotify && !bridge.capabilities.nativeBackgroundNotify
-      ? bridge
-      : null;
+  if (bridge?.capabilities.nativeBackgroundNotify) return;
+  const native = bridge?.capabilities.canNativeNotify ? bridge : null;
   const prefs = usePrefs.getState().notify;
   let chimed = false;
   for (const alert of alerts) {
@@ -146,17 +142,15 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       !document.hidden &&
       !isDesktopWindowBlurred() &&
       (typeof document.hasFocus === "function" ? document.hasFocus() : true);
-    let notified = false;
     if (!focused && native) {
       const sendNotify = alert.target
         ? native.notify(alert.title, text, alert.target)
         : native.notify(alert.title, text);
       void sendNotify.catch(reportError);
-      notified = true;
+      continue;
     }
-    // 移动端已有原生系统通知提示音，禁用 Web Audio 二次播报避免单条通知响两声。
-    const shouldChime = !bridge?.capabilities.nativeBackgroundNotify && (notified || alert.away);
-    if (prefs.sound && shouldChime && !chimed) {
+    // 系统卡由平台按偏好发声，前台未发卡时才播放应用提示音。
+    if (prefs.sound && alert.away && !chimed) {
       chimed = true;
       playChime();
     }

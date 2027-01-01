@@ -421,6 +421,7 @@ app
           const note = new Notification({
             title: event.title,
             body: event.body,
+            silent: event.silent,
           });
           const entry: ActiveNotification = { note, suppressClose: false };
           activeNotifications.set(event.id, entry);

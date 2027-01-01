@@ -163,18 +163,21 @@ describe("通知点击定位与跨主机导航", () => {
       expect(elInvoke).toHaveBeenLastCalledWith("mesh_notify", {
         title: "标题",
         body: "已完成",
+        silent: true,
       });
+      await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true, sound: true });
       await macBridge.notify("标题", "已完成", target);
       expect(elInvoke).toHaveBeenLastCalledWith("mesh_notify", {
         title: "标题",
         body: "已完成",
+        silent: false,
         target,
       });
       elInvoke.mockResolvedValueOnce(target);
       expect(await macBridge.takePendingNotification?.()).toEqual(target);
       expect(elInvoke).toHaveBeenLastCalledWith("mesh_take_pending_notification", undefined);
       elInvoke.mockClear();
-      await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true });
+      await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true, sound: false });
       expect(elInvoke).not.toHaveBeenCalled();
     } finally {
       delete hostWin.__MESH_ELECTRON__;
@@ -198,11 +201,17 @@ describe("通知点击定位与跨主机导航", () => {
       pairingCode: null,
     });
     expect(tauriInvokeMock).not.toHaveBeenCalled();
-    await androidBridge.syncNotifyPrefs({ done: true, failed: false, approval: true });
+    await androidBridge.syncNotifyPrefs({
+      done: true,
+      failed: false,
+      approval: true,
+      sound: false,
+    });
     expect(tauriInvokeMock).toHaveBeenCalledWith("mesh_sync_notify_prefs", {
       done: true,
       failed: false,
       approval: true,
+      sound: false,
     });
     await androidBridge.syncActiveSession?.({ hubId: "hub-mob", sessionId: "s-2" });
     expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_set_active_session", {

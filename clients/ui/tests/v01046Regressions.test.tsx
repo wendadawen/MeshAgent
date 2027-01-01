@@ -6,7 +6,7 @@ import { PROVIDERS } from "../src/bridge/mockData";
 import type { ClientBridge } from "../src/bridge/interface";
 import type { Command, Reply, Session } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
-import { announceAlerts } from "../src/state/notify";
+import { announceAlerts, bindNotifyPrefs } from "../src/state/notify";
 import { usePrefs } from "../src/state/prefs";
 import { useHubStatus } from "../src/state/selectors";
 import { SessionBatch, mergeRestoredSessions } from "../src/state/sessionIndex";
@@ -173,6 +173,22 @@ describe("v0.10.46 专项回归", () => {
       },
     ]);
     expect(mobileBridge.notify).not.toHaveBeenCalled();
+    const prefs = vi.fn().mockResolvedValue(undefined);
+    mobileBridge.syncNotifyPrefs = prefs;
+    const stop = bindNotifyPrefs(mobileBridge);
+    usePrefs.getState().setNotify({ sound: false });
+    expect(prefs.mock.calls[0]?.[0].sound).toBe(true);
+    expect(prefs.mock.calls[1]?.[0].sound).toBe(false);
+    stop();
+    usePrefs.getState().setNotify({ sound: true });
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const notify = vi.fn().mockResolvedValue(undefined);
+    const { bridge } = createTestBridge({
+      capabilities: { canNativeNotify: true, nativeBackgroundNotify: false },
+      notify,
+    });
+    announceAlerts(bridge, [{ kind: "done", title: "完成", away: true, error: null }]);
+    expect(notify).toHaveBeenCalledTimes(1);
     expect(audioCtor).not.toHaveBeenCalled();
   });
 

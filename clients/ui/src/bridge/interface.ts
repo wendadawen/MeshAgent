@@ -185,6 +185,7 @@ export type HostPlatform = "macos" | "windows" | "linux" | "android" | "ios" | "
 
 /** 同步给原生宿主用于后台推送判定的通知开关。 */
 export interface NotifySyncPrefs {
+  sound: boolean;
   done: boolean;
   failed: boolean;
   approval: boolean;

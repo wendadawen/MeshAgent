@@ -26,6 +26,7 @@ pub enum HostEvent {
         id: String,
         title: String,
         body: String,
+        silent: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         target: Option<NotifyTarget>,
     },

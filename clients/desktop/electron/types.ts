@@ -56,6 +56,7 @@ export type HostEvent =
       id: string;
       title: string;
       body: string;
+      silent: boolean;
       target?: NotifyTarget;
     }
   | { event: "notify_dismiss"; ids: string[] }

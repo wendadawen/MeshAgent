@@ -305,10 +305,11 @@ async fn dispatch_inner(
             let p = parse_fields!(params, {
                 title: String,
                 body: String,
+                silent:bool,
                 #[serde(default)]
                 target: Option<NotifyTarget>,
             })?;
-            state.notifier.show(p.title, p.body, p.target);
+            state.notifier.show(p.title, p.body, p.target, p.silent);
             raw_null()
         }
         "mesh_dismiss_session_notifications" => {

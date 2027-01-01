@@ -160,6 +160,7 @@ fn respects_notify_prefs_and_ignores_interrupted_turns() {
         done: false,
         failed: true,
         approval: true,
+        sound: true,
     });
     assert!(send(&n, "h1", 2, Some("m"), finish("t2", true, false, None)).is_empty());
     assert_eq!(

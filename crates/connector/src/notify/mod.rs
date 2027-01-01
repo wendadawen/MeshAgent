@@ -40,6 +40,7 @@ pub struct NotifyPrefs {
     pub done: bool,
     pub failed: bool,
     pub approval: bool,
+    pub sound: bool,
 }
 
 impl Default for NotifyPrefs {
@@ -48,6 +49,7 @@ impl Default for NotifyPrefs {
             done: true,
             failed: true,
             approval: true,
+            sound: false,
         }
     }
 }
@@ -58,7 +60,7 @@ pub struct NotificationPayload {
     pub title: String,
     pub body: String,
     pub target: Option<NotifyTarget>,
-    /// 仅为已有汇总卡片的原地文案刷新（数量减少），平台应走静默更新渠道避免重复响铃。
+    /// 用户关闭声音或已有卡片刷新时走静默渠道。
     pub silent: bool,
 }
 
