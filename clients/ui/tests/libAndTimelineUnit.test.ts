@@ -327,6 +327,31 @@ describe("流式草稿回滚与跨页缝合", () => {
     expect(turn.pendingRollback).toBeUndefined();
   });
 
+  it("同轮插话不阻挡正文和思考回滚，跨页时保留插话", () => {
+    const old = [
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1100, { type: "thinking_delta", text: "想" }),
+      env(3, 1200, { type: "text_delta", text: "先🚀" }),
+    ];
+    const newer = [
+      env(4, 1300, { type: "user_steered", turn_id: "t1", text: "补充", images: [] }),
+      env(5, 1400, { type: "text_delta", text: "看" }),
+      env(6, 1500, { type: "stream_rollback", channel: "text", chars: 3 }),
+      env(7, 1501, { type: "stream_rollback", channel: "thinking", chars: 1 }),
+      env(8, 1600, { type: "text_delta", text: "完整回复" }),
+      env(9, 1700, testTurnFinished("t1", true, { duration_ms: 700 })),
+    ];
+    for (const timeline of [
+      foldEvents([...old, ...newer]),
+      prependOlderEvents(old, false, foldEvents(newer)),
+    ]) {
+      expect(firstTurn(timeline.entries).parts).toMatchObject([
+        { kind: "steer", text: "补充" },
+        { kind: "text", text: "完整回复" },
+      ]);
+    }
+  });
+
   it("跨页切分在废稿正中间时，向上翻页缝合仍精确抹除较早页残留废稿", () => {
     const olderEvents: EventEnvelope[] = [
       env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
