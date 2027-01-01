@@ -215,7 +215,7 @@ describe("downloads、collabRefresh、rpc、hubSync 与会话操作并发守卫"
       .mockResolvedValueOnce({ type: "ok" });
     const start = Date.now();
     const quietReply = await invokeWithQuietWait(
-      { type: "mark_session_read", session_id: "s1" },
+      { type: "mark_session_read", session_id: "s1", updated_at: 1 },
       true,
       invokeFn,
     );

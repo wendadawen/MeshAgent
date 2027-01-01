@@ -39,10 +39,6 @@ pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 连接在稳态持续存活达到该时长后才复位重连退避，消除握手后秒断引发的 200ms 重连风暴。
 pub(crate) const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(10);
-/// 拨号/握手阶段响应切网唤醒的最小重拨间隔，防止短时间网络抖动导致重拨活锁。
-pub(crate) const REWAKE_DEBOUNCE: Duration = Duration::from_millis(400);
-/// 连续切网唤醒最多允许打断拨号/握手的次数，超限后放行当前拨号跑完，防止高频切网活锁。
-pub(crate) const MAX_CONSECUTIVE_REWAKES: u8 = 2;
 /// 切前台/切网唤醒探活后无下行帧即启动后台并行竞速替代连接的等待窗口。
 pub(crate) const PROBE_RACE_DELAY: Duration = Duration::from_millis(250);
 /// 有在途 RPC 且持续静默达到该时长时主动发起一次轻探活。
@@ -93,7 +89,6 @@ pub(crate) struct ConnTiming {
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
     pub min_healthy_duration: Duration,
-    pub rewake_debounce: Duration,
     pub switchback_interval: Duration,
     pub switchback_cooldown: Duration,
     pub switchback_backoff_max: Duration,
@@ -137,7 +132,6 @@ impl Default for ConnTiming {
             backoff_initial: Duration::from_millis(200),
             backoff_max: BACKOFF_MAX,
             min_healthy_duration: MIN_HEALTHY_DURATION,
-            rewake_debounce: REWAKE_DEBOUNCE,
             switchback_interval: SWITCHBACK_INTERVAL,
             switchback_cooldown: SWITCHBACK_COOLDOWN,
             switchback_backoff_max: SWITCHBACK_BACKOFF_MAX,
@@ -160,24 +154,19 @@ pub(crate) struct ConnArgs {
     pub config: HubConfig,
     pub dialer: Arc<dyn Dialer>,
     pub events_tx: crate::pool::EventBus,
-    pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
+    pub cursors: Arc<StdMutex<HashMap<String, u64>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     pub hub_lan_urls: Arc<StdMutex<HashMap<String, Vec<String>>>>,
     pub conn_gen: u64,
     pub live_conn_gen: Arc<AtomicU64>,
-    pub initial_seq: u64,
-    pub initial_synced: bool,
+    pub initial_cursor: Option<u64>,
     pub timing: ConnTiming,
 }
 
 #[derive(Debug)]
 enum SessionEnd {
     Cancelled,
-    /// 局域网握手后黑洞立刻切向健康中继（不累加退避、不污染切网唤醒防抖）。
-    FallbackRelay,
-    /// 拨号或握手期间收到切网/显式重连唤醒，立刻中止旧链路等待并重新拨号（不累加退避）。
-    Rewake(bool),
     /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
     Rejected(ErrorPayload),
     /// 连接意外中断，退避后重连（原因只记日志）。
@@ -189,34 +178,21 @@ struct ConnMachine {
     state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
-    /// 双单调唤醒接收端，区分常规前台探活与真实操作系统切网。
+    /// 唤醒接收端，区分常规前台探活与真实操作系统切网。
     wake_rx: watch::Receiver<WakeSignal>,
     /// 已消费的真实操作系统切网计数。
     seen_net_seq: u64,
-    /// 最近一次在拨号/握手期因切网唤醒中止旧链路的时间戳，用于防抖合并短时间风暴。
-    last_rewake: Option<Instant>,
-    /// 本轮重连内已连续通过 `Rewake` 中断拨号/握手的次数，防止高频切网永远无法完成握手。
-    consecutive_rewakes: u8,
-    /// 已确认的最大事件序号。首次握手前为 0，且 `synced == false`。
-    last_seq: u64,
-    /// 是否已经完成过一次 Welcome 或收到过事件。未同步时 Hello 不带 `since_seq`。
-    synced: bool,
+    /// 首次握手前没有游标，Some(0) 表示已经同步到空历史。
+    cursor: Option<u64>,
     attempt: u32,
     backoff: Duration,
     /// 跨单次会话持久化的「中继 → 局域网」回切冷却与失败退避状态。
     switchback: SwitchbackState,
-    /// 局域网握手/稳态黑洞后优先走中继的冷却截止时刻，防止坏 LAN 饿死健康中继。
-    lan_degraded_until: Option<Instant>,
-    /// 连续局域网快速失活次数（用于指数放大降级冷却，避免临界 Wi-Fi/热点下每 30s 乒乓跳切）。
-    lan_degrade_failures: u32,
-    /// 本轮握手/切链刚收到新的局域网地址，进入中继稳态后应立即发起一轮直连探优。
-    lan_urls_updated: bool,
     /// 跨单次会话保留的旧健康连接排空任务集（仅在主动取消或拒绝退出时中止）。
     drain_tasks: tokio::task::JoinSet<()>,
     /// 握手成功后递增，和连接状态一起发布。
     session_seq: u64,
     live_conn_gen: u64,
-    fallback_used: bool,
 }
 
 enum BackoffOutcome {
@@ -233,8 +209,7 @@ pub(crate) fn spawn_conn(
     wake_rx: watch::Receiver<WakeSignal>,
 ) -> JoinHandle<()> {
     let backoff = args.timing.backoff_initial;
-    let last_seq = args.initial_seq;
-    let synced = args.initial_synced;
+    let cursor = args.initial_cursor;
     let seen_net_seq = wake_rx.borrow().net_seq;
     tokio::spawn(async move {
         let mut machine = ConnMachine {
@@ -244,20 +219,13 @@ pub(crate) fn spawn_conn(
             cancel_rx,
             wake_rx,
             seen_net_seq,
-            last_rewake: None,
-            consecutive_rewakes: 0,
-            last_seq,
-            synced,
+            cursor,
             attempt: 0,
             backoff,
             switchback: SwitchbackState::default(),
-            lan_degraded_until: None,
-            lan_degrade_failures: 0,
-            lan_urls_updated: false,
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
             live_conn_gen: 0,
-            fallback_used: false,
         };
         machine.run().await;
     })
@@ -275,33 +243,6 @@ impl ConnMachine {
             }
             match self.run_session().await {
                 SessionEnd::Cancelled => break,
-                SessionEnd::FallbackRelay => {
-                    tracing::debug!(
-                        hub = %self.args.config.hub_id,
-                        "局域网握手异常，冷却局域网并立即回退健康中继"
-                    );
-                    self.fail_queued();
-                }
-                SessionEnd::Rewake(network_changed) => {
-                    tracing::debug!(
-                        hub = %self.args.config.hub_id,
-                        consecutive_rewakes = self.consecutive_rewakes + 1,
-                        network_changed,
-                        "拨号或握手期间收到切网唤醒，立即中止旧链路并重新拨号"
-                    );
-                    self.fail_queued();
-                    let now = Instant::now();
-                    self.last_rewake = Some(now);
-                    self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
-                    self.fallback_used = false;
-                    self.lan_degrade_failures = 0;
-                    self.lan_degraded_until = None;
-                    if network_changed {
-                        self.switchback.on_network_changed(now);
-                    } else {
-                        self.switchback.on_wake(now);
-                    }
-                }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
                     reason = Some(error);
@@ -311,7 +252,6 @@ impl ConnMachine {
                     tracing::debug!(hub = %self.args.config.hub_id, %message, "连接中断，准备重连");
                     // 断线瞬间立即清空待发队列，杜绝旧连接周期的写指令跨越重连幽灵执行。
                     self.fail_queued();
-                    self.consecutive_rewakes = 0;
                     self.attempt = self.attempt.saturating_add(1);
                     self.publish(ConnectionState::Reconnecting {
                         attempt: self.attempt,
@@ -319,25 +259,15 @@ impl ConnMachine {
                     match self.wait_backoff().await {
                         BackoffOutcome::Cancelled => break,
                         BackoffOutcome::Elapsed => {
-                            self.fallback_used = false;
                             self.backoff = self
                                 .backoff
                                 .saturating_mul(2)
                                 .min(self.args.timing.backoff_max);
                         }
                         BackoffOutcome::Woke(network_changed) => {
-                            // 切网/前台唤醒立即清零退避并重置探优与局域网降级退避，立刻重连。
                             self.backoff = self.args.timing.backoff_initial;
-                            self.last_rewake = None;
-                            self.consecutive_rewakes = 0;
-                            self.fallback_used = false;
-                            self.lan_degrade_failures = 0;
-                            self.lan_degraded_until = None;
-                            let now = Instant::now();
                             if network_changed {
-                                self.switchback.on_network_changed(now);
-                            } else {
-                                self.switchback.on_wake(now);
+                                self.switchback.on_network_changed(Instant::now());
                             }
                         }
                     }
@@ -371,16 +301,20 @@ impl ConnMachine {
         gens.get(self.hub_id()).copied() == Some(self.args.conn_gen)
     }
 
-    pub(super) fn save_cursor(&self) {
-        if !self.is_current() {
-            return;
-        }
-        let mut map = self
+    fn set_cursor(&mut self, seq: u64) {
+        let gens = self
             .args
-            .cursors
+            .active_gens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.insert(self.hub_id().to_owned(), (self.last_seq, self.synced));
+        if gens.get(self.hub_id()) == Some(&self.args.conn_gen) {
+            self.cursor = Some(seq);
+            self.args
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.hub_id().to_owned(), seq);
+        }
     }
 
     /// 锁序严格固定为 `active_gens -> hub_names`，消除代际校验与名称写入间的 TOCTOU。
@@ -472,9 +406,7 @@ impl ConnMachine {
             return false;
         }
         self.args.config.lan_urls = merged.clone();
-        self.lan_degraded_until = None;
-        self.lan_degrade_failures = 0;
-        self.lan_urls_updated = true;
+        self.switchback.on_lan_urls_updated(Instant::now());
         self.args
             .hub_lan_urls
             .lock()
@@ -523,8 +455,7 @@ impl ConnMachine {
                     }
                     None => return BackoffOutcome::Cancelled,
                 },
-                net = wait_wake(&mut self.wake_rx, self.seen_net_seq) => {
-                    self.seen_net_seq = self.wake_rx.borrow().net_seq;
+                net = wait_wake(&mut self.wake_rx, &mut self.seen_net_seq) => {
                     return BackoffOutcome::Woke(net);
                 }
                 Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => {}
@@ -542,30 +473,12 @@ async fn until_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 }
 
 /// 等待下一次单调唤醒并返回是否包含真实操作系统切网信号；通道关闭时挂起，由取消信号负责退出。
-async fn wait_wake(wake_rx: &mut watch::Receiver<WakeSignal>, seen_net_seq: u64) -> bool {
+async fn wait_wake(wake_rx: &mut watch::Receiver<WakeSignal>, seen_net_seq: &mut u64) -> bool {
     if wake_rx.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
     let sig = *wake_rx.borrow_and_update();
-    sig.net_seq != seen_net_seq
-}
-
-/// 等待拨号/握手阶段的切网重拨唤醒：首次切网立即触发，防抖窗口内的连发唤醒合并至窗口到期后触发。
-async fn wait_rewake(
-    wake_rx: &mut watch::Receiver<WakeSignal>,
-    seen_net_seq: u64,
-    ready_at: Option<Instant>,
-) -> bool {
-    if wake_rx.changed().await.is_err() {
-        std::future::pending::<()>().await;
-    }
-    if let Some(until) = ready_at
-        && Instant::now() < until
-    {
-        tokio::time::sleep_until(until).await;
-    }
-    let sig = *wake_rx.borrow_and_update();
-    sig.net_seq != seen_net_seq
+    std::mem::replace(seen_net_seq, sig.net_seq) != sig.net_seq
 }
 
 #[cfg(test)]
@@ -596,3 +509,6 @@ mod tests {
         assert_eq!(desktop.lan_head_start, Duration::from_millis(300));
     }
 }
+
+#[cfg(test)]
+mod transition_tests;

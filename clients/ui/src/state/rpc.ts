@@ -204,7 +204,10 @@ export async function invokeWithQuietWait(
       nowConn.connGen !== startConnGen;
     if (
       retryOnDisconnect &&
-      toError(err).code === "disconnected" &&
+      (toError(err).code === "disconnected" ||
+        (command.type === "mark_session_read" &&
+          alreadyRecovered &&
+          toError(err).code === "timeout")) &&
       isCurrent() &&
       (alreadyRecovered || ((await awaitQuietReconnectAfterDisconnect(isCurrent)) && isCurrent()))
     ) {

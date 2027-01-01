@@ -122,7 +122,7 @@ fn dismiss_informational_keeps_click_grace_and_events_dismiss_resolved_requests(
     assert_eq!(slots.dismiss_for_events("h1", &fin_evs), vec![q2_id]);
 }
 
-fn turn_finished(ok: bool, interrupted: bool) -> Event {
+pub(super) fn turn_finished(ok: bool, interrupted: bool) -> Event {
     Event::TurnFinished {
         turn_id: "t1".into(),
         ok,
@@ -139,7 +139,7 @@ fn turn_finished(ok: bool, interrupted: bool) -> Event {
     }
 }
 
-fn seq_envelope(seq: u64, session_id: Option<&str>, event: Event) -> EventEnvelope {
+pub(super) fn seq_envelope(seq: u64, session_id: Option<&str>, event: Event) -> EventEnvelope {
     EventEnvelope {
         seq,
         session_id: session_id.map(str::to_owned),

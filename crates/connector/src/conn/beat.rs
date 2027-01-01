@@ -11,7 +11,46 @@ use super::SessionEnd;
 use super::io::{ConnIo, HeartbeatSlot, OutboundHeartbeat, Pending};
 use super::probe::ReplacementTask;
 
-/// 在途心跳与主动探活共用状态：通过 `is_probe` 区分常规心跳（普通业务帧可解除）与严格探活。
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BeatKind {
+    Regular,
+    InFlight,
+    Wake {
+        fresh_after: Instant,
+        race_at: Option<Instant>,
+    },
+}
+
+impl BeatKind {
+    pub(super) fn race_at(self) -> Option<Instant> {
+        if let Self::Wake { race_at, .. } = self {
+            race_at
+        } else {
+            None
+        }
+    }
+    pub(super) fn disarm(&mut self) {
+        if let Self::Wake { race_at, .. } = self {
+            *race_at = None;
+        }
+    }
+    pub(super) fn fresh_after(self) -> Option<Instant> {
+        if let Self::Wake { fresh_after, .. } = self {
+            Some(fresh_after)
+        } else {
+            None
+        }
+    }
+}
+
+/// 写入前只允许一次阻塞宽限。真实分片推进与已写出的 RTT 窗口分开计算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritePhase {
+    Queued,
+    Extended,
+    Sent,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingBeat {
     pub(super) deadline: Instant,
@@ -22,39 +61,24 @@ pub(super) struct PendingBeat {
     pub(super) progress_mark: Instant,
     /// 排队或上次顺延时的底层入站分片读进展基准；服务端持续流式下发大帧分片时可顺延，真断流按期判死。
     pub(super) read_progress_mark: Instant,
-    /// 无分片进展回报时，单次在途写入最多允许顺延一次（并受底层 `WS_WRITE_TIMEOUT` 封顶）。
-    pub(super) stalled_extended: bool,
-    /// 是否已观测到该心跳真正发上底层连接并按上线时刻起算 RTT 窗口。
-    pub(super) wired: bool,
-    /// `true` 表示主动探活（严格匹配单调令牌），`false` 表示常规心跳。
-    pub(super) is_probe: bool,
-    /// 唤醒/休眠恢复后的替代建连竞速触发时刻；在途静默探活或已收到确认新帧时为 `None`。
-    pub(super) race_at: Option<Instant>,
-    /// 唤醒或休眠恢复后标记的探活起点：早于或等于该时刻到达的滞留入站帧禁止提前撤防 `race_at`。
-    pub(super) fresh_after: Option<Instant>,
-    /// `enter_wake_probe`/`promote_to_probe` 设定的硬截止上限：防止 `!p.wired` 重算 RTT 时击穿钳位给死链续命。
+    pub(super) phase: WritePhase,
+    pub(super) kind: BeatKind,
+    /// 心跳实际写出后重算 RTT 不得放宽主动探活的截止点。
     pub(super) deadline_cap: Option<Instant>,
 }
 
 impl PendingBeat {
-    pub(super) fn promote_to_probe(&mut self, deadline_cap: Instant, race_at: Option<Instant>) {
-        self.is_probe = true;
-        self.deadline = self.deadline.min(deadline_cap);
-        self.deadline_cap = Some(match self.deadline_cap {
-            Some(prev) => prev.min(self.deadline),
-            None => self.deadline,
-        });
-        self.race_at = race_at;
-        self.fresh_after = None;
+    pub(super) fn promote(&mut self, kind: BeatKind, deadline: Instant) {
+        self.kind = kind;
+        self.deadline = self.deadline.min(deadline);
+        self.deadline_cap = Some(self.deadline);
     }
 }
 
 pub(super) struct BeatSpec {
     pub(super) sent_at: Instant,
     pub(super) deadline: Instant,
-    pub(super) is_probe: bool,
-    pub(super) race_at: Option<Instant>,
-    pub(super) fresh_after: Option<Instant>,
+    pub(super) kind: BeatKind,
 }
 
 pub(super) enum Beat {
@@ -78,20 +102,17 @@ impl Beat {
             sent_at: spec.sent_at,
             progress_mark: io.last_write_progress().unwrap_or(spec.sent_at),
             read_progress_mark: io.last_read_progress().unwrap_or(spec.sent_at),
-            stalled_extended: false,
-            wired: false,
-            is_probe: spec.is_probe,
-            race_at: spec.race_at,
-            fresh_after: spec.fresh_after,
-            deadline_cap: None,
+            phase: WritePhase::Queued,
+            kind: spec.kind,
+            deadline_cap: matches!(spec.kind, BeatKind::Wake { .. }).then_some(spec.deadline),
         }))
     }
     pub(super) fn is_probe(&self) -> bool {
-        matches!(self, Self::Pending(p) if p.is_probe)
+        matches!(self, Self::Pending(p) if !matches!(p.kind,BeatKind::Regular))
     }
 
     pub(super) fn is_wait_ack(&self) -> bool {
-        matches!(self, Self::Pending(p) if !p.is_probe)
+        matches!(self, Self::Pending(p) if matches!(p.kind,BeatKind::Regular))
     }
 }
 
@@ -105,11 +126,14 @@ fn try_extend_on_read_progress(
     let Some(read_at) = io.last_read_progress() else {
         return false;
     };
-    if read_at <= p.read_progress_mark || p.fresh_after.is_some_and(|guard| read_at <= guard) {
+    if read_at <= p.read_progress_mark || p.kind.fresh_after().is_some_and(|guard| read_at <= guard)
+    {
         return false;
     }
     p.read_progress_mark = read_at;
-    p.stalled_extended = false;
+    if p.phase == WritePhase::Extended {
+        p.phase = WritePhase::Queued;
+    }
     let next_deadline = read_at + step_limit;
     if next_deadline > tick {
         p.deadline = next_deadline;
@@ -133,7 +157,11 @@ pub(super) fn advance_beat_on_timeout(
     let Beat::Pending(p) = beat else {
         return Ok(());
     };
-    let window = if p.is_probe { probe_limit } else { hb_timeout };
+    let window = if matches!(p.kind, BeatKind::Regular) {
+        hb_timeout
+    } else {
+        probe_limit
+    };
     if tick < p.deadline {
         return Ok(());
     }
@@ -143,8 +171,8 @@ pub(super) fn advance_beat_on_timeout(
             Some(cap) => (actual_sent_at + window).min(cap),
             None => actual_sent_at + window,
         };
-        if !p.wired && rtt_deadline > tick {
-            p.wired = true;
+        if p.phase != WritePhase::Sent && rtt_deadline > tick {
+            p.phase = WritePhase::Sent;
             p.sent_at = actual_sent_at;
             p.deadline = rtt_deadline;
             return Ok(());
@@ -165,17 +193,19 @@ pub(super) fn advance_beat_on_timeout(
     // 若尚未观测到分片推进但确实有单帧在写，则仅允许按 `window` 受限顺延一次且不得超过 `write_started + WS_WRITE_TIMEOUT`。
     if let Some(progress_at) = io.last_write_progress()
         && progress_at > p.progress_mark
-        && p.fresh_after.is_none_or(|guard| progress_at > guard)
+        && p.kind.fresh_after().is_none_or(|guard| progress_at > guard)
     {
         p.progress_mark = progress_at;
-        p.stalled_extended = false;
+        if p.phase == WritePhase::Extended {
+            p.phase = WritePhase::Queued;
+        }
         let next_deadline = progress_at + step_limit;
         if next_deadline > tick {
             p.deadline = next_deadline;
             return Ok(());
         }
     }
-    if !p.stalled_extended
+    if p.phase == WritePhase::Queued
         && let Some(started_at) = io.write_started_at()
     {
         let mut cap = (tick + step_limit).min(started_at + WS_WRITE_TIMEOUT);
@@ -183,7 +213,7 @@ pub(super) fn advance_beat_on_timeout(
             cap = cap.min(dc);
         }
         if cap > tick {
-            p.stalled_extended = true;
+            p.phase = WritePhase::Extended;
             p.deadline = cap;
             return Ok(());
         }
@@ -219,10 +249,7 @@ pub(super) fn next_timer_deadline(
 ) -> Instant {
     let mut due = match beat {
         Beat::Idle(next) => *next,
-        Beat::Pending(p) => match p.race_at {
-            Some(at) if p.is_probe => p.deadline.min(at),
-            _ => p.deadline,
-        },
+        Beat::Pending(p) => p.kind.race_at().map_or(p.deadline, |at| at.min(p.deadline)),
     };
     if let Some(at) = inflight_at {
         due = due.min(at);
@@ -268,17 +295,22 @@ pub(super) struct ProbeState {
     next_hb_seq: u64,
     pub(super) beat: Beat,
     pub(super) replacement: Option<ReplacementTask>,
-    pub(super) switchback_task: Option<ReplacementTask>,
 }
 
 impl ProbeState {
+    pub(super) fn waiting_for_route(&self) -> bool {
+        matches!(self.beat, Beat::Pending(p) if p.kind.race_at().is_some())
+            || self
+                .replacement
+                .as_ref()
+                .is_some_and(|task| !task.switchback)
+    }
     pub(super) fn new(connected_at: Instant) -> Self {
         Self {
             last_hb_ts: 0,
             next_hb_seq: 0,
             beat: Beat::Idle(connected_at),
             replacement: None,
-            switchback_task: None,
         }
     }
 
@@ -292,47 +324,34 @@ impl ProbeState {
         race_delay: Duration,
         force_refresh: bool,
     ) -> Result<(), SessionEnd> {
-        self.switchback_task = None;
+        let kind = BeatKind::Wake {
+            fresh_after: now,
+            race_at: Some(now + race_delay),
+        };
+        let mut deadline = now + probe_limit;
         if force_refresh {
             self.replacement = None;
         } else if let Beat::Pending(p) = &mut self.beat {
-            if p.is_probe {
-                if p.race_at.is_none() && self.replacement.is_none() {
-                    p.race_at = Some(now + race_delay);
+            if !matches!(p.kind, BeatKind::Regular) {
+                if p.kind.race_at().is_none() && self.replacement.is_none() {
+                    p.kind = kind;
                 }
                 return Ok(());
             }
             if io.hb_sent_at(p.hb_seq).is_none() {
-                p.promote_to_probe(now + probe_limit, Some(now + race_delay));
-                p.fresh_after = Some(now);
+                p.promote(kind, deadline);
                 return Ok(());
             }
+            deadline = deadline.min(p.deadline);
         }
-        let sent_at = Instant::now();
-        let (next_deadline, deadline_cap) = if force_refresh {
-            (sent_at + probe_limit, Some(sent_at + probe_limit))
-        } else {
-            match self.beat {
-                Beat::Pending(p) if !p.is_probe && p.deadline < sent_at + probe_limit => {
-                    (p.deadline, Some(p.deadline))
-                }
-                _ => (sent_at + probe_limit, Some(sent_at + probe_limit)),
-            }
-        };
         self.send_beat(
             io,
             BeatSpec {
-                sent_at,
-                deadline: next_deadline,
-                is_probe: true,
-                race_at: Some(sent_at + race_delay),
-                fresh_after: Some(sent_at),
+                sent_at: now,
+                deadline,
+                kind,
             },
-        )?;
-        if let Beat::Pending(p) = &mut self.beat {
-            p.deadline_cap = deadline_cap;
-        }
-        Ok(())
+        )
     }
 
     pub(super) fn send_beat(&mut self, io: &ConnIo, spec: BeatSpec) -> Result<(), SessionEnd> {
@@ -369,15 +388,16 @@ pub(super) fn disarm_probe_race(
         return;
     }
     if let Beat::Pending(p) = beat
-        && p.is_probe
-        && p.fresh_after.is_some_and(|guard| received_at <= guard)
+        && p.kind
+            .fresh_after()
+            .is_some_and(|guard| received_at <= guard)
     {
         return;
     }
-    *replacement = None;
-    if let Beat::Pending(p) = beat
-        && p.is_probe
-    {
-        p.race_at = None;
+    if replacement.as_ref().is_some_and(|task| !task.switchback) {
+        *replacement = None;
+    }
+    if let Beat::Pending(p) = beat {
+        p.kind.disarm();
     }
 }

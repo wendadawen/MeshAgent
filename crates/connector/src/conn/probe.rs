@@ -7,18 +7,19 @@ use std::time::Duration;
 use mesh_protocol::{ErrorCode, ErrorPayload, Reply, RpcResult, ServerFrame};
 use mesh_transport::Dialer;
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::traits::{ConnectionState, ConnectorError, HubConfig};
+use crate::traits::{ConnectionState, ConnectionVia, HubConfig, NetworkMode};
 
 use super::SessionEnd;
 use super::io::{ConnIo, IncomingItem, Pending, reap_abandoned, settle_rpc_response};
-use super::routes::{DialError, dial_candidates_with_head_start, dial_lan_candidates};
+use super::routes::{DialError, dial_route, race};
 use super::session::{LiveView, handshake_conn_io};
 
 /// 后台完成建连与 `Hello → Welcome` 握手后的就绪连接。
 pub(super) struct ReadyConn {
+    pub(super) continuation: Option<ReplacementTask>,
     pub(super) io: ConnIo,
     pub(super) view: LiveView,
     /// 若首次同步或 Hub 重建导致本地游标高于服务端最新序号，携带需对齐的目标序号。
@@ -35,19 +36,13 @@ pub(super) enum ReplacementErr {
     Transient(String),
 }
 
-/// 后台建连任务句柄：析构时立即通知取消并 abort，确保零任务与 socket 泄漏。
+/// 直接由在线循环轮询，切网时丢弃候选即取消其拨号、发现和读写任务。
 pub(super) struct ReplacementTask {
-    cancel_tx: watch::Sender<bool>,
-    handle: JoinHandle<Result<ReadyConn, ReplacementErr>>,
+    pub(super) switchback: bool,
+    future: std::pin::Pin<Box<dyn Future<Output = Result<ReadyConn, SessionEnd>> + Send>>,
 }
 
-impl Drop for ReplacementTask {
-    fn drop(&mut self) {
-        let _ = self.cancel_tx.send(true);
-        self.handle.abort();
-    }
-}
-
+#[derive(Clone)]
 pub(super) struct ReplacementArgs {
     pub(super) dialer: Arc<dyn Dialer>,
     pub(super) config: HubConfig,
@@ -59,60 +54,90 @@ pub(super) struct ReplacementArgs {
     pub(super) base_name_rev: Option<u64>,
 }
 
-pub(super) fn spawn_replacement(args: ReplacementArgs) -> ReplacementTask {
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let handle = tokio::spawn(async move { dial_and_handshake(args, cancel_rx).await });
-    ReplacementTask { cancel_tx, handle }
-}
-
-/// 供 `tokio::select!` 复用的等待辅助；无任务时永久挂起。
-pub(super) async fn wait_replacement(
-    slot: &mut Option<ReplacementTask>,
-) -> Result<ReadyConn, ReplacementErr> {
-    match slot.as_mut() {
-        Some(task) => match (&mut task.handle).await {
-            Ok(res) => {
-                *slot = None;
-                res
-            }
-            Err(_) => {
-                *slot = None;
-                Err(ReplacementErr::Transient("替代建连任务已中止".into()))
-            }
-        },
-        None => std::future::pending().await,
+pub(super) fn spawn_replacement(
+    args: ReplacementArgs,
+    cancel: watch::Receiver<bool>,
+) -> ReplacementTask {
+    ReplacementTask {
+        switchback: args.lan_only,
+        future: Box::pin(connect_candidate(args, cancel)),
     }
 }
 
-async fn dial_and_handshake(
-    args: ReplacementArgs,
-    mut cancel_rx: watch::Receiver<bool>,
+pub(super) async fn wait_replacement(
+    slot: &mut Option<ReplacementTask>,
 ) -> Result<ReadyConn, ReplacementErr> {
-    let dial_res = if args.lan_only {
-        dial_lan_candidates(&args.dialer, &args.config, args.timeout, Some(&cancel_rx)).await
-    } else {
-        dial_candidates_with_head_start(
-            &args.dialer,
-            &args.config,
-            args.timeout,
-            args.lan_head_start,
-            args.prefer_relay,
-            Some(&cancel_rx),
-        )
-        .await
+    let Some(task) = slot.as_mut() else {
+        return std::future::pending().await;
     };
-    let (channel, via) = dial_res.map_err(|err| match err {
-        DialError::KeyMismatch(detail) if !args.lan_only => {
-            ReplacementErr::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
-        }
-        DialError::KeyMismatch(detail) => ReplacementErr::Transient(detail),
-        DialError::Transient(detail) | DialError::Timeout(detail) => {
-            ReplacementErr::Transient(detail)
-        }
-        DialError::Cancelled => ReplacementErr::Transient("已取消".into()),
-        DialError::NoEndpoints => ReplacementErr::Transient("无可用候选地址".into()),
-    })?;
+    let res = task.future.as_mut().await;
+    *slot = None;
+    res.map_err(|end| match end {
+        SessionEnd::Rejected(err) => ReplacementErr::Rejected(err),
+        SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
+        SessionEnd::Cancelled => ReplacementErr::Transient("已取消".into()),
+    })
+}
 
+fn failure(err: DialError, mode: NetworkMode) -> SessionEnd {
+    match err {
+        DialError::NoEndpoints => {
+            let reason = match mode {
+                NetworkMode::RelayOnly => "仅中继模式未配置中继地址，请切回自动或配置中继",
+                NetworkMode::LanOnly => "仅局域网模式没有可用地址，请切回自动或重新配对",
+                NetworkMode::Auto => "没有可用的局域网或中继地址",
+            };
+            SessionEnd::Rejected(ErrorPayload::new(ErrorCode::InvalidInput, reason))
+        }
+        DialError::Cancelled => SessionEnd::Cancelled,
+        DialError::KeyMismatch(detail) => {
+            SessionEnd::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
+        }
+        DialError::Transient(msg) | DialError::Timeout(msg) => SessionEnd::Lost(msg),
+    }
+}
+
+pub(super) async fn connect_candidate(
+    args: ReplacementArgs,
+    cancel: watch::Receiver<bool>,
+) -> Result<ReadyConn, SessionEnd> {
+    let mode = args.config.network_mode;
+    let lan = route(args.clone(), ConnectionVia::Lan, cancel.clone());
+    if args.lan_only {
+        return lan.await.map_err(|e| failure(e, mode))?;
+    }
+    let (winner, late) = race(
+        lan,
+        route(args.clone(), ConnectionVia::Relay, cancel),
+        args.timeout,
+        args.lan_head_start,
+        args.prefer_relay,
+    )
+    .await
+    .map_err(|e| failure(e, mode))?;
+    let mut ready = winner?;
+    if let Some(late) = late {
+        ready.continuation = Some(ReplacementTask {
+            switchback: true,
+            future: Box::pin(async move { late.await.map_err(|e| failure(e, mode))? }),
+        });
+    }
+    Ok(ready)
+}
+
+async fn route(
+    args: ReplacementArgs,
+    via: ConnectionVia,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<Result<ReadyConn, SessionEnd>, DialError> {
+    let (channel, via) = dial_route(
+        &args.dialer,
+        &args.config,
+        via,
+        args.timeout,
+        Some(&cancel_rx),
+    )
+    .await?;
     let peer_lan_url = (via == crate::traits::ConnectionVia::Lan)
         .then(|| mesh_transport::normalize_remote_lan_ws_url(&channel.peer_label()))
         .flatten();
@@ -134,34 +159,21 @@ async fn dial_and_handshake(
             {
                 view.lan_urls.insert(0, url);
             }
-            Ok(ReadyConn {
+            Ok(Ok(ReadyConn {
+                continuation: None,
                 io,
                 view,
                 aligned_last_seq,
                 base_name_rev: args.base_name_rev,
-            })
+            }))
         }
         Err(end) => {
             io.abort_tasks();
-            Err(match end {
-                SessionEnd::Rejected(err) if !args.lan_only => ReplacementErr::Rejected(err),
-                SessionEnd::Rejected(err) => ReplacementErr::Transient(err.detail),
-                SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
-                SessionEnd::Cancelled | SessionEnd::Rewake(_) | SessionEnd::FallbackRelay => {
-                    ReplacementErr::Transient("已取消".into())
-                }
-            })
+            match end {
+                SessionEnd::Lost(msg) => Err(DialError::Transient(msg)),
+                other => Ok(Err(other)),
+            }
         }
-    }
-}
-
-/// 半开旧连接被替代连接接管：立刻中止旧 IO 避免阻塞 1s close，并结算旧在途 RPC。
-pub(super) fn retire_dead_conn(mut old_io: ConnIo, old_pending: Pending, hub_id: &str) {
-    old_io.abort_tasks();
-    for (_, waiter) in old_pending {
-        let _ = waiter
-            .reply_tx
-            .send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
     }
 }
 
@@ -440,11 +452,19 @@ mod cutover_tests {
             ..
         } = spawn_test_conn(dialer, auto_config(NetworkMode::LanOnly), timing);
         let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
-        let slow_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(30)).await;
+        let slow_rx = submit_rpc(
+            &rpc_tx,
+            epoch,
+            Command::RenameCurrentLink {
+                name: "新名".into(),
+            },
+            Duration::from_secs(30),
+        )
+        .await;
         let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
             panic!("预期慢 RPC");
         };
-        wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+        wake_tx.send_modify(|_| {});
         tokio::time::advance(Duration::from_millis(30)).await;
         assert!(matches!(
             peer2.next_frame().await,

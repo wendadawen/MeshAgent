@@ -66,6 +66,10 @@ pub enum Reply {
     Pending {
         approvals: Vec<ApprovalRequest>,
         questions: Vec<QuestionRequest>,
+        /// 有阻塞审批或提问的会话及其所属轮次，在读取请求的同一锁内采集。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        active_turns: Option<std::collections::HashMap<String, String>>,
     },
     CollabSnapshot {
         collab: Vec<CollabChild>,
@@ -246,7 +250,8 @@ impl fmt::Debug for Reply {
             Self::Pending {
                 approvals,
                 questions,
-            } => fmt_reply_struct!(f, "Pending", approvals, questions),
+                active_turns,
+            } => fmt_reply_struct!(f, "Pending", approvals, questions, active_turns),
             Self::CollabSnapshot { collab } => fmt_reply_struct!(f, "CollabSnapshot", collab),
             Self::SessionHistoryPage { events, has_more } => {
                 fmt_reply_struct!(f, "SessionHistoryPage", events, has_more)

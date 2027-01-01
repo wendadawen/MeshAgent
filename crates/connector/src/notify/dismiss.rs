@@ -30,19 +30,45 @@ pub(super) fn process_envelope_in_state(
         if envelope.seq <= target_seq {
             state.apply_state_event(envelope.seq, sid, &envelope.event);
             state.track_catchup_event(envelope.seq, sid, &envelope.event);
-            if let Event::TurnFinished { turn_id, .. } = &envelope.event {
-                let _ = state.sessions.take_finished_turn(sid, turn_id);
+            if let Some(sid) = sid {
+                match &envelope.event {
+                    Event::SessionUpdated { session } => {
+                        if !session.unread || session.archived {
+                            state.completions.retain(|(key, _)| key != sid);
+                        } else if state.resuming
+                            && !state.completions.iter().any(|(key, _)| key == sid)
+                        {
+                            if state.completions.len() >= super::MAX_VISIBLE_NOTIFICATIONS {
+                                state.completions.pop_front();
+                            }
+                            state.completions.push_back((sid.to_owned(), None));
+                        }
+                    }
+                    Event::TurnStarted { .. } => state.completions.retain(|(key, _)| key != sid),
+                    Event::TurnFinished { .. } => {
+                        let notice = state.handle_live_event(
+                            hub_id,
+                            prefs,
+                            envelope.seq,
+                            Some(sid),
+                            &envelope.event,
+                        );
+                        if let Some((_, slot)) =
+                            state.completions.iter_mut().find(|(key, _)| key == sid)
+                            && notice.is_some()
+                        {
+                            *slot = notice;
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if envelope.seq >= target_seq
-                && let Some(summary) = state.finish_catchup(hub_id, prefs)
-            {
-                out.push(summary);
+            if envelope.seq >= target_seq {
+                out.extend(state.finish_catchup(hub_id, prefs));
             }
             return (out, dismiss_ids, true);
         }
-        if let Some(summary) = state.finish_catchup(hub_id, prefs) {
-            out.push(summary);
-        }
+        out.extend(state.finish_catchup(hub_id, prefs));
     }
     state.apply_state_event(envelope.seq, sid, &envelope.event);
     if let Some(payload) =
@@ -102,14 +128,26 @@ pub(super) fn dismissals_in_ring(
             Vec::new(),
         ),
         Event::TurnFinished {
-            ok, interrupted, ..
+            turn_id,
+            ok,
+            interrupted,
+            ..
         } => match sid {
             Some(session_id) => ring.dismiss_session_decisions_at(
                 hub_id,
                 session_id,
-                !*ok || *interrupted,
                 event_seq,
-                |s, rid| state.is_deferred_question(s, rid),
+                |rid, is_question| {
+                    let key = super::state::request_key(Some(session_id), rid);
+                    state
+                        .request_turns
+                        .get(&key)
+                        .is_some_and(|owner| owner != turn_id)
+                        || (is_question
+                            && *ok
+                            && !*interrupted
+                            && state.is_deferred_question(Some(session_id), rid))
+                },
             ),
             None => (Vec::new(), Vec::new(), Vec::new()),
         },

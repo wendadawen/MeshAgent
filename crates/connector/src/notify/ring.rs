@@ -1,5 +1,8 @@
 //! 有界系统通知槽位表：同会话原地覆盖、汇总槽关联追踪、per-Hub 公平淘汰与精确撤回。
 
+#[path = "history.rs"]
+mod history;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::BuiltNotice;
@@ -25,15 +28,17 @@ struct SentEntry {
     summary_keys: HashMap<RequestKey, bool>,
     /// 该通知卡片已被 `ListPending` 权威对账证实存活的最高序号（`0` 表示未经对账，如普通完成/失败通知）。
     verified_seq: u64,
+    expires_at: u64,
 }
 
 /// 单队列有界 `notification_id -> NotifyTarget` 槽位表：
 /// - 同 `(hub_id, session_id)` 复用原通知 ID 原地覆盖，彻底消除同会话堆叠；
 /// - 可见提醒严格封顶 [`MAX_VISIBLE_NOTIFICATIONS`] 条，超限时优先淘汰嘈杂 Hub 的普通提醒并保护汇总槽与安静 Hub；
-/// - 弥补 Android `PendingIntent` 未序列化 `extra` 的缺陷，冷杀重启后自然为空并安全退化。
+/// - 弥补 Android `PendingIntent` 未序列化 `extra` 的缺陷，冷启动时限时取用私有目录内的已发记录。
 #[derive(Debug)]
 pub(super) struct SentTargetRing {
     next_id: i32,
+    path: Option<std::path::PathBuf>,
     entries: VecDeque<SentEntry>,
 }
 
@@ -41,12 +46,18 @@ impl Default for SentTargetRing {
     fn default() -> Self {
         Self {
             next_id: FIRST_NOTIFICATION_ID,
+            path: None,
             entries: VecDeque::new(),
         }
     }
 }
 
 impl SentTargetRing {
+    pub(super) fn has_visible_decisions(&self, hub_id: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.visible && e.target.hub_id == hub_id && !Self::is_informational(e.target.kind)
+        })
+    }
     fn is_informational(kind: NotifyTargetKind) -> bool {
         matches!(kind, NotifyTargetKind::Done | NotifyTargetKind::Failed)
     }
@@ -206,6 +217,7 @@ impl SentTargetRing {
                 existing.summary_keys.clear();
                 existing.verified_seq = 0;
             }
+            existing.expires_at = 0;
             existing.target = target;
             existing.visible = true;
             let reused_id = existing.id;
@@ -213,6 +225,16 @@ impl SentTargetRing {
             return Some((reused_id, Vec::new()));
         }
 
+        // 先决定是否准入，不能将新卡同时交给宿主展示与撤回。
+        if self.visible_count() >= MAX_VISIBLE_NOTIFICATIONS
+            && incoming_info
+            && !self
+                .entries
+                .iter()
+                .any(|e| e.visible && Self::is_informational(e.target.kind))
+        {
+            return None;
+        }
         let id = self.next_id;
         self.next_id = if id >= i32::MAX - 1 {
             FIRST_NOTIFICATION_ID
@@ -230,6 +252,7 @@ impl SentTargetRing {
                 HashMap::new()
             },
             verified_seq: 0,
+            expires_at: 0,
         });
 
         let mut evicted = Vec::new();
@@ -237,6 +260,10 @@ impl SentTargetRing {
             let Some(pos) = self.pick_eviction_victim() else {
                 break;
             };
+            if self.entries[pos].id == id {
+                self.entries.remove(pos);
+                return None;
+            }
             if let Some(entry) = self.entries.get_mut(pos) {
                 entry.visible = false;
                 evicted.push(entry.id);
@@ -255,24 +282,33 @@ impl SentTargetRing {
 
     pub(super) fn take(&mut self, id: i32) -> Option<NotifyTarget> {
         let pos = self.entries.iter().position(|entry| entry.id == id)?;
-        self.entries.remove(pos).map(|entry| entry.target)
+        let entry = self.entries.remove(pos)?;
+        self.save();
+        if !entry.visible && entry.expires_at > 0 && entry.expires_at <= history::now() {
+            return None;
+        }
+        Some(entry.target)
     }
 
     pub(super) fn remove(&mut self, id: i32) {
         if let Some(pos) = self.entries.iter().position(|entry| entry.id == id) {
             self.entries.remove(pos);
+            self.save();
         }
     }
 
     /// 移除指定 Hub 的全部点击映射，并返回仍在系统通知栏展示的旧 ID 列表以便同步撤回。
     pub(super) fn remove_hub(&mut self, hub_id: &str) -> Vec<i32> {
-        let ids = self
+        let ids: Vec<_> = self
             .entries
             .iter()
             .filter(|entry| entry.visible && entry.target.hub_id == hub_id)
             .map(|entry| entry.id)
             .collect();
         self.entries.retain(|entry| entry.target.hub_id != hub_id);
+        if !ids.is_empty() {
+            self.save();
+        }
         ids
     }
 
@@ -321,6 +357,9 @@ impl SentTargetRing {
                 }
             }
         }
+        if !ids.is_empty() {
+            self.save();
+        }
         (ids, refreshed)
     }
 
@@ -365,6 +404,9 @@ impl SentTargetRing {
                 }
             }
         }
+        if !ids.is_empty() {
+            self.save();
+        }
         (ids, refreshed)
     }
 
@@ -373,9 +415,8 @@ impl SentTargetRing {
         &mut self,
         hub_id: &str,
         session_id: &str,
-        include_deferred: bool,
         event_seq: u64,
-        is_deferred: impl Fn(Option<&str>, &str) -> bool,
+        keep_request: impl Fn(&str, bool) -> bool,
     ) -> (Vec<i32>, Vec<RequestKey>, Vec<BuiltNotice>) {
         let mut ids = Vec::new();
         let mut resolved_keys = Vec::new();
@@ -385,18 +426,10 @@ impl SentTargetRing {
                 continue;
             }
             let match_direct = entry.target.session_id.as_deref() == Some(session_id)
-                && match entry.target.kind {
-                    NotifyTargetKind::Approval => true,
-                    NotifyTargetKind::Question => {
-                        include_deferred
-                            || entry
-                                .target
-                                .request_id
-                                .as_deref()
-                                .is_none_or(|rid| !is_deferred(Some(session_id), rid))
-                    }
-                    _ => false,
-                };
+                && !Self::is_informational(entry.target.kind)
+                && entry.target.request_id.as_deref().is_none_or(|id| {
+                    !keep_request(id, entry.target.kind == NotifyTargetKind::Question)
+                });
             if match_direct {
                 if let Some(rid) = &entry.target.request_id {
                     resolved_keys.push((entry.target.session_id.clone(), rid.clone()));
@@ -409,7 +442,7 @@ impl SentTargetRing {
                     if sid.as_deref() != Some(session_id) {
                         return true;
                     }
-                    let keep = is_question && !include_deferred && is_deferred(sid.as_deref(), id);
+                    let keep = keep_request(id, is_question);
                     if !keep {
                         resolved_keys.push((sid.clone(), id.clone()));
                     }
@@ -422,6 +455,9 @@ impl SentTargetRing {
                     refreshed.push(Self::summary_refresh_notice(entry));
                 }
             }
+        }
+        if !ids.is_empty() {
+            self.save();
         }
         (ids, resolved_keys, refreshed)
     }
@@ -442,6 +478,9 @@ impl SentTargetRing {
                 entry.visible = false;
                 ids.push(entry.id);
             }
+        }
+        if !ids.is_empty() {
+            self.save();
         }
         ids
     }
@@ -504,6 +543,9 @@ impl SentTargetRing {
                 ids.push(entry.id);
             }
         }
+        if !ids.is_empty() {
+            self.save();
+        }
         (ids, vanished, refreshed)
     }
 
@@ -515,6 +557,9 @@ impl SentTargetRing {
                 entry.visible = false;
                 ids.push(entry.id);
             }
+        }
+        if !ids.is_empty() {
+            self.save();
         }
         ids
     }

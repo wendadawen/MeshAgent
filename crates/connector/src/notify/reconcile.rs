@@ -86,16 +86,8 @@ impl HubNotifyState {
                 self.record_catchup_request(seq, session_id, id, true, deferred);
             }
             Event::TurnFinished {
-                turn_id,
-                ok,
-                interrupted,
-                ..
+                ok, interrupted, ..
             } => {
-                let clean_turn = turn_id.trim();
-                if !clean_turn.is_empty() {
-                    self.handled_turns
-                        .insert((sid, clean_turn.to_owned()), MAX_DEDUP_KEYS);
-                }
                 if let Some(target) = session_id {
                     self.drop_session_pending(target, *ok && !*interrupted, seq);
                 }
@@ -130,33 +122,39 @@ impl HubNotifyState {
         self.catchup_deferred.clear();
     }
 
-    pub(super) fn finish_catchup(
-        &mut self,
-        hub_id: &str,
-        prefs: NotifyPrefs,
-    ) -> Option<BuiltNotice> {
+    pub(super) fn finish_catchup(&mut self, hub_id: &str, prefs: NotifyPrefs) -> Vec<BuiltNotice> {
         self.catchup_until = None;
         self.catchup_deferred.clear();
-        self.drain_summary(hub_id, prefs)
+        let mut out: Vec<_> = self
+            .completions
+            .drain(..)
+            .filter_map(|(_, payload)| payload)
+            .map(|payload| BuiltNotice {
+                payload,
+                summary_keys: None,
+            })
+            .collect();
+        out.extend(self.drain_summary(hub_id, prefs));
+        out
     }
 
     /// 用 `ListPending` 快照对账未决审批与提问：
     /// - 写 `active_deferred_questions` 与 `live_keys` 前严格校验 `!is_request_resolved`，防止过期快照复活已解决提问；
     /// - 以 `cutoff`（发起快照时的权威水位）保护在途快照之后新到达的实时审批/提问（`seq > cutoff`），绝不误清或误撤；
-    /// - 将 `reconciled_seq` 与快照发现的新异步提问水位提升至 `cutoff.max(completed_seq)`，防止 `biased` 抢跑反杀；
+    /// - 对账发现的阻塞请求按快照所属轮次撤回，不使用客户端收到回包的时刻推算水位。
     /// - 不清空 `catchup_until`，以便 `Lagged` 补齐流尚未追至目标序号前继续抑制历史通知风暴。
     pub(super) fn reconcile_pending(
         &mut self,
         hub_id: &str,
         prefs: NotifyPrefs,
         snapshot_seq: Option<u64>,
-        completed_seq: Option<u64>,
+        active_turns: Option<&HashMap<String, String>>,
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
     ) -> (Option<BuiltNotice>, HashSet<RequestKey>, u64) {
         let cutoff = snapshot_seq.unwrap_or(self.last_seen_seq);
-        let reconciled_mark = cutoff.max(completed_seq.unwrap_or(cutoff));
-        self.reconciled_seq = self.reconciled_seq.max(reconciled_mark);
+
+        self.reconciled_seq = self.reconciled_seq.max(cutoff);
         self.clear_catchup_pending();
         let sessions = &self.sessions;
         let resolved = &self.resolved_requests;
@@ -191,14 +189,15 @@ impl HubNotifyState {
                 continue;
             }
             let key = (sid.map(str::to_owned), id.to_owned());
+            if !deferred && let Some(turn) = active_turns.and_then(|m| m.get(raw_sid)) {
+                self.request_turns
+                    .insert_new(key.clone(), turn.clone(), MAX_DEDUP_KEYS);
+            }
             self.verified_live_requests
-                .upsert_max(key.clone(), reconciled_mark, MAX_DEDUP_KEYS);
+                .upsert_max(key.clone(), cutoff, MAX_DEDUP_KEYS);
             if deferred {
-                self.active_deferred_questions.upsert_max(
-                    key.clone(),
-                    reconciled_mark,
-                    MAX_DEDUP_KEYS,
-                );
+                self.active_deferred_questions
+                    .upsert_max(key.clone(), cutoff, MAX_DEDUP_KEYS);
             }
             if live_keys.insert(key.clone())
                 && prefs.approval
@@ -242,7 +241,7 @@ impl HubNotifyState {
         }
 
         if active.is_empty() {
-            return (None, live_keys, reconciled_mark);
+            return (None, live_keys, cutoff);
         }
         if active.len() == 1
             && let Some(((sid, id), tool)) = active.pop()
@@ -259,7 +258,7 @@ impl HubNotifyState {
                     summary_keys: None,
                 }),
                 live_keys,
-                reconciled_mark,
+                cutoff,
             );
         }
         let all_questions = active.iter().all(|(_, tool)| tool.is_none());
@@ -278,7 +277,7 @@ impl HubNotifyState {
                 summary_keys: Some(summary_keys),
             }),
             live_keys,
-            reconciled_mark,
+            cutoff,
         )
     }
 

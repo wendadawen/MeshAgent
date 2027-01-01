@@ -292,7 +292,12 @@ pub enum Command {
     /// 按传入顺序重排置顶顶层会话（在 Hub 持久化并实时同步至全部已连接端）。
     ReorderPinnedSessions { session_ids: Vec<String> },
     /// 将会话标记为已读（在 Hub 持久化并实时广播至全部已连接端，同步消除未读完成勾）。
-    MarkSessionRead { session_id: String },
+    MarkSessionRead {
+        session_id: String,
+        /// 仅确认用户实际看到的会话版本。
+        #[cfg_attr(test, ts(type = "number"))]
+        updated_at: i64,
+    },
     /// 触发上下文压缩（`/compact`）。
     CompactSession { session_id: String },
     /// 列出当前 Hub 下所有存活的后台 CLI 子进程（PID、内存、闲置时长）。

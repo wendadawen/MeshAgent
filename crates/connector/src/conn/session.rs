@@ -6,19 +6,16 @@ use mesh_protocol::{
     ClientFrame, ErrorCode, ErrorPayload, EventEnvelope, LinkInfo, PROTOCOL_VERSION, Reply,
     RpcResult, ServerFrame,
 };
-use mesh_transport::Channel;
+
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
+use crate::traits::{ConnectionState, ConnectionVia};
 
-use super::beat::Beat;
+use super::beat::{Beat, ProbeState};
 use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
-use super::routes::{DialError, dial_candidates_with_head_start};
-use super::{
-    ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled,
-    wait_rewake,
-};
+use super::probe::connect_candidate;
+use super::{ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, SessionEnd, until_cancelled};
 
 impl SessionEnd {
     /// 仅服务端瞬态拒绝沿用断线退避；凭证、配对和协议错误必须等用户处理。
@@ -125,199 +122,87 @@ pub(super) async fn handshake_conn_io(
 }
 
 impl ConnMachine {
-    fn has_relay_fallback(&self) -> bool {
-        self.args.config.network_mode == NetworkMode::Auto
-            && self
-                .args
-                .config
-                .relay_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-    }
-
-    fn degrade_lan(&mut self) {
-        let cooldown = next_lan_degrade_cooldown(
-            self.args.timing.lan_degrade_cooldown,
-            self.lan_degrade_failures,
-        );
-        self.lan_degrade_failures = self.lan_degrade_failures.saturating_add(1);
-        self.lan_degraded_until = Some(Instant::now() + cooldown);
-    }
-
-    pub(super) fn consume_pending_net_wake(&mut self, now: Instant) -> bool {
+    fn consume_pending_net_wake(&mut self, now: Instant) {
         let next_seq = self.wake_rx.borrow_and_update().net_seq;
         if next_seq != self.seen_net_seq {
             self.seen_net_seq = next_seq;
-            self.lan_degraded_until = None;
-            self.lan_degrade_failures = 0;
             self.switchback.on_network_changed(now);
-            return true;
         }
-        false
     }
 
     pub(super) async fn run_session(&mut self) -> SessionEnd {
-        let (channel, via) = match self.open_channel().await {
-            Ok(pair) => pair,
+        let result = loop {
+            self.consume_pending_net_wake(Instant::now());
+            let args = self.replacement_args(self.args.timing.handshake_timeout, false);
+            let cancel = self.cancel_rx.clone();
+            // 同一网络上的前台活动复用在途候选。watch 合并期间的多次切网，只重拨最新一代。
+            tokio::select! {
+                biased;
+                _ = until_cancelled(&mut self.cancel_rx) => return SessionEnd::Cancelled,
+                Ok(_) = self.wake_rx.wait_for(|sig| sig.net_seq != self.seen_net_seq) => continue,
+                res = connect_candidate(args, cancel) => break res,
+            }
+        };
+        let mut ready = match result {
+            Ok(ready) => ready,
             Err(end) => return end,
         };
-        let peer_lan_url = (via == ConnectionVia::Lan)
-            .then(|| mesh_transport::normalize_remote_lan_ws_url(&channel.peer_label()))
-            .flatten();
-        let mut io = ConnIo::start(channel);
+        self.session_seq = self.session_seq.wrapping_add(1).max(1);
+        let view = self.commit_welcome(
+            None,
+            ready.view,
+            ready.aligned_last_seq,
+            ready.base_name_rev,
+        );
         let mut pending = Pending::new();
-        let end = match self.handshake(&mut io, via, peer_lan_url).await {
-            Ok(view) => {
-                self.consecutive_rewakes = 0;
-                self.fallback_used = false;
-                self.session_seq = self.session_seq.wrapping_add(1).max(1);
-                self.bump_live_conn_gen();
-                self.publish_connected(&view);
-                let (end, final_via, elapsed) = self.steady(&mut io, view, &mut pending).await;
-                if final_via == ConnectionVia::Lan {
-                    if elapsed >= self.args.timing.min_healthy_duration {
-                        self.lan_degraded_until = None;
-                        self.lan_degrade_failures = 0;
-                    } else if matches!(end, SessionEnd::Lost(_)) {
-                        self.degrade_lan();
-                    }
-                }
-                end
+        let (end, via, healthy) = self
+            .steady(&mut ready.io, view, &mut pending, ready.continuation)
+            .await;
+        if via == ConnectionVia::Lan {
+            if healthy {
+                self.switchback.clear_degradation();
+            } else if matches!(end, SessionEnd::Lost(_)) {
+                self.switchback.degrade(&self.args.timing);
             }
-            Err(end) => {
-                if via == ConnectionVia::Lan && matches!(end, SessionEnd::Lost(_)) {
-                    self.degrade_lan();
-                    if !self.fallback_used && self.has_relay_fallback() {
-                        self.fallback_used = true;
-                        io.shutdown(&end, pending, self.hub_id()).await;
-                        return SessionEnd::FallbackRelay;
-                    }
-                }
-                end
-            }
-        };
-        io.shutdown(&end, pending, self.hub_id()).await;
+        }
+        ready.io.shutdown(&end, pending, self.hub_id()).await;
         end
     }
 
-    async fn open_channel(&mut self) -> Result<(Box<dyn Channel>, ConnectionVia), SessionEnd> {
-        self.consume_pending_net_wake(Instant::now());
-        let rewake_ready_at = self
-            .last_rewake
-            .map(|t| t + self.args.timing.rewake_debounce);
-        let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
-        let prefer_relay = self
-            .lan_degraded_until
-            .is_some_and(|until| Instant::now() < until);
-        let mut cancel_rx = self.cancel_rx.clone();
-        let mut wake_rx = self.wake_rx.clone();
-        let seen_net = self.seen_net_seq;
-        let dial = dial_candidates_with_head_start(
-            &self.args.dialer,
-            &self.args.config,
-            self.args.timing.handshake_timeout,
-            self.args.timing.lan_head_start,
-            prefer_relay,
-            Some(&self.cancel_rx),
-        );
-        let res = tokio::select! {
-            biased;
-            _ = until_cancelled(&mut cancel_rx) => return Err(SessionEnd::Cancelled),
-            net = wait_rewake(&mut wake_rx, seen_net, rewake_ready_at), if allow_rewake => {
-                self.seen_net_seq = wake_rx.borrow().net_seq;
-                return Err(SessionEnd::Rewake(net));
-            }
-            res = dial => res,
-        };
-        res.map_err(|err| match err {
-            DialError::NoEndpoints => {
-                let reason = match self.args.config.network_mode {
-                    NetworkMode::RelayOnly => "仅中继模式未配置中继地址，请切回自动或配置中继",
-                    NetworkMode::LanOnly => "仅局域网模式没有可用地址，请切回自动或重新配对",
-                    NetworkMode::Auto => "没有可用的局域网或中继地址",
-                };
-                SessionEnd::Rejected(ErrorPayload::new(ErrorCode::InvalidInput, reason))
-            }
-            DialError::Cancelled => SessionEnd::Cancelled,
-            DialError::KeyMismatch(detail) => {
-                SessionEnd::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
-            }
-            DialError::Transient(msg) | DialError::Timeout(msg) => SessionEnd::Lost(msg),
-        })
-    }
-
-    async fn handshake(
+    pub(super) fn commit_welcome(
         &mut self,
-        io: &mut ConnIo,
-        via: ConnectionVia,
-        peer_lan_url: Option<String>,
-    ) -> Result<LiveView, SessionEnd> {
-        let rewake_ready_at = self
-            .last_rewake
-            .map(|t| t + self.args.timing.rewake_debounce);
-        let allow_rewake = self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES;
-        let since_seq = self.synced.then_some(self.last_seq);
-        let mut cancel_rx = self.cancel_rx.clone();
-        let seen_net = self.seen_net_seq;
-        let (view, aligned_last_seq, _) = tokio::select! {
-            biased;
-            net = wait_rewake(&mut self.wake_rx, seen_net, rewake_ready_at), if allow_rewake => {
-                self.seen_net_seq = self.wake_rx.borrow().net_seq;
-                return Err(SessionEnd::Rewake(net));
-            }
-            res = handshake_conn_io(
-                io,
-                self.args.config.token.clone(),
-                since_seq,
-                via,
-                self.args.timing.handshake_timeout,
-                &mut cancel_rx,
-            ) => res?,
-        };
-        // 首次连接或 Hub 清库重建导致本地游标大于服务端最新序号时，对齐到 Welcome 序号。
-        if let Some(seq) = aligned_last_seq {
-            self.last_seq = seq;
-        }
-        self.synced = true;
-        self.save_cursor();
-        self.record_hub_name(&view.server.name);
-        let mut fresh_lan = view.lan_urls.clone();
-        if let Some(url) = peer_lan_url {
-            fresh_lan.insert(0, url);
-        }
-        self.record_hub_lan_urls(&fresh_lan);
-        Ok(view)
-    }
-
-    pub(super) fn apply_swapped_view(
-        &mut self,
-        view: &mut LiveView,
-        next: LiveView,
-        aligned_last_seq: Option<u64>,
+        previous: Option<&LiveView>,
+        mut view: LiveView,
+        aligned: Option<u64>,
         base_name_rev: Option<u64>,
-    ) {
-        if let Some(seq) = aligned_last_seq
-            && (!self.synced || seq < self.last_seq)
-        {
-            self.last_seq = seq;
-            self.synced = true;
-            self.save_cursor();
-            view.latest_seq = seq;
+    ) -> LiveView {
+        if let Some(seq) = aligned {
+            self.set_cursor(seq);
+        } else if let Some(old) = previous {
+            view.latest_seq = old.latest_seq.max(view.latest_seq);
+        }
+        if let Some(old) = previous {
+            if !self.record_hub_name_if_rev(&view.server.name, base_name_rev) {
+                view.server.name = self
+                    .current_hub_name()
+                    .unwrap_or_else(|| old.server.name.clone());
+            }
         } else {
-            view.latest_seq = view.latest_seq.max(next.latest_seq);
+            view.latency_ms = None;
+            self.record_hub_name(&view.server.name);
         }
-        let prev_name = view.server.name.clone();
-        let name_updated = self.record_hub_name_if_rev(&next.server.name, base_name_rev);
-        self.record_hub_lan_urls(&next.lan_urls);
-        view.server = next.server;
-        if !name_updated {
-            view.server.name = self.current_hub_name().unwrap_or(prev_name);
+        let now = Instant::now();
+        match view.via {
+            ConnectionVia::Relay => self.switchback.on_entered_relay(now, &self.args.timing),
+            ConnectionVia::Lan if previous.is_some_and(|old| old.via == ConnectionVia::Relay) => {
+                self.switchback.on_switched_to_lan(now, &self.args.timing)
+            }
+            ConnectionVia::Lan => self.switchback.on_entered_lan(),
         }
-        view.latency_ms = next.latency_ms;
-        view.via = next.via;
-        view.link = next.link;
-        view.lan_urls = next.lan_urls;
+        self.record_hub_lan_urls(&view.lan_urls);
+        self.bump_live_conn_gen();
+        self.publish_connected(&view);
+        view
     }
 
     pub(super) fn on_frame(
@@ -326,29 +211,24 @@ impl ConnMachine {
         view: &mut LiveView,
         pending: &mut Pending,
         io: &ConnIo,
-        beat: &mut Beat,
+        probe: &mut ProbeState,
     ) -> Result<InboundEffect, SessionEnd> {
         match frame {
             ServerFrame::HeartbeatAck { ts, lan_addrs } => {
-                let mut updated_lan = false;
-                if !lan_addrs.is_empty() {
-                    let fresh: Vec<String> = mesh_transport::filter_remote_lan_addrs(lan_addrs)
-                        .into_iter()
-                        .map(|addr| mesh_transport::lan_url(&addr))
-                        .collect();
-                    if !fresh.is_empty() {
-                        if self.record_hub_lan_urls(&fresh) {
-                            view.lan_urls = self.args.config.lan_urls.clone();
-                        } else {
-                            // 即使地址集合内容与本地一致（如 Hub 恢复原主 IP），仍清除降级冷却并触发即时探优。
-                            self.lan_degraded_until = None;
-                            self.lan_degrade_failures = 0;
-                            self.lan_urls_updated = true;
-                        }
-                        updated_lan = true;
-                    }
+                let fresh: Vec<String> = mesh_transport::filter_remote_lan_addrs(lan_addrs)
+                    .into_iter()
+                    .map(|addr| mesh_transport::lan_url(&addr))
+                    .collect();
+                let updated_lan = !fresh.is_empty() && self.record_hub_lan_urls(&fresh);
+                if updated_lan
+                    && probe
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|task| task.switchback)
+                {
+                    probe.replacement = None;
                 }
-                let matched_sent_at = match beat {
+                let matched_sent_at = match &probe.beat {
                     Beat::Pending(p) if ts == p.token_ts => {
                         Some(io.hb_sent_at(p.hb_seq).unwrap_or(p.sent_at))
                     }
@@ -357,7 +237,7 @@ impl ConnMachine {
                 if let Some(sent_at) = matched_sent_at {
                     view.latency_ms =
                         Some(u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    *beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
+                    probe.beat = Beat::Idle(Instant::now() + self.args.timing.heartbeat_interval);
                     self.publish_connected(view);
                     return Ok(InboundEffect::HeartbeatAcked);
                 }
@@ -411,13 +291,11 @@ impl ConnMachine {
         // 真正的清库重置已在握手 Welcome 阶段通过 aligned_last_seq 回退游标；
         // 切链（如 Relay→LAN 回切）携带旧 since_seq 触发的滞后 StreamResync 严禁倒退 last_seq，
         // 否则会重放已消费事件并误触发通知引擎清库重置。
-        if self.synced && latest_seq < self.last_seq {
+        if Some(latest_seq) < self.cursor {
             return;
         }
-        let next_seq = self.last_seq.max(latest_seq);
-        self.last_seq = next_seq;
-        self.synced = true;
-        self.save_cursor();
+        let next_seq = latest_seq;
+        self.set_cursor(next_seq);
         let next_view_seq = view.latest_seq.max(next_seq);
         if view.latest_seq != next_view_seq {
             view.latest_seq = next_view_seq;
@@ -454,12 +332,10 @@ impl ConnMachine {
             );
             return;
         }
-        if envelope.seq <= self.last_seq {
+        if Some(envelope.seq) <= self.cursor {
             return;
         }
-        self.last_seq = envelope.seq;
-        self.synced = true;
-        self.save_cursor();
+        self.set_cursor(envelope.seq);
         if envelope.seq > view.latest_seq {
             view.latest_seq = envelope.seq;
             self.state_tx.send_modify(|(state, _)| {
@@ -501,7 +377,7 @@ impl ConnMachine {
 }
 
 /// 按连续局域网快速失活次数计算指数退避降级冷却（上限 `LAN_DEGRADE_COOLDOWN_MAX`）。
-fn next_lan_degrade_cooldown(base: Duration, failures: u32) -> Duration {
+pub(super) fn next_lan_degrade_cooldown(base: Duration, failures: u32) -> Duration {
     let factor = 1u32 << failures.min(4);
     base.saturating_mul(factor).min(LAN_DEGRADE_COOLDOWN_MAX)
 }

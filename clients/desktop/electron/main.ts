@@ -123,6 +123,13 @@ let coreStableTimer: NodeJS.Timeout | null = null;
 let netWatchTimer: NodeJS.Timeout | null = null;
 const activeNotifications = new Map<string, ActiveNotification>();
 
+// 解锁、恢复与显示窗口复用同目标 connect。只有网络指纹改变才打断旧拨号。
+function resumeWindow(): void {
+  if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("mesh:host-resume");
+  }
+}
+
 function wakeActiveConnections(): void {
   if (isQuitting) return;
   void coreClient?.invoke("mesh_wake_active").catch(() => undefined);
@@ -178,7 +185,7 @@ function revealMainWindow(): void {
   }
   mainWindow.show();
   mainWindow.focus();
-  mainWindow.webContents.send("mesh:host-resume");
+  resumeWindow();
   void coreClient?.invoke("mesh_window_focused").catch(() => undefined);
 }
 
@@ -400,6 +407,7 @@ app
           const note = new Notification({
             title: event.title,
             body: event.body,
+            silent: event.silent,
           });
           const entry: ActiveNotification = { note, suppressClose: false };
           activeNotifications.set(event.id, entry);
@@ -482,8 +490,8 @@ app
       });
     };
     bindCoreInstance(coreClient);
-    powerMonitor.on("resume", wakeActiveConnections);
-    powerMonitor.on("unlock-screen", wakeActiveConnections);
+    powerMonitor.on("resume", resumeWindow);
+    powerMonitor.on("unlock-screen", resumeWindow);
     startDesktopNetworkWatcher();
 
     // 打包态由 Rust 单一真源解析初始热更前端目录（含 protocol_version 与启动计数回滚校验）。

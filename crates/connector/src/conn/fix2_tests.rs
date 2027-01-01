@@ -13,7 +13,7 @@ use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::beat::{Beat, BeatSpec, advance_beat_on_timeout};
+use super::beat::{Beat, BeatKind, BeatSpec, advance_beat_on_timeout};
 use super::io::{ConnIo, Pending, PendingWaiter, fail_pending};
 use super::pair::redeem_pairing_once;
 use super::routes::dial_candidates_with_head_start;
@@ -62,9 +62,7 @@ async fn v50_576_write_progress_extension_respects_probe_deadline_cap() {
         BeatSpec {
             sent_at: start,
             deadline: cap,
-            is_probe: true,
-            race_at: None,
-            fresh_after: None,
+            kind: BeatKind::InFlight,
         },
     )
     .expect("send beat");
@@ -111,6 +109,7 @@ async fn v50_310_fail_pending_preserves_rejected_unauthorized_code() {
     pending.insert(
         1,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },
@@ -288,8 +287,7 @@ async fn v50_830_lan_handshake_blackhole_degrades_lan_and_connects_relay() {
             hub_lan_urls: Arc::new(StdMutex::new(HashMap::new())),
             conn_gen: 1,
             live_conn_gen: Arc::new(AtomicU64::new(1)),
-            initial_seq: 0,
-            initial_synced: false,
+            initial_cursor: None,
             timing,
         },
         state_tx,
@@ -354,6 +352,7 @@ async fn v50_146_pre_swap_name_rev_blocks_old_drain_hub_settings_rollback() {
     pending.insert(
         1,
         PendingWaiter {
+            retry: None,
             reply_tx: tx,
             submitted_at: Instant::now(),
         },
@@ -450,8 +449,7 @@ async fn v50_831_lan_steady_heartbeat_blackhole_degrades_lan_to_relay() {
             hub_lan_urls: Arc::new(StdMutex::new(HashMap::new())),
             conn_gen: 1,
             live_conn_gen: Arc::new(AtomicU64::new(1)),
-            initial_seq: 0,
-            initial_synced: false,
+            initial_cursor: None,
             timing,
         },
         state_tx,

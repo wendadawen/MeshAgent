@@ -19,8 +19,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
 
-use crate::traits::ConnectionVia;
-
 use self::dismiss::process_envelope_in_state;
 use self::ring::SentTargetRing;
 use self::state::{ConnectedTransition, HubNotifyState, RequestKey};
@@ -29,8 +27,8 @@ pub use self::consumer::run_notify_consumer;
 #[cfg(test)]
 use self::consumer::{ConnectionAction, apply_connection_state, reconcile_connection_states};
 pub use self::target::{
-    EXTRA_TARGET_KEY, FIRST_NOTIFICATION_ID, MAX_VISIBLE_NOTIFICATIONS, NotificationRelay,
-    NotifyTarget, NotifyTargetKind, TAP_ACTION_ID,
+    FIRST_NOTIFICATION_ID, MAX_VISIBLE_NOTIFICATIONS, NotificationRelay, NotifyTarget,
+    NotifyTargetKind, TAP_ACTION_ID,
 };
 
 /// 与前端 `NotifySyncPrefs` 对齐的通知偏好开关。
@@ -40,6 +38,7 @@ pub struct NotifyPrefs {
     pub done: bool,
     pub failed: bool,
     pub approval: bool,
+    pub sound: bool,
 }
 
 impl Default for NotifyPrefs {
@@ -48,6 +47,7 @@ impl Default for NotifyPrefs {
             done: true,
             failed: true,
             approval: true,
+            sound: false,
         }
     }
 }
@@ -58,7 +58,7 @@ pub struct NotificationPayload {
     pub title: String,
     pub body: String,
     pub target: Option<NotifyTarget>,
-    /// 仅为已有汇总卡片的原地文案刷新（数量减少），平台应走静默更新渠道避免重复响铃。
+    /// 用户关闭声音或已有卡片刷新时走静默渠道。
     pub silent: bool,
 }
 
@@ -85,7 +85,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type InflightSummary = Option<(String, NotifyTargetKind, HashMap<RequestKey, bool>)>;
 
-/// 多 Hub 原生通知引擎：按 Hub 隔离会话归属、标题、补齐窗口、点击定位映射与事件去重，纯内存、零额外 RPC。
+/// 多 Hub 原生通知引擎：按 Hub 隔离会话归属、标题、补齐窗口、点击定位映射与事件去重，可选持久化已展示的点击定位。
 /// 锁序严格固定为 `hubs` → `sent_targets`（`inflight_summary` 独立短锁不嵌套），确保零死锁。
 #[derive(Default)]
 pub struct NotifyEngine {
@@ -99,6 +99,18 @@ pub struct NotifyEngine {
 impl NotifyEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 从应用私有目录取回上次进程实际展示过的点击目标。
+    pub fn in_app_dir(dir: &std::path::Path) -> Self {
+        Self {
+            sent_targets: Mutex::new(SentTargetRing::open(dir)),
+            ..Self::default()
+        }
+    }
+
+    pub fn confirm_display(&self, id: i32) {
+        lock_unpoisoned(&self.sent_targets).confirm_display(id);
     }
 
     /// 同步前端通知开关。
@@ -115,18 +127,18 @@ impl NotifyEngine {
             .on_connected(latest_seq)
     }
 
-    /// 结合在线态与链路类型同步游标（无感热切链不重置 `catchup_until`）。
+    /// 结合在线态与物理连接代同步游标（无感热切链不重置 `catchup_until`）。
     fn on_connected_state(
         &self,
         hub_id: &str,
         latest_seq: u64,
-        via: ConnectionVia,
+        conn_gen: u64,
         was_online: bool,
     ) -> ConnectedTransition {
         lock_unpoisoned(&self.hubs)
             .entry(hub_id.to_owned())
             .or_default()
-            .on_connected_state(latest_seq, via, was_online)
+            .on_connected_state(latest_seq, conn_gen, was_online)
     }
 
     fn on_disconnected(&self, hub_id: &str) {
@@ -150,7 +162,7 @@ impl NotifyEngine {
         &self,
         hub_id: &str,
         latest_seq: u64,
-        via: ConnectionVia,
+        conn_gen: u64,
         was_connected: bool,
     ) -> ConnectedTransition {
         let mut hubs = lock_unpoisoned(&self.hubs);
@@ -163,14 +175,15 @@ impl NotifyEngine {
         } else {
             ConnectedTransition::Steady
         };
-        state.last_via = Some(via);
+        state.connection = Some(conn_gen);
         transition
     }
 
-    fn has_active_deferred_questions(&self, hub_id: &str) -> bool {
+    fn needs_pending_check(&self, hub_id: &str) -> bool {
         lock_unpoisoned(&self.hubs)
             .get(hub_id)
             .is_some_and(HubNotifyState::has_any_active_deferred_questions)
+            || lock_unpoisoned(&self.sent_targets).has_visible_decisions(hub_id)
     }
 
     fn has_active_catchup(&self, hub_id: &str) -> bool {
@@ -180,11 +193,12 @@ impl NotifyEngine {
     }
 
     /// 补齐窗口静默超时收敛：解除 `catchup_until` 抑制并释放滞留的未决审批/提问汇总。
-    fn finish_catchup_timeout(&self, hub_id: &str) -> Option<BuiltNotice> {
+    fn finish_catchup_timeout(&self, hub_id: &str) -> Vec<BuiltNotice> {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
-        let state = hubs.get_mut(hub_id)?;
-        state.catchup_until?;
+        let Some(state) = hubs.get_mut(hub_id).filter(|s| s.catchup_until.is_some()) else {
+            return Vec::new();
+        };
         state.finish_catchup(hub_id, prefs)
     }
 
@@ -234,8 +248,8 @@ impl NotifyEngine {
 
     /// 消费平台通知点击动作：仅放行 `tap`，绝不自动批准或执行命令。
     ///
-    /// 安全边界：仅信任进程内 `sent_targets` 登记且未消费的真实通知 ID，绝不采信外部 Intent
-    /// 自带 `extra` 覆写目标、跨 Hub 引导或重放已消费 ID；冷杀后映射为空则安全退化。
+    /// 安全边界：仅信任 `sent_targets` 登记且未消费的真实通知 ID，绝不采信外部 Intent
+    /// 自带 `extra` 覆写目标、跨 Hub 引导或重放已消费 ID。
     /// 单一消费：前端未就绪时仅写入 `pending` 并返回 `None`；前端已就绪时仅返回 `Some(target)` 供实时转发。
     pub fn resolve_click<F>(
         &self,
@@ -503,23 +517,23 @@ impl NotifyEngine {
         &self,
         hub_id: &str,
         snapshot_seq: Option<u64>,
-        completed_seq: Option<u64>,
+        active_turns: Option<&HashMap<String, String>>,
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
     ) -> (Option<BuiltNotice>, Vec<i32>) {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        let (notice, live_keys, reconciled_mark) = state.reconcile_pending(
+        let (notice, live_keys, cutoff) = state.reconcile_pending(
             hub_id,
             prefs,
             snapshot_seq,
-            completed_seq,
+            active_turns,
             approvals,
             questions,
         );
-        let (dismiss_ids, vanished, refreshed) = lock_unpoisoned(&self.sent_targets)
-            .dismiss_stale_decisions(hub_id, &live_keys, reconciled_mark);
+        let (dismiss_ids, vanished, refreshed) =
+            lock_unpoisoned(&self.sent_targets).dismiss_stale_decisions(hub_id, &live_keys, cutoff);
         for (sid, req_id) in vanished {
             state.mark_request_resolved(sid.as_deref(), &req_id);
         }

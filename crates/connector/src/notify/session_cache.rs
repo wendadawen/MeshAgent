@@ -148,7 +148,6 @@ impl SessionCache {
         entry.archived = c.archived;
         entry.last_seq = entry.last_seq.max(turn_seq);
         if !is_busy(c.status) || c.archived {
-            entry.active_turn = None;
             entry.running_collab_turn = None;
             entry.collab_active = None;
         } else if let Some(running) = c
@@ -164,6 +163,8 @@ impl SessionCache {
             entry.collab_active = Some(false);
         }
         if entry.archived {
+            entry.active_turn = None;
+            entry.resynced = false;
             entry.has_queued = false;
             entry.queue_held = false;
         }
@@ -208,9 +209,12 @@ impl SessionCache {
         entry.updated_at = entry.updated_at.max(incoming.updated_at);
         entry.last_seq = entry.last_seq.max(incoming.last_seq);
         if !is_busy(entry.status) || entry.archived {
-            entry.active_turn = None;
             entry.running_collab_turn = None;
             entry.collab_active = None;
+        }
+        // Idle 快照先于 TurnFinished 到达，保留本轮派工记录直到同一轮真正结束。
+        if entry.archived {
+            entry.active_turn = None;
             entry.resynced = false;
         }
         if entry.archived && incoming.last_seq >= entry.queue_seq {
@@ -320,6 +324,13 @@ impl SessionCache {
             meta.running_collab_turn = None;
             meta.collab_active = Some(false);
         }
+        if meta
+            .active_turn
+            .as_ref()
+            .is_some_and(|t| !clean.is_empty() && !t.turn_id.is_empty() && t.turn_id != clean)
+        {
+            return FinishedTurn::Unknown;
+        }
         let was_resynced = std::mem::take(&mut meta.resynced);
         let Some(active) = meta.active_turn.take() else {
             return if was_resynced {
@@ -328,15 +339,9 @@ impl SessionCache {
                 FinishedTurn::Unknown
             };
         };
-        if clean.is_empty() || active.turn_id.is_empty() || active.turn_id == clean {
-            FinishedTurn::Known {
-                kind: active.kind,
-                dispatched_collab: active.dispatched_collab,
-            }
-        } else if was_resynced {
-            FinishedTurn::UnknownAfterResync
-        } else {
-            FinishedTurn::Unknown
+        FinishedTurn::Known {
+            kind: active.kind,
+            dispatched_collab: active.dispatched_collab,
         }
     }
 

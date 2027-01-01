@@ -107,7 +107,7 @@ fn target_sanitization_unifies_length_whitespace_control_and_kind_rules()
         Some("req-9"),
     );
     assert_eq!(
-        approval.into_extra_value(),
+        serde_json::to_value(approval).ok(),
         Some(
             json!({ "hubId": "hub-1", "sessionId": "sess-2", "kind": "approval", "requestId": "req-9" })
         )
@@ -130,7 +130,9 @@ fn target_sanitization_unifies_length_whitespace_control_and_kind_rules()
         "token": "drop"
     });
     assert_eq!(
-        NotifyTarget::from_extra_value(&dirty),
+        serde_json::from_value::<NotifyTarget>(dirty)
+            .ok()
+            .and_then(NotifyTarget::sanitize),
         Some(tgt(
             "hub-1",
             Some("sess-1"),
@@ -264,7 +266,7 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
             out[0]
                 .target
                 .clone()
-                .and_then(NotifyTarget::into_extra_value),
+                .and_then(|v| serde_json::to_value(v).ok()),
             Some(expected_extra)
         );
     }
@@ -547,4 +549,31 @@ fn anti_stacking_reuses_same_session_id_caps_total_and_auto_dismisses() {
     assert!(!info_dismissed.contains(&ap_keep));
     assert_eq!(n.dismiss_session("h1", "s-ap").0, vec![ap_keep]);
     assert!(n.dismiss_session("h1", "s-ap").0.is_empty());
+}
+
+#[test]
+fn cold_tap_only_consumes_confirmed_targets_once() {
+    let dir = std::env::temp_dir().join(format!("mesh-tap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let target = tgt("h", Some("chat"), NotifyTargetKind::Done, Some("t"), None);
+    let first = NotifyEngine::in_app_dir(&dir);
+    let (id, _) = first.register_sent_target(target.clone()).unwrap();
+    first.confirm_display(id);
+    drop(first);
+    let second = NotifyEngine::in_app_dir(&dir);
+    assert!(second.take_pending().is_none());
+    assert_eq!(
+        second.resolve_click("tap", Some(id), |h| h == "h"),
+        Some(target.clone())
+    );
+    assert!(second.resolve_click("tap", Some(id), |_| true).is_none());
+    let (next, _) = second.register_sent_target(target.clone()).unwrap();
+    assert_ne!(next, id);
+    second.confirm_display(next);
+    second.dismiss_session("h", "chat");
+    drop(second);
+    let third = NotifyEngine::in_app_dir(&dir);
+    assert!(third.take_pending().is_none());
+    assert!(third.resolve_click("tap", Some(next), |_| true).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -278,6 +278,7 @@ async fn dispatch_inner(
         "mesh_disconnect" => {
             let p = parse_fields!(params, { hub_id: String })?;
             state.client.disconnect(&p.hub_id).await?;
+            state.notifier.clear_hub(&p.hub_id);
             raw_null()
         }
         "mesh_hub_state" => {
@@ -298,10 +299,11 @@ async fn dispatch_inner(
             let p = parse_fields!(params, {
                 title: String,
                 body: String,
+                silent:bool,
                 #[serde(default)]
                 target: Option<NotifyTarget>,
             })?;
-            state.notifier.show(p.title, p.body, p.target);
+            state.notifier.show(p.title, p.body, p.target, p.silent);
             raw_null()
         }
         "mesh_dismiss_session_notifications" => {

@@ -57,6 +57,7 @@ async fn single_hub_overflow_never_infects_healthy_hub_or_swallows_notices() {
         .expect("rpc");
     assert!(matches!(noisy_rpc.command, Command::ListPending));
     let _ = noisy_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: Vec::new(),
         questions: Vec::new(),
     }));
@@ -152,4 +153,207 @@ fn non_summary_register_blocks_resolved_or_archived_and_dismiss_refreshes_summar
     let (final_dismiss, final_refresh) = n.dismiss_session("h1", "s-q");
     assert_eq!(final_dismiss, vec![sum_id]);
     assert!(final_refresh.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_response_before_older_finish() {
+    use super::reconcile_tests::approval_req;
+    use super::tests::approval;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+    let max = Duration::from_secs(2);
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
+    let mut r = pool.insert_test_slot("h", connected(20));
+    let n = Arc::new(NotifyEngine::new());
+    let (shown, mut seen) = mpsc::unbounded_channel();
+    let (removed, mut gone) = mpsc::unbounded_channel();
+    let e = n.clone();
+    let gate = Arc::new(Notify::new());
+    let hold = gate.clone();
+    let task = tokio::spawn(super::run_notify_consumer(
+        pool.clone(),
+        e.clone(),
+        move |p, _| {
+            let hold = hold.clone();
+            let t = p.target.unwrap();
+            let first = t.session_id.as_deref() == Some("block");
+            let id = e.register_sent_target(t.clone()).unwrap().0;
+            shown.send((id, t.request_id)).unwrap();
+            async move {
+                if first {
+                    hold.notified().await;
+                }
+            }
+        },
+        move |ids| {
+            removed.send(ids).unwrap();
+            std::future::ready(())
+        },
+    ));
+    tokio::task::yield_now().await;
+    pool.send_test_state("h", connected(20));
+    pool.send_test_stream_lagged("h", 20);
+    let rpc = timeout(max, r.recv()).await.unwrap().unwrap();
+    pool.send_test_envelope("h", 21, Some("block"), finish("block", true, false, None));
+    let _ = timeout(max, seen.recv()).await.unwrap().unwrap();
+    pool.send_test_envelope("h", 25, Some("s"), finish("old", false, true, None));
+    pool.send_test_envelope(
+        "h",
+        26,
+        Some("s"),
+        Event::TurnStarted {
+            turn_id: "new".into(),
+            kind: mesh_protocol::TurnKind::Chat,
+        },
+    );
+    pool.send_test_envelope("h", 30, Some("s"), approval("ap", "s", "Read", None));
+    rpc.reply_tx
+        .send(Ok(Reply::Pending {
+            active_turns: Some(HashMap::from([("s".into(), "new".into())])),
+            approvals: vec![approval_req("ap", "s", "Read", 30)],
+            questions: vec![],
+        }))
+        .unwrap();
+    tokio::task::yield_now().await;
+    gate.notify_one();
+    let (id, req) = timeout(max, seen.recv()).await.unwrap().unwrap();
+    assert_eq!(req.as_deref(), Some("ap"));
+    pool.send_test_envelope("h", 31, Some("fence"), finish("end", true, false, None));
+    let (_, rid) = timeout(max, seen.recv()).await.unwrap().unwrap();
+    assert!(rid.is_none());
+    assert!(seen.try_recv().is_err());
+    assert!(gone.try_recv().is_err());
+    // 新轮真正结束时按同一请求身份撤回，不能为了保护新审批而永久保留。
+    pool.send_test_envelope("h", 32, Some("s"), finish("new", false, true, None));
+    assert_eq!(timeout(max, gone.recv()).await.unwrap().unwrap(), vec![id]);
+    assert!(n.dismiss_session("h", "s").0.is_empty());
+    shutdown_consumer(pool, &["h"], task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_hub_stale_pending() {
+    use super::tests::approval;
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
+    let _initial = pool.insert_test_slot("h", connected(1));
+    let n = Arc::new(NotifyEngine::new());
+    let (mut rx, task) = spawn_consumer(&pool, &n).await;
+    pool.send_test_state("h", connected(1));
+    pool.send_test_envelope("h", 2, Some("s"), approval("a", "s", "Read", None));
+    let notice = recv_note(&mut rx, "首条审批").await;
+    let _ = n.register_sent_target(notice.target.unwrap()).unwrap();
+    pool.remove_test_slot("h");
+    pool.send_test_state(
+        "h",
+        crate::traits::ConnectionState::Disconnected { reason: None },
+    );
+    tokio::task::yield_now().await;
+    let mut now = pool.insert_test_slot("h", connected(10));
+    pool.send_test_state("h", crate::traits::ConnectionState::Connecting);
+    pool.send_test_state("h", connected(10));
+    n.observe_reply(
+        "h",
+        &Reply::Sessions {
+            sessions: vec![session("s", "s", None)],
+        },
+    );
+    let rpc = tokio::time::timeout(Duration::from_secs(1), now.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(rpc.command, Command::ListPending));
+    rpc.reply_tx
+        .send(Ok(Reply::Pending {
+            active_turns: None,
+            approvals: vec![],
+            questions: vec![],
+        }))
+        .unwrap();
+    tokio::task::yield_now().await;
+    pool.send_test_envelope("h", 11, Some("fence"), finish("fence", true, false, None));
+    let _ = recv_note(&mut rx, "等待消费者处理完毕").await;
+    assert!(now.try_recv().is_err());
+    assert!(n.dismiss_session("h", "s").0.is_empty());
+    shutdown_consumer(pool, &["h"], task).await;
+}
+
+#[test]
+fn parent_collab_real_order() {
+    use super::tests::send;
+    use mesh_protocol::{CollabTurn, SessionStatus, TurnKind};
+    for idle in [false, true] {
+        let n = NotifyEngine::new();
+        let mut s = session("p", "主", None);
+        let mut child = session("c", "子", Some("p"));
+        s.status = SessionStatus::Running;
+        child.status = SessionStatus::Running;
+        let update = |s| Event::SessionUpdated {
+            session: Box::new(s),
+        };
+        let chat = |id: &str| Event::TurnStarted {
+            turn_id: id.into(),
+            kind: TurnKind::Chat,
+        };
+        let ct:CollabTurn=serde_json::from_value(serde_json::json!({
+            "turn_id":"child","parent_id":"p","child_id":"c","round":1,"status":"running","created_at":0
+        })).unwrap();
+        send(&n, "h", 1, Some("p"), update(s.clone()));
+        send(&n, "h", 2, Some("p"), chat("pt1"));
+        send(&n, "h", 3, Some("c"), update(child));
+        send(&n, "h", 4, Some("c"), chat("child"));
+        send(&n, "h", 5, Some("p"), Event::CollabTurnUpdated { turn: ct });
+        let mut end = s.clone();
+        end.status = SessionStatus::Idle;
+        end.unread = true;
+        send(&n, "h", 6, Some("p"), update(end.clone()));
+        assert!(send(&n, "h", 7, Some("p"), finish("pt1", true, false, None)).is_empty());
+        send(&n, "h", 8, Some("p"), update(s));
+        send(&n, "h", 9, Some("p"), chat("pt2"));
+        if idle {
+            send(&n, "h", 10, Some("p"), update(end));
+        }
+        let count = send(&n, "h", 11, Some("p"), finish("pt2", true, false, None)).len();
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn gap_single_finish() {
+    use super::{apply_connection_state, tests::send};
+    use crate::traits::ConnectionState;
+    use mesh_protocol::SessionStatus;
+    use std::collections::HashSet;
+    for ok in [false, true] {
+        let n = NotifyEngine::new();
+        let mut live = HashSet::new();
+        apply_connection_state(&mut live, &n, "h1", &connected(0));
+        let mut s = session("s1", "任务", None);
+        s.status = SessionStatus::Running;
+        let update = |s| mesh_protocol::Event::SessionUpdated {
+            session: Box::new(s),
+        };
+        send(&n, "h1", 10, Some("s1"), update(s.clone()));
+        apply_connection_state(
+            &mut live,
+            &n,
+            "h1",
+            &ConnectionState::Reconnecting { attempt: 1 },
+        );
+        apply_connection_state(&mut live, &n, "h1", &connected(12));
+        s.status = if ok {
+            SessionStatus::Idle
+        } else {
+            SessionStatus::Error
+        };
+        s.unread = true;
+        send(&n, "h1", 11, Some("s1"), update(s));
+        assert_eq!(
+            send(&n, "h1", 12, Some("s1"), finish("t1", ok, false, None)).len(),
+            1
+        );
+        assert!(n.drain_catchups().is_empty());
+        assert_eq!(
+            send(&n, "h1", 13, Some("s1"), finish("t2", ok, false, None)).len(),
+            1
+        );
+    }
 }

@@ -217,11 +217,13 @@ pub fn mesh_sync_notify_prefs(
     done: bool,
     failed: bool,
     approval: bool,
+    sound: bool,
 ) {
     state.notifier.set_prefs(NotifyPrefs {
         done,
         failed,
         approval,
+        sound,
     });
 }
 

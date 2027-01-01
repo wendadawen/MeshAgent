@@ -9,7 +9,7 @@ use crate::error::ErrorPayload;
 use crate::event::EventEnvelope;
 use crate::model::{LinkInfo, ServerInfo};
 
-/// 当前通信协议版本号（v5 起启用加密前 Zstd 明文帧压缩）。
+/// 当前通信协议版本号，任何契约改动都要递增。
 pub const PROTOCOL_VERSION: u16 = 6;
 
 /// 客户端发往服务端的帧。

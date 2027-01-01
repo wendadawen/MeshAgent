@@ -17,6 +17,7 @@ fn lightweight_queries_have_no_history_or_telemetry() -> Result<(), serde_json::
     }
     for reply in [
         Reply::Pending {
+            active_turns: None,
             approvals: vec![],
             questions: vec![],
         },

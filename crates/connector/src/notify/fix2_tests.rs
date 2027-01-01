@@ -149,7 +149,7 @@ fn v50_326_completed_seq_does_not_block_old_informational_card_dismissal() {
                 .expect("t"),
         )
         .expect("id");
-    let _ = n.reconcile_pending_notice("h1", Some(20), Some(30), &[], &[]);
+    let _ = n.reconcile_pending_notice("h1", Some(30), None, &[], &[]);
     let mut archived = session("s1", "旧", None);
     archived.archived = true;
     let dismissed = n

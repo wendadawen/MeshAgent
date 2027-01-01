@@ -470,6 +470,7 @@ impl NotificationSlots {
                     if !clean_sid.is_empty() {
                         self.guard.mark_unarchived(hub_id, clean_sid);
                         if !session.unread {
+                            self.guard.record_finish(hub_id, clean_sid, None);
                             dismissed.extend(
                                 self.dismiss_session_informational(hub_id, clean_sid, env.seq),
                             );
@@ -477,9 +478,17 @@ impl NotificationSlots {
                     }
                 }
                 Event::TurnFinished {
-                    ok, interrupted, ..
+                    turn_id,
+                    ok,
+                    interrupted,
+                    ..
                 } => {
                     if let Some(session_id) = sid {
+                        self.guard.record_finish(
+                            hub_id,
+                            session_id,
+                            (!*interrupted).then_some(turn_id),
+                        );
                         dismissed.extend(self.dismiss_session_decisions(
                             hub_id,
                             session_id,
@@ -547,3 +556,43 @@ fn take_matching_slots(
 #[cfg(test)]
 #[path = "slots_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn late_done_after_read() {
+    let mut slots = NotificationSlots::default();
+    let done = NotifyTarget::new("h", Some("s"), NotifyTargetKind::Done, Some("t1"), None).unwrap();
+    let session:mesh_protocol::Session=serde_json::from_value(serde_json::json!({
+       "id":"s","title":"任务","provider":"codex","model":"test","status":"idle","permission":"auto",
+       "archived":false,"unread":false,"created_at":0,"updated_at":1,"context_limit":0,"context_used":null
+    })).unwrap();
+    let finish = tests::seq_envelope(10, Some("s"), tests::turn_finished(true, false));
+    let read = tests::seq_envelope(
+        11,
+        Some("s"),
+        Event::SessionUpdated {
+            session: Box::new(session),
+        },
+    );
+    assert!(
+        slots
+            .dismiss_for_events("h", &[finish.clone(), read])
+            .is_empty()
+    );
+    assert!(slots.allocate(Some(&done)).is_none());
+    let mut newer = finish;
+    newer.seq = 12;
+    if let Event::TurnFinished { turn_id, .. } = &mut newer.event {
+        *turn_id = "t2".into();
+    }
+    slots.dismiss_for_events("h", &[newer]);
+    assert!(slots.allocate(Some(&done)).is_none());
+    assert!(
+        slots
+            .allocate(Some(&NotifyTarget {
+                turn_id: Some("t2".into()),
+                ..done
+            }))
+            .is_some()
+    );
+}

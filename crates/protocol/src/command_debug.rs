@@ -225,8 +225,11 @@ impl fmt::Debug for Command {
             Self::ReorderPinnedSessions { session_ids } => {
                 fmt_cmd_struct!(f, "ReorderPinnedSessions", session_ids)
             }
-            Self::MarkSessionRead { session_id } => {
-                fmt_cmd_struct!(f, "MarkSessionRead", session_id)
+            Self::MarkSessionRead {
+                session_id,
+                updated_at,
+            } => {
+                fmt_cmd_struct!(f, "MarkSessionRead", session_id, updated_at)
             }
             Self::CompactSession { session_id } => {
                 fmt_cmd_struct!(f, "CompactSession", session_id)

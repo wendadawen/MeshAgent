@@ -329,9 +329,10 @@ async fn dispatch_inner(
         C::ReorderPinnedSessions { session_ids } => {
             session::reorder_pinned_sessions(state, link_id, session_ids).await
         }
-        C::MarkSessionRead { session_id } => {
-            session::run_op(state, link_id, session_id, SessionOp::MarkRead).await
-        }
+        C::MarkSessionRead {
+            session_id,
+            updated_at,
+        } => session::run_op(state, link_id, session_id, SessionOp::MarkRead(updated_at)).await,
         C::CompactSession { session_id } => {
             session::run_op(state, link_id, session_id, SessionOp::Compact).await
         }

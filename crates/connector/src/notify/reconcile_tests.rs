@@ -335,6 +335,7 @@ async fn stream_lagged_reconcile_marks_vanished_requests_resolved_and_dismisses(
         .expect("rpc");
     assert!(matches!(rpc.command, Command::ListPending));
     let _ = rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-keep", "s2", "Read", 3)],
         questions: Vec::new(),
     }));

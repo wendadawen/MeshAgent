@@ -45,7 +45,7 @@ async fn errored_top_level_session_marks_unread_and_clears_on_read_while_interru
     // 点开会话调用 mark_session_read 后消除未读红点并广播 SessionUpdated。
     let read = h
         .manager
-        .mark_session_read(&parent.id)
+        .mark_session_read(&parent.id, errored.updated_at)
         .await
         .map_err(|e| e.to_string())?;
     assert!(!read.unread);
@@ -221,7 +221,13 @@ async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_
         (running, finished)
     };
     assert!(finished.session.unread && finished.rev > running_rev);
-    let read = m.mark_session_read(&session.id).await?;
+    let stale = m
+        .mark_session_read(&session.id, finished.session.updated_at - 1)
+        .await?;
+    assert!(stale.unread, "补发的旧版已读不能清除新结果");
+    let read = m
+        .mark_session_read(&session.id, finished.session.updated_at)
+        .await?;
     assert!(!read.unread && read.status == SessionStatus::Idle);
     let last_seq = h.store.latest_seq().await?;
     let mut rx = m.subscribe();
@@ -230,7 +236,10 @@ async fn stale_running_and_unread_snapshots_cannot_overwrite_or_broadcast_after_
     live.persist_snapshot(&m.engine, running_rev, &running, None)
         .await?;
     assert_eq!(h.store.get_session(&session.id).await?, Some(read.clone()));
-    assert_eq!(m.mark_session_read(&session.id).await?, read);
+    assert_eq!(
+        m.mark_session_read(&session.id, read.updated_at).await?,
+        read
+    );
     assert!(matches!(
         rx.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -247,6 +256,8 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     let m = Arc::clone(&h.manager);
     let session = m.create_session(mock_params(None, None, None)).await?;
     let live = m.live_for(&session.id).await?;
+    // 在计时前创建冷启动目录，等待窗口只观察会话锁的交错。
+    m.engine.resolve_working_dir(&session).await?;
     // 预置未读状态并落盘，模拟一轮结束后等待用户阅读。
     {
         let mut state = live.inner.lock().await;
@@ -280,7 +291,7 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     live.inner.lock().await.session.context_used = None;
     let read_task = tokio::spawn({
         let (m, sid) = (Arc::clone(&m), session.id.clone());
-        async move { m.mark_session_read(&sid).await }
+        async move { m.mark_session_read(&sid, session.updated_at).await }
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         while !read_task.is_finished() {

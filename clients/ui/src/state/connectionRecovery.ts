@@ -40,7 +40,7 @@ export function refreshAlertAway(alerts: Alert[]): Alert[] {
   });
 }
 
-/** 补齐静默收敛器：末条事件被 StreamFilter 跳过导致 seq 未达 catchupUntil 时，静默期满仅刷出未决决策并保持补齐水位防护。 */
+/** 补齐静默收敛器：末条事件被 StreamFilter 跳过导致 seq 未达 catchupUntil 时，静默期满刷出仍有效的提醒并保持补齐水位防护。 */
 export function createCatchupFlushController(opts: {
   isActive: (epoch: number) => boolean;
   getBridge: () => ClientBridge | null;

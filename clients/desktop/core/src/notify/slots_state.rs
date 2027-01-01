@@ -136,6 +136,8 @@ pub(super) struct SlotGuardState {
     request_gen: u64,
     request_gens: BoundedMap<RequestKey, u64>,
     archived_sessions: BoundedSet<SessionKey>,
+    // 同一会话只允许最新、尚未读过的轮次投递信息卡。
+    latest_finish: BoundedMap<SessionKey, Option<String>>,
     resolved_requests: BoundedSet<RequestKey>,
     deferred_questions: BoundedMap<QuestionKey, (bool, u64)>,
 }
@@ -162,7 +164,23 @@ impl SlotGuardState {
         true
     }
 
+    pub(super) fn record_finish(&mut self, hub_id: &str, sid: &str, turn_id: Option<&str>) {
+        self.latest_finish
+            .insert((hub_id.into(), sid.into()), turn_id.map(str::to_owned));
+    }
+
     pub(super) fn is_target_blocked(&self, target: &NotifyTarget) -> bool {
+        if matches!(
+            target.kind,
+            NotifyTargetKind::Done | NotifyTargetKind::Failed
+        ) && let Some(sid) = &target.session_id
+            && let Some(latest) = self
+                .latest_finish
+                .get(&(target.hub_id.clone(), sid.clone()))
+            && (latest.is_none() || *latest != target.turn_id)
+        {
+            return true;
+        }
         if let Some(sid) = target.session_id.as_deref()
             && self
                 .archived_sessions
@@ -198,6 +216,7 @@ impl SlotGuardState {
         self.last_seen_seq.remove(hub_id);
         self.lag_epochs.remove(hub_id);
         self.request_gens.retain(|(h, _, _, _), _| h != hub_id);
+        self.latest_finish.retain(|(h, _), _| h != hub_id);
         self.archived_sessions.retain(|(h, _)| h != hub_id);
         self.resolved_requests.retain(|(h, _, _, _)| h != hub_id);
         self.deferred_questions.retain(|(h, _, _), _| h != hub_id);

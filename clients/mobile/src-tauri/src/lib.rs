@@ -63,9 +63,12 @@ fn register_notification_action_listener(
         let performed = performed.clone();
         // has_hub 即便缓存命中也要读取文件元数据，不能占用插件回调线程。
         tauri::async_runtime::spawn_blocking(move || {
-            if let Some(target) = notify::handle_action_performed(&notifier, &performed, |hub_id| {
-                hubs.has_hub(hub_id)
-            }) {
+            if let Some(target) = notify::handle_action_performed(
+                &emit_app.state::<notify::MobileNotifyQueue>(),
+                &notifier,
+                &performed,
+                |hub_id| hubs.has_hub(hub_id),
+            ) {
                 emit_notification_click(&emit_app, target, |stale| {
                     notifier.stash_failed_emit(stale);
                 });
@@ -300,7 +303,7 @@ pub fn run() {
             if let Err(err) = spawn_network_wake_listener(&data_dir, Arc::clone(&pool)) {
                 tracing::warn!("启动移动端原生切网唤醒监听失败: {err}");
             }
-            let notifier = Arc::new(NotifyEngine::new());
+            let notifier = Arc::new(notify::load_engine(&data_dir,|id|hubs.has_hub(id)));
             let active_session = Arc::new(notify::ActiveSessionTracker::default());
             app.manage(notify::MobileNotifyQueue::spawn(app.handle().clone()));
             app.manage(MobileState {

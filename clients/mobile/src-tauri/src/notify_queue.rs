@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use mesh_connector::notify::{FIRST_NOTIFICATION_ID, NotificationPayload, NotifyEngine};
+use mesh_connector::notify::{
+    FIRST_NOTIFICATION_ID, NotificationPayload, NotifyEngine, NotifyTarget, TAP_ACTION_ID,
+};
 use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -37,9 +39,6 @@ enum NotifyOp {
     RefreshSummaries {
         updates: Vec<(i32, u64, u64, NotificationPayload)>,
     },
-    RemoveActive {
-        ids: Vec<i32>,
-    },
 }
 
 #[derive(Default)]
@@ -64,6 +63,15 @@ impl ShowGate {
             self.latest_refresh_seq.remove(id);
             self.failed_tokens.remove(id);
         }
+    }
+
+    // 展示完成时若已撤回或被新一代覆盖，与超时清理共用同一批去重撤回。
+    fn finish_display(&mut self, id: i32, token: u64) -> bool {
+        if self.live_tokens.get(&id) == Some(&token) {
+            return true;
+        }
+        self.pending_removes.insert(id);
+        false
     }
 
     fn remove_if_token(&mut self, id: i32, token: u64) -> bool {
@@ -122,17 +130,10 @@ impl MobileNotifyQueue {
                         drain_pending_removes(&worker_gate, &remove_fn).await;
                         match op {
                             NotifyOp::Show(task) => {
-                                handle_show_op(&worker_gate, &show_fn, &remove_fn, task).await;
+                                handle_show_op(&worker_gate, &show_fn, task).await;
                             }
                             NotifyOp::RefreshSummaries { updates } => {
-                                handle_refresh_op(&worker_gate, &show_fn, &remove_fn, updates).await;
-                            }
-                            NotifyOp::RemoveActive { ids } => {
-                                let remove_fn = Arc::clone(&remove_fn);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    remove_fn.lock().unwrap_or_else(PoisonError::into_inner)(ids);
-                                })
-                                .await;
+                                handle_refresh_op(&worker_gate, &show_fn, updates).await;
                             }
                         }
                     }
@@ -186,15 +187,20 @@ impl MobileNotifyQueue {
         if gate.closed {
             return;
         }
-        if let Err(err) = self.tx.try_send(NotifyOp::RemoveActive { ids }) {
-            let overflow_ids = match err {
-                mpsc::error::TrySendError::Full(NotifyOp::RemoveActive { ids })
-                | mpsc::error::TrySendError::Closed(NotifyOp::RemoveActive { ids }) => ids,
-                _ => return,
-            };
-            gate.pending_removes.extend(overflow_ids);
-            self.wake.notify_one();
-        }
+        gate.pending_removes.extend(ids);
+        self.wake.notify_one();
+    }
+
+    // 与槽位登记保持 gate → engine 的同一锁序。先消费当前 ID，禁止旧点击在解锁后清掉复用槽。
+    pub(super) fn consume_click(
+        &self,
+        engine: &NotifyEngine,
+        id: i32,
+        has_hub: impl Fn(&str) -> bool,
+    ) -> Option<NotifyTarget> {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.invalidate(&[id]);
+        engine.resolve_click(TAP_ACTION_ID, Some(id), has_hub)
     }
 
     pub(super) fn enqueue_remove(&self, ids: Vec<i32>) {
@@ -234,13 +240,11 @@ impl MobileNotifyQueue {
 
     /// 清理未成功展示的登记项：仅在 `remove_if_token` 命中时，于持有 `gate` 锁的临界区内
     /// 注销 `engine`（严格保持 `gate -> engine` 单向锁序）；复用槽位或超时在途时同步补撤卡片。
-    fn cleanup_show_failure(&self, engine: &NotifyEngine, id: i32, token: u64, force_remove: bool) {
+    fn cleanup_show_failure(&self, engine: &NotifyEngine, id: i32, token: u64) {
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         if gate.remove_if_token(id, token) {
             engine.unregister_sent_target(id);
-            if force_remove {
-                self.enqueue_remove_locked(&mut gate, vec![id]);
-            }
+            self.enqueue_remove_locked(&mut gate, vec![id]);
         }
     }
 
@@ -294,17 +298,25 @@ impl MobileNotifyQueue {
             (id, token)
         };
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(ShowOutcome::Shown)) => true,
+            Ok(Ok(ShowOutcome::Shown)) => {
+                if let Some(id) = id {
+                    let gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+                    if gate.live_tokens.get(&id) == Some(&token) {
+                        engine.confirm_display(id);
+                    }
+                }
+                true
+            }
             Ok(Ok(ShowOutcome::Suppressed)) => false,
             Ok(Ok(ShowOutcome::Failed)) => {
                 if let Some(id) = id {
-                    self.cleanup_show_failure(engine, id, token, true);
+                    self.cleanup_show_failure(engine, id, token);
                 }
                 false
             }
             Ok(Err(_)) | Err(_) => {
                 if let Some(id) = id {
-                    self.cleanup_show_failure(engine, id, token, true);
+                    self.cleanup_show_failure(engine, id, token);
                 }
                 tracing::warn!("等待移动端通知展示回执超时或通道关闭，已回收并补撤登记项");
                 false
@@ -342,14 +354,9 @@ where
     .await;
 }
 
-async fn handle_show_op<F, R>(
-    gate: &Arc<Mutex<ShowGate>>,
-    show_fn: &Arc<Mutex<F>>,
-    remove_fn: &Arc<Mutex<R>>,
-    task: ShowTask,
-) where
+async fn handle_show_op<F>(gate: &Arc<Mutex<ShowGate>>, show_fn: &Arc<Mutex<F>>, task: ShowTask)
+where
     F: FnMut(Option<i32>, NotificationPayload, &'static str) -> bool + Send + 'static,
-    R: FnMut(Vec<i32>) + Send + 'static,
 {
     let ShowTask {
         id,
@@ -377,25 +384,14 @@ async fn handle_show_op<F, R>(
     .await
     .unwrap_or(false);
     let outcome = if ok {
-        if let Some(id) = id {
-            let still_live = gate
-                .lock()
+        if id.is_none_or(|id| {
+            gate.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .live_tokens
-                .get(&id)
-                == Some(&token);
-            if !still_live {
-                let remove_fn = Arc::clone(remove_fn);
-                let _ = tokio::task::spawn_blocking(move || {
-                    remove_fn.lock().unwrap_or_else(PoisonError::into_inner)(vec![id]);
-                })
-                .await;
-                ShowOutcome::Suppressed
-            } else {
-                ShowOutcome::Shown
-            }
-        } else {
+                .finish_display(id, token)
+        }) {
             ShowOutcome::Shown
+        } else {
+            ShowOutcome::Suppressed
         }
     } else {
         if let Some(id) = id {
@@ -410,21 +406,18 @@ async fn handle_show_op<F, R>(
     let _ = done.send(outcome);
 }
 
-async fn handle_refresh_op<F, R>(
+async fn handle_refresh_op<F>(
     gate: &Arc<Mutex<ShowGate>>,
     show_fn: &Arc<Mutex<F>>,
-    remove_fn: &Arc<Mutex<R>>,
     updates: Vec<(i32, u64, u64, NotificationPayload)>,
 ) where
     F: FnMut(Option<i32>, NotificationPayload, &'static str) -> bool + Send + 'static,
-    R: FnMut(Vec<i32>) + Send + 'static,
 {
     if updates.is_empty() {
         return;
     }
     let gate = Arc::clone(gate);
     let show_fn = Arc::clone(show_fn);
-    let remove_fn = Arc::clone(remove_fn);
     let _ = tokio::task::spawn_blocking(move || {
         let mut f = show_fn.lock().unwrap_or_else(PoisonError::into_inner);
         for (id, token, rseq, payload) in updates {
@@ -435,15 +428,9 @@ async fn handle_refresh_op<F, R>(
                     && g.failed_tokens.get(&id) != Some(&token)
             };
             if is_current && f(Some(id), payload, "刷新汇总通知失败") {
-                let still_live = gate
-                    .lock()
+                gate.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .live_tokens
-                    .get(&id)
-                    == Some(&token);
-                if !still_live {
-                    remove_fn.lock().unwrap_or_else(PoisonError::into_inner)(vec![id]);
-                }
+                    .finish_display(id, token);
             }
         }
     })

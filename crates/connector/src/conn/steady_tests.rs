@@ -15,7 +15,8 @@ use crate::conn::test_harness::{
 use crate::traits::ConnectionState;
 
 use super::super::beat::{
-    Beat, PendingBeat, advance_beat_on_timeout, disarm_probe_race, send_heartbeat,
+    Beat, BeatKind, PendingBeat, WritePhase, advance_beat_on_timeout, disarm_probe_race,
+    send_heartbeat,
 };
 use super::super::io::{ConnIo, HeartbeatSlot, OutboundRpc, Pending};
 use super::super::{ConnTiming, SessionEnd};
@@ -28,11 +29,12 @@ fn pending_beat(deadline: Instant, token_ts: i64, sent_at: Instant, is_probe: bo
         sent_at,
         progress_mark: sent_at,
         read_progress_mark: sent_at,
-        stalled_extended: false,
-        wired: false,
-        is_probe,
-        race_at: None,
-        fresh_after: None,
+        phase: WritePhase::Queued,
+        kind: if is_probe {
+            BeatKind::InFlight
+        } else {
+            BeatKind::Regular
+        },
         deadline_cap: None,
     })
 }
@@ -86,7 +88,7 @@ async fn continuous_chunk_progress_keeps_wait_ack_alive_beyond_multiple_interval
     // 在 deadline 前 100ms 结束上传让心跳上线：必须按真实上线时刻重新给予完整 15s RTT 窗口。
     let Beat::Pending(PendingBeat {
         deadline,
-        is_probe: false,
+        kind: BeatKind::Regular,
         ..
     }) = beat
     else {
@@ -103,8 +105,8 @@ async fn continuous_chunk_progress_keeps_wait_ack_alive_beyond_multiple_interval
         "心跳刚上线 100ms 不得误判超时"
     );
     match beat {
-        Beat::Pending(p) if !p.is_probe => {
-            assert!(p.wired);
+        Beat::Pending(p) if matches!(p.kind, BeatKind::Regular) => {
+            assert_eq!(p.phase, WritePhase::Sent);
             assert_eq!(p.deadline, wire_sent + hb_timeout);
         }
         _ => panic!("应保持常规心跳等待态"),
@@ -153,7 +155,7 @@ async fn probe_dead_write_is_bounded_by_probe_limit_not_heartbeat_timeout() {
     );
     let Beat::Pending(PendingBeat {
         deadline,
-        is_probe: true,
+        kind: BeatKind::InFlight,
         ..
     }) = beat
     else {
@@ -192,11 +194,11 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
         sent_at: probe_started,
         progress_mark: probe_started,
         read_progress_mark: probe_started,
-        stalled_extended: false,
-        wired: false,
-        is_probe: true,
-        race_at: Some(probe_started + Duration::from_millis(250)),
-        fresh_after: Some(probe_started),
+        phase: WritePhase::Queued,
+        kind: BeatKind::Wake {
+            race_at: Some(probe_started + Duration::from_millis(250)),
+            fresh_after: probe_started,
+        },
         deadline_cap: None,
     });
     let mut replacement = None;
@@ -206,8 +208,10 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
     assert!(matches!(
         beat,
         Beat::Pending(PendingBeat {
-            is_probe: true,
-            race_at: Some(_),
+            kind: BeatKind::Wake {
+                race_at: Some(_),
+                ..
+            },
             ..
         })
     ));
@@ -215,8 +219,10 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
     assert!(matches!(
         beat,
         Beat::Pending(PendingBeat {
-            is_probe: true,
-            race_at: Some(_),
+            kind: BeatKind::Wake {
+                race_at: Some(_),
+                ..
+            },
             ..
         })
     ));
@@ -227,8 +233,7 @@ async fn wake_from_sleep_ignores_stale_buffered_frame_for_disarm() {
     assert!(matches!(
         beat,
         Beat::Pending(PendingBeat {
-            is_probe: true,
-            race_at: None,
+            kind: BeatKind::Wake { race_at: None, .. },
             ..
         })
     ));
@@ -427,11 +432,11 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
         sent_at: t0,
         progress_mark: t0,
         read_progress_mark: t0,
-        stalled_extended: false,
-        wired: false,
-        is_probe: true,
-        race_at: Some(t0 + Duration::from_millis(250)),
-        fresh_after: Some(t0),
+        phase: WritePhase::Queued,
+        kind: BeatKind::Wake {
+            race_at: Some(t0 + Duration::from_millis(250)),
+            fresh_after: t0,
+        },
         deadline_cap: None,
     });
     tokio::time::advance(probe_t).await;
@@ -450,9 +455,7 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
             BeatSpec {
                 sent_at: s,
                 deadline: s + hb_t,
-                is_probe: false,
-                race_at: None,
-                fresh_after: None,
+                kind: BeatKind::Regular,
             },
         )
         .expect("常规心跳");
@@ -472,7 +475,7 @@ async fn stalled_hb_seq_bypass_wake_cap_and_writer_send_fail_are_bounded() {
     tokio::task::yield_now().await;
     assert!(matches!(
         probe.beat,
-        Beat::Pending(p) if p.fresh_after == Some(wake_at) && p.deadline_cap == Some(s + hb_t)
+        Beat::Pending(p) if p.kind.fresh_after()== Some(wake_at) && p.deadline_cap == Some(s + hb_t)
     ));
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(advance_beat_on_timeout(&mut probe.beat, &io2, Instant::now(), hb_t, probe_t).is_err());
@@ -562,11 +565,11 @@ async fn inbound_read_progress_keeps_wired_probe_alive_during_large_download_and
         sent_at: wake_at,
         progress_mark: wake_at,
         read_progress_mark: stale_read - Duration::from_millis(10),
-        stalled_extended: false,
-        wired: true,
-        is_probe: true,
-        race_at: None,
-        fresh_after: Some(wake_at),
+        phase: WritePhase::Sent,
+        kind: BeatKind::Wake {
+            race_at: None,
+            fresh_after: wake_at,
+        },
         deadline_cap: Some(wake_at + probe_t),
     });
     tokio::time::advance(probe_t).await;

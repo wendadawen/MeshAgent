@@ -194,7 +194,7 @@ impl LiveState {
             !interrupted && !self.session.archived && self.session.parent_id.is_none();
         crate::sessions::pump::sync_pending_summary(self);
         let now = now_ms();
-        self.session.updated_at = now;
+        self.session.updated_at = now.max(self.session.updated_at.saturating_add(1));
         self.mark_active(now);
         let (rev, session) = self.snapshot();
         Some(FinishedTurn {

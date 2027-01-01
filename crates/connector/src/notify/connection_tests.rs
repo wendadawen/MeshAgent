@@ -529,10 +529,12 @@ async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drop
         .expect("应发起第 2 轮异步 ListPending")
         .expect("rpc");
     let _ = first_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-stale", "s1", "StaleTool", 1)],
         questions: Vec::new(),
     }));
     let _ = second_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-fresh", "s1", "FreshTool", 2)],
         questions: Vec::new(),
     }));
@@ -546,6 +548,7 @@ async fn stream_lagged_reconcile_runs_async_without_blocking_other_hubs_and_drop
         .expect("RecvError::Lagged 应触发异步 ListPending")
         .expect("rpc");
     let _ = lag_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-lagged", "s1", "LagTool", 3)],
         questions: Vec::new(),
     }));

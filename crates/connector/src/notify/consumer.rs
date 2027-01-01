@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalRequest, Command, QuestionRequest, Reply};
+use mesh_protocol::{Command, Reply};
 use tokio::task::JoinSet;
 
 use crate::pool::HubPool;
@@ -38,10 +38,12 @@ pub(super) fn apply_connection_state(
 ) -> ConnectionAction {
     match state {
         ConnectionState::Connected {
-            latest_seq, via, ..
+            latest_seq,
+            conn_gen,
+            ..
         } => {
             let became_connected = connected_hubs.insert(hub_id.to_owned());
-            match engine.on_connected_state(hub_id, *latest_seq, *via, !became_connected) {
+            match engine.on_connected_state(hub_id, *latest_seq, *conn_gen, !became_connected) {
                 ConnectedTransition::Steady => ConnectionAction::Connected { became_connected },
                 ConnectedTransition::Jumped => ConnectionAction::Jumped { became_connected },
                 ConnectedTransition::Reset => ConnectionAction::Reset,
@@ -51,7 +53,9 @@ pub(super) fn apply_connection_state(
         | ConnectionState::Disconnected { .. }
         | ConnectionState::Reconnecting { .. } => {
             connected_hubs.remove(hub_id);
-            engine.on_disconnected(hub_id);
+            if !matches!(state, ConnectionState::Reconnecting { .. }) {
+                engine.on_disconnected(hub_id);
+            }
             ConnectionAction::Disconnected
         }
     }
@@ -71,12 +75,14 @@ pub(super) fn reconcile_connection_states(
             continue;
         }
         if let ConnectionState::Connected {
-            latest_seq, via, ..
+            latest_seq,
+            conn_gen,
+            ..
         } = state
         {
             let was_connected = connected_hubs.contains(hub_id);
             connected_hubs.insert(hub_id.clone());
-            if engine.reconcile_connected(hub_id, *latest_seq, *via, was_connected)
+            if engine.reconcile_connected(hub_id, *latest_seq, *conn_gen, was_connected)
                 == ConnectedTransition::Reset
             {
                 reset_hubs.push(hub_id.clone());
@@ -103,7 +109,7 @@ struct PendingReconcileResult {
     epoch: u64,
     slot_gen: u64,
     snapshot_seq: u64,
-    pending: Option<(Vec<ApprovalRequest>, Vec<QuestionRequest>)>,
+    pending: Option<Reply>,
 }
 type ReconcileSlot = (u64, tokio::task::AbortHandle);
 
@@ -135,6 +141,7 @@ async fn deliver_notice<F, Fut>(
         }
         None => None,
     };
+    notice.payload.silent |= !super::lock_unpoisoned(&engine.prefs).sound;
     deliver(notice.payload, context).await;
 }
 
@@ -212,10 +219,7 @@ fn spawn_pending_reconcile(
         // 严禁用异步完成时刻的全局 latest_seq 豁免归档/回合结束撤回。
         drop(pool);
         let pending = match fetched {
-            Ok(Ok(Reply::Pending {
-                approvals,
-                questions,
-            })) => Some((approvals, questions)),
+            Ok(Ok(reply @ Reply::Pending { .. })) => Some(reply),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
                 tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账失败: {err}");
@@ -283,13 +287,13 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                         catchup_deadlines.remove(&hub_id);
                         continue;
                     }
-                    if let Some((approvals, questions)) = pending {
+                    if let Some(Reply::Pending { active_turns, approvals, questions }) = pending {
                         if connected_hubs.contains(&hub_id) {
                             needs_reconcile.remove(&hub_id);
                             let (notice, stale_ids) = engine.reconcile_pending_notice(
                                 &hub_id,
                                 Some(snapshot_seq),
-                                None,
+                                active_turns.as_ref(),
                                 &approvals,
                                 &questions,
                             );
@@ -347,9 +351,8 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     {
                         continue;
                     }
-                    if let Some(summary) = engine.finish_catchup_timeout(&hub_id)
-                        && hub_alive(&owner, &hub_id)
-                    {
+                    for summary in engine.finish_catchup_timeout(&hub_id) {
+                        if !hub_alive(&owner,&hub_id){break;}
                         deliver_notice(
                             &engine,
                             &mut deliver,
@@ -461,27 +464,14 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                     continue;
                 }
                 match apply_connection_state(&mut connected_hubs, &engine, &hub_id, &state) {
-                    ConnectionAction::Connected { became_connected } => {
-                        if became_connected {
-                            // 重连时若仍有残留异步提问，触发 ListPending 对账清理 Hub 重启后已消失的提问。
-                            if engine.has_active_deferred_questions(&hub_id) {
-                                needs_reconcile.insert(hub_id.clone());
-                            }
-                            if needs_reconcile.contains(&hub_id) {
-                                spawn_pending_reconcile(
-                                    &mut reconcile_tasks,
-                                    &mut reconcile_gens,
-                                    &mut next_epoch,
-                                    &owner,
-                                    &engine,
-                                    hub_id.clone(),
-                                );
-                            }
-                        }
+                    ConnectionAction::Connected {
+                        became_connected: false,
+                    } => {
                         sync_catchup_deadline(&engine, &mut catchup_deadlines, &hub_id);
                     }
-                    ConnectionAction::Jumped { became_connected } => {
-                        if became_connected && engine.has_active_deferred_questions(&hub_id) {
+                    ConnectionAction::Connected { became_connected }
+                    | ConnectionAction::Jumped { became_connected } => {
+                        if became_connected && engine.needs_pending_check(&hub_id) {
                             needs_reconcile.insert(hub_id.clone());
                         }
                         if needs_reconcile.contains(&hub_id) {

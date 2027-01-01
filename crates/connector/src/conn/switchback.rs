@@ -12,18 +12,13 @@ use tokio::time::Instant;
 
 use super::ConnTiming;
 
-/// 双单调唤醒计数：区分常规前台探活与操作系统真实切网事件，避免 watch 通道互相覆盖。
+/// watch 版本表示前台活动，仅真实切网递增网络代。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WakeSignal {
-    pub soft_seq: u64,
     pub net_seq: u64,
 }
 
 impl WakeSignal {
-    pub(crate) fn bump_soft(&mut self) {
-        self.soft_seq = self.soft_seq.wrapping_add(1);
-    }
-
     pub(crate) fn bump_network(&mut self) {
         self.net_seq = self.net_seq.wrapping_add(1);
     }
@@ -34,6 +29,8 @@ const WAKE_RESET_THROTTLE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 pub(super) struct SwitchbackState {
+    degraded_until: Option<Instant>,
+    early_failures: u32,
     /// 最近一次回切局域网后的防乒乓冷却截止时刻。
     cooldown_until: Option<Instant>,
     /// 连续 LAN 探测失败次数（用于指数退避）。
@@ -45,6 +42,22 @@ pub(super) struct SwitchbackState {
 }
 
 impl SwitchbackState {
+    pub(super) fn prefer_relay(&self) -> bool {
+        self.degraded_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+    pub(super) fn degrade(&mut self, timing: &ConnTiming) {
+        let wait = super::session::next_lan_degrade_cooldown(
+            timing.lan_degrade_cooldown,
+            self.early_failures,
+        );
+        self.early_failures = self.early_failures.saturating_add(1);
+        self.degraded_until = Some(Instant::now() + wait);
+    }
+    pub(super) fn clear_degradation(&mut self) {
+        self.early_failures = 0;
+        self.degraded_until = None;
+    }
     /// 刚进入 `Relay` 稳态：按当前退避间隔与防乒乓冷却排定下次探优时间。
     pub(super) fn on_entered_relay(&mut self, now: Instant, timing: &ConnTiming) {
         let wait = self.current_backoff(timing);
@@ -90,6 +103,7 @@ impl SwitchbackState {
 
     /// 收到操作系统真实切网事件（如 5G 切回 Wi-Fi）：绕过 30s 前台节流与旧网络防乒乓冷却，立即安排局域网探优。
     pub(super) fn on_network_changed(&mut self, now: Instant) {
+        self.clear_degradation();
         self.failures = 0;
         self.cooldown_until = None;
         self.last_wake_reset = None;
@@ -100,6 +114,7 @@ impl SwitchbackState {
 
     /// 收到 Hub 最新局域网地址更新：清空旧网络的防乒乓冷却与失败退避，立即安排一轮局域网直连探优。
     pub(super) fn on_lan_urls_updated(&mut self, now: Instant) {
+        self.clear_degradation();
         self.failures = 0;
         self.cooldown_until = None;
         self.last_wake_reset = None;
@@ -110,7 +125,10 @@ impl SwitchbackState {
 
     /// 返回当前下一次允许启动后台 LAN 探测的时刻。
     pub(super) fn next_due(&self) -> Option<Instant> {
-        self.next_probe_at.map(|due| self.apply_cooldown(due))
+        self.next_probe_at.map(|due| {
+            self.apply_cooldown(due)
+                .max(self.degraded_until.unwrap_or(due))
+        })
     }
 
     #[cfg(test)]

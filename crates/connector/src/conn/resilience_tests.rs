@@ -49,7 +49,7 @@ async fn wake_half_open_races_replacement_and_switches_without_disconnect_event(
     assert_eq!(initial_gen, 1);
 
     // 模拟切前台唤醒，但旧连接半开无任何响应：40ms 后并行替代连接应接管，远早于 10s probe_timeout。
-    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+    wake_tx.send_modify(|_| {});
     assert!(matches!(
         peer1.next_frame().await,
         ClientFrame::Heartbeat { .. }
@@ -120,7 +120,7 @@ async fn wake_probe_reply_cancels_inflight_replacement_dial() {
     } = spawn_test_conn(dialer, lan_config(), timing);
     connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
-    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+    wake_tx.send_modify(|_| {});
     let ClientFrame::Heartbeat { ts: probe_ts } = peer1.next_frame().await else {
         panic!("预期唤醒探活心跳");
     };
@@ -234,7 +234,7 @@ async fn wake_during_backoff_resets_backoff_and_reconnects_immediately() {
     })
     .await;
     // 即使退避长达 30s，唤醒后也必须立刻重拨建连。
-    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+    wake_tx.send_modify(|_| {});
     finish_hello(&mut peer1, 1).await;
     wait_state(&mut events, |s| {
         matches!(s, ConnectionState::Connected { .. })
@@ -247,7 +247,7 @@ async fn wake_during_backoff_resets_backoff_and_reconnects_immediately() {
     })
     .await;
     // 再次唤醒确认退避依然可以被立即跳过并成功重连。
-    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+    wake_tx.send_modify(|_| {});
     finish_hello(&mut peer2, 2).await;
     wait_state(&mut events, |s| {
         matches!(s, ConnectionState::Connected { latest_seq: 2, .. })
@@ -434,13 +434,21 @@ async fn replacement_cutover_drains_inflight_rpc_cleanly() {
 
     let epoch = connect_and_ack(&mut peer1, &mut events, &state_rx, 1).await;
 
-    let rpc_reply_rx = submit_rpc(&rpc_tx, epoch, Command::ListLinks, Duration::from_secs(5)).await;
+    let rpc_reply_rx = submit_rpc(
+        &rpc_tx,
+        epoch,
+        Command::RenameCurrentLink {
+            name: "新名".into(),
+        },
+        Duration::from_secs(5),
+    )
+    .await;
     let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
         panic!("预期在途请求");
     };
 
     // 唤醒后旧连接不回心跳，新连接 30ms 后完成握手接管（ReplacementDone）。
-    wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+    wake_tx.send_modify(|_| {});
     assert!(matches!(
         peer1.next_frame().await,
         ClientFrame::Heartbeat { .. }

@@ -242,25 +242,21 @@ async fn inflight_show_timeout_and_reused_slot_failure_retract_orphan_card()
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let mut gate = Some((entered_tx, release_rx));
-    let mut show_count = 0usize;
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let show_log = Arc::clone(&shown);
     let rem_log = Arc::clone(&removed);
     let (queue, join) = MobileNotifyQueue::start(
-        move |_, _, _| {
-            show_count += 1;
-            if show_count == 1
-                && let Some((entered, release)) = gate.take()
-            {
+        move |id, _, _| {
+            let Some(id) = id else { return true };
+            show_log.lock().unwrap().push(id);
+            if let Some((entered, release)) = gate.take() {
                 let _ = entered.send(());
                 let _ = release.blocking_recv();
-                return true;
             }
-            show_count != 3
+            show_log.lock().unwrap().len() != 3
         },
         move |ids| {
-            rem_log
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(ids);
+            rem_log.lock().unwrap().extend(ids);
         },
     );
 
@@ -278,50 +274,30 @@ async fn inflight_show_timeout_and_reused_slot_failure_retract_orphan_card()
     }
     assert!(!first_fut.await);
     let _ = release_tx.send(());
-    wait_until("inflight timeout retract", || {
-        !removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    })
-    .await?;
-    assert!(
-        removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&FIRST_NOTIFICATION_ID)
-    );
-    removed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
-
+    // 第一次超时后，向同一会话分别投递成功和失败。用串行展示回执等待此前所有撤回处理完毕。
+    let card = |title| NotificationPayload {
+        target: NotifyTarget::new("h", Some("s"), NotifyTargetKind::Done, Some(title), None),
+        ..plain_payload(title)
+    };
+    assert!(queue.deliver_async(&engine, card("t1"), "测试").await);
+    assert!(!queue.deliver_async(&engine, card("t2"), "测试").await);
     assert!(
         queue
-            .deliver_async(&engine, summary_payload("旧1条"), "测试")
+            .deliver_async(&engine, plain_payload("栅栏"), "测试")
             .await
     );
-    assert!(
-        !queue
-            .deliver_async(&engine, summary_payload("新2条失败"), "测试")
-            .await
-    );
-    wait_until("reused failure retract", || {
-        !removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    })
-    .await?;
-    assert_eq!(
-        *removed.lock().unwrap_or_else(PoisonError::into_inner),
-        vec![FIRST_NOTIFICATION_ID]
-    );
-    assert!(
-        engine
-            .resolve_click(TAP_ACTION_ID, Some(FIRST_NOTIFICATION_ID), |_| true)
-            .is_none()
-    );
+    let first = FIRST_NOTIFICATION_ID;
+    let reused = first + 1;
+    assert_eq!(*shown.lock().unwrap(), vec![first, reused, reused]);
+    assert_eq!(*removed.lock().unwrap(), vec![first, reused]);
+    assert!(engine.take_pending().is_none());
+    for id in [first, reused] {
+        assert!(
+            engine
+                .resolve_click(TAP_ACTION_ID, Some(id), |_| true)
+                .is_none()
+        );
+    }
     queue.shutdown();
     tokio::time::timeout(WAIT, join).await??;
     Ok(())
@@ -520,4 +496,64 @@ async fn failed_show_blocks_trailing_refresh_and_refresh_shutdown_retracts()
         vec![norm_id]
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn five_decisions_and_two_done() {
+    let tray = Arc::new(Mutex::new(HashSet::new()));
+    let show = tray.clone();
+    let remove = tray.clone();
+    let (q, join) = MobileNotifyQueue::start(
+        move |id, _, _| {
+            show.lock().unwrap().insert(id.unwrap());
+            true
+        },
+        move |ids| {
+            for id in ids {
+                remove.lock().unwrap().remove(&id);
+            }
+        },
+    );
+    let e = NotifyEngine::new();
+    for i in 1..=7 {
+        let k = if i <= 5 {
+            NotifyTargetKind::Approval
+        } else {
+            NotifyTargetKind::Done
+        };
+        let p = NotificationPayload {
+            target: NotifyTarget::new("h", Some(&format!("s{i}")), k, Some("t"), Some("req")),
+            ..plain_payload("提示")
+        };
+        assert_eq!(q.deliver_async(&e, p, "验证").await, i <= 5);
+    }
+    assert_eq!(tray.lock().unwrap().len(), 5);
+    assert!(e.dismiss_informational().is_empty());
+    q.shutdown();
+    tokio::time::timeout(WAIT, join).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tap_releases_gate() {
+    let (q, join) = MobileNotifyQueue::start(|_, _, _| true, |_| {});
+    let e = NotifyEngine::new();
+    for i in 0..40 {
+        let p = NotificationPayload {
+            target: NotifyTarget::new(
+                "h",
+                Some("s"),
+                NotifyTargetKind::Done,
+                Some(&format!("t{i}")),
+                None,
+            ),
+            ..plain_payload("提示")
+        };
+        assert!(q.deliver_async(&e, p, "验证").await);
+        let _ = q.consume_click(&e, FIRST_NOTIFICATION_ID + i, |_| true);
+        q.enqueue_remove(e.dismiss_informational());
+        q.enqueue_remove(e.dismiss_session("h", "s").0);
+    }
+    assert_eq!(q.gate.lock().unwrap().live_tokens.len(), 0);
+    q.shutdown();
+    tokio::time::timeout(WAIT, join).await.unwrap().unwrap();
 }
