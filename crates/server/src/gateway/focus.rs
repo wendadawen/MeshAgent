@@ -148,7 +148,9 @@ impl FocusRegistry {
                 })
                 .min_by_key(|(_, m)| m.registered_seq)
                 .map(|(id, _)| *id);
-            if let Some(victim_id) = victim && let Some(meta) = inner.remove(victim_id) {
+            if let Some(victim_id) = victim
+                && let Some(meta) = inner.remove(victim_id)
+            {
                 let _ = meta.evict_tx.send(true);
             }
         }
