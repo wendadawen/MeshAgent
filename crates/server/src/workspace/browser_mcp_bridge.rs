@@ -152,40 +152,46 @@ enum ReadLineOutcome {
     TooLong,
 }
 
-async fn read_bounded_line(
-    reader: &mut BufReader<ChildStdout>,
-    max_bytes: usize,
-) -> std::io::Result<ReadLineOutcome> {
-    let mut line = Vec::new();
-    let mut overflow = false;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(if overflow {
-                ReadLineOutcome::TooLong
-            } else if line.is_empty() {
-                ReadLineOutcome::Eof
-            } else {
-                ReadLineOutcome::Line(line)
-            });
+// select! 随时可取消 next，已 consume 的字节和溢出状态必须随子进程保留。
+struct LineReader<R> {
+    reader: BufReader<R>,
+    line: Vec<u8>,
+    overflow: bool,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> LineReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            line: Vec::new(),
+            overflow: false,
         }
-        let nl_pos = available.iter().position(|&b| b == b'\n');
-        let take = nl_pos.map_or(available.len(), |i| i + 1);
-        if !overflow {
-            if line.len().saturating_add(take) <= max_bytes {
-                line.extend_from_slice(&available[..take]);
-            } else {
-                overflow = true;
-                line.clear();
+    }
+
+    async fn next(&mut self, max_bytes: usize) -> std::io::Result<ReadLineOutcome> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                return Ok(ReadLineOutcome::Eof);
             }
-        }
-        reader.consume(take);
-        if nl_pos.is_some() {
-            return Ok(if overflow {
-                ReadLineOutcome::TooLong
-            } else {
-                ReadLineOutcome::Line(line)
-            });
+            let newline = available.iter().position(|&b| b == b'\n');
+            let take = newline.map_or(available.len(), |i| i + 1);
+            if !self.overflow {
+                if self.line.len().saturating_add(take) <= max_bytes {
+                    self.line.extend_from_slice(&available[..take]);
+                } else {
+                    self.overflow = true;
+                    self.line.clear();
+                }
+            }
+            self.reader.consume(take);
+            if newline.is_some() {
+                return Ok(if std::mem::take(&mut self.overflow) {
+                    ReadLineOutcome::TooLong
+                } else {
+                    ReadLineOutcome::Line(std::mem::take(&mut self.line))
+                });
+            }
         }
     }
 }
@@ -193,7 +199,7 @@ async fn read_bounded_line(
 struct RunningChild {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: LineReader<ChildStdout>,
 }
 
 async fn write_line(out: &mut (impl AsyncWrite + Unpin), payload: &[u8]) -> std::io::Result<()> {
@@ -266,7 +272,7 @@ async fn handshake_child(
     init_req: Option<&[u8]>,
     init_id_key: Option<&str>,
     initialized_notif: Option<&[u8]>,
-) -> Result<(ChildStdin, BufReader<ChildStdout>), String> {
+) -> Result<(ChildStdin, LineReader<ChildStdout>), String> {
     let mut stdin = child
         .stdin
         .take()
@@ -275,7 +281,7 @@ async fn handshake_child(
         .stdout
         .take()
         .ok_or_else(|| "获取 @playwright/mcp stdout 失败".to_owned())?;
-    let mut reader = BufReader::new(stdout);
+    let mut reader = LineReader::new(stdout);
 
     if let Some(req) = init_req {
         write_line(&mut stdin, req)
@@ -287,13 +293,10 @@ async fn handshake_child(
             if remaining.is_zero() {
                 return Err("重放 @playwright/mcp initialize 握手超时".to_owned());
             }
-            let outcome = tokio::time::timeout(
-                remaining,
-                read_bounded_line(&mut reader, MAX_CHILD_LINE_BYTES),
-            )
-            .await
-            .map_err(|_| "重放 @playwright/mcp initialize 握手超时".to_owned())?
-            .map_err(|e| format!("读取重放 initialize 响应失败: {e}"))?;
+            let outcome = tokio::time::timeout(remaining, reader.next(MAX_CHILD_LINE_BYTES))
+                .await
+                .map_err(|_| "重放 @playwright/mcp initialize 握手超时".to_owned())?
+                .map_err(|e| format!("读取重放 initialize 响应失败: {e}"))?;
             match outcome {
                 ReadLineOutcome::Eof => {
                     return Err("@playwright/mcp 重启握手期间意外退出".to_owned());
@@ -433,7 +436,7 @@ pub(super) async fn run_supervised_bridge(
             }
             outbound = async {
                 match running.as_mut() {
-                    Some(proc) => read_bounded_line(&mut proc.stdout, MAX_CHILD_LINE_BYTES).await,
+                    Some(proc) => proc.stdout.next(MAX_CHILD_LINE_BYTES).await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -499,75 +502,5 @@ pub(super) async fn run_supervised_bridge(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn small_mcp_line_passes_through_verbatim() {
-        let dir = std::env::temp_dir().join(format!("mesh-bmcp-br-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let line =
-            br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}"#;
-        assert_eq!(compact_oversized_mcp_line(line, &dir), line);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn oversized_text_result_spills_full_body_to_file_and_keeps_valid_compact_jsonrpc() {
-        let dir = std::env::temp_dir().join(format!("mesh-bmcp-spill-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let huge = "中".repeat(220_000); // ~660 KiB UTF-8 multi-byte payload
-        let raw = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 42,
-            "result": {
-                "content": [{ "type": "text", "text": huge }]
-            }
-        }))
-        .expect("serialize");
-        assert!(raw.len() > MAX_INLINE_MCP_LINE_BYTES);
-
-        let compacted = compact_oversized_mcp_line(&raw, &dir);
-        assert!(compacted.len() <= MAX_INLINE_MCP_LINE_BYTES);
-        let parsed: Value = serde_json::from_slice(&compacted).expect("valid json");
-        assert_eq!(parsed["id"], 42);
-        let text = parsed["result"]["content"][0]["text"]
-            .as_str()
-            .expect("text");
-        assert!(text.contains("已自动保存至"));
-
-        let saved_files: Vec<_> = std::fs::read_dir(&dir)
-            .expect("readdir")
-            .filter_map(Result::ok)
-            .collect();
-        assert_eq!(saved_files.len(), 1);
-        let saved_body = std::fs::read_to_string(saved_files[0].path()).expect("read spill");
-        assert_eq!(saved_body, huge);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn oversized_non_text_result_falls_back_to_full_json_spill() {
-        let dir = std::env::temp_dir().join(format!("mesh-bmcp-fb-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let huge_blob = "A".repeat(MAX_INLINE_MCP_LINE_BYTES + 10_000);
-        let raw = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": "req-9",
-            "result": {
-                "content": [{ "type": "image", "data": huge_blob, "mimeType": "image/png" }]
-            }
-        }))
-        .expect("serialize");
-
-        let compacted = compact_oversized_mcp_line(&raw, &dir);
-        assert!(compacted.len() <= MAX_INLINE_MCP_LINE_BYTES);
-        let parsed: Value = serde_json::from_slice(&compacted).expect("valid json");
-        assert_eq!(parsed["id"], "req-9");
-        let text = parsed["result"]["content"][0]["text"]
-            .as_str()
-            .expect("text");
-        assert!(text.contains("已自动保存至"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "browser_mcp_bridge_tests.rs"]
+mod tests;
