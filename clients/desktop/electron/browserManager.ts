@@ -282,7 +282,7 @@ export class BrowserTabManager {
         hasArea &&
         tab.sessionId === this.currentSessionId &&
         !tab.crashed && tab.id === shownId;
-      tab.view.setVisible(show);
+      tab.work.setVisible(show);
       if (show) {
         tab.view.setBounds({ x, y, width, height });
       }

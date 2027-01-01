@@ -402,6 +402,7 @@ export async function captureSessionSnapshot(
   const existing = inFlightSnapshots.get(flightKey);
   if (existing) return existing;
 
+  const finish = !target.crashed && target.targetId ? tabManager.beginCommand(target.targetId, "Page.captureScreenshot") : undefined;
   const task = (async (): Promise<RemoteSnapshotPayload> => {
     const deadline = Date.now() + TOTAL_SNAPSHOT_TIMEOUT_MS;
     let frame: EncodedFrame | null = null;
@@ -450,6 +451,7 @@ export async function captureSessionSnapshot(
   try {
     return await task;
   } finally {
+    finish?.();
     wc.off("render-process-gone", onGone);
     if (inFlightSnapshots.get(flightKey) === task) {
       inFlightSnapshots.delete(flightKey);

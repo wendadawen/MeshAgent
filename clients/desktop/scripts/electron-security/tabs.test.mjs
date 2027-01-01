@@ -20,6 +20,7 @@ class FakeView {
       getURL: () => "",
       getTitle: () => "",
       navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+      invalidate: () => {},
       setWindowOpenHandler: () => {},
       loadURL: async () => {},
       close: () => { this.closed = true; },
@@ -32,6 +33,11 @@ class FakeView {
 }
 globalThis.FakeView = FakeView;
 const stub = "data:text/javascript," + encodeURIComponent(`
+  export class BaseWindow {
+    constructor(options){ if(options.show!==false || options.focusable!==false) throw Error("禁止显示"); }
+    contentView = {addChildView(){},removeChildView(){}};
+    isDestroyed(){return false}
+  }
   export const WebContentsView = globalThis.FakeView, clipboard = {}, Menu = {};
   export const session = {fromPartition:()=>({
     setPermissionRequestHandler(){}, setPermissionCheckHandler(){},
@@ -52,7 +58,7 @@ function setup() {
   targetInfo = {targetId:"page-a",browserContextId:"ctx",type:"page"};
   const win = {
     webContents:{isFocused:()=>true, focus:()=>{}},
-    contentView:{addChildView(){},removeChildView(){}},
+    once:()=>{}, isVisible:()=>false, contentView:{addChildView(){},removeChildView(){}},
     isDestroyed:()=>false,
   };
   const tabs = new BrowserTabManager(win,()=>{}, {ports:()=>new Set()});
@@ -116,10 +122,12 @@ test("后台首帧有有效尺寸，并发命令全部完成才恢复节流", as
   const view = views[0];
   assert.ok(view.bounds?.width>1 && view.bounds?.height>1);
   const done = tabs.beginCommand("page-a","Page.captureScreenshot");
+  assert.equal(view.visible,true);
   const other = tabs.beginCommand("page-a","Runtime.evaluate");
   assert.equal(view.throttled,false);
   done();
   assert.equal(view.throttled,false);
+  assert.equal(view.visible,false);
   other();
   assert.equal(view.throttled,true);
 });
