@@ -57,7 +57,7 @@ MeshAgent 不接管你的账号或代理配置，按需安装并登录任意一�
 
 网络模式默认「自动」：局域网内直连，离开局域网自动切换中继。从 [Releases](https://github.com/wendadawen/MeshAgent/releases) 下载 `mesh-wss-relay` 单文件，配置 `RELAY_TOKEN` 并用你自己的 Nginx / Caddy 挂上 HTTPS 反代，最后把 `wss://...` 地址填入桌面端「设置 → 网络 → 中继地址」保存即可。详见 [crates/transport/wss-relay/README.md](crates/transport/wss-relay/README.md)。
 
-> **可选外部请求说明**：内置更新器对所有清单与安装包执行 Minisign 验签，并支持自动回落公开镜像（可在设置中切换为直连或关闭自动检查）；内置浏览器 MCP 仅在首次启用时按需通过 `npx` 拉取 `@playwright/mcp`（可在设置中关闭）。
+> **可选外部请求说明**：内置更新器对所有清单与安装包执行 Minisign 验签，并支持自动回落公开镜像（可在设置中切换为直连或关闭自动检查）；桌面应用自带 `@playwright/mcp`，独立 Hub 缺少对应版本的缓存时会按需通过 `npx` 下载（可在设置中关闭）。
 
 ## 本地构建与开发
 
