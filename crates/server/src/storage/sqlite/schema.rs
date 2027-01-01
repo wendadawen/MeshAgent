@@ -317,6 +317,11 @@ pub(super) async fn init_schema_with(
         SchemaState::Empty => {}
     }
 
+    // 建表前启用指针映射，避免在线清理时重写整个库。
+    sqlx::query("PRAGMA auto_vacuum=INCREMENTAL")
+        .execute(&mut *conn)
+        .await
+        .map_err(super::codec::query_err)?;
     // 空库在单次 BEGIN IMMEDIATE 事务内二次核对、建表并写入 user_version = 4。
     let mut tx = conn
         .begin_with("BEGIN IMMEDIATE")

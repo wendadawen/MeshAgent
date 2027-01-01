@@ -120,74 +120,43 @@ pub(super) async fn purge_invalid_provider_sessions_pool(
     Ok((purged, detached_children))
 }
 
-async fn checkpoint_wal_truncate(conn: &mut sqlx::SqliteConnection) -> Result<(), StoreError> {
-    const MAX_ATTEMPTS: usize = 3;
-    let mut last = (0i64, 0i64, 0i64);
-    for attempt in 0..MAX_ATTEMPTS {
-        let (busy, log, checkpointed): (i64, i64, i64) =
-            sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(query_err)?;
-        if busy == 0 {
-            return Ok(());
-        }
-        last = (busy, log, checkpointed);
-        if attempt + 1 < MAX_ATTEMPTS {
-            // 有界短退避（20ms -> 35ms，单次不超过 50ms），给瞬态读快照收尾留出窗口。
-            let backoff_ms = (20 + attempt as u64 * 15).min(50);
-            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-        }
-    }
-    Err(StoreError::Query(format!(
-        "WAL 日志截断被并发读写阻塞 (busy={}, log={}, checkpointed={})，请稍后重试",
-        last.0, last.1, last.2
-    )))
-}
-
+/// 每次仅处理调用开始时已有的空页，分批释放写锁，遇到其他写者直接让行。
 async fn run_compact(pool: &SqlitePool) -> Result<(), StoreError> {
     let mut conn = pool.acquire().await.map_err(query_err)?;
-    // 强制临时文件落盘，防止 VACUUM 期间 temp_store=MEMORY 引发 1x 库体积内存尖峰。
-    sqlx::query("PRAGMA temp_store = FILE")
+    let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(query_err)?;
+    if free <= 0 {
+        return Ok(());
+    }
+    // 只在本次回收连接禁用锁等待，连接随后关闭，不修改业务连接的超时。
+    conn.close_on_drop();
+    sqlx::query("PRAGMA busy_timeout=0")
         .execute(&mut *conn)
         .await
         .map_err(query_err)?;
-    // 先截断既有 WAL 并校验 busy==0，避免并发读取阻塞时仍执行胀盘的 VACUUM。
-    checkpoint_wal_truncate(&mut conn).await?;
-
-    // 先触发 schema cookie 校验，避免复用连接缓存旧的 auto_vacuum 值导致重复全量 VACUUM。
-    let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(query_err)?;
-    let freelist: i64 = sqlx::query_scalar("PRAGMA freelist_count")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(query_err)?;
-    if freelist <= 0 {
-        return Ok(());
+    const PAGES: usize = 32;
+    let sql = format!("PRAGMA incremental_vacuum({PAGES})");
+    for _ in (0..free).step_by(PAGES) {
+        if let Err(err) = sqlx::query(&sql).execute(&mut *conn).await {
+            if err
+                .as_database_error()
+                .and_then(|e| e.code())
+                .is_some_and(|code| matches!(code.as_ref(), "5" | "6" | "517"))
+            {
+                return Ok(());
+            }
+            return Err(query_err(err));
+        }
+        tokio::task::yield_now().await;
     }
-    let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
-        .fetch_one(&mut *conn)
+    // 保留 SQLite 自动检查点，读写繁忙时不强求截断 WAL。
+    sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+        .execute(&mut *conn)
         .await
         .map_err(query_err)?;
-    if auto_vacuum == 2 {
-        // 已启用 INCREMENTAL 模式时优先原地增量回收，避免 1.5–2x 临时盘与 WAL 膨胀。
-        sqlx::query("PRAGMA incremental_vacuum")
-            .execute(&mut *conn)
-            .await
-            .map_err(query_err)?;
-    } else {
-        sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
-            .execute(&mut *conn)
-            .await
-            .map_err(query_err)?;
-        sqlx::query("VACUUM")
-            .execute(&mut *conn)
-            .await
-            .map_err(query_err)?;
-    }
-    checkpoint_wal_truncate(&mut conn).await
+    Ok(())
 }
 
 /// 以只读短连接读取 `data_dir/mesh.db` 中未归档的活跃会话 ID。
@@ -240,14 +209,14 @@ impl SqliteStore {
         Ok(purged)
     }
 
-    /// 安全压缩数据库并将 WAL 日志截断归零：在同一把同步锁内原子校验 `!closing`、启动后台任务并登记句柄，
+    /// 分批回收空闲页：在同一把同步锁内原子校验 `!closing`、启动后台任务并登记句柄，
     /// 消除与 `close()` 之间的 TOCTOU 逃逸窗口，确保调用方取消或停机都不会引发锁外写库。
     pub async fn compact(&self) -> Result<(), StoreError> {
         let compact_guard = std::sync::Arc::clone(&self.compact_lock).lock_owned().await;
         if crate::util::lock_unpoisoned(&self.compact_state).closing {
             return Err(StoreError::Query("数据库正在关闭，拒绝执行压缩".into()));
         }
-        self.search.flush(false).await;
+
         let pause_guard = self.search.pause_writes().await;
         let pool = self.pool.clone();
         #[cfg(test)]

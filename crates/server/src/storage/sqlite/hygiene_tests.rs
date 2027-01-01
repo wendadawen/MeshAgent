@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::storage::sqlite::test_support::{TempDir, sample_session};
 use mesh_protocol::Event;
@@ -249,10 +248,16 @@ async fn hygiene_detaches_healthy_children_and_prunes_orphan_blobs() -> Result<(
 }
 
 #[tokio::test]
-async fn compact_reports_busy_wal_checkpoint_and_enables_incremental_vacuum()
--> Result<(), StoreError> {
+async fn compact_yields_to_readers_and_writers_on_incremental_database() -> Result<(), StoreError> {
     let dir = TempDir::new("hygiene-compact")?;
     let store = SqliteStore::open(dir.path()).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+            .fetch_one(&store.pool)
+            .await
+            .map_err(query_err)?,
+        2
+    );
     store
         .save_session(&sample_session("s1", "主会话", "/tmp/s1", 1, false))
         .await?;
@@ -282,13 +287,37 @@ async fn compact_reports_busy_wal_checkpoint_and_enables_incremental_vacuum()
         .await
         .map_err(query_err)?;
 
-    // 并发读快照阻塞 WAL 截断时必须显式返回错误，绝不假成功。
-    let err = store.compact().await.unwrap_err();
-    assert!(err.to_string().contains("busy="), "unexpected err: {err}");
+    let before = sqlx::query_scalar::<_, i64>("PRAGMA freelist_count")
+        .fetch_one(&store.pool)
+        .await
+        .map_err(query_err)?;
+    assert!(before > 0);
+    let (result, write) = tokio::join!(
+        store.compact(),
+        store.append_event(
+            Some("s1"),
+            Event::TextDelta {
+                text: "期间继续写入".into()
+            }
+        )
+    );
+    result?;
+    let written = write?;
+    assert_eq!(
+        store.list_events_since(written.seq - 1, 1).await?,
+        [written]
+    );
     ro_tx.rollback().await.map_err(query_err)?;
     ro_pool.close().await;
 
     store.compact().await?;
+    assert!(
+        sqlx::query_scalar::<_, i64>("PRAGMA freelist_count")
+            .fetch_one(&store.pool)
+            .await
+            .map_err(query_err)?
+            < before
+    );
     let mut chk = store.pool.acquire().await.map_err(query_err)?;
     let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master")
         .fetch_one(&mut *chk)

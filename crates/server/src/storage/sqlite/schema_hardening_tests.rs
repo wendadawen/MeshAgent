@@ -284,12 +284,15 @@ async fn compact_handle_stays_locked_on_drop_and_closes_before_releasing_db_lock
     let notified = store.compact_entered.notified();
     let mut fut = Box::pin(async move { s1.compact().await });
     tokio::select! {
-        _ = &mut fut => panic!("compact should block on write_tx"),
+        result = &mut fut => result?,
         _ = notified => {}
     }
     drop(fut);
-    tokio::task::yield_now().await;
-    assert!(store.compact_lock.try_lock().is_err());
+    // 取消后即使写锁尚未释放，任务也必须让行，且连接归还后才释放清理锁。
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(2), store.compact_lock.lock())
+        .await
+        .map_err(super::fs_err)?;
+    drop(guard);
     assert!(
         crate::util::lock_unpoisoned(&store.compact_state)
             .handle

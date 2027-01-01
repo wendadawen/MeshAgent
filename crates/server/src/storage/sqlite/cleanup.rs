@@ -153,6 +153,26 @@ pub(super) async fn run(pool: &SqlitePool, dir: &Path) -> Result<(), StoreError>
     tokio::task::spawn_blocking(move || backup(&dir))
         .await
         .map_err(fs_err)??;
+    // 只有没有指针映射的旧库需要离线转换。此时备份已验证，尚未启动后台工作器。
+    let mut conn = pool.acquire().await.map_err(query_err)?;
+    let mode: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(query_err)?;
+    if mode != 2 {
+        sqlx::query("PRAGMA auto_vacuum=INCREMENTAL")
+            .execute(&mut *conn)
+            .await
+            .map_err(query_err)?;
+        if mode == 0 {
+            sqlx::query("VACUUM")
+                .execute(&mut *conn)
+                .await
+                .map_err(query_err)?;
+        }
+        super::schema::verify_integrity(&mut conn).await?;
+    }
+    drop(conn);
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
