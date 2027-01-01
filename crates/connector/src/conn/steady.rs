@@ -45,7 +45,7 @@ impl ConnMachine {
         io: &mut ConnIo,
         mut view: LiveView,
         pending: &mut Pending,
-    ) -> (SessionEnd, ConnectionVia, Duration) {
+    ) -> (SessionEnd, ConnectionVia, bool) {
         // 消费拨号/握手期间的挂起切网信号：若有切网则清降级冷却并在进入中继态时立即触发直连探优。
         let mut connected_at = Instant::now();
         let net_changed_during_dial = self.consume_pending_net_wake(connected_at);
@@ -60,7 +60,7 @@ impl ConnMachine {
             self.switchback.on_entered_lan();
         }
         let mut next_id = 1u64;
-        let mut last_inbound_at = connected_at;
+        let mut last_inbound_at = None;
         let mut last_inflight_probe_at: Option<Instant> = None;
         let mut probe = ProbeState::new(connected_at);
         let mut cancel_rx = self.cancel_rx.clone();
@@ -73,9 +73,8 @@ impl ConnMachine {
             .min(self.args.timing.probe_timeout);
 
         let end = loop {
-            let effective_inbound_at = io
-                .last_read_progress()
-                .map_or(last_inbound_at, |r| r.max(last_inbound_at));
+            let inbound = last_inbound_at.unwrap_or(connected_at);
+            let effective_inbound_at = io.last_read_progress().map_or(inbound, |r| r.max(inbound));
             let inflight_at = next_inflight_check_at(
                 pending,
                 &probe.beat,
@@ -150,8 +149,6 @@ impl ConnMachine {
                             network_changed: true
                         }
                     ) {
-                        self.lan_degraded_until = None;
-                        self.lan_degrade_failures = 0;
                         self.switchback.on_network_changed(now.1);
                     }
                     continue;
@@ -163,8 +160,6 @@ impl ConnMachine {
                 Wake::DrainReaped => {}
                 Wake::ProbeNow { network_changed } => {
                     if network_changed {
-                        self.lan_degraded_until = None;
-                        self.lan_degrade_failures = 0;
                         self.switchback.on_network_changed(now.1);
                     } else {
                         self.switchback.on_wake(now.1);
@@ -185,7 +180,9 @@ impl ConnMachine {
                 } => {
                     // 排空旧连接统一使用完整 request_timeout，避免唤醒替换误杀在途慢写 RPC。
                     let drain_timeout = self.args.timing.request_timeout;
-                    last_inbound_at = self.swap_ready_conn(
+                    last_inbound_at = None;
+                    last_inflight_probe_at = None;
+                    self.swap_ready_conn(
                         ready,
                         SwapTarget {
                             io,
@@ -227,8 +224,15 @@ impl ConnMachine {
                     let hb_interval = self.args.timing.heartbeat_interval;
                     match item {
                         Some(Ok(IncomingItem { received_at, frame })) => {
-                            last_inbound_at = Instant::now();
-                            match self.on_frame(*frame, &mut view, pending, io, &mut probe.beat) {
+                            let effect =
+                                self.on_frame(*frame, &mut view, pending, io, &mut probe.beat);
+                            if matches!(
+                                effect,
+                                Ok(InboundEffect::Activity | InboundEffect::HeartbeatAcked)
+                            ) {
+                                last_inbound_at = Some(received_at);
+                            }
+                            match effect {
                                 Ok(InboundEffect::HeartbeatAcked) => {
                                     if !switchback {
                                         probe.replacement = None;
@@ -237,7 +241,7 @@ impl ConnMachine {
                                 Ok(InboundEffect::Activity) => probe.ack_inbound(
                                     received_at,
                                     allow_disarm,
-                                    last_inbound_at + hb_interval,
+                                    received_at + hb_interval,
                                 ),
                                 Ok(InboundEffect::None) => {}
                                 Err(end) => break end,
@@ -319,12 +323,17 @@ impl ConnMachine {
                 Wake::Timer => {
                     let tick = Instant::now();
                     let mut sent_hb = false;
+                    let heartbeat_timeout = if last_inbound_at.is_some() {
+                        self.args.timing.heartbeat_timeout
+                    } else {
+                        probe_limit
+                    };
                     reap_abandoned(pending);
                     if let Err(end) = advance_beat_on_timeout(
                         &mut probe.beat,
                         io,
                         tick,
-                        self.args.timing.heartbeat_timeout,
+                        heartbeat_timeout,
                         probe_limit,
                     ) {
                         break end;
@@ -348,7 +357,7 @@ impl ConnMachine {
                         Beat::Idle(next) if tick >= *next => {
                             let spec = BeatSpec {
                                 sent_at: tick,
-                                deadline: tick + self.args.timing.heartbeat_timeout,
+                                deadline: tick + heartbeat_timeout,
                                 is_probe: false,
                                 race_at: None,
                                 fresh_after: None,
@@ -396,12 +405,13 @@ impl ConnMachine {
         drop(probe);
         // 仅主动取消/退出时由 `ConnMachine::run` 统一中止排空任务；
         // 推测性回切 LAN 瞬断时保留健康 Relay 上的在途 RPC 排空任务继续完成。
-        let elapsed = connected_at.elapsed();
-        if elapsed >= self.args.timing.min_healthy_duration {
+        let healthy = last_inbound_at.is_some()
+            && connected_at.elapsed() >= self.args.timing.min_healthy_duration;
+        if healthy {
             self.attempt = 0;
             self.backoff = self.args.timing.backoff_initial;
         }
-        (end, view.via, elapsed)
+        (end, view.via, healthy)
     }
 
     pub(super) fn replacement_args(&self, timeout: Duration, lan_only: bool) -> ReplacementArgs {
@@ -412,10 +422,7 @@ impl ConnMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(self.hub_id())
             .map(|(rev, _)| *rev);
-        let prefer_relay = !lan_only
-            && self
-                .lan_degraded_until
-                .is_some_and(|until| Instant::now() < until);
+        let prefer_relay = !lan_only && self.switchback.prefer_relay();
         ReplacementArgs {
             dialer: Arc::clone(&self.args.dialer),
             config: self.args.config.clone(),
@@ -434,7 +441,7 @@ impl ConnMachine {
         target: SwapTarget<'_>,
         switchback: bool,
         drain_timeout: Duration,
-    ) -> Instant {
+    ) {
         let hub_id = self.hub_id().to_owned();
         let old_io = std::mem::replace(target.io, ready.io);
         reap_abandoned(target.pending);
@@ -474,10 +481,8 @@ impl ConnMachine {
         let swapped_at = Instant::now();
         // 切链后重置建连计时起点，避免新链路秒断误用旧连接时长跳过降级与退避。
         *target.connected_at = swapped_at;
-        target.probe.beat = Beat::Idle(swapped_at + self.args.timing.heartbeat_interval);
+        target.probe.beat = Beat::Idle(swapped_at + self.args.timing.probe_race_delay);
         if switchback {
-            self.lan_degraded_until = None;
-            self.lan_degrade_failures = 0;
             self.lan_urls_updated = false;
             self.switchback
                 .on_switched_to_lan(swapped_at, &self.args.timing);
@@ -491,8 +496,6 @@ impl ConnMachine {
             self.lan_urls_updated = false;
             self.switchback.on_entered_lan();
         }
-
-        swapped_at
     }
 }
 

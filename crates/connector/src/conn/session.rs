@@ -133,21 +133,10 @@ impl ConnMachine {
                 .is_some_and(|s| !s.is_empty())
     }
 
-    fn degrade_lan(&mut self) {
-        let cooldown = next_lan_degrade_cooldown(
-            self.args.timing.lan_degrade_cooldown,
-            self.lan_degrade_failures,
-        );
-        self.lan_degrade_failures = self.lan_degrade_failures.saturating_add(1);
-        self.lan_degraded_until = Some(Instant::now() + cooldown);
-    }
-
     pub(super) fn consume_pending_net_wake(&mut self, now: Instant) -> bool {
         let next_seq = self.wake_rx.borrow_and_update().net_seq;
         if next_seq != self.seen_net_seq {
             self.seen_net_seq = next_seq;
-            self.lan_degraded_until = None;
-            self.lan_degrade_failures = 0;
             self.switchback.on_network_changed(now);
             return true;
         }
@@ -173,7 +162,7 @@ impl ConnMachine {
             Ok(ready) => ready,
             Err((end, via)) => {
                 if via == Some(ConnectionVia::Lan) && matches!(end, SessionEnd::Lost(_)) {
-                    self.degrade_lan();
+                    self.switchback.degrade(&self.args.timing);
                     if !self.fallback_used && self.has_relay_fallback() {
                         self.fallback_used = true;
                         return SessionEnd::FallbackRelay;
@@ -192,13 +181,12 @@ impl ConnMachine {
             ready.base_name_rev,
         );
         let mut pending = Pending::new();
-        let (end, via, elapsed) = self.steady(&mut ready.io, view, &mut pending).await;
+        let (end, via, healthy) = self.steady(&mut ready.io, view, &mut pending).await;
         if via == ConnectionVia::Lan {
-            if elapsed >= self.args.timing.min_healthy_duration {
-                self.lan_degraded_until = None;
-                self.lan_degrade_failures = 0;
+            if healthy {
+                self.switchback.clear_degradation();
             } else if matches!(end, SessionEnd::Lost(_)) {
-                self.degrade_lan();
+                self.switchback.degrade(&self.args.timing);
             }
         }
         ready.io.shutdown(&end, pending, self.hub_id()).await;
@@ -250,14 +238,7 @@ impl ConnMachine {
                         .map(|addr| mesh_transport::lan_url(&addr))
                         .collect();
                     if !fresh.is_empty() {
-                        if self.record_hub_lan_urls(&fresh) {
-                            view.lan_urls = self.args.config.lan_urls.clone();
-                        } else {
-                            // 即使地址集合内容与本地一致（如 Hub 恢复原主 IP），仍清除降级冷却并触发即时探优。
-                            self.lan_degraded_until = None;
-                            self.lan_degrade_failures = 0;
-                            self.lan_urls_updated = true;
-                        }
+                        self.record_hub_lan_urls(&fresh);
                         updated_lan = true;
                     }
                 }
@@ -410,7 +391,7 @@ impl ConnMachine {
 }
 
 /// 按连续局域网快速失活次数计算指数退避降级冷却（上限 `LAN_DEGRADE_COOLDOWN_MAX`）。
-fn next_lan_degrade_cooldown(base: Duration, failures: u32) -> Duration {
+pub(super) fn next_lan_degrade_cooldown(base: Duration, failures: u32) -> Duration {
     let factor = 1u32 << failures.min(4);
     base.saturating_mul(factor).min(LAN_DEGRADE_COOLDOWN_MAX)
 }

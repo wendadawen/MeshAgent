@@ -9,6 +9,32 @@ fn mobile() -> ConnTiming {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lan_welcome_without_ack() {
+    let dialer = Arc::new(ScriptedDialer::new());
+    let (relay, mut r) = mock_pair("relay");
+    dialer.push_relay(DialStep::Ready(relay));
+    let (lan, mut peer) = mock_pair("lan");
+    let (retry, _bad) = mock_pair("lan");
+    dialer.push_lan(DialStep::Ready(lan));
+    dialer.push_lan(DialStep::Ready(retry));
+    let mut c = spawn_test_conn(dialer.clone(), auto_config(NetworkMode::Auto), mobile());
+    finish_hello(&mut peer, 1).await;
+    assert!(matches!(
+        peer.next_frame().await,
+        ClientFrame::Heartbeat { .. }
+    ));
+    advance(Duration::from_secs(26)).await;
+    wait_state(&mut c.events, |s| {
+        matches!(s, ConnectionState::Reconnecting { attempt: 1 })
+    })
+    .await;
+    finish_hello(&mut r, 2).await;
+    assert_eq!(dialer.relay_dials.load(Ordering::Relaxed), 1);
+    let _ = c.cancel_tx.send(true);
+    timeout(BOUND, c.join).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn soft_wake_keeps_lan_return() {
     let (relay, mut r) = mock_pair("relay");
     let (lan, mut l) = mock_pair("lan");

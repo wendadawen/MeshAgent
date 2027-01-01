@@ -190,10 +190,6 @@ struct ConnMachine {
     backoff: Duration,
     /// 跨单次会话持久化的「中继 → 局域网」回切冷却与失败退避状态。
     switchback: SwitchbackState,
-    /// 局域网握手/稳态黑洞后优先走中继的冷却截止时刻，防止坏 LAN 饿死健康中继。
-    lan_degraded_until: Option<Instant>,
-    /// 连续局域网快速失活次数（用于指数放大降级冷却，避免临界 Wi-Fi/热点下每 30s 乒乓跳切）。
-    lan_degrade_failures: u32,
     /// 本轮握手/切链刚收到新的局域网地址，进入中继稳态后应立即发起一轮直连探优。
     lan_urls_updated: bool,
     /// 跨单次会话保留的旧健康连接排空任务集（仅在主动取消或拒绝退出时中止）。
@@ -232,8 +228,6 @@ pub(crate) fn spawn_conn(
             attempt: 0,
             backoff,
             switchback: SwitchbackState::default(),
-            lan_degraded_until: None,
-            lan_degrade_failures: 0,
             lan_urls_updated: false,
             drain_tasks: tokio::task::JoinSet::new(),
             session_seq: 0,
@@ -290,8 +284,6 @@ impl ConnMachine {
                             self.fallback_used = false;
                             if network_changed {
                                 self.switchback.on_network_changed(Instant::now());
-                                self.lan_degrade_failures = 0;
-                                self.lan_degraded_until = None;
                             }
                         }
                     }
@@ -430,8 +422,7 @@ impl ConnMachine {
             return false;
         }
         self.args.config.lan_urls = merged.clone();
-        self.lan_degraded_until = None;
-        self.lan_degrade_failures = 0;
+        self.switchback.clear_degradation();
         self.lan_urls_updated = true;
         self.args
             .hub_lan_urls
