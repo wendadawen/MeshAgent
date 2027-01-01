@@ -269,6 +269,7 @@ pub(super) async fn on_question(
                 state.session.status = SessionStatus::WaitingApproval;
             } else if candidate.unread {
                 state.session.unread = true;
+                state.unread_at = candidate.updated_at;
             }
             sync_pending_summary(state);
             state.session.updated_at = candidate.updated_at;

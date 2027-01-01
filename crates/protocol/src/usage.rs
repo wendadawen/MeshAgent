@@ -42,6 +42,7 @@ pub struct TurnInference {
 }
 
 /// 主会话全部已闭合推理的统计，明细截断时用于计算整轮速度。
+/// 任一有输出的步骤缺失时长时，省略 `stream_ms`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct InferenceTotals {
@@ -49,7 +50,6 @@ pub struct InferenceTotals {
     #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub output_tokens: u64,
-    /// 有输出的任一步缺失时长时省略。
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

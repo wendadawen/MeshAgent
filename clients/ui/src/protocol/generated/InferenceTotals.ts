@@ -2,9 +2,6 @@
 
 /**
  * 主会话全部已闭合推理的统计，明细截断时用于计算整轮速度。
+ * 任一有输出的步骤缺失时长时，省略 `stream_ms`。
  */
-export type InferenceTotals = { steps: number, output_tokens: number, 
-/**
- * 有输出的任一步缺失时长时省略。
- */
-stream_ms?: number, };
+export type InferenceTotals = { steps: number, output_tokens: number, stream_ms?: number, };

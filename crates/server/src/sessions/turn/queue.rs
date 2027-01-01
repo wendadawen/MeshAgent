@@ -260,7 +260,8 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, err: &SessionEr
         }
         state.session.status = SessionStatus::Error;
         state.session.unread = state.session.parent_id.is_none();
-        state.session.updated_at = now_ms();
+        state.session.updated_at = now_ms().max(state.session.updated_at.saturating_add(1));
+        state.unread_at = state.session.updated_at;
         state.snapshot()
     };
     let code = match err {

@@ -475,7 +475,7 @@ impl SessionManager {
             .commit_session_built_event(
                 &self.engine,
                 |state| {
-                    if !state.session.unread || state.session.updated_at != updated_at {
+                    if !state.session.unread || updated_at < state.unread_at {
                         return Ok(None);
                     }
                     let mut session = state.session.clone();

@@ -47,6 +47,8 @@ fn fake_claude(on_resume: &str) -> FakeClaude {
     std::fs::create_dir_all(&dir).expect("创建临时目录");
     let bin = dir.join("claude");
     let log = dir.join("calls.log");
+    // 避免把创建日志文件的开销计入握手超时。
+    std::fs::File::create(&log).expect("创建调用日志");
     let log_str = log.display();
     let script = format!(
         r#"printf '%s\n' "$*" >> "{log_str}"

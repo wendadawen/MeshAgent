@@ -3,4 +3,4 @@
 if [ -f "$0.cjs" ]; then
     exec node "$0.cjs" "$@"
 fi
-exec /bin/sh "$0.sh" "$@"
+. "$0.sh" "$@"

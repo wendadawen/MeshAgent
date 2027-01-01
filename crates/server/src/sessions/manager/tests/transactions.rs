@@ -62,6 +62,7 @@ async fn mark_read_survives_overlapping_pin_and_rename() -> TestResult {
                 m.rename_session(&sid, "新标题").await
             }
         };
+        // 看过结果后另一端改名会推进版本，但没有新结果，已读仍应生效。
         let seen = m.get_session(&sid).await?.updated_at;
         let read = m.mark_session_read(&sid, seen);
         tokio::pin!(edit, read);

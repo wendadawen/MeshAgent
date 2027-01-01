@@ -71,6 +71,8 @@ pub(in crate::sessions) struct LiveState {
     pub last_activity: Instant,
     /// 最近一次活跃的 Unix 毫秒时间戳（供前端展示闲置时长）。
     pub last_active_at: i64,
+    /// 最近一次产生未读结果时的会话版本。看过该版本即已读，改名等后续改动不算新结果。
+    pub unread_at: i64,
     /// 当前常驻子进程的启动时间戳（Unix 毫秒）。
     pub driver_started_at: Option<i64>,
     /// 外部 MCP 或总控 MCP 挂载状态发生变化，空闲态下轮启动前自动无感重建热进程。
@@ -229,6 +231,7 @@ impl LiveState {
         crate::sessions::pump::sync_pending_summary(self);
         let now = now_ms();
         self.session.updated_at = now.max(self.session.updated_at.saturating_add(1));
+        self.unread_at = self.session.updated_at;
         self.mark_active(now);
         let (rev, session) = self.snapshot();
         Some(FinishedTurn {
@@ -333,6 +336,7 @@ impl LiveSession {
         Self {
             id,
             inner: Mutex::new(LiveState {
+                unread_at: session.updated_at,
                 session,
                 session_rev: 0,
                 driver: None,
