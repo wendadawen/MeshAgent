@@ -568,8 +568,9 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
       panels: {},
       fileOpenRequest: null,
       gitCommitRequest: null,
-      composerInsert: null,
     });
+    // 待插入输入框的引用属于未发送内容，与草稿一样保留
+    expect(useMesh.getState().composerInsert?.text).toBe("@src/app.ts");
     expect(hasPendingSends("s-old")).toBe(false);
 
     setModelGate.resolve({ type: "session", ...oldSess, model: "gpt-5-mini", updated_at: 200 });

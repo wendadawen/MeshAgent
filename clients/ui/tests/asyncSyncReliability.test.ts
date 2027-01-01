@@ -7,6 +7,7 @@ import { makeSession } from "../src/bridge/mockData";
 import type { Command, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
+import { loadPersistedHubDraft, persistHubDraft } from "../src/state/draftPersistence";
 import { fail } from "../src/state/errors";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
@@ -149,6 +150,11 @@ describe("前端异步消息与重连追赶可靠性", () => {
 
     // 若随后服务端重建库导致 latestSeq 倒退，统一走 invalidateLiveState 清空过期时间线并递增加载代际
     const genBeforeRollback = useMesh.getState().sessionLoadGen;
+    useMesh.setState({
+      drafts: { s1: { text: "没发出去的话", images: [] } },
+      hubDrafts: { "hub-a": { drafts: { s2: { text: "另一条", images: [] } }, newChat: null } },
+    });
+    persistHubDraft("hub-a", "s1", "没发出去的话");
     h.emit({
       kind: "state_changed",
       hubId: "hub-a",
@@ -157,6 +163,10 @@ describe("前端异步消息与重连追赶可靠性", () => {
     expect(useMesh.getState().timelines.s1).toBeUndefined();
     expect(useMesh.getState().lastSeq).toBe(1);
     expect(useMesh.getState().sessionLoadGen).toBeGreaterThan(genBeforeRollback);
+    // 未发送的草稿只存在本机，服务端状态失效时绝不能一起清掉
+    expect(useMesh.getState().drafts.s1?.text).toBe("没发出去的话");
+    expect(useMesh.getState().hubDrafts["hub-a"]?.drafts.s2?.text).toBe("另一条");
+    expect(loadPersistedHubDraft("hub-a", "s1")).toBe("没发出去的话");
 
     // 跨 Hub 切换前若有滞留在 Hub A 的批次，必须丢弃而不污染 Hub B
     h.emit({

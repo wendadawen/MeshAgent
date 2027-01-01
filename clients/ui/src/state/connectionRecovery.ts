@@ -13,7 +13,6 @@ import * as localHub from "./localHub";
 import * as rpc from "./rpc";
 import { cancelHubCacheWrites } from "./offlineCache";
 import { clearAllPendingSends } from "./pendingSends";
-import { clearQuestionDraftsForHub } from "./questionDrafts";
 import { clearQueueHeld } from "./queueMeta";
 import { clearSessionMergeState } from "./sessionIndex";
 import {
@@ -238,7 +237,7 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
   });
 }
 
-/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉；重置会话时同步复位面板、通知、草稿与在途状态。 */
+/** 当事件流游标不可信（服务端序号倒退）时，统一清空实时时间线并触发重拉；未发送的草稿与答题内容只存在本机，任何情况下都不在此清除。 */
 export function invalidateLiveState(
   discardPendingBatch: () => void,
   options: {
@@ -257,14 +256,11 @@ export function invalidateLiveState(
     clearSessionMergeState();
     const targetHub = options.hubId ?? useMesh.getState().hubId;
     notifyNav.clearNotificationTarget(targetHub ?? undefined);
-    clearQuestionDraftsForHub(targetHub);
   }
   loadingBuffers.clear();
   forgetTimelines();
   clearQueueHeld();
-  if (options.resetSessions) resetComposerInserts();
   useMesh.setState((s) => {
-    const targetHub = options.hubId ?? s.hubId;
     return {
       ...EMPTY_LIVE_STATE,
       sessionLoadGen: s.sessionLoadGen + 1,
@@ -275,11 +271,7 @@ export function invalidateLiveState(
             panels: {},
             fileOpenRequest: null,
             gitCommitRequest: null,
-            composerInsert: null,
             notificationTarget: null,
-            drafts: {},
-            newChat: null,
-            hubDrafts: targetHub ? dropHubDrafts(s.hubDrafts, targetHub) : s.hubDrafts,
             toasts: s.toasts.filter((t) => t.tone !== "error" && !t.detail),
             narrowView: s.narrowView === "panel" ? "list" : s.narrowView,
           }

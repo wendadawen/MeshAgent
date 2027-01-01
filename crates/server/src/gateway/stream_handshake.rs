@@ -373,7 +373,10 @@ pub(super) fn build_sync_cursor(
                     force_resync: false,
                 },
             };
-            (visible_seq, sync)
+            // 客户端可能因订阅子会话而收到过默认不可见的尾部正文：对外水位不得低于它已确认的合法进度，
+            // 否则会被误判为 Hub 重建。
+            let acked = since_seq.filter(|&since| since <= raw_seq).unwrap_or(0);
+            (visible_seq.max(acked), sync)
         }
         VisibleLatest::Oversized(oversized_seq) => {
             // 尾部存在超过单帧上限的可见父事件：游标早于该事件或超前于服务端时，
@@ -468,6 +471,19 @@ pub(super) fn validate_focus_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_never_reports_below_client_progress_unless_hub_was_rebuilt() {
+        let welcome = |since| build_sync_cursor(true, since, 20, VisibleLatest::Seq(12)).0;
+        // 尾部 13..=20 是默认过滤的子会话正文，已订阅该子会话的客户端可能已收到 18。
+        assert_eq!(welcome(Some(18)), 18);
+        assert_eq!(welcome(Some(5)), 12);
+        assert_eq!(welcome(None), 12);
+        // 游标超前于真实库尾才是重建。
+        let (seq, sync) = build_sync_cursor(true, Some(30), 20, VisibleLatest::Seq(12));
+        assert_eq!(seq, 12);
+        assert!(sync.force_resync);
+    }
 
     #[test]
     fn oversized_tail_forces_resync_only_when_cursor_missed_it_or_is_ahead() {
