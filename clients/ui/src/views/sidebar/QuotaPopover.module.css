@@ -174,11 +174,11 @@
   }
 }
 
-/* 官方额度三厂商总览条：桌面端与移动端统一置顶平铺，无边框零卡片套娃。 */
+/* 官方额度三厂商总览条：桌面端与移动端统一位于会话列表顶部并随列表自然滚动，无边框零卡片套娃。 */
 .stripWrap {
   position: relative;
   flex: none;
-  padding: 2px 8px 6px;
+  padding: 0 0 6px;
 }
 
 .card {
@@ -282,7 +282,7 @@
 
 @media (max-width: 959px) {
   .stripWrap {
-    padding: 2px 14px 8px;
+    padding: 0 0 8px;
   }
 
   .grid {

@@ -104,6 +104,7 @@ async fn seed_session(
         pending_summary: None,
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
+        last_user_message_at: 1_700_000_000,
     };
     let ev = Event::SessionUpdated {
         session: Box::new(session.clone()),

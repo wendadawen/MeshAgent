@@ -252,6 +252,7 @@ async fn stop_emits_turn_finished_while_waiting_and_set_model_reject_rolls_back(
         env: Vec::new(),
         mcp_servers: Vec::new(),
         auto_compact_tokens: None,
+        cache_ttl: None,
         system_prompt: None,
         events,
         external_id: tokio::sync::Mutex::new(None),

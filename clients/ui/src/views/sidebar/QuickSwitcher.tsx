@@ -6,7 +6,7 @@ import { VendorMark } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
 import { baseName, safeBidiText, titleOf } from "../../lib/format";
 import { selectSession } from "../../state/actions";
-import { sessionGroups } from "../../state/sessionIndex";
+import { sessionGroups, sessionSortTs } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
@@ -84,7 +84,7 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
       .sort(
         (a, b) =>
           ATTENTION_RANK[a.attention] - ATTENTION_RANK[b.attention] ||
-          b.session.updated_at - a.session.updated_at,
+          sessionSortTs(b.session) - sessionSortTs(a.session),
       );
 
     if (!q || resultQuery !== trimmed || ftsHits.length === 0) {

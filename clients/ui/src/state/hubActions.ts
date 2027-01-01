@@ -1,7 +1,13 @@
 // Hub 级操作：Hub 启停、添加与移除 Hub、Hub 设置、Link 配对、改名与授权、目录浏览、汇总待处理。
 
 import type { HubNetworkPatch } from "../bridge/interface";
-import type { ExternalMcpServer, ModelPrefs, ProviderKind, Reply } from "../protocol";
+import type {
+  ClaudeCacheTtlConfig,
+  ExternalMcpServer,
+  ModelPrefs,
+  ProviderKind,
+  Reply,
+} from "../protocol";
 import {
   connectHub,
   currentHubEpoch,
@@ -29,7 +35,7 @@ import {
 } from "./hubSync";
 import { cleanIdMap, normalizeModelPrefs } from "./modelPrefs";
 import { expectReply, runEpoch } from "./rpc";
-import { toast, useMesh } from "./store";
+import { DEFAULT_CLAUDE_CACHE_TTL, toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
 
 const isConnected = () => useMesh.getState().connection.state === "connected";
@@ -142,6 +148,7 @@ interface HubSettingsPatch {
   hiddenModels?: Partial<Record<ProviderKind, string[]>>;
   pinnedModels?: Partial<Record<ProviderKind, string[]>>;
   autoCompact?: Partial<Record<ProviderKind, string>>;
+  claudeCacheTtl?: ClaudeCacheTtlConfig;
   browserMcpEnabled?: boolean;
   relayUrl?: string;
 }
@@ -200,6 +207,7 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
           : {}),
         relay_url: patch.relayUrl ?? null,
         ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
+        ...(patch.claudeCacheTtl !== undefined ? { claude_cache_ttl: patch.claudeCacheTtl } : {}),
         ...(patch.browserMcpEnabled !== undefined
           ? { browser_mcp_enabled: patch.browserMcpEnabled }
           : {}),
@@ -244,6 +252,7 @@ export function updateHubSettings(patch: HubSettingsPatch): Promise<boolean> {
 interface HubSettingsSnapshot {
   delegatedModels: Partial<Record<ProviderKind, string[]>>;
   autoCompact: Partial<Record<ProviderKind, string>>;
+  claudeCacheTtl: ClaudeCacheTtlConfig;
   modelPrefs: ModelPrefs;
 }
 
@@ -267,6 +276,7 @@ function editSettings(build: (latest: HubSettingsSnapshot) => HubSettingsPatch):
         const latest: HubSettingsSnapshot = {
           delegatedModels: reply.delegated_models ?? {},
           autoCompact: reply.auto_compact ?? {},
+          claudeCacheTtl: reply.claude_cache_ttl ?? DEFAULT_CLAUDE_CACHE_TTL,
           modelPrefs: normalizeModelPrefs(reply.model_prefs),
         };
         return submitHubSettings(build(latest));
@@ -291,6 +301,13 @@ export function toggleDelegatedModel(provider: ProviderKind, modelId: string): P
     else delete next[provider];
     return { delegatedModels: next };
   });
+}
+
+/** 设置 Claude Code 主会话或子代理的 Prompt Cache TTL（仅增量覆盖改动项）。 */
+export function setClaudeCacheTtl(patch: Partial<ClaudeCacheTtlConfig>): Promise<boolean> {
+  return editSettings(({ claudeCacheTtl }) => ({
+    claudeCacheTtl: { ...claudeCacheTtl, ...patch },
+  }));
 }
 
 /** 清空当前 Hub 的全部派工授权（显式提交 {}，绝不扩大权限）。 */

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mesh_protocol::{
-    DEFAULT_MAX_RUNNING_CHILDREN, HubSettings, MAX_RUNNING_CHILDREN_LIMIT, ModelPref, ModelPrefs,
-    ProviderKind,
+    ClaudeCacheTtlConfig, DEFAULT_MAX_RUNNING_CHILDREN, HubSettings, MAX_RUNNING_CHILDREN_LIMIT,
+    ModelPref, ModelPrefs, ProviderKind,
 };
 use mesh_providers::normalize_auto_compact;
 use mesh_transport::{sanitize_relay_url_for_pairing, validate_relay_url};
@@ -24,6 +24,7 @@ const IDLE_KEY: &str = "idle_minutes";
 const MAX_RUNNING_CHILDREN_KEY: &str = "max_running_children";
 const RELAY_URL_KEY: &str = "hub_relay_url";
 const AUTO_COMPACT_KEY: &str = "hub_auto_compact";
+const CLAUDE_CACHE_TTL_KEY: &str = "claude_cache_ttl";
 const BROWSER_MCP_KEY: &str = "browser_mcp_enabled";
 const MODEL_PREFS_KEY: &str = "model_prefs";
 const NAME_MAX_CHARS: usize = 32;
@@ -69,6 +70,7 @@ pub(crate) struct SettingsPatch {
     pub max_running_children: Option<u32>,
     pub relay_url: Option<String>,
     pub auto_compact: Option<BTreeMap<ProviderKind, String>>,
+    pub claude_cache_ttl: Option<ClaudeCacheTtlConfig>,
     pub browser_mcp_enabled: Option<bool>,
     pub hidden_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
     pub pinned_models: Option<BTreeMap<ProviderKind, Vec<String>>>,
@@ -76,7 +78,7 @@ pub(crate) struct SettingsPatch {
 
 struct UpdateOutcome {
     settings: HubSettings,
-    changed_auto_compact: Vec<ProviderKind>,
+    reap_providers: Vec<ProviderKind>,
     browser_mcp_changed: bool,
 }
 
@@ -124,6 +126,11 @@ impl SettingsService {
             .await?
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let claude_cache_ttl = store
+            .get_meta(CLAUDE_CACHE_TTL_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
         let browser_mcp_enabled = store
             .get_meta(BROWSER_MCP_KEY)
             .await?
@@ -143,6 +150,7 @@ impl SettingsService {
                 max_running_children,
                 relay_url,
                 auto_compact,
+                claude_cache_ttl,
                 browser_mcp_enabled,
                 model_prefs,
             }),
@@ -243,6 +251,12 @@ impl SettingsService {
                 .map_err(|err| SettingsError::Invalid(format!("自动压缩策略序列化失败: {err}")))?;
             owned.push((AUTO_COMPACT_KEY, encoded));
         }
+        if let Some(ttl) = patch.claude_cache_ttl {
+            next.claude_cache_ttl = ttl;
+            let encoded = serde_json::to_string(&next.claude_cache_ttl)
+                .map_err(|err| SettingsError::Invalid(format!("缓存 TTL 序列化失败: {err}")))?;
+            owned.push((CLAUDE_CACHE_TTL_KEY, encoded));
+        }
         if let Some(enabled) = patch.browser_mcp_enabled {
             next.browser_mcp_enabled = enabled;
             owned.push((BROWSER_MCP_KEY, if enabled { "1" } else { "0" }.to_owned()));
@@ -254,7 +268,12 @@ impl SettingsService {
         )? {
             owned.push((MODEL_PREFS_KEY, encoded));
         }
-        let changed_auto_compact = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
+        let mut reap_providers = diff_auto_compact(&prev.auto_compact, &next.auto_compact);
+        if prev.claude_cache_ttl != next.claude_cache_ttl
+            && !reap_providers.contains(&ProviderKind::Claude)
+        {
+            reap_providers.push(ProviderKind::Claude);
+        }
         let browser_mcp_changed = prev.browser_mcp_enabled != next.browser_mcp_enabled;
         if !owned.is_empty() {
             let batch: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -271,7 +290,7 @@ impl SettingsService {
         }
         Ok(UpdateOutcome {
             settings: next,
-            changed_auto_compact,
+            reap_providers,
             browser_mcp_changed,
         })
     }
@@ -283,6 +302,9 @@ pub(super) async fn sync_sessions(sessions: &SessionManager, settings: &HubSetti
     sessions.set_max_running_children(settings.max_running_children);
     sessions
         .set_auto_compact(settings.auto_compact.clone())
+        .await;
+    sessions
+        .set_claude_cache_ttl(settings.claude_cache_ttl)
         .await;
     sessions
         .set_delegated_models(settings.delegated_models.clone())
@@ -312,7 +334,7 @@ pub(crate) async fn apply_as(
     let renamed = patch.name.is_some();
     let UpdateOutcome {
         settings,
-        changed_auto_compact,
+        reap_providers,
         browser_mcp_changed,
     } = state.settings.update(patch).await?;
     sync_sessions(&state.sessions, &settings).await;
@@ -337,13 +359,13 @@ pub(crate) async fn apply_as(
     if browser_mcp_changed {
         state.sessions.mark_all_mcp_dirty().await;
     }
-    for provider in changed_auto_compact {
+    for provider in reap_providers {
         let reaped = state.sessions.reap_idle_provider(provider).await;
         if reaped > 0 {
             tracing::info!(
                 provider = provider.as_str(),
                 reaped,
-                "自动压缩策略变更，已休眠空闲会话以便下轮热重载生效"
+                "启动策略变更，已休眠空闲会话以便下轮热重载生效"
             );
         }
     }
@@ -375,20 +397,18 @@ fn clean_pref_field(raw: &str, lowercase: bool) -> Option<String> {
 
 fn clean_model_pref(pref: ModelPref) -> Option<ModelPref> {
     let model = clean_pref_field(&pref.model, false)?;
-    let effort = pref
-        .effort
-        .as_deref()
-        .and_then(|v| clean_pref_field(v, false));
-    let context_tier = pref
-        .context_tier
-        .as_deref()
-        .and_then(|v| clean_pref_field(v, true));
     Some(ModelPref {
         model,
-        effort,
+        effort: pref
+            .effort
+            .as_deref()
+            .and_then(|v| clean_pref_field(v, false)),
         fast: pref.fast,
         thinking: pref.thinking,
-        context_tier,
+        context_tier: pref
+            .context_tier
+            .as_deref()
+            .and_then(|v| clean_pref_field(v, true)),
     })
 }
 

@@ -19,7 +19,7 @@ import { copyText } from "../../state/ui";
 import { countActiveSessions } from "../../state/updater";
 import { cleanupHubStorage, loadHubStorage } from "../../state/workspace";
 import { useConfirmAction, useHubActionLock, useModalBack } from "../hooks";
-import { formatActiveWorkNote } from "../useUpdateAction";
+import { formatActiveWorkNote, resolveLocalActiveWork } from "../useUpdateAction";
 import { Card, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
@@ -151,6 +151,7 @@ export function HubServicePage() {
   const connection = useMesh((s) => s.connection);
   const busy = useMesh((s) => s.localHubBusy);
   const localHub = useMesh((s) => s.localHub);
+  const hasLoadedSessions = useMesh((s) => s.sessions.length > 0);
   const activeSessionCount = useMesh((s) => countActiveSessions(s.sessions));
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
@@ -162,15 +163,13 @@ export function HubServicePage() {
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
   const canStartHere = localStopped && canLocalStart;
-  const bgTasks = localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
-  const sessionWork = Math.max(
-    isLocal ? activeSessionCount : 0,
-    localHub.running ? (localHub.activeSessions ?? 0) : 0,
-  );
-  const activeWork = Math.max(
-    isLocal ? activeSessionCount : 0,
-    (localHub.running ? (localHub.activeSessions ?? 0) : 0) + bgTasks,
-  );
+  const { sessionWork, bgTasks, activeWork } = resolveLocalActiveWork({
+    online,
+    isLocalHubActive: isLocal,
+    hasLoadedSessions,
+    liveActiveSessions: activeSessionCount,
+    localHub,
+  });
   const [editingName, setEditingName] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
@@ -193,6 +192,15 @@ export function HubServicePage() {
   useEffect(() => {
     if (!localOutdated) setRestartConfirmOpen(false);
   }, [hubId, localOutdated]);
+
+  useEffect(() => {
+    if (!canRestartLocal) return;
+    void conn.refreshLocalHub().catch(() => undefined);
+    const id = window.setInterval(() => {
+      if (!document.hidden) void conn.refreshLocalHub().catch(() => undefined);
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [canRestartLocal, hubId]);
 
   const copyPath = (p: string | undefined, notice: string) => (
     <Button size="xs" disabled={!p} onClick={() => p && copyText(p, notice)}>

@@ -29,6 +29,9 @@ pub(super) struct ReserveSpec<'a> {
     pub(super) require_driver: bool,
     /// 本轮为回答某条指定 `deferred` 异步提问而启动（提交时绑定 `turn_id` 防重复提交）。
     pub(super) answering_question_id: Option<String>,
+    /// 是否由用户主动发送消息触发（推进 `last_user_message_at` 并按需上浮已置顶会话）。
+    pub(super) record_user_message_at: bool,
+    pub(super) bumped_pinned_at: Option<i64>,
 }
 
 /// 占位成功后的结果：驱动句柄、轮次 ID、已落盘的协作轮次、用户消息序号与 `TurnStarted` 序号。
@@ -52,6 +55,8 @@ pub(super) async fn reserve_turn(
         clear_auto_continue_paused,
         require_driver,
         answering_question_id,
+        record_user_message_at,
+        bumped_pinned_at,
     } = spec;
     let git_base_sha = if kind == TurnKind::Compact {
         None
@@ -127,6 +132,14 @@ pub(super) async fn reserve_turn(
         session.status = SessionStatus::Running;
         session.unread = false;
         session.updated_at = updated_at;
+        if record_user_message_at {
+            session.last_user_message_at = session.last_user_message_at.max(updated_at);
+            if let Some(target_pin) = bumped_pinned_at
+                && session.pinned_at.is_some()
+            {
+                session.pinned_at = Some(target_pin);
+            }
+        }
         (
             driver,
             turn_id,
@@ -194,6 +207,12 @@ pub(super) async fn reserve_turn(
             state.session.status = SessionStatus::Running;
             state.session.unread = false;
             state.session.updated_at = updated_at;
+            if record_user_message_at {
+                state.session.last_user_message_at = session.last_user_message_at;
+                if session.pinned_at.is_some() && state.session.pinned_at.is_some() {
+                    state.session.pinned_at = session.pinned_at;
+                }
+            }
             *gate = state.advance_rev();
             stale_driver
         };

@@ -26,16 +26,26 @@ pub(in crate::sessions) enum SteerOutcome {
     SteeredPersistFailed(SessionError),
 }
 
+/// 轮内插话对异步提问的闭合策略。
+pub(in crate::sessions) enum DeferredSteer<'a> {
+    /// 审批拒绝附言：不闭合任何异步提问。
+    Ignore,
+    /// 普通用户插话：闭合所有未占用在途回答的异步提问。
+    AllUnowned,
+    /// 显式回答某条异步提问：精准闭合目标提问，且不因文本以 `/` 开头而被误判为斜杠命令。
+    AnswerQuestion(&'a str),
+}
+
 /// 调用方持有本会话 action 锁，保证插话回执先于该轮结束事件落库。只在明确未投递时才排队。
 pub(in crate::sessions) async fn try_steer(
     engine: &Engine,
     live: &LiveSession,
     text: &str,
     images: &[ImageAttachment],
-    resolve_deferred: bool,
+    deferred: DeferredSteer<'_>,
 ) -> Result<SteerOutcome, SessionError> {
-    // 忙态斜杠命令（如 /compact、/clear 或自定义命令）绝不走轮内插话，一律排入等待队列。
-    if text.trim_start().starts_with('/') {
+    // 忙态斜杠命令（如 /compact、/clear 或自定义命令）绝不走轮内插话，一律排入等待队列；显式回答提问除外。
+    if !matches!(deferred, DeferredSteer::AnswerQuestion(_)) && text.trim_start().starts_with('/') {
         return Ok(SteerOutcome::NotSteered);
     }
     let (session_id, turn_id, driver) = {
@@ -77,10 +87,30 @@ pub(in crate::sessions) async fn try_steer(
             {
                 return Ok(SteerOutcome::SteeredPersistFailed(err));
             }
-            // 仅普通用户插话闭合未被在途正式回答占用的异步提问；审批拒绝附言严禁误闭合无关提问。
-            if resolve_deferred && !steered_text.trim().is_empty() {
-                resolve_deferred_questions(engine, live, &steered_text, DecisionActor::Human, None)
-                    .await;
+            if !steered_text.trim().is_empty() {
+                match deferred {
+                    DeferredSteer::Ignore => {}
+                    DeferredSteer::AllUnowned => {
+                        resolve_deferred_questions(
+                            engine,
+                            live,
+                            &steered_text,
+                            DecisionActor::Human,
+                            None,
+                        )
+                        .await;
+                    }
+                    DeferredSteer::AnswerQuestion(qid) => {
+                        resolve_deferred_questions(
+                            engine,
+                            live,
+                            &steered_text,
+                            DecisionActor::Human,
+                            Some(qid),
+                        )
+                        .await;
+                    }
+                }
             }
             Ok(SteerOutcome::Steered)
         }
@@ -414,23 +444,27 @@ pub(in crate::sessions) async fn settle_after_turn(
             }
             Err(LaunchError::Committed {
                 err,
-                driver_unavailable: true,
+                driver_unavailable,
             }) => {
                 if let Next::User { msg, .. } = &next {
-                    live.inner.lock().await.clear_deferred_answer_owner(&msg.id);
+                    let restore = {
+                        let mut state = live.inner.lock().await;
+                        state.clear_deferred_answer_owner(&msg.id).then(|| {
+                            crate::sessions::pump::sync_pending_summary(&mut state);
+                            state.session.updated_at = now_ms();
+                            state.snapshot()
+                        })
+                    };
+                    if let Some((rev, session)) = restore {
+                        let _ = live.persist_snapshot(engine, rev, &session, None).await;
+                    }
                 }
-                tracing::warn!("排队轮次因驱动不可用投递失败，暂停消费剩余队列：{err}");
-                if live.inner.lock().await.mcp_dirty {
-                    live.detach_if_idle_locked(engine, None).await;
-                }
-                return Err(err);
-            }
-            Err(LaunchError::Committed {
-                err,
-                driver_unavailable: false,
-            }) => {
-                if let Next::User { msg, .. } = &next {
-                    live.inner.lock().await.clear_deferred_answer_owner(&msg.id);
+                if driver_unavailable {
+                    tracing::warn!("排队轮次因驱动不可用投递失败，暂停消费剩余队列：{err}");
+                    if live.inner.lock().await.mcp_dirty {
+                        live.detach_if_idle_locked(engine, None).await;
+                    }
+                    return Err(err);
                 }
                 tracing::warn!("排队轮次投递失败，继续处理下一项：{err}");
             }
@@ -439,158 +473,5 @@ pub(in crate::sessions) async fn settle_after_turn(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sessions::test_support::{TestHub, TestResult};
-    use mesh_protocol::{ProviderKind, QuestionRequest};
-
-    #[tokio::test]
-    async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> TestResult {
-        let hub = TestHub::with_mock("q-r2").await?;
-        let s = hub
-            .create_session(ProviderKind::Mock, None, None, None)
-            .await?;
-        let live = hub.manager.live_for(&s.id).await?;
-        {
-            let mut st = live.inner.lock().await;
-            st.session.provider = ProviderKind::Agy;
-            st.pending_questions.push(QuestionRequest {
-                id: "q-def".into(),
-                session_id: s.id.clone(),
-                items: Vec::new(),
-                deferred: true,
-                awaiting_parent: false,
-                created_at: 1,
-            });
-        }
-        let next = Next::User {
-            msg: QueuedMessage {
-                id: "m1".into(),
-                text: "附带图片".into(),
-                images: vec![ImageAttachment {
-                    name: "a.png".into(),
-                    mime_type: "image/png".into(),
-                    data_base64: "YQ==".into(),
-                }],
-                queued_at: 1,
-            },
-            resume: true,
-        };
-        assert!(matches!(
-            launch_next(&hub.manager.engine, &live, &next, None).await,
-            Err(LaunchError::BeforeCommit(SessionError::InvalidInput(_)))
-        ));
-        resolve_deferred_questions(
-            &hub.manager.engine,
-            &live,
-            "   ",
-            DecisionActor::Human,
-            None,
-        )
-        .await;
-        assert_eq!(live.inner.lock().await.pending_questions.len(), 1);
-        hub.manager.shutdown_all().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn steer_preserves_deferred_when_flagged_distinguishes_persist_err_and_keeps_pause()
-    -> TestResult {
-        use mesh_protocol::PermissionMode;
-        use mesh_providers::{DriverProcessStatus, DriverSession};
-        struct OkSteerDriver;
-        #[async_trait::async_trait]
-        impl DriverSession for OkSteerDriver {
-            async fn warm_up(&self) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn send_turn(&self, _: TurnInput) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn steer(&self, _: &TurnInput) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn interrupt(&self) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn compact(&self) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn respond_approval(
-                &self,
-                _: &str,
-                _: mesh_protocol::ApprovalDecision,
-            ) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn respond_question(&self, _: &str, _: &str) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn set_model(
-                &self,
-                _: &str,
-                _: Option<&str>,
-                _: bool,
-                _: bool,
-                _: Option<&str>,
-            ) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn set_permission(&self, _: PermissionMode) -> Result<(), ProviderError> {
-                Ok(())
-            }
-            async fn process_status(&self) -> DriverProcessStatus {
-                DriverProcessStatus {
-                    alive: true,
-                    pid: None,
-                }
-            }
-            async fn stop(&self) -> Result<(), ProviderError> {
-                Ok(())
-            }
-        }
-        let hub = TestHub::with_mock("steer-r4").await?;
-        let s = hub
-            .create_session(ProviderKind::Mock, None, None, None)
-            .await?;
-        let live = hub.manager.live_for(&s.id).await?;
-        {
-            let mut st = live.inner.lock().await;
-            st.begin_test_turn("t-s");
-            st.session.status = SessionStatus::Running;
-            st.driver = Some(Arc::new(OkSteerDriver));
-            st.pending_questions.push(QuestionRequest {
-                id: "q-keep".into(),
-                session_id: s.id.clone(),
-                items: Vec::new(),
-                deferred: true,
-                awaiting_parent: false,
-                created_at: 1,
-            });
-        }
-        assert!(matches!(
-            try_steer(&hub.manager.engine, &live, "纠偏说明", &[], false).await?,
-            SteerOutcome::Steered
-        ));
-        assert_eq!(live.inner.lock().await.pending_questions.len(), 1);
-        hub.store.set_auto_continue_paused(&s.id, true).await?;
-        hub.store.set_fail_append_event_for_test(true);
-        assert!(matches!(
-            try_steer(&hub.manager.engine, &live, "二次插话", &[], false).await?,
-            SteerOutcome::SteeredPersistFailed(_)
-        ));
-        hub.store.set_fail_append_event_for_test(false);
-        // 触发 save_session_events_and_resume 真实落盘失败：队列未入队且暂停标记未被误解除。
-        live.inner.lock().await.session.context_used = Some(u64::MAX);
-        assert!(
-            enqueue_with_resume(&hub.manager.engine, &live, "回答".into(), Vec::new(), true)
-                .await
-                .is_err()
-        );
-        assert!(hub.store.is_auto_continue_paused(&s.id).await?);
-        assert!(live.inner.lock().await.queue.is_empty());
-        live.inner.lock().await.session.context_used = None;
-        hub.manager.shutdown_all().await;
-        Ok(())
-    }
-}
+#[path = "queue_tests.rs"]
+mod tests;

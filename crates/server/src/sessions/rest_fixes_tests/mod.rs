@@ -213,6 +213,7 @@ async fn resolve_working_dir_rejects_symlinked_sessions_dir() -> TestResult {
         publish_lock: Arc::new(tokio::sync::Mutex::new(())),
         shutting_down: Arc::new(AtomicBool::new(false)),
         auto_compact: Arc::new(tokio::sync::RwLock::new(BTreeMap::new())),
+        claude_cache_ttl: Arc::new(tokio::sync::RwLock::new(Default::default())),
         delegated_models: Arc::new(tokio::sync::RwLock::new(None)),
         delegation_probe_cache: Arc::new(tokio::sync::RwLock::new(
             crate::sessions::engine::DelegationProbeCache::default(),

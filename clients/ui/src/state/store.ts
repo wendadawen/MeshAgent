@@ -29,6 +29,7 @@ import {
 import type {
   ActiveNotificationTarget,
   Alert,
+  ClaudeCacheTtlConfig,
   Draft,
   ExternalMcpServer,
   FileOpenRequest,
@@ -59,6 +60,8 @@ interface HubScopedState {
   maxRunningChildren: number | null;
   /** Hub 上各厂商自定义的自动压缩策略（未包含某厂商键表示沿用 CLI 默认值）。 */
   autoCompact: Partial<Record<ProviderKind, string>>;
+  /** Claude Code 主会话与子代理 Prompt Cache TTL 策略（默认主 1h / 子 5m）。 */
+  claudeCacheTtl: ClaudeCacheTtlConfig;
   /** 是否默认挂载内置隔离浏览器 MCP（由 Hub 设置同步，默认开启）。 */
   browserMcpEnabled: boolean;
   /** 当前 Hub 按 Agent 隔离的跨端模型偏好（随 Hub 切换清空，由 Hub 设置同步）。 */
@@ -159,6 +162,11 @@ export const EMPTY_LIVE_STATE: Pick<HubScopedState, LiveStateKey> = {
   runStartedAt: {},
 };
 
+export const DEFAULT_CLAUDE_CACHE_TTL: ClaudeCacheTtlConfig = {
+  main: "1h",
+  subagent: "5m",
+};
+
 /** 构造空 Hub 作用域状态，确保初始化与切换 Hub 原子重置全部归属字段、绝不漏清串台。 */
 export function createEmptyHubState(): HubScopedState {
   return {
@@ -167,6 +175,7 @@ export function createEmptyHubState(): HubScopedState {
     delegatedModels: {},
     maxRunningChildren: null,
     autoCompact: {},
+    claudeCacheTtl: DEFAULT_CLAUDE_CACHE_TTL,
     browserMcpEnabled: true,
     modelPrefs: EMPTY_MODEL_PREFS,
     relayUrl: null,

@@ -390,6 +390,19 @@ impl SqliteStore {
         row.map(SessionRow::into_session).transpose()
     }
 
+    /// 查询除指定会话外，当前未归档顶层置顶会话的最大 `pinned_at`（用于用户发消息后置顶上浮至首位）。
+    pub async fn max_other_pinned_at(&self, exclude_session_id: &str) -> Result<i64, StoreError> {
+        let max_val: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(pinned_at), 0) FROM sessions \
+             WHERE archived = 0 AND parent_id IS NULL AND pinned_at IS NOT NULL AND id != ?",
+        )
+        .bind(exclude_session_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(query_err)?;
+        Ok(max_val)
+    }
+
     pub async fn list_sessions(
         &self,
         include_archived: bool,
@@ -399,13 +412,12 @@ impl SqliteStore {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_lowercase);
+        let order = "ORDER BY CASE WHEN last_user_message_at > 0 THEN last_user_message_at ELSE updated_at END DESC, created_at DESC, id ASC";
         let rows = if include_archived {
-            let sql = format!("SELECT {SESSION_COLS} FROM sessions ORDER BY updated_at DESC");
+            let sql = format!("SELECT {SESSION_COLS} FROM sessions {order}");
             sqlx::query(&sql).fetch_all(&self.pool).await
         } else {
-            let sql = format!(
-                "SELECT {SESSION_COLS} FROM sessions WHERE archived = 0 ORDER BY updated_at DESC"
-            );
+            let sql = format!("SELECT {SESSION_COLS} FROM sessions WHERE archived = 0 {order}");
             sqlx::query(&sql).fetch_all(&self.pool).await
         }
         .map_err(query_err)?;

@@ -1,7 +1,9 @@
 //! Claude Code 双向控制协议（`control_request` / `control_response`）与输入编码。
 
 use crate::json_util::str_field;
-use mesh_protocol::{ApprovalDecision, ErrorCode, ErrorPayload, ExternalMcpServer};
+use mesh_protocol::{
+    ApprovalDecision, ClaudeCacheTtlConfig, ErrorCode, ErrorPayload, ExternalMcpServer,
+};
 use serde_json::{Value, json};
 
 use crate::claude::dynamic::build_launch_settings_json;
@@ -240,6 +242,7 @@ pub(crate) struct ClaudeLaunchArgs<'a> {
     pub effort: Option<&'a str>,
     pub mcp_config_path: Option<&'a str>,
     pub auto_compact_tokens: Option<&'a str>,
+    pub cache_ttl: Option<ClaudeCacheTtlConfig>,
     pub system_prompt: Option<&'a str>,
     pub fast: bool,
     pub thinking: bool,
@@ -270,9 +273,9 @@ pub(crate) fn build_claude_args_with_options(
         "--permission-prompt-tool=stdio".to_string(),
         "--permission-mode".to_string(),
         "default".to_string(),
-        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余驱动行为不一致，并按需合并 fastMode / alwaysThinkingEnabled。
+        // 显式关闭 Bash 沙箱，避免用户本机配置开启后与其余驱动行为不一致，并按需合并 fastMode / alwaysThinkingEnabled / Prompt Cache TTL。
         "--settings".to_string(),
-        build_launch_settings_json(opts.fast, opts.thinking),
+        build_launch_settings_json(opts.fast, opts.thinking, opts.cache_ttl),
     ];
     if let Some(limit) = opts
         .auto_compact_tokens

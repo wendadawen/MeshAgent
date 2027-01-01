@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use mesh_protocol::{
-    ApprovalDecision, ErrorPayload, ExternalMcpServer, ImageAttachment, PermissionMode,
-    ProviderInfo, ProviderKind, QuestionItem, QuotaBucket, StreamChannel, TurnUsage,
+    ApprovalDecision, ClaudeCacheTtlConfig, ErrorPayload, ExternalMcpServer, ImageAttachment,
+    PermissionMode, ProviderInfo, ProviderKind, QuestionItem, QuotaBucket, StreamChannel,
+    TurnUsage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -64,6 +65,8 @@ pub struct SessionLaunchSpec {
     pub mcp_servers: Vec<ExternalMcpServer>,
     /// Hub 为该厂商配置的自动压缩策略（空表示遵循 CLI 默认行为，由各驱动自行翻译为原生参数或环境变量）。
     pub auto_compact: Option<String>,
+    /// Claude Code 进程级 Prompt Cache TTL 覆盖（主会话与子代理；`None` 表示遵循 CLI 默认）。
+    pub claude_cache_ttl: Option<ClaudeCacheTtlConfig>,
     /// Hub 注入的 MeshAgent 工作台系统约定（精简英文指令；空表示不注入）。
     pub system_prompt: Option<String>,
 }

@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 
-use mesh_protocol::{ApprovalDecision, ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
+use mesh_protocol::{
+    ApprovalDecision, ClaudeCacheTtlConfig, ErrorPayload, ExternalMcpServer, PermissionMode,
+    TurnUsage,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
@@ -66,6 +69,7 @@ pub(super) struct ClaudeState {
     pub env: Vec<(String, String)>,
     pub mcp_servers: Vec<ExternalMcpServer>,
     pub auto_compact_tokens: Option<String>,
+    pub cache_ttl: Option<ClaudeCacheTtlConfig>,
     pub system_prompt: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
@@ -396,6 +400,7 @@ impl ClaudeState {
             effort,
             mcp_config_path: mcp_path.as_deref(),
             auto_compact_tokens: self.auto_compact_tokens.as_deref(),
+            cache_ttl: self.cache_ttl,
             system_prompt: self.system_prompt.as_deref(),
             fast,
             thinking,

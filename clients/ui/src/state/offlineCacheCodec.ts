@@ -369,7 +369,8 @@ function isValidSessionItem(v: unknown): boolean {
     isBool(v.process_alive) &&
     isNullOrStr(v.pending_summary) &&
     isFiniteNum(v.created_at) &&
-    isFiniteNum(v.updated_at)
+    isFiniteNum(v.updated_at) &&
+    (v.last_user_message_at === undefined || isFiniteNum(v.last_user_message_at))
   );
 }
 

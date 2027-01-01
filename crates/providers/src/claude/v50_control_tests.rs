@@ -499,6 +499,7 @@ fn claude_args_use_equals_form_and_reject_dash_prefixed_injection() {
         effort: Some("high"),
         mcp_config_path: Some("/tmp/mcp.json"),
         auto_compact_tokens: Some("200000"),
+        cache_ttl: None,
         system_prompt: Some("- markdown bullet rule"),
         fast: false,
         thinking: false,

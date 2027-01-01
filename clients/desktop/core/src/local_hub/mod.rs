@@ -45,6 +45,8 @@ pub struct LocalHubStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u16>,
     pub embedded: bool,
     pub active_sessions: usize,
@@ -253,6 +255,7 @@ impl LocalHub {
                 node_id: None,
                 can_quick_connect: false,
                 version: None,
+                app_version: self.options.app_version.clone(),
                 protocol_version: None,
                 embedded: false,
                 active_sessions: 0,
@@ -298,6 +301,7 @@ impl LocalHub {
             node_id,
             can_quick_connect,
             version: meta.version,
+            app_version: self.options.app_version.clone(),
             protocol_version: meta.protocol_version,
             embedded: meta.embedded,
             active_sessions,

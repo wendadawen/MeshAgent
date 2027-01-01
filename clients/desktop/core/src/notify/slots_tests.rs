@@ -313,6 +313,7 @@ fn allocate_blocks_archived_session_and_resolved_request_and_tracks_seq_and_defe
                         pending_summary: None,
                         created_at: 0,
                         updated_at: 0,
+                        last_user_message_at: 0,
                     }),
                 },
             ),

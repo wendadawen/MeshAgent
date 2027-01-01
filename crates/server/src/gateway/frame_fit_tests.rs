@@ -79,6 +79,7 @@ fn degrades_oversized_session_detail_queue_images() {
                 pending_summary: None,
                 created_at: 1,
                 updated_at: 1,
+                last_user_message_at: 1,
             }),
             events: Vec::new(),
             has_more: false,

@@ -226,7 +226,7 @@ export class SessionBatch {
       if (old) this.count(old, -1);
       this.count(effective, 1);
     }
-    if (!old || old.updated_at !== effective.updated_at) this.ordered = false;
+    if (!old || sessionSortTs(old) !== sessionSortTs(effective)) this.ordered = false;
     if (pos === undefined) {
       (this.added ??= new Map()).set(effective.id, this.list.length);
       this.list.push(effective);
@@ -275,8 +275,17 @@ export function emitSessionsDropped(hubId: string | null, droppedIds: readonly s
   for (const listener of [...droppedListeners]) listener(hubId, droppedIds);
 }
 
+/** 首页会话与项目分组排序时间戳：仅取用户主动发消息时间（缺省或旧端回退 updated_at），定时唤醒与后台执行不触发上浮。 */
+export function sessionSortTs(s: Session): number {
+  return typeof s.last_user_message_at === "number" && s.last_user_message_at > 0
+    ? s.last_user_message_at
+    : s.updated_at;
+}
+
 function compareSessions(a: Session, b: Session): number {
-  return b.updated_at - a.updated_at || a.id.localeCompare(b.id);
+  return (
+    sessionSortTs(b) - sessionSortTs(a) || b.created_at - a.created_at || a.id.localeCompare(b.id)
+  );
 }
 
 function sortSessions(list: Session[]): Session[] {

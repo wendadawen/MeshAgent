@@ -67,4 +67,8 @@ process_alive: boolean,
 /**
  * 当前会话待处理审批或提问的一句话摘要（纯运行态，供侧栏与收件箱快速辨识，不落盘）。
  */
-pending_summary?: string, created_at: number, updated_at: number, };
+pending_summary?: string, created_at: number, updated_at: number, 
+/**
+ * 最近一次用户主动发送消息的 Unix 毫秒时间戳（仅用户发消息推进，定时唤醒/工具调用/后台执行不更新，用于首页排序）。
+ */
+last_user_message_at?: number, };

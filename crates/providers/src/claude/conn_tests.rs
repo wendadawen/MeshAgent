@@ -22,6 +22,7 @@ impl ClaudeState {
             env: Vec::new(),
             mcp_servers: Vec::new(),
             auto_compact_tokens: None,
+            cache_ttl: None,
             system_prompt: None,
             events,
             external_id: Mutex::new(ext.clone()),

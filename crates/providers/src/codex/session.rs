@@ -463,6 +463,7 @@ done
             external_id: None,
             mcp_servers: Vec::new(),
             auto_compact: None,
+            claude_cache_ttl: None,
             system_prompt: None,
         };
         let (session, mut rx) = CodexSession::open(bin, spec, Arc::new(CodexQuotaCache::default()))

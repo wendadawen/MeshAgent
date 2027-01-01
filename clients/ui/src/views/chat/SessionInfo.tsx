@@ -54,10 +54,11 @@ function IdleCountdown(props: {
   );
 }
 
-const PROMPT_CACHE_WINDOW_MS = 5 * 60_000;
+const PROMPT_CACHE_5M_MS = 5 * 60_000;
+const PROMPT_CACHE_1H_MS = 60 * 60_000;
 
-function PromptCacheRow(props: { finishedAt: number | null }) {
-  const { finishedAt } = props;
+function PromptCacheRow(props: { finishedAt: number | null; windowMs: number }) {
+  const { finishedAt, windowMs } = props;
   const [now, setNow] = useState(() => Date.now());
   const valid = finishedAt !== null && Number.isFinite(finishedAt);
 
@@ -67,23 +68,23 @@ function PromptCacheRow(props: { finishedAt: number | null }) {
     const initialNow = sync();
     setNow(initialNow);
     const initialAge = initialNow - finishedAt;
-    if (initialAge < 0 || initialAge >= PROMPT_CACHE_WINDOW_MS) return;
+    if (initialAge < 0 || initialAge >= windowMs) return;
     const timer = window.setInterval(() => {
       const nextNow = sync();
       setNow(nextNow);
       const age = nextNow - finishedAt;
-      if (age < 0 || age >= PROMPT_CACHE_WINDOW_MS) {
+      if (age < 0 || age >= windowMs) {
         window.clearInterval(timer);
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [valid, finishedAt]);
+  }, [valid, finishedAt, windowMs]);
 
   if (!valid || finishedAt === null) return null;
   const age = now - finishedAt;
   // 拒绝未来时间戳（时钟偏差）与已过期记录，避免虚报满额或卡死在 1s。
-  if (age < 0 || age >= PROMPT_CACHE_WINDOW_MS) return null;
-  const leftMs = PROMPT_CACHE_WINDOW_MS - age;
+  if (age < 0 || age >= windowMs) return null;
+  const leftMs = windowMs - age;
   const secs = Math.ceil(leftMs / 1000);
   return (
     <Row label="缓存保鲜">
@@ -143,6 +144,11 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
     }
     return null;
   });
+  const claudeCacheTtl = useMesh((s) => s.claudeCacheTtl);
+  const effectiveCacheWindowMs =
+    (session.parent_id ? claudeCacheTtl.subagent : claudeCacheTtl.main) === "1h"
+      ? PROMPT_CACHE_1H_MS
+      : PROMPT_CACHE_5M_MS;
   const parent = useSession(session.parent_id);
   const collabChildren = useMesh((s) =>
     !session.parent_id ? (s.collabs[session.id] ?? EMPTY_COLLAB) : EMPTY_COLLAB,
@@ -252,7 +258,9 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
             <span className={styles.mono}>{cacheSummary}</span>
           </Row>
         ) : null}
-        {session.provider === "claude" ? <PromptCacheRow finishedAt={lastCacheFinishedAt} /> : null}
+        {session.provider === "claude" ? (
+          <PromptCacheRow finishedAt={lastCacheFinishedAt} windowMs={effectiveCacheWindowMs} />
+        ) : null}
         <Row label="回合" title={fullTime(session.created_at)}>
           {timelineStats.turnCount} 轮 · <CreatedAgo ts={session.created_at} />
         </Row>

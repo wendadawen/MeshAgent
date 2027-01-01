@@ -154,7 +154,8 @@ export function announceAlerts(bridge: ClientBridge | null, alerts: Alert[]) {
       void sendNotify.catch(reportError);
       notified = true;
     }
-    const shouldChime = notified || alert.away;
+    // 移动端已有原生系统通知提示音，禁用 Web Audio 二次播报避免单条通知响两声。
+    const shouldChime = !bridge?.capabilities.nativeBackgroundNotify && (notified || alert.away);
     if (prefs.sound && shouldChime && !chimed) {
       chimed = true;
       playChime();

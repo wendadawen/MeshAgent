@@ -478,3 +478,47 @@ async fn corrupt_agent_profiles_errors_and_over_64_types_sql_in_filters() -> Res
     store.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn additive_v4_column_migrates_legacy_v4_db_and_backfills_last_user_message_at()
+-> Result<(), StoreError> {
+    let dir = TempDir::new("v4-additive-user-msg")?;
+    let legacy_sessions = SCHEMA
+        .iter()
+        .find(|s| s.starts_with("CREATE TABLE sessions "))
+        .ok_or_else(|| StoreError::Init("缺少 sessions DDL".into()))?
+        .replace("last_user_message_at INTEGER NOT NULL DEFAULT 0, ", "");
+    let mut stmts: Vec<&str> = SCHEMA
+        .iter()
+        .map(|s| {
+            if s.starts_with("CREATE TABLE sessions ") {
+                legacy_sessions.as_str()
+            } else {
+                *s
+            }
+        })
+        .collect();
+    stmts.push("PRAGMA user_version = 4");
+    stmts.push(
+        "INSERT INTO sessions (id, title, provider, model, cwd, permission, status, archived, created_at, updated_at) \
+         VALUES ('s-old', '旧会话', 'codex', 'gpt-5', '/tmp', 'auto', 'idle', 0, 100, 500)",
+    );
+    let before = seed_raw_db(&dir.0, &stmts).await?;
+    // 只读打开未升级的旧 v4 库必须安全拒绝且不改写磁盘文件。
+    assert!(SqliteStore::open_readonly(&dir.0).await.is_err());
+    let after_ro =
+        std::fs::read(dir.0.join("mesh.db")).map_err(|e| StoreError::Query(e.to_string()))?;
+    assert_eq!(before, after_ro.as_slice());
+
+    // 可写打开自动原子补齐 last_user_message_at 并以原 updated_at 回填。
+    let store = SqliteStore::open(&dir.0).await?;
+    let loaded = store
+        .get_session("s-old")
+        .await?
+        .ok_or_else(|| StoreError::Query("应读取到旧会话".into()))?;
+    assert_eq!(loaded.created_at, 100);
+    assert_eq!(loaded.updated_at, 500);
+    assert_eq!(loaded.last_user_message_at, 500);
+    store.close().await;
+    Ok(())
+}

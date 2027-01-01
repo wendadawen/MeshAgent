@@ -203,6 +203,7 @@ mod tests {
             parent_id: None,
             created_at: 0,
             updated_at: 0,
+            last_user_message_at: 0,
         };
         assert!(super::is_builtin_team_tool(
             &session,

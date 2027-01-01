@@ -110,15 +110,15 @@ impl BackgroundTaskManager {
         active
     }
 
-    /// 返回当前运行中的后台命令、待触发定时器、在途启动名额及待投递唤醒总数。
+    /// 返回当前会被 Hub 重启中断的运行中后台命令总数（含在途启动名额；持久化定时器与待投递唤醒重启后自动恢复）。
     pub async fn active_task_count(&self) -> usize {
-        let mut count = self.reserved_spawns.active_session_ids().len();
+        let mut count = self.reserved_spawns.total_count();
         let guard = self.tasks.lock().await;
         for bucket in guard.values() {
             count += bucket
                 .items
                 .iter()
-                .filter(|task| task.is_running() || task.pending().is_some())
+                .filter(|task| task.kind == BgTaskKind::Command && task.is_running())
                 .count();
         }
         count

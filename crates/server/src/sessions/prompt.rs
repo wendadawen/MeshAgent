@@ -80,6 +80,7 @@ mod tests {
             parent_id: parent_id.map(str::to_string),
             created_at: 0,
             updated_at: 0,
+            last_user_message_at: 0,
         }
     }
 

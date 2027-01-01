@@ -217,6 +217,7 @@ impl SessionManager {
             pending_summary: None,
             created_at: now,
             updated_at: now,
+            last_user_message_at: now,
         };
         engine::persist_and_publish(&self.engine, &session).await?;
         Ok(self.engine.enrich(session).await)

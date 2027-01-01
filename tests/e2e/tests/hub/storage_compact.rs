@@ -90,6 +90,7 @@ fn seeded_session(id: &str, cwd: &Path, archived: bool) -> Session {
         pending_summary: None,
         created_at: 100,
         updated_at: 100,
+        last_user_message_at: 100,
     }
 }
 

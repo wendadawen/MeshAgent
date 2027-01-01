@@ -56,6 +56,7 @@ sqlite_row!(SESSION_COLS, SessionRow {
     context_limit: i64,
     created_at: i64,
     updated_at: i64,
+    last_user_message_at: i64,
 });
 
 sqlite_row!(EVENT_COLS, EventRow {
@@ -87,8 +88,8 @@ pub(super) const LINK_INFO_COLS: &str = "id, name, last_seen_at";
 
 pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, provider, model, effort, fast, thinking, context_tier, cwd, \
     permission, status, external_id, parent_id, \
-    archived, unread, pinned_at, context_used, context_limit, created_at, updated_at) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+    archived, unread, pinned_at, context_used, context_limit, created_at, updated_at, last_user_message_at) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
     ON CONFLICT(id) DO UPDATE SET \
     title = excluded.title, provider = excluded.provider, model = excluded.model, \
     effort = excluded.effort, fast = excluded.fast, thinking = excluded.thinking, context_tier = excluded.context_tier, cwd = excluded.cwd, \
@@ -97,7 +98,8 @@ pub(super) const UPSERT_SESSION_SQL: &str = "INSERT INTO sessions (id, title, pr
     parent_id = excluded.parent_id, archived = excluded.archived, \
     unread = excluded.unread, pinned_at = excluded.pinned_at, \
     context_used = excluded.context_used, context_limit = excluded.context_limit, \
-    created_at = excluded.created_at, updated_at = excluded.updated_at";
+    created_at = excluded.created_at, updated_at = excluded.updated_at, \
+    last_user_message_at = excluded.last_user_message_at";
 
 pub(super) fn query_err(err: sqlx::Error) -> StoreError {
     StoreError::Query(err.to_string())
@@ -242,6 +244,11 @@ impl SessionRow {
             pending_summary: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            last_user_message_at: if self.last_user_message_at > 0 {
+                self.last_user_message_at
+            } else {
+                self.updated_at
+            },
         })
     }
 }
@@ -378,6 +385,11 @@ pub(super) async fn write_session<'a>(
         .bind(as_i64(session.context_limit, "context_limit")?)
         .bind(session.created_at)
         .bind(session.updated_at)
+        .bind(if session.last_user_message_at > 0 {
+            session.last_user_message_at
+        } else {
+            session.updated_at
+        })
         .execute(db)
         .await
         .map_err(query_err)?;

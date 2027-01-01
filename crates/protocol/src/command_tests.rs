@@ -83,6 +83,7 @@ fn optional_none_fields_are_omitted_on_serialize() -> Result<(), serde_json::Err
         max_running_children: None,
         relay_url: None,
         auto_compact: None,
+        claude_cache_ttl: None,
         browser_mcp_enabled: None,
         hidden_models: None,
         pinned_models: None,
@@ -232,6 +233,7 @@ fn debug_redacts_secrets_while_preserving_wire_serialization() -> Result<(), ser
         max_running_children: crate::DEFAULT_MAX_RUNNING_CHILDREN,
         relay_url: Some("wss://user:pass@relay.example.com/ws?token=secret#frag".into()),
         auto_compact: BTreeMap::new(),
+        claude_cache_ttl: Default::default(),
         browser_mcp_enabled: true,
         model_prefs: Default::default(),
     };
@@ -271,6 +273,7 @@ fn debug_redacts_secrets_while_preserving_wire_serialization() -> Result<(), ser
             max_running_children: None,
             relay_url: Some(raw_url.into()),
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: None,
             hidden_models: None,
             pinned_models: None,
@@ -442,6 +445,7 @@ fn session_detail_always_serializes_empty_collab_array() -> Result<(), serde_jso
         pending_summary: None,
         created_at: 100,
         updated_at: 100,
+        last_user_message_at: 100,
     };
     let reply = Reply::SessionDetail {
         session: Box::new(session),

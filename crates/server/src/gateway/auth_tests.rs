@@ -130,6 +130,7 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> TestResu
         max_running_children: None,
         relay_url: None,
         auto_compact: None,
+        claude_cache_ttl: None,
         browser_mcp_enabled: None,
         hidden_models: None,
         pinned_models: None,

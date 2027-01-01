@@ -127,9 +127,57 @@ impl SessionManager {
             pending_summary: None,
             created_at: now,
             updated_at: now,
+            last_user_message_at: now,
         };
         engine::persist_and_publish(&self.engine, &session).await?;
         Ok(self.engine.enrich(session).await)
+    }
+
+    /// 计算顶层已置顶会话在用户主动发消息后的新 `pinned_at`（已在首位则保持不变，否则上浮到首位）。
+    pub(in crate::sessions) async fn resolve_user_message_pinned_at(
+        &self,
+        session_id: &str,
+        current_pinned_at: Option<i64>,
+        now: i64,
+    ) -> Option<i64> {
+        let cur = current_pinned_at?;
+        let max_other = self
+            .engine
+            .store
+            .max_other_pinned_at(session_id)
+            .await
+            .unwrap_or(0);
+        if cur > max_other {
+            Some(cur)
+        } else {
+            Some(now.max(max_other.saturating_add(1)))
+        }
+    }
+
+    /// 忙态用户发消息（插话或排队）后立即推进 `last_user_message_at` 与已置顶排序，不等待本轮结束。
+    pub(in crate::sessions) async fn record_busy_user_message_ts(
+        &self,
+        live: &crate::sessions::live::LiveSession,
+        bumped_pinned_at: Option<i64>,
+        now: i64,
+    ) {
+        let snapshot = {
+            let mut state = live.inner.lock().await;
+            state.session.last_user_message_at = state.session.last_user_message_at.max(now);
+            if let Some(target_pin) = bumped_pinned_at
+                && state.session.pinned_at.is_some()
+            {
+                state.session.pinned_at = Some(target_pin);
+            }
+            state.session.updated_at = state.session.updated_at.max(now);
+            state.snapshot()
+        };
+        if let Err(err) = live
+            .persist_snapshot(&self.engine, snapshot.0, &snapshot.1, None)
+            .await
+        {
+            tracing::warn!(session_id = %live.id, "忙态更新用户发消息排序时间失败: {err}");
+        }
     }
 
     pub(in crate::sessions) async fn live_for(

@@ -195,7 +195,7 @@ fn live_flag_settings_helpers_cover_restart_boundaries() {
         })
     );
     let default_launch: Value =
-        serde_json::from_str(&build_launch_settings_json(false, false)).expect("JSON 合法");
+        serde_json::from_str(&build_launch_settings_json(false, false, None)).expect("JSON 合法");
     assert_eq!(
         default_launch,
         json!({
@@ -204,10 +204,30 @@ fn live_flag_settings_helpers_cover_restart_boundaries() {
             "alwaysThinkingEnabled": false
         })
     );
-    let custom: Value =
-        serde_json::from_str(&build_launch_settings_json(true, true)).expect("JSON 合法");
+    let custom: Value = serde_json::from_str(&build_launch_settings_json(
+        true,
+        true,
+        Some(mesh_protocol::ClaudeCacheTtlConfig {
+            main: mesh_protocol::ClaudeCacheTtl::OneHour,
+            subagent: mesh_protocol::ClaudeCacheTtl::FiveMin,
+        }),
+    ))
+    .expect("JSON 合法");
     assert_eq!(custom["fastMode"], true);
     assert_eq!(custom["alwaysThinkingEnabled"], true);
+    assert_eq!(custom["promptCacheTtl"], "1h");
+    assert_eq!(custom["subagentPromptCacheTtl"], "5m");
+    let auto_only: Value = serde_json::from_str(&build_launch_settings_json(
+        false,
+        false,
+        Some(mesh_protocol::ClaudeCacheTtlConfig {
+            main: mesh_protocol::ClaudeCacheTtl::Auto,
+            subagent: mesh_protocol::ClaudeCacheTtl::Auto,
+        }),
+    ))
+    .expect("JSON 合法");
+    assert!(auto_only.get("promptCacheTtl").is_none());
+    assert!(auto_only.get("subagentPromptCacheTtl").is_none());
     assert!(is_flag_settings_unsupported(&ProviderError::Process(
         "Unknown control subtype: apply_flag_settings".into()
     )));

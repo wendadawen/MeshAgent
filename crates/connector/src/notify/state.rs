@@ -475,6 +475,7 @@ impl HubNotifyState {
             title: self.sessions.title_for(session_id),
             body: sanitize_notice_text(&body, MAX_BODY_CHARS),
             target: NotifyTarget::new(hub_id, session_id, kind, turn_id, request_id),
+            silent: false,
         }
     }
 

@@ -198,6 +198,7 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
         pending_summary: None,
         created_at: 1,
         updated_at: 2,
+        last_user_message_at: 2,
     };
     let all_events = vec![
         Event::HubInvalidated {

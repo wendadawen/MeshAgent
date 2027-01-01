@@ -48,6 +48,7 @@ pub(super) const SCHEMA: &[&str] = &[
         archived INTEGER NOT NULL, unread INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, context_used INTEGER, \
         context_limit INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, \
+        last_user_message_at INTEGER NOT NULL DEFAULT 0, \
         effort TEXT, fast INTEGER NOT NULL DEFAULT 0, thinking INTEGER NOT NULL DEFAULT 0, \
         context_tier TEXT, agent_profiles_json TEXT, \
         auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
@@ -118,8 +119,17 @@ fn schema_table_columns<'a>(stmts: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
         .collect()
 }
 
+/// 同代 v4 允许在线无损补齐的增量列（旧 v4 库升级时先验约束再在单事务内 ADD COLUMN + 回填）。
+const ADDITIVE_V4_COLUMNS: &[(&str, &str, &str, &str)] = &[(
+    "sessions",
+    "last_user_message_at",
+    "ALTER TABLE sessions ADD COLUMN last_user_message_at INTEGER NOT NULL DEFAULT 0",
+    "UPDATE sessions SET last_user_message_at = updated_at WHERE last_user_message_at = 0",
+)];
+
 enum SchemaState {
     ReadyV4,
+    NeedsAdditiveV4(Vec<usize>),
     Empty,
 }
 
@@ -217,6 +227,7 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
                 missing.join(", ")
             )));
         }
+        let mut missing_additive = Vec::new();
         for (table, required_cols) in &required {
             let pragma = format!("PRAGMA table_info({table})");
             let cols: Vec<(i64, String, String, i64, Option<String>, i64)> =
@@ -224,11 +235,20 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
                     .fetch_all(&mut *conn)
                     .await
                     .map_err(|err| StoreError::Init(err.to_string()))?;
-            let missing_cols: Vec<&str> = required_cols
-                .iter()
-                .copied()
-                .filter(|col| !cols.iter().any(|info| info.1 == *col))
-                .collect();
+            let mut missing_cols: Vec<&str> = Vec::new();
+            for &col in required_cols {
+                if cols.iter().any(|info| info.1 == col) {
+                    continue;
+                }
+                if let Some(idx) = ADDITIVE_V4_COLUMNS
+                    .iter()
+                    .position(|&(t, c, _, _)| t == *table && c == col)
+                {
+                    missing_additive.push(idx);
+                } else {
+                    missing_cols.push(col);
+                }
+            }
             if !missing_cols.is_empty() {
                 return Err(StoreError::Init(format!(
                     "数据库版本为 v{SCHEMA_VERSION} 但表 {table} 缺少必要列（{}），禁止自动覆写；请检查或更换全新的数据目录（--data-dir / MESHAGENT_HOME）",
@@ -237,7 +257,10 @@ async fn inspect_schema(conn: &mut SqliteConnection) -> Result<SchemaState, Stor
             }
         }
         verify_table_constraints(conn).await?;
-        return Ok(SchemaState::ReadyV4);
+        if missing_additive.is_empty() {
+            return Ok(SchemaState::ReadyV4);
+        }
+        return Ok(SchemaState::NeedsAdditiveV4(missing_additive));
     }
     if version != 0 {
         return Err(StoreError::Init(format!(
@@ -278,6 +301,9 @@ pub(super) async fn init_or_verify_schema(
     if read_only {
         return match inspect_schema(conn).await? {
             SchemaState::ReadyV4 => Ok(()),
+            SchemaState::NeedsAdditiveV4(_) => Err(StoreError::Init(format!(
+                "只读数据库缺少 v{SCHEMA_VERSION} 增量列，请先以可写模式启动一次完成无损升级"
+            ))),
             SchemaState::Empty => Err(StoreError::Init(format!(
                 "只读数据库为空或未初始化为 v{SCHEMA_VERSION}，无法在只读模式下建表"
             ))),
@@ -308,8 +334,32 @@ pub(super) async fn init_schema_with(
     stmts: &[&str],
 ) -> Result<(), StoreError> {
     // 先只读检查，拒绝旧库或未知版本时不开启写事务、不改写原文件。
-    if matches!(inspect_schema(conn).await?, SchemaState::ReadyV4) {
-        return Ok(());
+    match inspect_schema(conn).await? {
+        SchemaState::ReadyV4 => return Ok(()),
+        SchemaState::NeedsAdditiveV4(_) => {
+            let mut tx = conn
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+            if let SchemaState::NeedsAdditiveV4(indices) = inspect_schema(&mut tx).await? {
+                for idx in indices {
+                    let (_, _, alter_sql, backfill_sql) = ADDITIVE_V4_COLUMNS[idx];
+                    sqlx::query(alter_sql)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| StoreError::Init(err.to_string()))?;
+                    sqlx::query(backfill_sql)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| StoreError::Init(err.to_string()))?;
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|err| StoreError::Init(err.to_string()))?;
+            return Ok(());
+        }
+        SchemaState::Empty => {}
     }
 
     // 空库在单次 BEGIN IMMEDIATE 事务内二次核对、建表并写入 user_version = 4。

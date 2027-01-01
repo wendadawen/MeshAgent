@@ -382,6 +382,7 @@ mod cutover_tests {
                 max_running_children: mesh_protocol::DEFAULT_MAX_RUNNING_CHILDREN,
                 relay_url: None,
                 auto_compact: Default::default(),
+                claude_cache_ttl: Default::default(),
                 browser_mcp_enabled: true,
                 model_prefs: Default::default(),
             }))),

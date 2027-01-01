@@ -95,6 +95,7 @@ async fn real_agy_probe_and_acp_model_sync() {
         external_id: None,
         mcp_servers: Vec::new(),
         auto_compact: None,
+        claude_cache_ttl: None,
         system_prompt: None,
     };
     let (session, _rx) = driver.open(spec).await.expect("打开 Agy ACP 会话失败");

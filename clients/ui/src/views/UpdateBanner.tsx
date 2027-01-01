@@ -116,21 +116,29 @@ export function UpdateBanner() {
     cancelConfirm,
   } = useUpdateAction();
 
-  // 旧版内嵌 Hub 等待空闲切新期间，定时同步真实活跃任务计数并在归零后自动收起确认态。
+  // 更新提示或旧版内嵌 Hub 提示可见期间定时同步本机 Hub 真实活跃计数，避免使用过时快照误报忙碌任务。
   const outdatedKey = localOutdated
     ? `${localOutdated.serverVersion}->${localOutdated.appVersion}`
     : null;
+  const pollLocalHub = Boolean(
+    outdatedKey ||
+    (localHub.supported &&
+      (update.status === "ready" ||
+        update.status === "available" ||
+        update.status === "waiting_idle")),
+  );
   useEffect(() => {
-    if (!outdatedKey) {
-      setConfirmOutdatedRestart(false);
-      return;
-    }
+    if (!outdatedKey) setConfirmOutdatedRestart(false);
+  }, [outdatedKey]);
+
+  useEffect(() => {
+    if (!pollLocalHub) return;
     void refreshLocalHub().catch(() => undefined);
     const id = window.setInterval(() => {
       void refreshLocalHub().catch(() => undefined);
     }, 5_000);
     return () => window.clearInterval(id);
-  }, [outdatedKey]);
+  }, [pollLocalHub]);
 
   useEffect(() => {
     if (activeWork === 0 && confirmOutdatedRestart) setConfirmOutdatedRestart(false);

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use ts_rs::TS;
 
-pub use crate::model_prefs::{ModelPref, ModelPrefs, ModelSelection};
+pub use crate::model_prefs::{
+    ClaudeCacheTtl, ClaudeCacheTtlConfig, HubSettings, ModelPref, ModelPrefs, ModelSelection,
+};
 pub use crate::usage::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 
 /// 反序列化须在 JS 安全整数范围内的 `u64`（缺失或 `null` 归零，超 `2^53 - 1` 拒绝）。
@@ -234,6 +236,10 @@ pub struct Session {
     pub created_at: i64,
     #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
+    /// 最近一次用户主动发送消息的 Unix 毫秒时间戳（仅用户发消息推进，定时唤醒/工具调用/后台执行不更新，用于首页排序）。
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<f64>", optional))]
+    pub last_user_message_at: i64,
 }
 
 /// 跨会话全文搜索命中条目（由 Hub SQLite FTS5 索引实时返回）。
@@ -467,40 +473,6 @@ pub struct ServerInfo {
     /// Hub 实际运行日志文件路径。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub log_path: String,
-}
-
-/// Hub 可调设置。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(TS))]
-pub struct HubSettings {
-    /// Hub 显示名称（侧栏、配对码与 Link 列表均使用）。
-    pub name: String,
-    /// 会话无活动多少分钟后释放常驻 CLI 进程；0 表示不休眠。
-    pub idle_minutes: u32,
-    /// 全局允许主 Agent 调度的模型清单（默认空表示全部拒绝）。
-    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
-    pub delegated_models: BTreeMap<ProviderKind, Vec<String>>,
-    /// 单会话同时运行（含等待审批）的子代理上限（默认 32，范围 1..=256）。
-    #[serde(
-        default = "crate::serde_util::default_max_running_children",
-        deserialize_with = "crate::serde_util::null_as_default_max_running_children"
-    )]
-    pub max_running_children: u32,
-    /// 远程 WSS 中继服务地址（未填表示仅局域网直连）。
-    #[serde(default)]
-    pub relay_url: Option<String>,
-    /// 各厂商自定义自动压缩策略（未包含或空串表示走 CLI 默认；支持 `"off"` / `"85%"` / `"900K"` / 精确 token 数，按厂商能力校验）。
-    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
-    pub auto_compact: BTreeMap<ProviderKind, String>,
-    /// 是否默认向会话挂载内置隔离浏览器 MCP（按根会话隔离标签页，默认开启）。
-    #[serde(
-        default = "default_true",
-        deserialize_with = "crate::serde_util::null_as_true"
-    )]
-    pub browser_mcp_enabled: bool,
-    /// 按 Agent 记住的用户最近显式提交模型偏好（跨端同步，不含权限、目录、密钥或草稿）。
-    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
-    pub model_prefs: ModelPrefs,
 }
 
 /// 厂商官方额度桶：百分比、重置时间及余额说明均由厂商提供。

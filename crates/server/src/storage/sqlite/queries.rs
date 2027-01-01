@@ -406,6 +406,7 @@ mod tests {
             pending_summary: None,
             created_at: 10,
             updated_at: 10,
+            last_user_message_at: 10,
         };
         store.save_session(&mk("p1", None)).await?;
         store.save_session(&mk("c1", Some("p1"))).await?;

@@ -77,6 +77,8 @@ pub(in crate::sessions) struct LiveState {
     pub mcp_dirty: bool,
     /// 当前存活驱动启动时实际传入的自动压缩参数，用于窗口确认或切模型后重建驱动。
     pub applied_auto_compact: Option<String>,
+    /// 当前存活驱动启动时实际传入的 Claude Prompt Cache TTL 参数。
+    pub applied_claude_cache_ttl: Option<mesh_protocol::ClaudeCacheTtlConfig>,
     /// 连续驱动异常退出（`AgentExited`）次数：成功回合清零，第 2 次起熔断搁置排队。
     pub consecutive_agent_exits: u32,
     /// 正在冷启动/执行或已排队等待投递的异步提问回答（`question_id -> turn_id 或 queue_id`），防重复提交双重发射。
@@ -84,8 +86,10 @@ pub(in crate::sessions) struct LiveState {
 }
 
 impl LiveState {
-    pub(in crate::sessions) fn clear_deferred_answer_owner(&mut self, owner: &str) {
+    pub(in crate::sessions) fn clear_deferred_answer_owner(&mut self, owner: &str) -> bool {
+        let before = self.in_flight_deferred_answers.len();
         self.in_flight_deferred_answers.retain(|_, v| v != owner);
+        self.in_flight_deferred_answers.len() != before
     }
 
     pub(in crate::sessions) fn advance_rev(&mut self) -> u64 {
@@ -234,8 +238,15 @@ impl LiveState {
             && self.in_flight_deferred_answers.is_empty()
     }
 
-    pub(super) fn driver_matches_config(&self, auto_compact: &Option<String>) -> bool {
-        self.driver.is_some() && !self.mcp_dirty && &self.applied_auto_compact == auto_compact
+    pub(super) fn driver_matches_config(
+        &self,
+        auto_compact: &Option<String>,
+        claude_cache_ttl: &Option<mesh_protocol::ClaudeCacheTtlConfig>,
+    ) -> bool {
+        self.driver.is_some()
+            && !self.mcp_dirty
+            && &self.applied_auto_compact == auto_compact
+            && &self.applied_claude_cache_ttl == claude_cache_ttl
     }
 
     /// 递增驱动代际并清理进程存活字段，返回被分离的驱动与需要对外广播的会话快照。
@@ -246,6 +257,7 @@ impl LiveState {
         self.driver_started_at = None;
         self.mcp_dirty = false;
         self.applied_auto_compact = None;
+        self.applied_claude_cache_ttl = None;
         (self.driver.take(), was_alive.then(|| self.snapshot()))
     }
 
@@ -302,6 +314,7 @@ impl LiveSession {
                 driver_started_at: None,
                 mcp_dirty: false,
                 applied_auto_compact: None,
+                applied_claude_cache_ttl: None,
                 consecutive_agent_exits: 0,
                 in_flight_deferred_answers: HashMap::new(),
             }),

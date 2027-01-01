@@ -542,6 +542,7 @@ mod tests {
                 parent_id: None,
                 created_at: 1,
                 updated_at: 1,
+                last_user_message_at: 1,
                 archived: false,
                 pinned_at: None,
                 unread: false,

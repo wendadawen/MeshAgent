@@ -119,6 +119,7 @@ export function createMockHub(
     max_running_children: 32,
     relay_url: null,
     auto_compact: {},
+    claude_cache_ttl: { main: "1h", subagent: "5m" },
     browser_mcp_enabled: true,
     model_prefs: { by_provider: {} },
   };
@@ -181,6 +182,7 @@ export function createMockHub(
             command.auto_compact != null
               ? cleanCompact(command.auto_compact)
               : settings.auto_compact,
+          claude_cache_ttl: command.claude_cache_ttl ?? settings.claude_cache_ttl,
           browser_mcp_enabled: command.browser_mcp_enabled ?? settings.browser_mcp_enabled,
           model_prefs: {
             ...(settings.model_prefs ?? { by_provider: {} }),

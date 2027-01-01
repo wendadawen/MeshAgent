@@ -58,13 +58,18 @@ export function useHubStatus(): HubStatus {
   const online = connection.state === "connected";
   const localStopped =
     !online && localHub.supported && !localHub.running && (!current || isOnThisMachine(current));
+  // 纯前端热更会抬高 state.current 但不会升级原生内嵌 mesh-server；优先以原生 appVersion 与后端 autoUpgradePending 为准。
+  const targetHubVersion = localHub.appVersion ?? appVersion;
+  const embeddedUpToDate =
+    localHub.running && localHub.embedded && localHub.autoUpgradePending === false;
   const localOutdated =
     online &&
     capabilities().canStartLocalHub &&
     isOnThisMachine(current) &&
-    appVersion &&
-    compareSemver(appVersion, connection.server.version) > 0
-      ? { appVersion, serverVersion: connection.server.version }
+    !embeddedUpToDate &&
+    targetHubVersion &&
+    compareSemver(targetHubVersion, connection.server.version) > 0
+      ? { appVersion: targetHubVersion, serverVersion: connection.server.version }
       : null;
   const viaLabel =
     connection.state === "connected" ? (connection.via === "relay" ? "中继" : "局域网") : "";

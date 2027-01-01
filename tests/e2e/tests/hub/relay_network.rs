@@ -158,6 +158,7 @@ async fn relay_fallback_noise_pinning_and_equal_links() -> Result<(), String> {
                 max_running_children: None,
                 relay_url: Some(relay_with_token),
                 auto_compact: None,
+                claude_cache_ttl: None,
                 browser_mcp_enabled: None,
             },
         )

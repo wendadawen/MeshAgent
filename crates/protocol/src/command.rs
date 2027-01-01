@@ -8,8 +8,8 @@ use ts_rs::TS;
 
 use crate::error::ErrorPayload;
 use crate::model::{
-    ApprovalDecision, ExternalMcpServer, ImageAttachment, ModelSelection, PermissionMode,
-    ProviderKind,
+    ApprovalDecision, ClaudeCacheTtlConfig, ExternalMcpServer, ImageAttachment, ModelSelection,
+    PermissionMode, ProviderKind,
 };
 use crate::reply::Reply;
 use crate::workspace::GitDiffScope;
@@ -82,6 +82,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional = nullable))]
         auto_compact: Option<BTreeMap<ProviderKind, String>>,
+        /// 更新 Claude Code 主会话与子代理的 Prompt Cache TTL 策略（省略保持不变）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
+        claude_cache_ttl: Option<ClaudeCacheTtlConfig>,
         /// 开关内置隔离浏览器 MCP（省略保持不变）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional = nullable))]

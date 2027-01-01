@@ -413,6 +413,7 @@ pub(super) fn seed_session(
         pending_summary: None,
         created_at: 10,
         updated_at: 20,
+        last_user_message_at: 20,
     }
 }
 

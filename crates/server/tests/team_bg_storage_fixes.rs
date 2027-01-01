@@ -252,6 +252,7 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
             parent_id: None,
             created_at: 0,
             updated_at: 0,
+            last_user_message_at: 0,
         })
         .await?;
     Ok(())

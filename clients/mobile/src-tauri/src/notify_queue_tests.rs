@@ -9,6 +9,7 @@ fn summary_payload(title: &str) -> NotificationPayload {
         title: title.into(),
         body: String::new(),
         target: NotifyTarget::hub_summary("h", NotifyTargetKind::Done),
+        silent: false,
     }
 }
 
@@ -17,6 +18,7 @@ fn plain_payload(title: &str) -> NotificationPayload {
         title: title.into(),
         body: String::new(),
         target: None,
+        silent: false,
     }
 }
 
@@ -86,6 +88,7 @@ async fn queue_executes_fifo_suppresses_canceled_and_shuts_down_cleanly()
                 title: "会被撤回".into(),
                 body: String::new(),
                 target: NotifyTarget::new("h", Some("s1"), NotifyTargetKind::Done, None, None),
+                silent: false,
             };
             q.deliver_async(&e, p, "测试").await
         })
@@ -163,6 +166,7 @@ async fn show_ack_timeout_recycles_target_and_blocks_late_ghost_popup()
         title: "迟到幽灵".into(),
         body: String::new(),
         target: NotifyTarget::new("h", Some("s-timeout"), NotifyTargetKind::Done, None, None),
+        silent: false,
     };
     assert!(
         !queue

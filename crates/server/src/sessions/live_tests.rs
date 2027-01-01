@@ -37,6 +37,7 @@ fn sample_session() -> Session {
         auto_compact_threshold: None,
         process_alive: true,
         pending_summary: None,
+        last_user_message_at: 0,
     }
 }
 

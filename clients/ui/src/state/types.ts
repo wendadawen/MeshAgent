@@ -17,6 +17,8 @@ import type {
 export type {
   AutoCompactSpec,
   BgTaskInfo,
+  ClaudeCacheTtl,
+  ClaudeCacheTtlConfig,
   ExternalMcpServer,
   FileContent,
   FileEntry,

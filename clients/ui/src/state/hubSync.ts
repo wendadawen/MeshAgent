@@ -9,7 +9,7 @@ import * as notifyNav from "./notificationTarget";
 import { readShellCache, readTimelineCache, scheduleShellCacheWrite } from "./offlineCache";
 import { currentHubEpoch, invoke, isHubEpoch, updateHubNetwork } from "./rpc";
 import { captureSessionListToken } from "./sessionIndex";
-import { restoreSessionList, useMesh } from "./store";
+import { DEFAULT_CLAUDE_CACHE_TTL, restoreSessionList, useMesh } from "./store";
 import { captureHydrationGen, isHydrationCurrent } from "./timelineCache";
 
 let syncSeq = 0;
@@ -111,6 +111,7 @@ export function applyHubSettingsReply(
       delegatedModels: reply.delegated_models ?? {},
       maxRunningChildren: reply.max_running_children ?? 32,
       autoCompact: reply.auto_compact ?? {},
+      claudeCacheTtl: reply.claude_cache_ttl ?? DEFAULT_CLAUDE_CACHE_TTL,
       browserMcpEnabled: reply.browser_mcp_enabled ?? true,
       modelPrefs: applyPrefs ? normalizeModelPrefs(reply.model_prefs) : s.modelPrefs,
       relayUrl: reply.relay_url ?? null,

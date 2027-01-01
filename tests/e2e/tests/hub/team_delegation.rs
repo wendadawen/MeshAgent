@@ -88,6 +88,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             delegated_models: None,
             max_running_children: None,
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: None,
         },
         Reply::HubSettings(s) => s
@@ -126,6 +127,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 )])),
                 max_running_children: None,
                 auto_compact: None,
+                claude_cache_ttl: None,
                 browser_mcp_enabled: None,
             },
         ],
@@ -224,6 +226,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             ])),
             max_running_children: Some(48),
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: None,
         },
         Reply::HubSettings(s) => s
@@ -249,6 +252,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             delegated_models: None,
             max_running_children: None,
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: None,
         },
         Reply::HubSettings(s) => s
@@ -336,6 +340,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
             delegated_models: Some(BTreeMap::new()),
             max_running_children: None,
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: None,
         },
         Reply::HubSettings(s) => s

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use mesh_protocol::{Event, EventEnvelope, ExternalMcpServer, ProviderKind, Session};
+use mesh_protocol::{
+    ClaudeCacheTtlConfig, Event, EventEnvelope, ExternalMcpServer, ProviderKind, Session,
+};
 use mesh_providers::ProviderRegistry;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
@@ -79,6 +81,8 @@ pub(super) struct Engine {
     pub shutting_down: Arc<AtomicBool>,
     /// 各厂商自动压缩策略（由网关设置层注入，避免会话层硬编码存储键）。
     pub auto_compact: Arc<RwLock<BTreeMap<ProviderKind, String>>>,
+    /// Claude Code 主会话与子代理的 Prompt Cache TTL 策略（默认主 1h / 子 5m）。
+    pub claude_cache_ttl: Arc<RwLock<ClaudeCacheTtlConfig>>,
     /// 全局派工授权清单缓存（由网关设置层经 `set_delegated_models` 注入；未注入时回退读取存储）。
     pub delegated_models: Arc<RwLock<Option<DelegatedModelsMap>>>,
     /// 厂商探测结果短期缓存（供临界区内无阻塞复核派工可用性）。
@@ -194,6 +198,33 @@ impl Engine {
 
     pub(super) async fn resolved_auto_compact(&self, session: &Session) -> Option<String> {
         self.resolved_auto_compact_for(session.provider, session.context_limit)
+            .await
+    }
+
+    pub(super) async fn resolved_claude_cache_ttl_for(
+        &self,
+        provider: ProviderKind,
+        is_child: bool,
+    ) -> Option<ClaudeCacheTtlConfig> {
+        if provider != ProviderKind::Claude {
+            return None;
+        }
+        let cfg = *self.claude_cache_ttl.read().await;
+        Some(if is_child {
+            ClaudeCacheTtlConfig {
+                main: cfg.subagent,
+                subagent: cfg.subagent,
+            }
+        } else {
+            cfg
+        })
+    }
+
+    pub(super) async fn resolved_claude_cache_ttl(
+        &self,
+        session: &Session,
+    ) -> Option<ClaudeCacheTtlConfig> {
+        self.resolved_claude_cache_ttl_for(session.provider, session.parent_id.is_some())
             .await
     }
 

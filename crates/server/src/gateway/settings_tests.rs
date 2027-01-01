@@ -128,7 +128,7 @@ async fn persists_and_validates_hub_settings() -> TestResult {
             .map(String::as_str),
         Some("900000")
     );
-    assert_eq!(outcome.changed_auto_compact.len(), 2);
+    assert_eq!(outcome.reap_providers.len(), 2);
 
     for invalid in [
         SettingsPatch {

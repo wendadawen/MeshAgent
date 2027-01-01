@@ -499,12 +499,27 @@ pub(super) fn build_flag_settings_request(effort: Option<&str>, fast: bool) -> V
     })
 }
 
-/// 构造启动 `--settings` JSON：关闭沙箱并始终显式输出 `fastMode` 与 `alwaysThinkingEnabled` 布尔值。
-pub(super) fn build_launch_settings_json(fast: bool, thinking: bool) -> String {
+/// 构造启动 `--settings` JSON：关闭沙箱并显式输出 `fastMode`、`alwaysThinkingEnabled` 及按需的 Prompt Cache TTL。
+pub(super) fn build_launch_settings_json(
+    fast: bool,
+    thinking: bool,
+    cache_ttl: Option<mesh_protocol::ClaudeCacheTtlConfig>,
+) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("sandbox".into(), json!({ "enabled": false }));
     obj.insert("fastMode".into(), Value::Bool(fast));
     obj.insert("alwaysThinkingEnabled".into(), Value::Bool(thinking));
+    if let Some(cfg) = cache_ttl {
+        if let Some(ttl) = cfg.main.as_cli_str() {
+            obj.insert("promptCacheTtl".into(), Value::String(ttl.to_owned()));
+        }
+        if let Some(ttl) = cfg.subagent.as_cli_str() {
+            obj.insert(
+                "subagentPromptCacheTtl".into(),
+                Value::String(ttl.to_owned()),
+            );
+        }
+    }
     Value::Object(obj).to_string()
 }
 
@@ -557,29 +572,24 @@ mod tests {
         assert_eq!(models[0].context_tiers, vec!["200k"]);
         assert_eq!(models[0].default_context_tier.as_deref(), Some("200k"));
 
-        // 未声明 contextWindow 与 [1m] 的模型不应靠 supportsEffort 臆造 1M 选项。
         let init_no_ctx = json!({
-            "models": [{
-                "value": "custom-model",
-                "displayName": "Custom",
-                "supportsEffort": true,
-                "supportedEffortLevels": ["high"]
-            }]
+            "models": [{ "value": "custom-model", "displayName": "Custom", "supportsEffort": true, "supportedEffortLevels": ["high"] }]
         });
         let no_ctx = parse_initialize_models(&init_no_ctx);
         assert_eq!(no_ctx.len(), 1);
-        assert!(no_ctx[0].context_tiers.is_empty());
-        assert!(no_ctx[0].default_context_tier.is_none());
+        assert!(no_ctx[0].context_tiers.is_empty() && no_ctx[0].default_context_tier.is_none());
     }
 
     #[test]
     fn flag_settings_unsupported_ignores_generic_errors_mentioning_method_name() {
-        assert!(!is_flag_settings_unsupported(&ProviderError::Process(
-            "apply_flag_settings request timed out".into()
-        )));
-        assert!(!is_flag_settings_unsupported(&ProviderError::Process(
-            "apply_flag_settings invalid JSON payload".into()
-        )));
+        for msg in [
+            "apply_flag_settings request timed out",
+            "apply_flag_settings invalid JSON payload",
+        ] {
+            assert!(!is_flag_settings_unsupported(&ProviderError::Process(
+                msg.into()
+            )));
+        }
         assert!(is_flag_settings_unsupported(&ProviderError::Process(
             "unknown control subtype: apply_flag_settings".into()
         )));

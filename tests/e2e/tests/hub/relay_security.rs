@@ -52,6 +52,7 @@ fn update_relay_cmd(relay_url: &str) -> Command {
         max_running_children: None,
         relay_url: Some(relay_url.to_owned()),
         auto_compact: None,
+        claude_cache_ttl: None,
         browser_mcp_enabled: None,
     }
 }

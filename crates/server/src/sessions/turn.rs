@@ -23,8 +23,8 @@ mod reserve;
 
 use queue::resolve_deferred_questions;
 pub(super) use queue::{
-    SteerOutcome, enqueue, enqueue_preserving_gate, enqueue_with_resume, launch_promoted_message,
-    settle_after_turn, try_steer,
+    DeferredSteer, SteerOutcome, enqueue, enqueue_preserving_gate, enqueue_with_resume,
+    launch_promoted_message, settle_after_turn, try_steer,
 };
 use reserve::{ReserveSpec, Reserved, reserve_turn};
 
@@ -78,6 +78,9 @@ pub(super) struct TurnSpec {
     clear_auto_continue_paused: bool,
     /// 本轮为回答某条指定 `deferred` 异步提问而发起（用于幂等防重与精准闭合）。
     answering_question_id: Option<String>,
+    /// 是否由用户主动发送消息触发（为真时推进 `last_user_message_at`，已置顶时同步上浮 `pinned_at`）。
+    record_user_message_at: bool,
+    bumped_pinned_at: Option<i64>,
 }
 
 impl TurnSpec {
@@ -90,11 +93,19 @@ impl TurnSpec {
             record_user_message: true,
             clear_auto_continue_paused: false,
             answering_question_id: None,
+            record_user_message_at: false,
+            bumped_pinned_at: None,
         }
     }
 
     pub(super) fn with_answering_question(mut self, question_id: &str) -> Self {
         self.answering_question_id = Some(question_id.to_owned());
+        self
+    }
+
+    pub(super) fn with_user_message_bump(mut self, bumped_pinned_at: Option<i64>) -> Self {
+        self.record_user_message_at = true;
+        self.bumped_pinned_at = bumped_pinned_at;
         self
     }
 
@@ -205,6 +216,8 @@ async fn launch(
         record_user_message,
         clear_auto_continue_paused,
         answering_question_id,
+        record_user_message_at,
+        bumped_pinned_at,
     } = spec;
     let cold = mode == LaunchMode::Cold;
     let user_payload = record_user_message.then(|| (text.as_str(), images.clone()));
@@ -224,6 +237,8 @@ async fn launch(
             clear_auto_continue_paused,
             require_driver: !cold,
             answering_question_id: answering_question_id.clone(),
+            record_user_message_at,
+            bumped_pinned_at,
         },
     )
     .await?;
@@ -396,6 +411,8 @@ pub(super) async fn begin_compact(
         clear_auto_continue_paused: false,
         require_driver: true,
         answering_question_id: None,
+        record_user_message_at: false,
+        bumped_pinned_at: None,
     };
     let result = reserve_turn(engine, live, spec).await;
     let Reserved { driver, .. } = after_launch(engine, live, result).await?;

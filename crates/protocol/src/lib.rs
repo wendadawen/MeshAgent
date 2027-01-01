@@ -30,12 +30,13 @@ pub use command::{Command, RpcResult, StreamFilter};
 pub use error::{ErrorCode, ErrorPayload};
 pub use event::{Event, EventEnvelope, HubScope, StreamChannel, TurnKind};
 pub use model::{
-    ApprovalDecision, ApprovalRequest, AutoCompactSpec, ContextResetKind, ContextSample,
-    DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings, HubStorageCleanupResult,
-    HubStorageStats, ImageAttachment, LinkInfo, MAX_TURN_INFERENCES, ModelInfo, ModelPref,
-    ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
-    QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket, ServerInfo, Session,
-    SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus, TurnInference, TurnUsage,
+    ApprovalDecision, ApprovalRequest, AutoCompactSpec, ClaudeCacheTtl, ClaudeCacheTtlConfig,
+    ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ExternalMcpServer, HubSettings,
+    HubStorageCleanupResult, HubStorageStats, ImageAttachment, LinkInfo, MAX_TURN_INFERENCES,
+    ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind,
+    ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
+    ServerInfo, Session, SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus,
+    TurnInference, TurnUsage,
 };
 pub use reply::Reply;
 pub use serde_util::MAX_SAFE_JS_INT;
@@ -54,17 +55,17 @@ mod ts_export {
 
     use crate::{
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
-        CollabChild, CollabTurn, CollabTurnStatus, Command, ContextResetKind, ContextSample,
-        DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload, Event, EventEnvelope,
-        ExternalMcpServer, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff,
-        GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
-        GitDiffSource, GitFileChange, GitStatusFile, HubScope, HubSettings,
-        HubStorageCleanupResult, HubStorageStats, ImageAttachment, LinkInfo, ModelInfo, ModelPref,
-        ModelPrefs, ModelSelection, PermissionMode, ProviderInfo, ProviderKind, ProviderQuota,
-        QuestionItem, QuestionOption, QuestionRequest, QueuedMessage, QuotaBucket,
-        RemoteBrowserSnapshot, RemoteBrowserTab, Reply, ServerInfo, Session, SessionProcessEntry,
-        SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus, StreamChannel,
-        StreamFilter, TurnInference, TurnKind, TurnUsage,
+        ClaudeCacheTtl, ClaudeCacheTtlConfig, CollabChild, CollabTurn, CollabTurnStatus, Command,
+        ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
+        Event, EventEnvelope, ExternalMcpServer, FileChunk, FileContent, FileEntry,
+        FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo,
+        GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile, HubScope,
+        HubSettings, HubStorageCleanupResult, HubStorageStats, ImageAttachment, LinkInfo,
+        ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
+        ProviderKind, ProviderQuota, QuestionItem, QuestionOption, QuestionRequest, QueuedMessage,
+        QuotaBucket, RemoteBrowserSnapshot, RemoteBrowserTab, Reply, ServerInfo, Session,
+        SessionProcessEntry, SessionProcessInfo, SessionSearchHit, SessionStats, SessionStatus,
+        StreamChannel, StreamFilter, TurnInference, TurnKind, TurnUsage,
     };
 
     #[test]
@@ -100,6 +101,8 @@ mod ts_export {
             ModelPref,
             ModelPrefs,
             AutoCompactSpec,
+            ClaudeCacheTtl,
+            ClaudeCacheTtlConfig,
             ProviderInfo,
             Session,
             SessionProcessInfo,

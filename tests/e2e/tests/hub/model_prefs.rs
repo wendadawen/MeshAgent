@@ -292,6 +292,7 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
             max_running_children: None,
             relay_url: None,
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: None,
         },
     )

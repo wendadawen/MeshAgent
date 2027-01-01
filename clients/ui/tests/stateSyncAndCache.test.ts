@@ -20,6 +20,7 @@ import { clearQueueHeld, getQueueSeq, setQueueHeld, useQueueHeld } from "../src/
 import { bumpHubEpoch, setBridge } from "../src/state/rpc";
 import { resumeQueue } from "../src/state/sessionOps";
 import { ingest, loadingBuffers, resumeVisibleTimeline, useMesh } from "../src/state/store";
+import { isSessionStreamWatched } from "../src/state/streamWatch";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { reconcilePending } from "../src/state/timelineHelpers";
 import { forgetTimelines } from "../src/state/timelineCache";
@@ -99,12 +100,13 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       expect(st.sessions).toHaveLength(2);
     });
 
+    // 先切至 s1 并等待 focusSync 完成 SetFocus 确认，避免在途 SetFocus 标旧随后预置的 loaded 时间线。
+    useMesh.setState({ activeId: "s1", mode: "chat", narrowView: "chat" });
+    await waitFor(() => expect(isSessionStreamWatched("s1")).toBe(true));
+
     // 预置已加载时间线：前台 s1 与后台 s2
     const loadedEmpty = { ...EMPTY_TIMELINE, loaded: true };
     useMesh.setState({
-      activeId: "s1",
-      mode: "chat",
-      narrowView: "chat",
       timelines: { s1: loadedEmpty, s2: loadedEmpty },
     });
     await flushOfflineCacheWrites();

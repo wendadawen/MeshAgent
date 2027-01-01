@@ -41,6 +41,10 @@ impl SpawnReservations {
             .unwrap_or(0)
     }
 
+    pub(super) fn total_count(&self) -> usize {
+        crate::util::lock_unpoisoned(&self.counts).values().sum()
+    }
+
     pub(super) fn active_session_ids(&self) -> HashSet<String> {
         crate::util::lock_unpoisoned(&self.counts)
             .iter()

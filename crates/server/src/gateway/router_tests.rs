@@ -158,6 +158,7 @@ async fn archive_revokes_parent_and_child_bg_tokens_and_settings_sync_cache() ->
             max_running_children: None,
             relay_url: None,
             auto_compact: None,
+            claude_cache_ttl: None,
             browser_mcp_enabled: Some(false),
             hidden_models: None,
             pinned_models: None,

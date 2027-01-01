@@ -1,7 +1,7 @@
 // 更新横幅与关于页共用的更新状态机、错误分阶段识别、重启确认与说明展开逻辑（actionPhase 单一真源由 state/updater.ts 维护）。
 
 import { useEffect, useState } from "react";
-import type { InstallUpdateOptions, UpdateState } from "../bridge/interface";
+import type { InstallUpdateOptions, LocalHubStatus, UpdateState } from "../bridge/interface";
 import { isOnThisMachine } from "../state/localHub";
 import { useMesh } from "../state/store";
 import {
@@ -96,12 +96,43 @@ function readUpdateProtocolVersion(update: UpdateState): number | null {
   return null;
 }
 
+/** 计算本机 Hub 重启会中断的活跃工作数（直连本机且已拉会话时采用实时 WS 会话数，绝不混入远端 Hub 或陈旧快照）。 */
+export function resolveLocalActiveWork(params: {
+  online: boolean;
+  isLocalHubActive: boolean;
+  hasLoadedSessions: boolean;
+  liveActiveSessions: number;
+  localHub: Pick<LocalHubStatus, "supported" | "running" | "activeSessions" | "activeBgTasks">;
+}): { sessionWork: number; bgTasks: number; activeWork: number; localSessionsBusy: number } {
+  const { online, isLocalHubActive, hasLoadedSessions, liveActiveSessions, localHub } = params;
+  const bgTasks = localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
+  const liveLocal = isLocalHubActive && online;
+  const sessionWork = liveLocal
+    ? hasLoadedSessions
+      ? liveActiveSessions
+      : Math.max(liveActiveSessions, localHub.running ? (localHub.activeSessions ?? 0) : 0)
+    : localHub.running
+      ? (localHub.activeSessions ?? 0)
+      : !localHub.supported
+        ? liveActiveSessions
+        : 0;
+  const localSessionsBusy = isLocalHubActive ? sessionWork : 0;
+  return {
+    sessionWork,
+    bgTasks,
+    activeWork: sessionWork + bgTasks,
+    localSessionsBusy,
+  };
+}
+
 /** 统一管理活跃会话二次确认、无断流热更新分流、协议不兼容空闲预约、更新说明展开与分阶段错误重试。 */
 export function useUpdateAction() {
   const update = useUpdater((s) => s.state);
   const checking = useUpdater((s) => s.checking);
   const installing = useUpdater((s) => s.installing);
   const actionPhase = useUpdater((s) => s.actionPhase);
+  const online = useMesh((s) => s.connection.state === "connected");
+  const hasLoadedSessions = useMesh((s) => s.sessions.length > 0);
   const activeCount = useMesh((s) => countActiveSessions(s.sessions));
   const localHub = useMesh((s) => s.localHub);
   const isLocalHubActive = useMesh((s) => {
@@ -111,11 +142,13 @@ export function useUpdateAction() {
   const [notesOpenFor, setNotesOpenFor] = useState<string | null>(null);
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
 
-  const bgTasks = localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
-  const hubActiveWork = localHub.running ? (localHub.activeSessions ?? 0) + bgTasks : 0;
-  const sessionWork = Math.max(activeCount, localHub.running ? (localHub.activeSessions ?? 0) : 0);
-  const localSessionsBusy = isLocalHubActive ? activeCount : 0;
-  const activeWork = Math.max(activeCount, hubActiveWork);
+  const { sessionWork, bgTasks, activeWork, localSessionsBusy } = resolveLocalActiveWork({
+    online,
+    isLocalHubActive,
+    hasLoadedSessions,
+    liveActiveSessions: activeCount,
+    localHub,
+  });
 
   const errorPhase: UpdateErrorPhase | null =
     update.status === "error" ? classifyUpdateError(update, actionPhase) : null;

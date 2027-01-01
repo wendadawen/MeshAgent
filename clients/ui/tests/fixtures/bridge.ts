@@ -100,6 +100,7 @@ export function testHubSettings(name: string, patch?: Partial<HubSettings>): Hub
     delegated_models: {},
     max_running_children: 32,
     auto_compact: {},
+    claude_cache_ttl: { main: "1h", subagent: "5m" },
     browser_mcp_enabled: true,
     model_prefs: { by_provider: {} },
     relay_url: null,

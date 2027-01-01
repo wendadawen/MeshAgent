@@ -171,6 +171,8 @@ export interface LocalHubStatus {
   nodeId?: string | null;
   canQuickConnect?: boolean;
   version?: string | null;
+  /** 桌面壳原生版本号（不含共享前端热更版本），用于判断内嵌 Hub 是否真正落后于当前应用包。 */
+  appVersion?: string | null;
   protocolVersion?: number | null;
   embedded?: boolean;
   activeSessions?: number;

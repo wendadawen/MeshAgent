@@ -25,6 +25,7 @@ impl fmt::Debug for Command {
                 max_running_children,
                 relay_url,
                 auto_compact,
+                claude_cache_ttl,
                 browser_mcp_enabled,
                 hidden_models,
                 pinned_models,
@@ -40,6 +41,7 @@ impl fmt::Debug for Command {
                     max_running_children,
                     relay_url,
                     auto_compact,
+                    claude_cache_ttl,
                     browser_mcp_enabled,
                     hidden_models,
                     pinned_models

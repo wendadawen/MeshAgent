@@ -50,7 +50,13 @@ impl LiveSession {
         }
         let session = self.inner.lock().await.session.clone();
         let auto_compact = engine.resolved_auto_compact(&session).await;
-        if self.inner.lock().await.driver_matches_config(&auto_compact) {
+        let claude_cache_ttl = engine.resolved_claude_cache_ttl(&session).await;
+        if self
+            .inner
+            .lock()
+            .await
+            .driver_matches_config(&auto_compact, &claude_cache_ttl)
+        {
             return Ok(false);
         }
         if engine.providers.get(session.provider).is_none() {
@@ -142,6 +148,7 @@ impl LiveSession {
             false
         };
         let auto_compact = engine.resolved_auto_compact(&session).await;
+        let claude_cache_ttl = engine.resolved_claude_cache_ttl(&session).await;
         enum PreLaunch {
             Ready,
             Warm(Arc<dyn DriverSession>, u64),
@@ -178,7 +185,8 @@ impl LiveSession {
                     session.permission = PermissionMode::Ask;
                     clamped_to_ask = true;
                 }
-                if !clamped_to_ask && state.driver_matches_config(&auto_compact) {
+                if !clamped_to_ask && state.driver_matches_config(&auto_compact, &claude_cache_ttl)
+                {
                     if !force_warm_up {
                         PreLaunch::Ready
                     } else if let Some(driver) = state.driver.clone() {
@@ -258,6 +266,7 @@ impl LiveSession {
             external_id: session.external_id.clone(),
             mcp_servers,
             auto_compact: auto_compact.clone(),
+            claude_cache_ttl,
             system_prompt,
         };
         let (boxed, rx) = match provider.open(spec).await {
@@ -275,14 +284,23 @@ impl LiveSession {
             }
         }
         let alive_now = driver.process_status().await.alive;
-        let latest_auto_compact = {
-            let (provider_kind, context_limit) = {
+        let (latest_auto_compact, latest_cache_ttl) = {
+            let (provider_kind, context_limit, is_child) = {
                 let state = self.inner.lock().await;
-                (state.session.provider, state.session.context_limit)
+                (
+                    state.session.provider,
+                    state.session.context_limit,
+                    state.session.parent_id.is_some(),
+                )
             };
-            engine
-                .resolved_auto_compact_for(provider_kind, context_limit)
-                .await
+            (
+                engine
+                    .resolved_auto_compact_for(provider_kind, context_limit)
+                    .await,
+                engine
+                    .resolved_claude_cache_ttl_for(provider_kind, is_child)
+                    .await,
+            )
         };
         let now = now_ms();
         let post_check = {
@@ -297,6 +315,8 @@ impl LiveSession {
                 start_gen,
                 &auto_compact,
                 &latest_auto_compact,
+                &claude_cache_ttl,
+                &latest_cache_ttl,
             ) {
                 Err(Ok(false))
             } else if state.driver.is_some() {
@@ -307,6 +327,7 @@ impl LiveSession {
                 state.driver = Some(Arc::clone(&driver));
                 driver_guard.disarm();
                 state.applied_auto_compact = auto_compact;
+                state.applied_claude_cache_ttl = claude_cache_ttl;
                 state.mark_active(now);
                 if alive_now {
                     state.driver_started_at.get_or_insert(now);
@@ -359,6 +380,8 @@ fn launch_obsolete(
     start_gen: u64,
     expected_auto_compact: &Option<String>,
     latest_auto_compact: &Option<String>,
+    expected_cache_ttl: &Option<mesh_protocol::ClaudeCacheTtlConfig>,
+    latest_cache_ttl: &Option<mesh_protocol::ClaudeCacheTtlConfig>,
 ) -> bool {
     let s = &state.session;
     let same_session = s.provider == expected.provider
@@ -375,6 +398,7 @@ fn launch_obsolete(
         || s.archived
         || !same_session
         || latest_auto_compact != expected_auto_compact
+        || latest_cache_ttl != expected_cache_ttl
 }
 
 /// 驱动尚未装入 `LiveState` 前的取消安全守卫：

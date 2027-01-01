@@ -5,6 +5,8 @@ export type { AutoCompactSpec } from "./generated/AutoCompactSpec";
 export type { BgTaskInfo } from "./generated/BgTaskInfo";
 export type { BgTaskKind } from "./generated/BgTaskKind";
 export type { BgTaskStatus } from "./generated/BgTaskStatus";
+export type { ClaudeCacheTtl } from "./generated/ClaudeCacheTtl";
+export type { ClaudeCacheTtlConfig } from "./generated/ClaudeCacheTtlConfig";
 export type { CollabChild } from "./generated/CollabChild";
 export type { CollabTurn } from "./generated/CollabTurn";
 export type { CollabTurnStatus } from "./generated/CollabTurnStatus";

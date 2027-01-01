@@ -70,6 +70,7 @@ pub(super) fn sample_session(
         pending_summary: None,
         created_at: 1,
         updated_at,
+        last_user_message_at: updated_at,
     }
 }
 

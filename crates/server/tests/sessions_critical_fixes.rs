@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,10 +23,12 @@ use mesh_server::storage::SqliteStore;
 use tokio::sync::{Mutex, Notify, broadcast, mpsc};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+type OpenRes =
+    Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError>;
 
 struct TempDir(PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> Result<Self, std::io::Error> {
+    fn new(tag: &str) -> std::io::Result<Self> {
         let dir = std::env::temp_dir().join(format!("mesh-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
         Ok(Self(dir))
@@ -76,16 +80,15 @@ impl SessionDriver for ScriptedDriver {
             checked_at: None,
         }
     }
-    async fn open(
-        &self,
-        spec: SessionLaunchSpec,
-    ) -> Result<(Box<dyn DriverSession>, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
+    async fn open(&self, spec: SessionLaunchSpec) -> OpenRes {
         let (tx, rx) = mpsc::unbounded_channel();
+        let cfg = Arc::clone(&self.1);
+        let initial_external_id = spec.external_id;
         Ok((
             Box::new(ScriptedSession {
-                cfg: Arc::clone(&self.1),
+                cfg,
                 tx,
-                initial_external_id: spec.external_id,
+                initial_external_id,
             }),
             rx,
         ))
@@ -171,13 +174,10 @@ fn registry_with(drivers: Vec<(ProviderKind, ScriptedConfig)>) -> Arc<ProviderRe
     Arc::new(reg)
 }
 
-async fn wait_event<F>(
+async fn wait_event(
     rx: &mut broadcast::Receiver<EventEnvelope>,
-    mut pred: F,
-) -> Result<EventEnvelope, Box<dyn std::error::Error>>
-where
-    F: FnMut(&EventEnvelope) -> bool,
-{
+    mut pred: impl FnMut(&EventEnvelope) -> bool,
+) -> Result<EventEnvelope, Box<dyn std::error::Error>> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let env = rx.recv().await?;
@@ -253,6 +253,7 @@ fn seed_session(id: &str, parent_id: Option<&str>, status: SessionStatus) -> Ses
         pending_summary: None,
         created_at: 10,
         updated_at: 10,
+        last_user_message_at: 10,
     }
 }
 
@@ -261,9 +262,10 @@ async fn open_hub(
     drivers: Vec<(ProviderKind, ScriptedConfig)>,
 ) -> Result<(TempDir, Arc<SqliteStore>, SessionManager), Box<dyn std::error::Error>> {
     let dir = TempDir::new(tag)?;
+    let root = dir.0.clone();
     let store = Arc::new(SqliteStore::open_in_memory().await?);
-    let manager = SessionManager::new(Arc::clone(&store), registry_with(drivers), dir.0.clone());
-    Ok((dir, store, manager))
+    let mgr = SessionManager::new(Arc::clone(&store), registry_with(drivers), root);
+    Ok((dir, store, mgr))
 }
 
 /// BUG-172: `warm_up()` 发出 `SessionReset` 后紧跟新 `ExternalId` 时，首次送达仍必须执行 `SingleAgentReset` 交接且仅消费一次。
@@ -554,42 +556,38 @@ async fn bug960_rejects_dash_prefixed_or_control_char_model_and_effort() -> Test
         assert!(matches!(err, Err(SessionError::InvalidInput(_))), "{err:?}");
     }
 
-    let ok = manager
-        .create_session(create_params(
-            ProviderKind::Claude,
-            Some("custom-model-v1"),
-            Some("medium"),
-            None,
-        ))
-        .await?;
+    let ok_params = create_params(
+        ProviderKind::Claude,
+        Some("custom-model-v1"),
+        Some("medium"),
+        None,
+    );
+    let ok = manager.create_session(ok_params).await?;
     assert_eq!(
         (ok.model.as_str(), ok.effort.as_deref()),
         ("custom-model-v1", Some("medium"))
     );
+    let bad_switch = SwitchAgentParams {
+        session_id: ok.id.clone(),
+        provider: ProviderKind::Mock,
+        model: Some("--bad-flag".into()),
+        effort: None,
+        fast: false,
+        thinking: false,
+        context_tier: None,
+    };
     assert!(matches!(
-        manager
-            .switch_session_agent(SwitchAgentParams {
-                session_id: ok.id.clone(),
-                provider: ProviderKind::Mock,
-                model: Some("--bad-flag".into()),
-                effort: None,
-                fast: false,
-                thinking: false,
-                context_tier: None,
-            })
-            .await,
+        manager.switch_session_agent(bad_switch).await,
         Err(SessionError::InvalidInput(_))
     ));
     for (effort, tier) in [
         (Some("--injected-effort".into()), None),
         (None, Some("200k\n--bad".into())),
     ] {
-        assert!(matches!(
-            manager
-                .set_model(&ok.id, "custom-model-v2", effort, None, None, tier)
-                .await,
-            Err(SessionError::InvalidInput(_))
-        ));
+        let res = manager
+            .set_model(&ok.id, "custom-model-v2", effort, None, None, tier)
+            .await;
+        assert!(matches!(res, Err(SessionError::InvalidInput(_))));
     }
     let updated = manager
         .set_model(&ok.id, "custom-model-v2", None, None, None, None)

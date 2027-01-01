@@ -21,6 +21,7 @@ impl fmt::Debug for HubSettings {
             .field("max_running_children", &self.max_running_children)
             .field("relay_url", &relay_url)
             .field("auto_compact", &self.auto_compact)
+            .field("claude_cache_ttl", &self.claude_cache_ttl)
             .field("browser_mcp_enabled", &self.browser_mcp_enabled)
             .field("model_prefs", &self.model_prefs)
             .finish()

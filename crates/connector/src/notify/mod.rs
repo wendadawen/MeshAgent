@@ -58,6 +58,8 @@ pub struct NotificationPayload {
     pub title: String,
     pub body: String,
     pub target: Option<NotifyTarget>,
+    /// 仅为已有汇总卡片的原地文案刷新（数量减少），平台应走静默更新渠道避免重复响铃。
+    pub silent: bool,
 }
 
 /// 内部伴随 `hub_summary` 请求键集合的通知产出，彻底解耦易串味的共享 `last_summary_keys`。

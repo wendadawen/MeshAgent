@@ -240,7 +240,8 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     };
     showCache("t-fut", now + 60_000);
     expect(screen.queryByText("缓存保鲜")).toBeNull();
-    showCache("t-exp", now - (5 * 60_000 - 1000));
+    // Claude 主会话默认 Prompt Cache TTL 为 1h（子代理为 5m）。
+    showCache("t-exp", now - (60 * 60_000 - 1000));
     expect(screen.getByText("缓存保鲜")).toBeTruthy();
     act(() => vi.advanceTimersByTime(2000));
     expect(screen.queryByText("缓存保鲜")).toBeNull();

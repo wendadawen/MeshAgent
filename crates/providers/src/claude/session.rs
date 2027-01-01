@@ -64,6 +64,15 @@ impl ClaudeSession {
             Some(ClaudeAutoCompact::Tokens(tokens)) => auto_compact_tokens = Some(tokens),
             None => {}
         }
+        // 进程级注入 Prompt Cache TTL（不修改用户全局 ~/.claude/settings.json），并同步通过 --settings 覆写生效。
+        if let Some(cfg) = spec.claude_cache_ttl {
+            if let Some(ttl) = cfg.main.as_cli_str() {
+                env.push(("CLAUDE_CODE_PROMPT_CACHE_TTL".into(), ttl.into()));
+            }
+            if let Some(ttl) = cfg.subagent.as_cli_str() {
+                env.push(("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL".into(), ttl.into()));
+            }
+        }
         let parser_ext_id = external_id.clone();
         let (stopped_tx, _) = watch::channel(false);
         let state = Arc::new(ClaudeState {
@@ -72,6 +81,7 @@ impl ClaudeSession {
             env,
             mcp_servers: spec.mcp_servers,
             auto_compact_tokens,
+            cache_ttl: spec.claude_cache_ttl,
             system_prompt: trim_non_empty(spec.system_prompt.as_deref()),
             events,
             external_id: Mutex::new(external_id),

@@ -172,6 +172,7 @@ impl SessionManager {
             publish_lock: Arc::new(Mutex::new(())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             auto_compact: Arc::new(RwLock::new(BTreeMap::new())),
+            claude_cache_ttl: Arc::new(RwLock::new(mesh_protocol::ClaudeCacheTtlConfig::default())),
             delegated_models: Arc::new(RwLock::new(None)),
             delegation_probe_cache: Arc::new(RwLock::new(
                 crate::sessions::engine::DelegationProbeCache::default(),
@@ -249,6 +250,11 @@ impl SessionManager {
     /// 注入最新的各厂商自动压缩策略（下一次驱动拉起生效）。
     pub async fn set_auto_compact(&self, map: BTreeMap<ProviderKind, String>) {
         *self.engine.auto_compact.write().await = map;
+    }
+
+    /// 注入最新的 Claude Code Prompt Cache TTL 策略（下一次驱动拉起生效）。
+    pub async fn set_claude_cache_ttl(&self, cfg: mesh_protocol::ClaudeCacheTtlConfig) {
+        *self.engine.claude_cache_ttl.write().await = cfg;
     }
 
     /// 注入最新的全局派工授权清单（由网关设置层同步，避免协作热路径重复读库解析 JSON）。
@@ -360,7 +366,11 @@ impl SessionManager {
                     state
                         .pending_questions
                         .iter()
-                        .filter(|q| !q.awaiting_parent)
+                        .filter(|q| {
+                            !q.awaiting_parent
+                                && !(q.deferred
+                                    && state.in_flight_deferred_answers.contains_key(&q.id))
+                        })
                         .cloned(),
                 );
             }
@@ -393,27 +403,31 @@ impl SessionManager {
     ) -> Result<SessionDetail, SessionError> {
         crate::sessions::records::validate_session_id(session_id)?;
         let live = self.lives.lock().await.get(session_id).cloned();
-        let (mut session, queue, queue_held, pending, pending_questions) = if let Some(live) = live
-        {
-            let state = live.inner.lock().await;
-            (
-                state.session.clone(),
-                queue_snapshot(&state.queue),
-                state.is_queue_held(),
-                state.pending.clone(),
-                state.pending_questions.clone(),
-            )
-        } else {
-            let session = self.stored_session(session_id).await?;
-            let deferred = if session.archived {
-                Vec::new()
+        let (mut session, queue, queue_held, pending, pending_questions, is_cold) =
+            if let Some(live) = live {
+                let state = live.inner.lock().await;
+                (
+                    state.session.clone(),
+                    queue_snapshot(&state.queue),
+                    state.is_queue_held(),
+                    state.pending.clone(),
+                    state.pending_questions.clone(),
+                    false,
+                )
             } else {
-                crate::sessions::records::load_pending_deferred_questions(&self.engine, &session.id)
+                let session = self.stored_session(session_id).await?;
+                let deferred = if session.archived {
+                    Vec::new()
+                } else {
+                    crate::sessions::records::load_pending_deferred_questions(
+                        &self.engine,
+                        &session.id,
+                    )
                     .await
+                };
+                (session, Vec::new(), false, Vec::new(), deferred, true)
             };
-            (session, Vec::new(), false, Vec::new(), deferred)
-        };
-        if !pending_questions.is_empty() && session.pending_summary.is_none() {
+        if is_cold && !pending_questions.is_empty() && session.pending_summary.is_none() {
             session.pending_summary =
                 crate::sessions::pump::compute_pending_summary(&pending, &pending_questions);
         }
@@ -451,7 +465,7 @@ impl SessionManager {
         let lock_started = Instant::now();
         let _action = live.action.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
-        let (busy, is_top_level) = {
+        let (busy, is_top_level, current_pinned_at) = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -461,15 +475,32 @@ impl SessionManager {
             if busy {
                 check_queue_enqueue_budget(&state.queue, text.len(), images_bytes)?;
             }
-            (busy, state.session.parent_id.is_none())
+            (
+                busy,
+                state.session.parent_id.is_none(),
+                state.session.pinned_at,
+            )
+        };
+        let send_now = now_ms();
+        let bumped_pinned_at = if is_top_level {
+            self.resolve_user_message_pinned_at(session_id, current_pinned_at, send_now)
+                .await
+        } else {
+            None
         };
         let outcome = if busy {
             // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
             self.clear_auto_continue_paused(session_id, is_top_level)
                 .await?;
             let steered = if steer {
-                match crate::sessions::turn::try_steer(&self.engine, &live, text, &images, true)
-                    .await?
+                match crate::sessions::turn::try_steer(
+                    &self.engine,
+                    &live,
+                    text,
+                    &images,
+                    crate::sessions::turn::DeferredSteer::AllUnowned,
+                )
+                .await?
                 {
                     crate::sessions::turn::SteerOutcome::Steered => true,
                     crate::sessions::turn::SteerOutcome::NotSteered => false,
@@ -485,9 +516,12 @@ impl SessionManager {
             } else {
                 Some(enqueue(&self.engine, &live, text.to_owned(), images).await?)
             };
+            self.record_busy_user_message_ts(&live, bumped_pinned_at, send_now)
+                .await;
             (queue_id.is_some(), queue_id)
         } else {
-            let spec = TurnSpec::chat(text, images, is_top_level);
+            let spec =
+                TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bumped_pinned_at);
             launch_turn(&self.engine, &live, spec).await?;
             (false, None)
         };
@@ -502,67 +536,6 @@ impl SessionManager {
             "send_message 完成"
         );
         Ok(outcome)
-    }
-
-    /// 按给定顺序重排当前所有未归档顶层置顶会话，通过递减 `pinned_at` 持久化并跨端广播。
-    pub async fn reorder_pinned_sessions(
-        &self,
-        session_ids: &[String],
-    ) -> Result<Vec<Session>, SessionError> {
-        let _reorder_guard = self.reorder_pin_lock.lock().await;
-        let mut current = self
-            .engine
-            .store
-            .list_sessions(false, None)
-            .await
-            .map_err(|e| SessionError::Storage(e.to_string()))?;
-        self.overlay_live_sessions(&mut current).await;
-        current.retain(|s| s.parent_id.is_none() && !s.archived && s.pinned_at.is_some());
-        current.sort_by(|a, b| b.pinned_at.cmp(&a.pinned_at).then_with(|| a.id.cmp(&b.id)));
-        let pinned_set: HashSet<&str> = current.iter().map(|s| s.id.as_str()).collect();
-        let mut ordered = Vec::with_capacity(current.len());
-        let mut seen = HashSet::with_capacity(current.len());
-        for id in session_ids {
-            if pinned_set.contains(id.as_str()) && seen.insert(id.clone()) {
-                ordered.push(id.clone());
-            }
-        }
-        for s in &current {
-            if seen.insert(s.id.clone()) {
-                ordered.push(s.id.clone());
-            }
-        }
-        let max_existing = current
-            .iter()
-            .filter_map(|s| s.pinned_at)
-            .max()
-            .unwrap_or(0);
-        let top = now_ms().max(max_existing).max(ordered.len() as i64);
-        let mut updated = Vec::with_capacity(ordered.len());
-        for (idx, id) in ordered.iter().enumerate() {
-            let target = top - (idx as i64);
-            let live = self.live_for(id).await?;
-            let _action = live.action.lock().await;
-            let (changed, rev, snapshot) = {
-                let mut state = live.inner.lock().await;
-                if state.session.archived || state.session.pinned_at.is_none() {
-                    continue;
-                }
-                if state.session.pinned_at == Some(target) {
-                    (false, 0, state.session.clone())
-                } else {
-                    state.session.pinned_at = Some(target);
-                    let (r, snap) = state.snapshot();
-                    (true, r, snap)
-                }
-            };
-            if changed {
-                live.persist_snapshot(&self.engine, rev, &snapshot, None)
-                    .await?;
-            }
-            updated.push(self.engine.enrich(snapshot).await);
-        }
-        Ok(updated)
     }
 
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中、待审批或等待子代理/后台任务的会话不会被回收。

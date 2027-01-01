@@ -99,13 +99,15 @@ impl SentTargetRing {
         } else {
             NotifyTargetKind::Approval
         };
+        let mut payload = build_summary_payload(
+            &entry.target.hub_id,
+            entry.summary_keys.len(),
+            all_questions,
+            None,
+        );
+        payload.silent = true;
         BuiltNotice {
-            payload: build_summary_payload(
-                &entry.target.hub_id,
-                entry.summary_keys.len(),
-                all_questions,
-                None,
-            ),
+            payload,
             summary_keys: Some(entry.summary_keys.clone()),
         }
     }

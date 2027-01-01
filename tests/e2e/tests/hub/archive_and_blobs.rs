@@ -39,6 +39,7 @@ fn sample_session(id: &str, parent_id: Option<&str>) -> Session {
         pending_summary: None,
         created_at: 100,
         updated_at: 100,
+        last_user_message_at: 100,
     }
 }
 

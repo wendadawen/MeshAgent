@@ -32,6 +32,7 @@ pub(super) fn session(id: &str, title: &str, parent_id: Option<&str>) -> Session
         pending_summary: None,
         created_at: 0,
         updated_at: 0,
+        last_user_message_at: 0,
     }
 }
 
@@ -540,4 +541,31 @@ fn suppresses_done_while_queued_and_recovers_after_queue_clears() {
         send(&n, "h1", 12, Some("p1"), finish("t6", true, false, None)),
         vec![note("主一", "已完成")]
     );
+}
+
+#[test]
+fn summary_refresh_marks_payload_silent_while_fresh_alerts_remain_audible() {
+    let n = NotifyEngine::new();
+    // 补齐窗口内累计 2 条待审批，产出 1 条汇总通知（首次响铃 silent=false）。
+    n.on_connected("h1", 5);
+    assert!(send(&n, "h1", 1, Some("s1"), approval("a1", "s1", "Bash", None)).is_empty());
+    assert!(send(&n, "h1", 2, Some("s2"), approval("a2", "s2", "Bash", None)).is_empty());
+    let (notices, _) = n.process_envelope_notices("h1", &env(5, None, Event::BgTasksChanged));
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].payload.silent, "首次汇总提醒必须有声响铃");
+    let summary_keys = notices[0].summary_keys.clone().expect("汇总键集合");
+    let (sum_id, _) = n
+        .register_summary_target(
+            notices[0].payload.target.clone().expect("target"),
+            summary_keys,
+        )
+        .expect("注册汇总槽位");
+
+    // 进入 s1 撤回其条目后，汇总卡原地减量刷新为 1 条，必须标记 silent=true 避免 Android 再次响铃。
+    let (dismiss_ids, refreshed) = n.dismiss_session("h1", "s1");
+    assert!(dismiss_ids.is_empty());
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0].0, sum_id);
+    assert!(refreshed[0].1.silent, "减量刷新必须静默，不得重复响铃");
+    assert_eq!(refreshed[0].1.body, "有 1 条待处理的审批或提问");
 }

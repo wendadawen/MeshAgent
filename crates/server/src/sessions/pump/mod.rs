@@ -12,7 +12,8 @@ use tokio::sync::{MutexGuard, mpsc};
 
 use batch::{DELTA_FLUSH_BYTES, DeltaBatch, as_delta, wait_deadline};
 pub(in crate::sessions) use decisions::{
-    compute_pending_summary, is_stale_approval_error, sync_pending_summary,
+    compute_pending_summary, compute_visible_pending_summary, is_stale_approval_error,
+    sync_pending_summary,
 };
 use decisions::{on_approval, on_question};
 pub(in crate::sessions) use lifecycle::on_turn_finished;

@@ -1,6 +1,8 @@
 //! 排队消息原地编辑、搁置队列一键恢复与跨会话全文搜索门面。
 
-use mesh_protocol::{QueuedMessage, SessionSearchHit, SessionStatus};
+use std::collections::HashSet;
+
+use mesh_protocol::{QueuedMessage, Session, SessionSearchHit, SessionStatus};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
@@ -61,38 +63,53 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        live.commit_queue_edit(
-            &self.engine,
-            |state| {
-                let not_found = || SessionError::NotFound(queue_id.to_owned());
-                let pos = state
-                    .queue
-                    .iter()
-                    .position(|item| item.id == queue_id)
-                    .ok_or_else(not_found)?;
-                if state.gate == QueueGate::Promoting && pos == 0 {
-                    return Err(not_found());
-                }
-                let mut queue = queue_snapshot(&state.queue);
-                queue.remove(pos);
-                let held = state.gate == QueueGate::Held && !queue.is_empty();
-                Ok((queue, held, ()))
-            },
-            |state, ()| {
-                let removed = state.take_queued(queue_id);
-                if removed.is_ok() {
-                    state.clear_deferred_answer_owner(queue_id);
-                    if state.queue.is_empty()
-                        && state.system_queue.is_empty()
-                        && state.gate == QueueGate::Held
-                    {
-                        state.gate = QueueGate::Open;
+        let (removed, restored_summary) = live
+            .commit_queue_edit(
+                &self.engine,
+                |state| {
+                    let not_found = || SessionError::NotFound(queue_id.to_owned());
+                    let pos = state
+                        .queue
+                        .iter()
+                        .position(|item| item.id == queue_id)
+                        .ok_or_else(not_found)?;
+                    if state.gate == QueueGate::Promoting && pos == 0 {
+                        return Err(not_found());
                     }
-                }
-                removed
-            },
-        )
-        .await?
+                    let mut queue = queue_snapshot(&state.queue);
+                    queue.remove(pos);
+                    let held = state.gate == QueueGate::Held && !queue.is_empty();
+                    Ok((queue, held, ()))
+                },
+                |state, ()| {
+                    let removed = state.take_queued(queue_id);
+                    let mut restored = None;
+                    if removed.is_ok() {
+                        if state.clear_deferred_answer_owner(queue_id) {
+                            let prev = state.session.pending_summary.clone();
+                            crate::sessions::pump::sync_pending_summary(state);
+                            if state.session.pending_summary != prev {
+                                state.session.updated_at = crate::util::now_ms();
+                                restored = Some(state.snapshot());
+                            }
+                        }
+                        if state.queue.is_empty()
+                            && state.system_queue.is_empty()
+                            && state.gate == QueueGate::Held
+                        {
+                            state.gate = QueueGate::Open;
+                        }
+                    }
+                    (removed, restored)
+                },
+            )
+            .await?;
+        if let Some((rev, session)) = restored_summary {
+            let _ = live
+                .persist_snapshot(&self.engine, rev, &session, None)
+                .await;
+        }
+        removed
     }
 
     /// 原地修改排队中尚未发送的消息正文（不改变原排队位置与已附加图片；已提升队首不可改）。
@@ -192,5 +209,68 @@ impl SessionManager {
             .search_sessions(query, include_archived, limit)
             .await
             .map_err(engine::map_store)
+    }
+
+    /// 按给定顺序重排当前所有未归档顶层置顶会话，通过递减 `pinned_at` 持久化并跨端广播。
+    pub async fn reorder_pinned_sessions(
+        &self,
+        session_ids: &[String],
+    ) -> Result<Vec<Session>, SessionError> {
+        let _reorder_guard = self.reorder_pin_lock.lock().await;
+        let mut current = self
+            .engine
+            .store
+            .list_sessions(false, None)
+            .await
+            .map_err(|e| SessionError::Storage(e.to_string()))?;
+        self.overlay_live_sessions(&mut current).await;
+        current.retain(|s| s.parent_id.is_none() && !s.archived && s.pinned_at.is_some());
+        current.sort_by(|a, b| b.pinned_at.cmp(&a.pinned_at).then_with(|| a.id.cmp(&b.id)));
+        let pinned_set: HashSet<&str> = current.iter().map(|s| s.id.as_str()).collect();
+        let mut ordered = Vec::with_capacity(current.len());
+        let mut seen = HashSet::with_capacity(current.len());
+        for id in session_ids {
+            if pinned_set.contains(id.as_str()) && seen.insert(id.clone()) {
+                ordered.push(id.clone());
+            }
+        }
+        for s in &current {
+            if seen.insert(s.id.clone()) {
+                ordered.push(s.id.clone());
+            }
+        }
+        let max_existing = current
+            .iter()
+            .filter_map(|s| s.pinned_at)
+            .max()
+            .unwrap_or(0);
+        let top = crate::util::now_ms()
+            .max(max_existing)
+            .max(ordered.len() as i64);
+        let mut updated = Vec::with_capacity(ordered.len());
+        for (idx, id) in ordered.iter().enumerate() {
+            let target = top - (idx as i64);
+            let live = self.live_for(id).await?;
+            let _action = live.action.lock().await;
+            let (changed, rev, snapshot) = {
+                let mut state = live.inner.lock().await;
+                if state.session.archived || state.session.pinned_at.is_none() {
+                    continue;
+                }
+                if state.session.pinned_at == Some(target) {
+                    (false, 0, state.session.clone())
+                } else {
+                    state.session.pinned_at = Some(target);
+                    let (r, snap) = state.snapshot();
+                    (true, r, snap)
+                }
+            };
+            if changed {
+                live.persist_snapshot(&self.engine, rev, &snapshot, None)
+                    .await?;
+            }
+            updated.push(self.engine.enrich(snapshot).await);
+        }
+        Ok(updated)
     }
 }

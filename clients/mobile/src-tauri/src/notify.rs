@@ -14,6 +14,33 @@ mod queue;
 pub use queue::MobileNotifyQueue;
 
 const ALERT_GROUP_ID: &str = "meshagent_alerts";
+#[cfg(target_os = "android")]
+const ALERT_SILENT_CHANNEL_ID: &str = "meshagent_alerts_silent";
+#[cfg(target_os = "android")]
+static SILENT_CHANNEL_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+fn ensure_silent_channel(app: &AppHandle) -> bool {
+    if SILENT_CHANNEL_READY.load(Ordering::Acquire) {
+        return true;
+    }
+    let channel =
+        tauri_plugin_notification::Channel::builder(ALERT_SILENT_CHANNEL_ID, "通知静默更新")
+            .importance(tauri_plugin_notification::Importance::Low)
+            .vibration(false)
+            .lights(false)
+            .build();
+    match app.notification().create_channel(channel) {
+        Ok(()) => {
+            SILENT_CHANNEL_READY.store(true, Ordering::Release);
+            true
+        }
+        Err(err) => {
+            tracing::warn!("创建 Android 静默通知渠道失败，跳过汇总刷新以避免重复响铃: {err}");
+            false
+        }
+    }
+}
 
 /// 跟踪移动端前台正在直视的 `(hub_id, session_id)` 与原生窗口生命周期/焦点双态，用于静默同会话系统通知弹窗。
 pub struct ActiveSessionTracker {
@@ -219,6 +246,17 @@ fn show_notification(
         .body(payload.body)
         .group(ALERT_GROUP_ID)
         .auto_cancel();
+    if payload.silent {
+        #[cfg(target_os = "android")]
+        {
+            // Android tauri-plugin-notification 触发 notify 前会先 cancel 旧 ID 令 setOnlyAlertOnce 失效，
+            // 汇总减量刷新必须切至 Low 重要度静默渠道，避免点进会话或解决单条时同一张通知再响一次。
+            if !ensure_silent_channel(app) {
+                return true;
+            }
+            builder = builder.channel_id(ALERT_SILENT_CHANNEL_ID);
+        }
+    }
     if let Some(id) = notif_id {
         if id < FIRST_NOTIFICATION_ID {
             tracing::debug!(id, "跳过非法移动端通知 ID");

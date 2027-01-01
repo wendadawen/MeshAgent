@@ -366,5 +366,6 @@ pub(super) fn build_summary_payload(
         title: "MeshAgent".to_owned(),
         body: format!("有 {unresolved} 条待处理的审批或提问"),
         target,
+        silent: false,
     }
 }

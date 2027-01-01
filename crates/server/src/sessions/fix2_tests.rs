@@ -554,5 +554,6 @@ fn mock_session_with_parent(id: &str, parent_id: Option<String>) -> mesh_protoco
         pending_summary: None,
         created_at: 1,
         updated_at: 1,
+        last_user_message_at: 1,
     }
 }

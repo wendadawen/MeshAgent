@@ -8,6 +8,7 @@ import { clock, tokens, version, VENDOR_NAME } from "../../lib/format";
 import {
   clearDelegatedModels,
   refreshProviders,
+  setClaudeCacheTtl,
   setProviderAutoCompact,
   setProviderEnabledModels,
   toggleDelegatedModel,
@@ -17,7 +18,7 @@ import {
 } from "../../state/hubActions";
 import { filterVisibleModels } from "../../state/modelPrefs";
 import { useMesh } from "../../state/store";
-import type { AutoCompactSpec, ProviderKind } from "../../state/types";
+import type { AutoCompactSpec, ClaudeCacheTtl, ProviderKind } from "../../state/types";
 import { useHubActionLock } from "../hooks";
 import { Delegation } from "./Delegation";
 import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
@@ -307,6 +308,7 @@ export function AgentDetail(props: {
         canEdit={canEdit}
         onDirtyChange={props.onDirtyChange}
       />
+      {provider.kind === "claude" ? <ClaudeCacheTtlSection canEdit={canEdit} /> : null}
       <Group title="CLI" />
       <Card>
         <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
@@ -457,6 +459,74 @@ function AutoCompactSection(props: {
             </Button>
           </div>
         </div>
+      </Card>
+    </>
+  );
+}
+
+const CLAUDE_TTL_OPTIONS: Array<{ value: ClaudeCacheTtl; label: string }> = [
+  { value: "auto", label: "自动" },
+  { value: "5m", label: "5m" },
+  { value: "1h", label: "1h" },
+];
+
+function ttlLabel(value: ClaudeCacheTtl): string {
+  return value === "auto" ? "自动" : value;
+}
+
+function ClaudeCacheTtlSection(props: { canEdit: boolean }) {
+  const ttl = useMesh((s) => s.claudeCacheTtl);
+  const [busy, runEdit] = useAgentAction(props.canEdit);
+
+  const renderRow = (
+    label: string,
+    hint: string,
+    field: "main" | "subagent",
+    current: ClaudeCacheTtl,
+  ) => (
+    <>
+      <Row label={label} hint={hint}>
+        <Value tone={current === "auto" ? "off" : undefined}>{ttlLabel(current)}</Value>
+      </Row>
+      <div className={agentStyles.compactBody}>
+        <div className={agentStyles.compactChips}>
+          {CLAUDE_TTL_OPTIONS.map((opt) => {
+            const active = current === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                disabled={!props.canEdit || busy}
+                aria-pressed={active}
+                className={
+                  active
+                    ? `${agentStyles.compactChip} ${agentStyles.compactChipOn}`
+                    : agentStyles.compactChip
+                }
+                onClick={() => {
+                  if (!active) void runEdit(() => setClaudeCacheTtl({ [field]: opt.value }));
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <>
+      <Group title="Prompt 缓存 TTL" />
+      <Card>
+        {renderRow("主会话", "仅进程级生效，不改写 ~/.claude/settings.json", "main", ttl.main)}
+        {renderRow(
+          "子代理",
+          "作用于 MeshAgent 协作子会话与 Claude 内置子代理",
+          "subagent",
+          ttl.subagent,
+        )}
       </Card>
     </>
   );

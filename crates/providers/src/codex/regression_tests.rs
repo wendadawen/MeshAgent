@@ -313,6 +313,7 @@ async fn codex_validates_open_and_set_model_rolls_back_fast_and_resets_sticky_ov
             external_id: None,
             mcp_servers: Vec::new(),
             auto_compact: None,
+            claude_cache_ttl: None,
             system_prompt: None,
         }
     };

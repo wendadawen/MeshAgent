@@ -505,6 +505,7 @@ async fn interrupt_ok_triggers_cancel_grace_and_missing_bin_maps_provider_unavai
             external_id: None,
             mcp_servers: Vec::new(),
             auto_compact: None,
+            claude_cache_ttl: None,
             system_prompt: None,
         },
         Arc::new(CodexQuotaCache::default()),

@@ -11,8 +11,8 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::is_stale_approval_error;
 use crate::sessions::queue_state::{check_message_text_bytes, check_queue_enqueue_budget};
 use crate::sessions::turn::{
-    LaunchMode, SteerOutcome, TurnSpec, enqueue_preserving_gate, enqueue_with_resume, launch_turn,
-    launch_turn_as, try_steer,
+    DeferredSteer, LaunchMode, SteerOutcome, TurnSpec, enqueue_preserving_gate,
+    enqueue_with_resume, launch_turn, launch_turn_as, try_steer,
 };
 use crate::util::now_ms;
 
@@ -83,9 +83,10 @@ impl SessionManager {
                     .filter(|item| item.id != approval_id)
                     .cloned()
                     .collect();
-                next.pending_summary = crate::sessions::pump::compute_pending_summary(
+                next.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
                     &next_pending,
                     &state.pending_questions,
+                    &state.in_flight_deferred_answers,
                 );
                 next.updated_at = now_ms();
                 Ok(next)
@@ -104,26 +105,27 @@ impl SessionManager {
         .await?;
         if let Some(note) = trimmed_reason {
             // 审批拒绝附言严禁误闭合无关 deferred 提问；若已送达驱动但事件发布失败，绝不二次入队双投递。
-            let should_enqueue = match try_steer(&self.engine, &live, &note, &[], false).await {
-                Ok(SteerOutcome::Steered) => false,
-                Ok(SteerOutcome::SteeredPersistFailed(err)) => {
-                    tracing::warn!(
-                        session_id,
-                        approval_id,
-                        "审批拒绝附言已插话送达驱动但落盘失败，跳过排队避免双投递: {err}"
-                    );
-                    false
-                }
-                Ok(SteerOutcome::NotSteered) => true,
-                Err(err) => {
-                    tracing::warn!(
-                        session_id,
-                        approval_id,
-                        "审批已拒绝落库，拒绝附言实时插话失败，降级排队: {err}"
-                    );
-                    true
-                }
-            };
+            let should_enqueue =
+                match try_steer(&self.engine, &live, &note, &[], DeferredSteer::Ignore).await {
+                    Ok(SteerOutcome::Steered) => false,
+                    Ok(SteerOutcome::SteeredPersistFailed(err)) => {
+                        tracing::warn!(
+                            session_id,
+                            approval_id,
+                            "审批拒绝附言已插话送达驱动但落盘失败，跳过排队避免双投递: {err}"
+                        );
+                        false
+                    }
+                    Ok(SteerOutcome::NotSteered) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id,
+                            approval_id,
+                            "审批已拒绝落库，拒绝附言实时插话失败，降级排队: {err}"
+                        );
+                        true
+                    }
+                };
             if should_enqueue
                 && let Err(err) =
                     enqueue_preserving_gate(&self.engine, &live, note, Vec::new()).await
@@ -412,7 +414,24 @@ impl SessionManager {
                     let state = live.inner.lock().await;
                     check_queue_enqueue_budget(&state.queue, answer.len(), 0)?;
                 }
-                // 与 QueueUpdated 同事务解除顶层协作自动继续暂停标记；提问清除绑定到 deliver() 成功后。
+                // 先解除协作暂停再优先走原生实时插话（如 Codex `turn/steer`），避免回答异步提问却被丢进排队栏并残留首页待处理。
+                self.clear_auto_continue_paused(session_id, is_top_level)
+                    .await?;
+                match try_steer(
+                    &self.engine,
+                    &live,
+                    answer,
+                    &[],
+                    DeferredSteer::AnswerQuestion(question_id),
+                )
+                .await?
+                {
+                    SteerOutcome::Steered => return Ok(()),
+                    SteerOutcome::SteeredPersistFailed(err) => return Err(err),
+                    SteerOutcome::NotSteered => {}
+                }
+                // 驱动不支持实时插话或当前队列搁置时退回排队；同步占位并清掉该提问的首页待处理摘要，
+                // 真正 deliver() 后再发 QuestionResolved，若取消排队则自动恢复待处理摘要。
                 let qid = enqueue_with_resume(
                     &self.engine,
                     &live,
@@ -421,11 +440,23 @@ impl SessionManager {
                     is_top_level,
                 )
                 .await?;
-                live.inner
-                    .lock()
-                    .await
-                    .in_flight_deferred_answers
-                    .insert(question_id.to_owned(), qid);
+                let snapshot = {
+                    let mut state = live.inner.lock().await;
+                    state
+                        .in_flight_deferred_answers
+                        .insert(question_id.to_owned(), qid);
+                    let prev = state.session.pending_summary.clone();
+                    crate::sessions::pump::sync_pending_summary(&mut state);
+                    (state.session.pending_summary != prev).then(|| {
+                        state.session.updated_at = now_ms();
+                        state.snapshot()
+                    })
+                };
+                if let Some((rev, session)) = snapshot {
+                    let _ = live
+                        .persist_snapshot(&self.engine, rev, &session, None)
+                        .await;
+                }
             } else {
                 let spec = TurnSpec::chat(answer, Vec::new(), is_top_level)
                     .with_answering_question(question_id);
@@ -464,8 +495,11 @@ impl SessionManager {
                         SessionStatus::Idle
                     };
                 }
-                next.pending_summary =
-                    crate::sessions::pump::compute_pending_summary(&state.pending, &next_questions);
+                next.pending_summary = crate::sessions::pump::compute_visible_pending_summary(
+                    &state.pending,
+                    &next_questions,
+                    &state.in_flight_deferred_answers,
+                );
                 next.updated_at = now_ms();
                 Ok(next)
             },
