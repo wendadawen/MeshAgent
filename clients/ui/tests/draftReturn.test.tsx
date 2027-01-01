@@ -1,11 +1,12 @@
 // 跨主机切换、通知跳转、新建暂离、移除配对、排队撤回与并发收尾下的本机内存草稿保护测试。
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubEntry, NotifyTarget } from "../src/bridge/interface";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
+import * as connection from "../src/state/connection";
 import { connectHub, pairHub, removeHub, startConnection } from "../src/state/connection";
 import { flushPersistedDrafts, loadPersistedHubDraft } from "../src/state/draftPersistence";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
@@ -13,7 +14,8 @@ import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { draftOf, setDraft } from "../src/state/ui";
 import { Composer } from "../src/views/composer/Composer";
-import { testConnectedState, testHub } from "./fixtures/bridge";
+import { isLikelyPostSendGhost } from "../src/views/composer/useComposerDraft";
+import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testDetail } from "./fixtures/domain";
 import { createMultiHubHarness } from "./fixtures/harness";
 
@@ -438,5 +440,120 @@ describe("draftReturn 草稿往返保护", () => {
     flushPersistedDrafts();
     expect(loadPersistedHubDraft("hub-b", "sB")).toBe("");
     expect(useMesh.getState().hubDrafts["hub-b"]).toBeUndefined();
+  });
+
+  it("移动端发送后立即清空失焦并拦截语音输入法延迟润色回填，但不误杀新输入、粘贴与失败回填", async () => {
+    const s1 = testSession("s1", "语音输入回归", BASE_TS + 1_000);
+    let failNext = false;
+    boot([
+      {
+        entry: makeHub("hub-a", "Hub A"),
+        sessions: [s1],
+        onInvoke: (cmd) => {
+          if (cmd.type === "send_message" && failNext) {
+            return Promise.reject(new Error("网络波动"));
+          }
+          return undefined;
+        },
+      },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+    const capsSpy = vi
+      .spyOn(connection, "capabilities")
+      .mockReturnValue(testCaps({ platform: "android", hasHardwareKeyboard: false }));
+    try {
+      const sent =
+        "我想知道软件测试是怎么测试的呀？因为我们不是写的是 RTL 吗？你软件测试能测试什么？";
+      const polished =
+        "我想知道，软件测试是怎么测试的呀？因为我们不是写的是 RTL 吗？软件测试能测试什么？";
+      expect(
+        isLikelyPostSendGhost(sent, polished, {
+          elapsedMs: 400,
+          source: "change",
+          hadComposing: false,
+        }),
+      ).toBe(true);
+      expect(
+        isLikelyPostSendGhost(sent, "那单元测试怎么写呢", {
+          elapsedMs: 400,
+          source: "change",
+          hadComposing: false,
+        }),
+      ).toBe(false);
+
+      const view = render(<Composer session={s1} />);
+      const input = view.getByRole("textbox") as HTMLTextAreaElement;
+      vi.useFakeTimers();
+      try {
+        input.focus();
+        fireEvent.change(input, { target: { value: sent } });
+        fireEvent.click(view.getByTitle("发送"));
+
+        // 发送瞬间 DOM 与 store 同步清空并失焦，断掉 Android 语音输入法残留连接。
+        expect(input.value).toBe("");
+        expect(document.activeElement).not.toBe(input);
+        expect(draftOf("s1").text).toBe("");
+
+        // 模拟 Android 语音输入法在发送后 400ms 延迟补发标点/删字润色版 onChange 与 compositionend：必须全部拦截清空。
+        act(() => {
+          vi.advanceTimersByTime(400);
+        });
+        fireEvent.change(input, { target: { value: polished } });
+        expect(input.value).toBe("");
+        expect(draftOf("s1").text).toBe("");
+        fireEvent.compositionEnd(input, { data: polished, target: { value: polished } });
+        expect(input.value).toBe("");
+        flushPersistedDrafts();
+        expect(loadPersistedHubDraft("hub-a", "s1")).toBe("");
+
+        // 用户真正输入新消息不被误杀。
+        fireEvent.change(input, { target: { value: "换个问题继续问" } });
+        expect(input.value).toBe("换个问题继续问");
+
+        // 跨过 500ms 防误连击冷却后再次发送，并验证用户主动粘贴原句重发同样不被误杀。
+        act(() => {
+          vi.advanceTimersByTime(600);
+        });
+        fireEvent.click(view.getByTitle("发送"));
+        expect(input.value).toBe("");
+        fireEvent.paste(input, {
+          clipboardData: { files: [], items: [], getData: () => "换个问题继续问" },
+        });
+        fireEvent.change(input, { target: { value: "换个问题继续问" } });
+        expect(input.value).toBe("换个问题继续问");
+
+        // 发送失败时 prependHubDraft 必须正常回填原草稿且解除幽灵拦截。
+        act(() => {
+          vi.advanceTimersByTime(600);
+        });
+        failNext = true;
+        fireEvent.click(view.getByTitle("发送"));
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(input.value).toBe("换个问题继续问");
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      capsSpy.mockRestore();
+    }
+  });
+
+  it("桌面端 IME 组词中点击发送会重置组词态且不被同步 compositionend 复活草稿", async () => {
+    const s1 = testSession("s1", "桌面组词发送", BASE_TS + 1_000);
+    boot([{ entry: makeHub("hub-a", "Hub A"), sessions: [s1] }]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+    const view = render(<Composer session={s1} />);
+    const input = view.getByRole("textbox") as HTMLTextAreaElement;
+    input.focus();
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: "正在组词的话" } });
+    fireEvent.click(view.getByTitle("发送"));
+    expect(input.value).toBe("");
+    fireEvent.compositionEnd(input, { data: "正在组词的话", target: { value: "正在组词的话" } });
+    expect(input.value).toBe("");
+    expect(draftOf("s1").text).toBe("");
   });
 });

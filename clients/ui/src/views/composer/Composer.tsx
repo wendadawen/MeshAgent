@@ -135,7 +135,15 @@ export const Composer = memo(
       setMention(null);
     }, [clearMentionPointer]);
     useDismiss(modelRef, modelOpen, closeModel);
-    const { hasText, textRef, flushText, commitLocalText } = useComposerDraft({
+    const {
+      hasText,
+      textRef,
+      flushText,
+      commitLocalText,
+      clearAfterSend,
+      suppressPostSendGhost,
+      disarmPostSendGuard,
+    } = useComposerDraft({
       sid,
       hubId,
       storeDraft,
@@ -324,6 +332,8 @@ export const Composer = memo(
         composingRef,
         shouldIgnoreImeKeyDown: ime.shouldIgnoreKeyDown,
         flushText,
+        clearAfterSend,
+        disarmPostSendGuard,
         syncDraftFromDom,
         focusInput,
         showMention,
@@ -444,6 +454,7 @@ export const Composer = memo(
                 archived ? "已归档，恢复后可继续" : `发消息给 ${VENDOR_NAME[session.provider]}`
               }
               onChange={(e) => {
+                if (suppressPostSendGhost(e.target.value, "change", !hasKeyboard)) return;
                 commitLocalText(e.target.value);
                 if (!composingRef.current) {
                   syncMention(e.target.value, e.target.selectionStart);
@@ -467,13 +478,17 @@ export const Composer = memo(
                 preComposeValueRef.current = null;
                 ime.onCompositionEnd(e);
                 const nextValue = e.currentTarget.value;
+                if (suppressPostSendGhost(nextValue, "composition", !hasKeyboard)) return;
                 syncDraftFromDom(nextValue, true);
                 if (e.data.length > 0 || (prevValue !== null && nextValue !== prevValue)) {
                   syncMention(nextValue, e.currentTarget.selectionStart);
                 }
               }}
               onKeyDown={onKeyDown}
-              onPaste={onPaste}
+              onPaste={(e) => {
+                disarmPostSendGuard();
+                onPaste(e);
+              }}
               onFocus={() => setFocused(true)}
               onBlur={(e) => {
                 composingRef.current = false;
@@ -483,6 +498,7 @@ export const Composer = memo(
                   mentionPointerRef.current ||
                   (next instanceof Element && Boolean(next.closest("[data-file-mention]")));
                 if (!intoMention) closeMention();
+                if (suppressPostSendGhost(e.currentTarget.value, "blur", false)) return;
                 syncDraftFromDom(e.currentTarget.value, true);
               }}
             />

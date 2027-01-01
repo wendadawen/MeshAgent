@@ -10,6 +10,78 @@ import { syncDraftText, syncDraftTextForHub } from "../../state/ui";
 import { clamp, useDragSize } from "../hooks";
 
 const DRAFT_SYNC_DEBOUNCE_MS = 200;
+/** 发送后拦截 Android 语音输入法/IME 延迟补写同句或润色版文本的窗口（毫秒）。 */
+const POST_SEND_GHOST_WINDOW_MS = 2_500;
+/** 发送瞬间 blur 同步/次帧触发 IME 收尾落字的最大短窗口（毫秒）。 */
+const POST_SEND_IME_FLUSH_MS = 150;
+
+export type DomInputSource = "change" | "composition" | "blur";
+
+interface PostSendGhostGuard {
+  sentText: string;
+  sentAt: number;
+  hadComposing: boolean;
+}
+
+function normalizeGhostText(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+function multisetDice(a: readonly string[], b: readonly string[]): number {
+  if (a.length === 0 || b.length === 0) return 0;
+  const counts = new Map<string, number>();
+  for (const item of a) counts.set(item, (counts.get(item) ?? 0) + 1);
+  let shared = 0;
+  for (const item of b) {
+    const left = counts.get(item) ?? 0;
+    if (left > 0) {
+      shared += 1;
+      counts.set(item, left - 1);
+    }
+  }
+  return (2 * shared) / (a.length + b.length);
+}
+
+function charBigrams(s: string): string[] {
+  const chars = Array.from(s);
+  const out: string[] = [];
+  for (let i = 0; i + 1 < chars.length; i += 1) out.push(`${chars[i]}${chars[i + 1]}`);
+  return out;
+}
+
+/** 识别 Android 语音输入法/IME 在点击发送清空后延迟补写的原句或标点/增删字润色版，避免误杀用户新输入。 */
+export function isLikelyPostSendGhost(
+  sentText: string,
+  incomingText: string,
+  opts: { elapsedMs: number; source: DomInputSource; hadComposing: boolean },
+): boolean {
+  const sent = normalizeGhostText(sentText);
+  const incoming = normalizeGhostText(incomingText);
+  if (!sent || !incoming) return false;
+  const immediateFlush = opts.elapsedMs <= POST_SEND_IME_FLUSH_MS;
+  if (incoming === sent) {
+    return (
+      immediateFlush || opts.source === "composition" || opts.hadComposing || incoming.length >= 4
+    );
+  }
+  const minLen = Math.min(sent.length, incoming.length);
+  const maxLen = Math.max(sent.length, incoming.length);
+  if (minLen < 4) return false;
+  if ((sent.includes(incoming) || incoming.includes(sent)) && minLen / maxLen >= 0.65) {
+    return true;
+  }
+  if (multisetDice(charBigrams(sent), charBigrams(incoming)) >= 0.65) {
+    return true;
+  }
+  if (minLen <= 10) {
+    const aChars = Array.from(sent);
+    const bChars = Array.from(incoming);
+    if (aChars[0] === bChars[0] && aChars[1] === bChars[1] && multisetDice(aChars, bChars) >= 0.8) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** 输入舱顶部抓手拖动调高 Hook：拖动期直写局部 CSS 变量，松手一次落盘偏好。 */
 export function useComposerHeightDrag(
@@ -97,6 +169,12 @@ export function useComposerDraft(opts: {
   const lastTaHRef = useRef(0);
   const lastWidthRef = useRef(0);
   const resizeShrinkRef = useRef(false);
+  const clearingImeRef = useRef(false);
+  const postSendGhostRef = useRef<PostSendGhostGuard | null>(null);
+
+  const disarmPostSendGuard = useCallback(() => {
+    postSendGhostRef.current = null;
+  }, []);
 
   const clearDraftTimer = useCallback(() => {
     if (draftTimerRef.current !== null) {
@@ -148,6 +226,7 @@ export function useComposerDraft(opts: {
 
   const applyDomText = useCallback(
     (next: string, forceShrink = false) => {
+      if (next.length > 0) postSendGhostRef.current = null;
       const shrank = forceShrink || next.length < textRef.current.length;
       textRef.current = next;
       const el = inputRef.current;
@@ -155,6 +234,86 @@ export function useComposerDraft(opts: {
       const nextHasText = next.trim().length > 0;
       setHasText((prev) => (prev === nextHasText ? prev : nextHasText));
       scheduleResize(shrank || next.length === 0);
+    },
+    [inputRef, scheduleResize],
+  );
+
+  /** 提交后立即同步清空 DOM/本地引用，重置原生 IME InputConnection，并挂起短窗拦截语音输入法延迟回写。 */
+  const clearAfterSend = useCallback(
+    (sentText: string, options: { blurInput: boolean; resetIme: boolean }) => {
+      clearDraftTimer();
+      dirtyRef.current = false;
+      textRef.current = "";
+      if (useMesh.getState().hubId === hubId) {
+        lastSyncedStoreRef.current = useMesh.getState().drafts[sid];
+      }
+      setHasText(false);
+      postSendGhostRef.current =
+        sentText.trim().length > 0 && (options.blurInput || options.resetIme)
+          ? { sentText, sentAt: Date.now(), hadComposing: options.resetIme }
+          : null;
+      const el = inputRef.current;
+      if (el) {
+        clearingImeRef.current = true;
+        try {
+          el.value = "";
+          if (options.blurInput) {
+            el.blur();
+            el.value = "";
+          } else if (options.resetIme && document.activeElement === el) {
+            el.blur();
+            el.value = "";
+            el.focus({ preventScroll: true });
+          }
+        } finally {
+          clearingImeRef.current = false;
+        }
+      }
+      scheduleResize(true);
+    },
+    [sid, hubId, inputRef, clearDraftTimer, scheduleResize],
+  );
+
+  /** 检查 DOM 变更是否属于发送后 IME/语音输入法残留回写；命中时立即清空并返回 true。 */
+  const suppressPostSendGhost = useCallback(
+    (nextValue: string, source: DomInputSource, blurOnSuppress: boolean): boolean => {
+      const el = inputRef.current;
+      if (clearingImeRef.current) {
+        if (el && el.value !== "") el.value = "";
+        return true;
+      }
+      const guard = postSendGhostRef.current;
+      if (!guard || textRef.current.length > 0) return false;
+      const elapsedMs = Date.now() - guard.sentAt;
+      if (elapsedMs > POST_SEND_GHOST_WINDOW_MS) {
+        postSendGhostRef.current = null;
+        return false;
+      }
+      if (!nextValue) return false;
+      if (
+        isLikelyPostSendGhost(guard.sentText, nextValue, {
+          elapsedMs,
+          source,
+          hadComposing: guard.hadComposing,
+        })
+      ) {
+        if (el) {
+          clearingImeRef.current = true;
+          try {
+            el.value = "";
+            if (blurOnSuppress && document.activeElement === el) {
+              el.blur();
+              el.value = "";
+            }
+          } finally {
+            clearingImeRef.current = false;
+          }
+        }
+        scheduleResize(true);
+        return true;
+      }
+      postSendGhostRef.current = null;
+      return false;
     },
     [inputRef, scheduleResize],
   );
@@ -219,6 +378,7 @@ export function useComposerDraft(opts: {
 
     const prev = prevScopeRef.current;
     if (prev.sid !== sid || prev.hubId !== hubId) {
+      postSendGhostRef.current = null;
       clearDraftTimer();
       if (dirtyRef.current) {
         dirtyRef.current = false;
@@ -399,5 +559,13 @@ export function useComposerDraft(opts: {
     };
   }, [scheduleResize]);
 
-  return { hasText, textRef, flushText, commitLocalText };
+  return {
+    hasText,
+    textRef,
+    flushText,
+    commitLocalText,
+    clearAfterSend,
+    suppressPostSendGhost,
+    disarmPostSendGuard,
+  };
 }

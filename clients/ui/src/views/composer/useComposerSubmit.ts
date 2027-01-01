@@ -35,6 +35,8 @@ export function useComposerSubmit(opts: {
   composingRef: RefObject<boolean>;
   shouldIgnoreImeKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => boolean;
   flushText: (sid?: string, nextText?: string, expectedHub?: string | null) => void;
+  clearAfterSend: (sentText: string, opts: { blurInput: boolean; resetIme: boolean }) => void;
+  disarmPostSendGuard: () => void;
   syncDraftFromDom: (value: string, forceFlush?: boolean) => void;
   focusInput: () => void;
   showMention: boolean;
@@ -70,6 +72,8 @@ export function useComposerSubmit(opts: {
     composingRef,
     shouldIgnoreImeKeyDown,
     flushText,
+    clearAfterSend,
+    disarmPostSendGuard,
     syncDraftFromDom,
     focusInput,
     showMention,
@@ -109,12 +113,17 @@ export function useComposerSubmit(opts: {
     if (!canSubmit) return;
     closeMention();
     closeModel();
+    const wasComposing = composingRef.current;
+    composingRef.current = false;
+    const clearOpts = { blurInput: !hasKeyboard, resetIme: wasComposing };
     if (onStartSend) {
       if (sendingRef.current) return;
       sendingRef.current = true;
       setSending(true);
       try {
-        await onStartSend(current);
+        const pending = onStartSend(current);
+        if (draftOf(sid).text === "") clearAfterSend(current.text, clearOpts);
+        await pending;
       } finally {
         sendingRef.current = false;
         setSending(false);
@@ -128,6 +137,7 @@ export function useComposerSubmit(opts: {
     // 刚发出消息后触发空框提权冷却，避免连按两次 Enter 紧接着把队首消息误提权打断当前轮次。
     promoteCooldown.trigger();
     const pending = send(sid, current.text, current.images, inline, current);
+    if (draftOf(sid).text === "") clearAfterSend(current.text, clearOpts);
     onSent?.();
     try {
       await pending;
@@ -167,6 +177,9 @@ export function useComposerSubmit(opts: {
     if (e.defaultPrevented) return;
     if (shouldIgnoreImeKeyDown(e)) return;
     composingRef.current = false;
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      disarmPostSendGuard();
+    }
     // 分层 Esc：先关 @ 提及菜单 → 再关模型菜单 → 最后中断正在运行的会话。
     if (e.key === "Escape") {
       if (showMention) {
