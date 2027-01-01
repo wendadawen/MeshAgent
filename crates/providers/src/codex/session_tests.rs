@@ -290,7 +290,7 @@ async fn concurrent_set_model_serializes_service_tier_and_converges_on_latest_fa
 
     t1.await.unwrap().unwrap();
     t2.await.unwrap().unwrap();
-    assert!(!*session.state.fast.lock().await);
+    assert!(!session.state.selection.lock().await.fast);
 }
 
 #[tokio::test]

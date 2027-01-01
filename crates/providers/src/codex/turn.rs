@@ -287,8 +287,11 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
         state.finish_turn(turn_gen, false, true, None).await;
         return;
     }
-    let model = state.model.lock().await.clone();
-    let effort = state.effort.lock().await.clone();
+    let super::conn::Selection {
+        model,
+        effort,
+        fast,
+    } = state.selection.lock().await.clone();
     // 持久线程曾下发显式 model/effort 后切回 default/None 时，先拆链重建避免沿用旧覆盖。
     if live.needs_reset_for(&model, effort.as_deref()).await {
         state
@@ -338,7 +341,6 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
         state.finish_turn(turn_gen, false, true, None).await;
         return;
     }
-    let fast = *state.fast.lock().await;
     let policy = approval_policy(*state.permission.lock().await);
     let mut params = json!({
         "threadId": live.thread_id,

@@ -246,13 +246,14 @@ async fn resume_429_does_not_fallback_model_list_partial_fails_and_stop_finishes
         system_prompt: None,
         events,
         external_id: tokio::sync::Mutex::new(None),
-        model: tokio::sync::Mutex::new("default".into()),
-        effort: tokio::sync::Mutex::new(None),
-        fast: tokio::sync::Mutex::new(false),
+        selection: tokio::sync::Mutex::new(crate::codex::conn::Selection {
+            model: "default".into(),
+            effort: None,
+            fast: false,
+        }),
         permission: tokio::sync::Mutex::new(PermissionMode::Ask),
         conn: crate::session_kit::ConnSlot::default(),
         ready_gate: tokio::sync::Mutex::new(()),
-        settings_gate: tokio::sync::Mutex::new(()),
         approvals: crate::session_kit::PendingMap::default(),
         questions: crate::session_kit::PendingMap::default(),
         active_turn_id: tokio::sync::Mutex::new(None),
@@ -300,7 +301,8 @@ async fn resume_429_does_not_fallback_model_list_partial_fails_and_stop_finishes
 }
 
 #[tokio::test]
-async fn codex_validates_open_and_set_model_rolls_back_fast_and_resets_sticky_override() {
+async fn codex_validates_open_and_set_model_keeps_selection_on_failure_and_resets_sticky_override()
+{
     let base_spec = |thinking: bool, context_tier: Option<&str>, effort: Option<&str>| {
         crate::traits::SessionLaunchSpec {
             cwd: std::env::temp_dir(),
@@ -332,13 +334,17 @@ async fn codex_validates_open_and_set_model_rolls_back_fast_and_resets_sticky_ov
         assert!(matches!(err, ProviderError::InvalidInput(_)));
     }
 
-    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("t-opt").await;
+    let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t-opt").await;
     assert!(matches!(
         session.set_model("default", None, false, true, None).await,
         Err(ProviderError::InvalidInput(_))
     ));
 
-    // thread/settings/update 遭远端拒绝时必须回滚 fast 并上抛错误。
+    session
+        .set_model("model-a", Some("medium"), false, false, None)
+        .await
+        .expect("原模型");
+    // 更新被拒后，下一轮仍须完整使用原配置。
     let call = session.set_model("gpt-5", Some("high"), true, false, None);
     let srv = async {
         let req = peer.recv().await;
@@ -350,7 +356,23 @@ async fn codex_validates_open_and_set_model_rolls_back_fast_and_resets_sticky_ov
     };
     let (res, ()) = tokio::join!(call, srv);
     assert!(res.is_err());
-    assert!(!*session.state.fast.lock().await);
+    assert!(!session.state.selection.lock().await.fast);
+
+    session
+        .send_turn(TurnInput::text("继续"))
+        .await
+        .expect("发送");
+    let start = peer.recv().await;
+    assert_eq!(start["method"], "turn/start");
+    assert_eq!(start["params"]["model"], "model-a");
+    assert_eq!(start["params"]["effort"], "medium");
+    assert_eq!(start["params"]["serviceTier"], "default");
+    peer.send(&json!({"id":start["id"],"error":{"code":-32602,"message":"invalid input"}}))
+        .await;
+    assert!(matches!(
+        crate::test_support::recv_event(&mut events).await,
+        DriverEvent::TurnFinished { .. }
+    ));
 
     // 持久线程曾应用显式 model/effort 后切回 default/None 时，空闲即拆链防沿用旧覆盖。
     let live = session.state.conn.get().await.expect("live");
@@ -549,7 +571,7 @@ async fn codex_set_model_checks_liveness_and_serializes_prev_fast_inside_lock() 
         .await;
     assert!(t1.await.expect("t1 join").is_err());
     assert!(t2.await.expect("t2 join").is_ok());
-    assert!(!*session.state.fast.lock().await);
+    assert!(!session.state.selection.lock().await.fast);
 
     // stop() 后调用 set_model 必须被锁内 ensure_running 拒绝且不修改 fast。
     session.stop().await.expect("stop");
@@ -559,5 +581,5 @@ async fn codex_set_model_checks_liveness_and_serializes_prev_fast_inside_lock() 
             .await
             .is_err()
     );
-    assert!(!*session.state.fast.lock().await);
+    assert!(!session.state.selection.lock().await.fast);
 }

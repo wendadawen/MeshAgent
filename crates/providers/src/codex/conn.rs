@@ -97,6 +97,13 @@ impl LiveProcess for LiveCodex {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Selection {
+    pub model: String,
+    pub effort: Option<String>,
+    pub fast: bool,
+}
+
 pub(super) struct CodexState {
     pub bin: PathBuf,
     pub cwd: PathBuf,
@@ -105,15 +112,12 @@ pub(super) struct CodexState {
     pub system_prompt: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
-    pub model: Mutex<String>,
-    pub effort: Mutex<Option<String>>,
-    pub fast: Mutex<bool>,
+    /// 切换和读取使用同一把锁，远端确认后才发布整组配置。
+    pub selection: Mutex<Selection>,
     pub permission: Mutex<PermissionMode>,
     pub conn: ConnSlot<LiveCodex>,
     /// 串行化初始化握手与失效摘槽，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
     pub ready_gate: Mutex<()>,
-    /// 串行化 `thread/settings/update` 发送，防止并发切换 `fast` 乱序覆盖服务端档位。
-    pub settings_gate: Mutex<()>,
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
     pub active_turn_id: Mutex<Option<String>>,
@@ -171,8 +175,7 @@ impl CodexState {
         // 打开或恢复线程前先清零旧线程用量基线，避免 `conn.install` 后立即到达的 `tokenUsage` 被覆盖。
         self.usage_tracker.lock().await.reset_thread();
 
-        let model = self.model.lock().await.clone();
-        let fast = *self.fast.lock().await;
+        let Selection { model, fast, .. } = self.selection.lock().await.clone();
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
         let open_fut = open_or_resume_thread(
