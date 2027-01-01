@@ -17,3 +17,17 @@ test("渲染连续失败时限制自动重试，保留手动恢复并取消旧�
   assert.match(activity, /override fun onDestroy[\s\S]*removeCallbacks\(recoverRenderer\)/);
 });
 
+test("先提取启动通知，再清理旧卡片，恢复时最新点击优先", () => {
+  const create = activity.slice(activity.indexOf("override fun onCreate("), activity.indexOf("override fun onSaveInstanceState"));
+  assert.match(create, /extractTapNotifyId\(intent\)\s*\?: savedInstanceState/);
+  assert.match(create, /buildSyntheticTapIntent[\s\S]*purgeStaleAlertNotifications/);
+});
+
+test("热点关闭和共享接口清空也唤醒，粘性广播只初始化", () => {
+  const monitor = source("DefaultNetworkMonitor");
+  assert.match(monitor, /WIFI_AP_STATE_DISABLED = 11/);
+  assert.match(monitor, /!isInitialStickyBroadcast/);
+  assert.doesNotMatch(monitor, /changed && active\.isNotEmpty/);
+  assert.match(monitor, /onLost[\s\S]*notifyNetworkChanged\(appCtx\)[\s\S]*override fun onLinkPropertiesChanged/);
+});
+

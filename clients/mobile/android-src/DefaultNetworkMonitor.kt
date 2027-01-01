@@ -19,6 +19,7 @@ internal object DefaultNetworkMonitor {
     private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
     private const val ACTION_TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
     private const val EXTRA_WIFI_AP_STATE = "wifi_state"
+    private const val WIFI_AP_STATE_DISABLED = 11
     private const val WIFI_AP_STATE_ENABLED = 13
 
     private val lock = Any()
@@ -30,7 +31,6 @@ internal object DefaultNetworkMonitor {
     private var lastTransportMask = 0
     private var lastValidated = false
     private var lastLinkFingerprint: String? = null
-    private var lastTetherActive: String? = null
 
     fun acquire(context: Context): Boolean {
         val ctx = context.applicationContext
@@ -85,7 +85,6 @@ internal object DefaultNetworkMonitor {
             lastTransportMask = 0
             lastValidated = false
             lastLinkFingerprint = null
-            lastTetherActive = null
             Triple(savedCtx, current, savedReceiver)
         }
         if (ctx != null && receiver != null) {
@@ -105,21 +104,26 @@ internal object DefaultNetworkMonitor {
 
     private fun registerHotspotReceiver(ctx: Context) {
         val receiver = object : BroadcastReceiver() {
+            private var lastApState: Int? = null
+            private var lastTetherActive: Set<String>? = null
+
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
                 val shouldNotify = synchronized(lock) {
                     if (hotspotReceiver !== this) return
                     when (action) {
-                        ACTION_WIFI_AP_STATE_CHANGED ->
-                            intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1) == WIFI_AP_STATE_ENABLED
+                        ACTION_WIFI_AP_STATE_CHANGED -> {
+                            val state = intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1)
+                            if (state != WIFI_AP_STATE_ENABLED && state != WIFI_AP_STATE_DISABLED) return
+                            val changed = state != lastApState
+                            lastApState = state
+                            !isInitialStickyBroadcast && changed
+                        }
                         ACTION_TETHER_STATE_CHANGED -> {
-                            val active = intent.getStringArrayListExtra("tetherArray")
-                                ?.sorted()
-                                ?.joinToString(",")
-                                .orEmpty()
-                            val changed = lastTetherActive != null && active != lastTetherActive
+                            val active = intent.getStringArrayListExtra("tetherArray")?.toSet() ?: return
+                            val changed = active != lastTetherActive
                             lastTetherActive = active
-                            changed && active.isNotEmpty()
+                            !isInitialStickyBroadcast && changed
                         }
                         else -> false
                     }
@@ -159,6 +163,7 @@ internal object DefaultNetworkMonitor {
                     lastTransportMask = 0
                     lastValidated = false
                     lastLinkFingerprint = null
+                    KeepAliveService.notifyNetworkChanged(appCtx)
                 }
             }
 
