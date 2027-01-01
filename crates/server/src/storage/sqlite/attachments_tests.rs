@@ -575,7 +575,8 @@ fn extract_referenced_digests_handles_non_ascii_utf8_boundaries_without_panic() 
 #[tokio::test]
 async fn summary_reads_image_references_without_hydration() -> TestResult {
     let dir = TempDir::new("summary")?;
-    let store = SqliteStore::open(dir.path()).await?;
+    let mut store = SqliteStore::open_in_memory().await?;
+    store.attachments_dir = Some(dir.attachments_dir());
     let (image, _) = user_image_event("请查看", "图.png", &[1; 256]);
     store.append_event(Some("s"), image).await?;
     let page = store
