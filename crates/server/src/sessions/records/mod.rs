@@ -197,8 +197,21 @@ impl SessionManager {
             load_pending_deferred_questions(&self.engine, session_id).await
         };
         let candidate = Arc::new(LiveSession::new(stored));
-        if !deferred.is_empty() {
+        {
+            let messages = self
+                .engine
+                .store
+                .pending_messages(session_id)
+                .await
+                .map_err(engine::map_store)?;
             let mut state = candidate.inner.lock().await;
+            for (msg, qid) in messages {
+                if let Some(qid) = qid {
+                    state.in_flight_deferred_answers.insert(qid, msg.id.clone());
+                }
+                state.queue.push_back(msg);
+            }
+            state.hold_if_nonempty();
             state.pending_questions = deferred;
             crate::sessions::pump::sync_pending_summary(&mut state);
         }
@@ -218,8 +231,10 @@ impl SessionManager {
                 state.refresh_from_stored(latest);
                 if archived {
                     state.pending_questions.clear();
-                    crate::sessions::pump::sync_pending_summary(&mut state);
+                    state.queue.clear();
+                    state.in_flight_deferred_answers.clear();
                 }
+                crate::sessions::pump::sync_pending_summary(&mut state);
             }
             Err(err) => {
                 let mut lives = self.lives.lock().await;

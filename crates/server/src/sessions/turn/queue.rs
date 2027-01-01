@@ -126,7 +126,7 @@ pub(in crate::sessions) async fn enqueue(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, true, false).await
+    enqueue_inner(engine, live, text, images, true, false, None).await
 }
 
 /// 忙态人工回答 `deferred` 提问并原子解除协作自动继续暂停标记（入队失败绝不误解除暂停）。
@@ -136,8 +136,18 @@ pub(in crate::sessions) async fn enqueue_with_resume(
     text: String,
     images: Vec<ImageAttachment>,
     clear_auto_continue_paused: bool,
+    question_id: Option<&str>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, true, clear_auto_continue_paused).await
+    enqueue_inner(
+        engine,
+        live,
+        text,
+        images,
+        true,
+        clear_auto_continue_paused,
+        question_id,
+    )
+    .await
 }
 
 /// 审批拒绝理由回退排队：保留当前 `QueueGate`（不擅自释放打断搁置的旧排队消息）。
@@ -147,7 +157,7 @@ pub(in crate::sessions) async fn enqueue_preserving_gate(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, false, false).await
+    enqueue_inner(engine, live, text, images, false, false, None).await
 }
 
 async fn enqueue_inner(
@@ -157,6 +167,7 @@ async fn enqueue_inner(
     images: Vec<ImageAttachment>,
     resume_gate: bool,
     clear_auto_continue_paused: bool,
+    question_id: Option<&str>,
 ) -> Result<String, SessionError> {
     let id = Uuid::new_v4().to_string();
     let image_bytes: usize = images.iter().map(|img| img.data_base64.len()).sum();
@@ -170,6 +181,7 @@ async fn enqueue_inner(
     live.commit_queue_edit_with_resume(
         engine,
         clear_auto_continue_paused,
+        Some((&message, question_id)),
         |state| {
             check_queue_enqueue_budget(&state.queue, preview.text.len(), image_bytes)?;
             let mut queue = queue_snapshot(&state.queue);
@@ -185,19 +197,23 @@ async fn enqueue_inner(
             if resume_gate {
                 state.open_gate_for_resume();
             }
-            state.queue.push_back(message);
+            state.queue.push_back(message.clone());
+            if let Some(qid) = question_id {
+                state
+                    .in_flight_deferred_answers
+                    .insert(qid.to_owned(), id.clone());
+            }
         },
     )
     .await?;
     Ok(id)
 }
 
-/// 空闲态提升：只有尚未提交的消息可以按原位置放回，严格保持 FIFO 顺序。
+/// 空闲态提升：提交成功后再移除原位置的消息。
 pub(in crate::sessions) async fn launch_promoted_message(
     engine: &Engine,
     live: &Arc<LiveSession>,
     msg: QueuedMessage,
-    orig_pos: usize,
     resume: bool,
 ) -> Result<(), SessionError> {
     let msg_id = msg.id.clone();
@@ -210,35 +226,10 @@ pub(in crate::sessions) async fn launch_promoted_message(
         .find_map(|(qid, owner)| (owner == &msg_id).then(|| qid.clone()));
     let next = Next::User { msg, resume };
     let result = launch_next(engine, live, &next, answering_question_id.as_deref()).await;
-    if matches!(result, Err(LaunchError::BeforeCommit(_))) {
-        let Next::User { msg, .. } = next else {
-            return after_launch(engine, live, result).await;
-        };
-        // 先在 `live.inner` 内完成恢复落态再广播，杜绝并发读者观察到队列撕裂态。
-        let (session_id, queue, held) = {
-            let mut state = live.inner.lock().await;
-            let dest = orig_pos.min(state.queue.len());
-            state.queue.insert(dest, msg);
-            (
-                state.session.id.clone(),
-                queue_snapshot(&state.queue),
-                state.is_queue_held(),
-            )
-        };
-        if let Err(err) = engine::publish(
-            engine,
-            Some(&session_id),
-            Event::QueueUpdated { queue, held },
-        )
-        .await
-        {
-            tracing::warn!("放回提升失败的排队消息时广播出错: {err}");
-        }
-    }
     after_launch(engine, live, result).await
 }
 
-/// 启动收尾后选出的下一项；用户消息出队后先广播最新队列。
+/// 启动收尾后选出的下一项；出队和轮次占位同事务。
 async fn launch_next(
     engine: &Engine,
     live: &Arc<LiveSession>,
@@ -251,8 +242,8 @@ async fn launch_next(
                 let state = live.inner.lock().await;
                 check_agy_deferred_images(&state, &msg.images)?;
             }
-            live.publish_queue_snapshot(engine).await?;
             let mut spec = TurnSpec::chat(&msg.text, msg.images.clone(), *resume);
+            spec.queued_id = Some(msg.id.clone());
             if let Some(qid) = answering_question_id {
                 spec = spec.with_answering_question(qid);
             }

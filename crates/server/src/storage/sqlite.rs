@@ -28,6 +28,7 @@ mod hygiene;
 pub(crate) use hygiene::read_active_session_ids_readonly;
 mod links;
 mod pages;
+mod pending;
 mod queries;
 mod recovery;
 mod schema;

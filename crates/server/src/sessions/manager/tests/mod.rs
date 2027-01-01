@@ -309,6 +309,7 @@ async fn queues_steers_and_cancels() -> Result<(), String> {
 
 mod agent_switch;
 mod controls;
+mod durable;
 mod extra;
 mod launch;
 mod lifecycle;

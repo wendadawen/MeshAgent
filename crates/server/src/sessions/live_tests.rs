@@ -107,10 +107,12 @@ fn take_next_prefers_promoted_then_user_queue_then_merged_system_wakes() {
     // 提升后队首优先，随后闸门回到 Open 并按 FIFO 续跑。
     state.gate = QueueGate::Promoting;
     assert!(matches!(state.take_next(), Next::User { msg, resume: true } if msg.id == "a"));
-    assert_eq!(state.gate, QueueGate::Open);
+    assert_eq!(state.queue.pop_front().map(|m| m.id).as_deref(), Some("a"));
+    state.gate = QueueGate::Open;
     assert!(matches!(state.take_next(), Next::User { msg, resume: false } if msg.id == "b"));
 
-    // 入库前失败的消息放回队首，原顺序不变。
+    state.queue.pop_front();
+    // 入库前失败的消息仍在队首。
     let next = state.take_next();
     state.restore(next);
     assert_eq!(state.queue.front().map(|m| m.id.as_str()), Some("c"));
@@ -120,6 +122,7 @@ fn take_next_prefers_promoted_then_user_queue_then_merged_system_wakes() {
 
     // 用户队列排空后，Open 态才把积压的系统唤醒合并为一轮。
     assert!(matches!(state.take_next(), Next::User { msg, resume: true } if msg.id == "c"));
+    state.queue.pop_front();
     assert!(matches!(state.take_next(), Next::System(text) if text == "s1\n\ns2"));
     assert!(matches!(state.take_next(), Next::Idle));
 }

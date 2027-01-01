@@ -402,36 +402,18 @@ impl SessionManager {
         limit: Option<u32>,
     ) -> Result<SessionDetail, SessionError> {
         crate::sessions::records::validate_session_id(session_id)?;
-        let live = self.lives.lock().await.get(session_id).cloned();
-        let (mut session, queue, queue_held, pending, pending_questions, is_cold) =
-            if let Some(live) = live {
-                let state = live.inner.lock().await;
-                (
-                    state.session.clone(),
-                    queue_snapshot(&state.queue),
-                    state.is_queue_held(),
-                    state.pending.clone(),
-                    state.pending_questions.clone(),
-                    false,
-                )
-            } else {
-                let session = self.stored_session(session_id).await?;
-                let deferred = if session.archived {
-                    Vec::new()
-                } else {
-                    crate::sessions::records::load_pending_deferred_questions(
-                        &self.engine,
-                        &session.id,
-                    )
-                    .await
-                };
-                (session, Vec::new(), false, Vec::new(), deferred, true)
-            };
-        if is_cold && !pending_questions.is_empty() && session.pending_summary.is_none() {
-            session.pending_summary =
-                crate::sessions::pump::compute_pending_summary(&pending, &pending_questions);
-        }
-        let (raw, has_more, stats) = self.history_page(&session.id, None, limit).await?;
+        let live = self.live_for(session_id).await?;
+        let (raw, has_more, stats) = self.history_page(session_id, None, limit).await?;
+        let (session, queue, queue_held, pending, pending_questions) = {
+            let state = live.inner.lock().await;
+            (
+                state.session.clone(),
+                queue_snapshot(&state.queue),
+                state.is_queue_held(),
+                state.pending.clone(),
+                state.pending_questions.clone(),
+            )
+        };
         let session = self.engine.enrich(session).await;
         Ok(SessionDetail {
             session,

@@ -191,9 +191,8 @@ impl LiveState {
         if self.gate == QueueGate::Held {
             return Next::Idle;
         }
-        if let Some(msg) = self.queue.pop_front() {
+        if let Some(msg) = self.queue.front().cloned() {
             let resume = self.gate == QueueGate::Promoting && self.session.parent_id.is_none();
-            self.gate = QueueGate::Open;
             return Next::User { msg, resume };
         }
         if self.gate == QueueGate::Promoting {
@@ -239,7 +238,7 @@ impl LiveState {
     /// 启动尚未入库即失败时原样放回队首（系统唤醒的合并文本整体放回，保持顺序）。
     pub(in crate::sessions) fn restore(&mut self, next: Next) {
         match next {
-            Next::User { msg, .. } => self.queue.push_front(msg),
+            Next::User { .. } => {}
             Next::System(text) => self.system_queue.push_front(text),
             Next::Idle => {}
         }
@@ -265,7 +264,7 @@ impl LiveSession {
         build: impl FnOnce(&LiveState) -> Result<(Vec<QueuedMessage>, bool, P), SessionError>,
         apply: impl FnOnce(&mut LiveState, P) -> R,
     ) -> Result<R, SessionError> {
-        self.commit_queue_edit_with_resume(engine, false, build, apply)
+        self.commit_queue_edit_with_resume(engine, false, None, build, apply)
             .await
     }
 
@@ -275,29 +274,10 @@ impl LiveSession {
         &self,
         engine: &Engine,
         clear_auto_continue_paused: bool,
+        incoming: Option<(&QueuedMessage, Option<&str>)>,
         build: impl FnOnce(&LiveState) -> Result<(Vec<QueuedMessage>, bool, P), SessionError>,
         apply: impl FnOnce(&mut LiveState, P) -> R,
     ) -> Result<R, SessionError> {
-        if !clear_auto_continue_paused {
-            let (session_id, queue, held, plan) = {
-                let state = self.inner.lock().await;
-                let (queue, held, plan) = build(&state)?;
-                (state.session.id.clone(), queue, held, plan)
-            };
-            let _guard = engine.publish_lock.lock().await;
-            let envelope = engine
-                .store
-                .append_event(Some(&session_id), Event::QueueUpdated { queue, held })
-                .await
-                .map_err(engine::map_store)?;
-            // 写库成功后先落内存再广播，防止订阅端收到 QueueUpdated 立即查详情读到旧队列。
-            let out = {
-                let mut state = self.inner.lock().await;
-                apply(&mut state, plan)
-            };
-            let _ = engine.events.send(envelope);
-            return Ok(out);
-        }
         let mut gate = self.persist_gate.lock().await;
         let (session, queue, held, plan) = {
             let state = self.inner.lock().await;
@@ -307,10 +287,11 @@ impl LiveSession {
         let _guard = engine.publish_lock.lock().await;
         let saved = engine
             .store
-            .save_session_events_and_resume(
+            .save_with_pending(
                 &session,
                 vec![Event::QueueUpdated { queue, held }],
-                true,
+                clear_auto_continue_paused,
+                incoming,
             )
             .await
             .map_err(engine::map_store)?;

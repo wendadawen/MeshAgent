@@ -69,6 +69,7 @@ impl SqliteStore {
         session: &Session,
         events: Vec<Event>,
         extra: SessionTxExtra,
+        incoming: Option<(&mesh_protocol::QueuedMessage, Option<&str>)>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let mut prepared_events: Vec<PreparedEvent> = Vec::with_capacity(events.len());
         // 进编码循环前即用 BlobCleanupGuard 逐条托管，确保任意 await 点取消都能自动回收已落盘附件。
@@ -132,6 +133,16 @@ impl SqliteStore {
             }
             let mut envelopes = Vec::with_capacity(prepared_events.len());
             for prepared in prepared_events {
+                if let Event::QueueUpdated { queue, .. } = &prepared.event {
+                    super::pending::sync_queue(&mut tx, &session.id, queue, incoming).await?;
+                    #[cfg(test)]
+                    if self
+                        .fail_append_event
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(StoreError::Query("模拟队列事件写盘失败".into()));
+                    }
+                }
                 envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
             }
             tx.commit().await.map_err(query_err)?;
@@ -167,7 +178,7 @@ impl SqliteStore {
             SessionTxExtra::AgentProfiles(Some(profiles_json))
         };
         let envelopes = self
-            .write_session_and_events(session, events, extra)
+            .write_session_and_events(session, events, extra, None)
             .await?;
         self.enqueue_search_batch(session, &envelopes);
         Ok(envelopes)
@@ -222,13 +233,24 @@ impl SqliteStore {
         events: Vec<Event>,
         clear_auto_continue_paused: bool,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
+        self.save_with_pending(session, events, clear_auto_continue_paused, None)
+            .await
+    }
+
+    pub(crate) async fn save_with_pending(
+        &self,
+        session: &Session,
+        events: Vec<Event>,
+        clear_auto_continue_paused: bool,
+        incoming: Option<(&mesh_protocol::QueuedMessage, Option<&str>)>,
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
         let extra = if clear_auto_continue_paused {
             SessionTxExtra::ClearAutoContinuePaused
         } else {
             SessionTxExtra::None
         };
         let envelopes = self
-            .write_session_and_events(session, events, extra)
+            .write_session_and_events(session, events, extra, incoming)
             .await?;
         self.enqueue_search_batch(session, &envelopes);
         Ok(envelopes)

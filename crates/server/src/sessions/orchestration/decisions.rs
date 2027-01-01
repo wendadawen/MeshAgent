@@ -432,19 +432,18 @@ impl SessionManager {
                 }
                 // 驱动不支持实时插话或当前队列搁置时退回排队；同步占位并清掉该提问的首页待处理摘要，
                 // 真正 deliver() 后再发 QuestionResolved，若取消排队则自动恢复待处理摘要。
-                let qid = enqueue_with_resume(
+                enqueue_with_resume(
                     &self.engine,
                     &live,
                     answer.to_owned(),
                     Vec::new(),
                     is_top_level,
+                    Some(question_id),
                 )
                 .await?;
                 let snapshot = {
                     let mut state = live.inner.lock().await;
-                    state
-                        .in_flight_deferred_answers
-                        .insert(question_id.to_owned(), qid);
+
                     let prev = state.session.pending_summary.clone();
                     crate::sessions::pump::sync_pending_summary(&mut state);
                     (state.session.pending_summary != prev).then(|| {

@@ -1,4 +1,4 @@
-//! 启动恢复事务：复位忙碌会话、补发中断收尾/队列清空/待处理审批提问终态事件，单行损坏不拖垮全局恢复。
+//! 启动恢复事务：复位忙碌会话、补发中断收尾/队列搁置/待处理审批提问终态事件，单行损坏不拖垮全局恢复。
 
 use std::collections::HashSet;
 
@@ -17,7 +17,7 @@ const RECOVERY_WATERMARK_KEY: &str = "recovery_watermark_seq";
 
 /// 从最近到最早分页检查会话的 `queue_updated` 事件，跳过损坏 JSON，
 /// 以最新一条合法记录判断重启前是否残留非空或暂停中的内存队列。
-async fn session_needs_queue_clear(
+async fn session_needs_queue_recovery(
     tx: &mut Transaction<'_, Sqlite>,
     session_id: &str,
 ) -> Result<bool, StoreError> {
@@ -138,18 +138,15 @@ async fn emit_queue_and_pending_cleanup(
     tx: &mut Transaction<'_, Sqlite>,
     session_id: &str,
 ) -> Result<(), StoreError> {
-    if session_needs_queue_clear(tx, session_id).await? {
-        let clear_queue = encode_for_storage(
+    if session_needs_queue_recovery(tx, session_id).await? {
+        let recovered_queue = encode_for_storage(
             &store.pool,
             &store.blob_tracker,
             None,
-            Event::QueueUpdated {
-                queue: Vec::new(),
-                held: false,
-            },
+            super::pending::recover_queue(tx, session_id).await?,
         )
         .await?;
-        insert_prepared_event(&mut **tx, Some(session_id), clear_queue).await?;
+        insert_prepared_event(&mut **tx, Some(session_id), recovered_queue).await?;
     }
     let (approvals, questions) = unresolved_pending_ids(tx, session_id).await?;
     for approval_id in approvals {
@@ -184,7 +181,7 @@ async fn emit_queue_and_pending_cleanup(
 
 impl SqliteStore {
     /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、逐行容错解码 `RETURNING`（单条坏行不拖垮其余健康会话）、
-    /// 落盘中断收尾事件、清空残留队列/待处理审批提问、同步落库 `SessionUpdated(Idle)` 并闭合运行中协作轮次。
+    /// 落盘中断收尾事件、搁置队列并清理待处理审批提问、同步落库 `SessionUpdated(Idle)` 并闭合运行中协作轮次。
     pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
         let mut tx = self
             .pool

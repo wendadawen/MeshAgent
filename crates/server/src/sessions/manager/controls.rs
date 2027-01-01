@@ -62,17 +62,16 @@ impl SessionManager {
             control_locked(&self.engine, &live, Control::Promote(queue_id)).await?;
             return Ok((false, None));
         }
-        let (orig_pos, removed) = {
-            let mut state = live.inner.lock().await;
-            let pos = state
-                .queue
-                .iter()
-                .position(|item| item.id == queue_id)
-                .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
-            let removed = state.take_queued(queue_id)?;
-            (pos, removed)
-        };
-        launch_promoted_message(&self.engine, &live, removed, orig_pos, is_top_level).await?;
+        let msg = live
+            .inner
+            .lock()
+            .await
+            .queue
+            .iter()
+            .find(|m| m.id == queue_id)
+            .cloned()
+            .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+        launch_promoted_message(&self.engine, &live, msg, is_top_level).await?;
         Ok((false, None))
     }
 

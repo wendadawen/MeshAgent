@@ -69,6 +69,7 @@ async fn after_launch<T>(
 
 /// 启动一轮的参数：回合种类、送交驱动的文本与附件，以及落盘/协作/暂停标记等策略位。
 pub(super) struct TurnSpec {
+    queued_id: Option<String>,
     kind: TurnKind,
     text: String,
     images: Vec<ImageAttachment>,
@@ -87,6 +88,7 @@ impl TurnSpec {
     fn new(kind: TurnKind, text: &str) -> Self {
         Self {
             kind,
+            queued_id: None,
             text: text.to_owned(),
             images: Vec::new(),
             collab: None,
@@ -209,6 +211,7 @@ async fn launch(
     mode: LaunchMode,
 ) -> Result<Launched, LaunchError> {
     let TurnSpec {
+        queued_id,
         kind,
         text,
         images,
@@ -231,6 +234,7 @@ async fn launch(
         engine,
         live,
         ReserveSpec {
+            queued_id,
             kind,
             user_payload,
             collab,
@@ -405,6 +409,7 @@ pub(super) async fn begin_compact(
     live: &Arc<LiveSession>,
 ) -> Result<(), SessionError> {
     let spec = ReserveSpec {
+        queued_id: None,
         kind: TurnKind::Compact,
         user_payload: None,
         collab: None,

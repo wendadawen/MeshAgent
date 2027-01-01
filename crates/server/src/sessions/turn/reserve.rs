@@ -20,6 +20,7 @@ use crate::util::now_ms;
 
 /// 占位并落盘一轮的参数（尚未向驱动投递）。
 pub(super) struct ReserveSpec<'a> {
+    pub(super) queued_id: Option<String>,
     pub(super) kind: TurnKind,
     /// 需落盘为 `UserMessage` 的文本与附件；`None` 表示不展示用户消息。
     pub(super) user_payload: Option<(&'a str, Vec<ImageAttachment>)>,
@@ -49,6 +50,7 @@ pub(super) async fn reserve_turn(
     spec: ReserveSpec<'_>,
 ) -> Result<Reserved, LaunchError> {
     let ReserveSpec {
+        queued_id,
         kind,
         user_payload,
         collab,
@@ -119,8 +121,11 @@ pub(super) async fn reserve_turn(
         let open_gate = kind == TurnKind::Chat && collab.is_none();
         let cleared_queue_held =
             open_gate && state.gate == QueueGate::Held && !state.queue.is_empty();
-        let queue_after_open =
-            cleared_queue_held.then(|| crate::sessions::queue_state::queue_snapshot(&state.queue));
+        let queue_after_open = (cleared_queue_held || queued_id.is_some()).then(|| {
+            let mut queue = crate::sessions::queue_state::queue_snapshot(&state.queue);
+            queue.retain(|msg| Some(&msg.id) != queued_id.as_ref());
+            queue
+        });
         let updated_at = now_ms();
         let mut session = state.session.clone();
         if let Some(title) = &auto_title {
@@ -196,6 +201,9 @@ pub(super) async fn reserve_turn(
                 state.session.title = title;
             }
             state.current_turn = Some(active_turn);
+            if let Some(id) = queued_id {
+                state.queue.retain(|m| m.id != id);
+            }
             if let Some(qid) = answering_question_id {
                 state
                     .in_flight_deferred_answers

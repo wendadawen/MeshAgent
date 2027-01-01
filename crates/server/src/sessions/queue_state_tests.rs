@@ -160,6 +160,7 @@ async fn commit_queue_edit_leaves_memory_clean_when_sqlite_write_fails()
         live.commit_queue_edit_with_resume(
             &hub.manager.engine,
             clear_paused,
+            None,
             |st| {
                 let mut snap = queue_snapshot(&st.queue);
                 snap.push(QueuedMessage {
