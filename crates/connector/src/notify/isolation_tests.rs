@@ -223,7 +223,10 @@ async fn pending_response_before_older_finish() {
     assert!(rid.is_none());
     assert!(seen.try_recv().is_err());
     assert!(gone.try_recv().is_err());
-    assert_eq!(n.dismiss_session("h", "s").0, vec![id]);
+    // 新轮真正结束时按同一请求身份撤回，不能为了保护新审批而永久保留。
+    pool.send_test_envelope("h", 32, Some("s"), finish("new", false, true, None));
+    assert_eq!(timeout(max, gone.recv()).await.unwrap().unwrap(), vec![id]);
+    assert!(n.dismiss_session("h", "s").0.is_empty());
     shutdown_consumer(pool, &["h"], task).await;
 }
 

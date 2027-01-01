@@ -287,7 +287,7 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                         catchup_deadlines.remove(&hub_id);
                         continue;
                     }
-                    if let Some(Reply::Pending{active_turns,approvals,questions}) = pending {
+                    if let Some(Reply::Pending { active_turns, approvals, questions }) = pending {
                         if connected_hubs.contains(&hub_id) {
                             needs_reconcile.remove(&hub_id);
                             let (notice, stale_ids) = engine.reconcile_pending_notice(
