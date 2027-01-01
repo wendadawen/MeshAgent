@@ -110,23 +110,12 @@ pub(super) async fn dial_candidates(
     handshake_timeout: Duration,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
-    dial_candidates_ordered(dialer, config, handshake_timeout, false, cancel_rx).await
-}
-
-/// 支持在局域网降级冷却期内中继优先拨号，避免坏局域网反复掐断健康中继。
-pub(super) async fn dial_candidates_ordered(
-    dialer: &Arc<dyn Dialer>,
-    config: &HubConfig,
-    handshake_timeout: Duration,
-    prefer_relay: bool,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-) -> Result<(Box<dyn Channel>, ConnectionVia), DialError> {
     dial_candidates_with_head_start(
         dialer,
         config,
         handshake_timeout,
         LAN_HEAD_START,
-        prefer_relay,
+        false,
         cancel_rx,
     )
     .await
@@ -181,8 +170,8 @@ pub(super) async fn race<T, F: Future<Output = Result<T, DialError>>>(
         Ok(Err(err)) => (!prefer_relay, Err(err)),
         Err(_) => tokio::select! {
             biased;
-            res=&mut lan=>(true,res),
-            res=&mut relay=>(false,res),
+            res = &mut lan => (true, res),
+            res = &mut relay => (false, res),
         },
     };
     match result {
@@ -252,21 +241,34 @@ pub(super) async fn dial_route(
     while !tasks.is_empty() || discover.is_some() {
         tokio::select! {
             biased;
-            _=async {match &mut cancel {Some(rx)=>until_cancelled(rx).await,None=>std::future::pending().await}}=>return Err(DialError::Cancelled),
-            _=sleep_until(deadline)=>return Err(DialError::Timeout("建立通道超时".into())),
-            urls=async {match &mut discover {Some(d)=>d.await,None=>std::future::pending().await}}=>{
-                discover=None;
+            _ = async {
+                match &mut cancel {
+                    Some(rx) => until_cancelled(rx).await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(DialError::Cancelled),
+            _ = sleep_until(deadline) => return Err(DialError::Timeout("建立通道超时".into())),
+            urls = async {
+                match &mut discover {
+                    Some(d) => d.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                discover = None;
                 for raw in urls {
-                    if let Some(url)=normalize_remote_lan_ws_url(&raw){
-                        start(&mut tasks,Endpoint::LanWs{url,expected_pub_key:config.hub_pub_key.clone()});
+                    if let Some(url) = normalize_remote_lan_ws_url(&raw) {
+                        start(&mut tasks, Endpoint::LanWs {
+                            url,
+                            expected_pub_key: config.hub_pub_key.clone(),
+                        });
                     }
                 }
             }
-            Some(res)=tasks.join_next(),if !tasks.is_empty()=>match res{
-                Ok(Ok(channel))=>return Ok((channel,via)),
-                Ok(Err(TransportError::PublicKeyMismatch(msg)))=>mismatch=Some(msg),
-                Ok(Err(err))=>transient=Some(err.to_string()),
-                Err(err)=>transient=Some(err.to_string()),
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => match res {
+                Ok(Ok(channel)) => return Ok((channel, via)),
+                Ok(Err(TransportError::PublicKeyMismatch(msg))) => mismatch = Some(msg),
+                Ok(Err(err)) => transient = Some(err.to_string()),
+                Err(err) => transient = Some(err.to_string()),
             }
         }
     }

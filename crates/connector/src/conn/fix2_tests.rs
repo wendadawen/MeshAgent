@@ -13,10 +13,10 @@ use mesh_transport::{Channel, Dialer, Endpoint, TransportError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::beat::{Beat, BeatSpec, advance_beat_on_timeout};
+use super::beat::{Beat, BeatKind, BeatSpec, advance_beat_on_timeout};
 use super::io::{ConnIo, Pending, PendingWaiter, fail_pending};
 use super::pair::redeem_pairing_once;
-use super::routes::dial_candidates_ordered;
+use super::routes::dial_candidates_with_head_start;
 use super::switchback::SwitchbackState;
 use super::test_harness::{MockChannel, SendGateMode, mock_pair};
 use super::{ConnArgs, ConnTiming, SessionEnd, spawn_conn};
@@ -62,9 +62,7 @@ async fn v50_576_write_progress_extension_respects_probe_deadline_cap() {
         BeatSpec {
             sent_at: start,
             deadline: cap,
-            is_probe: true,
-            race_at: None,
-            fresh_after: None,
+            kind: BeatKind::InFlight,
         },
     )
     .expect("send beat");
@@ -151,11 +149,17 @@ async fn v50_309_relay_key_mismatch_does_not_abort_healthy_lan_dial() {
     }
     let (relay_failed, _) = watch::channel(false);
     let dialer: Arc<dyn Dialer> = Arc::new(RaceDialer { relay_failed });
-    let (_ch, via) =
-        dial_candidates_ordered(&dialer, &auto_cfg(), Duration::from_secs(2), true, None)
-            .await
-            .ok()
-            .expect("健康 LAN 应胜出");
+    let (_ch, via) = dial_candidates_with_head_start(
+        &dialer,
+        &auto_cfg(),
+        Duration::from_secs(2),
+        super::LAN_HEAD_START_DESKTOP,
+        true,
+        None,
+    )
+    .await
+    .ok()
+    .expect("健康 LAN 应胜出");
     assert_eq!(via, ConnectionVia::Lan);
 }
 

@@ -459,8 +459,7 @@ impl ConnMachine {
                     }
                     None => return BackoffOutcome::Cancelled,
                 },
-                net = wait_wake(&mut self.wake_rx, self.seen_net_seq) => {
-                    self.seen_net_seq = self.wake_rx.borrow().net_seq;
+                net = wait_wake(&mut self.wake_rx, &mut self.seen_net_seq) => {
                     return BackoffOutcome::Woke(net);
                 }
                 Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => {}
@@ -478,12 +477,12 @@ async fn until_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
 }
 
 /// 等待下一次单调唤醒并返回是否包含真实操作系统切网信号；通道关闭时挂起，由取消信号负责退出。
-async fn wait_wake(wake_rx: &mut watch::Receiver<WakeSignal>, seen_net_seq: u64) -> bool {
+async fn wait_wake(wake_rx: &mut watch::Receiver<WakeSignal>, seen_net_seq: &mut u64) -> bool {
     if wake_rx.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
     let sig = *wake_rx.borrow_and_update();
-    sig.net_seq != seen_net_seq
+    std::mem::replace(seen_net_seq, sig.net_seq) != sig.net_seq
 }
 
 #[cfg(test)]

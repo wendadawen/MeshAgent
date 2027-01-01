@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, HubConfig, NetworkMode};
+use crate::traits::{ConnectionState, ConnectionVia, HubConfig, NetworkMode};
 
 use super::SessionEnd;
 use super::io::{ConnIo, IncomingItem, Pending, reap_abandoned, settle_rpc_response};
@@ -174,16 +174,6 @@ async fn route(
                 other => Ok(Err(other)),
             }
         }
-    }
-}
-
-/// 半开旧连接被替代连接接管：立刻中止旧 IO 避免阻塞 1s close，并结算旧在途 RPC。
-pub(super) fn retire_dead_conn(mut old_io: ConnIo, old_pending: Pending, hub_id: &str) {
-    old_io.abort_tasks();
-    for (_, waiter) in old_pending {
-        let _ = waiter
-            .reply_tx
-            .send(Err(ConnectorError::Disconnected(hub_id.to_owned())));
     }
 }
 

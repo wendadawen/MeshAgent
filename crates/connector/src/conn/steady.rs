@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use crate::traits::{ConnectionVia, ConnectorError, NetworkMode};
 
 use super::beat::{
-    Beat, BeatSpec, ProbeState, advance_beat_on_timeout, next_inflight_check_at,
+    Beat, BeatKind, BeatSpec, ProbeState, advance_beat_on_timeout, next_inflight_check_at,
     next_timer_deadline, resumed,
 };
 use super::io::{
@@ -17,8 +17,8 @@ use super::io::{
     encode_client_frame, reap_abandoned, try_reserve_rpc,
 };
 use super::probe::{
-    DrainContext, ReadyConn, ReplacementArgs, ReplacementErr, retire_dead_conn,
-    spawn_drain_healthy_conn, spawn_replacement, wait_replacement,
+    DrainContext, ReadyConn, ReplacementArgs, ReplacementErr, spawn_drain_healthy_conn,
+    spawn_replacement, wait_replacement,
 };
 use super::routes::{allows_lan_discovery, build_lan_endpoints};
 use super::session::{InboundEffect, LiveView};
@@ -98,15 +98,11 @@ impl ConnMachine {
                 .replacement
                 .as_ref()
                 .is_some_and(|task| task.switchback);
-            let seen_net = self.seen_net_seq;
             // 控制面优先于高频入站流，防止持续推流饿死心跳与打断指令。
             let wake = tokio::select! {
                 biased;
                 _ = until_cancelled(&mut cancel_rx) => Wake::Cancel,
-                network_changed = wait_wake(&mut self.wake_rx, seen_net) => {
-                    self.seen_net_seq = self.wake_rx.borrow().net_seq;
-                    Wake::ProbeNow { network_changed }
-                }
+                network_changed = wait_wake(&mut self.wake_rx, &mut self.seen_net_seq) => Wake::ProbeNow { network_changed },
                 res = wait_replacement(&mut probe.replacement) => Wake::Cutover { switchback, res },
                 Some(_) = self.drain_tasks.join_next(), if !self.drain_tasks.is_empty() => Wake::DrainReaped,
                 _ = tokio::time::sleep_until(deadline) => Wake::Timer,
@@ -355,12 +351,11 @@ impl ConnMachine {
                         break end;
                     }
                     match &mut probe.beat {
-                        Beat::Pending(p)
-                            if p.is_probe && p.race_at.is_some_and(|at| tick >= at) =>
-                        {
-                            p.race_at = None;
+                        Beat::Pending(p) if p.kind.race_at().is_some_and(|at| tick >= at) => {
+                            p.kind.disarm();
                             let fresh_read = io.last_read_progress().is_some_and(|r| {
-                                r > p.read_progress_mark && p.fresh_after.is_none_or(|g| r > g)
+                                r > p.read_progress_mark
+                                    && p.kind.fresh_after().is_none_or(|g| r > g)
                             });
                             let uploading = io.write_started_at().is_some()
                                 && !io.is_writing_hb(p.hb_seq)
@@ -381,9 +376,7 @@ impl ConnMachine {
                             let spec = BeatSpec {
                                 sent_at: tick,
                                 deadline: tick + heartbeat_timeout,
-                                is_probe: false,
-                                race_at: None,
-                                fresh_after: None,
+                                kind: BeatKind::Regular,
                             };
                             if let Err(end) = probe.send_beat(io, spec) {
                                 break end;
@@ -402,15 +395,13 @@ impl ConnMachine {
                         match &mut probe.beat {
                             Beat::Pending(p) => {
                                 // 复用既有在途心跳令牌，仅收紧截止窗口而不覆写 `token_ts`/`hb_seq` 丢弃旧回执。
-                                p.promote_to_probe(tick + probe_limit, None);
+                                p.promote(BeatKind::InFlight, tick + probe_limit);
                             }
                             Beat::Idle(_) => {
                                 let spec = BeatSpec {
                                     sent_at: tick,
                                     deadline: tick + probe_limit,
-                                    is_probe: true,
-                                    race_at: None,
-                                    fresh_after: None,
+                                    kind: BeatKind::InFlight,
                                 };
                                 if let Err(end) = probe.send_beat(io, spec) {
                                     break end;
@@ -489,7 +480,7 @@ impl ConnMachine {
             ready.base_name_rev,
         );
         if !switchback && old_pending.is_empty() {
-            retire_dead_conn(old_io, old_pending, &hub_id);
+            drop(old_io);
         } else {
             spawn_drain_healthy_conn(
                 &mut self.drain_tasks,
