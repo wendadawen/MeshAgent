@@ -95,10 +95,13 @@ impl ClaudeQuotaCache {
     }
 
     /// 按窗口标签增量合并更新（单锁内读取超额展示名并写桶，避免并发清空/换号竞态）。
-    pub(super) fn record_msg(&self, msg: &Value) {
+    pub(super) fn record_msg_if(&self, msg: &Value, is_current: impl FnOnce() -> bool) {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
+        if !is_current() {
+            return;
+        }
         let incoming = parse_claude_rate_limits_with_overage(msg, guard.overage_name.as_deref());
         if !incoming.is_empty() {
             merge_buckets_locked(&mut guard.buckets, incoming);

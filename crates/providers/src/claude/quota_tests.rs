@@ -473,3 +473,9 @@ fn gateway_usage_outcome_updates_plan_cache_and_transient_flags() {
     assert!(transient.transient_failure);
     assert!(transient.checked_at.is_none());
 }
+
+impl ClaudeQuotaCache {
+    fn record_msg(&self, msg: &serde_json::Value) {
+        self.record_msg_if(msg, || true);
+    }
+}

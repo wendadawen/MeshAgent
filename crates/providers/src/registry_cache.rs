@@ -23,6 +23,7 @@ pub(crate) struct CachedProbe {
 
 #[derive(Clone)]
 pub(crate) struct CachedQuota {
+    pub generation: u64,
     pub checked_at: i64,
     pub disk_warm: bool,
     pub snapshot: ProviderQuotaSnapshot,
@@ -75,6 +76,7 @@ pub(crate) fn load_warm_caches(
         quotas.insert(
             kind,
             CachedQuota {
+                generation: 0,
                 checked_at,
                 disk_warm: true,
                 snapshot: ProviderQuotaSnapshot {

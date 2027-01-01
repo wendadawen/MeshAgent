@@ -98,6 +98,20 @@ pub(super) struct ClaudeState {
 }
 
 impl ClaudeState {
+    pub(super) async fn observe_quota(
+        &self,
+        ch: &Arc<NdjsonChannel>,
+        generation: u64,
+        msg: &Value,
+    ) {
+        if (msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some())
+            && self.channel.generation_of(ch).await.is_some()
+        {
+            self.quota_cache
+                .record_msg_if(msg, || self.init_cache.quota_generation() == generation);
+        }
+    }
+
     pub(super) fn wire_model(&self, model: &str, context_tier: Option<&str>) -> String {
         super::claude_wire_model_with_cache(model, context_tier, Some(&self.init_cache))
     }
