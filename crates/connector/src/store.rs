@@ -22,19 +22,16 @@ use mesh_protocol::{ErrorCode, ErrorPayload};
 /// 动态同步保存的局域网历史地址数量上限（优先保留最新探测到的地址）。
 pub(crate) const MAX_SYNCED_LAN_URLS: usize = 8;
 
+/// 回环地址只能作为候选，无法判断是否同机。
+pub(crate) fn allows_lan_discovery(cfg: &HubConfig) -> bool {
+    cfg.network_mode != crate::traits::NetworkMode::RelayOnly && !cfg.hub_id.trim().is_empty()
+}
+
 /// 将 Hub 实时上报或局域网发现的新非回环地址合并到既有 `lan_urls`（有变化时返回 `Some(merged)`）。
-/// 本机回环专用桌面端 Hub（所有地址均为回环）跳过改写，避免破坏本机直连配置。
 pub(crate) fn merge_synced_lan_urls(
     current: &[String],
     fresh_remote: &[String],
 ) -> Option<Vec<String>> {
-    if !current.is_empty()
-        && current
-            .iter()
-            .all(|u| mesh_transport::is_loopback_lan_url(u))
-    {
-        return None;
-    }
     let mut normalized = Vec::with_capacity(fresh_remote.len());
     for raw in fresh_remote {
         if let Some(url) = mesh_transport::normalize_remote_lan_ws_url(raw)

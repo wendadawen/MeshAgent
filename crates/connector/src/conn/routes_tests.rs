@@ -280,6 +280,17 @@ async fn zero_relay_udp_discovery_connects_fresh_lan_ip_with_pinned_key() {
         "局域网发现快速胜出时不应误拨中继"
     );
 
+    let mut legacy = auto_cfg();
+    legacy.lan_urls = vec!["ws://127.0.0.1:1/ws".into()];
+    let (lan, _) = dial_lan_candidates(&dialer, &legacy, Duration::from_secs(2), None)
+        .await
+        .ok()
+        .expect("仅存回环地址也应能重新发现局域网");
+    let merged =
+        crate::store::merge_synced_lan_urls(&legacy.lan_urls, &[lan.peer_label()]).unwrap();
+    assert!(merged.contains(&lan.peer_label()));
+    assert!(merged.contains(&legacy.lan_urls[0]));
+
     // Relay -> LAN 探优即使历史 lan_urls 为空也能靠 UDP 发现直连。
     let mut relay_only_hist = auto_cfg();
     relay_only_hist.lan_urls.clear();

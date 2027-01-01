@@ -6,9 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_transport::{
-    Channel, Dialer, Endpoint, TransportError, is_loopback_lan_url, normalize_remote_lan_ws_url,
-};
+use mesh_transport::{Channel, Dialer, Endpoint, TransportError, normalize_remote_lan_ws_url};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
@@ -44,16 +42,7 @@ struct DiscoverySpec {
 
 type DiscoveryFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
 
-fn is_loopback_only_hub(cfg: &HubConfig) -> bool {
-    !cfg.lan_urls.is_empty() && cfg.lan_urls.iter().all(|u| is_loopback_lan_url(u))
-}
-
-/// 是否允许对当前 Hub 发起同局域网 UDP 自动发现（仅中继模式与本机回环桌面 Hub 不发广播）。
-pub(super) fn allows_lan_discovery(cfg: &HubConfig) -> bool {
-    cfg.network_mode != NetworkMode::RelayOnly
-        && !cfg.hub_id.trim().is_empty()
-        && !is_loopback_only_hub(cfg)
-}
+pub(super) use crate::store::allows_lan_discovery;
 
 fn discovery_spec(cfg: &HubConfig) -> Option<DiscoverySpec> {
     allows_lan_discovery(cfg).then(|| DiscoverySpec {

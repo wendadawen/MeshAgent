@@ -4,9 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_transport::{
-    Dialer, Endpoint, TransportError, is_loopback_lan_url, normalize_remote_lan_ws_url,
-};
+use mesh_transport::{Dialer, Endpoint, TransportError, normalize_remote_lan_ws_url};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
@@ -81,12 +79,7 @@ pub async fn diagnose_hub(
     config: &HubConfig,
     active_via: Option<ConnectionVia>,
 ) -> NetworkDiagnostics {
-    let loopback_only =
-        !config.lan_urls.is_empty() && config.lan_urls.iter().all(|u| is_loopback_lan_url(u));
-    let can_discover = config.network_mode != NetworkMode::RelayOnly
-        && !config.hub_id.trim().is_empty()
-        && !loopback_only;
-
+    let can_discover = crate::store::allows_lan_discovery(config);
     let udp_discovered: Vec<String> = if can_discover {
         let mut urls = Vec::new();
         for raw in dialer
