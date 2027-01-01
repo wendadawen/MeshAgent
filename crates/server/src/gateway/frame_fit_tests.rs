@@ -25,7 +25,7 @@ fn single_item_over_frame_limit_reports_error() {
             has_more: false,
         })),
     };
-    let bytes = fit_frame(frame, 1024, true).ok().flatten().unwrap();
+    let bytes = fit_frame(frame, 1024).ok().flatten().unwrap();
     let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
     assert!(matches!(
         decoded,
@@ -88,7 +88,7 @@ fn oversized_queue_images_are_never_silently_cleared() {
             collab: Vec::new(),
         })),
     };
-    let bytes = fit_frame(frame, 1024, true).ok().flatten().unwrap();
+    let bytes = fit_frame(frame, 1024).ok().flatten().unwrap();
     let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
     assert!(matches!(
         decoded,
@@ -122,7 +122,7 @@ fn oversized_body_events_require_resync_without_truncation() {
                 event,
             },
         };
-        let raw = fit_frame(frame, 18000, true).unwrap().unwrap();
+        let raw = fit_frame(frame, 18000).unwrap().unwrap();
         assert_eq!(
             serde_json::from_slice::<ServerFrame>(&raw).unwrap(),
             ServerFrame::StreamResync { latest_seq: 5 }
@@ -167,7 +167,7 @@ fn pages_200_ansi_tool_finished_events_within_32_mib_budget() {
     };
     assert!(crate::util::json_serialized_len(&frame) > FRAME_BUDGET);
 
-    let bytes = fit_frame(frame, FRAME_BUDGET, true).ok().flatten().unwrap();
+    let bytes = fit_frame(frame, FRAME_BUDGET).ok().flatten().unwrap();
     assert!(bytes.len() <= FRAME_BUDGET);
     let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
     let ServerFrame::Response {
@@ -218,7 +218,7 @@ fn pages_excessive_events_preserving_paging_direction_and_sets_has_more() {
             has_more: false,
         })),
     };
-    let h_bytes = fit_frame(hist, 2048, true).ok().flatten().unwrap();
+    let h_bytes = fit_frame(hist, 2048).ok().flatten().unwrap();
     let ServerFrame::Response {
         result: RpcResult::Ok(h_reply),
         ..
@@ -241,7 +241,7 @@ fn pages_excessive_events_preserving_paging_direction_and_sets_has_more() {
             has_more: false,
         })),
     };
-    let c_bytes = fit_frame(collab, 2048, true).ok().flatten().unwrap();
+    let c_bytes = fit_frame(collab, 2048).ok().flatten().unwrap();
     let ServerFrame::Response {
         result: RpcResult::Ok(c_reply),
         ..

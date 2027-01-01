@@ -7,20 +7,16 @@ use mesh_transport::Channel;
 pub(super) const FRAME_BUDGET: usize = 32 * 1024 * 1024 - 64 * 1024;
 const INITIAL_FRAME_BUF_CAPACITY: usize = 4096;
 struct FrameBuffer {
-    bytes: Option<Vec<u8>>,
-    len: usize,
+    bytes: Vec<u8>,
     budget: usize,
 }
 
 impl std::io::Write for FrameBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.budget - self.len {
+        if bytes.len() > self.budget - self.bytes.len() {
             return Err(std::io::ErrorKind::FileTooLarge.into());
         }
-        self.len += bytes.len();
-        if let Some(buf) = &mut self.bytes {
-            buf.extend_from_slice(bytes);
-        }
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -74,17 +70,15 @@ fn replace_with_oversized_error(result: &mut RpcResult) {
 pub(super) fn fit_frame(
     mut frame: ServerFrame,
     budget: usize,
-    keep_bytes: bool,
 ) -> serde_json::Result<Option<Vec<u8>>> {
     let mut buf = FrameBuffer {
-        bytes: keep_bytes.then(|| Vec::with_capacity(INITIAL_FRAME_BUF_CAPACITY.min(budget))),
-        len: 0,
+        bytes: Vec::with_capacity(INITIAL_FRAME_BUF_CAPACITY.min(budget)),
         budget,
     };
     let mut replaced = false;
     loop {
         match serde_json::to_writer(&mut buf, &frame) {
-            Ok(()) => return Ok(Some(buf.bytes.unwrap_or_default())),
+            Ok(()) => return Ok(Some(buf.bytes)),
             Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
                 if replaced {
                     return Ok(None);
@@ -106,10 +100,7 @@ pub(super) fn fit_frame(
                     }
                 }
                 replaced = true;
-                buf.len = 0;
-                if let Some(bytes) = &mut buf.bytes {
-                    bytes.clear();
-                }
+                buf.bytes.clear();
             }
             Err(err) => return Err(err),
         }
@@ -118,7 +109,7 @@ pub(super) fn fit_frame(
 
 /// 真实传输失败或编解码报错均返回 `false` 断开连接；超限帧经 `fit_frame` 分页或转 `StreamResync`。
 pub(in crate::gateway) async fn send_frame(channel: &dyn Channel, frame: ServerFrame) -> bool {
-    match fit_frame(frame, FRAME_BUDGET, true) {
+    match fit_frame(frame, FRAME_BUDGET) {
         Ok(Some(bytes)) => channel.send(bytes).await.is_ok(),
         Ok(None) => true,
         Err(err) => {

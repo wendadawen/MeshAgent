@@ -33,7 +33,6 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
             held: false,
         }),
         512,
-        true,
     )
     .unwrap()
     .unwrap();
@@ -42,7 +41,7 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
         ServerFrame::StreamResync { latest_seq: 47 }
     );
     assert!(
-        fit_frame(ev_frame(Event::BgTasksChanged), 1, true)
+        fit_frame(ev_frame(Event::BgTasksChanged), 1)
             .unwrap()
             .is_none()
     );
@@ -52,7 +51,6 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
             text: "a".repeat(1024),
         }),
         128,
-        true,
     )
     .unwrap()
     .unwrap();
@@ -66,7 +64,7 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
         id: 92,
         result: RpcResult::Err(ErrorPayload::new(ErrorCode::Storage, "\0".repeat(128))),
     };
-    let bytes = fit_frame(resp, 256, true).unwrap().unwrap();
+    let bytes = fit_frame(resp, 256).unwrap().unwrap();
     let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
     assert!(
         matches!(decoded, ServerFrame::Response { id: 92, result: RpcResult::Err(e) } if e.code == ErrorCode::Workspace && e.detail == "响应内容超过单帧传输上限")
