@@ -1,6 +1,6 @@
 //! `ClaudeSession::drop` 生命周期与跨线程析构回收测试。
 
-use std::os::unix::fs::PermissionsExt;
+use crate::test_support::install_shell_script;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,9 +20,7 @@ async fn dropping_claude_session_terminates_child_releases_state_and_removes_mcp
     let bin = dir.join("fake-claude");
     let args_log = dir.join("args.log");
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-printf '%s\n' "$@" > "{}"
+        r#"printf '%s\n' "$@" > "{}"
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
 id=${{id%%\"*}}
@@ -31,15 +29,7 @@ while IFS= read -r _; do :; done
 "#,
         args_log.display()
     );
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, &script);
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),
@@ -111,24 +101,13 @@ async fn dropping_claude_session_on_plain_os_thread_kills_child_without_runtime(
     let dir = std::env::temp_dir().join(format!("mesh-claude-os-drop-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create dir");
     let bin = dir.join("fake-claude");
-    let script = r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-IFS= read -r line
+    let script = r#"IFS= read -r line
 id=${line#*\"request_id\":\"}
 id=${id%%\"*}
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
 while IFS= read -r _; do :; done
 "#;
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    // 预热脚本可执行页，避免高并发测试下首次 exec 触发控制握手超时。
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, script);
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),
@@ -179,9 +158,7 @@ fn dropping_claude_session_with_frozen_runtime_and_pinned_channel_kills_process_
     let bin = dir.join("fake-claude");
     let grand_file = dir.join("grand.pid");
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-exec 3<&0
+        r#"exec 3<&0
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
 id=${{id%%\"*}}
@@ -192,15 +169,7 @@ while IFS= read -r _; do :; done
 "#,
         grand_file.display()
     );
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, &script);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -296,9 +265,7 @@ async fn dropping_claude_session_on_live_runtime_runs_terminate_with_turn_sigter
     let term_flag = dir.join("got_term");
     let hold_fifo = dir.join("hold.fifo");
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-trap 'echo GOT_TERM > "{}"; exit 0' TERM
+        r#"trap 'echo GOT_TERM > "{}"; exit 0' TERM
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
 id=${{id%%\"*}}
@@ -311,15 +278,7 @@ read -r _ <&4
         hold_fifo.display(),
         hold_fifo.display(),
     );
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, &script);
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),

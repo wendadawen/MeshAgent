@@ -413,7 +413,7 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod drop_tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::install_shell_script;
 
     use super::*;
 
@@ -422,9 +422,7 @@ mod drop_tests {
         let dir = std::env::temp_dir().join(format!("mesh-codex-drop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
         let bin = dir.join("fake-codex");
-        let script = r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-while IFS= read -r line; do
+        let script = r#"while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       id=${line#*\"id\":}
@@ -439,15 +437,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&bin, script).expect("write script");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert!(
-            std::process::Command::new(&bin)
-                .arg("--warmup")
-                .status()
-                .expect("warmup")
-                .success()
-        );
+        install_shell_script(&bin, script);
 
         let spec = SessionLaunchSpec {
             cwd: dir.clone(),
