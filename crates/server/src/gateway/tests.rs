@@ -68,6 +68,7 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
         embedded: false,
     });
     let bg_tasks = BackgroundTaskManager::new(ephemeral_tx.clone(), data_dir.clone());
+    sessions.bind_background_tasks(&bg_tasks);
     let bg_mcp = BgMcpServer::start(Arc::clone(&bg_tasks), data_dir.clone()).await?;
     let dir = TempDir {
         path: data_dir.clone(),
