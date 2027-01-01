@@ -239,12 +239,10 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(
       makeFile("src/main.ts", "export function targetSymbol() {}"),
     );
-    const searchSpy = vi
-      .spyOn(workspace, "searchWorkspaceFiles")
-      .mockResolvedValue({
-        matches: [{ path: "src/caller.ts", line: 12, preview: "targetSymbol();" }],
-        truncated: false,
-      });
+    const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue({
+      matches: [{ path: "src/caller.ts", line: 12, preview: "targetSymbol();" }],
+      truncated: false,
+    });
 
     const view = render(<FilesTab session={session} />);
     fireEvent.click(await view.findByText("main.ts"));
@@ -273,12 +271,10 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
         path: "",
         entries: [makeEntry("src/app.ts")],
       });
-      const searchSpy = vi
-        .spyOn(workspace, "searchWorkspaceFiles")
-        .mockResolvedValue({
-          matches: [{ path: "src/app.ts", line: 3, preview: "needleSymbol" }],
-          truncated: false,
-        });
+      const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue({
+        matches: [{ path: "src/app.ts", line: 3, preview: "needleSymbol" }],
+        truncated: false,
+      });
 
       const view = render(<FilesTab session={session} />);
       expect(await view.findByRole("button", { name: "展开目录树" })).toBeTruthy();
