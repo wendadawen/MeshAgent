@@ -269,8 +269,7 @@ export function createTauriBridge(): ClientBridge {
       await awaitListenerReady();
       return invoke<NotifyTarget | null>("mesh_take_pending_notification");
     },
-    syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
-      invoke("mesh_sync_notify_prefs", { ...prefs }),
+    syncNotifyPrefs: (prefs: NotifySyncPrefs) => invoke("mesh_sync_notify_prefs", { ...prefs }),
     syncActiveSession: (target) =>
       invoke("mesh_set_active_session", {
         hubId: target?.hubId ?? null,
