@@ -184,18 +184,19 @@ function rollbackParts(
   if (chars <= 0 || parts.length === 0) return { parts, remaining: Math.max(0, chars) };
   let remaining = chars;
   const next = parts.slice();
-  while (remaining > 0 && next.length > 0) {
-    const last = next[next.length - 1];
+  for (let i = next.length - 1; remaining > 0 && i >= 0; i--) {
+    const last = next[i];
+    if (last?.kind === "steer") continue;
     if (!last) break;
     if ((last.kind === "text" || last.kind === "think") && last.text.length === 0) {
-      next.pop();
+      next.splice(i, 1);
       continue;
     }
     if (last.kind !== kind) break;
     const { text, trimmed } = trimTrailingChars(last.text, remaining);
     remaining -= trimmed;
-    if (text.length === 0) next.pop();
-    else next[next.length - 1] = { ...last, text };
+    if (text.length === 0) next.splice(i, 1);
+    else next[i] = { ...last, text };
   }
   return { parts: next, remaining };
 }
@@ -203,7 +204,7 @@ function rollbackParts(
 /** 回滚仅在尚未找到起点且没有遇到边界时结转；下一页按原事件顺序重放。 */
 export function rollbackTurn(turn: TurnEntry, kind: "think" | "text", chars: number): TurnEntry {
   const { parts, remaining } = rollbackParts(turn.parts, kind, chars);
-  const carry = !turn.hasStart && remaining > 0 && !parts.length;
+  const carry = !turn.hasStart && remaining > 0 && parts.every((p) => p.kind === "steer");
   const debt = turn.pendingRollback ?? { text: 0, think: 0 };
   return {
     ...turn,
