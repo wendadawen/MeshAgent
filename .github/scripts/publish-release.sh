@@ -54,26 +54,43 @@ if has_asset "release-plan.json"; then
     while IFS= read -r item; do
       [ -n "$item" ] && required_list+=("$item")
     done < <(printf '%s\n' "$plan_json" | jq -r '.required_assets[]? // empty')
+  else
+    # 并发场景下前置任务刚公开并删掉了 release-plan.json，刷新一次最新状态避免拿陈旧 is_draft 误判。
+    release_json=$(gh release view "$TAG" --repo "$REPO" --json isDraft,assets)
+    assets=$(printf '%s\n' "$release_json" | jq -r '.assets[]?.name // empty')
+    is_draft=$(printf '%s\n' "$release_json" | jq -r '.isDraft')
   fi
 fi
 
 if [ "${#required_list[@]}" -eq 0 ]; then
-  required_list=(
-    "MeshAgent.app.tar.gz"
-    "MeshAgent.app.tar.gz.sig"
-    "latest.json"
-    "latest.json.sig"
-    "MeshAgent_${asset_version}_?*.dmg"
-    "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz"
-    "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz.sha256"
-    "MeshAgent-${asset_tag}-android-arm64.apk"
-    "android-latest.json"
-    "android-latest.json.sig"
-    "MeshAgent-ui-v${asset_version}.tar.gz"
-    "MeshAgent-ui-v${asset_version}.tar.gz.sig"
-    "ui-latest.json"
-    "ui-latest.json.sig"
-  )
+  if [ "$is_draft" != "true" ]; then
+    # 已由前置平台任务按 release-plan.json 验齐公开并清理计划文件，复检仅核验全部端清单与签名齐全。
+    required_list=(
+      "latest.json"
+      "latest.json.sig"
+      "android-latest.json"
+      "android-latest.json.sig"
+      "ui-latest.json"
+      "ui-latest.json.sig"
+    )
+  else
+    required_list=(
+      "MeshAgent.app.tar.gz"
+      "MeshAgent.app.tar.gz.sig"
+      "latest.json"
+      "latest.json.sig"
+      "MeshAgent_${asset_version}_?*.dmg"
+      "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz"
+      "mesh-wss-relay-v${asset_version}-linux-x86_64.tar.gz.sha256"
+      "MeshAgent-${asset_tag}-android-arm64.apk"
+      "android-latest.json"
+      "android-latest.json.sig"
+      "MeshAgent-ui-v${asset_version}.tar.gz"
+      "MeshAgent-ui-v${asset_version}.tar.gz.sig"
+      "ui-latest.json"
+      "ui-latest.json.sig"
+    )
+  fi
 fi
 
 missing=()
