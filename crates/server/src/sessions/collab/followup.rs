@@ -1,6 +1,6 @@
 //! 异步提问和后台完工沿原派工续轮。普通直聊及其定时器始终独立。
 
-use mesh_protocol::{CollabTurnStatus, Event, TurnKind};
+use mesh_protocol::{CollabTurnStatus, Event};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
@@ -94,7 +94,10 @@ impl SessionManager {
         }));
     }
 
-    async fn deliver_background(&self, notice: BgWakeNotice) -> Result<(), SessionError> {
+    pub(super) async fn deliver_background(
+        &self,
+        notice: BgWakeNotice,
+    ) -> Result<(), SessionError> {
         let sid = &notice.session_id;
         let Some(source) = notice.dispatch_id else {
             return self
@@ -120,8 +123,14 @@ impl SessionManager {
             CollabTurnStatus::Running => return Err(SessionError::Busy),
             _ => {}
         }
-        self.dispatch_child(&pid, sid, Uuid::new_v4(), &notice.message, TurnKind::System)
-            .await
-            .map(|_| ())
+        self.dispatch_child(
+            &pid,
+            sid,
+            Uuid::new_v4(),
+            &notice.message,
+            super::DispatchSource::Background,
+        )
+        .await
+        .map(|_| ())
     }
 }

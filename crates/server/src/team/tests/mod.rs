@@ -7,7 +7,7 @@ mod refresh;
 mod restore;
 mod routing_and_replay;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -152,8 +152,6 @@ pub(super) async fn make_manual_coordinator(
         escalation_timeout,
         questions: std::sync::Mutex::new(crate::team::questions::QuestionTrack::default()),
         parent_wake_locks: crate::util::KeyedLocks::default(),
-        spawn_locks: crate::util::KeyedLocks::default(),
-        inflight_spawns: std::sync::Mutex::new(HashMap::new()),
         dedup: crate::team::dedup::SpawnDedup::default(),
         on_child_archived: std::sync::Mutex::new(None),
         stopping: AtomicBool::new(false),

@@ -129,6 +129,19 @@ impl SqliteStore {
         Ok(decode_session_rows(rows))
     }
 
+    pub(crate) async fn running_collab_children(
+        &self,
+        pid: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT child_id FROM collab_turns WHERE parent_id=? AND status='running'",
+        )
+        .bind(pid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)
+    }
+
     pub(crate) async fn pause_pending_collaboration(&self) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE sessions SET auto_continue_paused=1 WHERE archived=0 AND id IN
@@ -352,34 +365,19 @@ impl SqliteStore {
         child_id: &str,
         turn_id: Option<&str>,
     ) -> Result<Option<CollabTurn>, StoreError> {
-        let row: Option<CollabTurnRow> = match turn_id {
-            Some(turn_id) => {
-                let sql = format!(
-                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-                     WHERE turn_id = ?1 AND parent_id = ?2 AND child_id = ?3"
-                );
-                sqlx::query_as(&sql)
-                    .bind(turn_id)
-                    .bind(parent_id)
-                    .bind(child_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            }
-            None => {
-                let sql = format!(
-                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-                     WHERE parent_id = ?1 AND child_id = ?2 \
-                     ORDER BY created_at DESC, round DESC, turn_id DESC LIMIT 1"
-                );
-                sqlx::query_as(&sql)
-                    .bind(parent_id)
-                    .bind(child_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            }
+        let filter = if turn_id.is_some() {
+            "AND turn_id = ?3"
+        } else {
+            "ORDER BY created_at DESC, round DESC, turn_id DESC LIMIT 1"
         };
+        let sql = format!(
+            "SELECT {COLLAB_TURN_COLS} FROM collab_turns WHERE parent_id=?1 AND child_id=?2 {filter}"
+        );
+        let mut query = sqlx::query_as(&sql).bind(parent_id).bind(child_id);
+        if let Some(id) = turn_id {
+            query = query.bind(id);
+        }
+        let row = query.fetch_optional(&self.pool).await.map_err(query_err)?;
         row.map(CollabTurnRow::into_turn).transpose()
     }
 

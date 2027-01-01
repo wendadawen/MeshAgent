@@ -123,21 +123,7 @@ impl SessionManager {
         Ok(children)
     }
 
-    /// 列出父会话当前处于运行中或等待审批（非终态）的未归档子会话 ID（优先取内存实时状态）。
-    pub(crate) async fn running_child_ids(
-        &self,
-        parent_id: &str,
-    ) -> Result<Vec<String>, SessionError> {
-        let children = self.list_child_sessions(parent_id, false).await?;
-        Ok(children
-            .into_iter()
-            .filter(|child| is_busy(child.status))
-            .map(|child| child.id)
-            .collect())
-    }
-
-    /// 创建单层子会话（强制校验父会话存在、未归档、本身非子会话，且未超过并发运行子会话上限）。
-    /// 历史已完成协作轮次的空闲子会话不占运行名额；校验与落库全程持父会话 `action` 锁，与归档互斥。
+    /// 仅限制从未启动的空置会话，执行并发在派工入口统一控制。
     pub async fn create_child_session(
         &self,
         params: CreateChildParams,
@@ -154,22 +140,6 @@ impl SessionManager {
             ));
         }
         let children = self.list_child_sessions(&params.parent_id, false).await?;
-        let mut active_ids: HashSet<String> = children
-            .iter()
-            .filter(|child| is_busy(child.status))
-            .map(|child| child.id.clone())
-            .collect();
-        if let Some(reserved) =
-            crate::util::lock_unpoisoned(&self.dispatch_slots).get(&params.parent_id)
-        {
-            active_ids.extend(reserved.iter().cloned());
-        }
-        let max_running = self.max_running_children();
-        if active_ids.len() >= max_running {
-            return Err(SessionError::InvalidInput(format!(
-                "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再创建"
-            )));
-        }
         if children.len() >= MAX_UNSTARTED_CHILDREN {
             let completed_children: HashSet<String> = self
                 .engine
@@ -183,7 +153,7 @@ impl SessionManager {
                 .collect();
             let unstarted_count = children
                 .iter()
-                .filter(|c| !active_ids.contains(&c.id) && !completed_children.contains(&c.id))
+                .filter(|c| !is_busy(c.status) && !completed_children.contains(&c.id))
                 .count();
             if unstarted_count >= MAX_UNSTARTED_CHILDREN {
                 return Err(SessionError::InvalidInput(format!(

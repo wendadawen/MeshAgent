@@ -13,7 +13,7 @@ mod schema;
 mod tools;
 mod validate;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -81,10 +81,6 @@ pub struct TeamCoordinator {
     questions: StdMutex<questions::QuestionTrack>,
     /// 按 `parent_id` 串行化提问唤醒与自动续跑，防止并发 `try_continue_parent` 抢跑或重复唤醒。
     parent_wake_locks: crate::util::KeyedLocks,
-    /// 按 `parent_id` 串行化子会话槽位检查与占位，消除并发派工 TOCTOU。
-    spawn_locks: crate::util::KeyedLocks,
-    /// 记录按父会话维度正在创建/首轮派发中的 `child_id` 引用计数，避免并发同 `child_id` 退场时误删共享占位击穿上限。
-    inflight_spawns: StdMutex<HashMap<String, HashMap<String, usize>>>,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
     dedup: SpawnDedup,
     /// 派发失败回收子会话时触发的外部资源清理回调（吊销 `bg_mcp`、停 `bg_tasks`、摘除 `web_preview`）。
@@ -92,30 +88,6 @@ pub struct TeamCoordinator {
     /// 持久停机闩锁：避免 `Notify::notify_waiters()` 先于监听/新派工到达而丢失停机信号（V50-360）。
     stopping: AtomicBool,
     shutdown: Arc<Notify>,
-}
-
-/// 在途子会话派发槽位守卫：离开作用域自动释放占位，确保成功或失败都不会泄漏名额。
-pub(super) struct SpawnReservation {
-    coord: Arc<TeamCoordinator>,
-    parent_id: String,
-    child_id: String,
-}
-
-impl Drop for SpawnReservation {
-    fn drop(&mut self) {
-        let mut guard = crate::util::lock_unpoisoned(&self.coord.inflight_spawns);
-        if let Some(map) = guard.get_mut(&self.parent_id) {
-            if let Some(count) = map.get_mut(&self.child_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    map.remove(&self.child_id);
-                }
-            }
-            if map.is_empty() {
-                guard.remove(&self.parent_id);
-            }
-        }
-    }
 }
 
 impl TeamCoordinator {
@@ -176,8 +148,6 @@ impl TeamCoordinator {
             escalation_timeout,
             questions: StdMutex::new(questions::QuestionTrack::default()),
             parent_wake_locks: crate::util::KeyedLocks::default(),
-            spawn_locks: crate::util::KeyedLocks::default(),
-            inflight_spawns: StdMutex::new(HashMap::new()),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
             stopping: AtomicBool::new(false),
@@ -428,56 +398,6 @@ impl TeamCoordinator {
         }
         tokens.book.revoke_all();
         tokens.issued_parents.clear();
-    }
-
-    /// 为并发派发（`spawn_child` / `send_to_child` / 代答提问）串行检查并预留运行槽位，
-    /// 按运行中子会话与在途槽位去重并集计数，消除 TOCTOU 击穿并发上限。
-    pub(super) async fn reserve_spawn_slot(
-        self: &Arc<Self>,
-        parent_id: &str,
-        child_id: &str,
-    ) -> Result<SpawnReservation, String> {
-        if self.is_stopping() {
-            return Err("协作服务正在关闭，拒绝新派工".into());
-        }
-        let lock = self.spawn_locks.get_or_create(parent_id);
-        let result = {
-            let _guard = lock.lock().await;
-            let running = self
-                .sessions
-                .running_child_ids(parent_id)
-                .await
-                .map_err(|err| err.to_string())?;
-            let mut inflight = crate::util::lock_unpoisoned(&self.inflight_spawns);
-            let entry = inflight.entry(parent_id.to_owned()).or_default();
-            let already_counted =
-                entry.contains_key(child_id) || running.iter().any(|id| id == child_id);
-            let active_count = entry
-                .keys()
-                .map(String::as_str)
-                .chain(running.iter().map(String::as_str))
-                .collect::<HashSet<_>>()
-                .len();
-            let max_running = self.sessions.max_running_children();
-            if !already_counted && active_count >= max_running {
-                if entry.is_empty() {
-                    inflight.remove(parent_id);
-                }
-                Err(format!(
-                    "父会话同时运行的子会话已达上限 {max_running}，请等待部分子会话完成后再创建"
-                ))
-            } else {
-                *entry.entry(child_id.to_owned()).or_insert(0) += 1;
-                Ok(SpawnReservation {
-                    coord: Arc::clone(self),
-                    parent_id: parent_id.to_owned(),
-                    child_id: child_id.to_owned(),
-                })
-            }
-        };
-        drop(lock);
-        self.spawn_locks.prune(parent_id);
-        result
     }
 
     /// 供内部测试或协作桥接直接调用工具入口。

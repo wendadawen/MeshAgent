@@ -185,3 +185,51 @@ async fn stopped_child_transfers_deferred_question_to_human() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn direct_chat_uses_no_slot_and_timer_must_reacquire() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "值守").await?;
+    let chat = create_child(&h, &pid, "直聊", "mock-a", PermissionMode::Auto).await?;
+    let busy = create_child(&h, &pid, "占满", "mock-a", PermissionMode::Auto).await?;
+    h.manager.set_max_running_children(1);
+    let mut rx = h.manager.subscribe();
+    let source = h
+        .manager
+        .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "第一轮")
+        .await?;
+    wait_turn_finished(&mut rx, &cid, None).await?;
+    h.manager
+        .send_message(&chat, "[BLOCK]", vec![], false)
+        .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    h.manager
+        .dispatch_collab_turn(&pid, &busy, Uuid::new_v4(), "[BLOCK]")
+        .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    let notice = crate::workspace::BgWakeNotice {
+        session_id: cid.clone(),
+        dispatch_id: Some(source.turn_id),
+        message: "到点".into(),
+    };
+    assert!(h.manager.deliver_background(notice.clone()).await.is_err());
+    h.manager.interrupt_session(&busy).await?;
+    wait_turn_finished(&mut rx, &busy, None).await?;
+    h.manager.deliver_background(notice).await?;
+    wait_turn_finished(&mut rx, &cid, None).await?;
+    assert_eq!(
+        h.manager
+            .read_collab_turn(&pid, &cid, None, None)
+            .await?
+            .text,
+        "out:到点"
+    );
+    Ok(())
+}

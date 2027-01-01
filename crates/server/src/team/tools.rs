@@ -293,7 +293,11 @@ async fn handle_spawn_child(
     };
 
     let child_id = Uuid::new_v4().to_string();
-    let _spawn_slot = coord.reserve_spawn_slot(&parent.id, &child_id).await?;
+    let slot = coord
+        .sessions
+        .reserve_dispatch_slot(&parent.id, &child_id)
+        .await
+        .map_err(map_dispatch_error)?;
     // 落盘前复核父会话最新权限与归档状态，收窄并发降级 TOCTOU 窗口。
     let latest_parent = coord
         .sessions
@@ -337,11 +341,7 @@ async fn handle_spawn_child(
         return Err("父会话权限已变更或已归档，新建子会话已作废并归档".into());
     }
 
-    let turn = match coord
-        .sessions
-        .dispatch_collab_turn(&parent.id, &child.id, Uuid::new_v4(), task)
-        .await
-    {
+    let turn = match coord.sessions.dispatch_spawn(slot, task).await {
         Ok(turn) => {
             orphan_guard.disarm();
             turn
@@ -403,7 +403,7 @@ async fn handle_send_to_child(
     validate_text_len("message", message)?;
     // 先校验归属与未归档状态再占槽，杜绝伪造/他父 child_id 占槽并遮蔽越权报错。
     verify_owned_active_child(coord, &parent.id, child_id).await?;
-    let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
+
     let turn = coord
         .sessions
         .dispatch_collab_turn(&parent.id, child_id, Uuid::new_v4(), message)
@@ -514,7 +514,7 @@ async fn handle_decide_request(
             validate_text_len("answer", answer)?;
             // 先校验归属与未归档状态再占槽，杜绝越权 child_id 占槽。
             verify_owned_active_child(coord, &parent.id, child_id).await?;
-            let _spawn_slot = coord.reserve_spawn_slot(&parent.id, child_id).await?;
+
             coord
                 .sessions
                 .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
