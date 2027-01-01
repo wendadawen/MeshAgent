@@ -3,6 +3,7 @@
 use std::fs::Metadata;
 use std::io::SeekFrom;
 use std::path::Path;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -10,6 +11,7 @@ use mesh_protocol::{FileChunk, FileContent};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use super::external_files::PathPolicy;
 use super::traits::WorkspaceError;
 
 const MAX_CODE_READ_BYTES: usize = 1024 * 1024;
@@ -172,7 +174,10 @@ fn io_error(err: std::io::Error) -> WorkspaceError {
     }
 }
 
-fn open_regular_file_sync(path: &Path) -> Result<(std::fs::File, Metadata), WorkspaceError> {
+fn open_regular_file_sync(
+    path: &Path,
+    policy: &PathPolicy,
+) -> Result<(std::fs::File, Metadata), WorkspaceError> {
     let before = std::fs::symlink_metadata(path).map_err(io_error)?;
     if before.file_type().is_symlink()
         || !before.is_file()
@@ -182,8 +187,11 @@ fn open_regular_file_sync(path: &Path) -> Result<(std::fs::File, Metadata), Work
             "目标不是已授权的普通文件".into(),
         ));
     }
-    crate::fs_util::verify_single_hardlink(&before, path)
-        .map_err(|err| WorkspaceError::FileAccessDenied(err.to_string()))?;
+    if policy.is_sensitive_inode(&before) {
+        return Err(WorkspaceError::FileAccessDenied(
+            "受保护的敏感凭据硬链接路径".into(),
+        ));
+    }
 
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -195,12 +203,15 @@ fn open_regular_file_sync(path: &Path) -> Result<(std::fs::File, Metadata), Work
             "目标不是已授权的普通文件".into(),
         ));
     }
-    crate::fs_util::verify_single_hardlink(&after, path)
-        .map_err(|err| WorkspaceError::FileAccessDenied(err.to_string()))?;
+    if policy.is_sensitive_inode(&after) {
+        return Err(WorkspaceError::FileAccessDenied(
+            "受保护的敏感凭据硬链接路径".into(),
+        ));
+    }
     if file_revision(&before) != file_revision(&after) {
         return Err(WorkspaceError::Io("打开期间文件已变化，请重试".into()));
     }
-    // 打开后复核路径仍指向同一单链接普通文件且未被替换，封闭中间目录替换竞态窗口。
+    // 打开后复核路径仍指向同一普通文件且未被替换，封闭中间目录替换竞态窗口。
     let after_lstat = std::fs::symlink_metadata(path).map_err(io_error)?;
     if after_lstat.file_type().is_symlink()
         || !after_lstat.is_file()
@@ -212,11 +223,15 @@ fn open_regular_file_sync(path: &Path) -> Result<(std::fs::File, Metadata), Work
     Ok((file, after))
 }
 
-async fn open_regular_file(path: &Path) -> Result<(File, Metadata), WorkspaceError> {
+async fn open_regular_file(
+    path: &Path,
+    policy: Arc<PathPolicy>,
+) -> Result<(File, Metadata), WorkspaceError> {
     let target = path.to_path_buf();
-    let (std_file, meta) = tokio::task::spawn_blocking(move || open_regular_file_sync(&target))
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))??;
+    let (std_file, meta) =
+        tokio::task::spawn_blocking(move || open_regular_file_sync(&target, &policy))
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))??;
     Ok((File::from_std(std_file), meta))
 }
 
@@ -224,8 +239,9 @@ pub(super) async fn read_file_chunk(
     path: &Path,
     offset: u64,
     expected_revision: Option<&str>,
+    policy: Arc<PathPolicy>,
 ) -> Result<FileChunk, WorkspaceError> {
-    let (mut file, meta) = open_regular_file(path).await?;
+    let (mut file, meta) = open_regular_file(path, policy).await?;
     let size = meta.len();
     let revision = file_revision(&meta);
     let changed = || WorkspaceError::Io("下载期间源文件已变化，请重新下载".into());
@@ -260,8 +276,9 @@ pub(super) async fn read_file_chunk(
 pub(super) async fn read_file_content(
     target: &Path,
     display_path_str: String,
+    policy: Arc<PathPolicy>,
 ) -> Result<FileContent, WorkspaceError> {
-    let (mut file, meta) = open_regular_file(target).await?;
+    let (mut file, meta) = open_regular_file(target, policy).await?;
     let size = meta.len();
     let revision = file_revision(&meta);
     let changed = || WorkspaceError::Io("预览期间文件已变化，请刷新".into());

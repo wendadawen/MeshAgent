@@ -179,8 +179,13 @@ async fn heavy_reads_fail_fast_without_starving_control_requests()
     let channel: Arc<dyn mesh_transport::Channel> = Arc::from(ch);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
+    let conn_id = uuid::Uuid::new_v4();
+    let _reg = state
+        .focus
+        .register_conn(conn_id, &link.id)
+        .ok_or("注册测试连接失败")?;
     let conn = Connection {
-        conn_id: uuid::Uuid::new_v4(),
+        conn_id,
         channel: &channel,
         writer: &writer,
         peer: "127.0.0.1:0",

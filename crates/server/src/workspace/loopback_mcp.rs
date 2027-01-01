@@ -442,6 +442,7 @@ pub async fn run_stdio_mcp_bridge(
                     }
                     continue;
                 };
+                while in_flight.try_join_next().is_some() {}
                 let (tx, tok, timeout, label) = (
                     out_tx.clone(),
                     Arc::clone(&token),

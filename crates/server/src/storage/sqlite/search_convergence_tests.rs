@@ -57,7 +57,7 @@ async fn fts_flush_else_clean_rescan_drops_outer_wakes_waiters_and_keeps_done()
             SearchJob::Flush(wait_backfill, w1_tx),
             &mut state_opt,
             &mut deferred,
-            &cache,
+            (&cache, &Mutex::new(HashSet::new())),
             &mut pending,
             &flags,
         )
@@ -109,7 +109,7 @@ async fn fts_empty_converged_drops_outer_in_both_empty_and_orphan_event_paths()
         SearchJob::Flush(true, w1a_tx),
         &mut state_a,
         &mut def_a,
-        &Mutex::new(HashMap::new()),
+        (&Mutex::new(HashMap::new()), &Mutex::new(HashSet::new())),
         &mut HashSet::new(),
         &flags_a,
     )
@@ -159,7 +159,7 @@ async fn fts_empty_converged_drops_outer_in_both_empty_and_orphan_event_paths()
         SearchJob::Flush(true, w1b_tx),
         &mut state_b,
         &mut def_b,
-        &Mutex::new(HashMap::new()),
+        (&Mutex::new(HashMap::new()), &Mutex::new(HashSet::new())),
         &mut HashSet::new(),
         &flags_b,
     )
@@ -188,6 +188,7 @@ async fn fts_zero_top_level_sessions_converges_and_prunes_held_closed_waiter()
         store.pool.clone(),
         rx,
         Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(HashSet::new())),
         Arc::clone(&flags),
         Arc::new(AsyncMutex::new(())),
         Arc::new(Notify::new()),
@@ -287,7 +288,7 @@ async fn fts_meta_only_dirty_during_active_rescan_and_paused_skip_empty_clear()
         SearchJob::Flush(true, rw1_tx),
         &mut state_real,
         &mut def_real,
-        &Mutex::new(HashMap::new()),
+        (&Mutex::new(HashMap::new()), &Mutex::new(HashSet::new())),
         &mut HashSet::new(),
         &f_real,
     )
@@ -317,7 +318,7 @@ async fn fts_meta_only_dirty_during_active_rescan_and_paused_skip_empty_clear()
         SearchJob::Flush(true, ack_tx),
         &mut state_opt,
         &mut deferred,
-        &Mutex::new(HashMap::new()),
+        (&Mutex::new(HashMap::new()), &Mutex::new(HashSet::new())),
         &mut HashSet::new(),
         &flags,
     )

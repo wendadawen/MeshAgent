@@ -160,7 +160,9 @@ mod imp {
 
         // 发首个信号前再次复核目标身份，防止快照到发信号之间发生 PID 复用；
         // 若目标为僵尸组长（stat=Z）但下挂存活同组孤儿/后代，仍须复核未复用身份并继续清理存活后代。
-        let has_live_descendant = initial_subtree.iter().any(|rec| !rec.zombie);
+        let has_live_descendant = initial_subtree
+            .iter()
+            .any(|rec| rec.pid != target_pid && !rec.zombie);
         if ctx.target.zombie && !has_live_descendant {
             return Err(not_found_error(target_pid));
         }

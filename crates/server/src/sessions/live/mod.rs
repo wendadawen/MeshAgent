@@ -84,10 +84,6 @@ pub(in crate::sessions) struct LiveState {
 }
 
 impl LiveState {
-    pub(in crate::sessions) fn set_session_rev(&mut self, rev: u64) {
-        self.session_rev = self.session_rev.max(rev);
-    }
-
     pub(in crate::sessions) fn clear_deferred_answer_owner(&mut self, owner: &str) {
         self.in_flight_deferred_answers.retain(|_, v| v != owner);
     }

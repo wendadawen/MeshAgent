@@ -7,8 +7,8 @@ use mesh_protocol::GitDiffCommitRef;
 
 use crate::workspace::git::{GitOut, run_git, run_single_file_full_diff};
 use crate::workspace::git_diff_filter::{
-    SingleFilePathspec, parse_name_status_z, resolve_single_file_pathspec, split_header_pair,
-    unquote_git_path, with_repo_paths,
+    SingleFilePathspec, filter_diff_sections, parse_name_status_z, resolve_single_file_pathspec,
+    section_header_matches, unquote_git_path, with_repo_paths,
 };
 use crate::workspace::git_graph::{
     ensure_truncated_fallback_safe, load_commit_single_file_diff, push_single_file_args,
@@ -88,7 +88,7 @@ fn header_token_matches_tainted(raw: &str, prefixed: bool, tainted: &HashSet<Str
     tainted.contains(rel)
 }
 
-/// 从全仓 diff 输出中剔除触及敏感重命名目标的分段（按 Git C 风格反转义后精确比对，避免前缀误删与转义绕过）。
+/// 从全仓 diff 输出中剔除触及敏感重命名目标的分段（复用 `git_diff_filter` 统一分段扫描器）。
 pub(in crate::workspace) fn strip_tainted_diff_sections(
     raw: String,
     tainted: &HashSet<String>,
@@ -96,64 +96,11 @@ pub(in crate::workspace) fn strip_tainted_diff_sections(
     if tainted.is_empty() {
         return raw;
     }
-    let is_tainted_section = |section: &str| {
-        section
-            .lines()
-            .take_while(|l| !l.starts_with("@@") && *l != "GIT binary patch")
-            .any(|line| {
-                if let Some(rest) = line
-                    .strip_prefix("diff --cc ")
-                    .or_else(|| line.strip_prefix("diff --combined "))
-                    .or_else(|| line.strip_prefix("rename to "))
-                    .or_else(|| line.strip_prefix("copy to "))
-                {
-                    header_token_matches_tainted(rest, false, tainted)
-                } else if let Some(rest) = line.strip_prefix("diff --git ") {
-                    split_header_pair(rest).is_none_or(|splits| {
-                        splits.into_iter().any(|(left, right)| {
-                            header_token_matches_tainted(left, true, tainted)
-                                || header_token_matches_tainted(right, true, tainted)
-                        })
-                    })
-                } else if let Some(rest) = line
-                    .strip_prefix("--- ")
-                    .or_else(|| line.strip_prefix("+++ "))
-                {
-                    let clean = rest.split('\t').next().unwrap_or(rest);
-                    header_token_matches_tainted(clean, true, tainted)
-                } else if let Some(rest) = line.strip_prefix("Binary files ")
-                    && let Some((left, right_all)) = rest.split_once(" and ")
-                {
-                    let right = right_all.strip_suffix(" differ").unwrap_or(right_all);
-                    header_token_matches_tainted(left, true, tainted)
-                        || header_token_matches_tainted(right, true, tainted)
-                } else {
-                    false
-                }
-            })
-    };
-    let mut out = String::with_capacity(raw.len());
-    let mut section = String::new();
-    let mut in_section = false;
-    for line in raw.split_inclusive('\n') {
-        let starts = line.starts_with("diff --git ")
-            || line.starts_with("diff --cc ")
-            || line.starts_with("diff --combined ");
-        if starts {
-            if in_section && !is_tainted_section(&section) {
-                out.push_str(&section);
-            }
-            section.clear();
-            in_section = true;
-        }
-        if in_section {
-            section.push_str(line);
-        }
-    }
-    if in_section && !is_tainted_section(&section) {
-        out.push_str(&section);
-    }
-    out
+    filter_diff_sections(raw, |section| {
+        section_header_matches(section, false, |tok, prefixed| {
+            header_token_matches_tainted(tok, prefixed, tainted)
+        })
+    })
 }
 
 async fn read_commit_meta(

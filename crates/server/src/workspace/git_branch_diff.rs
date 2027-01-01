@@ -13,9 +13,9 @@ use super::git::{
 };
 use super::git_diff_filter::{parse_commit_files, parse_porcelain_z, with_repo_paths};
 use super::git_file_diff::{
-    build_untracked_preview, build_untracked_preview_budget, collect_tainted_staged_targets,
-    resolve_worktree_pathspec_from_status, strip_tainted_diff_sections,
-    verify_staged_rename_safety,
+    build_confirmed_untracked_preview_budget, build_untracked_preview,
+    collect_tainted_staged_targets, resolve_worktree_pathspec_from_status,
+    strip_tainted_diff_sections, verify_staged_rename_safety,
 };
 use super::git_graph::{
     MAX_DIFF_BYTES, check_diff_path, filtered_diff, push_single_file_args, validate_ref_name,
@@ -147,6 +147,37 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
         }
     }
 
+    // 单次 `for-each-ref` 批量拉取所有本地/远端分支及其 commit 有效性，取代数十次串行 `rev-parse`。
+    let mut valid_refs: HashSet<String> = HashSet::new();
+    let mut recent_refs: Vec<(String, bool)> = Vec::new();
+    if let Ok(out) = run_git_stdout(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)\t%(refname)\t%(objecttype)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .await
+    {
+        for line in out.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(short), Some(full), Some(kind)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if short.is_empty() || full.ends_with("/HEAD") || kind != "commit" {
+                continue;
+            }
+            valid_refs.insert(short.to_owned());
+            if recent_refs.len() < 24 {
+                recent_refs.push((short.to_owned(), full.starts_with("refs/remotes/")));
+            }
+        }
+    }
+
     let own_remote = current_branch.map(|c| format!("origin/{c}"));
     let mut seen = HashSet::new();
     let mut candidates: VecDeque<(String, bool)> = VecDeque::new();
@@ -154,6 +185,8 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
         if current_branch == Some(name.as_str())
             || name.ends_with("/HEAD")
             || (!cur_is_default && own_remote.as_deref() == Some(name.as_str()))
+            || !valid_refs.contains(&name)
+            || validate_ref_name(&name).is_err()
         {
             return;
         }
@@ -171,28 +204,8 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
     if let Some(ref r) = remote_default {
         push_cand(r.clone(), true);
     }
-    if let Ok(out) = run_git_stdout(
-        repo_root,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--count=24",
-            "--format=%(refname:short)\t%(refname)",
-            "refs/heads",
-            "refs/remotes",
-        ],
-    )
-    .await
-    {
-        for line in out.lines() {
-            let Some((short, full)) = line.split_once('\t') else {
-                continue;
-            };
-            if short.is_empty() || full.ends_with("/HEAD") {
-                continue;
-            }
-            push_cand(short.to_owned(), full.starts_with("refs/remotes/"));
-        }
+    for (short, is_remote) in recent_refs {
+        push_cand(short, is_remote);
     }
 
     let mut best: Option<((u32, bool, bool, u32), String)> = None;
@@ -200,9 +213,6 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
     while let Some((cand, is_remote)) = candidates.pop_front() {
         if checked >= MAX_CANDIDATE_BRANCHES {
             break;
-        }
-        if !verify_commit_ref(repo_root, &cand).await {
-            continue;
         }
         checked += 1;
         let range = format!("{cand}...HEAD");
@@ -377,7 +387,7 @@ async fn load_full_branch_diff(
         }
         let budget = MAX_DIFF_BYTES.saturating_sub(diff.len()).saturating_sub(1);
         let (piece, piece_capped) =
-            build_untracked_preview_budget(repo_root, data_dir, rel, budget).await?;
+            build_confirmed_untracked_preview_budget(repo_root, data_dir, rel, budget).await?;
         if !piece.is_empty() {
             if !diff.is_empty() && !diff.ends_with('\n') {
                 diff.push('\n');

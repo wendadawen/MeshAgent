@@ -242,6 +242,31 @@ async fn respawn_and_handshake(
     initialized_notif: Option<&[u8]>,
 ) -> Result<RunningChild, String> {
     let mut child = spawn_child()?;
+    let mut group_guard = mesh_execution::ProcessGroupGuard::new(child.id());
+    let res = handshake_child(&mut child, init_req, init_id_key, initialized_notif).await;
+    match res {
+        Ok((stdin, stdout)) => {
+            group_guard.disarm();
+            Ok(RunningChild {
+                child,
+                stdin,
+                stdout,
+            })
+        }
+        Err(err) => {
+            mesh_execution::terminate(&mut child).await;
+            group_guard.disarm();
+            Err(err)
+        }
+    }
+}
+
+async fn handshake_child(
+    child: &mut Child,
+    init_req: Option<&[u8]>,
+    init_id_key: Option<&str>,
+    initialized_notif: Option<&[u8]>,
+) -> Result<(ChildStdin, BufReader<ChildStdout>), String> {
     let mut stdin = child
         .stdin
         .take()
@@ -260,7 +285,6 @@ async fn respawn_and_handshake(
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                mesh_execution::terminate(&mut child).await;
                 return Err("重放 @playwright/mcp initialize 握手超时".to_owned());
             }
             let outcome = tokio::time::timeout(
@@ -272,7 +296,6 @@ async fn respawn_and_handshake(
             .map_err(|e| format!("读取重放 initialize 响应失败: {e}"))?;
             match outcome {
                 ReadLineOutcome::Eof => {
-                    mesh_execution::terminate(&mut child).await;
                     return Err("@playwright/mcp 重启握手期间意外退出".to_owned());
                 }
                 ReadLineOutcome::TooLong => continue,
@@ -296,11 +319,7 @@ async fn respawn_and_handshake(
         }
     }
 
-    Ok(RunningChild {
-        child,
-        stdin,
-        stdout: reader,
-    })
+    Ok((stdin, reader))
 }
 
 /// 运行监督式浏览器 MCP 桥接循环：转发 Agent stdio，自动落盘大返回体并在子进程意外退出后自动恢复。
@@ -309,16 +328,20 @@ pub(super) async fn run_supervised_bridge(
     mut spawn_child: impl FnMut() -> Result<Child, String>,
     term_sig: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    tokio::pin!(term_sig);
     let mut stdin_rx = spawn_stdin_reader().map_err(|e| format!("启动 stdin 读取线程失败: {e}"))?;
     let mut out = tokio::io::stdout();
-    let mut running = Some(respawn_and_handshake(&mut spawn_child, None, None, None).await?);
+    let mut running = tokio::select! {
+        biased;
+        _ = &mut term_sig => return Ok(()),
+        res = respawn_and_handshake(&mut spawn_child, None, None, None) => Some(res?),
+    };
     let mut init_req: Option<Vec<u8>> = None;
     let mut init_id_key: Option<String> = None;
     let mut initialized_notif: Option<Vec<u8>> = None;
     let mut inflight: HashMap<String, Value> = HashMap::new();
     let mut last_respawn = Instant::now();
 
-    tokio::pin!(term_sig);
     let mut exit_err: Option<String> = None;
 
     loop {
@@ -337,7 +360,8 @@ pub(super) async fn run_supervised_bridge(
                 let parsed = serde_json::from_slice::<Value>(trimmed).ok();
                 let req_id = parsed.as_ref().and_then(|v| v.get("id")).cloned();
                 let method = parsed.as_ref().and_then(|v| v.get("method")).and_then(Value::as_str);
-                if method == Some("initialize") {
+                let is_init_req = method == Some("initialize");
+                if is_init_req {
                     init_req = Some(trimmed.to_vec());
                     init_id_key = req_id.as_ref().and_then(json_id_key);
                 } else if method == Some("notifications/initialized") {
@@ -350,17 +374,34 @@ pub(super) async fn run_supervised_bridge(
                     }
                     let elapsed = last_respawn.elapsed();
                     if elapsed < MIN_RESPAWN_INTERVAL {
-                        tokio::time::sleep(MIN_RESPAWN_INTERVAL - elapsed).await;
+                        tokio::select! {
+                            biased;
+                            _ = &mut term_sig => break,
+                            _ = tokio::time::sleep(MIN_RESPAWN_INTERVAL - elapsed) => {}
+                        }
                     }
                     last_respawn = Instant::now();
-                    match respawn_and_handshake(
-                        &mut spawn_child,
-                        init_req.as_deref(),
-                        init_id_key.as_deref(),
-                        initialized_notif.as_deref(),
-                    )
-                    .await
-                    {
+                    // 当前报文自身就是 `initialize` 时不再重放，避免向新子进程双发 `initialize`。
+                    let (replay_req, replay_id, replay_notif) = if is_init_req {
+                        (None, None, None)
+                    } else {
+                        (
+                            init_req.as_deref(),
+                            init_id_key.as_deref(),
+                            initialized_notif.as_deref(),
+                        )
+                    };
+                    let respawn_res = tokio::select! {
+                        biased;
+                        _ = &mut term_sig => break,
+                        res = respawn_and_handshake(
+                            &mut spawn_child,
+                            replay_req,
+                            replay_id,
+                            replay_notif,
+                        ) => res,
+                    };
+                    match respawn_res {
                         Ok(next) => running = Some(next),
                         Err(err) => {
                             if let Some(id) = req_id.as_ref().filter(|v| !v.is_null()) {

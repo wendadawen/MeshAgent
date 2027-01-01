@@ -83,7 +83,7 @@ async fn fts_normalizes_turkish_and_extended_latin_and_flush_yields_on_compact_p
         SearchJob::Flush(true, ack_tx),
         &mut state_opt,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut pending,
         &flags,
     )
@@ -110,7 +110,7 @@ async fn fts_marks_events_dirty_on_full_pending_sessions_and_scope_db_error()
         full_job,
         &mut none_state,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut full_pending,
         &f_full,
     )
@@ -130,7 +130,7 @@ async fn fts_marks_events_dirty_on_full_pending_sessions_and_scope_db_error()
         err_job,
         &mut none_state,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut empty_p,
         &f_err,
     )
@@ -183,7 +183,7 @@ async fn fts_flush_else_branch_retains_rescan_state_and_merges_waiters() -> Resu
         SearchJob::Flush(true, ack1_tx),
         &mut state_opt,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut pending,
         &flags,
     )
@@ -203,7 +203,7 @@ async fn fts_flush_else_branch_retains_rescan_state_and_merges_waiters() -> Resu
         SearchJob::Flush(true, ack2_tx),
         &mut state_opt,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut pending,
         &flags,
     )
@@ -227,7 +227,7 @@ async fn fts_flush_else_branch_retains_rescan_state_and_merges_waiters() -> Resu
         SearchJob::Flush(true, ack3_tx),
         &mut state_opt,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut pending,
         &flags,
     )
@@ -372,7 +372,7 @@ async fn fts_rescan_keeps_initial_snapshot_and_meta_dirty_skips_dropped_flag()
         SearchJob::Flush(true, ack_tx),
         &mut init_opt,
         &mut deferred,
-        &cache,
+        (&cache, &Mutex::new(HashSet::new())),
         &mut pending,
         &f_meta,
     )
@@ -429,6 +429,7 @@ async fn fts_run_worker_retains_waiters_on_err_and_rescan_failure_without_early_
         store.pool.clone(),
         rx,
         Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(HashSet::new())),
         Arc::clone(&flags),
         Arc::new(AsyncMutex::new(())),
         Arc::new(Notify::new()),

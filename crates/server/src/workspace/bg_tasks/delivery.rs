@@ -69,24 +69,32 @@ impl BackgroundTaskManager {
         Ok(self.reserved_spawns.reserve(session_id))
     }
 
-    /// 持久写入并原子入表（若等待期间调用方被取消，同步回滚任务、防休眠租约、槽位与落盘快照）。
+    /// 持久写入、原子入表并同步拉起驱动协程（调用方在任意取消点退出都不会泄漏幽灵任务、防休眠租约或孤儿进程）。
     pub(super) async fn persist_and_insert_with_slot(
         &self,
         session_id: &str,
         task: Arc<ManagedTask>,
         slot: Option<SpawnSlotGuard>,
-    ) -> Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError> {
+        mut driver: PendingDriver,
+    ) -> Result<BgTaskInfo, WorkspaceError> {
         let io_lock = self.io_locks.get_or_create(session_id);
         let io_guard = io_lock.lock_owned().await;
 
         let (prospective, rollback_snap) = {
-            self.ensure_accepting(session_id)?;
+            if let Err(err) = self.ensure_accepting(session_id) {
+                driver.abort_before_start().await;
+                return Err(err);
+            }
             let guard = self.tasks.lock().await;
             let other_reserved = self
                 .reserved_spawns
                 .count(session_id)
                 .saturating_sub(usize::from(slot.is_some()));
-            check_capacity_locked(&guard, session_id, other_reserved)?;
+            if let Err(err) = check_capacity_locked(&guard, session_id, other_reserved) {
+                drop(guard);
+                driver.abort_before_start().await;
+                return Err(err);
+            }
             let mut prev: Vec<PersistedTask> = guard
                 .get(session_id)
                 .map(|b| b.items.iter().map(|t| t.to_persisted()).collect())
@@ -118,8 +126,8 @@ impl BackgroundTaskManager {
         let sid = session_id.to_owned();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let _io_guard = io_guard;
             if let Err(err) = store.write_or_remove(sid.clone(), Some(prospective)).await {
+                driver.abort_before_start().await;
                 let _ = tx.send(Err(WorkspaceError::Io(format!(
                     "持久化后台任务失败: {err}"
                 ))));
@@ -133,6 +141,8 @@ impl BackgroundTaskManager {
                 new_wake_gate,
                 slot,
                 rollback_snap,
+                driver,
+                io_guard,
             };
             finalize_insert_or_rollback(ctx, tx).await;
         });
@@ -412,6 +422,70 @@ pub(super) async fn stop_detached(
         .map_err(|_| WorkspaceError::Io("后台任务停止协程异常中断".into()))?
 }
 
+/// 命令型后台任务驱动启动参数（结构体封装避免多参数传参）。
+pub(super) struct CommandDriverSpec {
+    pub(super) mgr: Arc<BackgroundTaskManager>,
+    pub(super) child: tokio::process::Child,
+    pub(super) group_guard: mesh_execution::ProcessGroupGuard,
+    pub(super) pid: Option<u32>,
+    pub(super) stdout: Option<tokio::process::ChildStdout>,
+    pub(super) stderr: Option<tokio::process::ChildStderr>,
+    pub(super) cancel_rx: watch::Receiver<bool>,
+    pub(super) stopping: watch::Receiver<bool>,
+    pub(super) notify_on_finish: bool,
+}
+
+/// 待随原子入表一并拉起的驱动载荷，保证入表与驱动启动同属不可取消的原子单元。
+pub(super) enum PendingDriver {
+    Command(Box<CommandDriverSpec>),
+    Timer {
+        mgr: Arc<BackgroundTaskManager>,
+        boot_deadline: Option<u64>,
+        cancel_rx: watch::Receiver<bool>,
+        stopping: watch::Receiver<bool>,
+    },
+    #[cfg(test)]
+    Noop,
+}
+
+impl PendingDriver {
+    pub(super) async fn abort_before_start(&mut self) {
+        if let Self::Command(spec) = self {
+            mesh_execution::terminate(&mut spec.child).await;
+            spec.group_guard.disarm();
+        }
+    }
+
+    fn emit_changed(&self, sid: &str) {
+        match self {
+            Self::Command(spec) => spec.mgr.emit_changed(sid),
+            Self::Timer { mgr, .. } => mgr.emit_changed(sid),
+            #[cfg(test)]
+            Self::Noop => {}
+        }
+    }
+
+    fn spawn(self, sid: String, task: Arc<ManagedTask>, wake_gate: Arc<Mutex<()>>) {
+        match self {
+            Self::Command(mut spec) => {
+                spec.group_guard.disarm();
+                let mgr = Arc::clone(&spec.mgr);
+                mgr.spawn_command_driver(sid, task, wake_gate, *spec);
+            }
+            Self::Timer {
+                mgr,
+                boot_deadline,
+                cancel_rx,
+                stopping,
+            } => {
+                mgr.spawn_timer_driver(sid, task, boot_deadline, wake_gate, cancel_rx, stopping);
+            }
+            #[cfg(test)]
+            Self::Noop => {}
+        }
+    }
+}
+
 /// 持久化完成后的待入表事务上下文（打包参数以满足 `clippy::too_many_arguments`）。
 pub(super) struct PendingInsert<'a> {
     pub(super) store: &'a SnapshotStore,
@@ -421,13 +495,14 @@ pub(super) struct PendingInsert<'a> {
     pub(super) new_wake_gate: Arc<Mutex<()>>,
     pub(super) slot: Option<SpawnSlotGuard>,
     pub(super) rollback_snap: Option<SessionSnapshot>,
+    pub(super) driver: PendingDriver,
+    pub(super) io_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
-type InsertReplyTx =
-    tokio::sync::oneshot::Sender<Result<(BgTaskInfo, Arc<Mutex<()>>), WorkspaceError>>;
+type InsertReplyTx = tokio::sync::oneshot::Sender<Result<BgTaskInfo, WorkspaceError>>;
 
-/// 将持久化写入、内存入表与取消回滚绑定在同一原子协程内，全程持有 `io_guard`；
-/// 若 `tx.send(...)` 恰好在 `tx.is_closed()` 复核后因调用方取消而失败，立即摘除幽灵任务、释放防休眠租约并回滚快照。
+/// 将持久化写入、内存入表、驱动协程拉起与取消回滚绑定在同一原子协程内，全程持有 `io_guard`；
+/// 若调用方在返回前取消，立即摘除幽灵任务、释放防休眠租约、终止未交接子进程并回滚快照。
 pub(super) async fn finalize_insert_or_rollback(ctx: PendingInsert<'_>, tx: InsertReplyTx) {
     let PendingInsert {
         store,
@@ -437,14 +512,18 @@ pub(super) async fn finalize_insert_or_rollback(ctx: PendingInsert<'_>, tx: Inse
         new_wake_gate,
         slot,
         rollback_snap,
+        mut driver,
+        io_guard,
     } = ctx;
     let mut guard = tasks_map.lock().await;
     if tx.is_closed() {
         drop(guard);
         drop(slot);
+        driver.abort_before_start().await;
         if let Err(err) = store.write_or_remove(sid.clone(), rollback_snap).await {
             tracing::warn!(session_id = %sid, error = %err, "取消回滚清理后台任务快照失败");
         }
+        drop(io_guard);
         return;
     }
     task.arm_keep_awake();
@@ -455,13 +534,21 @@ pub(super) async fn finalize_insert_or_rollback(ctx: PendingInsert<'_>, tx: Inse
         .or_insert_with(|| SessionTasks::new(new_wake_gate));
     bucket.items.push(Arc::clone(&task));
     let gate = Arc::clone(&bucket.wake_gate);
-    if tx.send(Ok((info, gate))).is_err() {
+    if tx.send(Ok(info)).is_err() {
         rollback_inserted_locked(guard, &sid, &inserted_id, task, slot, store, rollback_snap).await;
+        driver.abort_before_start().await;
+        drop(io_guard);
         return;
     }
+    driver.emit_changed(&sid);
     if let Some(s) = slot {
         s.release();
     }
+    drop(guard);
+    drop(io_guard);
+    // 让渡一次调度，确保已唤醒的调用方先于零延迟定时器被轮询，同时仍处于不可取消的原子协程内拉起驱动。
+    tokio::task::yield_now().await;
+    driver.spawn(sid, task, gate);
 }
 
 pub(super) async fn rollback_inserted_locked(
@@ -485,27 +572,5 @@ pub(super) async fn rollback_inserted_locked(
     drop(slot);
     if let Err(err) = store.write_or_remove(sid.to_owned(), rollback_snap).await {
         tracing::warn!(session_id = %sid, error = %err, "取消回滚清理后台任务快照失败");
-    }
-}
-
-/// 进程组同步强杀守卫：若入表前 Future 被取消，确保连同孙进程组一并终止（BUG-942）。
-pub(super) struct ProcessGroupDropGuard(Option<u32>);
-
-impl ProcessGroupDropGuard {
-    pub(super) fn new(pid: u32) -> Self {
-        Self(Some(pid))
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for ProcessGroupDropGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.0.take() {
-            let _ = mesh_execution::kill_group(pid, mesh_execution::ProcessSignal::Kill);
-        }
     }
 }

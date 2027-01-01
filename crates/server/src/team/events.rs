@@ -97,7 +97,7 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
             question_id: id, ..
         }
         | Event::RequestEscalated { request_id: id, .. } => {
-            coord.remove_notified_question(&sid, &id).await;
+            coord.remove_notified_question(&sid, &id);
         }
         Event::AgentSwitched { .. } => {
             let c = Arc::clone(coord);
@@ -106,13 +106,13 @@ async fn handle_event(coord: &Arc<TeamCoordinator>, env: EventEnvelope) {
             });
         }
         Event::SessionUpdated { session } => {
-            handle_session_updated(coord, *session).await;
+            handle_session_updated(coord, *session);
         }
         _ => {}
     }
 }
 
-async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
+fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
     if s.parent_id.is_none() {
         if s.archived {
             coord.revoke_session_token(&s.id);
@@ -122,12 +122,14 @@ async fn handle_session_updated(coord: &Arc<TeamCoordinator>, s: Session) {
                 let c = Arc::clone(coord);
                 let pid = s.id;
                 tokio::spawn(async move {
-                    escalate_pending_questions(&c, Some(&pid)).await;
+                    if c.sessions.has_child_sessions(&pid).await {
+                        escalate_pending_questions(&c, Some(&pid)).await;
+                    }
                 });
             }
         }
     } else if s.archived {
-        coord.clear_notified_for_child(&s.id).await;
+        coord.clear_notified_for_child(&s.id);
     } else if s.status == SessionStatus::Error {
         let c = Arc::clone(coord);
         let cid = s.id;
@@ -168,13 +170,13 @@ pub(super) async fn recover_after_lag(coord: &Arc<TeamCoordinator>) {
 async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
     let issued_parents = coord.issued_token_parents();
     if !coord.refresh_delegation().await {
-        coord.clear_all_question_keys().await;
+        coord.clear_all_question_keys();
         escalate_pending_questions(coord, None).await;
         return;
     }
     escalate_unauthorized_pending_questions(coord).await;
     // 查真源前先快照当前已记录的去重键，仅剔除 `prev_keys \ active_keys`，绝不误删并发新写入的提问。
-    let prev_keys = coord.snapshot_question_keys().await;
+    let prev_keys = coord.snapshot_question_keys();
     let pending = coord.sessions.list_collab_pending_questions(None).await;
     let active_keys: HashSet<_> = pending
         .iter()
@@ -186,9 +188,7 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
             )
         })
         .collect();
-    coord
-        .retain_notified_questions(&prev_keys, &active_keys)
-        .await;
+    coord.retain_notified_questions(&prev_keys, &active_keys);
     for item in pending {
         try_wake_question(coord, &item).await;
     }
@@ -211,6 +211,11 @@ async fn recover_after_lag_once(coord: &Arc<TeamCoordinator>) {
             }
         }
         for parent in active_parents {
+            // 广播滞后期间漏掉取消归档事件时，同步恢复活跃顶层会话的令牌签发资格。
+            coord.allow_session_token(&parent.id);
+            if !coord.sessions.has_child_sessions(&parent.id).await {
+                continue;
+            }
             if parent.status == SessionStatus::Error
                 || coord.sessions.is_auto_continue_paused(&parent.id).await
             {
@@ -272,12 +277,17 @@ async fn on_turn_interrupted(coord: &Arc<TeamCoordinator>, session_id: &str) {
         .get_session(session_id)
         .await
         .is_ok_and(|s| s.parent_id.is_none())
+        && coord.sessions.has_child_sessions(session_id).await
     {
         escalate_pending_questions(coord, Some(session_id)).await;
     }
 }
 
 async fn try_continue_parent(coord: &Arc<TeamCoordinator>, parent_id: &str) {
+    // 从未派过子会话的普通主会话直接短路，免去每轮结束的多表查询与锁争用。
+    if !coord.sessions.has_child_sessions(parent_id).await {
+        return;
+    }
     if !coord.delegation_enabled.load(Ordering::SeqCst)
         || coord.sessions.is_auto_continue_paused(parent_id).await
     {

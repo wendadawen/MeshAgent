@@ -221,31 +221,32 @@ fn step_response_degrade(result: &mut RpcResult, stage: &mut u8, trim_budget: &m
         return;
     };
     if *stage == 0 {
+        *stage = 1;
         if degrade_oversized_reply(reply, DEGRADED_TOOL_TEXT_BYTES, false) {
-            *stage = 1;
             return;
         }
-        *stage = 1;
     }
     if *stage == 1 {
+        *stage = 2;
         if degrade_oversized_reply(reply, TIGHT_TOOL_TEXT_BYTES, false) {
-            *stage = 2;
             return;
         }
-        *stage = 2;
     }
-    // stage >= 2：反复折半事件/会话列表并必要时继续收紧单条文本 JSON 预算直至落入上限。
+    // stage >= 2：反复折半事件/会话列表并按需收紧单条文本 JSON 预算；
+    // 无任何实际缩减时一步退出降级为超限错误，避免对不可裁剪大负载重复 32 MiB 序列化。
     *stage = 3;
     if degrade_oversized_reply(reply, *trim_budget, true) {
         return;
     }
-    if *trim_budget > 0 {
+    while *trim_budget > 0 {
         *trim_budget = if *trim_budget >= 4 {
             *trim_budget / 4
         } else {
             0
         };
-        return;
+        if degrade_oversized_reply(reply, *trim_budget, true) {
+            return;
+        }
     }
     replace_with_oversized_error(result);
     *stage = 4;

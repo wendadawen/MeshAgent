@@ -23,6 +23,7 @@ use crate::storage::StoreError;
 
 const PENDING_SESSIONS_CAP: usize = 512;
 const BACKFILL_CHUNK: i64 = 500;
+const INDEXABLE_EVENT_TYPES_SQL: &str = "('user_message', 'user_steered', 'turn_started', 'text_delta', 'stream_rollback', 'turn_finished')";
 
 pub(super) struct BackfillState {
     pub(super) top_ids: HashSet<String>,
@@ -71,10 +72,11 @@ fn evict_failed_meta(cache: &StdMutex<HashMap<String, String>>, sid: &str, faile
 async fn backfill_single_session_events(pool: &SqlitePool, sid: &str) -> Result<(), StoreError> {
     let (mut cursor, mut buf, mut docs) = (-1i64, BoundedText::default(), Vec::new());
     loop {
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT seq, event_type, payload_json FROM events \
-             WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
-        )
+             WHERE session_id = ?1 AND seq > ?2 AND event_type IN {INDEXABLE_EVENT_TYPES_SQL} \
+             ORDER BY seq ASC LIMIT ?3"
+        ))
         .bind(sid)
         .bind(cursor)
         .bind(BACKFILL_CHUNK)
@@ -185,11 +187,16 @@ pub(super) async fn handle_job(
     job: SearchJob,
     backfill_state: &mut Option<BackfillState>,
     deferred_waiters: &mut Vec<oneshot::Sender<()>>,
-    last_meta: &StdMutex<HashMap<String, String>>,
+    caches: (
+        &StdMutex<HashMap<String, String>>,
+        &StdMutex<HashSet<String>>,
+    ),
     pending_sessions: &mut HashSet<String>,
     flags: &WorkerFlags,
 ) {
+    let (last_meta, cleared_children) = caches;
     match job {
+        SearchJob::Wake => {}
         SearchJob::Meta(sid, raw) => {
             if let Err(err) = upsert_single_doc(pool, &sid, "meta", &raw).await {
                 tracing::warn!(session_id = %sid, "异步更新会话搜索元数据失败，已清除缓存并标记回填: {err}");
@@ -211,6 +218,8 @@ pub(super) async fn handle_job(
             }
             if let Err(err) = delete_session_docs(pool, &sid).await {
                 tracing::warn!(session_id = %sid, "清理转为子会话的残留搜索索引失败: {err}");
+                crate::util::lock_unpoisoned(cleared_children).remove(&sid);
+                flags.mark_meta_dirty();
             }
         }
         SearchJob::UserMessage(sid, seq, text) => match session_scope(pool, &sid).await {
@@ -417,13 +426,14 @@ pub(super) async fn step_backfill_chunk(
     state: &mut BackfillState,
     flags: &WorkerFlags,
 ) -> Result<bool, StoreError> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         "SELECT seq, session_id, event_type, \
                 CASE WHEN event_type IN ('user_message', 'user_steered', 'text_delta', 'stream_rollback') \
                      THEN payload_json ELSE '' END AS payload \
          FROM events \
-         WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-    )
+         WHERE seq > ?1 AND event_type IN {INDEXABLE_EVENT_TYPES_SQL} \
+         ORDER BY seq ASC LIMIT ?2"
+    ))
     .bind(state.cursor)
     .bind(BACKFILL_CHUNK)
     .fetch_all(pool)

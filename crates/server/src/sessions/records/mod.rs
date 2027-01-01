@@ -140,9 +140,20 @@ impl SessionManager {
         if let Some(live) = self.lives.lock().await.get(session_id).cloned() {
             return Ok(live);
         }
-        // 不跨 SQLite I/O 持有全局 lives 锁，避免单次慢查询阻塞所有会话。
+        // 不跨 SQLite I/O 持有全局 lives 锁，避免单次慢查询阻塞所有会话；
+        // 先完成未归档会话的持久化 `deferred` 提问预构建再入表，防止并发读看到空提问快照。
         let stored = self.stored_session(session_id).await?;
+        let deferred = if stored.archived {
+            Vec::new()
+        } else {
+            load_pending_deferred_questions(&self.engine, session_id).await
+        };
         let candidate = Arc::new(LiveSession::new(stored));
+        if !deferred.is_empty() {
+            let mut state = candidate.inner.lock().await;
+            state.pending_questions = deferred;
+            crate::sessions::pump::sync_pending_summary(&mut state);
+        }
         // 预持 candidate.action 入表后再复核持久化状态，防止加载期间并发归档并驱逐后发生 TOCTOU 复活。
         let _init_action = candidate.action.lock().await;
         {
@@ -155,16 +166,11 @@ impl SessionManager {
         match self.stored_session(session_id).await {
             Ok(latest) => {
                 let archived = latest.archived;
-                candidate.inner.lock().await.refresh_from_stored(latest);
-                if !archived {
-                    let deferred = load_pending_deferred_questions(&self.engine, session_id).await;
-                    if !deferred.is_empty() {
-                        let mut state = candidate.inner.lock().await;
-                        if state.pending_questions.is_empty() && !state.session.archived {
-                            state.pending_questions = deferred;
-                            crate::sessions::pump::sync_pending_summary(&mut state);
-                        }
-                    }
+                let mut state = candidate.inner.lock().await;
+                state.refresh_from_stored(latest);
+                if archived {
+                    state.pending_questions.clear();
+                    crate::sessions::pump::sync_pending_summary(&mut state);
                 }
             }
             Err(err) => {

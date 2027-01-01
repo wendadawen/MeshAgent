@@ -7,7 +7,7 @@ use sqlx::{FromRow, Row, Sqlite, Transaction};
 
 use super::SqliteStore;
 use super::codec::{
-    COLLAB_TURN_COLS, CollabTurnRow, SESSION_COLS, decode_session_rows, enum_token,
+    COLLAB_TURN_COLS, CollabTurnRow, SESSION_COLS, collab_status_as_str, decode_session_rows,
     is_unique_violation, opt_i64, opt_u64, parse_enum, query_err,
 };
 use crate::storage::StoreError;
@@ -167,7 +167,7 @@ impl SqliteStore {
 
     pub async fn upsert_collab_turn(&self, turn: &CollabTurn) -> Result<CollabTurn, StoreError> {
         validate_turn_input(turn)?;
-        let status_token = enum_token(&turn.status)?;
+        let status_token = collab_status_as_str(turn.status);
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -411,19 +411,58 @@ impl SqliteStore {
         child_id: Option<&str>,
         unhandled_only: bool,
     ) -> Result<Vec<CollabTurn>, StoreError> {
-        let sql = format!(
-            "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
-             WHERE parent_id = ?1 AND (?2 IS NULL OR child_id = ?2) \
-               AND (?3 = 0 OR handled_at IS NULL) \
-             ORDER BY created_at ASC, round ASC, turn_id ASC"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(parent_id)
-            .bind(child_id)
-            .bind(i64::from(unhandled_only))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(query_err)?;
+        let rows = match (child_id, unhandled_only) {
+            (Some(cid), false) => {
+                let sql = format!(
+                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+                     WHERE parent_id = ?1 AND child_id = ?2 \
+                     ORDER BY created_at ASC, round ASC, turn_id ASC"
+                );
+                sqlx::query(&sql)
+                    .bind(parent_id)
+                    .bind(cid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(query_err)?
+            }
+            (Some(cid), true) => {
+                let sql = format!(
+                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+                     WHERE parent_id = ?1 AND child_id = ?2 AND handled_at IS NULL \
+                     ORDER BY created_at ASC, round ASC, turn_id ASC"
+                );
+                sqlx::query(&sql)
+                    .bind(parent_id)
+                    .bind(cid)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(query_err)?
+            }
+            (None, false) => {
+                let sql = format!(
+                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+                     WHERE parent_id = ?1 \
+                     ORDER BY created_at ASC, round ASC, turn_id ASC"
+                );
+                sqlx::query(&sql)
+                    .bind(parent_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(query_err)?
+            }
+            (None, true) => {
+                let sql = format!(
+                    "SELECT {COLLAB_TURN_COLS} FROM collab_turns \
+                     WHERE parent_id = ?1 AND handled_at IS NULL \
+                     ORDER BY created_at ASC, round ASC, turn_id ASC"
+                );
+                sqlx::query(&sql)
+                    .bind(parent_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(query_err)?
+            }
+        };
         let mut turns = Vec::with_capacity(rows.len());
         for row in rows {
             let decoded = CollabTurnRow::from_row(&row)
@@ -518,8 +557,7 @@ pub(super) async fn close_running_turns(
     parent_id: Option<&str>,
     now: i64,
 ) -> Result<(), StoreError> {
-    sqlx::query(
-        "UPDATE collab_turns
+    let base = "UPDATE collab_turns
          SET status = 'interrupted',
              end_seq = COALESCE(
                  end_seq,
@@ -535,13 +573,25 @@ pub(super) async fn close_running_turns(
                  END
              ),
              finished_at = COALESCE(finished_at, ?1),
-             handled_at = COALESCE(handled_at, ?1)
-         WHERE status = 'running' AND (?2 IS NULL OR parent_id = ?2)",
-    )
-    .bind(now)
-    .bind(parent_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(query_err)?;
+             handled_at = COALESCE(handled_at, ?1)";
+    match parent_id {
+        Some(pid) => {
+            sqlx::query(&format!(
+                "{base} WHERE status = 'running' AND parent_id = ?2"
+            ))
+            .bind(now)
+            .bind(pid)
+            .execute(&mut **tx)
+            .await
+            .map_err(query_err)?;
+        }
+        None => {
+            sqlx::query(&format!("{base} WHERE status = 'running'"))
+                .bind(now)
+                .execute(&mut **tx)
+                .await
+                .map_err(query_err)?;
+        }
+    }
     Ok(())
 }

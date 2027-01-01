@@ -271,3 +271,46 @@ fn aborted_unconfirmed_probe_restores_surviving_connection_focus_without_poisoni
     ));
     assert!(reg.is_watching_session(live, Some("s2")));
 }
+
+#[test]
+fn evicted_conn_set_for_link_cannot_resurrect_focus_or_double_decrement_quota() {
+    let reg = FocusRegistry::default();
+    let mut conns = Vec::new();
+    for _ in 0..MAX_CONNS_PER_LINK {
+        let cid = Uuid::new_v4();
+        assert!(reg.register_conn(cid, "link-evict").is_some());
+        reg.confirm_takeover(cid, "link-evict");
+        conns.push(cid);
+    }
+    let victim = conns[0];
+    let latest = Uuid::new_v4();
+    assert!(reg.register_conn(latest, "link-evict").is_some());
+    assert!(reg.set_for_link(
+        latest,
+        "link-evict",
+        Some("s-live".into()),
+        true,
+        true,
+        StreamFilter::All
+    ));
+
+    // 已淘汰连接并发调用 set_for_link 必须返回 false，不得劫持 latest 焦点，也不得重新写入 conn_meta。
+    assert!(!reg.set_for_link(
+        victim,
+        "link-evict",
+        Some("s-hijack".into()),
+        true,
+        true,
+        StreamFilter::All
+    ));
+    assert!(reg.has_other_desktop_viewing(Uuid::new_v4(), Some("s-live")));
+    assert!(!reg.has_other_desktop_viewing(Uuid::new_v4(), Some("s-hijack")));
+
+    // 后续已淘汰连接退出调 remove 必须幂等，不把 active_conns 双减。
+    reg.remove(victim);
+    let active = crate::util::lock_unpoisoned(&reg.inner)
+        .link_quotas
+        .get("link-evict")
+        .map_or(0, |q| q.active_conns);
+    assert_eq!(active, MAX_CONNS_PER_LINK);
+}

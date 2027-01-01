@@ -29,6 +29,7 @@ pub(super) enum SearchJob {
     DeleteSession(String),
     UserMessage(String, u64, String),
     TurnFinished(String, u64),
+    Wake,
     Flush(bool, oneshot::Sender<()>),
 }
 
@@ -71,7 +72,7 @@ pub(super) struct SearchIndexer {
     tx: StdMutex<Option<mpsc::Sender<SearchJob>>>,
     handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     last_meta: Arc<StdMutex<HashMap<String, String>>>,
-    cleared_children: StdMutex<HashSet<String>>,
+    cleared_children: Arc<StdMutex<HashSet<String>>>,
     flags: Arc<WorkerFlags>,
     write_gate: Arc<AsyncMutex<()>>,
     resume_notify: Arc<Notify>,
@@ -90,6 +91,7 @@ impl SearchIndexer {
         tx: Option<mpsc::Sender<SearchJob>>,
         handle: Option<tokio::task::JoinHandle<()>>,
         last_meta: Arc<StdMutex<HashMap<String, String>>>,
+        cleared_children: Arc<StdMutex<HashSet<String>>>,
         flags: Arc<WorkerFlags>,
         write_gate: Arc<AsyncMutex<()>>,
         resume_notify: Arc<Notify>,
@@ -98,7 +100,7 @@ impl SearchIndexer {
             tx: StdMutex::new(tx),
             handle: StdMutex::new(handle),
             last_meta,
-            cleared_children: StdMutex::new(HashSet::new()),
+            cleared_children,
             flags,
             write_gate,
             resume_notify,
@@ -115,6 +117,7 @@ impl SearchIndexer {
             None,
             None,
             Arc::new(StdMutex::new(HashMap::new())),
+            Arc::new(StdMutex::new(HashSet::new())),
             Arc::new(WorkerFlags::new(true)),
             Arc::new(AsyncMutex::new(())),
             Arc::new(Notify::new()),
@@ -124,6 +127,7 @@ impl SearchIndexer {
     pub(super) fn spawn_with_cap(pool: SqlitePool, cap: usize) -> Self {
         let (tx, rx) = mpsc::channel(cap.max(1));
         let last_meta = Arc::new(StdMutex::new(HashMap::new()));
+        let cleared_children = Arc::new(StdMutex::new(HashSet::new()));
         let flags = Arc::new(WorkerFlags::new(false));
         let write_gate = Arc::new(AsyncMutex::new(()));
         let resume_notify = Arc::new(Notify::new());
@@ -131,6 +135,7 @@ impl SearchIndexer {
             pool,
             rx,
             Arc::clone(&last_meta),
+            Arc::clone(&cleared_children),
             Arc::clone(&flags),
             Arc::clone(&write_gate),
             Arc::clone(&resume_notify),
@@ -139,6 +144,7 @@ impl SearchIndexer {
             Some(tx),
             Some(handle),
             last_meta,
+            cleared_children,
             flags,
             write_gate,
             resume_notify,
@@ -154,15 +160,19 @@ impl SearchIndexer {
             Some(tx),
             Some(handle),
             Arc::new(StdMutex::new(HashMap::new())),
+            Arc::new(StdMutex::new(HashSet::new())),
             Arc::new(WorkerFlags::new(false)),
             Arc::new(AsyncMutex::new(())),
             Arc::new(Notify::new()),
         )
     }
 
-    /// 标记需要将新晋升顶层会话及其事件补建入全文搜索索引。
+    /// 标记需要将新晋升顶层会话及其事件补建入全文搜索索引，并唤醒空闲中的工作器。
     pub(super) fn mark_events_dirty(&self) {
         self.flags.mark_events_dirty();
+        if let Some(tx) = self.sender() {
+            let _ = tx.try_send(SearchJob::Wake);
+        }
     }
 
     /// 暂停后台搜索写入并等待当前在途 SQLite 写操作结束，避免压缩与 WAL 截断撞锁。
@@ -368,6 +378,7 @@ pub(super) async fn run_worker(
     pool: SqlitePool,
     mut rx: mpsc::Receiver<SearchJob>,
     last_meta: Arc<StdMutex<HashMap<String, String>>>,
+    cleared_children: Arc<StdMutex<HashSet<String>>>,
     flags: Arc<WorkerFlags>,
     write_gate: Arc<AsyncMutex<()>>,
     resume_notify: Arc<Notify>,
@@ -407,7 +418,7 @@ pub(super) async fn run_worker(
                     job,
                     &mut backfill,
                     &mut deferred_waiters,
-                    &last_meta,
+                    (&last_meta, &cleared_children),
                     &mut pending_sessions,
                     &flags,
                 )
@@ -541,8 +552,8 @@ pub(super) async fn run_worker(
                 retry_backoff = BACKFILL_RETRY_INIT;
             }
             deferred_waiters.retain(|w| !w.is_closed());
-            backoff_wait =
-                !deferred_waiters.is_empty() && !flags.stop_backfill.load(Ordering::Acquire);
+            backoff_wait = (flags.has_any_dirty() || !deferred_waiters.is_empty())
+                && !flags.stop_backfill.load(Ordering::Acquire);
         }
 
         deferred_waiters.retain(|w| !w.is_closed());
@@ -551,21 +562,14 @@ pub(super) async fn run_worker(
             retry_backoff = next_backoff(retry_backoff);
             match tokio::time::timeout(wait, rx.recv()).await {
                 Ok(Some(job)) => job,
-                Ok(None) => {
-                    wake_all(&mut backfill, &mut deferred_waiters);
-                    break;
-                }
+                Ok(None) => break,
                 Err(_) => continue,
             }
         } else {
-            let Some(job) = rx.recv().await else {
-                wake_all(&mut backfill, &mut deferred_waiters);
-                break;
-            };
+            let Some(job) = rx.recv().await else { break };
             job
         };
         let Some(_g) = acquire_write_gate(&write_gate, &flags, &resume_notify).await else {
-            wake_all(&mut backfill, &mut deferred_waiters);
             break;
         };
         handle_job(
@@ -573,7 +577,7 @@ pub(super) async fn run_worker(
             job,
             &mut backfill,
             &mut deferred_waiters,
-            &last_meta,
+            (&last_meta, &cleared_children),
             &mut pending_sessions,
             &flags,
         )

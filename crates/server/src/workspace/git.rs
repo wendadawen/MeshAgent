@@ -325,7 +325,9 @@ fn decode_nul_records(bytes: &[u8], args: &[&str]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
-    let is_porcelain = args.contains(&"--porcelain");
+    let is_porcelain = args
+        .iter()
+        .any(|&a| a == "--porcelain" || a.starts_with("--porcelain="));
     let is_name_status = args.contains(&"--name-status");
     let is_numstat = args.contains(&"--numstat");
     // 先剥离末尾单个 `\0` 再分片，避免截断或结尾分隔符产生伪空配对路径。
@@ -490,9 +492,16 @@ mod edge_tests {
         assert_eq!(
             decode_nul_records(
                 b" M ok.rs\x00\xff\x00R  new.rs\x00\x00",
-                &["status", "--porcelain", "-z"]
+                &["status", "--porcelain=v1", "-z"]
             ),
             " M ok.rs\0"
+        );
+        assert_eq!(
+            decode_nul_records(
+                b"R  new.rs\x00old.rs\x00R  \xff.rs\x00bad_old.rs\x00 M after.rs\x00",
+                &["status", "--porcelain=v1", "-z"]
+            ),
+            "R  new.rs\0old.rs\0 M after.rs\0"
         );
         assert_eq!(
             decode_nul_records(

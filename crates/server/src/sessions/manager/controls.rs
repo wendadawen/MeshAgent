@@ -480,9 +480,10 @@ async fn control_locked(
     };
     if let Err(err) = interrupt_res {
         // Promote 回滚队序与闸门时一并清除 `interrupting`，避免阻塞后续 steer/系统唤醒与掩盖真实崩溃；
-        // Stop 保留 `interrupting = true` 以支持二段 Force Stop，但标 `interrupt_unconfirmed` 防止后续 EOF 被误吞为正常打断。
+        // Stop 保留 `interrupting = true` 以支持二段 Force Stop 且维持用户队列搁置态（不回滚为 Open），
+        // 防止点击停止后驱动崩溃反而拉起排队消息；同时标 `interrupt_unconfirmed` 避免 EOF 被误吞为正常打断。
         let is_promote = promoted_from.is_some();
-        let restored_held_change = {
+        {
             let mut state = live.inner.lock().await;
             if state.turn_id() == turn_id.as_deref() {
                 if let Some(turn) = state.current_turn.as_mut() {
@@ -493,11 +494,9 @@ async fn control_locked(
                         turn.interrupt_unconfirmed = true;
                     }
                 }
-                let changed = state.gate != prev_gate;
-                state.gate = prev_gate;
-                changed && !state.queue.is_empty()
-            } else {
-                false
+                if is_promote {
+                    state.gate = prev_gate;
+                }
             }
         };
         if let Some((qid, orig_pos)) = promoted_from {
@@ -509,8 +508,6 @@ async fn control_locked(
                 orig_pos,
             )
             .await;
-        } else if restored_held_change {
-            live.broadcast_queue_state(engine, "打断失败恢复").await;
         }
         return Err(err);
     }

@@ -522,7 +522,7 @@ async fn handle_decide_request(
             ));
         }
     };
-    coord.remove_notified_question(child_id, &request_id).await;
+    coord.remove_notified_question(child_id, &request_id);
     Ok(reply)
 }
 

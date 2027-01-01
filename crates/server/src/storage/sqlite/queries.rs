@@ -234,6 +234,74 @@ impl SqliteStore {
         Ok(envelopes)
     }
 
+    /// 经索引 `idx_sessions_parent_id` 快速判断顶层会话是否曾经派发过任意子会话。
+    pub async fn has_child_sessions(&self, parent_id: &str) -> Result<bool, StoreError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE parent_id = ?1)")
+            .bind(parent_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(query_err)
+    }
+
+    /// 仅返回存在过 `question_requested` 事件的未归档子会话（命中 `idx_sessions_parent_archived_created` + `idx_events_session_type_seq`），
+    /// 避免 `list_collab_pending_questions` 对全部无提问冷子会话执行 N+1 三分支 `UNION ALL`。
+    pub async fn list_child_sessions_with_questions(
+        &self,
+        parent_id: Option<&str>,
+    ) -> Result<Vec<Session>, StoreError> {
+        let rows = match parent_id {
+            Some(pid) => {
+                let sql = format!(
+                    "SELECT {cols} FROM sessions s \
+                     WHERE s.parent_id = ?1 AND s.archived = 0 \
+                       AND EXISTS ( \
+                           SELECT 1 FROM events e \
+                           WHERE e.session_id = s.id AND e.event_type = 'question_requested' \
+                       ) \
+                     ORDER BY s.created_at ASC, s.id ASC",
+                    cols = super::codec::SESSION_COLS
+                );
+                sqlx::query(&sql).bind(pid).fetch_all(&self.pool).await
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {cols} FROM sessions s \
+                     WHERE s.parent_id IS NOT NULL AND s.archived = 0 \
+                       AND EXISTS ( \
+                           SELECT 1 FROM events e \
+                           WHERE e.session_id = s.id AND e.event_type = 'question_requested' \
+                       ) \
+                     ORDER BY s.created_at ASC, s.id ASC",
+                    cols = super::codec::SESSION_COLS
+                );
+                sqlx::query(&sql).fetch_all(&self.pool).await
+            }
+        }
+        .map_err(query_err)?;
+        Ok(super::codec::decode_session_rows(rows))
+    }
+
+    /// 经部分索引 `idx_events_session_reset_seq` 以 O(1) 检索指定会话在 `after_seq` 之后最新的原生线程重置序号。
+    pub async fn latest_session_switch_reset_seq(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let after_i64 = super::codec::as_i64(after_seq, "after_seq")?;
+        let seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(seq) FROM events \
+             WHERE session_id = ?1 AND seq > ?2 \
+               AND event_type = 'context_updated' \
+               AND instr(payload_json, '\"reset\":\"switch\"') > 0",
+        )
+        .bind(session_id)
+        .bind(after_i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(query_err)?;
+        seq.map(|v| super::codec::as_u64(v, "seq")).transpose()
+    }
+
     /// 原子写入会话快照和对应事件（不触碰协作自动继续暂停标记）。
     pub async fn save_session_events(
         &self,

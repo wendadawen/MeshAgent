@@ -69,18 +69,29 @@ impl SessionManager {
             return Ok(Vec::new());
         }
         let bounded_prompt = truncate_chars(trimmed, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
-        let confirmed_ids = resolve_confirmed_turn_ids(&pending, &explicit_ids, &bounded_prompt);
+        let mut confirmed_ids =
+            resolve_confirmed_turn_ids(&pending, &explicit_ids, &bounded_prompt);
         if confirmed_ids.is_empty() {
             return Ok(Vec::new());
         }
         live.touch().await;
-        // 同步预热须在 `live.action` 锁外执行，返回后复核驱动仍在线（防并发休眠/回收误杀）。
+        // 同步预热须在 `live.action` 锁外执行，返回后复核门禁并与当前有效未处理轮次求交集再续跑。
         drop(_action);
         let _action = live.ensure_driver_and_lock(&self.engine).await?;
         if !matches!(
             self.parent_wake_gate(&live, parent_id).await?,
             WakeGate::Ready
         ) {
+            return Ok(Vec::new());
+        }
+        let fresh_ids: HashSet<String> = self
+            .collect_valid_unhandled_turns(parent_id)
+            .await?
+            .into_iter()
+            .map(|p| p.turn.turn_id)
+            .collect();
+        confirmed_ids.retain(|id| fresh_ids.contains(id));
+        if confirmed_ids.is_empty() {
             return Ok(Vec::new());
         }
         launch_turn_as(
@@ -161,9 +172,76 @@ impl SessionManager {
         Ok(true)
     }
 
-    /// 权威只读查询待父会话处理的子会话提问列表（先查内存活跃态 `lives`，再补扫重启后冷子会话的持久化 `deferred` 提问）：
-    /// - `parent_id = Some(pid)`：返回该父会话下所有未归档直属子会话的待父处理提问；
-    /// - `parent_id = None`：返回全部活跃父会话下的待父处理子提问。
+    /// 快速判断指定主会话是否派发过子会话（O(1) 索引探测，供普通无子会话主会话直接短路跳过协作续跑）。
+    pub async fn has_child_sessions(&self, parent_id: &str) -> bool {
+        self.engine
+            .store
+            .has_child_sessions(parent_id)
+            .await
+            .unwrap_or(true)
+    }
+
+    /// 按单个已知 `child_id` 精确查询其未归档待父处理提问，避免回扫全表或其他兄弟子会话。
+    pub async fn list_collab_pending_questions_for_child(
+        &self,
+        child_id: &str,
+    ) -> Vec<PendingCollabQuestion> {
+        if let Some(live) = self.lives.lock().await.get(child_id).cloned() {
+            let state = live.inner.lock().await;
+            if state.session.archived || state.pending_questions.is_empty() {
+                return Vec::new();
+            }
+            let Some(ref pid) = state.session.parent_id else {
+                return Vec::new();
+            };
+            let mut items: Vec<PendingCollabQuestion> = state
+                .pending_questions
+                .iter()
+                .filter(|q| q.awaiting_parent)
+                .map(|q| PendingCollabQuestion {
+                    parent_id: pid.clone(),
+                    child_id: state.session.id.clone(),
+                    child_title: state.session.title.clone(),
+                    request_id: q.id.clone(),
+                    prompt: q.summary(),
+                    deferred: q.deferred,
+                    created_at: q.created_at,
+                })
+                .collect();
+            sort_pending_questions(&mut items);
+            return items;
+        }
+        let Ok(session) = self.stored_session(child_id).await else {
+            return Vec::new();
+        };
+        if session.archived {
+            return Vec::new();
+        }
+        let Some(ref pid) = session.parent_id else {
+            return Vec::new();
+        };
+        let deferred =
+            crate::sessions::records::load_pending_deferred_questions(&self.engine, child_id).await;
+        let mut items: Vec<PendingCollabQuestion> = deferred
+            .into_iter()
+            .filter(|q| q.awaiting_parent)
+            .map(|q| PendingCollabQuestion {
+                parent_id: pid.clone(),
+                child_id: session.id.clone(),
+                child_title: session.title.clone(),
+                request_id: q.id.clone(),
+                prompt: q.summary(),
+                deferred: q.deferred,
+                created_at: q.created_at,
+            })
+            .collect();
+        sort_pending_questions(&mut items);
+        items
+    }
+
+    /// 权威只读查询待父会话处理的子会话提问列表（先查内存活跃态 `lives`，再仅补扫含提问事件的冷子会话）：
+    /// - `parent_id = Some(pid)`：仅查该父会话下含提问事件的未归档直属子会话；
+    /// - `parent_id = None`：仅查存在提问事件的未归档子会话，消除 N+1 全表 `UNION ALL`。
     ///
     /// 按 `(created_at, child_id, request_id)` 升序排列。
     pub async fn list_collab_pending_questions(
@@ -197,7 +275,12 @@ impl SessionManager {
                 });
             }
         }
-        match self.engine.store.list_sessions(false, None).await {
+        match self
+            .engine
+            .store
+            .list_child_sessions_with_questions(parent_id)
+            .await
+        {
             Ok(sessions) => {
                 for session in sessions {
                     if session.archived || seen_ids.contains(&session.id) {
@@ -206,9 +289,6 @@ impl SessionManager {
                     let Some(ref pid) = session.parent_id else {
                         continue;
                     };
-                    if parent_id.is_some_and(|expected| expected != pid.as_str()) {
-                        continue;
-                    }
                     let deferred = crate::sessions::records::load_pending_deferred_questions(
                         &self.engine,
                         &session.id,
@@ -231,12 +311,7 @@ impl SessionManager {
                 tracing::warn!("list_collab_pending_questions 扫描冷子会话失败: {err}");
             }
         }
-        items.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.child_id.cmp(&b.child_id))
-                .then_with(|| a.request_id.cmp(&b.request_id))
-        });
+        sort_pending_questions(&mut items);
         items
     }
 
@@ -385,6 +460,15 @@ impl SessionManager {
         }
         Ok(pending)
     }
+}
+
+fn sort_pending_questions(items: &mut [PendingCollabQuestion]) {
+    items.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.child_id.cmp(&b.child_id))
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
 }
 
 /// 校验已驻留内存的子会话是否仍未归档、归属指定父会话且挂有对应 `awaiting_parent` 提问。

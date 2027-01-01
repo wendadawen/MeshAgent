@@ -8,7 +8,8 @@ use sqlx::SqlitePool;
 
 use super::codec::query_err;
 use super::search::{
-    clear_backfill_markers_tx, format_session_meta, mark_backfill_done_tx, upsert_doc_tx,
+    clear_backfill_markers_tx, format_session_meta, mark_backfill_done_tx,
+    prune_non_top_level_docs_tx, upsert_doc_tx,
 };
 use super::search_backfill::BackfillState;
 use crate::storage::StoreError;
@@ -245,6 +246,7 @@ async fn clear_empty_rescan(
             tx.rollback().await.map_err(query_err)?;
             return Ok(false);
         }
+        prune_non_top_level_docs_tx(&mut tx).await?;
         let has_events: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events)")
             .fetch_one(&mut *tx)
             .await
@@ -279,6 +281,7 @@ pub(super) async fn upsert_meta_batch(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(query_err)?;
+    prune_non_top_level_docs_tx(&mut tx).await?;
     for (id, title, cwd) in sessions {
         upsert_doc_tx(&mut tx, id, "meta", &format_session_meta(title, cwd)).await?;
     }

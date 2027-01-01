@@ -2,14 +2,12 @@
 //!
 //! 供 `mesh_bg` 与 `mesh_team` 复用，防止模型重试重复派发任务。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::idempotency::{
-    IdempotencyCache as CoreCache, IdempotencyConfig, IdempotencyGuard as CoreGuard, ReserveError,
+    ReserveError, SessionIdempotencyGuard, SessionIdempotencyPool, SessionPoolConfig,
 };
 
 /// 内置 MCP 单次文本输出默认 UTF-8 字节上限（24 KiB）。
@@ -24,6 +22,9 @@ pub const DEFAULT_IDEMPOTENCY_MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
 /// 并发在途占位上限，防止异常重试堆积内存。
 const MAX_INFLIGHT_RESERVATIONS: usize = 128;
+/// 全局最多跟踪的活跃会话去重桶上限与总字节上限。
+const MAX_TRACKED_SESSIONS: usize = 256;
+const MAX_GLOBAL_BYTES: usize = 16 * 1024 * 1024;
 /// 异步派发/调度类工具返回 JSON 中附带的防轮询指令。
 const ASYNC_WAKE_NEXT_HINT: &str = "Completion wakes this session automatically. Do not poll or sleep; continue other work or end your turn now.";
 
@@ -76,61 +77,33 @@ pub enum ReserveOutcome {
 }
 
 /// 并发请求按键原子占位守卫：成功时调用 [`Self::complete`] 落盘并广播；失败或取消时 Drop 自动释放占位。
-pub struct IdempotencyGuard {
-    inner: CoreGuard<String, Value>,
-    key_bytes: usize,
-}
+pub struct IdempotencyGuard(SessionIdempotencyGuard<Value>);
 
 impl IdempotencyGuard {
     /// 写入成功结果并唤醒同键并发等待者。
     pub fn complete(self, value: Value) {
-        let payload = serde_json::to_vec(&value).map(|v| v.len()).unwrap_or(0);
-        self.inner.complete(value, self.key_bytes + payload);
+        let payload = crate::util::json_serialized_len(&value);
+        self.0.complete(value, payload);
     }
 }
 
-/// 按会话隔离的有界内存 LRU 幂等缓存，避免单一噪音会话挤占驱逐其他会话有效幂等键。
-pub struct IdempotencyCache {
-    per_session: Mutex<HashMap<String, Arc<CoreCache<String, Value>>>>,
-    ttl: Duration,
-    max_entries: usize,
-    max_bytes: usize,
-}
+/// 按会话隔离的有界内存 LRU 幂等缓存，委托统一 [`SessionIdempotencyPool`]。
+pub struct IdempotencyCache(SessionIdempotencyPool<Value>);
 
 impl Default for IdempotencyCache {
     fn default() -> Self {
-        Self::with_limits(
-            DEFAULT_IDEMPOTENCY_TTL,
-            DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
-            DEFAULT_IDEMPOTENCY_MAX_BYTES,
-        )
+        Self(SessionIdempotencyPool::new(SessionPoolConfig {
+            ttl: DEFAULT_IDEMPOTENCY_TTL,
+            max_entries: DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
+            max_per_session_bytes: DEFAULT_IDEMPOTENCY_MAX_BYTES,
+            max_inflight_per_session: MAX_INFLIGHT_RESERVATIONS,
+            max_sessions: MAX_TRACKED_SESSIONS,
+            max_global_bytes: MAX_GLOBAL_BYTES,
+        }))
     }
 }
 
 impl IdempotencyCache {
-    fn with_limits(ttl: Duration, max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            per_session: Mutex::new(HashMap::new()),
-            ttl,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn session_cache(&self, session_id: &str) -> Arc<CoreCache<String, Value>> {
-        let mut map = crate::util::lock_unpoisoned(&self.per_session);
-        Arc::clone(map.entry(session_id.to_owned()).or_insert_with(|| {
-            Arc::new(CoreCache::new(IdempotencyConfig {
-                ttl: self.ttl,
-                max_entries: self.max_entries,
-                max_bytes: self.max_bytes,
-                max_single_entry_bytes: self.max_bytes,
-                max_inflight: MAX_INFLIGHT_RESERVATIONS,
-                reject_on_overload: true,
-            }))
-        }))
-    }
-
     /// 原子占位：同键同指纹命中完成记录返回 `Deduplicated`、在途等待共享结果；异参返回冲突错误，会话吊销立即中止。
     pub async fn reserve(
         &self,
@@ -139,15 +112,12 @@ impl IdempotencyCache {
         fingerprint: &str,
     ) -> Result<ReserveOutcome, String> {
         let key_bytes = session_id.len() + request_id.len() + 32;
-        let cache = self.session_cache(session_id);
-        match cache
-            .reserve(request_id.to_owned(), Some(fingerprint))
+        match self
+            .0
+            .reserve(session_id, request_id, Some(fingerprint), key_bytes)
             .await
         {
-            Ok(inner) => Ok(ReserveOutcome::Acquired(IdempotencyGuard {
-                inner,
-                key_bytes,
-            })),
+            Ok(inner) => Ok(ReserveOutcome::Acquired(IdempotencyGuard(inner))),
             Err(ReserveError::Hit(val)) => Ok(ReserveOutcome::Deduplicated(mark_deduplicated(val))),
             Err(ReserveError::Conflict) => Err(
                 "client_request_id 已被用于不同参数的后台任务请求，请更换新的 client_request_id"
@@ -160,21 +130,12 @@ impl IdempotencyCache {
 
     /// 清理指定会话的已完成去重缓存并立即吊销在途等待占位（会话归档/令牌吊销时调用）。
     pub fn remove_session(&self, session_id: &str) {
-        let removed = crate::util::lock_unpoisoned(&self.per_session).remove(session_id);
-        if let Some(cache) = removed {
-            cache.retain_keys(|_| false);
-        }
+        self.0.remove_session(session_id);
     }
 
     /// 清空全部缓存（服务停机时调用）。
     pub fn clear(&self) {
-        let all: Vec<_> = crate::util::lock_unpoisoned(&self.per_session)
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
-        for cache in all {
-            cache.clear_completed();
-        }
+        self.0.clear();
     }
 }
 

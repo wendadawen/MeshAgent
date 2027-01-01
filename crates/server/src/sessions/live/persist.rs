@@ -139,33 +139,71 @@ impl LiveSession {
         G: FnOnce(&mut super::LiveState, &Session),
     {
         let mut gate = self.persist_gate.lock().await;
-        let (rev, candidate) = {
-            let mut state = self.inner.lock().await;
-            let candidate = build(&state)?;
-            (state.advance_rev(), candidate)
+        let candidate = {
+            let state = self.inner.lock().await;
+            build(&state)?
         };
+        self.save_and_apply_locked(engine, &mut gate, candidate, event, |state, cand| {
+            apply_mem(state, cand);
+        })
+        .await
+    }
+
+    /// 原子构造 `(候选快照, 可选业务事件, 内存载荷)`，在 `persist_gate -> publish_lock` 落盘后再回写内存并广播，
+    /// 保证内存可见态与广播序号严格不早于 SQLite 持久化（`build` 返回 `Ok(None)` 时幂等跳过）。
+    pub(in crate::sessions) async fn commit_session_built_event<T, F, G>(
+        &self,
+        engine: &Engine,
+        build: F,
+        apply_mem: G,
+    ) -> Result<Option<Session>, SessionError>
+    where
+        F: FnOnce(&super::LiveState) -> Result<Option<(Session, Option<Event>, T)>, SessionError>,
+        G: FnOnce(&mut super::LiveState, &Session, T),
+    {
+        let mut gate = self.persist_gate.lock().await;
+        let Some((candidate, event, payload)) = ({
+            let state = self.inner.lock().await;
+            build(&state)?
+        }) else {
+            return Ok(None);
+        };
+        self.save_and_apply_locked(engine, &mut gate, candidate, event, move |state, cand| {
+            apply_mem(state, cand, payload);
+        })
+        .await
+        .map(Some)
+    }
+
+    async fn save_and_apply_locked<G>(
+        &self,
+        engine: &Engine,
+        gate: &mut u64,
+        candidate: Session,
+        event: Option<Event>,
+        apply_mem: G,
+    ) -> Result<Session, SessionError>
+    where
+        G: FnOnce(&mut super::LiveState, &Session),
+    {
         let mut enriched = candidate.clone();
         engine.enrich_session(&mut enriched).await;
-        let saved = {
-            let _guard = engine.publish_lock.lock().await;
-            let mut events = Vec::with_capacity(2);
-            events.extend(event);
-            events.push(Event::SessionUpdated {
-                session: Box::new(enriched),
-            });
-            let saved = engine
-                .store
-                .save_session_events(&candidate, events)
-                .await
-                .map_err(engine::map_store)?;
-            {
-                let mut state = self.inner.lock().await;
-                apply_mem(&mut state, &candidate);
-                state.set_session_rev(rev);
-                *gate = rev;
-            }
-            saved
-        };
+        let _guard = engine.publish_lock.lock().await;
+        let mut events = Vec::with_capacity(2);
+        events.extend(event);
+        events.push(Event::SessionUpdated {
+            session: Box::new(enriched),
+        });
+        let saved = engine
+            .store
+            .save_session_events(&candidate, events)
+            .await
+            .map_err(engine::map_store)?;
+        {
+            let mut state = self.inner.lock().await;
+            apply_mem(&mut state, &candidate);
+            *gate = state.advance_rev();
+        }
         for envelope in saved {
             let _ = engine.events.send(envelope);
         }

@@ -354,6 +354,31 @@ pub(super) async fn index_finished_turn_text(
     Ok(())
 }
 
+/// 在事务内清扫已删除或已转为非顶层子会话的孤儿 FTS 行，保证全量重扫后不残留幽灵命中。
+pub(super) async fn prune_non_top_level_docs_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "DELETE FROM session_search_fts WHERE rowid IN ( \
+             SELECT d.doc_id FROM session_search_docs d \
+             LEFT JOIN sessions s ON s.id = d.session_id \
+             WHERE s.id IS NULL OR s.parent_id IS NOT NULL \
+         )",
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(query_err)?;
+    sqlx::query(
+        "DELETE FROM session_search_docs WHERE session_id NOT IN ( \
+             SELECT id FROM sessions WHERE parent_id IS NULL \
+         )",
+    )
+    .execute(&mut **tx)
+    .await
+    .map_err(query_err)?;
+    Ok(())
+}
+
 /// 清理某会话在 FTS5 与映射表中的全部文档（用于顶层会话转为子会话时移除幽灵索引）。
 pub(super) async fn delete_session_docs(
     pool: &SqlitePool,

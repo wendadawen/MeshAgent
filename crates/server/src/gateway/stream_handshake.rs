@@ -18,6 +18,46 @@ const UNAUTH_CONN_TTL: Duration = Duration::from_secs(8);
 const UNAUTH_MAX_FRAME_BYTES: usize = 16 * 1024;
 /// 含 `read_hello` 与鉴权/查库在内的整段握手总超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 拒帧关闭前最长等待时间，防止写阻塞连接拖住未认证槽位、焦点回收与连接退出。
+pub(super) const REJECT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// `Welcome` 首帧写出最长等待时间，防止写阻塞连接长期占用 `unauth_conns` 与焦点槽位。
+const WELCOME_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) async fn reject_with_timeout(
+    writer: &crate::gateway::stream_sync::OutboundWriter,
+    error: ErrorPayload,
+) {
+    if tokio::time::timeout(REJECT_CLOSE_TIMEOUT, writer.reject_and_close(error))
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
+}
+
+/// 在有界超时内写出 `Welcome` 首帧，同时响应停机、热切取消与同 Link 淘汰信号。
+pub(super) async fn send_welcome_bounded(
+    writer: &crate::gateway::stream_sync::OutboundWriter,
+    welcome: ServerFrame,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut extra_cancel: Option<watch::Receiver<bool>>,
+    mut evict_rx: Option<watch::Receiver<bool>>,
+) -> bool {
+    if *shutdown_rx.borrow()
+        || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow())
+        || evict_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_watch_true_local(&mut shutdown_rx) => false,
+        _ = wait_cancel_pair(&mut extra_cancel, &mut evict_rx) => false,
+        res = tokio::time::timeout(WELCOME_WRITE_TIMEOUT, writer.send_and_wait(true, welcome)) => {
+            res.unwrap_or(false)
+        }
+    }
+}
 
 /// 未认证连接的帧数、请求数与存活截止守卫（仅允许单次配对兑换与建连探活）。
 pub(super) struct UnauthGuard {
@@ -60,9 +100,7 @@ impl UnauthGuard {
             }
             self.frames = self.frames.saturating_add(1);
             if self.frames > 3 {
-                writer
-                    .reject_and_close(ErrorCode::Unauthorized.into())
-                    .await;
+                reject_with_timeout(writer, ErrorCode::Unauthorized.into()).await;
                 return Err(());
             }
         }
@@ -92,9 +130,7 @@ impl UnauthGuard {
                 ClientFrame::Request { .. } => {
                     self.requests = self.requests.saturating_add(1);
                     if self.requests > 1 {
-                        writer
-                            .reject_and_close(ErrorCode::Unauthorized.into())
-                            .await;
+                        reject_with_timeout(writer, ErrorCode::Unauthorized.into()).await;
                         return Err(());
                     }
                 }
@@ -508,6 +544,35 @@ mod tests {
         let (_tx, rx) = watch::channel(true);
         let res = handshake(ch.as_ref(), "127.0.0.1:0", &state, Some(rx)).await;
         assert!(matches!(res, Err(None)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_welcome_bounded_exits_immediately_on_cancel_or_evict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, state) = crate::gateway::tests::test_app_state().await?;
+        let (ch, _in_tx, _out_rx) = crate::gateway::tests::TestChannel::pair(None, None);
+        let (writer, task) = crate::gateway::stream_sync::OutboundWriter::spawn(Arc::from(ch));
+        let (_tx, evict_rx) = watch::channel(true);
+        let welcome = ServerFrame::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server: state.server_info().await,
+            latest_seq: 0,
+            link: None,
+            lan_addrs: Vec::new(),
+        };
+        let sent = send_welcome_bounded(
+            &writer,
+            welcome,
+            state.shutdown_rx.clone(),
+            None,
+            Some(evict_rx),
+        )
+        .await;
+        assert!(!sent);
+        writer.abort();
+        drop(writer);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         Ok(())
     }
 }

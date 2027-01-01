@@ -15,6 +15,7 @@ pub const MAX_TRACKED_BROWSER_CONTEXTS: usize = 256;
 struct TabMeta {
     owner_session_id: String,
     last_used_ms: u64,
+    reg_seq: u64,
 }
 
 /// 预占双维度代际号：同时隔离全局 `clear()` 与按 `owner_id` 的 `clear_pending_ai_create`。
@@ -38,15 +39,24 @@ pub struct SessionTabQuota {
     generation: u64,
     /// 按根会话维度的预占代际号：每次 `clear_pending_ai_create(owner_id)` 递增，防止归档+取消归档跨代际误扣。
     owner_generations: HashMap<String, u64>,
+    /// 单调递增标签登记序号，用于 `prune_missing_before` 免疫并发建标签 TOCTOU 误清。
+    reg_seq: u64,
 }
 
 impl SessionTabQuota {
+    pub fn current_reg_seq(&self) -> u64 {
+        self.reg_seq
+    }
+
     pub fn record_tab(&mut self, target_id: &str, owner_session_id: &str, now_ms: u64) {
+        self.reg_seq = self.reg_seq.wrapping_add(1);
+        let seq = self.reg_seq;
         self.tabs.insert(
             target_id.to_owned(),
             TabMeta {
                 owner_session_id: owner_session_id.to_owned(),
                 last_used_ms: now_ms,
+                reg_seq: seq,
             },
         );
     }
@@ -394,9 +404,11 @@ impl SessionTabQuota {
         }
     }
 
-    pub fn prune_missing(&mut self, live_targets: &[CdpTargetInfo]) {
+    /// 仅清理早于 `cutoff_seq`（含）登记且不在 `live_targets` 中的旧标签，避免并发 `fetch_cdp_targets` 窗口内误清他会话新建标签。
+    pub fn prune_missing_before(&mut self, live_targets: &[CdpTargetInfo], cutoff_seq: u64) {
         let live: HashSet<&str> = live_targets.iter().map(|t| t.id.as_str()).collect();
-        self.tabs.retain(|id, _| live.contains(id.as_str()));
+        self.tabs
+            .retain(|id, meta| live.contains(id.as_str()) || meta.reg_seq > cutoff_seq);
     }
 
     pub fn eviction_candidates_for_add(
@@ -466,3 +478,28 @@ impl SessionTabQuota {
 #[cfg(test)]
 #[path = "web_quota_tests.rs"]
 mod bug_tests;
+
+#[cfg(test)]
+mod prune_toctou_tests {
+    use super::*;
+
+    #[test]
+    fn prune_missing_before_preserves_tabs_registered_after_snapshot_seq() {
+        let mut quota = SessionTabQuota::default();
+        quota.record_tab("old-dead", "s1", 10);
+        quota.record_tab("old-alive", "s1", 11);
+        let cutoff = quota.current_reg_seq();
+        // 模拟 fetch_cdp_targets 在途期间，他会话新登记的标签页（尚未出现在旧快照 live 中）。
+        quota.record_tab("concurrent-new", "s2", 12);
+        let live = vec![CdpTargetInfo {
+            id: "old-alive".into(),
+            title: "t".into(),
+            url: "https://example.com".into(),
+            ws_url: "ws://127.0.0.1:9222/devtools/page/old-alive".into(),
+        }];
+        quota.prune_missing_before(&live, cutoff);
+        assert!(quota.owner_of("old-dead").is_none());
+        assert_eq!(quota.owner_of("old-alive"), Some("s1"));
+        assert_eq!(quota.owner_of("concurrent-new"), Some("s2"));
+    }
+}

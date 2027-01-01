@@ -12,82 +12,24 @@ use uuid::Uuid;
 /// 数据目录单实例独占锁文件名（与桌面端同机启动器共享协议单一真源）。
 pub use mesh_protocol::HUB_LOCK_FILE;
 
-#[cfg(unix)]
-fn unix_open_flags(nonblock: bool) -> Option<i32> {
-    open_flags_for(std::env::consts::OS, std::env::consts::ARCH, nonblock)
-}
-
-#[cfg(any(unix, test))]
-fn open_flags_for(os: &str, arch: &str, nonblock: bool) -> Option<i32> {
-    // 核对自 `libc-0.2.191`，未知架构返回 `None` 避免误设错误标志位（如 MIPS 的 `0o4000` 是 `O_NOCTTY`）。
-    let (nf, nb) = match (os, arch) {
-        ("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly", _) => (0x0100, 0x0004),
-        ("linux" | "android", "arm" | "aarch64" | "powerpc" | "powerpc64" | "m68k") => {
-            (0o100_000, 0o4000)
-        }
-        ("linux" | "android", "mips" | "mips32r6" | "mips64" | "mips64r6") => (0o400_000, 0o200),
-        ("linux" | "android", "sparc" | "sparc64") => (0o400_000, 0o40_000),
-        (
-            "linux" | "android",
-            "x86" | "x86_64" | "riscv32" | "riscv64" | "loongarch64" | "s390x" | "csky",
-        ) => (0o400_000, 0o4000),
-        _ => return None,
-    };
-    Some(if nonblock { nf | nb } else { nf })
-}
-
-#[cfg(unix)]
-fn apply_open_flags(options: &mut OpenOptions, nonblock: bool) {
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "m68k",
-                target_arch = "mips",
-                target_arch = "mips32r6",
-                target_arch = "mips64",
-                target_arch = "mips64r6",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "csky",
-            )
-        )
-    )))]
-    compile_error!("未列举的 Unix 平台：拒绝静默省略 O_NOFOLLOW / O_NONBLOCK");
-    if let Some(flags) = unix_open_flags(nonblock) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(flags);
-    }
-}
-
-/// 在 Unix 上为 `OpenOptions` 附加 `O_NOFOLLOW`，从内核打开阶段阻断末级符号链接跟随。
+/// 在 Unix 上为 `OpenOptions` 附加 `O_NOFOLLOW`，从内核打开阶段阻断末级符号链接跟随（单一真源取自 `mesh_execution`）。
 pub(crate) fn apply_no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
-    apply_open_flags(options, false);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(mesh_execution::no_follow_open_flag());
+    }
     #[cfg(not(unix))]
     let _ = options;
 }
 
-/// 在 Unix 上同时附加 `O_NOFOLLOW | O_NONBLOCK`，防止常规文件被原子替换为 FIFO 后永久阻塞。
+/// 在 Unix 上同时附加 `O_NOFOLLOW | O_NONBLOCK`，防止常规文件被原子替换为 FIFO 后永久阻塞（单一真源取自 `mesh_execution`）。
 pub(crate) fn apply_no_follow_nonblock(options: &mut OpenOptions) {
     #[cfg(unix)]
-    apply_open_flags(options, true);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(mesh_execution::safe_read_open_flags());
+    }
     #[cfg(not(unix))]
     let _ = options;
 }
@@ -169,59 +111,91 @@ pub fn open_regular_readonly(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// 数据目录单实例独占文件锁句柄；释放时显式解锁并关闭句柄，不删除锁文件以避免 Unix `flock` inode 竞态。
-pub(crate) struct DataDirLock {
+/// 非阻塞独占文件锁句柄；释放时显式调用 `unlock()` 再关闭句柄，不删除锁文件以避免 Unix `flock` inode 竞态。
+pub(crate) struct ExclusiveFileLock {
     file: File,
 }
 
-impl Drop for DataDirLock {
+impl ExclusiveFileLock {
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+impl Drop for ExclusiveFileLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
 }
 
-/// 在打开 SQLite 之前对 `<data_dir>/hub.lock` 获取非阻塞独占文件锁，阻止双实例破坏在运会话。
-pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, String> {
-    ensure_private_dir(data_dir).map_err(|err| format!("创建私有数据目录失败: {err}"))?;
-    let lock_path = data_dir.join(HUB_LOCK_FILE);
+/// 统一获取非阻塞独占文件锁（`O_NOFOLLOW | O_NONBLOCK`、单硬链校验、加锁前后 `(dev, ino)` 复核与 `fchmod 0600`），
+/// 供 `hub.lock` 与 `mesh.db.lock` 共用单一实现。
+pub(crate) fn acquire_exclusive_file_lock(
+    lock_path: &Path,
+    label: &str,
+    busy_message: &str,
+) -> Result<ExclusiveFileLock, String> {
     let disp = lock_path.display();
-    let lock_err = |msg: &str, err: io::Error| format!("{msg}（{disp}）: {err}");
-    let before = verify_single_link_regular_meta(&lock_path)
-        .map_err(|e| lock_err("校验数据目录实例锁失败", e))?;
+    let lock_err = |action: &str, err: io::Error| format!("{action}{label}失败（{disp}）: {err}");
+    let before = verify_single_link_regular_meta(lock_path).map_err(|e| lock_err("校验", e))?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     apply_no_follow_nonblock(&mut options);
-    let mut file = options
-        .open(&lock_path)
-        .map_err(|e| lock_err("打开数据目录实例锁失败", e))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| lock_err("读取数据目录实例锁元数据失败", e))?;
+    let file = options.open(lock_path).map_err(|e| lock_err("打开", e))?;
+    let meta = file.metadata().map_err(|e| lock_err("读取", e))?;
     if !meta.is_file() {
-        return Err(format!("数据目录实例锁不是普通文件（{disp}）"));
+        return Err(format!("{label}不是普通文件（{disp}）"));
     }
-    verify_single_hardlink(&meta, &lock_path).map_err(|e| lock_err("校验数据目录实例锁失败", e))?;
+    verify_single_hardlink(&meta, lock_path).map_err(|e| lock_err("校验", e))?;
     if let Some(ref before_meta) = before
         && !same_file_identity(before_meta, &meta)
     {
-        return Err(format!("打开期间数据目录实例锁身份发生变化（{disp}）"));
+        return Err(format!("打开期间{label}身份发生变化（{disp}）"));
     }
     match file.try_lock() {
         Ok(()) => {
-            tighten_open_file(&file).map_err(|e| lock_err("收紧数据目录实例锁权限失败", e))?;
-            let _ = file.set_len(0);
-            let _ = file.seek(SeekFrom::Start(0));
-            let _ = writeln!(file, "{}", std::process::id());
-            let _ = file.flush();
-            Ok(DataDirLock { file })
+            let verify = (|| -> Result<(), String> {
+                let after = fs::symlink_metadata(lock_path).map_err(|e| lock_err("复核", e))?;
+                if after.file_type().is_symlink() || !after.is_file() {
+                    return Err(format!("加锁后{label}不是普通文件（{disp}）"));
+                }
+                verify_single_hardlink(&after, lock_path).map_err(|e| lock_err("校验", e))?;
+                if !same_file_identity(&meta, &after) {
+                    return Err(format!("加锁期间{label}身份发生变化（{disp}）"));
+                }
+                tighten_open_file(&file).map_err(|e| lock_err("收紧权限", e))
+            })();
+            if let Err(err) = verify {
+                let _ = file.unlock();
+                return Err(err);
+            }
+            Ok(ExclusiveFileLock { file })
         }
-        Err(TryLockError::WouldBlock) => Err(format!(
-            "数据目录已被另一个 Hub 实例占用（{disp}），请勿在同一目录重复启动"
-        )),
-        Err(TryLockError::Error(e)) => Err(lock_err("获取数据目录实例锁失败", e)),
+        Err(TryLockError::WouldBlock) => Err(busy_message.to_owned()),
+        Err(TryLockError::Error(e)) => Err(lock_err("获取", e)),
     }
+}
+
+/// 数据目录单实例独占文件锁句柄。
+pub(crate) type DataDirLock = ExclusiveFileLock;
+
+/// 在打开 SQLite 之前对 `<data_dir>/hub.lock` 获取非阻塞独占文件锁，阻止双实例破坏在运会话。
+pub(crate) fn acquire_data_dir_lock(data_dir: &Path) -> Result<DataDirLock, String> {
+    ensure_private_dir(data_dir).map_err(|err| format!("创建私有数据目录失败: {err}"))?;
+    let lock_path = data_dir.join(HUB_LOCK_FILE);
+    let busy = format!(
+        "数据目录已被另一个 Hub 实例占用（{}），请勿在同一目录重复启动",
+        lock_path.display()
+    );
+    let mut lock = acquire_exclusive_file_lock(&lock_path, "数据目录实例锁", &busy)?;
+    let file = lock.file_mut();
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Ok(lock)
 }
 
 /// 确保 `<data_dir>/runtime[/<sub>]` 每一级均为真实目录（绝不穿越软链），受保护目录强制 `0700`。

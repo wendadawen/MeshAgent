@@ -10,20 +10,32 @@ pub(super) const CREATE_BLOB_REFS_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS 
      WHERE event_type IN ('user_message', 'user_steered', 'queue_updated') \
        AND instr(payload_json, 'mesh-blob:sha256:') > 0";
 
+pub(super) const CREATE_SESSION_RESET_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_events_session_reset_seq ON events(session_id, seq) \
+     WHERE event_type = 'context_updated' \
+       AND instr(payload_json, '\"reset\":\"switch\"') > 0";
+
 pub(super) const CREATE_COLLAB_UNIQUE_ROUND_INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_collab_turns_parent_child_round \
      ON collab_turns(parent_id, child_id, round)";
 
 pub(super) const REQUIRED_INDEX_DDLS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_archived_updated \
+        ON sessions(archived, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_parent_archived_created \
+        ON sessions(parent_id, archived, created_at, id)",
     "CREATE INDEX IF NOT EXISTS idx_collab_turns_parent \
         ON collab_turns(parent_id, created_at, round, turn_id)",
     "CREATE INDEX IF NOT EXISTS idx_collab_turns_parent_child \
         ON collab_turns(parent_id, child_id, created_at, round, turn_id)",
+    "CREATE INDEX IF NOT EXISTS idx_collab_turns_child_id ON collab_turns(child_id)",
+    "CREATE INDEX IF NOT EXISTS idx_collab_turns_unhandled_parent \
+        ON collab_turns(parent_id, created_at, round, turn_id) WHERE handled_at IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_collab_turns_running \
-        ON collab_turns(status) WHERE status = 'running'",
+        ON collab_turns(status, parent_id) WHERE status = 'running'",
     "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_events_session_type_seq ON events(session_id, event_type, seq)",
     CREATE_BLOB_REFS_INDEX_SQL,
+    CREATE_SESSION_RESET_INDEX_SQL,
 ];
 
 pub(super) const SCHEMA: &[&str] = &[
@@ -40,6 +52,9 @@ pub(super) const SCHEMA: &[&str] = &[
         context_tier TEXT, agent_profiles_json TEXT, \
         auto_continue_paused INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX idx_sessions_parent_id ON sessions(parent_id)",
+    "CREATE INDEX idx_sessions_archived_updated ON sessions(archived, updated_at DESC)",
+    "CREATE INDEX idx_sessions_parent_archived_created \
+        ON sessions(parent_id, archived, created_at, id)",
     "CREATE TABLE collab_turns (\
         turn_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, child_id TEXT NOT NULL, \
         round INTEGER NOT NULL, status TEXT NOT NULL, start_seq INTEGER, end_seq INTEGER, \
@@ -48,8 +63,11 @@ pub(super) const SCHEMA: &[&str] = &[
         ON collab_turns(parent_id, created_at, round, turn_id)",
     "CREATE INDEX idx_collab_turns_parent_child \
         ON collab_turns(parent_id, child_id, created_at, round, turn_id)",
+    "CREATE INDEX idx_collab_turns_child_id ON collab_turns(child_id)",
+    "CREATE INDEX idx_collab_turns_unhandled_parent \
+        ON collab_turns(parent_id, created_at, round, turn_id) WHERE handled_at IS NULL",
     "CREATE INDEX idx_collab_turns_running \
-        ON collab_turns(status) WHERE status = 'running'",
+        ON collab_turns(status, parent_id) WHERE status = 'running'",
     CREATE_COLLAB_UNIQUE_ROUND_INDEX_SQL,
     "CREATE TABLE events (\
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, \
@@ -57,6 +75,7 @@ pub(super) const SCHEMA: &[&str] = &[
     "CREATE INDEX idx_events_session_seq ON events(session_id, seq)",
     "CREATE INDEX idx_events_session_type_seq ON events(session_id, event_type, seq)",
     CREATE_BLOB_REFS_INDEX_SQL,
+    CREATE_SESSION_RESET_INDEX_SQL,
     "CREATE TABLE links (\
         id TEXT PRIMARY KEY, name TEXT NOT NULL, \
         token_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL, \

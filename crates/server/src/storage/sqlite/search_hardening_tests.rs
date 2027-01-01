@@ -539,7 +539,10 @@ async fn fts_handles_seq_zero_delete_session_and_over_32_dedup_multidoc_kana()
         del_job,
         &mut state_opt,
         &mut deferred,
-        &cache,
+        (
+            &cache,
+            &std::sync::Mutex::new(std::collections::HashSet::new()),
+        ),
         &mut pending,
         &flags,
     )

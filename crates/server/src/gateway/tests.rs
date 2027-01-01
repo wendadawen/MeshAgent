@@ -96,13 +96,14 @@ pub(super) async fn test_app_state() -> Result<(TempDir, Arc<AppState>), String>
             pre_hello_conns: Arc::new(Semaphore::new(64)),
             unauth_conns: Arc::new(Semaphore::new(16)),
             shutdown_rx,
-            idempotency: Arc::new(IdempotencyCache::new()),
+            idempotency: Arc::new(new_gateway_idempotency_cache()),
             detached_tasks: Arc::new(DetachedTasks::default()),
             archive_locks: crate::util::KeyedLocks::default(),
             focus: crate::gateway::focus::FocusRegistry::default(),
             desktop_browser_conn: std::sync::Mutex::new(None),
             visible_latest_cache: tokio::sync::Mutex::new(None),
             lan_addrs: crate::gateway::LanAddrsSnapshot::default(),
+            on_session_unarchived: None,
         }),
     ))
 }

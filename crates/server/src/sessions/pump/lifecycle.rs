@@ -196,9 +196,11 @@ pub(super) async fn on_driver_closed(
                 (None, false, true)
             } else {
                 state.consecutive_agent_exits = state.consecutive_agent_exits.saturating_add(1);
-                // 第 2 次及以上连续 AgentExited 触发队列熔断，避免连环崩溃烧空用户排队；
-                // 首次崩溃保留用户队列自动恢复，仅在仅余系统唤醒队列时搁置闸门。
-                let broadcast_held = if state.consecutive_agent_exits >= 2 {
+                // 用户已发起非提升停止（interrupting && !Promoting）但驱动异常退出时，强制搁置非空队列；
+                // 第 2 次及以上连续 AgentExited 触发队列熔断；首次普通崩溃保留用户队列自动恢复，仅在仅余系统唤醒队列时搁置。
+                let broadcast_held = if (state.interrupting() && state.gate != QueueGate::Promoting)
+                    || state.consecutive_agent_exits >= 2
+                {
                     state.hold_if_nonempty()
                 } else if state.queue.is_empty() && !state.system_queue.is_empty() {
                     state.gate = QueueGate::Held;

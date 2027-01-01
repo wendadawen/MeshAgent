@@ -180,7 +180,7 @@ pub(crate) fn parse_linux_proc_stat(raw: &[u8]) -> Option<ProcessRecord> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_proc_stat(pid: u32) -> Option<ProcessRecord> {
+pub(crate) fn read_linux_proc_stat(pid: u32) -> Option<ProcessRecord> {
     parse_linux_proc_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
 }
 

@@ -4,6 +4,8 @@ mod proc_ops;
 mod search_path;
 #[cfg(unix)]
 mod tree;
+#[cfg(any(unix, test))]
+mod tree_index;
 mod verified_kill;
 
 #[cfg(not(unix))]
@@ -55,11 +57,164 @@ pub use search_path::{
 pub use tree::{Children, terminate, terminate_with_turn};
 pub use verified_kill::kill_process_tree_verified;
 
+/// 返回当前 Unix 平台/架构的 `O_NOFOLLOW` 标志（单一真源取自 `nix`，避免手工架构常量表）。
+#[cfg(unix)]
+pub fn no_follow_open_flag() -> i32 {
+    nix::fcntl::OFlag::O_NOFOLLOW.bits()
+}
+
 /// 返回当前 Unix 平台/架构的 `O_NOFOLLOW | O_NONBLOCK` 标志（单一真源取自 `nix`，避免手工架构常量表）。
 #[cfg(unix)]
 pub fn safe_read_open_flags() -> i32 {
-    use nix::fcntl::OFlag;
-    (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits()
+    no_follow_open_flag() | nix::fcntl::OFlag::O_NONBLOCK.bits()
+}
+
+/// 返回含系统休眠时间的单调时钟毫秒数（macOS `CLOCK_MONOTONIC` / Linux `CLOCK_BOOTTIME`），零 `unsafe`、无子进程开销。
+pub fn monotonic_boottime_ms() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    let clock = nix::time::ClockId::CLOCK_MONOTONIC;
+    #[cfg(target_os = "linux")]
+    let clock = nix::time::ClockId::CLOCK_BOOTTIME;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let ts = nix::time::clock_gettime(clock).ok()?;
+        let secs = u64::try_from(ts.tv_sec()).ok()?;
+        let nanos = u64::try_from(ts.tv_nsec()).ok()?;
+        secs.checked_mul(1000)?.checked_add(nanos / 1_000_000)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// 查询独立进程组是否仍有存活成员（Unix 基于 `killpg(pgid, 0)`，`EPERM` 视为存活，`ESRCH` 返回 `false`）。
+pub fn is_process_group_alive(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if !proc_ops::is_valid_user_pid(pgid) {
+            return false;
+        }
+        use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+        matches!(
+            killpg(Pid::from_raw(pgid as i32), None),
+            Ok(()) | Err(Errno::EPERM)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+/// 基于轻量全机进程快照收集指定已回收组长 `leader_pid` 未复用进程组的遗留后代 `(pid, started)`。
+///
+/// 先通过 `killpg(leader_pid, 0)` 快速判定，返回 `ESRCH` 时直接跳过全机 `ps` 枚举。
+pub async fn snapshot_group_descendants_lite(leader_pid: u32) -> Vec<(u32, String)> {
+    #[cfg(unix)]
+    {
+        if !proc_ops::is_valid_user_pid(leader_pid) || !is_process_group_alive(leader_pid) {
+            return Vec::new();
+        }
+        let Some(rows) = proc_ops::snapshot_process_records().await else {
+            return Vec::new();
+        };
+        if rows.iter().any(|row| row.pid == leader_pid) {
+            return Vec::new();
+        }
+        let mut selected = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for row in &rows {
+            if !row.zombie && row.pgid == leader_pid && selected.insert(row.pid) {
+                out.push((row.pid, row.started.clone()));
+            }
+        }
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let parent_pid = out[cursor].0;
+            cursor += 1;
+            for row in &rows {
+                if !row.zombie && row.ppid == parent_pid && selected.insert(row.pid) {
+                    out.push((row.pid, row.started.clone()));
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = leader_pid;
+        Vec::new()
+    }
+}
+
+/// 批量查询多个进程的 `(pgid, started)` 存活身份（自动过滤僵尸态；Linux 读 `/proc`，macOS 单次 `ps -p`）。
+pub async fn batch_process_identities(
+    pids: &[u32],
+) -> std::collections::HashMap<u32, (u32, String)> {
+    let mut out = std::collections::HashMap::new();
+    #[cfg(unix)]
+    {
+        let valid: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|&p| proc_ops::is_valid_user_pid(p))
+            .collect();
+        if valid.is_empty() {
+            return out;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut unresolved = Vec::new();
+            for pid in valid {
+                if let Some(rec) = proc_ops::read_linux_proc_stat(pid) {
+                    if !rec.zombie {
+                        out.insert(pid, (rec.pgid, rec.started));
+                    }
+                } else {
+                    unresolved.push(pid);
+                }
+            }
+            if unresolved.is_empty() {
+                return out;
+            }
+            let pid_list = unresolved
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(text) =
+                proc_ops::query_ps(&["-o", "pid=,ppid=,pgid=,stat=,lstart=", "-p", &pid_list]).await
+            {
+                for rec in proc_ops::parse_process_records_with_stat(&text) {
+                    if !rec.zombie {
+                        out.insert(rec.pid, (rec.pgid, rec.started));
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pid_list = valid
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(text) =
+                proc_ops::query_ps(&["-o", "pid=,ppid=,pgid=,stat=,lstart=", "-p", &pid_list]).await
+            {
+                for rec in proc_ops::parse_process_records_with_stat(&text) {
+                    if !rec.zombie {
+                        out.insert(rec.pid, (rec.pgid, rec.started));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pids;
+    out
 }
 
 /// 提升进程可打开文件描述符软上限，避免 macOS GUI 启动默认 256 限制导致多会话或并发测试报 EMFILE。
@@ -152,9 +307,19 @@ mod tests {
     #[test]
     fn safe_read_open_flags_include_nofollow_and_nonblock() {
         use nix::fcntl::OFlag;
+        assert_eq!(no_follow_open_flag(), OFlag::O_NOFOLLOW.bits());
         let flags = safe_read_open_flags();
         assert_ne!(flags & OFlag::O_NOFOLLOW.bits(), 0);
         assert_ne!(flags & OFlag::O_NONBLOCK.bits(), 0);
+    }
+
+    #[test]
+    fn monotonic_boottime_and_group_probe_work() {
+        let t1 = monotonic_boottime_ms().expect("unix 单调开机时钟应可用");
+        let t2 = monotonic_boottime_ms().expect("二次读取应成功");
+        assert!(t2 >= t1);
+        assert!(!is_process_group_alive(0));
+        assert!(!is_process_group_alive(1));
     }
 
     #[tokio::test]

@@ -408,6 +408,7 @@ async fn disabling_browser_mcp_immediately_revokes_cdp_proxy_tokens() -> TestRes
         desktop_browser_conn: std::sync::Mutex::new(None),
         visible_latest_cache: tokio::sync::Mutex::new(None),
         lan_addrs: crate::gateway::LanAddrsSnapshot::default(),
+        on_session_unarchived: None,
     });
 
     let data_path = std::path::Path::new(&state.meta.data_dir);

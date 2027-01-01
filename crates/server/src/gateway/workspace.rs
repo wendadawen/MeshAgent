@@ -79,6 +79,9 @@ pub(super) async fn reopen_if_active(state: &AppState, session_id: &str) {
     }
     state.bg_tasks.reopen_session(session_id);
     state.bg_mcp.reopen_session(session_id);
+    if let Some(hook) = &state.on_session_unarchived {
+        hook(session_id);
+    }
     if let Some(proxy) = &state.web_proxy {
         proxy.reopen_owner(session_id);
     }
@@ -358,6 +361,7 @@ mod tests {
             desktop_browser_conn: std::sync::Mutex::new(None),
             visible_latest_cache: tokio::sync::Mutex::new(None),
             lan_addrs: crate::gateway::LanAddrsSnapshot::default(),
+            on_session_unarchived: None,
         });
         let parent = seed_session("p-reopen", None, PermissionMode::Auto, false);
         let child_ok = seed_session("c-ok", Some("p-reopen"), PermissionMode::Auto, false);

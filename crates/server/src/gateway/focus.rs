@@ -255,9 +255,8 @@ impl FocusRegistry {
                     return false;
                 }
             }
-            _ => {
-                inner.activate_conn(conn_id, link_id, None);
-            }
+            // 未注册或已被淘汰/移除的连接严禁强行复活劫持焦点或破坏 `active_conns` 配额计数。
+            _ => return false,
         }
         if let Some(meta) = inner.conn_meta.get_mut(&conn_id) {
             meta.confirmed_takeover = true;
@@ -344,16 +343,7 @@ impl FocusRegistry {
         }
     }
 
-    /// 是否存在另一台前台活跃的桌面端正在直视同一会话（用于抑制移动端重复完成通知，同一 Link 的过期连接不计入）。
-    pub(crate) fn has_other_desktop_viewing(
-        &self,
-        conn_id: Uuid,
-        session_id: Option<&str>,
-    ) -> bool {
-        let Some(sid) = session_id else {
-            return false;
-        };
-        let inner = crate::util::lock_unpoisoned(&self.inner);
+    fn has_other_desktop_viewing_locked(inner: &FocusInner, conn_id: Uuid, sid: &str) -> bool {
         let self_link_id = inner
             .conn_meta
             .get(&conn_id)
@@ -373,23 +363,39 @@ impl FocusRegistry {
         })
     }
 
+    /// 是否存在另一台前台活跃的桌面端正在直视同一会话（用于抑制移动端重复完成通知，同一 Link 的过期连接不计入）。
+    #[cfg(test)]
+    pub(crate) fn has_other_desktop_viewing(
+        &self,
+        conn_id: Uuid,
+        session_id: Option<&str>,
+    ) -> bool {
+        let Some(sid) = session_id else {
+            return false;
+        };
+        let inner = crate::util::lock_unpoisoned(&self.inner);
+        Self::has_other_desktop_viewing_locked(&inner, conn_id, sid)
+    }
+
     /// 仅在非打断成功回合、接收端非桌面端且存在另一台前台直视同会话的桌面端时置位 `suppress_notify`。
     pub(crate) fn apply_suppress_notify(&self, conn_id: Uuid, envelope: &mut EventEnvelope) {
-        let receiver_is_desktop = crate::util::lock_unpoisoned(&self.inner)
-            .conns
-            .get(&conn_id)
-            .is_some_and(|state| state.desktop);
-        if receiver_is_desktop {
-            return;
-        }
-        if let Event::TurnFinished {
+        let Event::TurnFinished {
             ok: true,
             interrupted: false,
             ref mut suppress_notify,
             ..
         } = envelope.event
-            && self.has_other_desktop_viewing(conn_id, envelope.session_id.as_deref())
-        {
+        else {
+            return;
+        };
+        let Some(sid) = envelope.session_id.as_deref() else {
+            return;
+        };
+        let inner = crate::util::lock_unpoisoned(&self.inner);
+        if inner.conns.get(&conn_id).is_some_and(|state| state.desktop) {
+            return;
+        }
+        if Self::has_other_desktop_viewing_locked(&inner, conn_id, sid) {
             *suppress_notify = true;
         }
     }

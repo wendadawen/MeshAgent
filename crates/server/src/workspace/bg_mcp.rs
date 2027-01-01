@@ -446,28 +446,28 @@ fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, Str
     Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
 }
 
-/// 按 JSON 字符串转义后的字节上限保留尾部（不計外层双引号），杜绝控制字符 6x 膨胀击穿 `max_bytes`。
-fn truncate_json_escaped_tail(text: &str, max_bytes: usize) -> (String, bool) {
-    let encoded_len = |s: &str| {
-        serde_json::to_string(s)
-            .map(|v| v.len().saturating_sub(2))
-            .unwrap_or(usize::MAX)
-    };
-    if encoded_len(text) <= max_bytes {
-        return (text.to_owned(), false);
+/// 零堆分配计算单个 Unicode 字符在 JSON 字符串字面量中转义后的字节长度。
+const fn json_char_escaped_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        '\x00'..='\x1f' => 6, // \u00XX
+        _ => ch.len_utf8(),
     }
+}
+
+/// 按 JSON 字符串转义后的字节上限保留尾部（不计外层双引号），杜绝控制字符 6x 膨胀击穿 `max_bytes` 且零临时分配。
+fn truncate_json_escaped_tail(text: &str, max_bytes: usize) -> (String, bool) {
     let mut kept = 0usize;
     let mut start = text.len();
     for (idx, ch) in text.char_indices().rev() {
-        let mut buf = [0u8; 4];
-        let cost = encoded_len(ch.encode_utf8(&mut buf));
+        let cost = json_char_escaped_len(ch);
         if kept.saturating_add(cost) > max_bytes {
-            break;
+            return (text[start..].to_owned(), true);
         }
         kept = kept.saturating_add(cost);
         start = idx;
     }
-    (text[start..].to_owned(), true)
+    (text.to_owned(), false)
 }
 
 fn bg_tool_fingerprint(tool: &str, key_params: &Value) -> String {

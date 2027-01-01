@@ -465,6 +465,7 @@ async fn start_server_inner(
     let drivers = config.drivers;
     let providers_for_refresh = Arc::clone(&providers);
     let team_cleanup = Arc::clone(&team);
+    let team_for_unarchive = Arc::downgrade(&team);
     let bg_cleanup = Arc::clone(&bg_mcp);
     let proxy_cleanup = Arc::clone(&web_proxy);
     let web_preview_for_port = web_preview.clone();
@@ -487,6 +488,11 @@ async fn start_server_inner(
             bg_mcp: Arc::clone(&bg_mcp),
             detached_tasks: Arc::clone(&rollback.detached_tasks),
             cancel_flag: Arc::clone(&rollback.cancel_flag),
+            on_session_unarchived: Some(Arc::new(move |session_id| {
+                if let Some(t) = team_for_unarchive.upgrade() {
+                    t.allow_session_token(session_id);
+                }
+            })),
             shutdown_notifiers: vec![team.shutdown_handle(), web_proxy.shutdown_handle()],
             on_shutdown: vec![
                 Box::new(move || team_cleanup.begin_shutdown()),

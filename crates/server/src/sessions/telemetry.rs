@@ -124,7 +124,7 @@ impl CompactTurnState {
             self.boundary_emitted = true;
         }
         let u = used?;
-        if self.pre_used.is_some_and(|pre| pre > 0 && u >= pre) {
+        if !self.measured_post && self.pre_used.is_some_and(|pre| pre > 0 && u >= pre) {
             return None;
         }
         if !self.boundary_emitted && self.pre_used.is_none() {
@@ -560,15 +560,18 @@ mod tests {
         assert!(fin1.emit_compact_boundary);
         drop(st1);
 
-        // 2) 真正下降的压缩后水位（18_500 < 510_849）与显式压缩边界原样保留。
+        // 2) 真正下降的压缩后水位（18_500 < 510_849）与显式压缩边界原样保留；
+        //    后续同一长回合内水位继续增长超过压缩前高水位时不得被误冻丢弃。
         let live2 = make_live(Some(510_849));
         let mut st2 = live2.inner.lock().await;
         st2.current_turn = Some(compact_turn("t2", &st2.session));
         let post = compact_state(&mut st2).observe(Some(18_500), Some(ContextResetKind::Compact));
         assert_eq!(post, Some(18_500));
-        st2.session.context_used = post;
+        let grown = compact_state(&mut st2).observe(Some(520_000), None);
+        assert_eq!(grown, Some(520_000));
+        st2.session.context_used = grown;
         let fin2 = st2.finish_turn_state(true, false).expect("压缩收尾");
-        assert_eq!(fin2.session.context_used, Some(18_500));
+        assert_eq!(fin2.session.context_used, Some(520_000));
         assert!(!fin2.emit_compact_boundary);
     }
 }

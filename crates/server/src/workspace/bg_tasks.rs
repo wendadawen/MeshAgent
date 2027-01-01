@@ -21,7 +21,7 @@ mod retention;
 mod store;
 mod task;
 
-use self::delivery::{ProcessGroupDropGuard, TaskCtx, stop_detached, wait_commands};
+use self::delivery::{PendingDriver, TaskCtx, stop_detached, wait_commands};
 use self::retention::compact_timer_wakes_if_oversized;
 use self::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, SnapshotStore, is_valid_session_id,
@@ -179,7 +179,7 @@ impl BackgroundTaskManager {
             )));
         }
         // 在启动系统进程前先订阅停机并原子校验归档/停机状态与预留并发名额，避免超限或归档后仍拉起外部 Shell。
-        let mut stopping = self.stopping.subscribe();
+        let stopping = self.stopping.subscribe();
         let slot = self.reserve_spawn_slot(session_id).await?;
         let mut proc_cmd = build_shell_command(&cmd_text, &cwd);
         proc_cmd
@@ -191,74 +191,28 @@ impl BackgroundTaskManager {
             .map_err(|err| WorkspaceError::Io(format!("启动后台命令失败: {err}")))?;
         let pid = child.id();
         // 入表前若 Future 被取消，同步强杀整个进程组，防止泄漏孤儿孙进程（BUG-942）。
-        let mut group_guard = pid.map(ProcessGroupDropGuard::new);
+        let group_guard = mesh_execution::ProcessGroupGuard::new(pid);
         let pid_start = match pid {
             Some(id) => mesh_execution::start_identity(id).await,
             None => None,
         };
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
 
-        let (task, mut cancel_rx) =
+        let (task, cancel_rx) =
             ManagedTask::new(BgTaskKind::Command, name, cmd_text, pid, pid_start, None);
-        let (info, wake_gate) = match self
-            .persist_and_insert_with_slot(session_id, Arc::clone(&task), Some(slot))
+        let driver = PendingDriver::Command(Box::new(delivery::CommandDriverSpec {
+            mgr: Arc::clone(self),
+            child,
+            group_guard,
+            pid,
+            stdout,
+            stderr,
+            cancel_rx,
+            stopping,
+            notify_on_finish,
+        }));
+        self.persist_and_insert_with_slot(session_id, task, Some(slot), driver)
             .await
-        {
-            Ok(inserted) => inserted,
-            Err(err) => {
-                // V50-241: 保持进程组守卫武装直到 terminate 完成，避免宽限期内被取消导致孙进程泄漏。
-                mesh_execution::terminate(&mut child).await;
-                if let Some(mut g) = group_guard.take() {
-                    g.disarm();
-                }
-                return Err(err);
-            }
-        };
-        if let Some(mut g) = group_guard.take() {
-            g.disarm();
-        }
-        self.emit_changed(session_id);
-
-        let out_pump = stdout.map(|out| spawn_log_pump(out, Arc::clone(&task)));
-        let err_pump = stderr.map(|err| spawn_log_pump(err, Arc::clone(&task)));
-
-        let mgr = Arc::clone(self);
-        let sid = session_id.to_owned();
-        let task_run = Arc::clone(&task);
-        tokio::spawn(async move {
-            let (outcome, mut descendants) = task::wait_child_with_pre_reap_group(
-                &mut child,
-                pid,
-                &mut cancel_rx,
-                &mut stopping,
-            )
-            .await;
-            let _ = task::drain_log_pumps([out_pump, err_pump]).await;
-            if matches!(outcome, CommandOutcome::Exited(_)) {
-                // V50-1008: drain_log_pumps 宽限期内可能派生新后代，回收前再补做一次快照合并。
-                let late = task::snapshot_group_descendants(pid).await;
-                for item in late {
-                    if !descendants.contains(&item) {
-                        descendants.push(item);
-                    }
-                }
-                if !descendants.is_empty() {
-                    task::reap_verified_descendants(pid, &descendants).await;
-                }
-            }
-            let ctx = TaskCtx {
-                session_id: &sid,
-                task: &task_run,
-                wake_gate: &wake_gate,
-            };
-            mgr.finish_and_notify(ctx, TaskEnd::from_command(outcome, notify_on_finish))
-                .await;
-            // 确保唤醒闸门先于 cancel_rx 释放，使 `cancel.closed()` 成为强引用完全回收的可靠同步点。
-            drop(wake_gate);
-            drop(cancel_rx);
-        });
-
-        Ok(info)
     }
 
     /// 创建一次性定时唤醒任务（1 秒 ~ 24 小时），到点自动把 `prompt` 注入所属会话。
@@ -295,22 +249,72 @@ impl BackgroundTaskManager {
         }
 
         let stopping = self.stopping.subscribe();
-        let boot_deadline = clock::boot_deadline_for(delay).await;
+        let boot_deadline = clock::boot_deadline_for(delay);
         let (task, cancel_rx) =
             ManagedTask::new(BgTaskKind::Timer, name, text, None, None, Some(delay));
-        let (info, wake_gate) = self
-            .persist_and_insert_with_slot(session_id, Arc::clone(&task), None)
-            .await?;
-        self.emit_changed(session_id);
-        self.spawn_timer_driver(
-            session_id.to_owned(),
-            task,
+        let driver = PendingDriver::Timer {
+            mgr: Arc::clone(self),
             boot_deadline,
-            wake_gate,
             cancel_rx,
             stopping,
-        );
-        Ok(info)
+        };
+        self.persist_and_insert_with_slot(session_id, task, None, driver)
+            .await
+    }
+
+    /// 命令驱动：监控子进程退出/取消、排空日志泵、复核并清理遗留后代，最后提交终态并按需唤醒。
+    fn spawn_command_driver(
+        self: &Arc<Self>,
+        sid: String,
+        task_run: Arc<ManagedTask>,
+        wake_gate: Arc<Mutex<()>>,
+        spec: delivery::CommandDriverSpec,
+    ) {
+        let delivery::CommandDriverSpec {
+            mut child,
+            pid,
+            stdout,
+            stderr,
+            mut cancel_rx,
+            mut stopping,
+            notify_on_finish,
+            ..
+        } = spec;
+        let out_pump = stdout.map(|out| spawn_log_pump(out, Arc::clone(&task_run)));
+        let err_pump = stderr.map(|err| spawn_log_pump(err, Arc::clone(&task_run)));
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let (outcome, mut descendants) = task::wait_child_with_pre_reap_group(
+                &mut child,
+                pid,
+                &mut cancel_rx,
+                &mut stopping,
+            )
+            .await;
+            let _ = task::drain_log_pumps([out_pump, err_pump]).await;
+            if matches!(outcome, CommandOutcome::Exited(_)) {
+                // V50-1008: drain_log_pumps 宽限期内可能派生新后代，回收前再补做一次快照合并。
+                let late = task::snapshot_group_descendants(pid).await;
+                for item in late {
+                    if !descendants.contains(&item) {
+                        descendants.push(item);
+                    }
+                }
+                if !descendants.is_empty() {
+                    task::reap_verified_descendants(pid, &descendants).await;
+                }
+            }
+            let ctx = TaskCtx {
+                session_id: &sid,
+                task: &task_run,
+                wake_gate: &wake_gate,
+            };
+            mgr.finish_and_notify(ctx, TaskEnd::from_command(outcome, notify_on_finish))
+                .await;
+            // 确保唤醒闸门先于 cancel_rx 释放，使 `cancel.closed()` 成为强引用完全回收的可靠同步点。
+            drop(wake_gate);
+            drop(cancel_rx);
+        });
     }
 
     /// 定时器驱动：进程内新建任务优先使用含休眠单调截止点 `boot_deadline`，重启恢复任务回退墙钟 `fire_at`。

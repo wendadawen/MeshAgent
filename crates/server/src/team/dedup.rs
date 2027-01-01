@@ -1,14 +1,12 @@
-//! `mesh_team_spawn_child` 短期幂等去重守卫：按 `parent_id` 隔离薄包装 `crate::idempotency::IdempotencyCache`，
-//! 并施加全局会话数、全局字节上限与过期空桶清理，杜绝跨父驱逐与内存 DoS。
+//! `mesh_team_spawn_child` 短期幂等去重守卫：委托 `crate::idempotency::SessionIdempotencyPool`，
+//! 具备跨会话隔离、全局限额与取消安全 RAII 租约。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::idempotency::{
-    IdempotencyCache as CoreCache, IdempotencyConfig, IdempotencyGuard as CoreGuard, ReserveError,
+    ReserveError, SessionIdempotencyGuard, SessionIdempotencyPool, SessionPoolConfig,
 };
 use crate::workspace::bg_tasks::guard::{
     DEFAULT_IDEMPOTENCY_MAX_BYTES, DEFAULT_IDEMPOTENCY_MAX_ENTRIES, DEFAULT_IDEMPOTENCY_TTL,
@@ -23,142 +21,17 @@ const MISMATCH_ERR: &str =
 const OVERLOAD_ERR: &str = "并发子会话派发请求过多，请稍后重试";
 const REVOKED_ERR: &str = "父会话已归档或令牌已吊销，请求已取消";
 
-struct SessionBucket {
-    generation: u64,
-    cache: Arc<CoreCache<String, Value>>,
-    last_used: Instant,
-    inflight: usize,
-    bytes: usize,
-}
-
-struct DedupPool {
-    next_gen: u64,
-    buckets: HashMap<String, SessionBucket>,
-    total_bytes: usize,
-}
-
-impl DedupPool {
-    fn new() -> Self {
-        Self {
-            next_gen: 0,
-            buckets: HashMap::new(),
-            total_bytes: 0,
-        }
-    }
-
-    fn sync_bucket(bucket: &mut SessionBucket, total_bytes: &mut usize) {
-        let actual = bucket.cache.total_bytes();
-        if actual >= bucket.bytes {
-            *total_bytes = total_bytes.saturating_add(actual - bucket.bytes);
-        } else {
-            *total_bytes = total_bytes.saturating_sub(bucket.bytes - actual);
-        }
-        bucket.bytes = actual;
-    }
-
-    fn sync_all_bytes(&mut self) {
-        let mut total = 0usize;
-        for bucket in self.buckets.values_mut() {
-            let actual = bucket.cache.total_bytes();
-            bucket.bytes = actual;
-            total = total.saturating_add(actual);
-        }
-        self.total_bytes = total;
-    }
-
-    fn purge_expired(&mut self, ttl: Duration, now: Instant) {
-        let mut freed = 0usize;
-        self.buckets.retain(|_, b| {
-            let expired = b.inflight == 0 && now.duration_since(b.last_used) >= ttl;
-            if expired {
-                freed = freed.saturating_add(b.bytes);
-            }
-            !expired
-        });
-        self.total_bytes = self.total_bytes.saturating_sub(freed);
-    }
-
-    fn evict_oldest_idle(&mut self, exclude: Option<&str>) -> bool {
-        let victim = self
-            .buckets
-            .iter()
-            .filter(|(sid, b)| b.inflight == 0 && exclude.is_none_or(|ex| sid.as_str() != ex))
-            .min_by_key(|(_, b)| b.last_used)
-            .map(|(sid, _)| sid.clone());
-        let Some(sid) = victim else {
-            return false;
-        };
-        if let Some(removed) = self.buckets.remove(&sid) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-        }
-        true
-    }
-
-    fn release(&mut self, parent_id: &str, generation: u64, max_global_bytes: usize) {
-        if let Some(bucket) = self.buckets.get_mut(parent_id)
-            && bucket.generation == generation
-        {
-            bucket.inflight = bucket.inflight.saturating_sub(1);
-            bucket.last_used = Instant::now();
-            Self::sync_bucket(bucket, &mut self.total_bytes);
-        }
-        if self.total_bytes > max_global_bytes {
-            // 淘汰前先用各桶真实字节重算总额，避免过期/覆盖/超限拒收条目造成跨父误驱逐。
-            self.sync_all_bytes();
-            while self.total_bytes > max_global_bytes && self.evict_oldest_idle(Some(parent_id)) {}
-        }
-    }
-}
-
-pub(super) struct SpawnDedupGuard {
-    inner: Option<CoreGuard<String, Value>>,
-    pool: Arc<Mutex<DedupPool>>,
-    parent_id: String,
-    generation: u64,
-    key_bytes: usize,
-    max_global_bytes: usize,
-    released: bool,
-}
+pub(super) struct SpawnDedupGuard(SessionIdempotencyGuard<Value>);
 
 impl SpawnDedupGuard {
     /// 写入成功结果并唤醒同键并发等待者；若所属会话在途期间已被吊销，直接丢弃陈旧回写。
-    pub(super) fn complete(mut self, payload: Value) {
-        let entry_bytes = self
-            .key_bytes
-            .saturating_add(crate::util::json_serialized_len(&payload));
-        if let Some(guard) = self.inner.take() {
-            guard.complete(payload, entry_bytes);
-        }
-        self.released = true;
-        crate::util::lock_unpoisoned(&self.pool).release(
-            &self.parent_id,
-            self.generation,
-            self.max_global_bytes,
-        );
+    pub(super) fn complete(self, payload: Value) {
+        let payload_bytes = crate::util::json_serialized_len(&payload);
+        self.0.complete(payload, payload_bytes);
     }
 }
 
-impl Drop for SpawnDedupGuard {
-    fn drop(&mut self) {
-        if !self.released {
-            self.released = true;
-            crate::util::lock_unpoisoned(&self.pool).release(
-                &self.parent_id,
-                self.generation,
-                self.max_global_bytes,
-            );
-        }
-    }
-}
-
-pub(super) struct SpawnDedup {
-    pool: Arc<Mutex<DedupPool>>,
-    ttl: Duration,
-    max_entries: usize,
-    max_per_session_bytes: usize,
-    max_sessions: usize,
-    max_global_bytes: usize,
-}
+pub(super) struct SpawnDedup(SessionIdempotencyPool<Value>);
 
 impl Default for SpawnDedup {
     fn default() -> Self {
@@ -180,58 +53,14 @@ impl SpawnDedup {
         max_sessions: usize,
         max_global_bytes: usize,
     ) -> Self {
-        Self {
-            pool: Arc::new(Mutex::new(DedupPool::new())),
+        Self(SessionIdempotencyPool::new(SessionPoolConfig {
             ttl,
             max_entries,
             max_per_session_bytes,
-            max_sessions: max_sessions.max(1),
-            max_global_bytes: max_global_bytes.max(1),
-        }
-    }
-
-    fn acquire_bucket(
-        &self,
-        parent_id: &str,
-    ) -> Result<(u64, Arc<CoreCache<String, Value>>), String> {
-        let now = Instant::now();
-        let mut pool = crate::util::lock_unpoisoned(&self.pool);
-        pool.purge_expired(self.ttl, now);
-        if let Some(bucket) = pool.buckets.get_mut(parent_id) {
-            bucket.last_used = now;
-            bucket.inflight = bucket.inflight.saturating_add(1);
-            return Ok((bucket.generation, Arc::clone(&bucket.cache)));
-        }
-        while pool.buckets.len() >= self.max_sessions {
-            if !pool.evict_oldest_idle(None) {
-                return Err(OVERLOAD_ERR.to_owned());
-            }
-        }
-        if pool.total_bytes >= self.max_global_bytes {
-            pool.sync_all_bytes();
-            while pool.total_bytes >= self.max_global_bytes && pool.evict_oldest_idle(None) {}
-        }
-        pool.next_gen = pool.next_gen.wrapping_add(1).max(1);
-        let generation = pool.next_gen;
-        let cache = Arc::new(CoreCache::new(IdempotencyConfig {
-            ttl: self.ttl,
-            max_entries: self.max_entries,
-            max_bytes: self.max_per_session_bytes,
-            max_single_entry_bytes: self.max_per_session_bytes,
-            max_inflight: MAX_INFLIGHT_RESERVATIONS,
-            reject_on_overload: true,
-        }));
-        pool.buckets.insert(
-            parent_id.to_owned(),
-            SessionBucket {
-                generation,
-                cache: Arc::clone(&cache),
-                last_used: now,
-                inflight: 1,
-                bytes: 0,
-            },
-        );
-        Ok((generation, cache))
+            max_inflight_per_session: MAX_INFLIGHT_RESERVATIONS,
+            max_sessions,
+            max_global_bytes,
+        }))
     }
 
     /// 原子占位并返回执行守卫（`Ok(Ok(guard))`）或同参已去重结果（`Ok(Err(cached))`）；
@@ -243,48 +72,22 @@ impl SpawnDedup {
         fingerprint: &str,
     ) -> Result<Result<SpawnDedupGuard, Value>, String> {
         let key_bytes = parent_id.len() + request_id.len() + 32;
-        let (generation, cache) = self.acquire_bucket(parent_id)?;
-        match cache
-            .reserve(request_id.to_owned(), Some(fingerprint))
+        match self
+            .0
+            .reserve(parent_id, request_id, Some(fingerprint), key_bytes)
             .await
         {
-            Ok(inner) => Ok(Ok(SpawnDedupGuard {
-                inner: Some(inner),
-                pool: Arc::clone(&self.pool),
-                parent_id: parent_id.to_owned(),
-                generation,
-                key_bytes,
-                max_global_bytes: self.max_global_bytes,
-                released: false,
-            })),
-            Err(err) => {
-                crate::util::lock_unpoisoned(&self.pool).release(
-                    parent_id,
-                    generation,
-                    self.max_global_bytes,
-                );
-                match err {
-                    ReserveError::Hit(val) => Ok(Err(mark_deduplicated(val))),
-                    ReserveError::Conflict => Err(MISMATCH_ERR.to_owned()),
-                    ReserveError::Overloaded => Err(OVERLOAD_ERR.to_owned()),
-                    ReserveError::Revoked => Err(REVOKED_ERR.to_owned()),
-                }
-            }
+            Ok(guard) => Ok(Ok(SpawnDedupGuard(guard))),
+            Err(ReserveError::Hit(val)) => Ok(Err(mark_deduplicated(val))),
+            Err(ReserveError::Conflict) => Err(MISMATCH_ERR.to_owned()),
+            Err(ReserveError::Overloaded) => Err(OVERLOAD_ERR.to_owned()),
+            Err(ReserveError::Revoked) => Err(REVOKED_ERR.to_owned()),
         }
     }
 
     /// 清理指定会话的已完成去重缓存，并吊销该会话全部在途占位以阻断陈旧回写。
     pub(super) fn remove_session(&self, parent_id: &str) {
-        let removed = {
-            let mut pool = crate::util::lock_unpoisoned(&self.pool);
-            pool.buckets.remove(parent_id).map(|b| {
-                pool.total_bytes = pool.total_bytes.saturating_sub(b.bytes);
-                b.cache
-            })
-        };
-        if let Some(cache) = removed {
-            cache.retain_keys(|_| false);
-        }
+        self.0.remove_session(parent_id);
     }
 }
 
@@ -344,31 +147,17 @@ mod tests {
             .await?
             .map_err(|_| "p2 应成功".to_owned())?;
         g2.complete(json!({ "child_id": "c-2" }));
-        // 超过 max_sessions=3 时淘汰最久未使用的空闲桶（noisy）。
         let g3 = dedup
             .reserve("p3", "r3", "fp-3")
             .await?
             .map_err(|_| "p3 应成功".to_owned())?;
         g3.complete(json!({ "child_id": "c-3" }));
-        assert!(crate::util::lock_unpoisoned(&dedup.pool).buckets.len() <= 3);
-        assert!(
-            !crate::util::lock_unpoisoned(&dedup.pool)
-                .buckets
-                .contains_key("noisy")
-        );
+        assert!(dedup.0.debug_bucket_count() <= 3);
+        assert!(!dedup.0.debug_contains_session("noisy"));
 
-        // 过期空桶自动清理。
-        {
-            let mut pool = crate::util::lock_unpoisoned(&dedup.pool);
-            if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(301)) {
-                for b in pool.buckets.values_mut() {
-                    b.last_used = old_ts;
-                }
-            }
-            pool.purge_expired(Duration::from_secs(300), Instant::now());
-            assert!(pool.buckets.is_empty());
-            assert_eq!(pool.total_bytes, 0);
-        }
+        dedup.0.debug_expire_all(Duration::from_secs(301));
+        assert_eq!(dedup.0.debug_bucket_count(), 0);
+        assert_eq!(dedup.0.debug_total_bytes(), 0);
         Ok(())
     }
 
@@ -381,15 +170,14 @@ mod tests {
             .await?
             .map_err(|_| "首次应成功".to_owned())?;
         g_big.complete(json!({ "blob": "x".repeat(400) }));
-        assert_eq!(crate::util::lock_unpoisoned(&dedup.pool).total_bytes, 0);
+        assert_eq!(dedup.0.debug_total_bytes(), 0);
 
         let g1 = dedup
             .reserve("p1", "k1", "fp-1")
             .await?
             .map_err(|_| "k1 应成功".to_owned())?;
         g1.complete(json!({ "id": "1" }));
-        let first_bytes = crate::util::lock_unpoisoned(&dedup.pool).total_bytes;
-        assert!(first_bytes > 0);
+        assert!(dedup.0.debug_total_bytes() > 0);
 
         let g2 = dedup
             .reserve("p1", "k2", "fp-2")
@@ -401,9 +189,11 @@ mod tests {
             .await?
             .map_err(|_| "k3 应成功".to_owned())?;
         g3.complete(json!({ "id": "3" }));
-        let pool = crate::util::lock_unpoisoned(&dedup.pool);
-        assert_eq!(pool.total_bytes, pool.buckets["p1"].cache.total_bytes());
-        assert!(pool.total_bytes <= 128);
+        assert_eq!(
+            dedup.0.debug_total_bytes(),
+            dedup.0.debug_session_cache_bytes("p1")
+        );
+        assert!(dedup.0.debug_total_bytes() <= 128);
         Ok(())
     }
 }

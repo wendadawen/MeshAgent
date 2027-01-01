@@ -39,15 +39,7 @@ mod search_worker;
 
 use codec::{SESSION_COLS, SessionRow, decode_session_rows, get_meta_lossy, query_err};
 
-/// 数据库实例独占文件锁句柄；释放时显式调用 `unlock()`（`LOCK_UN`）再关闭 FD，
-/// 避免 Unix 并发 `fork()`..`execve()` 短暂复制打开文件描述导致 `close()` 后 `flock` 残留。
-struct DbLock(std::fs::File);
-
-impl Drop for DbLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+type DbLock = crate::fs_util::ExclusiveFileLock;
 
 /// 基于 SQLite 的存储实现。
 pub struct SqliteStore {
@@ -70,75 +62,12 @@ impl SqliteStore {
     /// 获取数据库级非阻塞独占文件锁（独立于 `hub.lock`），防止双 `SqliteStore` 并发打开同一目录误删在途附件。
     fn acquire_db_lock(data_dir: &Path) -> Result<DbLock, StoreError> {
         let lock_path = data_dir.join("mesh.db.lock");
-        let before = match std::fs::symlink_metadata(&lock_path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                crate::fs_util::verify_single_hardlink(&meta, &lock_path)
-                    .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
-                Some(meta)
-            }
-            Ok(_) => {
-                return Err(StoreError::Init(
-                    "校验数据库实例锁失败: 路径为符号链接或非普通文件".into(),
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(StoreError::Init(format!("校验数据库实例锁失败: {err}"))),
-        };
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        crate::fs_util::apply_no_follow_nonblock(&mut options);
-        let file = options
-            .open(&lock_path)
-            .map_err(|err| StoreError::Init(format!("打开数据库实例锁失败: {err}")))?;
-        let meta = file
-            .metadata()
-            .map_err(|err| StoreError::Init(format!("读取数据库实例锁元数据失败: {err}")))?;
-        if !meta.is_file() {
-            return Err(StoreError::Init("数据库实例锁不是普通文件".into()));
-        }
-        crate::fs_util::verify_single_hardlink(&meta, &lock_path)
-            .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
-        if let Some(ref before_meta) = before
-            && !crate::fs_util::same_file_identity(before_meta, &meta)
-        {
-            return Err(StoreError::Init("打开期间数据库实例锁身份发生变化".into()));
-        }
-        match file.try_lock() {
-            Ok(()) => {
-                let verify = (|| -> Result<(), StoreError> {
-                    let after = std::fs::symlink_metadata(&lock_path).map_err(|err| {
-                        StoreError::Init(format!("复核数据库实例锁元数据失败: {err}"))
-                    })?;
-                    if after.file_type().is_symlink() || !after.is_file() {
-                        return Err(StoreError::Init("加锁后数据库实例锁不是普通文件".into()));
-                    }
-                    crate::fs_util::verify_single_hardlink(&after, &lock_path)
-                        .map_err(|err| StoreError::Init(format!("校验数据库实例锁失败: {err}")))?;
-                    if !crate::fs_util::same_file_identity(&meta, &after) {
-                        return Err(StoreError::Init("加锁期间数据库实例锁身份发生变化".into()));
-                    }
-                    crate::fs_util::tighten_open_file(&file)
-                        .map_err(|err| StoreError::Init(format!("收紧数据库实例锁权限失败: {err}")))
-                })();
-                if let Err(err) = verify {
-                    let _ = file.unlock();
-                    return Err(err);
-                }
-                Ok(DbLock(file))
-            }
-            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Init(format!(
-                "数据目录数据库已被另一个 SqliteStore 实例占用（{}），禁止并发打开",
-                lock_path.display()
-            ))),
-            Err(std::fs::TryLockError::Error(err)) => {
-                Err(StoreError::Init(format!("获取数据库实例锁失败: {err}")))
-            }
-        }
+        let busy = format!(
+            "数据目录数据库已被另一个 SqliteStore 实例占用（{}），禁止并发打开",
+            lock_path.display()
+        );
+        crate::fs_util::acquire_exclusive_file_lock(&lock_path, "数据库实例锁", &busy)
+            .map_err(StoreError::Init)
     }
 
     /// 建连前统一校验数据库主文件及 WAL/SHM/journal 均为非软链且单硬链普通文件（或不存在）。
@@ -188,27 +117,32 @@ impl SqliteStore {
                 .pragma("cache_size", "-16000")
                 .pragma("mmap_size", "268435456")
         };
-        let store = Self::connect(
+        let mut store = Self::connect(
             options,
             false,
             read_only,
+            false,
             Some(attachments_dir),
             Some(db_lock),
         )
         .await?;
         if !read_only {
-            ensure_private_dir(data_dir).map_err(fs_err)?;
-            tighten_private_file(&db_path).map_err(fs_err)?;
-            tighten_private_file(&wal_path).map_err(fs_err)?;
-            tighten_private_file(&shm_path).map_err(fs_err)?;
-            tighten_private_file(&journal_path).map_err(fs_err)?;
-            // 先清理历史已移除厂商的僵尸会话及关联事件，再回收因此失去引用的孤儿图片附件。
+            let tighten = (|| -> Result<(), StoreError> {
+                ensure_private_dir(data_dir).map_err(fs_err)?;
+                tighten_private_file(&db_path).map_err(fs_err)?;
+                tighten_private_file(&wal_path).map_err(fs_err)?;
+                tighten_private_file(&shm_path).map_err(fs_err)?;
+                tighten_private_file(&journal_path).map_err(fs_err)?;
+                Ok(())
+            })();
+            if let Err(err) = tighten {
+                store.close().await;
+                return Err(err);
+            }
+            // 先清理历史已移除厂商的僵尸会话及关联事件，再回收因此失去引用的孤儿图片附件，最后再启动后台搜索工作器。
             match hygiene::purge_invalid_provider_sessions_pool(&store.pool).await {
                 Ok((0, 0)) => {}
                 Ok((purged, detached_children)) => {
-                    if detached_children > 0 {
-                        store.search.mark_events_dirty();
-                    }
                     tracing::info!(
                         purged,
                         detached_children,
@@ -219,10 +153,10 @@ impl SqliteStore {
                     tracing::warn!("启动清理无效厂商历史会话失败: {err}");
                 }
             }
-            // 启动时自动清理上次异常崩溃或事务回滚可能遗留的孤儿图片附件。
             if let Err(err) = store.prune_orphan_attachments().await {
                 tracing::warn!("启动清理孤儿图片附件失败: {err}");
             }
+            store.search = search_worker::SearchIndexer::spawn(store.pool.clone());
         }
         Ok(store)
     }
@@ -239,7 +173,7 @@ impl SqliteStore {
     pub async fn open_in_memory() -> Result<Self, StoreError> {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .map_err(|err| StoreError::Init(err.to_string()))?;
-        Self::connect(options, true, false, None, None).await
+        Self::connect(options, true, false, true, None, None).await
     }
 
     /// 以只读模式打开已有 `mesh.db`（不占用写锁且不启动搜索后台线程），供只读诊断与并发核验使用。
@@ -257,13 +191,14 @@ impl SqliteStore {
             .create_if_missing(false)
             .read_only(true)
             .busy_timeout(Duration::from_millis(5000));
-        Self::connect(options, false, true, None, None).await
+        Self::connect(options, false, true, false, None, None).await
     }
 
     async fn connect(
         options: SqliteConnectOptions,
         memory: bool,
         read_only: bool,
+        start_search: bool,
         attachments_dir: Option<PathBuf>,
         db_lock: Option<DbLock>,
     ) -> Result<Self, StoreError> {
@@ -277,7 +212,7 @@ impl SqliteStore {
             pool.close().await;
             return Err(err);
         }
-        let search = if read_only {
+        let search = if read_only || !start_search {
             search_worker::SearchIndexer::disabled()
         } else {
             search_worker::SearchIndexer::spawn(pool.clone())
@@ -464,16 +399,16 @@ impl SqliteStore {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_lowercase);
-        let sql = format!(
-            "SELECT {SESSION_COLS} FROM sessions \
-             WHERE (?1 <> 0 OR archived = 0) \
-             ORDER BY updated_at DESC"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(i64::from(include_archived))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(query_err)?;
+        let rows = if include_archived {
+            let sql = format!("SELECT {SESSION_COLS} FROM sessions ORDER BY updated_at DESC");
+            sqlx::query(&sql).fetch_all(&self.pool).await
+        } else {
+            let sql = format!(
+                "SELECT {SESSION_COLS} FROM sessions WHERE archived = 0 ORDER BY updated_at DESC"
+            );
+            sqlx::query(&sql).fetch_all(&self.pool).await
+        }
+        .map_err(query_err)?;
         let sessions = decode_session_rows(rows);
         let Some(needle) = needle else {
             return Ok(sessions);

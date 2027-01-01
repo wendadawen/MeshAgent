@@ -195,7 +195,8 @@ pub(super) async fn cdp_http_request(
         }
         None => String::new(),
     };
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(("127.0.0.1", port)))
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port)))
         .await
         .map_err(|_| WorkspaceError::Io(format!("连接本机 CDP 端口 127.0.0.1:{port} 超时")))?
         .map_err(|err| {
@@ -205,13 +206,13 @@ pub(super) async fn cdp_http_request(
     let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}User-Agent: MeshAgent-Browser/1.0\r\nAccept: */*\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+    tokio::time::timeout_at(deadline, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| WorkspaceError::Io("发送本机 CDP 请求超时".into()))?
         .map_err(|err| WorkspaceError::Io(err.to_string()))?;
 
-    let deadline = tokio::time::Instant::now() + timeout;
-    let (mut raw, head_end_incl) = read_http_head(&mut stream, 64 * 1024, timeout)
+    let head_remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let (mut raw, head_end_incl) = read_http_head(&mut stream, 64 * 1024, head_remain)
         .await
         .map_err(|err| WorkspaceError::Io(format!("读取本机 CDP 响应头失败: {err}")))?;
     let header_end = head_end_incl - 4;
@@ -252,6 +253,10 @@ pub(super) async fn cdp_http_request(
     }
 
     let mut body = raw.split_off(header_end + 4);
+    if is_chunked {
+        let decoded = read_chunked_body_until(&mut stream, body, deadline).await?;
+        return Ok((status, decoded));
+    }
     tokio::time::timeout_at(deadline, async {
         if let Some(expected) = content_length {
             let start = body.len().min(expected);
@@ -269,14 +274,90 @@ pub(super) async fn cdp_http_request(
     if body.len() > MAX_HTTP_BODY_BYTES {
         return Err(WorkspaceError::Io("CDP 响应体超限".into()));
     }
-    let body = if is_chunked {
-        decode_chunked_body(&body)?
-    } else {
-        body
-    };
     Ok((status, body))
 }
 
+async fn read_more_chunked(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8; 4096],
+    deadline: tokio::time::Instant,
+) -> Result<(), WorkspaceError> {
+    let n = tokio::time::timeout_at(deadline, stream.read(tmp))
+        .await
+        .map_err(|_| WorkspaceError::Io("读取本机 CDP chunked 响应超时".into()))?
+        .map_err(|err| WorkspaceError::Io(format!("读取本机 CDP chunked 响应失败: {err}")))?;
+    if n == 0 {
+        return Err(WorkspaceError::Io("CDP chunked 响应体不完整".into()));
+    }
+    buf.extend_from_slice(&tmp[..n]);
+    Ok(())
+}
+
+/// 流式解码 `Transfer-Encoding: chunked`，识别 `0\r\n...\r\n` 终结分块后立即返回，避免 HTTP/1.1 Keep-Alive 卡死。
+async fn read_chunked_body_until(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, WorkspaceError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 4096];
+    loop {
+        let rel_end = loop {
+            if let Some(idx) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                break idx;
+            }
+            if buf.len().saturating_sub(pos) > 8192 {
+                return Err(WorkspaceError::Io("CDP chunked 长度行超限".into()));
+            }
+            read_more_chunked(stream, &mut buf, &mut tmp, deadline).await?;
+        };
+        let size_line = std::str::from_utf8(&buf[pos..pos + rel_end])
+            .map_err(|_| WorkspaceError::Io("CDP chunked 长度行无效".into()))?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16)
+            .map_err(|_| WorkspaceError::Io("CDP chunked 长度解析失败".into()))?;
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            // 读取可选 trailer 直到空行 `\r\n`（当无 trailer 时即紧接的 `\r\n`）。
+            loop {
+                if buf.get(pos..pos + 2) == Some(b"\r\n") {
+                    return Ok(out);
+                }
+                if let Some(end) = buf[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let _ = end;
+                    return Ok(out);
+                }
+                if buf.len().saturating_sub(pos) > 16 * 1024 {
+                    return Err(WorkspaceError::Io("CDP chunked trailer 超限".into()));
+                }
+                read_more_chunked(stream, &mut buf, &mut tmp, deadline).await?;
+            }
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return Err(WorkspaceError::Io("CDP chunked 响应体超限".into()));
+        }
+        let need_end = pos
+            .checked_add(chunk_len)
+            .and_then(|e| e.checked_add(2))
+            .ok_or_else(|| WorkspaceError::Io("CDP chunked 长度溢出".into()))?;
+        while buf.len() < need_end {
+            read_more_chunked(stream, &mut buf, &mut tmp, deadline).await?;
+        }
+        if &buf[pos + chunk_len..need_end] != b"\r\n" {
+            return Err(WorkspaceError::Io("CDP chunked 分块尾界无效".into()));
+        }
+        out.extend_from_slice(&buf[pos..pos + chunk_len]);
+        pos = need_end;
+        if pos > 8192 {
+            buf.drain(..pos);
+            pos = 0;
+        }
+    }
+}
+
+#[cfg(test)]
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, WorkspaceError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -487,5 +568,23 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(decoded, body);
         assert!(decode_chunked_body(b"5\r\nhel").is_err());
+
+        // Keep-Alive 连接上收到 chunked 终结块 `0\r\n\r\n` 必须立即返回，不得阻塞至超时。
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 512]).await.unwrap();
+            let resp =
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.read_u8().await;
+        });
+        let (st2, b2) = cdp_http_request("GET", port2, None, "/", Duration::from_millis(500))
+            .await
+            .expect("chunked keep-alive 应立即返回");
+        assert_eq!(st2, 200);
+        assert_eq!(b2, b"hello");
+        server2.abort();
     }
 }

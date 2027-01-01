@@ -193,6 +193,7 @@ pub(super) async fn read_workspace_file_chunk(
 }
 
 /// 逐分量展开路径并跟踪符号链接跳转，拦截多跳软链环与中间经过的敏感凭据目录。
+/// `active_links` 采用栈帧语义：进入符号链接时入栈、展开完其目标后弹出，避免合法 `..` 重访共享软链目录（如 `/tmp`）误报成环。
 fn check_arbitrary_path_symlink_loops(
     requested: &Path,
     policy: &external_files::PathPolicy,
@@ -200,22 +201,32 @@ fn check_arbitrary_path_symlink_loops(
     use std::collections::HashSet;
     use std::path::Component;
 
+    enum Step {
+        Part(std::ffi::OsString),
+        ExitLink(PathBuf),
+    }
+
     if requested.as_os_str().len() > MAX_FILE_PATH_BYTES {
         return Err(invalid_path());
     }
     const MAX_SYMLINK_HOPS: usize = 40;
     let mut current = PathBuf::new();
     let mut hops = 0usize;
-    let mut queue: std::collections::VecDeque<Component<'_>> = requested.components().collect();
-    let mut owned_parts: Vec<PathBuf> = Vec::new();
     let mut active_links: HashSet<PathBuf> = HashSet::new();
-    let mut remaining: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(comp) = queue.pop_front() {
-        remaining.push(comp.as_os_str().to_owned());
-    }
+    let mut remaining: Vec<Step> = requested
+        .components()
+        .map(|c| Step::Part(c.as_os_str().to_owned()))
+        .collect();
     remaining.reverse();
 
-    while let Some(part) = remaining.pop() {
+    while let Some(step) = remaining.pop() {
+        let part = match step {
+            Step::ExitLink(link_path) => {
+                active_links.remove(&link_path);
+                continue;
+            }
+            Step::Part(part) => part,
+        };
         let p = Path::new(&part);
         if part == std::ffi::OsStr::new("/") {
             current = PathBuf::from("/");
@@ -251,20 +262,18 @@ fn check_arbitrary_path_symlink_loops(
                 "检测到软链循环或跳转层级过深",
             ));
         }
+        let link_path = current.clone();
         let target = std::fs::read_link(&current)
             .map_err(|err| ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()))?;
-        owned_parts.push(target);
-        let Some(last) = owned_parts.last() else {
-            continue;
-        };
-        if last.is_absolute() {
+        if target.is_absolute() {
             current.clear();
         } else {
             current.pop();
         }
-        let mut target_parts: Vec<std::ffi::OsString> = last
+        remaining.push(Step::ExitLink(link_path));
+        let mut target_parts: Vec<Step> = target
             .components()
-            .map(|c| c.as_os_str().to_owned())
+            .map(|c| Step::Part(c.as_os_str().to_owned()))
             .collect();
         target_parts.reverse();
         remaining.extend(target_parts);
@@ -429,6 +438,21 @@ mod hardlink_tests {
                 .ok_or_else(|| format!("软链环 {bad} 必须被拦截"))?;
             assert_eq!(err.code, ErrorCode::FileAccessDenied);
         }
+
+        // 合法 `..` 重访同一非成环软链目录（如 macOS `/tmp -> /private/tmp`）不得误报为软链环。
+        let real_sub = base.join("real_sub");
+        let alias_sub = base.join("alias_sub");
+        tokio::fs::create_dir_all(real_sub.join("nested")).await?;
+        tokio::fs::write(real_sub.join("ok.txt"), "hello").await?;
+        std::os::unix::fs::symlink(&real_sub, &alias_sub)?;
+        let revisit = alias_sub
+            .join("nested/../../alias_sub/ok.txt")
+            .to_string_lossy()
+            .into_owned();
+        let ok = resolve_file_with_root(&project, &data, &revisit)
+            .await
+            .map_err(|e| format!("合法重访软链目录不应误报成环: {}", e.detail))?;
+        assert!(ok.path.ends_with("ok.txt"));
         Ok(())
     }
 }

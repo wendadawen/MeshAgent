@@ -7,11 +7,10 @@ use mesh_protocol::{EventEnvelope, ServerFrame};
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::{
-    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, estimate_frame_bytes,
+    AppState, CATCHUP_CHUNK_LIMIT, ChildSessionCache, OutboundWriter, estimate_event_bytes,
     should_skip_for_conn,
 };
 use crate::storage::StoreError;
-use crate::util::json_serialized_len;
 
 /// 单次断线补齐允许逐条回放的最大事件数，超出后发送显式 `StreamResync`。
 const CATCHUP_MAX_EVENTS: usize = 256;
@@ -66,7 +65,7 @@ impl CatchupBudget {
     }
 
     /// 尝试计入一条即将发送的补齐事件；若超扫描、条数或体积上限则返回 `false`（触发显式 `StreamResync`）。
-    fn try_consume(&mut self, envelope: &EventEnvelope) -> bool {
+    fn try_consume_bytes(&mut self, est_bytes: usize) -> bool {
         let next_scanned = self.scanned_events.saturating_add(1);
         if next_scanned > self.max_scanned {
             return false;
@@ -75,9 +74,7 @@ impl CatchupBudget {
         if next_events > self.max_events {
             return false;
         }
-        let next_bytes = self
-            .sent_bytes
-            .saturating_add(json_serialized_len(envelope));
+        let next_bytes = self.sent_bytes.saturating_add(est_bytes);
         if next_bytes > self.max_bytes {
             return false;
         }
@@ -85,6 +82,11 @@ impl CatchupBudget {
         self.sent_events = next_events;
         self.sent_bytes = next_bytes;
         true
+    }
+
+    #[cfg(test)]
+    fn try_consume(&mut self, envelope: &EventEnvelope) -> bool {
+        self.try_consume_bytes(estimate_event_bytes(envelope))
     }
 }
 
@@ -197,19 +199,14 @@ impl<'a> CatchupPage<'a> {
                 self.skipped_tail = true;
                 continue;
             }
-            // 先按估算字节预留发送槽位再记账，通道满或字节预算满时直接让出而不重复扣减补齐预算。
-            let est = estimate_frame_bytes(
-                &ServerFrame::Event {
-                    envelope: env.clone(),
-                },
-                usize::MAX,
-            );
+            // 零拷贝估算单事件字节并共用同一结果做背压预留与补齐预算记账，避免克隆与二次序列化。
+            let est = estimate_event_bytes(env);
             let permit = match writer.try_reserve_data(est) {
                 Ok(permit) => permit,
                 Err(TrySendError::Full(_)) => return (cursor, true, false),
                 Err(TrySendError::Closed(_)) => return (cursor, false, true),
             };
-            if !self.budget.try_consume(env) {
+            if !self.budget.try_consume_bytes(est) {
                 drop(permit);
                 return self.trigger_resync(writer, state, cursor, target_seq).await;
             }

@@ -9,9 +9,11 @@ use super::SqliteStore;
 use super::attachments::encode_for_storage;
 use super::codec::{SESSION_COLS, SessionRow, insert_prepared_event, query_err};
 use super::collab::close_running_turns;
+use super::search::set_meta_tx;
 use crate::storage::StoreError;
 
 const QUEUE_SCAN_BATCH: i64 = 64;
+const RECOVERY_WATERMARK_KEY: &str = "recovery_watermark_seq";
 
 /// 从最近到最早分页检查会话的 `queue_updated` 事件，跳过损坏 JSON，
 /// 以最新一条合法记录判断重启前是否残留非空或暂停中的内存队列。
@@ -72,8 +74,10 @@ async fn unresolved_pending_ids(
     session_id: &str,
 ) -> Result<(Vec<String>, Vec<String>), StoreError> {
     let mut pending_approvals: Vec<String> = Vec::new();
+    let mut seen_approvals: HashSet<String> = HashSet::new();
     let mut resolved_approvals: HashSet<String> = HashSet::new();
     let mut pending_questions: Vec<String> = Vec::new();
+    let mut seen_questions: HashSet<String> = HashSet::new();
     let mut resolved_questions: HashSet<String> = HashSet::new();
 
     for (req_type, res_type) in [
@@ -103,7 +107,7 @@ async fn unresolved_pending_ids(
             };
             match (kind.as_str(), event) {
                 ("approval_requested", Event::ApprovalRequested { request }) => {
-                    if !pending_approvals.contains(&request.id) {
+                    if seen_approvals.insert(request.id.clone()) {
                         pending_approvals.push(request.id);
                     }
                 }
@@ -112,7 +116,7 @@ async fn unresolved_pending_ids(
                 }
                 ("question_requested", Event::QuestionRequested { request }) => {
                     // deferred 异步提问在回合结束与 Hub 重启后均应保留卡片，仅终结依赖旧活进程句柄的提问。
-                    if !request.deferred && !pending_questions.contains(&request.id) {
+                    if !request.deferred && seen_questions.insert(request.id.clone()) {
                         pending_questions.push(request.id);
                     }
                 }
@@ -300,25 +304,58 @@ impl SqliteStore {
             ids.push(id);
         }
 
-        // V50-053 / V50-1006: 对崩溃前已落入 idle/error 但仍持有残留暂停队列或未决审批提问的会话一并清理。
-        let other_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT s.id FROM sessions s \
-             WHERE EXISTS ( \
-                 SELECT 1 FROM events e \
-                 WHERE e.session_id = s.id \
-                   AND e.event_type IN ('queue_updated', 'approval_requested', 'question_requested') \
-             )",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(query_err)?;
+        // V50-053 / V50-1006: 对崩溃前已落入 idle/error 但仍持有残留暂停队列或未决审批提问的会话一并清理；
+        // 借助 meta.recovery_watermark_seq 仅增量扫描上次恢复之后产生相关事件的会话，避免全库重扫。
+        let max_seq_before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM events")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        let raw_watermark: Option<String> = sqlx::query("SELECT value FROM meta WHERE key = ?1")
+            .bind(RECOVERY_WATERMARK_KEY)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(query_err)?
+            .and_then(|row| row.try_get::<String, _>("value").ok());
+        let watermark = raw_watermark
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|&w| w > 0 && w <= max_seq_before)
+            .unwrap_or(0);
+        let other_ids: Vec<String> = if watermark > 0 {
+            sqlx::query_scalar(
+                "SELECT DISTINCT e.session_id FROM events e \
+                 JOIN sessions s ON s.id = e.session_id \
+                 WHERE e.seq > ?1 \
+                   AND e.event_type IN ('queue_updated', 'approval_requested', 'question_requested')",
+            )
+            .bind(watermark)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(query_err)?
+        } else {
+            sqlx::query_scalar(
+                "SELECT s.id FROM sessions s \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM events e \
+                     WHERE e.session_id = s.id \
+                       AND e.event_type IN ('queue_updated', 'approval_requested', 'question_requested') \
+                 )",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(query_err)?
+        };
         for other_id in other_ids {
-            if !handled_set.contains(&other_id) {
+            if handled_set.insert(other_id.clone()) {
                 emit_queue_and_pending_cleanup(self, &mut tx, &other_id).await?;
             }
         }
 
         close_running_turns(&mut tx, None, now).await?;
+        let new_watermark: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM events")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(query_err)?;
+        set_meta_tx(&mut tx, RECOVERY_WATERMARK_KEY, &new_watermark.to_string()).await?;
         tx.commit().await.map_err(query_err)?;
         for (id, env) in envelopes {
             self.search.enqueue_event(Some(&id), env.seq, &env.event);

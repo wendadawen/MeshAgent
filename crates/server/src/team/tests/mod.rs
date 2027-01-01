@@ -149,7 +149,7 @@ pub(super) async fn make_manual_coordinator(
         lag_recovery_running: AtomicBool::new(false),
         lag_recovery_pending: AtomicBool::new(false),
         escalation_timeout,
-        questions: Mutex::new(crate::team::questions::QuestionTrack::default()),
+        questions: std::sync::Mutex::new(crate::team::questions::QuestionTrack::default()),
         parent_wake_locks: crate::util::KeyedLocks::default(),
         spawn_locks: crate::util::KeyedLocks::default(),
         inflight_spawns: std::sync::Mutex::new(HashMap::new()),

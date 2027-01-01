@@ -20,8 +20,9 @@ pub(crate) mod workspace;
 #[cfg(test)]
 pub(crate) use self::discovery::remove_discovery_if_owned;
 pub(crate) use self::discovery::{Discovery, DiscoveryFile, DiscoveryMeta};
-use self::idempotency::IdempotencyCache;
+use self::idempotency::new_gateway_idempotency_cache;
 use self::supervisor::{accept_loop, local_connect_addr, relay_supervisor, spawn_network_watcher};
+use crate::idempotency::IdempotencyCache;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,6 +64,9 @@ pub struct GatewayConfig {
     pub node_name: String,
 }
 
+/// 取消归档成功恢复活跃态时的同步外部回调（解耦 `gateway` 与 `team`）。
+pub type SessionUnarchivedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// 网关运行期共享依赖（由装配入口一次性注入，收口多裸参并统一停机广播与清理钩子）。
 pub struct GatewayDeps {
     pub store: Arc<SqliteStore>,
@@ -79,6 +83,8 @@ pub struct GatewayDeps {
     pub(crate) detached_tasks: Arc<DetachedTasks>,
     /// 与 `StartupRollback` 共享的取消标志，用于在 `spawn_blocking` 写盘/清扫间隙尽早中止。
     pub(crate) cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// 取消归档成功恢复活跃态时同步触发的外部回调（如解除 `team` 父会话令牌封闭集，不反向依赖 `team`）。
+    pub on_session_unarchived: Option<SessionUnarchivedHook>,
     /// 停机时需一并广播关闭的后台组件通知句柄（总控、后台任务、CDP 代理等）。
     pub shutdown_notifiers: Vec<Arc<Notify>>,
     /// 停机时需同步执行的本地清理钩子（如回收 `team-*.token` 与 `bg-tokens` 凭据）。
@@ -191,7 +197,7 @@ pub(crate) struct AppState {
     /// 服务停机广播信号，通知所有在途连接立刻结束并取消在途 RPC。
     pub shutdown_rx: watch::Receiver<bool>,
     /// 写指令幂等去重缓存。
-    pub idempotency: Arc<IdempotencyCache>,
+    pub idempotency: Arc<IdempotencyCache<String, mesh_protocol::Reply>>,
     /// 脱钩写任务计数器，停机时有界等待收敛。
     pub detached_tasks: Arc<DetachedTasks>,
     /// 按会话粒度串行化归档/解档与其资源清理/重开。
@@ -205,6 +211,8 @@ pub(crate) struct AppState {
         tokio::sync::Mutex<Option<(u64, usize, stream_sync::VisibleLatest)>>,
     /// 宿主机实时非回环局域网地址快照（由网卡监测器更新，供握手与心跳增量推送）。
     pub(in crate::gateway) lan_addrs: LanAddrsSnapshot,
+    /// 取消归档后同步通知外部协调器恢复会话令牌签发资格。
+    pub(in crate::gateway) on_session_unarchived: Option<SessionUnarchivedHook>,
 }
 
 impl AppState {
@@ -291,6 +299,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         bg_mcp,
         detached_tasks,
         cancel_flag,
+        on_session_unarchived,
         shutdown_notifiers,
         on_shutdown,
     } = deps;
@@ -386,13 +395,14 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         pre_hello_conns: Arc::new(Semaphore::new(64)),
         unauth_conns: Arc::new(Semaphore::new(16)),
         shutdown_rx: stop_rx.clone(),
-        idempotency: Arc::new(IdempotencyCache::new()),
+        idempotency: Arc::new(new_gateway_idempotency_cache()),
         detached_tasks,
         archive_locks: crate::util::KeyedLocks::default(),
         focus: focus::FocusRegistry::default(),
         desktop_browser_conn: std::sync::Mutex::new(None),
         visible_latest_cache: tokio::sync::Mutex::new(None),
         lan_addrs: LanAddrsSnapshot::new(filter_remote_lan_addrs(lan_addrs)),
+        on_session_unarchived,
     });
     let mut activity_task = activity::spawn_activity_tracker(
         activity::ActivityTarget {

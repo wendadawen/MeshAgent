@@ -172,68 +172,91 @@ pub(super) async fn on_question(
     deferred: bool,
 ) -> Result<(), SessionError> {
     let has_team_router = engine.extra_mcps.read().await.is_some();
-    let ((rev, session), request) = {
-        let mut state = live.inner.lock().await;
-        let existing_idx = state
-            .pending_questions
-            .iter()
-            .position(|old| old.id == question_id);
-        let effective_deferred = existing_idx
-            .map(|idx| state.pending_questions[idx].deferred)
-            .unwrap_or(deferred);
-        if !effective_deferred && state.current_turn.is_none() {
-            tracing::warn!(
-                session_id = %live.id,
-                question_id,
-                "无活跃回合时收到阻塞提问，已忽略以防会话卡死"
-            );
-            return Ok(());
-        }
-        let awaiting_parent =
-            has_team_router && state.dispatched() && state.session.parent_id.is_some();
-        let mut request = QuestionRequest {
-            id: question_id,
-            session_id: state.session.id.clone(),
-            items,
-            deferred,
-            awaiting_parent,
-            created_at: now_ms(),
-        };
-        if let Some(idx) = existing_idx {
-            let old = &mut state.pending_questions[idx];
-            // 同 ID 刷新仅更新问题内容，保留首次等待方式与已上报状态。
-            request.created_at = old.created_at;
-            request.awaiting_parent = old.awaiting_parent;
-            request.deferred = old.deferred;
-            if *old == request {
-                return Ok(());
-            }
-            old.clone_from(&request);
-        } else {
-            state.pending_questions.push(request.clone());
-        }
-        if !request.deferred {
-            state.mark_wait_start();
-            state.session.status = SessionStatus::WaitingApproval;
-        } else if state.current_turn.is_none()
-            && !state.session.archived
-            && state.session.parent_id.is_none()
-            && !request.awaiting_parent
-        {
-            // 空闲态收到异步提问保持 Idle 以避免阻断回复或切换，但置未读提醒用户。
-            state.session.unread = true;
-        }
-        sync_pending_summary(&mut state);
-        state.session.updated_at = now_ms();
-        (state.snapshot(), request)
-    };
-    live.persist_snapshot(
+    live.commit_session_built_event(
         engine,
-        rev,
-        &session,
-        Some(Event::QuestionRequested { request }),
+        |state| {
+            let existing_idx = state
+                .pending_questions
+                .iter()
+                .position(|old| old.id == question_id);
+            let effective_deferred = existing_idx
+                .map(|idx| state.pending_questions[idx].deferred)
+                .unwrap_or(deferred);
+            if !effective_deferred && state.current_turn.is_none() {
+                tracing::warn!(
+                    session_id = %live.id,
+                    question_id,
+                    "无活跃回合时收到阻塞提问，已忽略以防会话卡死"
+                );
+                return Ok(None);
+            }
+            let awaiting_parent =
+                has_team_router && state.dispatched() && state.session.parent_id.is_some();
+            let mut request = QuestionRequest {
+                id: question_id,
+                session_id: state.session.id.clone(),
+                items,
+                deferred,
+                awaiting_parent,
+                created_at: now_ms(),
+            };
+            let mut preview_questions = state.pending_questions.clone();
+            if let Some(idx) = existing_idx {
+                let old = &preview_questions[idx];
+                // 同 ID 刷新仅更新问题内容，保留首次等待方式与已上报状态。
+                request.created_at = old.created_at;
+                request.awaiting_parent = old.awaiting_parent;
+                request.deferred = old.deferred;
+                if *old == request {
+                    return Ok(None);
+                }
+                preview_questions[idx].clone_from(&request);
+            } else {
+                preview_questions.push(request.clone());
+            }
+            let mut candidate = state.session.clone();
+            if !request.deferred {
+                candidate.status = SessionStatus::WaitingApproval;
+            } else if state.current_turn.is_none()
+                && !state.session.archived
+                && state.session.parent_id.is_none()
+                && !request.awaiting_parent
+            {
+                // 空闲态收到异步提问保持 Idle 以避免阻断回复或切换，但置未读提醒用户。
+                candidate.unread = true;
+            }
+            candidate.pending_summary = compute_pending_summary(&state.pending, &preview_questions);
+            candidate.updated_at = now_ms();
+            Ok(Some((
+                candidate,
+                Some(Event::QuestionRequested {
+                    request: request.clone(),
+                }),
+                request,
+            )))
+        },
+        |state, candidate, request| {
+            if let Some(old) = state
+                .pending_questions
+                .iter_mut()
+                .find(|q| q.id == request.id)
+            {
+                *old = request.clone();
+            } else {
+                state.pending_questions.push(request.clone());
+            }
+            if !request.deferred {
+                state.mark_wait_start();
+                state.session.status = SessionStatus::WaitingApproval;
+            } else if candidate.unread {
+                state.session.unread = true;
+            }
+            sync_pending_summary(state);
+            state.session.updated_at = candidate.updated_at;
+        },
     )
     .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

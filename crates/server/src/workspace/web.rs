@@ -61,6 +61,7 @@ pub struct WebPreviewManager {
     proxy_port: Arc<AtomicU16>,
     extra_blocked_ports: Arc<StdMutex<Vec<u16>>>,
     quota: Arc<StdMutex<SessionTabQuota>>,
+    evict_lock: Arc<tokio::sync::Mutex<()>>,
     session_workspaces: Arc<StdMutex<HashMap<String, PathBuf>>>,
     remote_snapshot_state: Arc<crate::workspace::web_remote::RemoteSnapshotState>,
 }
@@ -74,6 +75,7 @@ impl WebPreviewManager {
             proxy_port: Arc::new(AtomicU16::new(0)),
             extra_blocked_ports: Arc::new(StdMutex::new(Vec::new())),
             quota: Arc::default(),
+            evict_lock: Arc::new(tokio::sync::Mutex::new(())),
             session_workspaces: Arc::default(),
             remote_snapshot_state: Arc::default(),
         }
@@ -263,11 +265,6 @@ impl WebPreviewManager {
         lock_unpoisoned(&self.quota).session_tab_ids(owner_id)
     }
 
-    /// 按当前存活页面列表裁掉账本中已消失的标签记录。
-    pub(super) fn prune_session_targets(&self, live_targets: &[CdpTargetInfo]) {
-        lock_unpoisoned(&self.quota).prune_missing(live_targets);
-    }
-
     /// 若 `opener_id` 已归属当前会话且 `target_id` 无其他会话归属，则继承归属。
     pub(super) fn try_inherit_tab_owner(
         &self,
@@ -334,7 +331,7 @@ impl WebPreviewManager {
         );
     }
 
-    /// 为 AI 即将创建的标签页预占配额（计入 `pending_ai_creates`）；返回双维度代际号供对称释放。
+    /// 为 AI 即将创建的标签页预占配额（串行化驱逐 + `snapshot_seq` 防误清 + 关闭失败回滚预占）。
     pub(super) async fn reserve_ai_tab_quota(
         &self,
         owner_id: &str,
@@ -354,10 +351,12 @@ impl WebPreviewManager {
             }
         }
 
+        let _evict_guard = self.evict_lock.lock().await;
+        let snapshot_seq = lock_unpoisoned(&self.quota).current_reg_seq();
         let (reservation, evict_ids) = match self.fetch_cdp_targets().await {
             Ok((_, live)) => {
-                self.prune_session_targets(&live);
                 let mut quota = lock_unpoisoned(&self.quota);
+                quota.prune_missing_before(&live, snapshot_seq);
                 let protected = HashSet::new();
                 let evict = quota.eviction_candidates_for_add(owner_id, &live, &protected, 1);
                 let reservation =
@@ -376,11 +375,18 @@ impl WebPreviewManager {
             reservation,
             armed: true,
         };
-        if let Ok((port, token)) = self.desktop_browser_upstream() {
+        if !evict_ids.is_empty() {
+            let Ok((port, token)) = self.desktop_browser_upstream() else {
+                return Err("桌面端内置浏览器已断开，无法驱逐旧标签页释放配额");
+            };
             for tid in evict_ids {
-                if cdp_close_target(port, token.as_deref(), &tid).await.is_ok() {
-                    lock_unpoisoned(&self.quota).remove_tab(&tid);
+                if cdp_close_target(port, token.as_deref(), &tid)
+                    .await
+                    .is_err()
+                {
+                    return Err("关闭待驱逐旧标签页失败，无法满足标签页配额上限");
                 }
+                lock_unpoisoned(&self.quota).remove_tab(&tid);
             }
         }
         guard.armed = false;

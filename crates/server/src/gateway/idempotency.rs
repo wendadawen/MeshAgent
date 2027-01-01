@@ -1,4 +1,4 @@
-//! 网关写指令脱钩执行与幂等占位：薄包装 `crate::idempotency::IdempotencyCache`。
+//! 网关写指令脱钩执行与幂等占位：直接使用 `crate::idempotency::IdempotencyCache`。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,9 +6,7 @@ use std::time::Duration;
 use mesh_protocol::{ErrorCode, ErrorPayload, Reply};
 
 use crate::gateway::AppState;
-use crate::idempotency::{
-    IdempotencyCache as CoreCache, IdempotencyConfig, IdempotencyGuard as CoreGuard, ReserveError,
-};
+use crate::idempotency::{IdempotencyCache, IdempotencyConfig, ReserveError};
 
 const MAX_COMPLETED: usize = 256;
 const MAX_COMPLETED_BYTES: usize = 4 * 1024 * 1024;
@@ -16,6 +14,17 @@ const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
 const MAX_INFLIGHT: usize = 256;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const TTL: Duration = Duration::from_secs(300);
+
+pub(super) fn new_gateway_idempotency_cache() -> IdempotencyCache<String, Reply> {
+    IdempotencyCache::new(IdempotencyConfig {
+        ttl: TTL,
+        max_entries: MAX_COMPLETED,
+        max_bytes: MAX_COMPLETED_BYTES,
+        max_single_entry_bytes: MAX_SINGLE_ENTRY_BYTES,
+        max_inflight: MAX_INFLIGHT,
+        reject_on_overload: false,
+    })
+}
 
 pub(super) async fn join_detached(
     handle: tokio::task::JoinHandle<Result<Reply, ErrorPayload>>,
@@ -55,28 +64,34 @@ where
     F: FnOnce(Arc<AppState>) -> Fut,
     Fut: std::future::Future<Output = Result<Reply, ErrorPayload>> + Send + 'static,
 {
-    let reservation = match state.idempotency.reserve(key, fingerprint).await {
-        Ok(guard) => guard,
-        Err(ReserveOutcome::Hit(cached)) => return Ok(*cached),
-        Err(ReserveOutcome::Conflict) => {
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "幂等键已被不同参数的请求占用",
-            ));
-        }
-        Err(ReserveOutcome::Revoked) => {
-            return Err(ErrorPayload::new(
-                ErrorCode::Storage,
-                "幂等占位已失效，请稍后重试",
-            ));
-        }
+    let guard = match key {
+        Some(k) => match state.idempotency.reserve(k, Some(&fingerprint)).await {
+            Ok(guard) => Some(guard),
+            Err(ReserveError::Hit(cached)) => return Ok(cached),
+            Err(ReserveError::Conflict) => {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "幂等键已被不同参数的请求占用",
+                ));
+            }
+            Err(ReserveError::Revoked) => {
+                return Err(ErrorPayload::new(
+                    ErrorCode::Storage,
+                    "幂等占位已失效，请稍后重试",
+                ));
+            }
+            // `reject_on_overload` 为 false，超载仅做防御性无缓存直通，绝不原地死循环。
+            Err(ReserveError::Overloaded) => None,
+        },
+        None => None,
     };
     run_detached(state, |detached| {
         let fut = make_fut(detached);
         async move {
             let result = fut.await;
-            if let Ok(reply) = &result {
-                reservation.complete(reply);
+            if let (Ok(reply), Some(guard)) = (&result, guard) {
+                let bytes = crate::util::json_serialized_len(reply);
+                guard.complete(reply.clone(), bytes);
             }
             result
         }
@@ -113,61 +128,6 @@ pub(super) fn idem_fingerprint<T: serde::Serialize>(value: &T) -> Result<String,
         ErrorPayload::new(ErrorCode::InvalidInput, "请求参数序列化失败")
     })?;
     Ok(crate::util::sha256_hex(&bytes))
-}
-
-pub(super) enum ReserveOutcome {
-    Hit(Box<Reply>),
-    Conflict,
-    Revoked,
-}
-
-pub(crate) struct IdempotencyCache {
-    inner: CoreCache<String, Reply>,
-}
-
-pub(super) struct Reservation {
-    guard: Option<CoreGuard<String, Reply>>,
-}
-
-impl IdempotencyCache {
-    pub(super) fn new() -> Self {
-        Self {
-            inner: CoreCache::new(IdempotencyConfig {
-                ttl: TTL,
-                max_entries: MAX_COMPLETED,
-                max_bytes: MAX_COMPLETED_BYTES,
-                max_single_entry_bytes: MAX_SINGLE_ENTRY_BYTES,
-                max_inflight: MAX_INFLIGHT,
-                reject_on_overload: false,
-            }),
-        }
-    }
-
-    pub(super) async fn reserve(
-        self: &Arc<Self>,
-        key: Option<String>,
-        fingerprint: String,
-    ) -> Result<Reservation, ReserveOutcome> {
-        let Some(k) = key else {
-            return Ok(Reservation { guard: None });
-        };
-        match self.inner.reserve(k, Some(&fingerprint)).await {
-            Ok(guard) => Ok(Reservation { guard: Some(guard) }),
-            Err(ReserveError::Hit(reply)) => Err(ReserveOutcome::Hit(Box::new(reply))),
-            Err(ReserveError::Conflict) => Err(ReserveOutcome::Conflict),
-            Err(ReserveError::Revoked) => Err(ReserveOutcome::Revoked),
-            // `reject_on_overload` 为 false，超载仅做防御性无缓存直通，绝不原地死循环。
-            Err(ReserveError::Overloaded) => Ok(Reservation { guard: None }),
-        }
-    }
-}
-
-impl Reservation {
-    pub(super) fn complete(self, reply: &Reply) {
-        let Some(guard) = self.guard else { return };
-        let bytes = crate::util::json_serialized_len(reply);
-        guard.complete(reply.clone(), bytes);
-    }
 }
 
 #[cfg(test)]
@@ -354,20 +314,19 @@ mod tests {
 
     #[tokio::test]
     async fn reserve_exits_on_revoked_without_spinning() {
-        let cache = Arc::new(IdempotencyCache::new());
+        let cache = Arc::new(new_gateway_idempotency_cache());
         let first = cache
-            .reserve(Some("send:l1:s1:k1".into()), "fp".into())
+            .reserve("send:l1:s1:k1".into(), Some("fp"))
             .await
-            .ok()
             .expect("首次占位应成功");
         let c2 = Arc::clone(&cache);
-        let mut waiter = std::pin::pin!(c2.reserve(Some("send:l1:s1:k1".into()), "fp".into()));
+        let mut waiter = std::pin::pin!(c2.reserve("send:l1:s1:k1".into(), Some("fp")));
         assert!(futures_util::poll!(&mut waiter).is_pending());
-        cache.inner.retain_keys(|_| false);
+        cache.retain_keys(|_| false);
         let outcome = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("吊销占位后必须立即唤醒，不可死循环");
-        assert!(matches!(outcome, Err(ReserveOutcome::Revoked)));
+        assert!(matches!(outcome, Err(ReserveError::Revoked)));
         drop(first);
     }
 

@@ -101,16 +101,12 @@ fn rejects_hardlink_targets_for_readonly_tighten_and_lock() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
-fn open_flags_match_platform_and_reject_unknown_arch() {
-    for (os, arch, want) in [
-        ("macos", "aarch64", Some(0x0104)),
-        ("linux", "mips", Some(0o400_000 | 0o200)),
-        ("linux", "sparc64", Some(0o400_000 | 0o40_000)),
-        ("linux", "m68k", Some(0o100_000 | 0o4000)),
-        ("linux", "x86_64", Some(0o400_000 | 0o4000)),
-        ("linux", "unknown-arch", None),
-    ] {
-        assert_eq!(open_flags_for(os, arch, true), want, "{os}/{arch}");
-    }
+fn open_flags_delegate_to_mesh_execution_single_source() {
+    let nf = mesh_execution::no_follow_open_flag();
+    let both = mesh_execution::safe_read_open_flags();
+    assert_ne!(nf, 0);
+    assert_eq!(both & nf, nf);
+    assert_ne!(both, nf);
 }

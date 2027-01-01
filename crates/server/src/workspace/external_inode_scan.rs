@@ -11,18 +11,38 @@ use super::{is_hub_internal_under, is_workspace_segment, lexical_normalize};
 /// 硬链接敏感 inode 扫描单次遍历上限（超出后按 fail-closed 拦截，避免深层目录放大延迟或漏检）。
 const MAX_SENSITIVE_INODE_SCAN: usize = 20_000;
 
-/// 去重登记目录的规范路径与词法归一化路径。
+/// 去重登记目录的规范路径（目录未创建时沿最近存在祖先规范化）与词法归一化路径。
 pub(super) fn push_root_variants(roots: &mut Vec<PathBuf>, dir: &Path) {
     if dir.as_os_str().is_empty() {
         return;
     }
-    if let Ok(canon) = fs::canonicalize(dir) {
-        let norm = lexical_normalize(&canon);
+    let raw = lexical_normalize(dir);
+    let canon = fs::canonicalize(dir).ok().or_else(|| {
+        let mut cur = raw.as_path();
+        let mut tail = Vec::new();
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if let Ok(mut base) = fs::canonicalize(parent) {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return Some(base);
+            }
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        None
+    });
+    if let Some(c) = canon {
+        let norm = lexical_normalize(&c);
         if !roots.iter().any(|existing| existing == &norm) {
             roots.push(norm);
         }
     }
-    let raw = lexical_normalize(dir);
     if !roots.iter().any(|existing| existing == &raw) {
         roots.push(raw);
     }
@@ -181,9 +201,11 @@ fn collect_under(
     if !seen_dirs.insert((root_meta.dev(), root_meta.ino())) {
         return true;
     }
-    let mut stack = Vec::new();
-    let Ok(root_entries) = fs::read_dir(root) else {
-        return false;
+    let mut stack: Vec<(PathBuf, bool)> = Vec::new();
+    let root_entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     };
     for entry in root_entries {
         if *budget == 0 {
@@ -208,30 +230,38 @@ fn collect_under(
             }
         } else if meta.is_dir() {
             // `sessions` 目录单独处理以跳过用户工作区 `sessions/<sid>/workspace`；
-            // 其余子目录（含 `backups/`、`archive/` 与 `SENSITIVE_SUBDIRS`）统一入栈扫描，与 `is_hub_internal_under` 保持单一真源。
-            if hub_only && entry.file_name().eq_ignore_ascii_case("sessions") {
+            // `browser-profile` 内同样跳过 Chromium 缓存目录，避免海量缓存吃光预算误触发 fail-closed。
+            let name = entry.file_name();
+            if hub_only && name.eq_ignore_ascii_case("sessions") {
                 if !collect_session_entries(&path, targets, matched, &mut stack, budget) {
                     return false;
                 }
                 if matched.len() == targets.len() {
                     return true;
                 }
-            } else if hub_only || !is_electron_cache_dir(&entry.file_name()) {
-                stack.push(path);
+            } else if !hub_only {
+                if !is_electron_cache_dir(&name) {
+                    stack.push((path, true));
+                }
+            } else {
+                let in_chromium_profile = name.eq_ignore_ascii_case("browser-profile");
+                stack.push((path, in_chromium_profile));
             }
         }
     }
 
     stack.reverse();
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, skip_chromium_cache)) = stack.pop() {
         let Ok(dm) = fs::symlink_metadata(&dir) else {
             continue;
         };
         if dm.file_type().is_symlink() || !dm.is_dir() || !seen_dirs.insert((dm.dev(), dm.ino())) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return false;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
         };
         for entry in entries {
             if *budget == 0 {
@@ -251,9 +281,10 @@ fn collect_under(
                             return true;
                         }
                     }
-                } else if meta.is_dir() && (hub_only || !is_electron_cache_dir(&entry.file_name()))
+                } else if meta.is_dir()
+                    && (!skip_chromium_cache || !is_electron_cache_dir(&entry.file_name()))
                 {
-                    stack.push(path);
+                    stack.push((path, skip_chromium_cache));
                 }
             }
         }
@@ -266,7 +297,7 @@ fn collect_session_entries(
     sessions_dir: &Path,
     targets: &HashSet<(u64, u64)>,
     matched: &mut HashSet<(u64, u64)>,
-    stack: &mut Vec<PathBuf>,
+    stack: &mut Vec<(PathBuf, bool)>,
     budget: &mut usize,
 ) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -277,8 +308,10 @@ fn collect_session_entries(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
         Err(_) => return false,
     }
-    let Ok(sess_entries) = fs::read_dir(sessions_dir) else {
-        return false;
+    let sess_entries = match fs::read_dir(sessions_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     };
     for entry in sess_entries {
         if *budget == 0 {
@@ -306,8 +339,10 @@ fn collect_session_entries(
         if !sm.is_dir() {
             continue;
         }
-        let Ok(children) = fs::read_dir(&sess_path) else {
-            return false;
+        let children = match fs::read_dir(&sess_path) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
         };
         for child in children {
             if *budget == 0 {
@@ -331,7 +366,7 @@ fn collect_session_entries(
                         }
                     }
                 } else if cm.is_dir() {
-                    stack.push(child_path);
+                    stack.push((child_path, false));
                 }
             }
         }

@@ -3,7 +3,7 @@
 //! 仅在新切入或重置后的下一轮提取关键对话与工具结果，以尾部优先、有界 UTF-8 摘要注入驱动输入；
 //! 交接游标仅在 `driver.send_turn()` 投递成功后才落盘推进，防止首轮失败或断流永久丢失上下文。
 
-use mesh_protocol::{ContextResetKind, Event, EventEnvelope, ProviderKind};
+use mesh_protocol::{Event, EventEnvelope, ProviderKind};
 
 use crate::sessions::continuity::{
     SUMMARY_EVENT_TYPES, SummaryRenderOptions, render_event_summary,
@@ -16,7 +16,6 @@ const MAX_SCAN_PAGES: usize = 16;
 const MAX_HANDOFF_BYTES: usize = 24 * 1024;
 const MAX_TOOL_INPUT_BYTES: usize = 256;
 const MAX_TOOL_OUTPUT_BYTES: usize = 1024;
-const RESET_SCAN_PAGE_SIZE: u32 = 64;
 
 enum HandoffMode {
     CrossAgentInitial,
@@ -256,59 +255,23 @@ pub(super) async fn prepare_cross_agent_handoff(
     (Some(format!("{header}\n{body}")), commit)
 }
 
-/// 分页倒序查询在 `after_seq` 之后由 `SessionReset` 写入的最新 `ContextUpdated { reset: Switch }` 序号，
-/// 避免大量常规水位上报把重置边界挤出固定小窗口。
+/// 经 SQLite 部分索引 `idx_events_session_reset_seq` O(1) 查询 `after_seq` 之后最新的原生线程重置序号。
 async fn latest_session_reset_seq(
     engine: &Engine,
     session_id: &str,
     after_seq: u64,
 ) -> Option<u64> {
-    let min_seq = after_seq.saturating_add(1);
-    let mut upper_seq: Option<u64> = None;
-    for _ in 0..MAX_SCAN_PAGES {
-        if upper_seq.is_some_and(|u| u < min_seq) {
-            break;
-        }
-        let rows = match engine
-            .store
-            .list_session_events_range_by_types_desc(
-                session_id,
-                Some(min_seq),
-                upper_seq,
-                &["context_updated"],
-                RESET_SCAN_PAGE_SIZE,
-            )
-            .await
-        {
-            Ok(rows) => rows,
-            Err(err) => {
-                tracing::warn!(session_id, "扫描原生线程重置边界失败: {err}");
-                return None;
-            }
-        };
-        if rows.is_empty() {
-            break;
-        }
-        let count = rows.len();
-        let next_upper = rows.last().map(|env| env.seq);
-        if let Some(found) = rows.into_iter().find_map(|env| match env.event {
-            Event::ContextUpdated {
-                reset: Some(ContextResetKind::Switch),
-                ..
-            } => Some(env.seq),
-            _ => None,
-        }) {
-            return Some(found);
-        }
-        if count < RESET_SCAN_PAGE_SIZE as usize {
-            break;
-        }
-        match next_upper {
-            Some(seq) if seq > min_seq => upper_seq = Some(seq - 1),
-            _ => break,
+    match engine
+        .store
+        .latest_session_switch_reset_seq(session_id, after_seq)
+        .await
+    {
+        Ok(seq) => seq,
+        Err(err) => {
+            tracing::warn!(session_id, "扫描原生线程重置边界失败: {err}");
+            None
         }
     }
-    None
 }
 
 async fn advance_profile_last_seq(

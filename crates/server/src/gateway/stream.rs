@@ -15,7 +15,8 @@ use crate::gateway::auth::Principal;
 use crate::gateway::focus::LINK_MAX_HEAVY_INFLIGHT_RPCS;
 use crate::gateway::router;
 use crate::gateway::stream_handshake::{
-    SyncCursor, UnauthGuard, handshake, settle_catchup_step, wait_cancel_pair,
+    REJECT_CLOSE_TIMEOUT, SyncCursor, UnauthGuard, handshake, reject_with_timeout,
+    send_welcome_bounded, settle_catchup_step, wait_cancel_pair,
 };
 use crate::gateway::stream_sync::{
     CatchupPage, ChildSessionCache, OutboundWriter, SendState, reject, should_skip_for_conn,
@@ -24,8 +25,6 @@ use crate::gateway::stream_sync::{
 
 /// 已认证连接读空闲超时（远大于 20s/30s 心跳周期，清理僵尸半开连接）。
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// 拒帧关闭前最长等待时间，防止写阻塞连接拖住焦点回收与连接退出。
-const REJECT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单条连接允许同时在途的常规 RPC 请求上限（仅用于未认证连接兜底）。
 const MAX_INFLIGHT_RPCS: usize = 64;
 /// 紧急控制指令（中断会话、停止 Hub）的独立并发槽位上限，避免被常规慢请求饿死同时防滥用。
@@ -84,12 +83,27 @@ pub(crate) async fn handle_connection_with_cancel(
             )
         };
     let (writer, writer_task) = OutboundWriter::spawn(Arc::clone(&channel));
-    if !writer.send_and_wait(true, hs.welcome).await {
+    if !send_welcome_bounded(
+        &writer,
+        hs.welcome,
+        state.shutdown_rx.clone(),
+        extra_cancel.clone(),
+        evict_rx.clone(),
+    )
+    .await
+    {
+        drop(hs.unauth_permit);
         state.focus.remove(conn_id);
         writer.abort();
         drop(writer);
         let _ = channel.close().await;
-        let _ = writer_task.await;
+        let mut writer_task = writer_task;
+        if tokio::time::timeout(REJECT_CLOSE_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
         return;
     }
 
@@ -568,15 +582,6 @@ fn send_inline_reply(
             });
             true
         }
-    }
-}
-
-async fn reject_with_timeout(writer: &OutboundWriter, error: ErrorPayload) {
-    if tokio::time::timeout(REJECT_CLOSE_TIMEOUT, writer.reject_and_close(error))
-        .await
-        .is_err()
-    {
-        writer.abort();
     }
 }
 

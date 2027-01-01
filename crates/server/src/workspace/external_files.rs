@@ -213,26 +213,29 @@ impl PathPolicy {
         !meta.file_type().is_symlink() && meta.is_file() && self.is_sensitive_inode(&meta)
     }
 
-    /// 校验工作区相对路径 `rel` 逐级父目录与末级文件均无软链越界且不命中敏感路径或敏感硬链接 inode。
-    pub(crate) fn verify_confined_regular_file(
+    /// 校验工作区相对路径 `rel` 逐级父目录与末级文件均无软链越界且不命中敏感路径（不做单文件 inode 扫描，供批量扫描调用方复用）。
+    pub(in crate::workspace) fn verify_confined_regular_file_fast(
         &self,
         canon_root: &Path,
         rel: &str,
     ) -> io::Result<Metadata> {
-        let plan = self.inspect_confined_regular_file(canon_root, rel)?;
-        if self.is_sensitive_inode(&plan.before) {
-            return Err(denied("受保护的敏感凭据硬链接路径"));
-        }
+        let segments = parse_confined_rel_segments(rel)?;
+        let plan = self.inspect_confined_segments(canon_root, &segments, true)?;
         Ok(plan.before)
     }
 
-    /// 以 `O_NOFOLLOW` 安全打开严格限定在 `canon_root` 内的普通文件，并校验逐级父目录、`(dev, ino)`、根边界与硬链接策略，消除 TOCTOU 软链绕过。
-    pub fn open_confined_regular_file(
+    /// 以 `O_NOFOLLOW | O_NONBLOCK` 在受控目录 `canon_root` 内按已拆分的路径段安全打开普通文件，
+    /// 复核逐级父目录、`(dev, ino)`、根边界与硬链接策略（供 `external_files`、`file_search` 与 `web_upload` 共用单一实现）。
+    pub(in crate::workspace) fn open_confined_segments(
         &self,
         canon_root: &Path,
-        rel: &str,
+        segments: &[OsString],
+        opts: ConfinedOpenOpts<'_>,
     ) -> io::Result<(File, Metadata)> {
-        let plan = self.inspect_confined_regular_file(canon_root, rel)?;
+        let plan = self.inspect_confined_segments(canon_root, segments, opts.check_policy)?;
+        if opts.require_single_hardlink {
+            crate::fs_util::verify_single_hardlink(&plan.before, &plan.abs)?;
+        }
         let mut options = OpenOptions::new();
         options.read(true);
         apply_no_follow_nonblock(&mut options);
@@ -241,7 +244,10 @@ impl PathPolicy {
         if !after.is_file() || !same_file_identity(&plan.before, &after) {
             return Err(invalid("打开期间目标文件身份发生变化"));
         }
-        if self.is_sensitive_inode(&after) {
+        if opts.require_single_hardlink {
+            crate::fs_util::verify_single_hardlink(&after, &plan.abs)?;
+        }
+        if opts.check_policy && self.is_sensitive_inode_with_cache(&after, opts.safe_inodes) {
             return Err(denied("受保护的敏感凭据硬链接路径"));
         }
         // 打开后复核每一级祖先目录、末级 lstat 与规范路径均未发生软链替换或越界。
@@ -262,7 +268,9 @@ impl PathPolicy {
             return Err(invalid("打开期间目标文件已被替换"));
         }
         let after_canon = fs::canonicalize(&plan.abs)?;
-        if !path_starts_with_safe(&after_canon, canon_root) || self.is_sensitive(&after_canon) {
+        if !path_starts_with_safe(&after_canon, canon_root)
+            || (opts.check_policy && self.is_sensitive(&after_canon))
+        {
             return Err(denied("目标文件越出工作区边界或命中敏感策略"));
         }
         if !same_file_identity(&fs::metadata(&after_canon)?, &after) {
@@ -271,16 +279,71 @@ impl PathPolicy {
         Ok((file, after))
     }
 
-    fn inspect_confined_regular_file(
+    fn is_sensitive_inode_with_cache(
+        &self,
+        meta: &Metadata,
+        safe_inodes: Option<&HashSet<(u64, u64)>>,
+    ) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if !meta.is_file() || meta.nlink() <= 1 {
+                return false;
+            }
+            if safe_inodes.is_some_and(|set| set.contains(&(meta.dev(), meta.ino()))) {
+                return false;
+            }
+            self.is_sensitive_inode(meta)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (meta, safe_inodes);
+            false
+        }
+    }
+
+    /// 以 `O_NOFOLLOW` 安全打开严格限定在 `canon_root` 内的普通文件，并校验逐级父目录、`(dev, ino)`、根边界与硬链接策略，消除 TOCTOU 软链绕过。
+    pub fn open_confined_regular_file(
         &self,
         canon_root: &Path,
         rel: &str,
-    ) -> io::Result<ConfinedFilePlan> {
+    ) -> io::Result<(File, Metadata)> {
         let segments = parse_confined_rel_segments(rel)?;
+        self.open_confined_segments(canon_root, &segments, ConfinedOpenOpts::default())
+    }
+
+    /// 复用批量预扫确认安全的硬链接 inode 集合以 `O_NOFOLLOW` 打开受控普通文件，避免正文搜索重复全盘扫描。
+    pub(in crate::workspace) fn open_confined_regular_file_with_safe_inodes(
+        &self,
+        canon_root: &Path,
+        rel: &str,
+        safe_inodes: &HashSet<(u64, u64)>,
+    ) -> io::Result<(File, Metadata)> {
+        let segments = parse_confined_rel_segments(rel)?;
+        self.open_confined_segments(
+            canon_root,
+            &segments,
+            ConfinedOpenOpts {
+                check_policy: true,
+                require_single_hardlink: false,
+                safe_inodes: Some(safe_inodes),
+            },
+        )
+    }
+
+    fn inspect_confined_segments(
+        &self,
+        canon_root: &Path,
+        segments: &[OsString],
+        check_policy: bool,
+    ) -> io::Result<ConfinedFilePlan> {
+        if segments.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效相对路径"));
+        }
         let root_meta = fs::symlink_metadata(canon_root)?;
         if root_meta.file_type().is_symlink()
             || !root_meta.is_dir()
-            || self.is_sensitive(canon_root)
+            || (check_policy && self.is_sensitive(canon_root))
         {
             return Err(denied("工作区根目录无效或受保护"));
         }
@@ -289,7 +352,7 @@ impl PathPolicy {
         ancestors.push((cur.clone(), root_meta));
         for dir_seg in &segments[..segments.len() - 1] {
             cur.push(dir_seg);
-            if self.is_sensitive(&cur) {
+            if check_policy && self.is_sensitive(&cur) {
                 return Err(denied("父目录命中敏感策略"));
             }
             let meta = fs::symlink_metadata(&cur)?;
@@ -299,7 +362,7 @@ impl PathPolicy {
             ancestors.push((cur.clone(), meta));
         }
         let abs = cur.join(&segments[segments.len() - 1]);
-        if self.is_sensitive(&abs) {
+        if check_policy && self.is_sensitive(&abs) {
             return Err(denied("目标文件命中敏感策略"));
         }
         let before = fs::symlink_metadata(&abs)?;
@@ -307,7 +370,8 @@ impl PathPolicy {
             return Err(invalid("目标为符号链接或非普通文件"));
         }
         let canon = fs::canonicalize(&abs)?;
-        if !path_starts_with_safe(&canon, canon_root) || self.is_sensitive(&canon) {
+        if !path_starts_with_safe(&canon, canon_root) || (check_policy && self.is_sensitive(&canon))
+        {
             return Err(denied("目标文件越出工作区边界或命中敏感策略"));
         }
         Ok(ConfinedFilePlan {
@@ -315,6 +379,23 @@ impl PathPolicy {
             abs,
             before,
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::workspace) struct ConfinedOpenOpts<'a> {
+    pub(in crate::workspace) check_policy: bool,
+    pub(in crate::workspace) require_single_hardlink: bool,
+    pub(in crate::workspace) safe_inodes: Option<&'a HashSet<(u64, u64)>>,
+}
+
+impl Default for ConfinedOpenOpts<'_> {
+    fn default() -> Self {
+        Self {
+            check_policy: true,
+            require_single_hardlink: false,
+            safe_inodes: None,
+        }
     }
 }
 

@@ -1,20 +1,16 @@
 //! 子进程树先在父进程仍存活时确认，再发取消。仅凭进程名、cwd、进程组不能判断任务归属。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::time::timeout;
 
-#[path = "tree_index.rs"]
-mod index;
-
 use crate::proc_ops::{ProcessRecord, is_valid_user_pid, process_depth, snapshot_process_records};
-use crate::{ProcessSignal, kill_group, kill_pid};
-use index::{
-    ExpandCtx, Identity, Processes, is_descendant_of_live_root, is_under_peer_of_root,
-    owner_ancestors, retain_tracked_members, verified_tracked_pids,
+use crate::tree_index::{
+    ExpandCtx, Identity, ProcessIndex, Processes, retain_tracked_members, verified_tracked_pids,
 };
+use crate::{ProcessSignal, kill_group, kill_pid};
 
 /// `reap` 自顶向下收敛重扫最大轮次：捕获杀父瞬间新派生孙进程，同时确保有界退出。
 const MAX_REAP_ROUNDS: usize = 3;
@@ -130,27 +126,15 @@ impl Children {
             return None;
         }
         let root = Identity::from_record(root_rec);
-        let protected = owner_ancestors(owner, all);
-        let mut by_parent: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-        let mut by_pgid: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-        for rec in all.values() {
-            by_parent.entry(rec.ppid).or_default().push(rec);
-            by_pgid.entry(rec.pgid).or_default().push(rec);
-        }
+        let idx = ProcessIndex::build(owner, all.values());
         let empty_baseline = HashSet::new();
-        let ctx = ExpandCtx {
-            root: &root,
-            owner,
-            protected: &protected,
-            baseline: &empty_baseline,
-            all,
-        };
+        let ctx = ExpandCtx::new(&root, owner, &empty_baseline, &idx);
         let mut members = HashSet::new();
         let mut todo_parents = vec![root.pid];
         let mut todo_leaders = Vec::new();
         let mut insert_member = |rec: &ProcessRecord| members.insert(Identity::from_record(rec));
         // Unix 独立进程组组长：除沿 ppid 边收集后代外，一并纳入同组存活成员（含已过继 ppid=1 的 worker）。
-        if let Some(root_group) = by_pgid.remove(&root.pid) {
+        if let Some(root_group) = idx.by_pgid.get(&root.pid) {
             for rec in root_group {
                 ctx.push_if_eligible(
                     rec,
@@ -162,13 +146,7 @@ impl Children {
             }
         }
         // 不动点扩展：同时沿 ppid 边与已确认独立子组长的安全同组边收集，捕获 setsid 子组长 double-fork 孤儿。
-        ctx.expand(
-            &mut by_parent,
-            &mut by_pgid,
-            &mut todo_parents,
-            &mut todo_leaders,
-            insert_member,
-        );
+        ctx.expand(&mut todo_parents, &mut todo_leaders, insert_member);
         Some(Self {
             root,
             members,
@@ -302,29 +280,24 @@ impl Children {
         promoted_leaders: &mut HashSet<u32>,
         allow_root_pgid_sweep: bool,
     ) -> Vec<u32> {
-        let protected = owner_ancestors(owner, now);
-        let mut by_parent: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-        let mut by_pgid: HashMap<u32, Vec<&ProcessRecord>> = HashMap::new();
-        for rec in now.values() {
-            by_parent.entry(rec.ppid).or_default().push(rec);
-            by_pgid.entry(rec.pgid).or_default().push(rec);
-        }
-        let tracked_pids =
-            verified_tracked_pids(&self.members, &self.root, owner, now, &self.baseline);
+        let idx = ProcessIndex::build(owner, now.values());
+        let ctx = ExpandCtx::new(&self.root, owner, &self.baseline, &idx);
+        let tracked_pids = verified_tracked_pids(&self.members, &ctx);
         let mut targets = HashSet::new();
         let mut todo_leaders: Vec<u32> = promoted_leaders.iter().copied().collect();
         for p in &self.members {
-            if p.pid == self.root.pid
-                || protected.contains(&p.pid)
-                || self.baseline.contains(&p.pid)
-                || is_under_peer_of_root(p.pid, &self.root, owner, now)
-            {
+            if !ctx.is_eligible(p.pid) {
                 continue;
             }
-            match now.get(&p.pid) {
+            match idx.by_pid.get(&p.pid).copied() {
                 Some(live) => {
                     let under_live_root = live.started == p.started
-                        && is_descendant_of_live_root(p.pid, &self.root, owner, now);
+                        && idx.is_descendant_of_live_root(
+                            p.pid,
+                            owner,
+                            self.root.pid,
+                            ctx.root_alive,
+                        );
                     // 根进程在 SIGTERM 宽限期内快退时，原非组长子进程可能调 `setsid()`/`setpgid(0,0)`
                     // 成为独立组长并过继到 ppid<=1（或其父仍在已跟踪集合中）；保持身份核验后继续回收。
                     let self_promoted = p.group != p.pid
@@ -349,7 +322,7 @@ impl Children {
             }
         }
         if self.scope == ReapScope::Shutdown {
-            match now.get(&self.root.pid) {
+            match idx.by_pid.get(&self.root.pid) {
                 Some(_) => {
                     if let Some(current) = Self::from_snapshot(self.root.pid, owner, now)
                         && current.root == self.root
@@ -366,15 +339,11 @@ impl Children {
                 }
                 None if allow_root_pgid_sweep => {
                     // 仅在首轮重扫且根进程快退窗口内兜底清理一次 `pgid == root.pid`，后续轮次严禁裸扫防 PID 复用。
-                    for rec in now.values() {
-                        if !rec.zombie
-                            && rec.pgid == self.root.pid
-                            && rec.pid != self.root.pid
-                            && !protected.contains(&rec.pid)
-                            && !self.baseline.contains(&rec.pid)
-                            && !is_under_peer_of_root(rec.pid, &self.root, owner, now)
-                        {
-                            targets.insert(rec.pid);
+                    if let Some(group_members) = idx.by_pgid.get(&self.root.pid) {
+                        for rec in group_members {
+                            if !rec.zombie && ctx.is_eligible(rec.pid) {
+                                targets.insert(rec.pid);
+                            }
                         }
                     }
                 }
@@ -384,20 +353,9 @@ impl Children {
         // 向下追踪已验证目标派生的后代与安全独立子组长的 double-fork 同组孤儿；
         // 轮次中断绝不重扫 `root.pid` 直接子进程，避免误杀新轮工具。
         let mut todo_parents: Vec<u32> = targets.iter().copied().collect();
-        ExpandCtx {
-            root: &self.root,
-            owner,
-            protected: &protected,
-            baseline: &self.baseline,
-            all: now,
-        }
-        .expand(
-            &mut by_parent,
-            &mut by_pgid,
-            &mut todo_parents,
-            &mut todo_leaders,
-            |rec| targets.insert(rec.pid),
-        );
+        ctx.expand(&mut todo_parents, &mut todo_leaders, |rec| {
+            targets.insert(rec.pid)
+        });
         let mut ordered: Vec<u32> = targets
             .into_iter()
             .filter(|pid| now.get(pid).is_some_and(|rec| !rec.zombie))

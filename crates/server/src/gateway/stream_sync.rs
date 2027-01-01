@@ -21,7 +21,7 @@ const CHILD_CACHE_CAP: usize = 512;
 mod frame_fit;
 #[cfg(test)]
 pub(super) use crate::gateway::stream_budget::QueuedDataItem;
-pub(super) use crate::gateway::stream_budget::{OutboundWriter, SendState, estimate_frame_bytes};
+pub(super) use crate::gateway::stream_budget::{OutboundWriter, SendState, estimate_event_bytes};
 pub(in crate::gateway) use frame_fit::send_frame;
 use frame_fit::{FRAME_BUDGET, fit_frame};
 

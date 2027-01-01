@@ -77,8 +77,8 @@ pub struct TeamCoordinator {
     lag_recovery_running: AtomicBool,
     lag_recovery_pending: AtomicBool,
     escalation_timeout: Duration,
-    /// 统一托管待决提问去重键与兜底上报定时器状态（单锁消除双锁空窗与孤儿定时器）。
-    questions: Mutex<questions::QuestionTrack>,
+    /// 统一托管待决提问去重键与兜底上报定时器状态（同步单锁，永不跨 `.await` 持锁）。
+    questions: StdMutex<questions::QuestionTrack>,
     /// 按 `parent_id` 串行化提问唤醒与自动续跑，防止并发 `try_continue_parent` 抢跑或重复唤醒。
     parent_wake_locks: crate::util::KeyedLocks,
     /// 按 `parent_id` 串行化子会话槽位检查与占位，消除并发派工 TOCTOU。
@@ -174,7 +174,7 @@ impl TeamCoordinator {
             lag_recovery_running: AtomicBool::new(false),
             lag_recovery_pending: AtomicBool::new(false),
             escalation_timeout,
-            questions: Mutex::new(questions::QuestionTrack::default()),
+            questions: StdMutex::new(questions::QuestionTrack::default()),
             parent_wake_locks: crate::util::KeyedLocks::default(),
             spawn_locks: crate::util::KeyedLocks::default(),
             inflight_spawns: StdMutex::new(HashMap::new()),
@@ -374,7 +374,7 @@ impl TeamCoordinator {
     }
 
     /// 恢复未归档父会话时解除其令牌封闭标记，允许后续轮次重新签发。
-    pub(super) fn allow_session_token(&self, parent_id: &str) {
+    pub fn allow_session_token(&self, parent_id: &str) {
         let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
         if !tokens.closed {
             tokens.revoked_parents.remove(parent_id);

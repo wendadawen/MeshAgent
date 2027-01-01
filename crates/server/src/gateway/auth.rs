@@ -13,8 +13,6 @@ use uuid::Uuid;
 
 #[path = "auth_cache.rs"]
 mod cache;
-#[path = "auth_local.rs"]
-mod local_pair;
 #[path = "auth_pending.rs"]
 mod pending;
 #[cfg(test)]
@@ -24,6 +22,7 @@ use cache::{FailureLimiter, TokenHashIndex, rate_limit_bucket};
 use pending::NOISE_KEY_REL_PATH;
 use pending::{
     PAIRING_LIMIT, PendingCode, PendingCodes, fs_err, load_or_create_keypair, remove_quietly,
+    write_local_pair_secret,
 };
 
 use crate::ServerError;
@@ -100,7 +99,7 @@ impl AuthService {
         };
         let keypair = load_or_create_keypair(data_dir)?;
         let local_pair_secret = random_token();
-        local_pair::write_local_pair_secret(data_dir, &local_pair_secret)?;
+        write_local_pair_secret(data_dir, &local_pair_secret)?;
         let existing_links: HashMap<String, LinkInfo> = store
             .list_links()
             .await

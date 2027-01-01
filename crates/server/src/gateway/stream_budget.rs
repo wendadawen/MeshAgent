@@ -139,6 +139,13 @@ fn strings_len(items: &[String]) -> usize {
     items.iter().map(String::len).sum()
 }
 
+/// 零拷贝快速估算单条事件封包出站字节数（供背压写句柄与断线补齐预算共用，消除克隆与 JSON 重序列化）。
+pub(super) fn estimate_event_bytes(envelope: &EventEnvelope) -> usize {
+    let mut total = 64usize;
+    let _ = add_event(&mut total, envelope, usize::MAX);
+    total.max(1)
+}
+
 /// 快速估算单帧出站内存成本，上限钳制为 `cap`（至少为 1 字节）。
 pub(super) fn estimate_frame_bytes(frame: &ServerFrame, cap: usize) -> usize {
     let cap = cap.max(1);
@@ -540,8 +547,8 @@ async fn run_writer(mut w: WriterState) {
         let (frame, done, budget) = if let Some(ts) = pending_hb {
             if !terminal_closed {
                 match w.terminal_rx.try_recv() {
-                    Ok(Terminal::Reject(error, done)) => {
-                        reject_terminal(w.channel.as_ref(), error, done).await;
+                    Ok(Terminal::Reject(e, d)) => {
+                        reject_terminal(w.channel.as_ref(), e, d).await;
                         break;
                     }
                     Ok(Terminal::Abort) => break,
@@ -560,10 +567,7 @@ async fn run_writer(mut w: WriterState) {
             tokio::select! {
                 biased;
                 term = &mut w.terminal_rx, if !terminal_closed => match term {
-                    Ok(Terminal::Reject(error, done)) => {
-                        reject_terminal(w.channel.as_ref(), error, done).await;
-                        break;
-                    }
+                    Ok(Terminal::Reject(e, d)) => { reject_terminal(w.channel.as_ref(), e, d).await; break; }
                     Ok(Terminal::Abort) => break,
                     Err(_) => { terminal_closed = true; continue; }
                 },
@@ -582,7 +586,6 @@ async fn run_writer(mut w: WriterState) {
         if let Some(done) = done {
             let _ = done.send(ok);
         }
-        // `BudgetPermit::drop` 先释放信号量许可再 `notify_waiters()`。
         drop(budget);
         if !ok {
             let _ = w.channel.close().await;

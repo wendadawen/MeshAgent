@@ -123,8 +123,10 @@ async fn busy_slash_command_queues_instead_of_steering() -> TestResult {
         .await?;
 
     manager.send_message(&s.id, "busy", vec![], false).await?;
+    // `hang_on_interrupt` 会连续发出 ApprovalRequested 与 QuestionRequested，须等两者均落盘后再手动切回 Running，
+    // 防止晚到的 `on_question` 落盘回写 `WaitingApproval` 覆盖测试状态。
     wait_event(&mut rx, |env| {
-        matches!(env.event, Event::ApprovalRequested { .. })
+        matches!(env.event, Event::QuestionRequested { .. })
     })
     .await?;
     // 手动将状态切回 Running 以模拟普通运行中收到斜杠命令与普通插话。

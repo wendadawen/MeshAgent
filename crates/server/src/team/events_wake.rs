@@ -50,12 +50,10 @@ pub(super) async fn on_child_question(
     };
     let Some(question) = coord
         .sessions
-        .list_collab_pending_questions(Some(&parent_id))
+        .list_collab_pending_questions_for_child(&child_id)
         .await
         .into_iter()
-        .find(|q| {
-            q.child_id == child_id && q.request_id == request_id && q.created_at == created_at
-        })
+        .find(|q| q.request_id == request_id && q.created_at == created_at)
     else {
         return;
     };
@@ -75,14 +73,10 @@ pub(super) async fn on_child_question(
 async fn is_question_active(coord: &TeamCoordinator, item: &PendingCollabQuestion) -> bool {
     coord
         .sessions
-        .list_collab_pending_questions(Some(&item.parent_id))
+        .list_collab_pending_questions_for_child(&item.child_id)
         .await
         .into_iter()
-        .any(|q| {
-            q.child_id == item.child_id
-                && q.request_id == item.request_id
-                && q.created_at == item.created_at
-        })
+        .any(|q| q.request_id == item.request_id && q.created_at == item.created_at)
 }
 
 fn spawn_escalation_task(
@@ -103,39 +97,35 @@ fn spawn_escalation_task(
                     return;
                 };
                 if c.is_stopping() {
-                    c.finish_escalation_timer(&key, token).await;
+                    c.finish_escalation_timer(&key, token);
                     return;
                 }
-                if !c.is_escalation_token_current(&key, token).await {
+                if !c.is_escalation_token_current(&key, token) {
                     return;
                 }
                 let (cid, rid, created_at) = key.clone();
                 let still_live = c
                     .sessions
-                    .list_collab_pending_questions(None)
+                    .list_collab_pending_questions_for_child(&cid)
                     .await
                     .into_iter()
-                    .any(|q| {
-                        q.child_id == cid && q.request_id == rid && q.created_at == created_at
-                    });
+                    .any(|q| q.request_id == rid && q.created_at == created_at);
                 if c.is_stopping() {
-                    c.finish_escalation_timer(&key, token).await;
+                    c.finish_escalation_timer(&key, token);
                     return;
                 }
                 if !still_live || escalate(&c, &cid, &rid).await {
-                    c.finish_escalation_and_remove_notified(&key, token).await;
+                    c.finish_escalation_and_remove_notified(&key, token);
                     return;
                 }
-                // 瞬时上报失败：保留去重键并按有界退避重挂新一代定时器自愈，绝不静默丢弃。
-                if attempt < MAX_ESCALATION_RETRIES
-                    && !c.is_stopping()
-                    && let Some(next_token) = c.rotate_escalation_token(&key, token).await
-                {
+                // 瞬时上报失败：单锁原位轮换令牌并同步写入新一代 AbortHandle，不自杀且无竞态空窗。
+                if attempt < MAX_ESCALATION_RETRIES && !c.is_stopping() {
                     let next_delay = escalation_retry_delay(base_timeout, attempt + 1);
-                    let handle =
-                        spawn_escalation_task(&c, key.clone(), next_token, next_delay, attempt + 1);
-                    c.attach_escalation_handle(&key, next_token, handle).await;
-                    return;
+                    if c.rotate_and_arm_escalation(&key, token, |next_token| {
+                        spawn_escalation_task(&c, key.clone(), next_token, next_delay, attempt + 1)
+                    }) {
+                        return;
+                    }
                 }
                 warn!(
                     child_id = %cid,
@@ -143,7 +133,7 @@ fn spawn_escalation_task(
                     attempts = attempt + 1,
                     "子提问兜底上报已达重试上限或协调器停机，回收去重键"
                 );
-                c.finish_escalation_and_remove_notified(&key, token).await;
+                c.finish_escalation_and_remove_notified(&key, token);
             }
         }
     })
@@ -151,7 +141,7 @@ fn spawn_escalation_task(
 }
 
 /// 按提问键去重挂载一次超时兜底上报定时器（停机态立即跳过，防止挂满 90s）。
-async fn arm_escalation_timer(coord: &Arc<TeamCoordinator>, item: &PendingCollabQuestion) {
+fn arm_escalation_timer(coord: &Arc<TeamCoordinator>, item: &PendingCollabQuestion) {
     if coord.is_stopping() {
         return;
     }
@@ -160,11 +150,11 @@ async fn arm_escalation_timer(coord: &Arc<TeamCoordinator>, item: &PendingCollab
         item.request_id.clone(),
         item.created_at,
     );
-    let Some(token) = coord.try_reserve_escalation(key.clone()).await else {
+    let Some(token) = coord.try_reserve_escalation(key.clone()) else {
         return;
     };
     let handle = spawn_escalation_task(coord, key.clone(), token, coord.escalation_timeout, 0);
-    coord.attach_escalation_handle(&key, token, handle).await;
+    coord.attach_escalation_handle(&key, token, handle);
 }
 
 #[cfg(test)]
@@ -172,7 +162,7 @@ pub(super) async fn arm_escalation_timer_for_test(
     coord: &Arc<TeamCoordinator>,
     item: &PendingCollabQuestion,
 ) {
-    arm_escalation_timer(coord, item).await;
+    arm_escalation_timer(coord, item);
 }
 
 /// 立即尝试上报人工；若失败且协调器未停机、提问仍活跃，则挂载退避重试定时器，绝不丢成无人看管。
@@ -189,10 +179,10 @@ async fn escalate_or_retry(coord: &Arc<TeamCoordinator>, item: &PendingCollabQue
             item.request_id.clone(),
             item.created_at,
         );
-        if let Some(token) = coord.try_reserve_escalation(key.clone()).await {
+        if let Some(token) = coord.try_reserve_escalation(key.clone()) {
             let delay = escalation_retry_delay(coord.escalation_timeout, 1);
             let handle = spawn_escalation_task(coord, key.clone(), token, delay, 1);
-            coord.attach_escalation_handle(&key, token, handle).await;
+            coord.attach_escalation_handle(&key, token, handle);
         }
     }
     false
@@ -205,7 +195,7 @@ pub(super) async fn escalate(coord: &TeamCoordinator, child_id: &str, request_id
     }
     #[cfg(test)]
     {
-        let mut q = coord.questions.lock().await;
+        let mut q = crate::util::lock_unpoisoned(&coord.questions);
         if q.fail_escalate_remaining > 0 {
             q.fail_escalate_remaining -= 1;
             return false;
@@ -247,12 +237,12 @@ async fn try_wake_question_locked(
         item.created_at,
     );
     if !coord.delegation_enabled.load(Ordering::SeqCst) {
-        coord.clear_question_key(&key).await;
+        coord.clear_question_key(&key);
         escalate_or_retry(coord, item).await;
         return WakeOutcome::Ended;
     }
-    if !coord.begin_question_wake(key.clone()).await {
-        arm_escalation_timer(coord, item).await;
+    if !coord.begin_question_wake(key.clone()) {
+        arm_escalation_timer(coord, item);
         return WakeOutcome::AlreadyNotified;
     }
     let wake = format_question_wake_prompt(item, coord.escalation_timeout.as_secs());
@@ -264,32 +254,29 @@ async fn try_wake_question_locked(
         Ok(true) => {
             if !coord.is_stopping()
                 && is_question_active(coord, item).await
-                && let Some(token) = coord.confirm_wake_and_reserve(&key).await
+                && let Some(token) = coord.confirm_wake_and_reserve(&key)
             {
                 let handle =
                     spawn_escalation_task(coord, key.clone(), token, coord.escalation_timeout, 0);
-                coord.attach_escalation_handle(&key, token, handle).await;
+                coord.attach_escalation_handle(&key, token, handle);
             }
             WakeOutcome::Notified
         }
         Err(SessionError::Busy) => {
             let should_arm = !coord.is_stopping() && is_question_active(coord, item).await;
-            if let Some(token) = coord
-                .rollback_wake_and_maybe_reserve(&key, should_arm)
-                .await
-            {
+            if let Some(token) = coord.rollback_wake_and_maybe_reserve(&key, should_arm) {
                 let handle =
                     spawn_escalation_task(coord, key.clone(), token, coord.escalation_timeout, 0);
-                coord.attach_escalation_handle(&key, token, handle).await;
+                coord.attach_escalation_handle(&key, token, handle);
             }
             WakeOutcome::Busy
         }
         Ok(false) => {
-            coord.clear_question_key(&key).await;
+            coord.clear_question_key(&key);
             WakeOutcome::Ended
         }
         Err(err) => {
-            coord.clear_question_key(&key).await;
+            coord.clear_question_key(&key);
             debug!(parent = %item.parent_id, "路由子提问失败，转人工: {err}");
             escalate_or_retry(coord, item).await;
             WakeOutcome::Ended
@@ -343,9 +330,7 @@ pub(super) async fn escalate_pending_questions(
         .list_collab_pending_questions(parent_id)
         .await;
     for item in pending {
-        coord
-            .remove_notified_question(&item.child_id, &item.request_id)
-            .await;
+        coord.remove_notified_question(&item.child_id, &item.request_id);
         escalate_or_retry(coord, &item).await;
     }
 }
@@ -369,20 +354,19 @@ pub(super) async fn escalate_unauthorized_pending_questions(coord: &Arc<TeamCoor
             .get(&child.provider)
             .is_some_and(|list| list.iter().any(|m| m.id == child.model));
         if !authorized {
-            coord
-                .remove_notified_question(&item.child_id, &item.request_id)
-                .await;
+            coord.remove_notified_question(&item.child_id, &item.request_id);
             escalate_or_retry(coord, &item).await;
         }
     }
 }
 
 async fn escalate_pending_questions_for_child(coord: &Arc<TeamCoordinator>, child_id: &str) {
-    let pending = coord.sessions.list_collab_pending_questions(None).await;
-    for item in pending.into_iter().filter(|q| q.child_id == child_id) {
-        coord
-            .remove_notified_question(&item.child_id, &item.request_id)
-            .await;
+    let pending = coord
+        .sessions
+        .list_collab_pending_questions_for_child(child_id)
+        .await;
+    for item in pending {
+        coord.remove_notified_question(&item.child_id, &item.request_id);
         escalate_or_retry(coord, &item).await;
     }
 }
@@ -390,14 +374,14 @@ async fn escalate_pending_questions_for_child(coord: &Arc<TeamCoordinator>, chil
 /// 子会话切换厂商/模型后校验新模型是否仍获全局授权；瞬时探测失败时不误判失权提前上报。
 pub(super) async fn on_agent_switched(coord: &Arc<TeamCoordinator>, session_id: &str) {
     let Ok(session) = coord.sessions.get_session(session_id).await else {
-        coord.clear_notified_for_child(session_id).await;
+        coord.clear_notified_for_child(session_id);
         return;
     };
     if session.parent_id.is_none() {
         return;
     }
     if session.archived {
-        coord.clear_notified_for_child(session_id).await;
+        coord.clear_notified_for_child(session_id);
         return;
     }
     let Ok((allowed, probe_failed)) = coord.sessions.delegated_models_with_probe_state().await

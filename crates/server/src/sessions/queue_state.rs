@@ -299,11 +299,10 @@ impl LiveSession {
             return Ok(out);
         }
         let mut gate = self.persist_gate.lock().await;
-        let (session, queue, held, plan, rev) = {
-            let mut state = self.inner.lock().await;
+        let (session, queue, held, plan) = {
+            let state = self.inner.lock().await;
             let (queue, held, plan) = build(&state)?;
-            let rev = state.advance_rev();
-            (state.session.clone(), queue, held, plan, rev)
+            (state.session.clone(), queue, held, plan)
         };
         let _guard = engine.publish_lock.lock().await;
         let saved = engine
@@ -318,7 +317,7 @@ impl LiveSession {
         let out = {
             let mut state = self.inner.lock().await;
             let out = apply(&mut state, plan);
-            *gate = rev;
+            *gate = state.advance_rev();
             out
         };
         for envelope in saved {

@@ -1,11 +1,13 @@
 //! 工作区 `.gitignore` 感知模糊快搜：Git 仓优先使用 `git ls-files` 原生忽略规则，非 Git 目录走轻量 `.gitignore` 遍历回落。
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mesh_protocol::FileSearchMatch;
 
-use super::external_files;
+use super::external_files::{self, PathPolicy};
 use super::file_content::is_probably_binary;
 use super::files::to_slash_path;
 use super::git::{repo_relative_prefix_async, resolve_repo_root_with_timeout, run_git_io};
@@ -56,9 +58,15 @@ fn fuzzy_score_with_chars(
     if needle_lower.is_empty() || needle_chars.is_empty() {
         return None;
     }
-    let base_raw = rel_path.rsplit('/').next().unwrap_or(rel_path);
     let (path_lower, path_pairs) = build_lower_aligned(rel_path);
-    let (base_lower, base_pairs) = build_lower_aligned(base_raw);
+    // `base_lower` 与 `base_pairs` 直接切片自 `path_lower`/`path_pairs` 尾部，消除每条路径的二次小写分配。
+    let base_byte_offset = path_lower.rfind('/').map_or(0, |i| i + 1);
+    let base_lower = &path_lower[base_byte_offset..];
+    let base_char_offset = path_pairs
+        .iter()
+        .rposition(|&(_, orig)| orig == '/')
+        .map_or(0, |i| i + 1);
+    let base_pairs = &path_pairs[base_char_offset..];
 
     let length_penalty = (rel_path.len().min(200) as i32) / 2;
     let base_penalty = base_lower.len().min(100) as i32;
@@ -71,7 +79,7 @@ fn fuzzy_score_with_chars(
     }
     if let Some(pos) = base_lower.find(needle_lower) {
         let char_pos = base_lower[..pos].chars().count();
-        let boundary = is_word_boundary(&base_pairs, char_pos);
+        let boundary = is_word_boundary(base_pairs, char_pos);
         return Some(
             6_000 + if boundary { 400 } else { 0 } - (char_pos as i32) * 3 - length_penalty,
         );
@@ -83,7 +91,7 @@ fn fuzzy_score_with_chars(
             4_500 + if boundary { 300 } else { 0 } - (char_pos as i32) * 2 - length_penalty,
         );
     }
-    if let Some(score) = subsequence_score(&base_pairs, needle_chars) {
+    if let Some(score) = subsequence_score(base_pairs, needle_chars) {
         return Some(2_500 + score - length_penalty);
     }
     subsequence_score(&path_pairs, needle_chars).map(|score| 1_000 + score - length_penalty)
@@ -262,12 +270,11 @@ impl SimpleIgnore {
 /// 统一执行 `.gitignore` 感知的文件名模糊快搜 + 正文检索。
 pub(super) async fn search_workspace(
     canon_root: PathBuf,
-    data_dir: PathBuf,
+    policy: Arc<PathPolicy>,
     needle: String,
 ) -> Result<Vec<FileSearchMatch>, std::io::Error> {
     let git_candidates = list_git_files(&canon_root).await;
     tokio::task::spawn_blocking(move || {
-        let policy = external_files::PathPolicy::new(&data_dir);
         let files = git_candidates.unwrap_or_else(|| walk_non_git_files(&canon_root, &policy));
         rank_and_search(&canon_root, &policy, files, &needle)
     })
@@ -324,13 +331,48 @@ async fn list_git_files(canon_root: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
-/// 非 Git 目录回落：遵循各级 `.gitignore` 与常见产物目录，严禁越界软链与敏感文件。
-fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<String> {
+fn multi_hardlink_inode(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.is_file() && meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// 零分配 ASCII 大小写不敏感子串匹配（`needle_ascii_lower` 必须已为全小写 ASCII 字节）。
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_ascii_lower: &[u8]) -> bool {
+    let n = needle_ascii_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first = needle_ascii_lower[0];
+    let last_start = haystack.len() - n;
+    for i in 0..=last_start {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + n].eq_ignore_ascii_case(needle_ascii_lower)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 非 Git 目录回落：遵循各级 `.gitignore` 与常见产物目录，严禁越界软链与敏感文件（多硬链接汇总后单次批量核验）。
+fn walk_non_git_files(root: &Path, policy: &PathPolicy) -> Vec<String> {
     let mut out = Vec::new();
+    let mut hardlinks: Vec<(String, (u64, u64))> = Vec::new();
     let mut stack = vec![(root.to_path_buf(), SimpleIgnore::default())];
     let mut remaining = MAX_WALK_ENTRIES;
     while let Some((dir, parent_ignore)) = stack.pop() {
-        if out.len() >= MAX_NON_GIT_CANDIDATES || remaining == 0 {
+        if out.len() + hardlinks.len() >= MAX_NON_GIT_CANDIDATES || remaining == 0 {
             break;
         }
         let ignore = parent_ignore.with_dir(root, &dir);
@@ -344,7 +386,7 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
             .collect();
         children.sort();
         for path in children {
-            if out.len() >= MAX_NON_GIT_CANDIDATES {
+            if out.len() + hardlinks.len() >= MAX_NON_GIT_CANDIDATES {
                 break;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -368,14 +410,29 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
                 }
                 continue;
             }
-            if !meta.is_file()
-                || ignore.is_ignored(&rel, name, false)
-                || policy.is_sensitive(&path)
-                || policy.is_sensitive_inode(&meta)
+            if !meta.is_file() || ignore.is_ignored(&rel, name, false) || policy.is_sensitive(&path)
             {
                 continue;
             }
-            out.push(rel);
+            if let Some(inode) = multi_hardlink_inode(&meta) {
+                hardlinks.push((rel, inode));
+            } else {
+                out.push(rel);
+            }
+        }
+    }
+    if !hardlinks.is_empty() {
+        #[cfg(unix)]
+        let blocked = {
+            let inodes: Vec<(u64, u64)> = hardlinks.iter().map(|(_, id)| *id).collect();
+            policy.find_sensitive_inodes(&inodes)
+        };
+        #[cfg(not(unix))]
+        let blocked: HashSet<(u64, u64)> = HashSet::new();
+        for (rel, inode) in hardlinks {
+            if !blocked.contains(&inode) {
+                out.push(rel);
+            }
         }
     }
     out
@@ -383,12 +440,10 @@ fn walk_non_git_files(root: &Path, policy: &external_files::PathPolicy) -> Vec<S
 
 fn rank_and_search(
     root: &Path,
-    policy: &external_files::PathPolicy,
+    policy: &PathPolicy,
     files: Vec<String>,
     needle: &str,
 ) -> Vec<FileSearchMatch> {
-    // 先在纯内存中对全量候选路径打分排序，再截断并执行磁盘 canonicalize/metadata/正文扫描，
-    // 消除超过 6000 文件的大仓库按字母序截断导致 src/、tests/、views/ 丢失的问题。
     let needle_chars: Vec<char> = needle.chars().collect();
     let mut ranked: Vec<(Option<i32>, String)> = files
         .into_iter()
@@ -402,14 +457,48 @@ fn rank_and_search(
     });
     ranked.truncate(MAX_WALK_FILES);
 
-    let mut results: Vec<FileSearchMatch> = Vec::new();
-    let mut content_matches: Vec<FileSearchMatch> = Vec::new();
-    let mut safe_files: Vec<String> = Vec::new();
-
+    // 1. 逐项快速核验路径边界与普通文件类型，将全部 `nlink > 1` 候选汇聚到单次 `find_sensitive_inodes` 批量扫描；
+    //    若已凑齐 MAX_SEARCH_MATCHES 条确定安全的非硬链文件名命中，直接早停（content_cap == 0）。
+    type VerifiedCandidate = (Option<i32>, String, u64, Option<(u64, u64)>);
+    let mut verified: Vec<VerifiedCandidate> = Vec::new();
+    let mut hardlink_inodes: Vec<(u64, u64)> = Vec::new();
+    let mut guaranteed_name_hits = 0usize;
     for (score, rel) in ranked {
-        let Ok(meta) = policy.verify_confined_regular_file(root, &rel) else {
+        let Ok(meta) = policy.verify_confined_regular_file_fast(root, &rel) else {
             continue;
         };
+        let hl = multi_hardlink_inode(&meta);
+        if let Some(id) = hl {
+            hardlink_inodes.push(id);
+        } else if score.is_some() {
+            guaranteed_name_hits += 1;
+        }
+        verified.push((score, rel, meta.len(), hl));
+        if guaranteed_name_hits >= MAX_SEARCH_MATCHES {
+            break;
+        }
+    }
+
+    #[cfg(unix)]
+    let blocked_inodes = if hardlink_inodes.is_empty() {
+        HashSet::new()
+    } else {
+        policy.find_sensitive_inodes(&hardlink_inodes)
+    };
+    #[cfg(not(unix))]
+    let blocked_inodes: HashSet<(u64, u64)> = HashSet::new();
+
+    let safe_inodes: HashSet<(u64, u64)> = hardlink_inodes
+        .into_iter()
+        .filter(|id| !blocked_inodes.contains(id))
+        .collect();
+
+    let mut results: Vec<FileSearchMatch> = Vec::new();
+    let mut safe_files: Vec<String> = Vec::new();
+    for (score, rel, len, hl) in verified {
+        if hl.is_some_and(|id| blocked_inodes.contains(&id)) {
+            continue;
+        }
         if score.is_some() && results.len() < MAX_SEARCH_MATCHES {
             results.push(FileSearchMatch {
                 path: rel.clone(),
@@ -417,47 +506,63 @@ fn rank_and_search(
                 preview: None,
             });
         }
-        if meta.len() <= MAX_SEARCH_FILE_BYTES {
+        if len <= MAX_SEARCH_FILE_BYTES {
             safe_files.push(rel);
         }
     }
 
     let content_cap = MAX_SEARCH_MATCHES.saturating_sub(results.len());
-    if content_cap > 0 {
-        for rel in safe_files {
-            if content_matches.len() >= content_cap {
-                break;
-            }
-            // 正文读取阶段现场以 O_NOFOLLOW + 逐级父目录 + (dev, ino) 校验打开，消除两阶段 TOCTOU 软链窗口。
-            let Ok((file, meta)) = policy.open_confined_regular_file(root, &rel) else {
-                continue;
+    if content_cap == 0 {
+        return results;
+    }
+
+    let ascii_needle = needle.is_ascii().then_some(needle.as_bytes());
+    let mut content_matches: Vec<FileSearchMatch> = Vec::new();
+    let mut bytes = Vec::new();
+    for rel in safe_files {
+        if content_matches.len() >= content_cap {
+            break;
+        }
+        // 正文读取阶段现场以 O_NOFOLLOW + 逐级父目录 + (dev, ino) + 批量缓存硬链校验单轮受限打开。
+        let Ok((file, meta)) =
+            policy.open_confined_regular_file_with_safe_inodes(root, &rel, &safe_inodes)
+        else {
+            continue;
+        };
+        if meta.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        bytes.clear();
+        if file
+            .take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
+            || is_probably_binary(&bytes)
+        {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(asc) = ascii_needle
+            && !contains_ascii_case_insensitive(text.as_bytes(), asc)
+        {
+            continue;
+        }
+        for (idx, line) in text.lines().enumerate() {
+            let matched = match ascii_needle {
+                Some(asc) => contains_ascii_case_insensitive(line.as_bytes(), asc),
+                None => line.to_lowercase().contains(needle),
             };
-            if meta.len() > MAX_SEARCH_FILE_BYTES {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if file
-                .take(MAX_SEARCH_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .is_err()
-                || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
-                || is_probably_binary(&bytes)
-            {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            for (idx, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(needle) {
-                    let trimmed = line.trim();
-                    let preview: String = trimmed.chars().take(MAX_PREVIEW_CHARS).collect();
-                    content_matches.push(FileSearchMatch {
-                        path: rel.clone(),
-                        line: Some((idx + 1) as u32),
-                        preview: Some(preview),
-                    });
-                    if content_matches.len() >= content_cap {
-                        break;
-                    }
+            if matched {
+                let trimmed = line.trim();
+                let preview: String = trimmed.chars().take(MAX_PREVIEW_CHARS).collect();
+                content_matches.push(FileSearchMatch {
+                    path: rel.clone(),
+                    line: Some((idx + 1) as u32),
+                    preview: Some(preview),
+                });
+                if content_matches.len() >= content_cap {
+                    break;
                 }
             }
         }

@@ -113,6 +113,9 @@ pub(super) async fn purge_invalid_provider_sessions_pool(
             .map_err(query_err)?;
         purged = purged.saturating_add(res.rows_affected());
     }
+    if detached_children > 0 {
+        super::search::clear_backfill_markers_tx(&mut tx).await?;
+    }
     tx.commit().await.map_err(query_err)?;
     Ok((purged, detached_children))
 }

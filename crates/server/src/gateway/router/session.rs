@@ -278,15 +278,15 @@ pub(super) async fn run_op(
     state: &Arc<AppState>,
     link_id: &str,
     session_id: String,
-    op: SessionOp,
+    mut op: SessionOp,
 ) -> Result<Reply, ErrorPayload> {
     let session_id = validate_id(&session_id, "会话 ID")?.to_owned();
-    match &op {
+    match &mut op {
         SessionOp::CancelQueue(qid) | SessionOp::PromoteQueue(qid) => {
-            validate_id(qid, "排队消息 ID")?;
+            *qid = validate_id(qid, "排队消息 ID")?.to_owned();
         }
         SessionOp::UpdateQueue(qid, text) => {
-            validate_id(qid, "排队消息 ID")?;
+            *qid = validate_id(qid, "排队消息 ID")?.to_owned();
             if text.len() > MAX_MESSAGE_TEXT_BYTES {
                 return Err(ErrorPayload::new(
                     ErrorCode::InvalidInput,
@@ -295,7 +295,7 @@ pub(super) async fn run_op(
             }
         }
         SessionOp::RespondApproval(aid, _, reason) => {
-            validate_id(aid, "审批 ID")?;
+            *aid = validate_id(aid, "审批 ID")?.to_owned();
             if let Some(reason_text) = reason
                 && reason_text.len() > MAX_MESSAGE_TEXT_BYTES
             {
@@ -306,7 +306,7 @@ pub(super) async fn run_op(
             }
         }
         SessionOp::RespondQuestion(qid, answer) => {
-            validate_id(qid, "提问 ID")?;
+            *qid = validate_id(qid, "提问 ID")?.to_owned();
             if answer.len() > MAX_MESSAGE_TEXT_BYTES {
                 return Err(ErrorPayload::new(
                     ErrorCode::InvalidInput,

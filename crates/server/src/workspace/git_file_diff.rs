@@ -229,6 +229,37 @@ pub(super) async fn build_untracked_preview(
     .await
 }
 
+/// 对已经由 `status --porcelain=v1` 确认的未跟踪文件直接构造合成 Diff（免去 200+ 次重复 `git ls-files` 子进程）。
+pub(super) async fn build_confirmed_untracked_preview_budget(
+    repo_root: &Path,
+    data_dir: &Path,
+    repo_rel: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), WorkspaceError> {
+    if max_bytes == 0 {
+        return Ok((String::new(), true));
+    }
+    let p = repo_rel.to_owned();
+    with_repo_paths(repo_root, data_dir, move |paths| {
+        let Some(file) = paths.worktree_file(&p) else {
+            return (String::new(), false);
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.contains(&0)
+            || is_probably_binary(&bytes)
+        {
+            return (String::new(), false);
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        format_untracked_synthetic_diff(&p, &text, max_bytes)
+    })
+    .await
+}
+
 pub(super) async fn build_untracked_preview_budget(
     repo_root: &Path,
     data_dir: &Path,
@@ -268,25 +299,7 @@ pub(super) async fn build_untracked_preview_budget(
     if untracked.strip_suffix('\0') != Some(repo_rel) {
         return Ok((String::new(), false));
     }
-    let p = repo_rel.to_owned();
-    with_repo_paths(repo_root, data_dir, move |paths| {
-        let Some(file) = paths.worktree_file(&p) else {
-            return (String::new(), false);
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.contains(&0)
-            || is_probably_binary(&bytes)
-        {
-            return (String::new(), false);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        format_untracked_synthetic_diff(&p, &text, max_bytes)
-    })
-    .await
+    build_confirmed_untracked_preview_budget(repo_root, data_dir, repo_rel, max_bytes).await
 }
 
 /// 解析工作区 `--name-status -z` 结果；大仓库超限截断且未命中前缀时：

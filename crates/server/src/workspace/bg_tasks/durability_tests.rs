@@ -30,9 +30,9 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
     let timer_task = h.mgr.find_task("s1", &timer.id).await.unwrap();
     // 不启动真实命令，精确控制命令的终态提交发生在定时器驱动退出之后。
     let (cmd, _rx) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
-    let (_, gate) = h
-        .mgr
-        .persist_and_insert_with_slot("s1", cmd.clone(), None)
+    let gate = Arc::new(Mutex::new(()));
+    h.mgr
+        .persist_and_insert_with_slot("s1", cmd.clone(), None, delivery::PendingDriver::Noop)
         .await
         .unwrap();
     h.mgr.begin_shutdown();
@@ -164,7 +164,7 @@ async fn escaped_logs_shrink_to_fit_without_blocking_cancel() {
         let (task, rx) =
             ManagedTask::new(BgTaskKind::Command, None, "输出".into(), None, None, None);
         h.mgr
-            .persist_and_insert_with_slot("s1", task.clone(), None)
+            .persist_and_insert_with_slot("s1", task.clone(), None, delivery::PendingDriver::Noop)
             .await
             .unwrap();
         running.push((task, rx));
@@ -241,7 +241,12 @@ async fn stop_waits_for_driver_outside_snapshot_lock() {
             None,
         );
         h.mgr
-            .persist_and_insert_with_slot("s1", command.clone(), None)
+            .persist_and_insert_with_slot(
+                "s1",
+                command.clone(),
+                None,
+                delivery::PendingDriver::Noop,
+            )
             .await
             .unwrap();
         let stopping = async {
@@ -419,6 +424,8 @@ async fn finalize_insert_and_send_failure_rollback_task_awake_guard_slot_and_sna
             new_wake_gate: Arc::new(Mutex::new(())),
             slot: Some(slot_a),
             rollback_snap: None,
+            driver: delivery::PendingDriver::Noop,
+            io_guard: Arc::new(Mutex::new(())).lock_owned().await,
         },
         tx,
     )

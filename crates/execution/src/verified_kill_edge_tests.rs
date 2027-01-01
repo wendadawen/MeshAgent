@@ -506,3 +506,73 @@ fn missing_initial_group_leader_blocks_bare_pgid_sweep() {
     );
     assert!(expand_live_tracked(&ctx, &mut tracked, &snap1).is_empty());
 }
+
+#[test]
+fn expand_live_tracked_blocks_double_pid_reuse_chain() {
+    let snap0 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 100 S Mon Dec 5 10:00:02 2026\n\
+         102 101 100 S Mon Dec 5 10:00:02 2026\n",
+    );
+    let subtree = collect_verified_subtree_top_down(50, 100, 101, &snap0).expect("初始子树");
+    let subtree_pids: HashSet<u32> = subtree.iter().map(|r| r.pid).collect();
+    let ctx = TreeContext::from_snapshot(50, 100, subtree[0].clone(), &snap0, &subtree_pids)
+        .expect("ctx");
+    let mut tracked: HashMap<u32, ProcessRecord> =
+        subtree.into_iter().map(|r| (r.pid, r)).collect();
+
+    // 101 被无关进程复用（started 改变），102 挂到 101 名下且自举 pgid=102，不得借未核验的 101 放宽。
+    let snap1 = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         101 999 101 S Mon Dec 5 10:00:09 2026\n\
+         102 101 102 S Mon Dec 5 10:00:02 2026\n",
+    );
+    assert!(expand_live_tracked(&ctx, &mut tracked, &snap1).is_empty());
+    assert!(!tracked.contains_key(&101));
+    assert!(!tracked.contains_key(&102));
+}
+
+#[tokio::test]
+async fn target_becoming_zombie_before_signal_without_other_descendants_returns_not_found() {
+    struct ZombifyingOps {
+        snap: Vec<ProcessRecord>,
+    }
+
+    impl TreeKillOps for ZombifyingOps {
+        async fn snapshot(&self) -> Option<Vec<ProcessRecord>> {
+            Some(self.snap.clone())
+        }
+
+        async fn identity(&self, _pid: u32) -> Option<(u32, String)> {
+            None
+        }
+
+        async fn identity_raw(&self, pid: u32) -> Option<(u32, bool, String)> {
+            self.snap
+                .iter()
+                .find(|r| r.pid == pid)
+                .map(|r| (r.pgid, true, r.started.clone()))
+        }
+
+        fn send_pid(&self, _pid: u32, _signal: ProcessSignal) -> io::Result<()> {
+            Err(io::Error::other("僵尸目标不应发信号"))
+        }
+
+        fn send_group(&self, _pgid: u32, _signal: ProcessSignal) -> io::Result<()> {
+            Err(io::Error::other("僵尸目标不应发信号"))
+        }
+    }
+
+    let snap = parse_process_records_with_stat(
+        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
+         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
+         101 100 101 S Mon Dec 5 10:00:02 2026\n",
+    );
+    let ops = ZombifyingOps { snap };
+    let res = kill_process_tree_with(&ops, 50, 100, 101, ZERO_POLICY).await;
+    assert_eq!(
+        res.expect_err("目标独自僵尸化应返回 NotFound").kind(),
+        io::ErrorKind::NotFound
+    );
+}

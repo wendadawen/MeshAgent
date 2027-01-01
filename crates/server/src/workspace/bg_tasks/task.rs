@@ -446,6 +446,7 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
 /// - 若快照中仍存在 `row.pid == leader_pid`，说明 `leader_pid` 已被内核复用（POSIX 保证进程组尚未清空前内核绝不复用其 PGID 对应的 PID），原进程组必已无存活成员，直接返回空列表避免误杀；
 /// - 若不存在 `row.pid == leader_pid`，则所有 `row.pgid == leader_pid` 的存活进程均属刚退出进程组的遗留后代。
 #[cfg(any(unix, test))]
+#[cfg(test)]
 pub(super) fn collect_unreused_group_descendants(
     leader_pid: u32,
     rows: &[mesh_execution::ProcessSnapshot],
@@ -475,20 +476,9 @@ pub(super) fn collect_unreused_group_descendants(
 }
 
 pub(super) async fn snapshot_group_descendants(leader_pid: Option<u32>) -> Vec<(u32, String)> {
-    #[cfg(unix)]
-    {
-        match leader_pid {
-            Some(pid) => mesh_execution::snapshot_processes()
-                .await
-                .map(|rows| collect_unreused_group_descendants(pid, &rows))
-                .unwrap_or_default(),
-            None => Vec::new(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = leader_pid;
-        Vec::new()
+    match leader_pid {
+        Some(pid) => mesh_execution::snapshot_group_descendants_lite(pid).await,
+        None => Vec::new(),
     }
 }
 
@@ -515,16 +505,19 @@ pub(super) async fn wait_child_with_pre_reap_group(
     (outcome, descendants)
 }
 
-/// 对组长退出后采样到的后代逐个复核 `(pgid, started)` 或 `(pid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
+/// 对组长退出后采样到的后代批量复核 `(pid, started)` 身份后终止，绝不按已回收 PGID 盲杀。
 pub(super) async fn reap_verified_descendants(
     leader_pid: Option<u32>,
     descendants: &[(u32, String)],
 ) {
     #[cfg(unix)]
-    if let Some(_pgid) = leader_pid {
+    if leader_pid.is_some() && !descendants.is_empty() {
+        let pids: Vec<u32> = descendants.iter().map(|(pid, _)| *pid).collect();
+        let live = mesh_execution::batch_process_identities(&pids).await;
         for (pid, expected_start) in descendants {
-            if let Some((_cur_pgid, cur_started)) = mesh_execution::process_identity(*pid).await
-                && cur_started == *expected_start
+            if live
+                .get(pid)
+                .is_some_and(|(_, cur_started)| cur_started == expected_start)
             {
                 let _ = mesh_execution::kill_pid(*pid, mesh_execution::ProcessSignal::Kill);
             }

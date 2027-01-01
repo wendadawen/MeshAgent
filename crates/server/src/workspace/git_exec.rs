@@ -1,10 +1,11 @@
 //! 隔离只读 Git 子进程执行层：清理宿主机覆写环境、禁用驱动与网络懒拉取、注入子模块安全守卫。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -327,12 +328,94 @@ pub(super) async fn exec_isolated_git(
         .map_err(|err| WorkspaceError::Git(format!("执行 {label} 失败: {err}")))
 }
 
+const DRIVER_CACHE_TTL: Duration = Duration::from_secs(2);
+const DRIVER_CACHE_CAP: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConfigStamp {
+    repo_config_mtime: Option<(SystemTime, u64)>,
+    home_config_mtime: Option<(SystemTime, u64)>,
+}
+
+struct CachedDriverDisables {
+    stamp: ConfigStamp,
+    cached_at: Instant,
+    args: Vec<String>,
+}
+
+fn file_mtime_len(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn resolve_git_config_path(dir: &Path) -> Option<PathBuf> {
+    let anc = dir
+        .ancestors()
+        .find(|a| std::fs::symlink_metadata(a.join(".git")).is_ok())?;
+    let git_entry = anc.join(".git");
+    let meta = std::fs::symlink_metadata(&git_entry).ok()?;
+    if meta.is_dir() {
+        return Some(git_entry.join("config"));
+    }
+    if meta.is_file() {
+        let raw = std::fs::read_to_string(&git_entry).ok()?;
+        let target = raw
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let resolved = if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            anc.join(target)
+        };
+        return Some(resolved.join("config"));
+    }
+    None
+}
+
+fn probe_driver_cache_key(dir: &Path) -> Option<(PathBuf, ConfigStamp)> {
+    let canon = std::fs::canonicalize(dir).ok()?;
+    let repo_cfg = resolve_git_config_path(&canon)?;
+    let repo_config_mtime = file_mtime_len(&repo_cfg);
+    let home_config_mtime = crate::util::home_dir()
+        .map(|h| h.join(".gitconfig"))
+        .and_then(|p| file_mtime_len(&p));
+    Some((
+        canon,
+        ConfigStamp {
+            repo_config_mtime,
+            home_config_mtime,
+        },
+    ))
+}
+
+fn driver_disable_cache() -> &'static StdMutex<HashMap<PathBuf, CachedDriverDisables>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, CachedDriverDisables>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
 /// 由 `git config` 作为单一真源在只读隔离环境下枚举仓库生效的全部 `filter.*`/`diff.*`/`remote.*`/`protocol.*` 配置并强制禁用；
-/// 任何配置损坏、超限、超时或异常退出一律 fail-closed，拒绝执行后续 `git` 命令。
+/// 按 `(canon_repo, .git/config mtime, ~/.gitconfig mtime)` 短期缓存（2s TTL），任何配置损坏、超限、超时或异常退出一律 fail-closed。
 pub(super) async fn collect_repo_driver_disables(
     dir: &Path,
     timeout: Duration,
 ) -> Result<Vec<String>, WorkspaceError> {
+    let dir_owned = dir.to_path_buf();
+    let cache_key = tokio::task::spawn_blocking(move || probe_driver_cache_key(&dir_owned))
+        .await
+        .ok()
+        .flatten();
+    if let Some((ref key_path, ref stamp)) = cache_key {
+        let guard = crate::util::lock_unpoisoned(driver_disable_cache());
+        if let Some(entry) = guard.get(key_path)
+            && entry.stamp == *stamp
+            && entry.cached_at.elapsed() < DRIVER_CACHE_TTL
+        {
+            return Ok(entry.args.clone());
+        }
+    }
     let (out, err, truncated, status) = exec_isolated_git(
         dir,
         &[],
@@ -353,9 +436,9 @@ pub(super) async fn collect_repo_driver_disables(
             "仓库 Git 驱动配置输出超过安全上限，已拒绝执行".into(),
         ));
     }
-    match status.and_then(|s| s.code()) {
-        Some(0) => parse_driver_disables(&out),
-        Some(1) if out.is_empty() && err.iter().all(u8::is_ascii_whitespace) => Ok(Vec::new()),
+    let disables = match status.and_then(|s| s.code()) {
+        Some(0) => parse_driver_disables(&out)?,
+        Some(1) if out.is_empty() && err.iter().all(u8::is_ascii_whitespace) => Vec::new(),
         code => {
             let detail = String::from_utf8_lossy(&err).trim().to_owned();
             let reason = if detail.is_empty() {
@@ -363,11 +446,26 @@ pub(super) async fn collect_repo_driver_disables(
             } else {
                 detail
             };
-            Err(WorkspaceError::Git(format!(
+            return Err(WorkspaceError::Git(format!(
                 "仓库 Git 配置安全检查失败（已拒绝执行）: {reason}"
-            )))
+            )));
         }
+    };
+    if let Some((key_path, stamp)) = cache_key {
+        let mut guard = crate::util::lock_unpoisoned(driver_disable_cache());
+        if guard.len() >= DRIVER_CACHE_CAP && !guard.contains_key(&key_path) {
+            guard.clear();
+        }
+        guard.insert(
+            key_path,
+            CachedDriverDisables {
+                stamp,
+                cached_at: Instant::now(),
+                args: disables.clone(),
+            },
+        );
     }
+    Ok(disables)
 }
 
 /// 对可能触发子模块工作树递归扫描的只读子命令追加 CLI 级 `--ignore-submodules=dirty`，

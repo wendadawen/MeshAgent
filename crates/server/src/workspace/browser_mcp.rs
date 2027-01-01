@@ -68,7 +68,7 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
         .map_err(|err| format!("写出私有浏览器配置失败: {err}"))?;
     let _cfg_guard = TempConfigGuard(cfg_path.clone());
 
-    let term_sig = wait_termination_signal();
+    let term_sig = subscribe_termination_signal();
     let spawn_child = || {
         let mut cmd = build_playwright_command(&enriched_path, &cfg_path)?;
         cmd.env("PATH", &enriched_path)
@@ -96,31 +96,35 @@ pub async fn run_browser_mcp(data_dir: &Path, cdp_endpoint: &str) -> Result<(), 
     bridge::run_supervised_bridge(&output_dir, spawn_child, term_sig).await
 }
 
-/// 等待外部终止信号（Unix: `SIGTERM` / `SIGINT`），确保 `_cfg_guard` 析构删除 `pw-*.json` 并终止子进程组（BUG-080 / BUG-461）。
-async fn wait_termination_signal() {
+/// 提前同步注册外部终止信号监听（Unix: `SIGTERM` / `SIGINT`），避免首次启动子进程握手期间丢失信号（BUG-080 / BUG-461）。
+fn subscribe_termination_signal() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         let mut sigint = signal(SignalKind::interrupt()).ok();
-        tokio::select! {
-            _ = async {
-                match sigterm.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
-            _ = async {
-                match sigint.as_mut() {
-                    Some(s) => { s.recv().await; }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
+        async move {
+            tokio::select! {
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(s) => { s.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+                _ = async {
+                    match sigint.as_mut() {
+                        Some(s) => { s.recv().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 //! SQLite 行映射、表结构与枚举编解码。
 
-use mesh_protocol::{Event, EventEnvelope, Session};
-use serde::Serialize;
+use mesh_protocol::{
+    CollabTurnStatus, Event, EventEnvelope, PermissionMode, Session, SessionStatus,
+};
 use serde::de::DeserializeOwned;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Executor, FromRow, Row, Sqlite, SqlitePool};
@@ -132,100 +133,29 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
     })
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct VariantErr(String);
-
-impl serde::ser::Error for VariantErr {
-    fn custom<T: std::fmt::Display>(msg: T) -> Self {
-        Self(msg.to_string())
+pub(super) const fn permission_as_str(value: PermissionMode) -> &'static str {
+    match value {
+        PermissionMode::Auto => "auto",
+        PermissionMode::Ask => "ask",
     }
 }
 
-/// 零堆分配提取 unit 枚举变体的 serde 名称，消除 `serde_json::Value::String` 中间分配。
-struct UnitVariantSer;
-
-macro_rules! reject_ser {
-    ($($name:ident($($arg:ty),*) -> $ret:ty),* $(,)?) => {
-        $(
-            fn $name(self, $(_: $arg),*) -> Result<$ret, Self::Error> {
-                Err(VariantErr("枚举编码结果不是字符串".into()))
-            }
-        )*
-    };
-}
-
-impl serde::Serializer for UnitVariantSer {
-    type Ok = &'static str;
-    type Error = VariantErr;
-    type SerializeSeq = serde::ser::Impossible<&'static str, VariantErr>;
-    type SerializeTuple = serde::ser::Impossible<&'static str, VariantErr>;
-    type SerializeTupleStruct = serde::ser::Impossible<&'static str, VariantErr>;
-    type SerializeTupleVariant = serde::ser::Impossible<&'static str, VariantErr>;
-    type SerializeMap = serde::ser::Impossible<&'static str, VariantErr>;
-    type SerializeStruct = serde::ser::Impossible<&'static str, VariantErr>;
-    type SerializeStructVariant = serde::ser::Impossible<&'static str, VariantErr>;
-
-    reject_ser!(
-        serialize_bool(bool) -> Self::Ok,
-        serialize_i8(i8) -> Self::Ok,
-        serialize_i16(i16) -> Self::Ok,
-        serialize_i32(i32) -> Self::Ok,
-        serialize_i64(i64) -> Self::Ok,
-        serialize_u8(u8) -> Self::Ok,
-        serialize_u16(u16) -> Self::Ok,
-        serialize_u32(u32) -> Self::Ok,
-        serialize_u64(u64) -> Self::Ok,
-        serialize_f32(f32) -> Self::Ok,
-        serialize_f64(f64) -> Self::Ok,
-        serialize_char(char) -> Self::Ok,
-        serialize_str(&str) -> Self::Ok,
-        serialize_bytes(&[u8]) -> Self::Ok,
-        serialize_none() -> Self::Ok,
-        serialize_unit() -> Self::Ok,
-        serialize_unit_struct(&'static str) -> Self::Ok,
-        serialize_seq(Option<usize>) -> Self::SerializeSeq,
-        serialize_tuple(usize) -> Self::SerializeTuple,
-        serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct,
-        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant,
-        serialize_map(Option<usize>) -> Self::SerializeMap,
-        serialize_struct(&'static str, usize) -> Self::SerializeStruct,
-        serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant,
-    );
-
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        variant: &'static str,
-    ) -> Result<Self::Ok, Self::Error> {
-        Ok(variant)
-    }
-    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
-        Err(VariantErr("枚举编码结果不是字符串".into()))
-    }
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: &T,
-    ) -> Result<Self::Ok, Self::Error> {
-        Err(VariantErr("枚举编码结果不是字符串".into()))
-    }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: &T,
-    ) -> Result<Self::Ok, Self::Error> {
-        Err(VariantErr("枚举编码结果不是字符串".into()))
+pub(super) const fn session_status_as_str(value: SessionStatus) -> &'static str {
+    match value {
+        SessionStatus::Idle => "idle",
+        SessionStatus::Running => "running",
+        SessionStatus::WaitingApproval => "waiting_approval",
+        SessionStatus::Error => "error",
     }
 }
 
-pub(super) fn enum_token<T: Serialize>(value: &T) -> Result<&'static str, StoreError> {
-    value
-        .serialize(UnitVariantSer)
-        .map_err(|err| StoreError::Codec(err.0))
+pub(super) const fn collab_status_as_str(value: CollabTurnStatus) -> &'static str {
+    match value {
+        CollabTurnStatus::Running => "running",
+        CollabTurnStatus::Done => "done",
+        CollabTurnStatus::Error => "error",
+        CollabTurnStatus::Interrupted => "interrupted",
+    }
 }
 
 pub(super) fn parse_enum<T: DeserializeOwned>(text: &str) -> Result<T, StoreError> {
@@ -419,9 +349,9 @@ pub(super) async fn write_session<'a>(
     db: impl Executor<'a, Database = Sqlite>,
     session: &'a Session,
 ) -> Result<(), StoreError> {
-    let provider = enum_token(&session.provider)?;
-    let permission = enum_token(&session.permission)?;
-    let status = enum_token(&session.status)?;
+    let provider = session.provider.as_str();
+    let permission = permission_as_str(session.permission);
+    let status = session_status_as_str(session.status);
     let archived = i64::from(session.archived);
     let unread = i64::from(session.unread);
     let fast = i64::from(session.fast);

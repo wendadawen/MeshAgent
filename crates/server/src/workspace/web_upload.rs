@@ -2,16 +2,14 @@
 //! 经 `O_NOFOLLOW | O_NONBLOCK` + 单硬链校验生成只读快照以消除软链 TOCTOU）。
 
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::fs_util::{
-    apply_no_follow_nonblock, ensure_real_dir, same_file_identity, verify_single_hardlink,
-};
+use crate::fs_util::ensure_real_dir;
 use crate::workspace::external_files::{
-    PathPolicy, expand_tilde_path, is_absolute_path_str, lexical_normalize, path_starts_with_safe,
-    strip_verbatim_prefix,
+    ConfinedOpenOpts, PathPolicy, expand_tilde_path, is_absolute_path_str, lexical_normalize,
+    path_starts_with_safe, strip_verbatim_prefix,
 };
 use crate::workspace::traits::WorkspaceError;
 
@@ -403,7 +401,7 @@ fn collect_upload_roots(
     Ok((owner_dir, roots))
 }
 
-/// 在受控根目录内逐级校验无符号链接、敏感策略与单硬链，再以 `O_NOFOLLOW | O_NONBLOCK` 打开普通文件。
+/// 在受控根目录内逐级校验无符号链接、敏感策略与单硬链，再以 `O_NOFOLLOW | O_NONBLOCK` 打开普通文件（复用 `PathPolicy::open_confined_segments` 单一真源）。
 fn open_confined_upload_source(
     root: &UploadRoot,
     rel_segs: &[OsString],
@@ -414,98 +412,25 @@ fn open_confined_upload_source(
             "安全限制：上传路径不能为目录".into(),
         ));
     }
-    let deny = |msg: &str| WorkspaceError::InvalidPath(msg.to_owned());
-    let root_meta =
-        fs::symlink_metadata(&root.canon).map_err(|_| deny("安全限制：上传根目录不可访问"))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(deny("安全限制：上传根目录无效或为符号链接"));
-    }
-    if root.check_policy && policy.is_sensitive(&root.canon) {
-        return Err(deny("安全限制：禁止上传敏感目录文件"));
-    }
-
-    let mut ancestors = Vec::with_capacity(rel_segs.len());
-    let mut cur = root.canon.clone();
-    ancestors.push((cur.clone(), root_meta));
-    for dir_seg in &rel_segs[..rel_segs.len() - 1] {
-        cur.push(dir_seg);
-        if root.check_policy && policy.is_sensitive(&cur) {
-            return Err(deny("安全限制：禁止上传敏感目录文件"));
-        }
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|_| deny("安全限制：上传文件父目录不存在或无法访问"))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(deny("安全限制：上传路径禁止经过符号链接或非目录"));
-        }
-        ancestors.push((cur.clone(), meta));
-    }
-
     let leaf_name = rel_segs[rel_segs.len() - 1].clone();
-    let abs = cur.join(&leaf_name);
-    if root.check_policy && policy.is_sensitive(&abs) {
-        return Err(deny(
-            "安全限制：禁止上传 Hub 内部状态或 Electron userData 文件",
+    let (file, after) = policy
+        .open_confined_segments(
+            &root.canon,
+            rel_segs,
+            ConfinedOpenOpts {
+                check_policy: root.check_policy,
+                require_single_hardlink: true,
+                safe_inodes: None,
+            },
+        )
+        .map_err(|err| {
+            WorkspaceError::InvalidPath(format!("安全限制：无法打开上传文件（{err}）"))
+        })?;
+    if after.len() > MAX_UPLOAD_FILE_BYTES {
+        return Err(WorkspaceError::InvalidPath(
+            "安全限制：单个上传文件超过 100 MiB 上限".into(),
         ));
     }
-    let before =
-        fs::symlink_metadata(&abs).map_err(|_| deny("安全限制：上传文件不存在或无法访问"))?;
-    if before.file_type().is_symlink() || !before.is_file() {
-        return Err(deny("安全限制：仅允许上传普通文件，拒绝符号链接"));
-    }
-    verify_single_hardlink(&before, &abs).map_err(|_| deny("安全限制：拒绝上传多硬链接文件"))?;
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    apply_no_follow_nonblock(&mut options);
-    let file = options
-        .open(&abs)
-        .map_err(|_| deny("安全限制：无法以安全模式打开上传文件"))?;
-    let after = file
-        .metadata()
-        .map_err(|_| deny("安全限制：无法读取上传文件元数据"))?;
-    if !after.is_file() || !same_file_identity(&before, &after) {
-        return Err(deny("安全限制：打开期间上传文件身份发生变化"));
-    }
-    verify_single_hardlink(&after, &abs).map_err(|_| deny("安全限制：拒绝上传多硬链接文件"))?;
-    if root.check_policy && policy.is_sensitive_inode(&after) {
-        return Err(deny("安全限制：禁止上传敏感硬链接文件"));
-    }
-    if after.len() > MAX_UPLOAD_FILE_BYTES {
-        return Err(deny("安全限制：单个上传文件超过 100 MiB 上限"));
-    }
-
-    // 打开后复核逐级父目录、末级 lstat 与规范路径均未发生软链替换或越界。
-    for (anc_path, prev_meta) in &ancestors {
-        let cur_meta = fs::symlink_metadata(anc_path)
-            .map_err(|_| deny("安全限制：打开期间上传父目录发生变化"))?;
-        if cur_meta.file_type().is_symlink()
-            || !cur_meta.is_dir()
-            || !same_file_identity(prev_meta, &cur_meta)
-        {
-            return Err(deny("安全限制：打开期间上传父目录结构发生变化"));
-        }
-    }
-    let after_lstat =
-        fs::symlink_metadata(&abs).map_err(|_| deny("安全限制：打开期间上传文件发生变化"))?;
-    if after_lstat.file_type().is_symlink()
-        || !after_lstat.is_file()
-        || !same_file_identity(&after_lstat, &after)
-    {
-        return Err(deny("安全限制：打开期间上传文件已被替换"));
-    }
-    let after_canon =
-        fs::canonicalize(&abs).map_err(|_| deny("安全限制：无法校验上传文件规范路径"))?;
-    if !path_starts_with_safe(&after_canon, &root.canon)
-        || (root.check_policy && policy.is_sensitive(&after_canon))
-    {
-        return Err(deny("安全限制：上传文件越出白名单目录"));
-    }
-    let canon_meta =
-        fs::metadata(&after_canon).map_err(|_| deny("安全限制：无法校验上传文件规范路径元数据"))?;
-    if !same_file_identity(&canon_meta, &after) {
-        return Err(deny("安全限制：打开后上传文件规范路径身份不匹配"));
-    }
-
     Ok((file, after, leaf_name))
 }
 

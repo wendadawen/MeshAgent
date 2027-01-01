@@ -196,16 +196,12 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
         created_at: q.created_at,
     };
     {
-        let mut qs = h.coord.questions.lock().await;
+        let mut qs = crate::util::lock_unpoisoned(&h.coord.questions);
         qs.notified.insert(q_key.clone());
         qs.fail_escalate_remaining = 1;
     }
     arm_escalation_timer_for_test(&h.coord, &item).await;
-    let initial_tok = h
-        .coord
-        .questions
-        .lock()
-        .await
+    let initial_tok = crate::util::lock_unpoisoned(&h.coord.questions)
         .armed
         .get(&q_key)
         .map(|(t, _)| *t)
@@ -214,11 +210,7 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
     // 等待首次上报失败后重挂新一代定时器令牌，确认期间保留 `notified` 去重键。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let cur_tok = h
-            .coord
-            .questions
-            .lock()
-            .await
+        let cur_tok = crate::util::lock_unpoisoned(&h.coord.questions)
             .armed
             .get(&q_key)
             .map(|(t, _)| *t);
@@ -230,8 +222,15 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
         }
         tokio::task::yield_now().await;
     }
-    assert_eq!(h.coord.questions.lock().await.fail_escalate_remaining, 0);
-    assert!(h.coord.questions.lock().await.notified.contains(&q_key));
+    assert_eq!(
+        crate::util::lock_unpoisoned(&h.coord.questions).fail_escalate_remaining,
+        0
+    );
+    assert!(
+        crate::util::lock_unpoisoned(&h.coord.questions)
+            .notified
+            .contains(&q_key)
+    );
 
     // 重试必须成功上报人工并同时清空 notified 与 armed。
     wait_session_ev(
@@ -242,11 +241,13 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
     .await?;
     let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let qs = h.coord.questions.lock().await;
-        if !qs.notified.contains(&q_key) && !qs.armed.contains_key(&q_key) {
+        let done = {
+            let qs = crate::util::lock_unpoisoned(&h.coord.questions);
+            !qs.notified.contains(&q_key) && !qs.armed.contains_key(&q_key)
+        };
+        if done {
             break;
         }
-        drop(qs);
         if tokio::time::Instant::now() >= cleanup_deadline {
             return Err("上报成功后去重键与定时器占位未清理".into());
         }
@@ -300,7 +301,11 @@ async fn stopping_skips_arming_and_probe_failure_defers_unauthorized_escalation(
     };
     h.coord.shutdown();
     arm_escalation_timer_for_test(&h.coord, &item).await;
-    assert!(!h.coord.questions.lock().await.armed.contains_key(&q_key));
+    assert!(
+        !crate::util::lock_unpoisoned(&h.coord.questions)
+            .armed
+            .contains_key(&q_key)
+    );
 
     h.hub.manager.shutdown_all().await;
     Ok(())
@@ -317,11 +322,18 @@ async fn immediate_escalate_failure_rearms_backoff_timer_and_recovers() -> Resul
     let q = wait_question_request(&mut rx, &child_id, Some(true)).await?;
     let q_key = (child_id.clone(), q.id.clone(), q.created_at);
 
-    h.coord.questions.lock().await.fail_escalate_remaining = 1;
+    crate::util::lock_unpoisoned(&h.coord.questions).fail_escalate_remaining = 1;
     escalate_pending_questions(&h.coord, Some(&parent.id)).await;
     // 立即上报失败后必须已挂上退避重试定时器，不能丢成无人看管。
-    assert!(h.coord.questions.lock().await.armed.contains_key(&q_key));
-    assert_eq!(h.coord.questions.lock().await.fail_escalate_remaining, 0);
+    assert!(
+        crate::util::lock_unpoisoned(&h.coord.questions)
+            .armed
+            .contains_key(&q_key)
+    );
+    assert_eq!(
+        crate::util::lock_unpoisoned(&h.coord.questions).fail_escalate_remaining,
+        0
+    );
 
     wait_session_ev(
         &mut rx,
@@ -331,7 +343,10 @@ async fn immediate_escalate_failure_rearms_backoff_timer_and_recovers() -> Resul
     .await?;
     let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if !h.coord.questions.lock().await.armed.contains_key(&q_key) {
+        if !crate::util::lock_unpoisoned(&h.coord.questions)
+            .armed
+            .contains_key(&q_key)
+        {
             break;
         }
         if tokio::time::Instant::now() >= cleanup_deadline {

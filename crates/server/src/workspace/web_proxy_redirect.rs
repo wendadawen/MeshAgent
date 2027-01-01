@@ -38,7 +38,7 @@ pub(super) fn validate_fetch_response_headers(
         if hdr.eq_ignore_ascii_case("location") {
             validate_redirect_url(value, blocked_ports)?;
         } else if hdr.eq_ignore_ascii_case("refresh")
-            && let Some(target) = extract_refresh_url(value)
+            && let Some(target) = parse_refresh_url(value)?
         {
             validate_redirect_url(target, blocked_ports)?;
         }
@@ -74,56 +74,75 @@ fn validate_redirect_url(raw: &str, blocked_ports: &[u16]) -> Result<(), &'stati
         .map_err(|_| "重定向目标地址无效或命中协议/SSRF 安全限制")
 }
 
-/// 字节安全解析 HTTP `Refresh` 头中的跳转 URL：
-/// - 绝不对任意 UTF-8 文本做裸字节切片（防止 `0;a中` 触发 panic）；
-/// - 兼容前导 `+`/`-`、连续分隔符 `;`/`,` 与前置参数（如 `+0;url=...`、`0; ;url=...`、`0;foo=1;url=...`）。
-pub(super) fn extract_refresh_url(raw: &str) -> Option<&str> {
-    let mut s = raw.trim_ascii_start();
-    if let Some(after_sign) = s.strip_prefix(['+', '-']) {
-        s = after_sign;
+/// 严格按单一分隔符解析 HTTP `Refresh` 头中的跳转 URL（fail-closed）：
+/// - 纯延时自刷新（如 `Refresh: 5`）返回 `Ok(None)`；
+/// - 跳过前导延时与单个分隔符 `;`/`,` 后，仅对紧随其后的整段剩余字符串剥离可选前导 `url=`（忽略大小写）与成对引号；
+/// - 严禁按 `;`/`,` 切段跳扫，空目标、不成对引号、尾随垃圾或不可解析头一律返回 `Err`。
+pub(super) fn parse_refresh_url(raw: &str) -> Result<Option<&str>, &'static str> {
+    let mut s = raw.trim_ascii();
+    if s.is_empty() {
+        return Err("Refresh 响应头不能为空");
     }
-    if s.as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
-    {
-        let end = s
-            .find(|c: char| c == ';' || c == ',' || c.is_ascii_whitespace())
-            .unwrap_or(s.len());
-        s = &s[end..];
+    if let Some(after_plus) = s.strip_prefix('+') {
+        s = after_plus;
+    }
+    let digit_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return Err("Refresh 响应头缺少合法延时前缀");
+    }
+    s = &s[digit_end..];
+    if let Some(after_dot) = s.strip_prefix('.') {
+        let frac_end = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        s = &after_dot[frac_end..];
     }
     s = s.trim_ascii_start();
-    let mut first_param: Option<&str> = None;
-    for raw_part in s.split([';', ',']) {
-        let part = raw_part.trim_ascii_start();
-        if part.is_empty() {
-            continue;
-        }
-        if part
-            .as_bytes()
-            .get(..3)
-            .is_some_and(|head| head.eq_ignore_ascii_case(b"url"))
-            && let Some(rest) = part[3..].trim_ascii_start().strip_prefix('=')
-        {
-            let target = strip_optional_quotes(rest.trim_ascii_start());
-            return (!target.is_empty()).then_some(target);
-        }
-        if first_param.is_none() {
-            first_param = Some(part);
-        }
+    if s.is_empty() {
+        return Ok(None);
     }
-    let target = strip_optional_quotes(first_param?);
-    (!target.is_empty()).then_some(target)
+    let Some(after_sep) = s.strip_prefix([';', ',']) else {
+        return Err("Refresh 响应头延时后缺少合法分隔符");
+    };
+    let mut rest = after_sep.trim_ascii();
+    if rest.is_empty() || rest.starts_with([';', ',']) {
+        return Err("Refresh 跳转目标为空或包含多余分隔符");
+    }
+    if rest
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"url"))
+        && let Some(after_eq) = rest[3..].trim_ascii_start().strip_prefix('=')
+    {
+        rest = after_eq.trim_ascii();
+    }
+    let target = strip_paired_quotes(rest)?;
+    if target.is_empty() {
+        return Err("Refresh 跳转目标不能为空");
+    }
+    Ok(Some(target))
 }
 
-fn strip_optional_quotes(raw: &str) -> &str {
-    let s = if let Some(rest) = raw.strip_prefix('\'') {
-        rest.split('\'').next().unwrap_or(rest)
-    } else if let Some(rest) = raw.strip_prefix('"') {
-        rest.split('"').next().unwrap_or(rest)
+#[cfg(test)]
+pub(super) fn extract_refresh_url(raw: &str) -> Option<&str> {
+    parse_refresh_url(raw).ok().flatten()
+}
+
+fn strip_paired_quotes(raw: &str) -> Result<&str, &'static str> {
+    let first = raw.as_bytes().first().copied();
+    if matches!(first, Some(b'\'' | b'"')) {
+        let q = first.unwrap_or(b'"') as char;
+        let inner = raw
+            .strip_prefix(q)
+            .and_then(|s| s.strip_suffix(q))
+            .ok_or("Refresh 跳转目标引号未成对闭合")?;
+        if inner.contains(q) {
+            return Err("Refresh 跳转目标包含未闭合或多余引号");
+        }
+        Ok(inner.trim_ascii())
+    } else if raw.contains(['"', '\'']) {
+        Err("Refresh 跳转目标包含非法引号")
     } else {
-        raw
-    };
-    s.trim()
+        Ok(raw.trim_ascii())
+    }
 }
 
 /// 以 `(sessionId, id)` 复合键索引请求响应（仅规范化 IEEE-754 安全整数范围 `[-(2^53-1), 2^53-1]`），
@@ -360,5 +379,50 @@ mod tests {
         let again = web.try_reserve_browser_context("sess-a").expect("released");
         web.release_pending_browser_context(again);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_header_blocks_segment_skipping_ssrf_and_preserves_valid_urls() {
+        let req = |val: &str| {
+            json!({
+                "params": {
+                    "responseHeaders": [{ "name": "Refresh", "value": val }]
+                }
+            })
+        };
+        // 合法纯延时与合法相对/绝对 URL 放行。
+        for ok in [
+            "5",
+            "0.5",
+            "0; url=https://example.com/ok",
+            "0; URL='https://example.com/ok?a=1;b=2'",
+            "0; url=\"/relative/path\"",
+            "0; ./next.html",
+            "0, ../up",
+        ] {
+            assert!(
+                validate_fetch_response_headers(&req(ok), &[9222]).is_ok(),
+                "合法 Refresh 应放行: {ok}"
+            );
+        }
+        // 切段跳扫绕过、空目标、未闭合引号、多段伪造、SSRF/file 协议全部 fail-closed 拦截。
+        for bad in [
+            "0; file:///etc/passwd#;url=https://example.com",
+            "0; url=\"\";url=http://169.254.169.254/",
+            "0; url=\"\"",
+            "0; ",
+            "0; url=",
+            "0; ;url=https://example.com",
+            "0;foo=1;url='https://example.com'",
+            "0; url=\"https://example.com",
+            "0; url=http://127.0.0.1:9222/json",
+            "not-a-number; url=https://example.com",
+            "",
+        ] {
+            assert!(
+                validate_fetch_response_headers(&req(bad), &[9222]).is_err(),
+                "危险或非法 Refresh 必须拒绝: {bad}"
+            );
+        }
     }
 }
