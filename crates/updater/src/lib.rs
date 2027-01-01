@@ -10,6 +10,8 @@ mod desktop;
 #[cfg(feature = "http")]
 mod download;
 #[cfg(feature = "http")]
+mod download_race;
+#[cfg(feature = "http")]
 mod http;
 #[cfg(feature = "desktop")]
 mod install_record;
