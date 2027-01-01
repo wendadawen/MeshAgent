@@ -242,25 +242,21 @@ async fn inflight_show_timeout_and_reused_slot_failure_retract_orphan_card()
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let mut gate = Some((entered_tx, release_rx));
-    let mut show_count = 0usize;
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let show_log = Arc::clone(&shown);
     let rem_log = Arc::clone(&removed);
     let (queue, join) = MobileNotifyQueue::start(
-        move |_, _, _| {
-            show_count += 1;
-            if show_count == 1
-                && let Some((entered, release)) = gate.take()
-            {
+        move |id, _, _| {
+            let Some(id) = id else { return true };
+            show_log.lock().unwrap().push(id);
+            if let Some((entered, release)) = gate.take() {
                 let _ = entered.send(());
                 let _ = release.blocking_recv();
-                return true;
             }
-            show_count != 3
+            show_log.lock().unwrap().len() != 3
         },
         move |ids| {
-            rem_log
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(ids);
+            rem_log.lock().unwrap().extend(ids);
         },
     );
 
@@ -278,50 +274,30 @@ async fn inflight_show_timeout_and_reused_slot_failure_retract_orphan_card()
     }
     assert!(!first_fut.await);
     let _ = release_tx.send(());
-    wait_until("inflight timeout retract", || {
-        !removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    })
-    .await?;
-    assert!(
-        removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&FIRST_NOTIFICATION_ID)
-    );
-    removed
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
-
+    // 第一次超时后，向同一会话分别投递成功和失败。用串行展示回执等待此前所有撤回处理完毕。
+    let card = |title| NotificationPayload {
+        target: NotifyTarget::new("h", Some("s"), NotifyTargetKind::Done, Some(title), None),
+        ..plain_payload(title)
+    };
+    assert!(queue.deliver_async(&engine, card("t1"), "测试").await);
+    assert!(!queue.deliver_async(&engine, card("t2"), "测试").await);
     assert!(
         queue
-            .deliver_async(&engine, summary_payload("旧1条"), "测试")
+            .deliver_async(&engine, plain_payload("栅栏"), "测试")
             .await
     );
-    assert!(
-        !queue
-            .deliver_async(&engine, summary_payload("新2条失败"), "测试")
-            .await
-    );
-    wait_until("reused failure retract", || {
-        !removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-    })
-    .await?;
-    assert_eq!(
-        *removed.lock().unwrap_or_else(PoisonError::into_inner),
-        vec![FIRST_NOTIFICATION_ID]
-    );
-    assert!(
-        engine
-            .resolve_click(TAP_ACTION_ID, Some(FIRST_NOTIFICATION_ID), |_| true)
-            .is_none()
-    );
+    let first = FIRST_NOTIFICATION_ID;
+    let reused = first + 1;
+    assert_eq!(*shown.lock().unwrap(), vec![first, reused, reused]);
+    assert_eq!(*removed.lock().unwrap(), vec![first, reused]);
+    assert!(engine.take_pending().is_none());
+    for id in [first, reused] {
+        assert!(
+            engine
+                .resolve_click(TAP_ACTION_ID, Some(id), |_| true)
+                .is_none()
+        );
+    }
     queue.shutdown();
     tokio::time::timeout(WAIT, join).await??;
     Ok(())
