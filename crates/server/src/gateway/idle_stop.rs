@@ -9,29 +9,37 @@ use tokio::net::UnixListener;
 
 use super::AppState;
 
-pub(super) fn listen(dir: &Path, state: &Arc<AppState>) {
-    // 必须在发现文件发布成功后才消费恢复意图，启动失败仍由下次启动重试。
-    if let Err(err) = crate::fs_util::ensure_runtime_subdir(dir, None) {
-        tracing::warn!(%err, "无法准备本机切换目录");
-        return;
-    }
-    let resume = dir.join(HUB_RESUME_FILE);
-    if let Err(err) = crate::fs_util::remove_verified_file(&resume) {
-        tracing::warn!(%err, "无法清除已完成的切换记录");
-    }
+/// 先完成 listen 再发布 server.json，避免套接字文件已存在但尚不能接收连接。
+pub(super) fn bind(dir: &Path) -> std::io::Result<Option<UnixListener>> {
+    crate::fs_util::ensure_runtime_subdir(dir, None)?;
     if !super::discovery::is_embedded_hub() {
-        return;
+        return Ok(None);
     }
-    let pid = std::process::id();
-    let path = dir.join(idle_stop_socket(pid));
+    let path = dir.join(idle_stop_socket(std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
+    UnixListener::bind(path).map(Some)
+}
+
+pub(super) fn listen(
+    dir: &Path,
+    state: &Arc<AppState>,
+    bound: std::io::Result<Option<UnixListener>>,
+) {
+    let listener = match bound {
+        Ok(listener) => listener,
         Err(err) => {
             tracing::warn!(%err, "无法启用内嵌 Hub 空闲切换");
             return;
         }
     };
+    // 必须在发现文件发布成功后才消费恢复意图，启动失败仍由下次启动重试。
+    let resume = dir.join(HUB_RESUME_FILE);
+    if let Err(err) = crate::fs_util::remove_verified_file(&resume) {
+        tracing::warn!(%err, "无法清除已完成的切换记录");
+    }
+    let Some(listener) = listener else { return };
+    let pid = std::process::id();
+    let path = dir.join(idle_stop_socket(pid));
     let mut shutdown = state.shutdown_rx.clone();
     let state = Arc::downgrade(state);
     tokio::spawn(async move {

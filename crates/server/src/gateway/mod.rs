@@ -371,6 +371,8 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         version: info.version.clone(),
         embedded: discovery::is_embedded_hub(),
     });
+    #[cfg(unix)]
+    let switch_listener = idle_stop::bind(&data_dir);
     discovery
         .write(&current.name, &detached_tasks, &stop_rx, Some(&cancel_flag))
         .await?;
@@ -407,7 +409,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         on_session_unarchived,
     });
     #[cfg(unix)]
-    idle_stop::listen(&data_dir, &state);
+    idle_stop::listen(&data_dir, &state, switch_listener);
     let mut activity_task = activity::spawn_activity_tracker(
         activity::ActivityTarget {
             path: activity_path,
