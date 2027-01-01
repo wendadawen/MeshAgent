@@ -123,3 +123,34 @@ async fn cleanup_failure_preserves_original_and_marker() -> Result<(), Box<dyn s
     read.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn clean_exit_marker_requires_drain_and_recovery_seeks_watermark()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = test_support::TempDir::new("exit")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let statement = "SELECT DISTINCT e.session_id FROM events e JOIN sessions s ON s.id=e.session_id
+        WHERE e.seq>? AND e.event_type IN ('queue_updated','approval_requested','question_requested')";
+    let plan: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .bind(1)
+            .fetch_all(&store.pool)
+            .await?;
+    assert!(
+        plan.iter()
+            .any(|row| row.3.contains("SEARCH e ") && row.3.contains(">?")),
+        "{plan:?}"
+    );
+    assert_eq!(store.get_meta("clean_exit").await?, None);
+    store.close().await;
+    let ro = SqliteStore::open_readonly(dir.path()).await?;
+    assert_eq!(ro.get_meta("clean_exit").await?.as_deref(), Some("1"));
+    ro.close().await;
+    let store = SqliteStore::open(dir.path()).await?;
+    assert_eq!(store.get_meta("clean_exit").await?, None);
+    drop(store);
+    let ro = SqliteStore::open_readonly(dir.path()).await?;
+    assert_eq!(ro.get_meta("clean_exit").await?, None);
+    ro.close().await;
+    Ok(())
+}

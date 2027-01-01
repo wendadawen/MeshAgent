@@ -34,6 +34,7 @@ pub(super) const REQUIRED_INDEX_DDLS: &[&str] = &[
         ON collab_turns(status, parent_id) WHERE status = 'running'",
     "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_events_session_type_seq ON events(session_id, event_type, seq)",
+    "CREATE INDEX IF NOT EXISTS idx_events_recovery ON events(event_type,seq,session_id) WHERE event_type IN ('queue_updated','approval_requested','question_requested')",
     CREATE_BLOB_REFS_INDEX_SQL,
     CREATE_SESSION_RESET_INDEX_SQL,
 ];

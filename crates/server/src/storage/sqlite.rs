@@ -26,6 +26,7 @@ mod cleanup;
 mod codec;
 mod collab;
 mod hygiene;
+mod integrity;
 pub(crate) use hygiene::read_active_session_ids_readonly;
 mod links;
 mod pages;
@@ -51,6 +52,7 @@ pub struct SqliteStore {
     compact_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     compact_state: std::sync::Mutex<CompactState>,
     db_lock: std::sync::Mutex<Option<DbLock>>,
+    idle_check: tokio::sync::Mutex<Option<integrity::IdleCheck>>,
     #[cfg(test)]
     fail_append_event: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -148,6 +150,7 @@ impl SqliteStore {
                 tracing::warn!("启动清理孤儿图片附件失败: {err}");
             }
             store.search = search_worker::SearchIndexer::spawn(store.pool.clone());
+            *store.idle_check.get_mut() = Some(integrity::IdleCheck::spawn(&store.pool));
         }
         Ok(store)
     }
@@ -216,6 +219,7 @@ impl SqliteStore {
             compact_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             compact_state: std::sync::Mutex::new(CompactState::default()),
             db_lock: std::sync::Mutex::new(db_lock),
+            idle_check: tokio::sync::Mutex::default(),
             #[cfg(test)]
             fail_append_event: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -248,7 +252,7 @@ impl SqliteStore {
             .map_err(|err| StoreError::Init(err.to_string()))?;
         codec::init_or_verify_schema(&mut conn, read_only).await?;
         if !memory {
-            codec::verify_integrity(&mut conn).await?;
+            integrity::startup(&mut conn, read_only).await?;
         }
         if !memory && !read_only {
             let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
@@ -289,9 +293,16 @@ impl SqliteStore {
     /// 服务彻底停机或集成测试移交库锁前调用：先结束后台压缩任务并优雅排空关闭后台搜索工作器，
     /// 再关闭 SQLite 连接池，最后释放数据库实例锁（`db_lock`），防止释放锁后后台任务并发写库。
     pub async fn close(&self) {
+        let mut check = self.idle_check.lock().await;
         self.shutdown_compact().await;
         self.search.shutdown().await;
-        self.pool.close().await;
+        if let Some(task) = check.take() {
+            if let Err(error) = task.close(&self.pool).await {
+                tracing::warn!(%error,"未能记录正常停机，下次启动将重新校验");
+            }
+        } else {
+            self.pool.close().await;
+        }
         let _ = crate::util::lock_unpoisoned(&self.db_lock).take();
     }
 
