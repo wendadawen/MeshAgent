@@ -205,6 +205,7 @@ async fn archived_sessions_reject_mutating_and_sandbox_creating_routes() -> Test
             session_id: archived.id.clone(),
         },
         Command::MarkSessionRead {
+            updated_at: archived.updated_at,
             session_id: archived.id.clone(),
         },
         Command::CancelQueuedMessage {

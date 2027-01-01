@@ -47,7 +47,7 @@ pub(super) enum SessionOp {
     SetPermission(PermissionMode),
     Rename(String),
     Pin(bool),
-    MarkRead,
+    MarkRead(i64),
     Compact,
     Wake,
     Sleep,
@@ -321,7 +321,7 @@ pub(super) async fn run_op(
         op,
         SessionOp::CancelQueue(_)
             | SessionOp::RespondApproval(_, _, _)
-            | SessionOp::MarkRead
+            | SessionOp::MarkRead(_)
             | SessionOp::Sleep
     ) {
         let _ = require_active_session(state, &session_id).await?;
@@ -381,9 +381,11 @@ pub(super) async fn run_op(
             SessionOp::Pin(pinned) => {
                 Reply::Session(Box::new(s.sessions.pin_session(&session_id, pinned).await?))
             }
-            SessionOp::MarkRead => {
-                Reply::Session(Box::new(s.sessions.mark_session_read(&session_id).await?))
-            }
+            SessionOp::MarkRead(updated_at) => Reply::Session(Box::new(
+                s.sessions
+                    .mark_session_read(&session_id, updated_at)
+                    .await?,
+            )),
             SessionOp::Compact => {
                 s.sessions.compact_session(&session_id).await?;
                 Reply::Ok

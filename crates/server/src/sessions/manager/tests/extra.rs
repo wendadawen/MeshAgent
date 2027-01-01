@@ -354,7 +354,7 @@ async fn pin_session_syncs_without_bumping_updated_at_and_clears_on_archive() ->
     assert!(after_turn.session.unread);
     let finished_at = after_turn.session.updated_at;
 
-    let read = manager.mark_session_read(&session.id).await?;
+    let read = manager.mark_session_read(&session.id, finished_at).await?;
     assert!(!read.unread);
     assert_eq!(read.updated_at, finished_at);
     wait_event(

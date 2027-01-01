@@ -59,7 +59,7 @@ it("页面可见、恢复前台或补齐历史不替用户已读；操作当前�
   render(<AppShell />);
   fireEvent(document, new Event("visibilitychange"));
   act(() => useMesh.setState({ timelines: { s1: reply(true) } }));
-  const mark = { type: "mark_session_read", session_id: "s1" };
+  const mark = { type: "mark_session_read", session_id: "s1", updated_at: session.updated_at };
   expect(connection.invoke).not.toHaveBeenCalledWith(mark);
   const text = screen.getByText("这是最终结论");
   fireEvent.pointerDown(text);
@@ -439,7 +439,9 @@ it("窄屏非对话页、自动滚动与系统修饰键不代人已读；当前�
   // 用户在当前可见对话内触摸或按翻页键才同步一次已读。
   fireEvent.touchStart(box);
   fireEvent.keyDown(box, { key: "PageUp" });
-  expect(readCalls()).toEqual([[{ type: "mark_session_read", session_id: "s1" }]]);
+  expect(readCalls()).toEqual([
+    [{ type: "mark_session_read", session_id: "s1", updated_at: session.updated_at }],
+  ]);
 });
 
 it("贴底发消息导致容器增高与钳制回退时保持贴底跟随；上翻看历史时流式不拉回，主动发消息直达底部", () => {
@@ -544,7 +546,7 @@ it("切回前台时当前会话未读，点顶栏返回按钮立即消读不残�
   expect(useMesh.getState().sessions[0]?.unread).toBe(false);
   expect(
     vi.mocked(connection.invoke).mock.calls.filter(([cmd]) => cmd.type === "mark_session_read"),
-  ).toEqual([[{ type: "mark_session_read", session_id: "s1" }]]);
+  ).toEqual([[{ type: "mark_session_read", session_id: "s1", updated_at: session.updated_at }]]);
 });
 
 it("静默重连宽限期内标记已读不静默丢弃，乐观消读并在重连恢复后补发远端同步", async () => {
@@ -568,6 +570,7 @@ it("静默重连宽限期内标记已读不静默丢弃，乐观消读并在重�
   expect(invokeFn).toHaveBeenCalledExactlyOnceWith({
     type: "mark_session_read",
     session_id: "s1",
+    updated_at: session.updated_at,
   });
   expect(useMesh.getState().sessions[0]?.unread).toBe(false);
 });

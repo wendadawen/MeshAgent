@@ -121,7 +121,7 @@ pub(super) async fn reserve_turn(
             open_gate && state.gate == QueueGate::Held && !state.queue.is_empty();
         let queue_after_open =
             cleared_queue_held.then(|| crate::sessions::queue_state::queue_snapshot(&state.queue));
-        let updated_at = now_ms();
+        let updated_at = now_ms().max(state.session.updated_at);
         let mut session = state.session.clone();
         if let Some(title) = &auto_title {
             session.title = title.clone();

@@ -418,7 +418,7 @@ export function createMockBridge(
       }
       case "mark_session_read": {
         const s = need(command.session_id);
-        if (s.unread) {
+        if (s.unread && s.updated_at === command.updated_at) {
           s.unread = false;
           push(s.id, { type: "session_updated", session: { ...s } });
         }

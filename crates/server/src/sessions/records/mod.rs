@@ -435,11 +435,15 @@ impl SessionManager {
     }
 
     /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态；无需占 `live.action` 避免与流式/启动争锁。
-    pub async fn mark_session_read(&self, session_id: &str) -> Result<Session, SessionError> {
+    pub async fn mark_session_read(
+        &self,
+        session_id: &str,
+        updated_at: i64,
+    ) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let (rev, session) = {
             let mut state = live.inner.lock().await;
-            if !state.session.unread {
+            if !state.session.unread || state.session.updated_at != updated_at {
                 let s = state.session.clone();
                 drop(state);
                 return Ok(self.engine.enrich(s).await);
