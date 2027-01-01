@@ -444,19 +444,7 @@ async fn unborn_head_submodule_multi_repo_and_merge_fallback_diffs_work()
     git_commit(&child_repo, "add base_only");
     git(
         &child_repo,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local",
-            "-c",
-            "commit.gpgsign=false",
-            "merge",
-            "--no-ff",
-            "m_feat",
-            "-m",
-            "merge m_feat",
-        ],
+        &["merge", "--no-ff", "m_feat", "-m", "merge m_feat"],
     );
     let merge_head = read_head_sha(&child_repo)
         .await

@@ -1,7 +1,9 @@
 //! 回归集成测试：覆盖 Git 特殊仓态、防护、重命名、控制字符注入、SHA-256 与非 UTF-8 路径容错。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "../../../tests/git_test_support.rs"]
+mod fixture;
+use fixture::run_git;
 
 use mesh_protocol::GitDiffScope;
 use mesh_server::workspace::{GitDiffQuery, LocalGitOps, WorkspaceError};
@@ -27,30 +29,11 @@ impl Drop for TempDir {
     }
 }
 
-fn git_cmd(dir: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Tester")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "Tester")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()?;
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
 fn init_repo(dir: &Path) -> TestRes {
-    git_cmd(dir, &["init", "-b", "main"])?;
+    run_git(dir, &["init", "-b", "main"])?;
     std::fs::write(dir.join("seed.txt"), "hello\n")?;
-    git_cmd(dir, &["add", "."])?;
-    git_cmd(dir, &["commit", "-m", "seed"])?;
+    run_git(dir, &["add", "."])?;
+    run_git(dir, &["commit", "-m", "seed"])?;
     Ok(())
 }
 
@@ -58,11 +41,10 @@ fn init_repo(dir: &Path) -> TestRes {
 async fn git_graph_and_detail_handle_ctrl_chars_and_large_timestamps() -> TestRes {
     let base = TempDir::new("mesh-git-ctrl-ts")?;
     let repo = base.path();
-    git_cmd(repo, &["init", "-b", "main"])?;
+    run_git(repo, &["init", "-b", "main"])?;
     std::fs::write(repo.join("a.txt"), "1\n")?;
-    git_cmd(repo, &["add", "."])?;
-    let out = Command::new("git")
-        .current_dir(repo)
+    run_git(repo, &["add", "."])?;
+    let out = fixture::command(repo)
         .args(["commit", "-m", "fake\x1ecommit\x1ffields\nbody\x1eend"])
         .env("GIT_AUTHOR_NAME", "Au\x1e\x1fThor")
         .env("GIT_AUTHOR_EMAIL", "a@example.com")
@@ -73,12 +55,12 @@ async fn git_graph_and_detail_handle_ctrl_chars_and_large_timestamps() -> TestRe
         .output()?;
     if !out.status.success() {
         // 部分平台 git 限制日期上限，退回常规日期验证分隔符注入。
-        git_cmd(
+        run_git(
             repo,
             &["commit", "-m", "fake\x1ecommit\x1ffields\nbody\x1eend"],
         )?;
     }
-    let sha = git_cmd(repo, &["rev-parse", "HEAD"])?;
+    let sha = run_git(repo, &["rev-parse", "HEAD"])?;
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
 
     let graph = ops.git_graph(repo, 20, None, None).await?;
@@ -101,11 +83,11 @@ async fn git_mv_secret_blocks_all_worktree_diff_scopes() -> TestRes {
         repo.join("secrets/hub.key"),
         "SECRET_LINE_1=very_sensitive\nSECRET_LINE_2=also_sensitive\n",
     )?;
-    git_cmd(repo, &["init", "-b", "main"])?;
-    git_cmd(repo, &["add", "."])?;
-    git_cmd(repo, &["commit", "-m", "seed secret"])?;
+    run_git(repo, &["init", "-b", "main"])?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "seed secret"])?;
 
-    git_cmd(repo, &["mv", "secrets/hub.key", "safe.txt"])?;
+    run_git(repo, &["mv", "secrets/hub.key", "safe.txt"])?;
     std::fs::write(
         repo.join("safe.txt"),
         "SECRET_LINE_1=very_sensitive\nSECRET_LINE_2=also_sensitive\nEXTRA=1\n",
@@ -159,11 +141,11 @@ async fn git_rejects_blob_sha_peels_annotated_tag_and_resolves_subdir_same_name(
     std::fs::write(repo.join("secrets/internal.db"), "TOP_SECRET_BLOB\n")?;
     std::fs::write(repo.join("same.txt"), "root-v1\n")?;
     std::fs::write(repo.join("sub/same.txt"), "sub-v1\n")?;
-    git_cmd(repo, &["init", "-b", "main"])?;
-    git_cmd(repo, &["add", "."])?;
-    git_cmd(repo, &["commit", "-m", "init"])?;
+    run_git(repo, &["init", "-b", "main"])?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "init"])?;
 
-    let blob_sha = git_cmd(repo, &["rev-parse", "HEAD:secrets/internal.db"])?;
+    let blob_sha = run_git(repo, &["rev-parse", "HEAD:secrets/internal.db"])?;
     let ops = LocalGitOps::with_data_dir(repo.to_path_buf());
     assert!(
         ops.git_commit_detail(repo, &blob_sha, None).await.is_err(),
@@ -174,11 +156,11 @@ async fn git_rejects_blob_sha_peels_annotated_tag_and_resolves_subdir_same_name(
 
     std::fs::write(repo.join("same.txt"), "root-v2\n")?;
     std::fs::write(repo.join("sub/same.txt"), "sub-v2\n")?;
-    git_cmd(repo, &["add", "."])?;
-    git_cmd(repo, &["commit", "-m", "update both"])?;
-    let commit_sha = git_cmd(repo, &["rev-parse", "HEAD"])?;
-    git_cmd(repo, &["tag", "-a", "v1.0", "-m", "release tag"])?;
-    let tag_sha = git_cmd(repo, &["rev-parse", "refs/tags/v1.0"])?;
+    run_git(repo, &["add", "."])?;
+    run_git(repo, &["commit", "-m", "update both"])?;
+    let commit_sha = run_git(repo, &["rev-parse", "HEAD"])?;
+    run_git(repo, &["tag", "-a", "v1.0", "-m", "release tag"])?;
+    let tag_sha = run_git(repo, &["rev-parse", "refs/tags/v1.0"])?;
     assert_ne!(tag_sha, commit_sha);
 
     let tagged_detail = ops.git_commit_detail(repo, &tag_sha, None).await?;
@@ -199,7 +181,7 @@ async fn git_tolerates_head_filename_sha256_unborn_binary_tail_and_diff_header_i
     let base = TempDir::new("mesh-git-ambig")?;
     let repo = base.path();
     init_repo(repo)?;
-    let sha = git_cmd(repo, &["rev-parse", "HEAD"])?;
+    let sha = run_git(repo, &["rev-parse", "HEAD"])?;
     let short = &sha[..7];
     std::fs::write(repo.join("HEAD"), "not a ref\n")?;
     std::fs::write(repo.join(short), "not a sha\n")?;
@@ -256,13 +238,12 @@ async fn git_tolerates_head_filename_sha256_unborn_binary_tail_and_diff_header_i
 
     let sha256_base = TempDir::new("mesh-git-sha256")?;
     let r256 = sha256_base.path();
-    let init_256 = Command::new("git")
-        .current_dir(r256)
+    let init_256 = fixture::command(r256)
         .args(["init", "--object-format=sha256", "-b", "main"])
         .output()?;
     if init_256.status.success() {
         std::fs::write(r256.join("new.txt"), "hi\n")?;
-        git_cmd(r256, &["add", "new.txt"])?;
+        run_git(r256, &["add", "new.txt"])?;
         let unborn = ops
             .git_diff(
                 r256,
@@ -273,8 +254,8 @@ async fn git_tolerates_head_filename_sha256_unborn_binary_tail_and_diff_header_i
             )
             .await?;
         assert!(unborn.diff.contains("+hi"));
-        git_cmd(r256, &["commit", "-m", "first256"])?;
-        let full64 = git_cmd(r256, &["rev-parse", "HEAD"])?;
+        run_git(r256, &["commit", "-m", "first256"])?;
+        let full64 = run_git(r256, &["rev-parse", "HEAD"])?;
         assert_eq!(full64.len(), 64);
         let found = ops.git_graph(r256, 10, None, Some(&full64)).await?;
         assert_eq!(found.commits.len(), 1);
@@ -292,10 +273,9 @@ async fn git_survives_unrelated_non_utf8_filename() -> TestRes {
     let base = TempDir::new("mesh-git-nonutf8")?;
     let repo = base.path();
     init_repo(repo)?;
-    let blob = git_cmd(repo, &["rev-parse", "HEAD:seed.txt"])?;
+    let blob = run_git(repo, &["rev-parse", "HEAD:seed.txt"])?;
     // 通过 git mktree 在索引/提交树中注入非 UTF-8 文件名（兼容 macOS APFS，不依赖文件系统允许非法字节）。
-    let mut child = Command::new("git")
-        .current_dir(repo)
+    let mut child = fixture::command(repo)
         .args(["mktree", "-z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -310,9 +290,9 @@ async fn git_survives_unrelated_non_utf8_filename() -> TestRes {
     let mktree = child.wait_with_output()?;
     assert!(mktree.status.success());
     let tree_sha = String::from_utf8_lossy(&mktree.stdout).trim().to_owned();
-    let bad_commit = git_cmd(repo, &["commit-tree", &tree_sha, "-p", "HEAD", "-m", "bad"])?;
-    git_cmd(repo, &["reset", "--soft", &bad_commit])?;
-    git_cmd(repo, &["read-tree", &bad_commit])?;
+    let bad_commit = run_git(repo, &["commit-tree", &tree_sha, "-p", "HEAD", "-m", "bad"])?;
+    run_git(repo, &["reset", "--soft", &bad_commit])?;
+    run_git(repo, &["read-tree", &bad_commit])?;
 
     std::fs::write(repo.join("good.txt"), "ok\n")?;
     let ops = LocalGitOps::with_data_dir(PathBuf::new());

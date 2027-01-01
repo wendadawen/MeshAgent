@@ -1,7 +1,9 @@
 //! 安全回归集成测试：覆盖 BUG-200（TOCTOU 软链窃密）、BUG-720（硬链接窃密绕过）、BUG-772（server.log 硬链接污染）与 BUG-964（Git 隔离环境）。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "../../../tests/git_test_support.rs"]
+mod fixture;
+use fixture::run_git;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,14 +33,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
-}
-
-fn run_git_ok(dir: &Path, args: &[&str]) -> std::io::Result<()> {
-    let status = Command::new("git").arg("-C").arg(dir).args(args).status()?;
-    if !status.success() {
-        return Err(std::io::Error::other(format!("git {args:?} 执行失败")));
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -161,24 +155,10 @@ async fn bug200_git_untracked_diff_never_leaks_hub_key_under_concurrent_symlink_
     std::fs::create_dir_all(data.join("secrets")).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
 
-    run_git_ok(&repo, &["init"]).unwrap();
+    run_git(&repo, &["init"]).unwrap();
     std::fs::write(repo.join("init.txt"), "init\n").unwrap();
-    run_git_ok(&repo, &["add", "init.txt"]).unwrap();
-    run_git_ok(
-        &repo,
-        &[
-            "-c",
-            "user.name=T",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "init",
-        ],
-    )
-    .unwrap();
+    run_git(&repo, &["add", "init.txt"]).unwrap();
+    run_git(&repo, &["commit", "-m", "init"]).unwrap();
 
     let secret_marker = "BUG200_GIT_DIFF_HUB_KEY_LEAK_7744";
     let hub_key = data.join("secrets/hub.key");
@@ -240,7 +220,7 @@ async fn bug720_hardlink_to_noise_key_db_and_log_is_blocked_across_read_chunk_se
     let repo = base.join("project");
     std::fs::create_dir_all(data.join("secrets")).unwrap();
     std::fs::create_dir_all(&repo).unwrap();
-    run_git_ok(&repo, &["init"]).unwrap();
+    run_git(&repo, &["init"]).unwrap();
 
     let noise_secret = "NOISE_PRIVATE_KEY_44_BYTES_SUPER_SECRET_1234";
     let noise_key = data.join("secrets/noise.key");

@@ -1,7 +1,9 @@
 //! 工作区测试共用夹具：RAII 临时目录守卫与同步 Git 建库/提交辅助。
 
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+#[path = "../../../../tests/git_test_support.rs"]
+mod fixture;
+pub(crate) use fixture::command as git_command;
 
 use uuid::Uuid;
 
@@ -30,37 +32,12 @@ impl Drop for TestDir {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) {
-    let out = StdCommand::new("git")
-        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("运行 git 失败");
-    assert!(
-        out.status.success(),
-        "git {:?} 失败: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
+    fixture::run_git(dir, args).expect("运行 git 失败");
 }
 
 /// 仅提交已暂存更改（适合手工 `git add` 精确路径的场景）。
 pub(crate) fn git_commit_staged(dir: &Path, msg: &str) {
-    git(
-        dir,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            msg,
-        ],
-    );
+    git(dir, &["commit", "-m", msg]);
 }
 
 /// 暂存全部改动并提交。

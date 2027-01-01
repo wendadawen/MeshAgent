@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use mesh_protocol::{
-    ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, Reply, ServerFrame,
-};
+use mesh_protocol::{ClientFrame, Command, ErrorCode, PROTOCOL_VERSION, Reply, ServerFrame};
 use mesh_transport::{Channel, Dialer, Endpoint, MeshDialer};
 use tokio::time::timeout;
 

@@ -151,7 +151,7 @@ async fn non_git_subdir_anchored_gitignore_and_git_bracket_dir() -> TestRes {
 #[tokio::test]
 async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> TestRes {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let repo = TestDir::new("fuzzy-large-6500");
     let root = repo.path();
@@ -175,9 +175,7 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
             "100644 {empty_blob} 0\taaa_generated/item_{i:04}.txt\n"
         ));
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let mut child = crate::workspace::test_support::git_command(root)
         .args(["update-index", "--index-info"])
         .stdin(Stdio::piped())
         .spawn()?;

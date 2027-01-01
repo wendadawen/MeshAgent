@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
+#[path = "../../../git_test_support.rs"]
+mod fixture;
 use crate::common::*;
+use fixture::run_git;
 use mesh_protocol::{Command, ErrorCode, GitStatusFile, Reply};
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -46,20 +49,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     write_file(&repo_root.join("旧 名字.txt"), "renamed-body\n")?;
     write_file(&repo_root.join(".env"), "ROOT_SECRET=old\n")?;
     run_git(&repo_root, &["add", "-A"])?;
-    run_git(
-        &repo_root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "初始提交",
-        ],
-    )?;
+    run_git(&repo_root, &["commit", "-m", "初始提交"])?;
 
     // 1. 同名已跟踪未暂存修改（仓库根、子目录、与子目录同前缀的更深层目录）
     write_file(&repo_root.join("README.md"), "root-v2\n")?;
@@ -350,20 +340,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
     run_git(&repo_root, &["checkout", "-b", "feat/e2e-branch-diff"])?;
     write_file(&repo_root.join("branch_only.txt"), "branch-v1\n")?;
     run_git(&repo_root, &["add", "branch_only.txt"])?;
-    run_git(
-        &repo_root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "feat: branch diff commit",
-        ],
-    )?;
+    run_git(&repo_root, &["commit", "-m", "feat: branch diff commit"])?;
     write_file(
         &repo_root.join("branch_only.txt"),
         "branch-v1\nworktree-v2\n",
