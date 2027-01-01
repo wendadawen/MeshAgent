@@ -20,6 +20,24 @@ pub(crate) trait LiveProcess: Send + Sync {
     fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
 
+impl<T: AsRef<crate::stdio::jsonrpc::JsonRpcClient> + Send + Sync> LiveProcess for T {
+    fn is_closed(&self) -> bool {
+        self.as_ref().is_closed()
+    }
+    fn is_writable(&self) -> bool {
+        self.as_ref().is_writable()
+    }
+    fn pid(&self) -> Option<u32> {
+        self.as_ref().pid()
+    }
+    fn abort_and_kill_sync(&self) {
+        self.as_ref().abort_and_kill_sync();
+    }
+    async fn shutdown(&self) {
+        self.as_ref().shutdown().await;
+    }
+}
+
 impl LiveProcess for NdjsonChannel {
     fn is_closed(&self) -> bool {
         NdjsonChannel::is_closed(self)

@@ -20,8 +20,8 @@ use crate::codex::usage::CodexUsageTracker;
 use crate::process::utf8_path;
 use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
-    ConnSlot, DetachedConn, LiveProcess, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags,
-    emit_turn_finished, or_stopped, publish_external_id, spawn_guarded_pump,
+    ConnSlot, DetachedConn, PendingMap, STOP_DRAIN_TIMEOUT, TurnFlags, emit_turn_finished,
+    or_stopped, publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcFailure};
 use crate::traits::{DriverEvent, ProviderError};
@@ -75,25 +75,9 @@ impl LiveCodex {
     }
 }
 
-impl LiveProcess for LiveCodex {
-    fn is_closed(&self) -> bool {
-        self.rpc.is_closed()
-    }
-
-    fn is_writable(&self) -> bool {
-        self.rpc.is_writable()
-    }
-
-    fn pid(&self) -> Option<u32> {
-        self.rpc.pid()
-    }
-
-    fn abort_and_kill_sync(&self) {
-        self.rpc.abort_and_kill_sync();
-    }
-
-    async fn shutdown(&self) {
-        self.rpc.shutdown().await;
+impl AsRef<JsonRpcClient> for LiveCodex {
+    fn as_ref(&self) -> &JsonRpcClient {
+        &self.rpc
     }
 }
 
@@ -153,16 +137,10 @@ impl CodexState {
                 redactor: Some(build_mcp_redactor(&self.mcp_servers)),
             },
             |rpc, inbound_rx| {
-                let state = Arc::clone(self);
-                let rpc_abort = Arc::clone(&rpc);
-                spawn_guarded_pump(
+                rpc.spawn_pump(
                     self.stopped_tx.subscribe(),
-                    pump_inbound(state, rpc, inbound_rx),
-                    async move {
-                        rpc_abort.shutdown().await;
-                        rpc_abort.mark_inbound_drained();
-                    },
-                );
+                    pump_inbound(Arc::clone(self), Arc::clone(&rpc), inbound_rx),
+                )
             },
         );
         let (rpc, _, guard) = or_stopped(&self.flags, &mut stopped_rx, launch_fut).await?;

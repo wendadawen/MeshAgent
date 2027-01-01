@@ -25,8 +25,7 @@ use crate::acp::question_flow::PendingQuestion;
 use crate::process::utf8_path;
 use crate::redact::{build_mcp_redactor, redact_mcp_secrets};
 use crate::session_kit::{
-    ConnSlot, LiveProcess, PendingMap, TurnFlags, emit_turn_finished, or_stopped,
-    publish_external_id, spawn_guarded_pump,
+    ConnSlot, PendingMap, TurnFlags, emit_turn_finished, or_stopped, publish_external_id,
 };
 use crate::stdio::jsonrpc::{JsonRpcClient, JsonRpcLaunch, RpcResponseWaiter};
 use crate::traits::{DriverEvent, ProviderError};
@@ -127,25 +126,9 @@ impl LiveConn {
     }
 }
 
-impl LiveProcess for LiveConn {
-    fn is_closed(&self) -> bool {
-        self.rpc.is_closed()
-    }
-
-    fn is_writable(&self) -> bool {
-        self.rpc.is_writable()
-    }
-
-    fn pid(&self) -> Option<u32> {
-        self.rpc.pid()
-    }
-
-    fn abort_and_kill_sync(&self) {
-        self.rpc.abort_and_kill_sync();
-    }
-
-    async fn shutdown(&self) {
-        self.rpc.shutdown().await;
+impl AsRef<JsonRpcClient> for LiveConn {
+    fn as_ref(&self) -> &JsonRpcClient {
+        &self.rpc
     }
 }
 
@@ -308,7 +291,12 @@ impl AcpState {
                 timeout: INIT_TIMEOUT,
                 redactor: Some(build_mcp_redactor(&self.mcp_servers)),
             },
-            |rpc, inbound_rx| self.spawn_guarded_pump(rpc, inbound_rx),
+            |rpc, inbound_rx| {
+                rpc.spawn_pump(
+                    self.stopped_tx.subscribe(),
+                    pump_inbound(Arc::clone(self), Arc::clone(&rpc), inbound_rx),
+                )
+            },
         );
         let (rpc, init, guard) = or_stopped(&self.flags, &mut stopped_rx, launch_fut).await?;
         let extra_meta = self.adapter.session_meta(&init, &self.mcp_servers);
@@ -438,23 +426,6 @@ impl AcpState {
         {
             handle.abort();
         }
-    }
-
-    fn spawn_guarded_pump(
-        self: &Arc<Self>,
-        rpc: Arc<JsonRpcClient>,
-        inbound_rx: crate::stdio::ndjson::BoundedRx<crate::stdio::jsonrpc::RpcInbound>,
-    ) {
-        let state = Arc::clone(self);
-        let rpc_abort = Arc::clone(&rpc);
-        spawn_guarded_pump(
-            self.stopped_tx.subscribe(),
-            pump_inbound(state, rpc, inbound_rx),
-            async move {
-                rpc_abort.shutdown().await;
-                rpc_abort.mark_inbound_drained();
-            },
-        );
     }
 
     /// `AcpSession::drop` 入口：仅最后一个句柄释放时停机并异步清理连接与在途状态，断开强引用链。

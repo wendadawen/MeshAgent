@@ -195,6 +195,18 @@ impl JsonRpcClient {
         (client, inbound_rx)
     }
 
+    pub(crate) fn spawn_pump(
+        self: &Arc<Self>,
+        stop: watch::Receiver<bool>,
+        pump: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let rpc = Arc::clone(self);
+        crate::session_kit::spawn_guarded_pump(stop, pump, async move {
+            rpc.shutdown().await;
+            rpc.mark_inbound_drained();
+        });
+    }
+
     /// 由消费端入站泵退出前调用，通知回合收尾逻辑已消费完尾部通知。
     pub(crate) fn mark_inbound_drained(&self) {
         let _ = self.inbound_drained.send(true);
