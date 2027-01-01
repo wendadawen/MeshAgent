@@ -342,7 +342,7 @@ async fn load_full_branch_diff(
     repo_root: &Path,
     data_dir: &Path,
     merge_base: &str,
-    untracked: &[String],
+    untracked: Vec<String>,
 ) -> Result<(String, bool), WorkspaceError> {
     let status_args = ["diff", "-M", "--name-status", "-z", merge_base, "--"];
     let diff_args = [
@@ -451,7 +451,7 @@ pub(super) async fn load_git_branch_diff(
     if include_diff {
         let untracked = collect_untracked_paths(&repo_root, data_dir).await?;
         let (diff, diff_capped) =
-            load_full_branch_diff(&repo_root, data_dir, &merge_base, &untracked).await?;
+            load_full_branch_diff(&repo_root, data_dir, &merge_base, untracked).await?;
         let note = diff
             .trim()
             .is_empty()

@@ -77,6 +77,7 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     assert!(single_untracked.diff.contains("+draft 1"));
     assert!(single_untracked.diff.contains("+draft 2"));
 
+    std::fs::write(root.join("aaa.bin"), [0, 1, 2])?;
     // 全量净 diff（include_diff = true）同时包含跟踪文件与未跟踪新文件。
     let full = load_git_branch_diff(root, data.path(), None, None, true).await?;
     assert!(full.diff.contains("+worktree_edit"));

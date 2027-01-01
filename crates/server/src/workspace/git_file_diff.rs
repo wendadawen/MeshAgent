@@ -309,7 +309,7 @@ async fn run_worktree_diff(
     }
     let mut paths = collect_untracked_paths(repo_root, data_dir).await?;
     paths.retain(|path| !tainted_targets.contains(path));
-    append_untracked(repo_root, data_dir, diff, false, &paths).await
+    append_untracked(repo_root, data_dir, diff, false, paths).await
 }
 
 #[path = "git_file_diff_history.rs"]

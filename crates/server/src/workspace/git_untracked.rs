@@ -73,40 +73,32 @@ pub(in crate::workspace) async fn build_untracked_preview(
     .await
 }
 
-/// 对已经由 `status --porcelain=v1` 确认的未跟踪文件直接构造合成 Diff（免去 200+ 次重复 `git ls-files` 子进程）。
-pub(super) async fn build_confirmed_untracked_preview_budget(
-    repo_root: &Path,
-    data_dir: &Path,
-    repo_rel: &str,
+/// 单文件和全部 Diff 共用同一份预览规则和预算。
+fn preview(
+    paths: &crate::workspace::git_diff_filter::RepoPaths,
+    rel: &str,
     max_bytes: usize,
-) -> Result<(String, bool), WorkspaceError> {
-    if max_bytes == 0 {
-        return Ok((String::new(), true));
+) -> (String, bool) {
+    let Some(file) = paths.worktree_file(rel) else {
+        return (String::new(), true);
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return (String::new(), true);
     }
-    let p = repo_rel.to_owned();
-    with_repo_paths(repo_root, data_dir, move |paths| {
-        let Some(file) = paths.worktree_file(&p) else {
-            return (String::new(), false);
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            return (String::new(), true);
-        }
-        let (text, cut, binary) = decode_text_preview(bytes, max_bytes, 0);
-        if binary {
-            return (String::new(), true);
-        }
-        let (diff, capped) = format_untracked_synthetic_diff(&p, &text, max_bytes);
-        if diff.len() > max_bytes {
-            return (String::new(), true);
-        }
-        (diff, cut || capped)
-    })
-    .await
+    let (text, cut, binary) = decode_text_preview(bytes, max_bytes, 0);
+    if binary {
+        return (String::new(), true);
+    }
+    let (diff, capped) = format_untracked_synthetic_diff(rel, &text, max_bytes);
+    if diff.len() > max_bytes {
+        return (String::new(), true);
+    }
+    (diff, cut || capped)
 }
 
 pub(super) async fn build_untracked_preview_budget(
@@ -148,7 +140,11 @@ pub(super) async fn build_untracked_preview_budget(
     if untracked.strip_suffix('\0') != Some(repo_rel) {
         return Ok((String::new(), false));
     }
-    build_confirmed_untracked_preview_budget(repo_root, data_dir, repo_rel, max_bytes).await
+    let rel = repo_rel.to_owned();
+    with_repo_paths(repo_root, data_dir, move |paths| {
+        preview(paths, &rel, max_bytes)
+    })
+    .await
 }
 
 pub(in crate::workspace) async fn append_untracked(
@@ -156,26 +152,33 @@ pub(in crate::workspace) async fn append_untracked(
     data_dir: &Path,
     mut diff: String,
     mut truncated: bool,
-    untracked: &[String],
+    untracked: Vec<String>,
 ) -> Result<(String, bool), WorkspaceError> {
-    for rel in untracked {
-        if truncated || diff.len() >= MAX_DIFF_BYTES {
-            truncated = true;
-            break;
-        }
-        let budget = MAX_DIFF_BYTES.saturating_sub(diff.len()).saturating_sub(1);
-        let (piece, piece_capped) =
-            build_confirmed_untracked_preview_budget(repo_root, data_dir, rel, budget).await?;
-        if !piece.is_empty() {
+    if truncated || untracked.is_empty() {
+        return Ok((diff, truncated));
+    }
+    with_repo_paths(repo_root, data_dir, move |paths| {
+        for rel in untracked {
+            let budget = MAX_DIFF_BYTES.saturating_sub(diff.len()).saturating_sub(1);
+            if budget == 0 {
+                truncated = true;
+                break;
+            }
+            let (piece, cut) = preview(paths, &rel, budget);
+            truncated |= cut;
+            // 单个二进制文件无法展示时，仍须继续收集其余文本。
+            if piece.is_empty() {
+                continue;
+            }
             if !diff.is_empty() && !diff.ends_with('\n') {
                 diff.push('\n');
             }
             diff.push_str(&piece);
+            if cut {
+                break;
+            }
         }
-        if piece_capped {
-            truncated = true;
-            break;
-        }
-    }
-    Ok((diff, truncated))
+        (diff, truncated)
+    })
+    .await
 }
