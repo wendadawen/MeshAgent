@@ -389,7 +389,10 @@ async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary
                     items: vec![QuestionItem {
                         id: "qi".into(),
                         prompt: "请选择迁移方案".into(),
-                        options: Vec::new(),
+                        options: vec![mesh_protocol::QuestionOption {
+                            id: "a".into(),
+                            label: "灰度迁移".into(),
+                        }],
                         multi_select: false,
                     }],
                     deferred: true,
@@ -472,6 +475,7 @@ async fn switch_agent_preserves_deferred_question_and_consistent_pending_summary
         .get_session_detail(&s.id, None)
         .await
         .map_err(|e| e.to_string())?;
+    assert!(resolved.events.iter().any(|e|matches!(&e.event,Event::TextDelta{text} if text.contains("请选择迁移方案")&&text.contains("灰度迁移"))));
     assert!(resolved.pending_questions.is_empty());
     assert!(resolved.session.pending_summary.is_none());
 

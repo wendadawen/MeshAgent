@@ -300,7 +300,9 @@ pub(super) fn render_event_summary<'a>(
                     &mut reply_chars,
                 );
                 // 插话保留原文，同轮草稿仍可撤销。
-                if matches!(env.event, Event::UserMessage{..}){flushed_replies.clear();}
+                if matches!(env.event, Event::UserMessage { .. }) {
+                    flushed_replies.clear();
+                }
                 let stripped = strip_continuity_preamble(text.as_str());
                 let raw_shown = if opts.trim_user_text {
                     stripped.trim()
@@ -421,9 +423,24 @@ pub(super) async fn recover_disconnected_tail(
     if before_seq <= 1 {
         return None;
     }
+    let last = engine
+        .store
+        .summary_events_desc(
+            session_id,
+            None,
+            Some(before_seq - 1),
+            &["turn_finished", "agent_switched"],
+            1,
+        )
+        .await
+        .ok()?
+        .pop()?;
+    if !is_disconnect_turn_finish(&last.event) {
+        return None;
+    }
     let mut events = match engine
         .store
-        .list_session_events_range_by_types_desc(
+        .summary_events_desc(
             session_id,
             None,
             Some(before_seq - 1),
@@ -478,7 +495,7 @@ pub(super) async fn recover_disconnected_tail(
     {
         match engine
             .store
-            .list_session_events_range_by_types_desc(
+            .summary_events_desc(
                 session_id,
                 None,
                 Some(first_seq - 1),

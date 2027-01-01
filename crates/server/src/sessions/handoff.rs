@@ -98,7 +98,7 @@ pub(super) async fn prepare_cross_agent_handoff(
         let end_seq = before_seq.saturating_sub(1);
         let switches = match engine
             .store
-            .list_session_events_range_by_types_desc(
+            .summary_events_desc(
                 session_id,
                 Some(start_seq),
                 Some(end_seq),
@@ -181,7 +181,7 @@ pub(super) async fn prepare_cross_agent_handoff(
         }
         let page = match engine
             .store
-            .list_session_events_range_by_types_desc(
+            .summary_events_desc(
                 session_id,
                 Some(min_seq),
                 Some(upper_seq),

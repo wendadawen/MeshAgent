@@ -571,3 +571,18 @@ fn extract_referenced_digests_handles_non_ascii_utf8_boundaries_without_panic() 
     assert_eq!(out.len(), 1);
     assert!(out.contains(&valid_digest));
 }
+
+#[tokio::test]
+async fn summary_reads_image_references_without_hydration() -> TestResult {
+    let dir = TempDir::new("summary")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let (image, _) = user_image_event("请查看", "图.png", &[1; 256]);
+    store.append_event(Some("s"), image).await?;
+    let page = store
+        .summary_events_desc("s", None, None, &["user_message"], 1)
+        .await?;
+    assert!(event_has_image(&page[0].event, |i| i
+        .data_base64
+        .starts_with(BLOB_REF_PREFIX)));
+    Ok(())
+}
