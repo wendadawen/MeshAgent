@@ -1,4 +1,12 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
@@ -376,8 +384,12 @@ it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与�
   vi.mocked(connection.invoke).mockClear();
   fireEvent.compositionStart(input);
   input.value = "同帧上屏";
-  fireEvent.compositionEnd(input);
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  const end = createEvent.compositionEnd(input);
+  const enter = createEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  Object.defineProperty(end, "timeStamp", { value: 1000 });
+  Object.defineProperty(enter, "timeStamp", { value: 1001 });
+  fireEvent(input, end);
+  fireEvent(input, enter);
   expect(connection.invoke).not.toHaveBeenCalled();
   fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
   expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(

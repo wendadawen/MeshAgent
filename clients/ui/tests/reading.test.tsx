@@ -7,6 +7,7 @@ import { markSessionRead } from "../src/state/sessionRead";
 import { useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import type { Event as MeshEvent } from "../src/protocol";
+import { clearScrollMemory } from "../src/views/chat/scrollMemory";
 import { ChatView } from "../src/views/chat/ChatView";
 import { AppShell } from "../src/views/AppShell";
 import { testConnectedState } from "./fixtures/bridge";
@@ -51,6 +52,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  clearScrollMemory();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });

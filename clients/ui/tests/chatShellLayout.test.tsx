@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../src/bridge/mock";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { dispatchBack } from "../src/state/back";
+import { setBridge } from "../src/state/rpc";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, useMesh } from "../src/state/store";
@@ -51,6 +52,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setBridge(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();

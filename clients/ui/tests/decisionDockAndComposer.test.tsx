@@ -148,6 +148,7 @@ describe("停靠决策卡与子会话原地审批", () => {
   });
 
   it("子会话待决审批冒泡到主会话 DecisionDock 并带来源标签，原地批准直接路由到子会话", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
     const parent = makeSession({ id: "parent", title: "主会话" });
     const child = makeSession({
       id: "child-1",
@@ -240,7 +241,7 @@ describe("停靠决策卡与子会话原地审批", () => {
     // 协作区子会话行展示运行耗时与单行进展摘要。
     fireEvent.click(screen.getByRole("button", { name: /协作/ }));
     expect(screen.getByText("正在运行回归测试")).toBeTruthy();
-    expect(screen.getByText(/1[0-9]s/)).toBeTruthy();
+    expect(screen.getByText(/12s/)).toBeTruthy();
   });
 
   it("多题提问支持 1/N 步进向导、单选 200ms 自动翻页（末题不自动提交）、数字键与切会话保答案", () => {

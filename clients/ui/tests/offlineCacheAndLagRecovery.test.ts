@@ -66,6 +66,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
 
   afterEach(() => {
     stopConn?.();
+    vi.useRealTimers();
     stopConn = null;
     cancelAllCacheWrites();
     setOfflineCacheBackend(null);
@@ -234,7 +235,8 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
   });
 
   it("重连刷新 localHub、connectHub 守卫乱序 getHubState、stream_lagged 密封水位与 Toast 续期/显式超时", async () => {
-    // 1. 重连进入 connected 立即刷新 localHub.running
+    // 启动与首次连接各刷新一次，重连应在冷却结束时另行刷新。
+    vi.useFakeTimers();
     let running = false;
     let statusCalls = 0;
     const h = makeHarness({
@@ -250,21 +252,30 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
       return { supported: true, running, pairingCode: null };
     });
     stopConn = startConnection(bridgeWithLocal);
-    await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
-    const callsAfterBoot = statusCalls;
-    running = true;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(useMesh.getState().connection.state).toBe("connected");
+    expect(statusCalls).toBe(2);
+    expect(useMesh.getState().localHub.running).toBe(false);
     h.emit({
       kind: "state_changed",
       hubId: "hub-a",
       connection: { state: "reconnecting", attempt: 1 },
     });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statusCalls).toBe(3);
+    running = true;
     h.emit({
       kind: "state_changed",
       hubId: "hub-a",
-      connection: testConnectedState("hub-a", "Hub A", { latestSeq: 5 }),
+      connection: testConnectedState("hub-a", "Hub A", { latestSeq: 10 }),
     });
-    await waitFor(() => expect(statusCalls).toBeGreaterThan(callsAfterBoot));
-    await waitFor(() => expect(useMesh.getState().localHub.running).toBe(true));
+    await vi.advanceTimersByTimeAsync(999);
+    expect(statusCalls).toBe(3);
+    expect(useMesh.getState().localHub.running).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(statusCalls).toBe(4);
+    expect(useMesh.getState().localHub.running).toBe(true);
+    vi.useRealTimers();
 
     // 2. connectHub 在 await getHubState 期间收到 state_changed，丢弃旧快照不触发假 seqRolledBack
     const oldState = deferred<ReturnType<typeof testConnectedState>>();
