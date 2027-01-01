@@ -16,7 +16,7 @@ use super::{
     DownloadCandidate, LowSpeedPolicy, LowSpeedWatch, RaceConfig, RaceDownloadOpts,
     race_download_candidates, stream_download_candidates_verified,
 };
-use crate::download::{DownloadVerifier, StreamPartSpec};
+use crate::download_part::{DownloadVerifier, ResumePoint, StreamPartSpec};
 
 struct TempDirGuard(PathBuf);
 
@@ -110,7 +110,7 @@ async fn fast_source_beats_stalled_mirror_and_streams_without_redownload() {
 
     let dir = TempDirGuard::new("fast-beats-slow");
     let final_path = dir.path().join("pkg.tar.gz");
-    let part_seq = AtomicUsize::new(0);
+    let part_path = dir.path().join("pkg.part");
     let candidates = vec![
         DownloadCandidate {
             url: Url::parse(&format!("http://{slow_addr}/pkg.tar.gz")).expect("慢源 URL"),
@@ -132,19 +132,17 @@ async fn fast_source_beats_stalled_mirror_and_streams_without_redownload() {
             window: Duration::from_secs(5),
             connect_wait: Duration::from_secs(5),
         },
-        low_speed: None,
+        low_speed: LowSpeedPolicy::default(),
+        idle_retry_delay: Duration::ZERO,
     };
 
     let mut progress = Vec::new();
     let out = stream_download_candidates_verified(
-        &candidates,
+        candidates,
         &final_path,
+        part_path,
         opts,
         DownloadVerifier::Sha256(&expected_sha),
-        || {
-            let n = part_seq.fetch_add(1, Ordering::Relaxed);
-            dir.path().join(format!("pkg.{n}.part"))
-        },
         |pct| progress.push(pct),
     )
     .await
@@ -210,7 +208,7 @@ async fn race_winner_corrupt_midstream_falls_back_to_ranked_backup() {
 
     let dir = TempDirGuard::new("fallback");
     let final_path = dir.path().join("fallback.tar.gz");
-    let part_seq = AtomicUsize::new(0);
+    let part_path = dir.path().join("pkg.part");
     let candidates = vec![
         DownloadCandidate {
             url: Url::parse(&format!("http://{broken_addr}/pkg.tar.gz")).expect("URL1"),
@@ -232,18 +230,16 @@ async fn race_winner_corrupt_midstream_falls_back_to_ranked_backup() {
             window: Duration::from_secs(5),
             connect_wait: Duration::from_secs(5),
         },
-        low_speed: None,
+        low_speed: LowSpeedPolicy::default(),
+        idle_retry_delay: Duration::ZERO,
     };
 
     let out = stream_download_candidates_verified(
-        &candidates,
+        candidates,
         &final_path,
+        part_path,
         opts,
         DownloadVerifier::Sha256(&expected_sha),
-        || {
-            let n = part_seq.fetch_add(1, Ordering::Relaxed);
-            dir.path().join(format!("fallback.{n}.part"))
-        },
         |_| {},
     )
     .await
@@ -320,16 +316,15 @@ async fn race_window_picks_higher_throughput_when_none_hits_win_bytes() {
         window: Duration::from_millis(80),
         connect_wait: Duration::from_secs(5),
     };
-    let res = race_download_candidates(&candidates, spec, cfg)
+    let res = race_download_candidates(&candidates, spec, ResumePoint::default(), cfg)
         .await
         .expect("窗口到期应选出更高字节数源");
     release.notify_waiters();
     let _ = t1.await;
     let _ = t2.await;
 
-    assert_eq!(res.winner.idx, 1, "窗口到期必须选择接收字节更多的源 1");
-    assert_eq!(res.winner.buffered.len(), 4096);
-    assert_eq!(res.backup_indices, vec![0]);
+    assert_eq!(res.idx, 1, "窗口到期必须选择接收字节更多的源 1");
+    assert_eq!(res.buffered.len(), 4096);
 }
 
 #[test]
@@ -384,6 +379,7 @@ async fn all_candidates_fail_returns_error_promptly_and_cleans_parts() {
 
     let dir = TempDirGuard::new("all-fail");
     let final_path = dir.path().join("fail.tar.gz");
+    let part_path = dir.path().join("fail.part");
     let candidates = vec![
         DownloadCandidate {
             url: Url::parse(&format!("http://{a1}/pkg.tar.gz")).expect("URL1"),
@@ -405,14 +401,15 @@ async fn all_candidates_fail_returns_error_promptly_and_cleans_parts() {
             window: Duration::from_secs(2),
             connect_wait: Duration::from_secs(5),
         },
-        low_speed: None,
+        low_speed: LowSpeedPolicy::default(),
+        idle_retry_delay: Duration::ZERO,
     };
     let err = stream_download_candidates_verified(
-        &candidates,
+        candidates,
         &final_path,
+        part_path,
         opts,
         DownloadVerifier::Sha256(&"0".repeat(64)),
-        || dir.path().join("fail.part"),
         |_| {},
     )
     .await
@@ -428,4 +425,174 @@ async fn all_candidates_fail_returns_error_promptly_and_cleans_parts() {
             .is_none(),
         "失败后不得残留任何 .part 文件"
     );
+}
+
+/// 单次连接的响应：状态行与附加头、正文；正文短于 `Content-Length` 时即模拟中途断流。
+type Scripted = (String, Vec<u8>);
+
+/// 按「第几次连接 + 请求的续传起点」生成响应的回环源，并记录每次请求的续传起点。
+async fn scripted_source(
+    script: impl Fn(usize, u64) -> Scripted + Send + 'static,
+) -> (DownloadCandidate, Arc<std::sync::Mutex<Vec<u64>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let addr = listener.local_addr().expect("地址");
+    let offsets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&offsets);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut offset = 0;
+            let mut lines = BufReader::new(&mut sock).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(range) = lower.strip_prefix("range: bytes=") {
+                    offset = range.trim_end_matches('-').parse().expect("续传起点");
+                }
+            }
+            let nth = {
+                let mut all = seen.lock().expect("记录续传起点");
+                all.push(offset);
+                all.len() - 1
+            };
+            let (head, body) = script(nth, offset);
+            let _ = sock
+                .write_all(format!("HTTP/1.1 {head}\r\n\r\n").as_bytes())
+                .await;
+            let _ = sock.write_all(&body).await;
+            let _ = sock.flush().await;
+        }
+    });
+    let cand = DownloadCandidate {
+        url: Url::parse(&format!("http://{addr}/pkg")).expect("URL"),
+        client: plain_client(),
+    };
+    (cand, offsets)
+}
+
+fn partial_head(offset: u64, total: usize) -> String {
+    let len = total as u64 - offset;
+    format!(
+        "206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {offset}-{}/{total}",
+        total - 1
+    )
+}
+
+async fn run_scripted(
+    candidates: Vec<DownloadCandidate>,
+    payload: &[u8],
+    dir: &TempDirGuard,
+) -> (Result<PathBuf, String>, Vec<u64>) {
+    let opts = RaceDownloadOpts {
+        part: StreamPartSpec {
+            expected_size: Some(payload.len() as u64),
+            max_bytes: 1024 * 1024,
+            max_duration: Duration::from_secs(20),
+        },
+        race: RaceConfig {
+            win_bytes: 4 * 1024,
+            window: Duration::from_secs(5),
+            connect_wait: Duration::from_secs(5),
+        },
+        low_speed: LowSpeedPolicy::default(),
+        idle_retry_delay: Duration::ZERO,
+    };
+    let mut progress = Vec::new();
+    let out = stream_download_candidates_verified(
+        candidates,
+        &dir.path().join("pkg"),
+        dir.path().join("pkg.part"),
+        opts,
+        DownloadVerifier::Sha256(&hex::encode(Sha256::digest(payload))),
+        |pct| progress.push(pct),
+    )
+    .await;
+    (out, progress)
+}
+
+#[tokio::test]
+async fn interrupted_download_resumes_from_offset_without_progress_rollback() {
+    let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 249) as u8).collect();
+    let total = payload.len();
+    let body = payload.clone();
+    // 首次发 70% 后断流；第 2 次只返回 503（模拟切网期间不可用）；之后按续传起点补齐。
+    let (source, offsets) = scripted_source(move |nth, offset| match nth {
+        0 => (
+            format!("200 OK\r\nContent-Length: {total}"),
+            body[..total * 7 / 10].to_vec(),
+        ),
+        1 => (
+            "503 Service Unavailable\r\nContent-Length: 0".into(),
+            Vec::new(),
+        ),
+        _ => (
+            partial_head(offset, total),
+            body[usize::try_from(offset).expect("起点")..].to_vec(),
+        ),
+    })
+    .await;
+    let dir = TempDirGuard::new("resume");
+    let (out, progress) = run_scripted(vec![source], &payload, &dir).await;
+    assert_eq!(
+        std::fs::read(out.expect("应续传成功")).expect("读取"),
+        payload
+    );
+    let offsets = offsets.lock().expect("读取记录").clone();
+    assert_eq!(offsets.len(), 3);
+    assert!(
+        offsets[1] > 0 && offsets[1] == offsets[2],
+        "中断后必须从已下位置续传: {offsets:?}"
+    );
+    assert!(
+        progress.windows(2).all(|w| w[0] < w[1]),
+        "进度不得回退: {progress:?}"
+    );
+    assert_eq!(progress.last(), Some(&100));
+}
+
+#[tokio::test]
+async fn resume_skips_prefix_when_source_ignores_range() {
+    let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 241) as u8).collect();
+    let total = payload.len();
+    let body = payload.clone();
+    let (source, offsets) = scripted_source(move |nth, _| {
+        let end = if nth == 0 { total / 2 } else { total };
+        (
+            format!("200 OK\r\nContent-Length: {total}"),
+            body[..end].to_vec(),
+        )
+    })
+    .await;
+    let dir = TempDirGuard::new("ignore-range");
+    let (out, progress) = run_scripted(vec![source], &payload, &dir).await;
+    assert_eq!(std::fs::read(out.expect("应成功")).expect("读取"), payload);
+    assert_eq!(offsets.lock().expect("读取记录").len(), 2);
+    assert!(progress.windows(2).all(|w| w[0] < w[1]), "{progress:?}");
+}
+
+#[tokio::test]
+async fn corrupt_source_is_dropped_and_part_restarts_from_zero() {
+    let payload: Vec<u8> = (0..32 * 1024).map(|i| (i % 239) as u8).collect();
+    let total = payload.len();
+    let head = format!("200 OK\r\nContent-Length: {total}");
+    let bad_head = head.clone();
+    let (bad, bad_offsets) =
+        scripted_source(move |_, _| (bad_head.clone(), vec![b'x'; total])).await;
+    let body = payload.clone();
+    // 好源首次只给响应头即断开，确保坏源先胜出；校验失败后必须改从好源零起点重下。
+    let (good, good_offsets) = scripted_source(move |nth, _| {
+        let sent = if nth == 0 { Vec::new() } else { body.clone() };
+        (head.clone(), sent)
+    })
+    .await;
+    let dir = TempDirGuard::new("corrupt");
+    let (out, _) = run_scripted(vec![bad, good], &payload, &dir).await;
+    assert_eq!(
+        std::fs::read(out.expect("应换源成功")).expect("读取"),
+        payload
+    );
+    assert_eq!(bad_offsets.lock().expect("读取记录").len(), 1);
+    assert_eq!(*good_offsets.lock().expect("读取记录"), vec![0, 0]);
+    assert!(!dir.path().join("pkg.part").exists());
 }

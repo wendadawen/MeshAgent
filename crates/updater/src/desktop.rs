@@ -1,4 +1,4 @@
-//! 桌面端更新清单检查（`latest.json`）与流式 minisign 预哈希验签下载（零整包堆内存占用）。
+//! 桌面端更新清单检查（`latest.json`）与 minisign 预哈希验签下载（零整包堆内存占用）。
 
 #![deny(clippy::large_futures)]
 
@@ -10,12 +10,18 @@ use std::time::{Duration, SystemTime};
 use serde::Deserialize;
 use url::Url;
 
+#[cfg(test)]
+use crate::download::{MAX_MANIFEST_BYTES, MAX_SIG_BYTES};
 use crate::download::{
-    DownloadVerifier, ManifestCheckSpec, StreamPartSpec, VerifiedDownloadSpec,
-    check_manifest_update, stream_download_verified,
+    ManifestCheckSpec, VerifiedDownloadSpec, check_manifest_update, stream_download_verified,
 };
 #[cfg(test)]
-use crate::download::{MAX_MANIFEST_BYTES, MAX_SIG_BYTES, PartFileGuard, stream_download_to_part};
+use crate::download_part::PartFileGuard;
+use crate::download_part::{DownloadVerifier, StreamPartSpec};
+#[cfg(test)]
+use crate::download_race::{
+    DownloadCandidate, RaceDownloadOpts, stream_download_candidates_verified,
+};
 #[cfg(test)]
 use crate::http::{build_client, fetch_bounded};
 use crate::mirror::{ProbeOutcome, UpdaterConfig, has_unsafe_path_str, is_allowed_release_asset};
@@ -27,7 +33,8 @@ use crate::verify::{decode_minisign_pair, verify_file_minisign, verify_minisign}
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
-const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(900);
+/// 整次下载总时长上限（续传后不再按源分别计时）。
+const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(3600);
 /// 桌面端 Electron 更新归档上限（512 MiB，覆盖内置 Chromium 归档与未来增量空间）。
 const MAX_DESKTOP_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -263,7 +270,7 @@ async fn sweep_stale_parts(dest_dir: &Path) {
     }
 }
 
-/// 流式下载桌面端更新归档并边下边算 minisign 预哈希签名；验签通过后原子发布到缓存目录。
+/// 下载桌面端更新归档并校验 minisign 预哈希签名；验签通过后原子发布到缓存目录。
 pub async fn download_verified_desktop_archive<F>(
     release: &VerifiedDesktopRelease,
     pubkey_base64: &str,
@@ -303,6 +310,8 @@ where
     }
 
     let sig = release.signature.as_str();
+    let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!(".desktop-{}-{nonce}.part", std::process::id()));
     stream_download_verified(
         VerifiedDownloadSpec {
             url: &release.url,
@@ -310,6 +319,7 @@ where
             user_agent_version: current_version,
             cfg,
             final_path: &final_path,
+            part_path,
             part: StreamPartSpec {
                 expected_size: None,
                 max_bytes: MAX_DESKTOP_ARCHIVE_BYTES,
@@ -320,36 +330,32 @@ where
             pubkey_base64,
             signature_raw: sig,
         },
-        || {
-            let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
-            dest_dir.join(format!(".desktop-{}-{nonce}.part", std::process::id()))
-        },
         on_progress,
     )
     .await
 }
 
 #[cfg(test)]
-async fn stream_download_and_verify<F>(
+async fn stream_download_and_verify<F: FnMut(u64)>(
     client: &reqwest::Client,
     url: &Url,
-    part_path: &Path,
+    final_path: &Path,
     pubkey_base64: &str,
     signature_raw: &str,
-    on_progress: &mut F,
-) -> Result<(), String>
-where
-    F: FnMut(u64),
-{
-    stream_download_to_part(
-        client,
-        url,
-        part_path,
-        StreamPartSpec {
+    on_progress: F,
+) -> Result<PathBuf, String> {
+    stream_download_candidates_verified(
+        vec![DownloadCandidate {
+            url: url.clone(),
+            client: client.clone(),
+        }],
+        final_path,
+        final_path.with_extension("part"),
+        RaceDownloadOpts::new(StreamPartSpec {
             expected_size: None,
             max_bytes: MAX_DESKTOP_ARCHIVE_BYTES,
             max_duration: DOWNLOAD_MAX_DURATION,
-        },
+        }),
         DownloadVerifier::Minisign {
             pubkey_base64,
             signature_raw,

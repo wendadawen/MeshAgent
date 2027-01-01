@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime};
 use url::Url;
 
 use crate::download::{
-    CachedSha256Spec, DownloadVerifier, ManifestCheckSpec, StreamPartSpec, VerifiedDownloadSpec,
-    check_manifest_update, stream_download_verified, verify_cached_file_in_dir,
+    CachedSha256Spec, ManifestCheckSpec, VerifiedDownloadSpec, check_manifest_update,
+    stream_download_verified, verify_cached_file_in_dir,
 };
+use crate::download_part::{DownloadVerifier, StreamPartSpec};
 #[cfg(test)]
 use crate::http::{
     MAX_REDIRECTS, build_client_with_no_proxy, decide_redirect, fetch_bounded, shared_rustls_config,
@@ -29,7 +30,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
 
-const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(900);
+/// 整次下载总时长上限（续传后不再按源分别计时）。
+const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(3600);
 const MAX_APK_BYTES: u64 = 256 * 1024 * 1024;
 
 /// 已通过 minisign 验签与仓库路径锁定的待安装 Android 发布包。
@@ -166,6 +168,11 @@ where
         }
     }
 
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!(
+        "MeshAgent-{normalized_version}.{}.{seq}.apk.part",
+        std::process::id()
+    ));
     stream_download_verified(
         VerifiedDownloadSpec {
             url: &release.url,
@@ -173,6 +180,7 @@ where
             user_agent_version: current_version,
             cfg,
             final_path: &final_path,
+            part_path,
             part: StreamPartSpec {
                 expected_size: (release.size > 0).then_some(release.size),
                 max_bytes: MAX_APK_BYTES,
@@ -180,13 +188,6 @@ where
             },
         },
         DownloadVerifier::Sha256(expected_sha256),
-        || {
-            let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-            dest_dir.join(format!(
-                "MeshAgent-{normalized_version}.{}.{seq}.apk.part",
-                std::process::id()
-            ))
-        },
         on_progress,
     )
     .await

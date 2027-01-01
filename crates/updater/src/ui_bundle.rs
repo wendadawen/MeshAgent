@@ -10,9 +10,10 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::download::{
-    CachedSha256Spec, DownloadVerifier, ManifestCheckSpec, StreamPartSpec, VerifiedDownloadSpec,
-    check_manifest_update, stream_download_verified, verify_cached_file_in_dir,
+    CachedSha256Spec, ManifestCheckSpec, VerifiedDownloadSpec, check_manifest_update,
+    stream_download_verified, verify_cached_file_in_dir,
 };
+use crate::download_part::{DownloadVerifier, StreamPartSpec};
 use crate::mirror::{ProbeOutcome, UpdaterConfig, has_unsafe_path_str, is_allowed_release_asset};
 pub use crate::ui_tar::install_ui_bundle_from_archive;
 #[cfg(test)]
@@ -23,7 +24,8 @@ use crate::util::{
 };
 use crate::verify::{is_valid_sha256_hex, verify_minisign};
 
-const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(300);
+/// 整次下载总时长上限（续传后不再按源分别计时）。
+const DOWNLOAD_MAX_DURATION: Duration = Duration::from_secs(1200);
 /// 共享前端热更归档大小上限（64 MiB，实际产物体积约 5 MiB）。
 const MAX_UI_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -342,6 +344,8 @@ where
     }
 
     let expected_sha = release.sha256.as_str();
+    let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!(".ui-{}-{nonce}.part", std::process::id()));
     stream_download_verified(
         VerifiedDownloadSpec {
             url: &release.url,
@@ -349,6 +353,7 @@ where
             user_agent_version: effective_version,
             cfg,
             final_path: &final_path,
+            part_path,
             part: StreamPartSpec {
                 expected_size: Some(release.size),
                 max_bytes: MAX_UI_ARCHIVE_BYTES,
@@ -356,10 +361,6 @@ where
             },
         },
         DownloadVerifier::Sha256(expected_sha),
-        || {
-            let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
-            dest_dir.join(format!(".ui-{}-{nonce}.part", std::process::id()))
-        },
         on_progress,
     )
     .await

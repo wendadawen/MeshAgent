@@ -378,7 +378,6 @@ async fn http_loopback_verifies_manifest_sig_and_downloads_signed_archive() {
 
     let archive_url =
         Url::parse(&format!("http://{addr}/MeshAgent.app.tar.gz")).expect("archive url");
-    let part_path = dir.join(".desktop-loopback.part");
     let final_path = dir.join("MeshAgent-v0.9.0.app.tar.gz");
     let mut progress = Vec::new();
     tokio::time::timeout(
@@ -386,19 +385,16 @@ async fn http_loopback_verifies_manifest_sig_and_downloads_signed_archive() {
         stream_download_and_verify(
             &client,
             &archive_url,
-            &part_path,
+            &final_path,
             LOOPBACK_PUBKEY_REAL_B64,
             &release.signature,
-            &mut |pct| progress.push(pct),
+            |pct| progress.push(pct),
         ),
     )
     .await
     .expect("download timeout")
     .expect("download and minisign verify ok");
-    assert_eq!(progress, [99]);
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .expect("rename");
+    assert_eq!(progress, [0, 99, 100]);
     assert!(
         verify_cached_desktop_archive(&final_path, LOOPBACK_PUBKEY_REAL_B64, &release.signature)
             .await
@@ -487,21 +483,22 @@ async fn http_loopback_rejects_missing_sig_tampering_and_ssrf_redirects() {
     .expect_err("tampered manifest must fail signature");
     assert!(manifest_err.contains("签名校验失败"), "err={manifest_err}");
 
-    // 3. 篡改归档内容必须被流式 minisign 拦截。
+    // 3. 篡改归档内容必须被 minisign 拦截。
     let bad_archive_url =
         Url::parse(&format!("http://{addr}/tampered.tar.gz")).expect("bad archive url");
-    let part = dir.join(".desktop-bad.part");
+    let bad_final = dir.join("bad.app.tar.gz");
     let archive_err = stream_download_and_verify(
         &client,
         &bad_archive_url,
-        &part,
+        &bad_final,
         LOOPBACK_PUBKEY_REAL_B64,
         LOOPBACK_ARCHIVE_SIG,
-        &mut |_| {},
+        |_| {},
     )
     .await
     .expect_err("tampered archive must fail signature");
     assert!(archive_err.contains("签名校验失败"), "err={archive_err}");
+    assert!(!bad_final.exists() && !bad_final.with_extension("part").exists());
 
     // 4. 恶意 HTTP 302 重定向至内网元数据地址或非白名单域名必须被拦截。
     for route in ["/redir-ssrf", "/redir-evil"] {

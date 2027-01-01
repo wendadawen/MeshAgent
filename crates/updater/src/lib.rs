@@ -10,6 +10,8 @@ mod desktop;
 #[cfg(feature = "http")]
 mod download;
 #[cfg(feature = "http")]
+mod download_part;
+#[cfg(feature = "http")]
 mod download_race;
 #[cfg(feature = "http")]
 mod http;
