@@ -110,8 +110,14 @@ jobs:
           refresh_release_state() {
             local meta
             meta=$(gh release view "$tag" --json isDraft,assets 2>/dev/null || true)
-            is_draft=$(printf '%s\n' "$meta" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
-            existing=$(printf '%s\n' "$meta" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
+            if [ -n "$meta" ]; then
+              is_draft=$(printf '%s\n' "$meta" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
+              [ -n "$is_draft" ] || is_draft="true"
+              existing=$(printf '%s\n' "$meta" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
+            else
+              is_draft="true"
+              existing=""
+            fi
           }
           has_asset() { printf '%s\n' "$existing" | grep -F -qx "$1"; }
           has_asset_glob() {
@@ -274,8 +280,14 @@ jobs:
             exit 0
           fi
           info=$(gh release view "$TAG" --repo "$REPO" --json isDraft,assets 2>/dev/null || true)
-          is_draft=$(printf '%s\n' "$info" | jq -r '.isDraft // true')
-          assets=$(printf '%s\n' "$info" | jq -r '.assets[]?.name // empty')
+          if [ -n "$info" ]; then
+            is_draft=$(printf '%s\n' "$info" | jq -r 'if .isDraft == false then "false" else "true" end' 2>/dev/null || echo "true")
+            [ -n "$is_draft" ] || is_draft="true"
+            assets=$(printf '%s\n' "$info" | jq -r '.assets[]?.name // empty' 2>/dev/null || true)
+          else
+            is_draft="true"
+            assets=""
+          fi
           asset_version="${VERSION//+/.}"
           has_asset() { printf '%s\n' "$assets" | grep -F -qx "$1"; }
           has_dmg="false"

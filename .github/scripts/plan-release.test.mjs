@@ -8,11 +8,14 @@ import {
   hasNonVersionCargoTomlChanges,
 } from "./plan-release.mjs";
 
-test("hasNonVersionCargoTomlChanges 忽略发版版本号变更但拦截依赖与成员变更", () => {
+test("hasNonVersionCargoTomlChanges 忽略发版版本号变更与首尾换行差异但拦截依赖与成员变更", () => {
   const base = `[workspace]\nmembers = ["crates/server"]\n[workspace.metadata.meshagent]\nversion = "0.10.39"\n[workspace.dependencies]\nserde = "1"\n`;
   const bumped = base.replace("0.10.39", "0.10.40");
   const depChanged = bumped.replace('serde = "1"', 'serde = "1.0.210"');
   assert.equal(hasNonVersionCargoTomlChanges(base, bumped), false);
+  // 回归：git show 经 runCmd().trim() 剥离末尾换行而 fs.readFileSync 保留末尾换行，绝不能误判为非版本改动。
+  assert.equal(hasNonVersionCargoTomlChanges(base.trim(), bumped), false);
+  assert.equal(hasNonVersionCargoTomlChanges(base.replaceAll("\n", "\r\n"), bumped), false);
   assert.equal(hasNonVersionCargoTomlChanges(base, depChanged), true);
 });
 

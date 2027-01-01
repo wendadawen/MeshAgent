@@ -12,6 +12,7 @@ export function stripWorkspaceVersionLine(toml) {
   let inRoot = true;
   let inMeta = false;
   return String(toml ?? "")
+    .trim()
     .split(/\r?\n/)
     .map((line) => {
       const trimmed = line.trim();
