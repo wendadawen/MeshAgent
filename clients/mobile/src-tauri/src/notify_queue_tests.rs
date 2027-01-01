@@ -521,3 +521,38 @@ async fn failed_show_blocks_trailing_refresh_and_refresh_shutdown_retracts()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn five_decisions_and_two_done() {
+    let tray = Arc::new(Mutex::new(HashSet::new()));
+    let show = tray.clone();
+    let remove = tray.clone();
+    let (q, join) = MobileNotifyQueue::start(
+        move |id, _, _| {
+            show.lock().unwrap().insert(id.unwrap());
+            true
+        },
+        move |ids| {
+            for id in ids {
+                remove.lock().unwrap().remove(&id);
+            }
+        },
+    );
+    let e = NotifyEngine::new();
+    for i in 1..=7 {
+        let k = if i <= 5 {
+            NotifyTargetKind::Approval
+        } else {
+            NotifyTargetKind::Done
+        };
+        let p = NotificationPayload {
+            target: NotifyTarget::new("h", Some(&format!("s{i}")), k, Some("t"), Some("req")),
+            ..plain_payload("提示")
+        };
+        assert_eq!(q.deliver_async(&e, p, "验证").await, i <= 5);
+    }
+    assert_eq!(tray.lock().unwrap().len(), 5);
+    assert!(e.dismiss_informational().is_empty());
+    q.shutdown();
+    tokio::time::timeout(WAIT, join).await.unwrap().unwrap();
+}

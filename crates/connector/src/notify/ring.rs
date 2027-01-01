@@ -213,6 +213,16 @@ impl SentTargetRing {
             return Some((reused_id, Vec::new()));
         }
 
+        // 先决定是否准入，不能将新卡同时交给宿主展示与撤回。
+        if self.visible_count() >= MAX_VISIBLE_NOTIFICATIONS
+            && incoming_info
+            && !self
+                .entries
+                .iter()
+                .any(|e| e.visible && Self::is_informational(e.target.kind))
+        {
+            return None;
+        }
         let id = self.next_id;
         self.next_id = if id >= i32::MAX - 1 {
             FIRST_NOTIFICATION_ID
@@ -237,6 +247,10 @@ impl SentTargetRing {
             let Some(pos) = self.pick_eviction_victim() else {
                 break;
             };
+            if self.entries[pos].id == id {
+                self.entries.remove(pos);
+                return None;
+            }
             if let Some(entry) = self.entries.get_mut(pos) {
                 entry.visible = false;
                 evicted.push(entry.id);
