@@ -344,11 +344,13 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(mainActivity, /ApkUpdater\(this, webView\)/);
   assert.match(mainActivity, /AndroidHostBridge\(this, webView\)/);
   assert.match(mainActivity, /host\.startNetworkMonitor\(\)/);
-  assert.equal(
-    mainActivity.match(/meshBridgeDispatcher\?\.destroy\(\)/g)?.length,
-    2,
-  );
-  assert.equal(mainActivity.match(/meshHost\?\.destroy\(\)/g)?.length, 2);
+  const detach = mainActivity.slice(mainActivity.indexOf("private fun detachWebView()"),mainActivity.indexOf("override fun onDestroy()"));
+  assert.match(detach,/meshBridgeDispatcher\?\.destroy\(\)[\s\S]*meshUpdater\?\.destroy\(\)[\s\S]*meshHost\?\.destroy\(\)/);
+  assert.match(detach,/meshPluginsReady = false/);
+  for (const entry of ["handleRendererProcessGone", "onWebViewCreate", "onDestroy"]) {
+    assert.match(mainActivity.split("fun "+entry+"(")[1].split("\n    }")[0], /detachWebView\(\)/);
+  }
+  assert.match(mainActivity,/meshWebView !== webView\) return@post\s*wrapWebViewClients\(webView\)\s*meshPluginsReady = true/);
   assert.match(mainActivity, /KeepAliveService\.refreshNotification/);
   assert.match(mainActivity, /mesh-host-resume/);
   assert.match(mainActivity, /setRendererPriorityPolicy\(priority, false\)/);

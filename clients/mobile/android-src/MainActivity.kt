@@ -60,7 +60,6 @@ class MainActivity : TauriActivity() {
     private var meshBackCallback: OnBackPressedCallback? = null
     private var meshWebChromeClient: MeshWebChromeClient? = null
     private var meshWebView: WebView? = null
-    private var meshWebViewCreated = false
     private var meshPluginsReady = false
     private var meshPendingNotifyIntent: Intent? = null
     private var meshPendingBackTimeout: Runnable? = null
@@ -149,8 +148,8 @@ class MainActivity : TauriActivity() {
                     clearNotificationExtras(meshPendingNotifyIntent)
                 }
                 // 插件尚未完成 load()：onWebViewCreate 前仅在已有暂存意图时覆盖，之后到达的点击暂存单槽补派。
-                meshPendingNotifyIntent = if (meshWebViewCreated || meshPendingNotifyIntent != null) Intent(intent) else null
-            } else if (!meshWebViewCreated && meshPendingNotifyIntent == null && previousIntent !== intent) {
+                meshPendingNotifyIntent = if (meshWebView != null || meshPendingNotifyIntent != null) Intent(intent) else null
+            } else if (meshWebView == null && meshPendingNotifyIntent == null && previousIntent !== intent) {
                 // 非 tap 新 intent（如保活条/桌面图标）到达时，保留尚未消费的启动通知点击。
                 val prevId = extractTapNotifyId(previousIntent)
                 if (prevId != null) {
@@ -217,24 +216,7 @@ class MainActivity : TauriActivity() {
         Log.w(TAG, "网页渲染进程已退出，连续第 $rendererFailures 次")
         meshMainHandler.post {
             if (meshWebView !== deadView || isFinishing || isDestroyed) return@post
-            cancelPendingBackTimeout()
-            meshWebChromeClient?.cancelPending()
-            meshWebChromeClient = null
-            removeBridgeListener(deadView)
-            if (meshWebView === deadView) {
-                meshWebView = null
-            }
-            meshBackCallback?.remove()
-            meshBackCallback = null
-            val oldDispatcher = meshBridgeDispatcher
-            val oldUpdater = meshUpdater
-            val oldHost = meshHost
-            meshBridgeDispatcher = null
-            meshUpdater = null
-            meshHost = null
-            oldDispatcher?.destroy()
-            oldUpdater?.destroy()
-            oldHost?.destroy()
+            detachWebView()
             try {
                 (deadView.parent as? ViewGroup)?.removeView(deadView)
                 deadView.destroy()
@@ -260,22 +242,11 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onWebViewCreate(webView: WebView) {
-        removeBridgeListener(meshWebView)
-        if (meshWebView !== webView) {
-            removeBridgeListener(webView)
-        }
-        cancelPendingBackTimeout()
-        meshWebChromeClient?.cancelPending()
-        meshWebChromeClient = null
-        meshBackCallback?.remove()
-        meshBackCallback = null
-        meshBridgeDispatcher?.destroy()
-        meshUpdater?.destroy()
-        meshHost?.destroy()
+        if (meshWebView !== webView) removeBridgeListener(webView)
+        detachWebView()
         meshMainHandler.removeCallbacks(recoverRenderer)
         meshRendererRecoveryScheduled = false
         meshWebView = webView
-        meshWebViewCreated = true
         applyRendererPriority(webView, WebView.RENDERER_PRIORITY_IMPORTANT)
         val updater = ApkUpdater(this, webView)
         val host = AndroidHostBridge(this, webView)
@@ -317,10 +288,8 @@ class MainActivity : TauriActivity() {
         webView.post {
             val wasPluginLoaded = meshPluginLoadedOnce
             meshPluginLoadedOnce = true
-            if (isFinishing || isDestroyed) return@post
-            if (meshWebView === webView) {
-                wrapWebViewClients(webView)
-            }
+            if (isFinishing || isDestroyed || meshWebView !== webView) return@post
+            wrapWebViewClients(webView)
             meshPluginsReady = true
             val deferred = meshPendingNotifyIntent
             meshPendingNotifyIntent = null
@@ -463,8 +432,7 @@ class MainActivity : TauriActivity() {
         meshHost?.onRequestPermissionsResult(requestCode, grantResults)
     }
 
-    override fun onDestroy() {
-        KeepAliveService.setForeground(false)
+    private fun detachWebView() {
         cancelPendingBackTimeout()
         meshWebChromeClient?.cancelPending()
         meshWebChromeClient = null
@@ -478,8 +446,12 @@ class MainActivity : TauriActivity() {
         meshUpdater = null
         meshHost = null
         meshWebView = null
-        meshWebViewCreated = false
         meshPluginsReady = false
+    }
+
+    override fun onDestroy() {
+        KeepAliveService.setForeground(false)
+        detachWebView()
         meshPendingNotifyIntent = null
         meshMainHandler.removeCallbacks(recoverRenderer)
         meshRendererRecoveryScheduled = false
