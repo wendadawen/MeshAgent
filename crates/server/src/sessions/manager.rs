@@ -20,7 +20,7 @@ use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::{
     check_agy_deferred_images, check_message_text_bytes, check_queue_enqueue_budget,
-    queue_snapshot, validate_base64_non_empty,
+    validate_base64_non_empty,
 };
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
@@ -347,6 +347,24 @@ impl SessionManager {
             .list_sessions(include_archived, query)
             .await
             .map_err(engine::map_store)?;
+        let mut pending = HashMap::new();
+        for q in self
+            .engine
+            .store
+            .deferred_questions(None, false)
+            .await
+            .map_err(engine::map_store)?
+        {
+            if !q.awaiting_parent {
+                pending.entry(q.session_id.clone()).or_insert(q);
+            }
+        }
+        for session in &mut sessions {
+            if let Some(q) = pending.get(&session.id) {
+                session.pending_summary =
+                    crate::sessions::pump::compute_pending_summary(&[], std::slice::from_ref(q));
+            }
+        }
         self.overlay_live_sessions(&mut sessions).await;
         self.engine.enrich_sessions(&mut sessions).await;
         Ok(sessions)
@@ -376,23 +394,12 @@ impl SessionManager {
                 );
             }
         }
-        match self.engine.store.list_sessions(false, None).await {
-            Ok(sessions) => {
-                for session in sessions {
-                    if session.archived || seen_ids.contains(&session.id) {
-                        continue;
-                    }
-                    let deferred = crate::sessions::records::load_pending_deferred_questions(
-                        &self.engine,
-                        &session.id,
-                    )
-                    .await;
-                    questions.extend(deferred.into_iter().filter(|q| !q.awaiting_parent));
-                }
-            }
-            Err(err) => {
-                tracing::warn!("list_pending 扫描未加载会话异步提问失败: {err}");
-            }
+        match self.engine.store.deferred_questions(None, false).await {
+            Ok(cold) => questions.extend(
+                cold.into_iter()
+                    .filter(|q| !seen_ids.contains(&q.session_id) && !q.awaiting_parent),
+            ),
+            Err(err) => tracing::warn!("加载未驻留会话待答问题失败：{err}"),
         }
         (approvals, questions)
     }
@@ -405,12 +412,12 @@ impl SessionManager {
         crate::sessions::records::validate_session_id(session_id)?;
         let live = self.live_for(session_id).await?;
         let (raw, has_more, stats) = self.history_page(session_id, None, limit).await?;
-        let (session, queue, queue_held, pending, pending_questions) = {
+        let tail = stats.as_ref().map_or(0, |stats| stats.as_of_seq);
+        let (queue, queue_held) = self.queue_at(session_id, &raw, tail).await?;
+        let (session, pending, pending_questions) = {
             let state = live.inner.lock().await;
             (
                 state.session.clone(),
-                queue_snapshot(&state.queue),
-                state.is_queue_held(),
                 state.pending.clone(),
                 state
                     .pending_questions
@@ -490,6 +497,11 @@ impl SessionManager {
                 state.session.parent_id.is_none(),
                 state.session.pinned_at,
             )
+        };
+        let _pin_guard = if current_pinned_at.is_some() {
+            Some(self.reorder_pin_lock.lock().await)
+        } else {
+            None
         };
         let send_now = now_ms();
         let bumped_pinned_at = if is_top_level {

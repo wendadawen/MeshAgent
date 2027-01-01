@@ -16,6 +16,41 @@ enum SessionTxExtra {
 }
 
 impl SqliteStore {
+    /// 置顶重排与各会话快照同时提交，任何一项失效均回滚。
+    pub(crate) async fn save_pins(
+        &self,
+        sessions: &[&Session],
+    ) -> Result<Vec<EventEnvelope>, StoreError> {
+        let mut saved = Vec::with_capacity(sessions.len());
+        if sessions.is_empty() {
+            return Ok(saved);
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(query_err)?;
+        for session in sessions {
+            let change=sqlx::query("UPDATE sessions SET pinned_at=? WHERE id=? AND pinned_at IS NOT NULL AND archived=0 AND parent_id IS NULL")
+                .bind(session.pinned_at).bind(&session.id).execute(&mut *tx).await.map_err(query_err)?;
+            if change.rows_affected() != 1 {
+                return Err(StoreError::Conflict("置顶会话已变化".into()));
+            }
+            let prepared = encode_for_storage(
+                &self.pool,
+                &self.blob_tracker,
+                None,
+                Event::SessionUpdated {
+                    session: Box::new((*session).clone()),
+                },
+            )
+            .await?;
+            saved.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
+        }
+        tx.commit().await.map_err(query_err)?;
+        Ok(saved)
+    }
+
     /// 读取会话内部保存的各 Agent 模型参数与原生线程标识。
     pub async fn get_agent_profiles(
         &self,

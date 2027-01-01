@@ -1,9 +1,8 @@
 //! 会话元数据输入校验与重启后未回答异步提问恢复辅助。
 
-use std::collections::HashMap;
 use std::path::Path;
 
-use mesh_protocol::{Event, QuestionRequest};
+use mesh_protocol::QuestionRequest;
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::Engine;
@@ -131,58 +130,17 @@ pub(in crate::sessions) async fn load_pending_deferred_questions(
     engine: &Engine,
     session_id: &str,
 ) -> Vec<QuestionRequest> {
-    let rows = match engine
+    match engine
         .store
-        .list_session_events_range_by_types_desc(
-            session_id,
-            None,
-            None,
-            &[
-                "question_requested",
-                "question_resolved",
-                "request_escalated",
-            ],
-            256,
-        )
+        .deferred_questions(Some(session_id), false)
         .await
     {
-        Ok(rows) => rows,
+        Ok(questions) => questions,
         Err(err) => {
-            tracing::warn!(session_id, "扫描未回答异步提问失败: {err}");
-            return Vec::new();
-        }
-    };
-    let mut order: Vec<String> = Vec::new();
-    let mut active: HashMap<String, QuestionRequest> = HashMap::new();
-    for env in rows.into_iter().rev() {
-        match env.event {
-            Event::QuestionRequested { request } => {
-                if let Some(old) = active.get_mut(&request.id) {
-                    let mut updated = request;
-                    updated.created_at = old.created_at;
-                    updated.awaiting_parent = old.awaiting_parent;
-                    updated.deferred = old.deferred;
-                    *old = updated;
-                } else if request.deferred {
-                    order.push(request.id.clone());
-                    active.insert(request.id.clone(), request);
-                }
-            }
-            Event::RequestEscalated { request_id } => {
-                if let Some(q) = active.get_mut(&request_id) {
-                    q.awaiting_parent = false;
-                }
-            }
-            Event::QuestionResolved { question_id, .. } => {
-                active.remove(&question_id);
-            }
-            _ => {}
+            tracing::warn!(session_id, "加载待答问题失败：{err}");
+            Vec::new()
         }
     }
-    order
-        .into_iter()
-        .filter_map(|id| active.remove(&id))
-        .collect()
 }
 
 #[cfg(test)]

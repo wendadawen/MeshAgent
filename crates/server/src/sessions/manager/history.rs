@@ -75,6 +75,41 @@ impl StatsCache {
 }
 
 impl SessionManager {
+    /// 队列与历史共用页尾水位，避免撤回事件已入库但内存尚未提交时读到旧队列。
+    pub(super) async fn queue_at(
+        &self,
+        id: &str,
+        events: &[EventEnvelope],
+        tail: u64,
+    ) -> Result<(Vec<mesh_protocol::QueuedMessage>, bool), SessionError> {
+        for env in events.iter().rev() {
+            if let Event::QueueUpdated { queue, held } = &env.event {
+                return Ok((queue.clone(), *held));
+            }
+        }
+        if tail > 0
+            && let Some(EventEnvelope {
+                event: Event::QueueUpdated { queue, held },
+                ..
+            }) = self
+                .engine
+                .store
+                .list_session_events_range_by_types_desc(
+                    id,
+                    None,
+                    Some(tail),
+                    &["queue_updated"],
+                    1,
+                )
+                .await
+                .map_err(engine::map_store)?
+                .pop()
+        {
+            return Ok((queue, held));
+        }
+        Ok((Vec::new(), false))
+    }
+
     pub async fn get_session_history(
         &self,
         session_id: &str,

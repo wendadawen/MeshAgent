@@ -258,7 +258,7 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     assert!(m.get_session(&session.id).await?.unread);
 
     // 精确复现并发交错：reserve_turn 拿到 persist_gate 并克隆含故障字段的快照后卡在 publish_lock，
-    // 期间 mark_session_read 修改内存 unread=false 并排队等 persist_gate。
+    // 期间 mark_session_read 必须排队等待 persist_gate。
     live.inner.lock().await.session.context_used = Some(u64::MAX);
     let pub_guard = m.engine.publish_lock.lock().await;
     let send_task = tokio::spawn({
@@ -278,27 +278,18 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     assert!(!send_task.is_finished(), "send_task 在放行前意外提前结束");
     // 清除内存故障字段使并发 mark_session_read 构造出合法快照，并在 persist_gate 上排队。
     live.inner.lock().await.session.context_used = None;
-    let read_task = tokio::spawn({
-        let (m, sid) = (Arc::clone(&m), session.id.clone());
-        async move { m.mark_session_read(&sid).await }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !read_task.is_finished() {
-            if let Ok(state) = live.inner.try_lock()
-                && !state.session.unread
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| "等待 mark_session_read 更新内存未读态超时")?;
+    let read_task = m.mark_session_read(&session.id);
+    tokio::pin!(read_task);
+    assert!(futures_util::poll!(&mut read_task).is_pending());
+    assert!(
+        live.inner.lock().await.session.unread,
+        "已读落盘前内存不能先行"
+    );
 
     // 放行 publish_lock：reserve_turn 写库失败返回 Err，mark_session_read 随即落盘 unread=false。
     drop(pub_guard);
     assert!(send_task.await?.is_err());
-    let read_res = read_task.await??;
+    let read_res = read_task.await?;
     assert!(!read_res.unread);
 
     let mem = m.get_session(&session.id).await?;

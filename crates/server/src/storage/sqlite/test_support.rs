@@ -149,3 +149,23 @@ pub(super) async fn user_version(pool: &SqlitePool) -> Result<i64, StoreError> {
         .await
         .map_err(query_err)
 }
+
+impl SqliteStore {
+    pub(crate) async fn reject_session_update_for_test(
+        &self,
+        id: &str,
+    ) -> Result<(), super::StoreError> {
+        sqlx::query("CREATE TEMP TABLE rejected_sessions(id TEXT)")
+            .execute(&self.pool)
+            .await
+            .map_err(super::query_err)?;
+        sqlx::query("INSERT INTO rejected_sessions VALUES(?)")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(super::query_err)?;
+        sqlx::query("CREATE TEMP TRIGGER reject_update BEFORE INSERT ON events WHEN NEW.event_type='session_updated' AND EXISTS(SELECT 1 FROM rejected_sessions WHERE id='' OR id=NEW.session_id) BEGIN SELECT RAISE(ABORT,'拒绝快照');END")
+            .execute(&self.pool).await.map_err(super::query_err)?;
+        Ok(())
+    }
+}

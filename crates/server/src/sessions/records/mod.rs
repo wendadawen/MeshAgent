@@ -161,19 +161,26 @@ impl SessionManager {
         bumped_pinned_at: Option<i64>,
         now: i64,
     ) {
-        let snapshot = {
-            let mut state = live.inner.lock().await;
-            state.session.last_user_message_at = state.session.last_user_message_at.max(now);
-            if let Some(target_pin) = bumped_pinned_at
-                && state.session.pinned_at.is_some()
-            {
-                state.session.pinned_at = Some(target_pin);
-            }
-            state.session.updated_at = state.session.updated_at.max(now);
-            state.snapshot()
-        };
         if let Err(err) = live
-            .persist_snapshot(&self.engine, snapshot.0, &snapshot.1, None)
+            .commit_session_update(
+                &self.engine,
+                |state| {
+                    let mut next = state.session.clone();
+                    next.last_user_message_at = next.last_user_message_at.max(now);
+                    if let Some(pin) = bumped_pinned_at
+                        && next.pinned_at.is_some()
+                    {
+                        next.pinned_at = Some(pin);
+                    }
+                    next.updated_at = next.updated_at.max(now);
+                    Ok(next)
+                },
+                |state, next| {
+                    state.session.last_user_message_at = next.last_user_message_at;
+                    state.session.pinned_at = next.pinned_at;
+                    state.session.updated_at = next.updated_at;
+                },
+            )
             .await
         {
             tracing::warn!(session_id = %live.id, "忙态更新用户发消息排序时间失败: {err}");
@@ -194,7 +201,11 @@ impl SessionManager {
         let deferred = if stored.archived {
             Vec::new()
         } else {
-            load_pending_deferred_questions(&self.engine, session_id).await
+            self.engine
+                .store
+                .deferred_questions(Some(session_id), true)
+                .await
+                .map_err(engine::map_store)?
         };
         let candidate = Arc::new(LiveSession::new(stored));
         {
@@ -277,6 +288,11 @@ impl SessionManager {
     {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
+        let _pin_guard = if !touch_updated_at {
+            Some(self.reorder_pin_lock.lock().await)
+        } else {
+            None
+        };
         let session = live
             .commit_session_update(
                 &self.engine,
@@ -428,7 +444,6 @@ impl SessionManager {
         session_id: &str,
         pinned: bool,
     ) -> Result<Session, SessionError> {
-        let _pin_guard = self.reorder_pin_lock.lock().await;
         self.try_mutate(
             session_id,
             false,
@@ -452,18 +467,24 @@ impl SessionManager {
     /// 将会话标记为已读（幂等，且不改 `updated_at`），跨端同步消除未读状态；无需占 `live.action` 避免与流式/启动争锁。
     pub async fn mark_session_read(&self, session_id: &str) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
-        let (rev, session) = {
-            let mut state = live.inner.lock().await;
-            if !state.session.unread {
-                let s = state.session.clone();
-                drop(state);
-                return Ok(self.engine.enrich(s).await);
-            }
-            state.session.unread = false;
-            state.snapshot()
-        };
-        live.persist_snapshot(&self.engine, rev, &session, None)
+        let saved = live
+            .commit_session_built_event(
+                &self.engine,
+                |state| {
+                    if !state.session.unread {
+                        return Ok(None);
+                    }
+                    let mut session = state.session.clone();
+                    session.unread = false;
+                    Ok(Some((session, None, ())))
+                },
+                |state, _, ()| state.session.unread = false,
+            )
             .await?;
+        let session = match saved {
+            Some(session) => session,
+            None => live.inner.lock().await.session.clone(),
+        };
         Ok(self.engine.enrich(session).await)
     }
 
