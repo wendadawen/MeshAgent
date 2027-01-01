@@ -12,7 +12,8 @@ mod collab;
 mod command;
 mod error;
 mod event;
-mod lossy_events;
+#[cfg(test)]
+mod history_tests;
 mod model;
 mod model_prefs;
 mod redact;

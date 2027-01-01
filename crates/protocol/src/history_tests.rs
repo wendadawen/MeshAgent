@@ -1,8 +1,7 @@
-//! `lossy_events` 回归测试：覆盖快速直出路径、乱序/未知/枚举变体跳过、`session_id: null` 与省略兼容以及损坏字段严格拒绝。
+//! 历史页与单条事件严格使用同一解码契约。
 
 use serde_json::{Value, json};
 
-use super::is_serde_unknown_variant_err;
 use crate::{
     ApprovalDecision, ApprovalRequest, CollabTurn, CollabTurnStatus, ContextResetKind,
     DecisionActor, ErrorCode, ErrorPayload, Event, EventEnvelope, HubScope, ImageAttachment,
@@ -21,7 +20,7 @@ fn parse_history_events(raw_events: &str) -> Result<Vec<EventEnvelope>, serde_js
 }
 
 #[test]
-fn session_detail_skips_unknown_future_events_and_variants() -> Result<(), serde_json::Error> {
+fn session_detail_rejects_unknown_events_and_variants() -> Result<(), serde_json::Error> {
     let payload = json!({
         "type": "session_detail",
         "session": {
@@ -68,75 +67,19 @@ fn session_detail_skips_unknown_future_events_and_variants() -> Result<(), serde
         "pending_approvals": []
     });
 
-    let reply: Reply = serde_json::from_value(payload)?;
-    let Reply::SessionDetail { events, .. } = reply else {
-        panic!("预期 SessionDetail");
-    };
-    assert_eq!(events.len(), 2);
-    assert_eq!(
-        events[0],
-        EventEnvelope {
-            seq: 1,
-            ts: 100,
-            session_id: Some("s1".into()),
-            event: Event::TextDelta {
-                text: "before".into()
-            }
-        }
-    );
-    assert_eq!(events[1].seq, 4);
+    assert!(serde_json::from_value::<Reply>(payload).is_err());
     Ok(())
 }
 
 #[test]
-fn history_page_and_collab_turn_events_skip_unknown_event() -> Result<(), serde_json::Error> {
-    let page: Reply = serde_json::from_value(json!({
-        "type": "session_history_page",
-        "has_more": true,
-        "events": [
-            { "seq": 10, "ts": 1, "session_id": "s1", "event": { "type": "future_evt" } },
-            { "seq": 11, "ts": 2, "session_id": "s1", "event": { "type": "bg_tasks_changed" } }
-        ]
-    }))?;
-    let Reply::SessionHistoryPage { events, has_more } = page else {
-        panic!("预期 SessionHistoryPage");
-    };
-    assert!(has_more);
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].seq, 11);
-
-    // 验证 "type" 作为首键的真实线上 JSON 顺序同样支持零分配跳过。
-    let events = parse_history_events(
-        r#"[
-            {"seq": 12, "ts": 1, "session_id": "s1", "event": {"type": "future_evt", "blob": [1,2,3]}},
-            {"seq": 13, "ts": 2, "session_id": "s1", "event": {"type": "text_delta", "text": "ok"}}
-        ]"#,
-    )?;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].seq, 13);
-
-    // 验证 "type" 非首键的乱序未知事件同样跳过。
-    let reordered = parse_history_events(
-        r#"[
-            {"seq": 14, "ts": 1, "session_id": "s1", "event": {"blob": [1,2,3], "type": "future_evt"}},
-            {"seq": 15, "ts": 2, "session_id": "s1", "event": {"text": "ok", "type": "text_delta"}}
-        ]"#,
-    )?;
-    assert_eq!(reordered.len(), 1);
-    assert_eq!(reordered[0].seq, 15);
-
-    let collab: Reply = serde_json::from_value(json!({
-        "type": "collab_turn_events",
-        "events": [
-            { "seq": 20, "ts": 1, "session_id": "c1", "event": { "type": "future_evt_2" } }
-        ]
-    }))?;
-    let Reply::CollabTurnEvents { events, has_more } = collab else {
-        panic!("预期 CollabTurnEvents");
-    };
-    assert!(!has_more);
-    assert!(events.is_empty());
-    Ok(())
+fn history_and_collab_reject_unknown_events() {
+    for kind in ["session_history_page", "collab_turn_events"] {
+        let data = json!({"type":kind,"has_more":true,"events":[
+            {"seq":1,"ts":1,"event":{"type":"text_delta","text":"ok"}},
+            {"seq":2,"ts":2,"event":{"type":"future_evt"}}
+        ]});
+        assert!(serde_json::from_value::<Reply>(data).is_err());
+    }
 }
 
 #[test]
@@ -148,25 +91,20 @@ fn session_id_null_and_omitted_match_event_envelope_deserialize() -> Result<(), 
     ];
     for raw in cases {
         let direct: EventEnvelope = serde_json::from_str(raw)?;
-        let via_lossy = parse_history_events(&format!("[{raw}]"))?;
-        assert_eq!(via_lossy.len(), 1);
-        assert_eq!(via_lossy[0], direct);
+        let via_page = parse_history_events(&format!("[{raw}]"))?;
+        assert_eq!(via_page.len(), 1);
+        assert_eq!(via_page[0], direct);
         assert_eq!(
-            serde_json::to_vec(&via_lossy[0])?,
+            serde_json::to_vec(&via_page[0])?,
             serde_json::to_vec(&direct)?
         );
     }
 
-    // 省略 session_id 的未知事件也应正常跳过而非报错。
-    let skipped = parse_history_events(
-        r#"[{"seq":4,"ts":40,"event":{"type":"future_evt"}},{"seq":5,"ts":50,"session_id":null,"event":{"type":"future_evt_2"}}]"#,
-    )?;
-    assert!(skipped.is_empty());
     Ok(())
 }
 
 #[test]
-fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
+fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
 -> Result<(), serde_json::Error> {
     let img = ImageAttachment {
         name: "a.png".into(),
@@ -341,14 +279,14 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
             event,
         };
         let type_first = serde_json::to_string(&expected)?;
-        let from_fast = parse_history_events(&format!("[{type_first}]"))?;
-        assert_eq!(from_fast, vec![expected.clone()]);
+        let original = parse_history_events(&format!("[{type_first}]"))?;
+        assert_eq!(original, vec![expected.clone()]);
         assert_eq!(
-            serde_json::to_vec(&from_fast[0])?,
+            serde_json::to_vec(&original[0])?,
             serde_json::to_vec(&expected)?
         );
 
-        // 构造将 "type" 移到末尾的乱序事件 JSON，验证慢路径与快速路径输出逐字节一致。
+        // 构造将 "type" 移到末尾的乱序事件 JSON，验证乱序与原始顺序输出逐字节一致。
         let mut val: Value = serde_json::from_str(&type_first)?;
         let obj = val["event"].as_object_mut().expect("event object");
         let ty = obj.remove("type").expect("type field");
@@ -367,15 +305,15 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
             serde_json::to_string(&expected.session_id)?,
             reordered_pairs.join(",")
         );
-        let from_slow = parse_history_events(&format!("[{raw_reordered}]"))?;
-        assert_eq!(from_slow, vec![expected.clone()]);
+        let reordered = parse_history_events(&format!("[{raw_reordered}]"))?;
+        assert_eq!(reordered, vec![expected.clone()]);
         assert_eq!(
-            serde_json::to_vec(&from_slow[0])?,
+            serde_json::to_vec(&reordered[0])?,
             serde_json::to_vec(&expected)?
         );
     }
 
-    // 验证快速路径对 null 缺省字段（images / held / input_summary）与直接反序列化一致。
+    // 验证原始顺序对 null 缺省字段（images / held / input_summary）与直接反序列化一致。
     for raw in [
         r#"{"seq":1,"ts":1,"session_id":"s1","event":{"type":"user_message","text":"hi","images":null}}"#,
         r#"{"seq":2,"ts":2,"session_id":"s1","event":{"type":"queue_updated","queue":[],"held":null}}"#,
@@ -383,14 +321,14 @@ fn fast_path_and_reordered_keys_match_event_deserialize_for_all_variants()
         r#"{"seq":4,"ts":4,"session_id":"s1","event":{"type":"user_steered","turn_id":"t1","text":"x","images":null}}"#,
     ] {
         let direct: EventEnvelope = serde_json::from_str(raw)?;
-        let via_lossy = parse_history_events(&format!("[{raw}]"))?;
-        assert_eq!(via_lossy, vec![direct]);
+        let via_page = parse_history_events(&format!("[{raw}]"))?;
+        assert_eq!(via_page, vec![direct]);
     }
     Ok(())
 }
 
 #[test]
-fn lossy_events_still_reject_corrupt_envelope_and_bad_known_event() {
+fn history_pages_reject_corrupt_envelope_and_bad_known_event() {
     for raw in [
         // seq 非法
         r#"[{"seq":"oops","ts":1,"session_id":"s1","event":{"type":"future_evt"}}]"#,
@@ -401,10 +339,10 @@ fn lossy_events_still_reject_corrupt_envelope_and_bad_known_event() {
         // session_id 类型非法或重复
         r#"[{"seq":1,"ts":1,"session_id":123,"event":{"type":"text_delta","text":"a"}}]"#,
         r#"[{"seq":1,"ts":1,"session_id":null,"session_id":null,"event":{"type":"text_delta","text":"a"}}]"#,
-        // 已知快速事件字段损坏
+        // 已知事件字段损坏
         r#"[{"seq":1,"ts":1,"session_id":"s1","event":{"type":"text_delta","text":123}}]"#,
         r#"[{"seq":1,"ts":1,"session_id":"s1","event":{"type":"tool_finished","call_id":"c","ok":"yes","output_summary":"x"}}]"#,
-        // 快速路径重复 "type"（含字符串与 null）
+        // 原始顺序重复 "type"（含字符串与 null）
         r#"[{"seq":1,"ts":1,"session_id":"s1","event":{"type":"text_delta","text":"ok","type":"text_delta"}}]"#,
         r#"[{"seq":1,"ts":1,"session_id":"s1","event":{"type":"text_delta","text":"ok","type":null}}]"#,
         r#"[{"seq":1,"ts":1,"session_id":"s1","event":{"type":"bg_tasks_changed","type":"text_delta"}}]"#,
@@ -422,23 +360,4 @@ fn lossy_events_still_reject_corrupt_envelope_and_bad_known_event() {
             "必须拒绝损坏输入: {raw}"
         );
     }
-}
-
-#[test]
-fn unknown_variant_matcher_is_strict() {
-    assert!(is_serde_unknown_variant_err(
-        "unknown variant `future_scope`, expected one of `links`, `settings`"
-    ));
-    assert!(is_serde_unknown_variant_err(
-        "unknown variant `x`, there are no variants"
-    ));
-    assert!(!is_serde_unknown_variant_err(
-        "invalid field containing text unknown variant"
-    ));
-    assert!(!is_serde_unknown_variant_err(
-        "unknown variant `unterminated"
-    ));
-    assert!(!is_serde_unknown_variant_err(
-        "unknown variant `x`, custom message"
-    ));
 }
