@@ -109,7 +109,7 @@ async fn spawn_isolated_server(
             &data_dir.to_string_lossy(),
             "--name",
             "e2e-storage",
-            "--enable-mock",
+            "--mock-only",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
