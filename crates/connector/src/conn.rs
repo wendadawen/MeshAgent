@@ -39,10 +39,6 @@ pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// 连接在稳态持续存活达到该时长后才复位重连退避，消除握手后秒断引发的 200ms 重连风暴。
 pub(crate) const MIN_HEALTHY_DURATION: Duration = Duration::from_secs(10);
-/// 拨号/握手阶段响应切网唤醒的最小重拨间隔，防止短时间网络抖动导致重拨活锁。
-pub(crate) const REWAKE_DEBOUNCE: Duration = Duration::from_millis(400);
-/// 连续切网唤醒最多允许打断拨号/握手的次数，超限后放行当前拨号跑完，防止高频切网活锁。
-pub(crate) const MAX_CONSECUTIVE_REWAKES: u8 = 2;
 /// 切前台/切网唤醒探活后无下行帧即启动后台并行竞速替代连接的等待窗口。
 pub(crate) const PROBE_RACE_DELAY: Duration = Duration::from_millis(250);
 /// 有在途 RPC 且持续静默达到该时长时主动发起一次轻探活。
@@ -93,7 +89,6 @@ pub(crate) struct ConnTiming {
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
     pub min_healthy_duration: Duration,
-    pub rewake_debounce: Duration,
     pub switchback_interval: Duration,
     pub switchback_cooldown: Duration,
     pub switchback_backoff_max: Duration,
@@ -137,7 +132,6 @@ impl Default for ConnTiming {
             backoff_initial: Duration::from_millis(200),
             backoff_max: BACKOFF_MAX,
             min_healthy_duration: MIN_HEALTHY_DURATION,
-            rewake_debounce: REWAKE_DEBOUNCE,
             switchback_interval: SWITCHBACK_INTERVAL,
             switchback_cooldown: SWITCHBACK_COOLDOWN,
             switchback_backoff_max: SWITCHBACK_BACKOFF_MAX,
@@ -175,8 +169,6 @@ enum SessionEnd {
     Cancelled,
     /// 局域网握手后黑洞立刻切向健康中继（不累加退避、不污染切网唤醒防抖）。
     FallbackRelay,
-    /// 拨号或握手期间收到切网/显式重连唤醒，立刻中止旧链路等待并重新拨号（不累加退避）。
-    Rewake(bool),
     /// Hub 拒绝本连接（凭证失效、协议版本不一致等），不再重连。
     Rejected(ErrorPayload),
     /// 连接意外中断，退避后重连（原因只记日志）。
@@ -188,14 +180,10 @@ struct ConnMachine {
     state_tx: watch::Sender<(ConnectionState, u64)>,
     rpc_rx: mpsc::Receiver<PendingRpc>,
     cancel_rx: watch::Receiver<bool>,
-    /// 双单调唤醒接收端，区分常规前台探活与真实操作系统切网。
+    /// 唤醒接收端，区分常规前台探活与真实操作系统切网。
     wake_rx: watch::Receiver<WakeSignal>,
     /// 已消费的真实操作系统切网计数。
     seen_net_seq: u64,
-    /// 最近一次在拨号/握手期因切网唤醒中止旧链路的时间戳，用于防抖合并短时间风暴。
-    last_rewake: Option<Instant>,
-    /// 本轮重连内已连续通过 `Rewake` 中断拨号/握手的次数，防止高频切网永远无法完成握手。
-    consecutive_rewakes: u8,
     /// 首次握手前没有游标，Some(0) 表示已经同步到空历史。
     cursor: Option<u64>,
     attempt: u32,
@@ -240,8 +228,6 @@ pub(crate) fn spawn_conn(
             cancel_rx,
             wake_rx,
             seen_net_seq,
-            last_rewake: None,
-            consecutive_rewakes: 0,
             cursor,
             attempt: 0,
             backoff,
@@ -277,26 +263,6 @@ impl ConnMachine {
                     );
                     self.fail_queued();
                 }
-                SessionEnd::Rewake(network_changed) => {
-                    tracing::debug!(
-                        hub = %self.args.config.hub_id,
-                        consecutive_rewakes = self.consecutive_rewakes + 1,
-                        network_changed,
-                        "拨号或握手期间收到切网唤醒，立即中止旧链路并重新拨号"
-                    );
-                    self.fail_queued();
-                    let now = Instant::now();
-                    self.last_rewake = Some(now);
-                    self.consecutive_rewakes = self.consecutive_rewakes.saturating_add(1);
-                    self.fallback_used = false;
-                    self.lan_degrade_failures = 0;
-                    self.lan_degraded_until = None;
-                    if network_changed {
-                        self.switchback.on_network_changed(now);
-                    } else {
-                        self.switchback.on_wake(now);
-                    }
-                }
                 SessionEnd::Rejected(error) => {
                     tracing::debug!(hub = %self.args.config.hub_id, %error, "Hub 拒绝连接，停止重连");
                     reason = Some(error);
@@ -306,7 +272,6 @@ impl ConnMachine {
                     tracing::debug!(hub = %self.args.config.hub_id, %message, "连接中断，准备重连");
                     // 断线瞬间立即清空待发队列，杜绝旧连接周期的写指令跨越重连幽灵执行。
                     self.fail_queued();
-                    self.consecutive_rewakes = 0;
                     self.attempt = self.attempt.saturating_add(1);
                     self.publish(ConnectionState::Reconnecting {
                         attempt: self.attempt,
@@ -321,18 +286,12 @@ impl ConnMachine {
                                 .min(self.args.timing.backoff_max);
                         }
                         BackoffOutcome::Woke(network_changed) => {
-                            // 切网/前台唤醒立即清零退避并重置探优与局域网降级退避，立刻重连。
                             self.backoff = self.args.timing.backoff_initial;
-                            self.last_rewake = None;
-                            self.consecutive_rewakes = 0;
                             self.fallback_used = false;
-                            self.lan_degrade_failures = 0;
-                            self.lan_degraded_until = None;
-                            let now = Instant::now();
                             if network_changed {
-                                self.switchback.on_network_changed(now);
-                            } else {
-                                self.switchback.on_wake(now);
+                                self.switchback.on_network_changed(Instant::now());
+                                self.lan_degrade_failures = 0;
+                                self.lan_degraded_until = None;
                             }
                         }
                     }
@@ -549,24 +508,6 @@ async fn wait_wake(wake_rx: &mut watch::Receiver<WakeSignal>, seen_net_seq: u64)
     sig.net_seq != seen_net_seq
 }
 
-/// 等待拨号/握手阶段的切网重拨唤醒：首次切网立即触发，防抖窗口内的连发唤醒合并至窗口到期后触发。
-async fn wait_rewake(
-    wake_rx: &mut watch::Receiver<WakeSignal>,
-    seen_net_seq: u64,
-    ready_at: Option<Instant>,
-) -> bool {
-    if wake_rx.changed().await.is_err() {
-        std::future::pending::<()>().await;
-    }
-    if let Some(until) = ready_at
-        && Instant::now() < until
-    {
-        tokio::time::sleep_until(until).await;
-    }
-    let sig = *wake_rx.borrow_and_update();
-    sig.net_seq != seen_net_seq
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,3 +536,6 @@ mod tests {
         assert_eq!(desktop.lan_head_start, Duration::from_millis(300));
     }
 }
+
+#[cfg(test)]
+mod transition_tests;

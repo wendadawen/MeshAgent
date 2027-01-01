@@ -291,18 +291,17 @@ async fn stale_wake_during_handshake_does_not_trigger_probe_on_steady_entry() {
         ConnTiming {
             heartbeat_interval: Duration::from_millis(40),
             heartbeat_timeout: Duration::from_secs(5),
-            rewake_debounce: Duration::from_secs(5),
             ..fast_timing()
         },
     );
     let mut events = pool.subscribe();
     pool.connect(config.clone()).await.expect("启动连接");
 
-    // 第一次握手期间发 wake：立即中止第一次连接并进入 5s rewake 防抖窗口。
+    // 首次握手期间切网，立即中断旧握手。
     let _first = accept_hello(&listener).await;
-    pool.connect(config.clone()).await.expect("首次切网重拨");
+    pool.wake_active();
 
-    // 第二次握手期间再次发 wake（落在防抖窗口内，不会打断握手，但会留下未消费的新代际号）。
+    // 新网络握手期间的前台唤醒不能打断同代候选。
     let second = accept_hello(&listener).await;
     pool.connect(config.clone()).await.expect("握手期残留唤醒");
     write_frame(second.as_ref(), &hub_welcome()).await;
@@ -406,7 +405,6 @@ async fn open_channel_and_handshake_abort_immediately_on_network_wake() {
         dialer,
         ConnTiming {
             handshake_timeout: Duration::from_secs(10),
-            rewake_debounce: Duration::ZERO,
             ..fast_timing()
         },
     );
@@ -417,11 +415,11 @@ async fn open_channel_and_handshake_abort_immediately_on_network_wake() {
     timeout(Duration::from_secs(1), first_started.notified())
         .await
         .expect("等待首次拨号进入阻塞");
-    pool.connect(config.clone()).await.expect("拨号期切网唤醒");
+    pool.wake_active();
 
     // 2. 第 2 次拨号连上后故意卡在 handshake 不发 Welcome，再次切网唤醒应立刻中止旧握手重拨。
     let stalled_handshake = accept_hello(&listener).await;
-    pool.connect(config).await.expect("握手期切网唤醒");
+    pool.wake_active();
     let third = accept_hello(&listener).await;
     drop(stalled_handshake);
     write_frame(third.as_ref(), &hub_welcome()).await;

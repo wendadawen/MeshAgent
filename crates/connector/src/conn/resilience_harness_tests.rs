@@ -18,7 +18,7 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig, HubEvent, Networ
 
 pub(crate) const BOUND: Duration = Duration::from_secs(3);
 
-fn welcome_frame(latest_seq: u64) -> ServerFrame {
+pub(crate) fn welcome_frame(latest_seq: u64) -> ServerFrame {
     ServerFrame::Welcome {
         protocol_version: PROTOCOL_VERSION,
         server: ServerInfo {

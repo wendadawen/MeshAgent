@@ -42,7 +42,6 @@ fn fast_timing() -> ConnTiming {
         backoff_initial: Duration::from_millis(30),
         backoff_max: Duration::from_millis(200),
         min_healthy_duration: Duration::from_millis(80),
-        rewake_debounce: Duration::from_millis(20),
         ..ConnTiming::default()
     }
 }

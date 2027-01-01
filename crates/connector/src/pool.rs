@@ -236,7 +236,7 @@ impl HubPool {
                     &config,
                 )
             {
-                existing.wake_tx.send_modify(WakeSignal::bump_soft);
+                existing.wake_tx.send_modify(|_| {});
                 return;
             }
         }

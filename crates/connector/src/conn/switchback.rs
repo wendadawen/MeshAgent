@@ -12,18 +12,13 @@ use tokio::time::Instant;
 
 use super::ConnTiming;
 
-/// 双单调唤醒计数：区分常规前台探活与操作系统真实切网事件，避免 watch 通道互相覆盖。
+/// watch 版本表示前台活动，仅真实切网递增网络代。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WakeSignal {
-    pub soft_seq: u64,
     pub net_seq: u64,
 }
 
 impl WakeSignal {
-    pub(crate) fn bump_soft(&mut self) {
-        self.soft_seq = self.soft_seq.wrapping_add(1);
-    }
-
     pub(crate) fn bump_network(&mut self) {
         self.net_seq = self.net_seq.wrapping_add(1);
     }

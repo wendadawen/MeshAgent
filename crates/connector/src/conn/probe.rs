@@ -37,6 +37,7 @@ pub(super) enum ReplacementErr {
 
 /// 后台建连任务句柄：析构时立即通知取消并 abort，确保零任务与 socket 泄漏。
 pub(super) struct ReplacementTask {
+    pub(super) switchback: bool,
     cancel_tx: watch::Sender<bool>,
     handle: JoinHandle<Result<ReadyConn, ReplacementErr>>,
 }
@@ -60,6 +61,7 @@ pub(super) struct ReplacementArgs {
 }
 
 pub(super) fn spawn_replacement(args: ReplacementArgs) -> ReplacementTask {
+    let switchback = args.lan_only;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
         connect_candidate(args, cancel_rx)
@@ -70,7 +72,11 @@ pub(super) fn spawn_replacement(args: ReplacementArgs) -> ReplacementTask {
                 _ => ReplacementErr::Transient("已取消".into()),
             })
     });
-    ReplacementTask { cancel_tx, handle }
+    ReplacementTask {
+        switchback,
+        cancel_tx,
+        handle,
+    }
 }
 
 /// 供 `tokio::select!` 复用的等待辅助；无任务时永久挂起。
@@ -453,7 +459,7 @@ mod cutover_tests {
         let ClientFrame::Request { id: slow_id, .. } = peer1.next_frame().await else {
             panic!("预期慢 RPC");
         };
-        wake_tx.send_modify(crate::conn::WakeSignal::bump_soft);
+        wake_tx.send_modify(|_| {});
         tokio::time::advance(Duration::from_millis(30)).await;
         assert!(matches!(
             peer2.next_frame().await,

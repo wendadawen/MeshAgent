@@ -15,10 +15,7 @@ use crate::traits::{ConnectionState, ConnectionVia, NetworkMode};
 use super::beat::Beat;
 use super::io::{ConnIo, IncomingItem, Pending, SendRpcError, send_rpc, settle_rpc_response};
 use super::probe::connect_candidate;
-use super::{
-    ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, MAX_CONSECUTIVE_REWAKES, SessionEnd, until_cancelled,
-    wait_rewake,
-};
+use super::{ConnMachine, LAN_DEGRADE_COOLDOWN_MAX, SessionEnd, until_cancelled};
 
 impl SessionEnd {
     /// 仅服务端瞬态拒绝沿用断线退避；凭证、配对和协议错误必须等用户处理。
@@ -158,20 +155,19 @@ impl ConnMachine {
     }
 
     pub(super) async fn run_session(&mut self) -> SessionEnd {
-        self.consume_pending_net_wake(Instant::now());
-        let args = self.replacement_args(self.args.timing.handshake_timeout, false);
-        let rewake_at = self
-            .last_rewake
-            .map(|t| t + self.args.timing.rewake_debounce);
-        let cancel = self.cancel_rx.clone();
-        let result = tokio::select! {
-            biased;
-            _ = until_cancelled(&mut self.cancel_rx) => return SessionEnd::Cancelled,
-            net = wait_rewake(&mut self.wake_rx, self.seen_net_seq, rewake_at), if self.consecutive_rewakes < MAX_CONSECUTIVE_REWAKES => {
-                self.seen_net_seq = self.wake_rx.borrow().net_seq;
-                return SessionEnd::Rewake(net);
+        let result = loop {
+            if self.consume_pending_net_wake(Instant::now()) {
+                self.fallback_used = false;
             }
-            res = connect_candidate(args, cancel) => res,
+            let args = self.replacement_args(self.args.timing.handshake_timeout, false);
+            let cancel = self.cancel_rx.clone();
+            // 同一网络上的前台活动复用在途候选。watch 合并期间的多次切网，只重拨最新一代。
+            tokio::select! {
+                biased;
+                _ = until_cancelled(&mut self.cancel_rx) => return SessionEnd::Cancelled,
+                Ok(_) = self.wake_rx.wait_for(|sig| sig.net_seq != self.seen_net_seq) => continue,
+                res = connect_candidate(args, cancel) => break res,
+            }
         };
         let mut ready = match result {
             Ok(ready) => ready,
@@ -186,7 +182,7 @@ impl ConnMachine {
                 return end;
             }
         };
-        self.consecutive_rewakes = 0;
+
         self.fallback_used = false;
         self.session_seq = self.session_seq.wrapping_add(1).max(1);
         let view = self.commit_welcome(

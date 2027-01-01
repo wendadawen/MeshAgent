@@ -268,7 +268,6 @@ pub(super) struct ProbeState {
     next_hb_seq: u64,
     pub(super) beat: Beat,
     pub(super) replacement: Option<ReplacementTask>,
-    pub(super) switchback_task: Option<ReplacementTask>,
 }
 
 impl ProbeState {
@@ -278,7 +277,6 @@ impl ProbeState {
             next_hb_seq: 0,
             beat: Beat::Idle(connected_at),
             replacement: None,
-            switchback_task: None,
         }
     }
 
@@ -292,7 +290,6 @@ impl ProbeState {
         race_delay: Duration,
         force_refresh: bool,
     ) -> Result<(), SessionEnd> {
-        self.switchback_task = None;
         if force_refresh {
             self.replacement = None;
         } else if let Beat::Pending(p) = &mut self.beat {
@@ -374,7 +371,9 @@ pub(super) fn disarm_probe_race(
     {
         return;
     }
-    *replacement = None;
+    if replacement.as_ref().is_some_and(|task| !task.switchback) {
+        *replacement = None;
+    }
     if let Beat::Pending(p) = beat
         && p.is_probe
     {
