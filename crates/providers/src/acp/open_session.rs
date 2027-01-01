@@ -87,6 +87,12 @@ async fn try_existing_session(
             }
             Ok(Ok(res))
         }
+        Err(RpcFailure::Remote(ProviderError::Unsupported(detail))) if method == "session/load" => {
+            Err(ProviderError::Unsupported(redact_mcp_secrets(
+                &detail,
+                req.mcp_servers,
+            )))
+        }
         Err(RpcFailure::Remote(err)) if !rpc.is_closed() => {
             Ok(Err(redact_mcp_secrets(&err.to_string(), req.mcp_servers)))
         }

@@ -366,33 +366,43 @@ pub(crate) fn is_missing_or_corrupt_session_error(lower: &str) -> bool {
     if is_transient_or_auth_error(lower) {
         return false;
     }
-    [
-        "not found",
+    if [
         "session_not_found",
-        "session not found",
-        "unknown session",
-        "no conversation found",
-        "conversation not found",
-        "failed to load session",
-        "failed to load conversation",
-        "failed to read session",
-        "could not load session",
-        "could not load conversation",
         "thread_not_found",
-        "thread not found",
-        "unknown thread",
-        "does not exist",
+        "no conversation found",
         "invalid jsonl",
         "malformed jsonl",
         "corrupt jsonl",
+        "corrupted session history",
+        "corrupted thread history",
     ]
     .iter()
-    .any(|m| lower.contains(m))
-        || (lower.contains("jsonl") && lower.contains("parse"))
-        || ((lower.contains("session")
-            || lower.contains("conversation")
-            || lower.contains("thread"))
-            && lower.contains("corrupt"))
+    .any(|s| lower.contains(s))
+    {
+        return true;
+    }
+    // 只接受错误主体是会话的缺失信息，不把 MCP、配置文件或数据库错误当作历史丢失。
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        if !matches!(*w, "session" | "conversation" | "thread") {
+            return false;
+        }
+        let tail = &words[i + 1..];
+        let missing = |rest: &[&str]| {
+            rest.starts_with(&["not", "found"]) || rest.starts_with(&["does", "not", "exist"])
+        };
+        missing(tail)
+            || tail.starts_with(&["is", "corrupt"])
+            || tail.starts_with(&["is", "corrupted"])
+            || i > 0 && matches!(words[i - 1], "unknown" | "corrupt" | "corrupted")
+            || tail
+                .first()
+                .is_some_and(|id| id.contains('-') || id.bytes().all(|c| c.is_ascii_hexdigit()))
+                && missing(&tail[1..])
+    })
 }
 
 #[cfg(test)]

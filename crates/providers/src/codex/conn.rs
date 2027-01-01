@@ -354,7 +354,10 @@ pub(super) struct OpenThreadReq<'a> {
 }
 
 pub(super) fn is_missing_or_corrupt_thread_error(err: &ProviderError) -> bool {
-    let lower = err.to_string().to_ascii_lowercase();
+    let ProviderError::Process(detail) = err else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
     if crate::json_util::is_transient_or_auth_error(&lower) {
         return false;
     }

@@ -448,13 +448,24 @@ async fn open_or_load_session_preserves_saved_id_on_transient_errors_and_resets_
         "403 forbidden",
         "500 internal server error",
         "503 service unavailable",
+        "Failed to load session: database is locked",
+        "MCP server not found",
+        "Method not found",
     ] {
         let (rpc, _in, mut peer) = duplex_rpc(2048);
         let srv = tokio::spawn(async move {
             let req = peer.recv().await;
             assert_eq!(req["method"], "session/load");
-            peer.send(&json!({ "id": req["id"], "error": { "code": -32000, "message": msg } }))
+            let code = if msg == "Method not found" {
+                -32601
+            } else {
+                -32000
+            };
+            peer.send(&json!({ "id": req["id"], "error": { "code": code, "message": msg } }))
                 .await;
+            if let Some(line) = peer.recv_line().await {
+                panic!("普通错误不得新建会话 {line}");
+            }
         });
         let err = open_or_load_session(
             &rpc,
@@ -472,8 +483,8 @@ async fn open_or_load_session_preserves_saved_id_on_transient_errors_and_resets_
         .await
         .expect_err("瞬态/鉴权错误不得回退新建会话");
         assert!(err.to_string().contains(msg), "got: {err}");
-        srv.await.expect("srv");
         rpc.shutdown().await;
+        srv.await.expect("srv");
     }
 
     // 明确会话缺失时才允许回退 session/new。
