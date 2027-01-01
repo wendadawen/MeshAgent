@@ -480,8 +480,7 @@ async fn corrupt_agent_profiles_errors_and_over_64_types_sql_in_filters() -> Res
 }
 
 #[tokio::test]
-async fn additive_v4_column_migrates_legacy_v4_db_and_backfills_last_user_message_at()
--> Result<(), StoreError> {
+async fn missing_last_user_message_column_rejected_without_rewriting() -> Result<(), StoreError> {
     let dir = TempDir::new("v4-additive-user-msg")?;
     let legacy_sessions = SCHEMA
         .iter()
@@ -510,15 +509,10 @@ async fn additive_v4_column_migrates_legacy_v4_db_and_backfills_last_user_messag
         std::fs::read(dir.0.join("mesh.db")).map_err(|e| StoreError::Query(e.to_string()))?;
     assert_eq!(before, after_ro.as_slice());
 
-    // 可写打开自动原子补齐 last_user_message_at 并以原 updated_at 回填。
-    let store = SqliteStore::open(&dir.0).await?;
-    let loaded = store
-        .get_session("s-old")
-        .await?
-        .ok_or_else(|| StoreError::Query("应读取到旧会话".into()))?;
-    assert_eq!(loaded.created_at, 100);
-    assert_eq!(loaded.updated_at, 500);
-    assert_eq!(loaded.last_user_message_at, 500);
-    store.close().await;
+    assert!(SqliteStore::open(&dir.0).await.is_err());
+    assert_eq!(
+        before,
+        std::fs::read(dir.0.join("mesh.db")).map_err(super::fs_err)?
+    );
     Ok(())
 }

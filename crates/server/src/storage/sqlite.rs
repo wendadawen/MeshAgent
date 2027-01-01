@@ -22,6 +22,7 @@ use crate::storage::StoreError;
 
 mod attachments;
 mod attachments_io;
+mod cleanup;
 mod codec;
 mod collab;
 mod hygiene;
@@ -139,19 +140,9 @@ impl SqliteStore {
                 store.close().await;
                 return Err(err);
             }
-            // 先清理历史已移除厂商的僵尸会话及关联事件，再回收因此失去引用的孤儿图片附件，最后再启动后台搜索工作器。
-            match hygiene::purge_invalid_provider_sessions_pool(&store.pool).await {
-                Ok((0, 0)) => {}
-                Ok((purged, detached_children)) => {
-                    tracing::info!(
-                        purged,
-                        detached_children,
-                        "已自动清理无效厂商历史会话及关联孤儿记录"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!("启动清理无效厂商历史会话失败: {err}");
-                }
+            if let Err(err) = cleanup::run(&store.pool, data_dir).await {
+                store.close().await;
+                return Err(err);
             }
             if let Err(err) = store.prune_orphan_attachments().await {
                 tracing::warn!("启动清理孤儿图片附件失败: {err}");
@@ -421,7 +412,7 @@ impl SqliteStore {
             sqlx::query(&sql).fetch_all(&self.pool).await
         }
         .map_err(query_err)?;
-        let sessions = decode_session_rows(rows);
+        let sessions = decode_session_rows(rows)?;
         let Some(needle) = needle else {
             return Ok(sessions);
         };
@@ -483,3 +474,6 @@ mod search_rescan_tests;
 mod test_support;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cleanup_tests;

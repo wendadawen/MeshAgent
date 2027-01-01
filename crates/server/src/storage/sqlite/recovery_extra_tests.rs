@@ -145,7 +145,7 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
 }
 
 #[tokio::test]
-async fn telemetry_scan_skips_corrupt_sql_column_types() -> Result<(), StoreError> {
+async fn telemetry_scan_rejects_corrupt_sql_column_types() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let ev = Event::ContextUpdated {
         used: 100,
@@ -165,12 +165,13 @@ async fn telemetry_scan_skips_corrupt_sql_column_types() -> Result<(), StoreErro
     let good2 = store.append_event(Some("s"), ev).await?;
 
     let mut seen = Vec::new();
-    store
-        .scan_session_telemetry_events("s", 0, i64::MAX as u64, &mut |e| {
-            seen.push(e.seq);
-        })
-        .await?;
-    assert_eq!(seen, vec![good1.seq, good2.seq]);
+    assert!(
+        store
+            .scan_session_telemetry_events("s", 0, good2.seq, &mut |e| seen.push(e.seq))
+            .await
+            .is_err()
+    );
+    assert_eq!(seen, vec![good1.seq]);
     Ok(())
 }
 
@@ -206,6 +207,18 @@ async fn pagination_handles_seq_zero_negative_seq_clamping_type_mismatch_and_man
     .await
     .map_err(query_err)?;
 
+    assert!(store.list_events_since(0, 10).await.is_err());
+    assert!(
+        store
+            .list_session_events_range_by_types("s1", Some(0), None, &["text_delta"], 10)
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE events SET event_type='thinking_delta' WHERE seq>?")
+        .bind(e1.seq as i64)
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
     let since_zero = store.list_events_since(0, 10).await?;
     assert_eq!(since_zero.first().map(|e| e.seq), Some(0));
 

@@ -272,7 +272,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
 }
 
 #[tokio::test]
-async fn unknown_and_corrupt_events_never_shorten_or_break_pages() -> Result<(), StoreError> {
+async fn unknown_and_corrupt_events_fail_the_whole_page() -> Result<(), StoreError> {
     for (kind, payload) in [
         ("unknown_future_event", r#"{"type":"unknown_future_event"}"#),
         ("text_delta", "损坏的 JSON"),
@@ -293,28 +293,27 @@ async fn unknown_and_corrupt_events_never_shorten_or_break_pages() -> Result<(),
             .append_event(Some("s1"), Event::TextDelta { text: "后".into() })
             .await?;
         assert_eq!(store.latest_seq().await?, last.seq);
-        for page in [
-            store.list_events_since(0, 2).await?,
-            store.list_session_events_before("s1", None, 2).await?,
+        assert!(store.list_events_since(0, 2).await.is_err());
+        assert!(
+            store
+                .list_session_events_before("s1", None, 2)
+                .await
+                .is_err()
+        );
+        assert!(
             store
                 .list_session_events_range("s1", Some(1), None, 2)
-                .await?,
-        ] {
-            assert_eq!(page, [first.clone(), last.clone()], "{kind}");
-        }
-        assert_eq!(
+                .await
+                .is_err()
+        );
+        assert!(
             store
                 .list_session_events_before("s1", Some(last.seq), 1)
-                .await?,
-            std::slice::from_ref(&first)
+                .await
+                .is_err()
         );
-        assert_eq!(store.list_events_since(first.seq, 1).await?, [last]);
-        assert_eq!(
-            store
-                .list_session_events_range("s1", None, Some(2), 2)
-                .await?,
-            [first]
-        );
+        assert!(store.list_events_since(first.seq, 1).await.is_err());
+        assert_eq!(store.list_events_since(first.seq + 1, 1).await?, [last]);
     }
     Ok(())
 }

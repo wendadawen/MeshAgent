@@ -151,8 +151,7 @@ async fn reset_busy_sessions_rolls_back_everything_when_event_write_fails() -> R
 }
 
 #[tokio::test]
-async fn list_queries_skip_undecodable_rows_but_get_session_still_errors() -> Result<(), StoreError>
-{
+async fn list_and_get_session_reject_undecodable_rows() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     save_busy(&store, "p", None, SessionStatus::Idle).await?;
     save_busy(&store, "good", Some("p"), SessionStatus::Idle).await?;
@@ -167,11 +166,9 @@ async fn list_queries_skip_undecodable_rows_but_get_session_still_errors() -> Re
         .await
         .map_err(query_err)?;
 
-    let ids = |sessions: Vec<Session>| sessions.into_iter().map(|s| s.id).collect::<Vec<_>>();
-    let listed = ids(store.list_sessions(true, None).await?);
-    assert!(listed.contains(&"p".to_owned()) && listed.contains(&"good".to_owned()));
-    assert!(!listed.iter().any(|id| id.starts_with("bad")));
-    assert_eq!(ids(store.list_child_sessions("p", true).await?), ["good"]);
+    assert!(store.list_sessions(true, None).await.is_err());
+    assert!(store.list_child_sessions("p", true).await.is_err());
+    assert!(store.get_session("good").await?.is_some());
     assert!(store.get_session("bad-enum").await.is_err());
     assert!(store.get_session("bad-type").await.is_err());
     Ok(())
@@ -388,7 +385,7 @@ async fn list_session_events_range_by_types_desc_hydrates_externalized_images()
 }
 
 #[tokio::test]
-async fn list_session_events_range_by_types_desc_union_dedups_and_skips_corrupt_rows()
+async fn list_session_events_range_by_types_desc_union_dedups_and_rejects_corrupt_rows()
 -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let first = store
@@ -410,7 +407,7 @@ async fn list_session_events_range_by_types_desc_union_dedups_and_skips_corrupt_
     let mid = store
         .append_event(Some("s1"), turn_finished_event("t1", None))
         .await?;
-    // 在倒序多类型窗口中间插入损坏 JSON，校验 UNION ALL 去重并自动向更早序号补足页长。
+    // 在倒序多类型窗口中间插入损坏 JSON，拒绝整页，修复后仍按序去重。
     sqlx::query(
         "INSERT INTO events (ts, session_id, event_type, payload_json) \
          VALUES (1, 's1', 'text_delta', '{corrupt')",
@@ -428,6 +425,16 @@ async fn list_session_events_range_by_types_desc_union_dedups_and_skips_corrupt_
         .await?;
 
     let types = &["text_delta", "turn_finished", "text_delta"];
+    assert!(
+        store
+            .list_session_events_range_by_types_desc("s1", Some(1), None, types, 2)
+            .await
+            .is_err()
+    );
+    sqlx::query("DELETE FROM events WHERE payload_json='{corrupt'")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
     let page1 = store
         .list_session_events_range_by_types_desc("s1", Some(1), None, types, 2)
         .await?;

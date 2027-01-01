@@ -64,6 +64,7 @@ sqlite_row!(EVENT_COLS, EventRow {
     ts: i64,
     session_id: Option<String>,
     payload_json: String,
+    event_type: String,
 });
 
 sqlite_row!(COLLAB_TURN_COLS, CollabTurnRow {
@@ -183,24 +184,12 @@ pub(super) fn opt_u64(value: Option<i64>, label: &str) -> Result<Option<u64>, St
     value.map(|item| as_u64(item, label)).transpose()
 }
 
-/// 列表查询的逐行容错解码：单行损坏（类型不符、枚举未知等）只记录告警并跳过，不拖垮整次列表与启动。
-pub(super) fn decode_session_rows(rows: Vec<SqliteRow>) -> Vec<Session> {
+pub(super) fn decode_session_rows(rows: Vec<SqliteRow>) -> Result<Vec<Session>, StoreError> {
     rows.into_iter()
-        .filter_map(|row| {
-            let decoded = SessionRow::from_row(&row)
-                .map_err(query_err)
-                .and_then(SessionRow::into_session);
-            match decoded {
-                Ok(session) => Some(session),
-                Err(err) => {
-                    let id: Option<String> = row.try_get("id").ok();
-                    tracing::warn!(
-                        session_id = id.as_deref().unwrap_or("?"),
-                        "跳过无法解码的会话行：{err}"
-                    );
-                    None
-                }
-            }
+        .map(|row| {
+            SessionRow::from_row(&row)
+                .map_err(query_err)?
+                .into_session()
         })
         .collect()
 }
@@ -254,22 +243,21 @@ impl SessionRow {
 }
 
 impl EventRow {
-    pub(super) fn decode(self) -> Option<EventEnvelope> {
-        let seq = self.seq;
-        self.into_envelope().unwrap_or_else(|err| {
-            tracing::warn!(seq, "跳过无法解码的历史事件：{err}");
-            None
-        })
-    }
-
-    fn into_envelope(self) -> Result<Option<EventEnvelope>, StoreError> {
-        let event = serde_json::from_str::<Event>(&self.payload_json).map_err(codec_err)?;
-        Ok(Some(EventEnvelope {
+    pub(super) fn decode(self) -> Result<EventEnvelope, StoreError> {
+        let event = serde_json::from_str::<Event>(&self.payload_json)
+            .map_err(|err| StoreError::Codec(format!("事件 {} 无法解码：{err}", self.seq)))?;
+        if event_type_name(&event) != Some(self.event_type.as_str()) {
+            return Err(StoreError::Codec(format!(
+                "事件 {} 类型与内容不符",
+                self.seq
+            )));
+        }
+        Ok(EventEnvelope {
             seq: as_u64(self.seq, "seq")?,
             ts: self.ts,
             session_id: self.session_id,
             event,
-        }))
+        })
     }
 }
 

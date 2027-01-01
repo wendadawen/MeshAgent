@@ -4,16 +4,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use mesh_protocol::Event;
-use sqlx::Row;
 
-use super::codec::{EVENT_COLS, EventRow, as_u64, event_type_name, query_err};
+use super::codec::{EVENT_COLS, EventRow, as_u64, query_err};
 use super::{EventEnvelope, SqliteStore, StoreError, attachments};
 
-/// 超过该类型数时改走 `IN (?, ...)`（上限 900 以保留在 SQLite 999 变量数安全边界内）；再超出才退回 Rust `HashSet` 过滤。
 const MAX_UNION_EVENT_TYPES: usize = 64;
-const MAX_IN_EVENT_TYPES: usize = 900;
-/// 遇尾部连续退役/坏行时内部拉取批上限（消除 `limit=1` 逐行扫退化为 O(N^2)，BUG-770）。
-const MAX_SKIP_SCAN_BATCH: usize = 512;
 
 fn before_seq_end(before_seq: Option<u64>) -> Option<i64> {
     let Some(cursor) = before_seq else {
@@ -229,12 +224,12 @@ impl SqliteStore {
     }
 
     /// 退役事件在 LIMIT 前排除；按 `session_id` + 多 `event_type` 查询时拆分覆盖索引 `UNION ALL` 再主键回表，
-    /// 避免回表扫全会话大载荷。未知或损坏行按原始序号推进游标并补足页长，防止同步误判到底。
+    /// 避免回表扫全会话大载荷。任何一行解码失败均拒绝整页。
     async fn event_page(
         &self,
         session_id: Option<&str>,
-        mut start: i64,
-        mut end: i64,
+        start: i64,
+        end: i64,
         opts: PageOptions<'_>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         if opts.limit == 0 || opts.event_types.is_some_and(<[&str]>::is_empty) {
@@ -250,168 +245,40 @@ impl SqliteStore {
                 }
             }
         }
-        let check_type = opts.event_types.is_some();
-        let backwards = matches!(opts.order, Order::Desc);
-        let dir = if opts.hydrate_blobs {
-            self.attachments_dir.as_deref()
-        } else {
-            None
+        let dir = self
+            .attachments_dir
+            .as_deref()
+            .filter(|_| opts.hydrate_blobs);
+        let order_sql = match opts.order {
+            Order::Desc => "DESC",
+            Order::Asc => "ASC",
         };
-        let order_sql = if backwards { "DESC" } else { "ASC" };
-        let use_covering_union = session_id.is_some()
-            && unique_types.len() >= 2
-            && unique_types.len() <= MAX_UNION_EVENT_TYPES;
-        let use_sql_in =
-            unique_types.len() > MAX_UNION_EVENT_TYPES && unique_types.len() <= MAX_IN_EVENT_TYPES;
-        let rust_filter_types = unique_types.len() > MAX_IN_EVENT_TYPES;
-        let select_cols = if check_type {
-            format!("{EVENT_COLS}, event_type")
-        } else {
-            EVENT_COLS.to_owned()
-        };
-        let sql = if use_covering_union {
-            build_covering_union_sql(unique_types.len(), order_sql).replacen(
-                &format!("SELECT {EVENT_COLS} FROM events"),
-                &format!("SELECT {select_cols} FROM events"),
-                1,
-            )
-        } else {
-            let scope = if session_id.is_some() {
-                "AND session_id = ?"
-            } else {
-                ""
+        let rows = if let Some(id)=session_id && (2..=MAX_UNION_EVENT_TYPES).contains(&unique_types.len()) {
+            let sql=build_covering_union_sql(unique_types.len(),order_sql);
+            let mut query=sqlx::query_as::<_,EventRow>(&sql).bind(id).bind(start).bind(end).bind(opts.limit);
+            for ty in unique_types{query=query.bind(ty);}
+            query.fetch_all(&self.pool).await
+        }else{
+            let scope=if session_id.is_some(){"AND session_id = ?"}else{""};
+            let filter=match unique_types.len(){
+                0=>"",
+                1=>"AND event_type = ?",
+                _=>"AND event_type IN (SELECT value FROM json_each(?))"
             };
-            let type_filter = if use_sql_in {
-                let marks = std::iter::repeat_n("?", unique_types.len())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("AND event_type IN ({marks})")
-            } else if unique_types.is_empty() || rust_filter_types {
-                String::new()
-            } else {
-                "AND event_type = ?".to_owned()
+            let sql=format!("SELECT {EVENT_COLS} FROM events WHERE seq BETWEEN ? AND ? {scope} {filter} ORDER BY seq {order_sql} LIMIT ?");
+            let mut query=sqlx::query_as::<_,EventRow>(&sql).bind(start).bind(end);
+            if let Some(id)=session_id{query=query.bind(id);}
+            query=match unique_types.as_slice(){
+                []=>query,
+                [ty]=>query.bind(*ty),
+                types=>query.bind(serde_json::to_string(types).map_err(super::codec::codec_err)?),
             };
-            format!(
-                "SELECT {select_cols} FROM events \
-                 WHERE seq BETWEEN ? AND ? {scope} {type_filter} \
-                 ORDER BY seq {order_sql} LIMIT ?"
-            )
-        };
-        let mut page = Vec::new();
-        let mut fetch_batch = opts.limit as usize;
-        while start <= end && page.len() < opts.limit as usize {
-            let remaining = opts.limit as usize - page.len();
-            let batch_limit = fetch_batch.max(remaining).min(MAX_SKIP_SCAN_BATCH);
-            let raw_rows = if use_covering_union {
-                let mut query = sqlx::query(&sql)
-                    .bind(session_id.unwrap_or_default())
-                    .bind(start)
-                    .bind(end)
-                    .bind(batch_limit as i64);
-                for &ty in &unique_types {
-                    query = query.bind(ty);
-                }
-                query.fetch_all(&self.pool).await.map_err(query_err)?
-            } else {
-                let mut query = sqlx::query(&sql).bind(start).bind(end);
-                if let Some(id) = session_id {
-                    query = query.bind(id);
-                }
-                if use_sql_in {
-                    for &ty in &unique_types {
-                        query = query.bind(ty);
-                    }
-                } else if unique_types.len() == 1 {
-                    query = query.bind(unique_types[0]);
-                }
-                query
-                    .bind(batch_limit as i64)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(query_err)?
-            };
-            let exhausted = raw_rows.len() < batch_limit;
-            let mut last_seq: Option<i64> = None;
-            let prev_len = page.len();
-            for row in raw_rows {
-                let seq = match row.try_get::<i64, _>("seq") {
-                    Ok(s) => s,
-                    Err(err) => {
-                        tracing::warn!("跳过 seq 列类型损坏的事件行：{err}");
-                        continue;
-                    }
-                };
-                last_seq = Some(seq);
-                let row_event_type = if check_type {
-                    match row.try_get::<String, _>("event_type") {
-                        Ok(t) => {
-                            if rust_filter_types && !type_set.contains(t.as_str()) {
-                                continue;
-                            }
-                            Some(t)
-                        }
-                        Err(err) => {
-                            tracing::warn!(seq, "跳过 event_type 列类型损坏的事件行：{err}");
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let decoded = (|| {
-                    let ts: i64 = row.try_get("ts")?;
-                    let session_id: Option<String> = row.try_get("session_id")?;
-                    let payload_json: String = row.try_get("payload_json")?;
-                    Ok::<_, sqlx::Error>(EventRow {
-                        seq,
-                        ts,
-                        session_id,
-                        payload_json,
-                    })
-                })();
-                match decoded {
-                    Ok(event_row) => {
-                        if let Some(env) = event_row.decode() {
-                            if let Some(ref col_type) = row_event_type {
-                                let payload_type = event_type_name(&env.event);
-                                if payload_type != Some(col_type.as_str())
-                                    || !type_set.contains(col_type.as_str())
-                                {
-                                    tracing::warn!(
-                                        seq,
-                                        col_type,
-                                        payload_type = payload_type.unwrap_or("unknown"),
-                                        "跳过 event_type 列与载荷类型不一致的事件行"
-                                    );
-                                    continue;
-                                }
-                            }
-                            page.push(env);
-                            if page.len() >= opts.limit as usize {
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(seq, "跳过列类型损坏的事件行：{err}");
-                    }
-                }
-            }
-            if page.len() >= opts.limit as usize || exhausted {
-                break;
-            }
-            // 整批均为退役/坏行时指数放大探测批，避免尾部退化为 O(N^2)（BUG-770）。
-            if page.len() == prev_len {
-                fetch_batch = (batch_limit * 2).min(MAX_SKIP_SCAN_BATCH);
-            } else {
-                fetch_batch = opts.limit as usize - page.len();
-            }
-            match last_seq {
-                Some(seq) if backwards => end = seq - 1,
-                Some(seq) if seq < end => start = seq + 1,
-                _ => break,
-            }
-        }
+            query.bind(opts.limit).fetch_all(&self.pool).await
+        }.map_err(query_err)?;
+        let mut page = rows
+            .into_iter()
+            .map(EventRow::decode)
+            .collect::<Result<Vec<_>, _>>()?;
         // 历史候选页由 finish_history_page 预裁剪后再水合；其他读取仅在确含外置图片时切一次阻塞池并复用页内缓存。
         if let Some(dir) = dir
             && page.iter().any(|env| attachments::has_blob(&env.event))

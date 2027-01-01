@@ -2,7 +2,6 @@
 
 use futures_util::TryStreamExt;
 use mesh_protocol::{Event, EventEnvelope, Session};
-use sqlx::Row;
 
 use super::SqliteStore;
 use super::attachments::{BlobCleanupGuard, PreparedEvent, encode_for_storage};
@@ -173,7 +172,7 @@ impl SqliteStore {
         Ok(envelopes)
     }
 
-    /// 只排序覆盖索引中的序号，再按主键取正文，逐行容错交给统计草稿，避免冷缓存持有全量历史或单行类型损坏中止扫描。
+    /// 只排序覆盖索引中的序号，再按主键取正文，逐行交给统计草稿。
     pub async fn scan_session_telemetry_events(
         &self,
         session_id: &str,
@@ -181,8 +180,8 @@ impl SqliteStore {
         through_seq: u64,
         visit: &mut (dyn FnMut(EventEnvelope) + Send),
     ) -> Result<(), StoreError> {
-        let mut rows = sqlx::query(
-            "SELECT seq, ts, session_id, payload_json FROM events WHERE seq IN (\
+        let mut rows = sqlx::query_as::<_,EventRow>(
+            "SELECT seq, ts, session_id, payload_json, event_type FROM events WHERE seq IN (\
              SELECT seq FROM events WHERE session_id = ?1 \
              AND seq > ?2 AND seq <= ?3 AND event_type IN ('turn_finished', 'context_updated', 'agent_switched')\
              ) ORDER BY seq ASC",
@@ -192,25 +191,7 @@ impl SqliteStore {
         .bind(super::codec::as_i64(through_seq, "through_seq")?)
         .fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(query_err)? {
-            let decoded = (|| {
-                Ok::<_, sqlx::Error>(EventRow {
-                    seq: row.try_get("seq")?,
-                    ts: row.try_get("ts")?,
-                    session_id: row.try_get("session_id")?,
-                    payload_json: row.try_get("payload_json")?,
-                })
-            })();
-            match decoded {
-                Ok(event_row) => {
-                    if let Some(event) = event_row.decode() {
-                        visit(event);
-                    }
-                }
-                Err(err) => {
-                    let seq: Option<i64> = row.try_get("seq").ok();
-                    tracing::warn!(seq, "遥测扫描跳过列类型损坏的事件行：{err}");
-                }
-            }
+            visit(row.decode()?);
         }
         Ok(())
     }
@@ -278,7 +259,7 @@ impl SqliteStore {
             }
         }
         .map_err(query_err)?;
-        Ok(super::codec::decode_session_rows(rows))
+        super::codec::decode_session_rows(rows)
     }
 
     /// 经部分索引 `idx_events_session_reset_seq` 以 O(1) 检索指定会话在 `after_seq` 之后最新的原生线程重置序号。
@@ -350,8 +331,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn telemetry_scan_respects_bounds_and_skips_broken_rows_in_order()
-    -> Result<(), StoreError> {
+    async fn telemetry_scan_respects_bounds_and_reports_broken_rows() -> Result<(), StoreError> {
         let store = SqliteStore::open_in_memory().await?;
         let sample = |used| Event::ContextUpdated {
             used,
@@ -367,8 +347,18 @@ mod tests {
         let last = store.append_event(Some("s"), sample(4)).await?;
         store.append_event(Some("s"), sample(5)).await?;
         let mut seen = vec![];
+        assert!(
+            store
+                .scan_session_telemetry_events("s", before.seq, last.seq, &mut |event| seen
+                    .push(event))
+                .await
+                .is_err()
+        );
+        assert_eq!(seen, [first.clone()]);
         store
-            .scan_session_telemetry_events("s", before.seq, last.seq, &mut |event| seen.push(event))
+            .scan_session_telemetry_events("s", first.seq + 1, last.seq, &mut |event| {
+                seen.push(event)
+            })
             .await?;
         assert_eq!(seen, [first, last]);
         Ok(())

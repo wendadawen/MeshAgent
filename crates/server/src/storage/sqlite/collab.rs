@@ -126,7 +126,7 @@ impl SqliteStore {
             .fetch_all(&self.pool)
             .await
             .map_err(query_err)?;
-        Ok(decode_session_rows(rows))
+        decode_session_rows(rows)
     }
 
     pub async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
