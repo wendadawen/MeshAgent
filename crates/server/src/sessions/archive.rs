@@ -13,6 +13,13 @@ use super::{SessionError, SessionManager};
 use crate::storage::StoreError;
 use crate::util::now_ms;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveSource {
+    Direct,
+    Cascade,
+    Unstarted,
+}
+
 enum ArchiveAction {
     RejectChild,
     AlreadyArchived(Box<Session>),
@@ -58,6 +65,23 @@ impl SessionManager {
         result
     }
 
+    /// 失败派工仅能回收尚无对话的子会话，检查与写入共用子操作锁。
+    pub(crate) async fn archive_unstarted_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+    ) -> Result<bool, SessionError> {
+        let lock = self.archive_locks.get_or_create(parent_id);
+        let _archive = lock.lock().await;
+        if self.get_session(child_id).await?.parent_id.as_deref() != Some(parent_id) {
+            return Err(SessionError::InvalidInput("子会话归属已变更".into()));
+        }
+        Ok(self
+            .set_archived(child_id, true, ArchiveSource::Unstarted)
+            .await?
+            .archived)
+    }
+
     async fn archive_owned_child_serialized(
         &self,
         parent_id: &str,
@@ -70,7 +94,8 @@ impl SessionManager {
             )));
         }
         if !child.archived {
-            self.set_archived(child_id, true, true).await?;
+            self.set_archived(child_id, true, ArchiveSource::Cascade)
+                .await?;
         }
         self.close_child_collab_turns(parent_id, child_id).await
     }
@@ -190,7 +215,9 @@ impl SessionManager {
         if !archived {
             // 在解除父归档前记录本次父归档事件序号，精确区分“随父级联归档”与“早先被单独退役归档的子会话”。
             let parent_archive_seq = self.latest_archived_event_seq(session_id).await?;
-            let parent = self.set_archived(session_id, false, false).await?;
+            let parent = self
+                .set_archived(session_id, false, ArchiveSource::Direct)
+                .await?;
             let children_with_turns: HashSet<String> = self
                 .engine
                 .store
@@ -239,7 +266,10 @@ impl SessionManager {
                             continue;
                         }
                     }
-                    if let Err(err) = self.set_archived(&child.id, false, true).await {
+                    if let Err(err) = self
+                        .set_archived(&child.id, false, ArchiveSource::Cascade)
+                        .await
+                    {
                         tracing::warn!(child_id = %child.id, "级联恢复子会话失败: {err}");
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -257,7 +287,9 @@ impl SessionManager {
 
         // 归档必须随主：先在主会话锁内拒绝子会话直归档并停主，再逐层 BFS 级联归档全部未归档后代，
         // 单个子项失败继续清理其余子项并在末尾如实报错，最后单事务闭合/标记全部协作轮次已处理；旧目录与工作区原样保留。
-        let parent = self.set_archived(session_id, true, false).await?;
+        let parent = self
+            .set_archived(session_id, true, ArchiveSource::Direct)
+            .await?;
         let mut first_err = None;
         let mut queue = VecDeque::from([session_id.to_owned()]);
         let mut visited = HashSet::from([session_id.to_owned()]);
@@ -273,7 +305,9 @@ impl SessionManager {
                     continue;
                 }
                 if !child.archived
-                    && let Err(err) = self.set_archived(&child.id, true, true).await
+                    && let Err(err) = self
+                        .set_archived(&child.id, true, ArchiveSource::Cascade)
+                        .await
                 {
                     tracing::warn!(child_id = %child.id, "级联归档子会话失败: {err}");
                     if first_err.is_none() {
@@ -350,14 +384,40 @@ impl SessionManager {
         &self,
         session_id: &str,
         archived: bool,
-        is_cascade: bool,
+        source: ArchiveSource,
     ) -> Result<Session, SessionError> {
         let live = self.live_for(session_id).await?;
         let _action = live.action.lock().await;
+        if source == ArchiveSource::Unstarted {
+            let owned = {
+                let state = live.inner.lock().await;
+                state.current_turn.is_some()
+                    || !state.queue.is_empty()
+                    || !state.system_queue.is_empty()
+                    || !state.pending_questions.is_empty()
+            };
+            if owned
+                || !self
+                    .engine
+                    .store
+                    .list_session_events_range_by_types(
+                        session_id,
+                        None,
+                        None,
+                        &["turn_started", "user_message", "user_steered"],
+                        1,
+                    )
+                    .await
+                    .map_err(engine::map_store)?
+                    .is_empty()
+            {
+                return Ok(live.inner.lock().await.session.clone());
+            }
+        }
         if !archived {
             let plan = {
                 let state = live.inner.lock().await;
-                if !is_cascade && state.session.parent_id.is_some() {
+                if source == ArchiveSource::Direct && state.session.parent_id.is_some() {
                     Err(SessionError::InvalidInput(
                         "子会话随主会话一起恢复，不能单独恢复".into(),
                     ))
@@ -394,7 +454,7 @@ impl SessionManager {
 
         let check = {
             let state = live.inner.lock().await;
-            if !is_cascade && state.session.parent_id.is_some() {
+            if source == ArchiveSource::Direct && state.session.parent_id.is_some() {
                 ArchiveAction::RejectChild
             } else if state.session.archived {
                 ArchiveAction::AlreadyArchived(Box::new(state.session.clone()))

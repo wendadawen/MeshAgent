@@ -1,7 +1,7 @@
 //! 切换 Agent 档案、统计遥测查询、回合启动合批落盘与启动恢复事务。
 
 use futures_util::TryStreamExt;
-use mesh_protocol::{Event, EventEnvelope, Session};
+use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, EventEnvelope, Session};
 use sqlx::Row;
 
 use super::SqliteStore;
@@ -10,7 +10,8 @@ use super::codec::{EventRow, codec_err, insert_prepared_event, query_err, write_
 use crate::storage::{AgentProfile, StoreError};
 
 enum SessionTxExtra<'a> {
-    Finish {
+    Turn {
+        collab: Option<&'a CollabTurn>,
         snapshot: bool,
         receipts: &'a [String],
     },
@@ -114,7 +115,7 @@ impl SqliteStore {
                 .map_err(query_err)?;
             if !matches!(
                 extra,
-                SessionTxExtra::Finish {
+                SessionTxExtra::Turn {
                     snapshot: false,
                     ..
                 }
@@ -122,9 +123,17 @@ impl SqliteStore {
                 write_session_tx(&mut tx, session).await?;
             }
             let mut receipts = &[][..];
+            let mut collab = None;
             match extra {
                 SessionTxExtra::None => {}
-                SessionTxExtra::Finish { receipts: ids, .. } => receipts = ids,
+                SessionTxExtra::Turn {
+                    receipts: ids,
+                    collab: record,
+                    ..
+                } => {
+                    receipts = ids;
+                    collab = record;
+                }
                 SessionTxExtra::AgentProfiles(profiles_json) => {
                     sqlx::query("UPDATE sessions SET agent_profiles_json = ? WHERE id = ?")
                         .bind(profiles_json)
@@ -147,6 +156,16 @@ impl SqliteStore {
             let mut envelopes = Vec::with_capacity(prepared_events.len());
             for prepared in prepared_events {
                 envelopes.push(insert_prepared_event(&mut *tx, Some(&session.id), prepared).await?);
+            }
+            if let Some(mut turn) = collab.cloned() {
+                let seq = envelopes.last().map(|e| e.seq);
+                if turn.status == CollabTurnStatus::Running {
+                    turn.start_seq = seq;
+                } else {
+                    turn.end_seq = seq;
+                }
+                let saved = Self::upsert_turn_tx(&mut tx, &turn).await?;
+                envelopes.push(self.collab_event_tx(&mut tx, saved).await?);
             }
             let changed =
                 Self::ack_tx(&mut tx, &session.id, receipts, crate::util::now_ms()).await?;
@@ -188,18 +207,23 @@ impl SqliteStore {
         insert_prepared_event(&mut **tx, Some(&pid), prepared).await
     }
 
-    pub(crate) async fn save_turn_finish(
+    pub(crate) async fn save_turn_events(
         &self,
         session: &Session,
         snapshot: bool,
         events: Vec<Event>,
         receipts: &[String],
+        collab: Option<&CollabTurn>,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
         let envelopes = self
             .write_session_and_events(
                 session,
                 events,
-                SessionTxExtra::Finish { snapshot, receipts },
+                SessionTxExtra::Turn {
+                    snapshot,
+                    receipts,
+                    collab,
+                },
             )
             .await?;
         self.enqueue_search_batch(session, &envelopes);

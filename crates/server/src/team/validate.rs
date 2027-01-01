@@ -209,10 +209,10 @@ pub(super) async fn archive_failed_child(
 ) {
     let archived = match coord
         .sessions
-        .archive_owned_child(parent_id, child_id)
+        .archive_unstarted_child(parent_id, child_id)
         .await
     {
-        Ok(()) => true,
+        Ok(archived) => archived,
         Err(archive_err) => {
             tracing::warn!(child_id, "归档派发失败的孤儿子会话失败: {archive_err}");
             // 仅在底层确已落盘为 archived=true 时才吊销附属资源，避免写库失败误杀存活子会话。

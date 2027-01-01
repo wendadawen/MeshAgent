@@ -19,8 +19,6 @@ use crate::sessions::manager::SessionManager;
 use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
 use crate::util::now_ms;
 
-#[cfg(test)]
-pub(super) use live::publish_turn_finished;
 pub(in crate::sessions) use live::{publish_collab_turn_locked, settle_turn_atomic};
 pub use questions::PendingCollabQuestion;
 pub(super) use questions::check_parent_answer;

@@ -545,9 +545,12 @@ async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestRe
             git_base_sha: None,
             git_head_sha: None,
         };
-        let _ = crate::sessions::collab::publish_turn_finished(
+        let live = ctx.h.manager.live_for(&child_id).await?;
+        crate::sessions::collab::settle_turn_atomic(
             &ctx.h.manager.engine,
+            &live,
             &fin,
+            None,
             out,
             Some(crate::sessions::collab::CollabFinish {
                 parent_id: &ctx.parent,

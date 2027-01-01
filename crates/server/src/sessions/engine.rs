@@ -251,17 +251,27 @@ pub(super) fn map_store(err: StoreError) -> SessionError {
     SessionError::Storage(err.to_string())
 }
 
-async fn persist(engine: &Engine, session: &Session) -> Result<(), SessionError> {
-    engine.store.save_session(session).await.map_err(map_store)
-}
-
 /// 新建会话还没有内存实例；后续变更统一由 LiveSession 的版本闸门提交。
 pub(super) async fn persist_and_publish(
     engine: &Engine,
     session: &Session,
 ) -> Result<(), SessionError> {
-    persist(engine, session).await?;
-    publish_session(engine, session).await
+    let enriched = engine.enrich(session.clone()).await;
+    let _guard = engine.publish_lock.lock().await;
+    let events = engine
+        .store
+        .save_session_events(
+            session,
+            vec![Event::SessionUpdated {
+                session: Box::new(enriched),
+            }],
+        )
+        .await
+        .map_err(map_store)?;
+    for event in events {
+        let _ = engine.events.send(event);
+    }
+    Ok(())
 }
 
 /// 落盘一条事件并按严格单调序号顺序广播给已连接的客户端。
@@ -278,21 +288,6 @@ pub(super) async fn publish(
         .map_err(map_store)?;
     let _ = engine.events.send(envelope.clone());
     Ok(envelope)
-}
-
-/// 广播最新的会话元数据快照事件。
-async fn publish_session(engine: &Engine, session: &Session) -> Result<(), SessionError> {
-    let mut enriched = session.clone();
-    engine.enrich_session(&mut enriched).await;
-    publish(
-        engine,
-        Some(&session.id),
-        Event::SessionUpdated {
-            session: Box::new(enriched),
-        },
-    )
-    .await?;
-    Ok(())
 }
 
 /// 拼装可读的模型参数标签（如 `gpt-5 · 256k · medium · fast`），记录于回合页脚。

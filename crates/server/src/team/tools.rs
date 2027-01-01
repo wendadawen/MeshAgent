@@ -338,7 +338,7 @@ async fn handle_spawn_child(
     {
         orphan_guard.disarm();
         archive_failed_child(coord, &parent.id, &child.id).await;
-        return Err("父会话权限已变更或已归档，新建子会话已作废并归档".into());
+        return Err("父会话权限已变更或已归档，无法继续派工".into());
     }
 
     let turn = match coord.sessions.dispatch_spawn(slot, task).await {
@@ -350,7 +350,7 @@ async fn handle_spawn_child(
             orphan_guard.disarm();
             archive_failed_child(coord, &parent.id, &child.id).await;
             return Err(format!(
-                "{}（child_id: {}，该子会话已作废并归档）",
+                "{}（child_id: {}）",
                 map_dispatch_error(err),
                 child.id
             ));

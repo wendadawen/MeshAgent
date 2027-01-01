@@ -121,3 +121,50 @@ async fn startup_restores_pending_questions_and_undelivered_results() -> TestRes
     manager.shutdown_all().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn orphan_cleanup_never_interrupts_accepted_human_chat() -> TestResult {
+    let hub = TestHub::with_mock("orphan").await?;
+    let coord = make_manual_coordinator(&hub, Duration::from_secs(30)).await?;
+    let pid = hub
+        .create_session(
+            ProviderKind::Mock,
+            Some("mock-fast"),
+            None,
+            Some(PermissionMode::Auto),
+        )
+        .await?
+        .id;
+    let slot = hub.manager.reserve_dispatch_slot(&pid, "preparing").await?;
+    let child = hub
+        .manager
+        .create_child_session(crate::sessions::CreateChildParams {
+            id: "preparing".into(),
+            parent_id: pid.clone(),
+            title: "准备中".into(),
+            provider: ProviderKind::Mock,
+            model: "mock-fast".into(),
+            effort: None,
+            fast: false,
+            thinking: false,
+            context_tier: None,
+            cwd: hub.cwd(),
+            permission: PermissionMode::Auto,
+        })
+        .await?;
+    let mut rx = hub.manager.subscribe();
+    hub.manager
+        .send_message(&child.id, "[ask_question]", vec![], false)
+        .await?;
+    let q = wait_question_request(&mut rx, &child.id, Some(false)).await?;
+    assert!(hub.manager.dispatch_spawn(slot, "任务").await.is_err());
+    crate::team::validate::archive_failed_child(&coord, &pid, &child.id).await;
+    assert!(!hub.manager.get_session(&child.id).await?.archived);
+    hub.manager
+        .respond_question(&child.id, &q.id, "方案A")
+        .await?;
+    wait_turn_done(&mut rx, &child.id, false).await?;
+    crate::team::validate::archive_failed_child(&coord, &pid, &child.id).await;
+    assert!(!hub.manager.get_session(&child.id).await?.archived);
+    Ok(())
+}

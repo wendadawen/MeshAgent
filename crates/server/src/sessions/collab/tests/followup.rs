@@ -233,3 +233,59 @@ async fn direct_chat_uses_no_slot_and_timer_must_reacquire() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_child_creation_and_start_leave_no_partial_rows() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "保留").await?;
+    h.store.test_collab_sql("CREATE TRIGGER reject_create BEFORE INSERT ON events WHEN NEW.event_type='session_updated' BEGIN SELECT RAISE(ABORT,'create'); END").await?;
+    assert!(
+        create_child(&h, &pid, "新建", "mock-a", PermissionMode::Auto)
+            .await
+            .is_err()
+    );
+    h.store
+        .test_collab_sql("DROP TRIGGER reject_create")
+        .await?;
+    assert_eq!(h.manager.list_child_sessions(&pid, true).await?.len(), 1);
+    h.store.test_collab_sql("CREATE TRIGGER reject_start BEFORE INSERT ON collab_turns BEGIN SELECT RAISE(ABORT,'start'); END").await?;
+    assert!(
+        h.manager
+            .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "任务")
+            .await
+            .is_err()
+    );
+    let detail = h.manager.get_session_detail(&cid, None).await?;
+    assert!(!detail.events.iter().any(|e| matches!(
+        e.event,
+        Event::TurnStarted { .. } | Event::UserMessage { .. }
+    )));
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_keeps_exact_completed_child_and_interrupts_only_open_turns() -> TestResult {
+    let h = setup().await?;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "恢复").await?;
+    let mut rx = h.manager.subscribe();
+    h.manager
+        .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "结论")
+        .await?;
+    let finished = wait_turn_finished(&mut rx, &cid, None).await?;
+    h.store
+        .test_collab_sql("UPDATE collab_turns SET status='running',end_seq=NULL,finished_at=NULL")
+        .await?;
+    h.store.reset_busy_sessions(crate::util::now_ms()).await?;
+    let result = h
+        .store
+        .get_collab_turn(&pid, &cid, None)
+        .await?
+        .ok_or("缺少轮次")?;
+    assert_eq!(
+        (result.status, result.end_seq, result.handled_at),
+        (CollabTurnStatus::Done, Some(finished.seq), None)
+    );
+    Ok(())
+}
