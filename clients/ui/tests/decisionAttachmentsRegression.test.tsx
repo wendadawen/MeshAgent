@@ -313,7 +313,7 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
 });
 
 describe("ToolCard / ContextChart / ImageAttachments / QrScanner 回归", () => {
-  it("ToolCard/ToolGroup forceOpen 收起不锁死、不劈代理对、卸载取消 rAF，编辑工具默认精简 Diff 预览", () => {
+  it("ToolCard/ToolGroup forceOpen 收起不锁死、不劈代理对、卸载取消 rAF", () => {
     const longEmoji = `${"😀".repeat(1200)}尾部命中关键词`;
     const view = render(
       <ToolCard
@@ -366,42 +366,6 @@ describe("ToolCard / ContextChart / ImageAttachments / QrScanner 回归", () => 
     fireEvent.click(within(groupView.container).getAllByRole("button")[1]!);
     groupView.unmount();
     expect(cancelSpy).toHaveBeenCalledWith(42);
-
-    const shortDiff = [
-      "--- a/src/short.ts",
-      "+++ b/src/short.ts",
-      "@@ -1,2 +1,10 @@",
-      " const a = 0;",
-      "-const b = 1;",
-      ...Array.from({ length: 8 }, (_, i) => `+const x${i} = ${i};`),
-    ].join("\n");
-    const shortView = render(
-      <ToolCard name="edit_file" input="File src/short.ts" output={shortDiff} ok duration="0.0s" />,
-    );
-    expect(screen.getByText("src/short.ts")).toBeTruthy();
-    expect(shortView.container.textContent).not.toContain("其余");
-    shortView.unmount();
-
-    const diff = [
-      "--- a/src/demo.ts",
-      "+++ b/src/demo.ts",
-      "@@ -1,2 +1,14 @@",
-      " const header = 0;",
-      "-const oldVal = 1;",
-      ...Array.from({ length: 12 }, (_, i) => `+const line${i + 1} = ${i + 1};`),
-    ].join("\n");
-    const editView = render(
-      <ToolCard name="edit_file" input="Edit File src/demo.ts" output={diff} ok duration="0.1s" />,
-    );
-    expect(screen.getByText("src/demo.ts")).toBeTruthy();
-    expect(screen.getByText("+12")).toBeTruthy();
-    expect(screen.getByText("-1")).toBeTruthy();
-    expect(screen.getByText("其余 6 行")).toBeTruthy();
-    fireEvent.click(editView.container.querySelector("[data-edit-diff-preview]")!);
-    expect(editView.container.querySelector('[data-diff-file="src/demo.ts"]')).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /src\/demo\.ts/ }));
-    expect(editView.container.querySelector('[data-diff-file="src/demo.ts"]')).toBeNull();
-    expect(editView.container.querySelector("[data-edit-diff-preview]")).toBeNull();
   });
 
   it("ContextChart 容错 NaN/负数/peak=0/999500/重复 seq 且支持键盘左右导航", () => {

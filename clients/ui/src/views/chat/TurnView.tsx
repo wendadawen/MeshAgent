@@ -201,17 +201,10 @@ export const TurnView = memo(function TurnView(props: {
   // 复用未变更工具组引用保住 ToolGroup memo。
   const prevBlocksRef = useRef<RenderBlock[]>([]);
   const blocks = useMemo<RenderBlock[]>(() => {
-    const next: RenderBlock[] = foldable
-      ? visibleParts.map((part) => ({
-          kind: "part",
-          part,
-          isTail: part === tail,
-        }))
-      : groupParts(visibleParts);
-    const stabilized = reuseUnchangedToolGroups(prevBlocksRef.current, next);
+    const stabilized = reuseUnchangedToolGroups(prevBlocksRef.current, groupParts(visibleParts));
     prevBlocksRef.current = stabilized;
     return stabilized;
-  }, [foldable, visibleParts, tail]);
+  }, [visibleParts]);
 
   useLayoutEffect(() => {
     const el = stepsScrollRef.current;
@@ -342,6 +335,7 @@ export const TurnView = memo(function TurnView(props: {
               isChild={isChild}
               part={block.part}
               live={live && block.isTail}
+              diffPreview={live}
               active={props.active}
               searchHit={activeSearchPartId === block.part.id}
               thinkOpen={openThinks.has(block.part.id)}
@@ -424,6 +418,7 @@ const PartView = memo(function PartView(props: {
   isChild: boolean;
   part: Part;
   live: boolean;
+  diffPreview?: boolean;
   active?: boolean;
   searchHit?: boolean;
   thinkOpen?: boolean;
@@ -466,6 +461,7 @@ const PartView = memo(function PartView(props: {
           }
           forceOpen={props.searchHit}
           searchHit={props.searchHit}
+          diffPreview={props.diffPreview}
           onCopy={writeClipboard}
         />
       );

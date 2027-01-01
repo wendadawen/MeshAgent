@@ -14,7 +14,6 @@ import { sliceUtf16Safe } from "../lib/format";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
 import { parseUnifiedDiff, type DiffFileBlock, type ParsedDiffLine } from "./diffParser";
-import { splitDiffLinePrefix } from "./diffWord";
 import { Icon } from "./Icon";
 import {
   clipHeadSummary,
@@ -31,6 +30,7 @@ const PREVIEW_CHARS = 2000;
 const PREVIEW_CMD_CHARS = 2000;
 const PREVIEW_DIFF_LINES = 8;
 const PREVIEW_DIFF_SLACK = 4;
+const PREVIEW_DIFF_CONTEXT = 3;
 const EXPAND_STEP_CHARS = 20_000;
 const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
@@ -53,38 +53,40 @@ const releaseStick = (t: EventTarget | null, c?: HTMLElement | null) =>
 const anchorCollapse = (t: EventTarget | null, c?: HTMLElement | null) =>
   dispatchHint(ANCHOR_COLLAPSE_EVENT, t, c);
 
-interface DiffPreviewData {
+interface EditDiffView {
   added: number;
   removed: number;
-  lines: ParsedDiffLine[];
+  /** 展开态内容；单文件时去掉首个改动块之前的文件头与 `@@` 行。 */
+  blocks: DiffFileBlock[];
+  /** 预览态内容：展开态的开头几行，两态样式与行序一致。 */
+  preview: DiffFileBlock[];
   remaining: number;
 }
 
-/** 为代码修改工具提取默认展开的一小段核心 Diff（<=12 行直接完整显示，避免为藏几行多塞展开栏）。 */
-function buildDiffPreview(blocks: DiffFileBlock[]): DiffPreviewData | null {
-  if (blocks.length === 0) return null;
-  let added = 0;
-  let removed = 0;
-  let totalCodeLines = 0;
-  let primaryLines: ParsedDiffLine[] = [];
+const isCodeLine = (l: ParsedDiffLine) => l.kind !== "meta" && l.kind !== "hunk";
 
-  for (const b of blocks) {
-    added += b.added;
-    removed += b.removed;
-    const codeLines = b.lines.filter((l) => l.kind !== "meta" && l.kind !== "hunk");
-    totalCodeLines += codeLines.length;
-    if (primaryLines.length === 0 && codeLines.length > 0) primaryLines = codeLines;
+/** 生成编辑卡片的展开与预览内容（不超过 12 行直接完整预览，避免为藏几行多塞展开栏）。 */
+function buildEditDiffView(source: DiffFileBlock[]): EditDiffView | null {
+  const blocks = source
+    .map((b) => ({ ...b, lines: b.lines.slice(Math.max(0, b.lines.findIndex(isCodeLine))) }))
+    .filter((b) => b.lines.some(isCodeLine));
+  const first = blocks[0];
+  if (!first) return null;
+  const sum = (pick: (b: DiffFileBlock) => number) => blocks.reduce((n, b) => n + pick(b), 0);
+  const total = sum((b) => b.lines.filter(isCodeLine).length);
+  let lines = first.lines;
+  if (blocks.length > 1 || total > PREVIEW_DIFF_LINES + PREVIEW_DIFF_SLACK) {
+    const change = lines.findIndex((l) => l.kind === "add" || l.kind === "del");
+    const start = Math.max(0, change - PREVIEW_DIFF_CONTEXT);
+    lines = lines.slice(start, start + PREVIEW_DIFF_LINES);
   }
-  if (primaryLines.length === 0) return null;
-
-  if (blocks.length === 1 && totalCodeLines <= PREVIEW_DIFF_LINES + PREVIEW_DIFF_SLACK) {
-    return { added, removed, lines: primaryLines, remaining: 0 };
-  }
-  const firstChangeIdx = primaryLines.findIndex((l) => l.kind === "add" || l.kind === "del");
-  const start = firstChangeIdx > 0 ? firstChangeIdx - 1 : 0;
-  const lines = primaryLines.slice(start, start + PREVIEW_DIFF_LINES);
-  const remaining = Math.max(0, totalCodeLines - lines.length);
-  return { added, removed, lines, remaining };
+  return {
+    added: sum((b) => b.added),
+    removed: sum((b) => b.removed),
+    blocks: source.length > 1 ? source : blocks,
+    preview: [{ ...first, lines }],
+    remaining: total - lines.filter(isCodeLine).length,
+  };
 }
 
 export type FadeState = "none" | "top" | "bottom" | "both";
@@ -107,12 +109,13 @@ export const ToolCard = memo(function ToolCard(props: {
   duration: string | null;
   forceOpen?: boolean;
   searchHit?: boolean;
+  /** 收起时是否露出一小段改动预览（仅进行中的回合开启，结束后收成单行）。 */
+  diffPreview?: boolean;
   onCopy?: (text: string) => Promise<boolean>;
   onToggle?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [forceCollapsed, setForceCollapsed] = useState(false);
-  const [previewDismissed, setPreviewDismissed] = useState(false);
   const [shownLimit, setShownLimit] = useState(PREVIEW_CHARS);
   const [searchOutCollapsed, setSearchOutCollapsed] = useState(false);
   const [fullCmd, setFullCmd] = useState(false);
@@ -129,12 +132,14 @@ export const ToolCard = memo(function ToolCard(props: {
     if (searchCmdCollapsed) setSearchCmdCollapsed(false);
   }
   const rootRef = useRef<HTMLDivElement>(null);
+  const headRef = useRef<HTMLButtonElement>(null);
   const { copied, copy } = useCopyFeedback(props.onCopy);
   const isOpen = props.forceOpen ? !forceCollapsed : open;
-  const openCard = (target: EventTarget | null) => {
-    releaseStick(target, rootRef.current);
-    if (props.forceOpen) setForceCollapsed(false);
-    else setOpen(true);
+  const toggleCard = (target: EventTarget | null) => {
+    if (isOpen) anchorCollapse(target, rootRef.current);
+    else releaseStick(target, rootRef.current);
+    if (props.forceOpen) setForceCollapsed(isOpen);
+    else setOpen(!isOpen);
     props.onToggle?.();
   };
   const kind = useMemo(() => kindOf(props.name, props.input), [props.name, props.input]);
@@ -178,11 +183,11 @@ export const ToolCard = memo(function ToolCard(props: {
     [diffSource, diffFilePath],
   );
   const isMultiFileDiff = Boolean(inlineDiff && parsedDiffBlocks && parsedDiffBlocks.length > 1);
-  const diffPreview = useMemo(
-    () => (editDiff && parsedDiffBlocks ? buildDiffPreview(parsedDiffBlocks) : null),
+  const editView = useMemo(
+    () => (editDiff && parsedDiffBlocks ? buildEditDiffView(parsedDiffBlocks) : null),
     [editDiff, parsedDiffBlocks],
   );
-  const showDiffPreview = !isOpen && !previewDismissed && diffPreview !== null;
+  const showPreview = !isOpen && Boolean(props.diffPreview);
   const tooLargeToColorize = shown.length > COLORIZE_MAX_CHARS;
   const renderedOut = useMemo(() => {
     if (!isOpen || props.ok === null || inlineDiff !== null) return null;
@@ -211,91 +216,93 @@ export const ToolCard = memo(function ToolCard(props: {
       data-search-part-hit={props.searchHit ? "" : undefined}
     >
       <button
+        ref={headRef}
         type="button"
         className={styles.head}
         aria-expanded={isOpen}
-        onClick={(e) => {
-          if (isOpen) {
-            anchorCollapse(e.currentTarget, rootRef.current);
-            setPreviewDismissed(true);
-          } else {
-            releaseStick(e.currentTarget, rootRef.current);
-          }
-          if (props.forceOpen) setForceCollapsed((v) => !v);
-          else setOpen((v) => !v);
-          props.onToggle?.();
-        }}
+        onClick={(e) => toggleCard(e.currentTarget)}
       >
         <span className={styles.icoSlot}>{status}</span>
         <span className={props.ok === false ? `${styles.kind} ${styles.err}` : styles.kind}>
           {kind.label}
         </span>
-        <span className={styles.cmd}>{headSummary}</span>
-        {diffPreview && (diffPreview.added > 0 || diffPreview.removed > 0) ? (
+        <span className={isOpen && editView ? `${styles.cmd} ${styles.cmdFull}` : styles.cmd}>
+          {headSummary}
+        </span>
+        {editView && (editView.added > 0 || editView.removed > 0) ? (
           <span className={styles.diffStats}>
-            {diffPreview.added > 0 ? (
-              <span className={styles.add}>+{diffPreview.added}</span>
-            ) : null}
-            {diffPreview.removed > 0 ? (
-              <span className={styles.del}>-{diffPreview.removed}</span>
-            ) : null}
+            {editView.added > 0 ? <span className={styles.add}>+{editView.added}</span> : null}
+            {editView.removed > 0 ? <span className={styles.del}>-{editView.removed}</span> : null}
           </span>
         ) : null}
         {props.duration ? <span className={styles.dur}>{props.duration}</span> : null}
         <Icon name="chevR" size={12} className={styles.chev} />
       </button>
-      {showDiffPreview ? (
+      {editDiff && editView && showPreview ? (
         <div
-          className={styles.diffPreview}
+          className={`${styles.diffPanel} ${styles.diffPreview}`}
           data-edit-diff-preview
           role="button"
           tabIndex={0}
           aria-label="展开差异"
-          onClick={(e) => {
-            if (window.getSelection()?.toString()) return;
-            openCard(e.currentTarget);
+          onClick={() => {
+            if (!window.getSelection()?.toString()) toggleCard(headRef.current);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              openCard(e.currentTarget);
+              toggleCard(headRef.current);
             }
           }}
         >
-          <pre
-            className={
-              diffPreview.remaining > 0
-                ? `${styles.previewPre} ${styles.previewPreClip}`
-                : styles.previewPre
-            }
-          >
-            {diffPreview.lines.map((line, i) => {
-              const lineNo = line.newLine ?? line.oldLine;
-              const { prefix, content } = splitDiffLinePrefix(line);
-              const rowCls =
-                line.kind === "add"
-                  ? `${styles.previewLine} ${styles.previewAdd}`
-                  : line.kind === "del"
-                    ? `${styles.previewLine} ${styles.previewDel}`
-                    : styles.previewLine;
-              return (
-                <div key={i} className={rowCls}>
-                  <span className={styles.previewNo}>{lineNo ?? ""}</span>
-                  <span className={styles.previewSign}>{prefix}</span>
-                  <span className={styles.previewCode}>{content}</span>
-                </div>
-              );
-            })}
-          </pre>
-          {diffPreview.remaining > 0 ? (
-            <div className={styles.previewMore}>
-              <Icon name="chevD" size={11} />
-              <span>其余 {diffPreview.remaining} 行</span>
+          <DiffLines
+            diff={editDiff}
+            parsedBlocks={editView.preview}
+            filePath={diffFilePath}
+            collapsibleFiles={false}
+          />
+          {editView.remaining > 0 ? (
+            <div className={styles.diffFoot}>
+              <span className={styles.diffMore}>
+                <Icon name="chevD" size={11} />
+                其余 {editView.remaining} 行
+              </span>
             </div>
           ) : null}
         </div>
       ) : null}
-      {isOpen ? (
+      {editDiff && editView && isOpen ? (
+        <div className={styles.diffPanel}>
+          <div className={styles.diffWrap}>
+            <DiffLines
+              diff={editDiff}
+              parsedBlocks={editView.blocks}
+              filePath={diffFilePath}
+              collapsibleFiles={isMultiFileDiff}
+            />
+          </div>
+          <div className={styles.diffFoot}>
+            <button
+              type="button"
+              className={styles.diffMore}
+              onClick={() => toggleCard(headRef.current)}
+            >
+              <Icon name="chevD" size={11} className={styles.flip} />
+              收起
+            </button>
+            <button
+              type="button"
+              className={copied ? `${styles.copyBtn} ${styles.ok}` : styles.copyBtn}
+              title={copied ? "已复制" : "复制差异"}
+              aria-label={copied ? "已复制" : "复制差异"}
+              onClick={onCopyOut}
+            >
+              <Icon name={copied ? "check" : "copy"} size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {isOpen && !editView ? (
         <div className={inlineDiff ? `${styles.term} ${styles.termDiff}` : styles.term}>
           <div className={styles.termBar}>
             <span className={styles.termTitle}>
@@ -520,6 +527,7 @@ export const ToolGroup = memo(function ToolGroup(props: {
                 duration={item.duration}
                 forceOpen={hit}
                 searchHit={hit}
+                diffPreview={live}
                 onCopy={onCopy}
                 onToggle={isExpanded ? onChildToggle : undefined}
               />

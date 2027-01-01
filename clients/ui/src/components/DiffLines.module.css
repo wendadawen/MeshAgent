@@ -50,6 +50,29 @@
   padding: 0;
 }
 
+/* 对话内编辑卡片：与外层面板同底色直角拼接，行号只留一列给窄屏正文让位。 */
+.card .fileSection {
+  border-radius: 0;
+  background: var(--color-surface);
+}
+
+.card .gutter {
+  background: var(--color-surface);
+}
+
+.card .lineNo {
+  min-width: 4ch;
+}
+
+.card .lineNo:first-child,
+.card .del .lineNo:last-child {
+  display: none;
+}
+
+.card .del .lineNo:first-child {
+  display: inline-block;
+}
+
 .toolbar {
   display: flex;
   flex: none;

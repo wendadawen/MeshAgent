@@ -416,7 +416,7 @@ export const DiffLines = memo(function DiffLines(props: {
   const cls = [
     styles.root,
     syntaxStyles.syntax,
-    isPane ? styles.pane : "",
+    isPane ? styles.pane : styles.card,
     isFlatPane ? styles.paneFlat : "",
   ]
     .filter(Boolean)

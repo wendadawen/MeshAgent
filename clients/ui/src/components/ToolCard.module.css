@@ -100,14 +100,23 @@
   font-weight: 500;
 }
 
-.diffPreview {
+.cmdFull {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+/* 编辑卡片的改动面板：预览与展开共用同一底色、行样式与底栏，只是行数不同。 */
+.diffPanel {
   margin: var(--space-1) 0 var(--space-2) var(--space-6);
   overflow: hidden;
   border-radius: var(--radius-md);
   background: var(--color-surface);
   box-shadow: 0 0 0 1px var(--color-line);
-  cursor: pointer;
   transition: box-shadow 0.14s var(--ease);
+}
+
+.diffPreview {
+  cursor: pointer;
 }
 
 :global([data-kb-focus="1"]) .diffPreview:focus-visible {
@@ -118,86 +127,42 @@
     inset 0 0 0 2px var(--color-accent-ring);
 }
 
+.diffFoot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  border-top: 1px solid var(--color-line);
+}
+
+.diffFoot .copyBtn {
+  position: absolute;
+  right: var(--space-2);
+}
+
+.diffMore {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  min-height: 26px;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.flip {
+  transform: rotate(180deg);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .diffPreview:hover {
     box-shadow: 0 0 0 1px var(--color-line-strong);
   }
-}
 
-.previewPre {
-  margin: 0;
-  padding: var(--space-1) 0;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  line-height: 1.55;
-}
-
-.previewPreClip {
-  overflow-x: hidden;
-}
-
-.previewLine {
-  display: flex;
-  align-items: baseline;
-  min-width: max-content;
-  padding: 0 var(--space-3) 0 var(--space-2);
-  color: var(--color-text-3);
-}
-
-.previewPreClip .previewLine {
-  min-width: 100%;
-}
-
-.previewAdd {
-  background: var(--color-ok-soft);
-  color: var(--color-ok-fg);
-}
-
-.previewDel {
-  background: var(--color-err-soft);
-  color: var(--color-err-fg);
-}
-
-.previewNo {
-  flex: none;
-  width: 34px;
-  padding-right: var(--space-2);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  color: var(--color-text-4);
-  user-select: none;
-}
-
-.previewSign {
-  flex: none;
-  width: 14px;
-  text-align: center;
-  opacity: 0.72;
-  user-select: none;
-}
-
-.previewCode {
-  white-space: pre;
-}
-
-.previewMore {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1);
-  height: 24px;
-  background: transparent;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-  transition:
-    background 0.14s var(--ease),
-    color 0.14s var(--ease);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .diffPreview:hover .previewMore {
+  .diffPreview:hover .diffMore,
+  button.diffMore:hover {
     background: var(--color-hover);
     color: var(--color-text-2);
   }
