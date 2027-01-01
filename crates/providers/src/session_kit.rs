@@ -17,7 +17,7 @@ pub(crate) use crate::conn_slot::{
     ConnClosed, ConnSlot, DetachedConn, LiveProcess, on_conn_closed,
 };
 use crate::redact::redact_mcp_secrets;
-use crate::traits::{DriverEvent, ProviderError};
+use crate::traits::{DriverEvent, ProviderError, TurnInput};
 
 #[path = "session_kit_extra.rs"]
 mod extra;
@@ -28,6 +28,15 @@ pub(crate) use extra::{
 
 /// `stop()` / `interrupt()` 排空待决审批/提问回调的有界超时。
 pub(crate) const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
+
+impl TurnInput {
+    pub(crate) fn valid_images(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.images
+            .iter()
+            .filter_map(|img| sanitize_image_attachment(&img.mime_type, &img.data_base64))
+            .take(MAX_IMAGE_ATTACHMENTS)
+    }
+}
 
 /// 裁剪可选字符串，空白视为空。
 pub(crate) fn trim_non_empty(raw: Option<&str>) -> Option<String> {

@@ -34,15 +34,6 @@ pub struct TurnInput {
 }
 
 impl TurnInput {
-    pub(crate) fn valid_images(&self) -> impl Iterator<Item = (String, String)> + '_ {
-        self.images
-            .iter()
-            .filter_map(|img| {
-                crate::session_kit::sanitize_image_attachment(&img.mime_type, &img.data_base64)
-            })
-            .take(crate::session_kit::MAX_IMAGE_ATTACHMENTS)
-    }
-
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
