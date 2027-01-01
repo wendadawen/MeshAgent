@@ -52,35 +52,6 @@ pub(in crate::workspace) fn truncate_diff(raw: String) -> (String, bool) {
     }
 }
 
-/// 获取工作区 `status --porcelain -z`：优先 `-uall`，若超 2 MiB 截断则降级 `--untracked-files=normal`
-/// （再超限或失败时仅告警并安全保留已完整读取的前缀，绝不击穿整个 Git 图接口）。
-pub(super) async fn resolve_graph_status_out(
-    primary: Result<(String, bool), WorkspaceError>,
-    fallback: impl std::future::Future<Output = Result<(String, bool), WorkspaceError>>,
-) -> String {
-    match primary {
-        Ok((stdout, false)) => stdout,
-        Ok((partial, true)) => {
-            tracing::warn!("git status -uall 输出超过上限，降级为 --untracked-files=normal");
-            match fallback.await {
-                Ok((stdout, false)) => stdout,
-                Ok((fallback_partial, true)) => {
-                    tracing::warn!("git status --untracked-files=normal 仍超上限，仅保留完整前缀");
-                    fallback_partial
-                }
-                Err(err) => {
-                    tracing::warn!("降级读取 git status 失败，保留截断前缀: {err}");
-                    partial
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!("读取 git status 失败，继续返回分支与提交图: {err}");
-            String::new()
-        }
-    }
-}
-
 pub(super) fn parse_track_counts(track: &str) -> (u32, u32) {
     let mut ahead = 0u32;
     let mut behind = 0u32;

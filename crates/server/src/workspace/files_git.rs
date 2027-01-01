@@ -95,18 +95,6 @@ pub(super) async fn annotate_entries(
     // 子目录和软链别名可有不同的 Git 路径，子模块或多仓库父目录则不能跨仓下发。
     let emit_git_path = canon_root.starts_with(&canon_repo);
 
-    let mut status_args: Vec<&str> = vec![
-        "--literal-pathspecs",
-        "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=normal",
-    ];
-    if !target_repo_rel.is_empty() {
-        status_args.push("--");
-        status_args.push(&target_repo_rel);
-    }
-
     // 仅为当前目录可见条目批量检查 .gitignore，目录项追加尾部斜杠以兼容含尾斜杠规则。
     let mut ignore_stdin = Vec::new();
     for entry in entries.iter() {
@@ -118,40 +106,18 @@ pub(super) async fn annotate_entries(
         ignore_stdin.push(0);
     }
 
-    let (status_res, ignore_res, nested_untracked_res) = tokio::join!(
-        run_git_io(&canon_repo, &status_args, None, GIT_TREE_TIMEOUT),
+    let (status_res, ignore_res, modules) = tokio::join!(
+        super::git::status(&canon_repo),
         run_git_io(
             &canon_repo,
             &["check-ignore", "-z", "--stdin"],
             Some(&ignore_stdin),
-            GIT_TREE_TIMEOUT,
+            GIT_TREE_TIMEOUT
         ),
-        async {
-            if target_repo_rel.is_empty() {
-                return None;
-            }
-            Some(
-                run_git_io(
-                    &canon_repo,
-                    &[
-                        "--literal-pathspecs",
-                        "ls-files",
-                        "--others",
-                        "--exclude-standard",
-                        "--directory",
-                        "-z",
-                        "--",
-                        &target_repo_rel,
-                    ],
-                    None,
-                    GIT_TREE_TIMEOUT,
-                )
-                .await,
-            )
-        },
+        super::git::module_changes(&canon_repo, data_dir, &target_repo_rel)
     );
-
-    let modules = super::git::module_changes(&canon_repo, data_dir, &target_repo_rel).await?;
+    let status_out = status_res?;
+    let modules = modules?;
     with_repo_paths(&canon_repo, data_dir, move |paths| {
         let mut ignored_set: HashSet<String> = HashSet::new();
         if let Ok(out) = ignore_res
@@ -175,14 +141,6 @@ pub(super) async fn annotate_entries(
             by_name.insert(entry.name.clone(), idx);
         }
 
-        let Ok(mut status_out) = status_res else {
-            return entries;
-        };
-        if !status_out.ok || status_out.truncated {
-            return entries;
-        }
-
-        status_out.stdout.push_str(&modules);
         let target_prefix = if target_repo_rel.is_empty() {
             String::new()
         } else {
@@ -190,7 +148,7 @@ pub(super) async fn annotate_entries(
         };
         let mut target_inside_untracked = false;
 
-        for rec in parse_porcelain_z(&status_out.stdout, paths) {
+        for rec in parse_porcelain_z(&status_out, paths).chain(parse_porcelain_z(&modules, paths)) {
             let Some((code, staged_only)) = classify_xy(rec.x, rec.y) else {
                 continue;
             };
@@ -220,32 +178,6 @@ pub(super) async fn annotate_entries(
                 merge_status(&mut entry.git_status, code);
                 if !entry.is_dir {
                     entry.git_staged = staged_only;
-                }
-            }
-        }
-
-        // 部分 Git 版本/配置下 `status --untracked-files=normal -- <nested_untracked_dir>` 可能返回空；
-        // 用 `ls-files --others --exclude-standard --directory` 补判是否位于未跟踪目录内。
-        if !target_inside_untracked
-            && !target_repo_rel.is_empty()
-            && let Some(Ok(untracked_out)) = nested_untracked_res
-            && untracked_out.ok
-            && !untracked_out.truncated
-        {
-            for raw in untracked_out.stdout.split('\0') {
-                let clean = raw.trim_end_matches('/');
-                if clean.is_empty() || paths.sensitive(clean) {
-                    continue;
-                }
-                if clean == target_repo_rel || target_repo_rel.starts_with(&format!("{clean}/")) {
-                    target_inside_untracked = true;
-                    break;
-                }
-                if let Some(rest) = clean.strip_prefix(&target_prefix) {
-                    let child = rest.split('/').next().unwrap_or(rest);
-                    if let Some(&idx) = by_name.get(child) {
-                        merge_status(&mut entries[idx].git_status, "U");
-                    }
                 }
             }
         }

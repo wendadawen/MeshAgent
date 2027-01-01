@@ -17,10 +17,7 @@ use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 #[path = "git_graph_parse.rs"]
 mod parse;
-use parse::{
-    MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, parse_commits, parse_track_counts,
-    resolve_graph_status_out,
-};
+use parse::{MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, parse_commits, parse_track_counts};
 pub(super) use parse::{parse_status_files_z, truncate_diff, validate_ref_name, validate_sha};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
@@ -129,7 +126,7 @@ pub(super) async fn load_git_graph(
 
     // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
     let (status_res, branch_res, log_res) = tokio::join!(
-        run_git_bounded(&repo_root, &["status", "--porcelain", "-z", "-uall"]),
+        super::git::status(&repo_root),
         run_git(
             &repo_root,
             &[
@@ -140,21 +137,16 @@ pub(super) async fn load_git_graph(
         ),
         run_git(&repo_root, &arg_refs),
     );
-    let mut status_out = resolve_graph_status_out(
-        status_res,
-        run_git_bounded(
-            &repo_root,
-            &["status", "--porcelain", "-z", "--untracked-files=normal"],
-        ),
-    )
-    .await;
-    status_out.push_str(&super::git::module_changes(&repo_root, data_dir, "").await?);
+    let status_out = status_res?;
+    let modules = super::git::module_changes(&repo_root, data_dir, "").await?;
     let repo_prefix = repo_relative_prefix_async(&repo_root, dir)
         .await
         .map(|(_, prefix)| prefix)
         .filter(|s| !s.is_empty());
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
-        parse_status_files_z(&status_out, paths)
+        let mut files = parse_status_files_z(&status_out, paths);
+        files.extend(parse_status_files_z(&modules, paths));
+        files
     })
     .await?;
     let dirty_dirs =

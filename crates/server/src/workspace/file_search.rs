@@ -312,7 +312,7 @@ pub(super) async fn search_workspace(
     if in_git {
         tokio::select! {
             _=stop.changed()=>return Ok((Vec::new(),true)),
-            res=list_paths(&root,tx,GIT_SEARCH_TIMEOUT)=>res?,
+            res=list_paths(&root,tx,GIT_SEARCH_TIMEOUT,true)=>res?,
         }
     }
     scan.await.map_err(std::io::Error::other)

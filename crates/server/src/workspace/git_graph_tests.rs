@@ -417,44 +417,6 @@ async fn monorepo_same_name_nested_subdir_commit_detail_resolves_without_false_s
 }
 
 #[tokio::test]
-async fn resolve_graph_status_out_falls_back_on_truncation_without_failing_graph() {
-    // 1) 主查询未截断：直接使用主结果，不触发降级。
-    let direct = resolve_graph_status_out(Ok(("M  a.rs\0".to_owned(), false)), async {
-        Ok(("?? fallback/\0".to_owned(), false))
-    })
-    .await;
-    assert_eq!(direct, "M  a.rs\0");
-
-    // 2) -uall 截断：降级到 --untracked-files=normal。
-    let downgraded = resolve_graph_status_out(Ok(("?? partial1\0".to_owned(), true)), async {
-        Ok(("?? dir/\0".to_owned(), false))
-    })
-    .await;
-    assert_eq!(downgraded, "?? dir/\0");
-
-    // 3) -uall 截断且降级仍超上限：保留降级完整前缀。
-    let double_capped = resolve_graph_status_out(Ok(("?? partial1\0".to_owned(), true)), async {
-        Ok(("?? partial2\0".to_owned(), true))
-    })
-    .await;
-    assert_eq!(double_capped, "?? partial2\0");
-
-    // 4) -uall 截断且降级报错：保留主查询已完整读取的前缀。
-    let fallback_err = resolve_graph_status_out(Ok(("?? partial1\0".to_owned(), true)), async {
-        Err(WorkspaceError::Git("boom".into()))
-    })
-    .await;
-    assert_eq!(fallback_err, "?? partial1\0");
-
-    // 5) 主查询失败：返回空串，避免击穿 branches/commits。
-    let primary_err = resolve_graph_status_out(Err(WorkspaceError::Git("boom".into())), async {
-        Ok(("?? unused/\0".to_owned(), false))
-    })
-    .await;
-    assert_eq!(primary_err, "");
-}
-
-#[tokio::test]
 async fn load_git_graph_rejects_overlong_search_query() {
     let dir = init_git_repo("git-search-cap", Some("main"));
     let over = "x".repeat(513);

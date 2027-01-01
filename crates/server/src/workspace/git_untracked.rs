@@ -6,17 +6,8 @@ use std::io::Read;
 pub(in crate::workspace) async fn collect_untracked_paths(
     repo_root: &Path,
     data_dir: &Path,
-) -> Result<(Vec<String>, bool), WorkspaceError> {
-    let out = run_git(
-        repo_root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )
-    .await?;
-    if !out.ok {
-        return Err(WorkspaceError::Git(out.message()));
-    }
-    let truncated = out.truncated;
-    let stdout = out.stdout;
+) -> Result<Vec<String>, WorkspaceError> {
+    let stdout = crate::workspace::git::status(repo_root).await?;
     let paths = with_repo_paths(repo_root, data_dir, move |repo_paths| {
         let mut list = Vec::new();
         for rec in parse_porcelain_z(&stdout, repo_paths) {
@@ -27,7 +18,7 @@ pub(in crate::workspace) async fn collect_untracked_paths(
         list
     })
     .await?;
-    Ok((paths, truncated))
+    Ok(paths)
 }
 
 /// 按 `max_bytes` 预算构建未跟踪文本文件的合成 Diff：先按预算写入正文并统计实际行数，

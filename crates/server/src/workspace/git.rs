@@ -12,7 +12,7 @@ use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
 mod exec;
 #[path = "git_listing.rs"]
 mod listing;
-pub(super) use listing::list_paths;
+pub(super) use listing::{list_paths, status};
 #[path = "git_submodules.rs"]
 mod submodules;
 pub(super) use submodules::module_changes;

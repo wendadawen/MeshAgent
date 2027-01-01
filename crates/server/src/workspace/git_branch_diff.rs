@@ -449,7 +449,7 @@ pub(super) async fn load_git_branch_diff(
     }
 
     if include_diff {
-        let (untracked, untracked_capped) = collect_untracked_paths(&repo_root, data_dir).await?;
+        let untracked = collect_untracked_paths(&repo_root, data_dir).await?;
         let (diff, diff_capped) =
             load_full_branch_diff(&repo_root, data_dir, &merge_base, &untracked).await?;
         let note = diff
@@ -462,7 +462,7 @@ pub(super) async fn load_git_branch_diff(
             commit_count,
             files: Vec::new(),
             diff,
-            truncated: diff_capped || untracked_capped,
+            truncated: diff_capped,
             note,
         });
     }
@@ -492,7 +492,7 @@ pub(super) async fn load_git_branch_diff(
     );
     let (status_out, status_capped) = status_res?;
     let (numstat_out, numstat_capped) = numstat_res?;
-    let (untracked, untracked_capped) = untracked_res?;
+    let untracked = untracked_res?;
 
     let (files, partial) = with_repo_paths(&repo_root, data_dir, move |paths| {
         let mut list = parse_commit_files(paths, &status_out, &numstat_out);
@@ -525,7 +525,7 @@ pub(super) async fn load_git_branch_diff(
         commit_count,
         files,
         diff: String::new(),
-        truncated: partial || status_capped || numstat_capped || untracked_capped,
+        truncated: partial || status_capped || numstat_capped,
         note,
     })
 }
