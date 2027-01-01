@@ -68,12 +68,37 @@ async fn failed_parent_keeps_batch_until_success() -> TestResult {
     );
     h.manager.send_message(&pid, "继续", vec![], false).await?;
     wait_turn_finished(&mut rx, &pid, None).await?;
+    // 发送阶段拒绝写回执，成功收尾前恢复。只允许父轮真正完成后写一次。
+    h.store.test_collab_sql("CREATE TRIGGER reject_early_ack BEFORE UPDATE OF handled_at ON collab_turns BEGIN SELECT RAISE(ABORT,'ack'); END").await?;
     let again = h
         .manager
-        .try_collab_continue_batch(&pid, |items| batch_prompt("wake", items))
+        .try_collab_continue_batch(&pid, |items| {
+            let (text, ids) = batch_prompt("wake", items);
+            (format!("{text}\n[BLOCK]"), ids)
+        })
         .await?;
     assert_eq!(again, batch);
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::ApprovalRequested { .. })
+    })
+    .await?;
+    assert_eq!(
+        h.manager.list_collab_turns(&pid, None, true).await?.len(),
+        1
+    );
+    h.store
+        .test_collab_sql("DROP TRIGGER reject_early_ack")
+        .await?;
+    h.manager
+        .respond_approval(&pid, "ap-1", mesh_protocol::ApprovalDecision::Allow, None)
+        .await?;
     wait_turn_finished(&mut rx, &pid, None).await?;
+    assert!(
+        h.manager
+            .try_collab_continue_batch(&pid, |items| batch_prompt("repeat", items))
+            .await?
+            .is_empty()
+    );
     assert!(
         h.manager
             .list_collab_turns(&pid, None, true)
