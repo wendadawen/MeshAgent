@@ -168,7 +168,14 @@ export async function dispatchTopLevelControlMethod(
         await ctx.closeOrphanTab(tab);
         return true;
       }
-      await ctx.waitTargetAttached(tab.targetId, 1500);
+      try {
+        if (!tab.targetId) throw new Error("无法获取网页目标");
+        await ctx.waitTargetAttached(tab.targetId);
+        if (!tabManager.hasTargetId(tab.targetId)) throw new Error("网页已关闭");
+      } catch (err) {
+        await ctx.closeOrphanTab(tab);
+        throw err;
+      }
       if (isClosing()) {
         await ctx.closeOrphanTab(tab);
         return true;
@@ -212,7 +219,7 @@ export async function dispatchTopLevelControlMethod(
       });
       return true;
     }
-    tabManager.activateByTargetId(targetId, true);
+    tabManager.activateByTargetId(targetId);
     sendClient({ id: validMsg.id, result: {} });
     return true;
   }

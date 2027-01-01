@@ -200,6 +200,7 @@ export interface SaveFileInput {
 
 /** 原生 Chromium 浏览器单个标签页快照（由 Electron 桌面端主进程管理）。 */
 export interface DesktopBrowserTab {
+  crashed: boolean;
   id: string;
   sessionId?: string | null;
   title: string;
@@ -293,6 +294,7 @@ export interface ClientBridge {
   /** 注册宿主系统级返回请求处理器（如 Android 返回手势），返回取消注册函数。 */
   onBackRequest(handler: () => boolean): () => void;
   /** 注册宿主从后台回到前台的恢复通知，返回取消注册函数。 */
+  onCoreRestart?(handler: (generation: number) => void): () => void;
   onHostResume(handler: (info?: HostResumeInfo) => void): () => void;
   /** 查询桌面主窗口当前是否处于全屏状态（不支持的平台省略）。 */
   isFullScreen?: () => Promise<boolean>;

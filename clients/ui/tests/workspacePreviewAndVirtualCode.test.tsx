@@ -53,7 +53,15 @@ afterEach(() => {
 function makeSnapshot(patch: Partial<RemoteBrowserSnapshot> = {}): RemoteBrowserSnapshot {
   return {
     available: true,
-    tabs: [{ id: "tab-1", title: "标签一", url: "https://one.example.com", active: true }],
+    tabs: [
+      {
+        id: "tab-1",
+        title: "标签一",
+        url: "https://one.example.com",
+        active: true,
+        crashed: false,
+      },
+    ],
     active_tab_id: "tab-1",
     title: "标签一",
     url: "https://one.example.com",
@@ -233,6 +241,7 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
               loading: false,
               canGoBack: false,
               canGoForward: false,
+              crashed: false,
             },
           ],
           activeId: "t1",
@@ -307,8 +316,20 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
               type: "web_remote_snapshot",
               ...makeSnapshot({
                 tabs: [
-                  { id: "tab-1", title: "标签一", url: "https://one.example.com", active: true },
-                  { id: "tab-2", title: "标签二", url: "https://two.example.com", active: false },
+                  {
+                    id: "tab-1",
+                    title: "标签一",
+                    url: "https://one.example.com",
+                    active: true,
+                    crashed: false,
+                  },
+                  {
+                    id: "tab-2",
+                    title: "标签二",
+                    url: "https://two.example.com",
+                    active: false,
+                    crashed: false,
+                  },
                 ],
                 active_tab_id: "tab-1",
               }),

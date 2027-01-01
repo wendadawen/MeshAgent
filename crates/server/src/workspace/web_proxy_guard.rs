@@ -326,6 +326,11 @@ fn ensure_owned_or_inherited(web: &WebPreviewManager, owner_id: &str, info: &Val
     let Some(tid) = json_str(info, "/targetId") else {
         return false;
     };
+    if info["type"] == "page"
+        && let Some(owner) = info.get("meshOwner")
+    {
+        return owner == owner_id && web.register_session_target(tid, owner_id);
+    }
     web.is_target_owned(tid, owner_id)
         || json_str(info, "/openerId")
             .is_some_and(|op| web.try_inherit_tab_owner(tid, op, owner_id))
@@ -374,7 +379,7 @@ pub(super) fn filter_upstream_cdp_message_with_res(
     {
         infos.retain(|info| {
             let tid = json_str(info, "/targetId");
-            let owned = is_owned_tid(web, owner_id, tid);
+            let owned = ensure_owned_or_inherited(web, owner_id, info);
             if owned && let Some(t) = tid {
                 guard.track_known_target(t);
             }

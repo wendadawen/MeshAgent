@@ -2334,6 +2334,7 @@ dependencies = [
  "mesh-connector",
  "mesh-protocol",
  "mesh-updater",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

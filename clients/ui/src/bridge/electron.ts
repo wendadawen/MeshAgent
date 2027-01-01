@@ -27,6 +27,7 @@ interface ElectronHostApi {
   readonly platform: "macos" | "windows" | "linux";
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>;
   onBridgeEvent(listener: (event: unknown) => void): () => void;
+  onCoreRestart?(handler: (generation: number) => void): () => void;
   onHostResume(listener: (info?: HostResumeInfo) => void): () => void;
   window: {
     isFullScreen(): Promise<boolean>;
@@ -132,6 +133,7 @@ export function createElectronBridge(): ClientBridge {
       });
     },
     onBackRequest: () => () => undefined,
+    onCoreRestart: host.onCoreRestart,
     onHostResume(handler: (info?: HostResumeInfo) => void): () => void {
       if (hostResumeRefs === 0) {
         offHostResumeIpc = host.onHostResume(dispatchHostResume);

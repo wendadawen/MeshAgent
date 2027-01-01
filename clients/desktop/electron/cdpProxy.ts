@@ -78,7 +78,7 @@ export async function startCdpIsolationProxy(
   };
 
   const rewriteTarget = (item: CdpTargetListItem): CdpTargetListItem => {
-    const copy: CdpTargetListItem = { ...item };
+    const copy: CdpTargetListItem = { ...item, ...tabManager.targetMetadata(item.id) };
     if (copy.webSocketDebuggerUrl) {
       copy.webSocketDebuggerUrl = `ws://127.0.0.1:${proxyPort}/devtools/page/${copy.id}`;
     }
@@ -162,16 +162,14 @@ export async function startCdpIsolationProxy(
             sanitizeNavigationUrl(rawTarget, tabManager.getBlockedPorts()),
             { activate: true, sessionId: ownerId, fromAutomation: true },
           );
-          const list = await getAllowedTargets();
-          const match = list.find((item) => item.id === tab.targetId);
+          const match = await getAllowedTargets().then((list) =>
+            list.find((item) => item.id === tab.targetId), () => undefined);
+          if (!match || res.destroyed) {
+            await tabManager.closeTab(tab.id);
+            throw new Error("创建网页失败");
+          }
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify(
-              match
-                ? rewriteTarget(match)
-                : { id: tab.targetId, type: "page", url: tab.url },
-            ),
-          );
+          res.end(JSON.stringify(rewriteTarget(match)));
           return;
         }
 
@@ -180,6 +178,11 @@ export async function startCdpIsolationProxy(
           if (!tabManager.hasTargetId(targetId)) {
             res.writeHead(403, { "Content-Type": "text/plain" });
             res.end("Forbidden: target not owned");
+            return;
+          }
+          if (urlObj.searchParams.has("evict") && !tabManager.targetMetadata(targetId).meshReclaimable) {
+            res.writeHead(409);
+            res.end("网页正在使用");
             return;
           }
           await tabManager.closeTabByTargetId(targetId);
@@ -259,7 +262,7 @@ export async function startCdpIsolationProxy(
         }
         const upstreamWsUrl = `ws://127.0.0.1:${upstreamPort}/devtools/page/${targetId}`;
         wss.handleUpgrade(req, socket, head, (clientWs) => {
-          bridgePageWs(clientWs, upstreamWsUrl, tabManager, activeUpstreams);
+          bridgePageWs(clientWs, upstreamWsUrl, tabManager, activeUpstreams, targetId);
         });
         return;
       }

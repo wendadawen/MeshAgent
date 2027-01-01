@@ -116,15 +116,18 @@ impl UpdaterManager {
             PROTOCOL_VERSION,
             true,
         );
-        let dto = resolved.as_ref().map(|b| InitialUiBundleDto {
+        resolved.as_ref().map(|b| InitialUiBundleDto {
             dir: b.dir.to_string_lossy().into_owned(),
             version: b.version.clone(),
             confirmed: b.confirmed,
-        });
-        if let Ok(mut guard) = self.active_ui.lock() {
-            *guard = resolved;
+        })
+    }
+
+    /// 解析只提供候选，主进程选定本次加载的目录后才切换生效版本。
+    pub fn select_ui(&self, bundle: Option<ResolvedUiBundle>) {
+        if let Ok(mut active) = self.active_ui.lock() {
+            *active = bundle;
         }
-        dto
     }
 
     /// 渲染进程崩溃或首屏确认看门狗超时时，同步清理磁盘 `active.json` 与内存 `active_ui` 回落内置前端。
@@ -152,25 +155,23 @@ impl UpdaterManager {
             .unwrap_or_else(|| self.config.app_version.clone())
     }
 
-    /// 前端成功初始化并调用 `mesh_update_state` 时确认当前热更包健康，结束防白屏回滚观察期。
-    pub fn confirm_ui_ready(&self) {
-        let needs_confirm = self
-            .active_ui
-            .lock()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|b| !b.confirmed));
-        if !needs_confirm {
-            return;
-        }
-        if confirm_active_ui_bundle(
-            &self.config.app_data_dir,
-            &self.config.app_version,
-            PROTOCOL_VERSION,
-        ) && let Ok(mut guard) = self.active_ui.lock()
-            && let Some(bundle) = guard.as_mut()
-        {
-            bundle.confirmed = true;
-        }
+    pub fn confirm_ui_ready(&self, version: &str) -> bool {
+        let Some(_operation) = self.core.try_lock_operation() else {
+            return false;
+        };
+        let Ok(mut guard) = self.active_ui.lock() else {
+            return false;
+        };
+        let Some(active) = guard.as_mut().filter(|b| b.version == version) else {
+            return false;
+        };
+        active.confirmed = active.confirmed
+            || confirm_active_ui_bundle(
+                &self.config.app_data_dir,
+                &self.config.app_version,
+                PROTOCOL_VERSION,
+            );
+        active.confirmed
     }
 
     /// 启动时后台清理过时前端热更目录。
@@ -276,13 +277,14 @@ impl UpdaterManager {
         };
 
         let _ = tokio::fs::remove_file(&archive_path).await;
+        self.select_ui(None);
         let reload_dir = installed.dir.to_string_lossy().into_owned();
-        if let Ok(mut guard) = self.active_ui.lock() {
-            *guard = Some(installed);
-        }
-        self.publish(UpdateStateDto::UpToDate { current: version });
+        self.publish(UpdateStateDto::UpToDate {
+            current: version.clone(),
+        });
         self.sink.send(HostEvent::UiReload {
             ui_dist_dir: reload_dir,
+            version,
         });
         Ok(())
     }

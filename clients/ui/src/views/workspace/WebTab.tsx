@@ -1,6 +1,6 @@
 // 工作区「网页」面板（仅 Electron 桌面端）：标签页已融入工作区最顶栏，面板内只保留唯一一条 34px 极简导航栏与原生 Chromium 视口。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { Button, IconButton } from "../../components/controls";
 import { Icon } from "../../components/Icon";
@@ -36,7 +36,6 @@ export function WebTab(props: { sessionId: string; ownerId?: string; active?: bo
 
 function NativeWebTab(props: { sessionId: string; active: boolean }) {
   const { sessionId, active } = props;
-  const supported = true;
   const allTabs = useDesktopBrowser((s) => s.tabs);
   const activeId = useDesktopBrowser((s) => s.activeId);
   const activeBySession = useDesktopBrowser((s) => s.activeBySession);
@@ -54,23 +53,35 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
   const ime = useCompositionGuard();
 
   useEffect(() => {
-    if (!supported || !active) return;
+    if (!active) return;
     setDesktopBrowserSession(sessionId);
-  }, [supported, active, sessionId]);
+  }, [active, sessionId]);
 
   useEffect(() => {
     if (!editingUrl) setUrlInput(activeUrl === "about:blank" ? "" : activeUrl);
   }, [activeTab?.id, activeUrl, editingUrl]);
 
-  const shouldObserve = supported && active && mode === "chat" && tabs.length > 0;
+  const shouldObserve = active && mode === "chat" && tabs.length > 0 && !activeTab?.crashed;
   const canShow = shouldObserve && overlayCount === 0 && uiOverlayCount === 0;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!canShow) {
       setDesktopBrowserVisible(false);
       return;
     }
+    const panel = viewportRef.current?.closest<HTMLElement>("[data-workspace-panel]");
+    const moving = () =>
+      panel
+        ?.getAnimations?.()
+        .some(
+          (animation) =>
+            "transitionProperty" in animation &&
+            animation.transitionProperty === "transform" &&
+            animation.playState === "running",
+        );
+    let sliding = false;
     const sync = () => {
+      if (sliding || moving()) return setDesktopBrowserVisible(false);
       const el = viewportRef.current;
       if (!el) return setDesktopBrowserVisible(false);
       const rect = el.getBoundingClientRect();
@@ -84,6 +95,13 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
       });
       setDesktopBrowserVisible(true);
     };
+    const transition = (event: TransitionEvent) => {
+      if (event.target !== panel || event.propertyName !== "transform") return;
+      sliding = event.type === "transitionrun";
+      sync();
+    };
+    const events = ["transitionrun", "transitionend", "transitioncancel"] as const;
+    for (const name of events) panel?.addEventListener(name, transition);
     sync();
     const offResize = viewportRef.current
       ? observeElementResize(viewportRef.current, sync)
@@ -92,6 +110,7 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
     window.addEventListener("scroll", sync, { capture: true, passive: true });
     return () => {
       offResize();
+      for (const name of events) panel?.removeEventListener(name, transition);
       window.removeEventListener("resize", sync);
       window.removeEventListener("scroll", sync, true);
       setDesktopBrowserVisible(false);
@@ -181,7 +200,11 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
         </IconButton>
       </div>
 
-      {tabs.length === 0 ? (
+      {activeTab?.crashed ? (
+        <div className={styles.emptyState}>
+          <div className={styles.emptyTitle}>网页已崩溃，点击刷新重试</div>
+        </div>
+      ) : tabs.length === 0 ? (
         <div className={styles.emptyState}>
           <Icon name="globe" size={20} className={styles.emptyIcon} />
           <div className={styles.emptyTitle}>暂无网页</div>

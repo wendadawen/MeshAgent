@@ -7,11 +7,26 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { readWorkspaceVersionFromToml } from "./pack-mac.mjs";
+import { isEntrypointModule } from "./sign-mac.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_DIR = path.resolve(__dirname, "..");
 const ROOT_DIR = path.resolve(DESKTOP_DIR, "..", "..");
-const DEV_URL = "http://127.0.0.1:1420";
+const DEV_URL = new URL("http://127.0.0.1:1420");
+
+export function viteArgs(url = DEV_URL) {
+  return [
+    "--prefix",
+    path.join(ROOT_DIR, "clients", "ui"),
+    "run",
+    "dev",
+    "--",
+    "--host",
+    url.hostname,
+    "--port",
+    url.port,
+  ];
+}
 const IS_WIN = process.platform === "win32";
 
 function readWorkspaceVersion() {
@@ -19,7 +34,11 @@ function readWorkspaceVersion() {
   return readWorkspaceVersionFromToml(toml) ?? "0.1.0";
 }
 
-function waitHttpReady(url, timeoutMs = 30_000, getEarlyFailure = () => null) {
+export function waitHttpReady(
+  url,
+  timeoutMs = 30_000,
+  getEarlyFailure = () => null,
+) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -40,7 +59,11 @@ function waitHttpReady(url, timeoutMs = 30_000, getEarlyFailure = () => null) {
       }
       const req = http.get(url, (res) => {
         res.resume();
-        finish(null);
+        const error = getEarlyFailure();
+        if (error) finish(new Error(error));
+        else if (res.statusCode !== 200)
+          finish(new Error(`开发服务器返回 HTTP ${res.statusCode}`));
+        else finish(null);
       });
       req.setTimeout(2000, () => {
         req.destroy(new Error("timeout"));
@@ -78,9 +101,13 @@ function terminateChildTree(child) {
   if (!child || child.exitCode !== null || child.killed) return;
   if (IS_WIN && child.pid) {
     try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-      });
+      const killer = spawn(
+        "taskkill",
+        ["/pid", String(child.pid), "/T", "/F"],
+        {
+          stdio: "ignore",
+        },
+      );
       killer.unref();
       return;
     } catch {
@@ -107,7 +134,7 @@ async function main() {
   });
   if (buildCode !== 0) process.exit(buildCode ?? 1);
 
-  const vite = spawn("npm", ["--prefix", path.join(ROOT_DIR, "clients", "ui"), "run", "dev"], {
+  const vite = spawn("npm", viteArgs(), {
     cwd: ROOT_DIR,
     stdio: "inherit",
     shell: IS_WIN,
@@ -148,7 +175,7 @@ async function main() {
       shell: IS_WIN,
       env: {
         ...process.env,
-        MESH_DEV_URL: DEV_URL,
+        MESH_DEV_URL: DEV_URL.href,
         MESHAGENT_APP_VERSION: version,
       },
     });
@@ -165,7 +192,8 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+if (isEntrypointModule(import.meta.url))
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });

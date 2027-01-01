@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { screen, type BrowserWindow, type Rectangle } from "electron";
+import { screen, type BrowserWindow } from "electron";
 
 const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 820;
@@ -17,16 +17,30 @@ interface SavedWindowState {
   maximized?: boolean;
 }
 
-function isRectVisible(rect: Rectangle): boolean {
-  const displays = screen.getAllDisplays();
-  return displays.some((d) => {
-    const wa = d.workArea;
-    const overlapW =
-      Math.min(rect.x + rect.width, wa.x + wa.width) - Math.max(rect.x, wa.x);
-    const overlapH =
-      Math.min(rect.y + rect.height, wa.y + wa.height) - Math.max(rect.y, wa.y);
-    return overlapW >= 120 && overlapH >= 120;
-  });
+function fitWindow(rect: SavedWindowState) {
+  const {x,y} = rect;
+  let area = screen.getPrimaryDisplay().workArea;
+  let best = 0;
+  if (x !== undefined && y !== undefined) {
+    for (const {workArea: wa} of screen.getAllDisplays()) {
+      const overlap = Math.max(0, Math.min(x+rect.width, wa.x+wa.width)-Math.max(x,wa.x))
+        * Math.max(0,Math.min(y+rect.height,wa.y+wa.height)-Math.max(y,wa.y));
+      if (overlap > best) {
+        best = overlap;
+        area = wa;
+      }
+    }
+  }
+  const width = Math.min(rect.width,area.width);
+  const height = Math.min(rect.height,area.height);
+  return {
+    x: best && x !== undefined ? Math.max(area.x,Math.min(x,area.x+area.width-width)) : area.x+Math.round((area.width-width)/2),
+    y: best && y !== undefined ? Math.max(area.y,Math.min(y,area.y+area.height-height)) : area.y+Math.round((area.height-height)/2),
+    width, height,
+    minWidth: Math.min(MIN_WIDTH,area.width),
+    minHeight: Math.min(MIN_HEIGHT,area.height),
+    maximized:Boolean(rect.maximized)
+  };
 }
 
 export class WindowStateStore {
@@ -39,22 +53,8 @@ export class WindowStateStore {
     this.latest = this.load();
   }
 
-  initialOptions(): {
-    x?: number;
-    y?: number;
-    width: number;
-    height: number;
-    maximized: boolean;
-  } {
-    const { x, y, width, height, maximized } = this.latest;
-    if (
-      typeof x === "number" &&
-      typeof y === "number" &&
-      isRectVisible({ x, y, width, height })
-    ) {
-      return { x, y, width, height, maximized: Boolean(maximized) };
-    }
-    return { width, height, maximized: Boolean(maximized) };
+  initialOptions() {
+    return fitWindow(this.latest);
   }
 
   attach(win: BrowserWindow): void {
@@ -75,6 +75,14 @@ export class WindowStateStore {
       }
       this.scheduleSave();
     };
+    const recover = () => {
+      if (win.isDestroyed() || win.isMaximized() || win.isFullScreen()) return;
+      const {x,y,width,height,minWidth,minHeight}=fitWindow(win.getBounds());
+      win.setMinimumSize(minWidth,minHeight);
+      win.setBounds({x,y,width,height});
+    };
+    screen.on("display-removed",recover);
+    win.once("closed",()=>screen.off("display-removed",recover));
     win.on("resize", capture);
     win.on("move", capture);
     win.on("maximize", capture);

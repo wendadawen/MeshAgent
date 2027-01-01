@@ -23,7 +23,8 @@ use crate::fs_util::{
 use crate::workspace::external_files::strip_verbatim_prefix;
 use crate::workspace::web_upload::owner_download_subdir;
 
-const PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
+const PLAYWRIGHT_MCP_VERSION: &str = env!("PLAYWRIGHT_MCP_VERSION");
+const TOOL_ADAPTER: &str = include_str!("browser_mcp_tools.cjs");
 const BROWSER_MCP_CONFIG_PREFIX: &str = "pw-";
 pub(crate) const BROWSER_TOKEN_FILE_ENV: &str = "MESH_BROWSER_CDP_TOKEN_FILE";
 pub(crate) const BROWSER_OWNER_ID_ENV: &str = "MESH_BROWSER_OWNER_ID";
@@ -158,41 +159,38 @@ fn build_playwright_command_with_overrides(
     override_node: Option<&Path>,
     override_cli: Option<&Path>,
 ) -> Result<Command, String> {
-    if let Some(cli_js) = override_cli {
-        if let Some(node_bin) = override_node {
-            let mut cmd = Command::new(node_bin);
-            cmd.env("ELECTRON_RUN_AS_NODE", "1")
-                .arg(cli_js)
-                .arg("--config")
-                .arg(config_path);
-            return Ok(cmd);
-        }
-        let node = mesh_execution::find_binary_in_path("node", enriched_path)
-            .ok_or_else(|| "未找到 Node.js 可执行文件以运行内置 @playwright/mcp".to_owned())?;
-        let mut cmd = Command::new(node);
-        cmd.arg(cli_js).arg("--config").arg(config_path);
-        return Ok(cmd);
-    }
-    if let Some(cli_js) = find_cached_playwright_cli() {
-        if let Some(node_bin) = override_node {
-            let mut cmd = Command::new(node_bin);
-            cmd.env("ELECTRON_RUN_AS_NODE", "1")
-                .arg(cli_js)
-                .arg("--config")
-                .arg(config_path);
-            return Ok(cmd);
-        }
-        if let Some(node) = mesh_execution::find_binary_in_path("node", enriched_path) {
+    let cli = override_cli
+        .map(Path::to_owned)
+        .or_else(find_cached_playwright_cli);
+    let mut cmd = if cli.is_some() {
+        if let Some(node) = override_node {
             let mut cmd = Command::new(node);
-            cmd.arg(cli_js).arg("--config").arg(config_path);
-            return Ok(cmd);
+            cmd.env("ELECTRON_RUN_AS_NODE", "1");
+            cmd
+        } else {
+            Command::new(
+                mesh_execution::find_binary_in_path("node", enriched_path)
+                    .ok_or("未找到 Node.js，无法运行浏览器工具")?,
+            )
         }
-    }
-    let npx = mesh_execution::find_binary_in_path("npx", enriched_path)
-        .ok_or_else(|| "未找到 npx（请安装 Node.js 以启用默认浏览器 MCP）".to_owned())?;
-    let package = format!("@playwright/mcp@{PLAYWRIGHT_MCP_VERSION}");
-    let mut cmd = Command::new(npx);
-    cmd.args(["-y", &package, "--config"]).arg(config_path);
+    } else {
+        let npx = mesh_execution::find_binary_in_path("npx", enriched_path)
+            .ok_or("未找到 npx，请安装 Node.js")?;
+        let mut cmd = Command::new(npx);
+        cmd.args([
+            "-y",
+            &format!("--package=@playwright/mcp@{PLAYWRIGHT_MCP_VERSION}"),
+            "--",
+            "node",
+        ]);
+        cmd
+    };
+    cmd.arg("-e")
+        .arg(TOOL_ADAPTER)
+        .arg(cli.unwrap_or_default())
+        .arg(PLAYWRIGHT_MCP_VERSION)
+        .arg("--config")
+        .arg(config_path);
     Ok(cmd)
 }
 
@@ -501,7 +499,10 @@ mod tests {
         assert_eq!(
             args,
             vec![
+                std::ffi::OsStr::new("-e"),
+                std::ffi::OsStr::new(TOOL_ADAPTER),
                 cli.as_os_str(),
+                std::ffi::OsStr::new(PLAYWRIGHT_MCP_VERSION),
                 std::ffi::OsStr::new("--config"),
                 cfg.as_os_str()
             ]

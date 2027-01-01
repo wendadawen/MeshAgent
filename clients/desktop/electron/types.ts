@@ -1,6 +1,7 @@
 // Electron 桌面端主进程与预加载脚本共享的强类型契约。
 
 export interface DesktopBrowserTab {
+  crashed: boolean;
   id: string;
   sessionId: string | null;
   title: string;
@@ -60,7 +61,7 @@ export type HostEvent =
     }
   | { event: "notify_dismiss"; ids: string[] }
   | { event: "app_relaunch"; app_path: string }
-  | { event: "ui_reload"; ui_dist_dir: string };
+  | { event: "ui_reload"; version: string; ui_dist_dir: string };
 
 export interface CoreResponseFrame {
   type: "response";

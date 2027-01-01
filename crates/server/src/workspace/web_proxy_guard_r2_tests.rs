@@ -432,6 +432,16 @@ async fn requires_explicit_flatten_true_and_claims_noopener_popup_by_context() {
     mgr.register_session_target("t-a", "sess-a");
     mgr.record_browser_context_owner("ctx-a", "sess-a");
     let mut guard = ProxyGuardState::new();
+    let page = json!({"method":"Target.attachedToTarget","params":{"sessionId":"sid-panel",
+        "targetInfo":{"type":"page","targetId":"manual","meshOwner":"sess-a"}}});
+    assert!(matches!(
+        filter_upstream_cdp_message(&mgr, "sess-a", page.clone(), &mut guard),
+        UpstreamAction::Forward
+    ));
+    assert!(!matches!(
+        filter_upstream_cdp_message(&mgr, "sess-b", page, &mut ProxyGuardState::new()),
+        UpstreamAction::Forward
+    ));
 
     // 1) Target.attachToTarget 省略 flatten 或 flatten=false 一律拒绝；仅 flatten=true 放行。
     for mut bad in [

@@ -300,6 +300,7 @@ pub struct BgTaskInfo {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct RemoteBrowserTab {
+    pub crashed: bool,
     pub id: String,
     pub title: String,
     pub url: String,

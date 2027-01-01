@@ -342,6 +342,7 @@ fn remote_browser_debug_redacts_url_and_base64() {
     use crate::{RemoteBrowserSnapshot, RemoteBrowserTab, Reply};
 
     let tab = RemoteBrowserTab {
+        crashed: false,
         id: "t1".into(),
         title: "Dash".into(),
         url: "https://u:tabsecret@app.example.com/panel?token=tabtok#frag".into(),

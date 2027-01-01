@@ -170,7 +170,7 @@ impl OutdatedRestartGuard {
 
     fn observe_summary(&mut self, summary: &LocalHubRuntimeSummary, target_version: &str) {
         // 仅在确认 Hub 在线且不再落后（已升级或已切为外部 Hub；未知版本内嵌 Hub 不得清零熔断）时复位。
-        if summary.running
+        if summary.state == crate::local_hub::HubState::Running
             && !summary.is_outdated_embedded(target_version)
             && (!summary.embedded || summary.version.is_some())
         {
@@ -209,7 +209,7 @@ pub(super) fn eval_deferred_poll(
     summary: &LocalHubRuntimeSummary,
     opts: InstallOptions,
 ) -> Option<usize> {
-    if !summary.running {
+    if summary.state == crate::local_hub::HubState::Stopped {
         return None;
     }
     if !summary.activity_known {
@@ -306,35 +306,30 @@ async fn run_background_tick(mgr: &Arc<UpdaterManager>) {
 }
 
 /// 监听热更新后仍在跑任务的旧版内嵌 Hub：仅在权威活跃快照确认归零且连续空闲满 `OUTDATED_HUB_IDLE_HOLD` 后切新；
-/// 非落后内嵌态时凭 `server.json` 元数据指纹短路，文件未变时零子进程/零 TCP 探活；
 /// 若重启后版本号仍未推进或连续失败达上限即熔断，待目标应用版本变化后自动复位。
 async fn watch_outdated_embedded_hub(mgr: Arc<UpdaterManager>) {
     tokio::time::sleep(OUTDATED_HUB_BOOT_GRACE).await;
     let mut idle_since: Option<Instant> = None;
     let mut guard = OutdatedRestartGuard::default();
-    let mut last_idle_stamp: Option<Option<crate::local_hub::ServerFileStamp>> = None;
     loop {
-        let current_stamp = mgr.local_hub.server_file_stamp().await;
-        if last_idle_stamp == Some(current_stamp) {
-            tokio::time::sleep(OUTDATED_HUB_POLL_IDLE).await;
-            continue;
+        if let Some(_operation) = mgr.core.try_lock_operation()
+            && let Err(err) = mgr.local_hub.resume_interrupted_switch().await
+        {
+            tracing::warn!(%err, "恢复中断的内嵌 Hub 切换失败");
         }
         let summary = mgr.local_hub.runtime_summary().await;
         guard.observe_summary(&summary, &mgr.config.app_version);
         if !summary.is_outdated_embedded(&mgr.config.app_version) {
             idle_since = None;
-            last_idle_stamp = Some(current_stamp);
             tokio::time::sleep(OUTDATED_HUB_POLL_IDLE).await;
             continue;
         }
         let old_ver = summary.version.as_deref().unwrap_or("");
         if !guard.allow(old_ver, &mgr.config.app_version) {
             idle_since = None;
-            last_idle_stamp = Some(current_stamp);
             tokio::time::sleep(OUTDATED_HUB_POLL_IDLE).await;
             continue;
         }
-        last_idle_stamp = None;
         if !summary.is_idle_confirmed() {
             idle_since = None;
             tokio::time::sleep(OUTDATED_HUB_POLL_FAST).await;
@@ -475,7 +470,7 @@ mod outdated_guard_tests {
         g.observe_summary(&LocalHubRuntimeSummary::default(), "0.10.5");
         assert!(!g.allow("0.10.4", "0.10.5"));
         let unknown_ver = LocalHubRuntimeSummary {
-            running: true,
+            state: crate::local_hub::HubState::Running,
             embedded: true,
             version: None,
             ..Default::default()
@@ -485,7 +480,7 @@ mod outdated_guard_tests {
 
         // 确认在线且已升级或已切为外部 Hub 时才复位熔断。
         let upgraded = LocalHubRuntimeSummary {
-            running: true,
+            state: crate::local_hub::HubState::Running,
             embedded: true,
             version: Some("0.10.5".into()),
             ..Default::default()

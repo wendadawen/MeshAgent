@@ -23,7 +23,7 @@ fn busy_summary(
     activity_known: bool,
 ) -> LocalHubRuntimeSummary {
     LocalHubRuntimeSummary {
-        running: true,
+        state: crate::local_hub::HubState::Running,
         pid: Some(4242),
         target: "127.0.0.1:39771".into(),
         version: Some("0.10.4".into()),
@@ -70,6 +70,7 @@ fn test_manager(dir: &tempfile::TempDir) -> (Arc<UpdaterManager>, mpsc::Receiver
         active_ui: Mutex::new(None),
         deferred: Mutex::new(Default::default()),
         prefetch: Default::default(),
+        probe_epoch: Default::default(),
     });
     (mgr, rx)
 }
@@ -143,7 +144,10 @@ fn install_strategy_and_deferred_poll_treat_unknown_activity_as_busy() {
         eval_deferred_poll(&confirmed_busy, InstallOptions::default()),
         Some(3)
     );
-    let stopped = LocalHubRuntimeSummary::default();
+    let stopped = LocalHubRuntimeSummary {
+        state: crate::local_hub::HubState::Stopped,
+        ..Default::default()
+    };
     assert_eq!(
         eval_deferred_poll(&stopped, InstallOptions::default()),
         None
@@ -303,19 +307,41 @@ async fn background_result_yields_to_user_operation_and_version_change() -> Resu
 
     // 用户操作持锁或检查期间版本已变化时，后台结果不得覆盖状态。
     let guard = mgr.core.try_lock_operation().ok_or("应能加锁")?;
-    let (outcome, prefetch) = mgr
-        .commit_background_release("0.10.4".into(), rel.clone())
+    let mut prefetch = None;
+    let outcome = mgr
+        .commit_background_release(0, "0.10.4".into(), rel.clone(), |r| prefetch = Some(r))
         .await;
     assert_eq!(outcome, BgCheckOutcome::Skipped);
     assert!(prefetch.is_none());
     drop(guard);
-    let (outcome, _) = mgr
-        .commit_background_release("0.10.3".into(), rel.clone())
+    let outcome = mgr
+        .commit_background_release(0, "0.10.3".into(), rel.clone(), |r| prefetch = Some(r))
         .await;
     assert_eq!(outcome, BgCheckOutcome::Skipped);
     assert!(mgr.core.with_pending(|p| p.is_none()));
 
-    let (outcome, prefetch) = mgr.commit_background_release("0.10.4".into(), rel).await;
+    mgr.apply_manual_check_outcome(
+        "0.10.4",
+        Ok(ProbeOutcome::Found {
+            release: test_release("0.10.6")?,
+            winning_prefix: None,
+        }),
+    )
+    .await
+    .map_err(|e| e.detail)?;
+    let stale = mgr
+        .commit_background_release(0, "0.10.4".into(), rel.clone(), |r| prefetch = Some(r))
+        .await;
+    assert_eq!(stale, BgCheckOutcome::Skipped);
+    assert!(prefetch.is_none());
+    assert!(
+        matches!(mgr.state_snapshot(),UpdateStateDto::Available{version,..} if version=="0.10.6")
+    );
+    let outcome = mgr
+        .commit_background_release(1, "0.10.4".into(), test_release("0.10.7")?, |r| {
+            prefetch = Some(r)
+        })
+        .await;
     assert_eq!(outcome, BgCheckOutcome::Ran);
     assert!(prefetch.is_some());
     assert!(matches!(
@@ -333,11 +359,11 @@ async fn background_prefetch_allows_lock_free_check_and_manual_adoption() -> Res
     let done_tx = mgr.prefetch.insert_for_test("0.10.5", 42);
     // 预下载进行期间，core.operation 必须保持空闲，手动检查/安装不得被卡死。
     assert!(mgr.core.try_lock_operation().is_some());
-    assert!(mgr.prefetch.is_downloading_version("0.10.5"));
+    assert!(mgr.prefetch.is_downloading(&test_release("0.10.5")?));
 
     let adopted = mgr
         .prefetch
-        .try_adopt("0.10.5")
+        .try_adopt(&test_release("0.10.5")?)
         .ok_or("should adopt matching prefetch")?;
     assert_eq!(adopted.percent, 42);
     let fake_path = dir.path().join("MeshAgent-v0.10.5.app.tar.gz");
@@ -437,10 +463,50 @@ async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_prot
         .resolve_initial_ui()
         .ok_or("应命中匹配协议版本的热更包")?;
     assert!(!init.confirmed);
+    assert_eq!(mgr.effective_version(), "0.10.4");
+    assert!(!mgr.confirm_ui_ready(&init.version));
+    let bundle = mesh_updater::ResolvedUiBundle {
+        version: init.version.clone(),
+        dir: bundle_dir.clone(),
+        confirmed: false,
+    };
+    mgr.select_ui(Some(bundle.clone()));
+    assert!(!mgr.confirm_ui_ready("0.10.4"));
     assert_eq!(mgr.effective_version(), "0.10.5");
     assert!(mgr.rollback_unconfirmed_ui());
     assert!(!active_path.exists());
     assert_eq!(mgr.effective_version(), "0.10.4");
     assert!(!mgr.rollback_unconfirmed_ui());
+    write_active(PROTOCOL_VERSION, false)?;
+    mgr.select_ui(Some(bundle));
+    assert!(mgr.confirm_ui_ready(&init.version));
+    assert!(mgr.resolve_initial_ui().is_some_and(|b| b.confirmed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_probe_never_authorizes_automatic_stop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let hub = LocalHub::with_options(crate::local_hub::LocalHubOptions {
+        data_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    });
+    let lock = std::fs::File::create(dir.path().join(mesh_protocol::HUB_LOCK_FILE))?;
+    lock.lock()?;
+    let summary = hub.runtime_summary().await;
+    let opts = InstallOptions {
+        defer_if_busy: true,
+        local_sessions_busy: 2,
+        ..Default::default()
+    };
+    assert!(!summary.is_idle_confirmed());
+    assert_eq!(eval_deferred_poll(&summary, opts), Some(2));
+    assert_eq!(
+        decide_install_strategy(&summary, Some(PROTOCOL_VERSION), opts),
+        InstallStrategy::DeferUntilIdle { active_work: 2 }
+    );
+    lock.unlock()?;
+    assert!(hub.runtime_summary().await.is_idle_confirmed());
     Ok(())
 }

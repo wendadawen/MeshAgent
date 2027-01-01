@@ -128,6 +128,7 @@ pub(super) async fn read_ready_server(
     }
 }
 
+#[cfg(test)]
 /// 读取 `server.json` 元数据指纹（仅单次 `symlink_metadata`，零文件内容读取与子进程开销）。
 pub(super) async fn read_server_file_stamp(dir: &Path) -> Option<super::stop::ServerFileStamp> {
     let meta = tokio::fs::symlink_metadata(dir.join("server.json"))

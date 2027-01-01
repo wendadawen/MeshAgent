@@ -8,7 +8,7 @@ use std::time::Duration;
 use mesh_protocol::HUB_LOCK_FILE;
 use mesh_updater::is_newer_version;
 
-use super::{LocalHub, lock_child, proc, stop};
+use super::{LocalHub, proc, stop};
 
 pub(super) fn reject_symlink_data_dir(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
@@ -45,10 +45,18 @@ pub(super) fn remove_server_file_if_safe(dir: &Path) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HubState {
+    #[default]
+    Unknown,
+    Stopped,
+    Running,
+}
+
 /// 同机 Hub 运行态汇总：供更新器、空闲切新守护与前端状态统一消费。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalHubRuntimeSummary {
-    pub running: bool,
+    pub state: HubState,
     pub pid: Option<u32>,
     pub target: String,
     pub version: Option<String>,
@@ -68,12 +76,13 @@ impl LocalHubRuntimeSummary {
 
     /// 仅当 Hub 未运行，或已读取到匹配 PID 的权威活跃快照且任务归零时，才判定确认空闲。
     pub fn is_idle_confirmed(&self) -> bool {
-        !self.running || (self.activity_known && self.active_work() == 0)
+        self.state == HubState::Stopped
+            || (self.state == HubState::Running && self.activity_known && self.active_work() == 0)
     }
 
     /// 运行中的本机 Hub 是否属于本应用包内嵌拉起且版本号落后于当前桌面端版本。
     pub fn is_outdated_embedded(&self, app_version: &str) -> bool {
-        self.running
+        self.state == HubState::Running
             && self.embedded
             && self
                 .version
@@ -349,7 +358,14 @@ impl LocalHub {
     /// 读取本机 Hub 当前运行态与实时活跃任务数（不触碰正在运行的进程）。
     pub async fn runtime_summary(&self) -> LocalHubRuntimeSummary {
         let Some((dir, meta)) = self.read_ready_server_meta().await else {
-            return LocalHubRuntimeSummary::default();
+            let mut summary = LocalHubRuntimeSummary::default();
+            if self.peek_managed_pid().is_none()
+                && let Ok(dir) = self.data_dir()
+                && matches!(is_hub_lock_held(&dir).await, Ok(false))
+            {
+                summary.state = HubState::Stopped;
+            }
+            return summary;
         };
         let (active_sessions, active_bg_tasks, activity_known) =
             match proc::read_activity(&dir, meta.pid).await {
@@ -357,7 +373,7 @@ impl LocalHub {
                 None => (0, 0, false),
             };
         LocalHubRuntimeSummary {
-            running: true,
+            state: HubState::Running,
             pid: Some(meta.pid),
             target: proc::tcp_target(&meta),
             version: meta.version,
@@ -405,72 +421,70 @@ impl LocalHub {
         if activity.active_sessions > 0 || activity.active_bg_tasks > 0 {
             return Ok(false);
         }
-        let target = proc::tcp_target(&meta);
-        let graceful = self.graceful_stop_timeout();
-        let expected_pid = meta.pid;
-        // 仅当托管子进程 PID 与目标一致时才取出句柄，防止误丢弃其他托管 Child。
-        let managed = if managed_pid == Some(expected_pid) {
-            self.take_managed_child()
-        } else {
-            None
-        };
-        let expected_bin = self.options.server_bin.clone();
-        stop::invalidate_pid_cache(expected_pid);
-        let (leftover_child, stop_res) = tokio::task::spawn_blocking(move || {
-            if let Some(mut child) = managed {
-                if child.id() == expected_pid {
-                    let outcome = stop::terminate_child_gracefully(&mut child, graceful);
-                    let leftover = matches!(
-                        outcome,
-                        stop::TerminateOutcome::StillAlive
-                            | stop::TerminateOutcome::SkippedMismatch
-                    )
-                    .then_some(child);
-                    return (leftover, outcome);
-                }
-                let outcome = stop::terminate_verified_pid(expected_pid, graceful, || {
-                    stop::process_matches_server(
-                        expected_pid,
-                        expected_bin.as_deref(),
-                        proc::server_file_name(),
-                    )
-                });
-                return (Some(child), outcome);
-            }
-            let outcome = stop::terminate_verified_pid(expected_pid, graceful, || {
-                stop::process_matches_server(
-                    expected_pid,
-                    expected_bin.as_deref(),
-                    proc::server_file_name(),
-                )
-            });
-            (None, outcome)
-        })
-        .await
-        .map_err(|err| format!("停止旧版内嵌 Hub 失败: {err}"))?;
-        if let Some(child) = leftover_child {
-            *lock_child(&self.child)? = Some(child);
+        if !self.request_idle_stop(meta.pid).await? {
+            return Ok(false);
         }
-        match stop_res {
-            stop::TerminateOutcome::Stopped | stop::TerminateOutcome::AlreadyExited => {}
-            stop::TerminateOutcome::SkippedMismatch => return Ok(false),
-            stop::TerminateOutcome::StillAlive => {
-                return Err(format!("旧版内嵌 Hub（PID {expected_pid}）未在时限内退出"));
-            }
-        }
-        if !target.is_empty()
-            && !proc::wait_port_released(&target, self.port_release_timeout()).await
-        {
-            return Err(format!("旧版内嵌 Hub 端口（{target}）未在超时内释放"));
-        }
-        tracing::info!(
-            old_pid = expected_pid,
-            old_version = ?meta.version,
-            new_version = app_version,
-            "旧版内嵌 Hub 已空闲，正在切换为当前应用内嵌的新版 Hub"
-        );
         self.start_locked().await?;
         Ok(true)
+    }
+
+    /// 只向当前实例请求切换。探活、请求或应答失败均不可升级为进程信号。
+    #[cfg(unix)]
+    pub(crate) async fn request_idle_stop(&self, pid: u32) -> Result<bool, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = self.data_dir()?;
+        let exchange = async {
+            let mut socket =
+                tokio::net::UnixStream::connect(dir.join(mesh_protocol::idle_stop_socket(pid)))
+                    .await?;
+            socket.write_u32(pid).await?;
+            socket.read_u8().await
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(4), exchange).await,
+            Ok(Ok(1))
+        ) {
+            return Ok(false);
+        }
+        self.wait_for_switch(&dir).await?;
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) async fn request_idle_stop(&self, _: u32) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    async fn wait_for_switch(&self, dir: &Path) -> Result<(), String> {
+        let wait = async {
+            while is_hub_lock_held(dir).await? {
+                if !dir.join(mesh_protocol::HUB_RESUME_FILE).exists() {
+                    return Ok(());
+                }
+                tokio::time::sleep(LOCK_POLL_STEP).await;
+            }
+            self.reap_exited()?;
+            Ok(())
+        };
+        tokio::time::timeout(LOCK_RELEASE_WAIT, wait)
+            .await
+            .map_err(|_| "旧 Hub 尚未退出".to_string())?
+    }
+
+    pub async fn resume_interrupted_switch(&self) -> Result<(), String> {
+        if self.is_updating() {
+            return Ok(());
+        }
+        let dir = self.data_dir()?;
+        let pending = dir.join(mesh_protocol::HUB_RESUME_FILE);
+        if pending.is_file() {
+            let _guard = self.start_lock.lock().await;
+            self.wait_for_switch(&dir).await?;
+            if pending.is_file() {
+                self.start_locked().await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -481,7 +495,7 @@ mod tests {
     #[test]
     fn runtime_summary_identifies_outdated_embedded_busy_and_unknown_activity() {
         let mut s = LocalHubRuntimeSummary {
-            running: true,
+            state: HubState::Running,
             pid: Some(1234),
             target: "127.0.0.1:39771".into(),
             version: Some("0.10.4".into()),

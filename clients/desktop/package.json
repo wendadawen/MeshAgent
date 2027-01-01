@@ -13,7 +13,7 @@
     "setup:cert": "node scripts/setup-mac-cert.mjs"
   },
   "dependencies": {
-    "@playwright/mcp": "^0.0.68",
+    "@playwright/mcp": "0.0.68",
     "ws": "^8.23.4"
   },
   "devDependencies": {

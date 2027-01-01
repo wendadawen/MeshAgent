@@ -144,6 +144,7 @@ export function startConnection(b: ClientBridge): () => void {
   cancelCatchupFlush = catchupCtrl.cancel;
   const batcher = createEventBatcher(catchupCtrl);
   drainPendingBatch = batcher.drain;
+  let coreGeneration = 0;
   const off = b.subscribe((event) => {
     if (!rpc.isGeneration(gen)) return;
     if (event.kind === "update_changed") return onUpdateEvent(event.update);
@@ -189,6 +190,28 @@ export function startConnection(b: ClientBridge): () => void {
       usePrefs.getState().set({ panelMaximized: false });
     }
   });
+  const offCore = b.onCoreRestart?.((generation) => {
+    if (!rpc.isGeneration(gen)) return;
+    if (generation <= coreGeneration) return;
+    coreGeneration = generation;
+    stopUpdater(b);
+    void initUpdater(b);
+    const { hubId } = useMesh.getState();
+    if (!hubId) {
+      hubListSeq += 1;
+      void bootstrap(b, gen);
+      return;
+    }
+    void b
+      .takePendingNotification()
+      .then((target) => {
+        if (target && rpc.isGeneration(gen) && coreGeneration === generation)
+          handleNotificationClick(target);
+      })
+      .catch(() => undefined);
+    offHubFocus.onHostResume();
+    void b.connect(hubId).catch(() => undefined);
+  });
   const offResume = b.onHostResume((info) => {
     if (!rpc.isGeneration(gen)) return;
     offHubFocus.onHostResume();
@@ -230,6 +253,7 @@ export function startConnection(b: ClientBridge): () => void {
     stopped = true;
     if (activeStop === stop) activeStop = null;
     stopUpdater(b);
+    offCore?.();
     offNotifyToast();
     offDroppedCleanup();
     offHubFocus();

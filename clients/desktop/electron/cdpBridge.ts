@@ -6,7 +6,6 @@ import { dispatchTopLevelControlMethod } from "./cdpBridgeTargets.js";
 import {
   ALLOWED_TOP_LEVEL_PASSTHROUGH_METHODS,
   createCdpWsPair,
-  FOCUS_GUARD_CDP_METHODS,
   isForbiddenSessionMethod,
   isPlainObject,
   MAX_PENDING_UPSTREAM,
@@ -32,6 +31,7 @@ interface PendingEntry {
   kind: PendingKind;
   targetId?: string;
   createdAt: number;
+  finish?: () => void;
 }
 
 export function bridgeBrowserWs(
@@ -56,6 +56,7 @@ export function bridgeBrowserWs(
   const prunePendingUpstream = (now = Date.now()) => {
     for (const [id, entry] of pendingUpstream) {
       if (now - entry.createdAt >= PENDING_UPSTREAM_TTL_MS) {
+        entry.finish?.();
         pendingUpstream.delete(id);
       }
     }
@@ -63,20 +64,16 @@ export function bridgeBrowserWs(
   const pruneTimer = setInterval(() => prunePendingUpstream(), 15_000);
   pruneTimer.unref?.();
 
-  const pair = createCdpWsPair(
-    clientWs,
-    upstreamWsUrl,
-    activeUpstreams,
-    () => {
-      clearInterval(pruneTimer);
-      for (const done of attachedWaiters.values()) done();
-      attachedWaiters.clear();
-      attachedTargetIds.clear();
-      sessionToTargetId.clear();
-      pendingUpstream.clear();
-      allowedSessionIds.clear();
-    },
-  );
+  const pair = createCdpWsPair(clientWs, upstreamWsUrl, activeUpstreams, () => {
+    clearInterval(pruneTimer);
+    for (const done of attachedWaiters.values()) done();
+    attachedWaiters.clear();
+    attachedTargetIds.clear();
+    sessionToTargetId.clear();
+    for (const entry of pendingUpstream.values()) entry.finish?.();
+    pendingUpstream.clear();
+    allowedSessionIds.clear();
+  });
   const { upstreamWs, isClosing, closeClient, sendClient, sendUpstream } = pair;
 
   const closeOrphanTab = async (tab: {
@@ -105,12 +102,19 @@ export function bridgeBrowserWs(
     const upstreamId = nextUpstreamId++;
     pendingUpstream.set(upstreamId, {
       clientId: msg.id,
+      finish:
+        targetId && msg.sessionId && msg.method
+          ? tabManager.beginCommand(targetId, msg.method)
+          : undefined,
       kind,
       targetId,
       createdAt: Date.now(),
     });
     const ok = sendUpstream(JSON.stringify({ ...msg, id: upstreamId }));
-    if (!ok) pendingUpstream.delete(upstreamId);
+    if (!ok) {
+      pendingUpstream.get(upstreamId)?.finish?.();
+      pendingUpstream.delete(upstreamId);
+    }
     return ok;
   };
   const sendInternalDetach = (sessionId: string) => {
@@ -141,10 +145,10 @@ export function bridgeBrowserWs(
     if (!autoAttachEnabled || !targetId || attachedTargetIds.has(targetId)) {
       return Promise.resolve();
     }
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         attachedWaiters.delete(targetId);
-        resolve();
+        reject(new Error("等待网页附着超时"));
       }, timeoutMs);
       attachedWaiters.set(targetId, () => {
         clearTimeout(timer);
@@ -197,6 +201,8 @@ export function bridgeBrowserWs(
         return;
       }
       if (validMsg.method === "Page.bringToFront") {
+        const target = sessionToTargetId.get(validMsg.sessionId);
+        if (target) tabManager.activateByTargetId(target);
         sendClient({
           id: validMsg.id,
           sessionId: validMsg.sessionId,
@@ -207,10 +213,11 @@ export function bridgeBrowserWs(
       if (validMsg.method === "Target.setAutoAttach" && validMsg.params) {
         validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
       }
-      if (validMsg.method && FOCUS_GUARD_CDP_METHODS.has(validMsg.method)) {
-        tabManager.guardMainFocus();
-      }
-      forwardUpstream(validMsg, "passthrough");
+      forwardUpstream(
+        validMsg,
+        "passthrough",
+        sessionToTargetId.get(validMsg.sessionId),
+      );
       return;
     }
 
@@ -245,6 +252,14 @@ export function bridgeBrowserWs(
     forwardUpstream(validMsg, "passthrough");
   });
 
+  const tagPage = (
+    info: import("./browserManager.js").CdpTargetInfoLike | undefined,
+  ) => {
+    if (info?.type === "page" && info.targetId) {
+      Object.assign(info, tabManager.targetMetadata(info.targetId));
+    }
+  };
+
   const handleUpstreamMessage = async (raw: string): Promise<void> => {
     if (isClosing()) return;
     let msg: CdpMessage;
@@ -259,12 +274,14 @@ export function bridgeBrowserWs(
       const pending = pendingUpstream.get(msg.id);
       if (!pending) return;
       pendingUpstream.delete(msg.id);
+      pending.finish?.();
       if (pending.kind === "internal") return;
       if (pending.kind === "getTargets") {
         if (msg.result?.targetInfos) {
           msg.result.targetInfos = msg.result.targetInfos.filter((info) =>
             tabManager.isTargetInfoAllowed(info),
           );
+          msg.result.targetInfos.forEach(tagPage);
         }
         sendClient({ ...msg, id: pending.clientId });
         return;
@@ -307,17 +324,17 @@ export function bridgeBrowserWs(
       const info = msg.params?.targetInfo;
       const sid = msg.params?.sessionId;
       if (typeof sid !== "string" || !sid) return;
-      let allowed = tabManager.isTargetInfoAllowed(info);
+      // 已有标签的分区可提前通过校验，须等创建完成后再读取真实的会话归属。
       if (
-        !allowed &&
+        (info?.type === "page" || !tabManager.isTargetInfoAllowed(info)) &&
         info?.browserContextId !== tabManager.getMainBrowserContextId() &&
         tabManager.hasPendingTabCreation()
       ) {
         await tabManager.waitPendingTabCreations();
         if (isClosing()) return;
-        allowed = tabManager.isTargetInfoAllowed(info);
       }
-      if (allowed) {
+      if (tabManager.isTargetInfoAllowed(info)) {
+        tagPage(info);
         allowedSessionIds.add(sid);
         if (info?.targetId) sessionToTargetId.set(sid, info.targetId);
         sendClient(msg);
@@ -351,6 +368,7 @@ export function bridgeBrowserWs(
     ) {
       if (!hasValidOuterSession(msg)) return;
       if (!tabManager.isTargetInfoAllowed(msg.params?.targetInfo)) return;
+      tagPage(msg.params?.targetInfo);
       sendClient(msg);
       return;
     }

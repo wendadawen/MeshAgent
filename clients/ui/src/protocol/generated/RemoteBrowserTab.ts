@@ -3,4 +3,4 @@
 /**
  * 移动端远程只读观看桌面端浏览器时的单个会话标签页摘要。
  */
-export type RemoteBrowserTab = { id: string, title: string, url: string, active: boolean, };
+export type RemoteBrowserTab = { crashed: boolean, id: string, title: string, url: string, active: boolean, };

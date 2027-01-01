@@ -538,6 +538,16 @@ impl SessionManager {
         Ok(outcome)
     }
 
+    /// 与轮次落盘共用发布锁。后台命令同时封口成功后，正在等锁的轮次也不能再提交。
+    pub(crate) async fn stop_if_idle(&self, commit: impl FnOnce() -> bool) -> bool {
+        let _publish = self.engine.publish_lock.lock().await;
+        if self.engine.is_shutting_down() || self.active_session_count().await != 0 || !commit() {
+            return false;
+        }
+        self.engine.shutting_down.store(true, Ordering::SeqCst);
+        true
+    }
+
     /// 扫描并休眠超过指定空闲时长的常驻驱动，运行中、待审批或等待子代理/后台任务的会话不会被回收。
     #[cfg(test)]
     pub(crate) async fn reap_idle_drivers(&self, min_idle: Duration) -> usize {

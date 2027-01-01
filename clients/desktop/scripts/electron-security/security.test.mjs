@@ -267,7 +267,7 @@ test("ipcPolicy & mainHelpers: 顶层/子框架来源、blob 同源、IPC 参数
 });
 
 test("ipcPolicy: ALLOWED_CORE_RPC_METHODS 严格双向对齐 electron.ts 且排除全部内部回调", () => {
-  for (const internal of [
+  const privateMethods = [
     "mesh_notify_clicked",
     "mesh_notify_closed",
     "mesh_window_focused",
@@ -276,7 +276,11 @@ test("ipcPolicy: ALLOWED_CORE_RPC_METHODS 严格双向对齐 electron.ts 且排�
     "mesh_fetch_html_preview",
     "mesh_resolve_initial_ui",
     "mesh_rollback_ui_bundle",
-  ]) {
+    "mesh_ui_ready",
+    "mesh_select_ui",
+    "mesh_wake_active",
+  ];
+  for (const internal of privateMethods) {
     assert.equal(isAllowedCoreRpcMethod(internal), false);
   }
   assert.equal(isAllowedCoreRpcMethod("mesh_unknown_cmd"), false);
@@ -310,7 +314,7 @@ test("ipcPolicy: ALLOWED_CORE_RPC_METHODS 严格双向对齐 electron.ts 且排�
     [...ALLOWED_CORE_RPC_METHODS].filter((m) => !uiMethods.has(m)),
     [],
   );
-  assert.equal(ALLOWED_CORE_RPC_METHODS.size + 9, rpcAll.size);
+  assert.deepEqual(new Set([...ALLOWED_CORE_RPC_METHODS,...privateMethods]),rpcAll);
 });
 
 test("browserSecurity: 云元数据、IPv4 0/8、IPv6 loopback/ULA/site-local/mapped、通配 DNS 与动态端口防线", () => {

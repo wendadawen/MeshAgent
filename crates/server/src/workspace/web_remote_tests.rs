@@ -39,6 +39,7 @@ async fn forwards_auth_query_clamps_and_parses_snapshot() {
     let payload = RemoteBrowserSnapshot {
         available: true,
         tabs: vec![RemoteBrowserTab {
+            crashed: false,
             id: "tab-2".into(),
             title: "控制台".into(),
             url: "https://example.com/app".into(),

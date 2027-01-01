@@ -73,6 +73,7 @@ function createHarness(
   },
 ) {
   const fixtureMap = new Map(fixtures.map((f) => [f.entry.hubId, f]));
+  let restart: ((generation: number) => void) | undefined;
   let pendingOnce = options?.pendingNotification ?? null;
   const h = createMultiHubHarness({
     hubs: fixtures.map((f) => f.entry),
@@ -83,6 +84,12 @@ function createHarness(
     settingsByHub: Object.fromEntries(fixtures.map((f) => [f.entry.hubId, { idle_minutes: 0 }])),
     bridge: {
       ...(options?.deferListHubs ? { listHubs: () => options.deferListHubs!.promise } : {}),
+      onCoreRestart: (fn) => {
+        restart = fn;
+        return () => {
+          restart = undefined;
+        };
+      },
       notify: vi.fn().mockResolvedValue(undefined),
       takePendingNotification: vi.fn(async () => {
         const next = pendingOnce;
@@ -110,7 +117,7 @@ function createHarness(
     },
   });
   const tap = (target: NotifyTarget) => act(() => h.emit({ kind: "notification_clicked", target }));
-  return { ...h, tap, fixtureMap };
+  return { ...h, tap, fixtureMap, restart: (generation: number) => restart?.(generation) };
 }
 
 function resetStore() {
@@ -490,6 +497,29 @@ describe("通知点击定位与跨主机导航", () => {
     });
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-a"));
     expect(useMesh.getState().notificationTarget).toBeNull();
+  });
+
+  it("桌面核心重启后只认领一次新通知并继续定位后续点击", async () => {
+    const h = boot([
+      {
+        entry: makeHub("hub-a", "Hub A"),
+        sessions: [testSession("s1", "一", BASE_TS + 1), testSession("s2", "二", BASE_TS)],
+      },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+    vi.mocked(h.bridge.takePendingNotification).mockResolvedValueOnce({
+      hubId: "hub-a",
+      sessionId: "s2",
+      kind: "done",
+    });
+    act(() => {
+      h.restart(1);
+      h.restart(1);
+    });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s2"));
+    expect(h.bridge.takePendingNotification).toHaveBeenCalledTimes(2);
+    h.tap({ hubId: "hub-a", sessionId: "s1", kind: "done" });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
   });
 
   it("闪断重连期间点击系统通知，重连跳过 sessions 同步后仍自动落位且允许后续再次点击", async () => {

@@ -32,15 +32,8 @@ import {
 } from "./mainShell.js";
 import { closeSnapshotCdpPool } from "./remoteSnapshot.js";
 import type { HostEvent } from "./types.js";
-import {
-  clearActiveUiFileFallback,
-  createUiConfirmWatchdog,
-  resolveInitialUiFromCore,
-  UI_CONFIRM_WATCHDOG_MS,
-  validateReloadUiDistDir,
-  type ActiveUiState,
-  type InitialUiBundleDto,
-} from "./uiBundle.js";
+import { resolveInitialUiFromCore, type InitialUiBundleDto } from "./uiBundle.js";
+import { UiNavigation } from "./uiNavigation.js";
 import { WindowStateStore } from "./windowState.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -112,6 +105,10 @@ interface ActiveNotification {
 }
 
 let isQuitting = false;
+let quitReady = false;
+let wantsWindow = true;
+let firstPaint = false;
+let restoreMaximized = false;
 let mainWindow: BrowserWindow | null = null;
 let coreClient: DesktopCoreClient | null = null;
 let cdpProxy: CdpIsolationProxyHandle | null = null;
@@ -120,6 +117,7 @@ let windowStore: WindowStateStore | null = null;
 let hideGeneration = 0;
 let crashTimestamps: number[] = [];
 let coreRestartCount = 0;
+let coreGeneration = 0;
 let coreRestartTimer: NodeJS.Timeout | null = null;
 let coreStableTimer: NodeJS.Timeout | null = null;
 let netWatchTimer: NodeJS.Timeout | null = null;
@@ -169,9 +167,15 @@ function clearAllActiveNotifications(): void {
 }
 
 function revealMainWindow(): void {
+  if (isQuitting) return;
+  wantsWindow = true;
   hideGeneration += 1;
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!firstPaint || !mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
+  if (restoreMaximized) {
+    restoreMaximized = false;
+    mainWindow.maximize();
+  }
   mainWindow.show();
   mainWindow.focus();
   mainWindow.webContents.send("mesh:host-resume");
@@ -182,9 +186,10 @@ app.on("second-instance", () => revealMainWindow());
 app.on("activate", () => revealMainWindow());
 
 app.on("before-quit", (event) => {
+  if (quitReady) return;
+  event.preventDefault();
   if (isQuitting) return;
   isQuitting = true;
-  event.preventDefault();
   clearCoreTimers();
   if (netWatchTimer !== null) {
     clearInterval(netWatchTimer);
@@ -197,11 +202,20 @@ app.on("before-quit", (event) => {
   const hardExit = setTimeout(() => app.exit(0), QUIT_HARD_TIMEOUT_MS);
   void (async () => {
     try {
+      // 正常关窗触发渲染器 pagehide，草稿同步落盘后再停核心。
+      const win = mainWindow;
+      if (win && !win.isDestroyed()) {
+        await new Promise<void>((resolve) => {
+          win.once("closed", resolve);
+          win.close();
+        });
+      }
       await hubSync?.unregister();
       await Promise.all([cdpProxy?.close(), coreClient?.shutdown()]);
     } finally {
       clearTimeout(hardExit);
-      app.exit(0);
+      quitReady = true;
+      app.quit();
     }
   })();
 });
@@ -221,16 +235,12 @@ app
 
     const devUrl = !app.isPackaged ? (process.env.MESH_DEV_URL ?? null) : null;
     const bundledUiDistDir = resolveUiDistDir();
-    let activeUi: ActiveUiState = {
-      dir: bundledUiDistDir,
-      usingBundle: false,
-      confirmed: true,
-    };
+    const ui = new UiNavigation(corePaths.appDataDir,bundledUiDistDir,devUrl ?? `${APP_SCHEME}://app/`,()=>coreClient,()=>isQuitting ? null : mainWindow);
     const blockedPorts = new BlockedPortRegistry();
 
     windowStore = new WindowStateStore(corePaths.appDataDir);
     coreClient = new DesktopCoreClient(repoRoot, corePaths);
-    registerDesktopProtocols(() => activeUi.dir, APP_CSP, () => coreClient);
+    registerDesktopProtocols(() => ui.active.dir, APP_CSP, () => coreClient);
 
     const bounds = windowStore.initialOptions();
     const win = new BrowserWindow({
@@ -238,8 +248,8 @@ app
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
-      minWidth: 860,
-      minHeight: 560,
+      minWidth: bounds.minWidth,
+      minHeight: bounds.minHeight,
       title: "MeshAgent",
       ...(process.platform === "darwin"
         ? {
@@ -257,7 +267,7 @@ app
     });
     mainWindow = win;
     windowStore.attach(win);
-    if (bounds.maximized) win.maximize();
+    restoreMaximized = bounds.maximized;
 
     const tabManager = new BrowserTabManager(
       win,
@@ -275,42 +285,13 @@ app
         void coreClient?.invoke("mesh_window_reset").catch(() => undefined);
       }
     });
-    const targetUrl = devUrl ?? `${APP_SCHEME}://app/`;
-    const rollbackUiToBundled = (reloadNow: boolean): boolean => {
-      if (!activeUi.usingBundle || activeUi.confirmed) return false;
-      uiConfirmWatchdog.disarm();
-      activeUi = { dir: bundledUiDistDir, usingBundle: false, confirmed: true };
-      clearActiveUiFileFallback(corePaths.appDataDir);
-      void coreClient?.invoke("mesh_rollback_ui_bundle").catch(() => undefined);
-      if (reloadNow && !isQuitting && !win.isDestroyed()) {
-        void win.webContents.session
-          .clearCache()
-          .catch(() => undefined)
-          .finally(() => {
-            if (!isQuitting && !win.isDestroyed()) {
-              void win.loadURL(targetUrl).catch(() => undefined);
-            }
-          });
-      }
-      return true;
-    };
-    const uiConfirmWatchdog = createUiConfirmWatchdog(
-      UI_CONFIRM_WATCHDOG_MS,
-      () => {
-        if (isQuitting || win.isDestroyed()) return;
-        process.stderr.write(
-          "[MeshAgent] 热更前端首屏确认超时，自动回滚至内置前端\n",
-        );
-        rollbackUiToBundled(true);
-      },
-    );
     win.webContents.on("render-process-gone", (_event, details) => {
       if (isQuitting || win.isDestroyed() || details.reason === "clean-exit")
         return;
       process.stderr.write(
         `[MeshAgent] 主渲染进程异常退出（reason=${details.reason}）\n`,
       );
-      rollbackUiToBundled(false);
+      ui.rollback(false);
       tabManager.setVisible(false);
       void coreClient?.invoke("mesh_window_reset").catch(() => undefined);
       const now = Date.now();
@@ -333,7 +314,7 @@ app
           .then(({ response }) => {
             if (response === 0 && !isQuitting && !win.isDestroyed()) {
               crashTimestamps = [];
-              void win.loadURL(targetUrl).catch(() => undefined);
+              void ui.load().catch(() => undefined);
             } else if (response === 1) {
               app.quit();
             }
@@ -344,7 +325,7 @@ app
       crashTimestamps.push(now);
       setTimeout(() => {
         if (!isQuitting && !win.isDestroyed()) {
-          void win.loadURL(targetUrl).catch(() => undefined);
+          void ui.load().catch(() => undefined);
         }
       }, 300);
     });
@@ -364,6 +345,7 @@ app
       windowStore?.flushNow();
       if (process.platform === "darwin" && !isQuitting) {
         event.preventDefault();
+        wantsWindow = false;
         if (win.isFullScreen()) {
           const gen = ++hideGeneration;
           win.once("leave-full-screen", () => {
@@ -384,10 +366,7 @@ app
       tabManager,
       blockedPorts,
       onLocalHubStarted: () => hubSync?.scheduleSync(),
-      onUiConfirmed: () => {
-        activeUi.confirmed = true;
-        uiConfirmWatchdog.disarm();
-      },
+      onUiReady: (url) => void ui.ready(url),
     });
 
     const bindCoreInstance = (core: DesktopCoreClient): void => {
@@ -458,25 +437,7 @@ app
           return;
         }
         if (event.event === "ui_reload") {
-          const nextDir = validateReloadUiDistDir(
-            corePaths.appDataDir,
-            bundledUiDistDir,
-            event.ui_dist_dir,
-          );
-          if (nextDir && !win.isDestroyed()) {
-            const usingBundle = nextDir !== bundledUiDistDir;
-            activeUi = { dir: nextDir, usingBundle, confirmed: !usingBundle };
-            if (usingBundle) uiConfirmWatchdog.arm();
-            else uiConfirmWatchdog.disarm();
-            void win.webContents.session
-              .clearCache()
-              .catch(() => undefined)
-              .finally(() => {
-                if (!isQuitting && !win.isDestroyed()) {
-                  void win.loadURL(targetUrl).catch(() => undefined);
-                }
-              });
-          }
+          ui.reload({dir:event.ui_dist_dir, version:event.version, confirmed:false});
         }
       });
       core.onUnexpectedExit((info) => {
@@ -500,6 +461,7 @@ app
             const nextCore = new DesktopCoreClient(repoRoot, corePaths);
             coreClient = nextCore;
             bindCoreInstance(nextCore);
+            ui.sync();
             if (cdpProxy) {
               hubSync = new HubBrowserSync(
                 nextCore,
@@ -509,7 +471,7 @@ app
               );
               hubSync.scheduleSync();
             }
-            if (!win.isDestroyed()) win.webContents.send("mesh:host-resume");
+            if (!win.isDestroyed()) win.webContents.send("mesh:core-restarted", ++coreGeneration);
           } catch (err) {
             dialog.showErrorBox(
               "MeshAgent 桌面核心重启失败",
@@ -529,14 +491,7 @@ app
       const initialDto = await coreClient
         .invoke<InitialUiBundleDto | null>("mesh_resolve_initial_ui", {}, 3000)
         .catch(() => null);
-      activeUi = resolveInitialUiFromCore(
-        corePaths.appDataDir,
-        bundledUiDistDir,
-        initialDto,
-      );
-      if (activeUi.usingBundle && !activeUi.confirmed) {
-        uiConfirmWatchdog.arm();
-      }
+      ui.select(resolveInitialUiFromCore(corePaths.appDataDir,bundledUiDistDir,initialDto));
     }
 
     startCdpIsolationInBackground({
@@ -554,9 +509,10 @@ app
     });
 
     win.once("ready-to-show", () => {
-      if (!win.isDestroyed()) win.show();
+      firstPaint = true;
+      if (wantsWindow) revealMainWindow();
     });
-    await win.loadURL(targetUrl);
+    await ui.load();
   })
   .catch((err: unknown) => {
     process.stderr.write(

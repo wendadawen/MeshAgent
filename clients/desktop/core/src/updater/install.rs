@@ -65,7 +65,12 @@ fn classify_install_write_error(bundle: &Path, err: &std::io::Error) -> String {
     format!("应用安装目录不可写（请确认已放入「应用程序」文件夹）: {err}")
 }
 
-/// 在更新闸门保护下执行：预扫并解压验签归档 → 核验版本与签名 → 原子替换 `.app` → 按策略停/保留内嵌 Hub → 写防循环记录。
+pub(super) struct InstallPolicy {
+    pub options: super::InstallOptions,
+    pub protocol: Option<u16>,
+}
+
+/// 返回待完成的工作数时保留已验签归档，继续等待空闲。
 pub(super) async fn execute_archive_install(
     local_hub: &LocalHub,
     app_data_dir: &Path,
@@ -73,71 +78,85 @@ pub(super) async fn execute_archive_install(
     archive_path: &Path,
     current: &str,
     version: &str,
-    preserve_running_hub: bool,
-) -> Result<(), String> {
-    let gate = local_hub.enter_update_gate_for(preserve_running_hub);
-    let stop_plan = if preserve_running_hub {
-        None
-    } else {
-        Some(local_hub.prepare_embedded_stop().await)
+    policy: InstallPolicy,
+) -> Result<Option<usize>, String> {
+    use super::{InstallStrategy, decide_install_strategy};
+    let archive = archive_path.to_owned();
+    let bundle = app_bundle.to_owned();
+    let expected = version.to_owned();
+    let staged = tokio::task::spawn_blocking(move || stage_app(&archive, &bundle, &expected, true))
+        .await
+        .map_err(|e| format!("解包任务异常: {e}"))??;
+
+    let gate = local_hub.enter_update_gate_for(true);
+    let mut summary = local_hub.runtime_summary().await;
+    let force = policy.options.force_hub_restart;
+    let decide = |summary: &crate::local_hub::LocalHubRuntimeSummary| {
+        decide_install_strategy(summary, policy.protocol, policy.options)
     };
-
-    let bundle = app_bundle.to_path_buf();
-    let archive = archive_path.to_path_buf();
-    let extract_res = tokio::task::spawn_blocking({
-        let expected_version = version.to_owned();
-        move || extract_and_swap_macos_app(&archive, &bundle, &expected_version, true)
-    })
-    .await
-    .map_err(|err| format!("安装任务异常中止: {err}"))?;
-
-    if let Err(err) = extract_res {
-        drop(gate);
-        return Err(err);
+    if !force
+        && summary.embedded
+        && summary.is_idle_confirmed()
+        && matches!(decide(&summary), InstallStrategy::StopAndRestartHub)
+        && let Some(pid) = summary.pid
+        && !local_hub.request_idle_stop(pid).await?
+    {
+        // Hub 在解包后又接到了任务，或不能确认停机。重新按忙碌策略分流。
+        summary.activity_known = false;
     }
-
-    let resume_local_hub = if let Some(plan) = stop_plan {
-        let stopped = local_hub.stop_embedded_with_plan(plan).await;
-        let resume = match &stopped {
-            Ok(true) => true,
-            Ok(false) => false,
-            Err(err) => err.stopped_running,
-        };
-        if let Err(err) = stopped {
-            tracing::warn!("更新已安装，重启前停止内嵌 Hub 失败: {}", err.message);
-        }
-        resume
+    if let InstallStrategy::DeferUntilIdle { active_work } = decide(&summary) {
+        return Ok(Some(active_work));
+    }
+    let plan = if force {
+        Some(local_hub.prepare_embedded_stop().await)
     } else {
-        tracing::info!(
-            from = current,
-            to = version,
-            "检测到本机 Hub 正忙且协议兼容，已跳过停服并保留后台任务继续运行"
-        );
-        false
+        None
     };
-    if let Err(err) = InstallRecord::record_attempt_in_dir(
+    InstallRecord::record_attempt_in_dir(
         Some(app_data_dir),
         current,
         version,
         now_unix_ms(),
-        resume_local_hub,
+        force && summary.embedded && summary.pid.is_some(),
     )
-    .await
+    .await?;
+    let bundle = app_bundle.to_owned();
+    tokio::task::spawn_blocking(move || staged.swap(&bundle))
+        .await
+        .map_err(|e| format!("替换应用任务异常: {e}"))??;
+    if let Some(plan) = plan
+        && let Err(err) = local_hub.stop_embedded_with_plan(plan).await
     {
-        tracing::warn!(error = %err, "写入更新安装记录失败，继续重启");
+        tracing::warn!("强制重启内嵌 Hub 失败: {}", err.message);
     }
     gate.commit();
-    Ok(())
+    Ok(None)
 }
 
-/// 将已通过 minisign 验签的 `.app.tar.gz` 预扫后解压到同目录暂存目录，
-/// 核验 `Info.plist` 版本与 `codesign` 完整性后，用带随机 nonce 的备份路径原子替换现有 `.app`。
-fn extract_and_swap_macos_app(
+struct StagedApp {
+    _dir: tempfile::TempDir,
+    app: PathBuf,
+}
+
+impl StagedApp {
+    fn swap(self, target_app: &Path) -> Result<(), String> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let parent = target_app.parent().ok_or("无法确定应用所在目录")?;
+        let backup = pick_unique_backup_path(parent)?;
+        std::fs::rename(&self.app, &backup).map_err(|err| format!("准备新版应用失败: {err}"))?;
+        // 在同一文件系统内交换目录，即使安装进程中断，启动路径也始终指向完整应用。
+        let result = renameat_with(CWD, &backup, CWD, target_app, RenameFlags::EXCHANGE);
+        let _ = std::fs::remove_dir_all(backup);
+        result.map_err(|err| format!("交换应用目录失败: {err}"))
+    }
+}
+
+fn stage_app(
     archive_path: &Path,
     target_app: &Path,
     expected_version: &str,
     check_codesign: bool,
-) -> Result<(), String> {
+) -> Result<StagedApp, String> {
     let target_meta = std::fs::symlink_metadata(target_app)
         .map_err(|err| format!("读取当前应用包元数据失败: {err}"))?;
     if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
@@ -174,19 +193,10 @@ fn extract_and_swap_macos_app(
         verify_macos_codesign(&extracted_app)?;
     }
 
-    let backup_path = pick_unique_backup_path(parent)?;
-    std::fs::rename(target_app, &backup_path).map_err(|err| format!("备份旧版应用失败: {err}"))?;
-    if let Err(err) = std::fs::rename(&extracted_app, target_app) {
-        return Err(match std::fs::rename(&backup_path, target_app) {
-            Ok(()) => format!("替换新版应用失败（已回滚旧版）: {err}"),
-            Err(rollback_err) => format!(
-                "替换新版应用失败（{err}），且回滚旧版失败（{rollback_err}），旧版保留在 {}",
-                backup_path.display()
-            ),
-        });
-    }
-    let _ = std::fs::remove_dir_all(&backup_path);
-    Ok(())
+    Ok(StagedApp {
+        _dir: staging,
+        app: extracted_app,
+    })
 }
 
 fn pick_unique_backup_path(parent: &Path) -> Result<PathBuf, String> {
@@ -356,7 +366,7 @@ lrwxr-xr-x  0 0      0           0 Jan  1  1970 MeshAgent.app/Contents/Framework
 
         let mismatch = make_test_archive(root.path(), "mismatch", Some(&test_plist("0.10.4")))?;
         assert!(
-            extract_and_swap_macos_app(&mismatch, &old_app, "0.10.5", false)
+            stage_app(&mismatch, &old_app, "0.10.5", false)
                 .is_err_and(|err| err.contains("不一致"))
         );
         assert_eq!(
@@ -366,18 +376,19 @@ lrwxr-xr-x  0 0      0           0 Jan  1  1970 MeshAgent.app/Contents/Framework
 
         let missing = make_test_archive(root.path(), "missing", None)?;
         assert!(
-            extract_and_swap_macos_app(&missing, &old_app, "0.10.5", false)
+            stage_app(&missing, &old_app, "0.10.5", false)
                 .is_err_and(|err| err.contains("Info.plist"))
         );
 
         let archive = make_test_archive(root.path(), "new", Some(&test_plist("0.10.5")))?;
         #[cfg(target_os = "macos")]
         assert!(
-            extract_and_swap_macos_app(&archive, &old_app, "0.10.5", true)
+            stage_app(&archive, &old_app, "0.10.5", true)
                 .is_err_and(|err| err.contains("codesign"))
         );
 
-        extract_and_swap_macos_app(&archive, &old_app, "0.10.5", false)
+        stage_app(&archive, &old_app, "0.10.5", false)
+            .and_then(|s| s.swap(&old_app))
             .map_err(std::io::Error::other)?;
         assert_eq!(
             std::fs::read_to_string(old_app.join("Contents/ver.txt"))?,
@@ -440,7 +451,10 @@ lrwxr-xr-x  0 0      0           0 Jan  1  1970 MeshAgent.app/Contents/Framework
             &archive,
             "0.10.4",
             "0.10.5",
-            true,
+            InstallPolicy {
+                options: Default::default(),
+                protocol: None,
+            },
         )
         .await
         .map_err(std::io::Error::other)?;

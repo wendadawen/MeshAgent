@@ -8,6 +8,13 @@ pub const DEFAULT_HUB_SUBDIR: &str = ".meshagent/v4";
 /// Hub 与本机启动器共用的数据目录单实例独占锁文件名。
 pub const HUB_LOCK_FILE: &str = "hub.lock";
 
+/// 内嵌 Hub 只在私有目录接收本进程 PID，回复 1 表示已封闭任务入口并承诺退出。
+pub fn idle_stop_socket(pid: u32) -> String {
+    format!("runtime/u{pid}")
+}
+/// 旧 Hub 在承诺退出时写入，下一任 Hub 就绪后清除。
+pub const HUB_RESUME_FILE: &str = "runtime/resume-hub";
+
 mod collab;
 mod command;
 mod error;

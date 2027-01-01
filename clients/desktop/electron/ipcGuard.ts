@@ -36,7 +36,7 @@ export interface DesktopIpcDeps {
   tabManager: BrowserTabManager;
   blockedPorts: BlockedPortRegistry;
   onLocalHubStarted: () => void;
-  onUiConfirmed?: () => void;
+  onUiReady: (url: string) => void;
 }
 
 /** 注册全部受 senderFrame 与来源校验保护的主窗口 IPC 通道。 */
@@ -48,7 +48,7 @@ export function registerDesktopIpcHandlers(deps: DesktopIpcDeps): void {
     tabManager,
     blockedPorts,
     onLocalHubStarted,
-    onUiConfirmed,
+    onUiReady,
   } = deps;
   const requireTrusted = (event: IpcMainInvokeEvent | IpcMainEvent): boolean =>
     isTrustedMainIpcSender(event, win, devUrl);
@@ -116,8 +116,7 @@ export function registerDesktopIpcHandlers(deps: DesktopIpcDeps): void {
         if (method === "mesh_start_local_hub") {
           blockedPorts.refreshHubPort();
           onLocalHubStarted();
-        } else if (method === "mesh_update_state") {
-          onUiConfirmed?.();
+
         }
         return { ok: true, value };
       } catch (error) {
@@ -125,6 +124,9 @@ export function registerDesktopIpcHandlers(deps: DesktopIpcDeps): void {
       }
     },
   );
+  trustedOn("mesh:ui-ready", (event, url:unknown) => {
+    if (typeof url === "string" && event.senderFrame?.url === url) onUiReady(url);
+  });
   trustedHandle("mesh:window-is-fullscreen", () => win.isFullScreen());
   trustedHandle("mesh:browser-get-state", () => tabManager.snapshot());
   trustedOn("mesh:browser-set-session", (_e, sessionId: unknown) => {
