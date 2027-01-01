@@ -505,13 +505,9 @@ export function handleMarkdownLink(sessionId: string, rawHref: string, baseFileP
   }
 
   const hasAbsBase = Boolean(baseFilePath && isAbsoluteFilePath(baseFilePath));
-  if (!hasAbsBase && !cwd) {
-    copyText(target.path, "当前会话未绑定项目目录，已复制路径");
-    return;
-  }
-
   const resolved = resolveDecodedRelativePath(target.path, baseFilePath);
   if (resolved) {
+    // 含项目会话与无项目沙箱会话均由 Hub `session_working_dir` 统一解析工作区相对路径。
     openWorkspaceFile(sessionId, resolved, target.line, target.endLine);
     return;
   }

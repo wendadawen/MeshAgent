@@ -389,4 +389,41 @@ describe("linkRouter", () => {
       useMesh.getState().toasts.some((t) => t.text === "文件路径无效" && t.tone === "error"),
     ).toBe(true);
   });
+
+  it("无项目会话（cwd=null）点击沙箱内相对文件链接直达预览，越界 ../ 仍拦截", () => {
+    const noCwd = makeSession({
+      id: "s-nocwd",
+      title: "无项目会话",
+      provider: "codex",
+      model: "mock",
+      cwd: null,
+    });
+    useMesh.setState({ sessions: [noCwd], fileOpenRequest: null, panels: {}, toasts: [] });
+    const copy = vi.spyOn(ui, "copyText").mockResolvedValue(true);
+
+    handleMarkdownLink("s-nocwd", "appeal-draft.md");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s-nocwd",
+      path: "appeal-draft.md",
+      line: undefined,
+    });
+    expect(useMesh.getState().panels["s-nocwd"]?.tab).toBe("files");
+    expect(copy).not.toHaveBeenCalled();
+
+    useMesh.setState({ fileOpenRequest: null });
+    handleMarkdownLink("s-nocwd", "./sub/ref.md#L12-L20", "notes/appeal-draft.md");
+    expect(useMesh.getState().fileOpenRequest).toMatchObject({
+      sessionId: "s-nocwd",
+      path: "notes/sub/ref.md",
+      line: 12,
+      endLine: 20,
+    });
+
+    useMesh.setState({ fileOpenRequest: null, toasts: [] });
+    handleMarkdownLink("s-nocwd", "../../etc/passwd");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+    expect(
+      useMesh.getState().toasts.some((t) => t.text === "文件路径无效" && t.tone === "error"),
+    ).toBe(true);
+  });
 });
