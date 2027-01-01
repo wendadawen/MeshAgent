@@ -153,3 +153,43 @@ fn non_summary_register_blocks_resolved_or_archived_and_dismiss_refreshes_summar
     assert_eq!(final_dismiss, vec![sum_id]);
     assert!(final_refresh.is_empty());
 }
+
+#[test]
+fn parent_collab_real_order() {
+    use super::tests::send;
+    use mesh_protocol::{CollabTurn, SessionStatus, TurnKind};
+    for idle in [false, true] {
+        let n = NotifyEngine::new();
+        let mut s = session("p", "主", None);
+        let mut child = session("c", "子", Some("p"));
+        s.status = SessionStatus::Running;
+        child.status = SessionStatus::Running;
+        let update = |s| Event::SessionUpdated {
+            session: Box::new(s),
+        };
+        let chat = |id: &str| Event::TurnStarted {
+            turn_id: id.into(),
+            kind: TurnKind::Chat,
+        };
+        let ct:CollabTurn=serde_json::from_value(serde_json::json!({
+            "turn_id":"child","parent_id":"p","child_id":"c","round":1,"status":"running","created_at":0
+        })).unwrap();
+        send(&n, "h", 1, Some("p"), update(s.clone()));
+        send(&n, "h", 2, Some("p"), chat("pt1"));
+        send(&n, "h", 3, Some("c"), update(child));
+        send(&n, "h", 4, Some("c"), chat("child"));
+        send(&n, "h", 5, Some("p"), Event::CollabTurnUpdated { turn: ct });
+        let mut end = s.clone();
+        end.status = SessionStatus::Idle;
+        end.unread = true;
+        send(&n, "h", 6, Some("p"), update(end.clone()));
+        assert!(send(&n, "h", 7, Some("p"), finish("pt1", true, false, None)).is_empty());
+        send(&n, "h", 8, Some("p"), update(s));
+        send(&n, "h", 9, Some("p"), chat("pt2"));
+        if idle {
+            send(&n, "h", 10, Some("p"), update(end));
+        }
+        let count = send(&n, "h", 11, Some("p"), finish("pt2", true, false, None)).len();
+        assert_eq!(count, 1);
+    }
+}
