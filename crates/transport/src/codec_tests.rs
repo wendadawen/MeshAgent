@@ -122,7 +122,7 @@ fn base64_random_payload_recovers_expansion_and_incompressible_falls_back_to_raw
     assert_eq!(enc_raw.body().len(), raw_bin.len());
 
     // 不可压缩帧触发 dstSize_tooSmall 后，复用压缩器必须保持完好并正常压缩下一帧 Base64 负载。
-    let b64 = STANDARD.encode(&raw_bin);
+    let b64 = serde_json::json!({"frame":"request","id":1,"command":{"type":"send_message","images":[{"name":"a.png","data_base64":STANDARD.encode(&raw_bin)}]}}).to_string();
     let enc_b64 = comp
         .encode(b64.as_bytes().to_vec(), 1024 * 1024)
         .expect("encode b64");
@@ -410,36 +410,23 @@ fn start_decode_frame_allows_legacy_json_only_when_enabled_and_bounded() {
     }
 }
 
-#[test]
-fn large_already_compressed_magic_and_entropy_payloads_take_raw_fast_path() {
+#[tokio::test]
+async fn large_frames_use_sample_and_savings_regardless_of_prefix() {
     let mut comp = FrameCompressor::new();
     let mut decomp = FrameDecompressor::new();
     let limit = 4 * 1024 * 1024;
-
-    // 1. 常见已压缩魔数大帧（> 16 KiB）必须零分配直通 Raw，且不触发 ZSTD_CCtx 初始化。
-    let magics: &[&[u8]] = &[
-        b"\x89PNG\r\n\x1a\nxxxx",
-        b"\xFF\xD8\xFF\xE0xxxxxxxx",
-        b"RIFF\x00\x00\x00\x00WEBP",
-        b"PK\x03\x04xxxxxxxx",
-        b"\x1F\x8B\x08\x00xxxxxxxx",
-        b"\x28\xB5\x2F\xFDxxxxxxxx",
-        b"\x00\x00\x00\x18ftypmp42",
-    ];
-    for magic in magics {
-        let mut buf = vec![0u8; 32 * 1024];
-        buf[..magic.len()].copy_from_slice(magic);
-        let enc = comp.encode(buf.clone(), limit).expect("encode magic");
-        assert_eq!(enc.tag(), Some(CODEC_RAW));
-        assert!(comp.compressor.is_none(), "魔数快判不应初始化 ZSTD_CCtx");
-        assert_eq!(
-            decode_sync(&mut decomp, &wire_bytes(&enc), limit).expect("decode magic"),
-            buf
-        );
-    }
-
-    // 2. 无已知魔数的高熵不可压缩大帧（256 KiB）经 4 KiB 采样探针直接回落 Raw，
-    //    随后同压缩器仍能正常压缩 256 KiB 高冗余大帧并无损往返。
+    let mut data = vec![0; 128 * 1024];
+    data[..6].copy_from_slice(b"GIF89a");
+    let async_comp = Arc::new(Mutex::new(FrameCompressor::new()));
+    let encoded = encode_frame_async(&async_comp, data.clone(), limit)
+        .await
+        .unwrap();
+    assert_eq!(encoded.tag(), Some(CODEC_ZSTD));
+    assert_eq!(
+        decode_sync(&mut decomp, &wire_bytes(&encoded), limit).unwrap(),
+        data
+    );
+    // 高熵大帧回落原文后，仍可复用压缩器。
     let mut rng: u64 = 0x736f_6d65_7073_6575;
     let mut entropy = vec![0u8; 256 * 1024];
     for b in &mut entropy {
