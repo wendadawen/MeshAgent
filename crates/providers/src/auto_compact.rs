@@ -46,31 +46,35 @@ pub fn normalize_auto_compact(provider: ProviderKind, raw: &str) -> Result<Optio
         ),
         ProviderKind::Mock => normalize_configurable(
             trimmed,
+            100,
             MIN_AUTO_COMPACT_TOKENS,
             "Mock 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 1K 的 token 上限（如 900K）",
         ),
         ProviderKind::Claude => normalize_configurable(
             trimmed,
+            100,
             MIN_CLAUDE_AUTO_COMPACT_TOKENS,
             "Claude 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 100K 的 token 上限（如 800K）",
         ),
         ProviderKind::Codex => normalize_configurable(
             trimmed,
+            99,
             MIN_AUTO_COMPACT_TOKENS,
-            "Codex 自动压缩仅支持 off、百分比（1%–100%）或 ≥ 1K 的 token 上限（如 900K）",
+            "Codex 自动压缩仅支持 off、百分比（1%–99%）或 ≥ 1K 的 token 上限（如 900K）",
         ),
     }
 }
 
 fn normalize_configurable(
     trimmed: &str,
+    max_percent: u32,
     min_tokens: u64,
     err_msg: &str,
 ) -> Result<Option<String>, String> {
     if trimmed.eq_ignore_ascii_case("off") {
         return Ok(Some("off".into()));
     }
-    if let Some(pct) = parse_percent(trimmed) {
+    if let Some(pct) = parse_percent(trimmed).filter(|&p| p <= max_percent) {
         return Ok(Some(format!("{pct}%")));
     }
     if !trimmed.ends_with('%')
@@ -105,20 +109,10 @@ pub fn resolve_launch_auto_compact(
             if trimmed.eq_ignore_ascii_case("off") {
                 return Some("off".into());
             }
-            if let Some(pct) = parse_percent(trimmed) {
-                if pct == 100 {
-                    return None;
-                }
-                let tokens = percent_to_tokens(context_limit, pct, MIN_AUTO_COMPACT_TOKENS)?;
-                return (tokens < context_limit).then(|| tokens.to_string());
+            if context_limit == 0 {
+                return parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS).map(|n| n.to_string());
             }
-            if trimmed.ends_with('%') {
-                return None;
-            }
-            let tokens = parse_token_count(trimmed, MIN_AUTO_COMPACT_TOKENS)?;
-            if context_limit > 0 && tokens >= context_limit {
-                return None;
-            }
+            let tokens = auto_compact_threshold(provider, Some(trimmed), context_limit)?;
             Some(tokens.to_string())
         }
     }
@@ -148,9 +142,6 @@ pub fn auto_compact_threshold(
         ProviderKind::Agy => return None,
     };
     let tokens = if let Some(pct) = parse_percent(trimmed) {
-        if pct == 100 {
-            return None;
-        }
         percent_to_tokens(context_limit, pct, min_tokens)?
     } else if trimmed.ends_with('%') {
         return None;
@@ -300,6 +291,25 @@ mod tests {
 
     #[test]
     fn normalizes_and_validates_per_provider() {
+        let err = normalize_auto_compact(ProviderKind::Codex, "100%")
+            .expect_err("不能保存永远不会生效的阈值");
+        assert!(err.contains("99%"));
+        assert_eq!(
+            normalize_auto_compact(ProviderKind::Claude, "100%"),
+            Ok(Some("100%".into()))
+        );
+        assert_eq!(
+            normalize_auto_compact(ProviderKind::Codex, "99%"),
+            Ok(Some("99%".into()))
+        );
+        assert_eq!(
+            resolve_launch_auto_compact(ProviderKind::Codex, Some("99%"), 200_000).as_deref(),
+            Some("198000")
+        );
+        assert_eq!(
+            auto_compact_threshold(ProviderKind::Codex, Some("99%"), 200_000),
+            Some(198000)
+        );
         assert_eq!(normalize_auto_compact(ProviderKind::Agy, "  "), Ok(None));
         assert!(normalize_auto_compact(ProviderKind::Agy, "80%").is_err());
         assert!(normalize_auto_compact(ProviderKind::Agy, "900K").is_err());
