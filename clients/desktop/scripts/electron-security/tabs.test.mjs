@@ -110,3 +110,16 @@ test("自动化输入只隔离目标页，用户主动聚焦网页后不会被�
   assert.equal(view.preferences.focusOnNavigation,false);
 });
 
+test("后台首帧有有效尺寸，并发命令全部完成才恢复节流", async()=>{
+  const {tabs}=setup();
+  await tabs.createTab(undefined,{sessionId:"background",fromAutomation:true});
+  const view = views[0];
+  assert.ok(view.bounds?.width>1 && view.bounds?.height>1);
+  const done = tabs.beginCommand("page-a","Page.captureScreenshot");
+  const other = tabs.beginCommand("page-a","Runtime.evaluate");
+  assert.equal(view.throttled,false);
+  done();
+  assert.equal(view.throttled,false);
+  other();
+  assert.equal(view.throttled,true);
+});

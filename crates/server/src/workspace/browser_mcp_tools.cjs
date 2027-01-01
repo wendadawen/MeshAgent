@@ -12,12 +12,26 @@ function install(root) {
     await context.ensureBrowserContext();
     return handle(context, params, response);
   };
+  // 截图前给字体独立预算。超时后使用当前字形，保留完整的截图动作预算。
+  process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY = "1";
   const ensure = Context.prototype.ensureTab;
   Context.prototype.ensureTab = async function () {
     if (this._runningToolName === "browser_navigate") return ensure.call(this);
     await this.ensureBrowserContext();
     if (this._runningToolName === "browser_tabs") return this.currentTab();
-    return this.currentTabOrDie();
+    const tab = this.currentTabOrDie();
+    if (this._runningToolName === "browser_take_screenshot") {
+      let timer;
+      try {
+        await Promise.race([
+          tab.page.evaluate(() => document.fonts.ready.then(() => true)).catch(() => false),
+          new Promise((resolve) => { timer = setTimeout(resolve, 800); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return tab;
   };
 }
 module.exports = { install };

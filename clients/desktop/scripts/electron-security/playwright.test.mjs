@@ -41,3 +41,18 @@ test("真实标签工具在空会话只读不建页，显式新建仍可用", as
   await run(ctx,"browser_tabs",{action:"new"});
   assert.equal(ctx.tabs().length,1);
 });
+
+test("慢字体等待单独到期，不占用抓图预算",async(t)=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const ctx = context();
+  let evaluated=false;
+  const tab = {page:{evaluate:()=>{evaluated=true; return new Promise(()=>{});}}};
+  ctx._currentTab = tab;
+  ctx.setRunningTool("browser_take_screenshot");
+  const wait = ctx.ensureTab();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(evaluated);
+  t.mock.timers.tick(1000);
+  assert.equal(await wait,tab);
+  assert.equal(process.env.PW_TEST_SCREENSHOT_NO_FONTS_READY,"1");
+});

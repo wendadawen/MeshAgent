@@ -389,6 +389,10 @@ export class BrowserTabManager {
       },
     });
     view.setVisible(false);
+    const {width, height} = this.bounds;
+    view.setBounds(width >= 2 && height >= 2
+      ? { x: 0, y: 0, width: Math.round(width), height: Math.round(height) }
+      : { x: 0, y: 0, width: 1280, height: 800 });
     const wc = view.webContents;
     let targetId: string | null = null;
     let attachedToWindow = false;
@@ -455,7 +459,8 @@ export class BrowserTabManager {
       doneResolve();
     }
 
-    wc.loadURL(targetUrl).catch(() => undefined);
+    const finish = this.beginCommand(targetId, "Page.navigate");
+    void wc.loadURL(targetUrl).then(finish, finish);
     return { id, targetId, url: targetUrl };
   }
 
