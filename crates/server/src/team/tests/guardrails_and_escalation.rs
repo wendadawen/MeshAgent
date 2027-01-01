@@ -170,20 +170,26 @@ async fn spawn_child_narrows_permission_and_blocks_escalation() -> Result<(), St
     Ok(())
 }
 
+// 先取得真实请求，再由用例显式选择首次上报时机，避免事件循环抢在注入故障前上报。
+async fn manual_escalation_harness() -> Result<super::TeamHarness, String> {
+    let hub = super::TestHub::with_mock("escalation").await?;
+    let coord = super::make_manual_coordinator(&hub, Duration::from_millis(25)).await?;
+    Ok(super::TeamHarness { hub, coord })
+}
+
 #[tokio::test]
 async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() -> Result<(), String>
 {
-    let h = make_harness(Duration::from_millis(25)).await?;
-    h.grant_mock_fast().await?;
+    let h = manual_escalation_harness().await?;
     let parent = h.create_parent("重试父", PermissionMode::Auto).await?;
     let mut rx = h.hub.manager.subscribe();
     let (child_id, _) = spawn_mock_child(&h.coord, &parent.id, "重试子", "[ask_question]").await?;
     let q = wait_question_request(&mut rx, &child_id, Some(true)).await?;
     let q_key = (child_id.clone(), q.id.clone(), q.created_at);
 
+    crate::util::lock_unpoisoned(&h.coord.questions).fail_escalate_remaining = 1;
     h.coord.track_question(&q_key);
     h.coord.mark_notified(&q_key);
-    crate::util::lock_unpoisoned(&h.coord.questions).fail_escalate_remaining = 1;
     // 首次上报失败后仍保留同一问题，等待下一次重试。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -210,7 +216,7 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
             .is_some_and(|d| d.notified)
     );
 
-    // 重试必须成功上报人工并同时清空 notified 与 armed。
+    // 重试成功后应自动清掉登记的提问。
     wait_session_ev(
         &mut rx,
         &child_id,
@@ -263,7 +269,7 @@ async fn stopping_skips_arming_and_probe_failure_defers_unauthorized_escalation(
         1
     );
 
-    // 2. 停机后 arm_escalation_timer 必须立即跳过，不预留定时器槽位。
+    // 2. 停机后不再登记提问。
     h.coord.shutdown();
     assert!(h.coord.track_question(&q_key).is_none());
     assert!(
@@ -278,8 +284,7 @@ async fn stopping_skips_arming_and_probe_failure_defers_unauthorized_escalation(
 
 #[tokio::test]
 async fn immediate_escalate_failure_rearms_backoff_timer_and_recovers() -> Result<(), String> {
-    let h = make_harness(Duration::from_millis(25)).await?;
-    h.grant_mock_fast().await?;
+    let h = manual_escalation_harness().await?;
     let parent = h.create_parent("立即上报父", PermissionMode::Auto).await?;
     let mut rx = h.hub.manager.subscribe();
     let (child_id, _) =
