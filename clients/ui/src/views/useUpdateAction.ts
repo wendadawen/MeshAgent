@@ -184,9 +184,11 @@ export function useUpdateAction() {
     if (installing || checking || !canConfirmInstall) return;
     setConfirmFor(null);
     void triggerInstallUpdate(
-      localHub.supported
+      localHub.supported && !isUiHotUpdate
         ? { forceHubRestart: true, ...(localSessionsBusy > 0 ? { localSessionsBusy } : {}) }
-        : undefined,
+        : localSessionsBusy > 0
+          ? { localSessionsBusy }
+          : undefined,
     );
   };
 

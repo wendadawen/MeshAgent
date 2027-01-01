@@ -20,8 +20,7 @@ import { dismissToast, useMesh } from "../state/store";
 import { recordMruSession, resetMruSessions } from "../state/triage";
 import { closeDialog, openLightbox, setNarrowView } from "../state/ui";
 import { ChatView } from "./chat/ChatView";
-import { ConnBanner } from "./ConnBanner";
-import { UpdateBanner } from "./UpdateBanner";
+import { ConnBanner, UpdateBanner } from "./UpdateBanner";
 import { Dialogs } from "./dialogs/AddHubDialog";
 import { clamp, useDragSize, useModalBack, useNarrow } from "./hooks";
 import { QuickSwitcher } from "./sidebar/QuickSwitcher";
@@ -458,7 +457,8 @@ export function AppShell() {
           <div key={mode} className={styles.stageEnter}>
             {mode === "settings" ? (
               <ErrorBoundary
-                key={`settings:${hubId ?? "none"}:${settingsPage ?? "none"}`}
+                key={`settings:${hubId ?? "none"}`}
+                resetKey={settingsPage ?? "none"}
                 onReset={() =>
                   useMesh.setState({ mode: "chat", settingsPage: null, narrowView: "list" })
                 }
@@ -469,7 +469,8 @@ export function AppShell() {
               </ErrorBoundary>
             ) : (
               <ErrorBoundary
-                key={`chat:${hubId ?? "none"}:${activeId ?? "none"}`}
+                key={`chat:${hubId ?? "none"}`}
+                resetKey={activeId ?? "none"}
                 onReset={() =>
                   useMesh.setState((s) => {
                     const nextTimelines = { ...s.timelines };
@@ -503,7 +504,8 @@ export function AppShell() {
         >
           <div className={styles.panelIn}>
             <ErrorBoundary
-              key={`ws:${hubId ?? "none"}:${activeId ?? "none"}`}
+              key={`ws:${hubId ?? "none"}`}
+              resetKey={activeId ?? "none"}
               onReset={() => {
                 setNarrowView("chat");
                 useMesh.setState((s) => {
@@ -526,13 +528,15 @@ export function AppShell() {
         </aside>
       </div>
       <ErrorBoundary
-        key={`quick-switch:${hubId ?? "none"}:${quickOpen ? "1" : "0"}`}
+        key={`quick-switch:${hubId ?? "none"}`}
+        resetKey={quickOpen ? "1" : "0"}
         onReset={closeQuickSwitcher}
       >
         <QuickSwitcher open={quickOpen} onClose={closeQuickSwitcher} />
       </ErrorBoundary>
       <ErrorBoundary
-        key={`quick-file:${hubId ?? "none"}:${activeId ?? "none"}:${quickFileOpen ? "1" : "0"}`}
+        key={`quick-file:${hubId ?? "none"}`}
+        resetKey={`${activeId ?? "none"}:${quickFileOpen ? "1" : "0"}`}
         onReset={closeQuickFileOpen}
       >
         <QuickFileOpen
@@ -543,7 +547,8 @@ export function AppShell() {
         />
       </ErrorBoundary>
       <ErrorBoundary
-        key={`dialog:${dialog ? `${dialog.kind}:${Boolean(dialog.scan)}` : "none"}`}
+        key="dialog"
+        resetKey={dialog ? `${dialog.kind}:${Boolean(dialog.scan)}` : "none"}
         onReset={closeDialog}
       >
         <Dialogs />
@@ -551,7 +556,8 @@ export function AppShell() {
       <StoreToasts />
       {lightbox ? (
         <ErrorBoundary
-          key={`lightbox:${lightboxSeqRef.current}`}
+          key="lightbox"
+          resetKey={lightboxSeqRef.current}
           onReset={() => openLightbox(null)}
         >
           <Lightbox

@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { useMountedRef } from "../../components/asyncHooks";
 import { Button, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { Dialog } from "../../components/overlays";
+import { Dialog, useRegisterOverlayMask } from "../../components/overlays";
 import { toast, useMesh } from "../../state/store";
 import { capabilities, refreshLocalHub, requestCamera } from "../../state/connection";
 import { addHub, connectLocalHub } from "../../state/hubActions";
@@ -45,6 +45,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
+  useRegisterOverlayMask(scanning);
   const ime = useCompositionGuard();
   const mountedRef = useMountedRef();
   const busyRef = useRef(false);

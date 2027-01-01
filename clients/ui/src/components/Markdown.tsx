@@ -1,6 +1,5 @@
 // Markdown 正文：面向 AI 工程输出的完整富文本管线（GFM 宽表、LaTeX 公式、Mermaid 图表、受控折叠块与代码高亮）。
 
-import "katex/dist/katex.min.css";
 import {
   createContext,
   memo,
@@ -16,13 +15,12 @@ import {
   type RefObject,
 } from "react";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
-import rehypeHighlight from "rehype-highlight";
-import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { extractLatexSelectionText } from "./katexCopy";
+import { getRehypeKatexPlugin, useKatexReady } from "./katexLoader";
 import {
   createStreamingBlockCache,
   hasCrossBlockDefinitions,
@@ -59,9 +57,13 @@ import {
 import { normalizeMarkdownBlock } from "./markdownLists";
 import { remarkCjkEmphasis } from "./remarkCjkEmphasis";
 import { remarkSafeMath } from "./remarkSafeMath";
-import { SYNTAX_LANGUAGES } from "./syntax";
+import {
+  extractFenceLanguages,
+  isSyntaxLanguageReady,
+  syntaxLowlight,
+  useSyntaxLanguages,
+} from "./syntax";
 import { rehypeEnhanceSyntax } from "./syntaxEnhance";
-import { SYNTAX_ALIASES } from "./syntaxVocab";
 import styles from "./Markdown.module.css";
 
 export { looksLikeWorkspaceFileRef, resolveSafeHref };
@@ -240,25 +242,59 @@ const REMARK_GFM: NonNullable<Options["remarkPlugins"]>[number] = [
   remarkGfm,
   { singleTilde: false },
 ];
-const REHYPE_KATEX_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
-  rehypeKatex,
-  {
-    throwOnError: false,
-    strict: false,
-    errorColor: "inherit",
-    trust: false,
-    maxSize: 10,
-    maxExpand: 1000,
-  },
-];
 const REHYPE_SANITIZE_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
   rehypeSanitize,
   SANITIZE_SCHEMA,
 ];
-const REHYPE_HIGHLIGHT_PLUGIN: NonNullable<Options["rehypePlugins"]>[number] = [
-  rehypeHighlight,
-  { detect: false, languages: SYNTAX_LANGUAGES, aliases: SYNTAX_ALIASES },
-];
+
+function extractCodeText(node: HastNode): string {
+  if (node.type === "text") return node.value ?? "";
+  return (node.children ?? []).map(extractCodeText).join("");
+}
+
+/** 复用全局单源 `syntaxLowlight` 实施代码块高亮，彻底规避 `rehype-highlight` 静态拉入全量 `common` 语法与重复建实例。 */
+function rehypeSyntaxHighlight() {
+  return (tree: HastNode) => {
+    const visit = (node: HastNode, inPre: boolean) => {
+      if (node.type === "element" && node.tagName === "code" && inPre) {
+        const classes = Array.isArray(node.properties?.className)
+          ? node.properties.className.filter((c): c is string => typeof c === "string")
+          : [];
+        if (classes.includes("no-highlight") || classes.includes("nohighlight")) return;
+        const langClass = classes.find((c) => c.startsWith("language-") || c.startsWith("lang-"));
+        if (!langClass) return;
+        const lang = langClass.startsWith("language-")
+          ? langClass.slice("language-".length).toLowerCase()
+          : langClass.slice("lang-".length).toLowerCase();
+        if (
+          !lang ||
+          lang === "text" ||
+          lang === "plaintext" ||
+          lang === "mermaid" ||
+          lang === "carousel" ||
+          !isSyntaxLanguageReady(lang)
+        ) {
+          return;
+        }
+        try {
+          const highlighted = syntaxLowlight.highlight(lang, extractCodeText(node));
+          node.children = highlighted.children as unknown as HastNode[];
+          if (!classes.includes("hljs")) {
+            node.properties = { ...node.properties, className: [...classes, "hljs"] };
+          }
+        } catch {
+          // 忽略单个代码块语法异常
+        }
+        return;
+      }
+      if (Array.isArray(node.children)) {
+        const nextInPre = node.type === "element" && node.tagName === "pre";
+        for (const child of node.children) visit(child, nextInPre);
+      }
+    };
+    visit(tree, false);
+  };
+}
 
 const REMARK_CACHE = new Map<number, Options["remarkPlugins"]>();
 const REHYPE_CACHE = new Map<number, Options["rehypePlugins"]>();
@@ -285,6 +321,8 @@ function getRehypePlugins(
   needHighlight: boolean,
   idPrefix?: string,
 ): Options["rehypePlugins"] {
+  const katexPlugin = hasMath ? getRehypeKatexPlugin() : null;
+  const applyMath = Boolean(hasMath && katexPlugin);
   if (idPrefix) {
     const plugins: NonNullable<Options["rehypePlugins"]> = [];
     if (hasHtml) {
@@ -296,16 +334,16 @@ function getRehypePlugins(
       );
     }
     plugins.push(() => rehypePrefixIds(idPrefix));
-    if (hasMath) plugins.push(REHYPE_KATEX_PLUGIN);
+    if (applyMath && katexPlugin) plugins.push(katexPlugin);
     if (needHighlight) {
       plugins.push(rehypeCleanCodeText);
       plugins.push(rehypeLimitCodeHighlight);
-      plugins.push(REHYPE_HIGHLIGHT_PLUGIN);
+      plugins.push(rehypeSyntaxHighlight);
       plugins.push(rehypeEnhanceSyntax);
     }
     return plugins;
   }
-  const key = (hasHtml ? 1 : 0) | (hasMath ? 2 : 0) | (needHighlight ? 4 : 0);
+  const key = (hasHtml ? 1 : 0) | (applyMath ? 2 : 0) | (needHighlight ? 4 : 0);
   let plugins = REHYPE_CACHE.get(key);
   if (!plugins) {
     plugins = [];
@@ -317,11 +355,11 @@ function getRehypePlugins(
         rehypeHoistParagraphBlocks,
       );
     }
-    if (hasMath) plugins.push(REHYPE_KATEX_PLUGIN);
+    if (applyMath && katexPlugin) plugins.push(katexPlugin);
     if (needHighlight) {
       plugins.push(rehypeCleanCodeText);
       plugins.push(rehypeLimitCodeHighlight);
-      plugins.push(REHYPE_HIGHLIGHT_PLUGIN);
+      plugins.push(rehypeSyntaxHighlight);
       plugins.push(rehypeEnhanceSyntax);
     }
     REHYPE_CACHE.set(key, plugins);
@@ -374,24 +412,52 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
   idPrefix: string;
 }) {
   const { source, light = false, allowCache = true, idPrefix } = props;
+  const hasStar = source.includes("*") || source.includes("~~") || source.includes("_");
+  const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
+  const hasHtml = source.includes("<");
+  const hasFence = source.includes("```") || source.includes("~~~");
+  const wantMath = !light && hasMath;
+  const katexReady = useKatexReady(wantMath);
+  const fenceLangs = useMemo(
+    () => (!light && hasFence ? extractFenceLanguages(source) : []),
+    [light, hasFence, source],
+  );
+  const syntaxReady = useSyntaxLanguages(fenceLangs);
+
   const { remarkPlugins, rehypePlugins, cacheable } = useMemo(() => {
-    const hasStar = source.includes("*") || source.includes("~~") || source.includes("_");
-    const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
-    const hasHtml = source.includes("<");
-    const hasFence = source.includes("```") || source.includes("~~~");
     const needsIdPrefix = source.includes("[^") || /\bid\s*=/i.test(source);
+    const applyMath = wantMath && katexReady;
+    const applyHtml = !light && hasHtml;
+    const applyHighlight = !light && hasFence;
     return {
-      remarkPlugins: getRemarkPlugins(hasStar, hasMath),
+      remarkPlugins: getRemarkPlugins(hasStar, applyMath),
       rehypePlugins: getRehypePlugins(
-        hasHtml,
-        hasMath,
-        !light && hasFence,
+        applyHtml,
+        applyMath,
+        applyHighlight,
         needsIdPrefix ? idPrefix : undefined,
       ),
       cacheable:
-        allowCache && !light && !needsIdPrefix && (source.length >= 120 || hasFence || hasMath),
+        allowCache &&
+        !light &&
+        !needsIdPrefix &&
+        (!wantMath || katexReady) &&
+        syntaxReady &&
+        (source.length >= 120 || hasFence || hasMath),
     };
-  }, [source, light, allowCache, idPrefix]);
+  }, [
+    source,
+    light,
+    allowCache,
+    idPrefix,
+    hasStar,
+    hasMath,
+    wantMath,
+    katexReady,
+    hasHtml,
+    hasFence,
+    syntaxReady,
+  ]);
   return useMemo(() => {
     if (cacheable) {
       return getCachedMarkdownNode(source, remarkPlugins, rehypePlugins);
@@ -406,7 +472,7 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
         {source}
       </ReactMarkdown>
     );
-  }, [cacheable, source, remarkPlugins, rehypePlugins]);
+  }, [cacheable, source, remarkPlugins, rehypePlugins, syntaxReady]);
 });
 
 export const Markdown = memo(function Markdown(props: {
@@ -495,7 +561,7 @@ export const Markdown = memo(function Markdown(props: {
     ) : (
       <MarkdownBlock
         source={blocks ? (blocks[0] ?? "") : fullSource}
-        light={streaming}
+        light={streaming && props.text.length > 320}
         allowCache={allowCache}
         idPrefix={idPrefix}
       />

@@ -2,6 +2,32 @@
 
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** 拦截原型污染键名。 */
+export const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
+
+/** 判断对象是否包含指定自有键（安全兼容 null 原型对象）。 */
+export const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+
+/** 创建无原型对象字典，避免键名与 Object.prototype 属性冲突。 */
+export const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+
+/** 安全读取字典自有键，排除原型链与危险键。 */
+export function ownGet<T>(
+  record: Record<string, T> | undefined,
+  key: string | null | undefined,
+): T | undefined {
+  return record && key && isSafeKey(key) && hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** 安全转义 CSS 属性选择器标识符（兼容未提供 CSS.escape 的环境）。 */
+export function escapeCssIdent(value: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, "\\$&");
+}
 
 /** 标准规范 Base64（无空白、长度对齐、仅字母数字与 `+/=` 且遵循 RFC 4648 §3.5 填充低位归零）。 */
 export function isCanonicalBase64(value: string): boolean {

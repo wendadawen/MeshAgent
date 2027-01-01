@@ -1,7 +1,7 @@
 // 工作区「Git」标签页：窄屏单栏下钻，宽屏（≥760px）自动切为仿 VS Code「左紧凑提交图谱 + 右实时对照 Diff」双栏工作台。
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useAutoLoadOnScroll, useElementWidth } from "../../components/asyncHooks";
+import { useAutoLoadOnScroll, useMinWidth } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { SearchableSelect } from "../../components/SearchableSelect";
@@ -10,10 +10,10 @@ import { SIZE, usePrefs } from "../../state/prefs";
 import type { GitBranchInfo, Session } from "../../state/types";
 import { useNow, useSplitPaneDrag } from "../hooks";
 import { FilterInput } from "../../components/FilterInput";
-import { GitBranchDiffBox } from "./GitBranchDiffBox";
 import {
   CommitContinuationRail,
   CommitRail,
+  GitBranchDiffBox,
   GitCommitFilesPanel,
   GitDirtyFilesBox,
 } from "./GitCommitDetail";
@@ -33,7 +33,8 @@ type GitSubView = "commits" | "dirty" | "branch";
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
   const now = useNow(active ? 60_000 : null);
-  const git = useGitTabState(session, active);
+  const closeBranchDiffRef = useRef<() => void>(() => undefined);
+  const git = useGitTabState(session, active, () => closeBranchDiffRef.current());
   const branchDiff = useGitBranchDiff({
     sessionId: session.id,
     active,
@@ -42,17 +43,17 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     branches: git.graph?.branches ?? EMPTY_BRANCHES,
     onClearOtherDiffs: git.clearSubDiffs,
   });
+  closeBranchDiffRef.current = branchDiff.closeDiff;
   const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const moreSentinelRef = useRef<HTMLDivElement | null>(null);
   const searchRowRef = useRef<HTMLDivElement | null>(null);
-  const containerWidth = useElementWidth(rootRef);
+  const splitGit = useMinWidth(rootRef, SPLIT_GIT_MIN_WIDTH);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [subView, setSubView] = useState<GitSubView>("commits");
 
-  const splitGit = containerWidth >= SPLIT_GIT_MIN_WIDTH;
   const dirtyCount = git.dirtyFiles.length;
   const branchTotalCount = branchDiff.files.length;
   const showSubTabs = dirtyCount > 0 || branchDiff.visible;
@@ -249,7 +250,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   return (
     <div ref={rootRef} className={chrome.root} data-split-git={splitGit ? "true" : undefined}>
-      <div className={splitGit ? styles.gitWorkbench : styles.gitSinglePane}>
+      <div className={splitGit ? styles.gitWorkbench : chrome.paneCol}>
         <div
           hidden={hideSidebar}
           className={
@@ -272,7 +273,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 onChange={git.selectBranch}
               />
             </div>
-            <div className={styles.headerActions}>
+            <div className={chrome.inlineActs}>
               <IconButton
                 size="sm"
                 title={showSearchRow ? "收起搜索" : "搜索提交"}

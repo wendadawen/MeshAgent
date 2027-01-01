@@ -1,15 +1,11 @@
 import type { NotifyKind } from "../../bridge/interface";
+import { escapeCssIdent } from "../../lib/utils";
 
 // 视口锚点采集、同条目子块回补与超长搜索命中行定位纯工具（零反向依赖）。
 
 const MAX_SUB_DEPTH = 6;
 export const ANCHOR_TOP_GAP = 24;
 export const ANCHOR_BOTTOM_GAP = 32;
-
-const escAttr = (v: string) =>
-  typeof CSS !== "undefined" && typeof CSS.escape === "function"
-    ? CSS.escape(v)
-    : v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 
 export const entryNodes = (flowEl: HTMLDivElement) =>
   Array.from(flowEl.children).filter(
@@ -19,7 +15,7 @@ export const entryNodes = (flowEl: HTMLDivElement) =>
 /** 按 data-entry-key 在消息流中精确查找已挂载条目节点，避免各模块重复拼接选择器。 */
 export function findEntryNode(flowEl: HTMLDivElement | null, key: string): HTMLElement | null {
   if (!flowEl || !key) return null;
-  return flowEl.querySelector<HTMLElement>(`[data-entry-key="${escAttr(key)}"]`);
+  return flowEl.querySelector<HTMLElement>(`[data-entry-key="${escapeCssIdent(key)}"]`);
 }
 
 interface SubAnchor {
@@ -78,7 +74,7 @@ function captureSubAnchor(entryEl: HTMLElement, boxTop: number, baseTop: number)
 
 function resolveSubNode(entryEl: HTMLElement, sub: SubAnchor): HTMLElement | null {
   const root: Element | null = sub.partId
-    ? entryEl.querySelector<HTMLElement>(`[data-part-id="${escAttr(sub.partId)}"]`)
+    ? entryEl.querySelector<HTMLElement>(`[data-part-id="${escapeCssIdent(sub.partId)}"]`)
     : entryEl;
   if (!root) return null;
   let cur: Element | null = root;

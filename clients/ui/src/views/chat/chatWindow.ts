@@ -1,6 +1,7 @@
 // 对话虚拟窗口纯计算、前缀和缓存与视口锚点锁辅助：零反向依赖，统一贴底/自由滚动切窗公式。
 
 import type { NotifyKind } from "../../bridge/interface";
+import { escapeCssIdent } from "../../lib/utils";
 import type { Entry } from "../../state/types";
 import {
   alignToViewportAnchor,
@@ -62,13 +63,14 @@ function createOffsetCache(): OffsetCache {
   };
 }
 
-/** 计算并缓存条目纵坐标前缀和；按序列范围、首尾键与实测高度版本命中，避免流式增量每帧全量重建。 */
+/** 计算并缓存条目纵坐标前缀和；流式尾条高度变化或尾追加时 O(1) 增量更新，避免每帧全量 O(N) 重建。 */
 export function getCachedOffsets(
   cache: OffsetCache,
   entries: readonly Entry[],
   heights: ReadonlyMap<string, number>,
   heightsVersion: number,
   firstSeq: number | null = null,
+  lastChangedHeightKey: string | null = null,
 ): OffsetTable {
   const length = entries.length;
   const headKey = length > 0 ? (entries[0]?.key ?? null) : null;
@@ -80,6 +82,40 @@ export function getCachedOffsets(
     cache.tailKey === tailKey &&
     cache.heightsVersion === heightsVersion
   ) {
+    return cache.table;
+  }
+  // 仅尾条高度变动时，0..n-1 的起始偏移均不变，仅 O(1) 重算 total。
+  if (
+    length > 0 &&
+    cache.firstSeq === firstSeq &&
+    cache.length === length &&
+    cache.headKey === headKey &&
+    cache.tailKey === tailKey &&
+    cache.heightsVersion === heightsVersion - 1 &&
+    lastChangedHeightKey !== null &&
+    lastChangedHeightKey === tailKey &&
+    cache.table.offsets.length === length
+  ) {
+    const tailOffset = cache.table.offsets[length - 1] ?? 0;
+    cache.table.total = tailOffset + entryHeight(entries[length - 1]!, heights);
+    cache.heightsVersion = heightsVersion;
+    return cache.table;
+  }
+  // 尾部新增 1 条且高度版本未变时 O(1) 追加，不重建前缀和数组。
+  if (
+    length > 1 &&
+    cache.firstSeq === firstSeq &&
+    cache.length === length - 1 &&
+    cache.headKey === headKey &&
+    cache.tailKey === (entries[length - 2]?.key ?? null) &&
+    cache.heightsVersion === heightsVersion &&
+    cache.table.offsets.length === length - 1
+  ) {
+    const nextOffset = cache.table.total;
+    cache.table.offsets.push(nextOffset);
+    cache.table.total = nextOffset + entryHeight(entries[length - 1]!, heights);
+    cache.length = length;
+    cache.tailKey = tailKey;
     return cache.table;
   }
   const table = buildOffsets(entries, heights);
@@ -159,28 +195,23 @@ export interface ChatScrollOptions {
   onUserInteract?: () => void;
 }
 
-const escAttr = (v: string) =>
-  typeof CSS !== "undefined" && typeof CSS.escape === "function"
-    ? CSS.escape(v)
-    : v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-
 export function resolveAnchor(area: HTMLDivElement, target: ScrollNotificationTarget | null) {
   const q = (sel: string, root: ParentNode = area) => root.querySelector<HTMLElement>(sel);
   // 默认普通打开/切入会话直接落底；仅在显式通知目标驱动时才定向定位具体卡片或错误区。
   if (!target) return null;
   if (target.kind === "approval" || target.kind === "question") {
     const exact = target.requestId
-      ? q(`[data-request-id="${escAttr(target.requestId)}"][data-needs-input]`)
+      ? q(`[data-request-id="${escapeCssIdent(target.requestId)}"][data-needs-input]`)
       : null;
     return exact ?? q("[data-needs-input]") ?? q("[data-reply-start]");
   }
   if (target.kind === "failed") {
-    const turn = target.turnId ? q(`[data-turn-id="${escAttr(target.turnId)}"]`) : null;
+    const turn = target.turnId ? q(`[data-turn-id="${escapeCssIdent(target.turnId)}"]`) : null;
     if (turn) return q("[data-turn-error]", turn) ?? turn;
     const errors = area.querySelectorAll<HTMLElement>("[data-turn-error]");
     return errors.length > 0 ? (errors[errors.length - 1] ?? null) : null;
   }
-  const turn = target.turnId ? q(`[data-turn-id="${escAttr(target.turnId)}"]`) : null;
+  const turn = target.turnId ? q(`[data-turn-id="${escapeCssIdent(target.turnId)}"]`) : null;
   return turn
     ? (q("[data-turn-reply-start]", turn) ?? q("[data-reply-start]", turn) ?? turn)
     : q("[data-reply-start]");
@@ -536,6 +567,7 @@ export function createChatScrollState(firstSeq: number | null, lastSeq: number, 
     lastMatchKey: null as string | null,
     heights: new Map<string, number>(),
     heightsVersion: 0,
+    lastChangedHeightKey: null as string | null,
     offsetCache: createOffsetCache() as OffsetCache,
     focusKey: null as string | null,
     focusIndex: null as number | null,

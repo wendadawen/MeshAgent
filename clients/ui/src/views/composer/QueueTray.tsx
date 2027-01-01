@@ -1,13 +1,58 @@
 // 无缝贴合输入舱顶部的排队消息托盘：支持多行原地编辑、按条目互斥锁操作、立即发送、搁置态一键续队与移动端折叠。
 
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { useMountedRef } from "../../components/asyncHooks";
+import { useKeyedLock, useMountedRef } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
+import { cancelQueued, sendQueuedNow } from "../../state/actions";
 import { capabilities } from "../../state/connection";
+import { reportError } from "../../state/errors";
+import { resumeQueue, updateQueued } from "../../state/sessionOps";
 import type { QueuedMessage } from "../../state/types";
 import styles from "./QueueTray.module.css";
+
+/** 输入舱排队消息操作 Hook：按 item.id 互斥锁住编辑、提权与删除，并支持搁置态续队。 */
+export function useComposerQueue(sid: string) {
+  const { busyKeys, run } = useKeyedLock(reportError);
+  const lockKey = (queueId: string) => `${sid}:${queueId}`;
+  const isQueueItemBusy = useCallback(
+    (queueId: string) => busyKeys.has(`${sid}:${queueId}`),
+    [busyKeys, sid],
+  );
+  const sendQueuedItem = useCallback(
+    (item: QueuedMessage) => {
+      run(lockKey(item.id), () => sendQueuedNow(sid, item));
+    },
+    [sid, run],
+  );
+  const editQueuedItem = useCallback(
+    (queueId: string, text: string): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        let ran = false;
+        run(lockKey(queueId), async () => {
+          ran = true;
+          try {
+            const ok = await updateQueued(sid, queueId, text);
+            resolve(ok);
+          } catch (err) {
+            resolve(false);
+            throw err;
+          }
+        });
+        if (!ran) resolve(false);
+      }),
+    [sid, run],
+  );
+  const deleteQueuedItem = useCallback(
+    (item: QueuedMessage) => {
+      run(lockKey(item.id), () => cancelQueued(sid, item.id));
+    },
+    [sid, run],
+  );
+  const resumeHeldQueue = useCallback(() => resumeQueue(sid), [sid]);
+  return { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue, isQueueItemBusy };
+}
 
 export const QueueTray = memo(function QueueTray(props: {
   sessionId: string;

@@ -13,7 +13,13 @@ import { ingest, useMesh, type MeshState, type ReconnectGrace } from "./store";
 import { isStatusBusy } from "./types";
 
 const BATCH_MS = 16;
+const MAX_COALESCED_PENDING = 256;
 export type BatchDrainMode = "flush" | "sync_only" | "discard";
+
+function isCoalescableStreamDelta(envelope: EventEnvelope): boolean {
+  const type = envelope?.event?.type;
+  return type === "text_delta" || type === "thinking_delta";
+}
 
 /** 创建 16ms 节流事件批处理刷写器：统一派发入库、通知、协作脏补与控制面失效同步。 */
 export function createEventBatcher(catchupCtrl: {
@@ -66,6 +72,7 @@ export function createEventBatcher(catchupCtrl: {
   };
 
   const enqueue = (hubId: string, envelope: EventEnvelope) => {
+    if (pending.length > 0 && pendingHubId !== hubId) drain("flush");
     pending.push(envelope);
     if (!timer) {
       pendingHubId = hubId;
@@ -76,12 +83,23 @@ export function createEventBatcher(catchupCtrl: {
 
   const enqueueBatch = (hubId: string, envelopes: EventEnvelope[]) => {
     if (!envelopes.length) return;
+    if (pending.length > 0 && pendingHubId !== hubId) drain("flush");
     if (!pending.length) {
       pendingHubId = hubId;
       pendingEpoch = rpc.currentHubEpoch();
     }
-    for (const envelope of envelopes) pending.push(envelope);
-    drain();
+    let hasBarrier = false;
+    for (const envelope of envelopes) {
+      pending.push(envelope);
+      if (!isCoalescableStreamDelta(envelope)) hasBarrier = true;
+    }
+    if (hasBarrier || pending.length >= MAX_COALESCED_PENDING) {
+      drain("flush");
+      return;
+    }
+    if (!timer) {
+      timer = window.setTimeout(() => drain("flush"), BATCH_MS);
+    }
   };
 
   const flushIfMatching = (hubId: string) => {

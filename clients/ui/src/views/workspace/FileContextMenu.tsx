@@ -19,12 +19,12 @@ import {
   registerEscapeHandler,
   suppressNextClick,
   useDismissOnObscured,
+  useRegisterOverlayMask,
   useViewportReposition,
 } from "../../components/overlays";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
-import { isOnThisMachine } from "../../state/localHub";
-import { useMesh } from "../../state/store";
+import { useIsLocalHub } from "../../state/selectors";
 import type { FileEntry } from "../../state/types";
 import { useDismiss } from "../hooks";
 import styles from "./FilesTab.module.css";
@@ -61,6 +61,7 @@ export const FileContextMenu = memo(function FileContextMenu(props: {
   const skipFocusRestoreRef = useRef(false);
 
   useDismissOnObscured(panelAnchorRef.current ? panelAnchorRef : ref, ref, true, onClose);
+  useRegisterOverlayMask(true);
 
   useEffect(() => {
     const prevFocus = document.activeElement;
@@ -210,8 +211,8 @@ export const FileTreeMoreMenu = memo(function FileTreeMoreMenu(props: {
     if (!props.active) setOpen(false);
   }, [props.active]);
 
-  const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
-  const canOpenEditor = Boolean(props.hasCwd && canOpenWorkspaceEditor() && isOnThisMachine(hub));
+  const isLocalHub = useIsLocalHub();
+  const canOpenEditor = Boolean(props.hasCwd && canOpenWorkspaceEditor() && isLocalHub);
 
   return (
     <div className={styles.moreAnchor} ref={anchorRef}>

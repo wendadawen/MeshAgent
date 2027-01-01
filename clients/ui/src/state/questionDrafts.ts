@@ -2,11 +2,12 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 import { sliceUtf16Safe } from "../lib/format";
+import { isSafeKey, nullRecord } from "../lib/utils";
 import {
+  createBoundedRecordStore,
   parseLocalRecord,
-  readLocalRawResult,
-  removeLocalRaw,
-  writeLocalJson,
+  sanitizeUpdatedAt,
+  type TimedEntry,
 } from "./boundedStorage";
 
 interface QuestionDraftValue {
@@ -18,8 +19,8 @@ interface QuestionDraftValue {
 
 const EMPTY_QUESTION_DRAFT: QuestionDraftValue = {
   step: 0,
-  picked: Object.create(null) as Record<string, string[]>,
-  customs: Object.create(null) as Record<string, string>,
+  picked: nullRecord<string[]>(),
+  customs: nullRecord<string>(),
   singleDraft: "",
 };
 const STORAGE_KEY = "meshagent:question_drafts:v1";
@@ -29,27 +30,6 @@ const MAX_TEXT_CHARS = 8_000;
 const MAX_PICKED_KEYS = 50;
 const MAX_PICKED_IDS = 50;
 const MAX_PICKED_ID_CHARS = 256;
-const MAX_FUTURE_SKEW_MS = 86_400_000;
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
-const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
-
-interface StoredEntry {
-  value: QuestionDraftValue;
-  updatedAt: number;
-}
-
-const memory = new Map<string, StoredEntry>();
-const listeners = new Set<() => void>();
-const dirtyWrites = new Set<string>();
-const pendingDeletes = new Map<string, number>();
-let hydrated = false;
-let lastRawStorage: string | null = null;
-let dirtyPersist = false;
-let priorityPersistKey: string | undefined;
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let unloadBound = false;
-let storageBound = false;
 
 const draftKey = (hubId: string | null, sessionId: string, requestId: string) =>
   JSON.stringify([hubId ?? "", sessionId, requestId]);
@@ -60,18 +40,8 @@ const hasContent = (v: QuestionDraftValue) =>
   Object.values(v.picked).some((arr) => arr.length > 0) ||
   Object.values(v.customs).some((s) => s.length > 0);
 
-function clearTimer(): void {
-  if (persistTimer === null) return;
-  clearTimeout(persistTimer);
-  persistTimer = null;
-}
-
-function pruneEntriesPreserving(
-  map: Map<string, StoredEntry>,
-  maxEntries: number,
-  protectedKey?: string,
-): void {
-  if (map.size <= maxEntries) return;
+function pruneEntries(map: Map<string, TimedEntry<QuestionDraftValue>>, protectedKey?: string) {
+  if (map.size <= MAX_ENTRIES) return;
   // 时钟回拨或同毫秒写入时优先保留当前编辑键，绝不淘汰刚录入的回答。
   const sorted = [...map.entries()].sort((a, b) => {
     const ap = a[0] === protectedKey ? 1 : 0;
@@ -79,7 +49,7 @@ function pruneEntriesPreserving(
     if (ap !== bp) return ap - bp;
     return a[1].updatedAt - b[1].updatedAt;
   });
-  for (let i = 0; i < sorted.length - maxEntries; i += 1) {
+  for (let i = 0; i < sorted.length - MAX_ENTRIES; i += 1) {
     const item = sorted[i];
     if (item) map.delete(item[0]);
   }
@@ -110,11 +80,9 @@ function sanitizeCustoms(raw: unknown): Record<string, string> {
   const customs = nullRecord<string>();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return customs;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!isSafeKey(k)) continue;
-    if (typeof v === "string" && v.length > 0) {
-      const safe = sliceUtf16Safe(v, MAX_TEXT_CHARS);
-      if (safe.length > 0) customs[k] = safe;
-    }
+    if (!isSafeKey(k) || typeof v !== "string" || v.length === 0) continue;
+    const safe = sliceUtf16Safe(v, MAX_TEXT_CHARS);
+    if (safe.length > 0) customs[k] = safe;
   }
   return customs;
 }
@@ -126,195 +94,67 @@ function sanitizeDraft(raw: unknown): QuestionDraftValue | null {
     typeof obj.step === "number" && Number.isFinite(obj.step) && obj.step >= 0
       ? Math.floor(obj.step)
       : 0;
-  const picked = sanitizePicked(obj.picked);
-  const customs = sanitizeCustoms(obj.customs);
-  const singleDraft =
-    typeof obj.singleDraft === "string" ? sliceUtf16Safe(obj.singleDraft, MAX_TEXT_CHARS) : "";
-  const value: QuestionDraftValue = { step, picked, customs, singleDraft };
+  const value: QuestionDraftValue = {
+    step,
+    picked: sanitizePicked(obj.picked),
+    customs: sanitizeCustoms(obj.customs),
+    singleDraft:
+      typeof obj.singleDraft === "string" ? sliceUtf16Safe(obj.singleDraft, MAX_TEXT_CHARS) : "",
+  };
   return hasContent(value) ? value : null;
 }
 
-function parseEntries(raw: string | null): Map<string, StoredEntry> {
-  const out = new Map<string, StoredEntry>();
+function parseRaw(raw: string | null): Map<string, TimedEntry<QuestionDraftValue>> {
+  const out = new Map<string, TimedEntry<QuestionDraftValue>>();
   const parsed = parseLocalRecord(raw);
   if (!parsed) return out;
   for (const [k, entry] of Object.entries(parsed)) {
     if (!isSafeKey(k) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const e = entry as Record<string, unknown>;
     const value = sanitizeDraft(e.value);
-    if (value) {
-      const updatedAt =
-        typeof e.updatedAt === "number" &&
-        Number.isFinite(e.updatedAt) &&
-        e.updatedAt >= 0 &&
-        e.updatedAt <= Date.now() + MAX_FUTURE_SKEW_MS
-          ? e.updatedAt
-          : 0;
-      out.set(k, { value, updatedAt });
-    }
+    if (value) out.set(k, { value, updatedAt: sanitizeUpdatedAt(e.updatedAt) });
   }
-  pruneEntriesPreserving(out, MAX_ENTRIES);
+  pruneEntries(out);
   return out;
 }
 
-function mergeExternalIntoMemory(raw: string | null): void {
-  const external = parseEntries(raw);
-  if (!dirtyPersist) {
-    memory.clear();
-    for (const [k, v] of external) memory.set(k, v);
-    dirtyWrites.clear();
-    pendingDeletes.clear();
-    lastRawStorage = raw;
-    return;
-  }
-  const merged = new Map<string, StoredEntry>();
-  for (const k of new Set([...external.keys(), ...memory.keys()])) {
-    const ext = external.get(k);
-    const loc = memory.get(k);
-    const delTs = pendingDeletes.get(k);
-    if (dirtyWrites.has(k) && loc) {
-      merged.set(k, !ext || loc.updatedAt >= ext.updatedAt ? loc : ext);
-    } else if (ext && (delTs === undefined || ext.updatedAt > delTs)) {
-      merged.set(k, ext);
+const store = createBoundedRecordStore<QuestionDraftValue>({
+  storageKey: STORAGE_KEY,
+  debounceMs: PERSIST_DEBOUNCE_MS,
+  leadingFlush: false,
+  parseRaw,
+  serialize: (map) => (map.size === 0 ? null : Object.fromEntries(map)),
+  prune: pruneEntries,
+  shrinkSingle(value, attempt) {
+    const maxLen = Math.max(
+      value.singleDraft.length,
+      ...Object.values(value.customs).map((v) => v.length),
+    );
+    const limit = Math.floor(maxLen / 2 ** attempt);
+    if (limit < 1) return null;
+    const trimmedCustoms = nullRecord<string>();
+    for (const [ck, cv] of Object.entries(value.customs)) {
+      const safe = sliceUtf16Safe(cv, limit);
+      if (safe.length > 0) trimmedCustoms[ck] = safe;
     }
-  }
-  pruneEntriesPreserving(merged, MAX_ENTRIES, priorityPersistKey);
-  memory.clear();
-  for (const [k, v] of merged) memory.set(k, v);
-  if (raw === null && dirtyWrites.size === 0) {
-    clearTimer();
-    dirtyPersist = false;
-    pendingDeletes.clear();
-    priorityPersistKey = undefined;
-  }
-  lastRawStorage = raw;
-}
-
-function ensureWindowListeners(): void {
-  if (typeof window === "undefined") return;
-  if (!unloadBound) {
-    unloadBound = true;
-    const onUnload = () => flushQuestionDrafts();
-    window.addEventListener("pagehide", onUnload);
-    window.addEventListener("beforeunload", onUnload);
-  }
-  if (!storageBound) {
-    storageBound = true;
-    window.addEventListener("storage", (event: StorageEvent) => {
-      if (event.key !== null && event.key !== STORAGE_KEY) return;
-      const read = readLocalRawResult(STORAGE_KEY);
-      if (!read.ok) return;
-      if (hydrated && read.value === lastRawStorage) return;
-      hydrated = true;
-      mergeExternalIntoMemory(read.value);
-      emit();
-    });
-  }
-}
-
-function ensureSynced(): void {
-  ensureWindowListeners();
-  const read = readLocalRawResult(STORAGE_KEY);
-  // 瞬态读取异常绝不能折叠为 null 清空内存中的提问草稿。
-  if (!read.ok) return;
-  if (hydrated && read.value === lastRawStorage) return;
-  hydrated = true;
-  mergeExternalIntoMemory(read.value);
-}
-
-const emit = () => listeners.forEach((fn) => fn());
-const subscribe = (fn: () => void) => (listeners.add(fn), () => listeners.delete(fn));
-
-function writeMemoryWithQuotaFallback(priorityKey?: string): void {
-  pruneEntriesPreserving(memory, MAX_ENTRIES, priorityKey);
-  let written = writeLocalJson(STORAGE_KEY, memory.size === 0 ? null : Object.fromEntries(memory));
-  let degraded = false;
-  if (written === false && memory.size > 0) {
-    // 配额不足时仅对落盘副本淘汰/折半截断，绝不反向覆写活内存，保住用户当前完整回答。
-    const shrink = new Map(memory);
-    const sorted = [...shrink.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
-    for (const [k] of sorted) {
-      if (shrink.size <= 1) break;
-      if (k === priorityKey) continue;
-      shrink.delete(k);
-      written = writeLocalJson(STORAGE_KEY, Object.fromEntries(shrink));
-      if (written !== false) {
-        degraded = true;
-        break;
-      }
-    }
-    if (written === false && shrink.size === 1) {
-      const only = [...shrink.entries()][0];
-      if (only) {
-        const [onlyKey, onlyEntry] = only;
-        const maxLen = Math.max(
-          onlyEntry.value.singleDraft.length,
-          ...Object.values(onlyEntry.value.customs).map((v) => v.length),
-        );
-        let limit = Math.floor(maxLen / 2);
-        while (limit >= 1) {
-          const trimmedCustoms = nullRecord<string>();
-          for (const [ck, cv] of Object.entries(onlyEntry.value.customs)) {
-            const safe = sliceUtf16Safe(cv, limit);
-            if (safe.length > 0) trimmedCustoms[ck] = safe;
-          }
-          const trimmedValue: QuestionDraftValue = {
-            ...onlyEntry.value,
-            singleDraft: sliceUtf16Safe(onlyEntry.value.singleDraft, limit),
-            customs: trimmedCustoms,
-          };
-          // 跳过折半截断代理对后变成空串的僵尸条目。
-          if (!hasContent(trimmedValue)) break;
-          shrink.set(onlyKey, { ...onlyEntry, value: trimmedValue });
-          written = writeLocalJson(STORAGE_KEY, Object.fromEntries(shrink));
-          if (written !== false) {
-            degraded = true;
-            break;
-          }
-          limit = Math.floor(limit / 2);
-        }
-      }
-    }
-  }
-  if (written === false) return;
-  lastRawStorage = written;
-  if (degraded) return;
-  dirtyPersist = false;
-  dirtyWrites.clear();
-  pendingDeletes.clear();
-  priorityPersistKey = undefined;
-}
+    const trimmed: QuestionDraftValue = {
+      ...value,
+      singleDraft: sliceUtf16Safe(value.singleDraft, limit),
+      customs: trimmedCustoms,
+    };
+    return hasContent(trimmed) ? trimmed : null;
+  },
+});
 
 /** 立即刷空提问草稿防抖队列：写前重读合并外部变更并执行配额降级，无脏变更时直接返回。 */
-export function flushQuestionDrafts(): void {
-  clearTimer();
-  if (!dirtyPersist) return;
-  const read = readLocalRawResult(STORAGE_KEY);
-  if (read.ok && read.value !== lastRawStorage) mergeExternalIntoMemory(read.value);
-  writeMemoryWithQuotaFallback(priorityPersistKey);
-}
-
-function schedulePersist(priorityKey?: string): void {
-  if (priorityKey) priorityPersistKey = priorityKey;
-  if (typeof window === "undefined") {
-    flushQuestionDrafts();
-    return;
-  }
-  ensureWindowListeners();
-  clearTimer();
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    flushQuestionDrafts();
-  }, PERSIST_DEBOUNCE_MS);
-}
+export const flushQuestionDrafts = (): void => store.flush();
 
 export function getQuestionDraft(
   hubId: string | null,
   sessionId: string,
   requestId: string,
 ): QuestionDraftValue {
-  ensureSynced();
-  return memory.get(draftKey(hubId, sessionId, requestId))?.value ?? EMPTY_QUESTION_DRAFT;
+  return store.get(draftKey(hubId, sessionId, requestId)) ?? EMPTY_QUESTION_DRAFT;
 }
 
 export function patchQuestionDraft(
@@ -323,9 +163,8 @@ export function patchQuestionDraft(
   requestId: string,
   patch: Partial<QuestionDraftValue>,
 ): void {
-  ensureSynced();
   const key = draftKey(hubId, sessionId, requestId);
-  const prev = memory.get(key)?.value ?? EMPTY_QUESTION_DRAFT;
+  const prev = store.get(key) ?? EMPTY_QUESTION_DRAFT;
   const next: QuestionDraftValue = {
     step:
       patch.step !== undefined && Number.isFinite(patch.step)
@@ -338,103 +177,48 @@ export function patchQuestionDraft(
         ? sliceUtf16Safe(patch.singleDraft, MAX_TEXT_CHARS)
         : prev.singleDraft,
   };
-  if (!hasContent(next)) {
-    if (!memory.has(key)) return;
-    memory.delete(key);
-    dirtyWrites.delete(key);
-    pendingDeletes.set(key, Date.now());
-  } else {
-    memory.set(key, { value: next, updatedAt: Date.now() });
-    dirtyWrites.add(key);
-    pendingDeletes.delete(key);
-    pruneEntriesPreserving(memory, MAX_ENTRIES, key);
-  }
-  dirtyPersist = true;
-  schedulePersist(key);
-  emit();
+  if (!hasContent(next)) store.delete(key, false);
+  else store.set(key, next);
 }
 
 function clearQuestionDraft(hubId: string | null, sessionId: string, requestId: string): void {
-  ensureSynced();
-  const key = draftKey(hubId, sessionId, requestId);
-  if (!memory.delete(key)) return;
-  dirtyWrites.delete(key);
-  pendingDeletes.set(key, Date.now());
-  dirtyPersist = true;
-  flushQuestionDrafts();
-  emit();
+  store.delete(draftKey(hubId, sessionId, requestId), true);
+}
+
+function matchesPrefix(key: string, hub: string, sessionId?: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    return (
+      Array.isArray(parsed) &&
+      parsed[0] === hub &&
+      (sessionId === undefined || parsed[1] === sessionId)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function clearQuestionDraftsForSession(hubId: string | null, sessionId: string): void {
   if (!sessionId) return;
-  const targetHub = hubId ?? "";
-  ensureSynced();
-  let changed = false;
-  const now = Date.now();
-  for (const key of Array.from(memory.keys())) {
-    try {
-      const parsed: unknown = JSON.parse(key);
-      if (Array.isArray(parsed) && parsed[0] === targetHub && parsed[1] === sessionId) {
-        memory.delete(key);
-        dirtyWrites.delete(key);
-        pendingDeletes.set(key, now);
-        changed = true;
-      }
-    } catch {
-      // 忽略异常键
-    }
-  }
-  if (!changed) return;
-  dirtyPersist = true;
-  flushQuestionDrafts();
-  emit();
+  store.deleteWhere((key) => matchesPrefix(key, hubId ?? "", sessionId), true);
 }
 
 export function clearQuestionDraftsForHub(hubId: string | null): void {
   if (!hubId) return;
-  ensureSynced();
-  let changed = false;
-  const now = Date.now();
-  for (const key of Array.from(memory.keys())) {
-    try {
-      const parsed: unknown = JSON.parse(key);
-      if (Array.isArray(parsed) && parsed[0] === hubId) {
-        memory.delete(key);
-        dirtyWrites.delete(key);
-        pendingDeletes.set(key, now);
-        changed = true;
-      }
-    } catch {
-      // 忽略异常键
-    }
-  }
-  if (!changed) return;
-  dirtyPersist = true;
-  flushQuestionDrafts();
-  emit();
+  store.deleteWhere((key) => matchesPrefix(key, hubId), true);
 }
 
-export function resetQuestionDraftsForTest(): void {
-  clearTimer();
-  memory.clear();
-  dirtyWrites.clear();
-  pendingDeletes.clear();
-  hydrated = false;
-  lastRawStorage = null;
-  dirtyPersist = false;
-  priorityPersistKey = undefined;
-  removeLocalRaw(STORAGE_KEY);
-  emit();
-}
+export const resetQuestionDraftsForTest = (): void => store.resetForTest();
 
 export function useQuestionDraft(
   hubId: string | null,
   sessionId: string,
   requestId: string,
 ): [QuestionDraftValue, (patch: Partial<QuestionDraftValue>) => void, () => void] {
+  const key = draftKey(hubId, sessionId, requestId);
   const value = useSyncExternalStore(
-    subscribe,
-    () => getQuestionDraft(hubId, sessionId, requestId),
+    store.subscribe,
+    () => store.getCached(key) ?? EMPTY_QUESTION_DRAFT,
     () => EMPTY_QUESTION_DRAFT,
   );
   const patch = useCallback(

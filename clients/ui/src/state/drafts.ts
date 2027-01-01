@@ -1,5 +1,6 @@
 // 按 Hub 隔离的草稿暂存与新建草稿保护（纯文字防抖落盘至 localStorage，不上传、不跨 Hub 混用）。
 
+import { hasOwn, isSafeKey, ownGet } from "../lib/utils";
 import { clearPersistedDraftsForHub, persistHubDraft } from "./draftPersistence";
 import type { AgentModelSelection } from "./modelPrefs";
 import type { Draft, PermissionMode, ProviderKind } from "./types";
@@ -29,16 +30,6 @@ interface DraftSlice {
 
 type DraftPatch = Partial<Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts">>;
 type NewChatOpts = { dir?: string | null; noDir?: boolean; initialDraft?: string };
-
-const hasOwn = (obj: object, key: string): boolean =>
-  Object.prototype.hasOwnProperty.call(obj, key);
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
-const ownGet = <T>(
-  record: Record<string, T> | undefined,
-  key: string | null | undefined,
-): T | undefined =>
-  record && key && isSafeKey(key) && hasOwn(record, key) ? record[key] : undefined;
 
 export const EMPTY_DRAFT: Draft = { text: "", images: [] };
 

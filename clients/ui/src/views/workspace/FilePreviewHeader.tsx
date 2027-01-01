@@ -13,7 +13,8 @@ import { Icon } from "../../components/Icon";
 import { IconButton, InlineStepper } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
-import { isOnThisMachine } from "../../state/localHub";
+import { useIsLocalHub } from "../../state/selectors";
+import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import type { OutlineSymbol } from "../../lib/codeOutline";
@@ -54,6 +55,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onToggleDiffLayout?: () => void;
   outlineSymbols?: readonly OutlineSymbol[];
   onSelectOutline?: (line: number) => void;
+  onMenuDemand?: () => void;
   targetLine?: number;
   highlightEndLine?: number;
   displayedSource: string;
@@ -135,14 +137,10 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
     moreRef.current?.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
   }, [moreOpen]);
 
-  const session = useMesh((s) => s.sessions.find((item) => item.id === props.sessionId));
-  const sessionCwd = session?.cwd ?? null;
-  const hub = useMesh((s) => s.hubs.find((item) => item.hubId === s.hubId));
+  const sessionCwd = useMesh((s) => sessionById(s.sessions, props.sessionId)?.cwd ?? null);
+  const isLocalHub = useIsLocalHub();
   const canOpenEditor = Boolean(
-    !props.deleted &&
-    (props.isExternal || sessionCwd) &&
-    canOpenWorkspaceEditor() &&
-    isOnThisMachine(hub),
+    !props.deleted && (props.isExternal || sessionCwd) && canOpenWorkspaceEditor() && isLocalHub,
   );
   const review = props.review;
   const showReviewNav = Boolean(review && review.files.length >= 2 && props.onStepReview);
@@ -264,7 +262,10 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             active={moreOpen || effectiveOutlineOpen}
             onClick={() => {
               setOutlineOpen(false);
-              setMoreOpen((v) => !v);
+              setMoreOpen((v) => {
+                if (!v) props.onMenuDemand?.();
+                return !v;
+              });
             }}
           >
             <Icon name="more" size={14} />

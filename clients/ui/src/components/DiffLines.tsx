@@ -1,4 +1,4 @@
-// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、横滑贴左、左右对照、Diff 内搜索与上下文展开。
+// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、横滑贴左、左右对照虚拟滚动、Diff 内搜索与上下文展开。
 
 import {
   memo,
@@ -11,7 +11,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { useAutoLoadOnScroll, useFontScale } from "./asyncHooks";
+import { useFontScale } from "./asyncHooks";
 import {
   applyGapExpansion,
   buildExpandedSideBySideRows,
@@ -43,9 +43,11 @@ import {
   type DiffSelectedRange,
 } from "./DiffFileSection";
 import { hasStructuredHeaders, parseUnifiedDiff, type DiffFileBlock } from "./diffParser";
-import { DiffSearchBar, useDiffPaneSearch } from "./DiffSearchBar";
+import { useDiffPaneSearch } from "./DiffSearchBar";
 import { DiffSideBySide } from "./DiffSideBySide";
-import { buildBlockDiffModel } from "./diffWord";
+import { buildBlockDiffModel, type BlockDiffModel } from "./diffWord";
+import { InlineSearchBar } from "./InlineSearchBar";
+import { detectCodeLanguage, useSyntaxLanguages } from "./syntax";
 import { useVirtualWindow } from "./useVirtualWindow";
 import syntaxStyles from "./syntax.module.css";
 import searchStyles from "./SearchControls.module.css";
@@ -55,7 +57,6 @@ export type { DiffLineClickInfo } from "./DiffFileSection";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
-const SPLIT_BATCH_SIZE = 400;
 const PANE_ROW_H = 19;
 const CARD_ROW_H = 17;
 const HEADER_ROW_H = 32;
@@ -108,18 +109,42 @@ export const DiffLines = memo(function DiffLines(props: {
     () => parsedBlocks ?? parseUnifiedDiff(diff, filePath),
     [parsedBlocks, diff, filePath],
   );
-  const blockModels = useMemo(
-    () => blocks.map((block) => buildBlockDiffModel(block.lines, block.key)),
-    [blocks],
-  );
+  const blockLangs = useMemo(() => {
+    const seen = new Set<string>();
+    for (const b of blocks) {
+      const lang = detectCodeLanguage(b.path || filePath);
+      if (lang) seen.add(lang);
+    }
+    return seen.size > 0 ? [...seen] : [];
+  }, [blocks, filePath]);
+  useSyntaxLanguages(blockLangs);
 
   const hasBlocks = blocks.length > 0;
   const showFileHeaders = collapsibleFiles && hasStructuredHeaders(blocks);
   const isSplit = isPane && layout === "split";
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
-  const [splitLimit, setSplitLimit] = useState(SPLIT_BATCH_SIZE);
   const collapsedRef = useRef(collapsedMap);
   collapsedRef.current = collapsedMap;
+
+  // 惰性按块缓存词级差异与分栏模型：跳过折叠块，且 unified 模式不分配 sideBySideRows。
+  const modelCacheRef = useRef(
+    new WeakMap<DiffFileBlock, { unified?: BlockDiffModel; split?: BlockDiffModel }>(),
+  );
+  const blockModels = useMemo<(BlockDiffModel | null)[]>(() => {
+    const cache = modelCacheRef.current;
+    return blocks.map((block) => {
+      if (collapsedMap[block.key]) return null;
+      let slot = cache.get(block);
+      if (!slot) {
+        slot = {};
+        cache.set(block, slot);
+      }
+      if (isSplit) {
+        return (slot.split ??= buildBlockDiffModel(block.lines, block.key, true));
+      }
+      return (slot.unified ??= slot.split ?? buildBlockDiffModel(block.lines, block.key, false));
+    });
+  }, [blocks, collapsedMap, isSplit]);
 
   // 上下文按需展开状态（按 blocks 切换重置，首次点击才懒加载源码）
   const [expansions, setExpansions] = useState<GapExpansionMap>({});
@@ -129,11 +154,9 @@ export const DiffLines = memo(function DiffLines(props: {
   const sourcePromiseRef = useRef<Promise<string[] | null> | null>(null);
   const paneHostRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLPreElement | null>(null);
-  const splitSentinelRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     setCollapsedMap({});
-    setSplitLimit(SPLIT_BATCH_SIZE);
     sourceGenRef.current += 1;
     sourcePromiseRef.current = null;
     setExpansions({});
@@ -214,6 +237,7 @@ export const DiffLines = memo(function DiffLines(props: {
   const blockItems = useMemo<DiffDisplayItem[][]>(
     () =>
       blocks.map((block, bi) => {
+        if (collapsedMap[block.key]) return [];
         const expanded = expandBlockDisplayItems(
           block,
           effectiveSourceLines,
@@ -222,14 +246,22 @@ export const DiffLines = memo(function DiffLines(props: {
         );
         return cleanDiffDisplayItems(expanded, hideLeadingTopHunk && bi === 0);
       }),
-    [blocks, effectiveSourceLines, effectiveExpansions, allowContextExpand, hideLeadingTopHunk],
+    [
+      blocks,
+      collapsedMap,
+      effectiveSourceLines,
+      effectiveExpansions,
+      allowContextExpand,
+      hideLeadingTopHunk,
+    ],
   );
 
   const sideBySideBlocks = useMemo<ExpandedSideBySideRow[][]>(() => {
     if (!isSplit) return [];
     return blocks.map((block, bi) => {
+      const model = blockModels[bi];
+      if (!model) return [];
       const items = blockItems[bi]!;
-      const model = blockModels[bi]!;
       const changed =
         items.length !== block.lines.length || items.some((it) => it.kind === "gap" || it.expanded);
       return changed
@@ -291,8 +323,12 @@ export const DiffLines = memo(function DiffLines(props: {
   );
 
   const totalUncollapsedRows = useMemo(
-    () => blockItems.reduce((acc, items) => acc + (showFileHeaders ? 1 : 0) + items.length, 0),
-    [blockItems, showFileHeaders],
+    () =>
+      blocks.reduce((acc, block, bi) => {
+        const len = collapsedMap[block.key] ? block.lines.length : (blockItems[bi]?.length ?? 0);
+        return acc + (showFileHeaders ? 1 : 0) + len;
+      }, 0),
+    [blocks, blockItems, collapsedMap, showFileHeaders],
   );
   const useUnifiedLayout = !isSplit && totalUncollapsedRows > VIRTUAL_THRESHOLD;
 
@@ -325,14 +361,18 @@ export const DiffLines = memo(function DiffLines(props: {
     rootRef.current?.style.setProperty("--diff-header-h", `${headerHeight}px`);
   }, [rowHeight, headerHeight, hasBlocks]);
 
+  const resolveDiffScroller = useCallback(
+    () => (rootRef.current ? findDiffScrollContainer(rootRef.current, isPane) : null),
+    [isPane],
+  );
+
   const { start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } = useVirtualWindow({
     count: flatRows.length,
     rowHeight,
     offsets,
     threshold: VIRTUAL_THRESHOLD,
     overscan: OVERSCAN_LINES,
-    resolveScroller: () =>
-      rootRef.current ? findDiffScrollContainer(rootRef.current, isPane) : null,
+    resolveScroller: resolveDiffScroller,
     anchorRef: rootRef,
     resetKey: diff,
   });
@@ -349,9 +389,8 @@ export const DiffLines = memo(function DiffLines(props: {
     collapsedMap,
     offsets,
     rowHeight,
-    splitLimit,
-    splitBatchSize: SPLIT_BATCH_SIZE,
-    setSplitLimit,
+    headerHeight,
+    showFileHeaders,
     controlledOpen: controlledSearchOpen,
     onOpenChange: onSearchOpenChange,
     externalFocusTick: searchFocusTick,
@@ -370,32 +409,7 @@ export const DiffLines = memo(function DiffLines(props: {
     singleSplitRows: sideBySideBlocks[0],
     offsets,
     rowHeight,
-    splitLimit,
-    splitBatchSize: SPLIT_BATCH_SIZE,
-    setSplitLimit,
     scrollerRef: rootRef,
-  });
-
-  const splitRemainingLines = useMemo(() => {
-    if (!isSplit || !hasBlocks) return 0;
-    let total = 0;
-    for (let bi = 0; bi < blocks.length; bi += 1) {
-      if (collapsedMap[blocks[bi]!.key]) continue;
-      total += (sideBySideBlocks[bi] ?? blockModels[bi]!.sideBySideRows).length;
-    }
-    return Math.max(0, total - splitLimit);
-  }, [isSplit, hasBlocks, blocks, collapsedMap, sideBySideBlocks, blockModels, splitLimit]);
-
-  const loadMoreSplit = useCallback(() => setSplitLimit((prev) => prev + SPLIT_BATCH_SIZE), []);
-
-  useAutoLoadOnScroll({
-    enabled: isSplit && splitRemainingLines > 0,
-    sentinelRef: splitSentinelRef,
-    resolveScroller: () =>
-      rootRef.current ? findDiffScrollContainer(rootRef.current, isPane) : null,
-    thresholdPx: 280,
-    triggerKey: splitLimit,
-    onLoadMore: loadMoreSplit,
   });
 
   const isFlatPane = isPane && !showFileHeaders && blocks.length === 1;
@@ -457,7 +471,8 @@ export const DiffLines = memo(function DiffLines(props: {
             filePath={item.filePath}
             line={item.line}
             wordSegments={item.wordSegments}
-            searchRanges={search.rangeMap?.get(item.key)}
+            searchRanges={search.matchesByRow?.get(item.key)}
+            activeMatchIndex={search.activeRowKey === item.key ? search.activeMatchIndex : -1}
             expanded={item.expanded}
             selectable={selectable}
             selected={isLineSelected(item.filePath, item.line, selectedRange)}
@@ -483,26 +498,15 @@ export const DiffLines = memo(function DiffLines(props: {
       </pre>
     );
   } else {
-    let remainingSplit = isSplit ? splitLimit : Number.POSITIVE_INFINITY;
-    let totalRemainingLines = 0;
-
     content = (
       <pre ref={rootRef} className={cls}>
         {toolbar}
         {blocks.map((block, bi) => {
           const collapsed = Boolean(collapsedMap[block.key]);
-          const model = blockModels[bi]!;
+          const model = blockModels[bi];
           const items = blockItems[bi]!;
           if (isSplit) {
-            const allRows = sideBySideBlocks[bi] ?? model.sideBySideRows;
-            const visibleRows =
-              !collapsed && allRows.length > remainingSplit
-                ? allRows.slice(0, Math.max(0, remainingSplit))
-                : allRows;
-            if (!collapsed) {
-              totalRemainingLines += Math.max(0, allRows.length - visibleRows.length);
-              remainingSplit = Math.max(0, remainingSplit - visibleRows.length);
-            }
+            const allRows = sideBySideBlocks[bi] ?? [];
             return (
               <section key={block.key} className={styles.fileSection} data-diff-file={block.path}>
                 {showFileHeaders ? (
@@ -516,8 +520,13 @@ export const DiffLines = memo(function DiffLines(props: {
                 {!collapsed ? (
                   <DiffSideBySide
                     filePath={block.path}
-                    rows={visibleRows}
-                    searchRangeMap={search.rangeMap}
+                    rows={allRows}
+                    rowHeight={rowHeight}
+                    resolveScroller={resolveDiffScroller}
+                    searchRangeMap={search.matchesByRow}
+                    activeRowKey={search.activeRowKey}
+                    activeMirrorRowKey={search.activeMirrorRowKey}
+                    activeMatchIndex={search.activeMatchIndex}
                     loadingGapId={loadingGapId}
                     selectable={selectable}
                     selectedRange={selectedRange}
@@ -534,8 +543,10 @@ export const DiffLines = memo(function DiffLines(props: {
               key={block.key}
               block={block}
               items={items}
-              wordDiffByIndex={model.wordDiffByIndex}
-              searchRangeMap={search.rangeMap}
+              wordDiffByIndex={model?.wordDiffByIndex}
+              searchRangeMap={search.matchesByRow}
+              activeRowKey={search.activeRowKey}
+              activeMatchIndex={search.activeMatchIndex}
               loadingGapId={loadingGapId}
               collapsed={collapsed}
               showHeader={showFileHeaders}
@@ -548,17 +559,6 @@ export const DiffLines = memo(function DiffLines(props: {
             />
           );
         })}
-        {isSplit && totalRemainingLines > 0 ? (
-          <button
-            ref={splitSentinelRef}
-            type="button"
-            className={styles.loadMoreBtn}
-            onClick={loadMoreSplit}
-          >
-            继续加载后续 {Math.min(SPLIT_BATCH_SIZE, totalRemainingLines)} 行（剩余{" "}
-            {totalRemainingLines} 行）
-          </button>
-        ) : null}
       </pre>
     );
   }
@@ -568,12 +568,26 @@ export const DiffLines = memo(function DiffLines(props: {
   return (
     <div ref={paneHostRef} className={searchStyles.paneHost} tabIndex={-1}>
       {search.searchOpen ? (
-        <DiffSearchBar
+        <InlineSearchBar
+          floating
+          arrowNav
+          preserveSpaces
+          clearable
           query={search.query}
           total={search.total}
           truncated={search.truncated}
           activeIndex={search.activeIndex}
           focusTick={search.focusTick}
+          placeholder="查找 Diff…"
+          inputAriaLabel="在 Diff 内查找"
+          barAriaLabel="Diff 内搜索"
+          prevTitle="上一处（Shift+Enter / ↑）"
+          nextTitle="下一处（Enter / ↓）"
+          closeTitle="关闭搜索（Esc）"
+          prevAriaLabel="上一处匹配"
+          nextAriaLabel="下一处匹配"
+          closeAriaLabel="关闭搜索"
+          clearAriaLabel="清空搜索"
           onChange={search.setQuery}
           onPrev={() => search.stepSearch(-1)}
           onNext={() => search.stepSearch(1)}

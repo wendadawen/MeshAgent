@@ -1,15 +1,6 @@
-// Diff 面板右上角浮层精简搜索条与配套搜索控制 Hook（仿 VS Code 浮层，不占文档流高度）。
+// Diff 面板内搜索控制 Hook（⌘F/Ctrl+F 监听、匹配扫描、稳定 matchesByRow + 轻量活跃索引与命中平滑居中滚动）。
 
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type RefObject } from "react";
 import {
   buildSearchRangeMap,
   collectSplitSearchMatches,
@@ -19,16 +10,7 @@ import {
   type ExpandedSideBySideRow,
 } from "./diffContext";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
-import { Icon } from "./Icon";
-import { IconButton } from "./controls";
-import {
-  hasBlockingOverlay,
-  isEditableTarget,
-  isNativeImeEvent,
-  useCompositionGuard,
-} from "./keys";
-import { registerEscapeHandler } from "./overlayCore";
-import styles from "./SearchControls.module.css";
+import { hasBlockingOverlay, isEditableTarget, isNativeImeEvent } from "./keys";
 
 function isElementVisible(el: HTMLElement): boolean {
   if (el.closest("[hidden], [inert]")) return false;
@@ -56,7 +38,7 @@ export interface SearchableFlatLine {
   line?: ParsedDiffLine;
 }
 
-/** 管理 Diff 面板内搜索状态、⌘F/Ctrl+F 监听、匹配扫描、分栏批次放开与命中平滑居中滚动。 */
+/** 管理 Diff 面板内搜索状态、⌘F/Ctrl+F 监听、匹配扫描、稳定行级高亮映射与命中平滑居中滚动。 */
 export function useDiffPaneSearch(opts: {
   enabled: boolean;
   hasBlocks: boolean;
@@ -69,9 +51,8 @@ export function useDiffPaneSearch(opts: {
   collapsedMap: Readonly<Record<string, boolean>>;
   offsets: readonly number[] | undefined;
   rowHeight: number;
-  splitLimit: number;
-  splitBatchSize: number;
-  setSplitLimit: (next: number) => void;
+  headerHeight?: number;
+  showFileHeaders?: boolean;
   controlledOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   externalFocusTick?: number;
@@ -90,9 +71,8 @@ export function useDiffPaneSearch(opts: {
     collapsedMap,
     offsets,
     rowHeight,
-    splitLimit,
-    splitBatchSize,
-    setSplitLimit,
+    headerHeight = 32,
+    showFileHeaders = false,
     controlledOpen,
     onOpenChange,
     externalFocusTick = 0,
@@ -227,9 +207,10 @@ export function useDiffPaneSearch(opts: {
     matches.length > 0 ? ((activeHitIdx % matches.length) + matches.length) % matches.length : 0;
   const activeMatch = matches[safeHitIdx] ?? null;
 
-  const rangeMap = useMemo(
-    () => (searchOpen && matches.length > 0 ? buildSearchRangeMap(matches, safeHitIdx) : undefined),
-    [searchOpen, matches, safeHitIdx],
+  // 仅随 matches 重建稳定映射（不依赖 safeHitIdx），步进搜索时只重渲染旧/新两行。
+  const matchesByRow = useMemo(
+    () => (searchOpen && matches.length > 0 ? buildSearchRangeMap(matches, -1) : undefined),
+    [searchOpen, matches],
   );
 
   const stepSearch = useCallback(
@@ -240,31 +221,6 @@ export function useDiffPaneSearch(opts: {
     },
     [matches.length],
   );
-
-  useEffect(() => {
-    if (!isSplit || !activeMatch) return;
-    let rowIdx = 0;
-    for (let bi = 0; bi < blocks.length; bi += 1) {
-      if (collapsedMap[blocks[bi]!.key]) continue;
-      for (const row of sideBySideBlocks[bi] ?? []) {
-        rowIdx += 1;
-        if (`${row.key}:l` === activeMatch.rowKey || `${row.key}:r` === activeMatch.rowKey) {
-          if (rowIdx > splitLimit)
-            setSplitLimit(Math.ceil(rowIdx / splitBatchSize) * splitBatchSize);
-          return;
-        }
-      }
-    }
-  }, [
-    activeMatch,
-    isSplit,
-    blocks,
-    collapsedMap,
-    sideBySideBlocks,
-    splitLimit,
-    splitBatchSize,
-    setSplitLimit,
-  ]);
 
   useLayoutEffect(() => {
     if (!searchOpen || !activeMatch || !scrollerRef.current) return;
@@ -281,17 +237,38 @@ export function useDiffPaneSearch(opts: {
         (el) => el.dataset.diffRowKey === activeMatch.rowKey,
       ) ??
       null;
-    if (!hit) return;
-    const scrollerRect = scroller.getBoundingClientRect();
-    const hitRect = hit.getBoundingClientRect();
-    if (scrollerRect.height > 0 && hitRect.height > 0) {
-      const targetTop =
-        scroller.scrollTop +
-        (hitRect.top - scrollerRect.top) -
-        (scrollerRect.height - hitRect.height) / 2;
-      scrollVerticalSmooth(scroller, targetTop);
-    } else {
-      hit.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    if (hit) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const hitRect = hit.getBoundingClientRect();
+      if (scrollerRect.height > 0 && hitRect.height > 0) {
+        const targetTop =
+          scroller.scrollTop +
+          (hitRect.top - scrollerRect.top) -
+          (scrollerRect.height - hitRect.height) / 2;
+        scrollVerticalSmooth(scroller, targetTop);
+      } else {
+        hit.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      }
+      return;
+    }
+    // 分栏虚拟滚动中命中行在屏外时，按行序估算纵向偏移平滑滚入视口。
+    if (isSplit) {
+      let accY = 0;
+      for (let bi = 0; bi < blocks.length; bi += 1) {
+        if (showFileHeaders) accY += headerHeight;
+        if (collapsedMap[blocks[bi]!.key]) continue;
+        for (const row of sideBySideBlocks[bi] ?? []) {
+          if (`${row.key}:l` === activeMatch.rowKey || `${row.key}:r` === activeMatch.rowKey) {
+            const targetTop = Math.max(
+              0,
+              accY - Math.max(0, scroller.clientHeight - rowHeight) / 2,
+            );
+            scrollVerticalSmooth(scroller, targetTop);
+            return;
+          }
+          accY += rowHeight;
+        }
+      }
     }
   }, [
     searchOpen,
@@ -300,7 +277,12 @@ export function useDiffPaneSearch(opts: {
     useUnifiedLayout,
     offsets,
     rowHeight,
-    splitLimit,
+    headerHeight,
+    showFileHeaders,
+    isSplit,
+    blocks,
+    collapsedMap,
+    sideBySideBlocks,
     scrollerRef,
   ]);
 
@@ -312,204 +294,11 @@ export function useDiffPaneSearch(opts: {
     truncated,
     activeIndex: safeHitIdx,
     focusTick: externalFocusTick + internalFocusTick,
-    rangeMap,
+    matchesByRow,
+    activeRowKey: activeMatch?.rowKey ?? null,
+    activeMirrorRowKey: activeMatch?.mirrorRowKey ?? null,
+    activeMatchIndex: activeMatch ? activeMatch.index : -1,
     stepSearch,
     closeSearch,
   };
 }
-
-export const DiffSearchBar = memo(function DiffSearchBar(props: {
-  query: string;
-  total: number;
-  truncated?: boolean;
-  activeIndex: number;
-  focusTick?: number;
-  onChange: (next: string) => void;
-  onPrev: () => void;
-  onNext: () => void;
-  onClose: () => void;
-}) {
-  const {
-    query,
-    total,
-    truncated = false,
-    activeIndex,
-    focusTick = 0,
-    onChange,
-    onPrev,
-    onNext,
-    onClose,
-  } = props;
-  const barRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const prevFocusRef = useRef<Element | null>(null);
-  const restoreFocusRef = useRef(false);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const ime = useCompositionGuard();
-
-  const closeWithRestore = useCallback(() => {
-    restoreFocusRef.current = true;
-    onCloseRef.current();
-  }, []);
-
-  useEffect(() => {
-    prevFocusRef.current = document.activeElement;
-    inputRef.current?.focus({ preventScroll: true });
-    inputRef.current?.select();
-    return () => {
-      if (!restoreFocusRef.current) return;
-      restoreFocusRef.current = false;
-      const cur = document.activeElement;
-      const prev = prevFocusRef.current;
-      if (
-        prev instanceof HTMLElement &&
-        prev.isConnected &&
-        !prev.closest("[hidden], [inert]") &&
-        !("disabled" in prev && Boolean((prev as HTMLButtonElement).disabled)) &&
-        (cur === document.body || cur === null || Boolean(barRef.current?.contains(cur)))
-      ) {
-        prev.focus({ preventScroll: true });
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (focusTick <= 0) return;
-    inputRef.current?.focus({ preventScroll: true });
-    inputRef.current?.select();
-  }, [focusTick]);
-
-  useEffect(() => {
-    return registerEscapeHandler(() => {
-      const bar = barRef.current;
-      if (!bar || !isElementVisible(bar)) return false;
-      const activeSearch = document.activeElement?.closest("[data-diff-search-bar]");
-      if (activeSearch && activeSearch !== bar) return false;
-      if (hasBlockingOverlay(bar)) return false;
-      closeWithRestore();
-      return true;
-    }, 1);
-  }, [closeWithRestore]);
-
-  const hasQuery = query.length > 0;
-  const safeTotal = Number.isFinite(total) && total > 0 ? Math.trunc(total) : 0;
-  const rawActive = Number.isFinite(activeIndex) ? Math.trunc(activeIndex) : 0;
-  const clampedActive = safeTotal > 0 ? Math.min(Math.max(0, rawActive), safeTotal - 1) : 0;
-  const counter = !hasQuery
-    ? ""
-    : safeTotal === 0
-      ? "0 / 0"
-      : `${clampedActive + 1} / ${safeTotal}${truncated ? "+" : ""}`;
-
-  return (
-    <div
-      ref={barRef}
-      data-diff-search-bar=""
-      className={styles.floatBar}
-      role="search"
-      aria-label="Diff 内搜索"
-      onKeyDown={(e) => {
-        if (e.key !== "Escape") return;
-        if (ime.shouldIgnoreKeyDown(e)) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
-        if (hasBlockingOverlay(barRef.current)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        closeWithRestore();
-      }}
-    >
-      <div className={`${styles.field} ${styles.boxed}`}>
-        <Icon name="search" size={13} className={styles.ico} />
-        <input
-          ref={inputRef}
-          type="text"
-          className={styles.input}
-          value={query}
-          placeholder="查找 Diff…"
-          aria-label="在 Diff 内查找"
-          onChange={(e) => onChange(e.target.value)}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (ime.shouldIgnoreKeyDown(e)) {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-              }
-              return;
-            }
-            if (e.key === "Escape") {
-              if (hasBlockingOverlay(barRef.current)) return;
-              e.preventDefault();
-              e.stopPropagation();
-              closeWithRestore();
-            } else if (e.key === "Enter") {
-              e.preventDefault();
-              if (safeTotal > 0) {
-                if (e.shiftKey) onPrev();
-                else onNext();
-              }
-            } else if (e.key === "ArrowDown") {
-              e.preventDefault();
-              if (safeTotal > 0) onNext();
-            } else if (e.key === "ArrowUp") {
-              e.preventDefault();
-              if (safeTotal > 0) onPrev();
-            }
-          }}
-        />
-        {query ? (
-          <button
-            type="button"
-            className={styles.clear}
-            aria-label="清空搜索"
-            onClick={() => {
-              onChange("");
-              inputRef.current?.focus({ preventScroll: true });
-            }}
-          >
-            <Icon name="x" size={11} />
-          </button>
-        ) : null}
-      </div>
-      {counter ? (
-        <span
-          className={safeTotal === 0 ? `${styles.count} ${styles.countZero}` : styles.count}
-          title={truncated ? `仅统计前 ${safeTotal} 处匹配` : undefined}
-        >
-          {counter}
-        </span>
-      ) : null}
-      <IconButton
-        size="sm"
-        title="上一处（Shift+Enter / ↑）"
-        aria-label="上一处匹配"
-        disabled={safeTotal === 0}
-        onClick={onPrev}
-      >
-        <Icon name="up" size={13} />
-      </IconButton>
-      <IconButton
-        size="sm"
-        title="下一处（Enter / ↓）"
-        aria-label="下一处匹配"
-        disabled={safeTotal === 0}
-        onClick={onNext}
-      >
-        <Icon name="down" size={13} />
-      </IconButton>
-      <IconButton
-        size="sm"
-        title="关闭搜索（Esc）"
-        aria-label="关闭搜索"
-        onClick={closeWithRestore}
-      >
-        <Icon name="x" size={13} />
-      </IconButton>
-    </div>
-  );
-});

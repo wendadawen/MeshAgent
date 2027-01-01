@@ -104,12 +104,6 @@
   color: var(--color-text-3);
 }
 
-.cbLang {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .cbActions {
   display: inline-flex;
   align-items: center;
@@ -216,30 +210,6 @@
   flex: 1;
 }
 
-.act {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  font-family: var(--font-sans);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .act:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
-.done {
-  color: var(--color-ok-fg);
-}
-
 .canvas {
   padding: 12px 14px 16px;
   overflow-x: auto;
@@ -266,28 +236,4 @@
   visibility: hidden;
   pointer-events: none;
   contain: layout style;
-}
-
-.source {
-  padding: 2px 14px 13px;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-  font-size: var(--fs-ui);
-  line-height: 1.6;
-  white-space: pre;
-  color: var(--color-text);
-}
-
-@media (pointer: coarse) {
-  .act {
-    position: relative;
-    height: 26px;
-    padding: 0 var(--space-2);
-  }
-
-  .act::before {
-    content: "";
-    position: absolute;
-    inset: -8px -4px;
-  }
 }

@@ -20,6 +20,12 @@ import {
   useNarrowSheet,
   useViewportReposition,
 } from "./overlayCore";
+import {
+  pushOverlayMask,
+  useBackdropDismiss,
+  useOverlayMaskCount,
+  useRegisterOverlayMask,
+} from "./overlayMask";
 import layout from "./layout.module.css";
 import styles from "./overlays.module.css";
 
@@ -27,10 +33,14 @@ export {
   Lightbox,
   clampToViewport,
   getViewportRect,
+  pushOverlayMask,
   registerEscapeHandler,
   suppressNextClick,
+  useBackdropDismiss,
   useDismissOnObscured,
   useFocusTrap,
+  useOverlayMaskCount,
+  useRegisterOverlayMask,
   useViewportReposition,
 };
 
@@ -99,8 +109,8 @@ export function Popover(props: {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const sheetOvlRef = useRef<HTMLDivElement>(null);
-  const backdropDownRef = useRef(false);
   const { placement, mobileSheet = false, sheetTitle, onDismiss, contentRef } = props;
+  const sheetBackdrop = useBackdropDismiss(onDismiss, { stopPropagation: true });
   const dismissRef = useRef(onDismiss);
   dismissRef.current = onDismiss;
   const asSheet = useNarrowSheet(mobileSheet);
@@ -147,6 +157,7 @@ export function Popover(props: {
 
   useOverlayVisualViewport(sheetOvlRef, asSheet);
   useFocusTrap(popRef, asSheet, () => !blurredInputRef.current);
+  useRegisterOverlayMask(true);
 
   // 桌面端 Portal 脱离触发按钮 Tab 序：移焦至弹层、约束 Tab/Shift+Tab 不逃逸背景，按 Escape 安全归还焦点。
   useEffect(() => {
@@ -295,26 +306,7 @@ export function Popover(props: {
       <>
         <span ref={anchorRef} className={styles.popAnchor} aria-hidden="true" />
         {createPortal(
-          <div
-            ref={sheetOvlRef}
-            data-mesh-popover=""
-            className={styles.popOvl}
-            onPointerDown={(e) => {
-              backdropDownRef.current = e.target === e.currentTarget;
-              if (backdropDownRef.current) e.stopPropagation();
-            }}
-            onPointerCancel={() => {
-              backdropDownRef.current = false;
-            }}
-            onClick={(e) => {
-              const fromBackdrop = backdropDownRef.current;
-              backdropDownRef.current = false;
-              if (fromBackdrop && e.target === e.currentTarget) {
-                e.stopPropagation();
-                onDismiss?.();
-              }
-            }}
-          >
+          <div ref={sheetOvlRef} data-mesh-popover="" className={styles.popOvl} {...sheetBackdrop}>
             <div
               ref={setPopRef}
               tabIndex={-1}
@@ -414,11 +406,12 @@ export function Dialog(props: {
   const { onClose, closeDisabled = false } = props;
   const ovlRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const backdropDownRef = useRef(false);
+  const backdrop = useBackdropDismiss(onClose, { enabled: !closeDisabled });
   const close = useRef(onClose);
   close.current = onClose;
   useOverlayVisualViewport(ovlRef, true);
   useFocusTrap(dialogRef, true);
+  useRegisterOverlayMask(true);
   useEffect(() => {
     const offEscape = registerEscapeHandler(() => {
       if (closeDisabled) return true;
@@ -430,21 +423,7 @@ export function Dialog(props: {
     };
   }, [closeDisabled]);
   return createPortal(
-    <div
-      ref={ovlRef}
-      className={styles.ovl}
-      onPointerDown={(e) => {
-        backdropDownRef.current = !closeDisabled && e.target === e.currentTarget;
-      }}
-      onPointerCancel={() => {
-        backdropDownRef.current = false;
-      }}
-      onClick={(e) => {
-        const fromBackdrop = backdropDownRef.current;
-        backdropDownRef.current = false;
-        if (!closeDisabled && fromBackdrop && e.target === e.currentTarget) onClose();
-      }}
-    >
+    <div ref={ovlRef} className={styles.ovl} {...backdrop}>
       <div
         ref={dialogRef}
         tabIndex={-1}

@@ -45,6 +45,8 @@ export interface LineSearchRange {
   start: number;
   end: number;
   active: boolean;
+  /** 可选全局命中序号（配合稳定 matchesByRow，仅在行内按 activeHitIndex 动态判定活跃高亮）。 */
+  matchIndex?: number;
 }
 
 interface StandardHunkSpan {
@@ -462,7 +464,7 @@ export function collectSplitSearchMatches(
   return matches;
 }
 
-/** 按行键聚合搜索高亮区间，并标记当前聚焦命中的精确片段。 */
+/** 按行键聚合搜索高亮区间；当 activeIndex === -1 时产出与当前聚焦项无关的稳定映射，步进搜索不击穿 memo。 */
 export function buildSearchRangeMap(
   matches: readonly DiffSearchMatch[],
   activeIndex: number,
@@ -474,7 +476,12 @@ export function buildSearchRangeMap(
     else map.set(key, [range]);
   };
   for (const m of matches) {
-    const range: LineSearchRange = { start: m.start, end: m.end, active: m.index === activeIndex };
+    const range: LineSearchRange = {
+      start: m.start,
+      end: m.end,
+      active: m.index === activeIndex,
+      matchIndex: m.index,
+    };
     push(m.rowKey, range);
     if (m.mirrorRowKey) push(m.mirrorRowKey, range);
   }
@@ -489,6 +496,7 @@ function sliceTextWithSearchRanges(
   hitClass: string | undefined,
   activeHitClass: string | undefined,
   keyPrefix: string,
+  activeMatchIndex?: number,
 ): ReactNode {
   const endOffset = startOffset + text.length;
   const out: ReactNode[] = [];
@@ -505,13 +513,14 @@ function sliceTextWithSearchRanges(
     const overlapEnd = Math.min(endOffset, r.end);
     if (overlapStart > startOffset + local) out.push(text.slice(local, overlapStart - startOffset));
     const slice = text.slice(overlapStart - startOffset, overlapEnd - startOffset);
+    const isActive = activeMatchIndex !== undefined ? r.matchIndex === activeMatchIndex : r.active;
     out.push(
       createElement(
         "mark",
         {
           key: `${keyPrefix}-sh-${cursor.keyIdx++}`,
-          className: r.active ? activeHitClass : hitClass,
-          "data-diff-search-hit": r.active ? "active" : "match",
+          className: isActive ? activeHitClass : hitClass,
+          "data-diff-search-hit": isActive ? "active" : "match",
         },
         slice,
       ),
@@ -533,6 +542,7 @@ export function applySearchHighlight(
   hitClass: string | undefined,
   activeHitClass: string | undefined,
   keyPrefix: string,
+  activeMatchIndex?: number,
 ): ReactNode {
   if (
     !ranges ||
@@ -558,6 +568,7 @@ export function applySearchHighlight(
         hitClass,
         activeHitClass,
         keyPrefix,
+        activeMatchIndex,
       );
     }
     if (Array.isArray(cur)) return cur.map((child) => walk(child));

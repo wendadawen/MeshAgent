@@ -184,6 +184,26 @@
   color: var(--color-text-4);
 }
 
+.inlineActs {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.paneCol {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.paneCol[hidden] {
+  display: none;
+}
+
 /* 工作区双栏中缝拖拽条（文件树 ↔ 代码、Git 图谱 ↔ Diff 共用）：静息零竖线，悬停/拖拽显式高亮。 */
 .splitDrag {
   position: relative;

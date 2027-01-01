@@ -98,6 +98,7 @@ function useScrollActivityVisibility() {
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("pointerup", onPointerUp, true);
     window.addEventListener("pointercancel", onPointerUp, true);
+    window.addEventListener("blur", onPointerUp);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     return () => {
@@ -106,6 +107,7 @@ function useScrollActivityVisibility() {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("pointerup", onPointerUp, true);
       window.removeEventListener("pointercancel", onPointerUp, true);
+      window.removeEventListener("blur", onPointerUp);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("scroll", onScroll, true);
       for (const [el, timer] of timers) {

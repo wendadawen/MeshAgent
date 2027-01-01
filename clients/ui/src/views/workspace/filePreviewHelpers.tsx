@@ -1,7 +1,7 @@
 // 文件预览纯辅助函数：CSV/TSV 解析、整文件跨行状态语法高亮与语义增强。
 
 import type { ReactNode } from "react";
-import { syntaxLowlight } from "../../components/syntax";
+import { isSyntaxLanguageReady, syntaxLowlight } from "../../components/syntax";
 import {
   enhanceSyntaxNodes,
   splitSyntaxNodesByLine,
@@ -107,6 +107,7 @@ export function highlightDocumentLines(
 ): SyntaxNode[][] | null {
   if (
     !lang ||
+    !isSyntaxLanguageReady(lang) ||
     lines.length === 0 ||
     sourceLength > MAX_HIGHLIGHT_CHARS ||
     lines.some((line) => line.length > MAX_LINE_HIGHLIGHT_LEN)
@@ -124,7 +125,9 @@ export function highlightDocumentLines(
 }
 
 export function highlightLine(line: string, lang: string | null): ReactNode {
-  if (!lang || !line || line.length > MAX_LINE_HIGHLIGHT_LEN) return line || " ";
+  if (!lang || !isSyntaxLanguageReady(lang) || !line || line.length > MAX_LINE_HIGHLIGHT_LEN) {
+    return line || " ";
+  }
   try {
     const tree = syntaxLowlight.highlight(lang, line);
     const enhanced = enhanceSyntaxNodes(tree.children as SyntaxNode[], lang);

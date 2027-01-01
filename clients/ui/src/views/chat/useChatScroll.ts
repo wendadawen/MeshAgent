@@ -167,7 +167,14 @@ export function useChatScroll(options: ChatScrollOptions) {
   const offsetsTable = useMemo(
     () =>
       entries.length > CHAT_VIRTUAL_THRESHOLD
-        ? getCachedOffsets(s.offsetCache, entries, s.heights, s.heightsVersion, firstSeq)
+        ? getCachedOffsets(
+            s.offsetCache,
+            entries,
+            s.heights,
+            s.heightsVersion,
+            firstSeq,
+            s.lastChangedHeightKey,
+          )
         : undefined,
     [firstSeq, entries.length, headKey, tailKey, s.heightsVersion, win.epoch, loaded],
   );
@@ -224,6 +231,7 @@ export function useChatScroll(options: ChatScrollOptions) {
       hasUnmeasuredEntries(area, s.heights) &&
       measureEntryHeights(area, s.heights)
     ) {
+      s.lastChangedHeightKey = null;
       s.heightsVersion += 1;
     }
     const spacerChanged = spacerWriter.apply(
@@ -239,7 +247,8 @@ export function useChatScroll(options: ChatScrollOptions) {
       !prepending &&
       s.opened &&
       !s.jumping &&
-      focusIndex === null
+      focusIndex === null &&
+      !(s.stick && !spacerChanged)
     ) {
       act.reconcileVirtualLayout(box, area, range, win.top, win.vh, narrow, spacerChanged);
     }
@@ -271,16 +280,17 @@ export function useChatScroll(options: ChatScrollOptions) {
     const ch = box.clientHeight;
     if (entries.length > CHAT_VIRTUAL_THRESHOLD && ch > 0 && win.vh !== ch) {
       s.vh = ch;
+      const liveTop = Math.round(box.scrollTop);
       const exactRange = computeChatWindow(
         entries,
         s.heights,
-        win.top,
+        liveTop,
         ch,
         anchorTail,
         windowFocus,
         { narrow, offsets: act.getOffsets() },
       );
-      setWin((w) => (w.vh === ch ? w : { ...w, vh: ch }));
+      setWin((w) => (w.vh === ch && w.top === liveTop ? w : { ...w, vh: ch, top: liveTop }));
       // 首帧 win.vh === 0 时先同步视口高度使虚拟化就绪，再消费 s.opened = true。
       if (win.vh === 0 || !sameWindowIndices(exactRange, range)) return;
     }

@@ -180,7 +180,7 @@ describe("Markdown 安全链接、图片与富文本边界", () => {
     expect(openedLinks).toEqual(["src\\main.rs:42", "docs\\指南.md:10-20"]);
   });
 
-  it("HTML 块嵌套清洗、CJK 删除线、重复脚注唯一 DOM id、raw math 隔离、KaTeX maxSize 与语言识别原型安全", () => {
+  it("HTML 块嵌套清洗、CJK 删除线、重复脚注唯一 DOM id、raw math 隔离、KaTeX maxSize 与语言识别原型安全", async () => {
     const { container } = render(
       <>
         <Markdown text="前置 <math><mtext><table><tr><td>cell</td></tr></table></mtext></math> 后置" />
@@ -200,7 +200,7 @@ describe("Markdown 安全链接、图片与富文本边界", () => {
       "新（版本）",
     ]);
     // 只有合法 $a$ 与 $$...$$ 触发 KaTeX，原始 HTML span.math-inline 不触发且 maxSize 封顶 10em
-    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+    await waitFor(() => expect(container.querySelectorAll(".katex")).toHaveLength(2));
     const dosHtml = container.querySelectorAll(".katex-html")[1]?.innerHTML ?? "";
     expect(dosHtml).toContain("10em");
     expect(dosHtml).not.toContain("999999em");
@@ -304,7 +304,7 @@ describe("流式分块、HTML 保护、公式状态机与线性性能", () => {
     }
   });
 
-  it("围栏/缩进码/引用、链接/定义、金额单 $、跨空行反引号、引用块与列表内公式均正确转换", () => {
+  it("围栏/缩进码/引用、链接/定义、金额单 $、跨空行反引号、引用块与列表内公式均正确转换", async () => {
     const fenced = [
       "- ```js",
       "  const s = '\\(not math\\)';",
@@ -359,10 +359,12 @@ describe("流式分块、HTML 保护、公式状态机与线性性能", () => {
     curView.unmount();
 
     const listView = render(<Markdown text={"- \\[x = 1\\]\n- 第二项"} />);
+    await waitFor(() => {
+      const items = listView.container.querySelectorAll("li");
+      expect(items).toHaveLength(2);
+      expect(items[0]?.querySelector(".katex-display")).not.toBeNull();
+    });
     expect(listView.container.querySelectorAll("ul")).toHaveLength(1);
-    const items = listView.container.querySelectorAll("li");
-    expect(items).toHaveLength(2);
-    expect(items[0]?.querySelector(".katex-display")).not.toBeNull();
   });
 
   it("未闭合围栏、大量未闭合 [、50KB 反斜杠与 40KB 空白公式均为确定性线性输出", () => {

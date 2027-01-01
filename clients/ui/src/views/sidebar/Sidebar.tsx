@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
+import { escapeCssIdent } from "../../lib/utils";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { isInteractive } from "../../state/reconnectGrace";
@@ -102,10 +103,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
     if (!scroller) return;
     const rowH = sessionRowHeight(props.narrow, archTwoLine);
     const raf = window.requestAnimationFrame(() => {
-      const esc =
-        typeof CSS !== "undefined" && typeof CSS.escape === "function"
-          ? CSS.escape(effectiveActiveId)
-          : effectiveActiveId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const esc = escapeCssIdent(effectiveActiveId);
       const existing = scroller.querySelector<HTMLElement>(`[data-session-id="${esc}"]`);
       if (existing) {
         existing.scrollIntoView?.({ block: "nearest" });

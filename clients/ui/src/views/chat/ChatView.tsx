@@ -4,7 +4,6 @@ import {
   type CompositionEvent as ReactCompositionEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
-  useDeferredValue,
   useEffect,
   useRef,
   useState,
@@ -31,7 +30,11 @@ import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { ChatCollabRail, useChatCollabRail } from "./ChatCollabRail";
-import { ChatSearchBar, useChatSearchMatches } from "./ChatSearchBar";
+import {
+  ChatSearchController,
+  EMPTY_CHAT_SEARCH_SNAPSHOT,
+  type ChatSearchSnapshot,
+} from "./ChatSearchBar";
 import { Collaboration } from "./Collaboration";
 import { DecisionDock } from "./DecisionDock";
 import { Flow } from "./Flow";
@@ -135,40 +138,8 @@ function ActiveChatView(props: {
   const lastFocusRef = useRef<HTMLElement | null>(null);
   const compEndAtRef = useRef<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [activeIdx, setActiveIdx] = useState(0);
-  const [searchNavTick, setSearchNavTick] = useState(0);
   const [searchFocusTick, setSearchFocusTick] = useState(0);
-  const prevMatchAnchorRef = useRef<{ query: string; entryKey: string; partId?: string } | null>(
-    null,
-  );
-  // 仅在搜索栏展开时订阅时间线条目，结合 useDeferredValue 与流式 250ms 节流避免每帧阻塞主线程。
-  const searchEntries = useMesh((s) => (searchOpen ? s.timelines[session.id]?.entries : undefined));
-  const deferredEntries = useDeferredValue(searchEntries);
-  const deferredQuery = useDeferredValue(searchQuery);
-  const { matches, matchedSet } = useChatSearchMatches(deferredEntries, deferredQuery, searchOpen);
-
-  // 跨页搜索期间 loadEarlier 前插旧匹配时，按 entryKey+partId 重定位下标，避免静默漂移丢掉当前命中。
-  const anchor = prevMatchAnchorRef.current;
-  let safeIdx = matches.length > 0 ? Math.min(activeIdx, matches.length - 1) : 0;
-  if (matches.length > 0 && anchor && anchor.query === searchQuery) {
-    const cur = matches[safeIdx];
-    if (!cur || cur.entryKey !== anchor.entryKey || cur.partId !== anchor.partId) {
-      const relocated = matches.findIndex(
-        (m) => m.entryKey === anchor.entryKey && m.partId === anchor.partId,
-      );
-      if (relocated >= 0) safeIdx = relocated;
-    }
-  }
-  const activeMatch = matches[safeIdx] ?? null;
-  const activeMatchKey = activeMatch?.entryKey ?? null;
-  const activeMatchPartId = activeMatch?.partId ?? null;
-  useEffect(() => {
-    if (safeIdx !== activeIdx) setActiveIdx(safeIdx);
-    prevMatchAnchorRef.current = activeMatch
-      ? { query: searchQuery, entryKey: activeMatch.entryKey, partId: activeMatch.partId }
-      : null;
-  }, [safeIdx, activeIdx, activeMatch, searchQuery]);
+  const [searchSnap, setSearchSnap] = useState<ChatSearchSnapshot>(EMPTY_CHAT_SEARCH_SNAPSHOT);
 
   const openAndFocusSearch = useCallback(() => {
     if (!searchOpen && document.activeElement instanceof HTMLElement) {
@@ -177,15 +148,6 @@ function ActiveChatView(props: {
     setSearchOpen(true);
     setSearchFocusTick((n) => n + 1);
   }, [searchOpen]);
-
-  useEffect(() => {
-    if (!searchOpen || searchFocusTick === 0) return;
-    const input = sectionRef.current?.querySelector<HTMLInputElement>(
-      'input[aria-label="搜索当前会话"]',
-    );
-    input?.focus({ preventScroll: true });
-    input?.select();
-  }, [searchOpen, searchFocusTick]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -222,20 +184,6 @@ function ActiveChatView(props: {
     return () => window.removeEventListener("keydown", onKey);
   }, [props.narrow, session.id, openAndFocusSearch]);
 
-  const stepMatch = useCallback(
-    (delta: number) => {
-      if (matches.length === 0) return;
-      prevMatchAnchorRef.current = null;
-      setSearchNavTick((n) => n + 1);
-      setActiveIdx((cur) => {
-        const len = matches.length;
-        const base = Math.min(cur, len - 1);
-        return (((base + delta) % len) + len) % len;
-      });
-    },
-    [matches.length],
-  );
-
   const restoreFocusRafRef = useRef<number | null>(null);
   useEffect(
     () => () => {
@@ -248,10 +196,8 @@ function ActiveChatView(props: {
   );
 
   const closeSearch = useCallback(() => {
-    prevMatchAnchorRef.current = null;
     setSearchOpen(false);
-    setSearchQuery("");
-    setActiveIdx(0);
+    setSearchSnap(EMPTY_CHAT_SEARCH_SNAPSHOT);
     const restore = lastFocusRef.current;
     lastFocusRef.current = null;
     if (restoreFocusRafRef.current !== null) {
@@ -371,19 +317,11 @@ function ActiveChatView(props: {
         onOpenCollabRail={collabRail.canShow && !collabRail.visible ? collabRail.open : undefined}
       />
       {searchOpen ? (
-        <ChatSearchBar
-          query={searchQuery}
-          matchCount={matches.length}
-          activeIndex={safeIdx}
-          onChange={(q) => {
-            prevMatchAnchorRef.current = null;
-            setSearchQuery(q);
-            setActiveIdx(0);
-            setSearchNavTick((n) => n + 1);
-          }}
-          onPrev={() => stepMatch(-1)}
-          onNext={() => stepMatch(1)}
+        <ChatSearchController
+          sessionId={session.id}
+          focusTick={searchFocusTick}
           onClose={closeSearch}
+          onSnapshot={setSearchSnap}
         />
       ) : null}
       <div className={styles.stage}>
@@ -391,11 +329,11 @@ function ActiveChatView(props: {
           session={session}
           narrow={props.narrow}
           hideInlineCollab={collabRail.visible}
-          matchedKeys={matchedSet}
-          activeMatchKey={activeMatchKey}
-          activeMatchPartId={activeMatchPartId}
-          activeMatchQuery={searchQuery}
-          searchNavTick={searchNavTick}
+          matchedKeys={searchSnap.matchedKeys}
+          activeMatchKey={searchSnap.activeMatchKey}
+          activeMatchPartId={searchSnap.activeMatchPartId}
+          activeMatchQuery={searchSnap.query}
+          searchNavTick={searchSnap.navTick}
         />
         {collabRail.visible ? (
           <ChatCollabRail

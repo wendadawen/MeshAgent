@@ -1,6 +1,6 @@
 // 工作区预览、虚拟滚动、WebTab 合帧节流、RemoteWebView 与 Diff 路径安全回归测试。
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RemoteBrowserSnapshot } from "../src/protocol";
 import * as connection from "../src/state/connection";
@@ -201,27 +201,16 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
     }
   });
 
-  it("WebTab 的 MutationObserver 回调经 rAF 合帧节流并在卸载时取消挂起 rAF", async () => {
-    let observerCb: MutationCallback | null = null;
+  it("WebTab 通过轻量浮层计数（而非全树 MutationObserver）响应真实 Dialog 遮罩", async () => {
+    const bodyObserveSpy = vi.fn();
     class FakeObserver {
-      constructor(cb: MutationCallback) {
-        observerCb = cb;
+      observe(target: Node) {
+        if (target === document.body) bodyObserveSpy();
       }
-      observe() {}
       disconnect() {}
     }
     vi.stubGlobal("MutationObserver", FakeObserver);
-    const rafQueue = new Map<number, FrameRequestCallback>();
-    let rafSeq = 0;
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
-      const id = ++rafSeq;
-      rafQueue.set(id, cb);
-      return id;
-    });
-    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
-      rafQueue.delete(id);
-    });
-    const qsSpy = vi.spyOn(document, "querySelector");
+    const setVisible = vi.fn();
     const localHub = testHub("hub-local", "Local");
     const { bridge } = createTestBridge({
       capabilities: { canNativeBrowser: true },
@@ -245,7 +234,7 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
         }),
         subscribe: () => () => undefined,
         setBounds: () => undefined,
-        setVisible: () => undefined,
+        setVisible,
         createTab: async () => "t1",
         closeTab: async () => undefined,
         activateTab: async () => undefined,
@@ -265,19 +254,34 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
 
     const view = render(<WebTab sessionId="s1" active />);
     await waitFor(() => expect(useDesktopBrowser.getState().tabs).toHaveLength(1));
-    expect(observerCb).not.toBeNull();
-    qsSpy.mockClear();
+    expect(bodyObserveSpy).not.toHaveBeenCalled();
 
-    const fakeObs = {} as MutationObserver;
-    observerCb!([], fakeObs);
-    observerCb!([], fakeObs);
-    observerCb!([], fakeObs);
-    expect(qsSpy).not.toHaveBeenCalled();
+    const vp = view.container.querySelector('[data-browser-viewport="true"]') as HTMLDivElement;
+    vi.spyOn(vp, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 400,
+      bottom: 400,
+      width: 400,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent(window, new Event("resize"));
+    expect(setVisible).toHaveBeenLastCalledWith(true);
 
-    const pendingRaf = [...rafQueue.keys()][0];
-    expect(pendingRaf).toBeDefined();
+    const { pushOverlayMask } = await import("../src/components/overlays");
+    let release: (() => void) | null = null;
+    act(() => {
+      release = pushOverlayMask();
+    });
+    await waitFor(() => expect(setVisible).toHaveBeenLastCalledWith(false));
+    act(() => {
+      release?.();
+    });
+    await waitFor(() => expect(setVisible).toHaveBeenLastCalledWith(true));
     view.unmount();
-    expect(cancelSpy).toHaveBeenCalledWith(pendingRaf);
   });
 
   it("RemoteWebView 避免 unsupported 手动刷新双发、对齐错位标签并处理破图降级", async () => {

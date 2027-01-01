@@ -4,83 +4,34 @@ const SHAPE_SELECTOR = "rect, polygon, circle, ellipse, path";
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MAX_EXPORT_SVG_DIM = 8192;
 
-const CSS_NAMED_COLORS: Readonly<Record<string, readonly [number, number, number]>> = {
-  black: [0, 0, 0],
-  white: [255, 255, 255],
-  red: [255, 0, 0],
-  green: [0, 128, 0],
-  blue: [0, 0, 255],
-  yellow: [255, 255, 0],
-  cyan: [0, 255, 255],
-  aqua: [0, 255, 255],
-  magenta: [255, 0, 255],
-  fuchsia: [255, 0, 255],
-  gray: [128, 128, 128],
-  grey: [128, 128, 128],
-  darkgray: [169, 169, 169],
-  darkgrey: [169, 169, 169],
-  lightgray: [211, 211, 211],
-  lightgrey: [211, 211, 211],
-  silver: [192, 192, 192],
-  dimgray: [105, 105, 105],
-  dimgrey: [105, 105, 105],
-  whitesmoke: [245, 245, 245],
-  ghostwhite: [248, 248, 255],
-  snow: [255, 250, 250],
-  ivory: [255, 255, 240],
-  linen: [250, 240, 230],
-  beige: [245, 245, 220],
-  cornsilk: [255, 248, 220],
-  aliceblue: [240, 248, 255],
-  azure: [240, 255, 255],
-  lavender: [230, 230, 250],
-  honeydew: [240, 255, 240],
-  mintcream: [245, 255, 250],
-  mistyrose: [255, 228, 225],
-  lightyellow: [255, 255, 224],
-  lightblue: [173, 216, 230],
-  lightgreen: [144, 238, 144],
-  lightpink: [255, 182, 193],
-  lightcyan: [224, 255, 255],
-  lightsteelblue: [176, 196, 222],
-  lightslategray: [119, 136, 153],
-  lightslategrey: [119, 136, 153],
-  slategray: [112, 128, 144],
-  slategrey: [112, 128, 144],
-  darkslategray: [47, 79, 79],
-  darkslategrey: [47, 79, 79],
-  navy: [0, 0, 128],
-  darkblue: [0, 0, 139],
-  midnightblue: [25, 25, 112],
-  indigo: [75, 0, 130],
-  purple: [128, 0, 128],
-  maroon: [128, 0, 0],
-  darkred: [139, 0, 0],
-  darkgreen: [0, 100, 0],
-  teal: [0, 128, 128],
-  olive: [128, 128, 0],
-  orange: [255, 165, 0],
-  gold: [255, 215, 0],
-  pink: [255, 192, 203],
-  coral: [255, 127, 80],
-  salmon: [250, 128, 114],
-  lime: [0, 255, 0],
-  brown: [165, 42, 42],
-  tan: [210, 180, 140],
-  khaki: [240, 230, 140],
-  plum: [221, 160, 221],
-  violet: [238, 130, 238],
-  wheat: [245, 222, 179],
-  gainsboro: [220, 220, 220],
-  rebeccapurple: [102, 51, 153],
-  steelblue: [70, 130, 180],
-  royalblue: [65, 105, 225],
-  dodgerblue: [30, 144, 255],
-  skyblue: [135, 206, 235],
-  powderblue: [176, 224, 230],
-  crimson: [220, 20, 60],
-  tomato: [255, 99, 71],
-};
+const CSS_NAMED_HEX =
+  "black:000000 white:ffffff red:ff0000 green:008000 blue:0000ff yellow:ffff00 cyan:00ffff aqua:00ffff " +
+  "magenta:ff00ff fuchsia:ff00ff gray:808080 grey:808080 darkgray:a9a9a9 darkgrey:a9a9a9 lightgray:d3d3d3 " +
+  "lightgrey:d3d3d3 silver:c0c0c0 dimgray:696969 dimgrey:696969 whitesmoke:f5f5f5 ghostwhite:f8f8ff " +
+  "snow:fffafa ivory:fffff0 linen:faf0e6 beige:f5f5dc cornsilk:fff8dc aliceblue:f0f8ff azure:f0ffff " +
+  "lavender:e6e6fa honeydew:f0fff0 mintcream:f5fffa mistyrose:ffe4e1 lightyellow:ffffe0 lightblue:add8e6 " +
+  "lightgreen:90ee90 lightpink:ffb6c1 lightcyan:e0ffff lightsteelblue:b0c4de lightslategray:778899 " +
+  "lightslategrey:778899 slategray:708090 slategrey:708090 darkslategray:2f4f4f darkslategrey:2f4f4f " +
+  "navy:000080 darkblue:00008b midnightblue:191970 indigo:4b0082 purple:800080 maroon:800000 darkred:8b0000 " +
+  "darkgreen:006400 teal:008080 olive:808000 orange:ffa500 gold:ffd700 pink:ffc0cb coral:ff7f50 " +
+  "salmon:fa8072 lime:00ff00 brown:a52a2a tan:d2b48c khaki:f0e68c plum:dda0dd violet:ee82ee wheat:f5deb3 " +
+  "gainsboro:dcdcdc rebeccapurple:663399 steelblue:4682b4 royalblue:4169e1 dodgerblue:1e90ff skyblue:87ceeb " +
+  "powderblue:b0e0e6 crimson:dc143c tomato:ff6347";
+
+const CSS_NAMED_COLORS: Readonly<Record<string, readonly [number, number, number]>> =
+  Object.fromEntries(
+    CSS_NAMED_HEX.split(" ").map((pair) => {
+      const [name, hex] = pair.split(":");
+      return [
+        name!,
+        [
+          Number.parseInt(hex!.slice(0, 2), 16),
+          Number.parseInt(hex!.slice(2, 4), 16),
+          Number.parseInt(hex!.slice(4, 6), 16),
+        ] as const,
+      ];
+    }),
+  );
 
 function parseHueDegrees(raw: string): number {
   const s = raw.trim().toLowerCase();
@@ -304,20 +255,45 @@ function readStyleOrAttr(el: Element, prop: "fill" | "fill-opacity" | "opacity")
   return attr ? attr.trim().replace(IMPORTANT_TAIL_RE, "").trim() : null;
 }
 
-/** 优先读取已挂载真实 DOM 上的计算样式（覆盖内嵌 `<style>` 规则），离屏或无值时回退行内样式与属性。 */
-function readComputedOrAttr(el: Element, prop: "fill" | "fill-opacity" | "opacity"): string | null {
+type ComputedStyleCache = Map<Element, CSSStyleDeclaration | null>;
+
+function getCachedComputedStyle(
+  el: Element,
+  cache?: ComputedStyleCache,
+): CSSStyleDeclaration | null {
   if (
-    el.isConnected &&
-    typeof window !== "undefined" &&
-    typeof window.getComputedStyle === "function"
+    !el.isConnected ||
+    typeof window === "undefined" ||
+    typeof window.getComputedStyle !== "function"
   ) {
+    return null;
+  }
+  if (cache) {
+    const hit = cache.get(el);
+    if (hit !== undefined) return hit;
     const cs = window.getComputedStyle(el);
+    cache.set(el, cs);
+    return cs;
+  }
+  return window.getComputedStyle(el);
+}
+
+/** 优先读取已挂载真实 DOM 上的计算样式（覆盖内嵌 `<style>` 规则），离屏或无值时回退行内样式与属性。 */
+function readComputedOrAttr(
+  el: Element,
+  prop: "fill" | "fill-opacity" | "opacity",
+  styleCache?: ComputedStyleCache,
+): string | null {
+  const cs = getCachedComputedStyle(el, styleCache);
+  if (cs) {
     const val = (
       prop === "fill" ? cs.fill : prop === "fill-opacity" ? cs.fillOpacity : cs.opacity
     )?.trim();
+    const tag = el.tagName.toLowerCase();
+    const isText = tag === "text" || tag === "tspan";
     if (
       val &&
-      (prop !== "fill" || val !== "rgb(0, 0, 0)" || readStyleOrAttr(el, "fill") !== null)
+      (prop !== "fill" || isText || val !== "rgb(0, 0, 0)" || readStyleOrAttr(el, "fill") !== null)
     ) {
       return val;
     }
@@ -325,10 +301,10 @@ function readComputedOrAttr(el: Element, prop: "fill" | "fill-opacity" | "opacit
   return readStyleOrAttr(el, prop);
 }
 
-function readEffectiveOpacity(el: Element): number {
+function readEffectiveOpacity(el: Element, styleCache?: ComputedStyleCache): number {
   let factor = 1;
   for (const prop of ["fill-opacity", "opacity"] as const) {
-    const raw = readComputedOrAttr(el, prop);
+    const raw = readComputedOrAttr(el, prop, styleCache);
     if (!raw) continue;
     const parsed = parseAlphaChannel(raw);
     if (Number.isFinite(parsed)) factor *= parsed;
@@ -353,10 +329,14 @@ type ShapeFillState =
 type GroupBg =
   { kind: "color"; rgba: [number, number, number, number] } | { kind: "theme-default" };
 
-function inspectShapeFill(shape: Element, groupFill: string | null): ShapeFillState {
-  const opacity = readEffectiveOpacity(shape);
+function inspectShapeFill(
+  shape: Element,
+  groupFill: string | null,
+  styleCache: ComputedStyleCache,
+): ShapeFillState {
+  const opacity = readEffectiveOpacity(shape, styleCache);
   if (opacity <= 0.01) return { kind: "transparent" };
-  const raw = readComputedOrAttr(shape, "fill") ?? groupFill;
+  const raw = readComputedOrAttr(shape, "fill", styleCache) ?? groupFill;
   if (raw === null) return { kind: "unstyled" };
   const lower = raw.trim().toLowerCase();
   if (!lower || lower === "none" || lower === "transparent") return { kind: "transparent" };
@@ -381,16 +361,16 @@ function collectDirectShapes(group: Element): Element[] {
   return shapes;
 }
 
-function inspectGroupBackground(group: Element): GroupBg | null {
+function inspectGroupBackground(group: Element, styleCache: ComputedStyleCache): GroupBg | null {
   const shapes = collectDirectShapes(group);
   if (shapes.length === 0) return null;
-  const groupOpacity = readEffectiveOpacity(group);
+  const groupOpacity = readEffectiveOpacity(group, styleCache);
   if (groupOpacity <= 0.01) return null;
   const groupFill = readStyleOrAttr(group, "fill");
   let hasOwnThemeShape = false;
 
   for (const shape of shapes) {
-    const state = inspectShapeFill(shape, groupFill);
+    const state = inspectShapeFill(shape, groupFill, styleCache);
     if (state.kind === "color") {
       const effAlpha = state.rgba[3] * groupOpacity;
       if (effAlpha > 0.01) {
@@ -416,16 +396,17 @@ function resolveTextBackground(
   svg: Element,
   surfaceRgb: readonly [number, number, number],
   cache: Map<Element, GroupBg | null>,
+  styleCache: ComputedStyleCache,
 ): [number, number, number] | null {
   const chain: Array<{ el: Element; bg: GroupBg | null; ownOpacity: number }> = [];
   for (let cur = textEl.parentElement; cur && cur !== svg; cur = cur.parentElement) {
     if (cur.tagName.toLowerCase() !== "g") continue;
     let bg = cache.get(cur);
     if (bg === undefined) {
-      bg = inspectGroupBackground(cur);
+      bg = inspectGroupBackground(cur, styleCache);
       cache.set(cur, bg);
     }
-    chain.push({ el: cur, bg, ownOpacity: readEffectiveOpacity(cur) });
+    chain.push({ el: cur, bg, ownOpacity: readEffectiveOpacity(cur, styleCache) });
   }
 
   // 计算每一层从外到内的累积祖先透明度
@@ -459,11 +440,11 @@ function resolveTextBackground(
 }
 
 /** 读取文字节点的有效填充色（tspan 无显式填充时向上回退到父 `<text>`）。 */
-function readTextFill(textEl: Element): string | null {
-  const direct = readComputedOrAttr(textEl, "fill");
+function readTextFill(textEl: Element, styleCache: ComputedStyleCache): string | null {
+  const direct = readComputedOrAttr(textEl, "fill", styleCache);
   if (direct) return direct;
   if (textEl.tagName.toLowerCase() === "tspan" && textEl.parentElement) {
-    return readComputedOrAttr(textEl.parentElement, "fill");
+    return readComputedOrAttr(textEl.parentElement, "fill", styleCache);
   }
   return null;
 }
@@ -480,7 +461,7 @@ function readLightSurfaceRgb(): [number, number, number] {
 }
 
 /**
- * 自动修正 Mermaid 节点文字对比度问题：
+ * 自动修正 Mermaid 节点文字对比度问题（阶段一纯读+缓存 getComputedStyle → 阶段二统一写属性，杜绝 Style Thrashing）：
  * - 暗色模式：修正浅底白字与深底黑字；
  * - 亮色模式：仅救援显式深色底配深色字的低对比节点。
  */
@@ -489,30 +470,33 @@ export function fixMermaidContrast(svg: Element, isDark: boolean) {
   const lightInk = resolveThemeInk("light");
   const surfaceRgb = isDark ? readDarkSurfaceRgb() : readLightSurfaceRgb();
   const groupBgCache = new Map<Element, GroupBg | null>();
+  const styleCache: ComputedStyleCache = new Map();
+  const writes: Array<{ el: Element; color: string }> = [];
 
   for (const textEl of svg.querySelectorAll("text, tspan")) {
-    const fillColor = resolveTextBackground(textEl, svg, surfaceRgb, groupBgCache);
+    const fillColor = resolveTextBackground(textEl, svg, surfaceRgb, groupBgCache, styleCache);
     if (!fillColor) continue;
 
     const bgLum = relativeLuminance(fillColor[0], fillColor[1], fillColor[2]);
     if (isDark && bgLum > 0.45) {
       // 浅色糖果节点配深色字，防止暗色主题默认浅字看不清。
-      applyTextFill(textEl, darkInk);
+      writes.push({ el: textEl, color: darkInk });
     } else if (bgLum < 0.2) {
-      const rawTextFill = readTextFill(textEl);
+      const rawTextFill = readTextFill(textEl, styleCache);
       const parsedText = rawTextFill ? parseCssColorRgba(rawTextFill) : null;
       if (!parsedText) continue;
-      const textAlpha = parsedText[3] * readEffectiveOpacity(textEl);
+      const textAlpha = parsedText[3] * readEffectiveOpacity(textEl, styleCache);
       if (textAlpha <= 0.01) continue;
       const effText = compositeOver(
         [parsedText[0], parsedText[1], parsedText[2], textAlpha],
         fillColor,
       );
       if (relativeLuminance(effText[0], effText[1], effText[2]) < 0.35) {
-        applyTextFill(textEl, lightInk);
+        writes.push({ el: textEl, color: lightInk });
       }
     }
   }
+  for (const { el, color } of writes) applyTextFill(el, color);
 }
 
 export function fixMermaidDarkContrast(svg: Element) {

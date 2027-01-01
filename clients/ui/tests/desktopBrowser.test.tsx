@@ -22,6 +22,7 @@ import {
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
 import { TasksTab } from "../src/views/workspace/TasksTab";
+import { pushOverlayMask } from "../src/components/overlays";
 import { WebTab } from "../src/views/workspace/WebTab";
 import { Workspace } from "../src/views/workspace/Workspace";
 import {
@@ -341,14 +342,17 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     });
     expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true);
 
-    // 打开 DOM 模态弹窗时自动隐藏原生视图。
-    const dlg = document.createElement("div");
-    dlg.setAttribute("role", "dialog");
-    document.body.appendChild(dlg);
+    // 打开浮层（Popover/Dialog/OverlayMask）时自动隐藏原生视图，关闭后立即恢复。
+    let releaseMask: (() => void) | null = null;
+    act(() => {
+      releaseMask = pushOverlayMask();
+    });
     try {
       await waitFor(() => expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(false));
     } finally {
-      dlg.remove();
+      act(() => {
+        releaseMask?.();
+      });
     }
     await waitFor(() => expect(fakeBrowser.setVisible).toHaveBeenLastCalledWith(true));
 

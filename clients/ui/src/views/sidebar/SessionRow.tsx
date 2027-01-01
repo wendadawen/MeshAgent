@@ -14,11 +14,11 @@ import {
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
-import { fullTime, relShort, tick, titleOf, VENDOR_NAME } from "../../lib/format";
+import { fullTime, relShort, safeBidiText, tick, titleOf, VENDOR_NAME } from "../../lib/format";
+import { escapeCssIdent } from "../../lib/utils";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
-import { safeBidiText } from "../../lib/format";
 import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
@@ -35,11 +35,7 @@ export function sessionRowHeight(narrow: boolean, twoLine = false): number {
   return narrow ? MOBILE_ROW_HEIGHT : DESKTOP_ROW_HEIGHT;
 }
 
-function escapeSessionId(id: string): string {
-  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
-    ? CSS.escape(id)
-    : id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-}
+const escapeSessionId = escapeCssIdent;
 
 interface PendingRowFocus {
   sessionId: string;

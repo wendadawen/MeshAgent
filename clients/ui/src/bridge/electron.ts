@@ -1,6 +1,6 @@
 // Electron 桌面端原生通信桥：对接 preload 暴露的 window.__MESH_ELECTRON__ 并挂载原生 Chromium 浏览器控制面。
 
-import { ERROR_MESSAGES, type Command, type ErrorCode, type Reply } from "../protocol";
+import type { Command, Reply } from "../protocol";
 import {
   localHostError,
   registerHostResume,
@@ -13,7 +13,6 @@ import {
   type HubEntry,
   type HubNetworkDiagnostics,
   type HubNetworkPatch,
-  type LocalHostErrorPayload,
   type LocalHubStatus,
   type NotifySyncPrefs,
   type NotifyTarget,
@@ -22,6 +21,7 @@ import {
   type UpdateConfig,
   type UpdateState,
 } from "./interface";
+import { invokeLocal, wrapLocalHostError } from "./localHost";
 
 interface ElectronHostApi {
   readonly platform: "macos" | "windows" | "linux";
@@ -39,45 +39,6 @@ declare global {
   interface Window {
     __MESH_ELECTRON__?: ElectronHostApi;
   }
-}
-
-const VALID_ERROR_CODES = new Set<string>(Object.keys(ERROR_MESSAGES));
-
-/** 将本地宿主 Electron IPC 抛出的错误标准化为 localHostError，与 tauri.ts 口径一致。 */
-function wrapLocalHostError(err: unknown, fallbackMessage: string): LocalHostErrorPayload {
-  if (err instanceof Error) {
-    return localHostError(err.message, fallbackMessage, "unknown");
-  }
-  if (typeof err === "object" && err !== null) {
-    const rec = err as Record<string, unknown>;
-    if (
-      rec.localHost === true &&
-      typeof rec.code === "string" &&
-      VALID_ERROR_CODES.has(rec.code) &&
-      typeof rec.detail === "string"
-    ) {
-      return rec as unknown as LocalHostErrorPayload;
-    }
-    const rawCode =
-      typeof rec.code === "string" && VALID_ERROR_CODES.has(rec.code)
-        ? (rec.code as ErrorCode)
-        : "unknown";
-    const detail =
-      typeof rec.detail === "string" && rec.detail.trim()
-        ? rec.detail
-        : typeof rec.message === "string" && rec.message.trim()
-          ? rec.message
-          : "";
-    return localHostError(detail, fallbackMessage, rawCode);
-  }
-  const detail = typeof err === "string" ? err : String(err ?? "");
-  return localHostError(detail, fallbackMessage, "unknown");
-}
-
-function invokeLocal<T>(promise: Promise<T>, fallbackMessage: string): Promise<T> {
-  return promise.catch((err: unknown) => {
-    throw wrapLocalHostError(err, fallbackMessage);
-  });
 }
 
 function isBridgeEvent(value: unknown): value is BridgeEvent {

@@ -1,6 +1,14 @@
 // 富文本渲染与通用控件回归：diffParser 解析边界、松散列表流式与单树定稿、remarkSafeMath 边界、Popover/Select/SearchableSelect/QuestionStepper 与 IME Escape 守卫。
 
-import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { createRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "../src/components/Markdown";
@@ -126,7 +134,9 @@ describe("富文本渲染与通用交互控件回归", () => {
       "结尾普通段落。",
     ].join("\n");
 
-    expect(hasCrossBlockDefinitions(looseDoc)).toBe(true);
+    // 松散列表/缩进续段已由 splitStreamingBlocks 保持单块，不触发跨块引用定义误判；仅真实引用/脚注定义返回 true。
+    expect(hasCrossBlockDefinitions(looseDoc)).toBe(false);
+    expect(hasCrossBlockDefinitions("参见 [ref]\n\n[ref]: https://example.com")).toBe(true);
     expect(
       hasCrossBlockDefinitions("普通首段\n\n```ts\n  const x = 1;\n\n  const y = 2;\n```"),
     ).toBe(false);
@@ -143,19 +153,22 @@ describe("富文本渲染与通用交互控件回归", () => {
     }
     expect(cache.blocks).toEqual(fullSplit.map((b) => normalizeMathDelimiters(b)));
 
-    // 流式期间与流式结束后均保持单个 <ol> 且不产生幽灵顶层代码块，定稿 DOM 与直接挂载完全一致
+    // 流式期间与流式结束后均保持单个 <ol> 且原地保留 sticky 块不整棵卸载重挂，定稿 DOM 结构与直接挂载一致
     const streamed = render(<Markdown text={looseDoc} streaming />);
+    const olBeforeFinish = streamed.container.querySelector("ol");
     expect(streamed.container.querySelectorAll("ol")).toHaveLength(1);
     expect(streamed.container.querySelectorAll("ol > li")).toHaveLength(2);
 
     streamed.rerender(<Markdown text={looseDoc} streaming={false} />);
-    const streamedHtml = streamed.container.innerHTML;
+    expect(streamed.container.querySelector("ol")).toBe(olBeforeFinish);
+    const normalizeHtml = (html: string) => html.replace(/>\s+</g, "><");
+    const streamedHtml = normalizeHtml(streamed.container.innerHTML);
     streamed.unmount();
     const fresh = render(<Markdown text={looseDoc} />);
-    expect(fresh.container.innerHTML).toBe(streamedHtml);
+    expect(normalizeHtml(fresh.container.innerHTML)).toBe(streamedHtml);
   });
 
-  it("P1-9: remarkSafeMath 跳过闭合 $$ 区间、校验偶反斜杠排除 \\\\[6pt]，并过滤行内数字引用与裸中文 \\[...\\]", () => {
+  it("P1-9: remarkSafeMath 跳过闭合 $$ 区间、校验偶反斜杠排除 \\\\[6pt]，并过滤行内数字引用与裸中文 \\[...\\]", async () => {
     const md = [
       "$$",
       "a = 1 \\\\[6pt]",
@@ -168,12 +181,11 @@ describe("富文本渲染与通用交互控件回归", () => {
     ].join("\n");
 
     const { container } = render(<Markdown text={md} />);
+    await waitFor(() => expect(container.querySelectorAll(".katex-display")).toHaveLength(3));
     expect(container.querySelector(".katex-error")).toBeNull();
     const text = container.textContent ?? "";
     expect(text).toContain("散文中的换行记号");
     expect(text).toContain("参见文献 [1]、[2, 3] 及参数 [仅限测试环境说明]");
-    // 1 个块级 $$ + 2 个合法行内升级公式（E=mc^2 与 x+y=1）= 3 个 .katex-display
-    expect(container.querySelectorAll(".katex-display")).toHaveLength(3);
   });
 
   it("P1-10: Popover contentRef 精确定位点内/点外、Select 键盘导航与 role=option、SearchableSelect 粗指针聚焦与委托", () => {

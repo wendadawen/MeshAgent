@@ -160,6 +160,7 @@ export type UpdateState =
       message: string;
       version?: string;
       protocolVersion?: number | null;
+      updateKind?: UpdateKind;
     };
 
 /** 同机 Hub 状态（`pairingCode` 仅在该 Hub 还没有任何 Link 时存在）。 */

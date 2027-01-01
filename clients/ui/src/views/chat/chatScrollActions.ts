@@ -33,7 +33,6 @@ import {
   getPillThresholds,
   NEAR_BOTTOM,
   prefersReducedMotion,
-  SHOW_JUMP,
   TOP_LOAD_COOLDOWN_MS,
   TOP_LOAD_THRESHOLD,
 } from "./chatScrollInput";
@@ -43,7 +42,7 @@ import {
   type SavedScrollPosition,
 } from "./scrollMemory";
 
-export { BOTTOM_EPSILON, canAutoFillTimeline, cancelScrollRafs, getPillThresholds, SHOW_JUMP };
+export { BOTTOM_EPSILON, canAutoFillTimeline, cancelScrollRafs, getPillThresholds };
 
 export interface ChatScrollWindowState {
   vh: number;
@@ -556,9 +555,9 @@ export function createChatScrollActions(deps: ChatScrollActionsDeps) {
     }
     if (fallback > 0) {
       setProgrammaticScroll(el, el.scrollTop + fallback);
-      syncWindowTop(el);
     }
     if (aligned || fallback > 0) {
+      syncWindowTop(el);
       suppressTopBriefly();
       s.viewAnchor = captureViewportAnchor(el, flowRef.current);
       suppressFollowBriefly();

@@ -11,7 +11,7 @@ import { FileContextMenu } from "../src/views/workspace/FileContextMenu";
 import { FileTree } from "../src/views/workspace/FileTree";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { PathBreadcrumbs } from "../src/views/workspace/PathBreadcrumbs";
-import { TaskLog } from "../src/views/workspace/TaskLog";
+import { TaskLog } from "../src/views/workspace/TaskItemRow";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { Workspace } from "../src/views/workspace/Workspace";
 import {

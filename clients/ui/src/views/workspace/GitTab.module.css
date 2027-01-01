@@ -8,15 +8,6 @@
   overflow: hidden;
 }
 
-.gitSinglePane {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
 .gitSidebar {
   flex: none;
   width: var(--git-sidebar-w, 300px);
@@ -87,13 +78,6 @@
   background: transparent;
   box-shadow: none;
   font-weight: 500;
-}
-
-.headerActions {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
 }
 
 .subTabs {

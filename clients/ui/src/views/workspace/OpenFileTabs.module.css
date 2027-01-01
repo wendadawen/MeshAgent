@@ -30,15 +30,6 @@
   background: var(--color-bg);
 }
 
-.singlePane {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
 .singleTree {
   display: flex;
   flex: 1;
@@ -47,18 +38,8 @@
   min-height: 0;
 }
 
-.singleEditor {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
 .treeSidebar[hidden],
-.singleTree[hidden],
-.singleEditor[hidden] {
+.singleTree[hidden] {
   display: none;
 }
 

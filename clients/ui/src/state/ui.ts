@@ -1,6 +1,6 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
-import { writeClipboardText } from "../lib/utils";
+import { isSafeKey, ownGet, writeClipboardText } from "../lib/utils";
 import { EMPTY_DRAFT, patchNewChatDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
 import { persistHubDraft } from "./draftPersistence";
 import { isNarrowViewport } from "../lib/format";
@@ -16,13 +16,6 @@ import type {
   ReviewFileItem,
   WorkspaceReturnTarget,
 } from "./types";
-
-const hasOwn = (obj: object, key: string): boolean =>
-  Object.prototype.hasOwnProperty.call(obj, key);
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
-const ownGet = <T>(record: Record<string, T>, key: string): T | undefined =>
-  isSafeKey(key) && hasOwn(record, key) ? record[key] : undefined;
 
 export function draftOf(sessionId: string): Draft {
   return ownGet(useMesh.getState().drafts, sessionId) ?? EMPTY_DRAFT;
@@ -243,7 +236,12 @@ export function insertToComposer(sessionId: string, text: string) {
 export function clearComposerInsert(tick: number) {
   useMesh.setState((s) => {
     if (s.composerInsert?.tick !== tick) return s;
-    const next = pendingComposerInserts.shift() ?? null;
+    const nextIdx = s.activeId
+      ? pendingComposerInserts.findIndex((item) => item.sessionId === s.activeId)
+      : pendingComposerInserts.length > 0
+        ? 0
+        : -1;
+    const next = nextIdx >= 0 ? (pendingComposerInserts.splice(nextIdx, 1)[0] ?? null) : null;
     if (!next) return { composerInsert: null };
     return {
       composerInsert: next,

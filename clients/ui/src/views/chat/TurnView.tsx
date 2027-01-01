@@ -222,6 +222,16 @@ export const TurnView = memo(function TurnView(props: {
     setStepsFade(computeFade(el));
   }, [effectiveExpanded, searchInSteps, stepParts.length]);
 
+  const { onToggleChanges, onToggleFooterSteps } = props;
+  const handleToggleChanges = useCallback(
+    () => onToggleChanges?.(turn.key),
+    [onToggleChanges, turn.key],
+  );
+  const handleToggleFooterSteps = useCallback(
+    () => onToggleFooterSteps?.(turn.key),
+    [onToggleFooterSteps, turn.key],
+  );
+
   const onStepsScroll = useCallback(() => {
     if (stepsScrollRef.current) setStepsFade(computeFade(stepsScrollRef.current));
   }, []);
@@ -347,7 +357,7 @@ export const TurnView = memo(function TurnView(props: {
           gitBaseSha={turn.gitBaseSha}
           gitHeadSha={turn.gitHeadSha}
           open={props.changesOpen}
-          onToggle={props.onToggleChanges ? () => props.onToggleChanges!(turn.key) : undefined}
+          onToggle={onToggleChanges ? handleToggleChanges : undefined}
         />
       ) : null}
       <TurnFooter
@@ -357,9 +367,7 @@ export const TurnView = memo(function TurnView(props: {
         isLast={props.isLast}
         active={props.active}
         stepsOpen={props.footerStepsOpen}
-        onToggleSteps={
-          props.onToggleFooterSteps ? () => props.onToggleFooterSteps!(turn.key) : undefined
-        }
+        onToggleSteps={onToggleFooterSteps ? handleToggleFooterSteps : undefined}
         searchErrorHit={activeSearchPartId === TURN_ERROR_PART_ID}
       />
     </article>

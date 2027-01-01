@@ -115,6 +115,7 @@ export const DiffRow = memo(function DiffRow(props: {
   line: ParsedDiffLine;
   wordSegments?: readonly WordDiffSegment[] | null;
   searchRanges?: readonly LineSearchRange[];
+  activeMatchIndex?: number;
   expanded?: boolean;
   selectable: boolean;
   selected: boolean;
@@ -127,6 +128,7 @@ export const DiffRow = memo(function DiffRow(props: {
     line,
     wordSegments,
     searchRanges,
+    activeMatchIndex,
     expanded = false,
     selectable,
     selected,
@@ -172,6 +174,7 @@ export const DiffRow = memo(function DiffRow(props: {
           searchStyles.searchHit,
           searchStyles.searchHitActive,
           keyPrefix,
+          activeMatchIndex,
         )
       : highlighted;
 
@@ -259,6 +262,8 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
   items?: readonly DiffDisplayItem[];
   wordDiffByIndex?: ReadonlyMap<number, WordDiffSegment[]>;
   searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
+  activeRowKey?: string | null;
+  activeMatchIndex?: number;
   loadingGapId?: string | null;
   collapsed: boolean;
   showHeader: boolean;
@@ -274,6 +279,8 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
     items,
     wordDiffByIndex,
     searchRangeMap,
+    activeRowKey,
+    activeMatchIndex,
     loadingGapId,
     collapsed,
     showHeader,
@@ -323,6 +330,7 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
                   item.origIndex !== undefined ? wordDiffByIndex?.get(item.origIndex) : undefined
                 }
                 searchRanges={searchRangeMap?.get(rowKey)}
+                activeMatchIndex={activeRowKey === rowKey ? activeMatchIndex : -1}
                 expanded={item.expanded}
                 selectable={selectable}
                 selected={isLineSelected(block.path, item.line, selectedRange)}

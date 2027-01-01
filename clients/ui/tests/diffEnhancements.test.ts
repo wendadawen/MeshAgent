@@ -1,6 +1,6 @@
 // Diff 增强引擎单元测试：词级差异、前缀剥离、语法高亮与 <mark> 无损叠加、Side-by-Side 配对与组件行为。
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -366,7 +366,7 @@ describe("DiffLines 视图增强（语法高亮、整列横滚左右对照与大
     );
   });
 
-  it("左右对照模式对超大文件分批展开且可点击加载后续行", () => {
+  it("左右对照模式对超大文件启用虚拟窗口按需渲染，滚动时推进窗口", async () => {
     const bigDiff = [
       "--- a/big.ts",
       "+++ b/big.ts",
@@ -382,12 +382,37 @@ describe("DiffLines 视图增强（语法高亮、整列横滚左右对照与大
       }),
     );
 
-    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(400 * 2);
+    const initialCells = container.querySelectorAll('[data-diff-kind="ctx"]');
+    expect(initialCells.length).toBeLessThan(450 * 2);
+    expect(initialCells.length).toBeGreaterThan(0);
     const scroller = container.querySelector("pre") as HTMLElement;
-    Object.defineProperty(scroller, "scrollHeight", { value: 4000, configurable: true });
+    const splitRoot = scroller.querySelector('[class*="splitColumns"]') as HTMLElement;
+    Object.defineProperty(scroller, "scrollHeight", { value: 9000, configurable: true });
     Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
-    Object.defineProperty(scroller, "scrollTop", { value: 3300, configurable: true });
+    Object.defineProperty(scroller, "scrollTop", { value: 8200, configurable: true });
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(splitRoot, "getBoundingClientRect").mockReturnValue({
+      top: -8200,
+      bottom: 800,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 9000,
+      x: 0,
+      y: -8200,
+      toJSON: () => ({}),
+    });
     fireEvent.scroll(scroller);
-    expect(container.querySelectorAll('[data-diff-kind="ctx"]')).toHaveLength(450 * 2);
+    await waitFor(() => expect(container.textContent).toContain("const line449 = 449;"));
   });
 });

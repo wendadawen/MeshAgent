@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createPortal } from "react-dom";
 import { Icon } from "./Icon";
 import { registerEscapeHandler, useFocusTrap } from "./overlayCore";
+import { useBackdropDismiss, useRegisterOverlayMask } from "./overlayMask";
 import styles from "./overlays.module.css";
 
 const LB_MIN_ZOOM = 1;
@@ -14,8 +15,9 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
   const { onClose, onDownload } = props;
   const boxRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
-  const backdropDownRef = useRef(false);
+  const backdrop = useBackdropDismiss(() => closeRef.current());
   const movedRef = useRef(false);
+  const lastClickZoomAtRef = useRef(0);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -28,6 +30,7 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
   const [imgError, setImgError] = useState(false);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  useRegisterOverlayMask(true);
 
   const clampPan = useCallback((x: number, y: number, curScale: number) => {
     if (curScale <= LB_MIN_ZOOM) return { x: 0, y: 0 };
@@ -127,18 +130,12 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
           setView({ scale: 1, pan: { x: 0, y: 0 } });
         }
       }}
-      onPointerDown={(e) => {
-        backdropDownRef.current = e.target === e.currentTarget;
-      }}
+      onPointerDown={backdrop.onPointerDown}
       onPointerCancel={() => {
-        backdropDownRef.current = false;
+        backdrop.onPointerCancel();
         dragRef.current = null;
       }}
-      onClick={(e) => {
-        const fromBackdrop = backdropDownRef.current;
-        backdropDownRef.current = false;
-        if (fromBackdrop && e.target === e.currentTarget) onClose();
-      }}
+      onClick={backdrop.onClick}
     >
       {imgError ? (
         <div className={styles.lbFallback} role="alert">
@@ -160,12 +157,24 @@ export function Lightbox(props: { src: string; onClose: () => void; onDownload?:
             }
             if (scale === LB_MIN_ZOOM) {
               e.stopPropagation();
+              lastClickZoomAtRef.current = Date.now();
               setZoom(2);
             }
           }}
-          onDoubleClick={() => setZoom((cur) => (cur > 1 ? 1 : 2))}
+          onDoubleClick={() => {
+            if (movedRef.current) {
+              movedRef.current = false;
+              return;
+            }
+            if (lastClickZoomAtRef.current > 0 && Date.now() - lastClickZoomAtRef.current < 500) {
+              lastClickZoomAtRef.current = 0;
+              return;
+            }
+            lastClickZoomAtRef.current = 0;
+            setZoom((cur) => (cur > 1 ? 1 : 2));
+          }}
           onPointerDown={(e) => {
-            backdropDownRef.current = false;
+            backdrop.onPointerCancel();
             movedRef.current = false;
             if (e.button !== 0 || scale <= 1) return;
             e.preventDefault();

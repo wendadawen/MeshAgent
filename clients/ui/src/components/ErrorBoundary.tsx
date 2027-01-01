@@ -7,12 +7,15 @@ import styles from "./layout.module.css";
 
 interface Props {
   children: ReactNode;
+  /** 仅在已进入错误态且 resetKey 变化时自动脱离错误态，避免正常态切换视图时整树卸载重挂载。 */
+  resetKey?: string | number | null;
   onReset?: () => void;
 }
 
 interface State {
   hasError: boolean;
   error: unknown;
+  prevResetKey: string | number | null | undefined;
 }
 
 function readStringProp(target: object, key: string): string | null {
@@ -87,9 +90,18 @@ export function formatBoundaryError(error: unknown): string {
 }
 
 export class ErrorBoundary extends Component<Props, State> {
-  state: State = { hasError: false, error: null };
+  state: State = { hasError: false, error: null, prevResetKey: this.props.resetKey };
 
-  static getDerivedStateFromError(error: unknown): State {
+  static getDerivedStateFromProps(props: Props, state: State): Partial<State> | null {
+    if (props.resetKey !== state.prevResetKey) {
+      return state.hasError
+        ? { hasError: false, error: null, prevResetKey: props.resetKey }
+        : { prevResetKey: props.resetKey };
+    }
+    return null;
+  }
+
+  static getDerivedStateFromError(error: unknown): Partial<State> {
     return { hasError: true, error };
   }
 

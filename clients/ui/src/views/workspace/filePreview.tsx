@@ -10,7 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useElementWidth } from "../../components/asyncHooks";
+import { useMinWidth } from "../../components/asyncHooks";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { Markdown } from "../../components/Markdown";
 import { detectCodeLanguage } from "../../components/syntax";
@@ -139,30 +139,30 @@ export function FilePreviewPane(props: {
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
+  const [menuDemand, setMenuDemand] = useState(false);
   const [outlineJump, setOutlineJump] = useState<{ line: number; tick: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const containerWidth = useElementWidth(rootRef);
+  const canSplitDiff = useMinWidth(rootRef, 620);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
   const diffLayout = usePrefs((s) => s.diffLayout);
   const setPrefs = usePrefs((s) => s.set);
-  const canSplitDiff = containerWidth >= 620;
   const resolveMdImage = useMarkdownImages(hubId, sessionId, file.path, refreshTick);
   const isMdPreview = isMarkdown && viewMode === "preview";
 
   const prettyJsonResult = useMemo(() => {
-    if (!isJson || isBinary || file.truncated) return null;
+    if (!isJson || isBinary || file.truncated || (!prettyJson && !menuDemand)) return null;
     try {
       return JSON.stringify(JSON.parse(file.content), null, 2);
     } catch {
       return null;
     }
-  }, [file.content, isBinary, file.truncated, isJson]);
-  const canPrettyJson = prettyJsonResult !== null;
+  }, [file.content, isBinary, file.truncated, isJson, prettyJson, menuDemand]);
+  const canPrettyJson = prettyJson || menuDemand ? prettyJsonResult !== null : !file.truncated;
   useEffect(() => {
-    if (prettyJson && !canPrettyJson) setPrettyJson(false);
-  }, [prettyJson, canPrettyJson]);
+    if (prettyJson && prettyJsonResult === null) setPrettyJson(false);
+  }, [prettyJson, prettyJsonResult]);
   const displayedSource =
     isJson && prettyJson && prettyJsonResult !== null ? prettyJsonResult : file.content;
 
@@ -200,6 +200,7 @@ export function FilePreviewPane(props: {
     prevFileScopeRef.current = fileScopeKey;
     ctrl.closeSearch();
     setPrettyJson(false);
+    setMenuDemand(false);
     setOutlineJump(null);
     setDiffAutoOpened(Boolean(props.initialDiff && canDiff));
     setDiffFallbackNotice(false);
@@ -234,8 +235,9 @@ export function FilePreviewPane(props: {
         targetLine && targetLine >= 1 ? "source" : hasRichPreview ? "preview" : "source",
       );
     }
-    if (targetLine && targetLine >= 1 && targetLine !== prev && viewMode !== "source") {
-      setViewMode("source");
+    if (targetLine && targetLine >= 1 && targetLine !== prev) {
+      setOutlineJump(null);
+      if (viewMode !== "source") setViewMode("source");
     }
   }, [
     targetLine,
@@ -289,11 +291,12 @@ export function FilePreviewPane(props: {
   );
   const outlineSymbols = useMemo(
     () =>
-      !isBinary && !props.deleted && (effectiveViewMode === "source" || isMarkdown)
+      menuDemand && !isBinary && !props.deleted && (effectiveViewMode === "source" || isMarkdown)
         ? extractCodeOutline(lines, lang, file.path)
         : [],
-    [isBinary, props.deleted, effectiveViewMode, isMarkdown, lines, lang, file.path],
+    [menuDemand, isBinary, props.deleted, effectiveViewMode, isMarkdown, lines, lang, file.path],
   );
+  const handleMenuDemand = useCallback(() => setMenuDemand(true), []);
   const handleToggleDiffLayout = useCallback(
     () => setPrefs({ diffLayout: diffLayout === "split" ? "unified" : "split" }),
     [setPrefs, diffLayout],
@@ -419,6 +422,7 @@ export function FilePreviewPane(props: {
         onToggleDiffLayout={handleToggleDiffLayout}
         outlineSymbols={outlineSymbols}
         onSelectOutline={handleSelectOutline}
+        onMenuDemand={handleMenuDemand}
         targetLine={ctrl.activeSearchLine ?? activeTargetLine}
         highlightEndLine={outlineJump ? undefined : highlightEndLine}
         displayedSource={displayedSource}
@@ -517,6 +521,7 @@ export function FilePreviewPane(props: {
           <div className={chrome.paneEmpty}>HTML 已截断，请下载查看</div>
         ) : (
           <HtmlDoubleBuffer
+            key={file.path}
             title={file.path}
             html={file.content}
             active={active}

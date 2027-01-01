@@ -4,7 +4,16 @@ import type { NotifyTarget } from "../bridge/interface";
 import type { CollabChild } from "../protocol";
 import type { CollabTurnEventsState } from "./collabModel";
 import { cleanId } from "../lib/format";
-import type { Alert, ProviderKind, QueuedMessage, Session, Timeline, Toast } from "./types";
+import {
+  isStatusBusy,
+  type Alert,
+  type ProviderKind,
+  type QueuedMessage,
+  type Session,
+  type SessionStatus,
+  type Timeline,
+  type Toast,
+} from "./types";
 
 const TOAST_MAX = 3;
 
@@ -111,6 +120,40 @@ export function sessionGroups(sessions: readonly Session[]) {
     groups.set(sessions, index);
   }
   return index;
+}
+
+const activeSessionCounts = new WeakMap<
+  readonly { status: SessionStatus; archived?: boolean }[],
+  number
+>();
+/** 按引用 WeakMap 缓存未归档活跃会话计数（running / waiting_approval），避免多处 selector 重复 O(N) 扫描。 */
+export function countActiveSessionsCached(
+  sessions: readonly { status: SessionStatus; archived?: boolean }[],
+): number {
+  let count = activeSessionCounts.get(sessions);
+  if (count === undefined) {
+    count = 0;
+    for (const s of sessions) {
+      if (!s.archived && isStatusBusy(s.status)) count += 1;
+    }
+    activeSessionCounts.set(sessions, count);
+  }
+  return count;
+}
+
+const childCountMaps = new WeakMap<readonly Session[], ReadonlyMap<string, number>>();
+/** 按引用 WeakMap 缓存各父会话直属子会话总数（含已归档），供 Workspace 标签页等高频 selector O(1) 读取。 */
+export function countChildrenByParent(sessions: readonly Session[], parentId: string): number {
+  let map = childCountMaps.get(sessions);
+  if (!map) {
+    const built = new Map<string, number>();
+    for (const s of sessions) {
+      if (s.parent_id) built.set(s.parent_id, (built.get(s.parent_id) ?? 0) + 1);
+    }
+    childCountMaps.set(sessions, built);
+    map = built;
+  }
+  return map.get(parentId) ?? 0;
 }
 
 function busyParent(s: Session) {

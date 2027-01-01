@@ -11,7 +11,7 @@ import { useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import * as hubStorage from "../src/state/workspace";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { StorageCard } from "../src/views/settings/StorageCard";
+import { StorageCard } from "../src/views/settings/HubServicePage";
 import { moveItem, resolveDropIndex } from "../src/views/sidebar/PinnedList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";

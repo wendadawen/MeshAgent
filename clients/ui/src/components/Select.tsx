@@ -9,6 +9,7 @@ import {
   suppressNextClick,
   useDismissOnObscured,
 } from "./overlays";
+import layout from "./layout.module.css";
 import styles from "./Select.module.css";
 
 interface SelectOption {
@@ -137,6 +138,9 @@ export function Select(props: {
     };
   }, [open, close, closeAndFocusTrigger, focusOption]);
 
+  const tempTabCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => tempTabCleanupRef.current?.(), []);
+
   useEffect(() => {
     if (disabled && open) {
       const hadFocus = Boolean(contentRef.current?.contains(document.activeElement));
@@ -146,7 +150,17 @@ export function Select(props: {
           '[role="dialog"], main, [tabindex="-1"], section, form',
         );
         if (fallback) {
-          if (!fallback.hasAttribute("tabindex")) fallback.setAttribute("tabindex", "-1");
+          if (!fallback.hasAttribute("tabindex")) {
+            tempTabCleanupRef.current?.();
+            fallback.setAttribute("tabindex", "-1");
+            const cleanup = () => {
+              fallback.removeEventListener("blur", cleanup);
+              fallback.removeAttribute("tabindex");
+              if (tempTabCleanupRef.current === cleanup) tempTabCleanupRef.current = null;
+            };
+            fallback.addEventListener("blur", cleanup, { once: true });
+            tempTabCleanupRef.current = cleanup;
+          }
           fallback.focus({ preventScroll: true });
         }
       }
@@ -242,7 +256,7 @@ export function Select(props: {
           }
         }}
       >
-        <span className={styles.selLabel}>{currentLabel}</span>
+        <span className={layout.truncate}>{currentLabel}</span>
         <Icon name="chevD" size={13} className={styles.selChev} />
       </button>
       {open ? (
@@ -283,7 +297,7 @@ export function Select(props: {
                       onMouseEnter={() => setActiveIdx(idx)}
                       onClick={() => commit(opt.value)}
                     >
-                      <span className={styles.optLabel}>{opt.label}</span>
+                      <span className={layout.truncateFlex}>{opt.label}</span>
                       <span className={styles.optCheck}>
                         {selected ? <Icon name="check" size={14} /> : null}
                       </span>

@@ -29,7 +29,7 @@ import {
 } from "./hubSync";
 import { cleanIdMap, normalizeModelPrefs } from "./modelPrefs";
 import { expectReply, runEpoch } from "./rpc";
-import { useMesh } from "./store";
+import { toast, useMesh } from "./store";
 import type { PendingItem } from "./types";
 
 const isConnected = () => useMesh.getState().connection.state === "connected";
@@ -249,16 +249,20 @@ interface HubSettingsSnapshot {
 
 /** 整表字段直接基于本次 get_hub_settings 规范化后的最新回包构造补丁，杜绝并发 SyncScope 丢弃后覆写他端字段。 */
 function editSettings(build: (latest: HubSettingsSnapshot) => HubSettingsPatch): Promise<boolean> {
-  return enqueueSettingsWrite(
-    () =>
-      runEpoch(async (epoch) => {
+  return enqueueSettingsWrite(() => {
+    const targetHubId = useMesh.getState().hubId;
+    return runEpoch(
+      async (epoch) => {
         const { hubId, idleMinutes } = useMesh.getState();
         if (!hubId || idleMinutes === null || !isConnected()) return false;
         const seq = nextSyncSeq();
         const netSeq = currentHubNetworkSeq();
         const reply = expectReply(await invoke({ type: "get_hub_settings" }), "hub_settings");
         if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
-        if (!applyHubSettingsReply(hubId, reply, true, seq, true, netSeq)) return false;
+        if (!applyHubSettingsReply(hubId, reply, true, seq, true, netSeq)) {
+          toast("设置已被其他操作更新，请重试", "alert");
+          return false;
+        }
         if (!isHubEpoch(epoch)) return false;
         const latest: HubSettingsSnapshot = {
           delegatedModels: reply.delegated_models ?? {},
@@ -266,9 +270,13 @@ function editSettings(build: (latest: HubSettingsSnapshot) => HubSettingsPatch):
           modelPrefs: normalizeModelPrefs(reply.model_prefs),
         };
         return submitHubSettings(build(latest));
-      }, false),
-    false,
-  );
+      },
+      false,
+      (err, epoch) => {
+        if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
+      },
+    );
+  }, false);
 }
 
 /** 切换单个模型的全局派工授权（保留其余厂商及失效/未探测项；设置未拉取前禁止盲写）。 */

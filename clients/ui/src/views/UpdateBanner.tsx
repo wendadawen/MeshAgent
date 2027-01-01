@@ -1,15 +1,88 @@
-// 顶部更新提示条：发现新版本、预下载就绪、无断流热更新、空闲预约、异常重试或本机 Hub 待切新提示。
+// 顶部状态与更新横幅：连接状态条（ConnBanner）与更新提示条（UpdateBanner）同源内聚。
 
 import { useEffect, useState } from "react";
 import { Icon } from "../components/Icon";
+import { useSubmitLock } from "../components/asyncHooks";
 import { Button } from "../components/controls";
 import { refreshLocalHub } from "../state/connection";
-import { upgradeLocalHub } from "../state/hubActions";
+import { errorText, reportError } from "../state/errors";
+import { setHubNetwork, startHub, switchHub, upgradeLocalHub } from "../state/hubActions";
 import { useHubStatus } from "../state/selectors";
 import { useMesh } from "../state/store";
 import { dismissUpdateBanner, useUpdater } from "../state/updater";
 import { triggerCheckForUpdates, useUpdateAction } from "./useUpdateAction";
 import styles from "./Banner.module.css";
+
+/** 连接横幅：同机 Hub 停止时提供启动入口，断线时展示原因或重连进度。 */
+export function ConnBanner() {
+  const hubId = useMesh((s) => s.hubId);
+  return <ConnBannerBody key={hubId} />;
+}
+
+function ConnBannerBody() {
+  const connection = useMesh((s) => s.connection);
+  const reconnectGrace = useMesh((s) => s.reconnectGrace);
+  const hubName = useMesh((s) => s.hubName);
+  const busy = useMesh((s) => s.localHubBusy);
+  const { localStopped, current } = useHubStatus();
+  const switchLock = useSubmitLock(reportError);
+  const startLock = useSubmitLock(reportError);
+  const retryLock = useSubmitLock(reportError);
+
+  if (busy || connection.state === "connected" || connection.state === "connecting") return null;
+  if (localStopped) {
+    return (
+      <div className={`${styles.banner} ${styles.warn}`}>
+        <Icon name="power" size={13} />
+        Hub 服务已停止
+        <Button
+          size="xs"
+          variant="primary"
+          disabled={startLock.busy}
+          onClick={() => startLock.run(startHub)}
+        >
+          {startLock.busy ? "启动中…" : "启动"}
+        </Button>
+      </div>
+    );
+  }
+  const reset =
+    current && current.networkMode !== "auto" ? (
+      <Button
+        size="xs"
+        disabled={switchLock.busy}
+        onClick={() => switchLock.run(() => setHubNetwork({ networkMode: "auto" }))}
+      >
+        {switchLock.busy ? "切换中…" : "切回自动"}
+      </Button>
+    ) : null;
+  const retry =
+    current && current.networkMode === "auto" ? (
+      <Button
+        size="xs"
+        disabled={retryLock.busy}
+        onClick={() => retryLock.run(() => switchHub(current.hubId))}
+      >
+        {retryLock.busy ? "重连中…" : "重新连接"}
+      </Button>
+    ) : null;
+  if (connection.state === "disconnected" && connection.reason) {
+    return (
+      <div className={`${styles.banner} ${styles.warn}`}>
+        <Icon name="alert" size={13} />
+        无法连接 {hubName}：{errorText(connection.reason)}
+        {reset ?? retry}
+      </div>
+    );
+  }
+  if (connection.state !== "reconnecting" || reconnectGrace !== null) return null;
+  return (
+    <div className={`${styles.banner} ${styles.warn}`}>
+      <Icon name="spin" size={13} spin />
+      {hubName} 已断开，重连中（{connection.attempt}）{reset}
+    </div>
+  );
+}
 
 export function UpdateBanner() {
   const dismissed = useUpdater((s) => s.dismissedVersion);

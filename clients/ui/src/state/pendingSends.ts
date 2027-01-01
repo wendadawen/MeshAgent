@@ -2,6 +2,7 @@
 // 点下发送立刻在消息流底部显出气泡，严格按内容匹配真实 UserMessage 移除并加有界兜底超时。
 
 import { create } from "zustand";
+import { isSafeKey, nullRecord, ownGet } from "../lib/utils";
 import type { ImageAttachment } from "./types";
 
 interface PendingSendItem {
@@ -14,25 +15,14 @@ interface PendingSendItem {
 
 const EMPTY_PENDING: readonly PendingSendItem[] = [];
 const CLEANUP_FALLBACK_MS = 3000;
+const CLOCK_SKEW_TOLERANCE_MS = 5000;
 
 interface PendingSendsState {
   bySession: Record<string, PendingSendItem[]>;
 }
 
-const hasOwn = (obj: object, key: string): boolean =>
-  Object.prototype.hasOwnProperty.call(obj, key);
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
-const nullRecord = (): Record<string, PendingSendItem[]> =>
-  Object.create(null) as Record<string, PendingSendItem[]>;
-const ownGet = (
-  map: Record<string, PendingSendItem[]>,
-  sessionId: string,
-): PendingSendItem[] | undefined =>
-  isSafeKey(sessionId) && hasOwn(map, sessionId) ? map[sessionId] : undefined;
-
 const usePendingSendsStore = create<PendingSendsState>()(() => ({
-  bySession: nullRecord(),
+  bySession: nullRecord<PendingSendItem[]>(),
 }));
 
 const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -138,18 +128,21 @@ export function schedulePendingSendCleanup(
   );
 }
 
-/** 优先按幂等键或图片指纹精确匹配移除对应乐观气泡；无额外标识时仅在正文与图片数均匹配时移除。 */
+/** 优先按幂等键或图片指纹精确匹配移除对应乐观气泡；冷加载时校验事件时间戳不早于发送时刻减去时钟偏差容差。 */
 export function consumePendingSend(
   sessionId: string,
   text: string,
   imageCount: number,
   matchKey?: string,
   imageDigest?: string,
+  eventTs?: number,
 ) {
   let droppedKey: string | null = null;
   usePendingSendsStore.setState((s) => {
     const prev = ownGet(s.bySession, sessionId);
     if (!prev?.length) return s;
+    const withinSkew = (x: PendingSendItem) =>
+      eventTs === undefined || eventTs >= x.ts - CLOCK_SKEW_TOLERANCE_MS;
     let matchIdx = -1;
     if (matchKey) {
       matchIdx = prev.findIndex((x) => x.key === matchKey);
@@ -157,23 +150,28 @@ export function consumePendingSend(
     if (matchIdx < 0 && imageDigest !== undefined) {
       matchIdx = prev.findIndex(
         (x) =>
+          withinSkew(x) &&
           x.text === text &&
           x.images.length === imageCount &&
           computePendingImageDigest(x.images) === imageDigest,
       );
     }
     if (matchIdx < 0 && !matchKey && imageDigest === undefined) {
-      matchIdx = prev.findIndex((x) => x.text === text && x.images.length === imageCount);
+      matchIdx = prev.findIndex(
+        (x) => withinSkew(x) && x.text === text && x.images.length === imageCount,
+      );
     }
     if (matchIdx < 0) return s;
     droppedKey = prev[matchIdx]?.key ?? null;
     const next = prev.filter((_, idx) => idx !== matchIdx);
     if (next.length === 0) {
-      const rest = Object.assign(nullRecord(), s.bySession);
+      const rest = Object.assign(nullRecord<PendingSendItem[]>(), s.bySession);
       delete rest[sessionId];
       return { bySession: rest };
     }
-    return { bySession: Object.assign(nullRecord(), s.bySession, { [sessionId]: next }) };
+    return {
+      bySession: Object.assign(nullRecord<PendingSendItem[]>(), s.bySession, { [sessionId]: next }),
+    };
   });
   if (droppedKey) clearTimer(sessionId, droppedKey);
 }

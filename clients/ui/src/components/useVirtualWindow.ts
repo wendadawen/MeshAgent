@@ -1,4 +1,4 @@
-// 固定/变高行虚拟窗口 Hook：按视口坐标差或 scrollTop 计算可见行范围（支持前缀和高度表），并同步上下占位高度。
+// 固定/变高行虚拟窗口 Hook：按视口坐标差或 scrollTop 计算可见行范围（支持前缀和高度表），完全屏外返回空窗口，offsets 变更不拆建 ResizeObserver。
 
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { observeElementResize } from "./asyncHooks";
@@ -54,21 +54,31 @@ export function useVirtualWindow({
   const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
   const resolveRef = useRef(resolveScroller);
   resolveRef.current = resolveScroller;
-  const [win, setWin] = useState({
+  const offsetsRef = useRef<readonly number[] | undefined>(offsets);
+  offsetsRef.current = offsets;
+  const updateRef = useRef<(() => void) | null>(null);
+  const [win, setWin] = useState<{ start: number; end: number; offscreen: boolean }>({
     start: 0,
     end: defaultEnd,
+    offscreen: false,
   });
 
   useEffect(() => {
     if (!virtualized) {
+      updateRef.current = null;
       setWin((prev) =>
-        prev.start === 0 && prev.end === defaultEnd ? prev : { start: 0, end: defaultEnd },
+        !prev.offscreen && prev.start === 0 && prev.end === defaultEnd
+          ? prev
+          : { start: 0, end: defaultEnd, offscreen: false },
       );
       return;
     }
     const scroller = resolveRef.current();
     if (!scroller) {
-      setWin((prev) => (prev.end < 0 ? { start: 0, end: defaultEnd } : prev));
+      updateRef.current = null;
+      setWin((prev) =>
+        prev.offscreen || prev.end < 0 ? { start: 0, end: defaultEnd, offscreen: false } : prev,
+      );
       return;
     }
     let raf: number | null = null;
@@ -76,35 +86,65 @@ export function useVirtualWindow({
       const vh = scroller.clientHeight;
       if (!Number.isFinite(vh) || vh <= 0) {
         setWin((prev) =>
-          prev.start === 0 && prev.end === defaultEnd ? prev : { start: 0, end: defaultEnd },
+          !prev.offscreen && prev.start === 0 && prev.end === defaultEnd
+            ? prev
+            : { start: 0, end: defaultEnd, offscreen: false },
         );
         return;
       }
+      const curOffsets = offsetsRef.current;
+      const curUseOffsets = Boolean(curOffsets && curOffsets.length === safeCount + 1);
+      const totalHeight =
+        curUseOffsets && curOffsets
+          ? Math.max(0, curOffsets[safeCount] ?? 0)
+          : safeCount * rowHeight;
       const anchor = anchorRef?.current;
-      const rawRelTop =
-        anchor && scroller !== anchor
-          ? Math.max(0, scroller.getBoundingClientRect().top - anchor.getBoundingClientRect().top)
-          : Math.max(0, scroller.scrollTop);
-      const relTop = Number.isFinite(rawRelTop) ? rawRelTop : 0;
+      let relTop: number;
+      if (anchor && scroller !== anchor) {
+        const scrollerRect = scroller.getBoundingClientRect();
+        const anchorRect = anchor.getBoundingClientRect();
+        // 仅在真实布局测量（rect 有效）且整块完全脱离视口含缓冲区时返回空窗口，保留占位总高零渲染子行。
+        if (scrollerRect.height > 0 && anchorRect.height > 0) {
+          const visTop = scrollerRect.top - anchorRect.top;
+          const visBottom = visTop + vh;
+          const overscanPx = safeOverscan * (validRowHeight ? rowHeight : 36);
+          if (visBottom < -overscanPx || visTop > totalHeight + overscanPx) {
+            setWin((prev) =>
+              prev.offscreen && prev.start === 0 && prev.end === -1
+                ? prev
+                : { start: 0, end: -1, offscreen: true },
+            );
+            return;
+          }
+        }
+        const raw = scrollerRect.top - anchorRect.top;
+        relTop = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+      } else {
+        const raw = scroller.scrollTop;
+        relTop = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+      }
       let start: number;
       let end: number;
-      if (useOffsets && offsets) {
-        const totalHeight = Math.max(0, offsets[safeCount] ?? 0);
+      if (curUseOffsets && curOffsets) {
         const clampedRelTop = Math.min(relTop, Math.max(0, totalHeight - vh));
-        const first = findIndexByOffset(offsets, safeCount, clampedRelTop);
-        const last = findIndexByOffset(offsets, safeCount, clampedRelTop + vh);
+        const first = findIndexByOffset(curOffsets, safeCount, clampedRelTop);
+        const last = findIndexByOffset(curOffsets, safeCount, clampedRelTop + vh);
         start = Math.max(0, first - safeOverscan);
         end = Math.min(safeCount - 1, last + safeOverscan);
       } else {
-        const totalHeight = safeCount * rowHeight;
         const clampedRelTop = Math.min(relTop, Math.max(0, totalHeight - vh));
         const first = Math.min(safeCount - 1, Math.max(0, Math.floor(clampedRelTop / rowHeight)));
         const visible = Math.ceil(vh / rowHeight);
         start = Math.max(0, first - safeOverscan);
         end = Math.min(safeCount - 1, first + visible + safeOverscan);
       }
-      setWin((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+      setWin((prev) =>
+        !prev.offscreen && prev.start === start && prev.end === end
+          ? prev
+          : { start, end, offscreen: false },
+      );
     };
+    updateRef.current = update;
     const onScroll = () => {
       if (raf !== null) return;
       raf = window.requestAnimationFrame(() => {
@@ -120,6 +160,7 @@ export function useVirtualWindow({
     scroller.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("resize", onScroll, { passive: true });
     return () => {
+      if (updateRef.current === update) updateRef.current = null;
       offScrollerResize();
       offAnchorResize();
       scroller.removeEventListener("scroll", onScroll);
@@ -130,28 +171,45 @@ export function useVirtualWindow({
     virtualized,
     safeCount,
     rowHeight,
-    offsets,
-    useOffsets,
+    validRowHeight,
     safeOverscan,
     defaultEnd,
     anchorRef,
     resetKey,
   ]);
 
-  const rawStart = win.end < 0 ? 0 : win.start;
-  const rawEnd = win.end < 0 ? defaultEnd : win.end;
-  const start = virtualized ? Math.min(Math.max(0, rawStart), Math.max(0, safeCount - 1)) : 0;
-  const end = virtualized ? Math.min(Math.max(start, rawEnd), safeCount - 1) : safeCount - 1;
-  const topPx = virtualized
-    ? useOffsets && offsets
-      ? Math.max(0, offsets[start] ?? 0)
-      : start * rowHeight
-    : 0;
-  const bottomPx = virtualized
-    ? useOffsets && offsets
-      ? Math.max(0, (offsets[safeCount] ?? 0) - (offsets[end + 1] ?? 0))
-      : Math.max(0, (safeCount - 1 - end) * rowHeight)
-    : 0;
+  // offsets 引用变化时仅原地重算窗口，不拆建 ResizeObserver 与滚动监听。
+  useEffect(() => {
+    if (virtualized) updateRef.current?.();
+  }, [virtualized, offsets]);
+
+  const totalHeight =
+    useOffsets && offsets ? Math.max(0, offsets[safeCount] ?? 0) : safeCount * rowHeight;
+  const isEmptyWindow = virtualized && win.offscreen;
+  const start = isEmptyWindow
+    ? 0
+    : virtualized
+      ? Math.min(Math.max(0, win.end < 0 ? 0 : win.start), Math.max(0, safeCount - 1))
+      : 0;
+  const end = isEmptyWindow
+    ? -1
+    : virtualized
+      ? Math.min(Math.max(start, win.end < 0 ? defaultEnd : win.end), safeCount - 1)
+      : safeCount - 1;
+  const topPx = isEmptyWindow
+    ? totalHeight
+    : virtualized
+      ? useOffsets && offsets
+        ? Math.max(0, offsets[start] ?? 0)
+        : start * rowHeight
+      : 0;
+  const bottomPx = isEmptyWindow
+    ? 0
+    : virtualized
+      ? useOffsets && offsets
+        ? Math.max(0, totalHeight - (offsets[end + 1] ?? 0))
+        : Math.max(0, (safeCount - 1 - end) * rowHeight)
+      : 0;
 
   useLayoutEffect(() => {
     const apply = (el: HTMLDivElement | null, px: number) => {

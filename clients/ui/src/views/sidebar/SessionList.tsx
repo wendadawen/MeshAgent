@@ -12,7 +12,7 @@ import {
 import { useMountedRef } from "../../components/asyncHooks";
 import { archive, ensureLoaded, pin, reorderPinned, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
+import { escapeCssIdent, RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { baseName, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { toast, useMesh } from "../../state/store";
@@ -195,7 +195,17 @@ export function SessionList(props: {
     const userInitiated = userLayoutChangeRef.current;
     userLayoutChangeRef.current = false;
     shiftGuardRef.current.record(entries, userInitiated);
-  });
+  }, [
+    sessions,
+    collabs,
+    closed,
+    expanded,
+    childModes,
+    props.query,
+    props.narrow,
+    effectiveActiveId,
+    scrollRef,
+  ]);
 
   const archiveIds = useCallback(
     (ids: string[], epoch: number): Promise<void> =>
@@ -431,13 +441,9 @@ export function SessionList(props: {
     }
     const focusId = activeId ?? effectiveActiveId;
     if (lastScrolledActiveRef.current === focusId) return;
-    const esc = (id: string) =>
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(id)
-        : id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const root = scrollRef.current;
     const findNode = (id: string) => {
-      const sel = `[data-session-id="${esc(id)}"]`;
+      const sel = `[data-session-id="${escapeCssIdent(id)}"]`;
       return root ? root.querySelector<HTMLElement>(sel) : document.querySelector<HTMLElement>(sel);
     };
     const target = findNode(focusId) ?? findNode(effectiveActiveId);
@@ -450,7 +456,7 @@ export function SessionList(props: {
     const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
     if (!ownerGroup || closed[ownerGroup.key]) return;
     const rowsEl = root.querySelector<HTMLElement>(
-      `[data-group-key="${esc(ownerGroup.key)}"] [data-group-rows]`,
+      `[data-group-key="${escapeCssIdent(ownerGroup.key)}"] [data-group-rows]`,
     );
     if (!rowsEl) return;
     const { shown, rowOffsets } = buildGroupShownAndOffsets(

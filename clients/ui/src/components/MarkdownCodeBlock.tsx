@@ -234,7 +234,7 @@ export function CodeBlock(props: { node?: HastNode; children?: ReactNode }) {
   return (
     <div className={layout.codeSurface}>
       <div className={styles.cbHead} data-copy-ignore="">
-        {showLang ? <span className={styles.cbLang}>{lang}</span> : null}
+        {showLang ? <span className={layout.truncate}>{lang}</span> : null}
         <div className={styles.cbActions}>
           <button
             type="button"

@@ -75,9 +75,17 @@ export function useGitBranchDiff(opts: {
     [sessionId, guard],
   );
 
-  // 切换会话或图谱重新加载时重置单文件缓存并静默刷新分支总改动摘要。
+  const closeDiff = useCallback(() => {
+    guard.invalidate("diff");
+    setActiveDiff(null);
+    setDiffErr(null);
+    setLoadingDiff(false);
+  }, [guard]);
+
+  // 切换会话、断连或图谱刷新时同步关闭分支 Diff、作废在途请求并重拉分支总改动摘要。
   useEffect(() => {
     cacheRef.current.clear();
+    closeDiff();
     if (!connected || !hasOtherBranch) {
       guard.invalidate("summary");
       setSummary(null);
@@ -86,7 +94,7 @@ export function useGitBranchDiff(opts: {
       return;
     }
     void fetchSummary(manualBase);
-  }, [sessionId, connected, hasOtherBranch, graphTick, manualBase, fetchSummary, guard]);
+  }, [sessionId, connected, hasOtherBranch, graphTick, manualBase, fetchSummary, guard, closeDiff]);
 
   // 当前分支变更后清空过期的手动基线选择。
   const prevBranchRef = useRef(currentBranch);
@@ -94,22 +102,19 @@ export function useGitBranchDiff(opts: {
     if (prevBranchRef.current !== currentBranch) {
       prevBranchRef.current = currentBranch;
       setManualBase(null);
-      setActiveDiff(null);
-      setDiffErr(null);
+      closeDiff();
     }
-  }, [currentBranch]);
+  }, [currentBranch, closeDiff]);
 
   const selectBase = useCallback(
     (nextBase: string) => {
       const clean = nextBase.trim();
       if (!clean || clean === effectiveBase) return;
       cacheRef.current.clear();
-      guard.invalidate("diff");
+      closeDiff();
       setManualBase(clean);
-      setActiveDiff(null);
-      setDiffErr(null);
     },
-    [effectiveBase, guard],
+    [effectiveBase, closeDiff],
   );
 
   const files = useMemo<readonly GitFileChange[]>(() => summary?.files ?? [], [summary?.files]);
@@ -123,13 +128,6 @@ export function useGitBranchDiff(opts: {
     }
     return { additions, deletions };
   }, [summary?.files]);
-
-  const closeDiff = useCallback(() => {
-    guard.invalidate("diff");
-    setActiveDiff(null);
-    setDiffErr(null);
-    setLoadingDiff(false);
-  }, [guard]);
 
   const openDiff = useCallback(
     async (filePath: string | null) => {

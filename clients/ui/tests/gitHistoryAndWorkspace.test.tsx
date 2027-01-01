@@ -10,7 +10,7 @@ import type { GitCommitInfo } from "../src/protocol";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
+import { QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import {
   buildBranchGroups,
@@ -433,7 +433,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(onAnswer).toHaveBeenCalledWith("1. Caddy\n2. Relay、Docs");
   });
 
-  it("Markdown 对抗边界：Shell $$、嵌套 4 反引号围栏、引用块单行 $$、邻接公式与孤立 PUA", () => {
+  it("Markdown 对抗边界：Shell $$、嵌套 4 反引号围栏、引用块单行 $$、邻接公式与孤立 PUA", async () => {
     const sample = [
       "当前 PID 是 $$，子进程是 $$；请用 ``` 包裹代码，公式 \\(a\\)$b$。",
       "````markdown\n```text\n演示 \\(a + b\\) 原文\n```\n````",
@@ -441,11 +441,13 @@ describe("工作区套件、提问卡片与服务日志", () => {
       '前文 \uE200 重要结论保留，见 \uE200entity\uE202["code","`foo`"]\uE201 文档。',
     ].join("\n\n");
     const { container } = render(<Markdown text={sample} />);
+    await waitFor(() =>
+      expect(container.querySelector("blockquote .katex-display")).not.toBeNull(),
+    );
     expect(container.querySelector(".katex-error")).toBeNull();
     expect(container.textContent).toContain("当前 PID 是 $$，子进程是 $$");
     expect(container.querySelector("pre code")?.textContent).toContain("演示 \\(a + b\\) 原文");
     expect(container.querySelectorAll("blockquote")).toHaveLength(1);
-    expect(container.querySelector("blockquote .katex-display")).not.toBeNull();
     expect(container.textContent).toContain("重要结论保留");
     expect(container.textContent).toContain("foo");
     expect(container.textContent).not.toContain('"]');

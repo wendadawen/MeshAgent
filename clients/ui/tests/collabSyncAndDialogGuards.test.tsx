@@ -29,7 +29,7 @@ import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { useConfirmAction } from "../src/views/hooks";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { McpPage } from "../src/views/settings/McpPage";
-import { StorageCard } from "../src/views/settings/StorageCard";
+import { StorageCard } from "../src/views/settings/HubServicePage";
 import { useShellShortcuts } from "../src/views/useShellShortcuts";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";

@@ -13,7 +13,7 @@ import {
 } from "../src/state/modelPrefs";
 import { useApplyPrefs, usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
-import { ConnBanner } from "../src/views/ConnBanner";
+import { ConnBanner } from "../src/views/UpdateBanner";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { FilePreviewHeader } from "../src/views/workspace/FilePreviewHeader";
 import { FilesTab } from "../src/views/workspace/FilesTab";

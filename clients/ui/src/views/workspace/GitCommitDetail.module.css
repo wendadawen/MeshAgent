@@ -83,13 +83,6 @@
   color: var(--color-text-3);
 }
 
-.dirtyActions {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-}
-
 .dirtyCount {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
@@ -186,13 +179,6 @@
   min-width: 0;
   max-width: 170px;
   overflow: hidden;
-}
-
-.headActions {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
 }
 
 .baseSelect button[aria-haspopup="listbox"] {

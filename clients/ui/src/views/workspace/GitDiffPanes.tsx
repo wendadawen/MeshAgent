@@ -1,7 +1,7 @@
-// Git 单文件提交差异视图与未提交差异视图：极简单行顶栏，次级操作统一收敛进 `···` 菜单。
+// Git 单文件提交差异视图与未提交差异视图：共享单行顶栏、`···` 菜单与虚拟化 DiffLines 主体。
 
-import { memo, useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { useElementWidth } from "../../components/asyncHooks";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useMinWidth } from "../../components/asyncHooks";
 import { DiffLines } from "../../components/DiffLines";
 import { splitSourceLines } from "../../components/diffContext";
 import { Icon } from "../../components/Icon";
@@ -17,21 +17,6 @@ import styles from "./GitCommitDetail.module.css";
 import chrome from "./workspaceChrome.module.css";
 
 const SPLIT_MIN_WIDTH = 620;
-
-function useGitDiffViewPrefs(containerRef: RefObject<HTMLDivElement | null>) {
-  const diffLayout = usePrefs((s) => s.diffLayout);
-  const setPrefs = usePrefs((s) => s.set);
-  const width = useElementWidth(containerRef);
-
-  const canSplit = width >= SPLIT_MIN_WIDTH;
-  const layout = canSplit ? diffLayout : "unified";
-
-  const onToggleLayout = useCallback(() => {
-    setPrefs({ diffLayout: layout === "split" ? "unified" : "split" });
-  }, [layout, setPrefs]);
-
-  return { layout, canSplit, onToggleLayout };
-}
 
 function GitDiffMoreMenu(props: {
   layout: "unified" | "split";
@@ -117,16 +102,26 @@ function GitDiffMoreMenu(props: {
   );
 }
 
-export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
+interface GitDiffPaneBaseProps {
   sessionId: string;
-  title: string;
-  path: string | null;
-  staged?: boolean;
+  headerPath: string;
+  filePath: string | null;
   repoPrefix?: string;
-  diff: string;
+  commitSha?: string;
+  headerTag?: ReactNode;
+  allowDirSelect: boolean;
+  diffKey: string;
+  resetSearchKey: string;
+  diff: string | null;
   truncated: boolean;
-  loading?: boolean;
-  error?: string | null;
+  truncatedLabel: string;
+  loading: boolean;
+  loadingLabel: string;
+  error: string | null;
+  nullDiffLabel?: string;
+  collapsibleFiles: boolean;
+  autoExpandAll?: boolean;
+  loadSourceLines?: () => Promise<string[] | null>;
   fileIndex?: number;
   fileCount?: number;
   embeddedInSplit?: boolean;
@@ -135,16 +130,29 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   onStepFile?: (delta: -1 | 1) => void;
   onRetry?: () => void;
   onClose: () => void;
-}) {
+}
+
+function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
   const {
     sessionId,
-    path,
-    staged,
+    headerPath,
+    filePath,
     repoPrefix,
+    commitSha,
+    headerTag,
+    allowDirSelect,
+    diffKey,
+    resetSearchKey,
     diff,
     truncated,
-    loading = false,
-    error = null,
+    truncatedLabel,
+    loading,
+    loadingLabel,
+    error,
+    nullDiffLabel,
+    collapsibleFiles,
+    autoExpandAll,
+    loadSourceLines,
     fileIndex,
     fileCount,
     embeddedInSplit,
@@ -152,30 +160,29 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
     onToggleSidebar,
     onStepFile,
     onRetry,
+    onClose,
   } = props;
+
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  const diffView = useGitDiffViewPrefs(bodyRef);
+  const diffLayout = usePrefs((s) => s.diffLayout);
+  const setPrefs = usePrefs((s) => s.set);
+  const canSplit = useMinWidth(bodyRef, SPLIT_MIN_WIDTH);
+  const layout = canSplit ? diffLayout : "unified";
+  const onToggleLayout = useCallback(() => {
+    setPrefs({ diffLayout: layout === "split" ? "unified" : "split" });
+  }, [layout, setPrefs]);
+
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusTick, setSearchFocusTick] = useState(0);
   useEffect(() => {
     setSearchOpen(false);
-  }, [path, staged]);
+  }, [resetSearchKey]);
   const toggleSearch = useCallback(() => {
     setSearchOpen((prev) => {
       if (!prev) setSearchFocusTick((t) => t + 1);
       return !prev;
     });
   }, []);
-  const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
-    if (!path || staged || !isSafeRepoRelativePath(path)) return null;
-    try {
-      const file = await readWorkspaceFile(sessionId, repoPathToWorkspacePath(path, repoPrefix));
-      if (file.binary || file.truncated) return null;
-      return splitSourceLines(file.content);
-    } catch {
-      return null;
-    }
-  }, [sessionId, path, staged, repoPrefix]);
   const handleOpenFile = useCallback(
     (targetPath: string) => {
       if (!isSafeRepoRelativePath(targetPath)) return;
@@ -205,20 +212,16 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
             </IconButton>
           ) : null
         ) : (
-          <IconButton title="返回" onClick={props.onClose}>
+          <IconButton title="返回" onClick={onClose}>
             <Icon name="back" size={14} />
           </IconButton>
         )}
         <PathBreadcrumbs
-          path={props.title}
+          path={headerPath}
           alignEnd
-          onSelectDir={
-            path && props.title === path && !repoPrefix
-              ? (dir) => openWorkspaceDir(sessionId, dir)
-              : undefined
-          }
+          onSelectDir={allowDirSelect ? (dir) => openWorkspaceDir(sessionId, dir) : undefined}
         />
-        {staged ? <Tag accent>已暂存</Tag> : null}
+        {headerTag}
         {showStepper ? (
           <InlineStepper
             index={fileIndex}
@@ -235,43 +238,46 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
           </IconButton>
         ) : null}
         <GitDiffMoreMenu
-          layout={diffView.layout}
-          canSplit={diffView.canSplit}
-          filePath={path}
-          onToggleLayout={diffView.onToggleLayout}
-          onOpenFile={path ? () => handleOpenFile(path) : undefined}
+          layout={layout}
+          canSplit={canSplit}
+          filePath={filePath}
+          commitSha={commitSha}
+          onToggleLayout={onToggleLayout}
+          onOpenFile={filePath ? () => handleOpenFile(filePath) : undefined}
           onCopyPath={
-            path
-              ? () => copyText(repoPathToWorkspacePath(path, repoPrefix), "已复制相对路径")
+            filePath
+              ? () => copyText(repoPathToWorkspacePath(filePath, repoPrefix), "已复制相对路径")
               : undefined
           }
         />
       </div>
       <div ref={bodyRef} className={styles.detailBody}>
         {truncated ? (
-          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>前 256 KB</div>
+          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>{truncatedLabel}</div>
         ) : null}
         {loading && !diff ? (
-          <div className={chrome.paneEmpty}>正在加载 Diff…</div>
-        ) : error ? (
+          <div className={chrome.paneEmpty}>{loadingLabel}</div>
+        ) : error && !diff ? (
           <div className={chrome.paneEmpty}>
-            <div>{error}</div>
+            <span>{error}</span>
             {onRetry ? (
               <Button size="xs" onClick={onRetry}>
                 重试
               </Button>
             ) : null}
           </div>
+        ) : diff === null ? (
+          <div className={chrome.paneEmpty}>{nullDiffLabel ?? "无文本差异"}</div>
         ) : diff ? (
           <DiffLines
-            key={`${props.title}\0${path ?? ""}\0${staged ? "1" : "0"}`}
+            key={diffKey}
             diff={diff}
             variant="pane"
-            filePath={path ?? ""}
-            collapsibleFiles={path === null}
-            layout={diffView.layout}
-            autoExpandAll={Boolean(path && !staged)}
-            loadSourceLines={path && !staged ? loadSourceLines : undefined}
+            filePath={filePath ?? ""}
+            collapsibleFiles={collapsibleFiles}
+            layout={layout}
+            autoExpandAll={autoExpandAll}
+            loadSourceLines={loadSourceLines}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}
             searchFocusTick={searchFocusTick}
@@ -282,6 +288,68 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
         )}
       </div>
     </div>
+  );
+}
+
+export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
+  sessionId: string;
+  title: string;
+  path: string | null;
+  staged?: boolean;
+  repoPrefix?: string;
+  diff: string;
+  truncated: boolean;
+  loading?: boolean;
+  error?: string | null;
+  fileIndex?: number;
+  fileCount?: number;
+  embeddedInSplit?: boolean;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
+  onStepFile?: (delta: -1 | 1) => void;
+  onRetry?: () => void;
+  onClose: () => void;
+}) {
+  const { sessionId, path, staged, repoPrefix } = props;
+  const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
+    if (!path || staged || !isSafeRepoRelativePath(path)) return null;
+    try {
+      const file = await readWorkspaceFile(sessionId, repoPathToWorkspacePath(path, repoPrefix));
+      if (file.binary || file.truncated) return null;
+      return splitSourceLines(file.content);
+    } catch {
+      return null;
+    }
+  }, [sessionId, path, staged, repoPrefix]);
+
+  return (
+    <GitDiffPaneBase
+      sessionId={sessionId}
+      headerPath={props.title}
+      filePath={path}
+      repoPrefix={repoPrefix}
+      headerTag={staged ? <Tag accent>已暂存</Tag> : undefined}
+      allowDirSelect={Boolean(path && props.title === path && !repoPrefix)}
+      diffKey={`${props.title}\0${path ?? ""}\0${staged ? "1" : "0"}`}
+      resetSearchKey={`${path ?? ""}\0${staged ? "1" : "0"}`}
+      diff={props.diff}
+      truncated={props.truncated}
+      truncatedLabel="前 256 KB"
+      loading={Boolean(props.loading)}
+      loadingLabel="正在加载 Diff…"
+      error={props.error ?? null}
+      collapsibleFiles={path === null}
+      autoExpandAll={Boolean(path && !staged)}
+      loadSourceLines={path && !staged ? loadSourceLines : undefined}
+      fileIndex={props.fileIndex}
+      fileCount={props.fileCount}
+      embeddedInSplit={props.embeddedInSplit}
+      sidebarOpen={props.sidebarOpen}
+      onToggleSidebar={props.onToggleSidebar}
+      onStepFile={props.onStepFile}
+      onRetry={props.onRetry}
+      onClose={props.onClose}
+    />
   );
 });
 
@@ -304,136 +372,32 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
   onClose: () => void;
   onRetry?: () => void;
 }) {
-  const {
-    sessionId,
-    sha,
-    filePath,
-    repoPrefix,
-    diff,
-    truncated,
-    loading,
-    error,
-    fileIndex,
-    fileCount,
-    embeddedInSplit,
-    sidebarOpen,
-    onToggleSidebar,
-    onStepFile,
-  } = props;
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const diffView = useGitDiffViewPrefs(bodyRef);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchFocusTick, setSearchFocusTick] = useState(0);
-  useEffect(() => {
-    setSearchOpen(false);
-  }, [sha, filePath]);
-  const toggleSearch = useCallback(() => {
-    setSearchOpen((prev) => {
-      if (!prev) setSearchFocusTick((t) => t + 1);
-      return !prev;
-    });
-  }, []);
-  const handleOpenFile = useCallback(
-    (targetPath: string) => {
-      if (!isSafeRepoRelativePath(targetPath)) return;
-      openWorkspaceFile(sessionId, repoPathToWorkspacePath(targetPath, repoPrefix));
-    },
-    [sessionId, repoPrefix],
-  );
-  const showStepper =
-    onStepFile !== undefined &&
-    fileIndex !== undefined &&
-    fileCount !== undefined &&
-    fileCount >= 2;
-
   return (
-    <div className={chrome.root} data-diff-search-scope="">
-      <div className={chrome.paneHeader}>
-        {embeddedInSplit ? (
-          onToggleSidebar ? (
-            <IconButton
-              size="row"
-              active={sidebarOpen}
-              aria-pressed={sidebarOpen}
-              title={sidebarOpen ? "收起提交列表" : "展开提交列表"}
-              onClick={onToggleSidebar}
-            >
-              <Icon name="sidebar" size={14} />
-            </IconButton>
-          ) : null
-        ) : (
-          <IconButton title="返回" onClick={props.onClose}>
-            <Icon name="back" size={14} />
-          </IconButton>
-        )}
-        <PathBreadcrumbs
-          path={filePath}
-          alignEnd
-          onSelectDir={!repoPrefix ? (dir) => openWorkspaceDir(sessionId, dir) : undefined}
-        />
-        {showStepper ? (
-          <InlineStepper
-            index={fileIndex}
-            count={fileCount}
-            groupLabel="切换变更文件"
-            prevLabel="上一个变更文件"
-            nextLabel="下一个变更文件"
-            onStep={onStepFile}
-          />
-        ) : null}
-        {diff ? (
-          <IconButton size="row" title="在 Diff 内查找" active={searchOpen} onClick={toggleSearch}>
-            <Icon name="search" size={14} />
-          </IconButton>
-        ) : null}
-        <GitDiffMoreMenu
-          layout={diffView.layout}
-          canSplit={diffView.canSplit}
-          filePath={filePath}
-          commitSha={sha}
-          onToggleLayout={diffView.onToggleLayout}
-          onOpenFile={() => handleOpenFile(filePath)}
-          onCopyPath={() =>
-            copyText(repoPathToWorkspacePath(filePath, repoPrefix), "已复制相对路径")
-          }
-        />
-      </div>
-      <div ref={bodyRef} className={styles.detailBody}>
-        {truncated ? (
-          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>
-            Diff（前 256 KB）
-          </div>
-        ) : null}
-        {loading && diff === null ? (
-          <div className={chrome.paneEmpty}>正在加载文件 Diff…</div>
-        ) : error && diff === null ? (
-          <div className={chrome.paneEmpty}>
-            <span>{error}</span>
-            {props.onRetry ? (
-              <Button size="xs" onClick={props.onRetry}>
-                重试
-              </Button>
-            ) : null}
-          </div>
-        ) : diff === null ? (
-          <div className={chrome.paneEmpty}>未找到该文件的文本差异</div>
-        ) : diff ? (
-          <DiffLines
-            key={`${sha}\0${filePath}`}
-            diff={diff}
-            variant="pane"
-            filePath={filePath}
-            collapsibleFiles={false}
-            layout={diffView.layout}
-            searchOpen={searchOpen}
-            onSearchOpenChange={setSearchOpen}
-            searchFocusTick={searchFocusTick}
-            onOpenFile={handleOpenFile}
-          />
-        ) : (
-          <div className={chrome.paneEmpty}>无文本差异</div>
-        )}
-      </div>
-    </div>
+    <GitDiffPaneBase
+      sessionId={props.sessionId}
+      headerPath={props.filePath}
+      filePath={props.filePath}
+      repoPrefix={props.repoPrefix}
+      commitSha={props.sha}
+      allowDirSelect={!props.repoPrefix}
+      diffKey={`${props.sha}\0${props.filePath}`}
+      resetSearchKey={`${props.sha}\0${props.filePath}`}
+      diff={props.diff}
+      truncated={props.truncated}
+      truncatedLabel="Diff（前 256 KB）"
+      loading={props.loading}
+      loadingLabel="正在加载文件 Diff…"
+      error={props.error}
+      nullDiffLabel="未找到该文件的文本差异"
+      collapsibleFiles={false}
+      fileIndex={props.fileIndex}
+      fileCount={props.fileCount}
+      embeddedInSplit={props.embeddedInSplit}
+      sidebarOpen={props.sidebarOpen}
+      onToggleSidebar={props.onToggleSidebar}
+      onStepFile={props.onStepFile}
+      onRetry={props.onRetry}
+      onClose={props.onClose}
+    />
   );
 });

@@ -171,7 +171,7 @@ export interface EntryObserverController {
 function createEntryResizeObserver(opts: {
   getFlow: () => HTMLDivElement | null;
   heights: Map<string, number>;
-  onHeightChanged: () => void;
+  onHeightChanged: (singleChangedKey: string | null) => void;
   onMeasure: () => void;
 }): EntryObserverController {
   const observed = new Set<HTMLElement>();
@@ -183,7 +183,8 @@ function createEntryResizeObserver(opts: {
     observer = new ResizeObserver((roEntries) => {
       const flowEl = opts.getFlow();
       if (!flowEl) return;
-      let changed = false;
+      let changedCount = 0;
+      let singleKey: string | null = null;
       if (Array.isArray(roEntries) && roEntries.length > 0) {
         for (const entry of roEntries) {
           const target = entry.target;
@@ -192,13 +193,16 @@ function createEntryResizeObserver(opts: {
           if (!key) continue;
           const measured = readObservedHeight(entry);
           if (measured <= 0) continue;
-          if (recordEntryHeight(opts.heights, key, measured)) changed = true;
+          if (recordEntryHeight(opts.heights, key, measured)) {
+            changedCount += 1;
+            singleKey = changedCount === 1 ? key : null;
+          }
         }
-      } else {
-        changed = measureEntryHeights(flowEl, opts.heights);
+      } else if (measureEntryHeights(flowEl, opts.heights)) {
+        changedCount = 2;
       }
-      if (changed) {
-        opts.onHeightChanged();
+      if (changedCount > 0) {
+        opts.onHeightChanged(singleKey);
         opts.onMeasure();
       }
     });
@@ -393,7 +397,8 @@ export function bindChatScrollRuntime(deps: {
   const entryObserver = createEntryResizeObserver({
     getFlow: () => flowRef.current,
     heights: s.heights,
-    onHeightChanged: () => {
+    onHeightChanged: (singleKey) => {
+      s.lastChangedHeightKey = singleKey;
       s.heightsVersion += 1;
     },
     onMeasure: () => {

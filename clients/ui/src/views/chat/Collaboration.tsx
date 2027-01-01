@@ -13,6 +13,7 @@ import {
 } from "../../state/collabModel";
 import { refreshCollabIfDirty } from "../../state/collabRefresh";
 import { useSession } from "../../state/selectors";
+import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { ChildRow, ParentFamilyRow, resolveChildState } from "./CollabRows";
@@ -20,6 +21,7 @@ import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import styles from "./Collaboration.module.css";
 
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
+const EMPTY_SESSIONS: readonly Session[] = [];
 const MAX_COLLAB_MEMORY = 32;
 
 interface CollabViewMemory {
@@ -102,7 +104,13 @@ function useCollabListState(
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
-  const sessions = useMesh((s) => s.sessions);
+  const openableKey = useMesh((s) => {
+    let key = "";
+    for (const c of children) {
+      if (sessionById(s.sessions, c.child_id)) key += `${c.child_id}\0`;
+    }
+    return key;
+  });
   const [showHistory, setShowHistory] = useState(() => Boolean(initial?.showHistory));
   const [openChild, setOpenChild] = useState<Record<string, boolean>>(() =>
     initial?.openChild ? { ...initial.openChild } : {},
@@ -128,7 +136,10 @@ function useCollabListState(
     }
     return { active: act, history: hist };
   }, [children, metadataOnly]);
-  const sessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions]);
+  const sessionIds = useMemo(
+    () => (openableKey ? new Set(openableKey.slice(0, -1).split("\0")) : new Set<string>()),
+    [openableKey],
+  );
   const hasActiveBatch = active.length > 0;
   const activeInHistory = Boolean(
     activeSessionId && history.some((c) => c.child_id === activeSessionId),
@@ -438,8 +449,8 @@ function CollaborationTabInner(props: {
   const { memoryKey, session, activeSessionId, pageActive } = props;
   const storedCollab = useMesh((s) => s.collabs[session.id]);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const sessions = useMesh((s) => s.sessions);
   const metadataOnly = !(storedCollab && storedCollab.length > 0);
+  const fallbackSessions = useMesh((s) => (metadataOnly ? s.sessions : EMPTY_SESSIONS));
   const savedInitRef = useRef<CollabViewMemory | null | undefined>(undefined);
   if (savedInitRef.current === undefined) {
     savedInitRef.current = readCollabMemory(memoryKey);
@@ -459,7 +470,7 @@ function CollaborationTabInner(props: {
   // 若协作快照尚未落盘但会话列表已有直属子会话，先以基础元数据兜底展示（按真实状态展示，不误标准备中）。
   const children = useMemo<readonly CollabChild[]>(() => {
     if (!metadataOnly) return storedCollab;
-    const direct = sessions.filter((s) => s.parent_id === session.id);
+    const direct = fallbackSessions.filter((s) => s.parent_id === session.id);
     if (direct.length === 0) return EMPTY_COLLAB;
     return direct.map((s) => ({
       child_id: s.id,
@@ -471,7 +482,7 @@ function CollaborationTabInner(props: {
       active_bg_tasks: 0,
       turns: [],
     }));
-  }, [metadataOnly, storedCollab, sessions, session.id]);
+  }, [metadataOnly, storedCollab, fallbackSessions, session.id]);
 
   const ctrl = useCollabListState(
     session,

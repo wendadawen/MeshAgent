@@ -1,6 +1,7 @@
 // 只存在本 Link 的偏好（持久化到本地）：主题、字号、发送键、可拖动尺寸与按 Hub 隔离的本机目录/权限记忆。
 
 import { useEffect } from "react";
+import { isSafeKey, nullRecord } from "../lib/utils";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { readLocalRawResult } from "./boundedStorage";
@@ -69,11 +70,8 @@ const FONT_SCALE_MIN = 0.75;
 const FONT_SCALE_MAX = 1.5;
 export const PANEL_WIDTH_MAX = 1600;
 const INPUT_MIN_MAX = 800;
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeKey = (key: string): boolean => !UNSAFE_KEYS.has(key);
 const hasOwn = (obj: object, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(obj, key);
-const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 const DEFAULT_NOTIFY: NotifyPrefs = {
   approval: true,

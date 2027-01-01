@@ -1,9 +1,9 @@
-// Tauri 原生通信桥（Mac / Windows / Android / iOS 共用，通过强类型 IPC 委托给 crates/connector 与 crates/updater）。
+// Tauri 移动端原生通信桥（Android / iOS 共用，桌面端已统一迁移至 Electron 桥）。
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { parseSafeHttpUrl } from "../lib/format";
-import { ERROR_MESSAGES, type Command, type ErrorCode, type Reply } from "../protocol";
+import type { Command, Reply } from "../protocol";
 import {
   copyAndroidText,
   createAndroidKeepAliveTracker,
@@ -31,95 +31,19 @@ import {
   type HubNetworkDiagnostics,
   type HubNetworkPatch,
   type LocalHostErrorPayload,
-  type LocalHubStatus,
   type NotifySyncPrefs,
   type NotifyTarget,
-  type SaveFileInput,
   type SetUpdateConfigInput,
   type UpdateConfig,
   type UpdateState,
 } from "./interface";
+import { invokeLocal, wrapLocalHostError } from "./localHost";
 
-function detectHostPlatform(): HostPlatform {
+function detectMobilePlatform(): HostPlatform {
   if (hasAndroidBridge()) return "android";
   const ua = navigator.userAgent;
   if (/android/i.test(ua)) return "android";
-  if (/iphone|ipad|ipod/i.test(ua)) return "ios";
-  if (/macintosh|mac os x/i.test(ua)) {
-    if (typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 1) {
-      return "ios";
-    }
-    return "macos";
-  }
-  if (/windows/i.test(ua)) return "windows";
-  if (/linux/i.test(ua)) return "linux";
-  return "web";
-}
-
-const VALID_ERROR_CODES = new Set<string>(Object.keys(ERROR_MESSAGES));
-
-/** 将纯本地宿主 Tauri 命令抛出的错误统一包装为 localHostError，防止被 Hub SILENT 吞错或误报 Hub 故障。 */
-function wrapLocalHostError(err: unknown, fallbackMessage: string): LocalHostErrorPayload {
-  if (err instanceof Error) {
-    return localHostError(err.message, fallbackMessage, "unknown");
-  }
-  if (typeof err === "object" && err !== null) {
-    const rec = err as Record<string, unknown>;
-    if (
-      rec.localHost === true &&
-      typeof rec.code === "string" &&
-      VALID_ERROR_CODES.has(rec.code) &&
-      typeof rec.detail === "string"
-    ) {
-      return rec as unknown as LocalHostErrorPayload;
-    }
-    const rawCode =
-      typeof rec.code === "string" && VALID_ERROR_CODES.has(rec.code)
-        ? (rec.code as ErrorCode)
-        : "unknown";
-    const detail =
-      typeof rec.detail === "string" && rec.detail.trim()
-        ? rec.detail
-        : typeof rec.message === "string" && rec.message.trim()
-          ? rec.message
-          : "";
-    return localHostError(detail, fallbackMessage, rawCode);
-  }
-  const detail = typeof err === "string" ? err : String(err ?? "");
-  return localHostError(detail, fallbackMessage, "unknown");
-}
-
-function invokeLocal<T>(promise: Promise<T>, fallbackMessage: string): Promise<T> {
-  return promise.catch((err: unknown) => {
-    throw wrapLocalHostError(err, fallbackMessage);
-  });
-}
-
-async function saveDesktopFile(input: SaveFileInput): Promise<string> {
-  const { signal } = input;
-  signal?.throwIfAborted();
-  const token = await invokeLocal(
-    invoke<number>("mesh_begin_save_file", { fileName: input.fileName }),
-    "保存文件失败",
-  );
-  try {
-    signal?.throwIfAborted();
-    for await (const base64 of input.chunks) {
-      signal?.throwIfAborted();
-      await invokeLocal(invoke("mesh_write_save_file_chunk", { token, base64 }), "保存文件失败");
-      signal?.throwIfAborted();
-    }
-    signal?.throwIfAborted();
-    const saved = await invokeLocal(
-      invoke<string>("mesh_finish_save_file", { token }),
-      "保存文件失败",
-    );
-    return saved;
-  } catch (err) {
-    await invoke("mesh_abort_save_file", { token }).catch(() => undefined);
-    if (signal?.aborted) throw err;
-    throw wrapLocalHostError(err, "保存文件失败");
-  }
+  return "ios";
 }
 
 export function createTauriBridge(): ClientBridge {
@@ -130,6 +54,7 @@ export function createTauriBridge(): ClientBridge {
   let listenGen = 0;
   let reconcileSeq = 0;
   let initialKeepAliveReconciled = false;
+
   const ensureSharedListener = () => {
     if (sharedListenPromise || sharedUnlisten) return;
     const gen = ++listenGen;
@@ -165,7 +90,6 @@ export function createTauriBridge(): ClientBridge {
         }
       })
       .catch((err) => {
-        // 监听注册失败时记录错误，阻断本次就绪放行并允许下次 awaitListenerReady 主动重试。
         if (gen === listenGen) {
           sharedListenPromise = null;
           lastListenError = wrapLocalHostError(err, "订阅客户端事件失败");
@@ -174,6 +98,7 @@ export function createTauriBridge(): ClientBridge {
       });
     sharedListenPromise = ready;
   };
+
   const awaitListenerReady = async (): Promise<void> => {
     if (listeners.size > 0 && !sharedUnlisten && !sharedListenPromise) {
       ensureSharedListener();
@@ -187,8 +112,8 @@ export function createTauriBridge(): ClientBridge {
       throw lastListenError;
     }
   };
-  const platform = detectHostPlatform();
-  const isMobile = platform === "android" || platform === "ios";
+
+  const platform = detectMobilePlatform();
   const keepAlive = createAndroidKeepAliveTracker();
   const hubOps = new Map<string, number>();
   const hubStateRevs = new Map<string, number>();
@@ -270,13 +195,13 @@ export function createTauriBridge(): ClientBridge {
   return {
     capabilities: {
       platform,
-      canStartLocalHub: !isMobile,
+      canStartLocalHub: false,
       canNativeNotify: true,
-      nativeBackgroundNotify: isMobile,
+      nativeBackgroundNotify: true,
       canManageBatteryOptimization: hasAndroidBridge(),
-      canAutoUpdate: !isMobile || hasAndroidBridge(),
-      canScanQr: isMobile,
-      hasHardwareKeyboard: !isMobile,
+      canAutoUpdate: hasAndroidBridge(),
+      canScanQr: true,
+      hasHardwareKeyboard: false,
       canNativeBrowser: false,
     },
     listHubs: () => invoke<HubEntry[]>("mesh_list_hubs"),
@@ -336,37 +261,25 @@ export function createTauriBridge(): ClientBridge {
     },
     onBackRequest: (handler) => registerAndroidBackHandler(handler),
     onHostResume: (handler) => registerHostResume(handler),
-    localHubStatus: () =>
-      isMobile
-        ? Promise.resolve({ supported: false, running: false, pairingCode: null })
-        : invoke<LocalHubStatus>("mesh_local_hub_status"),
+    localHubStatus: () => Promise.resolve({ supported: false, running: false, pairingCode: null }),
     startLocalHub: () =>
-      isMobile
-        ? Promise.reject(localHostError("移动端不支持启动本机 Hub", "无法启动本机 Hub"))
-        : invokeLocal(invoke("mesh_start_local_hub"), "无法启动本机 Hub"),
-    notify: (title, body, target) =>
-      isMobile
-        ? Promise.resolve()
-        : invoke("mesh_notify", target ? { title, body, target } : { title, body }),
+      Promise.reject(localHostError("移动端不支持启动本机 Hub", "无法启动本机 Hub")),
+    notify: () => Promise.resolve(),
     async takePendingNotification(): Promise<NotifyTarget | null> {
       await awaitListenerReady();
       return invoke<NotifyTarget | null>("mesh_take_pending_notification");
     },
     syncNotifyPrefs: (prefs: NotifySyncPrefs) =>
-      isMobile
-        ? invoke("mesh_sync_notify_prefs", {
-            done: prefs.done,
-            failed: prefs.failed,
-            approval: prefs.approval,
-          })
-        : Promise.resolve(),
+      invoke("mesh_sync_notify_prefs", {
+        done: prefs.done,
+        failed: prefs.failed,
+        approval: prefs.approval,
+      }),
     syncActiveSession: (target) =>
-      isMobile
-        ? invoke("mesh_set_active_session", {
-            hubId: target?.hubId ?? null,
-            sessionId: target?.sessionId ?? null,
-          })
-        : Promise.resolve(),
+      invoke("mesh_set_active_session", {
+        hubId: target?.hubId ?? null,
+        sessionId: target?.sessionId ?? null,
+      }),
     dismissSessionNotifications: (hubId, sessionId) =>
       invoke("mesh_dismiss_session_notifications", { hubId, sessionId }),
     isIgnoringBatteryOptimizations: () => isAndroidIgnoringBatteryOptimizations(),
@@ -386,47 +299,20 @@ export function createTauriBridge(): ClientBridge {
         }
         return;
       }
-      if (isMobile) {
-        const parsed = parseSafeHttpUrl(url);
-        if (!parsed) {
-          throw localHostError(
-            "仅支持打开安全的 HTTP(S) 外部链接",
-            "无法打开外部链接",
-            "invalid_input",
-          );
-        }
-        // HTML 规范要求带 noopener,noreferrer 的 window.open 成功时同样返回 null，不可据此误报被拦截。
-        window.open(parsed.href, "_blank", "noopener,noreferrer");
-        return;
+      const parsed = parseSafeHttpUrl(url);
+      if (!parsed) {
+        throw localHostError(
+          "仅支持打开安全的 HTTP(S) 外部链接",
+          "无法打开外部链接",
+          "invalid_input",
+        );
       }
-      await invokeLocal(invoke("mesh_open_external", { url }), "无法打开外部链接");
+      // HTML 规范要求带 noopener,noreferrer 的 window.open 成功时同样返回 null，不可据此误报被拦截。
+      window.open(parsed.href, "_blank", "noopener,noreferrer");
     },
-    ...(isMobile
-      ? hasAndroidBridge()
-        ? { saveFile: saveAndroidFile }
-        : {}
-      : {
-          openLocalPath: (path: string) =>
-            invokeLocal(invoke("mesh_open_local_path", { path }), "无法打开本地路径"),
-          openWorkspaceEditor: (hubId, sessionId, filePath, line) =>
-            invokeLocal(
-              invoke("mesh_open_workspace_editor", {
-                hubId,
-                sessionId,
-                filePath,
-                ...(typeof line === "number" &&
-                Number.isInteger(line) &&
-                line > 0 &&
-                line <= 0xffff_ffff
-                  ? { line }
-                  : {}),
-              }),
-              "无法打开编辑器",
-            ),
-          saveFile: saveDesktopFile,
-        }),
     ...(hasAndroidBridge()
       ? {
+          saveFile: saveAndroidFile,
           writeClipboard: (text: string) => copyAndroidText(text),
           setSystemTheme: (dark: boolean) => setAndroidSystemTheme(dark),
         }

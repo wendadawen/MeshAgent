@@ -269,21 +269,21 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           };
         });
         // get_session 直接带回的真实 user_message 也应消除对应本地乐观发送气泡；
-        // 冷加载（prevLastSeq=0）时携带 imageDigest 并仅匹配不早于会话最新时间的消息，避免历史同文消息误删新发气泡。
+        // 冷加载（prevLastSeq=0）时携带 imageDigest 与事件时间戳，在 consumePendingSend 内按 pendingSend.ts - 容差匹配，
+        // 避免 detail.session.updated_at 被助手回复推新后漏消或历史同文误消。
         if (hasPendingSends(sessionId)) {
-          const coldCutoff = detail.session.updated_at;
           for (const env of detail.events) {
             if (env.event.type !== "user_message") continue;
-            if (prevLastSeq > 0 ? env.seq > prevLastSeq : env.ts >= coldCutoff) {
-              const images = env.event.images ?? [];
-              consumePendingSend(
-                sessionId,
-                env.event.text,
-                images.length,
-                undefined,
-                computePendingImageDigest(images),
-              );
-            }
+            if (prevLastSeq > 0 && env.seq <= prevLastSeq) continue;
+            const images = env.event.images ?? [];
+            consumePendingSend(
+              sessionId,
+              env.event.text,
+              images.length,
+              undefined,
+              computePendingImageDigest(images),
+              prevLastSeq > 0 ? undefined : env.ts,
+            );
           }
         }
         scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);

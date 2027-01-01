@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "../src/components/Markdown";
 import { normalizeOrderedLists } from "../src/components/markdownLists";
-import { detectCodeLanguage, syntaxLowlight } from "../src/components/syntax";
+import { detectCodeLanguage, ensureSyntaxLanguage, syntaxLowlight } from "../src/components/syntax";
 import { computeLineIndents, detectIndentStep } from "../src/components/syntaxEnhance";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { testFile as makeFile } from "./fixtures/domain";
@@ -38,7 +38,7 @@ describe("语法高亮语言识别与方言支持", () => {
     expect(detectCodeLanguage("train.log", "namespace fake {}\n")).toBeNull();
   });
 
-  it("所有扩展语言与别名在 lowlight 中均可正常高亮不抛错", () => {
+  it("所有扩展语言与别名按需加载后在 lowlight 中均可正常高亮不抛错", async () => {
     for (const [lang, sample] of [
       ["xpu", "template <typename T> static __device__ void f() {}"],
       ["cuda", "__global__ void add(float* a) {}"],
@@ -50,6 +50,7 @@ describe("语法高亮语言识别与方言支持", () => {
       ["ptx", "mov eax, 1"],
       ["toml", '[package]\nname = "mesh"'],
     ] as const) {
+      expect(await ensureSyntaxLanguage(lang)).toBe(true);
       const tree = syntaxLowlight.highlight(lang, sample);
       expect(tree.children.length).toBeGreaterThan(0);
     }

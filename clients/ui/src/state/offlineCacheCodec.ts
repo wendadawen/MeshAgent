@@ -1,6 +1,7 @@
 // 离线缓存快照结构、体量上限、时间线精简压缩与读取期损坏校验（纯逻辑模块）。
 
 import { sliceUtf16Safe } from "../lib/format";
+import { isSafeKey } from "../lib/utils";
 import type { EventEnvelope } from "../protocol";
 import type { Entry, ImageAttachment, Part, Session, Timeline, TurnEntry } from "./types";
 
@@ -12,8 +13,7 @@ export const MAX_TIMELINES_PER_HUB = 16;
 export const MAX_TOTAL_TIMELINES = 32;
 export const timelineKey = (hubId: string, sessionId: string) => `${hubId}\0${sessionId}`;
 
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeId = (id: string) => id.length > 0 && !UNSAFE_KEYS.has(id) && !id.includes("\0");
+const isSafeId = (id: string) => id.length > 0 && isSafeKey(id) && !id.includes("\0");
 
 const MAX_TIMELINE_ENTRIES = 60;
 const MAX_IMAGE_BASE64_CHARS = 1024;
@@ -316,7 +316,7 @@ function isValidOrphanDecision(v: unknown): boolean {
 
 function isValidOrphanDecisions(v: unknown): boolean {
   if (!isRecord(v)) return false;
-  return Object.entries(v).every(([k, item]) => !UNSAFE_KEYS.has(k) && isValidOrphanDecision(item));
+  return Object.entries(v).every(([k, item]) => isSafeKey(k) && isValidOrphanDecision(item));
 }
 
 const PERMISSION_MODES = new Set(["ask", "auto"]);
@@ -336,7 +336,7 @@ const isValidAgentModels = (v: unknown) =>
   v === null ||
   (isRecord(v) &&
     Object.entries(v).every(
-      ([k, item]) => !UNSAFE_KEYS.has(k) && PROVIDER_KINDS.has(k) && isValidModelPref(item),
+      ([k, item]) => isSafeKey(k) && PROVIDER_KINDS.has(k) && isValidModelPref(item),
     ));
 
 function isValidSessionItem(v: unknown): boolean {

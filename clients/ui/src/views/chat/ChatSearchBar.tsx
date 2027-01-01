@@ -1,8 +1,9 @@
 // 对话页内搜索栏与时间线条目文本匹配工具（支持多词匹配、按 Part 缓存小写文本、流式 250ms 节流与快捷键）。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { InlineSearchBar } from "../../components/InlineSearchBar";
 import { errorLine } from "../../state/errors";
+import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part, TurnEntry } from "../../state/types";
 import { TURN_ERROR_PART_ID } from "./TurnView";
@@ -233,6 +234,113 @@ export function useChatSearchMatches(
     prevMatchRef.current = { matches: nextMatches, keys: nextKeys, set: nextSet };
     return { matches: nextMatches, matchedKeys: nextKeys, matchedSet: nextSet };
   }, [enabled, throttledEntries, query]);
+}
+
+export interface ChatSearchSnapshot {
+  matchedKeys: ReadonlySet<string>;
+  activeMatchKey: string | null;
+  activeMatchPartId: string | null;
+  query: string;
+  navTick: number;
+}
+
+export const EMPTY_CHAT_SEARCH_SNAPSHOT: ChatSearchSnapshot = {
+  matchedKeys: EMPTY_MATCHED_SET,
+  activeMatchKey: null,
+  activeMatchPartId: null,
+  query: "",
+  navTick: 0,
+};
+
+/** 仅在搜索栏展开时挂载，隔离 timelines[sessionId].entries 订阅，避免流式吐字牵连整棵 ActiveChatView 重渲染。 */
+export function ChatSearchController(props: {
+  sessionId: string;
+  focusTick: number;
+  onClose: () => void;
+  onSnapshot: (next: ChatSearchSnapshot) => void;
+}) {
+  const { sessionId, focusTick, onClose, onSnapshot } = props;
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [searchNavTick, setSearchNavTick] = useState(0);
+  const prevMatchAnchorRef = useRef<{ query: string; entryKey: string; partId?: string } | null>(
+    null,
+  );
+  const searchEntries = useMesh((s) => s.timelines[sessionId]?.entries);
+  const deferredEntries = useDeferredValue(searchEntries);
+  const deferredQuery = useDeferredValue(searchQuery);
+  const { matches, matchedSet } = useChatSearchMatches(deferredEntries, deferredQuery, true);
+
+  // 跨页搜索期间 loadEarlier 前插旧匹配时，按 entryKey+partId 重定位下标，避免静默漂移丢掉当前命中。
+  const anchor = prevMatchAnchorRef.current;
+  let safeIdx = matches.length > 0 ? Math.min(activeIdx, matches.length - 1) : 0;
+  if (matches.length > 0 && anchor && anchor.query === searchQuery) {
+    const cur = matches[safeIdx];
+    if (!cur || cur.entryKey !== anchor.entryKey || cur.partId !== anchor.partId) {
+      const relocated = matches.findIndex(
+        (m) => m.entryKey === anchor.entryKey && m.partId === anchor.partId,
+      );
+      if (relocated >= 0) safeIdx = relocated;
+    }
+  }
+  const activeMatch = matches[safeIdx] ?? null;
+  const activeMatchKey = activeMatch?.entryKey ?? null;
+  const activeMatchPartId = activeMatch?.partId ?? null;
+
+  useEffect(() => {
+    if (safeIdx !== activeIdx) setActiveIdx(safeIdx);
+    prevMatchAnchorRef.current = activeMatch
+      ? { query: searchQuery, entryKey: activeMatch.entryKey, partId: activeMatch.partId }
+      : null;
+  }, [safeIdx, activeIdx, activeMatch, searchQuery]);
+
+  useEffect(() => {
+    onSnapshot({
+      matchedKeys: matchedSet,
+      activeMatchKey,
+      activeMatchPartId,
+      query: searchQuery,
+      navTick: searchNavTick,
+    });
+  }, [matchedSet, activeMatchKey, activeMatchPartId, searchQuery, searchNavTick, onSnapshot]);
+
+  useEffect(() => {
+    if (focusTick === 0) return;
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="搜索当前会话"]');
+    input?.focus({ preventScroll: true });
+    input?.select();
+  }, [focusTick]);
+
+  const stepMatch = useCallback(
+    (delta: number) => {
+      if (matches.length === 0) return;
+      prevMatchAnchorRef.current = null;
+      setSearchNavTick((n) => n + 1);
+      setActiveIdx((cur) => {
+        const len = matches.length;
+        const base = Math.min(cur, len - 1);
+        return (((base + delta) % len) + len) % len;
+      });
+    },
+    [matches.length],
+  );
+
+  return (
+    <ChatSearchBar
+      query={searchQuery}
+      matchCount={matches.length}
+      activeIndex={safeIdx}
+      onChange={(q) => {
+        prevMatchAnchorRef.current = null;
+        setSearchQuery(q);
+        setActiveIdx(0);
+        setSearchNavTick((n) => n + 1);
+      }}
+      onPrev={() => stepMatch(-1)}
+      onNext={() => stepMatch(1)}
+      onClose={onClose}
+    />
+  );
 }
 
 export function ChatSearchBar(props: {

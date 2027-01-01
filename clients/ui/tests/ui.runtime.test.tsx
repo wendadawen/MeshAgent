@@ -269,7 +269,7 @@ describe("核心页面与状态机运行时防回归", () => {
     }
   });
 
-  it("Markdown 支持宽表、LaTeX 公式、受控折叠块（拦截脚本注入）与 Mermaid 块", () => {
+  it("Markdown 支持宽表、LaTeX 公式、受控折叠块（拦截脚本注入）与 Mermaid 块", async () => {
     const sample = [
       "| ID | 服务名称 | 状态 |",
       "| --- | --- | --- |",
@@ -289,7 +289,9 @@ describe("核心页面与状态机运行时防回归", () => {
 
     const { container } = render(<Markdown text={sample} streaming />);
     expect(container.querySelector("table")).toBeTruthy();
-    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(3);
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(3),
+    );
     expect(container.querySelector("details > summary")?.textContent).toBe("展开明细");
     expect(container.querySelector("script")).toBeNull();
     expect(screen.getByText("mermaid")).toBeTruthy();

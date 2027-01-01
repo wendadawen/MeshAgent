@@ -34,7 +34,7 @@ export function SidebarVirtualList<T>(props: {
   return (
     <div ref={anchorRef}>
       {topPx > 0 ? <div ref={topSpacerRef} aria-hidden="true" /> : null}
-      {items.slice(start, end + 1).map((item) => renderItem(item))}
+      {end >= start ? items.slice(start, end + 1).map((item) => renderItem(item)) : null}
       {bottomPx > 0 ? <div ref={bottomSpacerRef} aria-hidden="true" /> : null}
     </div>
   );

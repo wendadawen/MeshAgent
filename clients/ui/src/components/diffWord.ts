@@ -201,10 +201,11 @@ export function computeWordDiff(oldText: string, newText: string): WordDiffPair 
   return { oldSegments, newSegments };
 }
 
-/** 对单个文件块执行连续 del/add 配对，一次产出词级差异索引与 Side-by-Side 行序列。 */
+/** 对单个文件块执行连续 del/add 配对，按需产出词级差异索引与 Side-by-Side 行序列。 */
 export function buildBlockDiffModel(
   lines: readonly ParsedDiffLine[],
   blockKey: string,
+  includeSideBySide = true,
 ): BlockDiffModel {
   const wordDiffByIndex = new Map<number, WordDiffSegment[]>();
   const sideBySideRows: SideBySideRow[] = [];
@@ -213,20 +214,22 @@ export function buildBlockDiffModel(
   while (i < lines.length) {
     const line = lines[i]!;
     if (line.kind === "hunk" || line.kind === "meta") {
-      sideBySideRows.push({ kind: "span", key: `${blockKey}:s:${i}`, line });
+      if (includeSideBySide) sideBySideRows.push({ kind: "span", key: `${blockKey}:s:${i}`, line });
       i += 1;
       continue;
     }
     if (line.kind === "ctx") {
-      sideBySideRows.push({
-        kind: "pair",
-        key: `${blockKey}:c:${i}`,
-        left: line,
-        right: line,
-        leftIdx: i,
-        rightIdx: i,
-        wordDiff: null,
-      });
+      if (includeSideBySide) {
+        sideBySideRows.push({
+          kind: "pair",
+          key: `${blockKey}:c:${i}`,
+          left: line,
+          right: line,
+          leftIdx: i,
+          rightIdx: i,
+          wordDiff: null,
+        });
+      }
       i += 1;
       continue;
     }
@@ -259,28 +262,32 @@ export function buildBlockDiffModel(
             wordDiffByIndex.set(rightIdx!, wordDiff.newSegments);
           }
         }
-        sideBySideRows.push({
-          kind: "pair",
-          key: `${blockKey}:p:${delStart}:${k}`,
-          left,
-          right,
-          leftIdx,
-          rightIdx,
-          wordDiff,
-        });
+        if (includeSideBySide) {
+          sideBySideRows.push({
+            kind: "pair",
+            key: `${blockKey}:p:${delStart}:${k}`,
+            left,
+            right,
+            leftIdx,
+            rightIdx,
+            wordDiff,
+          });
+        }
       }
       continue;
     }
     // 独立的 add 行（前无连续 del 块）
-    sideBySideRows.push({
-      kind: "pair",
-      key: `${blockKey}:a:${i}`,
-      left: null,
-      right: line,
-      leftIdx: null,
-      rightIdx: i,
-      wordDiff: null,
-    });
+    if (includeSideBySide) {
+      sideBySideRows.push({
+        kind: "pair",
+        key: `${blockKey}:a:${i}`,
+        left: null,
+        right: line,
+        leftIdx: null,
+        rightIdx: i,
+        wordDiff: null,
+      });
+    }
     i += 1;
   }
 

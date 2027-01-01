@@ -1,6 +1,6 @@
 // Diff 展示净化、自动全文件展开与首次打开自动定位到首处改动行辅助模块。
 
-import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 import { observeElementResize } from "./asyncHooks";
 import type {
   DiffDisplayItem,
@@ -55,7 +55,7 @@ export function findDiffScrollContainer(el: HTMLElement, selfScroll: boolean): H
 
 export function buildFlatDiffRows(
   blocks: readonly DiffFileBlock[],
-  blockModels: readonly BlockDiffModel[],
+  blockModels: readonly (BlockDiffModel | null)[],
   blockItems: readonly (readonly DiffDisplayItem[])[],
   showFileHeaders: boolean,
   collapsedMap: Readonly<Record<string, boolean>>,
@@ -245,9 +245,6 @@ export function useDiffAutoScrollFirstChange(opts: {
   singleSplitRows: readonly ExpandedSideBySideRow[] | undefined;
   offsets: readonly number[] | undefined;
   rowHeight: number;
-  splitLimit: number;
-  splitBatchSize: number;
-  setSplitLimit: (next: number) => void;
   scrollerRef: RefObject<HTMLPreElement | null>;
 }) {
   const {
@@ -261,9 +258,6 @@ export function useDiffAutoScrollFirstChange(opts: {
     singleSplitRows,
     offsets,
     rowHeight,
-    splitLimit,
-    splitBatchSize,
-    setSplitLimit,
     scrollerRef,
   } = opts;
 
@@ -286,15 +280,6 @@ export function useDiffAutoScrollFirstChange(opts: {
 
   const scrolledKeyRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (!enabled || !isSplit || firstChangeIdx < 0) return;
-    if (scrolledKeyRef.current === diffKey) return;
-    const needed = firstChangeIdx + 24;
-    if (needed > splitLimit) {
-      setSplitLimit(Math.ceil((firstChangeIdx + 60) / splitBatchSize) * splitBatchSize);
-    }
-  }, [enabled, isSplit, firstChangeIdx, diffKey, splitLimit, splitBatchSize, setSplitLimit]);
-
   useLayoutEffect(() => {
     if (!enabled) return;
     if (scrolledKeyRef.current === diffKey) return;
@@ -302,7 +287,6 @@ export function useDiffAutoScrollFirstChange(opts: {
       scrolledKeyRef.current = diffKey;
       return;
     }
-    if (isSplit && firstChangeIdx >= 0 && firstChangeIdx + 24 > splitLimit) return;
     const scroller = scrollerRef.current;
     if (!scroller) return;
 
@@ -343,7 +327,6 @@ export function useDiffAutoScrollFirstChange(opts: {
     firstChangeIdx,
     offsets,
     rowHeight,
-    splitLimit,
     scrollerRef,
   ]);
 }

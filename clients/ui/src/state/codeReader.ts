@@ -1,6 +1,7 @@
-// 按 Hub + 会话隔离的多文件标签页与滚动位置记忆 store（含严格 LRU 封顶与原型污染防护）。
+// 按 Hub + 会话隔离的多文件标签页（响应式）与滚动位置记忆（非响应式模块级 LRU Map，滚动零触发组件重渲染）。
 
 import { create } from "zustand";
+import { isSafeKey, nullRecord } from "../lib/utils";
 
 export interface OpenFileTab {
   path: string;
@@ -14,8 +15,6 @@ export interface OpenFileTab {
 export interface CodeReaderScope {
   tabs: OpenFileTab[];
   activePath: string | null;
-  scrolls: Record<string, number>;
-  scrollOrder: string[];
   lastUsedAt: number;
 }
 
@@ -28,11 +27,12 @@ export const MAX_READER_SCOPES = 20;
 export const MAX_OPEN_TABS = 24;
 export const MAX_SCROLL_ENTRIES = 64;
 
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const isSafeKey = (key: string): boolean => key.length > 0 && !UNSAFE_KEYS.has(key);
+const isNonEmptySafeKey = (key: string): boolean => key.length > 0 && isSafeKey(key);
 const hasOwn = (obj: object, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(obj, key);
-const nullRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+
+/** 非响应式滚动位置记忆（Map 插入顺序即 LRU 顺序），彻底消除滚动触发 Zustand 订阅风暴。 */
+const scrollMemory = new Map<string, Map<string, number>>();
 
 /** 构造按 Hub 与会话严格隔离的作用域键。 */
 export function makeCodeReaderScopeKey(hubId: string | null, sessionId: string): string {
@@ -40,13 +40,7 @@ export function makeCodeReaderScopeKey(hubId: string | null, sessionId: string):
 }
 
 function emptyScope(now: number): CodeReaderScope {
-  return {
-    tabs: [],
-    activePath: null,
-    scrolls: nullRecord<number>(),
-    scrollOrder: [],
-    lastUsedAt: now,
-  };
+  return { tabs: [], activePath: null, lastUsedAt: now };
 }
 
 function touchOrder(order: string[], key: string): string[] {
@@ -70,6 +64,7 @@ function commitScope(
     if (!oldest) break;
     scopeOrder = scopeOrder.slice(1);
     delete scopes[oldest];
+    scrollMemory.delete(oldest);
   }
   return { scopes, scopeOrder };
 }
@@ -113,12 +108,19 @@ export const useCodeReader = create<CodeReaderState>()(() => ({
   scopeOrder: [],
 }));
 
+// 测试或其他复位路径将 scopes 整体清空时同步清掉非响应式滚动记忆，防止跨用例串台。
+useCodeReader.subscribe((next, prev) => {
+  if (next.scopes !== prev.scopes && Object.keys(next.scopes).length === 0) {
+    scrollMemory.clear();
+  }
+});
+
 /** 打开或激活文件标签页（已存在则更新元信息不重复；超上限淘汰最久未用标签）。 */
 export function openCodeTab(
   scopeKey: string,
   tab: Omit<OpenFileTab, "lastOpenedAt"> & { lastOpenedAt?: number },
 ): void {
-  if (!isSafeKey(scopeKey) || !tab.path) return;
+  if (!isNonEmptySafeKey(scopeKey) || !tab.path) return;
   const now =
     typeof tab.lastOpenedAt === "number" && Number.isFinite(tab.lastOpenedAt)
       ? tab.lastOpenedAt
@@ -134,19 +136,18 @@ export function openCodeTab(
     } else {
       nextTabs = evictLeastRecentlyUsedTab([...prev.tabs, nextTab], tab.path);
     }
-    const nextScope: CodeReaderScope = {
+    return commitScope(state, scopeKey, {
       ...prev,
       tabs: nextTabs,
       activePath: tab.path,
       lastUsedAt: now,
-    };
-    return commitScope(state, scopeKey, nextScope);
+    });
   });
 }
 
 /** 关闭指定标签页；若关闭的是当前激活项则自动切换到相邻标签或 null。 */
 export function closeCodeTab(scopeKey: string, path: string): void {
-  if (!isSafeKey(scopeKey)) return;
+  if (!isNonEmptySafeKey(scopeKey)) return;
   useCodeReader.setState((state) => {
     if (!hasOwn(state.scopes, scopeKey)) return state;
     const prev = state.scopes[scopeKey]!;
@@ -159,29 +160,24 @@ export function closeCodeTab(scopeKey: string, path: string): void {
       else if (idx < nextTabs.length) activePath = nextTabs[idx]!.path;
       else activePath = nextTabs[nextTabs.length - 1]!.path;
     }
-    const nextScope: CodeReaderScope = {
+    return commitScope(state, scopeKey, {
       ...prev,
       tabs: nextTabs,
       activePath,
       lastUsedAt: Date.now(),
-    };
-    return commitScope(state, scopeKey, nextScope);
+    });
   });
 }
 
 /** 切换当前激活标签页（传 null 清空激活态；仅允许激活已打开的标签页）。 */
 export function setActiveCodeTab(scopeKey: string, path: string | null): void {
-  if (!isSafeKey(scopeKey)) return;
+  if (!isNonEmptySafeKey(scopeKey)) return;
   useCodeReader.setState((state) => {
     if (!hasOwn(state.scopes, scopeKey)) return state;
     const prev = state.scopes[scopeKey]!;
     if (path === null) {
       if (prev.activePath === null) return state;
-      return commitScope(state, scopeKey, {
-        ...prev,
-        activePath: null,
-        lastUsedAt: Date.now(),
-      });
+      return commitScope(state, scopeKey, { ...prev, activePath: null, lastUsedAt: Date.now() });
     }
     const idx = prev.tabs.findIndex((item) => item.path === path);
     if (idx < 0) return state;
@@ -197,51 +193,51 @@ export function setActiveCodeTab(scopeKey: string, path: string | null): void {
   });
 }
 
-/** 记录指定文件在当前会话下的滚动位置（LRU 上限 64 条，忽略非有限值与原型污染键）。 */
+/** 非响应式记录指定文件在当前会话下的滚动位置（LRU 上限 64 条，忽略非有限值与原型污染键）。 */
 export function saveFileScroll(scopeKey: string, path: string, scrollTop: number): void {
-  if (!isSafeKey(scopeKey) || !isSafeKey(path)) return;
+  if (!isNonEmptySafeKey(scopeKey) || !isNonEmptySafeKey(path)) return;
   const safeTop = Number.isFinite(scrollTop) && scrollTop > 0 ? scrollTop : 0;
-  useCodeReader.setState((state) => {
-    const now = Date.now();
-    const prev = hasOwn(state.scopes, scopeKey) ? state.scopes[scopeKey]! : emptyScope(now);
-    const prevVal = hasOwn(prev.scrolls, path) ? prev.scrolls[path] : undefined;
-    if (
-      prevVal === safeTop &&
-      prev.scrollOrder[prev.scrollOrder.length - 1] === path &&
-      state.scopeOrder[state.scopeOrder.length - 1] === scopeKey
-    ) {
-      return state;
-    }
-    const scrolls = Object.assign(nullRecord<number>(), prev.scrolls);
-    scrolls[path] = safeTop;
-    let scrollOrder = touchOrder(prev.scrollOrder, path);
-    while (scrollOrder.length > MAX_SCROLL_ENTRIES) {
-      const oldest = scrollOrder[0];
-      if (!oldest) break;
-      scrollOrder = scrollOrder.slice(1);
-      delete scrolls[oldest];
-    }
-    return commitScope(state, scopeKey, {
-      ...prev,
-      scrolls,
-      scrollOrder,
-      lastUsedAt: now,
-    });
-  });
+  let map = scrollMemory.get(scopeKey);
+  if (!map) {
+    map = new Map<string, number>();
+  } else {
+    scrollMemory.delete(scopeKey);
+  }
+  scrollMemory.set(scopeKey, map);
+  while (scrollMemory.size > MAX_READER_SCOPES) {
+    const oldestScope = scrollMemory.keys().next().value;
+    if (oldestScope === undefined) break;
+    scrollMemory.delete(oldestScope);
+  }
+  map.delete(path);
+  map.set(path, safeTop);
+  while (map.size > MAX_SCROLL_ENTRIES) {
+    const oldestPath = map.keys().next().value;
+    if (oldestPath === undefined) break;
+    map.delete(oldestPath);
+  }
 }
 
 /** 读取指定文件在当前会话下记录的滚动位置（未记录时返回 0）。 */
 export function getFileScroll(scopeKey: string, path: string): number {
-  if (!isSafeKey(scopeKey) || !isSafeKey(path)) return 0;
-  const state = useCodeReader.getState();
-  if (!hasOwn(state.scopes, scopeKey)) return 0;
-  const scope = state.scopes[scopeKey]!;
-  return hasOwn(scope.scrolls, path) ? scope.scrolls[path]! : 0;
+  if (!isNonEmptySafeKey(scopeKey) || !isNonEmptySafeKey(path)) return 0;
+  return scrollMemory.get(scopeKey)?.get(path) ?? 0;
+}
+
+/** 仅供测试读取指定作用域下已缓存的滚动位置条目数。 */
+export function getFileScrollCount(scopeKey: string): number {
+  if (!isNonEmptySafeKey(scopeKey)) return 0;
+  return scrollMemory.get(scopeKey)?.size ?? 0;
 }
 
 /** 清理非当前 Hub 的全部标签页与滚动记忆（切 Hub 时防内存泄漏与串台）。 */
 export function pruneCodeReaderHubs(activeHubId: string | null): void {
   const keepHub = activeHubId ?? "";
+  for (const key of Array.from(scrollMemory.keys())) {
+    const sep = key.indexOf("\0");
+    const hubPart = sep >= 0 ? key.slice(0, sep) : "";
+    if (hubPart !== keepHub) scrollMemory.delete(key);
+  }
   useCodeReader.setState((state) => {
     const nextScopes = nullRecord<CodeReaderScope>();
     const nextOrder: string[] = [];

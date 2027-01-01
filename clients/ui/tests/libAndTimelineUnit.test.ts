@@ -6,6 +6,7 @@ import type { Event, EventEnvelope } from "../src/protocol";
 import {
   closeCodeTab,
   getFileScroll,
+  getFileScrollCount,
   makeCodeReaderScopeKey,
   MAX_OPEN_TABS,
   MAX_READER_SCOPES,
@@ -207,7 +208,7 @@ describe("codeReader store", () => {
     expect(getFileScroll(k, "p0.ts")).toBe(555);
     expect(getFileScroll(k, "p1.ts")).toBe(0);
     expect(getFileScroll(k, "pNew.ts")).toBe(777);
-    expect(useCodeReader.getState().scopes[k]?.scrollOrder).toHaveLength(MAX_SCROLL_ENTRIES);
+    expect(getFileScrollCount(k)).toBe(MAX_SCROLL_ENTRIES);
   });
 
   it("rejects prototype-pollution keys and non-finite scroll values", () => {
@@ -225,7 +226,9 @@ describe("codeReader store", () => {
     const spy = vi.fn();
     const unsub = useCodeReader.subscribe(spy);
     saveFileScroll(k, "a.ts", 120);
+    saveFileScroll(k, "a.ts", 360);
     expect(spy).not.toHaveBeenCalled();
+    expect(getFileScroll(k, "a.ts")).toBe(360);
     unsub();
   });
 

@@ -14,7 +14,11 @@ import {
   type AndroidWebMessageBridge,
   type AndroidWebMessageEvent,
 } from "../src/bridge/androidNative";
-import { localHostError, registerHostResume } from "../src/bridge/interface";
+import {
+  localHostError,
+  registerHostResume,
+  type DesktopBrowserBridge,
+} from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { createMockHub, mockHistoryPage } from "../src/bridge/mockHub";
 import { ERROR_MESSAGES } from "../src/protocol";
@@ -31,6 +35,7 @@ const tauriMocks = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: tauriMocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: tauriMocks.listen }));
 
+import { createElectronBridge } from "../src/bridge/electron";
 import { createTauriBridge } from "../src/bridge/tauri";
 
 type TestBridgeWin = Window & {
@@ -108,39 +113,57 @@ describe("Tauri 桥接错误处理、订阅就绪与平台适配", () => {
       code: "timeout",
     });
 
-    tauriMocks.invoke.mockRejectedValueOnce({ code: "transport", detail: "boom" });
+    // Tauri 移动端不支持本机 Hub，直接拒绝并包装为 localHostError
     await expect(bridge.startLocalHub()).rejects.toMatchObject({
       localHost: true,
-      code: "transport",
     });
 
-    tauriMocks.invoke.mockRejectedValueOnce({ code: "disconnected", detail: "lost" });
-    await expect(bridge.openWorkspaceEditor?.("h1", "s1", "a.ts")).rejects.toMatchObject({
-      localHost: true,
-      code: "disconnected",
-    });
+    // Electron 桌面端本地命令同样经 localHostError 统一包装
+    const elInvoke = vi.fn();
+    (window as Window & { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__ = {
+      platform: "macos",
+      invoke: elInvoke,
+      onBridgeEvent: () => () => undefined,
+      onHostResume: () => () => undefined,
+      window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+      browser: {} as DesktopBrowserBridge,
+    };
+    const elBridge = createElectronBridge();
+    try {
+      elInvoke.mockRejectedValueOnce({ code: "transport", detail: "boom" });
+      await expect(elBridge.startLocalHub()).rejects.toMatchObject({
+        localHost: true,
+        code: "transport",
+      });
+      elInvoke.mockRejectedValueOnce({ code: "disconnected", detail: "lost" });
+      await expect(elBridge.openWorkspaceEditor?.("h1", "s1", "a.ts")).rejects.toMatchObject({
+        localHost: true,
+        code: "disconnected",
+      });
+      elInvoke.mockRejectedValueOnce({ code: "storage", detail: "disk full" });
+      useMesh.setState({ toasts: [] });
+      const saveErr = await elBridge.saveFile!({
+        fileName: "a.txt",
+        mimeType: "text/plain",
+        chunks: (async function* () {
+          yield "YQ==";
+        })(),
+      }).catch((err: unknown) => err);
+      reportError(saveErr);
+      expect(useMesh.getState().toasts[0]?.text).toBe("保存文件失败");
+      expect(errorText(saveErr)).not.toContain("Hub");
+    } finally {
+      delete (window as Window & { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__;
+    }
 
-    // 检查更新与保存文件失败弹本地提示而不误报 Hub 错误
+    // 检查更新失败弹本地提示而不误报 Hub 错误
     tauriMocks.invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "mesh_update_check") throw { code: "transport", detail: "mirror unreachable" };
-      if (cmd === "mesh_begin_save_file") throw { code: "storage", detail: "disk full" };
       return undefined;
     });
     const checkErr = await bridge.checkUpdate().catch((err: unknown) => err);
     reportError(checkErr);
     expect(useMesh.getState().toasts.at(-1)?.text).toBe("检查更新失败");
-
-    useMesh.setState({ toasts: [] });
-    const saveErr = await bridge.saveFile!({
-      fileName: "a.txt",
-      mimeType: "text/plain",
-      chunks: (async function* () {
-        yield "YQ==";
-      })(),
-    }).catch((err: unknown) => err);
-    reportError(saveErr);
-    expect(useMesh.getState().toasts[0]?.text).toBe("保存文件失败");
-    expect(errorText(saveErr)).not.toContain("Hub");
 
     // 未知 code 的 localHost 对象被规范为 unknown 并保留 message
     tauriMocks.invoke.mockReset();

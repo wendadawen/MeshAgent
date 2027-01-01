@@ -15,8 +15,7 @@ import { useMesh } from "../../state/store";
 import type { Draft, PermissionMode, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, openLightbox, setDraft } from "../../state/ui";
 import { useDismiss } from "../hooks";
-import { sameComposerSession } from "./ComposerActions";
-import { ComposerToolbar } from "./ComposerToolbar";
+import { ComposerToolbar, sameComposerSession } from "./ComposerActions";
 import { useComposerAttachments } from "./composerImages";
 import {
   applyAtMention,
@@ -27,9 +26,8 @@ import {
   useFileMentionResults,
 } from "./FileMentionPopover";
 import { type AgentSelection } from "./ModelMenu";
-import { QueueTray } from "./QueueTray";
+import { QueueTray, useComposerQueue } from "./QueueTray";
 import { useComposerDraft, useComposerHeightDrag } from "./useComposerDraft";
-import { useComposerQueue } from "./useComposerQueue";
 import { useComposerSubmit } from "./useComposerSubmit";
 import styles from "./Composer.module.css";
 

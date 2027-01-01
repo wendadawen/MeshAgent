@@ -2,7 +2,13 @@
 
 import { createElement, type ReactNode } from "react";
 import type { WordDiffSegment } from "./diffWord";
-import { detectCodeLanguage, syntaxLowlight } from "./syntax";
+import {
+  canLazyLoadLanguage,
+  detectCodeLanguage,
+  ensureSyntaxLanguage,
+  isSyntaxLanguageReady,
+  syntaxLowlight,
+} from "./syntax";
 import {
   enhanceSyntaxNodes,
   type SyntaxElement,
@@ -11,7 +17,7 @@ import {
 } from "./syntaxEnhance";
 
 const MAX_HIGHLIGHT_LINE_LEN = 1500;
-const MAX_CACHE_ENTRIES = 1500;
+const MAX_CACHE_ENTRIES = 4000;
 
 interface OffsetRange {
   start: number;
@@ -23,6 +29,10 @@ const syntaxCache = new Map<string, readonly SyntaxNode[] | null>();
 /** 获取带 LRU 缓存的语法高亮 HAST 节点列表；超长或失败返回 null。 */
 export function getCachedSyntaxNodes(lang: string, text: string): readonly SyntaxNode[] | null {
   if (!lang || !text || text.length > MAX_HIGHLIGHT_LINE_LEN) return null;
+  if (!isSyntaxLanguageReady(lang)) {
+    if (canLazyLoadLanguage(lang)) void ensureSyntaxLanguage(lang);
+    return null;
+  }
   const key = `${lang}\0${text}`;
   if (syntaxCache.has(key)) {
     const hit = syntaxCache.get(key) ?? null;

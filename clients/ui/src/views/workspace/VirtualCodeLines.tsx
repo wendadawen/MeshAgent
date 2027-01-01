@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
+import { useSyntaxLanguage } from "../../components/syntax";
 import { computeLineIndents, detectIndentStep } from "../../components/syntaxEnhance";
 import { getFileScroll, saveFileScroll } from "../../state/codeReader";
 import { usePrefs } from "../../state/prefs";
@@ -202,9 +203,11 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const [viewHeight, setViewHeight] = useState(0);
   const [rowHeight, setRowHeight] = useState(DEFAULT_ROW_HEIGHT);
 
-  // 文件切换或源码变更时清空按需高亮缓存，避免旧行号命中旧文本。
-  const highlightCache = useMemo(() => new Map<number, ReactNode>(), [lines, lang]);
-  const allowHighlight = Boolean(lang) && sourceLength <= MAX_HIGHLIGHT_CHARS * 4;
+  const syntaxReady = useSyntaxLanguage(lang);
+
+  // 文件切换、源码变更或冷门语言懒加载就绪时刷新按需高亮缓存，避免旧行号命中旧文本。
+  const highlightCache = useMemo(() => new Map<number, ReactNode>(), [lines, lang, syntaxReady]);
+  const allowHighlight = Boolean(lang) && syntaxReady && sourceLength <= MAX_HIGHLIGHT_CHARS * 4;
   const docTokens = useMemo(
     () => (allowHighlight ? highlightDocumentLines(lines, lang, sourceLength) : null),
     [allowHighlight, lines, lang, sourceLength],
@@ -263,24 +266,30 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const el = wrapRef.current;
     if (!el) return;
     let raf: number | null = null;
+    let saveTimer: number | null = null;
     const onScroll = () => {
       const curTop = el.scrollTop;
       scrollTrackRef.current.lastTop = curTop;
       scrollTrackRef.current.dirty = Boolean(scrollTrackRef.current.scopeKey);
       pendingRestoreRef.current = null;
+      if (saveTimer !== null) window.clearTimeout(saveTimer);
+      saveTimer = window.setTimeout(() => {
+        saveTimer = null;
+        flushScrollTrack(scrollTrackRef.current);
+      }, 150);
       if (raf !== null) return;
       raf = window.requestAnimationFrame(() => {
         raf = null;
         const latestTop = el.scrollTop;
         setScrollTop(latestTop);
         scrollTrackRef.current.lastTop = latestTop;
-        flushScrollTrack(scrollTrackRef.current);
       });
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       el.removeEventListener("scroll", onScroll);
       if (raf !== null) window.cancelAnimationFrame(raf);
+      if (saveTimer !== null) window.clearTimeout(saveTimer);
       flushScrollTrack(scrollTrackRef.current);
     };
   }, []);

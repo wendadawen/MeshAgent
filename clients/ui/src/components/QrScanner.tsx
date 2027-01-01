@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "./controls";
 import { Icon } from "./Icon";
-import { registerEscapeHandler, useFocusTrap } from "./overlays";
+import { registerEscapeHandler, useFocusTrap, useRegisterOverlayMask } from "./overlays";
 import styles from "./QrScanner.module.css";
 
 /** 二维码解码节流间隔（ms，约 5.5 FPS），降低移动端画布读回与 CPU/电耗占用。 */
@@ -20,6 +20,7 @@ export function QrScanner(props: {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   useFocusTrap(dialogRef, true);
+  useRegisterOverlayMask(true);
   const onScannedRef = useRef(props.onScanned);
   const prepareRef = useRef(props.prepareCamera);
   const onCloseRef = useRef(props.onClose);

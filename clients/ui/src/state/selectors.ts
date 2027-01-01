@@ -33,6 +33,19 @@ interface HubStatus {
   tone: "online" | "relay" | "warn" | "offline";
 }
 
+/** 判断当前选中的 Hub 是否位于本机（返回原始布尔值，避免无关 Hub 列表变化触发重绘）。 */
+export function useIsLocalHub(): boolean {
+  return useMesh((s) => isOnThisMachine(s.hubs.find((item) => item.hubId === s.hubId)));
+}
+
+/** 判断当前选中的 Hub 是否为远端主机（已存在且不在本机）。 */
+export function useIsRemoteHub(): boolean {
+  return useMesh((s) => {
+    const hub = s.hubs.find((item) => item.hubId === s.hubId);
+    return hub !== undefined && !isOnThisMachine(hub);
+  });
+}
+
 /** 当前 Hub 的连接概况（横幅、侧栏、Hub 列表与 Hub 服务页共用）。 */
 export function useHubStatus(): HubStatus {
   const hubs = useMesh((s) => s.hubs);

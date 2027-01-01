@@ -413,27 +413,11 @@
   background: var(--color-bg-grouped);
 }
 
-.loadMoreBtn {
-  align-self: center;
-  padding: var(--space-1) var(--space-3);
-  border-radius: var(--radius-xs);
-  background: transparent;
-  box-shadow: none;
-  font-family: var(--font-sans);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  transition: color 0.14s var(--ease);
-}
-
 @media (hover: hover) and (pointer: fine) {
   .toolbarBtn:hover,
   .fileActionBtn:hover,
   .gapBtn:hover {
     background: var(--color-hover);
-  }
-
-  .loadMoreBtn:hover {
-    color: var(--color-text-2);
   }
 
   .fileToggle:hover {

@@ -33,8 +33,7 @@ import {
   useUpdater,
 } from "../src/state/updater";
 import { AppShell } from "../src/views/AppShell";
-import { ConnBanner } from "../src/views/ConnBanner";
-import { UpdateBanner } from "../src/views/UpdateBanner";
+import { ConnBanner, UpdateBanner } from "../src/views/UpdateBanner";
 import { AboutPage } from "../src/views/settings/AboutPage";
 import { useUpdateAction } from "../src/views/useUpdateAction";
 import { Workspace } from "../src/views/workspace/Workspace";

@@ -12,10 +12,9 @@ import {
   setDesktopBrowserSession,
   useDesktopBrowser,
 } from "../../state/desktopBrowser";
-import { isOnThisMachine } from "../../state/localHub";
 import { usePrefs } from "../../state/prefs";
-import { useActiveSession } from "../../state/selectors";
-import { sessionById } from "../../state/sessionIndex";
+import { useActiveSession, useIsRemoteHub } from "../../state/selectors";
+import { countChildrenByParent, sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTab, Session } from "../../state/types";
 import {
@@ -82,19 +81,11 @@ const Panel = memo(
     const rootSession = useMesh((s) =>
       session.parent_id ? (sessionById(s.sessions, session.parent_id) ?? session) : session,
     );
-    const childCount = useMesh((s) => {
-      const fromCollab = s.collabs[rootId]?.length ?? 0;
-      let fromSessions = 0;
-      for (const x of s.sessions) {
-        if (x.parent_id === rootId) fromSessions += 1;
-      }
-      return Math.max(fromCollab, fromSessions);
-    });
+    const childCount = useMesh((s) =>
+      Math.max(s.collabs[rootId]?.length ?? 0, countChildrenByParent(s.sessions, rootId)),
+    );
     const caps = capabilities();
-    const isRemoteHub = useMesh((s) => {
-      const hub = s.hubs.find((item) => item.hubId === s.hubId);
-      return hub !== undefined && !isOnThisMachine(hub);
-    });
+    const isRemoteHub = useIsRemoteHub();
     const canNativeBrowser = caps.canNativeBrowser && !isRemoteHub;
     const maxShortcut = caps.platform === "macos" ? "⌘⌥E" : "Ctrl+Alt+E";
     const browserOwnerId = session.parent_id ?? session.id;

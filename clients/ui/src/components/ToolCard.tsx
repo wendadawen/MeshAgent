@@ -117,14 +117,14 @@ export const ToolCard = memo(function ToolCard(props: {
   const [searchOutCollapsed, setSearchOutCollapsed] = useState(false);
   const [fullCmd, setFullCmd] = useState(false);
   const [searchCmdCollapsed, setSearchCmdCollapsed] = useState(false);
-  const prevForceOpenRef = useRef(Boolean(props.forceOpen));
-  const prevSearchHitRef = useRef(Boolean(props.searchHit));
-  if (Boolean(props.forceOpen) !== prevForceOpenRef.current) {
-    prevForceOpenRef.current = Boolean(props.forceOpen);
+  const [prevForceOpen, setPrevForceOpen] = useState(Boolean(props.forceOpen));
+  const [prevSearchHit, setPrevSearchHit] = useState(Boolean(props.searchHit));
+  if (Boolean(props.forceOpen) !== prevForceOpen) {
+    setPrevForceOpen(Boolean(props.forceOpen));
     if (forceCollapsed) setForceCollapsed(false);
   }
-  if (Boolean(props.searchHit) !== prevSearchHitRef.current) {
-    prevSearchHitRef.current = Boolean(props.searchHit);
+  if (Boolean(props.searchHit) !== prevSearchHit) {
+    setPrevSearchHit(Boolean(props.searchHit));
     if (searchOutCollapsed) setSearchOutCollapsed(false);
     if (searchCmdCollapsed) setSearchCmdCollapsed(false);
   }

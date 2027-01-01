@@ -24,7 +24,7 @@ import {
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { QueueTray } from "../src/views/composer/QueueTray";
 import { useConfirmAction, useDragSize, useHubActionLock, useNow } from "../src/views/hooks";
-import { useQuotaLoader } from "../src/views/sidebar/useQuotaLoader";
+import { useQuotaLoader } from "../src/views/sidebar/QuotaStrip";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { flushMicrotasks, resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";

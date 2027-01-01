@@ -12,7 +12,7 @@ import { initUpdater, useUpdater } from "../src/state/updater";
 import { UpdateBanner } from "../src/views/UpdateBanner";
 import { ChildRow } from "../src/views/chat/CollabRows";
 import { NetworkPage } from "../src/views/settings/HubPages";
-import { isBurnPaceFast, QuotaBuckets, QuotaPopover } from "../src/views/sidebar/QuotaPopover";
+import { isBurnPaceFast, QuotaBuckets, QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import bucketStyles from "../src/views/sidebar/QuotaPopover.module.css";
 import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { Sidebar } from "../src/views/sidebar/Sidebar";

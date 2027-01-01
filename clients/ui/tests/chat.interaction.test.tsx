@@ -17,7 +17,7 @@ import { Composer } from "../src/views/composer/Composer";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
 import { McpPage } from "../src/views/settings/McpPage";
-import { QuotaPopover } from "../src/views/sidebar/QuotaPopover";
+import { QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
 import { testConnectedState, testLink } from "./fixtures/bridge";
@@ -89,7 +89,7 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(wideView.container.querySelectorAll('[class*="rowOn"]')).toHaveLength(1);
   });
 
-  it("Markdown 正确处理代码模板/金额消歧、纯数字与含中文公式、单行块公式、boxed 与模型引用令牌", () => {
+  it("Markdown 正确处理代码模板/金额消歧、纯数字与含中文公式、单行块公式、boxed 与模型引用令牌", async () => {
     const sample = [
       "代码 top-${session.id} 和 scroll-${session.id}，以及 $10 到 $20 与 $10-$20。",
       "权重尺度为 \\(0.25\\)，含中文显式公式 \\(\\underbrace{96}_{整数}\\)，复杂度 $O(n \\log n)$。",
@@ -98,6 +98,9 @@ describe("ChatView & Sidebar core interactions", () => {
       'GSM8K 全量精度为 95.5%。\uE200cite\uE202turn719831view0\uE201 由 \uE200entity\uE202["software","MeshAgent",0]\uE201 验证。',
     ].join("\n\n");
     const { container } = render(<Markdown text={sample} />);
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(5),
+    );
     expect(container.querySelector(".katex-error")).toBeNull();
     expect(container.textContent).toContain("top-${session.id}");
     expect(container.textContent).toContain("$10 到 $20");
@@ -108,7 +111,6 @@ describe("ChatView & Sidebar core interactions", () => {
     expect(container.textContent).not.toContain("turn719831view0");
     expect(container.textContent).toContain("MeshAgent");
     expect(container.querySelectorAll(".katex-display").length).toBeGreaterThanOrEqual(2);
-    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(5);
     // 确认 rehype-katex 与 katex CSS 版本一致，\boxed 输出 .stretchy.fbox（而非被 0.19 CSS 漏配）
     expect(container.querySelector(".katex .stretchy.fbox")).not.toBeNull();
   });

@@ -1,11 +1,14 @@
-// 后台任务单行展示卡片与任务/进程树纯辅助工具（内聚合并 taskHelpers，减少碎片文件）。
+// 后台任务单行展示卡片、展开日志面板与任务/进程树纯辅助工具（内聚合并减少碎片文件）。
 
-import { memo } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { FilterInput, filterLogLines } from "../../components/FilterInput";
+import { Icon } from "../../components/Icon";
+import { IconButton } from "../../components/controls";
+import { errorLine } from "../../state/errors";
 import type { BgTaskInfo, SessionProcessEntry } from "../../state/types";
-import { TaskLog } from "./TaskLog";
+import { readBgTaskLog } from "../../state/workspace";
 import styles from "./TasksTab.module.css";
 
-/** MeshAgent 内置基础设施进程特征，默认在进程树中收起。 */
 const INTERNAL_PROC_PATTERNS = [
   "mcp-bridge",
   "browser-mcp",
@@ -15,6 +18,7 @@ const INTERNAL_PROC_PATTERNS = [
 ] as const;
 
 const LAUNCHERS = new Set(["node", "nodejs", "npx", "pnpm", "yarn", "bun", "meshagent"]);
+const LOG_POLL_INTERVAL_MS = 2000;
 
 function tokenHitsInfra(token: string, pat: string): boolean {
   const lower = token.toLowerCase();
@@ -127,6 +131,119 @@ export function processDepths(
     out.set(p.pid, depthOf(p.pid, new Set()).depth);
   }
   return out;
+}
+
+/** 每个展开的任务独占日志状态；按任务稳定字段与刷新信号触发读取，轮询与补读串行。 */
+export function TaskLog({
+  task,
+  active = true,
+  syncTick = 0,
+}: {
+  task: BgTaskInfo & { owner: string };
+  active?: boolean;
+  syncTick?: number;
+}) {
+  const { owner, id, status, finished_at: finishedAt, exit_code: exitCode } = task;
+  const [log, setLog] = useState({ text: "", truncated: false });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const [logFilter, setLogFilter] = useState("");
+  const inFlight = useRef<Promise<void> | null>(null);
+  const filteredLog = useMemo(() => filterLogLines(log.text, logFilter), [log.text, logFilter]);
+
+  useEffect(() => {
+    setLog({ text: "", truncated: false });
+    setError(null);
+    setLoading(true);
+  }, [owner, id]);
+
+  useEffect(() => {
+    if (!active) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = async () => {
+      try {
+        const res = await readBgTaskLog(owner, id);
+        if (!disposed) {
+          setError(null);
+          setLog((prev) =>
+            prev.text === res.log && prev.truncated === res.truncated
+              ? prev
+              : { text: res.log, truncated: res.truncated },
+          );
+        }
+      } catch (err) {
+        if (!disposed) {
+          const detail = errorLine(err);
+          setError(detail ? `日志读取失败：${detail}` : "日志读取失败，请点击刷新重试");
+        }
+      } finally {
+        if (!disposed) {
+          setLoading(false);
+          if (status === "running") timer = setTimeout(schedule, LOG_POLL_INTERVAL_MS);
+        }
+      }
+    };
+    const schedule = () => {
+      const next = () => (disposed ? undefined : read());
+      const pending = inFlight.current ? inFlight.current.then(next) : read();
+      inFlight.current = pending;
+      void pending.then(() => {
+        if (inFlight.current === pending) inFlight.current = null;
+      });
+    };
+    schedule();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [active, owner, id, status, finishedAt, exitCode, syncTick, refresh]);
+
+  return (
+    <div className={styles.logBox}>
+      <div className={styles.logBar}>
+        <span className={styles.logMeta}>
+          {loading ? "读取日志中…" : log.truncated ? "尾部日志" : "日志"}
+          {filteredLog.active ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行` : ""}
+        </span>
+        <IconButton
+          size="sm"
+          title="刷新日志"
+          aria-label="刷新日志"
+          disabled={loading}
+          onClick={() => {
+            setLoading(true);
+            setRefresh((n) => n + 1);
+          }}
+        >
+          <Icon name="refresh" size={14} />
+        </IconButton>
+      </div>
+      <FilterInput
+        variant="compact"
+        value={logFilter}
+        placeholder="筛选日志…"
+        ariaLabel="筛选后台任务日志"
+        clearLabel="清空筛选"
+        onChange={setLogFilter}
+      />
+      {error && log.text ? (
+        <div className={styles.statusErr} role="alert">
+          刷新失败：{error}
+        </div>
+      ) : null}
+      <pre className={styles.logPre}>
+        {error && !log.text
+          ? error
+          : !log.text
+            ? "暂无输出"
+            : filteredLog.active && filteredLog.matched === 0
+              ? "无匹配日志行"
+              : filteredLog.text}
+      </pre>
+    </div>
+  );
 }
 
 export type OwnedBgTask = BgTaskInfo & { owner: string; key: string };

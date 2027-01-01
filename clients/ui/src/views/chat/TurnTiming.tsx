@@ -19,14 +19,6 @@ import styles from "./TurnTiming.module.css";
 
 const safeNonNeg = (n: number): number => (Number.isFinite(n) && n > 0 ? n : 0);
 
-/** 独立叶节点按相对时间真实跳变边界更新文案，杜绝时间戳变化波及回合页脚与整条会话流重绘。 */
-export const RelativeAgo = memo(function RelativeAgo(props: { ts: number; active?: boolean }) {
-  const { ts, active = true } = props;
-  const compute = useCallback((now: number) => relCompact(ts, now), [ts]);
-  const nextDelay = useCallback((now: number) => nextRelCompactDelayMs(ts, now), [ts]);
-  return <>{useScheduledText(compute, nextDelay, active)}</>;
-});
-
 /** 同步刷新相对时间与 aria-label，避免无障碍文案冻结在挂载时刻。 */
 export const TurnTimeLabel = memo(function TurnTimeLabel(props: {
   finishedAt: number;

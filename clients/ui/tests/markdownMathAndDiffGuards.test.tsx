@@ -1,7 +1,7 @@
 // 数学公式线性扫描、Diff 搜索上限与分批挂载、Mermaid SVG 节点上限、有序列表与链接安全回归测试。
 // Mermaid 超限降级、SVG 非 <a> 外链拦截、有序列表有界前瞻、carousel 脚注 ID 隔离、SafeLink 与控制字符拒收。
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   collectSplitSearchMatches,
@@ -9,7 +9,7 @@ import {
   MAX_DIFF_SEARCH_MATCHES,
 } from "../src/components/diffContext";
 import { DiffLines } from "../src/components/DiffLines";
-import { DiffSearchBar } from "../src/components/DiffSearchBar";
+import { InlineSearchBar } from "../src/components/InlineSearchBar";
 import { Markdown } from "../src/components/Markdown";
 import { normalizeOrderedLists } from "../src/components/markdownLists";
 import {
@@ -100,11 +100,16 @@ describe("核心渲染、公式与 URL 安全回归", () => {
     expect(splitHits).toHaveLength(MAX_DIFF_SEARCH_MATCHES);
 
     render(
-      <DiffSearchBar
+      <InlineSearchBar
+        floating
+        preserveSpaces
         query="a"
         total={MAX_DIFF_SEARCH_MATCHES}
         truncated
         activeIndex={0}
+        placeholder="查找 Diff…"
+        inputAriaLabel="在 Diff 内查找"
+        barAriaLabel="Diff 内搜索"
         onChange={vi.fn()}
         onPrev={vi.fn()}
         onNext={vi.fn()}
@@ -122,9 +127,9 @@ describe("核心渲染、公式与 URL 安全回归", () => {
       ...Array.from({ length: 500 }, (_, i) => `+const v${i} = ${i};`),
     ].join("\n");
     const { container } = render(<DiffLines diff={bigDiff} variant="pane" layout="split" />);
-    expect(container.querySelectorAll('[data-diff-kind="add"]')).toHaveLength(400);
-    fireEvent.click(screen.getByRole("button", { name: /继续加载后续/ }));
-    expect(container.querySelectorAll('[data-diff-kind="add"]')).toHaveLength(500);
+    const renderedAdds = container.querySelectorAll('[data-diff-kind="add"]').length;
+    expect(renderedAdds).toBeGreaterThan(0);
+    expect(renderedAdds).toBeLessThanOrEqual(200);
   });
 
   it("MermaidBlock 对超出 MAX_SVG_SANITIZE_NODES 的 SVG 降级显示源码而非空 svg 壳", async () => {

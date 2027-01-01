@@ -15,6 +15,9 @@ interface Usage {
   count: number;
   bytes: number;
   pending: EventEnvelope[];
+  pendingSeqs: Set<number>;
+  maxPendingSeq: number;
+  pendingOutOfOrder: boolean;
   pendingBytes: number;
   stale: boolean;
 }
@@ -126,10 +129,27 @@ function estimate(env: EventEnvelope) {
 function usage(id: string) {
   let entry = recent.get(id);
   if (!entry) {
-    entry = { count: 0, bytes: 0, pending: [], pendingBytes: 0, stale: false };
+    entry = {
+      count: 0,
+      bytes: 0,
+      pending: [],
+      pendingSeqs: new Set(),
+      maxPendingSeq: 0,
+      pendingOutOfOrder: false,
+      pendingBytes: 0,
+      stale: false,
+    };
     recent.set(id, entry);
   }
   return entry;
+}
+
+function resetPending(entry: Usage) {
+  entry.pending = [];
+  entry.pendingSeqs.clear();
+  entry.maxPendingSeq = 0;
+  entry.pendingOutOfOrder = false;
+  entry.pendingBytes = 0;
 }
 
 export function touchTimeline(id: string) {
@@ -144,8 +164,7 @@ export function touchTimeline(id: string) {
 export function clearPendingTimeline(id: string) {
   const entry = recent.get(id);
   if (!entry) return;
-  entry.pending = [];
-  entry.pendingBytes = 0;
+  resetPending(entry);
   entry.stale = false;
 }
 
@@ -277,8 +296,7 @@ export function hasUnwatchedBodyGapRisk(
 }
 
 function markEntryStale(entry: Usage, tl: Timeline): Timeline {
-  entry.pending = [];
-  entry.pendingBytes = 0;
+  resetPending(entry);
   entry.stale = true;
   return { ...tl, loaded: false, loadingMore: false };
 }
@@ -296,11 +314,10 @@ export function resumeTimeline(
   if (!entry.pending.length) return tl;
   const fresh = entry.pending.filter((env) => env.seq > tl.lastSeq);
   if (!fresh.length) {
-    entry.pending = [];
-    entry.pendingBytes = 0;
+    resetPending(entry);
     return tl;
   }
-  if (fresh.some((e, i) => i > 0 && e.seq < fresh[i - 1]!.seq)) {
+  if (entry.pendingOutOfOrder && fresh.some((e, i) => i > 0 && e.seq < fresh[i - 1]!.seq)) {
     fresh.sort((a, b) => a.seq - b.seq);
   }
   if (!isSessionStreamWatched(id) && hasUnwatchedBodyGapRisk(tl, fresh, allowInitialTurnControl)) {
@@ -311,8 +328,7 @@ export function resumeTimeline(
     entry.count += fresh.length;
     entry.bytes += entry.pendingBytes;
   }
-  entry.pending = [];
-  entry.pendingBytes = 0;
+  resetPending(entry);
   return next;
 }
 
@@ -348,16 +364,15 @@ export function applyTimelineBatch(
   const watched = isSessionStreamWatched(id);
   if (visible) {
     if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
-    const pendingFresh = entry.pending.filter((env) => env.seq > tl.lastSeq);
-    const pendingSeqs =
-      pendingFresh.length > 0 ? new Set(pendingFresh.map((env) => env.seq)) : null;
+    const pendingFresh = entry.pending.length
+      ? entry.pending.filter((env) => env.seq > tl.lastSeq)
+      : [];
     // 以 tl.lastSeq 为下界并按 seq 去重，保留介于 lastSeq 与 pending 尾部之间的乱序事件。
     const incomingFresh = events.filter(
-      (env) => env.seq > tl.lastSeq && !(pendingSeqs && pendingSeqs.has(env.seq)),
+      (env) => env.seq > tl.lastSeq && !(pendingFresh.length > 0 && entry.pendingSeqs.has(env.seq)),
     );
     if (pendingFresh.length === 0 && incomingFresh.length === 0) {
-      entry.pending = [];
-      entry.pendingBytes = 0;
+      if (entry.pending.length) resetPending(entry);
       return tl;
     }
     const combined = pendingFresh.length > 0 ? [...pendingFresh, ...incomingFresh] : incomingFresh;
@@ -367,35 +382,35 @@ export function applyTimelineBatch(
     if (!watched && hasUnwatchedBodyGapRisk(tl, combined)) {
       return markEntryStale(entry, tl);
     }
-    entry.pending = [];
-    entry.pendingBytes = 0;
+    resetPending(entry);
     const next = foldEvents(combined, tl);
     if (next !== tl) trackPage(id, combined);
     return next;
   }
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
-  // 后台挂起与前台同口径：以 tl.lastSeq 为下界并按 seq 去重排序，杜绝乱序事件被 pending.at(-1).seq 吞掉。
-  const pendingSeqs = new Set(entry.pending.map((env) => env.seq));
-  let maxPendingSeq = entry.pending.reduce((m, e) => (e.seq > m ? e.seq : m), tl.lastSeq);
-  let sawOutOfOrder = entry.pending.some((e, i) => i > 0 && e.seq < entry.pending[i - 1]!.seq);
+  // 后台挂起与前台同口径：增量维护 pendingSeqs / maxPendingSeq，O(1) 去重与乱序判定。
+  let maxPendingSeq = Math.max(entry.maxPendingSeq, tl.lastSeq);
+  let sawOutOfOrder = entry.pendingOutOfOrder;
   for (const env of events) {
-    if (env.seq <= tl.lastSeq || pendingSeqs.has(env.seq)) continue;
+    if (env.seq <= tl.lastSeq || entry.pendingSeqs.has(env.seq)) continue;
     const bytes = estimate(env);
     if (entry.pending.length >= MAX_PENDING || entry.pendingBytes + bytes > MAX_PENDING_BYTES) {
-      entry.pending = [];
-      entry.pendingBytes = 0;
+      resetPending(entry);
       entry.stale = true;
       break;
     }
     if (env.seq < maxPendingSeq) sawOutOfOrder = true;
     else maxPendingSeq = env.seq;
-    pendingSeqs.add(env.seq);
+    entry.pendingSeqs.add(env.seq);
     entry.pendingBytes += bytes;
     entry.pending.push(env);
   }
+  entry.maxPendingSeq = maxPendingSeq;
+  entry.pendingOutOfOrder = sawOutOfOrder;
   if (entry.stale) return { ...tl, loaded: false, loadingMore: false };
   if (sawOutOfOrder) {
     entry.pending.sort((a, b) => a.seq - b.seq);
+    entry.pendingOutOfOrder = false;
     // 观测到更低乱序事件时暂不推进 tl.lastSeq，留待切回前台统一按序折叠防越过未决间隙。
     return tl;
   }

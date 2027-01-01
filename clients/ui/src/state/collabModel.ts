@@ -1,5 +1,6 @@
 // 协作状态的纯域模型、单调合并归约与分区排序（零仓库与 RPC 依赖，供 store / collabRefresh / collaboration 共用）。
 
+import { hasOwn, isSafeKey, ownGet } from "../lib/utils";
 import type { CollabChild, CollabTurn, EventEnvelope, Session } from "../protocol";
 import { isStatusBusy } from "./types";
 
@@ -15,12 +16,6 @@ export interface CollabTurnEventsState {
 
 export type ChildState =
   "waiting" | "running" | "preparing" | "watching" | "error" | "interrupted" | "done";
-
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const hasOwn = (obj: object, key: string): boolean =>
-  Object.prototype.hasOwnProperty.call(obj, key);
-const ownGet = <T>(record: Record<string, T>, key: string): T | undefined =>
-  !UNSAFE_KEYS.has(key) && hasOwn(record, key) ? record[key] : undefined;
 
 export const EMPTY_COLLAB: CollabChild[] = [];
 export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
@@ -163,7 +158,7 @@ export function applyCollabTurnUpdated(
       ? state.findSession(childId)
       : state.sessions.find((x) => x.id === childId);
     if (!s || s.parent_id !== parentId) {
-      return ownGet(state.collabDirty, parentId) || UNSAFE_KEYS.has(parentId)
+      return ownGet(state.collabDirty, parentId) || !isSafeKey(parentId)
         ? state
         : { ...state, collabDirty: { ...state.collabDirty, [parentId]: true as const } };
     }
@@ -213,7 +208,7 @@ export function applyCollabTurnUpdated(
     turn.status !== "running" &&
     turns.every((t) => t.status !== "running");
   const collabDirty =
-    needsWaitingSync && !ownGet(state.collabDirty, parentId) && !UNSAFE_KEYS.has(parentId)
+    needsWaitingSync && !ownGet(state.collabDirty, parentId) && isSafeKey(parentId)
       ? { ...state.collabDirty, [parentId]: true as const }
       : state.collabDirty;
   return {
@@ -315,7 +310,7 @@ export function patchCollabOnSessionUpdated(
 } {
   const same = { collabs, collabTurnEvents };
   const pid = session.parent_id;
-  if (!pid || UNSAFE_KEYS.has(pid)) return same;
+  if (!pid || !isSafeKey(pid)) return same;
   if (prevUpdatedAt !== undefined && session.updated_at < prevUpdatedAt) return same;
   const list = ownGet(collabs, pid);
   if (!list && !ownGet(timelines, pid)?.loaded) return same;

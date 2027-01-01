@@ -1,7 +1,7 @@
 // 工作区「文件」标签页：窄屏单栏目录树/预览，宽屏（≥720px）自动进化为可拖宽左树右码双栏工作台与多文件标签栏。
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useElementWidth } from "../../components/asyncHooks";
+import { useMinWidth } from "../../components/asyncHooks";
 import {
   closeCodeTab,
   makeCodeReaderScopeKey,
@@ -72,12 +72,12 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const guard = useHubSlotGuard(hubId);
   const fileOpenRequest = useMesh((s) => s.fileOpenRequest);
   const scopeKey = makeCodeReaderScopeKey(hubId, session.id);
-  const readerScope = useCodeReader((s) => s.scopes[scopeKey]);
-  const openTabs = readerScope?.tabs ?? EMPTY_TABS;
+  const openTabs = useCodeReader((s) => s.scopes[scopeKey]?.tabs ?? EMPTY_TABS);
+  const savedActivePath = useCodeReader((s) => s.scopes[scopeKey]?.activePath ?? null);
   const filesTreePinned = usePrefs((s) => s.filesTreePinned);
   const setPrefs = usePrefs((s) => s.set);
 
-  const containerWidth = useElementWidth(rootRef);
+  const splitWorkbench = useMinWidth(rootRef, SPLIT_WORKBENCH_MIN_WIDTH);
   const narrow = useNarrow();
   const [preview, setPreview] = useState<PreviewEntry | null>(null);
   const [history, setHistory] = useState<PreviewHistoryItem[]>([]);
@@ -94,11 +94,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const previewJumpSeqRef = useRef(0);
   const navPushRef = useRef<(loc: NavLocation) => void>(() => undefined);
 
-  const splitWorkbench = containerWidth >= SPLIT_WORKBENCH_MIN_WIDTH;
   const splitWorkbenchRef = useRef(splitWorkbench);
   splitWorkbenchRef.current = splitWorkbench;
   const showTree = splitWorkbench ? filesTreePinned : !preview;
-  const activeTabPath = preview?.file.path ?? readerScope?.activePath ?? null;
+  const activeTabPath = preview?.file.path ?? savedActivePath;
 
   const onTreeDrag = useSplitPaneDrag({
     containerRef: rootRef,
@@ -429,7 +428,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const showTabBar = splitWorkbench
     ? openTabs.length > 0
     : Boolean(preview) && openTabs.length >= 2;
-  const editorClass = splitWorkbench ? workbenchStyles.editorArea : workbenchStyles.singleEditor;
+  const editorClass = splitWorkbench ? workbenchStyles.editorArea : chrome.paneCol;
   const treeClass = splitWorkbench
     ? `${workbenchStyles.treeSidebar} ${styles.treeRoot}`
     : `${workbenchStyles.singleTree} ${styles.treeRoot}`;
@@ -440,7 +439,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       className={chrome.root}
       data-split-workbench={splitWorkbench ? "true" : undefined}
     >
-      <div className={splitWorkbench ? workbenchStyles.workbench : workbenchStyles.singlePane}>
+      <div className={splitWorkbench ? workbenchStyles.workbench : chrome.paneCol}>
         <div hidden={!showTree} className={treeClass}>
           <div className={`${chrome.paneHeader} ${styles.treeHeader}`}>
             <FilterInput
@@ -474,7 +473,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   tree={fs.tree}
                   onOpen={(path, line, entry) => {
                     originNav.setReturnTo(null);
-                    void openFile(path, { line, entry });
+                    void openFile(path, { line, entry, jumpTick: 1 });
                   }}
                 />
               ) : (

@@ -6,11 +6,13 @@ import type {
   InstallUpdateOptions,
   SetUpdateConfigInput,
   UpdateConfig,
+  UpdateKind,
   UpdateState,
 } from "../bridge/interface";
 import { errorText, reportActionError, toError } from "./errors";
+import { countActiveSessionsCached } from "./sessionIndex";
 import { toast } from "./store";
-import { isStatusBusy, type SessionStatus } from "./types";
+import type { SessionStatus } from "./types";
 
 export type UpdateActionPhase = "check" | "download" | "install";
 
@@ -71,11 +73,11 @@ function nextActionPhase(
   return null;
 }
 
-/** 统计当前处于运行或等待审批状态的未归档会话数，用于重启更新前提醒。 */
+/** 统计当前处于运行或等待审批状态的未归档会话数，用于重启更新前提醒（WeakMap 按数组引用缓存）。 */
 export function countActiveSessions(
   sessions: readonly { status: SessionStatus; archived?: boolean }[],
 ): number {
-  return sessions.filter((s) => !s.archived && isStatusBusy(s.status)).length;
+  return countActiveSessionsCached(sessions);
 }
 
 /** 识别「上次更新未生效」（如只读 DMG）防循环提示，避免被静默检查逻辑吞掉。 */
@@ -97,13 +99,18 @@ let eventSeq = 0;
 let checkBusy = false;
 let installBusy = false;
 let configQueue: Promise<void> = Promise.resolve();
-let lastReleaseMeta: { version: string; protocolVersion: number | null } | null = null;
+let lastReleaseMeta: {
+  version: string;
+  protocolVersion: number | null;
+  updateKind?: UpdateKind;
+} | null = null;
 
 function trackReleaseMeta(update: UpdateState) {
   if (update.status === "available" || update.status === "ready") {
     lastReleaseMeta = {
       version: update.version,
       protocolVersion: update.protocolVersion ?? null,
+      ...(update.updateKind !== undefined ? { updateKind: update.updateKind } : {}),
     };
   } else if (
     update.status === "idle" ||
@@ -114,9 +121,13 @@ function trackReleaseMeta(update: UpdateState) {
     lastReleaseMeta = null;
   } else if (update.status === "error") {
     if (update.version !== undefined && update.protocolVersion !== undefined) {
+      const updateKind =
+        update.updateKind ??
+        (lastReleaseMeta?.version === update.version ? lastReleaseMeta.updateKind : undefined);
       lastReleaseMeta = {
         version: update.version,
         protocolVersion: update.protocolVersion,
+        ...(updateKind !== undefined ? { updateKind } : {}),
       };
     } else if (update.version === undefined && update.protocolVersion !== undefined) {
       lastReleaseMeta = null;
@@ -126,11 +137,25 @@ function trackReleaseMeta(update: UpdateState) {
       update.version !== lastReleaseMeta.version
     ) {
       lastReleaseMeta = null;
+    } else if (lastReleaseMeta && update.updateKind !== undefined) {
+      lastReleaseMeta = { ...lastReleaseMeta, updateKind: update.updateKind };
+    }
+  } else if (update.status === "downloading" || update.status === "installing") {
+    if (lastReleaseMeta && update.version === lastReleaseMeta.version) {
+      if (update.updateKind !== undefined) {
+        lastReleaseMeta = { ...lastReleaseMeta, updateKind: update.updateKind };
+      }
+    } else if (update.updateKind !== undefined) {
+      lastReleaseMeta = {
+        version: update.version,
+        protocolVersion: null,
+        updateKind: update.updateKind,
+      };
+    } else if (lastReleaseMeta) {
+      lastReleaseMeta = null;
     }
   } else if (
-    (update.status === "downloading" ||
-      update.status === "installing" ||
-      update.status === "waiting_idle") &&
+    update.status === "waiting_idle" &&
     lastReleaseMeta &&
     update.version !== lastReleaseMeta.version
   ) {
@@ -138,7 +163,7 @@ function trackReleaseMeta(update: UpdateState) {
   }
 }
 
-/** 失败落入 error 态时仅在同版本活跃流程中保留目标版本与 protocolVersion，显式 null 不被旧数字覆写。 */
+/** 失败落入 error 态时仅在同版本活跃流程中保留目标版本、protocolVersion 与 updateKind，显式 null 不被旧数字覆写。 */
 function withPreservedErrorMeta(prev: UpdateState, next: UpdateState): UpdateState {
   if (next.status !== "error" || isInstallNotAppliedError(next)) return next;
   if (prev.status === "idle" || prev.status === "up_to_date" || prev.status === "checking") {
@@ -161,11 +186,27 @@ function withPreservedErrorMeta(prev: UpdateState, next: UpdateState): UpdateSta
         : matchesMeta
           ? lastReleaseMeta!.protocolVersion
           : undefined;
-  if (version === next.version && protocolVersion === next.protocolVersion) return next;
+  const prevKind = matchesPrev && "updateKind" in prev ? prev.updateKind : undefined;
+  const updateKind =
+    next.updateKind !== undefined
+      ? next.updateKind
+      : prevKind !== undefined
+        ? prevKind
+        : matchesMeta
+          ? lastReleaseMeta!.updateKind
+          : undefined;
+  if (
+    version === next.version &&
+    protocolVersion === next.protocolVersion &&
+    updateKind === next.updateKind
+  ) {
+    return next;
+  }
   return {
     ...next,
     ...(version !== undefined ? { version } : {}),
     ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(updateKind !== undefined ? { updateKind } : {}),
   };
 }
 

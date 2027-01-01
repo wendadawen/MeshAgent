@@ -316,7 +316,7 @@ export function useSingleImagePicker(
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
 
-  const release = useCallback(() => {
+  const release = useCallback((clearOrigin = true) => {
     if (noBlurTimerRef.current !== null) {
       window.clearTimeout(noBlurTimerRef.current);
       noBlurTimerRef.current = null;
@@ -328,18 +328,18 @@ export function useSingleImagePicker(
     cleanupRef.current?.();
     cleanupRef.current = null;
     sawBackgroundRef.current = false;
-    originRef.current = null;
+    if (clearOrigin) originRef.current = null;
     if (busyRef.current) {
       busyRef.current = false;
       setPicking(false);
     }
   }, []);
 
-  useEffect(() => release, [release]);
+  useEffect(() => () => release(true), [release]);
 
   useEffect(() => {
-    if (busyRef.current) invalidatedRef.current = true;
-    release();
+    if (busyRef.current || originRef.current !== null) invalidatedRef.current = true;
+    release(true);
     if (inputRef.current) inputRef.current.value = "";
   }, [scope?.sid, scope?.hubId, scope?.archived, inputRef, release]);
 
@@ -369,29 +369,31 @@ export function useSingleImagePicker(
         settleTimerRef.current = null;
       }
     };
+    const unlockUi = () => release(false);
+    const onCancel = () => release(true);
     const scheduleSettleRelease = () => {
       if (!sawBackgroundRef.current || !busyRef.current) return;
       if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
-      settleTimerRef.current = window.setTimeout(release, PICKER_FOCUS_SETTLE_MS);
+      settleTimerRef.current = window.setTimeout(unlockUi, PICKER_FOCUS_SETTLE_MS);
     };
     const onVisibility = () => {
       if (document.hidden) markBackground();
       else scheduleSettleRelease();
     };
 
-    el.addEventListener("cancel", release, { once: true });
+    el.addEventListener("cancel", onCancel, { once: true });
     window.addEventListener("blur", markBackground);
     window.addEventListener("focus", scheduleSettleRelease);
     document.addEventListener("visibilitychange", onVisibility);
     cleanupRef.current = () => {
-      el.removeEventListener("cancel", release);
+      el.removeEventListener("cancel", onCancel);
       window.removeEventListener("blur", markBackground);
       window.removeEventListener("focus", scheduleSettleRelease);
       document.removeEventListener("visibilitychange", onVisibility);
     };
 
     noBlurTimerRef.current = window.setTimeout(() => {
-      if (!sawBackgroundRef.current) release();
+      if (!sawBackgroundRef.current) unlockUi();
     }, PICKER_NO_BLUR_FALLBACK_MS);
 
     el.click();
@@ -403,7 +405,7 @@ export function useSingleImagePicker(
       const cur = scopeRef.current;
       const wasInvalidated = invalidatedRef.current;
       invalidatedRef.current = false;
-      release();
+      release(true);
       const files = Array.from(e.target.files ?? []);
       e.target.value = "";
       if (wasInvalidated || files.length === 0 || cur?.archived) return;

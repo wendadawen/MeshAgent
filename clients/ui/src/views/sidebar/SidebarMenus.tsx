@@ -18,6 +18,7 @@ import { openDialog } from "../../state/ui";
 import { useDismiss, useHubActionLock, useNow } from "../hooks";
 import { safeBidiText } from "../../lib/format";
 import { SidebarActiveCtx } from "./SessionRow";
+import layout from "../../components/layout.module.css";
 import styles from "./SidebarMenus.module.css";
 
 function handleMenuKeyNav(e: globalThis.KeyboardEvent) {
@@ -347,7 +348,7 @@ function InboxPopover(props: {
               <div className={styles.ibxHead}>
                 <StatusDot tone="waiting" />
                 {s ? <VendorMark kind={s.provider} /> : null}
-                <span className={styles.ibxTitle}>
+                <span className={layout.truncateFlex}>
                   <bdi>{safeBidiText(titleOf(s))}</bdi>
                 </span>
                 <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>

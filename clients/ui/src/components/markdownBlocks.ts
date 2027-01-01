@@ -366,7 +366,7 @@ function walkMarkdownLines(text: string, callbacks: LineWalkCallbacks): BlockFen
   return fence;
 }
 
-/** 检测整篇文本是否含跨块链接/脚注定义（含引用/列表/3+行多行标签）、松散列表或缩进续段。 */
+/** 仅检测真正的跨块引用/脚注定义（不误判松散列表与缩进续段，避免流式结束全量卸载重挂 Mermaid/代码块）。 */
 export function hasCrossBlockDefinitions(source: string): boolean {
   let found = false;
   let bracketDepth = 0;
@@ -374,12 +374,8 @@ export function hasCrossBlockDefinitions(source: string): boolean {
     onBlank: () => {
       bracketDepth = 0;
     },
-    onAfterBlank: (keep) => {
+    onAfterBlank: () => {
       bracketDepth = 0;
-      if (keep) {
-        found = true;
-        return true;
-      }
       return undefined;
     },
     onTopContent: (clean) => {

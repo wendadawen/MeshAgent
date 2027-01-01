@@ -1,6 +1,7 @@
 // 已加载的目录树展示：扁平化节点 + 单 CSS 变量缩进引导线 + 超过 80 行固定行高虚拟滚动，文件图标按需懒加载。
 
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -11,10 +12,9 @@ import {
   type RefObject,
 } from "react";
 import { Icon } from "../../components/Icon";
-import { readFontScale } from "../../components/asyncHooks";
+import { useFontScale } from "../../components/asyncHooks";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
 import { formatBytes, formatFileMention, NARROW_MEDIA_QUERY } from "../../lib/format";
-import { usePrefs } from "../../state/prefs";
 import type { FileEntry } from "../../state/types";
 import { FILE_MENTION_DRAG_MIME } from "../../state/ui";
 import {
@@ -37,7 +37,7 @@ const TOUCH_ROW_QUERY = `${NARROW_MEDIA_QUERY}, (hover: none), (pointer: coarse)
 const OVERSCAN_ROWS = 20;
 
 function useTreeRowHeight(): number {
-  const fontScalePref = usePrefs((s) => s.fontScale);
+  const fontScale = useFontScale();
   const [touchRow, setTouchRow] = useState(
     () => typeof window !== "undefined" && Boolean(window.matchMedia?.(TOUCH_ROW_QUERY).matches),
   );
@@ -51,7 +51,7 @@ function useTreeRowHeight(): number {
     return () => media.removeEventListener("change", onChange);
   }, []);
 
-  return (touchRow ? MOBILE_ROW_HEIGHT : DESKTOP_ROW_HEIGHT) * readFontScale(fontScalePref);
+  return (touchRow ? MOBILE_ROW_HEIGHT : DESKTOP_ROW_HEIGHT) * fontScale;
 }
 
 type FlatTreeNode =
@@ -143,7 +143,7 @@ const handleCtxPos = (e: MouseEvent<HTMLElement>): { x: number; y: number } => {
   return { x: e.clientX, y: e.clientY };
 };
 
-export function FileTree(props: {
+export const FileTree = memo(function FileTree(props: {
   tree: Record<string, FileEntry[]>;
   expanded: Record<string, boolean>;
   loadingDir: Record<string, boolean>;
@@ -573,4 +573,4 @@ export function FileTree(props: {
       ) : null}
     </div>
   );
-}
+});

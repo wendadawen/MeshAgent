@@ -1,14 +1,8 @@
-// 全局模糊快开文件弹层（Mod+P）：空词展示最近打开标签与根目录文件，输入后防抖搜索文件名/路径/内容，完整兼容键盘与中文输入法。
+// 全局模糊快开文件弹层（Mod+P）：空词展示最近打开标签与根目录文件，输入后防抖搜索，共享 CommandPalette 弹层内核。
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CommandPalette } from "../../components/CommandPalette";
 import { Icon } from "../../components/Icon";
-import { useCompositionGuard } from "../../components/keys";
-import {
-  registerEscapeHandler,
-  useFocusTrap,
-  useOverlayVisualViewport,
-} from "../../components/overlays";
 import { baseName, safeBidiText } from "../../lib/format";
 import type { FileEntry, FileSearchMatch } from "../../protocol";
 import { makeCodeReaderScopeKey, useCodeReader } from "../../state/codeReader";
@@ -58,7 +52,6 @@ export function QuickFileOpen(props: {
 }) {
   const { open, sessionId, hubId, onClose } = props;
   const [query, setQuery] = useState("");
-  const [activeIdx, setActiveIdx] = useState(0);
   const [rootEntries, setRootEntries] = useState<FileEntry[]>([]);
   const [rootLoading, setRootLoading] = useState(false);
   const [matches, setMatches] = useState<FileSearchMatch[]>([]);
@@ -66,18 +59,11 @@ export function QuickFileOpen(props: {
   const [searching, setSearching] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
-  const ovlRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  const backdropDownRef = useRef(false);
   const pickedRef = useRef(false);
   const searchTimerRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const listboxId = useId();
-  const ime = useCompositionGuard();
   const guard = useHubSlotGuard<"root" | "search">(hubId);
   const scopeKey = sessionId ? makeCodeReaderScopeKey(hubId, sessionId) : "";
   const recentTabs = useCodeReader((s) => (scopeKey ? s.scopes[scopeKey]?.tabs : undefined));
@@ -94,7 +80,6 @@ export function QuickFileOpen(props: {
     setRootEntries([]);
     setMatches([]);
     setResultQuery("");
-    setActiveIdx(0);
     setLoadFailed(false);
   }, [hubId, sessionId]);
 
@@ -107,22 +92,10 @@ export function QuickFileOpen(props: {
     }
     pickedRef.current = false;
     setQuery("");
-    setActiveIdx(0);
     setMatches([]);
     setResultQuery("");
     setSearching(false);
     setLoadFailed(false);
-    const raf = window.requestAnimationFrame(() =>
-      inputRef.current?.focus({ preventScroll: true }),
-    );
-    const unregEsc = registerEscapeHandler(() => {
-      onCloseRef.current();
-      return true;
-    }, 3);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      unregEsc();
-    };
   }, [open, hubId, sessionId, clearSearchTimer, guard]);
 
   // 打开且搜索词为空时拉取工作区根目录文件。
@@ -253,15 +226,6 @@ export function QuickFileOpen(props: {
     }));
   }, [open, sessionId, trimmed, recentTabs, rootEntries, matches, resultQuery]);
 
-  const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
-
-  useEffect(() => {
-    setActiveIdx((prev) => {
-      const clamped = items.length > 0 ? Math.min(prev, items.length - 1) : 0;
-      return clamped === prev ? prev : clamped;
-    });
-  }, [items.length]);
-
   const finishClose = useCallback(() => {
     onCloseRef.current();
   }, []);
@@ -276,17 +240,7 @@ export function QuickFileOpen(props: {
     [sessionId],
   );
 
-  useOverlayVisualViewport(ovlRef, open);
-  useFocusTrap(panelRef, open, () => !pickedRef.current);
   useModalBack(finishClose, open);
-
-  useEffect(() => {
-    if (!open || !listRef.current) return;
-    const el = listRef.current.querySelector<HTMLElement>(`[data-idx="${safeIdx}"]`);
-    el?.scrollIntoView?.({ block: "nearest" });
-  }, [open, safeIdx]);
-
-  if (!open) return null;
 
   const isLoadingList = trimmed ? searching || resultQuery !== trimmed : rootLoading;
   const emptyText = loadFailed
@@ -299,151 +253,57 @@ export function QuickFileOpen(props: {
         ? "没有匹配的文件或内容"
         : "暂无可打开的文件";
 
-  return createPortal(
-    <div
-      ref={ovlRef}
-      className={styles.ovl}
-      onPointerDown={(e) => {
-        backdropDownRef.current = e.target === e.currentTarget;
+  return (
+    <CommandPalette
+      open={open}
+      query={query}
+      onQueryChange={setQuery}
+      onClose={finishClose}
+      dialogLabel="快速打开文件"
+      inputLabel="搜索文件"
+      inputPlaceholder="搜索文件或内容…"
+      listboxLabel="文件结果列表"
+      items={items}
+      getItemKey={(item) => item.key}
+      getItemDataAttrs={(item) => ({ "data-file-path": item.path })}
+      getDivider={(item, _idx, prev) =>
+        item.section !== prev?.section ? SECTION_LABEL[item.section] : null
+      }
+      onPick={pickItem}
+      emptyText={emptyText}
+      footerHint={isLoadingList ? (trimmed ? "正在搜索文件…" : "正在读取根目录…") : null}
+      wide
+      supportHomeEnd
+      resetSignal={`${hubId ?? ""}\0${sessionId ?? ""}`}
+      shouldRestoreFocus={() => !pickedRef.current}
+      renderItem={(item) => {
+        const snippet = item.preview?.trim() ?? "";
+        return (
+          <>
+            <span className={styles.iconWrap}>
+              <Icon name={item.section === "recent" ? "clock" : "file"} size={14} />
+            </span>
+            <span className={styles.body}>
+              <span className={styles.rowTop}>
+                <span className={styles.name}>
+                  <bdi>{safeBidiText(item.name)}</bdi>
+                </span>
+                {item.dir ? (
+                  <span className={styles.dir} title={item.dir}>
+                    <bdi>{safeBidiText(item.dir)}</bdi>
+                  </span>
+                ) : null}
+              </span>
+              {snippet ? (
+                <span className={styles.preview} title={snippet}>
+                  <bdi>{safeBidiText(snippet)}</bdi>
+                </span>
+              ) : null}
+            </span>
+            {item.line != null ? <span className={styles.lineTag}>L{item.line}</span> : null}
+          </>
+        );
       }}
-      onPointerCancel={() => {
-        backdropDownRef.current = false;
-      }}
-      onClick={(e) => {
-        const fromBackdrop = backdropDownRef.current;
-        backdropDownRef.current = false;
-        if (fromBackdrop && e.target === e.currentTarget) finishClose();
-      }}
-    >
-      <div
-        ref={panelRef}
-        tabIndex={-1}
-        className={styles.panel}
-        role="dialog"
-        aria-modal="true"
-        aria-label="快速打开文件"
-      >
-        <div className={styles.inputWrap}>
-          <Icon name="search" size={16} />
-          <input
-            ref={inputRef}
-            role="combobox"
-            aria-expanded={true}
-            aria-controls={listboxId}
-            aria-autocomplete="list"
-            aria-activedescendant={items[safeIdx] ? `${listboxId}-opt-${safeIdx}` : undefined}
-            className={styles.input}
-            value={query}
-            placeholder="搜索文件或内容…"
-            autoComplete="off"
-            aria-label="搜索文件"
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setActiveIdx(0);
-            }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
-            onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }
-                return;
-              }
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                if (items.length > 0) {
-                  setActiveIdx((i) => (Math.min(i, items.length - 1) + 1) % items.length);
-                }
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                if (items.length > 0) {
-                  setActiveIdx(
-                    (i) => (Math.min(i, items.length - 1) - 1 + items.length) % items.length,
-                  );
-                }
-              } else if (e.key === "Home") {
-                e.preventDefault();
-                if (items.length > 0) setActiveIdx(0);
-              } else if (e.key === "End") {
-                e.preventDefault();
-                if (items.length > 0) setActiveIdx(items.length - 1);
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                const target = items[safeIdx];
-                if (target) pickItem(target);
-              }
-            }}
-          />
-          <span className={styles.hint}>Esc</span>
-        </div>
-        <div
-          id={listboxId}
-          ref={listRef}
-          className={styles.list}
-          role="listbox"
-          aria-label="文件结果列表"
-        >
-          {items.length === 0 ? (
-            <div className={styles.empty}>{emptyText}</div>
-          ) : (
-            items.map((item, idx) => {
-              const selected = idx === safeIdx;
-              const prevSection = idx > 0 ? items[idx - 1]?.section : null;
-              const showDivider = item.section !== prevSection;
-              const snippet = item.preview?.trim() ?? "";
-              return (
-                <div key={item.key}>
-                  {showDivider ? (
-                    <div className={styles.sec}>{SECTION_LABEL[item.section]}</div>
-                  ) : null}
-                  <button
-                    id={`${listboxId}-opt-${idx}`}
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={selected}
-                    data-idx={idx}
-                    data-file-path={item.path}
-                    className={selected ? `${styles.item} ${styles.itemActive}` : styles.item}
-                    onMouseEnter={() => setActiveIdx(idx)}
-                    onClick={() => pickItem(item)}
-                  >
-                    <span className={styles.iconWrap}>
-                      <Icon name={item.section === "recent" ? "clock" : "file"} size={14} />
-                    </span>
-                    <span className={styles.body}>
-                      <span className={styles.rowTop}>
-                        <span className={styles.name}>
-                          <bdi>{safeBidiText(item.name)}</bdi>
-                        </span>
-                        {item.dir ? (
-                          <span className={styles.dir} title={item.dir}>
-                            <bdi>{safeBidiText(item.dir)}</bdi>
-                          </span>
-                        ) : null}
-                      </span>
-                      {snippet ? (
-                        <span className={styles.preview} title={snippet}>
-                          <bdi>{safeBidiText(snippet)}</bdi>
-                        </span>
-                      ) : null}
-                    </span>
-                    {item.line != null ? (
-                      <span className={styles.lineTag}>L{item.line}</span>
-                    ) : null}
-                  </button>
-                </div>
-              );
-            })
-          )}
-          {isLoadingList && items.length > 0 ? (
-            <div className={styles.sec}>{trimmed ? "正在搜索文件…" : "正在读取根目录…"}</div>
-          ) : null}
-        </div>
-      </div>
-    </div>,
-    document.body,
+    />
   );
 }

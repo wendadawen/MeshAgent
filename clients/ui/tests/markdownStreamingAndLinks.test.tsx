@@ -1,6 +1,6 @@
 // Markdown 流式增量分块、跨分片公式/表格与正文反引号文件路径可点击直达预览回归测试。
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { looksLikeWorkspaceFileRef, Markdown } from "../src/components/Markdown";
 import {
@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("Markdown 流式分块与跨行公式", () => {
-  it("分片恰好以单个换行结尾时，绝不把未闭合的 \\[...\\] 公式劈裂定稿并正确渲染 KaTeX", () => {
+  it("分片恰好以单个换行结尾时，绝不把未闭合的 \\[...\\] 公式劈裂定稿并正确渲染 KaTeX", async () => {
     const prefix = `${"前文说明内容，用来越过 320 字符的流式分块阈值。".repeat(20)}\n\n`;
     const deltas = [
       prefix,
@@ -38,7 +38,7 @@ describe("Markdown 流式分块与跨行公式", () => {
     }
     view.rerender(<Markdown text={acc} streaming={false} />);
 
-    expect(view.container.querySelector(".katex-display")).not.toBeNull();
+    await waitFor(() => expect(view.container.querySelector(".katex-display")).not.toBeNull());
     expect(view.container.querySelector(".katex-html .mfrac")).not.toBeNull();
     const paragraphs = [...view.container.querySelectorAll("p")].map((p) => p.textContent ?? "");
     expect(paragraphs.some((text) => text.includes("\\frac") || text.trim() === "]")).toBe(false);

@@ -97,6 +97,12 @@ export function SettingsView(props: { narrow: boolean }) {
   const navStateRef = useRef({ agent, page });
   navStateRef.current = { agent, page };
 
+  const leaveSubPage = useCallback(() => {
+    lastSyncedPageRef.current = null;
+    useMesh.setState({ settingsPage: null });
+    setPage(null);
+  }, []);
+
   useEffect(() => {
     return registerBackHandler(() => {
       if (navStateRef.current.agent) {
@@ -104,12 +110,12 @@ export function SettingsView(props: { narrow: boolean }) {
         return true;
       }
       if (props.narrow && navStateRef.current.page) {
-        requestNav(() => setPage(null));
+        requestNav(leaveSubPage);
         return true;
       }
       return false;
     }, BACK_PRIORITY.view);
-  }, [props.narrow, requestNav]);
+  }, [props.narrow, requestNav, leaveSubPage]);
 
   // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。
   // 切 Hub 握手/重连期间或有未保存草稿（非撤销断线）时暂不踢出已打开的子页。
@@ -122,9 +128,9 @@ export function SettingsView(props: { narrow: boolean }) {
   const activePage = page !== null && (pageAllowed || handshaking || holdDirtyPage) ? page : null;
   useEffect(() => {
     if (page !== null && !pageAllowed && !handshaking && !holdDirtyPage) {
-      setPage(null);
+      leaveSubPage();
     }
-  }, [page, pageAllowed, handshaking, holdDirtyPage]);
+  }, [page, pageAllowed, handshaking, holdDirtyPage, leaveSubPage]);
   const lastHubPagesRef = useRef<Set<Page>>(new Set());
   if (!handshaking) {
     lastHubPagesRef.current = new Set(HUB_PAGES.filter(([k]) => canOpenPage(k)).map(([k]) => k));
@@ -166,7 +172,7 @@ export function SettingsView(props: { narrow: boolean }) {
   };
   const back = () => {
     if (agent) requestNav(() => setAgent(null));
-    else if (props.narrow && activePage) requestNav(() => setPage(null));
+    else if (props.narrow && activePage) requestNav(leaveSubPage);
     else
       requestNav(() => {
         lastSyncedPageRef.current = null;

@@ -2,7 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubEntry, NotifyTarget } from "../src/bridge/interface";
+import type { DesktopBrowserBridge, HubEntry, NotifyTarget } from "../src/bridge/interface";
+import { createElectronBridge } from "../src/bridge/electron";
 import { createTauriBridge } from "../src/bridge/tauri";
 import type { Event as MeshEvent, EventEnvelope, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send } from "../src/state/actions";
@@ -139,39 +140,51 @@ describe("通知点击定位与跨主机导航", () => {
     vi.unstubAllGlobals();
   });
 
-  it("tauri 桥在桌面透传 target 并兼容普通通知，移动端 notify 为空操作且支持 takePendingNotification", async () => {
-    tauriInvokeMock.mockResolvedValue(null);
-    const uaSpy = vi
-      .spyOn(navigator, "userAgent", "get")
-      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
-    const macBridge = createTauriBridge();
+  it("Electron 桥在桌面透传 target 并兼容普通通知，Tauri 移动端 notify 为空操作且支持 takePendingNotification", async () => {
+    const elInvoke = vi.fn().mockResolvedValue(null);
+    const hostWin = window as Window & { __MESH_ELECTRON__?: unknown };
+    hostWin.__MESH_ELECTRON__ = {
+      platform: "macos",
+      invoke: elInvoke,
+      onBridgeEvent: () => () => undefined,
+      onHostResume: () => () => undefined,
+      window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+      browser: {} as DesktopBrowserBridge,
+    };
     const target: NotifyTarget = {
       hubId: "hub-mac",
       sessionId: "s-1",
       kind: "done",
       turnId: "t-1",
     };
-    await macBridge.notify("标题", "已完成");
-    expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_notify", {
-      title: "标题",
-      body: "已完成",
-    });
-    await macBridge.notify("标题", "已完成", target);
-    expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_notify", {
-      title: "标题",
-      body: "已完成",
-      target,
-    });
-    tauriInvokeMock.mockResolvedValueOnce(target);
-    expect(await macBridge.takePendingNotification?.()).toEqual(target);
-    expect(tauriInvokeMock).toHaveBeenLastCalledWith("mesh_take_pending_notification");
-    tauriInvokeMock.mockClear();
-    await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true });
-    await macBridge.syncActiveSession?.({ hubId: "hub-mac", sessionId: "s-1" });
-    expect(tauriInvokeMock).not.toHaveBeenCalled();
+    try {
+      const macBridge = createElectronBridge();
+      await macBridge.notify("标题", "已完成");
+      expect(elInvoke).toHaveBeenLastCalledWith("mesh_notify", {
+        title: "标题",
+        body: "已完成",
+      });
+      await macBridge.notify("标题", "已完成", target);
+      expect(elInvoke).toHaveBeenLastCalledWith("mesh_notify", {
+        title: "标题",
+        body: "已完成",
+        target,
+      });
+      elInvoke.mockResolvedValueOnce(target);
+      expect(await macBridge.takePendingNotification?.()).toEqual(target);
+      expect(elInvoke).toHaveBeenLastCalledWith("mesh_take_pending_notification", undefined);
+      elInvoke.mockClear();
+      await macBridge.syncNotifyPrefs({ done: true, failed: true, approval: true });
+      expect(elInvoke).not.toHaveBeenCalled();
+    } finally {
+      delete hostWin.__MESH_ELECTRON__;
+    }
 
     tauriInvokeMock.mockClear();
-    uaSpy.mockReturnValue("Mozilla/5.0 (Linux; Android 14; Pixel 8)");
+    tauriInvokeMock.mockResolvedValue(null);
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (Linux; Android 14; Pixel 8)",
+    );
     const androidBridge = createTauriBridge();
     await androidBridge.notify("标题", "等待审批", {
       hubId: "hub-mob",

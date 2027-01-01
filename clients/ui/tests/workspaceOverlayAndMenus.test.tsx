@@ -44,23 +44,15 @@ function makeSymbols(count: number): OutlineSymbol[] {
 }
 
 describe("工作区浮层、大纲与右键菜单回归", () => {
-  it("WebTab 在隐藏态或无标签时不挂载 MutationObserver 与全局 scroll 捕获监听", async () => {
-    const observations: Array<{ options?: MutationObserverInit; disconnected: boolean }> = [];
+  it("WebTab 零 MutationObserver 监听，且在隐藏态时不挂载全局 scroll 捕获监听", async () => {
+    const bodyObservations: MutationObserverInit[] = [];
     class FakeObserver {
-      private record: { options?: MutationObserverInit; disconnected: boolean } | null = null;
-      observe(_target: Node, options?: MutationObserverInit) {
-        this.record = { options, disconnected: false };
-        observations.push(this.record);
+      observe(target: Node, options?: MutationObserverInit) {
+        if (target === document.body) bodyObservations.push(options ?? {});
       }
-      disconnect() {
-        if (this.record) this.record.disconnected = true;
-      }
+      disconnect() {}
     }
     vi.stubGlobal("MutationObserver", FakeObserver);
-    const webTabObservers = () =>
-      observations.filter((item) =>
-        item.options?.attributeFilter?.includes("data-fullscreen-overlay"),
-      );
     const addSpy = vi.spyOn(window, "addEventListener");
     const hasScrollListener = () => addSpy.mock.calls.some(([type]) => type === "scroll");
     const localHub = testHub("hub-local", "Local");
@@ -107,16 +99,16 @@ describe("工作区浮层、大纲与右键菜单回归", () => {
 
     const view = render(<WebTab sessionId="s1" active={false} />);
     await waitFor(() => expect(useDesktopBrowser.getState().tabs).toHaveLength(1));
-    expect(webTabObservers()).toHaveLength(0);
+    expect(bodyObservations).toHaveLength(0);
     expect(hasScrollListener()).toBe(false);
 
     view.rerender(<WebTab sessionId="s1" active />);
-    await waitFor(() => expect(webTabObservers()).toHaveLength(1));
     await waitFor(() => expect(hasScrollListener()).toBe(true));
+    // 即使激活显示也不再挂载 document.body 全树 MutationObserver
+    expect(bodyObservations).toHaveLength(0);
 
-    // 切回隐藏态时立即断开观察者
     view.rerender(<WebTab sessionId="s1" active={false} />);
-    await waitFor(() => expect(webTabObservers()[0]?.disconnected).toBe(true));
+    await waitFor(() => expect(setVisible).toHaveBeenLastCalledWith(false));
     view.unmount();
   });
 

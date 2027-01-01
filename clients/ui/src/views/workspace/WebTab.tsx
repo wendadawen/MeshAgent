@@ -5,6 +5,7 @@ import { observeElementResize } from "../../components/asyncHooks";
 import { Button, IconButton } from "../../components/controls";
 import { Icon } from "../../components/Icon";
 import { useCompositionGuard } from "../../components/keys";
+import { useOverlayMaskCount } from "../../components/overlays";
 import { capabilities } from "../../state/connection";
 import {
   createDesktopBrowserTab,
@@ -18,24 +19,15 @@ import {
   toggleDesktopBrowserDevTools,
   useDesktopBrowser,
 } from "../../state/desktopBrowser";
-import { isOnThisMachine } from "../../state/localHub";
+import { useIsRemoteHub } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import { RemoteWebView } from "./RemoteWebView";
 import styles from "./WebTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-const DOM_OVERLAY_SELECTOR =
-  '[role="dialog"], [role="alertdialog"], [data-fullscreen-overlay], [data-mesh-popover], [data-ss-pop]';
-
-const hasDomOverlay = () =>
-  typeof document !== "undefined" && Boolean(document.querySelector(DOM_OVERLAY_SELECTOR));
-
 export function WebTab(props: { sessionId: string; ownerId?: string; active?: boolean }) {
   const { sessionId, ownerId, active = true } = props;
-  const isRemoteHub = useMesh((s) => {
-    const hub = s.hubs.find((item) => item.hubId === s.hubId);
-    return hub !== undefined && !isOnThisMachine(hub);
-  });
+  const isRemoteHub = useIsRemoteHub();
   if (!capabilities().canNativeBrowser || isRemoteHub) {
     return <RemoteWebView sessionId={sessionId} active={active} />;
   }
@@ -49,6 +41,7 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
   const activeId = useDesktopBrowser((s) => s.activeId);
   const activeBySession = useDesktopBrowser((s) => s.activeBySession);
   const overlayCount = useDesktopBrowser((s) => s.overlayCount);
+  const uiOverlayCount = useOverlayMaskCount();
   const mode = useMesh((s) => s.mode);
   const { tabs, activeTab } = useMemo(
     () => selectSessionBrowserTabs(allTabs, activeId, activeBySession, sessionId),
@@ -57,7 +50,6 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
   const activeUrl = activeTab?.url ?? "";
   const [urlInput, setUrlInput] = useState(activeUrl);
   const [editingUrl, setEditingUrl] = useState(false);
-  const [domOverlay, setDomOverlay] = useState(hasDomOverlay);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const ime = useCompositionGuard();
 
@@ -71,39 +63,7 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
   }, [activeTab?.id, activeUrl, editingUrl]);
 
   const shouldObserve = supported && active && mode === "chat" && tabs.length > 0;
-
-  useEffect(() => {
-    if (!shouldObserve || typeof MutationObserver === "undefined") {
-      setDomOverlay(false);
-      return;
-    }
-    let raf: number | null = null;
-    const check = () => {
-      const next = hasDomOverlay();
-      setDomOverlay((prev) => (prev === next ? prev : next));
-    };
-    const scheduleCheck = () => {
-      if (raf !== null) return;
-      raf = window.requestAnimationFrame(() => {
-        raf = null;
-        check();
-      });
-    };
-    check();
-    const obs = new MutationObserver(scheduleCheck);
-    obs.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["role", "data-fullscreen-overlay", "data-mesh-popover", "data-ss-pop"],
-    });
-    return () => {
-      if (raf !== null) window.cancelAnimationFrame(raf);
-      obs.disconnect();
-    };
-  }, [shouldObserve]);
-
-  const canShow = shouldObserve && overlayCount === 0 && !domOverlay;
+  const canShow = shouldObserve && overlayCount === 0 && uiOverlayCount === 0;
 
   useEffect(() => {
     if (!canShow) {

@@ -423,7 +423,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
         ) : null}
         <span className={styles.spacer} />
         {canZoom ? (
-          <button type="button" className={styles.act} title="放大查看图表" onClick={handleZoom}>
+          <button type="button" className={styles.cbAct} title="放大查看图表" onClick={handleZoom}>
             <Icon name="maximize" size={12} />
             放大
           </button>
@@ -431,7 +431,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
         {status === "ready" ? (
           <button
             type="button"
-            className={styles.act}
+            className={styles.cbAct}
             onClick={() => setShowSource((prev) => !prev)}
           >
             {showSource ? "查看图表" : "查看源码"}
@@ -439,7 +439,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
         ) : null}
         <button
           type="button"
-          className={copied ? `${styles.act} ${styles.done}` : styles.act}
+          className={copied ? `${styles.cbAct} ${styles.cbDone}` : styles.cbAct}
           onClick={() => copy(code)}
         >
           <Icon name={copied ? "check" : "copy"} size={13} />
@@ -458,7 +458,7 @@ export const MermaidBlock = memo(function MermaidBlock(props: {
           onKeyDown={handleCanvasKeyDown}
         />
       ) : (
-        <pre className={styles.source}>
+        <pre className={styles.pre}>
           <code>{code}</code>
         </pre>
       )}

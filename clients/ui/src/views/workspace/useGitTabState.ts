@@ -54,7 +54,13 @@ function putLruMap<T>(
   return next;
 }
 
-export function useGitTabState(session: Session, active: boolean) {
+export function useGitTabState(
+  session: Session,
+  active: boolean,
+  onClearExternalDiff?: () => void,
+) {
+  const onClearExternalRef = useRef(onClearExternalDiff);
+  onClearExternalRef.current = onClearExternalDiff;
   const connected = useMesh((s) => s.connection.state === "connected");
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [graphTick, setGraphTick] = useState(0);
@@ -387,6 +393,7 @@ export function useGitTabState(session: Session, active: boolean) {
     commitReturnToRef.current = null;
     closeDirtyDiff();
     dismissActiveFileDiff();
+    onClearExternalRef.current?.();
     if (gitCommitRequest.filePath && gitCommitRequest.returnTo) {
       commitReturnToRef.current = gitCommitRequest.returnTo;
     }
@@ -503,6 +510,7 @@ export function useGitTabState(session: Session, active: boolean) {
     guard.invalidate("commit");
     guard.invalidate("dirty");
     guard.invalidate("fileDiff");
+    onClearExternalRef.current?.();
     pendingFocusRef.current = null;
     prevLimitRef.current = null;
     setLoadingCommitSha(null);

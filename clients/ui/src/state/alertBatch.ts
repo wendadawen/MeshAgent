@@ -188,8 +188,25 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
       const alertIndex = indexAlerts(cleanHub, rawAlerts);
       const out: Alert[] = [];
       const livePending = new Map<string, PendingDecision>();
-
+      let ordered = batch;
+      let prevPosSeq = 0;
+      let needsSort = false;
       for (const env of batch) {
+        if (env.seq > 0) {
+          if (env.seq < prevPosSeq) {
+            needsSort = true;
+            break;
+          }
+          prevPosSeq = env.seq;
+        }
+      }
+      if (needsSort) {
+        const positive = batch.filter((e) => e.seq > 0).sort((a, b) => a.seq - b.seq);
+        let pi = 0;
+        ordered = batch.map((e) => (e.seq > 0 ? positive[pi++]! : e));
+      }
+
+      for (const env of ordered) {
         if (env.seq > 0 && env.seq <= state.lastSeenSeq) continue;
         if (state.catchupUntil !== null && env.seq > state.catchupUntil) {
           promoteCatchup(state, livePending, limit);

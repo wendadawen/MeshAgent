@@ -1,23 +1,16 @@
-// 轻量 Mod+K 会话快切弹层：按标题/项目目录模糊筛选，优先展示待处理会话，完整兼容中文输入法。
+// 轻量 Mod+K 会话快切弹层：按标题/项目目录模糊筛选并融合对话全文检索，共享 CommandPalette 弹层内核。
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { Icon, VendorMark } from "../../components/Icon";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CommandPalette } from "../../components/CommandPalette";
+import { VendorMark } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
-import {
-  registerEscapeHandler,
-  useFocusTrap,
-  useOverlayVisualViewport,
-} from "../../components/overlays";
+import { baseName, safeBidiText, titleOf } from "../../lib/format";
 import { selectSession } from "../../state/actions";
-import { baseName, titleOf } from "../../lib/format";
 import { sessionGroups } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
 import { useModalBack } from "../hooks";
-import { safeBidiText } from "../../lib/format";
 import {
   mergeContentSearchHits,
   searchMainSessions,
@@ -57,17 +50,9 @@ interface QuickItem {
 export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
   const { open, onClose } = props;
   const [query, setQuery] = useState("");
-  const [activeIdx, setActiveIdx] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const ovlRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const backdropDownRef = useRef(false);
-  const listboxId = useId();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const switchedRef = useRef(false);
-  const listRef = useRef<HTMLDivElement>(null);
-  const ime = useCompositionGuard();
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
   const currentId = useMesh((s) => s.activeId);
@@ -121,19 +106,15 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
     return { items: [...localItems, ...contentItems], localCount: localItems.length };
   }, [open, query, sessions, ftsHits, resultQuery]);
 
-  const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
-
-  useEffect(() => {
-    setActiveIdx((prev) => {
-      const clamped = items.length > 0 ? Math.min(prev, items.length - 1) : 0;
-      return clamped === prev ? prev : clamped;
-    });
-  }, [items.length]);
-
   useEffect(() => {
     setQuery("");
-    setActiveIdx(0);
   }, [hubId]);
+
+  useEffect(() => {
+    if (!open) return;
+    switchedRef.current = false;
+    setQuery("");
+  }, [open]);
 
   const finishClose = useCallback(() => {
     onCloseRef.current();
@@ -149,179 +130,62 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
     [currentId],
   );
 
-  useEffect(() => {
-    if (!open) return;
-    switchedRef.current = false;
-    setQuery("");
-    setActiveIdx(0);
-    const raf = window.requestAnimationFrame(() =>
-      inputRef.current?.focus({ preventScroll: true }),
-    );
-    const unregEsc = registerEscapeHandler(() => {
-      onCloseRef.current();
-      return true;
-    }, 3);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      unregEsc();
-    };
-  }, [open]);
-
-  useOverlayVisualViewport(ovlRef, open);
-  useFocusTrap(panelRef, open, () => !switchedRef.current);
   useModalBack(finishClose, open);
 
-  useEffect(() => {
-    if (!open || !listRef.current) return;
-    const el = listRef.current.querySelector<HTMLElement>(`[data-idx="${safeIdx}"]`);
-    el?.scrollIntoView?.({ block: "nearest" });
-  }, [open, safeIdx]);
-
-  if (!open) return null;
-
-  return createPortal(
-    <div
-      ref={ovlRef}
-      className={styles.ovl}
-      onPointerDown={(e) => {
-        backdropDownRef.current = e.target === e.currentTarget;
+  return (
+    <CommandPalette
+      open={open}
+      query={query}
+      onQueryChange={setQuery}
+      onClose={finishClose}
+      dialogLabel="快速切换会话"
+      inputLabel="搜索会话"
+      inputPlaceholder="搜索会话或内容…"
+      listboxLabel="会话列表"
+      items={items}
+      getItemKey={(item) => item.session.id}
+      getItemDataAttrs={(item) => ({ "data-session-id": item.session.id })}
+      getDivider={(item, idx) =>
+        item.source === "content" && idx === localCount ? "对话内容命中" : null
+      }
+      onPick={pickItem}
+      emptyText={ftsLoading ? "正在检索对话内容…" : "没有匹配的会话"}
+      footerHint={ftsLoading ? "正在检索对话内容…" : null}
+      resetSignal={hubId}
+      shouldRestoreFocus={() => !switchedRef.current}
+      renderItem={(item) => {
+        const { session, attention, note } = item;
+        const tag = ATTENTION_TAG[attention];
+        const sub =
+          note ??
+          (!session.archived && session.pending_summary
+            ? session.pending_summary
+            : session.cwd
+              ? baseName(session.cwd)
+              : "无项目");
+        return (
+          <>
+            {ATTENTION_TONE[attention] ? <StatusDot tone={ATTENTION_TONE[attention]} /> : null}
+            <span className={styles.body}>
+              <span className={styles.title}>
+                <bdi>{safeBidiText(titleOf(session))}</bdi>
+              </span>
+              <span className={styles.sub}>
+                <bdi>{safeBidiText(sub)}</bdi>
+              </span>
+            </span>
+            <span className={styles.meta}>
+              {tag ? (
+                <span className={tag.cls ? `${styles.tag} ${tag.cls}` : styles.tag}>
+                  {tag.label}
+                </span>
+              ) : null}
+              {session.id === currentId ? <span>当前</span> : null}
+              <VendorMark kind={session.provider} />
+            </span>
+          </>
+        );
       }}
-      onPointerCancel={() => {
-        backdropDownRef.current = false;
-      }}
-      onClick={(e) => {
-        const fromBackdrop = backdropDownRef.current;
-        backdropDownRef.current = false;
-        if (fromBackdrop && e.target === e.currentTarget) finishClose();
-      }}
-    >
-      <div
-        ref={panelRef}
-        tabIndex={-1}
-        className={styles.panel}
-        role="dialog"
-        aria-modal="true"
-        aria-label="快速切换会话"
-      >
-        <div className={styles.inputWrap}>
-          <Icon name="search" size={16} />
-          <input
-            ref={inputRef}
-            role="combobox"
-            aria-expanded={true}
-            aria-controls={listboxId}
-            aria-autocomplete="list"
-            aria-activedescendant={items[safeIdx] ? `${listboxId}-opt-${safeIdx}` : undefined}
-            className={styles.input}
-            value={query}
-            placeholder="搜索会话或内容…"
-            autoComplete="off"
-            aria-label="搜索会话"
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setActiveIdx(0);
-            }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
-            onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }
-                return;
-              }
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                if (items.length > 0) {
-                  setActiveIdx((i) => (Math.min(i, items.length - 1) + 1) % items.length);
-                }
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                if (items.length > 0) {
-                  setActiveIdx(
-                    (i) => (Math.min(i, items.length - 1) - 1 + items.length) % items.length,
-                  );
-                }
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                const target = items[safeIdx];
-                if (target) pickItem(target);
-              }
-            }}
-          />
-          <span className={styles.hint}>Esc</span>
-        </div>
-        <div
-          id={listboxId}
-          ref={listRef}
-          className={styles.list}
-          role="listbox"
-          aria-label="会话列表"
-        >
-          {items.length === 0 ? (
-            <div className={styles.empty}>
-              {ftsLoading ? "正在检索对话内容…" : "没有匹配的会话"}
-            </div>
-          ) : (
-            items.map((item, idx) => {
-              const { session, attention, note, source } = item;
-              const selected = idx === safeIdx;
-              const tag = ATTENTION_TAG[attention];
-              const sub =
-                note ??
-                (!session.archived && session.pending_summary
-                  ? session.pending_summary
-                  : session.cwd
-                    ? baseName(session.cwd)
-                    : "无项目");
-              const showContentDivider = source === "content" && idx === localCount;
-              return (
-                <div key={session.id}>
-                  {showContentDivider ? <div className={styles.sec}>对话内容命中</div> : null}
-                  <button
-                    id={`${listboxId}-opt-${idx}`}
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={selected}
-                    data-idx={idx}
-                    data-session-id={session.id}
-                    className={selected ? `${styles.item} ${styles.itemActive}` : styles.item}
-                    onMouseEnter={() => setActiveIdx(idx)}
-                    onClick={() => pickItem(item)}
-                  >
-                    {ATTENTION_TONE[attention] ? (
-                      <StatusDot tone={ATTENTION_TONE[attention]} />
-                    ) : null}
-                    <span className={styles.body}>
-                      <span className={styles.title}>
-                        <bdi>{safeBidiText(titleOf(session))}</bdi>
-                      </span>
-                      <span className={styles.sub}>
-                        <bdi>{safeBidiText(sub)}</bdi>
-                      </span>
-                    </span>
-                    <span className={styles.meta}>
-                      {tag ? (
-                        <span className={tag.cls ? `${styles.tag} ${tag.cls}` : styles.tag}>
-                          {tag.label}
-                        </span>
-                      ) : null}
-                      {session.id === currentId ? <span>当前</span> : null}
-                      <VendorMark kind={session.provider} />
-                    </span>
-                  </button>
-                </div>
-              );
-            })
-          )}
-          {ftsLoading && items.length > 0 ? (
-            <div className={styles.sec}>正在检索对话内容…</div>
-          ) : null}
-        </div>
-      </div>
-    </div>,
-    document.body,
+    />
   );
 }

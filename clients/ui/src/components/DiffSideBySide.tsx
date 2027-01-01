@@ -1,6 +1,6 @@
-// 纯展示宽屏左右分栏（Side-by-Side）Diff 视图：整文件左右两列各自拥有统一横向滚动区并双向同步横滚，彻底消除行内滚动条与文本裁切。
+// 纯展示宽屏左右分栏（Side-by-Side）Diff 视图：支持虚拟滚动、双列同步横滚与稳定搜索高亮。
 
-import { memo, useCallback, useRef, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, type MouseEvent } from "react";
 import {
   applySearchHighlight,
   type DiffGapDescriptor,
@@ -17,8 +17,12 @@ import {
   type DiffLineClickInfo,
   type DiffSelectedRange,
 } from "./DiffFileSection";
+import { useVirtualWindow } from "./useVirtualWindow";
 import searchStyles from "./SearchControls.module.css";
 import styles from "./DiffLines.module.css";
+
+const SPLIT_VIRTUAL_THRESHOLD = 200;
+const SPLIT_OVERSCAN = 40;
 
 function splitCellClass(
   line: ParsedDiffLine | null,
@@ -55,6 +59,7 @@ const SplitCell = memo(function SplitCell(props: {
   line: ParsedDiffLine | null;
   wordSegments?: readonly WordDiffSegment[] | null;
   searchRanges?: readonly LineSearchRange[];
+  activeMatchIndex?: number;
   isLeft: boolean;
   selectable: boolean;
   selected: boolean;
@@ -66,6 +71,7 @@ const SplitCell = memo(function SplitCell(props: {
     line,
     wordSegments,
     searchRanges,
+    activeMatchIndex,
     isLeft,
     selectable,
     selected,
@@ -112,6 +118,7 @@ const SplitCell = memo(function SplitCell(props: {
           searchStyles.searchHit,
           searchStyles.searchHitActive,
           keyPrefix,
+          activeMatchIndex,
         )
       : highlighted;
 
@@ -147,7 +154,12 @@ const SplitCell = memo(function SplitCell(props: {
 export const DiffSideBySide = memo(function DiffSideBySide(props: {
   filePath: string;
   rows: readonly ExpandedSideBySideRow[];
+  rowHeight?: number;
+  resolveScroller?: () => HTMLElement | null;
   searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
+  activeRowKey?: string | null;
+  activeMirrorRowKey?: string | null;
+  activeMatchIndex?: number;
   loadingGapId?: string | null;
   selectable: boolean;
   selectedRange?: DiffSelectedRange | null;
@@ -157,16 +169,55 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
   const {
     filePath,
     rows,
+    rowHeight = 19,
+    resolveScroller,
     searchRangeMap,
+    activeRowKey,
+    activeMirrorRowKey,
+    activeMatchIndex,
     loadingGapId,
     selectable,
     selectedRange,
     onExpandGap,
     onLineClick,
   } = props;
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const leftPaneRef = useRef<HTMLDivElement | null>(null);
   const rightPaneRef = useRef<HTMLDivElement | null>(null);
+  const rightTopSpacerRef = useRef<HTMLDivElement | null>(null);
+  const rightBottomSpacerRef = useRef<HTMLDivElement | null>(null);
   const syncingRef = useRef<"left" | "right" | null>(null);
+  const syncRafRef = useRef<number | null>(null);
+
+  const { virtualized, start, end, topPx, bottomPx, topSpacerRef, bottomSpacerRef } =
+    useVirtualWindow({
+      count: rows.length,
+      rowHeight,
+      threshold: SPLIT_VIRTUAL_THRESHOLD,
+      overscan: SPLIT_OVERSCAN,
+      resolveScroller: () => resolveScroller?.() ?? null,
+      anchorRef: wrapRef,
+      resetKey: filePath,
+    });
+
+  useLayoutEffect(() => {
+    if (rightTopSpacerRef.current) {
+      rightTopSpacerRef.current.style.height = `${virtualized && topPx > 0 ? topPx : 0}px`;
+    }
+    if (rightBottomSpacerRef.current) {
+      rightBottomSpacerRef.current.style.height = `${virtualized && bottomPx > 0 ? bottomPx : 0}px`;
+    }
+  }, [virtualized, topPx, bottomPx]);
+
+  useEffect(
+    () => () => {
+      if (syncRafRef.current !== null) {
+        window.cancelAnimationFrame(syncRafRef.current);
+        syncRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   const handlePaneScroll = useCallback((source: "left" | "right") => {
     if (syncingRef.current && syncingRef.current !== source) {
@@ -181,18 +232,28 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
     if (to.scrollLeft !== next) {
       syncingRef.current = source;
       to.scrollLeft = next;
+      if (syncRafRef.current !== null) window.cancelAnimationFrame(syncRafRef.current);
+      syncRafRef.current = window.requestAnimationFrame(() => {
+        syncRafRef.current = null;
+        syncingRef.current = null;
+      });
     }
   }, []);
 
+  const visibleRows = virtualized ? (end >= start ? rows.slice(start, end + 1) : []) : rows;
+  const activeIdxFor = (key: string) =>
+    activeRowKey === key || activeMirrorRowKey === key ? activeMatchIndex : -1;
+
   return (
-    <div className={styles.splitColumns}>
+    <div ref={wrapRef} className={styles.splitColumns}>
       <div
         ref={leftPaneRef}
         className={`${styles.splitScrollPane} ${styles.splitScrollPaneLeft}`}
         onScroll={() => handlePaneScroll("left")}
       >
         <div className={styles.splitScrollInner}>
-          {rows.map((row) => {
+          {virtualized && topPx > 0 ? <div ref={topSpacerRef} aria-hidden="true" /> : null}
+          {visibleRows.map((row) => {
             if (row.kind === "gap") {
               return (
                 <div
@@ -219,21 +280,24 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 </div>
               );
             }
+            const leftKey = `${row.key}:l`;
             return (
               <SplitCell
-                key={`${row.key}:l`}
+                key={leftKey}
                 filePath={filePath}
                 line={row.left}
                 wordSegments={row.wordDiff?.oldSegments}
-                searchRanges={searchRangeMap?.get(`${row.key}:l`)}
+                searchRanges={searchRangeMap?.get(leftKey)}
+                activeMatchIndex={activeIdxFor(leftKey)}
                 isLeft
                 selectable={selectable}
                 selected={isSplitSideSelected(filePath, row.left, selectedRange, true)}
-                keyPrefix={`${row.key}:l`}
+                keyPrefix={leftKey}
                 onLineClick={onLineClick}
               />
             );
           })}
+          {virtualized && bottomPx > 0 ? <div ref={bottomSpacerRef} aria-hidden="true" /> : null}
         </div>
       </div>
 
@@ -243,7 +307,8 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
         onScroll={() => handlePaneScroll("right")}
       >
         <div className={styles.splitScrollInner}>
-          {rows.map((row) => {
+          {virtualized && topPx > 0 ? <div ref={rightTopSpacerRef} aria-hidden="true" /> : null}
+          {visibleRows.map((row) => {
             if (row.kind === "gap") {
               return (
                 <div
@@ -266,21 +331,26 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 </div>
               );
             }
+            const rightKey = `${row.key}:r`;
             return (
               <SplitCell
-                key={`${row.key}:r`}
+                key={rightKey}
                 filePath={filePath}
                 line={row.right}
                 wordSegments={row.wordDiff?.newSegments}
-                searchRanges={searchRangeMap?.get(`${row.key}:r`)}
+                searchRanges={searchRangeMap?.get(rightKey)}
+                activeMatchIndex={activeIdxFor(rightKey)}
                 isLeft={false}
                 selectable={selectable}
                 selected={isSplitSideSelected(filePath, row.right, selectedRange, false)}
-                keyPrefix={`${row.key}:r`}
+                keyPrefix={rightKey}
                 onLineClick={onLineClick}
               />
             );
           })}
+          {virtualized && bottomPx > 0 ? (
+            <div ref={rightBottomSpacerRef} aria-hidden="true" />
+          ) : null}
         </div>
       </div>
     </div>

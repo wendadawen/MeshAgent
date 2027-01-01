@@ -245,31 +245,18 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
   });
 
   it("桌面 saveFile 在分片写入取消时主动调 mesh_abort_save_file；finish 已落盘后不再误抛或无效 abort", async () => {
-    const bridge = createTauriBridge();
+    let mode: "abort" | "finish" = "abort";
     const ctrl1 = new AbortController();
-    tauriMocks.invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "mesh_begin_save_file") return 7;
-      if (cmd === "mesh_write_save_file_chunk") {
-        ctrl1.abort();
-        return undefined;
-      }
-      return "done.bin";
-    });
-    async function* oneChunk() {
-      yield "AAEC";
-    }
-    await expect(
-      bridge.saveFile!({
-        fileName: "a.bin",
-        mimeType: "application/octet-stream",
-        chunks: oneChunk(),
-        signal: ctrl1.signal,
-      }),
-    ).rejects.toBeTruthy();
-    expect(tauriMocks.invoke).toHaveBeenCalledWith("mesh_abort_save_file", { token: 7 });
-    expect(tauriMocks.invoke).not.toHaveBeenCalledWith("mesh_finish_save_file", { token: 7 });
-
+    const ctrl2 = new AbortController();
     const elInvoke = vi.fn(async (cmd: string) => {
+      if (mode === "abort") {
+        if (cmd === "mesh_begin_save_file") return 7;
+        if (cmd === "mesh_write_save_file_chunk") {
+          ctrl1.abort();
+          return undefined;
+        }
+        return "done.bin";
+      }
       if (cmd === "mesh_begin_save_file") return 9;
       if (cmd === "mesh_finish_save_file") {
         ctrl2.abort();
@@ -277,7 +264,6 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
       }
       return undefined;
     });
-    const ctrl2 = new AbortController();
     const noopAsync = async () => undefined;
     (window as unknown as { __MESH_ELECTRON__?: unknown }).__MESH_ELECTRON__ = {
       platform: "macos",
@@ -299,8 +285,24 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
         closeAllTabs: noopAsync,
       },
     };
+    async function* oneChunk() {
+      yield "AAEC";
+    }
     const elBridge = createElectronBridge();
     try {
+      await expect(
+        elBridge.saveFile!({
+          fileName: "a.bin",
+          mimeType: "application/octet-stream",
+          chunks: oneChunk(),
+          signal: ctrl1.signal,
+        }),
+      ).rejects.toBeTruthy();
+      expect(elInvoke).toHaveBeenCalledWith("mesh_abort_save_file", { token: 7 });
+      expect(elInvoke).not.toHaveBeenCalledWith("mesh_finish_save_file", { token: 7 });
+
+      mode = "finish";
+      elInvoke.mockClear();
       await expect(
         elBridge.saveFile!({
           fileName: "b.bin",
@@ -412,22 +414,14 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
         sessionId: "s1",
         filePath: "a.ts",
       });
-
-      tauriMocks.invoke.mockClear();
-      tauriMocks.invoke.mockResolvedValue(undefined);
-      await createTauriBridge().openWorkspaceEditor?.("hub-a", "s1", "src/main.rs", 0);
-      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("mesh_open_workspace_editor", {
-        hubId: "hub-a",
-        sessionId: "s1",
-        filePath: "src/main.rs",
-      });
-      await createTauriBridge().openWorkspaceEditor?.("hub-a", "s1", "src/main.rs", 42);
-      expect(tauriMocks.invoke).toHaveBeenLastCalledWith("mesh_open_workspace_editor", {
+      await el.openWorkspaceEditor?.("hub-a", "s1", "src/main.rs", 42);
+      expect(elInvoke).toHaveBeenLastCalledWith("mesh_open_workspace_editor", {
         hubId: "hub-a",
         sessionId: "s1",
         filePath: "src/main.rs",
         line: 42,
       });
+      expect(createTauriBridge().openWorkspaceEditor).toBeUndefined();
     } finally {
       vi.useRealTimers();
       delete hostWin.__MESH_ELECTRON__;

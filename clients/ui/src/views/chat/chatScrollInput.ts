@@ -10,7 +10,6 @@ import {
 } from "./chatWindow";
 
 export const NEAR_BOTTOM = 90;
-export const SHOW_JUMP = 280;
 export const TOP_LOAD_THRESHOLD = 180;
 export const TOP_LOAD_COOLDOWN_MS = 250;
 export const AUTO_FILL_MARGIN = NEAR_BOTTOM + 24;

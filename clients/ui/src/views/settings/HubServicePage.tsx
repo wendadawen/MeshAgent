@@ -6,21 +6,134 @@ import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, Select, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
+import { formatBytes } from "../../lib/format";
+import type { HubStorageStats } from "../../protocol";
 import * as conn from "../../state/connection";
+import { reportError } from "../../state/errors";
 import * as hubActions from "../../state/hubActions";
 import { isOnThisMachine } from "../../state/localHub";
+import { currentHubEpoch, isHubEpoch } from "../../state/rpc";
 import { useHubStatus } from "../../state/selectors";
-import { useMesh } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import { countActiveSessions } from "../../state/updater";
-import { useConfirmAction, useModalBack } from "../hooks";
+import { cleanupHubStorage, loadHubStorage } from "../../state/workspace";
+import { useConfirmAction, useHubActionLock, useModalBack } from "../hooks";
 import { formatActiveWorkNote } from "../useUpdateAction";
 import { Card, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
-import { StorageCard } from "./StorageCard";
 import hubStyles from "./HubPages.module.css";
 import styles from "./Settings.module.css";
+
+const CLEANUP_HINT = "保留对话与登录态";
+
+function formatStorageBreakdown(stats: HubStorageStats): string {
+  return [
+    `数据库 ${formatBytes(stats.db_bytes)}`,
+    `浏览器缓存 ${formatBytes(stats.browser_cache_bytes)}`,
+    `网页快照 ${formatBytes(stats.browser_output_bytes)}`,
+    `日志 ${formatBytes(stats.logs_bytes)}`,
+    `附件及其他 ${formatBytes(stats.other_bytes)}`,
+  ].join(" · ");
+}
+
+function cleanupToastText(reclaimedBytes: number, purgedZombieSessions: number): string {
+  const base = reclaimedBytes > 0 ? `已释放 ${formatBytes(reclaimedBytes)}` : "无可释放缓存";
+  return purgedZombieSessions > 0 ? `${base} · 清理 ${purgedZombieSessions} 条无效会话` : base;
+}
+
+/** Hub 服务页的「存储空间」卡片：展示数据目录分项占用并提供安全的一键瘦身操作。 */
+export function StorageCard(props: { online: boolean }) {
+  const { online } = props;
+  const hubId = useMesh((s) => s.hubId);
+  const [stats, setStats] = useState<HubStorageStats | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const reqSeqRef = useRef(0);
+  const mountedRef = useMountedRef();
+  const cleanupLock = useHubActionLock<"cleanup">();
+
+  const fetchStats = useCallback(() => {
+    if (!online) return;
+    const seq = (reqSeqRef.current += 1);
+    const epoch = currentHubEpoch();
+    setLoading(true);
+    setLoadFailed(false);
+    void loadHubStorage()
+      .then((next) => {
+        if (!mountedRef.current || reqSeqRef.current !== seq || !isHubEpoch(epoch)) return;
+        setStats(next);
+        setLoadFailed(false);
+      })
+      .catch((err) => {
+        if (!mountedRef.current || reqSeqRef.current !== seq || !isHubEpoch(epoch)) return;
+        setLoadFailed(true);
+        reportError(err);
+      })
+      .finally(() => {
+        if (mountedRef.current && reqSeqRef.current === seq) {
+          setLoading(false);
+        }
+      });
+  }, [online, mountedRef]);
+
+  useEffect(() => {
+    cleanupLock.reset();
+  }, [hubId, cleanupLock.reset]);
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setStats(null);
+    setLoadFailed(false);
+    setLoading(false);
+    if (online) fetchStats();
+  }, [hubId, online, fetchStats]);
+
+  const handleCleanup = () => {
+    if (!online || loading) return;
+    void cleanupLock.run("cleanup", cleanupHubStorage, (res) => {
+      reqSeqRef.current += 1;
+      setLoading(false);
+      setLoadFailed(false);
+      setStats(res.storage);
+      toast(cleanupToastText(res.reclaimed_bytes, res.purged_zombie_sessions));
+    });
+  };
+
+  const cleaning = cleanupLock.busy;
+  const subText = !online
+    ? "未连接 Hub"
+    : loadFailed && !stats
+      ? "读取存储占用失败"
+      : stats
+        ? formatStorageBreakdown(stats)
+        : loading
+          ? "计算中…"
+          : "—";
+
+  return (
+    <>
+      <Group title="存储空间" />
+      <Card>
+        <Row label="总占用" sub={subText}>
+          {loadFailed && !stats ? (
+            <Button size="xs" disabled={!online || loading || cleaning} onClick={fetchStats}>
+              重试
+            </Button>
+          ) : (
+            <Value>{stats ? formatBytes(stats.total_bytes) : "—"}</Value>
+          )}
+        </Row>
+        <Row label="缓存清理" sub={CLEANUP_HINT}>
+          <Button size="xs" disabled={!online || loading || cleaning} onClick={handleCleanup}>
+            {cleaning ? "清理中…" : "清理"}
+          </Button>
+        </Row>
+      </Card>
+    </>
+  );
+}
 
 /** 空闲休眠可选档位；当前值不在档位里时也一并列出。 */
 function idleOptions(current: number | null) {
