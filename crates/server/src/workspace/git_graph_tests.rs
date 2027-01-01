@@ -133,8 +133,8 @@ async fn single_file_commit_detail_blocks_hub_internal_rename_preserves_rename_p
         Err(WorkspaceError::FileAccessDenied(_))
     ));
 
-    // 2) 普通重命名单文件查询在子目录会话下既兼容工作区相对路径又兼容仓库根相对路径，且返回增量 rename 补丁。
-    for query_path in ["new_mod.rs", "packages/core/new_mod.rs"] {
+    // 2) 普通重命名单文件查询在子目录会话下使用清单的仓库根相对路径，且返回增量 rename 补丁。
+    for query_path in ["packages/core/old_mod.rs", "packages/core/new_mod.rs"] {
         let detail = load_git_commit_detail(&sub, root, sha, Some(query_path)).await?;
         assert!(
             detail.diff.contains("rename from packages/core/old_mod.rs"),
@@ -231,7 +231,6 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
         sha,
         truncated_status(),
         vec!["tail.rs".to_owned()],
-        true,
     )
     .await?
     .ok_or_else(|| WorkspaceError::Git("回退单路径 diff 应命中 tail.rs".into()))?;
@@ -245,7 +244,6 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
             sha,
             truncated_status(),
             vec!["leak.link".to_owned()],
-            true,
         )
         .await,
         Err(WorkspaceError::FileAccessDenied(_))
@@ -259,7 +257,6 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
             sha,
             truncated_status(),
             vec!["tail.rs".to_owned()],
-            true,
         )
         .await,
         Err(WorkspaceError::FileAccessDenied(_))
@@ -268,8 +265,7 @@ async fn truncated_commit_name_status_falls_back_to_single_path_and_blocks_sensi
 }
 
 #[tokio::test]
-async fn subdir_commit_detail_does_not_fall_back_to_root_same_name_file()
--> Result<(), WorkspaceError> {
+async fn subdir_commit_detail_round_trips_root_same_name_file() -> Result<(), WorkspaceError> {
     let dir = init_git_repo("git-sub-same", Some("main"));
     let root = dir.path();
     let sub = root.join("sub");
@@ -287,12 +283,10 @@ async fn subdir_commit_detail_does_not_fall_back_to_root_same_name_file()
     let sha = run_git(root, &["rev-parse", "HEAD"]).await?;
     let sha = sha.trim();
 
-    let detail = load_git_commit_detail(&sub, Path::new(""), sha, Some("same.txt")).await?;
-    assert!(
-        detail.diff.is_empty(),
-        "未修改的 sub/same.txt 不得回退泄漏根 same.txt diff: {}",
-        detail.diff
-    );
+    let listed = load_git_commit_detail(&sub, Path::new(""), sha, None).await?;
+    let detail =
+        load_git_commit_detail(&sub, Path::new(""), sha, Some(&listed.files[0].path)).await?;
+    assert!(detail.diff.contains("+root v2"));
     // 安全非规范相对路径（./ 与 //）应归一化命中根文件 diff。
     let normalized = load_git_commit_detail(root, Path::new(""), sha, Some("./same.txt")).await?;
     assert!(normalized.diff.contains("+root v2"));
@@ -402,7 +396,7 @@ async fn monorepo_same_name_nested_subdir_commit_detail_resolves_without_false_s
         load_git_commit_detail(&pkg, Path::new(""), sha1, Some("packages/app/same.rs")).await?;
     assert!(outer_repo.diff.contains("+pub fn outer() -> i32 { 2 }"));
     let outer_ws = load_git_commit_detail(&pkg, Path::new(""), sha1, Some("same.rs")).await?;
-    assert!(outer_ws.diff.contains("+pub fn outer() -> i32 { 2 }"));
+    assert!(outer_ws.diff.is_empty());
 
     // 提交 2：仅修改 inner (packages/app/packages/app/same.rs)，outer 未修改。
     std::fs::write(nested.join("same.rs"), "pub fn inner() -> i32 { 2 }\n")
@@ -411,8 +405,13 @@ async fn monorepo_same_name_nested_subdir_commit_detail_resolves_without_false_s
     let sha2 = run_git(root, &["rev-parse", "HEAD"]).await?;
     let sha2 = sha2.trim();
 
-    let inner_ws =
-        load_git_commit_detail(&pkg, Path::new(""), sha2, Some("packages/app/same.rs")).await?;
+    let inner_ws = load_git_commit_detail(
+        &pkg,
+        Path::new(""),
+        sha2,
+        Some("packages/app/packages/app/same.rs"),
+    )
+    .await?;
     assert!(inner_ws.diff.contains("+pub fn inner() -> i32 { 2 }"));
     Ok(())
 }
@@ -466,7 +465,7 @@ async fn load_git_graph_rejects_overlong_search_query() {
 }
 
 #[tokio::test]
-async fn truncated_commit_fallback_respects_first_cand_in_commit() -> Result<(), WorkspaceError> {
+async fn truncated_commit_reads_only_requested_repo_path() -> Result<(), WorkspaceError> {
     let dir = init_git_repo("git-trunc-first-cand", Some("main"));
     let root = dir.path();
     let separate_data = crate::workspace::test_support::TestDir::new("git-trunc-fc-data");
@@ -496,8 +495,7 @@ async fn truncated_commit_fallback_respects_first_cand_in_commit() -> Result<(),
         separate_data.path(),
         sha,
         truncated_status(),
-        vec!["packages/app/same.rs".to_owned(), "same.rs".to_owned()],
-        true,
+        vec!["packages/app/same.rs".to_owned()],
     )
     .await?;
     assert!(
@@ -505,17 +503,16 @@ async fn truncated_commit_fallback_respects_first_cand_in_commit() -> Result<(),
         "首候选存在于提交中时截断回退不得误退根目录同名文件"
     );
 
-    // 首候选不存在于提交中时，截断回退仍可正常命中第二候选。
+    // 根目录同名路径仍可独立查询。
     let fallback_ok = load_commit_single_file_diff_inner(
         root,
         separate_data.path(),
         sha,
         truncated_status(),
-        vec!["packages/app/missing.rs".to_owned(), "same.rs".to_owned()],
-        true,
+        vec!["same.rs".to_owned()],
     )
     .await?
-    .ok_or_else(|| WorkspaceError::Git("首候选不存在时应回退命中根目录 same.rs".into()))?;
+    .ok_or_else(|| WorkspaceError::Git("应命中根目录 same.rs".into()))?;
     assert!(fallback_ok.0.contains("+pub fn root() { 2 }"));
     Ok(())
 }

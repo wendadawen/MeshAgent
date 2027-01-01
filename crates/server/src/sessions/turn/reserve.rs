@@ -63,7 +63,7 @@ pub(super) async fn reserve_turn(
     } else {
         let cwd = live.inner.lock().await.session.cwd.clone();
         match cwd.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(dir) => crate::workspace::git::read_head_sha(std::path::Path::new(dir)).await,
+            Some(dir) => crate::workspace::git::turn_base_sha(std::path::Path::new(dir)).await,
             None => None,
         }
     };

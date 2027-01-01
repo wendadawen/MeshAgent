@@ -151,6 +151,7 @@ pub(super) async fn annotate_entries(
         },
     );
 
+    let modules = super::git::module_changes(&canon_repo, data_dir, &target_repo_rel).await?;
     with_repo_paths(&canon_repo, data_dir, move |paths| {
         let mut ignored_set: HashSet<String> = HashSet::new();
         if let Ok(out) = ignore_res
@@ -174,13 +175,14 @@ pub(super) async fn annotate_entries(
             by_name.insert(entry.name.clone(), idx);
         }
 
-        let Ok(status_out) = status_res else {
+        let Ok(mut status_out) = status_res else {
             return entries;
         };
         if !status_out.ok || status_out.truncated {
             return entries;
         }
 
+        status_out.stdout.push_str(&modules);
         let target_prefix = if target_repo_rel.is_empty() {
             String::new()
         } else {

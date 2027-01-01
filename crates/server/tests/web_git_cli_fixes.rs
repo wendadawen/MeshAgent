@@ -186,7 +186,7 @@ async fn git_rejects_blob_sha_peels_annotated_tag_and_resolves_subdir_same_name(
     assert!(tagged_detail.files.iter().any(|f| f.path == "sub/same.txt"));
 
     let sub_detail = ops
-        .git_commit_detail(&repo.join("sub"), &commit_sha, Some("same.txt"))
+        .git_commit_detail(&repo.join("sub"), &commit_sha, Some("sub/same.txt"))
         .await?;
     assert!(sub_detail.diff.contains("+sub-v2"));
     assert!(!sub_detail.diff.contains("+root-v2"));

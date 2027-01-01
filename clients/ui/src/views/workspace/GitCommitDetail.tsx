@@ -246,6 +246,7 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
   onSelectBase: (base: string) => void;
   files: readonly GitFileChange[];
   totalCount: number;
+  truncated?: boolean;
   totals: { additions: number; deletions: number };
   repoPrefix?: string;
   selectedPath?: string | null;
@@ -326,7 +327,8 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
               />
             </div>
           ) : null}
-          {!loading && (totals.additions > 0 || totals.deletions > 0) ? (
+          {props.truncated ? <span>部分统计</span> : null}
+          {!loading && !props.truncated && (totals.additions > 0 || totals.deletions > 0) ? (
             <span className={styles.stats}>
               {totals.additions > 0 ? (
                 <span className={styles.statAdd}>+{totals.additions}</span>
@@ -445,7 +447,9 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
 
       {!compact || standalone ? (
         <div className={styles.sectionLabel}>
-          <span>修改了 {detail.files.length} 个文件</span>
+          <span>
+            {detail.truncated ? "部分改动" : "修改了"} {detail.files.length} 个文件
+          </span>
           {totals.additions > 0 || totals.deletions > 0 ? (
             <span className={styles.totalStats}>
               {totals.additions > 0 ? (

@@ -264,6 +264,11 @@ async fn submodule_malicious_filter_rce_is_blocked_even_with_gitmodules_ignore_n
         "不得递归触发子模块恶意 filter/textconv RCE"
     );
 
+    std::fs::write(&a_file, "changed inside")?;
+    let graph = ops.git_graph(&parent, 10, None, None).await?;
+    assert!(graph.dirty_files.iter().any(|f| f.path == "sub/a.txt"));
+    assert!(!marker.exists());
+
     // 推进子模块提交后，父仓仍能只读看到 gitlink SHA 变化，且仍不执行子模块外部命令。
     std::fs::write(&a_file, "hello v2\n")?;
     let sub = parent.join("sub");

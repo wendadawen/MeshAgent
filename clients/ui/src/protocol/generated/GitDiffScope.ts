@@ -3,4 +3,4 @@
 /**
  * 单文件或工作区 Diff 查询范围。
  */
-export type GitDiffScope = "unstaged" | "staged" | "head" | "auto";
+export type GitDiffScope = "unstaged" | "staged" | "head" | "turn" | "auto";

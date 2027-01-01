@@ -81,26 +81,6 @@ pub(super) async fn resolve_graph_status_out(
     }
 }
 
-/// 生成单文件提交详情查询的候选路径及是否启用“首候选存在则禁止回退”守卫。
-pub(super) fn build_commit_file_candidates(prefix: Option<&str>, p: &str) -> (Vec<String>, bool) {
-    let mut candidates = Vec::with_capacity(2);
-    let mut check_first = false;
-    if let Some(pref) = prefix.filter(|s| !s.is_empty()) {
-        let prefixed = format!("{pref}/{p}");
-        if p.starts_with(&format!("{pref}/")) {
-            candidates.push(p.to_owned());
-            candidates.push(prefixed);
-        } else {
-            candidates.push(prefixed);
-            candidates.push(p.to_owned());
-            check_first = true;
-        }
-    } else {
-        candidates.push(p.to_owned());
-    }
-    (candidates, check_first)
-}
-
 pub(super) fn parse_track_counts(track: &str) -> (u32, u32) {
     let mut ahead = 0u32;
     let mut behind = 0u32;

@@ -1,11 +1,9 @@
 //! 工作区与历史提交单文件/全仓多模式 Diff 查询（支持未暂存、已暂存、相对 HEAD、回合提交区间与最近提交回退）。
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use mesh_protocol::{GitDiffCommitRef, GitDiffScope, GitDiffSource};
 
-use crate::workspace::file_content::is_probably_binary;
 use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
 use crate::workspace::git::{
     GitOut, MAX_SINGLE_FILE_FULL_DIFF_BYTES, read_head_sha, repo_relative_prefix_async,
@@ -16,6 +14,7 @@ use crate::workspace::git_diff_filter::{
 };
 use crate::workspace::git_graph::{
     check_diff_path, ensure_truncated_fallback_safe, filtered_diff, push_single_file_args,
+    validate_sha,
 };
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, WorkspaceError};
 
@@ -23,7 +22,7 @@ use crate::workspace::traits::{GitDiffQuery, GitDiffResult, WorkspaceError};
 const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
-async fn empty_tree_hash(repo_root: &Path) -> &'static str {
+pub(super) async fn empty_tree_hash(repo_root: &Path) -> &'static str {
     if let Ok(out) = run_git(repo_root, &["rev-parse", "--show-object-format"]).await
         && out.ok
         && out.stdout.trim() == "sha256"
@@ -181,129 +180,12 @@ async fn probe_file_dirty_flags(
     .await
 }
 
-/// 按 `max_bytes` 预算构建未跟踪文本文件的合成 Diff：先按预算写入正文并统计实际行数，
-/// 再拼装 `@@ -0,0 +1,<written_lines> @@` hunk 头，确保声明行数与实际正文严格一致。
-fn format_untracked_synthetic_diff(repo_rel: &str, text: &str, max_bytes: usize) -> (String, bool) {
-    let header_path = history::format_diff_b_path(repo_rel);
-    let prefix = format!("--- /dev/null\n+++ {header_path}\n");
-    let total_lines = text.lines().count();
-    let max_hunk_len = format!("@@ -0,0 +1,{total_lines} @@\n").len();
-    let body_budget = max_bytes.saturating_sub(prefix.len().saturating_add(max_hunk_len));
-    let mut body = String::new();
-    let mut written_lines = 0usize;
-    let mut capped = false;
-    for line in text.lines() {
-        let needed = line.len().saturating_add(2);
-        if body.len().saturating_add(needed) <= body_budget {
-            body.push('+');
-            body.push_str(line);
-            body.push('\n');
-            written_lines += 1;
-        } else {
-            capped = true;
-            if written_lines == 0 && body_budget >= 2 {
-                let (cut, _) = crate::util::truncate_utf8_prefix(line, body_budget - 2);
-                body.push('+');
-                body.push_str(cut);
-                body.push('\n');
-                written_lines = 1;
-            }
-            break;
-        }
-    }
-    let out = format!("{prefix}@@ -0,0 +1,{written_lines} @@\n{body}");
-    (out, capped)
-}
+#[path = "git_untracked.rs"]
+mod untracked;
+#[cfg(test)]
+use untracked::format_untracked_synthetic_diff;
+pub(super) use untracked::{append_untracked, build_untracked_preview, collect_untracked_paths};
 
-pub(super) async fn build_untracked_preview(
-    repo_root: &Path,
-    data_dir: &Path,
-    repo_rel: &str,
-) -> Result<(String, bool), WorkspaceError> {
-    build_untracked_preview_budget(
-        repo_root,
-        data_dir,
-        repo_rel,
-        MAX_SINGLE_FILE_FULL_DIFF_BYTES,
-    )
-    .await
-}
-
-/// 对已经由 `status --porcelain=v1` 确认的未跟踪文件直接构造合成 Diff（免去 200+ 次重复 `git ls-files` 子进程）。
-pub(super) async fn build_confirmed_untracked_preview_budget(
-    repo_root: &Path,
-    data_dir: &Path,
-    repo_rel: &str,
-    max_bytes: usize,
-) -> Result<(String, bool), WorkspaceError> {
-    if max_bytes == 0 {
-        return Ok((String::new(), true));
-    }
-    let p = repo_rel.to_owned();
-    with_repo_paths(repo_root, data_dir, move |paths| {
-        let Some(file) = paths.worktree_file(&p) else {
-            return (String::new(), false);
-        };
-        let mut bytes = Vec::new();
-        if file
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.contains(&0)
-            || is_probably_binary(&bytes)
-        {
-            return (String::new(), false);
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        format_untracked_synthetic_diff(&p, &text, max_bytes)
-    })
-    .await
-}
-
-pub(super) async fn build_untracked_preview_budget(
-    repo_root: &Path,
-    data_dir: &Path,
-    repo_rel: &str,
-    max_bytes: usize,
-) -> Result<(String, bool), WorkspaceError> {
-    if max_bytes == 0 {
-        return Ok((String::new(), true));
-    }
-    let mut untracked = run_git_stdout(
-        repo_root,
-        &[
-            "--literal-pathspecs",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            repo_rel,
-        ],
-    )
-    .await?;
-    if untracked.strip_suffix('\0') != Some(repo_rel) {
-        untracked = run_git_stdout(
-            repo_root,
-            &[
-                "--literal-pathspecs",
-                "ls-files",
-                "--others",
-                "-z",
-                "--",
-                repo_rel,
-            ],
-        )
-        .await?;
-    }
-    if untracked.strip_suffix('\0') != Some(repo_rel) {
-        return Ok((String::new(), false));
-    }
-    build_confirmed_untracked_preview_budget(repo_root, data_dir, repo_rel, max_bytes).await
-}
-
-/// 解析工作区 `--name-status -z` 结果；大仓库超限截断且未命中前缀时：
-/// 仓库与 `data_dir` 重叠则 fail-closed 拒绝，否则复核敏感路径后回退无 `-M` 单路径 diff。
 pub(super) async fn resolve_worktree_pathspec_from_status(
     repo_root: &Path,
     data_dir: &Path,
@@ -420,12 +302,15 @@ async fn run_worktree_diff(
     if !out.ok {
         return Err(WorkspaceError::Git(out.message()));
     }
-    if out.truncated || !out.stdout.trim().is_empty() {
-        let stripped = history::strip_tainted_diff_sections(out.stdout, &tainted_targets);
-        let (diff, truncated) = filtered_diff(repo_root, data_dir, stripped).await?;
-        return Ok((diff, out.truncated || truncated));
+    let stripped = history::strip_tainted_diff_sections(out.stdout, &tainted_targets);
+    let (diff, cut) = filtered_diff(repo_root, data_dir, stripped).await?;
+    if matches!(mode, WorktreeMode::Staged) || cut || out.truncated {
+        return Ok((diff, cut || out.truncated));
     }
-    Ok((String::new(), false))
+    let (mut paths, partial) = collect_untracked_paths(repo_root, data_dir).await?;
+    paths.retain(|path| !tainted_targets.contains(path));
+    let (diff, cut) = append_untracked(repo_root, data_dir, diff, false, &paths).await?;
+    Ok((diff, cut || partial))
 }
 
 #[path = "git_file_diff_history.rs"]
@@ -454,6 +339,24 @@ pub(super) async fn load_git_diff(
         return Ok(GitDiffResult::default());
     };
 
+    if query.scope == GitDiffScope::Turn {
+        if let (Some(path), Some(base), Some(head)) =
+            (resolved_path.as_deref(), query.base_sha, query.head_sha)
+            && base != head
+            && validate_sha(base).is_ok()
+            && let Some((diff, truncated, commit)) =
+                load_turn_commit_diff(&repo_root, data_dir, path, Some(base), head).await?
+        {
+            return Ok(GitDiffResult {
+                diff,
+                truncated,
+                source: GitDiffSource::TurnCommit,
+                commit: Some(commit),
+                ..Default::default()
+            });
+        }
+        return Ok(GitDiffResult::default());
+    }
     let (has_unstaged, has_staged) = match resolved_path.as_deref() {
         Some(p) => probe_file_dirty_flags(&repo_root, data_dir, p).await?,
         None => (false, false),
@@ -517,6 +420,7 @@ pub(super) async fn load_git_diff(
             };
             Ok(make(diff, truncated, source, None))
         }
+        GitDiffScope::Turn => Ok(GitDiffResult::default()),
         GitDiffScope::Auto => {
             let Some(p) = resolved_path.as_deref() else {
                 let (diff, truncated) =

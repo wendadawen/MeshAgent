@@ -28,7 +28,23 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     git(root, &["add", "staged.txt"]);
     std::fs::write(root.join("untracked.md"), "draft 1\ndraft 2\n")?;
 
-    // 在 release/v2 上再提交一个无关改动，确保 merge-base 过滤掉基线侧后续提交。
+    git(root, &["branch", "copy"]);
+    std::fs::write(root.join("empty"), "")?;
+    std::fs::write(root.join("large"), "x\n".repeat(150000))?;
+    let manual = load_git_branch_diff(root, data.path(), Some("release/v2"), None, false).await?;
+    for (path, lines) in [("empty", 0), ("large", 150000)] {
+        assert_eq!(
+            manual
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .unwrap()
+                .additions,
+            lines
+        );
+    }
+    std::fs::remove_file(root.join("large"))?;
+
     let summary = load_git_branch_diff(root, data.path(), None, None, false).await?;
     assert_eq!(summary.current_branch.as_deref(), Some("feat/work"));
     assert_eq!(summary.base_ref.as_deref(), Some("release/v2"));
@@ -254,5 +270,37 @@ async fn single_file_diffs_return_full_context_and_fallback_when_oversized() -> 
         !huge_detail.diff.contains("00000:"),
         "超 1 MiB 文件应自动回退标准上下文，不截断末尾改动"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_turn_spans_all_commits_from_empty_tree() -> TestRes {
+    use crate::workspace::{
+        GitDiffQuery,
+        git::{LocalGitOps, read_head_sha, turn_base_sha},
+    };
+    let dir = TestDir::new("initial-turn");
+    let root = dir.path();
+    git(root, &["init"]);
+    let start = turn_base_sha(root).await;
+    std::fs::write(root.join("x"), "one")?;
+    git_commit(root, "first");
+    std::fs::write(root.join("x"), "two")?;
+    git_commit(root, "second");
+    let end = read_head_sha(root).await;
+    let result = LocalGitOps::with_data_dir(Path::new("").into())
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("x"),
+                scope: mesh_protocol::GitDiffScope::Turn,
+                base_sha: start.as_deref(),
+                head_sha: end.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(result.commit.map(|c| c.commit_count), Some(2));
+    assert!(result.diff.contains("+two") && !result.diff.contains("-one"));
     Ok(())
 }
