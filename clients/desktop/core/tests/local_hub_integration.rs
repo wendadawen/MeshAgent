@@ -406,13 +406,7 @@ async fn interrupted_idle_switch_resumes_only_the_embedded_hub()
     hub.start().await?;
     let pid = read_discovery_pid(dir.path())?;
     let socket = dir.path().join(mesh_protocol::idle_stop_socket(pid as u32));
-    timeout(START_WAIT, async {
-        while !tokio::fs::try_exists(&socket).await? {
-            tokio::task::yield_now().await;
-        }
-        std::io::Result::Ok(())
-    })
-    .await??;
+    assert!(socket.exists());
     let mut channel = tokio::net::UnixStream::connect(socket).await?;
     channel.write_u32(pid as u32).await?;
     assert_eq!(timeout(STOP_WAIT, channel.read_u8()).await??, 1);
