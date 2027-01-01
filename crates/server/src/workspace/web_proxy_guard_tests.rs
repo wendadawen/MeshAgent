@@ -14,13 +14,13 @@ use super::{
 };
 use crate::workspace::web::WebPreviewManager;
 
-fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
+pub(super) fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
     let dir = std::env::temp_dir().join(format!("mesh-guard-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     (dir.clone(), WebPreviewManager::new(dir))
 }
 
-async fn inspect_cmd(
+pub(super) async fn inspect_cmd(
     mgr: &WebPreviewManager,
     owner: &str,
     page_tid: &str,
@@ -448,12 +448,6 @@ async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
                 .is_none()
         );
     }
-    let mut file_nav = json!({"id": 12, "method": "Page.navigate", "params": {"url": "file:///Users/alice/demo.html#sec"}});
-    let file_err = inspect_cmd(&mgr, "sess-a", "t-a", &mut guard, &mut file_nav)
-        .await
-        .expect("file:// 导航必须被彻底拒绝");
-    assert_eq!(file_err["error"]["data"]["reason"], "invalid_navigate_url");
-
     // 3) 非 waitingForDebugger 的跨会话附着事件也须无条件补发 Target.detachFromTarget。
     let foreign_attach = json!({"method": "Target.attachedToTarget", "params": {"sessionId": "sid-foreign-no-wait", "targetInfo": {"targetId": "t-foreign", "type": "page"}, "waitingForDebugger": false}});
     match filter_upstream_cdp_message(&mgr, "sess-a", foreign_attach, &mut guard) {
@@ -505,10 +499,6 @@ async fn rewrites_urls_enforces_path_policy_and_preserves_destroyed_events() {
         ),
         (
             json!({"id": 24, "method": "Page.navigate", "params": {"url": secret_url}}),
-            "invalid_navigate_url",
-        ),
-        (
-            json!({"id": 25, "method": "Page.navigate", "params": {"url": "file://evil.example/a.html"}}),
             "invalid_navigate_url",
         ),
     ] {
