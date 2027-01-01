@@ -160,14 +160,13 @@ pub(crate) struct ConnArgs {
     pub config: HubConfig,
     pub dialer: Arc<dyn Dialer>,
     pub events_tx: crate::pool::EventBus,
-    pub cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
+    pub cursors: Arc<StdMutex<HashMap<String, u64>>>,
     pub active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     pub hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     pub hub_lan_urls: Arc<StdMutex<HashMap<String, Vec<String>>>>,
     pub conn_gen: u64,
     pub live_conn_gen: Arc<AtomicU64>,
-    pub initial_seq: u64,
-    pub initial_synced: bool,
+    pub initial_cursor: Option<u64>,
     pub timing: ConnTiming,
 }
 
@@ -197,10 +196,8 @@ struct ConnMachine {
     last_rewake: Option<Instant>,
     /// 本轮重连内已连续通过 `Rewake` 中断拨号/握手的次数，防止高频切网永远无法完成握手。
     consecutive_rewakes: u8,
-    /// 已确认的最大事件序号。首次握手前为 0，且 `synced == false`。
-    last_seq: u64,
-    /// 是否已经完成过一次 Welcome 或收到过事件。未同步时 Hello 不带 `since_seq`。
-    synced: bool,
+    /// 首次握手前没有游标，Some(0) 表示已经同步到空历史。
+    cursor: Option<u64>,
     attempt: u32,
     backoff: Duration,
     /// 跨单次会话持久化的「中继 → 局域网」回切冷却与失败退避状态。
@@ -233,8 +230,7 @@ pub(crate) fn spawn_conn(
     wake_rx: watch::Receiver<WakeSignal>,
 ) -> JoinHandle<()> {
     let backoff = args.timing.backoff_initial;
-    let last_seq = args.initial_seq;
-    let synced = args.initial_synced;
+    let cursor = args.initial_cursor;
     let seen_net_seq = wake_rx.borrow().net_seq;
     tokio::spawn(async move {
         let mut machine = ConnMachine {
@@ -246,8 +242,7 @@ pub(crate) fn spawn_conn(
             seen_net_seq,
             last_rewake: None,
             consecutive_rewakes: 0,
-            last_seq,
-            synced,
+            cursor,
             attempt: 0,
             backoff,
             switchback: SwitchbackState::default(),
@@ -371,16 +366,20 @@ impl ConnMachine {
         gens.get(self.hub_id()).copied() == Some(self.args.conn_gen)
     }
 
-    pub(super) fn save_cursor(&self) {
-        if !self.is_current() {
-            return;
-        }
-        let mut map = self
+    fn set_cursor(&mut self, seq: u64) {
+        let gens = self
             .args
-            .cursors
+            .active_gens
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.insert(self.hub_id().to_owned(), (self.last_seq, self.synced));
+        if gens.get(self.hub_id()) == Some(&self.args.conn_gen) {
+            self.cursor = Some(seq);
+            self.args
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.hub_id().to_owned(), seq);
+        }
     }
 
     /// 锁序严格固定为 `active_gens -> hub_names`，消除代际校验与名称写入间的 TOCTOU。

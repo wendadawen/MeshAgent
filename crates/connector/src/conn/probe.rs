@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::traits::{ConnectionState, ConnectorError, HubConfig};
+use crate::traits::{ConnectionState, ConnectionVia, ConnectorError, HubConfig, NetworkMode};
 
 use super::SessionEnd;
 use super::io::{ConnIo, IncomingItem, Pending, reap_abandoned, settle_rpc_response};
@@ -61,7 +61,15 @@ pub(super) struct ReplacementArgs {
 
 pub(super) fn spawn_replacement(args: ReplacementArgs) -> ReplacementTask {
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let handle = tokio::spawn(async move { dial_and_handshake(args, cancel_rx).await });
+    let handle = tokio::spawn(async move {
+        connect_candidate(args, cancel_rx)
+            .await
+            .map_err(|(end, _)| match end {
+                SessionEnd::Rejected(err) => ReplacementErr::Rejected(err),
+                SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
+                _ => ReplacementErr::Transient("已取消".into()),
+            })
+    });
     ReplacementTask { cancel_tx, handle }
 }
 
@@ -84,10 +92,10 @@ pub(super) async fn wait_replacement(
     }
 }
 
-async fn dial_and_handshake(
+pub(super) async fn connect_candidate(
     args: ReplacementArgs,
     mut cancel_rx: watch::Receiver<bool>,
-) -> Result<ReadyConn, ReplacementErr> {
+) -> Result<ReadyConn, (SessionEnd, Option<ConnectionVia>)> {
     let dial_res = if args.lan_only {
         dial_lan_candidates(&args.dialer, &args.config, args.timeout, Some(&cancel_rx)).await
     } else {
@@ -101,18 +109,26 @@ async fn dial_and_handshake(
         )
         .await
     };
-    let (channel, via) = dial_res.map_err(|err| match err {
-        DialError::KeyMismatch(detail) if !args.lan_only => {
-            ReplacementErr::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
-        }
-        DialError::KeyMismatch(detail) => ReplacementErr::Transient(detail),
-        DialError::Transient(detail) | DialError::Timeout(detail) => {
-            ReplacementErr::Transient(detail)
-        }
-        DialError::Cancelled => ReplacementErr::Transient("已取消".into()),
-        DialError::NoEndpoints => ReplacementErr::Transient("无可用候选地址".into()),
+    let (channel, via) = dial_res.map_err(|err| {
+        (
+            match err {
+                DialError::NoEndpoints => {
+                    let reason = match args.config.network_mode {
+                        NetworkMode::RelayOnly => "仅中继模式未配置中继地址，请切回自动或配置中继",
+                        NetworkMode::LanOnly => "仅局域网模式没有可用地址，请切回自动或重新配对",
+                        NetworkMode::Auto => "没有可用的局域网或中继地址",
+                    };
+                    SessionEnd::Rejected(ErrorPayload::new(ErrorCode::InvalidInput, reason))
+                }
+                DialError::Cancelled => SessionEnd::Cancelled,
+                DialError::KeyMismatch(detail) => {
+                    SessionEnd::Rejected(ErrorPayload::new(ErrorCode::HubKeyMismatch, detail))
+                }
+                DialError::Transient(msg) | DialError::Timeout(msg) => SessionEnd::Lost(msg),
+            },
+            None,
+        )
     })?;
-
     let peer_lan_url = (via == crate::traits::ConnectionVia::Lan)
         .then(|| mesh_transport::normalize_remote_lan_ws_url(&channel.peer_label()))
         .flatten();
@@ -143,14 +159,7 @@ async fn dial_and_handshake(
         }
         Err(end) => {
             io.abort_tasks();
-            Err(match end {
-                SessionEnd::Rejected(err) if !args.lan_only => ReplacementErr::Rejected(err),
-                SessionEnd::Rejected(err) => ReplacementErr::Transient(err.detail),
-                SessionEnd::Lost(msg) => ReplacementErr::Transient(msg),
-                SessionEnd::Cancelled | SessionEnd::Rewake(_) | SessionEnd::FallbackRelay => {
-                    ReplacementErr::Transient("已取消".into())
-                }
-            })
+            Err((end, Some(via)))
         }
     }
 }

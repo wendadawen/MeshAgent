@@ -232,27 +232,20 @@ impl ConnMachine {
                             match self.on_frame(*frame, &mut view, pending, io, &mut probe.beat) {
                                 Ok(InboundEffect::HeartbeatAcked) => {
                                     probe.replacement = None;
-                                    if std::mem::take(&mut self.lan_urls_updated)
-                                        && view.via == ConnectionVia::Relay
-                                    {
-                                        probe.switchback_task = None;
-                                        self.switchback.on_lan_urls_updated(Instant::now());
-                                    }
                                 }
                                 Ok(InboundEffect::Activity) => probe.ack_inbound(
                                     received_at,
                                     allow_disarm,
                                     last_inbound_at + hb_interval,
                                 ),
-                                Ok(InboundEffect::None) => {
-                                    if std::mem::take(&mut self.lan_urls_updated)
-                                        && view.via == ConnectionVia::Relay
-                                    {
-                                        probe.switchback_task = None;
-                                        self.switchback.on_lan_urls_updated(Instant::now());
-                                    }
-                                }
+                                Ok(InboundEffect::None) => {}
                                 Err(end) => break end,
+                            }
+                            if std::mem::take(&mut self.lan_urls_updated)
+                                && view.via == ConnectionVia::Relay
+                            {
+                                probe.switchback_task = None;
+                                self.switchback.on_lan_urls_updated(Instant::now());
                             }
                         }
                         Some(Err(end)) => break end,
@@ -413,7 +406,7 @@ impl ConnMachine {
         (end, view.via, elapsed)
     }
 
-    fn replacement_args(&self, timeout: Duration, lan_only: bool) -> ReplacementArgs {
+    pub(super) fn replacement_args(&self, timeout: Duration, lan_only: bool) -> ReplacementArgs {
         let base_name_rev = self
             .args
             .hub_names
@@ -428,7 +421,7 @@ impl ConnMachine {
         ReplacementArgs {
             dialer: Arc::clone(&self.args.dialer),
             config: self.args.config.clone(),
-            since_seq: self.synced.then_some(self.last_seq),
+            since_seq: self.cursor,
             timeout,
             lan_head_start: self.args.timing.lan_head_start,
             lan_only,
@@ -456,8 +449,8 @@ impl ConnMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&hub_id)
             .map(|(rev, _)| *rev);
-        self.apply_swapped_view(
-            target.view,
+        *target.view = self.commit_welcome(
+            Some(target.view),
             ready.view,
             ready.aligned_last_seq,
             ready.base_name_rev,
@@ -500,8 +493,7 @@ impl ConnMachine {
             self.lan_urls_updated = false;
             self.switchback.on_entered_lan();
         }
-        self.bump_live_conn_gen();
-        self.publish_connected(target.view);
+
         swapped_at
     }
 }

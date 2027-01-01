@@ -42,7 +42,7 @@ pub struct HubPool {
     dialer: Arc<dyn Dialer>,
     events_tx: EventBus,
     hubs: StdMutex<HashMap<String, HubSlot>>,
-    cursors: Arc<StdMutex<HashMap<String, (u64, bool)>>>,
+    cursors: Arc<StdMutex<HashMap<String, u64>>>,
     active_gens: Arc<StdMutex<HashMap<String, u64>>>,
     hub_names: Arc<StdMutex<HashMap<String, (u64, String)>>>,
     hub_lan_urls: Arc<StdMutex<HashMap<String, Vec<String>>>>,
@@ -254,10 +254,7 @@ impl HubPool {
             committed: false,
         };
         self.stop_hub_locked(&hub_id, false).await;
-        let (initial_seq, initial_synced) = lock(&self.cursors)
-            .get(&hub_id)
-            .copied()
-            .unwrap_or((0, false));
+        let initial_cursor = lock(&self.cursors).get(&hub_id).copied();
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (wake_tx, wake_rx) = watch::channel(WakeSignal::default());
         let (state_tx, state_rx) = watch::channel((ConnectionState::Connecting, 0));
@@ -272,8 +269,7 @@ impl HubPool {
             hub_lan_urls: Arc::clone(&self.hub_lan_urls),
             conn_gen,
             live_conn_gen: Arc::clone(&self.next_live_conn_gen),
-            initial_seq,
-            initial_synced,
+            initial_cursor,
             timing: self.timing,
         };
         let join = spawn_conn(args, state_tx, rpc_rx, cancel_rx, wake_rx);
