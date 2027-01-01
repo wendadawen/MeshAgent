@@ -533,7 +533,7 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(fileSaver, /MAX_NAME_BYTES = 240/);
   assert.match(fileSaver, /truncateUtf8/);
   assert.match(fileSaver, /truncateUtf8\([\s\S]*?\)\.trimEnd \{ it == '\.' \|\| it\.isWhitespace\(\) \}/);
-  assert.match(fileSaver, /createNewFile\(\)/);
+  assert.match(fileSaver, /resolver\.insert\(MediaStore\.Downloads\.EXTERNAL_CONTENT_URI, values\)/);
   assert.match(fileSaver, /MediaStore\.Downloads\.IS_PENDING/);
 
   const dispatcher = readAndroidKotlinCode("AndroidBridgeDispatcher.kt");

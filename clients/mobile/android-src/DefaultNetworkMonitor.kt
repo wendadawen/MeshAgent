@@ -11,7 +11,7 @@ import android.net.NetworkCapabilities
 import androidx.core.content.ContextCompat
 
 /**
- * 进程级单实例引用计数的默认网络与热点切换监听器（`minSdk = 24`）：
+ * 进程级单实例引用计数的默认网络与热点切换监听器：
  * 追踪默认网络句柄、传输类型、`NET_CAPABILITY_VALIDATED`、本地 IP/路由变更以及个人热点/共享网络切换，
  * 第一时间经原生套接字唤醒 Rust 连接池并触发局域网直连探优。
  */

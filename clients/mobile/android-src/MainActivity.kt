@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.http.SslError
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -177,25 +176,13 @@ class MainActivity : TauriActivity() {
     }
 
     private fun wrapWebViewClients(webView: WebView) {
-        val origClient = if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_VIEW_CLIENT)) {
-            try { WebViewCompat.getWebViewClient(webView) } catch (_: Exception) { null }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            webView.webViewClient
-        } else {
-            null
-        }
-        if (origClient != null && origClient !is MeshWebViewClient) {
+        val origClient = webView.webViewClient
+        if (origClient !is MeshWebViewClient) {
             webView.webViewClient = MeshWebViewClient(origClient) { deadView ->
                 handleRendererProcessGone(deadView)
             }
         }
-        val origChrome = if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_CHROME_CLIENT)) {
-            try { WebViewCompat.getWebChromeClient(webView) } catch (_: Exception) { null }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            webView.webChromeClient
-        } else {
-            null
-        }
+        val origChrome = webView.webChromeClient
         if (origChrome != null && origChrome !is MeshWebChromeClient) {
             val host = meshHost ?: return
             val wrapped = MeshWebChromeClient(origChrome, this, host)
@@ -423,7 +410,7 @@ class MainActivity : TauriActivity() {
 
     // 切入后台时保持 WebView 渲染进程与前台保活服务同级绑定，避免系统瞬间降权回收导致切回白屏。
     private fun applyRendererPriority(webView: WebView?, priority: Int) {
-        if (webView == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (webView == null) return
         try {
             webView.setRendererPriorityPolicy(priority, false)
         } catch (_: Exception) {
@@ -585,7 +572,7 @@ private class MeshWebViewClient(
         threatType: Int,
         callback: SafeBrowsingResponse?,
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && view != null && request != null && callback != null) {
+        if (view != null && request != null && callback != null) {
             delegate.onSafeBrowsingHit(view, request, threatType, callback)
         }
     }

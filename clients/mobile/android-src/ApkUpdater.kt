@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.webkit.WebView
@@ -160,49 +159,20 @@ class ApkUpdater(
 
     @Suppress("DEPRECATION")
     private fun readArchivePackageInfo(pm: PackageManager, apkPath: String): PackageInfo? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pm.getPackageArchiveInfo(
-                apkPath,
-                PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
-            )
-        } else {
-            pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNATURES)
-        }
+        pm.getPackageArchiveInfo(apkPath, PackageManager.GET_SIGNING_CERTIFICATES)
 
     @Suppress("DEPRECATION")
     private fun readInstalledPackageInfo(pm: PackageManager, pkg: String): PackageInfo? =
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pm.getPackageInfo(
-                    pkg,
-                    PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES,
-                )
-            } else {
-                pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
-            }
-        } catch (_: Exception) {
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+        } catch (_: PackageManager.NameNotFoundException) {
             null
         }
 
     private fun extractCertSha256(info: PackageInfo): Set<String> {
-        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingCerts = info.signingInfo?.let { signingInfo ->
-                if (signingInfo.hasMultipleSigners()) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    signingInfo.signingCertificateHistory
-                }
-            }
-            if (!signingCerts.isNullOrEmpty()) {
-                signingCerts
-            } else {
-                @Suppress("DEPRECATION")
-                info.signatures ?: emptyArray()
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures ?: emptyArray()
-        }
+        val signing = info.signingInfo ?: return emptySet()
+        val sigs = if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+        if (sigs.isNullOrEmpty()) return emptySet()
         val md = MessageDigest.getInstance("SHA-256")
         return sigs.map { sig ->
             md.reset()
@@ -230,10 +200,9 @@ class ApkUpdater(
     }
 
     private fun canInstallPackages(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
+        activity.packageManager.canRequestPackageInstalls()
 
     private fun openUnknownSourcesSettings(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
         if (destroyed) return false
         return runOnUiThreadBlocking(activity, 5_000L, false, false) {
             if (destroyed) return@runOnUiThreadBlocking false

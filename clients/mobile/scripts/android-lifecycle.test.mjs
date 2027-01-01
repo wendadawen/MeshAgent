@@ -31,3 +31,10 @@ test("热点关闭和共享接口清空也唤醒，粘性广播只初始化", ()
   assert.match(monitor, /onLost[\s\S]*notifyNetworkChanged\(appCtx\)[\s\S]*override fun onLinkPropertiesChanged/);
 });
 
+test("最低系统支持公共下载目录，删除私有目录回退", () => {
+  const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url)));
+  assert.equal(config.bundle.android.minSdkVersion, 29);
+  const saver = source("AndroidFileSaver");
+  assert.doesNotMatch(saver, /getExternalFilesDir|filesDir|\.part/);
+  assert.match(saver, /MediaStore\.Downloads\.RELATIVE_PATH, Environment\.DIRECTORY_DOWNLOADS/);
+});
