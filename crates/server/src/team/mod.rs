@@ -52,8 +52,7 @@ pub(super) fn compact_inline(text: &str, max_chars: usize) -> String {
 
 #[derive(Default)]
 pub(super) struct TeamTokens {
-    book: TokenBook<()>,
-    issued_parents: HashSet<String>,
+    book: TokenBook<Arc<StdMutex<()>>>,
     /// 已归档/吊销的父会话封闭集，防止并发 `mcp_for_session` 重签泄漏 `team-*.token`。
     revoked_parents: HashSet<String>,
     closed: bool,
@@ -223,9 +222,12 @@ impl TeamCoordinator {
 
     /// 返回给 `SessionManager` 注入的会话级内置 MCP 提供器（供独立单测与集成测试复用）。
     pub fn extra_mcp_provider(self: &Arc<Self>) -> ExtraMcpProvider {
-        let coord = Arc::clone(self);
+        let coord = Arc::downgrade(self);
         Arc::new(move |session: &Session, _cwd: &Path, _browser: bool| {
-            coord.mcp_for_session(session)
+            coord
+                .upgrade()
+                .map(|c| c.mcp_for_session(session))
+                .unwrap_or_default()
         })
     }
 
@@ -304,7 +306,6 @@ impl TeamCoordinator {
         self.delegation_enabled.store(enabled, Ordering::SeqCst);
         if !enabled {
             tokens.book.revoke_all();
-            tokens.issued_parents.clear();
         }
     }
 
@@ -338,18 +339,22 @@ impl TeamCoordinator {
 
     /// 为指定顶层父会话签发或复用独立令牌，并原子落盘至 `<data_dir>/runtime/`（`0o600`）。
     fn ensure_session_token_file(&self, parent_id: &str) -> Option<PathBuf> {
-        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
-        if tokens.closed
-            || self.is_stopping()
-            || tokens.revoked_parents.contains(parent_id)
-            || !self.delegation_enabled.load(Ordering::SeqCst)
-        {
-            return None;
-        }
         let runtime_dir = ensure_runtime_subdir(&self.data_dir, None).ok()?;
-        let path = tokens.book.ensure(parent_id, &runtime_dir, "team-", ())?;
-        tokens.issued_parents.insert(parent_id.to_owned());
-        Some(path)
+        let lease = {
+            let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
+            if tokens.closed
+                || self.is_stopping()
+                || tokens.revoked_parents.contains(parent_id)
+                || !self.delegation_enabled.load(Ordering::SeqCst)
+            {
+                return None;
+            }
+            tokens.book.prepare_file(parent_id, &runtime_dir, "team-")?
+        };
+        lease.write_if_current(|| {
+            let tokens = crate::util::lock_unpoisoned(&self.tokens);
+            !self.is_stopping() && lease.is_current(&tokens.book, parent_id)
+        })
     }
 
     /// 恢复未归档父会话时解除其令牌封闭标记，允许后续轮次重新签发。
@@ -375,8 +380,8 @@ impl TeamCoordinator {
     /// 返回当前已签发令牌的父会话 ID 快照（供事件滞后恢复差集清理残留凭据文件）。
     pub(super) fn issued_token_parents(&self) -> Vec<String> {
         crate::util::lock_unpoisoned(&self.tokens)
-            .issued_parents
-            .iter()
+            .book
+            .keys()
             .cloned()
             .collect()
     }
@@ -387,7 +392,6 @@ impl TeamCoordinator {
         let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
         tokens.revoked_parents.insert(parent_id.to_owned());
         tokens.book.revoke(parent_id);
-        tokens.issued_parents.remove(parent_id);
     }
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件，并在停机态永久封锁签发。
@@ -397,7 +401,6 @@ impl TeamCoordinator {
             tokens.closed = true;
         }
         tokens.book.revoke_all();
-        tokens.issued_parents.clear();
     }
 
     /// 供内部测试或协作桥接直接调用工具入口。

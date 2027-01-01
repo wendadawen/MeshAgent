@@ -168,3 +168,17 @@ async fn orphan_cleanup_never_interrupts_accepted_human_chat() -> TestResult {
     assert!(!hub.manager.get_session(&child.id).await?.archived);
     Ok(())
 }
+
+#[tokio::test]
+async fn dropping_manual_coordinator_releases_sessions() -> TestResult {
+    let hub = TestHub::with_mock("weak").await?;
+    let coord = make_manual_coordinator(&hub, Duration::from_secs(30)).await?;
+    let weak = Arc::downgrade(&coord);
+    let sessions = Arc::downgrade(&hub.manager);
+    coord.shutdown();
+    hub.manager.shutdown_all().await;
+    drop(coord);
+    drop(hub);
+    assert!(weak.upgrade().is_none() && sessions.upgrade().is_none());
+    Ok(())
+}
