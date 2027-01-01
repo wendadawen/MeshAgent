@@ -160,6 +160,12 @@ describe("设备配对、平等管理与身份安全边界", () => {
         type: "create_pairing_code",
       });
 
+      act(() => useMesh.setState({ links: [{ ...self, name: "改名" }] }));
+      expect(screen.getByText("ma1-mock-equal-code")).toBeTruthy();
+      act(() => useMesh.setState({ links: [self, makeLink({ id: "other", name: "手机" })] }));
+      expect(screen.queryByText("ma1-mock-equal-code")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+      await screen.findByText("ma1-mock-equal-code");
       useMesh.setState({ hubId: REMOTE_HUB.hubId, hubName: REMOTE_HUB.name });
       await waitFor(() => expect(screen.queryByText("ma1-mock-equal-code")).toBeNull());
     } finally {

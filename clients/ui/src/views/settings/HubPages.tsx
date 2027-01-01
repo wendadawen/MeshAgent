@@ -89,7 +89,9 @@ export function LinksPage() {
   const online = connection.state === "connected";
   const revoked = connection.state === "disconnected" && connection.reason?.code === "unauthorized";
   const interactive = useMesh(isInteractive);
-  const [pair, setPair] = useState<{ code: string; expiresAt: number } | null>(null);
+  const [pair, setPair] = useState<{ code: string; expiresAt: number; known: Set<string> } | null>(
+    null,
+  );
   const [pairError, setPairError] = useState<string | null>(null);
   const actionLock = useHubActionLock<string>();
   const wasOnlineRef = useRef(online);
@@ -100,10 +102,10 @@ export function LinksPage() {
   const left = pair ? Math.max(0, Math.round((pair.expiresAt - now) / 1000)) : 0;
 
   useEffect(() => {
-    if (pair && left === 0) setPair(null);
-  }, [pair, left]);
+    if (pair && (left === 0 || links.some((link) => !pair.known.has(link.id)))) setPair(null);
+  }, [pair, left, links]);
 
-  // 仅在切换 Hub 或撤销断线时清空仍有效的配对码与动作锁；瞬时失去 interactive 不销毁配对码。
+  // 短暂断线时保留配对码。
   useEffect(() => {
     actionLock.reset();
     setPair(null);
@@ -189,7 +191,7 @@ export function LinksPage() {
                     return;
                   }
                   setPairError(null);
-                  setPair(res);
+                  setPair({ ...res, known: new Set(links.map((link) => link.id)) });
                 })
               }
             >
