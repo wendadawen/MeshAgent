@@ -525,8 +525,10 @@ impl NdjsonChannel {
         {
             *guard = None;
         }
-        let mut done = self.stderr_done.clone();
-        let _ = done.wait_for(|&drained| drained).await;
+        if self.pid.is_some() {
+            let mut done = self.stderr_done.clone();
+            let _ = done.wait_for(|&drained| drained).await;
+        }
     }
 }
 
