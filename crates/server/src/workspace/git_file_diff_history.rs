@@ -130,7 +130,11 @@ async fn read_commit_meta(
     }
     let (base_short_sha, commit_count) = match base_sha {
         Some(base) if base != full_sha => {
-            let range = format!("{base}..{full_sha}");
+            let range = if matches!(base, super::EMPTY_TREE_SHA1 | super::EMPTY_TREE_SHA256) {
+                full_sha.clone()
+            } else {
+                format!("{base}..{full_sha}")
+            };
             let count = run_git(repo_root, &["rev-list", "--count", &range])
                 .await
                 .ok()

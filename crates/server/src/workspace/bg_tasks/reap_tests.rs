@@ -248,28 +248,3 @@ async fn restore_reaps_orphan_commands_from_archived_inactive_session_snapshots(
     assert!(h.mgr.list("s-archived").await.is_empty());
     Ok(())
 }
-
-#[test]
-fn collect_unreused_group_descendants_skips_when_leader_pid_is_reused() {
-    let rows = mesh_execution::parse_process_snapshot(
-        "500 1 999 0.0 1024 00:01 Sat Dec 5 13:34:05 2026 reused_proc\n\
-         501 1 500 0.0 1024 00:01 Sat Dec 5 13:34:05 2026 stale_row\n",
-    );
-    assert!(
-        task::collect_unreused_group_descendants(500, &rows).is_empty(),
-        "快照中存在 pid == leader_pid 说明已被复用，绝不能查杀"
-    );
-
-    let unreused = mesh_execution::parse_process_snapshot(
-        "501 1 500 0.0 1024 00:01 Sat Dec 5 13:34:05 2026 daemon_a\n\
-         502 1 500 0.0 1024 00:01 Sat Dec 5 13:34:06 2026 daemon_b\n\
-         600 1 600 0.0 1024 00:01 Sat Dec 5 13:34:06 2026 other\n",
-    );
-    assert_eq!(
-        task::collect_unreused_group_descendants(500, &unreused),
-        vec![
-            (501, "Sat Dec 5 13:34:05 2026".to_owned()),
-            (502, "Sat Dec 5 13:34:06 2026".to_owned()),
-        ]
-    );
-}

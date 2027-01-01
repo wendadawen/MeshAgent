@@ -185,6 +185,12 @@ impl ManagedTask {
         let _ = guard.awake_guard.take();
     }
 
+    pub(super) fn needs_wake_slot(&self) -> bool {
+        let state = crate::util::lock_unpoisoned(&self.state);
+        state.wake_pending.is_some()
+            || (self.kind == BgTaskKind::Timer && state.status == BgTaskStatus::Running)
+    }
+
     pub(super) fn pending(&self) -> Option<String> {
         crate::util::lock_unpoisoned(&self.state)
             .wake_pending
@@ -237,7 +243,15 @@ impl ManagedTask {
 
     /// 取消仍在运行中的任务并发送不可丢失的取消信号；已结束任务不反转状态。
     pub(super) fn cancel_running(&self, finished_at: i64) -> bool {
-        let transitioned = self.finish(BgTaskStatus::Stopped, None, finished_at);
+        let transitioned = self.finish(BgTaskStatus::Stopped, None, finished_at) || {
+            let mut state = crate::util::lock_unpoisoned(&self.state);
+            if self.kind != BgTaskKind::Timer || state.wake_pending.take().is_none() {
+                return false;
+            }
+            state.status = BgTaskStatus::Stopped;
+            state.finished_at = Some(finished_at);
+            true
+        };
         if transitioned {
             self.cancel.send_replace(true);
         }
@@ -256,7 +270,12 @@ impl ManagedTask {
             name: self.name.clone(),
             kind: self.kind,
             command: self.command.clone(),
-            status: if guard.shutdown_exit {
+            status: if self.kind == BgTaskKind::Timer
+                && guard.status == BgTaskStatus::Completed
+                && guard.wake_pending.is_some()
+            {
+                BgTaskStatus::Pending
+            } else if guard.shutdown_exit {
                 BgTaskStatus::Stopped
             } else {
                 guard.status
@@ -285,7 +304,9 @@ impl ManagedTask {
     ) -> String {
         let tail_log = self.tail_log(WAKE_TAIL_CHARS);
         let dur = format_elapsed(finished_at.saturating_sub(self.started_at));
-        let state_text = if final_status == BgTaskStatus::Completed {
+        let state_text = if final_status == BgTaskStatus::Stopped {
+            "停机中断"
+        } else if final_status == BgTaskStatus::Completed {
             "成功"
         } else {
             "失败"
@@ -358,9 +379,10 @@ pub(super) struct TaskEnd {
 
 impl TaskEnd {
     pub(super) fn from_command(outcome: CommandOutcome, notify_on_finish: bool) -> Self {
+        let wake = notify_on_finish && !matches!(outcome, CommandOutcome::Cancelled);
         let (status, exit_code, persist) = match outcome {
             CommandOutcome::Cancelled => (BgTaskStatus::Stopped, None, true),
-            CommandOutcome::Shutdown => (BgTaskStatus::Stopped, None, false),
+            CommandOutcome::Shutdown => (BgTaskStatus::Stopped, None, true),
             CommandOutcome::Exited(Ok(st)) if st.success() => {
                 (BgTaskStatus::Completed, st.code(), true)
             }
@@ -371,7 +393,7 @@ impl TaskEnd {
             status,
             exit_code,
             persist,
-            wake: notify_on_finish && status != BgTaskStatus::Stopped,
+            wake,
         }
     }
 
@@ -440,39 +462,6 @@ pub(super) async fn drain_log_pumps(mut pumps: [Option<JoinHandle<()>>; 2]) -> b
         let _ = handle.await;
     }
     drained
-}
-
-/// 从组长已由 `wait()` 回收后的单次进程快照中提取同进程组遗留后代：
-/// - 若快照中仍存在 `row.pid == leader_pid`，说明 `leader_pid` 已被内核复用（POSIX 保证进程组尚未清空前内核绝不复用其 PGID 对应的 PID），原进程组必已无存活成员，直接返回空列表避免误杀；
-/// - 若不存在 `row.pid == leader_pid`，则所有 `row.pgid == leader_pid` 的存活进程均属刚退出进程组的遗留后代。
-#[cfg(any(unix, test))]
-#[cfg(test)]
-pub(super) fn collect_unreused_group_descendants(
-    leader_pid: u32,
-    rows: &[mesh_execution::ProcessSnapshot],
-) -> Vec<(u32, String)> {
-    if leader_pid <= 1 || rows.iter().any(|row| row.pid == leader_pid) {
-        return Vec::new();
-    }
-    let mut selected = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for row in rows {
-        if row.pgid == leader_pid && selected.insert(row.pid) {
-            out.push((row.pid, row.started.clone()));
-        }
-    }
-    // 沿已命中的同 PGID 子进程向下 BFS 补全尚未被 PID 1 收养的 setsid 孙进程。
-    let mut cursor = 0usize;
-    while cursor < out.len() {
-        let parent_pid = out[cursor].0;
-        cursor += 1;
-        for row in rows {
-            if row.ppid == parent_pid && selected.insert(row.pid) {
-                out.push((row.pid, row.started.clone()));
-            }
-        }
-    }
-    out
 }
 
 pub(super) async fn snapshot_group_descendants(leader_pid: Option<u32>) -> Vec<(u32, String)> {

@@ -62,11 +62,18 @@ impl BackgroundTaskManager {
     pub(super) async fn reserve_spawn_slot(
         &self,
         session_id: &str,
+        notify: bool,
     ) -> Result<SpawnSlotGuard, WorkspaceError> {
         let guard = self.tasks.lock().await;
         self.ensure_accepting(session_id)?;
-        check_capacity_locked(&guard, session_id, self.reserved_spawns.count(session_id))?;
-        Ok(self.reserved_spawns.reserve(session_id))
+        check_capacity_locked(
+            &guard,
+            session_id,
+            self.reserved_spawns.count(session_id),
+            self.reserved_spawns.wakes(session_id),
+            notify,
+        )?;
+        Ok(self.reserved_spawns.reserve(session_id, notify))
     }
 
     /// 持久写入、原子入表并同步拉起驱动协程（调用方在任意取消点退出都不会泄漏幽灵任务、防休眠租约或孤儿进程）。
@@ -90,7 +97,14 @@ impl BackgroundTaskManager {
                 .reserved_spawns
                 .count(session_id)
                 .saturating_sub(usize::from(slot.is_some()));
-            if let Err(err) = check_capacity_locked(&guard, session_id, other_reserved) {
+            let notify = task.needs_wake_slot();
+            let wakes = self
+                .reserved_spawns
+                .wakes(session_id)
+                .saturating_sub(usize::from(slot.is_some() && notify));
+            if let Err(err) =
+                check_capacity_locked(&guard, session_id, other_reserved, wakes, notify)
+            {
                 drop(guard);
                 driver.abort_before_start().await;
                 return Err(err);
@@ -203,7 +217,7 @@ impl BackgroundTaskManager {
                 (
                     BgTaskStatus::Failed,
                     Some("[状态落盘失败] 任务已结束，但结果未能持久化且未发送唤醒通知。"),
-                    None,
+                    pending,
                 )
             }
         };
@@ -221,7 +235,8 @@ impl BackgroundTaskManager {
         if needs_delivery && !self.is_session_closed(session_id) {
             let _wake = wake_gate.lock().await;
             if !self.is_session_closed(session_id) {
-                self.deliver_pending(session_id, task, wake_gate).await;
+                self.deliver_pending(session_id, task, wake_gate, note.is_none())
+                    .await;
             }
         }
     }
@@ -232,9 +247,10 @@ impl BackgroundTaskManager {
         sid: &str,
         task: &Arc<ManagedTask>,
         gate: &Arc<Mutex<()>>,
+        mut persisted: bool,
     ) {
         let mut acknowledged = false;
-        if self.try_delivery(sid, task, &mut acknowledged).await {
+        if persisted && self.try_delivery(sid, task, &mut acknowledged).await {
             return;
         }
         let mgr = Arc::downgrade(self);
@@ -253,7 +269,10 @@ impl BackgroundTaskManager {
                 let (Some(mgr), Some(task)) = (mgr.upgrade(), task.upgrade()) else {
                     return;
                 };
-                if mgr.try_delivery(&sid, &task, &mut acknowledged).await {
+                if !persisted {
+                    persisted = mgr.flush_pending(&sid, &task).await;
+                }
+                if persisted && mgr.try_delivery(&sid, &task, &mut acknowledged).await {
                     return;
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -296,7 +315,13 @@ impl BackgroundTaskManager {
                 return false;
             }
             *acknowledged = true;
+            // 回调确认后禁止撤回，后续快照也应反映已送达。
+            lock_unpoisoned(&task.state).wake_pending = None;
+            self.emit_changed(sid);
         }
+        self.flush_pending(sid, task).await
+    }
+    async fn flush_pending(&self, sid: &str, task: &Arc<ManagedTask>) -> bool {
         let io_lock = self.io_locks.get_or_create(sid);
         let _io = io_lock.lock().await;
         let snapshot = {
@@ -308,11 +333,6 @@ impl BackgroundTaskManager {
                 return true;
             };
             let mut tasks: Vec<_> = bucket.items.iter().map(|t| t.to_persisted()).collect();
-            for record in &mut tasks {
-                if record.id == task.id {
-                    record.wake_pending = None;
-                }
-            }
             task::prune_persisted_tasks(&mut tasks);
             super::retention::compact_timer_wakes_if_oversized(&mut tasks);
             SessionSnapshot {
@@ -326,26 +346,27 @@ impl BackgroundTaskManager {
             .write_or_remove(sid.to_owned(), Some(snapshot))
             .await
         {
-            tracing::warn!(session_id = sid, task_id = %task.id, %err, "唤醒已确认，稍后重试回写快照");
+            tracing::warn!(session_id = sid, task_id = %task.id, %err, "稍后重试回写唤醒快照");
             return false;
         }
         let mut guard = self.tasks.lock().await;
-        crate::util::lock_unpoisoned(&task.state).wake_pending = None;
         prune_finished_locked(&mut guard, sid, None);
-        tracing::debug!(session_id = sid, task_id = %task.id, "唤醒投递已确认并落盘");
+
         true
     }
 }
 
-/// 独立执行的取消逻辑，避免调用方在 `write_stop_snapshot` 挂起点取消后盘/内存状态分裂（BUG-363）。
+/// 独立执行的取消逻辑，避免调用方在落盘时取消后盘/内存状态分裂（BUG-363）。
 pub(super) async fn stop_detached(
     store: SnapshotStore,
     tasks: Arc<Mutex<HashMap<String, SessionTasks>>>,
     io_lock: Arc<Mutex<()>>,
+    wake_gate: Arc<Mutex<()>>,
     ephemeral_tx: broadcast::Sender<EventEnvelope>,
     session_id: String,
     task_id: String,
 ) -> Result<BgTaskInfo, WorkspaceError> {
+    let wake = wake_gate.lock_owned().await;
     let io_guard = io_lock.lock_owned().await;
 
     let (task, finished_at, prospective) = {
@@ -359,10 +380,11 @@ pub(super) async fn stop_detached(
             .find(|t| t.id == task_id)
             .cloned()
             .ok_or_else(|| WorkspaceError::TaskNotFound(format!("未找到后台任务: {task_id}")))?;
-        if !task.is_running() {
+        if !task.is_running() && !(task.kind == BgTaskKind::Timer && task.pending().is_some()) {
             let info = task.snapshot();
             drop(guard);
             drop(io_guard);
+            drop(wake);
             if info.status == BgTaskStatus::Stopped {
                 wait_commands(&[task]).await;
             }
@@ -386,7 +408,7 @@ pub(super) async fn stop_detached(
     tokio::spawn(async move {
         let _io_guard = io_guard;
         if let Err(err) = store
-            .write_stop_snapshot(session_id.clone(), prospective)
+            .write_or_remove(session_id.clone(), Some(prospective))
             .await
         {
             let _ = tx.send(Err(WorkspaceError::Io(format!(
@@ -406,6 +428,7 @@ pub(super) async fn stop_detached(
             (task.snapshot(), ok)
         };
         drop(_io_guard);
+        drop(wake);
 
         if transitioned {
             let _ = ephemeral_tx.send(EventEnvelope {

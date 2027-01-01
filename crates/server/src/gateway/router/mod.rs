@@ -357,10 +357,14 @@ async fn dispatch_inner(
             web::web_remote_snapshot(state, owner_id, tab_id.as_deref(), max_width, quality).await
         }
 
-        C::ListDirs { path } => workspace::list_dirs(state, path.as_deref()).await,
-        C::WorkspaceListFiles { session_id, path } => {
+        C::ListDirs { path, after } => workspace::list_dirs(state, path.as_deref(), after).await,
+        C::WorkspaceListFiles {
+            session_id,
+            path,
+            after,
+        } => {
             let active = require_active_session(state, &session_id).await?;
-            workspace::list_files(state, &active.id, path.as_deref()).await
+            workspace::list_files(state, &active.id, path.as_deref(), after).await
         }
         C::WorkspaceReadFile { session_id, path } => {
             let active = require_active_session(state, &session_id).await?;
@@ -377,7 +381,7 @@ async fn dispatch_inner(
         }
         C::WorkspaceSearchFiles { session_id, query } => {
             let active = require_active_session(state, &session_id).await?;
-            workspace::search_files(state, &active.id, &query).await
+            workspace::search_files(state, &active.id, &query, conn_id).await
         }
         C::WorkspaceGitGraph {
             session_id,

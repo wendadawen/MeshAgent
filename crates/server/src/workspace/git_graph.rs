@@ -10,17 +10,14 @@ use crate::workspace::git::{
     run_git_stdout as run_git, run_single_file_full_diff,
 };
 use crate::workspace::git_diff_filter::{
-    SingleFilePathspec, filter_sensitive_diff, parse_commit_files,
-    resolve_single_file_pathspec_with_commit_hint, with_repo_paths,
+    SingleFilePathspec, filter_sensitive_diff, parse_commit_files, resolve_single_file_pathspec,
+    with_repo_paths,
 };
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 #[path = "git_graph_parse.rs"]
 mod parse;
-use parse::{
-    MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, build_commit_file_candidates, parse_commits,
-    parse_track_counts, resolve_graph_status_out,
-};
+use parse::{MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, parse_commits, parse_track_counts};
 pub(super) use parse::{parse_status_files_z, truncate_diff, validate_ref_name, validate_sha};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
@@ -129,7 +126,7 @@ pub(super) async fn load_git_graph(
 
     // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
     let (status_res, branch_res, log_res) = tokio::join!(
-        run_git_bounded(&repo_root, &["status", "--porcelain", "-z", "-uall"]),
+        super::git::status(&repo_root),
         run_git(
             &repo_root,
             &[
@@ -140,20 +137,16 @@ pub(super) async fn load_git_graph(
         ),
         run_git(&repo_root, &arg_refs),
     );
-    let status_out = resolve_graph_status_out(
-        status_res,
-        run_git_bounded(
-            &repo_root,
-            &["status", "--porcelain", "-z", "--untracked-files=normal"],
-        ),
-    )
-    .await;
+    let status_out = status_res?;
+    let modules = super::git::module_changes(&repo_root, data_dir, "").await?;
     let repo_prefix = repo_relative_prefix_async(&repo_root, dir)
         .await
         .map(|(_, prefix)| prefix)
         .filter(|s| !s.is_empty());
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
-        parse_status_files_z(&status_out, paths)
+        let mut files = parse_status_files_z(&status_out, paths);
+        files.extend(parse_status_files_z(&modules, paths));
+        files
     })
     .await?;
     let dirty_dirs =
@@ -357,34 +350,13 @@ async fn load_commit_single_file_diff_inner(
     sha: &str,
     status_out: GitOut,
     candidates: Vec<String>,
-    check_first_in_commit: bool,
 ) -> Result<Option<(String, bool)>, WorkspaceError> {
     if !status_out.ok {
         return Err(WorkspaceError::Git(status_out.message()));
     }
-    let first_cand_in_commit = if check_first_in_commit && candidates.len() > 1 {
-        let spec = format!("{sha}:{}", candidates[0]);
-        let out = run_git_raw(repo_root, &["cat-file", "-e", &spec]).await?;
-        if out.ok {
-            true
-        } else if out.stderr.contains("does not exist in")
-            || out.stderr.contains("exists on disk, but not in")
-        {
-            false
-        } else {
-            return Err(WorkspaceError::Git(out.message()));
-        }
-    } else {
-        false
-    };
-    let spec = resolve_single_file_pathspec_with_commit_hint(
-        repo_root,
-        data_dir,
-        status_out.stdout,
-        candidates.clone(),
-        first_cand_in_commit,
-    )
-    .await?;
+    let spec =
+        resolve_single_file_pathspec(repo_root, data_dir, status_out.stdout, candidates.clone())
+            .await?;
     let mut diff_args: Vec<&str> = vec![
         "--literal-pathspecs",
         "show",
@@ -402,12 +374,7 @@ async fn load_commit_single_file_diff_inner(
     if !status_out.truncated {
         return Ok(None);
     }
-    // 大提交 `--name-status` 超限截断且未命中前缀时：收窄候选至首项（若存在），防误退回根目录同名文件。
-    let fallback_cands = if first_cand_in_commit {
-        &candidates[..1]
-    } else {
-        &candidates[..]
-    };
+    let fallback_cands = &candidates;
     ensure_truncated_fallback_safe(repo_root, data_dir, fallback_cands).await?;
     for cand in fallback_cands {
         let fallback_args = [
@@ -439,16 +406,6 @@ pub(super) async fn load_commit_single_file_diff(
     sha: &str,
     candidates: Vec<String>,
 ) -> Result<Option<(String, bool)>, WorkspaceError> {
-    load_commit_single_file_diff_checked(repo_root, data_dir, sha, candidates, true).await
-}
-
-async fn load_commit_single_file_diff_checked(
-    repo_root: &Path,
-    data_dir: &Path,
-    sha: &str,
-    candidates: Vec<String>,
-    check_first_in_commit: bool,
-) -> Result<Option<(String, bool)>, WorkspaceError> {
     let status_out = run_git_raw(
         repo_root,
         &[
@@ -464,15 +421,7 @@ async fn load_commit_single_file_diff_checked(
         ],
     )
     .await?;
-    load_commit_single_file_diff_inner(
-        repo_root,
-        data_dir,
-        sha,
-        status_out,
-        candidates,
-        check_first_in_commit,
-    )
-    .await
+    load_commit_single_file_diff_inner(repo_root, data_dir, sha, status_out, candidates).await
 }
 
 /// 读取单次提交的作者、时间、完整消息、变更文件列表与有界 diff 原文。
@@ -499,21 +448,10 @@ pub(super) async fn load_git_commit_detail(
     // 严格解引用为真实 commit（拒绝敏感 blob/tree，剥离附注标签防污染 detail.sha 与 -z 流）。
     let commit_sha = resolve_commit_sha(&repo_root, sha).await?;
     if let Some(p) = clean_path {
-        let prefix = repo_relative_prefix_async(&repo_root, dir)
-            .await
-            .map(|(_, s)| s);
-        // 传入路径已带 `<prefix>/` 时优先按仓根相对路径匹配，并在未命中时回退同名嵌套子目录。
-        let (candidates, check_first_in_commit) =
-            build_commit_file_candidates(prefix.as_deref(), &p);
-        let (diff, truncated) = load_commit_single_file_diff_checked(
-            &repo_root,
-            data_dir,
-            &commit_sha,
-            candidates,
-            check_first_in_commit,
-        )
-        .await?
-        .unwrap_or_default();
+        let (diff, truncated) =
+            load_commit_single_file_diff(&repo_root, data_dir, &commit_sha, vec![p])
+                .await?
+                .unwrap_or_default();
         return Ok(GitCommitDetail {
             sha: commit_sha,
             author: String::new(),

@@ -10,6 +10,12 @@ use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
 
 #[path = "git_exec.rs"]
 mod exec;
+#[path = "git_listing.rs"]
+mod listing;
+pub(super) use listing::{list_paths, status};
+#[path = "git_submodules.rs"]
+mod submodules;
+pub(super) use submodules::module_changes;
 
 #[cfg(test)]
 use exec::{
@@ -192,6 +198,28 @@ pub(super) async fn resolve_repo_root_with_timeout(
         return Ok(None);
     }
     Ok(parse_repo_root_output(&out.stdout))
+}
+
+/// 只有 Git 明确报告尚无提交时，才以空树作为本轮起点。
+pub(crate) async fn turn_base_sha(dir: &Path) -> Option<String> {
+    if let Some(sha) = read_head_sha(dir).await {
+        return Some(sha);
+    }
+    if !has_git_marker(dir) {
+        return None;
+    }
+    let out = run_git_io(
+        dir,
+        &["status", "--porcelain=v2", "--branch", "-uno"],
+        None,
+        Duration::from_secs(2),
+    )
+    .await
+    .ok()?;
+    if !out.ok || !out.stdout.starts_with("# branch.oid (initial)\n") {
+        return None;
+    }
+    Some(git_file_diff::empty_tree_hash(dir).await.into())
 }
 
 /// 快速只读探测目录当前 Git `HEAD` 提交完整哈希（非 Git 目录免起子进程，无首提交或异常静默返回 `None`）。

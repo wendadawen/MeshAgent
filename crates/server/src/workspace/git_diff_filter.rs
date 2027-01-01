@@ -4,16 +4,13 @@ use crate::workspace::external_files::PathPolicy;
 use crate::workspace::traits::WorkspaceError;
 use mesh_protocol::GitStatusFile;
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(super) struct RepoPaths {
     root: PathBuf,
     policy: PathPolicy,
-    /// 单次 `RepoPaths` 生命周期内缓存已核验的多硬链接 `(dev, ino)` 结果，避免数百文件重复全盘扫描。
-    #[cfg(unix)]
-    inode_cache: RefCell<HashMap<(u64, u64), bool>>,
 }
 
 impl RepoPaths {
@@ -21,40 +18,11 @@ impl RepoPaths {
         Self {
             root: root.to_owned(),
             policy: PathPolicy::new(data),
-            #[cfg(unix)]
-            inode_cache: RefCell::new(HashMap::new()),
         }
     }
 
     pub(super) fn overlaps_data_dir(&self) -> bool {
         self.policy.overlaps_data_dir(&self.root)
-    }
-
-    fn is_sensitive_file_cached(&self, target: &Path) -> bool {
-        if self.policy.is_sensitive(target) {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let Ok(meta) = std::fs::symlink_metadata(target) else {
-                return false;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() <= 1 {
-                return false;
-            }
-            let key = (meta.dev(), meta.ino());
-            if let Some(&hit) = self.inode_cache.borrow().get(&key) {
-                return hit;
-            }
-            let sensitive = self.policy.is_sensitive_inode(&meta);
-            self.inode_cache.borrow_mut().insert(key, sensitive);
-            sensitive
-        }
-        #[cfg(not(unix))]
-        {
-            self.policy.is_sensitive_file(target)
-        }
     }
 
     // 先查逻辑名再查真实目标与底层 inode，任一命中即拦截（覆盖软链与硬链接窃密）。
@@ -63,8 +31,9 @@ impl RepoPaths {
             return false;
         }
         let joined = self.root.join(rel);
-        self.is_sensitive_file_cached(&joined)
-            || std::fs::canonicalize(&joined).is_ok_and(|path| self.is_sensitive_file_cached(&path))
+        self.policy.is_sensitive_file(&joined)
+            || std::fs::canonicalize(&joined)
+                .is_ok_and(|path| path != joined && self.policy.is_sensitive_file(&path))
     }
 
     /// 未跟踪文件只能取仓库内普通文件：复用 `O_NOFOLLOW`、逐级父目录、`(dev, ino)` 与敏感硬链接校验，杜绝 TOCTOU 软链绕过。
@@ -369,11 +338,10 @@ pub(super) fn resolve_single_file_from_name_status(
     paths: &RepoPaths,
     status_z: &str,
     candidates: &[String],
-    first_cand_in_commit: bool,
 ) -> Result<SingleFilePathspec, WorkspaceError> {
     let denied = || WorkspaceError::FileAccessDenied("禁止查看受保护的敏感凭据文件差异".into());
     let entries = parse_name_status_z(status_z);
-    for (idx, cand) in candidates.iter().enumerate() {
+    for cand in candidates {
         let mut matched = false;
         let mut rename_pair: Option<(String, String)> = None;
         for entry in &entries {
@@ -401,14 +369,6 @@ pub(super) fn resolve_single_file_from_name_status(
                 None => SingleFilePathspec::Single(cand.clone()),
             });
         }
-        // 子目录候选 `[prefix/p, p]`：仅当 `prefix/p` 在目标提交树中确实存在时，说明用户查询的是提交内未改动的子目录同名文件，
-        // 严禁继续回退匹配仓库根目录的 `p`；若 `prefix/p` 仅是工作区未跟踪文件，则允许命中提交内的根路径 `p`。
-        if idx == 0 && candidates.len() > 1 && first_cand_in_commit {
-            if paths.sensitive(cand) {
-                return Err(denied());
-            }
-            return Ok(SingleFilePathspec::Untouched);
-        }
     }
     if candidates.iter().any(|c| paths.sensitive(c)) {
         return Err(denied());
@@ -422,19 +382,8 @@ pub(super) async fn resolve_single_file_pathspec(
     status_z: String,
     candidates: Vec<String>,
 ) -> Result<SingleFilePathspec, WorkspaceError> {
-    resolve_single_file_pathspec_with_commit_hint(repo_root, data_dir, status_z, candidates, false)
-        .await
-}
-
-pub(super) async fn resolve_single_file_pathspec_with_commit_hint(
-    repo_root: &Path,
-    data_dir: &Path,
-    status_z: String,
-    candidates: Vec<String>,
-    first_cand_in_commit: bool,
-) -> Result<SingleFilePathspec, WorkspaceError> {
     with_repo_paths(repo_root, data_dir, move |paths| {
-        resolve_single_file_from_name_status(paths, &status_z, &candidates, first_cand_in_commit)
+        resolve_single_file_from_name_status(paths, &status_z, &candidates)
     })
     .await?
 }

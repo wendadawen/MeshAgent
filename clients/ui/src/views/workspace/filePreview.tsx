@@ -482,6 +482,7 @@ export function FilePreviewPane(props: {
           pathInRepo={Boolean(props.gitPath)}
           preferStaged={Boolean(props.gitStaged)}
           deleted={props.deleted}
+          turnReview={Boolean(props.review)}
           gitBaseSha={props.gitBaseSha}
           gitHeadSha={props.gitHeadSha}
           fallbackDiff={props.fallbackDiff}

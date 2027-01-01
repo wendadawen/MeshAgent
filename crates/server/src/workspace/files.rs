@@ -1,7 +1,7 @@
 //! 本机目录选择与工作区只读文件浏览、预览及搜索（放开非敏感外部软链浏览，严格拦截敏感凭据）。
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use mesh_protocol::{DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch};
 
@@ -15,11 +15,11 @@ use super::file_search;
 #[cfg(test)]
 use file_search::{MAX_SEARCH_FILE_BYTES, MAX_SEARCH_MATCHES};
 
-/// 本机文件系统实现（缓存不可变 `Arc<PathPolicy>`，目录遍历合入单次 `spawn_blocking`）。
+/// 本机文件系统实现（每次请求独立核验硬链接，目录遍历合入单次 `spawn_blocking`）。
 #[derive(Clone)]
 pub struct LocalFileSystem {
     data_dir: PathBuf,
-    policy_cache: Arc<OnceLock<Arc<PathPolicy>>>,
+    searches: Arc<file_search::Searches>,
 }
 
 impl std::fmt::Debug for LocalFileSystem {
@@ -30,25 +30,11 @@ impl std::fmt::Debug for LocalFileSystem {
     }
 }
 
-/// 提取 Unix 多硬链接文件 `(dev, ino)` 供批量移出异步运行时核查（`nlink <= 1` 或非 Unix 返回 `None`）。
-fn multi_hardlink_inode(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        (meta.is_file() && meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
-    }
-}
-
 impl LocalFileSystem {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self {
             data_dir,
-            policy_cache: Arc::new(OnceLock::new()),
+            searches: Default::default(),
         }
     }
 }
@@ -73,72 +59,13 @@ pub(crate) fn to_slash_path(path: &Path) -> Option<String> {
 
 /// 单次目录列表返回的最大条目数（避免超大目录全量加载序列化并灌入 `git check-ignore --stdin`）。
 const MAX_LIST_ENTRIES: usize = 2_000;
-const MAX_DIR_SCAN_ENTRIES: usize = 50_000;
+
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_SEARCH_QUERY_BYTES: usize = 1024;
 
-#[derive(Eq, PartialEq)]
-struct DirHeapItem(DirEntryInfo);
-
-impl Ord for DirHeapItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.name.cmp(&other.0.name)
-    }
-}
-
-impl PartialOrd for DirHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Eq, PartialEq)]
-struct FileHeapItem {
-    entry: FileEntry,
-    name_lower: String,
-}
-
-impl FileHeapItem {
-    fn new(entry: FileEntry) -> Self {
-        let name_lower = entry.name.to_lowercase();
-        Self { entry, name_lower }
-    }
-}
-
-impl Ord for FileHeapItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other
-            .entry
-            .is_dir
-            .cmp(&self.entry.is_dir)
-            .then_with(|| self.name_lower.cmp(&other.name_lower))
-            .then_with(|| self.entry.name.cmp(&other.entry.name))
-    }
-}
-
-impl PartialOrd for FileHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn push_bounded<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, item: T, limit: usize) -> bool {
-    if limit == 0 {
-        return true;
-    }
-    if heap.len() < limit {
-        heap.push(item);
-        return false;
-    }
-    if let Some(top) = heap.peek()
-        && item < *top
-    {
-        heap.pop();
-        heap.push(item);
-    }
-    true
-}
-
+#[path = "files_listing.rs"]
+mod listing;
+use listing::{list_dirs_sync, list_files_sync};
 fn map_fs_io_err(err: std::io::Error) -> WorkspaceError {
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         WorkspaceError::FileAccessDenied("系统无权访问该路径".into())
@@ -147,21 +74,11 @@ fn map_fs_io_err(err: std::io::Error) -> WorkspaceError {
     }
 }
 
-/// 校验工作区相对路径安全性：跨平台拒绝空路径、NUL 字节、前导 `/` 或 `\`、Windows 盘符（含 `C:foo`）与 `..` 穿越段。
+/// 使用宿主文件系统的路径分量，保留合法冒号与反斜杠。
 pub fn ensure_safe_rel_path(path: &str) -> Result<&str, WorkspaceError> {
     if path.is_empty() || path.contains('\0') {
         return Err(WorkspaceError::InvalidPath(format!(
             "无效的文件路径: {path}"
-        )));
-    }
-    let bytes = path.as_bytes();
-    if path.starts_with('/')
-        || path.starts_with('\\')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || path.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "禁止越界访问路径: {path}"
         )));
     }
     for comp in Path::new(path).components() {
@@ -241,7 +158,7 @@ async fn resolve_browse_path_with_policy(
         ));
     }
     let rel = rel_path.unwrap_or_default();
-    if rel.starts_with('\\') || external_files::is_absolute_path_str(rel) {
+    if external_files::is_absolute_path_str(rel) {
         return Err(WorkspaceError::InvalidPath(
             "目录必须是工作区相对路径".into(),
         ));
@@ -279,20 +196,21 @@ pub(crate) async fn check_rel_file_ancestors(
 
 impl LocalFileSystem {
     async fn load_path_policy(&self) -> Result<Arc<PathPolicy>, WorkspaceError> {
-        if let Some(cached) = self.policy_cache.get() {
-            return Ok(Arc::clone(cached));
-        }
         let data = self.data_dir.clone();
-        let cache = Arc::clone(&self.policy_cache);
-        tokio::task::spawn_blocking(move || {
-            Arc::clone(cache.get_or_init(|| Arc::new(PathPolicy::new(&data))))
-        })
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))
+        tokio::task::spawn_blocking(move || Arc::new(PathPolicy::new(&data)))
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))
     }
 
     /// 列出指定路径下的子目录（`path` 为空时默认用户主目录），单次 `spawn_blocking` 完成遍历与敏感拦截。
     pub async fn list_dirs(&self, path: Option<&str>) -> Result<DirListing, WorkspaceError> {
+        self.dirs_page(path, None).await
+    }
+    pub(crate) async fn dirs_page(
+        &self,
+        path: Option<&str>,
+        after: Option<String>,
+    ) -> Result<DirListing, WorkspaceError> {
         if path.is_some_and(|p| p.contains('\0')) {
             return Err(WorkspaceError::InvalidPath("目录路径包含非法空字符".into()));
         }
@@ -304,7 +222,7 @@ impl LocalFileSystem {
             None => external_files::home_dir()?,
         };
         let policy = self.load_path_policy().await?;
-        tokio::task::spawn_blocking(move || list_dirs_sync(&raw, &policy))
+        tokio::task::spawn_blocking(move || list_dirs_sync(&raw, &policy, after.as_deref()))
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))?
     }
@@ -315,18 +233,26 @@ impl LocalFileSystem {
         root: &Path,
         rel_path: Option<&str>,
     ) -> Result<Vec<FileEntry>, WorkspaceError> {
-        let (entries, _) = self
-            .list_files_with_limit(root, rel_path, MAX_LIST_ENTRIES)
-            .await?;
+        let (entries, _) = self.files_page(root, rel_path, None).await?;
         Ok(entries)
     }
 
+    pub(crate) async fn files_page(
+        &self,
+        root: &Path,
+        rel_path: Option<&str>,
+        after: Option<String>,
+    ) -> Result<(Vec<FileEntry>, Option<String>), WorkspaceError> {
+        self.list_files_with_limit(root, rel_path, MAX_LIST_ENTRIES, after)
+            .await
+    }
     async fn list_files_with_limit(
         &self,
         root: &Path,
         rel_path: Option<&str>,
         limit: usize,
-    ) -> Result<(Vec<FileEntry>, bool), WorkspaceError> {
+        after: Option<String>,
+    ) -> Result<(Vec<FileEntry>, Option<String>), WorkspaceError> {
         let policy = self.load_path_policy().await?;
         let (canon_root, target, visited_ancestors) =
             resolve_browse_path_with_policy(root, rel_path, &policy).await?;
@@ -339,6 +265,7 @@ impl LocalFileSystem {
                 &visited_ancestors,
                 &policy,
                 limit,
+                after.as_deref(),
             )
         })
         .await
@@ -385,12 +312,24 @@ impl LocalFileSystem {
         root: &Path,
         query: &str,
     ) -> Result<Vec<FileSearchMatch>, WorkspaceError> {
+        self.search_for(root, query, uuid::Uuid::new_v4(), "")
+            .await
+            .map(|v| v.0)
+    }
+    pub(crate) async fn search_for(
+        &self,
+        root: &Path,
+        query: &str,
+        conn: uuid::Uuid,
+        sid: &str,
+    ) -> Result<(Vec<FileSearchMatch>, bool), WorkspaceError> {
+        let stop = self.searches.start(conn, sid);
         if query.len() > MAX_SEARCH_QUERY_BYTES * 2 {
             return Err(WorkspaceError::InvalidPath("搜索关键词超出长度上限".into()));
         }
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         if trimmed.len() > MAX_SEARCH_QUERY_BYTES
             || trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS
@@ -404,195 +343,10 @@ impl LocalFileSystem {
             .await
             .map_err(|err| WorkspaceError::NotFound(format!("{}: {err}", display_path(root))))?;
         let policy = self.load_path_policy().await?;
-        file_search::search_workspace(canon_root, policy, needle)
+        file_search::search_workspace(canon_root, policy, needle, stop)
             .await
             .map_err(|err| WorkspaceError::Io(err.to_string()))
     }
-}
-
-fn list_dirs_sync(raw: &Path, policy: &PathPolicy) -> Result<DirListing, WorkspaceError> {
-    if policy.is_sensitive(raw) {
-        return Err(WorkspaceError::FileAccessDenied(
-            "受保护的敏感凭据路径".into(),
-        ));
-    }
-    let current = std::fs::canonicalize(raw).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => WorkspaceError::NotFound(display_path(raw)),
-        std::io::ErrorKind::PermissionDenied => {
-            WorkspaceError::FileAccessDenied("系统无权访问该路径".into())
-        }
-        _ => WorkspaceError::Io(err.to_string()),
-    })?;
-    if policy.is_sensitive(&current) {
-        return Err(WorkspaceError::FileAccessDenied(
-            "受保护的敏感凭据路径".into(),
-        ));
-    }
-    let meta = std::fs::metadata(&current).map_err(map_fs_io_err)?;
-    if !meta.is_dir() {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "路径不是目录: {}",
-            display_path(&current)
-        )));
-    }
-    if current.to_str().is_none() {
-        return Err(WorkspaceError::InvalidPath("目录路径不是 UTF-8".into()));
-    }
-    let reader = std::fs::read_dir(&current).map_err(map_fs_io_err)?;
-    let mut heap = std::collections::BinaryHeap::new();
-    let (mut scanned, mut truncated, mut scan_capped) = (0usize, false, false);
-    for next in reader {
-        let entry = next.map_err(map_fs_io_err)?;
-        scanned += 1;
-        if scanned > MAX_DIR_SCAN_ENTRIES {
-            scan_capped = true;
-            break;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let child = entry.path();
-        if policy.is_sensitive(&child) {
-            continue;
-        }
-        let Ok(sym_meta) = std::fs::symlink_metadata(&child) else {
-            continue;
-        };
-        let is_dir = if sym_meta.file_type().is_symlink() {
-            let Ok(real) = std::fs::canonicalize(&child) else {
-                continue;
-            };
-            if policy.is_sensitive(&real) {
-                continue;
-            }
-            std::fs::metadata(&real).is_ok_and(|m| m.is_dir())
-        } else {
-            sym_meta.is_dir()
-        };
-        if !is_dir {
-            continue;
-        }
-        let info = DirEntryInfo {
-            name,
-            path: display_path(&child),
-        };
-        if push_bounded(&mut heap, DirHeapItem(info), MAX_LIST_ENTRIES) {
-            truncated = true;
-        }
-    }
-    if truncated || scan_capped {
-        tracing::warn!(dir = %display_path(&current), limit = MAX_LIST_ENTRIES, scan_capped, "子目录数超过上限，已截断返回");
-    }
-    let entries = heap.into_sorted_vec().into_iter().map(|i| i.0).collect();
-    Ok(DirListing {
-        current: display_path(&current),
-        parent: current.parent().map(display_path),
-        entries,
-    })
-}
-
-fn list_files_sync(
-    target: &Path,
-    rel_base: &str,
-    visited_ancestors: &[PathBuf],
-    policy: &PathPolicy,
-    limit: usize,
-) -> Result<(Vec<FileEntry>, bool), WorkspaceError> {
-    let meta = std::fs::metadata(target).map_err(map_fs_io_err)?;
-    if !meta.is_dir() {
-        return Err(WorkspaceError::InvalidPath("目标不是目录".into()));
-    }
-    let reader = std::fs::read_dir(target).map_err(map_fs_io_err)?;
-    let mut heap = std::collections::BinaryHeap::new();
-    let mut hardlinks: Vec<(FileEntry, (u64, u64))> = Vec::new();
-    let (mut scanned, mut truncated, mut scan_capped) = (0usize, false, false);
-    for next in reader {
-        let entry = next.map_err(map_fs_io_err)?;
-        scanned += 1;
-        if scanned > MAX_DIR_SCAN_ENTRIES {
-            scan_capped = true;
-            break;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name == ".git" {
-            continue;
-        }
-        let child = entry.path();
-        if policy.is_sensitive(&child) {
-            continue;
-        }
-        let Ok(sym_meta) = std::fs::symlink_metadata(&child) else {
-            continue;
-        };
-        let child_meta = if sym_meta.file_type().is_symlink() {
-            let Ok(real) = std::fs::canonicalize(&child) else {
-                continue;
-            };
-            if policy.is_sensitive(&real) {
-                continue;
-            }
-            let Ok(m) = std::fs::metadata(&real) else {
-                continue;
-            };
-            if m.is_dir() && visited_ancestors.iter().any(|anc| anc.starts_with(&real)) {
-                continue;
-            }
-            m
-        } else {
-            sym_meta
-        };
-        let hl_inode = multi_hardlink_inode(&child_meta);
-        let logical = Path::new(rel_base).join(&name);
-        let Some(rel) = to_slash_path(&logical) else {
-            continue;
-        };
-        let is_dir = child_meta.is_dir();
-        let item = FileEntry {
-            name,
-            path: rel,
-            is_dir,
-            size: if is_dir { 0 } else { child_meta.len() },
-            git_status: None,
-            git_ignored: false,
-            git_staged: false,
-            git_path: None,
-        };
-        if let Some(inode) = hl_inode {
-            hardlinks.push((item, inode));
-        } else if push_bounded(&mut heap, FileHeapItem::new(item), limit) {
-            truncated = true;
-        }
-    }
-    if !hardlinks.is_empty() {
-        #[cfg(unix)]
-        let blocked_inodes =
-            policy.find_sensitive_inodes(&hardlinks.iter().map(|(_, id)| *id).collect::<Vec<_>>());
-        #[cfg(not(unix))]
-        let blocked_inodes = std::collections::HashSet::<(u64, u64)>::new();
-        for (entry, inode) in hardlinks {
-            if !blocked_inodes.contains(&inode)
-                && push_bounded(&mut heap, FileHeapItem::new(entry), limit)
-            {
-                truncated = true;
-            }
-        }
-    }
-    let any_truncated = truncated || scan_capped;
-    if any_truncated {
-        tracing::warn!(dir = %display_path(target), limit, scan_capped, "目录条目数超过上限，已截断返回");
-    }
-    Ok((
-        heap.into_sorted_vec()
-            .into_iter()
-            .map(|i| i.entry)
-            .collect(),
-        any_truncated,
-    ))
 }
 
 #[cfg(test)]

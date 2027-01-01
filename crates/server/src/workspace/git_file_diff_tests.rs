@@ -76,7 +76,7 @@ async fn dual_staged_unstaged_and_commit_range_and_last_commit_fallback()
     assert_eq!(unstaged_only.source, GitDiffSource::Unstaged);
     assert!(unstaged_only.diff.contains("+    let w = 3;"));
 
-    // 2) 本轮连续提交 2 笔：Auto 传入 base_sha/head_sha 时，精准返回 TurnCommit 合并净 Diff。
+    // 2) 本轮连续提交 2 笔：Turn 传入 base_sha/head_sha 时，精准返回 TurnCommit 合并净 Diff。
     git_commit_staged(root, "step 1: v=2");
     git(root, &["add", "app.rs"]);
     git_commit_staged(root, "step 2: add w");
@@ -85,18 +85,20 @@ async fn dual_staged_unstaged_and_commit_range_and_last_commit_fallback()
         .ok_or_else(|| WorkspaceError::Git("missing head sha".into()))?;
     assert_ne!(base_sha, head_sha);
 
+    std::fs::write(root.join("app.rs"), "later").unwrap();
     let turn_res = ops
         .git_diff(
             root,
             GitDiffQuery {
                 path: Some("app.rs"),
-                scope: GitDiffScope::Auto,
+                scope: GitDiffScope::Turn,
                 base_sha: Some(&base_sha),
                 head_sha: Some(&head_sha),
                 ..Default::default()
             },
         )
         .await?;
+    git(root, &["restore", "app.rs"]);
     assert_eq!(turn_res.source, GitDiffSource::TurnCommit);
     assert!(!turn_res.has_unstaged && !turn_res.has_staged);
     assert!(turn_res.diff.contains("+    let v = 2;"));
@@ -366,6 +368,18 @@ async fn unborn_head_submodule_multi_repo_and_merge_fallback_diffs_work()
         )
         .await?;
     assert!(untracked_head.diff.contains("+hello unborn"));
+    for scope in [GitDiffScope::Head, GitDiffScope::Unstaged] {
+        let all = ops
+            .git_diff(
+                unborn,
+                GitDiffQuery {
+                    scope,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(all.diff.contains("+hello unborn"));
+    }
 
     let am_auto = ops
         .git_diff(

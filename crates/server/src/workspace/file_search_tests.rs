@@ -103,13 +103,16 @@ async fn search_blocks_intermediate_symlink_directory_escape() -> TestRes {
 
     let canon_root = std::fs::canonicalize(root.path())?;
     let policy = crate::workspace::external_files::PathPolicy::new(std::path::Path::new(""));
-    let direct = super::rank_and_search(
+    let mut results = super::Results::default();
+    let (_tx, cancel) = tokio::sync::watch::channel(());
+    results.scan(
         &canon_root,
         &policy,
-        vec!["linked_dir/leak.txt".to_owned(), "safe.txt".to_owned()],
         "super_secret_token_xyz",
+        vec!["linked_dir/leak.txt".into(), "safe.txt".into()],
+        &cancel,
     );
-    assert!(direct.is_empty(), "rank_and_search 必须拦截中间目录软链");
+    assert!(results.finish().0.is_empty(), "拒绝中间目录软链");
     Ok(())
 }
 
@@ -169,10 +172,12 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
 
     // 向 Git 索引批量注入 6500 条排在字母序最前的 `aaa_generated/item_XXXX.txt`，无需落盘 6500 个物理文件。
     let empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    let mut index_lines = String::with_capacity(6500 * 80);
+    // 超过普通 Git 管道的 2 MiB 限额。
+    let component = "a".repeat(160);
+    let mut index_lines = String::with_capacity(6500 * 420);
     for i in 0..6500 {
         index_lines.push_str(&format!(
-            "100644 {empty_blob} 0\taaa_generated/item_{i:04}.txt\n"
+            "100644 {empty_blob} 0\taaa_generated/{component}/{component}/item_{i:04}.txt\n"
         ));
     }
     let mut child = Command::new("git")
@@ -187,6 +192,14 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
     assert!(child.wait()?.success());
 
     let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    std::fs::write(root.join("zzz"), "末尾唯一正文")?;
+    git(root, &["add", "zzz"]);
+    assert!(
+        fs.search_files(root, "末尾唯一正文")
+            .await?
+            .iter()
+            .any(|m| m.path == "zzz" && m.line == Some(1))
+    );
     for (query, expected) in [
         ("CoreEngine", "src/CoreEngine.rs"),
         ("smoke_suite", "tests/smoke_suite.rs"),
@@ -252,4 +265,35 @@ async fn search_files_rejects_overlong_query_chars_and_bytes() -> TestRes {
         Err(crate::workspace::traits::WorkspaceError::InvalidPath(_))
     ));
     Ok(())
+}
+
+#[tokio::test]
+async fn search_decodes_utf16_with_bom() -> TestRes {
+    let root = TestDir::new("utf16-search");
+    std::fs::write(
+        root.path().join("doc"),
+        "\u{feff}中文A"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let fs = LocalFileSystem::with_data_dir(PathBuf::new());
+    assert!(
+        fs.search_files(root.path(), "中文A")
+            .await?
+            .iter()
+            .any(|m| m.line == Some(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn newer_search_only_cancels_same_connection_and_session() {
+    let searches = super::Searches::default();
+    let conn = uuid::Uuid::nil();
+    let old = searches.start(conn, "a");
+    let other = searches.start(conn, "b");
+    let next = searches.start(conn, "a");
+    assert!(old.has_changed().is_err());
+    assert!(next.has_changed().is_ok() && other.has_changed().is_ok());
 }

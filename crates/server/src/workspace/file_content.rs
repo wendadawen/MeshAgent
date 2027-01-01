@@ -114,7 +114,11 @@ fn try_decode_utf16_bom(buf: &[u8], truncated: bool) -> Option<Option<String>> {
     Some(Some(out))
 }
 
-fn decode_text_preview(mut buf: Vec<u8>, read_limit: usize, size: u64) -> (String, bool, bool) {
+pub(super) fn decode_text_preview(
+    mut buf: Vec<u8>,
+    read_limit: usize,
+    size: u64,
+) -> (String, bool, bool) {
     let truncated = buf.len() > read_limit || size > read_limit as u64;
     if buf.len() > read_limit {
         buf.truncate(read_limit);
@@ -187,12 +191,6 @@ fn open_regular_file_sync(
             "目标不是已授权的普通文件".into(),
         ));
     }
-    if policy.is_sensitive_inode(&before) {
-        return Err(WorkspaceError::FileAccessDenied(
-            "受保护的敏感凭据硬链接路径".into(),
-        ));
-    }
-
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     super::external_files::apply_no_follow_nonblock(&mut options);
@@ -203,7 +201,7 @@ fn open_regular_file_sync(
             "目标不是已授权的普通文件".into(),
         ));
     }
-    if policy.is_sensitive_inode(&after) {
+    if policy.is_sensitive(path) || policy.is_sensitive_inode(&after) {
         return Err(WorkspaceError::FileAccessDenied(
             "受保护的敏感凭据硬链接路径".into(),
         ));

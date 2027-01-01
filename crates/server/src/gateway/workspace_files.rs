@@ -111,35 +111,6 @@ async fn resolve_file_with_root(
     if policy.is_sensitive(&canon) {
         return Err(sensitive());
     }
-    // 复核规范目标的底层 inode（nlink > 1 时扫描 data_dir 敏感目录），阻断同 UID 硬链接窃取 Hub 密钥或数据库。
-    let canon_check = canon.clone();
-    let hardlink_sensitive = tokio::task::spawn_blocking(move || {
-        let meta = std::fs::symlink_metadata(&canon_check)?;
-        Ok::<bool, std::io::Error>(
-            !meta.file_type().is_symlink() && meta.is_file() && policy.is_sensitive_inode(&meta),
-        )
-    })
-    .await
-    .map_err(|_| sensitive())?;
-    match hardlink_sensitive {
-        Ok(true) => return Err(sensitive()),
-        Ok(false) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ErrorPayload::new(
-                ErrorCode::PathNotFound,
-                "源文件已移动或删除",
-            ));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(ErrorPayload::new(
-                ErrorCode::FileAccessDenied,
-                "系统无权读取该文件",
-            ));
-        }
-        Err(err) => {
-            return Err(ErrorPayload::new(ErrorCode::InvalidInput, err.to_string()));
-        }
-    }
     let inside_root = canon_root.as_deref().filter(|r| canon.starts_with(r));
     Ok(ScopedFile::new(canon, inside_root, clean_rel))
 }
@@ -246,7 +217,7 @@ fn check_arbitrary_path_symlink_loops(
             continue;
         }
         current.push(&part);
-        if policy.is_sensitive(&current) {
+        if !policy.may_traverse(&current) {
             return Err(sensitive());
         }
         let Ok(meta) = std::fs::symlink_metadata(&current) else {
@@ -402,6 +373,14 @@ mod hardlink_tests {
         tokio::fs::create_dir_all(data.join("runtime/bg-tokens")).await?;
         tokio::fs::create_dir_all(data.join("sessions/other")).await?;
 
+        let sandbox = data.join("sessions/other/workspace");
+        tokio::fs::create_dir_all(&sandbox).await?;
+        let doc = sandbox.join("示例 文件.md");
+        tokio::fs::write(&doc, "ok").await?;
+        let absolute = resolve_file_with_root(&sandbox, &data, doc.to_str().unwrap())
+            .await
+            .map_err(|e| e.detail)?;
+        assert_eq!(absolute.path, std::fs::canonicalize(&doc)?);
         let targets = [
             (
                 "noise.key",
@@ -417,11 +396,18 @@ mod hardlink_tests {
         for (alias, real, content) in targets {
             tokio::fs::write(&real, content).await?;
             std::fs::hard_link(&real, project.join(alias))?;
-            let err = resolve_file_with_root(&project, &data, alias)
+            let scoped = resolve_file_with_root(&project, &data, alias)
                 .await
-                .err()
-                .ok_or_else(|| format!("硬链接到 {alias} 必须被拦截"))?;
-            assert_eq!(err.code, ErrorCode::FileAccessDenied);
+                .map_err(|e| e.detail)?;
+            let fs = crate::workspace::LocalFileSystem::with_data_dir(data.clone());
+            assert!(matches!(
+                fs.read_external_file(&scoped.path).await,
+                Err(crate::workspace::WorkspaceError::FileAccessDenied(_))
+            ));
+            assert!(matches!(
+                fs.read_file_chunk(&scoped.path, 0, None).await,
+                Err(crate::workspace::WorkspaceError::FileAccessDenied(_))
+            ));
         }
         // 多跳软链环经 `..` 相对路径与绝对路径均必须被拦截（V50-881）。
         let loop_a = project.join("loop_a");

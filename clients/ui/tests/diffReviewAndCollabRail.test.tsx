@@ -135,6 +135,7 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
       <FileDiffView
         sessionId="s1"
         path="src/app.ts"
+        turnReview
         gitBaseSha="111111100000"
         gitHeadSha="abcdef1234567890"
         refreshTick={0}
@@ -142,6 +143,15 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
     );
 
     await screen.findByText(diffLine("+new"));
+    expect(diffSpy).toHaveBeenCalledWith(
+      "s1",
+      "src/app.ts",
+      expect.objectContaining({
+        scope: "turn",
+        baseSha: "111111100000",
+        headSha: "abcdef1234567890",
+      }),
+    );
     expect(screen.getByText("本轮提交 (2 笔)")).toBeTruthy();
     expect(screen.getByText("1111111..abcdef1")).toBeTruthy();
     expect(screen.getByText("fix: 提交后照样看 diff")).toBeTruthy();
@@ -193,12 +203,14 @@ describe("方案 A 文件变更与 Diff 审阅全链路回归", () => {
     render(
       <FileDiffView
         sessionId="s1"
+        turnReview
         path="plain/note.txt"
         fallbackDiff={"--- a/plain/note.txt\n+++ b/plain/note.txt\n@@ -1 +1 @@\n-a\n+b\n"}
         refreshTick={0}
       />,
     );
     await screen.findByText("本轮修改差异");
+    expect(workspace.loadGitDiff).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "忽略空白" })).toBeNull();
   });
 

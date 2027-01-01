@@ -120,33 +120,41 @@ pub async fn snapshot_group_descendants_lite(leader_pid: u32) -> Vec<(u32, Strin
         let Some(rows) = proc_ops::snapshot_process_records().await else {
             return Vec::new();
         };
-        if rows.iter().any(|row| row.pid == leader_pid) {
-            return Vec::new();
-        }
-        let mut selected = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        for row in &rows {
-            if !row.zombie && row.pgid == leader_pid && selected.insert(row.pid) {
-                out.push((row.pid, row.started.clone()));
-            }
-        }
-        let mut cursor = 0usize;
-        while cursor < out.len() {
-            let parent_pid = out[cursor].0;
-            cursor += 1;
-            for row in &rows {
-                if !row.zombie && row.ppid == parent_pid && selected.insert(row.pid) {
-                    out.push((row.pid, row.started.clone()));
-                }
-            }
-        }
-        out
+        collect_unreused_group_descendants(leader_pid, &rows)
     }
     #[cfg(not(unix))]
     {
         let _ = leader_pid;
         Vec::new()
     }
+}
+
+#[cfg(unix)]
+fn collect_unreused_group_descendants(
+    leader_pid: u32,
+    rows: &[proc_ops::ProcessRecord],
+) -> Vec<(u32, String)> {
+    if rows.iter().any(|row| row.pid == leader_pid) {
+        return Vec::new();
+    }
+    let mut selected = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.zombie && row.pgid == leader_pid && selected.insert(row.pid) {
+            out.push((row.pid, row.started.clone()));
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let parent_pid = out[cursor].0;
+        cursor += 1;
+        for row in rows {
+            if !row.zombie && row.ppid == parent_pid && selected.insert(row.pid) {
+                out.push((row.pid, row.started.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// 批量查询多个进程的 `(pgid, started)` 存活身份（自动过滤僵尸态；Linux 读 `/proc`，macOS 单次 `ps -p`）。
@@ -293,6 +301,32 @@ pub fn background_command(bin: &Path, cwd: &Path) -> Command {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collect_unreused_group_descendants_skips_when_leader_pid_is_reused() {
+        let rows = proc_ops::parse_process_records_with_stat(
+            "500 1 999 S Sat Dec 5 13:34:05 2026\n\
+         501 1 500 S Sat Dec 5 13:34:05 2026\n",
+        );
+        assert!(
+            collect_unreused_group_descendants(500, &rows).is_empty(),
+            "快照中存在 pid == leader_pid 说明已被复用，绝不能查杀"
+        );
+
+        let unreused = proc_ops::parse_process_records_with_stat(
+            "501 1 500 S Sat Dec 5 13:34:05 2026\n\
+         503 1 500 Z Sat Dec 5 13:34:05 2026\n\
+         502 501 502 S Sat Dec 5 13:34:06 2026\n\
+         600 1 600 S Sat Dec 5 13:34:06 2026\n",
+        );
+        assert_eq!(
+            collect_unreused_group_descendants(500, &unreused),
+            vec![
+                (501, "Sat Dec 5 13:34:05 2026".to_owned()),
+                (502, "Sat Dec 5 13:34:06 2026".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn raise_nofile_limit_lifts_low_macos_gui_soft_limit() -> Result<(), Box<dyn std::error::Error>>

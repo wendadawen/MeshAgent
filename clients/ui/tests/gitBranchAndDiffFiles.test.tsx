@@ -84,6 +84,12 @@ describe("GitTab 分支总改动独立切页", () => {
     expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
     expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
 
+    fireEvent.click(screen.getByRole("button", { name: "搜索提交" }));
+    fireEvent.change(screen.getByPlaceholderText("搜索提交或 SHA"), {
+      target: { value: "feature" },
+    });
+    await waitFor(() => expect(workspace.loadGitGraph).toHaveBeenCalledTimes(2));
+    expect(branchSpy).toHaveBeenCalledTimes(1);
     fireEvent.click(branchTab);
     const box = container.querySelector("[data-branch-diff-box]") as HTMLElement;
     expect(box).not.toBeNull();

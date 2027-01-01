@@ -329,11 +329,14 @@ describe("QuickFileOpen 与 AppShell Mod+P 集成", () => {
   it("搜索词防抖 140ms 调用 searchWorkspaceFiles，按文件名/路径/内容优先级排序并携带行号打开", async () => {
     vi.useFakeTimers();
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
-    const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue([
-      { path: "src/notes.md", line: 42, preview: "alpha match line" },
-      { path: "src/alpha/helper.ts", line: null, preview: null },
-      { path: "src/alpha.ts", line: null, preview: null },
-    ]);
+    const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue({
+      matches: [
+        { path: "src/notes.md", line: 42, preview: "alpha match line" },
+        { path: "src/alpha/helper.ts", line: null, preview: null },
+        { path: "src/alpha.ts", line: null, preview: null },
+      ],
+      truncated: false,
+    });
     const onClose = vi.fn();
 
     render(<QuickFileOpen open sessionId="s1" hubId="hub-1" onClose={onClose} />);

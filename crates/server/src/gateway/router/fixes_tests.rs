@@ -226,6 +226,7 @@ async fn archived_sessions_reject_mutating_and_sandbox_creating_routes() -> Test
             pid: 99999,
         },
         Command::WorkspaceListFiles {
+            after: None,
             session_id: archived.id.clone(),
             path: None,
         },

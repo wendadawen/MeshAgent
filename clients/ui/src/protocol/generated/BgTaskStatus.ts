@@ -3,4 +3,4 @@
 /**
  * 托管后台任务运行态。
  */
-export type BgTaskStatus = "running" | "completed" | "failed" | "stopped";
+export type BgTaskStatus = "running" | "pending" | "completed" | "failed" | "stopped";

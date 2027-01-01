@@ -45,6 +45,9 @@ pub enum Reply {
         quotas: Vec<ProviderQuota>,
     },
     Dirs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        next: Option<String>,
         current: String,
         parent: Option<String>,
         entries: Vec<DirEntryInfo>,
@@ -123,12 +126,16 @@ pub enum Reply {
         servers: Vec<ExternalMcpServer>,
     },
     WorkspaceFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        next: Option<String>,
         entries: Vec<FileEntry>,
     },
     WorkspaceFile(FileContent),
     FileChunk(FileChunk),
     WorkspaceSearch {
         matches: Vec<FileSearchMatch>,
+        truncated: bool,
     },
     WorkspaceGitGraph {
         current_branch: Option<String>,
@@ -227,6 +234,7 @@ impl fmt::Debug for Reply {
             Self::Providers { providers } => fmt_reply_struct!(f, "Providers", providers),
             Self::Quotas { quotas } => fmt_reply_struct!(f, "Quotas", quotas),
             Self::Dirs {
+                next: _,
                 current,
                 parent,
                 entries,
@@ -275,10 +283,12 @@ impl fmt::Debug for Reply {
             Self::QueuedMessage { message } => fmt_reply_struct!(f, "QueuedMessage", message),
             Self::Processes { processes } => fmt_reply_struct!(f, "Processes", processes),
             Self::ExternalMcps { servers } => fmt_reply_struct!(f, "ExternalMcps", servers),
-            Self::WorkspaceFiles { entries } => fmt_reply_struct!(f, "WorkspaceFiles", entries),
+            Self::WorkspaceFiles { entries, .. } => fmt_reply_struct!(f, "WorkspaceFiles", entries),
             Self::WorkspaceFile(v) => f.debug_tuple("WorkspaceFile").field(v).finish(),
             Self::FileChunk(v) => f.debug_tuple("FileChunk").field(v).finish(),
-            Self::WorkspaceSearch { matches } => fmt_reply_struct!(f, "WorkspaceSearch", matches),
+            Self::WorkspaceSearch { matches, truncated } => {
+                fmt_reply_struct!(f, "WorkspaceSearch", matches, truncated)
+            }
             Self::WorkspaceGitGraph {
                 current_branch,
                 repo_prefix,

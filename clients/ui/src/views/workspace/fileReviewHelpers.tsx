@@ -122,12 +122,15 @@ export function makeDeletedPreviewFile(path: string): FileContent {
   };
 }
 
-/** 校验仓库相对路径不包含控制符、绝对前缀、盘符、波浪号或 `..` 越界段。 */
+/** Git 提供的是 Hub 上的字面路径。 */
 export function isSafeRepoRelativePath(raw: string): boolean {
-  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return false;
-  if (raw.startsWith("/") || raw.startsWith("\\") || raw.startsWith("~")) return false;
-  if (/^[a-zA-Z]:/.test(raw)) return false;
-  return raw.split(/[\\/]/).every((seg) => seg !== "..");
+  return (
+    Boolean(raw) &&
+    !raw.includes("\0") &&
+    !raw.startsWith("/") &&
+    !raw.startsWith("~/") &&
+    !raw.split("/").includes("..")
+  );
 }
 
 /** 将 Git 仓库根相对路径换算为当前会话工作目录相对路径（兼容子目录会话、兄弟目录与首尾含空格文件名）。 */
@@ -284,15 +287,21 @@ export function toRequestOpenOptions(req: FileOpenRequest): OpenFileOptions {
 
 export const FileSearchResults = memo(function FileSearchResults(props: {
   matches: readonly FileSearchMatch[];
+  partial: boolean;
   tree: Record<string, FileEntry[]>;
   onOpen: (path: string, line: number | undefined, entry: FileEntry | undefined) => void;
 }) {
   const icons = useSymbolIcons();
   if (props.matches.length === 0) {
-    return <div className={chrome.paneEmpty}>未找到匹配项</div>;
+    return (
+      <div className={chrome.paneEmpty}>
+        {props.partial ? "未搜完，请缩小范围" : "未找到匹配项"}
+      </div>
+    );
   }
   return (
     <>
+      {props.partial ? <div className={tabStyles.matchPreview}>仅显示部分结果</div> : null}
       {props.matches.map((m, i) => {
         const known = findTreeEntry(props.tree, m.path);
         return (

@@ -205,7 +205,7 @@ async fn restore_session(
             if *mgr.stopping.borrow() || mgr.is_session_closed(&sid) {
                 return;
             }
-            mgr.deliver_pending(&sid, &task, &gate).await;
+            mgr.deliver_pending(&sid, &task, &gate, true).await;
         });
     }
 }

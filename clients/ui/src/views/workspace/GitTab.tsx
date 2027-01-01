@@ -390,6 +390,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                 files={branchDiff.files}
                 totalCount={branchTotalCount}
                 totals={branchDiff.totals}
+                truncated={branchDiff.summary?.truncated}
                 repoPrefix={git.graph?.repo_prefix}
                 selectedPath={branchDiff.activeDiff?.path ?? null}
                 loading={branchDiff.loadingSummary}

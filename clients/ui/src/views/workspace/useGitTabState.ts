@@ -118,7 +118,7 @@ export function useGitTabState(
   }, []);
 
   const reload = useCallback(
-    async (branchVal: string, queryVal: string, limitVal: number) => {
+    async (branchVal: string, queryVal: string, limitVal: number, refresh = false) => {
       if (useMesh.getState().connection.state !== "connected") return;
       const alive = guard.begin("graph");
       setLoading(true);
@@ -143,7 +143,7 @@ export function useGitTabState(
           return;
         }
         setGraph(data);
-        setGraphTick((n) => n + 1);
+        if (refresh) setGraphTick((n) => n + 1);
       } catch (err) {
         if (alive()) {
           // 仅在原翻页请求本身失败时回滚 limit，防止搜索/切分支打断后的跨操作误回滚。
@@ -524,8 +524,21 @@ export function useGitTabState(
     fileDiffCacheRef.current = new Map();
     setCommitDetails(new Map());
     setFileDiffCache(new Map());
-    void reload(selectedBranch, searchText, limit);
+    void reload(selectedBranch, searchText, limit, true);
   }, [clearSearchTimer, guard, reload, selectedBranch, searchText, limit]);
+
+  const busy = useMesh((s) => {
+    const status = s.sessions.find((x) => x.id === session.id)?.status ?? session.status;
+    return status === "running" || status === "waiting_approval";
+  });
+  const needsRefresh = useRef(busy);
+  useEffect(() => {
+    if (busy) needsRefresh.current = true;
+    else if (active && connected && needsRefresh.current) {
+      needsRefresh.current = false;
+      void reload(selectedBranch, searchText, limit, true);
+    }
+  }, [busy, active, connected, reload, selectedBranch, searchText, limit]);
 
   const clearSubDiffs = useCallback(() => {
     commitReturnToRef.current = null;

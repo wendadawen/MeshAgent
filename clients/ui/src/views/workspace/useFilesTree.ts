@@ -39,6 +39,7 @@ export function useFilesTree(opts: {
 }) {
   const { session, connected, active = true, treeVisible = true, guard } = opts;
   const visible = active && treeVisible;
+  const [pages, setPages] = useState<Record<string, string | undefined>>({});
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
   const treeRef = useRef(tree);
   treeRef.current = tree;
@@ -50,6 +51,7 @@ export function useFilesTree(opts: {
   const [loadingDir, setLoadingDir] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState<FileSearchMatch[] | null>(null);
+  const [partial, setPartial] = useState(false);
   const [searching, setSearching] = useState(false);
   const [focusDir, setFocusDir] = useState<{ path: string; tick: number } | null>(null);
   const [revealTick, setRevealTick] = useState(0);
@@ -70,14 +72,23 @@ export function useFilesTree(opts: {
   useEffect(() => clearFocusDir, [clearFocusDir]);
 
   const loadDir = useCallback(
-    async (rel: string, loadOpts?: { silentMissing?: boolean }): Promise<FileEntry[] | null> => {
+    async (
+      rel: string,
+      loadOpts?: { silentMissing?: boolean; after?: string },
+    ): Promise<FileEntry[] | null> => {
       const alive = guard.begin(`dir:${rel}`);
       setLoadingDir((prev) => ({ ...prev, [rel]: true }));
       try {
-        const res = await listWorkspaceFiles(session.id, rel || null);
+        const res = loadOpts?.after
+          ? await listWorkspaceFiles(session.id, rel || null, loadOpts.after)
+          : await listWorkspaceFiles(session.id, rel || null);
         if (!alive()) return null;
-        setTree((prev) => ({ ...prev, [rel]: res.entries }));
-        return res.entries;
+        const entries = loadOpts?.after
+          ? [...(treeRef.current[rel] ?? []), ...res.entries]
+          : res.entries;
+        setPages((prev) => ({ ...prev, [rel]: res.next }));
+        setTree((prev) => ({ ...prev, [rel]: entries }));
+        return entries;
       } catch (err) {
         if (alive()) {
           if (loadOpts?.silentMissing && rel !== "" && toError(err).code === "path_not_found") {
@@ -238,7 +249,10 @@ export function useFilesTree(opts: {
       setSearching(true);
       void searchWorkspaceFiles(session.id, q)
         .then((res) => {
-          if (alive()) setMatches(res);
+          if (alive()) {
+            setMatches(res.matches);
+            setPartial(res.truncated);
+          }
         })
         .catch((err) => {
           if (alive()) {
@@ -427,6 +441,8 @@ export function useFilesTree(opts: {
   return {
     tree,
     treeRef,
+    pages,
+    loadMore: (rel: string) => void loadDir(rel, { after: pages[rel] }),
     expanded,
     loadingDir,
     dirtyOnly,
@@ -435,6 +451,7 @@ export function useFilesTree(opts: {
     query,
     setQuery,
     matches,
+    partial,
     searching,
     focusDir,
     clearFocusDir,

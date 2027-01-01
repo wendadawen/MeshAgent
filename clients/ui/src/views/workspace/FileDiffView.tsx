@@ -61,6 +61,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
   pathInRepo?: boolean;
   preferStaged?: boolean;
   deleted?: boolean;
+  turnReview?: boolean;
   gitBaseSha?: string;
   gitHeadSha?: string;
   fallbackDiff?: string;
@@ -103,7 +104,11 @@ export const FileDiffView = memo(function FileDiffView(props: {
     key: scopeKey,
     scope: "auto",
   });
-  const scopeMode: GitDiffScope = scopeState.key === scopeKey ? scopeState.scope : "auto";
+  const scopeMode: GitDiffScope = props.turnReview
+    ? "turn"
+    : scopeState.key === scopeKey
+      ? scopeState.scope
+      : "auto";
   const setScopeMode = useCallback(
     (next: GitDiffScope) => setScopeState({ key: scopeKey, scope: next }),
     [scopeKey],
@@ -125,7 +130,10 @@ export const FileDiffView = memo(function FileDiffView(props: {
   useEffect(() => {
     const valid = guard.begin("diff");
     // 项目外绝对路径不在当前项目 Git 仓库内：直接展示本轮捕获的工具 Diff，无 Diff 时平滑回退源码。
-    if (isAbsoluteFilePath(workspacePath)) {
+    if (
+      isAbsoluteFilePath(workspacePath) ||
+      (scopeMode === "turn" && (!gitHeadSha || !gitBaseSha))
+    ) {
       if (fallbackDiff?.trim()) {
         setState({
           loaded: true,
@@ -138,7 +146,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
           fromTurnFallback: true,
           error: null,
         });
-      } else if (!deleted && autoOpened && onEmptyAutoFallback) {
+      } else if (scopeMode !== "turn" && !deleted && autoOpened && onEmptyAutoFallback) {
         onEmptyAutoFallback();
       } else {
         setState({
@@ -180,7 +188,13 @@ export const FileDiffView = memo(function FileDiffView(props: {
         const isCommitOrDirty = res.source !== "empty";
         const useFallback = !liveDiff && !isCommitOrDirty && Boolean(fallbackDiff?.trim());
         const finalDiff = useFallback ? (fallbackDiff ?? "") : res.diff;
-        if (!finalDiff.trim() && !deleted && autoOpened && !isCommitOrDirty) {
+        if (
+          !finalDiff.trim() &&
+          scopeMode !== "turn" &&
+          !deleted &&
+          autoOpened &&
+          !isCommitOrDirty
+        ) {
           onEmptyAutoFallback?.();
           return;
         }

@@ -77,6 +77,7 @@ beforeEach(() => {
     if (req.type === "workspace_search_files") {
       return {
         type: "workspace_search",
+        truncated: false,
         matches: [
           { path: "src/views/composer/Composer.tsx", line: null, preview: null },
           { path: "src/state/drafts.ts", line: null, preview: null },

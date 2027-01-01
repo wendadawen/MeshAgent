@@ -55,6 +55,7 @@ function useTreeRowHeight(): number {
 }
 
 type FlatTreeNode =
+  | { kind: "more"; key: string; rel: string; depth: number; visualDepth: number }
   | {
       kind: "dir";
       key: string;
@@ -80,6 +81,7 @@ function flattenTree(
   expanded: Record<string, boolean>,
   loadingDir: Record<string, boolean>,
   filter: FileTreeFilter,
+  pages?: Record<string, string | undefined>,
 ): FlatTreeNode[] {
   const out: FlatTreeNode[] = [];
   const walk = (rel: string, depth: number, ancestors: Set<string>) => {
@@ -129,6 +131,7 @@ function flattenTree(
         });
       }
     }
+    if (pages?.[rel]) out.push({ kind: "more", key: "/" + rel, rel, depth, visualDepth });
   };
   walk("", 0, new Set());
   return out;
@@ -145,6 +148,8 @@ const handleCtxPos = (e: MouseEvent<HTMLElement>): { x: number; y: number } => {
 
 export const FileTree = memo(function FileTree(props: {
   tree: Record<string, FileEntry[]>;
+  pages?: Record<string, string | undefined>;
+  onMore?: (rel: string) => void;
   expanded: Record<string, boolean>;
   loadingDir: Record<string, boolean>;
   filter: FileTreeFilter;
@@ -193,8 +198,8 @@ export const FileTree = memo(function FileTree(props: {
   const icons = useSymbolIcons();
   const rootEntries = tree[""];
   const nodes = useMemo(
-    () => (rootEntries ? flattenTree(tree, expanded, loadingDir, filter) : []),
-    [rootEntries, tree, expanded, loadingDir, filter],
+    () => (rootEntries ? flattenTree(tree, expanded, loadingDir, filter, props.pages) : []),
+    [rootEntries, tree, expanded, loadingDir, filter, props.pages],
   );
   const focusIdx = useMemo(() => {
     if (!focusDir) return -1;
@@ -425,6 +430,21 @@ export const FileTree = memo(function FileTree(props: {
       ) : null}
       {visible.map((node, sliceIdx) => {
         const nodeIdx = virtualized ? start + sliceIdx : sliceIdx;
+        if (node.kind === "more")
+          return (
+            <button
+              key={node.key}
+              type="button"
+              className={styles.row}
+              data-depth={node.visualDepth}
+              data-tree-key={node.key}
+              disabled={loadingDir[node.rel]}
+              onKeyDown={(e) => handleRowKeyDown(e, node, nodeIdx)}
+              onClick={() => props.onMore?.(node.rel)}
+            >
+              加载更多
+            </button>
+          );
         if (node.kind === "dir") {
           const { compact, open, busy, statusTitle, depth, visualDepth, ancestors } = node;
           const isFocused = Boolean(

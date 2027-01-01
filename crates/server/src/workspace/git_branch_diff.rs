@@ -6,24 +6,22 @@ use std::path::Path;
 
 use mesh_protocol::{GitBranchDiff, GitFileChange};
 
-use super::file_content::is_probably_binary;
+use super::file_content::decode_text_preview;
 use super::files::{ensure_safe_rel_path, to_slash_path};
 use super::git::{
     resolve_repo_root, run_git, run_git_bounded, run_git_stdout, run_single_file_full_diff,
 };
-use super::git_diff_filter::{parse_commit_files, parse_porcelain_z, with_repo_paths};
+use super::git_diff_filter::{parse_commit_files, with_repo_paths};
 use super::git_file_diff::{
-    build_confirmed_untracked_preview_budget, build_untracked_preview,
-    collect_tainted_staged_targets, resolve_worktree_pathspec_from_status,
-    strip_tainted_diff_sections, verify_staged_rename_safety,
+    append_untracked, build_untracked_preview, collect_tainted_staged_targets,
+    collect_untracked_paths, resolve_worktree_pathspec_from_status, strip_tainted_diff_sections,
+    verify_staged_rename_safety,
 };
-use super::git_graph::{
-    MAX_DIFF_BYTES, check_diff_path, filtered_diff, push_single_file_args, validate_ref_name,
-};
+use super::git_graph::{check_diff_path, filtered_diff, push_single_file_args, validate_ref_name};
 use super::traits::WorkspaceError;
 
 const MAX_CANDIDATE_BRANCHES: usize = 12;
-const MAX_UNTRACKED_LINE_COUNT_BYTES: u64 = 256 * 1024;
+
 const STANDARD_DEFAULT_NAMES: &[&str] = &[
     "main",
     "master",
@@ -86,7 +84,31 @@ async fn detect_reflog_base(repo_root: &Path, current_branch: &str) -> Option<St
     if !out.ok {
         return None;
     }
-    let cand = parse_reflog_created_from(&out.stdout, current_branch)?;
+    let cand = if let Some(name) = parse_reflog_created_from(&out.stdout, current_branch) {
+        name
+    } else {
+        if out.truncated || out.stdout.lines().next_back()? != "branch: Created from HEAD" {
+            return None;
+        }
+        let log = run_git(repo_root, &["reflog", "show", "--format=%gs", "HEAD"])
+            .await
+            .ok()?;
+        if !log.ok || log.truncated {
+            return None;
+        }
+        let suffix = format!(" to {current_branch}");
+        let source = log.stdout.lines().rev().find_map(|line| {
+            line.strip_prefix("checkout: moving from ")?
+                .strip_suffix(&suffix)
+        })?;
+        if source == current_branch
+            || looks_like_raw_sha(source)
+            || validate_ref_name(source).is_err()
+        {
+            return None;
+        }
+        source.to_owned()
+    };
     verify_commit_ref(repo_root, &cand).await.then_some(cand)
 }
 
@@ -261,54 +283,24 @@ fn empty_branch_diff(
     }
 }
 
-async fn collect_untracked_paths(
-    repo_root: &Path,
-    data_dir: &Path,
-) -> Result<(Vec<String>, bool), WorkspaceError> {
-    let out = run_git(
-        repo_root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )
-    .await?;
-    if !out.ok {
-        return Ok((Vec::new(), false));
+fn count_untracked_lines(
+    paths: &super::git_diff_filter::RepoPaths,
+    rel: &str,
+    budget: &mut usize,
+) -> Option<u32> {
+    if *budget == 0 {
+        return None;
     }
-    let truncated = out.truncated;
-    let stdout = out.stdout;
-    let paths = with_repo_paths(repo_root, data_dir, move |repo_paths| {
-        let mut list = Vec::new();
-        for rec in parse_porcelain_z(&stdout, repo_paths) {
-            if rec.x == '?' && rec.y == '?' {
-                list.push(rec.path.to_owned());
-            }
-        }
-        list
-    })
-    .await?;
-    Ok((paths, truncated))
-}
-
-fn count_untracked_lines(paths: &super::git_diff_filter::RepoPaths, rel: &str) -> u32 {
-    let Some(file) = paths.worktree_file(rel) else {
-        return 0;
-    };
+    let file = paths.worktree_file(rel)?;
+    let limit = (*budget).min(16 * 1024 * 1024);
     let mut bytes = Vec::new();
-    if file
-        .take(MAX_UNTRACKED_LINE_COUNT_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.contains(&0)
-        || is_probably_binary(&bytes)
-    {
-        return 0;
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    *budget = budget.saturating_sub(bytes.len().max(1));
+    if bytes.len() > limit {
+        return None;
     }
-    u32::try_from(
-        bytes
-            .split(|&b| b == b'\n')
-            .count()
-            .saturating_sub(usize::from(bytes.ends_with(b"\n"))),
-    )
-    .unwrap_or(u32::MAX)
+    let (text, _, _) = decode_text_preview(bytes, limit, 0);
+    u32::try_from(text.lines().count()).ok()
 }
 
 async fn load_single_file_branch_diff(
@@ -350,7 +342,7 @@ async fn load_full_branch_diff(
     repo_root: &Path,
     data_dir: &Path,
     merge_base: &str,
-    untracked: &[String],
+    untracked: Vec<String>,
 ) -> Result<(String, bool), WorkspaceError> {
     let status_args = ["diff", "-M", "--name-status", "-z", merge_base, "--"];
     let diff_args = [
@@ -377,29 +369,15 @@ async fn load_full_branch_diff(
         HashSet::new()
     };
     let stripped = strip_tainted_diff_sections(diff_out.stdout, &tainted_targets);
-    let (mut diff, mut truncated) = filtered_diff(repo_root, data_dir, stripped).await?;
-    truncated |= diff_out.truncated;
-
-    for rel in untracked {
-        if truncated || diff.len() >= MAX_DIFF_BYTES {
-            truncated = true;
-            break;
-        }
-        let budget = MAX_DIFF_BYTES.saturating_sub(diff.len()).saturating_sub(1);
-        let (piece, piece_capped) =
-            build_confirmed_untracked_preview_budget(repo_root, data_dir, rel, budget).await?;
-        if !piece.is_empty() {
-            if !diff.is_empty() && !diff.ends_with('\n') {
-                diff.push('\n');
-            }
-            diff.push_str(&piece);
-        }
-        if piece_capped {
-            truncated = true;
-            break;
-        }
-    }
-    Ok((diff, truncated))
+    let (diff, cut) = filtered_diff(repo_root, data_dir, stripped).await?;
+    append_untracked(
+        repo_root,
+        data_dir,
+        diff,
+        cut || diff_out.truncated,
+        untracked,
+    )
+    .await
 }
 
 /// 读取当前分支相对切出/指定基线分支（`merge-base` 至当前工作区）的总体净改动。
@@ -471,9 +449,9 @@ pub(super) async fn load_git_branch_diff(
     }
 
     if include_diff {
-        let (untracked, untracked_capped) = collect_untracked_paths(&repo_root, data_dir).await?;
+        let untracked = collect_untracked_paths(&repo_root, data_dir).await?;
         let (diff, diff_capped) =
-            load_full_branch_diff(&repo_root, data_dir, &merge_base, &untracked).await?;
+            load_full_branch_diff(&repo_root, data_dir, &merge_base, untracked).await?;
         let note = diff
             .trim()
             .is_empty()
@@ -484,7 +462,7 @@ pub(super) async fn load_git_branch_diff(
             commit_count,
             files: Vec::new(),
             diff,
-            truncated: diff_capped || untracked_capped,
+            truncated: diff_capped,
             note,
         });
     }
@@ -514,16 +492,21 @@ pub(super) async fn load_git_branch_diff(
     );
     let (status_out, status_capped) = status_res?;
     let (numstat_out, numstat_capped) = numstat_res?;
-    let (untracked, untracked_capped) = untracked_res?;
+    let untracked = untracked_res?;
 
-    let files = with_repo_paths(&repo_root, data_dir, move |paths| {
+    let (files, partial) = with_repo_paths(&repo_root, data_dir, move |paths| {
         let mut list = parse_commit_files(paths, &status_out, &numstat_out);
         let existing: HashSet<String> = list.iter().map(|f| f.path.clone()).collect();
+        let mut budget = 32 * 1024 * 1024;
+        let mut partial = false;
         for rel in untracked {
             if existing.contains(&rel) {
                 continue;
             }
-            let additions = count_untracked_lines(paths, &rel);
+            let additions = count_untracked_lines(paths, &rel, &mut budget).unwrap_or_else(|| {
+                partial = true;
+                0
+            });
             list.push(GitFileChange {
                 path: rel,
                 status: "?".into(),
@@ -531,7 +514,7 @@ pub(super) async fn load_git_branch_diff(
                 deletions: 0,
             });
         }
-        list
+        (list, partial)
     })
     .await?;
 
@@ -542,7 +525,7 @@ pub(super) async fn load_git_branch_diff(
         commit_count,
         files,
         diff: String::new(),
-        truncated: status_capped || numstat_capped || untracked_capped,
+        truncated: partial || status_capped || numstat_capped,
         note,
     })
 }

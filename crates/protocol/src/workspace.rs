@@ -164,6 +164,8 @@ pub enum GitDiffScope {
     Staged,
     /// 相对 `HEAD` 的全部未提交改动（合并暂存与未暂存）。
     Head,
+    /// 仅查看本轮区间，无有效锚点时不返回其他改动。
+    Turn,
     /// 自动选择：优先未提交改动（双侧均有改动时看相对 `HEAD` 总变更），无未提交改动时回落回合提交区间或该文件最近一次提交。
     Auto,
 }
@@ -271,6 +273,7 @@ pub enum BgTaskKind {
 #[serde(rename_all = "snake_case")]
 pub enum BgTaskStatus {
     Running,
+    Pending,
     Completed,
     Failed,
     Stopped,

@@ -43,11 +43,10 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
 
   it("保留内容搜索定位、行号高亮、下载与敏感文件拒绝提示，且不提供插入引用", async () => {
     const dlSpy = vi.spyOn(downloads, "downloadWorkspaceFile").mockResolvedValue(undefined);
-    const searchSpy = vi
-      .spyOn(workspace, "searchWorkspaceFiles")
-      .mockResolvedValue([
-        { path: "crates/server/src/lib.rs", line: 4, preview: "MeshAgent Hub ready" },
-      ]);
+    const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue({
+      matches: [{ path: "crates/server/src/lib.rs", line: 4, preview: "MeshAgent Hub ready" }],
+      truncated: false,
+    });
     const view = render(<FilesTab session={baseSession} />);
     await view.findByText("README.md");
 
@@ -102,7 +101,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
 
     const dirASub = deferred<{ path: string; entries: FileEntry[] }>();
     const fileA = deferred<FileContent>();
-    const searchA = deferred<FileSearchMatch[]>();
+    const searchA = deferred<{ matches: FileSearchMatch[]; truncated: boolean }>();
 
     vi.spyOn(workspace, "listWorkspaceFiles").mockImplementation((sid, rel) => {
       if (sid === sessA.id && !rel) {
@@ -120,7 +119,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     });
     vi.spyOn(workspace, "searchWorkspaceFiles").mockImplementation((sid) => {
       if (sid === sessA.id) return searchA.promise;
-      return Promise.resolve([]);
+      return Promise.resolve({ matches: [], truncated: false });
     });
 
     const view = render(<FilesTab session={sessA} />);

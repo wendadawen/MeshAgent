@@ -254,18 +254,16 @@ pub(super) async fn read_pipes(
     Ok((out, err, false))
 }
 
-pub(super) async fn exec_isolated_git(
+pub(super) fn isolated_command(
     dir: &Path,
     extra_pre_args: &[String],
     args: &[&str],
-    stdin_bytes: Option<&[u8]>,
-    timeout: Duration,
-    label: &str,
-) -> Result<(Vec<u8>, Vec<u8>, bool, Option<std::process::ExitStatus>), WorkspaceError> {
+    pipe_input: bool,
+) -> Command {
     let null_dev = null_device();
     let mut cmd = Command::new("git");
     configure_isolated_git_env(&mut cmd);
-    cmd.stdin(if stdin_bytes.is_some() {
+    cmd.stdin(if pipe_input {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -287,6 +285,18 @@ pub(super) async fn exec_isolated_git(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    cmd
+}
+
+pub(super) async fn exec_isolated_git(
+    dir: &Path,
+    extra_pre_args: &[String],
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<(Vec<u8>, Vec<u8>, bool, Option<std::process::ExitStatus>), WorkspaceError> {
+    let mut cmd = isolated_command(dir, extra_pre_args, args, stdin_bytes.is_some());
     let mut child = cmd
         .spawn()
         .map_err(|err| WorkspaceError::Git(format!("启动 {label} 失败: {err}")))?;

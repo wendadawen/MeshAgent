@@ -70,7 +70,7 @@ impl fmt::Debug for Command {
             Self::ProbeProviderQuotas { provider } => {
                 fmt_cmd_struct!(f, "ProbeProviderQuotas", provider)
             }
-            Self::ListDirs { path } => fmt_cmd_struct!(f, "ListDirs", path),
+            Self::ListDirs { path, .. } => fmt_cmd_struct!(f, "ListDirs", path),
             Self::ListSessions {
                 include_archived,
                 query,
@@ -234,7 +234,9 @@ impl fmt::Debug for Command {
             Self::ListProcesses => f.write_str("ListProcesses"),
             Self::WakeSession { session_id } => fmt_cmd_struct!(f, "WakeSession", session_id),
             Self::SleepSession { session_id } => fmt_cmd_struct!(f, "SleepSession", session_id),
-            Self::WorkspaceListFiles { session_id, path } => {
+            Self::WorkspaceListFiles {
+                session_id, path, ..
+            } => {
                 fmt_cmd_struct!(f, "WorkspaceListFiles", session_id, path)
             }
             Self::WorkspaceReadFile { session_id, path } => {

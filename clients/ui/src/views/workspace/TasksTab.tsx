@@ -36,11 +36,11 @@ import chrome from "./workspaceChrome.module.css";
 
 const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
 
+const isActiveTask = (t: OwnedBgTask) => t.status === "running" || t.status === "pending";
+
 function sortTasks(items: OwnedBgTask[]): OwnedBgTask[] {
   return items.sort(
-    (a, b) =>
-      Number(b.status === "running") - Number(a.status === "running") ||
-      b.started_at - a.started_at,
+    (a, b) => Number(isActiveTask(b)) - Number(isActiveTask(a)) || b.started_at - a.started_at,
   );
 }
 
@@ -104,8 +104,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     return taskSnapshot.filter((task) => currentOwners.has(task.owner));
   }, [taskSnapshot, owners]);
 
-  const runningTasks = useMemo(() => bgTasks.filter((t) => t.status === "running"), [bgTasks]);
-  const historyTasks = useMemo(() => bgTasks.filter((t) => t.status !== "running"), [bgTasks]);
+  const runningTasks = useMemo(() => bgTasks.filter(isActiveTask), [bgTasks]);
+  const historyTasks = useMemo(() => bgTasks.filter((t) => !isActiveTask(t)), [bgTasks]);
   const runningBgCount = runningTasks.length;
   const now = useNow(active && runningBgCount > 0 ? 1000 : null);
 
@@ -153,7 +153,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       setOpenLogKey((key) => (key && items.some((item) => item.key === key) ? key : null));
       disarmMissing(
         "bg:",
-        items.some((t) => t.status === "running" && `bg:${t.key}` === liveRef.current.confirmArmed),
+        items.some((t) => isActiveTask(t) && `bg:${t.key}` === liveRef.current.confirmArmed),
       );
     },
     [disarmMissing],
@@ -441,7 +441,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const depths = useMemo(() => processDepths(list, visibleProcs), [list, visibleProcs]);
 
   const summaryParts: string[] = [];
-  if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个运行中`);
+  if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个进行中`);
   if (treeOpen && visibleProcs.length > 0) summaryParts.push(`${visibleProcs.length} 个进程`);
   if (treeOpen && listeningPortCount > 0) summaryParts.push(`${listeningPortCount} 个端口`);
   const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
@@ -497,7 +497,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         {runningTasks.length > 0 ? (
           <div className={styles.card}>
             <div className={styles.sectionHead}>
-              <span>运行中任务</span>
+              <span>进行中</span>
               <span className={styles.sectionCount}>{runningTasks.length}</span>
             </div>
             <div className={styles.rows}>{runningTasks.map(renderTaskItem)}</div>

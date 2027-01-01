@@ -28,7 +28,23 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     git(root, &["add", "staged.txt"]);
     std::fs::write(root.join("untracked.md"), "draft 1\ndraft 2\n")?;
 
-    // 在 release/v2 上再提交一个无关改动，确保 merge-base 过滤掉基线侧后续提交。
+    git(root, &["branch", "copy"]);
+    std::fs::write(root.join("empty"), "")?;
+    std::fs::write(root.join("large"), "x\n".repeat(150000))?;
+    let manual = load_git_branch_diff(root, data.path(), Some("release/v2"), None, false).await?;
+    for (path, lines) in [("empty", 0), ("large", 150000)] {
+        assert_eq!(
+            manual
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .unwrap()
+                .additions,
+            lines
+        );
+    }
+    std::fs::remove_file(root.join("large"))?;
+
     let summary = load_git_branch_diff(root, data.path(), None, None, false).await?;
     assert_eq!(summary.current_branch.as_deref(), Some("feat/work"));
     assert_eq!(summary.base_ref.as_deref(), Some("release/v2"));
@@ -61,6 +77,7 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     assert!(single_untracked.diff.contains("+draft 1"));
     assert!(single_untracked.diff.contains("+draft 2"));
 
+    std::fs::write(root.join("aaa.bin"), [0, 1, 2])?;
     // 全量净 diff（include_diff = true）同时包含跟踪文件与未跟踪新文件。
     let full = load_git_branch_diff(root, data.path(), None, None, true).await?;
     assert!(full.diff.contains("+worktree_edit"));
@@ -113,16 +130,20 @@ async fn rejects_bad_ref_and_protects_hub_sensitive_files() -> TestRes {
     let dir = init_git_repo("git-branch-diff-sec", Some("main"));
     let root = dir.path();
     let secret_dir = root.join("hubdata");
-    std::fs::create_dir_all(&secret_dir)?;
+    std::fs::create_dir_all(secret_dir.join("secrets"))?;
+    std::fs::create_dir_all(secret_dir.join("runtime/bg-tokens"))?;
 
     std::fs::write(root.join("app.rs"), "fn a() {}\n")?;
-    std::fs::write(secret_dir.join("hub.key"), "SUPER_SECRET_KEY\n")?;
+    std::fs::write(secret_dir.join("secrets/hub.key"), "SUPER_SECRET_KEY\n")?;
     git_commit(root, "init");
 
     git(root, &["checkout", "-b", "feat/sec"]);
     std::fs::write(root.join("app.rs"), "fn b() {}\n")?;
-    std::fs::write(secret_dir.join("hub.key"), "ROTATED_SECRET\n")?;
-    std::fs::write(secret_dir.join("extra.token"), "UNTRACKED_SECRET\n")?;
+    std::fs::write(secret_dir.join("secrets/hub.key"), "ROTATED_SECRET\n")?;
+    std::fs::write(
+        secret_dir.join("runtime/bg-tokens/extra.token"),
+        "UNTRACKED_SECRET\n",
+    )?;
 
     // 选项注入基线名必须报错拒绝。
     assert!(
@@ -146,7 +167,7 @@ async fn rejects_bad_ref_and_protects_hub_sensitive_files() -> TestRes {
             root,
             &secret_dir,
             Some("main"),
-            Some("hubdata/hub.key"),
+            Some("hubdata/secrets/hub.key"),
             false
         )
         .await
@@ -254,5 +275,37 @@ async fn single_file_diffs_return_full_context_and_fallback_when_oversized() -> 
         !huge_detail.diff.contains("00000:"),
         "超 1 MiB 文件应自动回退标准上下文，不截断末尾改动"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_turn_spans_all_commits_from_empty_tree() -> TestRes {
+    use crate::workspace::{
+        GitDiffQuery,
+        git::{LocalGitOps, read_head_sha, turn_base_sha},
+    };
+    let dir = TestDir::new("initial-turn");
+    let root = dir.path();
+    git(root, &["init"]);
+    let start = turn_base_sha(root).await;
+    std::fs::write(root.join("x"), "one")?;
+    git_commit(root, "first");
+    std::fs::write(root.join("x"), "two")?;
+    git_commit(root, "second");
+    let end = read_head_sha(root).await;
+    let result = LocalGitOps::with_data_dir(Path::new("").into())
+        .git_diff(
+            root,
+            GitDiffQuery {
+                path: Some("x"),
+                scope: mesh_protocol::GitDiffScope::Turn,
+                base_sha: start.as_deref(),
+                head_sha: end.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(result.commit.map(|c| c.commit_count), Some(2));
+    assert!(result.diff.contains("+two") && !result.diff.contains("-one"));
     Ok(())
 }

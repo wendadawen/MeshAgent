@@ -94,7 +94,17 @@ export function useGitBranchDiff(opts: {
       return;
     }
     void fetchSummary(manualBase);
-  }, [sessionId, connected, hasOtherBranch, graphTick, manualBase, fetchSummary, guard, closeDiff]);
+  }, [
+    sessionId,
+    currentBranch,
+    connected,
+    hasOtherBranch,
+    graphTick,
+    manualBase,
+    fetchSummary,
+    guard,
+    closeDiff,
+  ]);
 
   // 当前分支变更后清空过期的手动基线选择。
   const prevBranchRef = useRef(currentBranch);

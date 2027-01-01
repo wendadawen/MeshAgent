@@ -348,7 +348,13 @@ async fn handshake_rpc_heartbeat_resume_and_dedup() {
     let pool_rpc = Arc::clone(&pool);
     let pending = tokio::spawn(async move {
         pool_rpc
-            .send_command("h1", Command::ListDirs { path: None })
+            .send_command(
+                "h1",
+                Command::ListDirs {
+                    path: None,
+                    after: None,
+                },
+            )
             .await
     });
     timeout(Duration::from_secs(2), list_rx)

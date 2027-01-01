@@ -355,12 +355,12 @@ async fn spawn_slot_reservation_blocks_over_limit_before_shell_and_releases_on_d
     for _ in 0..super::task::MAX_RUNNING_PER_SESSION {
         slots.push(
             h.mgr
-                .reserve_spawn_slot("s1")
+                .reserve_spawn_slot("s1", true)
                 .await
                 .map_err(|e| e.to_string())?,
         );
     }
-    assert!(h.mgr.reserve_spawn_slot("s1").await.is_err());
+    assert!(h.mgr.reserve_spawn_slot("s1", true).await.is_err());
     assert!(!h.mgr.stop_if_idle(|| panic!("在途启动不得停机")));
     assert!(
         h.mgr
@@ -377,7 +377,7 @@ async fn spawn_slot_reservation_blocks_over_limit_before_shell_and_releases_on_d
     let _ = slots.pop();
     let extra = h
         .mgr
-        .reserve_spawn_slot("s1")
+        .reserve_spawn_slot("s1", true)
         .await
         .map_err(|e| e.to_string())?;
     extra.release();
@@ -404,7 +404,7 @@ async fn finalize_insert_and_send_failure_rollback_task_awake_guard_slot_and_sna
     let snap_path = dir.path().join("runtime/bg-tasks/s1.json");
 
     // 1) tx.is_closed() 快速取消分支。
-    let slot_a = reservations.reserve("s1");
+    let slot_a = reservations.reserve("s1", true);
     let (task_a, _rx_a) = ManagedTask::new(
         BgTaskKind::Timer,
         Some("ghost-a".into()),
@@ -444,7 +444,7 @@ async fn finalize_insert_and_send_failure_rollback_task_awake_guard_slot_and_sna
     assert!(!snap_path.exists());
 
     // 2) 已 arm KeepAwake 且已入表后 tx.send 失败分支。
-    let slot_b = reservations.reserve("s1");
+    let slot_b = reservations.reserve("s1", true);
     let (task_b, _rx_b) = ManagedTask::new(
         BgTaskKind::Timer,
         Some("ghost-b".into()),
@@ -491,4 +491,109 @@ async fn finalize_insert_and_send_failure_rollback_task_awake_guard_slot_and_sna
     assert_eq!(task_b.snapshot().status, BgTaskStatus::Stopped);
     assert!(!snap_path.exists(), "落盘快照必须回滚清理");
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_timer_can_be_withdrawn_before_restart() {
+    let data = TestDir::new("withdraw");
+    let h = RecoveryHarness::open(data.path());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    h.mgr.set_wake_callback(Arc::new(move |_| {
+        tx.send(()).unwrap();
+        Box::pin(async { Err("Busy".into()) })
+    }));
+    let timer = h
+        .mgr
+        .schedule_timer_duration("s1", None, Duration::ZERO, "撤回".into())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.mgr.list("s1").await[0].status, BgTaskStatus::Pending);
+    assert_eq!(
+        h.mgr.stop("s1", &timer.id).await.unwrap().status,
+        BgTaskStatus::Stopped
+    );
+    shutdown(&h.mgr).await;
+    assert!(snapshot(&data).tasks[0].wake_pending.is_none());
+    let next = RecoveryHarness::open(data.path());
+    next.mgr.restore(&["s1".into()]).await;
+    assert_eq!(next.mgr.list("s1").await[0].status, BgTaskStatus::Stopped);
+}
+
+#[tokio::test]
+async fn wake_slots_reserved_before_acceptance_never_evict_promises() {
+    let data = TestDir::new("reserve");
+    let h = RecoveryHarness::open(data.path());
+    let mut bucket = SessionTasks::new(h.mgr.wake_gates.get_or_create("s1"));
+    for i in 1..task::MAX_PENDING_WAKE_PER_SESSION {
+        let (timer, _) = ManagedTask::new(BgTaskKind::Timer, None, i.to_string(), None, None, None);
+        timer.finish_with_note(
+            BgTaskStatus::Completed,
+            None,
+            i as i64,
+            None,
+            Some(i.to_string()),
+        );
+        bucket.items.push(timer);
+    }
+    h.mgr.tasks.lock().await.insert("s1".into(), bucket);
+    let slot = h.mgr.reserve_spawn_slot("s1", true).await.unwrap();
+    assert!(
+        h.mgr
+            .schedule_timer("s1", None, 600, "超出".into())
+            .await
+            .is_err()
+    );
+    assert!(h.mgr.reserve_spawn_slot("s1", false).await.is_ok());
+    drop(slot);
+    h.mgr
+        .schedule_timer("s1", None, 600, "最后".into())
+        .await
+        .unwrap();
+    assert!(
+        h.mgr
+            .schedule_timer("s1", None, 600, "超出".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        snapshot(&data).tasks.len(),
+        task::MAX_PENDING_WAKE_PER_SESSION
+    );
+    shutdown(&h.mgr).await;
+}
+
+#[tokio::test]
+async fn shutdown_persists_drained_command_output() {
+    let data = TestDir::new("shutdown-log");
+    let h = RecoveryHarness::open(data.path());
+    let (task, _) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
+    h.mgr
+        .persist_and_insert_with_slot("s1", task.clone(), None, delivery::PendingDriver::Noop)
+        .await
+        .unwrap();
+    h.mgr
+        .append_log_for_test("s1", &task.id, "最终输出")
+        .await
+        .unwrap();
+    let gate = h.mgr.wake_gates.get_or_create("s1");
+    h.mgr.begin_shutdown();
+    h.mgr
+        .finish_and_notify(
+            TaskCtx {
+                session_id: "s1",
+                task: &task,
+                wake_gate: &gate,
+            },
+            TaskEnd::from_command(CommandOutcome::Shutdown, true),
+        )
+        .await;
+    shutdown(&h.mgr).await;
+    let saved = &snapshot(&data).tasks[0];
+    assert!(saved.log.contains("最终输出"));
+    assert_eq!(saved.status, BgTaskStatus::Stopped);
+    assert!(saved.wake_pending.is_some());
 }
