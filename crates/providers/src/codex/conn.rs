@@ -135,11 +135,31 @@ pub(super) struct CodexState {
 }
 
 impl CodexState {
-    pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveCodex>, ProviderError> {
+    pub(super) async fn ensure_ready(
+        self: &Arc<Self>,
+    ) -> Result<(Arc<LiveCodex>, Selection), ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
-        if let Some(existing) = self.conn.get_alive().await {
-            return Ok(existing);
+        let selection = self.selection.lock().await.clone();
+        if let Some((existing, generation)) = self.conn.get_with_gen().await
+            && !existing.rpc.is_closed()
+            && existing.rpc.is_writable()
+        {
+            // 运行中清空的显式覆盖留到下次预热处理，避免发消息时才发现需要重建。
+            if self.flags.current_for_conn(generation).is_some()
+                || !existing
+                    .needs_reset_for(&selection.model, selection.effort.as_deref())
+                    .await
+            {
+                return Ok((existing, selection));
+            }
+            self.conn
+                .detach_if_and_shutdown(
+                    |cur| Arc::ptr_eq(cur, &existing),
+                    &self.events,
+                    &self.flags,
+                )
+                .await;
         }
 
         let launch = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens)?;
@@ -175,7 +195,6 @@ impl CodexState {
         // 打开或恢复线程前先清零旧线程用量基线，避免 `conn.install` 后立即到达的 `tokenUsage` 被覆盖。
         self.usage_tracker.lock().await.reset_thread();
 
-        let Selection { model, fast, .. } = self.selection.lock().await.clone();
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
         let open_fut = open_or_resume_thread(
@@ -183,10 +202,10 @@ impl CodexState {
             OpenThreadReq {
                 saved_id,
                 cwd: &cwd_text,
-                model: &model,
+                model: &selection.model,
                 policy,
                 developer_instructions: self.system_prompt.as_deref(),
-                fast,
+                fast: selection.fast,
                 mcp_servers: &self.mcp_servers,
             },
         );
@@ -207,7 +226,7 @@ impl CodexState {
         let live = Arc::new(LiveCodex {
             rpc: Arc::clone(&rpc),
             thread_id: thread_id.clone(),
-            applied_override: Mutex::new((explicit_codex_model(&model), None)),
+            applied_override: Mutex::new((explicit_codex_model(&selection.model), None)),
         });
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
@@ -219,7 +238,7 @@ impl CodexState {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         publish_external_id(&self.external_id, &self.events, thread_id).await;
-        Ok(live)
+        Ok((live, selection))
     }
 
     /// `CodexSession::drop` 异步兜底回收：关停底层连接并清空待决请求与早到通知，断开强引用链。
