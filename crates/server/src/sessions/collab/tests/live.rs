@@ -248,8 +248,8 @@ async fn live_events_and_list_snapshots_strip_payloads_while_turn_read_keeps_err
     // 4. 实时事件与列表快照均不含 summary 或原始 error 字符串；授权按轮读取与事件回放保留错误详情。
     for turn in ctx.collab_since(base_seq).await? {
         assert!(turn.error.is_none());
-        assert!(serde_json::to_value(turn)?.get("summary").is_none());
         let raw = serde_json::to_string(&turn)?;
+        assert!(!raw.contains("\"summary\""));
         assert!(!raw.contains("SECRET_BODY_ALPHA") && !raw.contains("子任务执行失败"));
     }
     let listed = ctx
