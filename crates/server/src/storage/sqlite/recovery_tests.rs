@@ -175,7 +175,7 @@ async fn list_and_get_session_reject_undecodable_rows() -> Result<(), StoreError
 }
 
 #[tokio::test]
-async fn list_external_mcps_skips_corrupted_rows_without_failing() -> Result<(), StoreError> {
+async fn list_external_mcps_rejects_corrupted_rows() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let good = ExternalMcpServer {
         name: "good-mcp".into(),
@@ -185,6 +185,11 @@ async fn list_external_mcps_skips_corrupted_rows_without_failing() -> Result<(),
     };
     store.save_external_mcp(&good).await?;
     sqlx::query("INSERT INTO external_mcps (name, payload_json) VALUES ('bad-mcp', '{corrupt')")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    assert!(store.list_external_mcps().await.is_err());
+    sqlx::query("DELETE FROM external_mcps WHERE name='bad-mcp'")
         .execute(&store.pool)
         .await
         .map_err(query_err)?;

@@ -42,7 +42,7 @@ async fn unicode_case_fold_in_list_sessions_and_external_mcps_and_link_errors()
         Err(StoreError::Conflict(_))
     ));
 
-    // V50-967: 重复 token_hash 返回 Conflict；列类型损坏按 Ok(None) 容错。
+    // V50-967: 重复 token_hash 返回 Conflict；列类型损坏显式报错。
     let link = StoredLink {
         info: LinkInfo {
             id: "l1".into(),
@@ -63,8 +63,8 @@ async fn unicode_case_fold_in_list_sessions_and_external_mcps_and_link_errors()
         .execute(&store.pool)
         .await
         .map_err(query_err)?;
-    assert!(store.get_link("l1").await?.is_none());
-    assert!(store.find_link_by_token_hash("dup-hash").await?.is_none());
+    assert!(store.get_link("l1").await.is_err());
+    assert!(store.find_link_by_token_hash("dup-hash").await.is_err());
     Ok(())
 }
 
