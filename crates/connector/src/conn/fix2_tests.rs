@@ -227,7 +227,7 @@ async fn v50_832_pair_falls_back_to_relay_on_lan_post_noise_blackhole() {
     )
     .await
     .expect("配对遇 LAN 黑洞应自动回退 Relay 成功");
-    assert_eq!(tok, "pair-tok");
+    assert_eq!(tok.0, "pair-tok");
     let _ = task.await;
 }
 

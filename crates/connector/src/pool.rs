@@ -83,27 +83,26 @@ impl HubPool {
 
     /// 用配对码换取凭证：以未配对身份临时连上 Hub 兑换后立即断开，返回带凭证、可直接连接的配置。
     pub async fn pair(&self, code: &str, link_name: &str) -> Result<HubConfig, ConnectorError> {
-        self.pair_guarded(code, link_name).await.map(|(hub, _)| hub)
+        self.pair_guarded(code, link_name)
+            .await
+            .map(|(hub, _, _)| hub)
     }
 
     pub(crate) async fn pair_guarded(
         &self,
         code: &str,
         link_name: &str,
-    ) -> Result<(HubConfig, OwnedMutexGuard<()>), ConnectorError> {
+    ) -> Result<
+        (
+            HubConfig,
+            OwnedMutexGuard<()>,
+            Box<dyn mesh_transport::Channel>,
+        ),
+        ConnectorError,
+    > {
         let payload = PairingPayload::decode(code)
             .map_err(|err| ConnectorError::InvalidPairingCode(err.to_string()))?;
         let node_id = payload.node_id.trim().to_owned();
-        if node_id.is_empty() {
-            return Err(ConnectorError::InvalidPairingCode(
-                "配对码缺少 Hub ID".into(),
-            ));
-        }
-        if payload.secret.trim().is_empty() {
-            return Err(ConnectorError::InvalidPairingCode(
-                "配对码缺少一次性配对密钥".into(),
-            ));
-        }
         let pub_key = payload.hub_pub_key.trim().to_owned();
         let sanitized_relay = match payload.relay_url.as_deref() {
             Some(raw) if raw.trim().is_empty() => {
@@ -126,7 +125,7 @@ impl HubPool {
             network_mode: Default::default(),
         };
         let guard = self.lock_pair(&hub.hub_id).await?;
-        let token =
+        let (token, channel) =
             redeem_pairing_once(Arc::clone(&self.dialer), &hub, code, link_name, self.timing)
                 .await
                 .map_err(|err| match err {
@@ -140,7 +139,7 @@ impl HubPool {
                     other => other,
                 })?;
         hub.token = Some(token);
-        Ok((hub, guard))
+        Ok((hub, guard, channel))
     }
 
     /// 桥接层从读取配置开始持锁，直到槽位变更完成。各 Hub 独立排队，空闲锁不常驻。

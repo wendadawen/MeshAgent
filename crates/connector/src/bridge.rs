@@ -104,18 +104,15 @@ impl HubClient {
 
     /// 用配对码添加 Hub 并落盘；未显式传入设备名时在阻塞线程池中解析默认名称。
     /// 落盘前持有 per-hub 生命周期锁并停掉同 `hub_id` 非 `Connected` 旧槽位，防止旧凭证连接继续重连污染。
-    pub async fn pair_hub<F>(
+    pub async fn pair_hub(
         &self,
         code: &str,
         device_name: Option<&str>,
-        fallback_name: F,
-    ) -> Result<HubEntry, ErrorPayload>
-    where
-        F: FnOnce() -> String + Send + 'static,
-    {
+        fallback_name: impl FnOnce() -> String + Send + 'static,
+    ) -> Result<HubEntry, ErrorPayload> {
         let link_name = Self::resolve_link_name(device_name, fallback_name).await;
-        let (hub, guard) = self.pool.pair_guarded(code, &link_name).await?;
-        self.persist_paired_hub(hub, guard).await
+        let (hub, guard, channel) = self.pool.pair_guarded(code, &link_name).await?;
+        self.persist_paired_hub(hub, guard, channel).await
     }
 
     /// 凭同机私有目录密钥一键直连配对本机 Hub，持防重入守卫直至完成落盘，避免并发签发重复 Link 或踢断 `Connecting` 槽位。
@@ -128,27 +125,31 @@ impl HubClient {
         secret: &str,
         link_name: &str,
     ) -> Result<HubEntry, ErrorPayload> {
-        let (hub, pair_guard) = self
+        let (hub, pair_guard, channel) = self
             .pool
             .pair_local_guarded(name, node_id, hub_pub_key, lan_url, secret, link_name)
             .await?;
-        self.persist_paired_hub(hub, pair_guard).await
+        self.persist_paired_hub(hub, pair_guard, channel).await
     }
 
     async fn persist_paired_hub(
         &self,
         hub: crate::traits::HubConfig,
         guard: tokio::sync::OwnedMutexGuard<()>,
+        channel: Box<dyn mesh_transport::Channel>,
     ) -> Result<HubEntry, ErrorPayload> {
         self.pool.stop_hub_locked(&hub.hub_id, true).await;
         // 即使调用方取消等待，也要将槽位锁移入阻塞任务直至完成落盘。
-        let saved = self
-            .run_store(move |store| {
-                let _guard = guard;
-                store.save(&hub)
-            })
-            .await?;
-        Ok(HubEntry::from(&saved))
+        self.run_store(move |store| {
+            let _guard = guard;
+            let (saved, previous) = store.save(&hub)?;
+            let entry = HubEntry::from(&saved);
+            if let Some(token) = saved.token {
+                tokio::spawn(crate::conn::pair::confirm_saved(channel, token, previous));
+            }
+            Ok::<_, crate::traits::ConnectorError>(entry)
+        })
+        .await
     }
 
     pub async fn remove_hub(&self, hub_id: &str) -> Result<(), ErrorPayload> {

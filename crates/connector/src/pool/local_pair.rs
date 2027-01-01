@@ -51,7 +51,7 @@ impl HubPool {
         lan_url: &str,
         secret: &str,
         link_name: &str,
-    ) -> Result<(HubConfig, OwnedMutexGuard<()>), ConnectorError> {
+    ) -> Result<(HubConfig, OwnedMutexGuard<()>, Box<dyn Channel>), ConnectorError> {
         let node_id = node_id.trim().to_owned();
         if node_id.is_empty() {
             return Err(ConnectorError::InvalidPairingCode("缺少本机 Hub ID".into()));
@@ -75,7 +75,7 @@ impl HubPool {
             ));
         }
         let guard = self.lock_pair(&node_id).await?;
-        let token = pair_local_once(
+        let (token, channel) = pair_local_once(
             Arc::clone(&self.dialer),
             &url,
             &pub_key,
@@ -100,6 +100,7 @@ impl HubPool {
                 network_mode: NetworkMode::default(),
             },
             guard,
+            channel,
         ))
     }
 
@@ -115,7 +116,7 @@ impl HubPool {
     ) -> Result<HubConfig, ConnectorError> {
         self.pair_local_guarded(name, node_id, hub_pub_key, lan_url, secret, link_name)
             .await
-            .map(|(hub, _guard)| hub)
+            .map(|(hub, _, _)| hub)
     }
 
     /// 同一节点的两种配对共用槽位锁，直到凭证保存完毕。兑换后不再按旧连接状态丢弃结果。
@@ -155,7 +156,7 @@ async fn pair_local_once(
     secret: &str,
     link_name: &str,
     handshake_timeout: Duration,
-) -> Result<String, ConnectorError> {
+) -> Result<(String, Box<dyn Channel>), ConnectorError> {
     let endpoint = Endpoint::LanWs {
         url: lan_url.to_owned(),
         expected_pub_key: Some(pub_key.to_owned()),
@@ -170,8 +171,7 @@ async fn pair_local_once(
             other => ConnectorError::Transport(other.to_string()),
         })?;
     let res = exchange_local_pair(channel.as_ref(), secret, link_name, handshake_timeout).await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
-    res
+    Ok((res?, channel))
 }
 
 async fn exchange_local_pair(

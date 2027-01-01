@@ -433,11 +433,13 @@ pub(super) async fn pair_link(state: &AppState, name: &str) -> (mesh_protocol::L
         .await
         .unwrap();
     let peer = "127.0.0.1:41001";
-    state
+    let pair = state
         .auth
         .redeem_pairing_code(peer, &code, name)
         .await
-        .unwrap()
+        .unwrap();
+    state.auth.authenticate(peer, &pair.1).await.unwrap();
+    pair
 }
 
 pub(super) fn encode_hello(token: Option<String>, since_seq: Option<u64>) -> Vec<u8> {

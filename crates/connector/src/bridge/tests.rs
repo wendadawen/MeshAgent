@@ -436,7 +436,8 @@ async fn send_command_rename_is_not_overwritten_by_stale_forwarder_event()
                     };
                     let _ = ch.send(serde_json::to_vec(&resp).unwrap()).await;
                 }
-                mesh_protocol::ClientFrame::Hello { .. } => {}
+                mesh_protocol::ClientFrame::Hello { .. }
+                | mesh_protocol::ClientFrame::PairingSaved { .. } => {}
             }
         }
     });

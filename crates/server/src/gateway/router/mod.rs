@@ -497,7 +497,6 @@ async fn pair_local_host(
             .auth
             .redeem_local_secret(&peer, &secret, &link_name)
             .await?;
-        notify_hub(&s, HubScope::Links).await;
         Ok(Reply::Paired { token })
     })
     .await

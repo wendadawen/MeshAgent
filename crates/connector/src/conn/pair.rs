@@ -29,7 +29,7 @@ fn map_dial_err(err: DialError) -> ConnectorError {
     }
 }
 
-/// 临时连上目标 Hub 兑换一次性配对码，成功后立即关闭通道并返回 Link 凭证。
+/// 兑换成功后保留固定公钥的加密通道，供本地保存成功后确认。
 /// 若自动模式下局域网在 `Hello -> Welcome` 阶段黑洞超时（尚未发送一次性配对码），立即回退健康中继。
 pub(crate) async fn redeem_pairing_once(
     dialer: Arc<dyn Dialer>,
@@ -37,7 +37,7 @@ pub(crate) async fn redeem_pairing_once(
     code: &str,
     link_name: &str,
     timing: ConnTiming,
-) -> Result<String, ConnectorError> {
+) -> Result<(String, Box<dyn Channel>), ConnectorError> {
     let handshake_timeout = timing.handshake_timeout;
     let has_relay_fallback = config.network_mode == NetworkMode::Auto
         && config
@@ -92,8 +92,7 @@ pub(crate) async fn redeem_pairing_once(
         PAIR_RPC_TIMEOUT,
     )
     .await;
-    let _ = tokio::time::timeout(Duration::from_secs(1), active.close()).await;
-    res
+    Ok((res?, active))
 }
 
 /// 在临时配对通道上完成 `Hello -> Welcome` 匿名握手并校验协议版本。
@@ -148,6 +147,22 @@ pub(crate) async fn exchange_pairing_command(
     }
 }
 
+/// 在原配对通道发送落盘回执。若此时断线，下一次正常鉴权仍可确认凭证。
+pub(crate) async fn confirm_saved(
+    channel: Box<dyn Channel>,
+    token: String,
+    previous_token: Option<String>,
+) {
+    let frame = ClientFrame::PairingSaved {
+        token,
+        previous_token,
+    };
+    if let Err(err) = send_json(channel.as_ref(), &frame, Duration::from_secs(2)).await {
+        tracing::warn!("配对凭证已保存，发送确认失败: {err}");
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+}
+
 async fn send_json(
     channel: &dyn Channel,
     frame: &ClientFrame,
@@ -185,7 +200,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mobile_pair_waits_for_second_discovery_round() {
         use crate::conn::test_harness::{auto_config, finish_hello};
-        struct Discovery(ReadyDialer, std::sync::atomic::AtomicBool);
+        struct Discovery(
+            ReadyDialer,
+            std::sync::atomic::AtomicBool,
+            tokio::sync::Notify,
+        );
         #[async_trait]
         impl Dialer for Discovery {
             async fn connect(
@@ -204,8 +223,9 @@ mod tests {
                 }
             }
             async fn discover_lan_urls(&self, _: &str, _: Duration) -> Vec<String> {
-                tokio::time::sleep_until(tokio::time::Instant::now() + Duration::from_millis(380))
-                    .await;
+                tokio::time::timeout(Duration::from_millis(400), self.2.notified())
+                    .await
+                    .unwrap();
                 vec!["ws://192.168.2.3:1/ws".into()]
             }
         }
@@ -213,8 +233,12 @@ mod tests {
         let d = Arc::new(Discovery(
             ReadyDialer(std::sync::Mutex::new(Some(ch))),
             Default::default(),
+            Default::default(),
         ));
         let server = async {
+            tokio::time::advance(Duration::from_millis(380)).await;
+            tokio::task::yield_now().await;
+            d.2.notify_one();
             finish_hello(&mut peer, 0).await;
             let _ = peer.next_frame().await;
             peer.send(&ServerFrame::Response {
@@ -224,11 +248,11 @@ mod tests {
         };
         let cfg = auto_config(NetworkMode::Auto);
         let timing = crate::conn::ConnTiming::for_profile(crate::conn::ConnectionProfile::Mobile);
-        let (res, _) = tokio::join!(
+        let (res, _) = tokio::join!(biased;
             redeem_pairing_once(d.clone(), &cfg, "code", "手机", timing),
             server
         );
-        assert_eq!(res.unwrap(), "ok");
+        assert_eq!(res.unwrap().0, "ok");
         assert!(!d.1.load(std::sync::atomic::Ordering::SeqCst));
     }
 
@@ -267,7 +291,8 @@ mod tests {
             },
         )
         .await
-        .expect_err("拨号超时应返回 Timeout");
+        .err()
+        .expect("拨号超时应返回 Timeout");
         assert!(matches!(err, ConnectorError::Timeout(_)));
 
         let (_gate_tx, gate_rx) = oneshot::channel();
@@ -285,7 +310,8 @@ mod tests {
             },
         )
         .await
-        .expect_err("发送挂起应触发 send_json 超时");
+        .err()
+        .expect("发送挂起应触发 send_json 超时");
         assert!(matches!(send_err, ConnectorError::Timeout(_)));
     }
 

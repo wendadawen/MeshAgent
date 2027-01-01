@@ -31,6 +31,11 @@ pub enum ClientFrame {
     },
     /// 发起一条 RPC 指令。
     Request { id: u64, command: Command },
+    /// 凭证落盘后在本次加密配对通道确认。仅同一固定公钥的旧凭证可被替换。
+    PairingSaved {
+        token: String,
+        previous_token: Option<String>,
+    },
     /// 客户端心跳探测。
     Heartbeat { ts: i64 },
 }
@@ -53,6 +58,7 @@ impl fmt::Debug for ClientFrame {
                 .field("id", id)
                 .field("command", command)
                 .finish(),
+            Self::PairingSaved { .. } => f.write_str("PairingSaved([REDACTED])"),
             Self::Heartbeat { ts } => f.debug_struct("Heartbeat").field("ts", ts).finish(),
         }
     }

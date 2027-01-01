@@ -134,6 +134,41 @@ pub(super) fn write_local_pair_secret(data_dir: &Path, secret: &str) -> Result<(
 }
 
 impl super::AuthService {
+    /// 确认丢失时，首次常驻鉴权也会确认凭证。只在新凭证生效后撤销由同一设备提供的旧凭证。
+    pub(in crate::gateway) async fn confirm_saved(
+        &self,
+        peer: &str,
+        token: &str,
+        previous: Option<&str>,
+    ) -> Result<bool, super::AuthError> {
+        let principal = self.authenticate(peer, token).await?;
+        if let Some(old) = previous
+            && let Some(link) = self
+                .store
+                .find_link_by_token_hash(&super::token_hash(old))
+                .await?
+        {
+            return self.revoke_link(&principal.link_id, &link.info.id).await;
+        }
+        Ok(false)
+    }
+
+    /// 未落盘的凭证不应永久占用设备名额。只回收从未确认且从未成功连接的记录。
+    pub(super) async fn reap_unconfirmed(
+        &self,
+        now: i64,
+    ) -> Result<(), crate::storage::StoreError> {
+        let _guard = self.write_lock.lock().await;
+        for id in self
+            .store
+            .delete_unconfirmed_links(now - super::PAIRING_TTL_SECS * 1000)
+            .await?
+        {
+            self.forget_link(&id).await;
+        }
+        Ok(())
+    }
+
     /// 使用同机运行期私钥签发普通 Link 凭证；始终计入固定 `pair:local` 限流桶防轮换端口爆破。
     pub async fn redeem_local_secret(
         &self,

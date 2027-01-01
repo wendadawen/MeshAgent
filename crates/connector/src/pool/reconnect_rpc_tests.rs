@@ -75,7 +75,7 @@ async fn reconnecting_rejects_send_command_and_blocks_stale_epoch_replay() {
                             };
                             write_frame(ch.as_ref(), &resp).await;
                         }
-                        ClientFrame::Hello { .. } => {}
+                        ClientFrame::Hello { .. } | ClientFrame::PairingSaved { .. } => {}
                     }
                 }
             });

@@ -189,7 +189,7 @@ async fn drive_conn(
                             .await;
                         }
                     },
-                    ClientFrame::Hello { .. } => {}
+                    ClientFrame::Hello { .. } | ClientFrame::PairingSaved { .. } => {}
                 }
             }
         }

@@ -489,12 +489,8 @@ pub(super) async fn handle_client_inner(
                     .confirm_takeover(conn.conn_id, &principal.link_id);
             }
             let writer = conn.writer.clone();
-            let relay_reply = match &command {
-                Command::UpdateHubSettings { relay_url, .. } => {
-                    relay_url.as_ref().map(|_| writer.relay_replies.subscribe())
-                }
-                _ => None,
-            };
+            let relay_reply = matches!(command, Command::UpdateHubSettings { .. })
+                .then(|| writer.relay_replies.subscribe());
             let (conn_id, peer) = (conn.conn_id, conn.peer.to_owned());
             let (state, principal) = (Arc::clone(conn.state), conn.principal.clone());
             let mut cancel = conn.cancel_rx.clone();
@@ -550,6 +546,9 @@ pub(super) async fn handle_client_inner(
                 }
             });
             true
+        }
+        frame @ ClientFrame::PairingSaved { .. } => {
+            super::stream_handshake::confirm_saved(conn.state, conn.peer, frame).await
         }
         ClientFrame::Hello { .. } => true,
     }

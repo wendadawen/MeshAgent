@@ -220,3 +220,58 @@ async fn create_pairing_code_as_rejects_revoked_link_under_write_lock() -> TestR
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn lost_pair_reply_is_reclaimed_without_reopening_code_or_removing_active_links() -> TestResult
+{
+    let (auth, store, dir) = setup_auth().await?;
+    let lan = ["127.0.0.1:1".into()];
+    let (code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
+    let (_, active) = auth.redeem_pairing_code("local", &code, "使用中").await?;
+    auth.authenticate("local", &active).await?;
+    let (code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
+    let (lost, token) = auth.redeem_pairing_code("local", &code, "未保存").await?;
+    assert!(matches!(
+        auth.redeem_pairing_code("local", &code, "重复").await,
+        Err(AuthError::PairingInvalid)
+    ));
+    assert_eq!(lost.last_seen_at, 0);
+    auth.reap_unconfirmed(now_ms() + PAIRING_TTL_SECS * 1000)
+        .await?;
+    assert_eq!(store.list_links().await?.len(), 1);
+    assert!(matches!(
+        auth.authenticate("local", &token).await,
+        Err(AuthError::Unauthorized)
+    ));
+    auth.authenticate("local", &active).await?;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_repair_retires_only_previous_credential() -> TestResult {
+    let (auth, _, dir) = setup_auth().await?;
+    let lan = ["127.0.0.1:1".into()];
+    let (code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
+    let (_, old) = auth.redeem_pairing_code("local", &code, "电脑").await?;
+    auth.authenticate("local", &old).await?;
+    let (code, _) = auth.create_pairing_code("Hub", &lan, None).await?;
+    let (_, new) = auth.redeem_pairing_code("local", &code, "电脑").await?;
+    assert!(
+        auth.confirm_saved("local", "invalid", Some(&old))
+            .await
+            .is_err()
+    );
+    auth.authenticate("local", &old).await?;
+    assert!(auth.confirm_saved("local", &new, Some(&old)).await?);
+    assert!(matches!(
+        auth.authenticate("local", &old).await,
+        Err(AuthError::Unauthorized)
+    ));
+    auth.reap_unconfirmed(now_ms() + PAIRING_TTL_SECS * 1000)
+        .await?;
+    auth.authenticate("local", &new).await?;
+    assert_eq!(auth.list_links().await?.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}

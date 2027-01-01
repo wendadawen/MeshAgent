@@ -274,7 +274,8 @@ fn re_saving_same_hub_preserves_relay_mode_and_merges_lan_urls()
         token: Some("tok-new".into()),
         network_mode: crate::traits::NetworkMode::Auto,
     };
-    let merged = store.save(&repaired)?;
+    let (merged, old) = store.save(&repaired)?;
+    assert_eq!(old, None);
     assert_eq!(merged.name, "新名称");
     assert_eq!(merged.hub_pub_key.as_deref(), Some("pk-new"));
     assert_eq!(merged.token.as_deref(), Some("tok-new"));
@@ -299,11 +300,12 @@ fn re_saving_same_hub_preserves_relay_mode_and_merges_lan_urls()
         name: "换中继".into(),
         lan_urls: vec!["ws://10.0.0.5:39771/ws".into()],
         relay_url: Some("wss://new-relay.example.com".into()),
-        hub_pub_key: Some("pk-new2".into()),
+        hub_pub_key: Some("pk-new".into()),
         token: Some("tok-new2".into()),
         network_mode: crate::traits::NetworkMode::Auto,
     };
-    let updated = store.save(&with_new_relay)?;
+    let (updated, old) = store.save(&with_new_relay)?;
+    assert_eq!(old.as_deref(), Some("tok-new"));
     assert_eq!(
         updated.relay_url.as_deref(),
         Some("wss://new-relay.example.com")

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mesh_protocol::LinkInfo;
-use mesh_transport::{NoiseKeypair, PairingPayload, sanitize_relay_url_for_pairing};
+use mesh_transport::{
+    LINK_NAME_MAX_CHARS, NoiseKeypair, PairingPayload, sanitize_relay_url_for_pairing,
+};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, broadcast};
@@ -31,7 +33,6 @@ use crate::storage::{SqliteStore, StoreError, StoredLink};
 use crate::util::{now_ms, random_token, sha256_hex};
 
 const PAIRING_TTL_SECS: i64 = 600;
-use mesh_transport::LINK_NAME_MAX_CHARS;
 /// 首次配对码文件（Hub 还没有任何 Link 时生成，仅本机用户可读）。
 pub const FIRST_PAIRING_FILE: &str = "pairing.code";
 /// 本机运行期直连配对密钥文件（仅 `0o700` 私有目录下的本机同用户可读）。
@@ -100,6 +101,10 @@ impl AuthService {
         let keypair = load_or_create_keypair(data_dir)?;
         let local_pair_secret = random_token();
         write_local_pair_secret(data_dir, &local_pair_secret)?;
+        store
+            .delete_unconfirmed_links(now_ms() - PAIRING_TTL_SECS * 1000)
+            .await
+            .map_err(store_err)?;
         let existing_links: HashMap<String, LinkInfo> = store
             .list_links()
             .await
@@ -351,12 +356,13 @@ impl AuthService {
 
     /// 生成平等的新 Link 凭证并落盘、更新内存哈希与缓存，同时清除残留的首次配对码。
     async fn persist_new_link(&self, link_name: String) -> Result<(LinkInfo, String), StoreError> {
+        self.reap_unconfirmed(now_ms()).await?;
         let token = random_token();
         let seen = now_ms();
         let info = LinkInfo {
             id: Uuid::new_v4().to_string(),
             name: link_name,
-            last_seen_at: seen,
+            last_seen_at: 0,
         };
         let hash = token_hash(&token);
         // 落盘与回填缓存受 `write_lock` 串行保护，杜绝并发 `revoke_link` 后把已撤销设备写回缓存幽灵项。
@@ -386,6 +392,16 @@ impl AuthService {
 
     /// 按凭证哈希查找已配对 Link：校验格式、命中缓存直通、未命中受来源限流保护。
     pub async fn authenticate(&self, peer: &str, token: &str) -> Result<Principal, AuthError> {
+        self.authenticate_with_status(peer, token)
+            .await
+            .map(|(principal, _)| principal)
+    }
+
+    pub(super) async fn authenticate_with_status(
+        &self,
+        peer: &str,
+        token: &str,
+    ) -> Result<(Principal, bool), AuthError> {
         let bucket = format!("auth:{}", rate_limit_bucket(peer));
         let valid_shape = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
         if !valid_shape {
@@ -406,6 +422,16 @@ impl AuthService {
             return Err(AuthError::RateLimited);
         }
         if let Some(link) = self.store.find_link_by_token_hash(&hash).await? {
+            let seen_at = now_ms();
+            let first = link.info.last_seen_at == 0;
+            if first
+                && !self
+                    .store
+                    .confirm_link(&link.info.id, seen_at, seen_at - PAIRING_TTL_SECS * 1000)
+                    .await?
+            {
+                return Err(AuthError::Unauthorized);
+            }
             if !in_cache {
                 let mut guard = self.valid_token_hashes.write().await;
                 if guard.epoch == epoch {
@@ -413,8 +439,7 @@ impl AuthService {
                 }
             }
             // 最近在线时间属于审计元信息，写盘瞬时失败仅告警，不得拒绝合法认证。
-            let seen_at = now_ms();
-            if let Err(err) = self.store.touch_link(&link.info.id, seen_at).await {
+            if !first && let Err(err) = self.store.touch_link(&link.info.id, seen_at).await {
                 tracing::warn!(
                     link_id = %link.info.id,
                     "更新 Link 最近在线时间失败，已放行合法认证: {err}"
@@ -426,9 +451,12 @@ impl AuthService {
                     cached.last_seen_at = cached.last_seen_at.max(seen_at);
                 }
             }
-            return Ok(Principal {
-                link_id: link.info.id,
-            });
+            return Ok((
+                Principal {
+                    link_id: link.info.id,
+                },
+                first,
+            ));
         }
         if in_cache {
             self.valid_token_hashes.write().await.remove_by_hash(&hash);
@@ -449,6 +477,7 @@ impl AuthService {
     }
 
     pub async fn list_links(&self) -> Result<Vec<LinkInfo>, AuthError> {
+        self.reap_unconfirmed(now_ms()).await?;
         Ok(self.store.list_links().await?)
     }
 
@@ -505,14 +534,18 @@ impl AuthService {
         self.link(caller_link_id).await?;
         let removed = self.store.delete_link(link_id).await?;
         if removed {
-            self.valid_token_hashes
-                .write()
-                .await
-                .remove_by_link(link_id);
-            self.invalidate_link_cache(link_id).await;
-            let _ = self.revoked_tx.send(link_id.to_owned());
+            self.forget_link(link_id).await;
         }
         Ok(removed)
+    }
+
+    async fn forget_link(&self, link_id: &str) {
+        self.valid_token_hashes
+            .write()
+            .await
+            .remove_by_link(link_id);
+        self.invalidate_link_cache(link_id).await;
+        let _ = self.revoked_tx.send(link_id.to_owned());
     }
 
     /// 订阅被撤销的 Link ID。

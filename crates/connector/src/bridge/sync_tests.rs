@@ -253,6 +253,18 @@ async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
                 })),
             };
             let _ = ch.send(serde_json::to_vec(&resp).unwrap()).await;
+            let ack = tokio::time::timeout(Duration::from_secs(3), ch.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<ClientFrame>(&ack).unwrap(),
+                ClientFrame::PairingSaved {
+                    token: "new-tok".into(),
+                    previous_token: Some("old-tok".into())
+                }
+            );
         }
     });
     let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
@@ -397,6 +409,7 @@ async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes
                         network_mode: NetworkMode::Auto,
                     },
                     pair_guard,
+                    crate::conn::test_harness::mock_pair("cancel").0,
                 )
                 .await
         }

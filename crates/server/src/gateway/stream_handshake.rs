@@ -125,21 +125,37 @@ impl UnauthGuard {
                 return Err(());
             }
         };
-        if !authenticated {
-            match frame {
-                ClientFrame::Request { .. } => {
-                    self.requests = self.requests.saturating_add(1);
-                    if self.requests > 1 {
-                        reject_with_timeout(writer, ErrorCode::Unauthorized.into()).await;
-                        return Err(());
-                    }
+        match frame {
+            ClientFrame::PairingSaved { .. } if authenticated => return Err(()),
+            _ if authenticated => return Ok(Some(frame)),
+            ClientFrame::Request { .. } => {
+                self.requests = self.requests.saturating_add(1);
+                if self.requests > 1 {
+                    reject_with_timeout(writer, ErrorCode::Unauthorized.into()).await;
+                    return Err(());
                 }
-                ClientFrame::Hello { .. } => return Err(()),
-                ClientFrame::Heartbeat { .. } => {}
             }
+            ClientFrame::PairingSaved { .. } if self.requests == 1 => self.requests += 1,
+            ClientFrame::Hello { .. } | ClientFrame::PairingSaved { .. } => return Err(()),
+            ClientFrame::Heartbeat { .. } => {}
         }
         Ok(Some(frame))
     }
+}
+
+pub(super) async fn confirm_saved(state: &AppState, peer: &str, frame: ClientFrame) -> bool {
+    if let ClientFrame::PairingSaved {
+        token: t,
+        previous_token: p,
+    } = frame
+    {
+        let auth = &state.auth;
+        match auth.confirm_saved(peer, &t, p.as_deref()).await {
+            Ok(_) => super::router::notify_hub(state, mesh_protocol::HubScope::Links).await,
+            Err(err) => tracing::warn!("确认配对失败: {err}"),
+        }
+    }
+    false
 }
 
 /// 断线补齐与实时推流共享的游标状态。
@@ -263,11 +279,14 @@ async fn handshake_inner(
     let revocations = state.auth.subscribe_revocations();
     let mut unauth_permit = None;
     let principal = if let Some(token) = hello_token.as_deref() {
-        let principal = state
+        let (principal, first) = state
             .auth
-            .authenticate(peer, token)
+            .authenticate_with_status(peer, token)
             .await
             .map_err(|err| Some(err.into()))?;
+        if first {
+            super::router::notify_hub(state, mesh_protocol::HubScope::Links).await;
+        }
         if let Err(err) = channel.unlock_large_frames().await {
             tracing::warn!(%peer, "鉴权后放行大帧限额失败，关闭连接: {err}");
             return Err(None);

@@ -94,7 +94,6 @@ pub(super) async fn redeem_pairing_code(
     let peer = peer.to_owned();
     run_detached(state, |s| async move {
         let (_link, token) = s.auth.redeem_pairing_code(&peer, &code, &link_name).await?;
-        notify_hub(&s, HubScope::Links).await;
         Ok(Reply::Paired { token })
     })
     .await
@@ -102,7 +101,13 @@ pub(super) async fn redeem_pairing_code(
 
 pub(super) async fn list_links(state: &AppState) -> Result<Reply, ErrorPayload> {
     Ok(Reply::Links {
-        links: state.auth.list_links().await?,
+        links: state
+            .auth
+            .list_links()
+            .await?
+            .into_iter()
+            .filter(|link| link.last_seen_at > 0)
+            .collect(),
     })
 }
 

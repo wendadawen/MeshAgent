@@ -161,6 +161,23 @@ impl SqliteStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// 首次确认与过期删除互斥，已撤销的设备不能重新生效。
+    pub async fn confirm_link(&self, id: &str, now: i64, cutoff: i64) -> Result<bool, StoreError> {
+        let result=sqlx::query("UPDATE links SET last_seen_at = ? WHERE id = ? AND (last_seen_at > 0 OR paired_at > ?)")
+            .bind(now).bind(id).bind(cutoff).execute(&self.pool).await.map_err(query_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn delete_unconfirmed_links(&self, cutoff: i64) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "DELETE FROM links WHERE last_seen_at = 0 AND paired_at <= ? RETURNING id",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_err)
+    }
+
     pub async fn delete_link(&self, link_id: &str) -> Result<bool, StoreError> {
         let result = sqlx::query("DELETE FROM links WHERE id = ?")
             .bind(link_id)

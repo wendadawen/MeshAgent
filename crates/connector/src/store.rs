@@ -263,10 +263,22 @@ impl FileHubStore {
     }
 
     /// 新增或更新（同一 `hub_id` 保留已配置中继/网络模式并去重合并局域网地址，推进名称修订号屏蔽在途旧改名任务）。
-    pub(crate) fn save(&self, hub: &HubConfig) -> Result<HubConfig, ConnectorError> {
+    pub(crate) fn save(
+        &self,
+        hub: &HubConfig,
+    ) -> Result<(HubConfig, Option<String>), ConnectorError> {
         self.update(|state, hubs| {
             state.name_revs.insert(hub.hub_id.clone(), next_name_rev());
-            upsert_hub(hubs, hub.clone())
+            // 仅向同节点、同固定公钥的 Hub 确认旧凭证替换。
+            let previous = hubs
+                .iter()
+                .find(|old| {
+                    old.hub_id == hub.hub_id
+                        && hub.hub_pub_key.is_some()
+                        && old.hub_pub_key == hub.hub_pub_key
+                })
+                .and_then(|old| old.token.clone());
+            (upsert_hub(hubs, hub.clone()), previous)
         })
     }
 
