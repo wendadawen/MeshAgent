@@ -83,7 +83,7 @@ pub(in crate::sessions) fn validate_session_id(session_id: &str) -> Result<(), S
 }
 
 /// 判断字符是否为可伪造界面显示或终端注入的控制/双向/零宽/不可见填充字符。
-pub(in crate::sessions) fn is_unsafe_display_char(ch: char) -> bool {
+pub(crate) fn is_unsafe_display_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
