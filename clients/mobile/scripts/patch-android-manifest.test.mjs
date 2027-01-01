@@ -497,8 +497,8 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   assert.match(hostBridge, /activity\.isFinishing \|\| activity\.isDestroyed/);
   assert.match(hostBridge, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.match(hostBridge, /activity\.runOnUiThread/);
-  assert.match(hostBridge, /CountDownLatch\(1\)/);
-  assert.match(hostBridge, /latch\.await\(timeoutMs, TimeUnit\.MILLISECONDS\)/);
+  assert.match(hostBridge, /FutureTask<T>/);
+  assert.match(hostBridge, /task\.get\(timeoutMs, TimeUnit\.MILLISECONDS\)/);
   assert.match(hostBridge, /Thread\.currentThread\(\)\.interrupt\(\)/);
   assert.match(
     hostBridge,
@@ -588,8 +588,8 @@ test("Android 原生入口、保活代次、网络监听、分片保存与恢复
   );
   assert.ok(
     resumeBlock.indexOf("savePendingApk(null)") !== -1 &&
-      resumeBlock.indexOf("savePendingApk(null)") <
-        resumeBlock.indexOf("!canInstallPackages()"),
-    "onHostResume 应在检查未授权前清理 pending_apk_path",
+      resumeBlock.indexOf("savePendingApk(null)") > resumeBlock.indexOf("!canInstallPackages()") &&
+      resumeBlock.indexOf("savePendingApk(null)") < resumeBlock.indexOf("worker.execute"),
+    "onHostResume 仅在拒绝授权时提前清理安装路径",
   );
 });

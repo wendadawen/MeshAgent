@@ -36,10 +36,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 /** 在主线程同步执行短操作：主线程直调，子线程限时等待并正确恢复中断标志。 */
 internal fun <T> runOnUiThreadBlocking(
@@ -51,28 +51,22 @@ internal fun <T> runOnUiThreadBlocking(
 ): T {
     if (activity.isFinishing || activity.isDestroyed) return onUnavailable
     if (Looper.myLooper() == Looper.getMainLooper()) return block()
-    val result = AtomicReference(onUnavailable)
-    val latch = CountDownLatch(1)
-    try {
-        activity.runOnUiThread {
-            try {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    result.set(block())
-                }
-            } finally {
-                latch.countDown()
-            }
-        }
-    } catch (_: Exception) {
-        return onUnavailable
+    val task = FutureTask<T> {
+        if (activity.isFinishing || activity.isDestroyed) onUnavailable else block()
     }
-    val completed = try {
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+    return try {
+        activity.runOnUiThread(task)
+        task.get(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: TimeoutException) {
+        task.cancel(false)
+        onTimeout
     } catch (_: InterruptedException) {
+        task.cancel(false)
         Thread.currentThread().interrupt()
-        return onUnavailable
+        onUnavailable
+    } catch (_: Exception) {
+        onUnavailable
     }
-    return if (completed) result.get() else onTimeout
 }
 
 /**

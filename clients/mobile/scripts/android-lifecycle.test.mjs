@@ -38,3 +38,10 @@ test("最低系统支持公共下载目录，删除私有目录回退", () => {
   assert.doesNotMatch(saver, /getExternalFilesDir|filesDir|\.part/);
   assert.match(saver, /MediaStore\.Downloads\.RELATIVE_PATH, Environment\.DIRECTORY_DOWNLOADS/);
 });
+
+test("授权后按原路径提交，超时不再启动排队中的安装操作", () => {
+  const apk = source("ApkUpdater");
+  assert.match(apk, /loadPendingApk\(\) != pending/);
+  assert.match(apk, /activity\.startActivity\(intent\)\s*savePendingApk\(null\)/);
+  assert.match(source("AndroidHostBridge"), /task\.cancel\(false\)/);
+});
