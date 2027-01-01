@@ -5,7 +5,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**/*.md", "LICENSE", ".github/workflows/release.yml"]
+    paths-ignore: ["**/*.md", "LICENSE"]
   pull_request:
     paths-ignore: ["**/*.md", "LICENSE"]
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.sha }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -38,6 +38,7 @@ jobs:
           (
             node --test tests/arch/*.test.mjs \
               && RUSTUP_TOOLCHAIN="${SYS_RUST:-}" node tests/arch/check.mjs \
+              && node --test .github/scripts/*.test.mjs \
               && node --test clients/mobile/scripts/*.test.mjs \
               && node --test clients/desktop/scripts/*.test.mjs \
               && npm --prefix clients/desktop run check \
@@ -56,19 +57,11 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: 还原源码提交时间戳以复用工作区缓存
-        run: python3 .github/scripts/restore-git-mtime.py
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-${{ hashFiles('Cargo.toml', 'crates/**', 'clients/desktop/core/src/**', 'clients/desktop/core/Cargo.toml', 'clients/desktop/core/build.rs', 'clients/desktop/core/tests/**', 'tests/e2e/**') }}
-          restore-keys: |
-            rust-ci-v4-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'clippy.toml') }}-
-            rust-ci-v4-
+          key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: 运行统一 Rust 验收门禁
         run: make check-rust RUST_EXCLUDE="--exclude mesh-mobile"
