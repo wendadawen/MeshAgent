@@ -7,7 +7,7 @@ use std::time::Duration;
 use mesh_protocol::{ErrorCode, ErrorPayload};
 use serde_json::{Value, json};
 
-use crate::codex::conn::{CodexState, LiveCodex};
+use crate::codex::conn::{CodexState, LiveCodex, Selection};
 use crate::codex::error_map::classify_codex_error;
 use crate::codex::map::{approval_policy, build_turn_input, sandbox_policy};
 use crate::session_kit::{
@@ -97,7 +97,7 @@ pub(super) async fn run_compact(state: Arc<CodexState>, turn_gen: u64) {
         finish_cancelled_compact(&state, turn_gen).await;
         return;
     }
-    let live = tokio::select! {
+    let (live, _) = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
             finish_cancelled_compact(&state, turn_gen).await;
@@ -268,7 +268,14 @@ async fn finish_cancelled_compact(state: &CodexState, turn_gen: u64) {
 }
 
 pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &TurnInput) {
-    let mut live = tokio::select! {
+    let (
+        live,
+        Selection {
+            model,
+            effort,
+            fast,
+        },
+    ) = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
             state.finish_turn(turn_gen, false, true, None).await;
@@ -286,43 +293,6 @@ pub(super) async fn run_turn(state: &Arc<CodexState>, turn_gen: u64, input: &Tur
     if !state.flags.running(turn_gen) {
         state.finish_turn(turn_gen, false, true, None).await;
         return;
-    }
-    let super::conn::Selection {
-        model,
-        effort,
-        fast,
-    } = state.selection.lock().await.clone();
-    // 持久线程曾下发显式 model/effort 后切回 default/None 时，先拆链重建避免沿用旧覆盖。
-    if live.needs_reset_for(&model, effort.as_deref()).await {
-        state
-            .conn
-            .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, &live), &state.events, &state.flags)
-            .await;
-        live = tokio::select! {
-            biased;
-            _ = state.flags.wait_cancelled(turn_gen) => {
-                state.finish_turn(turn_gen, false, true, None).await;
-                return;
-            }
-            res = state.ensure_ready() => match res {
-                Ok(rebuilt) => rebuilt,
-                Err(err) => {
-                    finish_start_failure(
-                        state,
-                        turn_gen,
-                        None,
-                        &err,
-                        ErrorCode::ProviderUnavailable,
-                    )
-                    .await;
-                    return;
-                }
-            }
-        };
-        if !state.flags.running(turn_gen) {
-            state.finish_turn(turn_gen, false, true, None).await;
-            return;
-        }
     }
     let Some(conn_gen) = state.conn.bind_turn(&live, &state.flags, turn_gen).await else {
         let err = ProviderError::Process("Codex 连接在发送前已断开".into());
