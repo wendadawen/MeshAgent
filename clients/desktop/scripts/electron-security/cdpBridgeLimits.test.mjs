@@ -294,6 +294,12 @@ test("cdpBridge: 扁平会话允许 Target.setAutoAttach 并过滤非法 session
         ws.send(
           JSON.stringify({
             method: "Target.attachedToTarget",
+            params: { sessionId: "session-pending", targetInfo: ownedInfo },
+          }),
+        );
+        ws.send(
+          JSON.stringify({
+            method: "Target.attachedToTarget",
             params: { sessionId: "", targetInfo: ownedInfo },
           }),
         );
@@ -369,6 +375,7 @@ test("cdpBridge: 扁平会话允许 Target.setAutoAttach 并过滤非法 session
   upstreamPort = upstreamServer.address().port;
 
   const revoked = [];
+  let creating = true;
   const tabManager = {
     getOwnedTargetIds: () => new Set(["owned-target"]),
     hasTargetId: (id) => id === "owned-target",
@@ -381,8 +388,11 @@ test("cdpBridge: 扁平会话允许 Target.setAutoAttach 并过滤非法 session
     isTargetInfoAllowed: (info) => info?.targetId === "owned-target",
     isTargetAllowed: (id) => id === "owned-target",
     revokeTarget: (id) => revoked.push(id),
-    hasPendingTabCreation: () => false,
-    waitPendingTabCreations: async () => undefined,
+    hasPendingTabCreation: () => creating,
+    waitPendingTabCreations: async () => {
+      creating = false;
+    },
+    targetMetadata: () => ({ meshOwner: creating ? null : "owner-a" }),
     beginCommand: () => undefined,
     createTab: async () => ({
       id: "tab-1",
@@ -459,6 +469,17 @@ test("cdpBridge: 扁平会话允许 Target.setAutoAttach 并过滤非法 session
     ws.off("message", collect);
     assert.deepEqual(reply.result, { ok: true });
     assert.deepEqual(received, [
+      {
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: "session-pending",
+          targetInfo: {
+            targetId: "owned-target",
+            type: "page",
+            meshOwner: "owner-a",
+          },
+        },
+      },
       { id: 2, sessionId: "sess-flat-1", result: { ok: true } },
       {
         method: "Target.targetDestroyed",

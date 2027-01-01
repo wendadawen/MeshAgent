@@ -64,21 +64,16 @@ export function bridgeBrowserWs(
   const pruneTimer = setInterval(() => prunePendingUpstream(), 15_000);
   pruneTimer.unref?.();
 
-  const pair = createCdpWsPair(
-    clientWs,
-    upstreamWsUrl,
-    activeUpstreams,
-    () => {
-      clearInterval(pruneTimer);
-      for (const done of attachedWaiters.values()) done();
-      attachedWaiters.clear();
-      attachedTargetIds.clear();
-      sessionToTargetId.clear();
-      for (const entry of pendingUpstream.values()) entry.finish?.();
-      pendingUpstream.clear();
-      allowedSessionIds.clear();
-    },
-  );
+  const pair = createCdpWsPair(clientWs, upstreamWsUrl, activeUpstreams, () => {
+    clearInterval(pruneTimer);
+    for (const done of attachedWaiters.values()) done();
+    attachedWaiters.clear();
+    attachedTargetIds.clear();
+    sessionToTargetId.clear();
+    for (const entry of pendingUpstream.values()) entry.finish?.();
+    pendingUpstream.clear();
+    allowedSessionIds.clear();
+  });
   const { upstreamWs, isClosing, closeClient, sendClient, sendUpstream } = pair;
 
   const closeOrphanTab = async (tab: {
@@ -107,7 +102,10 @@ export function bridgeBrowserWs(
     const upstreamId = nextUpstreamId++;
     pendingUpstream.set(upstreamId, {
       clientId: msg.id,
-      finish: targetId && msg.sessionId && msg.method ? tabManager.beginCommand(targetId, msg.method) : undefined,
+      finish:
+        targetId && msg.sessionId && msg.method
+          ? tabManager.beginCommand(targetId, msg.method)
+          : undefined,
       kind,
       targetId,
       createdAt: Date.now(),
@@ -215,7 +213,11 @@ export function bridgeBrowserWs(
       if (validMsg.method === "Target.setAutoAttach" && validMsg.params) {
         validMsg.params = { ...validMsg.params, waitForDebuggerOnStart: false };
       }
-      forwardUpstream(validMsg, "passthrough", sessionToTargetId.get(validMsg.sessionId));
+      forwardUpstream(
+        validMsg,
+        "passthrough",
+        sessionToTargetId.get(validMsg.sessionId),
+      );
       return;
     }
 
@@ -250,7 +252,9 @@ export function bridgeBrowserWs(
     forwardUpstream(validMsg, "passthrough");
   });
 
-  const tagPage = (info: import("./browserManager.js").CdpTargetInfoLike | undefined) => {
+  const tagPage = (
+    info: import("./browserManager.js").CdpTargetInfoLike | undefined,
+  ) => {
     if (info?.type === "page" && info.targetId) {
       Object.assign(info, tabManager.targetMetadata(info.targetId));
     }
@@ -320,17 +324,16 @@ export function bridgeBrowserWs(
       const info = msg.params?.targetInfo;
       const sid = msg.params?.sessionId;
       if (typeof sid !== "string" || !sid) return;
-      let allowed = tabManager.isTargetInfoAllowed(info);
+      // 已有标签的分区可提前通过校验，须等创建完成后再读取真实的会话归属。
       if (
-        !allowed &&
+        (info?.type === "page" || !tabManager.isTargetInfoAllowed(info)) &&
         info?.browserContextId !== tabManager.getMainBrowserContextId() &&
         tabManager.hasPendingTabCreation()
       ) {
         await tabManager.waitPendingTabCreations();
         if (isClosing()) return;
-        allowed = tabManager.isTargetInfoAllowed(info);
       }
-      if (allowed) {
+      if (tabManager.isTargetInfoAllowed(info)) {
         tagPage(info);
         allowedSessionIds.add(sid);
         if (info?.targetId) sessionToTargetId.set(sid, info.targetId);
