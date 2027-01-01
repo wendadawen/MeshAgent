@@ -173,6 +173,7 @@ pub(super) async fn handle_job(
 ) {
     let (last_meta, cleared_children) = caches;
     match job {
+        #[cfg(test)]
         SearchJob::Wake => {}
         SearchJob::Meta(sid, raw) => {
             if let Err(err) = upsert_single_doc(pool, &sid, "meta", &raw).await {

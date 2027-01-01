@@ -8,7 +8,7 @@ use mesh_protocol::{ErrorCode, ErrorPayload, HubStorageCleanupResult, Reply};
 use crate::gateway::idempotency::run_detached;
 use crate::gateway::{AppState, storage_hygiene};
 
-/// 串行化一键瘦身流程，防止并发清理与 SQLite `VACUUM` 互相竞争。
+/// 串行化一键瘦身流程，防止并发清理重复扫描。
 static CLEANUP_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -108,10 +108,10 @@ pub(super) async fn cleanup_hub_storage(
 
         ensure_cleanup_allowed(&s, &link_id).await?;
         let mut stop_rx = s.shutdown_rx.clone();
-        let purged_zombie_sessions = tokio::select! {
+        tokio::select! {
             biased;
             _ = wait_shutdown(&mut stop_rx) => return Err(cleanup_cancelled_err()),
-            res = s.store.purge_invalid_provider_sessions() => res.map_err(ErrorPayload::from)?,
+            res = s.store.prune_orphan_attachments() => res.map_err(ErrorPayload::from)?,
         };
 
         // 压缩数据库前再次复核停机标志与在线态，并在等待期间响应停机早退。
@@ -138,13 +138,11 @@ pub(super) async fn cleanup_hub_storage(
         let reclaimed_bytes = before.total_bytes.saturating_sub(storage.total_bytes);
         tracing::info!(
             reclaimed_bytes,
-            purged_zombie_sessions,
             total_bytes = storage.total_bytes,
             "已完成 Hub 存储一键瘦身"
         );
         Ok(Reply::HubStorageCleanup(HubStorageCleanupResult {
             reclaimed_bytes,
-            purged_zombie_sessions,
             storage,
         }))
     })
@@ -191,7 +189,6 @@ mod tests {
         assert_eq!(result.storage.browser_cache_bytes, 0);
         assert_eq!(result.storage.browser_output_bytes, 0);
         assert!(result.reclaimed_bytes >= 2048 + 1024 + 256);
-        assert_eq!(result.purged_zombie_sessions, 0);
         assert!(root.join("browser-profile/Cookies").exists());
         assert!(root.join("secrets/keep.key").exists());
         assert!(!root.join("bg-tokens").exists());

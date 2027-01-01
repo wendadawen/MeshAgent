@@ -558,15 +558,12 @@ pub struct HubStorageStats {
     pub total_bytes: u64,
 }
 
-/// Hub 存储一键瘦身结果（返回释放字节数、清理僵尸会话行数与最新占用快照）。
+/// Hub 存储一键瘦身结果（返回释放字节数与最新占用快照）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
 pub struct HubStorageCleanupResult {
     #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
     #[cfg_attr(test, ts(type = "number"))]
     pub reclaimed_bytes: u64,
-    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
-    #[cfg_attr(test, ts(type = "number"))]
-    pub purged_zombie_sessions: u64,
     pub storage: HubStorageStats,
 }

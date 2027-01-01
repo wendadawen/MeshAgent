@@ -50,7 +50,6 @@ describe("Hub 存储空间状态与 StorageCard", () => {
       .mockResolvedValueOnce({
         type: "hub_storage_cleanup",
         reclaimed_bytes: 15 * 1024 * 1024,
-        purged_zombie_sessions: 2,
         storage: {
           ...sampleStats,
           browser_cache_bytes: 0,
@@ -65,7 +64,6 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     const cleaned = await hubStorage.cleanupHubStorage();
     expect(cleaned.reclaimed_bytes).toBe(15 * 1024 * 1024);
-    expect(cleaned.purged_zombie_sessions).toBe(2);
     expect(cleaned.storage.browser_cache_bytes).toBe(0);
     expect(invokeSpy).toHaveBeenNthCalledWith(2, { type: "cleanup_hub_storage" });
   });
@@ -85,7 +83,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     expect(loadSpy).not.toHaveBeenCalled();
   });
 
-  it("在线时展示分项体积，一键瘦身后更新快照并通过 toast 提示释放体积与清理僵尸会话", async () => {
+  it("在线时展示分项体积，一键瘦身后更新快照并通过 toast 提示释放体积", async () => {
     vi.spyOn(hubStorage, "loadHubStorage").mockResolvedValueOnce(sampleStats);
     const afterStats: HubStorageStats = {
       db_bytes: 1024 * 1024,
@@ -97,7 +95,6 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     };
     const cleanupResult: HubStorageCleanupResult = {
       reclaimed_bytes: 16 * 1024 * 1024,
-      purged_zombie_sessions: 3,
       storage: afterStats,
     };
     const cleanSpy = vi.spyOn(hubStorage, "cleanupHubStorage").mockResolvedValueOnce(cleanupResult);
@@ -121,9 +118,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
         "数据库 1.0 MB · 浏览器缓存 0 B · 网页快照 0 B · 日志 512.0 KB · 附件及其他 1.0 KB",
       ),
     ).toBeTruthy();
-    expect(
-      useMesh.getState().toasts.some((t) => t.text === "已释放 16.0 MB · 清理 3 条无效会话"),
-    ).toBe(true);
+    expect(useMesh.getState().toasts.some((t) => t.text === "已释放 16.0 MB")).toBe(true);
   });
 
   it("释放 0 字节时 toast 提示无需清理", async () => {
@@ -138,7 +133,6 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     vi.spyOn(hubStorage, "loadHubStorage").mockResolvedValueOnce(leanStats);
     vi.spyOn(hubStorage, "cleanupHubStorage").mockResolvedValueOnce({
       reclaimed_bytes: 0,
-      purged_zombie_sessions: 0,
       storage: leanStats,
     });
     useMesh.setState({ hubId: "h1", connection: makeConnected("h1"), toasts: [] });

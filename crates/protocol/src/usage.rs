@@ -223,8 +223,9 @@ mod tests {
                 "{field}"
             );
         }
-        for field in ["reclaimed_bytes", "purged_zombie_sessions"] {
-            let mut cl = json!({"reclaimed_bytes":0,"purged_zombie_sessions":0,"storage":{"db_bytes":0,"browser_cache_bytes":0,"browser_output_bytes":0,"logs_bytes":0,"other_bytes":0,"total_bytes":0}});
+        {
+            let field = "reclaimed_bytes";
+            let mut cl = json!({"reclaimed_bytes":0,"storage":{"db_bytes":0,"browser_cache_bytes":0,"browser_output_bytes":0,"logs_bytes":0,"other_bytes":0,"total_bytes":0}});
             cl[field] = json!(over);
             assert!(
                 serde_json::from_value::<HubStorageCleanupResult>(cl).is_err(),

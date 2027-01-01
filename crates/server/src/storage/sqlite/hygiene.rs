@@ -1,124 +1,10 @@
-//! SQLite 数据卫生与空间回收：清理无效厂商僵尸会话及其孤儿记录，并支持 WAL 截断与库文件压缩。
+//! 在线清理只回收空闲页与无引用附件。
 
-use mesh_protocol::ProviderKind;
 use sqlx::SqlitePool;
 
 use super::SqliteStore;
 use super::codec::query_err;
 use crate::storage::StoreError;
-
-/// 当前版本支持的全部有效 Agent 厂商标识（单一真源取自 `ProviderKind::as_str`）。
-const VALID_PROVIDERS: [&str; 4] = [
-    ProviderKind::Mock.as_str(),
-    ProviderKind::Codex.as_str(),
-    ProviderKind::Claude.as_str(),
-    ProviderKind::Agy.as_str(),
-];
-
-/// 编译期穷尽守卫：若 `ProviderKind` 增减变体，此处将强制同步 `VALID_PROVIDERS`。
-const fn _assert_provider_list_complete(kind: ProviderKind) {
-    match kind {
-        ProviderKind::Mock | ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Agy => {}
-    }
-}
-
-async fn table_exists(conn: &mut sqlx::SqliteConnection, name: &str) -> Result<bool, StoreError> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?)",
-    )
-    .bind(name)
-    .fetch_one(conn)
-    .await
-    .map_err(query_err)
-}
-
-/// 在单个写事务内清除 `provider` 不属于当前有效 `ProviderKind` 的历史僵尸会话及其孤儿记录。
-/// 删除前先解除健康子会话对失效父会话的 `parent_id` 引用，避免下次启动时被误判为孤儿子会话归档。
-/// 返回 `(purged_sessions, detached_healthy_children)`。
-pub(super) async fn purge_invalid_provider_sessions_pool(
-    pool: &SqlitePool,
-) -> Result<(u64, u64), StoreError> {
-    let mut tx = pool
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(query_err)?;
-    let stale_ids: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM sessions WHERE provider NOT IN (?, ?, ?, ?) AND NOT EXISTS(SELECT 1 FROM events WHERE session_id=sessions.id)")
-            .bind(VALID_PROVIDERS[0])
-            .bind(VALID_PROVIDERS[1])
-            .bind(VALID_PROVIDERS[2])
-            .bind(VALID_PROVIDERS[3])
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(query_err)?;
-    if stale_ids.is_empty() {
-        tx.commit().await.map_err(query_err)?;
-        return Ok((0, 0));
-    }
-
-    let has_search_docs = table_exists(&mut tx, "session_search_docs").await?;
-    let has_search_fts = has_search_docs && table_exists(&mut tx, "session_search_fts").await?;
-
-    let mut purged: u64 = 0;
-    let mut detached_children: u64 = 0;
-    for (id,) in stale_ids {
-        // 先解除仍健康子会话的失效 parent_id 关联，防止删父级触发清理 collab_turns 后子会话下次启动被误归档。
-        let detached = sqlx::query(
-            "UPDATE sessions SET parent_id = NULL \
-             WHERE parent_id = ? AND provider IN (?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(VALID_PROVIDERS[0])
-        .bind(VALID_PROVIDERS[1])
-        .bind(VALID_PROVIDERS[2])
-        .bind(VALID_PROVIDERS[3])
-        .execute(&mut *tx)
-        .await
-        .map_err(query_err)?;
-        detached_children = detached_children.saturating_add(detached.rows_affected());
-        // 即使已有删会话级联触发器，显式清理仍可覆盖无触发器的最小表结构并杜绝孤儿行残留。
-        sqlx::query("DELETE FROM events WHERE session_id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        sqlx::query("DELETE FROM collab_turns WHERE parent_id = ? OR child_id = ?")
-            .bind(&id)
-            .bind(&id)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        if has_search_fts {
-            sqlx::query(
-                "DELETE FROM session_search_fts WHERE rowid IN ( \
-                     SELECT doc_id FROM session_search_docs WHERE session_id = ? \
-                 )",
-            )
-            .bind(&id)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        }
-        if has_search_docs {
-            sqlx::query("DELETE FROM session_search_docs WHERE session_id = ?")
-                .bind(&id)
-                .execute(&mut *tx)
-                .await
-                .map_err(query_err)?;
-        }
-        let res = sqlx::query("DELETE FROM sessions WHERE id = ?")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await
-            .map_err(query_err)?;
-        purged = purged.saturating_add(res.rows_affected());
-    }
-    if detached_children > 0 {
-        super::search::clear_backfill_markers_tx(&mut tx).await?;
-    }
-    tx.commit().await.map_err(query_err)?;
-    Ok((purged, detached_children))
-}
 
 /// 每次仅处理调用开始时已有的空页，分批释放写锁，遇到其他写者直接让行。
 async fn run_compact(pool: &SqlitePool) -> Result<(), StoreError> {
@@ -196,19 +82,6 @@ pub(super) struct CompactState {
 }
 
 impl SqliteStore {
-    /// 彻底清除 `sessions` 表中 `provider` 不属于当前有效 `ProviderKind` 的历史僵尸行及其孤儿记录，
-    /// 解除健康子会话的失效父引用，并紧接着回收孤儿外置图片附件。
-    pub async fn purge_invalid_provider_sessions(&self) -> Result<u64, StoreError> {
-        let (purged, detached_children) = purge_invalid_provider_sessions_pool(&self.pool).await?;
-        if detached_children > 0 {
-            self.search.mark_events_dirty();
-        }
-        if let Err(err) = self.prune_orphan_attachments().await {
-            tracing::warn!(purged, "清理无效厂商会话后回收孤儿图片附件失败: {err}");
-        }
-        Ok(purged)
-    }
-
     /// 分批回收空闲页：在同一把同步锁内原子校验 `!closing`、启动后台任务并登记句柄，
     /// 消除与 `close()` 之间的 TOCTOU 逃逸窗口，确保调用方取消或停机都不会引发锁外写库。
     pub async fn compact(&self) -> Result<(), StoreError> {

@@ -2,6 +2,6 @@
 import type { HubStorageStats } from "./HubStorageStats";
 
 /**
- * Hub 存储一键瘦身结果（返回释放字节数、清理僵尸会话行数与最新占用快照）。
+ * Hub 存储一键瘦身结果（返回释放字节数与最新占用快照）。
  */
-export type HubStorageCleanupResult = { reclaimed_bytes: number, purged_zombie_sessions: number, storage: HubStorageStats, };
+export type HubStorageCleanupResult = { reclaimed_bytes: number, storage: HubStorageStats, };

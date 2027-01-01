@@ -7,8 +7,8 @@
 //! - 验证 `GetHubStorage` / `CleanupHubStorage` 统计一致性、`reclaimed_bytes` 与 `other_bytes` 精确差额、
 //!   重复执行幂等性，以及清理后活动会话与已归档会话完整可读。
 //!
-//! 注：无效厂商僵尸行删除、健康子会话解绑与 freelist `VACUUM` 细粒度断言已由进程内单测
-//! `crates/server/src/storage/sqlite/hygiene.rs` 覆盖。
+//! 注：无效厂商僵尸行删除、健康子会话解绑与 空闲页增量回收 细粒度断言已由进程内单测
+//! `crates/server/src/storage/sqlite/hygiene_tests.rs` 覆盖。
 
 use std::fs;
 use std::path::Path;
@@ -330,7 +330,6 @@ async fn hub_storage_stats_cleanup_reclaims_cache_outputs_and_orphans() -> Resul
         Reply::HubStorageCleanup(res) => res
     );
     assert_stats_sum(&cleanup.storage, "清理后")?;
-    assert_eq!(cleanup.purged_zombie_sessions, 0);
     assert_eq!(cleanup.storage.browser_cache_bytes, 0);
     assert_eq!(
         cleanup.storage.browser_output_bytes,
@@ -411,7 +410,6 @@ async fn hub_storage_stats_cleanup_reclaims_cache_outputs_and_orphans() -> Resul
         Command::CleanupHubStorage,
         Reply::HubStorageCleanup(res) => res
     );
-    assert_eq!(second.purged_zombie_sessions, 0);
     assert_stats_sum(&second.storage, "二次清理后")?;
     assert_eq!(second.storage.browser_cache_bytes, 0);
     assert_eq!(

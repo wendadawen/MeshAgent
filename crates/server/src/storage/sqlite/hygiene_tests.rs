@@ -5,7 +5,8 @@ use sqlx::sqlite::SqliteConnectOptions;
 
 #[tokio::test]
 async fn hygiene_purges_invalid_provider_sessions_and_orphans_only() -> Result<(), StoreError> {
-    let store = SqliteStore::open_in_memory().await?;
+    let dir = TempDir::new("hygiene-only-once")?;
+    let store = SqliteStore::open(dir.path()).await?;
     let valid = sample_session("valid-1", "保留会话", "/tmp/work", 100, false);
     store.save_session(&valid).await?;
     store
@@ -55,11 +56,16 @@ async fn hygiene_purges_invalid_provider_sessions_and_orphans_only() -> Result<(
     .await
     .map_err(query_err)?;
 
-    let purged = store.purge_invalid_provider_sessions().await?;
-    assert_eq!(purged, 1);
-
-    // 再次运行应返回 0。
-    assert_eq!(store.purge_invalid_provider_sessions().await?, 0);
+    sqlx::query("DELETE FROM meta WHERE key='event_contract'")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    store.close().await;
+    let store = SqliteStore::open(dir.path()).await?;
+    assert_eq!(
+        store.get_meta("event_contract").await?.as_deref(),
+        Some("1")
+    );
 
     // 验证僵尸行及所有关联孤儿均已清除。
     let zombie_sessions: i64 =
