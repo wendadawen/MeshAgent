@@ -204,7 +204,7 @@ async fn mock_desktop_cdp_server(
                     "\"Target is closing\"".to_owned()
                 } else {
                     json!([{
-                        "id": pid,
+                        "id": pid, "meshOwner":"sess-a", "meshReclaimable":false,
                         "type": "page",
                         "title": "Test",
                         "url": "https://example.com",
@@ -313,6 +313,10 @@ async fn cdp_proxy_forwards_bearer_token_and_enforces_isolation_and_revocation()
 
     // 登记 t-lock 归属 sess-a，验证 /json/list 与 /json/version 均透传上游 Bearer 并按会话过滤。
     mgr.register_session_target("t-lock", "sess-a");
+    mgr.unregister_desktop_browser_for_conn(conn);
+    mgr.register_desktop_browser(uuid::Uuid::new_v4(), up_port, Some("up-secret".into()))
+        .expect("重新注册");
+    assert!(!mgr.is_target_owned("t-lock", "sess-a"));
     let list_a = http_get_text(port, &format!("/{tok_a}/json/list")).await;
     assert!(list_a.starts_with("HTTP/1.1 200"), "got: {list_a}");
     assert!(list_a.contains(&format!(

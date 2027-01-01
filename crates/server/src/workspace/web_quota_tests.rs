@@ -19,6 +19,9 @@ fn records_257th_browser_context_instead_of_dropping() {
 fn target(id: &str) -> CdpTargetInfo {
     CdpTargetInfo {
         id: id.to_owned(),
+        owner: None,
+        reclaimable: true,
+        last_used: 0,
         title: String::new(),
         url: "about:blank".to_owned(),
         ws_url: format!("ws://127.0.0.1:9222/devtools/page/{id}"),

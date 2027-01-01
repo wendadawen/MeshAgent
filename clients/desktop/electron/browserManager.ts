@@ -36,6 +36,8 @@ export interface RemoteSessionTab {
 
 interface ManagedTab extends TabEventContext {
   attachedToWindow: boolean;
+  reclaimable: boolean;
+  lastUsed: number;
 }
 
 interface CreateTabOptions {
@@ -210,6 +212,17 @@ export class BrowserTabManager {
     if (fallback) this.activeBySession.set(key, fallback);
     else this.activeBySession.delete(key);
     return fallback;
+  }
+
+  targetMetadata(targetId: string) {
+    const tab = this.tabs.find((t) => t.targetId === targetId);
+    return {
+      meshOwner: tab?.sessionId ?? null,
+      meshLastUsed: tab?.lastUsed ?? 0,
+      meshReclaimable: Boolean(tab?.reclaimable &&
+        this.resolveActiveIdFor(tab.sessionId) !== tab.id &&
+        !tab.view.webContents.isFocused()),
+    };
   }
 
   getSessionTabsForRemote(ownerId: string): RemoteSessionTab[] {
@@ -402,6 +415,7 @@ export class BrowserTabManager {
       // 关键修复：先解析 targetInfo 并校验取消/上下文释放状态，再登记归属与 addChildView，防竞态污染白名单或误拆首标签。
       const targetInfo = await resolveTargetInfoForWebContents(wc);
       targetId = targetInfo?.targetId ?? null;
+      if (!targetId) throw new Error("无法获取网页目标");
       if (
         this.win.isDestroyed() ||
         wc.isDestroyed() ||
@@ -430,6 +444,8 @@ export class BrowserTabManager {
         requestedContextId,
         view,
         attachedToWindow,
+        reclaimable: Boolean(options.fromAutomation),
+        lastUsed: Date.now(),
         title: targetUrl === "about:blank" ? "新标签页" : targetUrl,
         url: targetUrl,
         loading: false,
@@ -461,20 +477,21 @@ export class BrowserTabManager {
   activateTab(id: string): boolean {
     const tab = this.tabs.find((item) => item.id === id);
     if (!tab) return false;
-    this.activeBySession.set(sessionMapKey(tab.sessionId), tab.id);
-    this.applyLayout();
-    this.emitState();
-    return true;
+    tab.reclaimable = false;
+    return this.select(tab);
   }
 
   activateByTargetId(targetId: string, fromAutomation = false): boolean {
     const tab = this.tabs.find((item) => item.targetId === targetId);
     if (!tab) return false;
     if (fromAutomation) this.guardMainFocus(450);
+    return this.select(tab);
+  }
+
+  private select(tab: ManagedTab): boolean {
+    tab.lastUsed = Date.now();
     this.activeBySession.set(sessionMapKey(tab.sessionId), tab.id);
-    if (tab.sessionId === this.currentSessionId) {
-      this.applyLayout();
-    }
+    if (tab.sessionId === this.currentSessionId) this.applyLayout();
     this.emitState();
     return true;
   }

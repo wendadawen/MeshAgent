@@ -192,7 +192,9 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
   );
   upstreamPort = upstreamServer.address().port;
 
+  const selected = [];
   const tabManager = {
+    targetMetadata: () => ({meshOwner:"sess-a", meshReclaimable:false}),
     getOwnedTargetIds: () => new Set(["owned-target"]),
     hasTargetId: (id) => id === "owned-target",
     getMainBrowserContextId: () => "main-ctx",
@@ -218,7 +220,7 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
     }),
     closeTabByTargetId: async () => true,
     closeTab: async () => true,
-    activateByTargetId: () => true,
+    activateByTargetId: (id) => Boolean(selected.push(id)),
   };
 
   const proxy = await startCdpIsolationProxy(
@@ -474,6 +476,9 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
       -32000,
     );
 
+    await sendJsonRpc(browserWs,{id:351,sessionId:"sess-owned-1",method:"Page.bringToFront"});
+    assert.deepEqual(selected,["owned-target"]);
+    assert.equal(JSON.parse(listRes.body)[0].meshOwner,"sess-a");
     const dupReplies = [];
     const waitDupReplies = new Promise((resolve) => {
       const onDup = (data) => {

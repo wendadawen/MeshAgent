@@ -21,6 +21,9 @@ pub(in crate::workspace) struct CdpTargetInfo {
     pub title: String,
     pub url: String,
     pub ws_url: String,
+    pub owner: Option<String>,
+    pub reclaimable: bool,
+    pub last_used: u64,
 }
 
 fn parse_cdp_target(item: &serde_json::Value) -> Option<CdpTargetInfo> {
@@ -39,6 +42,12 @@ fn parse_cdp_target(item: &serde_json::Value) -> Option<CdpTargetInfo> {
     let ws_url = normalize_loopback_ws_url(raw_ws).ok()?;
     Some(CdpTargetInfo {
         id: id.to_owned(),
+        owner: item["meshOwner"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        reclaimable: item["meshReclaimable"] == true,
+        last_used: item["meshLastUsed"].as_u64().unwrap_or_default(),
         title: item
             .get("title")
             .and_then(serde_json::Value::as_str)
@@ -452,9 +461,11 @@ pub(super) async fn cdp_close_target(
     port: u16,
     token: Option<&str>,
     target_id: &str,
+    evict: bool,
 ) -> Result<(), WorkspaceError> {
     let tid = validate_target_id(target_id)?;
-    let (status, _) = cdp_http_get(port, token, &format!("/json/close/{tid}")).await?;
+    let query = if evict { "?evict" } else { "" };
+    let (status, _) = cdp_http_get(port, token, &format!("/json/close/{tid}{query}")).await?;
     if status >= 400 {
         return Err(WorkspaceError::Io(format!(
             "CDP 关闭标签 {tid} 返回状态码 {status}"

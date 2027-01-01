@@ -141,10 +141,10 @@ export function bridgeBrowserWs(
     if (!autoAttachEnabled || !targetId || attachedTargetIds.has(targetId)) {
       return Promise.resolve();
     }
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         attachedWaiters.delete(targetId);
-        resolve();
+        reject(new Error("等待网页附着超时"));
       }, timeoutMs);
       attachedWaiters.set(targetId, () => {
         clearTimeout(timer);
@@ -197,6 +197,8 @@ export function bridgeBrowserWs(
         return;
       }
       if (validMsg.method === "Page.bringToFront") {
+        const target = sessionToTargetId.get(validMsg.sessionId);
+        if (target) tabManager.activateByTargetId(target, true);
         sendClient({
           id: validMsg.id,
           sessionId: validMsg.sessionId,
@@ -245,6 +247,12 @@ export function bridgeBrowserWs(
     forwardUpstream(validMsg, "passthrough");
   });
 
+  const tagPage = (info: import("./browserManager.js").CdpTargetInfoLike | undefined) => {
+    if (info?.type === "page" && info.targetId) {
+      Object.assign(info, tabManager.targetMetadata(info.targetId));
+    }
+  };
+
   const handleUpstreamMessage = async (raw: string): Promise<void> => {
     if (isClosing()) return;
     let msg: CdpMessage;
@@ -265,6 +273,7 @@ export function bridgeBrowserWs(
           msg.result.targetInfos = msg.result.targetInfos.filter((info) =>
             tabManager.isTargetInfoAllowed(info),
           );
+          msg.result.targetInfos.forEach(tagPage);
         }
         sendClient({ ...msg, id: pending.clientId });
         return;
@@ -318,6 +327,7 @@ export function bridgeBrowserWs(
         allowed = tabManager.isTargetInfoAllowed(info);
       }
       if (allowed) {
+        tagPage(info);
         allowedSessionIds.add(sid);
         if (info?.targetId) sessionToTargetId.set(sid, info.targetId);
         sendClient(msg);
@@ -351,6 +361,7 @@ export function bridgeBrowserWs(
     ) {
       if (!hasValidOuterSession(msg)) return;
       if (!tabManager.isTargetInfoAllowed(msg.params?.targetInfo)) return;
+      tagPage(msg.params?.targetInfo);
       sendClient(msg);
       return;
     }

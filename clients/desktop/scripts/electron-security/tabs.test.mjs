@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { registerHooks } from "node:module";
+import test from "node:test";
+import { dispatchTopLevelControlMethod } from "../../dist-electron/cdpBridgeTargets.js";
+
+let targetInfo;
+const views = [];
+class FakeView {
+  constructor({ webPreferences }) {
+    views.push(this);
+    this.webContents = Object.assign(new EventEmitter(), {
+      debugger: {
+        isAttached: () => true,
+        sendCommand: async () => ({ targetInfo }),
+      },
+      isDestroyed: () => false,
+      isFocused: () => false,
+      getURL: () => "",
+      getTitle: () => "",
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+      setWindowOpenHandler: () => {},
+      loadURL: async () => {},
+      close: () => { this.closed = true; },
+      setBackgroundThrottling: (value) => { this.throttled = value; },
+    });
+    this.throttled = webPreferences.backgroundThrottling ?? true;
+  }
+  setVisible(show) { this.visible = show; }
+  setBounds(bounds) { this.bounds = bounds; }
+}
+globalThis.FakeView = FakeView;
+const stub = "data:text/javascript," + encodeURIComponent(`
+  export const WebContentsView = globalThis.FakeView, clipboard = {}, Menu = {};
+  export const session = {fromPartition:()=>({
+    setPermissionRequestHandler(){}, setPermissionCheckHandler(){},
+    on(){}, webRequest:{onBeforeRequest(){}}
+  })};
+`);
+const hooks = registerHooks({
+  resolve(name, ctx, next) {
+    return name === "electron" ? {url:stub, shortCircuit:true} : next(name,ctx);
+  },
+});
+const { BrowserTabManager } = await import("../../dist-electron/browserManager.js");
+hooks.deregister();
+delete globalThis.FakeView;
+
+function setup() {
+  views.length = 0;
+  targetInfo = {targetId:"page-a",browserContextId:"ctx",type:"page"};
+  const win = {
+    webContents:{isFocused:()=>true, focus:()=>{}},
+    contentView:{addChildView(){},removeChildView(){}},
+    isDestroyed:()=>false,
+  };
+  const tabs = new BrowserTabManager(win,()=>{}, {ports:()=>new Set()});
+  tabs.setActiveSession("s");
+  return {tabs, win};
+}
+
+test("建页缺少目标或未能附着时销毁视图并报告错误", async()=>{
+  const {tabs} = setup();
+  targetInfo = null;
+  await assert.rejects(tabs.createTab(undefined,{fromAutomation:true}));
+  assert.ok(views[0].closed);
+  assert.equal(tabs.snapshot().tabs.length,0);
+  targetInfo = {targetId:"page-b",browserContextId:"ctx",type:"page"};
+  let reply;
+  await dispatchTopLevelControlMethod({id:1,method:"Target.createTarget"},{
+    ownerId:"s",tabManager:tabs,sendClient:value=>{reply=value;}, isClosing:()=>false,
+    waitTargetAttached:async()=>{throw Error("未附着");},
+    closeOrphanTab:tab=>tabs.closeTab(tab.id),
+  });
+  assert.ok(reply.error);
+  assert.ok(views[1].closed);
+  assert.equal(tabs.snapshot().tabs.length,0);
+});
+
+test("手动页和用户选中的页不能被配额回收",async()=>{
+  const {tabs} = setup();
+  const a = await tabs.createTab(undefined,{fromAutomation:true});
+  targetInfo = {...targetInfo,targetId:"page-b"};
+  await tabs.createTab();
+  assert.equal(tabs.targetMetadata("page-b").meshReclaimable,false);
+  assert.equal(tabs.targetMetadata("page-a").meshReclaimable,true);
+  tabs.activateTab(a.id);
+  assert.equal(tabs.targetMetadata("page-a").meshReclaimable,false);
+  assert.equal(tabs.getSessionTabsForRemote("s").find(t=>t.active).id,a.id);
+});

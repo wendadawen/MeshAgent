@@ -37,6 +37,7 @@ export function bridgePageWs(
   upstreamWsUrl: string,
   tabManager: BrowserTabManager,
   activeUpstreams: Set<WebSocket>,
+  targetId: string,
 ): void {
   const pair = createCdpWsPair(clientWs, upstreamWsUrl, activeUpstreams);
   const { upstreamWs, isClosing, closeClient, sendClient, sendUpstream } = pair;
@@ -59,6 +60,7 @@ export function bridgePageWs(
       return;
     }
     if (msg.method === "Page.bringToFront") {
+      tabManager.activateByTargetId(targetId, true);
       sendClient({ id: msg.id, result: {} });
       return;
     }

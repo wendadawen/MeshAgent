@@ -493,6 +493,9 @@ mod prune_toctou_tests {
         quota.record_tab("concurrent-new", "s2", 12);
         let live = vec![CdpTargetInfo {
             id: "old-alive".into(),
+            owner: None,
+            reclaimable: false,
+            last_used: 0,
             title: "t".into(),
             url: "https://example.com".into(),
             ws_url: "ws://127.0.0.1:9222/devtools/page/old-alive".into(),

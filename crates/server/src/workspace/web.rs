@@ -236,6 +236,19 @@ impl WebPreviewManager {
     ) -> Result<(u16, Vec<CdpTargetInfo>), WorkspaceError> {
         let (port, token) = self.desktop_browser_upstream()?;
         let targets = cdp_list_targets(port, token.as_deref()).await?;
+        let reg = lock_unpoisoned(&self.desktop_browser);
+        if !reg
+            .as_ref()
+            .is_some_and(|r| r.port == port && r.token == token)
+        {
+            return Err(WorkspaceError::BrowserConnection("浏览器已切换".into()));
+        }
+        let mut quota = lock_unpoisoned(&self.quota);
+        for tab in &targets {
+            if let Some(owner) = &tab.owner {
+                quota.record_tab_if_unowned(&tab.id, owner, tab.last_used);
+            }
+        }
         Ok((port, targets))
     }
 
@@ -357,7 +370,11 @@ impl WebPreviewManager {
             Ok((_, live)) => {
                 let mut quota = lock_unpoisoned(&self.quota);
                 quota.prune_missing_before(&live, snapshot_seq);
-                let protected = HashSet::new();
+                let protected: HashSet<_> = live
+                    .iter()
+                    .filter(|t| !t.reclaimable)
+                    .map(|t| t.id.clone())
+                    .collect();
                 let evict = quota.eviction_candidates_for_add(owner_id, &live, &protected, 1);
                 let reservation =
                     quota.try_reserve_pending_ai_create(owner_id, &live, &evict, 1)?;
@@ -380,7 +397,7 @@ impl WebPreviewManager {
                 return Err("桌面端内置浏览器已断开，无法驱逐旧标签页释放配额");
             };
             for tid in evict_ids {
-                if cdp_close_target(port, token.as_deref(), &tid)
+                if cdp_close_target(port, token.as_deref(), &tid, true)
                     .await
                     .is_err()
                 {
@@ -412,7 +429,7 @@ impl WebPreviewManager {
             return;
         };
         for tid in target_ids {
-            match cdp_close_target(port, token.as_deref(), &tid).await {
+            match cdp_close_target(port, token.as_deref(), &tid, false).await {
                 Ok(()) => lock_unpoisoned(&self.quota).remove_tab(&tid),
                 Err(err) => {
                     tracing::debug!(owner_id, target_id = %tid, "关闭会话标签页失败: {err}");
