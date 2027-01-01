@@ -133,6 +133,7 @@ pub(super) fn apply_model_probe(
 pub(super) fn apply_quota_probe(
     cache: &mut HashMap<ProviderKind, CachedQuota>,
     kind: ProviderKind,
+    generation: u64,
     probed: Result<ProviderQuotaSnapshot, tokio::time::error::Elapsed>,
     is_stale: bool,
 ) -> (ProviderQuotaSnapshot, bool) {
@@ -140,103 +141,69 @@ pub(super) fn apply_quota_probe(
     if let Some(prev) = cache.get_mut(&kind) {
         prev.prune(kind, now_ms);
     }
-    let probed = probed.map(|mut snap| {
-        let checked_at = snap.checked_at.unwrap_or(now_ms);
-        snap.buckets
-            .retain(|bucket| crate::quota::quota_bucket_valid(kind, bucket, checked_at, now_ms));
-        snap
-    });
-    if is_stale {
-        let snap = match probed {
-            Ok(mut snap) => {
-                if snap.transient_failure {
-                    if let Some(prev) = stale_quota_from_cache(cache, kind) {
-                        return (prev, false);
-                    }
-                    snap.stale = Some(true);
-                } else if snap.confirmed_logged_out {
-                    snap.logged_in = false;
-                    snap.plan_label = None;
-                    snap.buckets.clear();
-                    snap.stale = None;
-                    snap.checked_at = Some(now_ms);
-                } else if snap.checked_at.is_none() {
-                    snap.checked_at = Some(now_ms);
-                }
-                snap.transient_failure = false;
-                snap.confirmed_logged_out = false;
-                snap
+    let mut snap = probed.unwrap_or_else(|_| crate::quota::transient_quota_failure());
+    let checked_at = snap.checked_at.unwrap_or(now_ms);
+    snap.buckets
+        .retain(|bucket| crate::quota::quota_bucket_valid(kind, bucket, checked_at, now_ms));
+    let transient = std::mem::take(&mut snap.transient_failure);
+    let logged_out = std::mem::take(&mut snap.confirmed_logged_out);
+    if transient && (!logged_out || is_stale) {
+        // 没有同账号旧快照时仍保留本次已确认的登录态与套餐。
+        if let Some(prev) = cache.get_mut(&kind) {
+            if !is_stale {
+                prev.disk_warm = false;
+                prev.snapshot.stale = Some(true);
             }
-            Err(_) => stale_quota_from_cache(cache, kind).unwrap_or(ProviderQuotaSnapshot {
-                stale: Some(true),
-                ..ProviderQuotaSnapshot::default()
-            }),
-        };
+            snap = prev.snapshot.clone();
+            snap.checked_at = Some(prev.checked_at);
+        }
+        snap.stale = Some(true);
         return (snap, false);
     }
-    match probed {
-        Ok(mut snap) if snap.confirmed_logged_out => {
-            let had_cache = cache.remove(&kind).is_some();
-            snap.logged_in = false;
-            snap.plan_label = None;
-            snap.buckets.clear();
-            snap.stale = None;
-            snap.checked_at = Some(now_ms);
-            snap.transient_failure = false;
-            snap.confirmed_logged_out = false;
-            (snap, had_cache)
-        }
-        Ok(snap) if snap.transient_failure => preserve_quota_on_failure(cache, kind),
-        Err(_) => preserve_quota_on_failure(cache, kind),
-        Ok(mut snap) if snap.logged_in => {
-            if snap.stale == Some(true) {
-                snap.transient_failure = false;
-                snap.confirmed_logged_out = false;
-                // 流式回退已超新鲜窗：命中缓存无条件清 `disk_warm`，若回退更新则仅刷新内存不落盘。
-                if let Some(prev) = cache.get_mut(&kind) {
-                    prev.disk_warm = false;
-                    // 磁盘缓存若携带超未来异常时间戳，视为失效不阻断合法流式回退快照更新。
-                    let prev_in_future = prev.checked_at > now_ms.saturating_add(5 * 60 * 1000);
-                    if !prev_in_future && snap.checked_at.is_none_or(|ts| prev.checked_at >= ts) {
-                        let mut out = prev.snapshot.clone();
-                        out.stale = Some(true);
-                        out.checked_at = Some(prev.checked_at);
-                        out.transient_failure = false;
-                        out.confirmed_logged_out = false;
-                        return (out, false);
-                    }
-                    if let Some(ts) = snap.checked_at {
-                        prev.checked_at = ts;
-                        prev.snapshot = snap.clone();
-                    }
-                }
-                return (snap, false);
-            }
-            let checked_at = snap.checked_at.unwrap_or(now_ms);
-            snap.checked_at = Some(checked_at);
-            snap.stale = None;
-            snap.transient_failure = false;
-            snap.confirmed_logged_out = false;
-            cache.insert(
-                kind,
-                CachedQuota {
-                    generation: 0,
-                    checked_at,
-                    disk_warm: false,
-                    snapshot: snap.clone(),
-                },
-            );
-            (snap, true)
-        }
-        Ok(mut snap) => {
-            let had_cache = cache.remove(&kind).is_some();
-            snap.stale = None;
-            snap.checked_at = Some(now_ms);
-            snap.transient_failure = false;
-            snap.confirmed_logged_out = false;
-            (snap, had_cache)
-        }
+    if logged_out {
+        snap.logged_in = false;
+        snap.plan_label = None;
+        snap.buckets.clear();
+        snap.stale = None;
+        snap.checked_at = Some(now_ms);
     }
+    if is_stale {
+        snap.checked_at.get_or_insert(now_ms);
+        return (snap, false);
+    }
+    if !snap.logged_in {
+        snap.stale = None;
+        snap.checked_at = Some(now_ms);
+        return (snap, cache.remove(&kind).is_some());
+    }
+    if snap.stale == Some(true) {
+        // 流式观测只覆盖更旧的内存快照，磁盘时间戳异常时也允许覆盖。
+        if let Some(prev) = cache.get_mut(&kind) {
+            prev.disk_warm = false;
+            let future = prev.checked_at > now_ms.saturating_add(5 * 60 * 1000);
+            if !future && snap.checked_at.is_none_or(|ts| prev.checked_at >= ts) {
+                snap = prev.snapshot.clone();
+                snap.stale = Some(true);
+                snap.checked_at = Some(prev.checked_at);
+            } else if let Some(ts) = snap.checked_at {
+                prev.checked_at = ts;
+                prev.snapshot = snap.clone();
+            }
+        }
+        return (snap, false);
+    }
+    snap.checked_at = Some(checked_at);
+    snap.stale = None;
+    cache.insert(
+        kind,
+        CachedQuota {
+            generation,
+            checked_at,
+            disk_warm: false,
+            snapshot: snap.clone(),
+        },
+    );
+    (snap, true)
 }
 
 fn stale_model_from_cache(
@@ -255,43 +222,6 @@ fn timeout_unavailable_info(kind: ProviderKind, driver: &dyn SessionDriver) -> P
     let mut info = crate::session_kit::unavailable_provider_info(kind, label, protocol);
     info.stale = Some(true);
     info
-}
-
-fn stale_quota_from_cache(
-    cache: &HashMap<ProviderKind, CachedQuota>,
-    kind: ProviderKind,
-) -> Option<ProviderQuotaSnapshot> {
-    let prev = cache.get(&kind)?;
-    let mut out = prev.snapshot.clone();
-    out.stale = Some(true);
-    out.checked_at = Some(prev.checked_at);
-    out.transient_failure = false;
-    out.confirmed_logged_out = false;
-    Some(out)
-}
-
-fn preserve_quota_on_failure(
-    guard: &mut HashMap<ProviderKind, CachedQuota>,
-    kind: ProviderKind,
-) -> (ProviderQuotaSnapshot, bool) {
-    if let Some(prev) = guard.get_mut(&kind) {
-        prev.disk_warm = false;
-        prev.snapshot.stale = Some(true);
-        prev.snapshot.checked_at = Some(prev.checked_at);
-        return (prev.snapshot.clone(), false);
-    }
-    (
-        ProviderQuotaSnapshot {
-            logged_in: false,
-            plan_label: None,
-            buckets: Vec::new(),
-            checked_at: None,
-            stale: Some(true),
-            transient_failure: false,
-            confirmed_logged_out: false,
-        },
-        false,
-    )
 }
 
 #[cfg(test)]
@@ -357,7 +287,8 @@ mod tests {
             plan_label: Some("fresh".into()),
             ..Default::default()
         };
-        let (_, persist_q) = apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(fresh_q), false);
+        let (_, persist_q) =
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, 0, Ok(fresh_q), false);
         assert!(persist_q);
 
         // 过期瞬态失败只读返回 stale: Some(true) 且清零内部控制字段，不修改缓存。
@@ -367,7 +298,7 @@ mod tests {
             ..Default::default()
         };
         let (res_t, persist_t) =
-            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(transient_q), true);
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, 0, Ok(transient_q), true);
         assert!(!persist_t);
         assert_eq!(res_t.stale, Some(true));
         assert_eq!(res_t.plan_label.as_deref(), Some("fresh"));
@@ -392,7 +323,7 @@ mod tests {
             ..Default::default()
         };
         let (res_old, persist_old) =
-            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(older_stale_q), false);
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, 0, Ok(older_stale_q), false);
         assert!(!persist_old);
         assert_eq!(res_old.stale, Some(true));
         assert_eq!(res_old.plan_label.as_deref(), Some("fresh"));
@@ -414,7 +345,7 @@ mod tests {
             ..Default::default()
         };
         let (res_new, persist_new) =
-            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(newer_stale_q), false);
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, 0, Ok(newer_stale_q), false);
         assert!(!persist_new);
         assert_eq!(res_new.plan_label.as_deref(), Some("newer-stream"));
         let updated = qcache.get(&ProviderKind::Agy).expect("entry");
@@ -442,7 +373,7 @@ mod tests {
             ..Default::default()
         };
         let (res_out, persist_out) =
-            apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(stale_out_q), true);
+            apply_quota_probe(&mut qcache, ProviderKind::Agy, 0, Ok(stale_out_q), true);
         assert!(!persist_out);
         assert!(!res_out.logged_in);
         assert!(res_out.plan_label.is_none());
