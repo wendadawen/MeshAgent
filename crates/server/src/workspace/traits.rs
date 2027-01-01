@@ -28,6 +28,7 @@ pub enum WorkspaceError {
 /// 目录列表返回结果。
 #[derive(Debug, Clone)]
 pub struct DirListing {
+    pub next: Option<String>,
     pub current: String,
     pub parent: Option<String>,
     pub entries: Vec<DirEntryInfo>,

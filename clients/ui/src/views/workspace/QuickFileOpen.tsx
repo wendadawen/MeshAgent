@@ -54,6 +54,7 @@ export function QuickFileOpen(props: {
   const [query, setQuery] = useState("");
   const [rootEntries, setRootEntries] = useState<FileEntry[]>([]);
   const [rootLoading, setRootLoading] = useState(false);
+  const [partial, setPartial] = useState(false);
   const [matches, setMatches] = useState<FileSearchMatch[]>([]);
   const [resultQuery, setResultQuery] = useState("");
   const [searching, setSearching] = useState(false);
@@ -155,7 +156,8 @@ export function QuickFileOpen(props: {
       void searchWorkspaceFiles(sessionId, trimmed)
         .then((res) => {
           if (!alive()) return;
-          setMatches(res);
+          setMatches(res.matches);
+          setPartial(res.truncated);
           setResultQuery(trimmed);
         })
         .catch(() => {
@@ -250,7 +252,9 @@ export function QuickFileOpen(props: {
         ? "正在搜索文件…"
         : "正在读取文件…"
       : trimmed
-        ? "没有匹配的文件或内容"
+        ? partial
+          ? "未搜完，请缩小范围"
+          : "没有匹配的文件或内容"
         : "暂无可打开的文件";
 
   return (
@@ -259,7 +263,7 @@ export function QuickFileOpen(props: {
       query={query}
       onQueryChange={setQuery}
       onClose={finishClose}
-      dialogLabel="快速打开文件"
+      dialogLabel={trimmed && partial ? "快速打开文件（部分结果）" : "快速打开文件"}
       inputLabel="搜索文件"
       inputPlaceholder="搜索文件或内容…"
       listboxLabel="文件结果列表"

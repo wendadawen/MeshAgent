@@ -52,6 +52,7 @@ export function DirPicker(props: {
   const enter = useCallback(async function load(
     path: string | null,
     initial = false,
+    after?: string,
   ): Promise<void> {
     // 离线时不发起请求，也不清空当前已选目录以免打断用户草稿。
     if (!connectedRef.current) return;
@@ -63,15 +64,21 @@ export function DirPicker(props: {
     const stillValid = () =>
       reqId === reqIdRef.current && isHubEpoch(epoch) && useMesh.getState().hubId === originHubId;
     // 切换中、加载失败或退回主目录时，不能沿用上一次的项目。
-    onChangeRef.current(null);
-    setFilter("");
+    if (!after) {
+      onChangeRef.current(null);
+      setFilter("");
+    }
     setError(null);
     setLoading(true);
     try {
-      const next = await listDirs(path);
+      const next = await listDirs(path, after);
       if (!stillValid()) return;
       pendingTargetRef.current = null;
-      setListing(next);
+      setListing((prev) =>
+        after && prev?.current === next.current
+          ? { ...next, entries: [...prev.entries, ...next.entries] }
+          : next,
+      );
       if (path && !next.selection_error) {
         onChangeRef.current(next.current);
       }
@@ -303,7 +310,7 @@ export function DirPicker(props: {
           ) : null}
           {!loading && listing && listing.entries.length === 0 ? (
             <div className={layout.menuEmpty}>无子目录</div>
-          ) : !loading && listing && visibleEntries.length === 0 ? (
+          ) : !loading && listing && !listing.next && visibleEntries.length === 0 ? (
             <div className={layout.menuEmpty}>无匹配目录</div>
           ) : null}
           {visibleEntries.map((e) => (
@@ -319,6 +326,16 @@ export function DirPicker(props: {
               <Icon name="chevR" size={13} className={styles.muted} />
             </button>
           ))}
+          {listing?.next ? (
+            <button
+              type="button"
+              className={styles.fsRow}
+              disabled={navDisabled}
+              onClick={() => void enter(listing.current, false, listing.next)}
+            >
+              加载更多
+            </button>
+          ) : null}
         </div>
         {selected || footNote ? (
           <div className={styles.fsFoot}>

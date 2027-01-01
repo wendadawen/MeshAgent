@@ -414,6 +414,7 @@ export const Composer = memo(
               listboxId={mentionListId}
               query={mention.query}
               matches={mentionState.matches}
+              partial={mentionState.partial}
               loading={mentionState.loading}
               activeIndex={mentionState.activeIndex}
               onHoverIndex={mentionState.setActiveIndex}

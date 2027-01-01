@@ -90,7 +90,10 @@ describe("FilesTab、FileTree、FileContextMenu 与 PathBreadcrumbs 回归", () 
     });
     const searchSpy = vi
       .spyOn(workspace, "searchWorkspaceFiles")
-      .mockResolvedValueOnce([{ path: "a.ts", line: 1, preview: "ALPHA_MATCH" }])
+      .mockResolvedValueOnce({
+        matches: [{ path: "a.ts", line: 1, preview: "ALPHA_MATCH" }],
+        truncated: false,
+      })
       .mockRejectedValueOnce({ code: "unknown", detail: "search boom" });
 
     render(<FilesTab session={testSession({ id: "s1", title: "S1", cwd: "/repo" })} />);

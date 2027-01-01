@@ -124,7 +124,12 @@ pub enum Command {
         provider: Option<ProviderKind>,
     },
     /// 列出 Hub 本机目录用于新建会话时选择项目路径。
-    ListDirs { path: Option<String> },
+    ListDirs {
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        after: Option<String>,
+    },
     /// 查询会话列表（支持按关键词搜索与控制是否含归档会话）。
     ListSessions {
         include_archived: bool,
@@ -299,6 +304,9 @@ pub enum Command {
     SleepSession { session_id: String },
     /// 列出工作区目录文件（路径相对会话根目录）。
     WorkspaceListFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        after: Option<String>,
         session_id: String,
         path: Option<String>,
     },

@@ -307,6 +307,7 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
     vi.useFakeTimers();
     const invokeSpy = vi.spyOn(connection, "invoke").mockResolvedValue({
       type: "workspace_search",
+      truncated: false,
       matches: [{ path: "src/app.ts", line: null, preview: null }],
     });
 

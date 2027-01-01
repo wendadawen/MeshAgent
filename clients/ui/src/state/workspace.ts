@@ -62,12 +62,13 @@ async function callOk(command: Command): Promise<void> {
 export async function listWorkspaceFiles(
   sessionId: string,
   path: string | null = null,
-): Promise<{ path: string; entries: FileEntry[] }> {
+  after?: string,
+): Promise<{ path: string; entries: FileEntry[]; next?: string }> {
   const reply = await call(
-    { type: "workspace_list_files", session_id: sessionId, path },
+    { type: "workspace_list_files", session_id: sessionId, path, ...(after ? { after } : {}) },
     "workspace_files",
   );
-  return { path: path ?? "", entries: reply.entries };
+  return { path: path ?? "", entries: reply.entries, next: reply.next };
 }
 
 export async function readWorkspaceFile(sessionId: string, path: string): Promise<FileContent> {
@@ -81,10 +82,8 @@ export async function readWorkspaceFile(sessionId: string, path: string): Promis
 export async function searchWorkspaceFiles(
   sessionId: string,
   query: string,
-): Promise<FileSearchMatch[]> {
-  return (
-    await call({ type: "workspace_search_files", session_id: sessionId, query }, "workspace_search")
-  ).matches;
+): Promise<{ matches: FileSearchMatch[]; truncated: boolean }> {
+  return call({ type: "workspace_search_files", session_id: sessionId, query }, "workspace_search");
 }
 
 export async function loadGitGraph(

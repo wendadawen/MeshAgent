@@ -421,6 +421,11 @@ async fn list_dirs_truncates_at_max_list_entries() -> Result<(), WorkspaceError>
     let fs = LocalFileSystem::with_data_dir(data);
     let listing = fs.list_dirs(Some(&root.to_string_lossy())).await?;
     assert_eq!(listing.entries.len(), MAX_LIST_ENTRIES);
+    let page = fs
+        .dirs_page(Some(&root.to_string_lossy()), listing.next)
+        .await?;
+    assert_eq!(page.entries.len(), 5);
+    assert_eq!(page.entries[0].name, "d2000");
     assert_eq!(listing.entries[0].name, "d0000");
     assert_eq!(listing.entries[MAX_LIST_ENTRIES - 1].name, "d1999");
     Ok(())
@@ -446,14 +451,17 @@ async fn list_files_keeps_sorted_top_k_and_excludes_sensitive_hardlinks_before_t
     }
     let fs = LocalFileSystem::with_data_dir(data);
     // 恰好等于 limit 且敏感硬链接先过滤，不得误报截断且保留全部 3 个合法文件。
-    let (exact, exact_trunc) = fs.list_files_with_limit(&ws, None, 3).await?;
-    assert!(!exact_trunc, "恰好达到上限不应误报截断");
+    let (exact, exact_trunc) = fs.list_files_with_limit(&ws, None, 3, None).await?;
+    assert!(exact_trunc.is_none(), "恰好达到上限不应误报截断");
     let exact_names: Vec<&str> = exact.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(exact_names, vec!["bbb_3.txt", "mmm_2.txt", "zzz_1.txt"]);
 
     // 超出 limit 时返回确定性的字典序前 2 项并准确标记截断。
-    let (capped, capped_trunc) = fs.list_files_with_limit(&ws, None, 2).await?;
-    assert!(capped_trunc);
+    let (capped, capped_trunc) = fs.list_files_with_limit(&ws, None, 2, None).await?;
+    assert!(capped_trunc.is_some());
+    let (more, end) = fs.list_files_with_limit(&ws, None, 2, capped_trunc).await?;
+    assert_eq!(more, exact[2..]);
+    assert!(end.is_none());
     let capped_names: Vec<&str> = capped.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(capped_names, vec!["bbb_3.txt", "mmm_2.txt"]);
     Ok(())

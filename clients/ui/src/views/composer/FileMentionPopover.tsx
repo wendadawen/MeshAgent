@@ -158,6 +158,7 @@ export function useFileMentionResults(
   const hubId = useMesh((s) => s.hubId);
   const [state, setState] = useState<{
     matches: FileSearchMatch[];
+    partial?: boolean;
     resultQuery: string | null;
     resultSessionId: string | null;
     resultHubId: string | null;
@@ -210,7 +211,8 @@ export function useFileMentionResults(
             return;
           }
           setState({
-            matches: dedupeMentionMatches(res),
+            matches: dedupeMentionMatches(res.matches),
+            partial: res.truncated,
             resultQuery: query,
             resultSessionId: sessionId,
             resultHubId: expectedHub,
@@ -248,6 +250,7 @@ export function useFileMentionResults(
     state.resultSessionId === sessionId &&
     state.resultHubId === hubId;
   return {
+    partial: fresh && state.partial,
     matches: fresh ? state.matches : EMPTY_MATCHES,
     resultQuery: fresh ? state.resultQuery : null,
     loading: active && state.loading,
@@ -263,6 +266,7 @@ function splitPath(path: string): { name: string; dir: string } {
 }
 
 export const FileMentionPopover = memo(function FileMentionPopover(props: {
+  partial?: boolean;
   listboxId?: string;
   query: string;
   matches: FileSearchMatch[];
@@ -382,7 +386,9 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
       {loading && matches.length === 0 ? (
         <div className={styles.empty}>搜索中…</div>
       ) : matches.length === 0 ? (
-        <div className={styles.empty}>未找到匹配文件</div>
+        <div className={styles.empty}>
+          {props.partial ? "未搜完，请缩小范围" : "未找到匹配文件"}
+        </div>
       ) : (
         <div
           ref={listRef}

@@ -284,15 +284,21 @@ export function toRequestOpenOptions(req: FileOpenRequest): OpenFileOptions {
 
 export const FileSearchResults = memo(function FileSearchResults(props: {
   matches: readonly FileSearchMatch[];
+  partial: boolean;
   tree: Record<string, FileEntry[]>;
   onOpen: (path: string, line: number | undefined, entry: FileEntry | undefined) => void;
 }) {
   const icons = useSymbolIcons();
   if (props.matches.length === 0) {
-    return <div className={chrome.paneEmpty}>未找到匹配项</div>;
+    return (
+      <div className={chrome.paneEmpty}>
+        {props.partial ? "未搜完，请缩小范围" : "未找到匹配项"}
+      </div>
+    );
   }
   return (
     <>
+      {props.partial ? <div className={tabStyles.matchPreview}>仅显示部分结果</div> : null}
       {props.matches.map((m, i) => {
         const known = findTreeEntry(props.tree, m.path);
         return (

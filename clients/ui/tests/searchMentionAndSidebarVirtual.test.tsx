@@ -242,6 +242,7 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
     vi.useFakeTimers();
     vi.spyOn(connection, "invoke").mockResolvedValue({
       type: "workspace_search",
+      truncated: false,
       matches: [
         { path: "src/a.ts", line: null, preview: null },
         { path: "src/b.ts", line: null, preview: null },

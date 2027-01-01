@@ -213,17 +213,6 @@ impl PathPolicy {
         !meta.file_type().is_symlink() && meta.is_file() && self.is_sensitive_inode(&meta)
     }
 
-    /// 校验工作区相对路径 `rel` 逐级父目录与末级文件均无软链越界且不命中敏感路径（不做单文件 inode 扫描，供批量扫描调用方复用）。
-    pub(in crate::workspace) fn verify_confined_regular_file_fast(
-        &self,
-        canon_root: &Path,
-        rel: &str,
-    ) -> io::Result<Metadata> {
-        let segments = parse_confined_rel_segments(rel)?;
-        let plan = self.inspect_confined_segments(canon_root, &segments, true)?;
-        Ok(plan.before)
-    }
-
     /// 以 `O_NOFOLLOW | O_NONBLOCK` 在受控目录 `canon_root` 内按已拆分的路径段安全打开普通文件，
     /// 复核逐级父目录、`(dev, ino)`、根边界与硬链接策略（供 `external_files`、`file_search` 与 `web_upload` 共用单一实现）。
     pub(in crate::workspace) fn open_confined_segments(
@@ -310,25 +299,6 @@ impl PathPolicy {
     ) -> io::Result<(File, Metadata)> {
         let segments = parse_confined_rel_segments(rel)?;
         self.open_confined_segments(canon_root, &segments, ConfinedOpenOpts::default())
-    }
-
-    /// 复用批量预扫确认安全的硬链接 inode 集合以 `O_NOFOLLOW` 打开受控普通文件，避免正文搜索重复全盘扫描。
-    pub(in crate::workspace) fn open_confined_regular_file_with_safe_inodes(
-        &self,
-        canon_root: &Path,
-        rel: &str,
-        safe_inodes: &HashSet<(u64, u64)>,
-    ) -> io::Result<(File, Metadata)> {
-        let segments = parse_confined_rel_segments(rel)?;
-        self.open_confined_segments(
-            canon_root,
-            &segments,
-            ConfinedOpenOpts {
-                check_policy: true,
-                require_single_hardlink: false,
-                safe_inodes: Some(safe_inodes),
-            },
-        )
     }
 
     fn inspect_confined_segments(

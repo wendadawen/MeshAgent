@@ -122,7 +122,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             if (line.toLowerCase().includes(q)) lines.push({ path, line: i + 1, preview: line });
           });
         }
-        return { type: "workspace_search", matches: [...names, ...lines] };
+        return { type: "workspace_search", truncated: false, matches: [...names, ...lines] };
       }
       case "workspace_git_graph": {
         const q = (command.search ?? "").trim().toLowerCase();

@@ -470,6 +470,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               ) : fs.matches ? (
                 <FileSearchResults
                   matches={fs.matches}
+                  partial={fs.partial}
                   tree={fs.tree}
                   onOpen={(path, line, entry) => {
                     originNav.setReturnTo(null);
@@ -478,6 +479,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                 />
               ) : (
                 <FileTree
+                  pages={fs.pages}
+                  onMore={fs.loadMore}
                   tree={fs.tree}
                   expanded={fs.expanded}
                   loadingDir={fs.loadingDir}

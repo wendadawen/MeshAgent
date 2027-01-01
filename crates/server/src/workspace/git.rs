@@ -10,6 +10,9 @@ use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
 
 #[path = "git_exec.rs"]
 mod exec;
+#[path = "git_listing.rs"]
+mod listing;
+pub(super) use listing::list_paths;
 #[path = "git_submodules.rs"]
 mod submodules;
 pub(super) use submodules::module_changes;

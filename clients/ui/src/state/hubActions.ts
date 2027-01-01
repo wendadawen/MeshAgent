@@ -482,8 +482,11 @@ export async function revokeLink(linkId: string): Promise<boolean> {
 
 export type DirListing = Extract<Reply, { type: "dirs" }>;
 
-export async function listDirs(path: string | null): Promise<DirListing> {
-  return expectReply(await invoke({ type: "list_dirs", path }), "dirs");
+export async function listDirs(path: string | null, after?: string): Promise<DirListing> {
+  return expectReply(
+    await invoke({ type: "list_dirs", path, ...(after ? { after } : {}) }),
+    "dirs",
+  );
 }
 
 /** 一次获取所有待决请求，包含不在本地缓存里的异步问题。 */

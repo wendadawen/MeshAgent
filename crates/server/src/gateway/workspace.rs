@@ -146,8 +146,12 @@ pub(super) async fn read_file_chunk(
     read_workspace_file_chunk(state, session_id, path, offset, revision).await
 }
 
-pub(super) async fn list_dirs(state: &AppState, path: Option<&str>) -> Result<Reply, ErrorPayload> {
-    let listing = state.fs.list_dirs(path).await?;
+pub(super) async fn list_dirs(
+    state: &AppState,
+    path: Option<&str>,
+    after: Option<String>,
+) -> Result<Reply, ErrorPayload> {
+    let listing = state.fs.dirs_page(path, after).await?;
     let selection_error = state
         .sessions
         .validate_project_dir(&listing.current)
@@ -155,6 +159,7 @@ pub(super) async fn list_dirs(state: &AppState, path: Option<&str>) -> Result<Re
         .err()
         .map(|error| ErrorPayload::from(error).detail);
     Ok(Reply::Dirs {
+        next: listing.next,
         current: listing.current,
         parent: listing.parent,
         entries: listing.entries,
@@ -166,20 +171,22 @@ pub(super) async fn list_files(
     state: &AppState,
     session_id: &str,
     path: Option<&str>,
+    after: Option<String>,
 ) -> Result<Reply, ErrorPayload> {
     let root = session_root_dir(state, session_id).await?;
-    let entries = state.fs.list_files(&root, path).await?;
-    Ok(Reply::WorkspaceFiles { entries })
+    let (entries, next) = state.fs.files_page(&root, path, after).await?;
+    Ok(Reply::WorkspaceFiles { entries, next })
 }
 
 pub(super) async fn search_files(
     state: &AppState,
     session_id: &str,
     query: &str,
+    conn: uuid::Uuid,
 ) -> Result<Reply, ErrorPayload> {
     let root = session_root_dir(state, session_id).await?;
-    let matches = state.fs.search_files(&root, query).await?;
-    Ok(Reply::WorkspaceSearch { matches })
+    let (matches, truncated) = state.fs.search_for(&root, query, conn, session_id).await?;
+    Ok(Reply::WorkspaceSearch { matches, truncated })
 }
 
 pub(super) async fn git_graph(
