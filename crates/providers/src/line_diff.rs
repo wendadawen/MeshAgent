@@ -11,6 +11,7 @@ use crate::line_diff_myers::myers_diff;
 use crate::line_diff_myers::{EditOp, compute_mid_ops};
 
 const CONTEXT_LINES: usize = 3;
+const NO_NL: &str = "\\ No newline at end of file\n";
 const MAX_DIFF_LINES: usize = 1200;
 const MAX_DIFF_BYTES: usize = 48 * 1024;
 #[path = "line_diff_preview.rs"]
@@ -157,7 +158,7 @@ pub(crate) fn format_text_diff(
             if !line.ends_with('\n') {
                 out.push('\n');
                 if old.ends_with('\n') != new.ends_with('\n') {
-                    out.push_str("\\ No newline at end of file\n");
+                    out.push_str(NO_NL);
                 }
             }
         }

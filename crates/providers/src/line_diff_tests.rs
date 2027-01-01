@@ -200,6 +200,8 @@ fn respects_48k_guard_for_huge_single_lines_and_detects_crlf_and_trailing_newlin
         format_text_diff("bundle.min.js", Some(&huge_old), Some(&huge_new)).expect("edit diff");
     assert!(edited.len() <= MAX_DIFF_BYTES, "len={}", edited.len());
     assert!(edited.contains("\n-") && edited.contains("\n+"));
+    let nl = format_text_diff("long", Some(&(huge_old + "\n")), Some(&huge_new)).expect("patch");
+    assert!(nl.len() <= MAX_DIFF_BYTES && nl.contains("No newline"));
 
     // 2) 多 hunk 耗尽预算后剩余不足 1 KiB 时，half_bytes 不得翻倍撑破 48 KiB 护栏。
     let old_lines: Vec<String> = (0..1200).map(|i| format!("same_{i}")).collect();

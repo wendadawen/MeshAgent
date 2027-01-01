@@ -124,17 +124,32 @@ fn preview_hunk(hunk: &str, cap: usize, count: usize) -> Option<String> {
             .map(|line| line.len() + 1)
             .sum::<usize>()
     };
-    let (delete_bytes, insert_bytes) = fair_split(cap.saturating_sub(64), need('-'), need('+'));
+    let markers = changes
+        .iter()
+        .filter(|line| line.starts_with("\\ No newline"))
+        .take(2)
+        .count();
+    let marker_bytes = markers * super::NO_NL.len();
+    let (delete_bytes, insert_bytes) =
+        fair_split(cap.saturating_sub(64 + marker_bytes), need('-'), need('+'));
     let dels = changes.iter().filter(|line| line.starts_with('-')).count();
     let adds = changes.iter().filter(|line| line.starts_with('+')).count();
-    let (delete_lines, insert_lines) = fair_split(count - 1, dels, adds);
+    let (delete_lines, insert_lines) = fair_split(count.saturating_sub(1 + markers), dels, adds);
     let mut bytes = [delete_bytes, insert_bytes];
     let mut used = [0usize; 2];
     let mut shown = String::new();
+    let mut emitted = false;
+    let mut marker_count = 0;
     for line in changes {
         if line.starts_with('\\') {
+            if emitted && marker_count < 2 && line.starts_with("\\ No newline") {
+                shown.push_str(super::NO_NL);
+                marker_count += 1;
+            }
+            emitted = false;
             continue;
         }
+        emitted = false;
         let side = usize::from(line.starts_with('+'));
         let rem = bytes[side];
         if used[side] >= [delete_lines, insert_lines][side] || rem < 2 {
@@ -152,6 +167,7 @@ fn preview_hunk(hunk: &str, cap: usize, count: usize) -> Option<String> {
         shown.push('\n');
         bytes[side] -= text.len() + 1;
         used[side] += 1;
+        emitted = true;
     }
     let [del, add] = used;
     if (dels > 0 && del == 0) || (adds > 0 && add == 0) || del + add == 0 {
