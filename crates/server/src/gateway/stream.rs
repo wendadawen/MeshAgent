@@ -16,7 +16,7 @@ use crate::gateway::focus::LINK_MAX_HEAVY_INFLIGHT_RPCS;
 use crate::gateway::router;
 use crate::gateway::stream_handshake::{
     REJECT_CLOSE_TIMEOUT, SyncCursor, UnauthGuard, handshake, reject_with_timeout,
-    send_welcome_bounded, settle_catchup_step, wait_cancel_pair,
+    send_welcome_bounded, settle_catchup_step, wait_opt_watch_true,
 };
 use crate::gateway::stream_sync::{
     CatchupPage, ChildSessionCache, OutboundWriter, SendState, reject, should_skip_for_conn,
@@ -36,7 +36,7 @@ pub(crate) async fn handle_connection(channel: Box<dyn Channel>, state: Arc<AppS
     handle_connection_with_cancel(channel, state, None).await;
 }
 
-/// 处理一条传输通道的完整生命周期，并支持外部取消信号（如热切/清空 `relay_url` 时立即断开旧中继通道）。
+/// 处理一条传输通道的完整生命周期，并支持外部取消信号（如热切/清空 `relay_url` 时等响应写完再断开旧中继通道）。
 pub(crate) async fn handle_connection_with_cancel(
     channel: Box<dyn Channel>,
     state: Arc<AppState>,
@@ -185,13 +185,8 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
         mut extra_cancel,
         mut evict_rx,
     } = ctx;
-    let (channel, writer, state, peer, principal) = (
-        conn.channel,
-        conn.writer,
-        conn.state,
-        conn.peer,
-        &conn.principal,
-    );
+    let (channel, writer, state) = (conn.channel, conn.writer, conn.state);
+    let (peer, principal) = (conn.peer, &conn.principal);
     let mut shutdown_rx = state.shutdown_rx.clone();
     let revoked = wait_revoked(&state.auth, principal.as_ref(), revocations);
     tokio::pin!(revoked);
@@ -207,14 +202,6 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
 
     let mut immediate_unregister = false;
     let end_reason: &'static str = loop {
-        if *shutdown_rx.borrow()
-            || extra_cancel.as_ref().is_some_and(|rx| *rx.borrow())
-            || evict_rx.as_ref().is_some_and(|rx| *rx.borrow())
-        {
-            immediate_unregister = *shutdown_rx.borrow();
-            writer.abort();
-            break "shutdown";
-        }
         let can_send_data = writer.has_data_capacity();
         let catching_up = catchup.has_pending_resync()
             || sync
@@ -224,14 +211,26 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
             || (!catching_up && events.as_ref().is_none_or(broadcast::Receiver::is_empty));
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
+            _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => {
                 immediate_unregister = true;
                 writer.abort();
                 break "shutdown";
             }
-            reason = wait_cancel_pair(&mut extra_cancel, &mut evict_rx) => {
+            _ = wait_opt_watch_true(&mut evict_rx) => {
                 writer.abort();
-                break reason;
+                break "evicted";
+            }
+            _ = wait_opt_watch_true(&mut extra_cancel) => {
+                // 停止接收新请求，只等本连接已提交的中继设置响应写完。
+                tokio::select! {
+                    _ = shutdown_rx.changed() => immediate_unregister=true,
+                    _ = &mut revoked => immediate_unregister=true,
+                    _ = wait_opt_watch_true(&mut evict_rx) => {}
+                    _ = writer.closed() => {}
+                    _ = tokio::time::timeout(Duration::from_secs(15),writer.relay_replies.closed()) => {}
+                }
+                writer.abort();
+                break "relay_cancelled";
             }
             _ = &mut revoked => {
                 immediate_unregister = true;
@@ -409,13 +408,6 @@ fn apply_focus(
         })
 }
 
-fn is_emergency_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::InterruptSession { .. } | Command::InterruptSessionAll { .. } | Command::StopHub
-    )
-}
-
 #[cfg(test)]
 async fn handle_client(conn: &Connection<'_>, frame: ClientFrame) -> bool {
     let emergency_inflight = Arc::new(Semaphore::new(MAX_EMERGENCY_INFLIGHT_RPCS));
@@ -461,7 +453,12 @@ pub(super) async fn handle_client_inner(
             } else {
                 None
             };
-            let emergency = is_emergency_command(&command);
+            let emergency = matches!(
+                command,
+                Command::InterruptSession { .. }
+                    | Command::InterruptSessionAll { .. }
+                    | Command::StopHub
+            );
             let permits = if emergency {
                 emergency_inflight
             } else {
@@ -492,20 +489,21 @@ pub(super) async fn handle_client_inner(
                     .confirm_takeover(conn.conn_id, &principal.link_id);
             }
             let writer = conn.writer.clone();
-            let conn_id = conn.conn_id;
-            let peer = conn.peer.to_owned();
-            let state = Arc::clone(conn.state);
-            let principal = conn.principal.clone();
+            let relay_reply = match &command {
+                Command::UpdateHubSettings { relay_url, .. } => {
+                    relay_url.as_ref().map(|_| writer.relay_replies.subscribe())
+                }
+                _ => None,
+            };
+            let (conn_id, peer) = (conn.conn_id, conn.peer.to_owned());
+            let (state, principal) = (Arc::clone(conn.state), conn.principal.clone());
             let mut cancel = conn.cancel_rx.clone();
             tokio::spawn(async move {
                 let (_permit, _heavy_permit) = (permit, heavy_permit);
-                if *cancel.borrow() {
-                    return;
-                }
                 let stop = matches!(command, Command::StopHub);
                 let result = tokio::select! {
                     biased;
-                    _ = cancel.changed() => return,
+                    _ = async { let _ = cancel.wait_for(|flag| *flag).await; } => return,
                     result = router::dispatch(&state, conn_id, principal.as_ref(), &peer, command) => result,
                 };
                 if *cancel.borrow() {
@@ -530,17 +528,20 @@ pub(super) async fn handle_client_inner(
                         sent && state.auth.link(&auth_principal.link_id).await.is_ok()
                     };
                     state.stop_after_reply(send).await
-                } else if emergency {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.changed() => return,
-                        sent = writer.send_control(frame) => sent,
-                    }
                 } else {
+                    let send = async {
+                        if relay_reply.is_some() {
+                            writer.send_and_wait(true, frame).await
+                        } else if emergency {
+                            writer.send_control(frame).await
+                        } else {
+                            writer.send_data(frame).await
+                        }
+                    };
                     tokio::select! {
                         biased;
                         _ = cancel.changed() => return,
-                        sent = writer.send_data(frame) => sent,
+                        sent = send => sent,
                     }
                 };
                 if !sent && !*cancel.borrow() {

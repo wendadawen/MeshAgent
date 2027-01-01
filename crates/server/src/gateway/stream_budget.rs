@@ -247,6 +247,7 @@ struct WriterState {
 /// 连接独占出站写句柄：控制通道优先、心跳合并为单槽、数据通道受条数与估算字节预算双重背压保护。
 #[derive(Clone)]
 pub(super) struct OutboundWriter {
+    pub(super) relay_replies: tokio::sync::watch::Sender<()>,
     control_tx: mpsc::Sender<OutboundItem>,
     data_tx: mpsc::Sender<QueuedDataItem>,
     data_budget: Arc<Semaphore>,
@@ -293,6 +294,7 @@ impl OutboundWriter {
             terminal_rx,
         }));
         let writer = Self {
+            relay_replies: tokio::sync::watch::channel(()).0,
             control_tx,
             data_tx,
             data_budget,
@@ -326,7 +328,6 @@ impl OutboundWriter {
             .ok()?;
         Some(self.budget_permit(permit))
     }
-
     pub(super) async fn send_and_wait(&self, control: bool, frame: ServerFrame) -> bool {
         let (done_tx, done_rx) = oneshot::channel();
         if control {

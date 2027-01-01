@@ -18,9 +18,6 @@ const NET_WATCH_INTERVAL: Duration = Duration::from_secs(3);
 const SLEEP_WAKE_THRESHOLD: Duration = Duration::from_secs(10);
 /// 网卡连续空快照达到 3 个周期（9s）后才视作真实断网，避免 Wi-Fi 瞬断抖动误踢健康连接。
 const OUTAGE_EMPTY_TICKS: u32 = 3;
-/// 热改或清空 `relay_url` 时留给在途 `UpdateHubSettings` 响应刷出的短宽限窗口。
-const RELAY_SWAP_GRACE: Duration = Duration::from_millis(400);
-
 /// 若监听在通配地址（`0.0.0.0:port` / `[::]:port`），本机服务发现写入同族回环地址。
 pub(super) fn local_connect_addr(listen_addr: &str) -> String {
     match listen_addr.parse::<SocketAddr>() {
@@ -181,7 +178,7 @@ pub(super) async fn relay_supervisor(
 
         let (relay_conn_cancel_tx, relay_conn_cancel_rx) = watch::channel(false);
         let mut closed_unexpectedly = false;
-        let mut graceful_swap = false;
+
         loop {
             tokio::select! {
                 biased;
@@ -190,17 +187,7 @@ pub(super) async fn relay_supervisor(
                     return;
                 }
                 res = relay_rx.changed() => {
-                    // 先停止旧中继接新连接，留出 400ms 宽限让经旧中继下发的 UpdateHubSettings 响应完整写出后再断开旧连接。
-                    graceful_swap = true;
-                    let mut stop_clone = stop_rx.clone();
-                    let cancel_tx = relay_conn_cancel_tx.clone();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = stop_clone.changed() => {}
-                            _ = tokio::time::sleep(RELAY_SWAP_GRACE) => {}
-                        }
-                        let _ = cancel_tx.send(true);
-                    });
+                    let _ = relay_conn_cancel_tx.send(true);
                     if res.is_err() {
                         return;
                     }
@@ -216,10 +203,8 @@ pub(super) async fn relay_supervisor(
             }
         }
         drop(listener);
-        if !graceful_swap {
-            let _ = relay_conn_cancel_tx.send(true);
-        }
         if closed_unexpectedly {
+            let _ = relay_conn_cancel_tx.send(true);
             let delay = Duration::from_secs(backoff_secs);
             backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF_SECS);
             tracing::warn!(
@@ -286,6 +271,62 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{is_wall_clock_resumed, local_connect_addr, network_fingerprint};
+
+    #[tokio::test]
+    async fn relay_swap_drains_settings_reply_behind_event() {
+        use crate::gateway::tests::*;
+        use mesh_protocol::{ClientFrame, HubScope, Reply, RpcResult, ServerFrame};
+        use std::sync::{Arc, atomic::Ordering};
+        let (_dir, state) = test_app_state().await.unwrap();
+        let (_, token) = pair_link(&state, "手机").await;
+        let mut updates = state.settings.subscribe_relay();
+        for url in ["wss://one.example", "wss://two.example", ""] {
+            let gate = Arc::new(SendGate::default());
+            let (ch, tx, mut rx) = TestChannel::pair(Some(gate.clone()), None);
+            let (cancel, signal) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(super::stream::handle_connection_with_cancel(
+                ch,
+                state.clone(),
+                Some(signal),
+            ));
+            tx.send(encode_hello(Some(token.clone()), None)).unwrap();
+            assert!(matches!(
+                next_frame(&mut rx).await,
+                ServerFrame::Welcome { .. }
+            ));
+            gate.arm_next_event.store(true, Ordering::SeqCst);
+            pub_hub(&state, HubScope::Links).await;
+            within(gate.entered.notified()).await;
+            let command = serde_json::from_value(
+                serde_json::json!({"type":"update_hub_settings","relay_url":url}),
+            )
+            .unwrap();
+            tx.send_and_wait_processed(
+                serde_json::to_vec(&ClientFrame::Request { id: 1, command }).unwrap(),
+            )
+            .await;
+            within(updates.changed()).await.unwrap();
+            cancel.send(true).unwrap();
+            tokio::task::yield_now().await;
+            gate.release.notify_one();
+            within(task).await.unwrap();
+            let mut success = false;
+            while let Ok(frame) = rx.try_recv() {
+                if let ServerFrame::Response {
+                    id: 1,
+                    result: RpcResult::Ok(reply),
+                } = frame
+                {
+                    let Reply::HubSettings(settings) = *reply else {
+                        panic!("设置响应错误")
+                    };
+                    assert_eq!(settings.relay_url, *updates.borrow());
+                    success = true;
+                }
+            }
+            assert!(success, "中继切换前须写完设置响应");
+        }
+    }
 
     #[test]
     fn local_connect_addr_maps_unspecified_v4_and_v6_to_matching_loopback() {
