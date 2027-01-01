@@ -58,6 +58,10 @@ fn resolves_family_plus_effort_to_acp_model_id() {
         resolve_model("model-alpha-xhigh", None, &param_models, true),
         Some(("model-alpha".into(), Some("xhigh".into())))
     );
+    assert_eq!(
+        resolve_model("model-alpha", Some("high"), &param_models, false),
+        None
+    );
     // 禁止双向跨型号错路由：缺失 v2 变体不得落到基础版，基础版缺失也不得落到 v2。
     let fallback_models = vec![AcpModel {
         id: "model-orchestrator".into(),

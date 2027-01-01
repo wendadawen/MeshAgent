@@ -39,6 +39,10 @@ impl AcpSession {
     ) -> Result<(Self, mpsc::UnboundedReceiver<DriverEvent>), ProviderError> {
         let (events, rx) = mpsc::unbounded_channel();
         let (stopped_tx, _) = watch::channel(false);
+        let initial_model = DesiredModel {
+            model: spec.model,
+            effort: trim_non_empty(spec.effort.as_deref()),
+        };
         let state = Arc::new(AcpState {
             adapter,
             cached_models,
@@ -47,10 +51,7 @@ impl AcpSession {
             system_prompt: trim_non_empty(spec.system_prompt.as_deref()),
             events,
             external_id: Mutex::new(trim_non_empty(spec.external_id.as_deref())),
-            desired_model: Mutex::new(DesiredModel {
-                model: spec.model,
-                effort: trim_non_empty(spec.effort.as_deref()),
-            }),
+            desired_model: Mutex::new(initial_model.clone()),
             model_seq: AtomicU64::new(0),
             desired_model_seq: AtomicU64::new(0),
             known_models: Mutex::new(Vec::new()),
@@ -77,7 +78,7 @@ impl AcpSession {
             "ACP",
             |s| s.flags.is_stopped(),
             |s| &s.mcp_servers,
-            |warm| async move { warm.ensure_ready().await.map(|_| ()) },
+            move |warm| async move { warm.ensure_ready_for(&initial_model).await.map(|_| ()) },
         );
         *state
             .warm_task
@@ -111,11 +112,15 @@ impl AcpSession {
 #[async_trait]
 impl DriverSession for AcpSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let turn_gen = self.state.flags.try_begin_turn()?;
+        let (turn_gen, desired) = {
+            let model = self.state.desired_model.lock().await;
+            let version = self.state.model_seq.load(Ordering::SeqCst);
+            (self.state.flags.try_begin_turn()?, (version, model.clone()))
+        };
         let cancel_grace = self.cancel_grace;
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            run_turn(state, input, turn_gen, cancel_grace).await;
+            run_turn(state, input, turn_gen, cancel_grace, desired).await;
         });
         Ok(())
     }

@@ -36,11 +36,6 @@ impl AcpState {
         probed
     }
 
-    pub(super) async fn sync_model(&self, live: &LiveConn) -> Result<SyncOutcome, ProviderError> {
-        let desired = self.desired_model.lock().await.clone();
-        self.sync_model_to(live, &desired).await
-    }
-
     async fn apply_remote_model(
         &self,
         live: &LiveConn,
@@ -107,9 +102,14 @@ impl AcpState {
                 let (resolved_def, eff_def) = if parameterized {
                     (default_model.model.clone(), effort.map(str::to_owned))
                 } else {
-                    resolve_model(&default_model.model, effort, catalog, false).unwrap_or_else(
-                        || legacy_fallback_model(&default_model.model, effort, false),
-                    )
+                    resolve_model(&default_model.model, effort, catalog, false)
+                        .or_else(|| {
+                            (effort.is_none() || catalog.is_empty())
+                                .then(|| legacy_fallback_model(&default_model.model, effort, false))
+                        })
+                        .ok_or_else(|| {
+                            ProviderError::InvalidInput("默认模型不支持所选推理强度".into())
+                        })?
                 };
                 *applied = AppliedModel::Unknown;
                 self.apply_remote_model(live, &resolved_def, eff_def.as_deref())

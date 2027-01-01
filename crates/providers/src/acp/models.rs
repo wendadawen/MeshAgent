@@ -60,23 +60,21 @@ pub(crate) fn resolve_model(
         .then(|| effort_lower.as_deref().map(|eff| format!("{base}-{eff}")))
         .flatten();
 
-    // 传统模式若请求本身已带 `-effort` 后缀且显式传入新 `effort`，先试 `{base}-{effort}` 再回退原 ID，避免被短路。
-    let exact_candidates: [Option<&str>; 3] = if parameterized {
-        [Some(req_lower.as_str()), combined.as_deref(), None]
-    } else {
-        [
-            combined.as_deref(),
-            base_combined.as_deref(),
-            Some(req_lower.as_str()),
-        ]
-    };
+    // 传统模式只有 modelId，不能用基础 ID 冒充已应用显式强度。
+    if !parameterized && explicit_effort.is_some() {
+        return [combined.as_deref(), base_combined.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|id| available.iter().find(|m| m.id.eq_ignore_ascii_case(id)))
+            .map(|m| (m.id.clone(), explicit_effort));
+    }
+    let exact_candidates = [Some(req_lower.as_str()), combined.as_deref()];
     for cand in exact_candidates.into_iter().flatten() {
         if let Some(found) = find_exact(available, cand) {
             return Some((found.id.clone(), explicit_effort));
         }
     }
 
-    let has_explicit_effort = explicit_effort.is_some();
     let effective_effort = explicit_effort.or_else(|| suffix_effort.map(str::to_owned));
     let base_candidates: [Option<&str>; 2] = if parameterized {
         [Some(base), base_combined.as_deref()]
@@ -87,11 +85,6 @@ pub(crate) fn resolve_model(
         if let Some(found) = find_exact(available, cand) {
             return Some((found.id.clone(), effective_effort));
         }
-    }
-
-    // 传统模式下若调用方显式指定了不受支持的 effort，严禁静默回退到其他强度变体，与参数化模式保持一致。
-    if !parameterized && has_explicit_effort {
-        return None;
     }
 
     available

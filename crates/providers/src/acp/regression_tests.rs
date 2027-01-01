@@ -408,6 +408,7 @@ async fn quota_invalidate_keeps_probe_epoch_and_missing_stop_reason_fails_turn()
         TurnInput::text("hi"),
         turn_gen,
         Duration::from_secs(1),
+        (0, state.desired_model.lock().await.clone()),
     ));
     let req = tokio::time::timeout(Duration::from_secs(1), peer.recv())
         .await

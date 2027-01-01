@@ -374,3 +374,32 @@ async fn acp_manual_approval_and_question_hold_permission_reply_gate() {
     assert_eq!(peer.recv().await["id"], 202);
     rpc.shutdown().await;
 }
+
+#[tokio::test]
+async fn queued_model_change_does_not_reach_frozen_prompt() {
+    let (session, state, mut rx, mut peer, _) = setup_pair(PermissionMode::Auto, false).await;
+    let gate = state.ready_gate.lock().await;
+    session
+        .send_turn(TurnInput::text("本轮"))
+        .await
+        .expect("send");
+    session
+        .set_model("model-beta", None, false, false, None)
+        .await
+        .expect("model");
+    drop(gate);
+    let request = peer.recv().await;
+    assert_eq!(request["method"], "session/prompt");
+    peer.send(&json!({"id":request["id"],"result":{"stopReason":"end_turn"}}))
+        .await;
+    assert!(matches!(
+        recv_event(&mut rx).await,
+        DriverEvent::TurnFinished { ok: true, .. }
+    ));
+    session
+        .send_turn(TurnInput::text("下轮"))
+        .await
+        .expect("send");
+    let request = peer.recv().await;
+    assert_eq!(request["params"]["modelId"], "model-beta");
+}

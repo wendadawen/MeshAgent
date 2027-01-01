@@ -278,6 +278,13 @@ impl AcpState {
 
     /// 确保常驻 ACP 子进程存活且会话已就绪；若意外退出则自动拉起并 `session/load` 恢复。
     pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveConn>, ProviderError> {
+        let desired = self.desired_model.lock().await.clone();
+        self.ensure_ready_for(&desired).await
+    }
+    pub(super) async fn ensure_ready_for(
+        self: &Arc<Self>,
+        desired: &DesiredModel,
+    ) -> Result<Arc<LiveConn>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
         if let Some(existing) = self.conn.get_alive().await {
@@ -377,7 +384,13 @@ impl AcpState {
             live_conn.default_model = default_model;
         }
         let live = Arc::new(live_conn);
-        if let Err(err) = or_stopped(&self.flags, &mut stopped_rx, self.sync_model(&live)).await {
+        if let Err(err) = or_stopped(
+            &self.flags,
+            &mut stopped_rx,
+            self.sync_model_to(&live, desired),
+        )
+        .await
+        {
             rpc.shutdown().await;
             guard.disarm();
             return Err(err);

@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::debug;
 
-use super::conn::{AcpState, LiveConn, SteerHandle, SteerSubmission, SyncOutcome};
+use super::conn::{AcpState, DesiredModel, LiveConn, SteerHandle, SteerSubmission, SyncOutcome};
 use super::map::{build_prompt_blocks, parse_prompt_usage, stop_reason_error};
 use super::prompt::ActivePrompt;
 use super::question_flow::cancel_pending_questions_for_turn;
@@ -44,8 +44,9 @@ pub(super) async fn run_turn(
     input: TurnInput,
     turn_gen: u64,
     cancel_grace: Duration,
+    desired: (u64, DesiredModel),
 ) {
-    let outcome = execute_turn(&state, &input, turn_gen, cancel_grace).await;
+    let outcome = execute_turn(&state, &input, turn_gen, cancel_grace, &desired).await;
     {
         let mut steer = state.active_steer.lock().await;
         if steer.as_ref().is_some_and(|h| h.turn_gen == turn_gen) {
@@ -108,16 +109,29 @@ pub(super) async fn run_turn(
 async fn prepare_live_for_turn(
     state: &Arc<AcpState>,
     turn_gen: u64,
+    desired: &(u64, DesiredModel),
 ) -> Result<Option<Arc<LiveConn>>, ProviderError> {
     state.reset_allow_always_conn().await;
     if !state.flags.running(turn_gen) {
         return Ok(None);
     }
-    let mut live = state.ensure_ready().await?;
+    let mut live = state.ensure_ready_for(&desired.1).await?;
+    // 开轮前已发出的空闲切换在 ready_gate 内完成确认，之后的选择只影响下一轮。
+    let desired = {
+        let confirmed = state.desired_model.lock().await;
+        if state.desired_model_seq.load(Ordering::SeqCst) <= desired.0 {
+            confirmed.clone()
+        } else {
+            desired.1.clone()
+        }
+    };
     if !state.flags.running(turn_gen) {
         return Ok(None);
     }
-    if matches!(state.sync_model(&live).await?, SyncOutcome::NeedsReconnect) {
+    if matches!(
+        state.sync_model_to(&live, &desired).await?,
+        SyncOutcome::NeedsReconnect
+    ) {
         {
             let _ready = state.ready_gate.lock().await;
             state
@@ -125,7 +139,7 @@ async fn prepare_live_for_turn(
                 .detach_if_and_shutdown(|cur| Arc::ptr_eq(cur, &live), &state.events, &state.flags)
                 .await;
         }
-        live = state.ensure_ready().await?;
+        live = state.ensure_ready_for(&desired).await?;
         if !state.flags.running(turn_gen) {
             return Ok(None);
         }
@@ -173,13 +187,14 @@ async fn execute_turn(
     input: &TurnInput,
     turn_gen: u64,
     cancel_grace: Duration,
+    desired: &(u64, DesiredModel),
 ) -> Result<(String, Option<TurnUsage>), AcpTurnError> {
     let live = tokio::select! {
         biased;
         _ = state.flags.wait_cancelled(turn_gen) => {
             return Ok(("cancelled".into(), None));
         }
-        res = prepare_live_for_turn(state, turn_gen) => match res? {
+        res = prepare_live_for_turn(state, turn_gen,desired) => match res? {
             Some(live) => live,
             None => return Ok(("cancelled".into(), None)),
         },

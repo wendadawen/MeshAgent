@@ -425,6 +425,11 @@ async fn legacy_cold_resume_probes_catalog_and_parameterized_clear_effort_resets
         model: "gemini-2.5-flash".into(),
         effort: Some("high".into()),
     };
+    assert!(matches!(
+        state.sync_model_to(&live, &d2).await,
+        Err(ProviderError::InvalidInput(_))
+    ));
+    let d2 = DesiredModel { effort: None, ..d2 };
     let sync2 = state.sync_model_to(&live, &d2);
     let srv2 = async {
         let req = peer.recv().await;
