@@ -9,12 +9,10 @@ use tokio::sync::broadcast;
 use crate::gateway::AppState;
 use crate::gateway::auth::{AuthService, Principal};
 use crate::sessions::SessionError;
-use crate::storage::StoreError;
 
 /// 交错补齐单步批量上限，确保大积压重连期间及时让出给入站心跳、紧急指令与撤销。
 const CATCHUP_CHUNK_LIMIT: u32 = 16;
-const VISIBLE_SEQ_SCAN_PAGE: u32 = 64;
-const MAX_VISIBLE_SEQ_SCAN_PAGES: usize = 32;
+
 const CHILD_CACHE_CAP: usize = 512;
 
 #[path = "frame_fit.rs"]
@@ -22,16 +20,9 @@ mod frame_fit;
 #[cfg(test)]
 pub(super) use crate::gateway::stream_budget::QueuedDataItem;
 pub(super) use crate::gateway::stream_budget::{OutboundWriter, SendState, estimate_event_bytes};
+#[cfg(test)]
+use frame_fit::fit_frame;
 pub(in crate::gateway) use frame_fit::send_frame;
-use frame_fit::{FRAME_BUDGET, fit_frame};
-
-/// 精确可见水位查询结果：区分“精确可见序号”“尾部超单帧上限父事件”与“扫描页耗尽”。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum VisibleLatest {
-    Seq(u64),
-    Oversized(u64),
-    Exhausted,
-}
 
 /// 单连接级子会话归属 LRU 缓存：全局流仅推送子会话的状态、审批、提问与协作进度，不广播其海量正文与工具输出。
 #[derive(Default)]
@@ -164,92 +155,6 @@ pub(super) fn should_skip_for_conn(
 pub(super) async fn reject(channel: &dyn Channel, error: ErrorPayload) {
     let _ = send_frame(channel, ServerFrame::Rejected { error }).await;
     let _ = channel.close().await;
-}
-
-/// 从 `raw_latest_seq` 倒序跳过对 Link 不可见的子会话正文（SQL 层直接过滤）与超预算帧，算出精确可见水位。
-pub(super) async fn visible_latest_seq(
-    state: &AppState,
-    child_cache: &mut ChildSessionCache,
-    raw_latest_seq: u64,
-) -> Result<VisibleLatest, StoreError> {
-    visible_latest_seq_with_budget(state, child_cache, raw_latest_seq, FRAME_BUDGET).await
-}
-
-async fn visible_latest_seq_with_budget(
-    state: &AppState,
-    child_cache: &mut ChildSessionCache,
-    raw_latest_seq: u64,
-    budget: usize,
-) -> Result<VisibleLatest, StoreError> {
-    if raw_latest_seq == 0 {
-        return Ok(VisibleLatest::Seq(0));
-    }
-    // 先仅查单条可见序号索引：若顶层可见序号未变则复用缓存，避免每次建连重复水合 16 MiB 图片。
-    let top_probe = state
-        .store
-        .recent_visible_event_seqs(raw_latest_seq, 1)
-        .await?;
-    let Some(&top_seq) = top_probe.first() else {
-        return Ok(VisibleLatest::Seq(0));
-    };
-    if let Some((cached_top, cached_budget, cached)) = *state.visible_latest_cache.lock().await
-        && cached_top == top_seq
-        && cached_budget == budget
-    {
-        return Ok(cached);
-    }
-    let mut through = raw_latest_seq;
-    let mut resolved = None;
-    'scan: for _ in 0..MAX_VISIBLE_SEQ_SCAN_PAGES {
-        if through == 0 {
-            resolved = Some(VisibleLatest::Seq(0));
-            break;
-        }
-        let page = state
-            .store
-            .recent_visible_event_seqs(through, VISIBLE_SEQ_SCAN_PAGE)
-            .await?;
-        let Some(&lowest) = page.last() else {
-            resolved = Some(VisibleLatest::Seq(0));
-            break;
-        };
-        through = lowest.saturating_sub(1);
-        for seq in page {
-            let before = (seq < i64::MAX as u64).then_some(seq + 1);
-            let Some(envelope) = state.store.list_recent_events(before, 1).await?.pop() else {
-                resolved = Some(VisibleLatest::Seq(0));
-                break 'scan;
-            };
-            if envelope.seq != seq {
-                continue;
-            }
-            let skip = child_cache
-                .should_skip_for_link(state, &envelope)
-                .await
-                .map_err(|err| StoreError::Query(err.to_string()))?;
-            if skip {
-                continue;
-            }
-            // 可见父事件超出单帧上限时绝不静默跳回旧序号，显式返回 `Oversized(seq)` 触发 `StreamResync`。
-            resolved = Some(
-                if fit_frame(ServerFrame::Event { envelope }, budget, false)
-                    .is_ok_and(|out| out.is_some())
-                {
-                    VisibleLatest::Seq(seq)
-                } else {
-                    VisibleLatest::Oversized(seq)
-                },
-            );
-            break 'scan;
-        }
-    }
-    let result = resolved.unwrap_or(if through == 0 {
-        VisibleLatest::Seq(0)
-    } else {
-        VisibleLatest::Exhausted
-    });
-    *state.visible_latest_cache.lock().await = Some((top_seq, budget, result));
-    Ok(result)
 }
 
 #[path = "catchup.rs"]

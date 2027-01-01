@@ -292,38 +292,6 @@ impl SqliteStore {
         self.save_session_events_and_resume(session, events, false)
             .await
     }
-
-    /// 直接在 SQL 层跳过子会话高吞吐正文/工具流水与非法负序号，按倒序分页返回可能对 Link 可见的候选事件序号。
-    pub async fn recent_visible_event_seqs(
-        &self,
-        through: u64,
-        limit: u32,
-    ) -> Result<Vec<u64>, StoreError> {
-        let through_i64 = i64::try_from(through).unwrap_or(i64::MAX);
-        let rows: Vec<(i64,)> = sqlx::query_as(
-            "SELECT e.seq \
-             FROM events e \
-             LEFT JOIN sessions s ON s.id = e.session_id \
-             WHERE e.seq >= 0 AND e.seq <= ?1 \
-               AND NOT ( \
-                 s.parent_id IS NOT NULL \
-                 AND e.event_type IN ( \
-                   'text_delta', 'thinking_delta', 'stream_rollback', \
-                   'tool_started', 'tool_finished', 'user_message', 'user_steered' \
-                 ) \
-               ) \
-             ORDER BY e.seq DESC \
-             LIMIT ?2",
-        )
-        .bind(through_i64)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(query_err)?;
-        rows.into_iter()
-            .map(|(seq,)| super::codec::as_u64(seq, "seq"))
-            .collect()
-    }
 }
 
 #[cfg(test)]

@@ -126,40 +126,20 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
 
     let s = &state.store;
     let vis = s.append_event(Some(&parent.id), delta("ok")).await.unwrap();
-    // 即使尾部存在超过旧 2048 条上限的海量子会话正文，SQL 层直接过滤，仍精确返回顶层可见水位。
+    // 即使尾部连续 2100 条均为子会话事件，握手也不读取或过滤其中任意一条。
     let hidden = vec![delta(&"h".repeat(128)); 2100];
     s.save_session_events(&child, hidden).await.unwrap();
-    let tail_child_seq = s.latest_seq().await.unwrap();
-    assert_eq!(
-        visible_latest_seq_with_budget(&state, &mut cache, tail_child_seq, 256)
-            .await
-            .unwrap(),
-        VisibleLatest::Seq(vis.seq)
-    );
-
-    // 尾部存在超单帧预算的可见父事件（即使其后仍有不可见子事件）时，
-    // 必须显式返回 `Oversized(huge.seq)`，绝不静默跳回 `vis.seq` 吞帧。
-    let big = delta(&"x".repeat(512));
-    let huge = s.append_event(Some(&parent.id), big).await.unwrap();
-    let after_child = s
+    assert_eq!(s.latest_seq().await.unwrap(), vis.seq + 2100);
+    let huge = s
+        .append_event(Some(&parent.id), delta(&"x".repeat(512)))
+        .await
+        .unwrap();
+    let tail = s
         .append_event(Some(&child.id), delta("tail-child"))
         .await
         .unwrap();
-    let got = visible_latest_seq_with_budget(&state, &mut cache, after_child.seq, 256)
-        .await
-        .unwrap();
-    assert_eq!(got, VisibleLatest::Oversized(huge.seq));
-    // 缓存命中时返回同一结果，且与 `(top_seq, budget)` 对齐。
-    assert_eq!(
-        *state.visible_latest_cache.lock().await,
-        Some((huge.seq, 256, VisibleLatest::Oversized(huge.seq)))
-    );
-    assert_eq!(
-        visible_latest_seq_with_budget(&state, &mut cache, after_child.seq, 256)
-            .await
-            .unwrap(),
-        VisibleLatest::Oversized(huge.seq)
-    );
+    assert_eq!(s.latest_seq().await.unwrap(), huge.seq + 1);
+    assert_eq!(tail.seq, huge.seq + 1);
 }
 
 #[tokio::test]

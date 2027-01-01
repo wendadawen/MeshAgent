@@ -223,7 +223,7 @@ impl<'a> CatchupPage<'a> {
         }
         // 补齐到达 target_seq 但末尾事件被过滤跳过时，补发 StreamResync 锚点确保客户端收敛补齐窗口。
         if let Some(target) = target_seq
-            && self.skipped_tail
+            && (self.skipped_tail || cursor < target)
             && (self.exhausted || cursor >= target)
         {
             self.skipped_tail = false;

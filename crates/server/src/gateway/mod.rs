@@ -206,9 +206,6 @@ pub(crate) struct AppState {
     pub focus: focus::FocusRegistry,
     /// 当前持有桌面端内置浏览器注册的连接与其 `link_id`（用于瞬态重连宽限注销）。
     pub desktop_browser_conn: std::sync::Mutex<Option<(uuid::Uuid, String)>>,
-    /// 缓存最新可见水位 `(top_visible_seq, budget, result)`，避免每次建连重复水合 16 MiB 图片。
-    pub(in crate::gateway) visible_latest_cache:
-        tokio::sync::Mutex<Option<(u64, usize, stream_sync::VisibleLatest)>>,
     /// 宿主机实时非回环局域网地址快照（由网卡监测器更新，供握手与心跳增量推送）。
     pub(in crate::gateway) lan_addrs: LanAddrsSnapshot,
     /// 取消归档后同步通知外部协调器恢复会话令牌签发资格。
@@ -400,7 +397,6 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         archive_locks: crate::util::KeyedLocks::default(),
         focus: focus::FocusRegistry::default(),
         desktop_browser_conn: std::sync::Mutex::new(None),
-        visible_latest_cache: tokio::sync::Mutex::new(None),
         lan_addrs: LanAddrsSnapshot::new(filter_remote_lan_addrs(lan_addrs)),
         on_session_unarchived,
     });

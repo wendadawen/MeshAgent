@@ -216,10 +216,12 @@ impl SqliteStore {
     }
 
     pub async fn latest_seq(&self) -> Result<u64, StoreError> {
-        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(seq), 0) FROM events WHERE seq >= 0")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(query_err)?;
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'),0)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(query_err)?;
         as_u64(row.0, "seq")
     }
 
