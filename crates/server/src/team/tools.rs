@@ -174,7 +174,6 @@ async fn handle_list_children(
                         "round": t.round,
                         "status": t.status,
                         "handled": t.handled_at.is_some(),
-                        "error": t.error,
                         "created_at": t.created_at,
                         "finished_at": t.finished_at,
                     })
@@ -187,6 +186,7 @@ async fn handle_list_children(
                 "model": child.model,
                 "status": child.status,
                 "archived": child.archived,
+                "active_bg_tasks": child.active_bg_tasks,
                 "unhandled_count": unhandled_count,
                 "total_turns": total_turns,
                 "turns": turns,

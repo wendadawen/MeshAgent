@@ -45,8 +45,10 @@ async fn list_children_returns_only_recent_turns_with_total() -> Result<(), Stri
         .await?;
     let entry = &listed["children"][0];
     assert_eq!(entry["total_turns"], 23);
+    assert_eq!(entry["active_bg_tasks"], 0);
     let turns = entry["turns"].as_array().ok_or("缺少 turns")?;
     assert_eq!(turns.len(), 20, "每个子会话只返回最近 20 轮");
+    assert!(turns.iter().all(|turn| turn.get("error").is_none()));
     assert_eq!(turns[0]["round"], 4);
     assert_eq!(turns[19]["round"], 23);
     Ok(())

@@ -137,12 +137,26 @@ impl SessionManager {
                     .push(clean);
             }
         }
+        let counts = match self
+            .engine
+            .background
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            Some(tasks) => tasks.active_task_counts_for_sessions(&order).await,
+            None => HashMap::new(),
+        };
         let mut result = Vec::with_capacity(order.len());
         for child_id in order {
             let Some(session) = attached_map.remove(&child_id) else {
                 continue;
             };
             let child_turns = by_child.remove(&child_id).unwrap_or_default();
+            let active_bg_tasks = if session.archived {
+                0
+            } else {
+                counts.get(&child_id).copied().unwrap_or_default()
+            };
             result.push(CollabChild {
                 child_id,
                 title: session.title,
@@ -150,7 +164,7 @@ impl SessionManager {
                 model: session.model,
                 status: session.status,
                 archived: session.archived,
-                active_bg_tasks: 0,
+                active_bg_tasks,
                 turns: child_turns,
             });
         }

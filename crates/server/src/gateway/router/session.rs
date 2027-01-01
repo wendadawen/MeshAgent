@@ -159,35 +159,12 @@ pub(super) async fn list_pending(state: &AppState) -> Result<Reply, ErrorPayload
     })
 }
 
-async fn attach_collab_bg_tasks(
-    bg_tasks: &crate::workspace::bg_tasks::BackgroundTaskManager,
-    collab: &mut [mesh_protocol::CollabChild],
-) {
-    let ids: Vec<String> = collab
-        .iter()
-        .filter(|child| !child.archived)
-        .map(|child| child.child_id.clone())
-        .collect();
-    if ids.is_empty() {
-        return;
-    }
-    let counts = bg_tasks.active_task_counts_for_sessions(&ids).await;
-    for child in collab.iter_mut() {
-        child.active_bg_tasks = if child.archived {
-            0
-        } else {
-            counts.get(&child.child_id).copied().unwrap_or(0)
-        };
-    }
-}
-
 pub(super) async fn get_collab_snapshot(
     state: &AppState,
     parent_id: String,
 ) -> Result<Reply, ErrorPayload> {
     let parent_id = validate_id(&parent_id, "父会话 ID")?;
-    let mut collab = state.sessions.list_collab_children(parent_id).await?;
-    attach_collab_bg_tasks(&state.bg_tasks, &mut collab).await;
+    let collab = state.sessions.list_collab_children(parent_id).await?;
     Ok(Reply::CollabSnapshot { collab })
 }
 
@@ -198,14 +175,11 @@ pub(super) async fn get_session(
 ) -> Result<Reply, ErrorPayload> {
     let session_id = validate_id(&session_id, "会话 ID")?;
     let detail = state.sessions.get_session_detail(session_id, limit).await?;
-    let mut collab = if detail.session.parent_id.is_none() {
+    let collab = if detail.session.parent_id.is_none() {
         state.sessions.list_collab_children(session_id).await?
     } else {
         Vec::new()
     };
-    if !collab.is_empty() {
-        attach_collab_bg_tasks(&state.bg_tasks, &mut collab).await;
-    }
     Ok(Reply::SessionDetail {
         session: Box::new(detail.session),
         events: detail.events,

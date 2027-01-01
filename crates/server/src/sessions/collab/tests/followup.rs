@@ -24,6 +24,10 @@ async fn timer_keeps_dispatch_and_returns_only_followup() -> TestResult {
         "复查结论".into(),
     )
     .await?;
+    assert_eq!(
+        h.manager.list_collab_children(&pid).await?[0].active_bg_tasks,
+        1
+    );
     h.manager
         .respond_approval(&cid, "ap-1", mesh_protocol::ApprovalDecision::Allow, None)
         .await?;
