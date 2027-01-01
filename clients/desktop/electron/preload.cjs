@@ -21,6 +21,8 @@ contextBridge.exposeInMainWorld("__MESH_ELECTRON__", {
   onBridgeEvent(listener) {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on("mesh:bridge-event", handler);
+    // React 首屏挂载并开始订阅宿主事件后，回传本次导航的完整地址。
+    ipcRenderer.send("mesh:ui-ready", location.href);
     return () => ipcRenderer.removeListener("mesh:bridge-event", handler);
   },
   onHostResume(listener) {

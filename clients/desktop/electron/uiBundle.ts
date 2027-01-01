@@ -17,6 +17,7 @@ export interface InitialUiBundleDto {
 }
 
 export interface ActiveUiState {
+  version: string | null;
   dir: string;
   usingBundle: boolean;
   confirmed: boolean;
@@ -67,6 +68,7 @@ export function resolveInitialUiFromCore(
 ): ActiveUiState {
   const fallback: ActiveUiState = {
     dir: bundledUiDistDir,
+    version: null,
     usingBundle: false,
     confirmed: true,
   };
@@ -79,6 +81,7 @@ export function resolveInitialUiFromCore(
   if (!validated || validated === bundledUiDistDir) return fallback;
   return {
     dir: validated,
+    version: coreResult.version,
     usingBundle: true,
     confirmed: coreResult.confirmed === true,
   };

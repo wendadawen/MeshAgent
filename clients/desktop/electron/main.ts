@@ -32,15 +32,8 @@ import {
 } from "./mainShell.js";
 import { closeSnapshotCdpPool } from "./remoteSnapshot.js";
 import type { HostEvent } from "./types.js";
-import {
-  clearActiveUiFileFallback,
-  createUiConfirmWatchdog,
-  resolveInitialUiFromCore,
-  UI_CONFIRM_WATCHDOG_MS,
-  validateReloadUiDistDir,
-  type ActiveUiState,
-  type InitialUiBundleDto,
-} from "./uiBundle.js";
+import { resolveInitialUiFromCore, type InitialUiBundleDto } from "./uiBundle.js";
+import { UiNavigation } from "./uiNavigation.js";
 import { WindowStateStore } from "./windowState.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -242,16 +235,12 @@ app
 
     const devUrl = !app.isPackaged ? (process.env.MESH_DEV_URL ?? null) : null;
     const bundledUiDistDir = resolveUiDistDir();
-    let activeUi: ActiveUiState = {
-      dir: bundledUiDistDir,
-      usingBundle: false,
-      confirmed: true,
-    };
+    const ui = new UiNavigation(corePaths.appDataDir,bundledUiDistDir,devUrl ?? `${APP_SCHEME}://app/`,()=>coreClient,()=>isQuitting ? null : mainWindow);
     const blockedPorts = new BlockedPortRegistry();
 
     windowStore = new WindowStateStore(corePaths.appDataDir);
     coreClient = new DesktopCoreClient(repoRoot, corePaths);
-    registerDesktopProtocols(() => activeUi.dir, APP_CSP, () => coreClient);
+    registerDesktopProtocols(() => ui.active.dir, APP_CSP, () => coreClient);
 
     const bounds = windowStore.initialOptions();
     const win = new BrowserWindow({
@@ -296,42 +285,13 @@ app
         void coreClient?.invoke("mesh_window_reset").catch(() => undefined);
       }
     });
-    const targetUrl = devUrl ?? `${APP_SCHEME}://app/`;
-    const rollbackUiToBundled = (reloadNow: boolean): boolean => {
-      if (!activeUi.usingBundle || activeUi.confirmed) return false;
-      uiConfirmWatchdog.disarm();
-      activeUi = { dir: bundledUiDistDir, usingBundle: false, confirmed: true };
-      clearActiveUiFileFallback(corePaths.appDataDir);
-      void coreClient?.invoke("mesh_rollback_ui_bundle").catch(() => undefined);
-      if (reloadNow && !isQuitting && !win.isDestroyed()) {
-        void win.webContents.session
-          .clearCache()
-          .catch(() => undefined)
-          .finally(() => {
-            if (!isQuitting && !win.isDestroyed()) {
-              void win.loadURL(targetUrl).catch(() => undefined);
-            }
-          });
-      }
-      return true;
-    };
-    const uiConfirmWatchdog = createUiConfirmWatchdog(
-      UI_CONFIRM_WATCHDOG_MS,
-      () => {
-        if (isQuitting || win.isDestroyed()) return;
-        process.stderr.write(
-          "[MeshAgent] 热更前端首屏确认超时，自动回滚至内置前端\n",
-        );
-        rollbackUiToBundled(true);
-      },
-    );
     win.webContents.on("render-process-gone", (_event, details) => {
       if (isQuitting || win.isDestroyed() || details.reason === "clean-exit")
         return;
       process.stderr.write(
         `[MeshAgent] 主渲染进程异常退出（reason=${details.reason}）\n`,
       );
-      rollbackUiToBundled(false);
+      ui.rollback(false);
       tabManager.setVisible(false);
       void coreClient?.invoke("mesh_window_reset").catch(() => undefined);
       const now = Date.now();
@@ -354,7 +314,7 @@ app
           .then(({ response }) => {
             if (response === 0 && !isQuitting && !win.isDestroyed()) {
               crashTimestamps = [];
-              void win.loadURL(targetUrl).catch(() => undefined);
+              void ui.load().catch(() => undefined);
             } else if (response === 1) {
               app.quit();
             }
@@ -365,7 +325,7 @@ app
       crashTimestamps.push(now);
       setTimeout(() => {
         if (!isQuitting && !win.isDestroyed()) {
-          void win.loadURL(targetUrl).catch(() => undefined);
+          void ui.load().catch(() => undefined);
         }
       }, 300);
     });
@@ -406,10 +366,7 @@ app
       tabManager,
       blockedPorts,
       onLocalHubStarted: () => hubSync?.scheduleSync(),
-      onUiConfirmed: () => {
-        activeUi.confirmed = true;
-        uiConfirmWatchdog.disarm();
-      },
+      onUiReady: (url) => void ui.ready(url),
     });
 
     const bindCoreInstance = (core: DesktopCoreClient): void => {
@@ -480,25 +437,7 @@ app
           return;
         }
         if (event.event === "ui_reload") {
-          const nextDir = validateReloadUiDistDir(
-            corePaths.appDataDir,
-            bundledUiDistDir,
-            event.ui_dist_dir,
-          );
-          if (nextDir && !win.isDestroyed()) {
-            const usingBundle = nextDir !== bundledUiDistDir;
-            activeUi = { dir: nextDir, usingBundle, confirmed: !usingBundle };
-            if (usingBundle) uiConfirmWatchdog.arm();
-            else uiConfirmWatchdog.disarm();
-            void win.webContents.session
-              .clearCache()
-              .catch(() => undefined)
-              .finally(() => {
-                if (!isQuitting && !win.isDestroyed()) {
-                  void win.loadURL(targetUrl).catch(() => undefined);
-                }
-              });
-          }
+          ui.reload({dir:event.ui_dist_dir, version:event.version, confirmed:false});
         }
       });
       core.onUnexpectedExit((info) => {
@@ -522,6 +461,7 @@ app
             const nextCore = new DesktopCoreClient(repoRoot, corePaths);
             coreClient = nextCore;
             bindCoreInstance(nextCore);
+            ui.sync();
             if (cdpProxy) {
               hubSync = new HubBrowserSync(
                 nextCore,
@@ -553,14 +493,7 @@ app
       const initialDto = await coreClient
         .invoke<InitialUiBundleDto | null>("mesh_resolve_initial_ui", {}, 3000)
         .catch(() => null);
-      activeUi = resolveInitialUiFromCore(
-        corePaths.appDataDir,
-        bundledUiDistDir,
-        initialDto,
-      );
-      if (activeUi.usingBundle && !activeUi.confirmed) {
-        uiConfirmWatchdog.arm();
-      }
+      ui.select(resolveInitialUiFromCore(corePaths.appDataDir,bundledUiDistDir,initialDto));
     }
 
     startCdpIsolationInBackground({
@@ -581,7 +514,7 @@ app
       firstPaint = true;
       if (wantsWindow) revealMainWindow();
     });
-    await win.loadURL(targetUrl);
+    await ui.load();
   })
   .catch((err: unknown) => {
     process.stderr.write(

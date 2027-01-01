@@ -37,6 +37,7 @@ pub enum HostEvent {
     },
     UiReload {
         ui_dist_dir: String,
+        version: String,
     },
 }
 

@@ -41,6 +41,7 @@ test("uiBundle 单一真源校验、热切越界拒绝与首屏确认看门狗",
     assert.deepEqual(resolveInitialUiFromCore(appData, bundled, null), {
       dir: bundled,
       usingBundle: false,
+      version:null,
       confirmed: true,
     });
     assert.deepEqual(
@@ -52,6 +53,7 @@ test("uiBundle 单一真源校验、热切越界拒绝与首屏确认看门狗",
       {
         dir: fs.realpathSync(bundleDir),
         usingBundle: true,
+        version:"0.10.41",
         confirmed: false,
       },
     );
@@ -64,6 +66,7 @@ test("uiBundle 单一真源校验、热切越界拒绝与首屏确认看门狗",
       {
         dir: bundled,
         usingBundle: false,
+      version:null,
         confirmed: true,
       },
     );
@@ -175,4 +178,34 @@ test("parseJpegDimensions: 解析 SOF0 与 SOF2 帧头宽高并拒绝非法缓�
 
   assert.equal(parseJpegDimensions(Buffer.from([0x89, 0x50, 0x4e, 0x47])), null);
   assert.equal(parseJpegDimensions(Buffer.from([0xff, 0xd8, 0xff, 0xd9])), null);
+});
+
+test("旧页面回执不能替刚切换的版本确认首屏",async()=>{
+  const {UiNavigation}=await import("../../dist-electron/uiNavigation.js");
+  const ready=Promise.withResolvers();
+  const calls=[];
+  const core={invoke:async(method,params)=>{
+    if(method!=="mesh_ui_ready")return;
+    calls.push(params.version);
+    return calls.length===1 ? ready.promise : true;
+  }};
+  let url;
+  const win={isDestroyed:()=>false,loadURL:async(value)=>{url=value}};
+  const ui=new UiNavigation("","","meshagent://app/",()=>core,()=>win);
+  await ui.load();
+  await ui.ready(url);
+  assert.deepEqual(calls,[]);
+  ui.select({dir:"a", version:"1.0.0",usingBundle:true,confirmed:false});
+  await ui.load();
+  const previous=url;
+  const stale=ui.ready(previous);
+  ui.select({dir:"b",version:"1.0.1",usingBundle:true,confirmed:false});
+  await ui.load();
+  ready.resolve(true);
+  await stale;
+  await ui.ready(previous);
+  assert.equal(ui.active.confirmed,false);
+  await ui.ready(url);
+  assert.equal(ui.active.confirmed,true);
+  assert.deepEqual(calls,["1.0.0","1.0.1"]);
 });

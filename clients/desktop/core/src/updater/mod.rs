@@ -14,8 +14,8 @@ use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
     ProbeOutcome, ResolvedUiBundle, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateKind,
     UpdateStateDto, UpdaterConfig, UpdaterCore, apply_config_in_dir, format_suppressed_message,
-    is_same_version, is_version_suppressed, load_active_ui_bundle, load_config_in_dir,
-    load_install_record_in_dir, now_unix_ms,
+    is_same_version, is_version_suppressed, load_config_in_dir, load_install_record_in_dir,
+    now_unix_ms,
 };
 use serde::Deserialize;
 
@@ -101,18 +101,12 @@ pub struct UpdaterManager {
 
 impl UpdaterManager {
     pub fn new(config: CoreConfig, local_hub: Arc<LocalHub>, sink: HostEventSink) -> Arc<Self> {
-        let initial_ui = load_active_ui_bundle(
-            &config.app_data_dir,
-            &config.app_version,
-            PROTOCOL_VERSION,
-            false,
-        );
         let mgr = Arc::new(Self {
             config,
             local_hub,
             sink,
             core: UpdaterCore::default(),
-            active_ui: Mutex::new(initial_ui),
+            active_ui: Mutex::new(None),
             deferred: Mutex::new(DeferredSlot::default()),
             prefetch: PrefetchSlot::default(),
             probe_epoch: AtomicU64::default(),

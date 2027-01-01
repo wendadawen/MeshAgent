@@ -122,6 +122,13 @@ fn revoke_html_preview_sync(state: &DesktopState, id: &str) {
 pub fn prepare_rpc(state: &DesktopState, req: RpcRequest) -> PreparedRpc {
     let id = req.id;
     match req.method.as_str() {
+        "mesh_select_ui" => {
+            let result = parse_fields!(req.params, { version:Option<String>, dir:std::path::PathBuf, confirmed:bool }).and_then(|p| {
+                state.updater.select_ui(p.version.map(|version| mesh_updater::ResolvedUiBundle { version,dir:p.dir,confirmed:p.confirmed }));
+                raw_null()
+            });
+            PreparedRpc::Immediate(OutboundFrame::from_result(id, result))
+        }
         "mesh_window_reset" => {
             let reset_gen = begin_window_reset(state);
             PreparedRpc::ResetFileSaves { id, reset_gen }
@@ -213,7 +220,7 @@ impl OutboundFrame {
     }
 }
 
-/// 分发单条桌面核心异步 RPC 指令（5 条同步顺序屏障指令已由 `prepare_rpc` 独占消费）。
+/// 分发单条桌面核心异步 RPC 指令（同步顺序屏障指令已由 `prepare_rpc` 独占消费）。
 pub async fn dispatch(state: Arc<DesktopState>, req: RpcRequest) -> OutboundFrame {
     let id = req.id;
     OutboundFrame::from_result(id, dispatch_inner(&state, &req.method, req.params).await)
@@ -355,9 +362,10 @@ async fn dispatch_inner(
             state.file_saves.abort_save(p.token).await;
             raw_null()
         }
-        "mesh_update_state" => {
-            state.updater.confirm_ui_ready();
-            to_raw(state.updater.state_snapshot())
+        "mesh_update_state" => to_raw(state.updater.state_snapshot()),
+        "mesh_ui_ready" => {
+            let p = parse_fields!(params, { version:String })?;
+            to_raw(state.updater.confirm_ui_ready(&p.version))
         }
         "mesh_update_check" => to_raw(state.updater.check_manual().await?),
         "mesh_update_install" => {

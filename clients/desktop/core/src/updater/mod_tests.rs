@@ -465,11 +465,24 @@ async fn ui_check_official_error_preserves_pending_ui_and_initial_ui_checks_prot
         .resolve_initial_ui()
         .ok_or("应命中匹配协议版本的热更包")?;
     assert!(!init.confirmed);
+    assert_eq!(mgr.effective_version(), "0.10.4");
+    assert!(!mgr.confirm_ui_ready(&init.version));
+    let bundle = mesh_updater::ResolvedUiBundle {
+        version: init.version.clone(),
+        dir: bundle_dir.clone(),
+        confirmed: false,
+    };
+    mgr.select_ui(Some(bundle.clone()));
+    assert!(!mgr.confirm_ui_ready("0.10.4"));
     assert_eq!(mgr.effective_version(), "0.10.5");
     assert!(mgr.rollback_unconfirmed_ui());
     assert!(!active_path.exists());
     assert_eq!(mgr.effective_version(), "0.10.4");
     assert!(!mgr.rollback_unconfirmed_ui());
+    write_active(PROTOCOL_VERSION, false)?;
+    mgr.select_ui(Some(bundle));
+    assert!(mgr.confirm_ui_ready(&init.version));
+    assert!(mgr.resolve_initial_ui().is_some_and(|b| b.confirmed));
     Ok(())
 }
 
