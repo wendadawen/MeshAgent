@@ -247,6 +247,8 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     let m = Arc::clone(&h.manager);
     let session = m.create_session(mock_params(None, None, None)).await?;
     let live = m.live_for(&session.id).await?;
+    // 先预热，排除创建工作目录和启动驱动对提交锁交错的影响。
+    m.wake_session(&session.id).await?;
     // 预置未读状态并落盘，模拟一轮结束后等待用户阅读。
     {
         let mut state = live.inner.lock().await;
@@ -261,21 +263,13 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
     // 期间 mark_session_read 必须排队等待 persist_gate。
     live.inner.lock().await.session.context_used = Some(u64::MAX);
     let pub_guard = m.engine.publish_lock.lock().await;
-    let send_task = tokio::spawn({
-        let (m, sid) = (Arc::clone(&m), session.id.clone());
-        async move {
-            m.send_message(&sid, "必然写库失败", Vec::new(), false)
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !send_task.is_finished() && live.persist_gate.try_lock().is_ok() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| "等待 reserve_turn 获取 persist_gate 超时")?;
-    assert!(!send_task.is_finished(), "send_task 在放行前意外提前结束");
+    let send_task = m.send_message(&session.id, "必然写库失败", Vec::new(), false);
+    tokio::pin!(send_task);
+    assert!(futures_util::poll!(&mut send_task).is_pending());
+    assert!(
+        live.persist_gate.try_lock().is_err(),
+        "占位必须先取得提交锁"
+    );
     // 清除内存故障字段使并发 mark_session_read 构造出合法快照，并在 persist_gate 上排队。
     live.inner.lock().await.session.context_used = None;
     let read_task = m.mark_session_read(&session.id);
@@ -288,7 +282,11 @@ async fn failed_turn_reserve_does_not_clobber_concurrent_mark_session_read()
 
     // 放行 publish_lock：reserve_turn 写库失败返回 Err，mark_session_read 随即落盘 unread=false。
     drop(pub_guard);
-    assert!(send_task.await?.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut send_task)
+            .await?
+            .is_err()
+    );
     let read_res = read_task.await?;
     assert!(!read_res.unread);
 
