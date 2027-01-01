@@ -57,8 +57,17 @@ async fn seed(root: &Path) -> Result<()> {
                 },
                 history::finished(turn_id),
             ]);
+            // 分批提交长历史，让宿主按实际写入进度判断阻塞。
+            if n % 40 == 0 || n == rounds {
+                store
+                    .save_session_events(&s, std::mem::take(&mut events))
+                    .await?;
+                println!("历史 {i} {n}");
+            }
         }
-        store.save_session_events(&s, events).await?;
+        if rounds == 0 {
+            store.save_session(&s).await?;
+        }
     }
     store.close().await;
     Ok(())

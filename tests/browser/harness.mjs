@@ -240,7 +240,12 @@ export async function run(suite) {
     const gate = await proxy(cleanups);
     const hub = launch("examples/browser_hub", [String(gate.listen)], env, cleanups, log);
     const lines = hub.lines[Symbol.asyncIterator]();
-    assert.equal((await bounded(lines.next(), "历史准备超时")).value, "seeded");
+    for (;;) {
+      const { value } = await bounded(lines.next(), "历史准备超时");
+      if (value === "seeded") break;
+      assert.match(value, /^历史 \d+ \d+$/);
+      log(value);
+    }
     const { address, hubId } = JSON.parse((await bounded(lines.next(), "Hub 未启动")).value);
     const [ip, port] = address.split(":");
     assert.equal(ip, host);
