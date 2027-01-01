@@ -1,7 +1,7 @@
 //! ACP `DriverSession` 实现：后台预热、轮次执行、图片透传、交互审批回包与原生打断。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -68,7 +68,6 @@ impl AcpSession {
             flags: TurnFlags::default(),
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
-            session_owners: AtomicUsize::new(1),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });
@@ -96,7 +95,6 @@ impl AcpSession {
 
     #[cfg(test)]
     pub(super) fn from_state_for_test(state: Arc<AcpState>) -> Self {
-        state.session_owners.fetch_add(1, Ordering::SeqCst);
         Self {
             state,
             cancel_grace: Duration::from_secs(5),

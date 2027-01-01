@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use mesh_protocol::{ErrorPayload, ExternalMcpServer, PermissionMode, TurnUsage};
@@ -220,8 +220,6 @@ pub(super) struct AcpState {
     pub stopped_tx: watch::Sender<bool>,
     /// 后台预热任务句柄，供 `stop()` / `Drop` 立即中止，杜绝泄漏握手子进程。
     pub warm_task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
-    /// 当前存活的 `AcpSession` 句柄计数（仅最后一个持有者 `Drop` 时触发停机回收）。
-    pub session_owners: AtomicUsize,
     pub active_prompt: Mutex<Option<ActivePrompt>>,
     pub active_steer: Mutex<Option<SteerHandle>>,
 }
@@ -461,22 +459,6 @@ impl AcpState {
 
     /// `AcpSession::drop` 入口：仅最后一个句柄释放时停机并异步清理连接与在途状态，断开强引用链。
     pub(super) fn on_session_drop(self: &Arc<Self>) {
-        let mut cur = self.session_owners.load(Ordering::SeqCst);
-        while cur > 0 {
-            let res = self.session_owners.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            match res {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
-        if cur > 1 {
-            return;
-        }
         self.flags.mark_stopped();
         let _ = self.stopped_tx.send(true);
         self.abort_warm_task();
@@ -553,7 +535,6 @@ impl AcpState {
             flags: TurnFlags::default(),
             stopped_tx,
             warm_task: std::sync::Mutex::new(None),
-            session_owners: AtomicUsize::new(0),
             active_prompt: Mutex::new(None),
             active_steer: Mutex::new(None),
         });

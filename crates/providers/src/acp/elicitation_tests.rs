@@ -443,15 +443,15 @@ async fn elicitation_anyof_other_and_padded_const_and_prompt_acc_edge_cases() {
 #[tokio::test]
 async fn stale_set_model_cannot_overwrite_newer_target_and_abnormal_stop_skips_prompt_finish() {
     use crate::acp::conn::DesiredModel;
-    use crate::acp::session::AcpSession;
     use crate::traits::TurnInput;
 
     // 1) 空闲态旧 set_model 挂起期间，活跃轮内发起更新的 set_model；旧切换完成后不得覆写新目标。
     let (session, state, mut rx, mut peer, _rpc) = setup_pair(PermissionMode::Auto, false).await;
+    let session = Arc::new(session);
     let slow_set = tokio::spawn({
-        let st = Arc::clone(&state);
+        let session = Arc::clone(&session);
         async move {
-            AcpSession::from_state_for_test(st)
+            session
                 .set_model("stale-model", Some("low"), false, false, None)
                 .await
         }
