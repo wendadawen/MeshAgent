@@ -71,7 +71,7 @@ export function DirPicker(props: {
     setError(null);
     setLoading(true);
     try {
-      const next = await listDirs(path, after);
+      const next = after ? await listDirs(path, after) : await listDirs(path);
       if (!stillValid()) return;
       pendingTargetRef.current = null;
       setListing((prev) =>
