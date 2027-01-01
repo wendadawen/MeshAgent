@@ -471,9 +471,7 @@ app
               );
               hubSync.scheduleSync();
             }
-            if (!win.isDestroyed()) win.webContents.send("mesh:bridge-event", {
-              kind: "core_restarted", generation: ++coreGeneration,
-            });
+            if (!win.isDestroyed()) win.webContents.send("mesh:core-restarted", ++coreGeneration);
           } catch (err) {
             dialog.showErrorBox(
               "MeshAgent 桌面核心重启失败",

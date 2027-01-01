@@ -90,7 +90,6 @@ export interface NotifyTarget {
 
 /** 桥接层推送给状态层的统一事件。 */
 export type BridgeEvent =
-  | { kind: "core_restarted"; generation: number }
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
   | { kind: "envelope_batch"; hubId: string; envelopes: EventEnvelope[] }
@@ -295,6 +294,7 @@ export interface ClientBridge {
   /** 注册宿主系统级返回请求处理器（如 Android 返回手势），返回取消注册函数。 */
   onBackRequest(handler: () => boolean): () => void;
   /** 注册宿主从后台回到前台的恢复通知，返回取消注册函数。 */
+  onCoreRestart?(handler: (generation: number) => void): () => void;
   onHostResume(handler: (info?: HostResumeInfo) => void): () => void;
   /** 查询桌面主窗口当前是否处于全屏状态（不支持的平台省略）。 */
   isFullScreen?: () => Promise<boolean>;

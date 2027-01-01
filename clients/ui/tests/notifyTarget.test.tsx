@@ -73,6 +73,7 @@ function createHarness(
   },
 ) {
   const fixtureMap = new Map(fixtures.map((f) => [f.entry.hubId, f]));
+  let restart: ((generation: number) => void) | undefined;
   let pendingOnce = options?.pendingNotification ?? null;
   const h = createMultiHubHarness({
     hubs: fixtures.map((f) => f.entry),
@@ -83,6 +84,12 @@ function createHarness(
     settingsByHub: Object.fromEntries(fixtures.map((f) => [f.entry.hubId, { idle_minutes: 0 }])),
     bridge: {
       ...(options?.deferListHubs ? { listHubs: () => options.deferListHubs!.promise } : {}),
+      onCoreRestart: (fn) => {
+        restart = fn;
+        return () => {
+          restart = undefined;
+        };
+      },
       notify: vi.fn().mockResolvedValue(undefined),
       takePendingNotification: vi.fn(async () => {
         const next = pendingOnce;
@@ -110,7 +117,7 @@ function createHarness(
     },
   });
   const tap = (target: NotifyTarget) => act(() => h.emit({ kind: "notification_clicked", target }));
-  return { ...h, tap, fixtureMap };
+  return { ...h, tap, fixtureMap, restart: (generation: number) => restart?.(generation) };
 }
 
 function resetStore() {
@@ -506,8 +513,8 @@ describe("通知点击定位与跨主机导航", () => {
       kind: "done",
     });
     act(() => {
-      h.emit({ kind: "core_restarted", generation: 1 });
-      h.emit({ kind: "core_restarted", generation: 1 });
+      h.restart(1);
+      h.restart(1);
     });
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s2"));
     expect(h.bridge.takePendingNotification).toHaveBeenCalledTimes(2);

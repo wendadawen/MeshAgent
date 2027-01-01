@@ -25,6 +25,11 @@ contextBridge.exposeInMainWorld("__MESH_ELECTRON__", {
     ipcRenderer.send("mesh:ui-ready", location.href);
     return () => ipcRenderer.removeListener("mesh:bridge-event", handler);
   },
+  onCoreRestart(listener) {
+    const handler = (_event, generation) => listener(generation);
+    ipcRenderer.on("mesh:core-restarted", handler);
+    return () => ipcRenderer.removeListener("mesh:core-restarted", handler);
+  },
   onHostResume(listener) {
     const handler = (_event, info) =>
       listener(info && info.nativeWoke ? { nativeWoke: true } : undefined);
