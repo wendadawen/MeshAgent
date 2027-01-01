@@ -57,6 +57,7 @@ async fn single_hub_overflow_never_infects_healthy_hub_or_swallows_notices() {
         .expect("rpc");
     assert!(matches!(noisy_rpc.command, Command::ListPending));
     let _ = noisy_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: Vec::new(),
         questions: Vec::new(),
     }));
@@ -155,6 +156,78 @@ fn non_summary_register_blocks_resolved_or_archived_and_dismiss_refreshes_summar
 }
 
 #[tokio::test(start_paused = true)]
+async fn pending_response_before_older_finish() {
+    use super::reconcile_tests::approval_req;
+    use super::tests::approval;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+    let max = Duration::from_secs(2);
+    let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
+    let mut r = pool.insert_test_slot("h", connected(20));
+    let n = Arc::new(NotifyEngine::new());
+    let (shown, mut seen) = mpsc::unbounded_channel();
+    let (removed, mut gone) = mpsc::unbounded_channel();
+    let e = n.clone();
+    let gate = Arc::new(Notify::new());
+    let hold = gate.clone();
+    let task = tokio::spawn(super::run_notify_consumer(
+        pool.clone(),
+        e.clone(),
+        move |p, _| {
+            let hold = hold.clone();
+            let t = p.target.unwrap();
+            let first = t.session_id.as_deref() == Some("block");
+            let id = e.register_sent_target(t.clone()).unwrap().0;
+            shown.send((id, t.request_id)).unwrap();
+            async move {
+                if first {
+                    hold.notified().await;
+                }
+            }
+        },
+        move |ids| {
+            removed.send(ids).unwrap();
+            std::future::ready(())
+        },
+    ));
+    tokio::task::yield_now().await;
+    pool.send_test_state("h", connected(20));
+    pool.send_test_stream_lagged("h", 20);
+    let rpc = timeout(max, r.recv()).await.unwrap().unwrap();
+    pool.send_test_envelope("h", 21, Some("block"), finish("block", true, false, None));
+    let _ = timeout(max, seen.recv()).await.unwrap().unwrap();
+    pool.send_test_envelope("h", 25, Some("s"), finish("old", false, true, None));
+    pool.send_test_envelope(
+        "h",
+        26,
+        Some("s"),
+        Event::TurnStarted {
+            turn_id: "new".into(),
+            kind: mesh_protocol::TurnKind::Chat,
+        },
+    );
+    pool.send_test_envelope("h", 30, Some("s"), approval("ap", "s", "Read", None));
+    rpc.reply_tx
+        .send(Ok(Reply::Pending {
+            active_turns: Some(HashMap::from([("s".into(), "new".into())])),
+            approvals: vec![approval_req("ap", "s", "Read", 30)],
+            questions: vec![],
+        }))
+        .unwrap();
+    tokio::task::yield_now().await;
+    gate.notify_one();
+    let (id, req) = timeout(max, seen.recv()).await.unwrap().unwrap();
+    assert_eq!(req.as_deref(), Some("ap"));
+    pool.send_test_envelope("h", 31, Some("fence"), finish("end", true, false, None));
+    let (_, rid) = timeout(max, seen.recv()).await.unwrap().unwrap();
+    assert!(rid.is_none());
+    assert!(seen.try_recv().is_err());
+    assert!(gone.try_recv().is_err());
+    assert_eq!(n.dismiss_session("h", "s").0, vec![id]);
+    shutdown_consumer(pool, &["h"], task).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn switch_hub_stale_pending() {
     use super::tests::approval;
     let pool = Arc::new(HubPool::default_client(ConnectionProfile::Mobile));
@@ -187,6 +260,7 @@ async fn switch_hub_stale_pending() {
     assert!(matches!(rpc.command, Command::ListPending));
     rpc.reply_tx
         .send(Ok(Reply::Pending {
+            active_turns: None,
             approvals: vec![],
             questions: vec![],
         }))

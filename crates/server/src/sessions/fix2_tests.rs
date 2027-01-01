@@ -326,7 +326,7 @@ async fn list_pending_and_collab_pending_discover_cold_deferred_questions() -> T
     m.lives.lock().await.clear();
 
     // V50-171
-    let (_, qs) = m.list_pending().await;
+    let (_, qs, _) = m.list_pending().await;
     assert!(qs.iter().any(|q| q.id == "q-cold-human"));
     // V50-941
     let cqs = m.list_collab_pending_questions(Some(&parent.id)).await;

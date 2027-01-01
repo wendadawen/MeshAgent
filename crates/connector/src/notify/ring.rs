@@ -392,9 +392,8 @@ impl SentTargetRing {
         &mut self,
         hub_id: &str,
         session_id: &str,
-        include_deferred: bool,
         event_seq: u64,
-        is_deferred: impl Fn(Option<&str>, &str) -> bool,
+        keep_request: impl Fn(&str, bool) -> bool,
     ) -> (Vec<i32>, Vec<RequestKey>, Vec<BuiltNotice>) {
         let mut ids = Vec::new();
         let mut resolved_keys = Vec::new();
@@ -404,18 +403,10 @@ impl SentTargetRing {
                 continue;
             }
             let match_direct = entry.target.session_id.as_deref() == Some(session_id)
-                && match entry.target.kind {
-                    NotifyTargetKind::Approval => true,
-                    NotifyTargetKind::Question => {
-                        include_deferred
-                            || entry
-                                .target
-                                .request_id
-                                .as_deref()
-                                .is_none_or(|rid| !is_deferred(Some(session_id), rid))
-                    }
-                    _ => false,
-                };
+                && !Self::is_informational(entry.target.kind)
+                && entry.target.request_id.as_deref().is_none_or(|id| {
+                    !keep_request(id, entry.target.kind == NotifyTargetKind::Question)
+                });
             if match_direct {
                 if let Some(rid) = &entry.target.request_id {
                     resolved_keys.push((entry.target.session_id.clone(), rid.clone()));
@@ -428,7 +419,7 @@ impl SentTargetRing {
                     if sid.as_deref() != Some(session_id) {
                         return true;
                     }
-                    let keep = is_question && !include_deferred && is_deferred(sid.as_deref(), id);
+                    let keep = keep_request(id, is_question);
                     if !keep {
                         resolved_keys.push((sid.clone(), id.clone()));
                     }

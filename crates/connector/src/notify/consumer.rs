@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use mesh_protocol::{ApprovalRequest, Command, QuestionRequest, Reply};
+use mesh_protocol::{Command, Reply};
 use tokio::task::JoinSet;
 
 use crate::pool::HubPool;
@@ -109,7 +109,7 @@ struct PendingReconcileResult {
     epoch: u64,
     slot_gen: u64,
     snapshot_seq: u64,
-    pending: Option<(Vec<ApprovalRequest>, Vec<QuestionRequest>)>,
+    pending: Option<Reply>,
 }
 type ReconcileSlot = (u64, tokio::task::AbortHandle);
 
@@ -219,10 +219,7 @@ fn spawn_pending_reconcile(
         // 严禁用异步完成时刻的全局 latest_seq 豁免归档/回合结束撤回。
         drop(pool);
         let pending = match fetched {
-            Ok(Ok(Reply::Pending {
-                approvals,
-                questions,
-            })) => Some((approvals, questions)),
+            Ok(Ok(reply @ Reply::Pending { .. })) => Some(reply),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
                 tracing::debug!(hub = %hub_for_task, "重同步拉取待决对账失败: {err}");
@@ -290,13 +287,13 @@ pub async fn run_notify_consumer<F, Fut, D, DFut>(
                         catchup_deadlines.remove(&hub_id);
                         continue;
                     }
-                    if let Some((approvals, questions)) = pending {
+                    if let Some(Reply::Pending{active_turns,approvals,questions}) = pending {
                         if connected_hubs.contains(&hub_id) {
                             needs_reconcile.remove(&hub_id);
                             let (notice, stale_ids) = engine.reconcile_pending_notice(
                                 &hub_id,
                                 Some(snapshot_seq),
-                                None,
+                                active_turns.as_ref(),
                                 &approvals,
                                 &questions,
                             );

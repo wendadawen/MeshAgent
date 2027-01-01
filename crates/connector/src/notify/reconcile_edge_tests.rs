@@ -24,7 +24,7 @@ fn catchup_frames_below_reconciled_seq_never_kill_reconciled_notifications_or_de
     let ap = approval_req("a-hi", "s1", "Bash", 40);
     let mut dq = question_req("q-hi", "s1", 45);
     dq.deferred = true;
-    let (ap_notice, _) = n.reconcile_pending_notice("h1", Some(50), Some(50), &[ap], &[dq]);
+    let (ap_notice, _) = n.reconcile_pending_notice("h1", Some(50), None, &[ap], &[dq]);
     let ap_notice = ap_notice.expect("应产出对账汇总");
     let summary_target = ap_notice.payload.target.expect("汇总目标");
     let summary_keys = ap_notice.summary_keys.expect("汇总请求键");
@@ -222,6 +222,7 @@ async fn forward_jump_and_transient_reconnect_respawn_unfinished_list_pending() 
         .expect("重连恢复后应自动续做未完成的 ListPending")
         .expect("rpc");
     let _ = third.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-ok", "s1", "Edit", 30)],
         questions: Vec::new(),
     }));
@@ -271,6 +272,7 @@ async fn lagged_skips_eager_catchup_drain_for_online_hub_and_isolates_slot_gen()
         "在线待对账 Hub 应跳过前置 drain"
     );
     let _ = rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-once", "s1", "Read", 5)],
         questions: Vec::new(),
     }));
@@ -356,6 +358,7 @@ async fn list_pending_uses_completed_seq_watermark_and_lagged_tracks_reconnectin
     // 连接状态推进至 completed_seq=30，随后返回在 seq=30 仍存活的新审批，同时塞入 seq=25 旧失败帧。
     let _ = state_tx.send((connected(30), 1));
     let _ = rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-new", "s1", "Bash", 30)],
         questions: Vec::new(),
     }));
@@ -400,6 +403,7 @@ async fn list_pending_uses_completed_seq_watermark_and_lagged_tracks_reconnectin
         .expect("在线 Hub 应立即补拉")
         .expect("rpc");
     let _ = lag_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: Vec::new(),
         questions: Vec::new(),
     }));
@@ -414,6 +418,7 @@ async fn list_pending_uses_completed_seq_watermark_and_lagged_tracks_reconnectin
         .expect("Reconnecting Hub 恢复在线后应自动补拉 ListPending")
         .expect("rpc");
     let _ = recon_rpc.reply_tx.send(Ok(Reply::Pending {
+        active_turns: None,
         approvals: vec![approval_req("a-recon", "s9", "Write", 15)],
         questions: Vec::new(),
     }));

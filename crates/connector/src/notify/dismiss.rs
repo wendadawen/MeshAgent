@@ -128,14 +128,26 @@ pub(super) fn dismissals_in_ring(
             Vec::new(),
         ),
         Event::TurnFinished {
-            ok, interrupted, ..
+            turn_id,
+            ok,
+            interrupted,
+            ..
         } => match sid {
             Some(session_id) => ring.dismiss_session_decisions_at(
                 hub_id,
                 session_id,
-                !*ok || *interrupted,
                 event_seq,
-                |s, rid| state.is_deferred_question(s, rid),
+                |rid, is_question| {
+                    let key = super::state::request_key(Some(session_id), rid);
+                    state
+                        .request_turns
+                        .get(&key)
+                        .is_some_and(|owner| owner != turn_id)
+                        || (is_question
+                            && *ok
+                            && !*interrupted
+                            && state.is_deferred_question(Some(session_id), rid))
+                },
             ),
             None => (Vec::new(), Vec::new(), Vec::new()),
         },

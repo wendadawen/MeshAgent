@@ -326,6 +326,7 @@ async fn pending_reads_only_live_actionable_requests() -> Result<(), Box<dyn std
         let live = h.manager.live_for(&session.id).await?;
         let mut state = live.inner.lock().await;
         state.session.archived = archived;
+        state.begin_test_turn("审批轮次");
         state.pending.push(mesh_protocol::ApprovalRequest {
             id: "a".into(),
             session_id: session.id.clone(),
@@ -347,11 +348,16 @@ async fn pending_reads_only_live_actionable_requests() -> Result<(), Box<dyn std
                 });
         }
     }
-    let (approvals, questions) = h.manager.list_pending().await;
+    let (approvals, questions, turns) = h.manager.list_pending().await;
+    assert_eq!(turns.len(), 1);
+    assert!(turns.contains_key(&approvals[0].session_id));
     assert_eq!((approvals.len(), questions.len()), (1, 1));
     assert!(questions[0].deferred && !questions[0].awaiting_parent);
     assert_eq!(approvals[0].session_id, questions[0].session_id);
-    assert_eq!(h.manager.list_pending().await, (approvals, questions));
+    assert_eq!(
+        h.manager.list_pending().await,
+        (approvals, questions, turns)
+    );
     Ok(())
 }
 

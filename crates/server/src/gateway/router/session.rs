@@ -152,8 +152,9 @@ pub(super) async fn switch_session_agent(
 }
 
 pub(super) async fn list_pending(state: &AppState) -> Result<Reply, ErrorPayload> {
-    let (approvals, questions) = state.sessions.list_pending().await;
+    let (approvals, questions, active_turns) = state.sessions.list_pending().await;
     Ok(Reply::Pending {
+        active_turns: (!active_turns.is_empty()).then_some(active_turns),
         approvals,
         questions,
     })

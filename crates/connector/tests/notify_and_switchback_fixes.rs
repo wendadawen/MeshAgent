@@ -103,6 +103,7 @@ impl MockPeer {
                     command: Command::ListPending,
                 } => {
                     let pending = Reply::Pending {
+                        active_turns: None,
                         approvals: vec![],
                         questions: vec![],
                     };

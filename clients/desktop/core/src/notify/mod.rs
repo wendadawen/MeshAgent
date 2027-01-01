@@ -170,6 +170,7 @@ impl DesktopNotifier {
                 }
             };
             let Reply::Pending {
+                active_turns: _,
                 approvals,
                 questions,
             } = reply

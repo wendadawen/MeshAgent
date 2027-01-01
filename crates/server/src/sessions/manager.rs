@@ -352,15 +352,31 @@ impl SessionManager {
     }
 
     /// 查询全部待决审批与提问（先扫内存活跃态，再补扫重启后尚未加载到内存的冷会话持久化 `deferred` 提问）。
-    pub async fn list_pending(&self) -> (Vec<ApprovalRequest>, Vec<QuestionRequest>) {
+    pub async fn list_pending(
+        &self,
+    ) -> (
+        Vec<ApprovalRequest>,
+        Vec<QuestionRequest>,
+        HashMap<String, String>,
+    ) {
         let lives: Vec<_> = self.lives.lock().await.values().cloned().collect();
         let mut approvals = Vec::new();
+        let mut active_turns = HashMap::new();
         let mut questions = Vec::new();
         let mut seen_ids = HashSet::with_capacity(lives.len());
         for live in lives {
             let state = live.inner.lock().await;
             seen_ids.insert(state.session.id.clone());
             if !state.session.archived {
+                if let Some(turn) = &state.current_turn
+                    && (!state.pending.is_empty()
+                        || state
+                            .pending_questions
+                            .iter()
+                            .any(|q| !q.deferred && !q.awaiting_parent))
+                {
+                    active_turns.insert(state.session.id.clone(), turn.id.clone());
+                }
                 approvals.extend_from_slice(&state.pending);
                 questions.extend(
                     state
@@ -393,7 +409,7 @@ impl SessionManager {
                 tracing::warn!("list_pending 扫描未加载会话异步提问失败: {err}");
             }
         }
-        (approvals, questions)
+        (approvals, questions, active_turns)
     }
 
     pub async fn get_session_detail(

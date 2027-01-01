@@ -505,23 +505,23 @@ impl NotifyEngine {
         &self,
         hub_id: &str,
         snapshot_seq: Option<u64>,
-        completed_seq: Option<u64>,
+        active_turns: Option<&HashMap<String, String>>,
         approvals: &[ApprovalRequest],
         questions: &[QuestionRequest],
     ) -> (Option<BuiltNotice>, Vec<i32>) {
         let prefs = *lock_unpoisoned(&self.prefs);
         let mut hubs = lock_unpoisoned(&self.hubs);
         let state = hubs.entry(hub_id.to_owned()).or_default();
-        let (notice, live_keys, reconciled_mark) = state.reconcile_pending(
+        let (notice, live_keys, cutoff) = state.reconcile_pending(
             hub_id,
             prefs,
             snapshot_seq,
-            completed_seq,
+            active_turns,
             approvals,
             questions,
         );
-        let (dismiss_ids, vanished, refreshed) = lock_unpoisoned(&self.sent_targets)
-            .dismiss_stale_decisions(hub_id, &live_keys, reconciled_mark);
+        let (dismiss_ids, vanished, refreshed) =
+            lock_unpoisoned(&self.sent_targets).dismiss_stale_decisions(hub_id, &live_keys, cutoff);
         for (sid, req_id) in vanished {
             state.mark_request_resolved(sid.as_deref(), &req_id);
         }

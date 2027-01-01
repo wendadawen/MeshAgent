@@ -65,6 +65,7 @@ pub(super) struct HubNotifyState {
     /// 最近一次 `ListPending` 快照对账的权威水位，保护高水位状态与已证实存活的决策卡。
     pub(super) reconciled_seq: u64,
     /// `ListPending` 已证实存活的请求键与其对账水位（仅用于精确豁免低序号宽泛撤回）。
+    pub(super) request_turns: BoundedKeyMap<RequestKey, String>,
     pub(super) verified_live_requests: BoundedKeyMap<RequestKey, u64>,
     /// 当前未决的异步提问键 `(session_id, question_id) -> 观测序号`，
     /// 用于重连待决对账及抑制紧随其后的首个 `Done` 通知。
@@ -296,6 +297,7 @@ impl HubNotifyState {
         self.done_suppressed_deferred.retain(keep);
         self.hidden_deferred_questions.retain(keep);
         self.verified_live_requests.retain(|k, _| keep(k));
+        self.request_turns.retain(|k, _| keep(k));
     }
 
     fn track_deferred_question(&mut self, seq: u64, session_id: Option<&str>, raw_id: &str) {
