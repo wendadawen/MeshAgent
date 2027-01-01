@@ -311,9 +311,10 @@ async fn link_cache_epoch_blocks_stale_backfill_across_revoke_and_rename() -> Te
 #[tokio::test]
 async fn authenticate_allows_valid_link_when_touch_link_fails() -> TestResult {
     let (auth, store, dir) = setup().await?;
-    store.set_fail_touch_link_for_test(true);
-    let (info, principal, _) = pair(&auth, "Mac").await?;
+    let (info, principal, token) = pair(&auth, "Mac").await?;
     assert_eq!(principal.link_id, info.id);
+    store.set_fail_touch_link_for_test(true);
+    assert_eq!(auth.authenticate("local", &token).await?.link_id, info.id);
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }

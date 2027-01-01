@@ -167,7 +167,7 @@ mod tests {
             .create_pairing_code("Hub", &lan, None)
             .await
             .unwrap();
-        let (link, _) = state
+        let (link, token) = state
             .auth
             .redeem_pairing_code("local", &code, "测试端")
             .await
@@ -268,7 +268,7 @@ mod tests {
             1
         );
 
-        // 3. RedeemPairingCode 断连取消后后台仍持久化新 Link 并广播更新。
+        // 3. 断连后后台仍完成核销。只有确认保存的 Link 才进入列表并触发广播。
         let (code2, _) = state
             .auth
             .create_pairing_code("Hub", &lan, None)
@@ -287,6 +287,29 @@ mod tests {
             ));
             assert!(futures_util::poll!(&mut fut).is_pending());
         }
+        crate::gateway::tests::within(state.detached_tasks.wait_empty()).await;
+        let pending = state.auth.list_links().await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|link| link.last_seen_at == 0));
+        crate::gateway::stream_handshake::confirm_saved(
+            &state,
+            "local",
+            mesh_protocol::ClientFrame::PairingSaved {
+                token,
+                previous_token: None,
+            },
+        )
+        .await;
+        let visible =
+            crate::gateway::tests::dispatch_as(&state, Some(&principal), Command::ListLinks).await;
+        let RpcResult::Ok(reply) = visible else {
+            panic!("读取设备失败")
+        };
+        let Reply::Links { links } = *reply else {
+            panic!("应返回设备列表")
+        };
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, principal.link_id);
         wait_event(&mut events, |e| {
             matches!(
                 e.event,
@@ -296,7 +319,6 @@ mod tests {
             )
         })
         .await;
-        assert_eq!(state.auth.list_links().await.unwrap().len(), 2);
     }
 
     #[test]
