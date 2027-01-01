@@ -21,15 +21,20 @@ function install(root) {
     if (this._runningToolName === "browser_tabs") return this.currentTab();
     const tab = this.currentTabOrDie();
     if (this._runningToolName === "browser_take_screenshot") {
-      let timer;
-      try {
-        await Promise.race([
-          tab.page.evaluate(() => document.fonts.ready.then(() => true)).catch(() => false),
-          new Promise((resolve) => { timer = setTimeout(resolve, 800); }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
+      // 限时放在页面内，超时后 CDP 调用本身也会结束并释放后台绘制。
+      await tab.page.evaluate(async () => {
+        let timer;
+        try {
+          await Promise.race([
+            document.fonts.ready,
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, 800);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      });
     }
     return tab;
   };
@@ -39,12 +44,15 @@ module.exports = { install };
 // node -e 的首个参数为 CLI，npx 按需安装时从它提供的 .bin 目录解析。
 if (module.id === "[eval]") {
   const [, requested, version, ...args] = process.argv;
-  const cli = requested || process.env.PATH.split(path.delimiter)
-    .map((dir) => path.join(dir, "playwright-mcp"))
-    .find((candidate) => fs.existsSync(candidate));
+  const cli =
+    requested ||
+    process.env.PATH.split(path.delimiter)
+      .map((dir) => path.join(dir, "playwright-mcp"))
+      .find((candidate) => fs.existsSync(candidate));
   const entry = fs.realpathSync(cli);
   const local = require("node:module").createRequire(entry);
-  if (local("./package.json").version !== version) throw Error("浏览器工具版本不一致");
+  if (local("./package.json").version !== version)
+    throw Error("浏览器工具版本不一致");
   install(path.dirname(local.resolve("playwright/package.json")));
   process.argv = [process.execPath, entry, ...args];
   local(entry);
