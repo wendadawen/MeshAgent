@@ -673,10 +673,8 @@ jobs:
             if [ ! -f "$GEN_DIR/app/build.gradle.kts" ] || [ "$(cat "$GEN_DIR/.mesh-init-stamp" 2>/dev/null || true)" != "$CONF_HASH" ]; then
               rm -rf "$GEN_DIR"
               npm --prefix clients/mobile run android:init -- --ci --skip-targets-install --config "{\"version\":\"$VERSION\"}"
-              npm --prefix clients/mobile run android:icons
               printf '%s\n' "$CONF_HASH" > "$GEN_DIR/.mesh-init-stamp"
             fi
-            node clients/mobile/scripts/patch-android-manifest.mjs
           ) & p1=$!
           s=0; wait "$p1" || s=1; wait "$p2" || s=1; [ "$s" -eq 0 ] || exit "$s"
 

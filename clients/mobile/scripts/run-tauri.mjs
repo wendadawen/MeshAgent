@@ -1,10 +1,11 @@
 // 本地执行移动端 Tauri 命令时自动从根 Cargo.toml [workspace.metadata.meshagent] 注入真实版本号。
 
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { applyAndroidPatches, isCliEntrypoint } from "./patch-android-manifest.mjs";
 
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -63,28 +64,29 @@ export function resolveTauriCliEntry(resolveFn = createRequire(import.meta.url).
   return path.resolve(path.dirname(pkgPath), binRel);
 }
 
-function isCliEntrypoint(argv1, moduleUrl) {
-  if (!argv1) return false;
-  try {
-    return pathToFileURL(realpathSync(path.resolve(argv1))).href === moduleUrl;
-  } catch {
-    return pathToFileURL(path.resolve(argv1)).href === moduleUrl;
+function runCli(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [resolveTauriCliEntry(), ...args], { stdio: "inherit" });
+    child.on("error", reject);
+    child.on("exit", (code, signal) => {
+      if (signal) process.kill(process.pid, signal);
+      if (code === 0) resolve();
+      else reject(new Error(`移动端命令失败（${signal ?? code}）`));
+    });
+  });
+}
+
+export async function runAndroid(args, run = runCli, patch = applyAndroidPatches) {
+  const root = fileURLToPath(new URL("../src-tauri/gen/android", import.meta.url));
+  const command = args[1];
+  if (command === "dev" || command === "build") patch(root);
+  await run(buildTauriArgs(args, readWorkspaceVersion()));
+  if (command === "init") {
+    await run(["icon", "src-tauri/icons/icon-manifest.json"]);
+    patch(root);
   }
 }
 
 if (isCliEntrypoint(process.argv[1], import.meta.url)) {
-  const version = readWorkspaceVersion();
-  const fullArgs = buildTauriArgs(process.argv.slice(2), version);
-  const cliEntry = resolveTauriCliEntry();
-  const child = spawn(process.execPath, [cliEntry, ...fullArgs], {
-    stdio: "inherit",
-  });
-  child.on("error", (err) => {
-    process.stderr.write(`启动 tauri CLI 失败: ${err.message}\n`);
-    process.exit(1);
-  });
-  child.on("exit", (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
-    process.exit(code ?? 1);
-  });
+  await runAndroid(process.argv.slice(2));
 }
