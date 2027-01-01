@@ -4,6 +4,8 @@ import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Reply } from "../src/protocol";
 import { ensureLoaded, loadEarlier, selectSession } from "../src/state/actions";
+import { usePrefs } from "../src/state/prefs";
+import { setBridge } from "../src/state/rpc";
 import { connectHub, startConnection } from "../src/state/connection";
 import { announceAlerts } from "../src/state/notify";
 import {
@@ -61,11 +63,13 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     mem = createMemoryOfflineCacheBackend();
     setOfflineCacheBackend(mem);
     resetMeshState();
+    usePrefs.setState({ lastHubId: null });
     setWindowFocus(true, false);
   });
 
   afterEach(() => {
     stopConn?.();
+    setBridge(null);
     vi.useRealTimers();
     stopConn = null;
     cancelAllCacheWrites();
@@ -254,6 +258,7 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
     stopConn = startConnection(bridgeWithLocal);
     await vi.advanceTimersByTimeAsync(0);
     expect(useMesh.getState().connection.state).toBe("connected");
+    expect(useMesh.getState().hubId).toBe("hub-a");
     expect(statusCalls).toBe(2);
     expect(useMesh.getState().localHub.running).toBe(false);
     h.emit({
@@ -380,7 +385,6 @@ describe("Phase 4-C3: 离线缓存、漏帧原地无缝替换与聚焦 Toast 分
         data_base64: "AAEC/w==",
       })),
     };
-    const { setBridge } = await import("../src/state/rpc");
     setBridge(dlBridge);
     useMesh.setState({ toasts: [], hubId: "hub-a" });
     const dlP = downloadWorkspaceFile("s1", "done.bin", "done.bin");
