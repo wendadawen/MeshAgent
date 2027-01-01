@@ -66,8 +66,24 @@ async fn cleanup_preserves_every_decodable_event_and_backs_up_once()
         .collect::<Vec<_>>();
     assert_eq!(valid.len(), 3);
     store.close().await;
+    // 模拟升级前没有指针映射的旧库，备份保留旧模式，离线转换不影响原始事件。
+    {
+        let db = rusqlite::Connection::open(dir.path().join("mesh.db"))?;
+        db.execute_batch("PRAGMA auto_vacuum=NONE; VACUUM;")?;
+        assert_eq!(
+            db.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+    }
     let store = SqliteStore::open(dir.path()).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+            .fetch_one(&store.pool)
+            .await?,
+        2
+    );
     assert_eq!(rows(&store.pool).await?, valid);
+    assert_eq!(store.latest_seq().await?, 6);
     let profiles = store.get_agent_profiles("s").await?;
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].external_id.as_deref(), Some("abc"));
@@ -94,6 +110,12 @@ async fn cleanup_preserves_every_decodable_event_and_backs_up_once()
             .read_only(true),
     )
     .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+            .fetch_one(&backup)
+            .await?,
+        0
+    );
     assert_eq!(rows(&backup).await?, before);
     backup.close().await;
     store.close().await;
@@ -152,5 +174,31 @@ async fn clean_exit_marker_requires_drain_and_recovery_seeks_watermark()
     let ro = SqliteStore::open_readonly(dir.path()).await?;
     assert_eq!(ro.get_meta("clean_exit").await?, None);
     ro.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unclean_restart_checks_integrity_before_writing() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = test_support::TempDir::new("integrity-crash")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    store.shutdown_search().await;
+    {
+        let mut conn = store.pool.acquire().await?;
+        for sql in [
+            "CREATE TABLE invariant(n INTEGER CHECK(n>0))",
+            "PRAGMA ignore_check_constraints=ON",
+            "INSERT INTO invariant VALUES(0)",
+        ] {
+            sqlx::query(sql).execute(&mut *conn).await?;
+        }
+    }
+    store.pool.close().await;
+    drop(store);
+    let err = SqliteStore::open(dir.path())
+        .await
+        .err()
+        .ok_or("异常停机后未检查约束")?;
+    assert!(err.to_string().contains("完整性校验失败"), "{err}");
     Ok(())
 }
