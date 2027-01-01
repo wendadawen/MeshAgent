@@ -322,6 +322,12 @@ pub fn run() {
             ui_store.load_on_startup(&data_dir, &native_ver);
             app.manage(ui_store.clone());
 
+            // Android 插件在首次挂载 WebView 时派发启动点击。
+            register_notification_action_listener(
+                app.handle().clone(),
+                Arc::clone(&hubs),
+                Arc::clone(&notifier),
+            );
             if let Some(cfg) = select_main_window_config(&app.config().app.windows) {
                 #[cfg(target_os = "android")]
                 let build_res = ui_bundle::build_main_window(app.handle(), cfg, &ui_store, None, None);
@@ -338,11 +344,6 @@ pub fn run() {
                     }
                 }
             }
-            register_notification_action_listener(
-                app.handle().clone(),
-                Arc::clone(&hubs),
-                Arc::clone(&notifier),
-            );
             spawn_startup_cleanup(app.handle().clone());
 
             let forward_app = app.handle().clone();

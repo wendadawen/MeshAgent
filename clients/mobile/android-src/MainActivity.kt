@@ -68,12 +68,13 @@ class MainActivity : TauriActivity() {
     private val meshMainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 只转交已过滤的整数 ID，定位目标由 Rust 按已发记录认领。
+        val launchId = extractTapNotifyId(intent)
+            ?: savedInstanceState?.getInt(STATE_PENDING_NOTIFY_ID)?.takeIf { it >= FIRST_ALERT_NOTIFICATION_ID }
+        clearNotificationExtras(intent)
+        if (launchId != null) setIntent(buildSyntheticTapIntent(launchId))
         if (meshStalePurgedOnce.compareAndSet(false, true)) {
             purgeStaleAlertNotifications()
-        }
-        val savedNotifyId = savedInstanceState?.getInt(STATE_PENDING_NOTIFY_ID, Int.MIN_VALUE) ?: Int.MIN_VALUE
-        if (savedNotifyId >= FIRST_ALERT_NOTIFICATION_ID) {
-            meshPendingNotifyIntent = buildSyntheticTapIntent(savedNotifyId)
         }
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
