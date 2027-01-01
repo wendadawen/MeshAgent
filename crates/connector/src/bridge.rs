@@ -97,8 +97,8 @@ impl HubClient {
                 .await
                 .unwrap_or_else(|_| "MeshAgent Link".to_owned()),
         };
-        let hub = self.pool.pair(code, &link_name).await?;
-        self.persist_paired_hub(hub, false, None).await
+        let (hub, guard) = self.pool.pair_guarded(code, &link_name).await?;
+        self.persist_paired_hub(hub, guard).await
     }
 
     /// 凭同机私有目录密钥一键直连配对本机 Hub，持防重入守卫直至完成落盘，避免并发签发重复 Link 或踢断 `Connecting` 槽位。
@@ -115,37 +115,19 @@ impl HubClient {
             .pool
             .pair_local_guarded(name, node_id, hub_pub_key, lan_url, secret, link_name)
             .await?;
-        self.persist_paired_hub(hub, true, Some(pair_guard)).await
+        self.persist_paired_hub(hub, pair_guard).await
     }
 
     async fn persist_paired_hub(
         &self,
         hub: crate::traits::HubConfig,
-        reject_connecting: bool,
-        pair_guard: Option<crate::pool::LocalPairGuard>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<HubEntry, ErrorPayload> {
-        let guard = self.pool.lock_hub(&hub.hub_id).await;
-        match self.pool.state(&hub.hub_id).await {
-            Some(ConnectionState::Connected { .. }) => {
-                return Err(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "已连接该 Hub，无需重复配对",
-                ));
-            }
-            Some(ConnectionState::Connecting) if reject_connecting => {
-                return Err(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "正在连接该 Hub，请稍候",
-                ));
-            }
-            _ => {}
-        }
         self.pool.stop_hub_locked(&hub.hub_id, true).await;
-        // 即使调用方取消等待，也要将槽位锁与本机配对守卫移入阻塞任务直至完成落盘。
+        // 即使调用方取消等待，也要将槽位锁移入阻塞任务直至完成落盘。
         let saved = self
             .run_store(move |store| {
                 let _guard = guard;
-                let _pair_guard = pair_guard;
                 store.save(&hub)
             })
             .await?;

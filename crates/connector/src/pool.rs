@@ -1,11 +1,11 @@
 //! 多 Hub 连接池。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use mesh_protocol::{Command, ErrorCode, ErrorPayload, Reply};
+use mesh_protocol::{Command, ErrorCode, Reply};
 use mesh_transport::{Dialer, MeshDialer, PairingPayload, lan_url};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -23,7 +23,6 @@ mod local_pair;
 pub(crate) use self::event_bus::{
     EVENTS_BROADCAST_CAP, EventBus, StampedHubEvent, StampedReceiver,
 };
-pub(crate) use self::local_pair::LocalPairGuard;
 
 #[cfg(test)]
 type TestStateTx = Arc<watch::Sender<(ConnectionState, u64)>>;
@@ -49,7 +48,6 @@ pub struct HubPool {
     next_gen: AtomicU64,
     next_live_conn_gen: Arc<AtomicU64>,
     slot_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    local_pairing: Arc<StdMutex<HashSet<String>>>,
     #[cfg(test)]
     test_state_txs: StdMutex<HashMap<String, TestStateTx>>,
     timing: ConnTiming,
@@ -77,7 +75,6 @@ impl HubPool {
             next_gen: AtomicU64::new(1),
             next_live_conn_gen: Arc::new(AtomicU64::new(1)),
             slot_locks: StdMutex::new(HashMap::new()),
-            local_pairing: Arc::new(StdMutex::new(HashSet::new())),
             #[cfg(test)]
             test_state_txs: StdMutex::new(HashMap::new()),
             timing,
@@ -86,6 +83,14 @@ impl HubPool {
 
     /// 用配对码换取凭证：以未配对身份临时连上 Hub 兑换后立即断开，返回带凭证、可直接连接的配置。
     pub async fn pair(&self, code: &str, link_name: &str) -> Result<HubConfig, ConnectorError> {
+        self.pair_guarded(code, link_name).await.map(|(hub, _)| hub)
+    }
+
+    pub(crate) async fn pair_guarded(
+        &self,
+        code: &str,
+        link_name: &str,
+    ) -> Result<(HubConfig, OwnedMutexGuard<()>), ConnectorError> {
         let payload = PairingPayload::decode(code)
             .map_err(|err| ConnectorError::InvalidPairingCode(err.to_string()))?;
         let node_id = payload.node_id.trim().to_owned();
@@ -98,15 +103,6 @@ impl HubPool {
             return Err(ConnectorError::InvalidPairingCode(
                 "配对码缺少一次性配对密钥".into(),
             ));
-        }
-        if matches!(
-            self.state(&node_id).await,
-            Some(ConnectionState::Connected { .. })
-        ) {
-            return Err(ConnectorError::Remote(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                "已连接该 Hub，无需重复配对",
-            )));
         }
         let pub_key = payload.hub_pub_key.trim().to_owned();
         let sanitized_relay = match payload.relay_url.as_deref() {
@@ -129,6 +125,7 @@ impl HubPool {
             token: None,
             network_mode: Default::default(),
         };
+        let guard = self.lock_pair(&hub.hub_id).await?;
         let token = redeem_pairing_once(
             Arc::clone(&self.dialer),
             &hub,
@@ -148,22 +145,23 @@ impl HubPool {
             other => other,
         })?;
         hub.token = Some(token);
-        Ok(hub)
+        Ok((hub, guard))
     }
 
     /// 桥接层从读取配置开始持锁，直到槽位变更完成。各 Hub 独立排队，空闲锁不常驻。
     pub(crate) async fn lock_hub(&self, hub_id: &str) -> OwnedMutexGuard<()> {
-        let mutex = {
-            let mut locks = lock(&self.slot_locks);
-            locks.retain(|_, weak| weak.strong_count() > 0);
-            let entry = locks.entry(hub_id.to_owned()).or_default();
-            entry.upgrade().unwrap_or_else(|| {
-                let mutex = Arc::new(AsyncMutex::new(()));
-                *entry = Arc::downgrade(&mutex);
-                mutex
-            })
-        };
-        mutex.lock_owned().await
+        self.hub_mutex(hub_id).lock_owned().await
+    }
+
+    fn hub_mutex(&self, hub_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = lock(&self.slot_locks);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let entry = locks.entry(hub_id.to_owned()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let mutex = Arc::new(AsyncMutex::new(()));
+            *entry = Arc::downgrade(&mutex);
+            mutex
+        })
     }
 
     #[cfg(test)]

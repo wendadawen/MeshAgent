@@ -490,9 +490,9 @@ async fn pair_hub_stops_stale_non_connected_slot_before_saving()
     let addr = listener.local_addr().to_string();
 
     // 先预插一个同 hub_id 的非 Connected 旧槽位（模拟旧凭证重连中）。
-    let _stale_rx = env
+    let (_stale_rx, state_tx) = env
         .pool
-        .insert_test_slot("h-pair", ConnectionState::Reconnecting { attempt: 3 });
+        .insert_test_slot_with_state("h-pair", ConnectionState::Reconnecting { attempt: 3 });
 
     let code = PairingPayload {
         version: 1,
@@ -531,6 +531,7 @@ async fn pair_hub_stops_stale_non_connected_slot_before_saving()
         if let Ok(Some(bytes)) = ch.recv().await
             && let Ok(ClientFrame::Request { id, .. }) = serde_json::from_slice(&bytes)
         {
+            state_tx.send_replace((connected_state("h-pair", "旧连接", 0, 1), 1));
             let resp = ServerFrame::Response {
                 id,
                 result: RpcResult::Ok(Box::new(Reply::Paired {

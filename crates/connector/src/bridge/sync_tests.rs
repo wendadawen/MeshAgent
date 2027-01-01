@@ -269,9 +269,8 @@ async fn pair_hub_preserves_relay_mode_and_merges_lan_urls()
 }
 
 #[tokio::test]
-async fn persist_paired_hub_rejects_connecting_slot_for_local_pair()
+async fn local_pair_rejects_connecting_slot_before_redeeming()
 -> Result<(), Box<dyn std::error::Error>> {
-    use crate::traits::{HubConfig, NetworkMode};
     use mesh_protocol::ErrorCode;
 
     let env = TempHubEnv::new("persist-connecting");
@@ -280,19 +279,7 @@ async fn persist_paired_hub_rejects_connecting_slot_for_local_pair()
         .insert_test_slot("h-conn", ConnectionState::Connecting);
     let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
     let err = client
-        .persist_paired_hub(
-            HubConfig {
-                hub_id: "h-conn".into(),
-                name: "本机".into(),
-                lan_urls: vec!["ws://127.0.0.1:39771/ws".into()],
-                relay_url: None,
-                hub_pub_key: Some("pk".into()),
-                token: Some("tok".into()),
-                network_mode: NetworkMode::Auto,
-            },
-            true,
-            None,
-        )
+        .pair_local_hub("本机", "h-conn", "pk", "ws://127.0.0.1:1/ws", "sec", "Mac")
         .await
         .expect_err("local_pair 落盘不得踢断 Connecting 槽位");
     assert_eq!(err.code, ErrorCode::InvalidInput);
@@ -387,7 +374,6 @@ async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes
 
     let env = TempHubEnv::new("persist-cancel-guard");
     let client = HubClient::new(Arc::clone(&env.pool), Arc::clone(&env.store));
-    let pair_guard = env.pool.acquire_local_pair_for_test("h-cancel")?;
 
     // 先独占持有存储锁，确保 store.save 在阻塞线程内挂起直至显式放锁。
     let store_path = env.dir().join("hubs-v4.json");
@@ -396,6 +382,7 @@ async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes
     let task = tokio::spawn({
         let client = client.clone();
         async move {
+            let pair_guard = client.pool.lock_pair("h-cancel").await?;
             client
                 .persist_paired_hub(
                     HubConfig {
@@ -407,8 +394,7 @@ async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes
                         token: Some("tok".into()),
                         network_mode: NetworkMode::Auto,
                     },
-                    true,
-                    Some(pair_guard),
+                    pair_guard,
                 )
                 .await
         }
@@ -418,24 +404,25 @@ async fn cancelled_persist_paired_hub_keeps_local_pair_guard_until_save_finishes
     tokio::task::yield_now().await;
     assert!(env.pool.is_hub_locked_for_test("h-cancel"));
 
-    // 取消调用方 Future 后，阻塞线程仍应持有 LocalPairGuard 直至落盘完成。
+    // 取消调用方 Future 后，阻塞线程仍应持有配对锁直至落盘完成。
     task.abort();
     let _ = task.await;
     let err = env
         .pool
-        .acquire_local_pair_for_test("h-cancel")
+        .lock_pair("h-cancel")
+        .await
         .err()
-        .ok_or("取消 Future 后落盘未结束前必须仍持有 LocalPairGuard")?;
+        .ok_or("取消 Future 后落盘未结束前必须仍持有配对锁")?;
     assert!(matches!(
         err,
         crate::traits::ConnectorError::Remote(ref e) if e.code == ErrorCode::RateLimited
     ));
 
-    // 放开文件锁后，落盘完成并自动释放 LocalPairGuard。
+    // 放开文件锁后，落盘完成并自动释放配对锁。
     drop(file_lock);
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            match env.pool.acquire_local_pair_for_test("h-cancel") {
+            match env.pool.lock_pair("h-cancel").await {
                 Ok(g) => break g,
                 Err(_) => tokio::task::yield_now().await,
             }

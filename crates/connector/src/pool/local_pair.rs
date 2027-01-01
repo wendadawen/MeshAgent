@@ -1,9 +1,9 @@
 //! 本机回环一键直连配对：复用公钥钉扎的加密传输向本机 Hub 发送 `Command::PairLocalHost`。
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 
 use mesh_protocol::{Command, ErrorCode, ErrorPayload};
 use mesh_transport::{Channel, Dialer, Endpoint};
@@ -14,43 +14,6 @@ use crate::traits::{ConnectionState, ConnectorError, HubConfig, NetworkMode};
 use super::HubPool;
 
 const LOCAL_PAIR_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 本机一键配对按 `hub_id` 防重入守卫：退出或取消时自动释放。
-pub(crate) struct LocalPairGuard {
-    in_flight: Arc<StdMutex<HashSet<String>>>,
-    hub_id: String,
-}
-
-impl LocalPairGuard {
-    fn acquire(
-        in_flight: &Arc<StdMutex<HashSet<String>>>,
-        hub_id: &str,
-    ) -> Result<Self, ConnectorError> {
-        let inserted = in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hub_id.to_owned());
-        if !inserted {
-            return Err(ConnectorError::Remote(ErrorPayload::new(
-                ErrorCode::RateLimited,
-                "正在配对该 Hub，请稍候",
-            )));
-        }
-        Ok(Self {
-            in_flight: Arc::clone(in_flight),
-            hub_id: hub_id.to_owned(),
-        })
-    }
-}
-
-impl Drop for LocalPairGuard {
-    fn drop(&mut self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.hub_id);
-    }
-}
 
 /// 校验地址严格为 `ws://<loopback>:<port>[/path]`，防止本机私钥误发往非回环主机。
 pub(crate) fn is_loopback_ws_url(raw: &str) -> bool {
@@ -88,7 +51,7 @@ impl HubPool {
         lan_url: &str,
         secret: &str,
         link_name: &str,
-    ) -> Result<(HubConfig, LocalPairGuard), ConnectorError> {
+    ) -> Result<(HubConfig, OwnedMutexGuard<()>), ConnectorError> {
         let node_id = node_id.trim().to_owned();
         if node_id.is_empty() {
             return Err(ConnectorError::InvalidPairingCode("缺少本机 Hub ID".into()));
@@ -111,22 +74,7 @@ impl HubPool {
                 "缺少本机配对密钥".into(),
             ));
         }
-        let guard = LocalPairGuard::acquire(&self.local_pairing, &node_id)?;
-        match self.state(&node_id).await {
-            Some(ConnectionState::Connected { .. }) => {
-                return Err(ConnectorError::Remote(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "已连接该 Hub，无需重复配对",
-                )));
-            }
-            Some(ConnectionState::Connecting) => {
-                return Err(ConnectorError::Remote(ErrorPayload::new(
-                    ErrorCode::InvalidInput,
-                    "正在连接该 Hub，请稍候",
-                )));
-            }
-            _ => {}
-        }
+        let guard = self.lock_pair(&node_id).await?;
         let token = pair_local_once(
             Arc::clone(&self.dialer),
             &url,
@@ -170,12 +118,33 @@ impl HubPool {
             .map(|(hub, _guard)| hub)
     }
 
-    #[cfg(test)]
-    pub(crate) fn acquire_local_pair_for_test(
+    /// 同一节点的两种配对共用槽位锁，直到凭证保存完毕。兑换后不再按旧连接状态丢弃结果。
+    pub(crate) async fn lock_pair(
         &self,
-        hub_id: &str,
-    ) -> Result<LocalPairGuard, ConnectorError> {
-        LocalPairGuard::acquire(&self.local_pairing, hub_id)
+        node_id: &str,
+    ) -> Result<OwnedMutexGuard<()>, ConnectorError> {
+        let guard = self.hub_mutex(node_id).try_lock_owned().map_err(|_| {
+            ConnectorError::Remote(ErrorPayload::new(
+                ErrorCode::RateLimited,
+                "正在操作该 Hub，请稍候",
+            ))
+        })?;
+        match self.state(node_id).await {
+            Some(ConnectionState::Connected { .. }) => {
+                return Err(ConnectorError::Remote(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "已连接该 Hub，无需重复配对",
+                )));
+            }
+            Some(ConnectionState::Connecting) => {
+                return Err(ConnectorError::Remote(ErrorPayload::new(
+                    ErrorCode::InvalidInput,
+                    "正在连接该 Hub，请稍候",
+                )));
+            }
+            _ => {}
+        }
+        Ok(guard)
     }
 }
 
