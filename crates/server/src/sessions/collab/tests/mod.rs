@@ -40,7 +40,7 @@ fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
         });
         return Ok(true);
     }
-    if cmd == "[DEFERRED_Q]" {
+    if matches!(cmd, "[DEFERRED_Q]" | "[DEFERRED_HOLD]") {
         ctx.emit(DriverEvent::QuestionRequested {
             question_id: "q-def".into(),
             items: vec![QuestionItem {
@@ -51,7 +51,9 @@ fn collab_turn_hook(ctx: &TurnContext<'_>) -> Result<bool, ProviderError> {
             }],
             deferred: true,
         });
-        ctx.finish(true);
+        if cmd == "[DEFERRED_Q]" {
+            ctx.finish(true);
+        }
         return Ok(true);
     }
     if cmd == "[CRASH]" {
@@ -344,7 +346,9 @@ async fn cold_child_deferred_awaiting_parent_question_wakes_and_escalates() -> T
     let mut rx = h.manager.subscribe();
     let woke = h
         .manager
-        .try_collab_wake_for_question(&parent_id, &child_id, "q-cold", "请处理冷态子会话提问")
+        .try_collab_wake_for_question(&parent_id, &child_id, "q-cold", 42, || {
+            Some("请处理冷态子会话提问".into())
+        })
         .await?;
     assert!(woke, "冷态子会话待父异步提问不得被唤醒路径静默吞掉");
     assert!(!h.manager.lives.lock().await.contains_key(&child_id));

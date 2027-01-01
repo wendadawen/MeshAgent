@@ -496,6 +496,10 @@ async fn start_server_inner(
         server.shutdown();
         return Err(ServerError::Runtime("网关未返回停机完成通道".into()));
     };
+    let restore = Arc::clone(&team);
+    tokio::spawn(async move {
+        restore.restore().await;
+    });
     if drivers != DriverSet::MockOnly {
         providers_for_refresh.spawn_background_refresh();
     }

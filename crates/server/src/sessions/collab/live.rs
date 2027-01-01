@@ -65,7 +65,24 @@ pub(in crate::sessions) async fn settle_turn_atomic(
         CollabTurnStatus::Error
     };
     let session_id = finished.session.id.as_str();
-    let mut enriched = (!stale_snapshot).then(|| finished.session.clone());
+    let mut snapshot = finished.session.clone();
+    let mut transfers = Vec::new();
+    if interrupted && collab.is_some() {
+        let mut state = live.inner.lock().await;
+        for q in &mut state.pending_questions {
+            if q.deferred && q.awaiting_parent {
+                q.awaiting_parent = false;
+                transfers.push(Event::RequestEscalated {
+                    request_id: q.id.clone(),
+                });
+            }
+        }
+        crate::sessions::pump::sync_pending_summary(&mut state);
+        snapshot
+            .pending_summary
+            .clone_from(&state.session.pending_summary);
+    }
+    let mut enriched = (!stale_snapshot).then(|| snapshot.clone());
     if let Some(ref mut s) = enriched {
         engine.enrich_session(s).await;
     }
@@ -85,6 +102,7 @@ pub(in crate::sessions) async fn settle_turn_atomic(
     let guard = engine.publish_lock.lock().await;
     let mut events = Vec::with_capacity(3);
     events.extend(boundary);
+    events.extend(transfers);
     if let Some(session) = enriched {
         events.push(Event::SessionUpdated {
             session: Box::new(session),
@@ -99,7 +117,7 @@ pub(in crate::sessions) async fn settle_turn_atomic(
     };
     let saved = engine
         .store
-        .save_turn_finish(&finished.session, !stale_snapshot, events, receipts)
+        .save_turn_finish(&snapshot, !stale_snapshot, events, receipts)
         .await
         .map_err(engine::map_store)?;
     if !stale_snapshot {

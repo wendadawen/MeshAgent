@@ -103,17 +103,14 @@ impl SessionManager {
         parent_id: &str,
         child_id: &str,
         request_id: &str,
-        prompt: &str,
+        created_at: i64,
+        prompt: impl FnOnce() -> Option<String>,
     ) -> Result<bool, SessionError> {
         if self.engine.shutting_down.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        let bounded_prompt = truncate_chars(prompt, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
-        if bounded_prompt.is_empty() {
-            return Ok(false);
-        }
         if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id)
+            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
             .await
         {
             return Ok(false);
@@ -121,7 +118,7 @@ impl SessionManager {
         let live = self.live_for(parent_id).await?;
         let _action = live.action.lock().await;
         if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id)
+            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
             .await
         {
             return Ok(false);
@@ -133,7 +130,7 @@ impl SessionManager {
         }
         live.touch().await;
         if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id)
+            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
             .await
         {
             return Ok(false);
@@ -141,7 +138,7 @@ impl SessionManager {
         drop(_action);
         let _action = live.ensure_driver_and_lock(&self.engine).await?;
         if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id)
+            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
             .await
         {
             return Ok(false);
@@ -150,6 +147,14 @@ impl SessionManager {
             WakeGate::Ready => {}
             WakeGate::Busy => return Err(SessionError::Busy),
             WakeGate::Reject(err) => return Err(err),
+        }
+        if !self.child_model_configured(child_id).await? {
+            return Err(SessionError::InvalidInput("子模型授权已撤销".into()));
+        }
+        let raw = prompt().ok_or_else(|| SessionError::InvalidInput("提问已到期".into()))?;
+        let bounded_prompt = truncate_chars(&raw, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
+        if bounded_prompt.is_empty() {
+            return Ok(false);
         }
         launch_turn_as(
             &self.engine,
@@ -244,31 +249,44 @@ impl SessionManager {
             .map_err(engine::map_store)
     }
 
+    pub(crate) async fn pause_pending_collaboration(&self) -> Result<(), SessionError> {
+        self.engine
+            .store
+            .pause_pending_collaboration()
+            .await
+            .map_err(engine::map_store)
+    }
+    pub(crate) async fn pending_collab_parents(
+        &self,
+        after: u64,
+    ) -> Result<std::collections::HashSet<String>, SessionError> {
+        self.engine
+            .store
+            .pending_collab_parents(after)
+            .await
+            .map_err(engine::map_store)
+    }
+    pub(crate) async fn child_model_configured(
+        &self,
+        child_id: &str,
+    ) -> Result<bool, SessionError> {
+        let child = self.get_session(child_id).await?;
+        let models = super::load_raw_delegated_models(&self.engine).await?;
+        Ok(models
+            .get(&child.provider)
+            .is_some_and(|list| list.contains(&child.model)))
+    }
     async fn is_child_question_awaiting_parent(
         &self,
-        parent_id: &str,
-        child_id: &str,
-        request_id: &str,
+        pid: &str,
+        cid: &str,
+        rid: &str,
+        created_at: i64,
     ) -> bool {
-        if let Some(child_live) = self.lives.lock().await.get(child_id).cloned() {
-            return child_live_has_awaiting_question(&child_live, parent_id, request_id).await;
-        }
-        // Hub 重启或空闲驱逐后的冷子会话可能仍留有持久化 `deferred + awaiting_parent` 提问，
-        // 须回读存储真源以免唤醒路径误返 `Ok(false)` 将其静默吞掉。
-        let Ok(stored) = self.stored_session(child_id).await else {
-            return false;
-        };
-        if stored.archived || stored.parent_id.as_deref() != Some(parent_id) {
-            return false;
-        }
-        let deferred =
-            crate::sessions::records::load_pending_deferred_questions(&self.engine, child_id).await;
-        if let Some(child_live) = self.lives.lock().await.get(child_id).cloned() {
-            return child_live_has_awaiting_question(&child_live, parent_id, request_id).await;
-        }
-        deferred
+        self.list_collab_pending_questions_for_child(cid)
+            .await
             .iter()
-            .any(|q| q.id == request_id && q.deferred && q.awaiting_parent)
+            .any(|q| q.parent_id == pid && q.request_id == rid && q.created_at == created_at)
     }
 
     async fn collect_valid_unhandled_turns(
@@ -291,9 +309,15 @@ impl SessionManager {
             .await
             .map_err(engine::map_store)?;
         self.overlay_live_sessions(&mut attached).await;
+        let allowed = super::load_raw_delegated_models(&self.engine).await?;
         let valid_children: HashMap<String, String> = attached
             .into_iter()
-            .filter(|child| !child.archived)
+            .filter(|child| {
+                !child.archived
+                    && allowed
+                        .get(&child.provider)
+                        .is_some_and(|ids| ids.contains(&child.model))
+            })
             .map(|child| (child.id, child.title))
             .collect();
         let mut pending = Vec::new();
@@ -315,20 +339,6 @@ impl SessionManager {
         }
         Ok(pending)
     }
-}
-
-async fn child_live_has_awaiting_question(
-    child_live: &LiveSession,
-    parent_id: &str,
-    request_id: &str,
-) -> bool {
-    let state = child_live.inner.lock().await;
-    !state.session.archived
-        && state.session.parent_id.as_deref() == Some(parent_id)
-        && state
-            .pending_questions
-            .iter()
-            .any(|q| q.id == request_id && q.awaiting_parent)
 }
 
 /// 仅确认属于当前未处理集合、且在最终提示词中完整可见的轮次；

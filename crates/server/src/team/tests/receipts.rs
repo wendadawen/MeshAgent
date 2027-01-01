@@ -84,6 +84,11 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
     // 恢复授权本身不得盲唤醒全局空闲会话，保留成果仅由本会话新指令/完成事件推进。
     let user_before = count_user_messages(&h.manager, &parent.id).await?;
     h.grant_mock_fast().await?;
+    crate::team::events::recover_after_lag(&h.coord, 0).await;
+    assert_eq!(
+        count_system_turns(&h.manager, &parent.id).await?,
+        sys_before
+    );
     assert_eq!(
         unhandled_len(&h.manager, &parent.id, Some(&child_id)).await?,
         1
@@ -202,7 +207,9 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
     // 2. 请求已结束时调用受限原语返回 Ok(false)，不唤醒也不写 UserMessage。
     assert!(
         !h.manager
-            .try_collab_wake_for_question(&parent.id, &busy_child, &bq_id, "ended-question")
+            .try_collab_wake_for_question(&parent.id, &busy_child, &bq_id, 0, || Some(
+                "ended-question".into()
+            ))
             .await
             .map_err(err)?
     );

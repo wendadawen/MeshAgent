@@ -309,6 +309,15 @@ async fn collab_continue_only_checks_configured_authorization_without_probing_mo
     // 厂商可用但未列出该模型：交集为空，且不属于“探测失败”。
     let (probed, probe_failed) = h.manager.delegated_models_with_probe_state().await?;
     assert!(probed.is_empty() && !probe_failed);
+    assert!(
+        h.manager
+            .try_collab_continue_batch(&parent_id, |items| batch_prompt("revoked", items))
+            .await?
+            .is_empty()
+    );
+    h.manager
+        .set_delegated_models(mock_delegation_map(&["mock-a"]))
+        .await;
     let consumed = h
         .manager
         .try_collab_continue_batch(&parent_id, |items| batch_prompt("wake", items))

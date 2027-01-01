@@ -75,7 +75,7 @@ pub struct TeamCoordinator {
     delegation_refresh: Mutex<bool>,
     /// `recover_after_lag` 单飞合并标记：防止广播滞后风暴并发重扫，同时确保滞后尾波补跑一次。
     lag_recovery_running: AtomicBool,
-    lag_recovery_pending: AtomicBool,
+    lag_recovery_pending: std::sync::atomic::AtomicU64,
     escalation_timeout: Duration,
     /// 统一托管待决提问去重键与兜底上报定时器状态（同步单锁，永不跨 `.await` 持锁）。
     questions: StdMutex<questions::QuestionTrack>,
@@ -172,7 +172,7 @@ impl TeamCoordinator {
             delegation_enabled: Arc::new(AtomicBool::new(initial_enabled)),
             delegation_refresh: Mutex::new(initial_enabled),
             lag_recovery_running: AtomicBool::new(false),
-            lag_recovery_pending: AtomicBool::new(false),
+            lag_recovery_pending: std::sync::atomic::AtomicU64::new(u64::MAX),
             escalation_timeout,
             questions: StdMutex::new(questions::QuestionTrack::default()),
             parent_wake_locks: crate::util::KeyedLocks::default(),
@@ -214,6 +214,7 @@ impl TeamCoordinator {
             }
         });
 
+        coord.start_question_clock();
         let ev_weak = Arc::downgrade(&coord);
         tokio::spawn(async move {
             events::run_event_loop(ev_weak, event_rx, ev_stop).await;
@@ -266,11 +267,27 @@ impl TeamCoordinator {
         })
     }
 
+    /// 监听端口已绑定，忙态已复位且 MCP 和后台任务均已就绪。
+    pub(crate) async fn restore(self: &Arc<Self>) {
+        events::recover_after_lag(self, 0).await;
+    }
+
     /// 串行刷新全局派工授权并在锁内读取最新配置；
     /// 仅在内置协作 MCP 挂载状态（有授权 ↔ 无授权）真实变化时触发会话重载。
     pub async fn refresh_delegation(&self) -> bool {
         let mut mounted_enabled = self.delegation_refresh.lock().await;
         let enabled = self.probe_delegation(*mounted_enabled).await;
+        // 撤权期间的普通对话也会清除暂停位。重新挂载前先冻结这段时间留下的待办。
+        if ((!enabled
+            && matches!(
+                self.sessions.has_configured_delegated_models().await,
+                Ok(false)
+            ))
+            || (!*mounted_enabled && enabled))
+            && let Err(err) = self.sessions.pause_pending_collaboration().await
+        {
+            tracing::warn!("暂停未投递成果失败：{err}");
+        }
         self.apply_delegation_flag(enabled);
         if *mounted_enabled != enabled {
             self.sessions.mark_all_mcp_dirty().await;
@@ -491,6 +508,7 @@ impl TeamCoordinator {
     /// 先置位持久停机闩锁，再广播停机通知并清理令牌（V50-360）。
     pub fn begin_shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.clear_all_question_keys();
         self.shutdown.notify_waiters();
         self.cleanup_all_tokens();
     }

@@ -8,10 +8,9 @@ use serde_json::json;
 use super::{
     err, make_harness, spawn_mock_child, wait_question_request, wait_session_ev, wait_turn_finished,
 };
-use crate::sessions::PendingCollabQuestion;
+
 use crate::team::events_wake::{
-    arm_escalation_timer_for_test, escalate_pending_questions,
-    escalate_unauthorized_pending_questions, on_agent_switched,
+    escalate_pending_questions, escalate_unauthorized_pending_questions, on_agent_switched,
 };
 
 #[tokio::test]
@@ -182,43 +181,21 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
     let q = wait_question_request(&mut rx, &child_id, Some(true)).await?;
     let q_key = (child_id.clone(), q.id.clone(), q.created_at);
 
-    let item = PendingCollabQuestion {
-        parent_id: parent.id.clone(),
-        child_id: child_id.clone(),
-        child_title: "重试子".into(),
-        request_id: q.id.clone(),
-        prompt: q
-            .items
-            .first()
-            .map(|i| i.prompt.clone())
-            .unwrap_or_default(),
-        deferred: q.deferred,
-        created_at: q.created_at,
-    };
-    {
-        let mut qs = crate::util::lock_unpoisoned(&h.coord.questions);
-        qs.notified.insert(q_key.clone());
-        qs.fail_escalate_remaining = 1;
-    }
-    arm_escalation_timer_for_test(&h.coord, &item).await;
-    let initial_tok = crate::util::lock_unpoisoned(&h.coord.questions)
-        .armed
-        .get(&q_key)
-        .map(|(t, _)| *t)
-        .ok_or("应已挂载初始定时器令牌")?;
-
-    // 等待首次上报失败后重挂新一代定时器令牌，确认期间保留 `notified` 去重键。
+    h.coord.track_question(&q_key);
+    h.coord.mark_notified(&q_key);
+    crate::util::lock_unpoisoned(&h.coord.questions).fail_escalate_remaining = 1;
+    // 首次上报失败后仍保留同一问题，等待下一次重试。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let cur_tok = crate::util::lock_unpoisoned(&h.coord.questions)
-            .armed
+        if crate::util::lock_unpoisoned(&h.coord.questions)
+            .pending
             .get(&q_key)
-            .map(|(t, _)| *t);
-        if cur_tok.is_some_and(|t| t != initial_tok) {
+            .is_some_and(|d| d.attempts == 1 && d.notified)
+        {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("首次上报失败后未见新一代退避定时器令牌".into());
+            return Err("首次上报失败后未见重试".into());
         }
         tokio::task::yield_now().await;
     }
@@ -228,8 +205,9 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
     );
     assert!(
         crate::util::lock_unpoisoned(&h.coord.questions)
-            .notified
-            .contains(&q_key)
+            .pending
+            .get(&q_key)
+            .is_some_and(|d| d.notified)
     );
 
     // 重试必须成功上报人工并同时清空 notified 与 armed。
@@ -243,7 +221,7 @@ async fn escalation_timer_retries_after_transient_failure_and_cleans_notified() 
     loop {
         let done = {
             let qs = crate::util::lock_unpoisoned(&h.coord.questions);
-            !qs.notified.contains(&q_key) && !qs.armed.contains_key(&q_key)
+            !qs.pending.contains_key(&q_key)
         };
         if done {
             break;
@@ -286,24 +264,11 @@ async fn stopping_skips_arming_and_probe_failure_defers_unauthorized_escalation(
     );
 
     // 2. 停机后 arm_escalation_timer 必须立即跳过，不预留定时器槽位。
-    let item = PendingCollabQuestion {
-        parent_id: parent.id.clone(),
-        child_id: child_id.clone(),
-        child_title: "探测子".into(),
-        request_id: q.id.clone(),
-        prompt: q
-            .items
-            .first()
-            .map(|i| i.prompt.clone())
-            .unwrap_or_default(),
-        deferred: q.deferred,
-        created_at: q.created_at,
-    };
     h.coord.shutdown();
-    arm_escalation_timer_for_test(&h.coord, &item).await;
+    assert!(h.coord.track_question(&q_key).is_none());
     assert!(
         !crate::util::lock_unpoisoned(&h.coord.questions)
-            .armed
+            .pending
             .contains_key(&q_key)
     );
 
@@ -327,7 +292,7 @@ async fn immediate_escalate_failure_rearms_backoff_timer_and_recovers() -> Resul
     // 立即上报失败后必须已挂上退避重试定时器，不能丢成无人看管。
     assert!(
         crate::util::lock_unpoisoned(&h.coord.questions)
-            .armed
+            .pending
             .contains_key(&q_key)
     );
     assert_eq!(
@@ -344,7 +309,7 @@ async fn immediate_escalate_failure_rearms_backoff_timer_and_recovers() -> Resul
     let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if !crate::util::lock_unpoisoned(&h.coord.questions)
-            .armed
+            .pending
             .contains_key(&q_key)
         {
             break;

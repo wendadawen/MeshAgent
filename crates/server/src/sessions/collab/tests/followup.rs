@@ -145,3 +145,43 @@ async fn warmup_rebuilds_prompt_after_partial_read() -> TestResult {
     assert!(sent[0].contains(&ids[1]) && !sent[0].contains(&ids[0]));
     Ok(())
 }
+
+#[tokio::test]
+async fn stopped_child_transfers_deferred_question_to_human() -> TestResult {
+    let h = setup().await?;
+    h.manager
+        .set_extra_mcp_provider(Arc::new(|_, _, _| vec![]))
+        .await;
+    set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
+    let (pid, cid) = create_parent_and_child(&h, "停子").await?;
+    let mut rx = h.manager.subscribe();
+    h.manager
+        .dispatch_collab_turn(&pid, &cid, Uuid::new_v4(), "[DEFERRED_HOLD]")
+        .await?;
+    wait_event(&mut rx, |e| {
+        matches!(e.event, Event::QuestionRequested { .. })
+    })
+    .await?;
+    h.manager.interrupt_owned_child(&pid, &cid).await?;
+    wait_turn_finished(&mut rx, &cid, None).await?;
+    let detail = h.manager.get_session_detail(&cid, None).await?;
+    assert!(
+        detail
+            .pending_questions
+            .iter()
+            .any(|q| q.id == "q-def" && !q.awaiting_parent)
+    );
+    assert!(
+        h.manager
+            .respond_owned_child_question(&pid, &cid, "q-def", "重启")
+            .await
+            .is_err()
+    );
+    assert!(
+        h.manager
+            .list_collab_turns(&pid, None, true)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}

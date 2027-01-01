@@ -129,6 +129,28 @@ impl SqliteStore {
         Ok(decode_session_rows(rows))
     }
 
+    pub(crate) async fn pause_pending_collaboration(&self) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE sessions SET auto_continue_paused=1 WHERE archived=0 AND id IN
+            (SELECT parent_id FROM collab_turns WHERE handled_at IS NULL)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(query_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn pending_collab_parents(
+        &self,
+        after: u64,
+    ) -> Result<HashSet<String>, StoreError> {
+        let ids:Vec<String>=sqlx::query_scalar("SELECT DISTINCT parent_id FROM collab_turns t
+            WHERE handled_at IS NULL AND status IN ('done','error') AND
+            (?1=0 OR end_seq>?1 OR EXISTS(SELECT 1 FROM events e WHERE e.session_id=t.parent_id AND e.event_type='turn_finished' AND e.seq>?1))")
+            .bind(super::codec::as_i64(after,"after")?).fetch_all(&self.pool).await.map_err(query_err)?;
+        Ok(ids.into_iter().collect())
+    }
+
     pub async fn is_auto_continue_paused(&self, session_id: &str) -> Result<bool, StoreError> {
         let paused: Option<i64> =
             sqlx::query_scalar("SELECT auto_continue_paused FROM sessions WHERE id = ?")

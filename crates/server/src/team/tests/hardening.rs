@@ -69,9 +69,9 @@ async fn lag_recovery_rewakes_pending_question_that_was_never_notified() -> Resu
 
     // 模拟事件订阅滞后丢失了通知：清空已唤醒记录，再按存储真源补挂。
     crate::util::lock_unpoisoned(&h.coord.questions)
-        .notified
+        .pending
         .clear();
-    recover_after_lag(&h.coord).await;
+    recover_after_lag(&h.coord, 0).await;
     wait_turn_done(&mut rx, &parent.id, false).await?;
     assert_eq!(
         count_system_turns(&h.manager, &parent.id).await?,
@@ -483,34 +483,20 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
     // 1. 差集裁剪校验：查询真源期间并发新增的 Q2 绝不被 prev_keys \ active_keys 误删。
     let stale_key = ("c-old".to_owned(), "q-old".to_owned(), 1i64);
     let fresh_key = ("c-new".to_owned(), "q-new".to_owned(), 2i64);
-    {
-        let mut q = crate::util::lock_unpoisoned(&coord.questions);
-        q.notified.insert(stale_key.clone());
-        q.armed.insert(stale_key.clone(), (1, None));
-    }
+    coord.track_question(&stale_key);
+    coord.mark_notified(&stale_key);
     let prev = coord.snapshot_question_keys();
-    {
-        let mut q = crate::util::lock_unpoisoned(&coord.questions);
-        q.notified.insert(fresh_key.clone());
-        q.armed.insert(fresh_key.clone(), (2, None));
-    }
+    coord.track_question(&fresh_key);
+    coord.mark_notified(&fresh_key);
     coord.retain_notified_questions(&prev, &HashSet::new());
-    {
-        let q = crate::util::lock_unpoisoned(&coord.questions);
-        assert!(!q.notified.contains(&stale_key));
-        assert!(!q.armed.contains_key(&stale_key));
-        assert!(q.notified.contains(&fresh_key));
-        assert!(q.armed.contains_key(&fresh_key));
-    }
-
+    assert_eq!(coord.snapshot_question_keys(), HashSet::from([fresh_key]));
     // 2. 已通知过的待决提问，若滞后期间父会话真实失败转为 Error，补扫必须直接上报给人并清理去重键。
     let (child_id, _) =
         super::spawn_mock_child(&coord, &parent.id, "滞后提问子", "[ask_question]").await?;
     let q = wait_question_request(&mut rx, &child_id, Some(true)).await?;
     let q_key = (child_id.clone(), q.id.clone(), q.created_at);
-    crate::util::lock_unpoisoned(&coord.questions)
-        .notified
-        .insert(q_key.clone());
+    coord.track_question(&q_key);
+    coord.mark_notified(&q_key);
     hub.manager
         .send_message(&parent.id, "[fail_on_signal]", Vec::new(), false)
         .await
@@ -533,7 +519,7 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
         SessionStatus::Error
     );
 
-    recover_after_lag(&coord).await;
+    recover_after_lag(&coord, 0).await;
     wait_session_ev(
         &mut rx,
         &child_id,
@@ -542,8 +528,8 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
     .await?;
     assert!(
         !crate::util::lock_unpoisoned(&coord.questions)
-            .notified
-            .contains(&q_key)
+            .pending
+            .contains_key(&q_key)
     );
     assert!(
         hub.manager
@@ -565,15 +551,14 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
         super::spawn_mock_child(&coord, &paused_parent.id, "暂停提问子", "[ask_question]").await?;
     let pq = wait_question_request(&mut rx, &paused_child, Some(true)).await?;
     let pq_key = (paused_child.clone(), pq.id.clone(), pq.created_at);
-    crate::util::lock_unpoisoned(&coord.questions)
-        .notified
-        .insert(pq_key.clone());
+    coord.track_question(&pq_key);
+    coord.mark_notified(&pq_key);
     hub.store
         .set_auto_continue_paused(&paused_parent.id, true)
         .await
         .map_err(err)?;
 
-    recover_after_lag(&coord).await;
+    recover_after_lag(&coord, 0).await;
     wait_session_ev(
         &mut rx,
         &paused_child,
@@ -582,8 +567,8 @@ async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_k
     .await?;
     assert!(
         !crate::util::lock_unpoisoned(&coord.questions)
-            .notified
-            .contains(&pq_key)
+            .pending
+            .contains_key(&pq_key)
     );
     assert!(
         hub.manager
