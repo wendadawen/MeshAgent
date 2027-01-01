@@ -47,6 +47,10 @@ fn network_fingerprint(addrs: &[String]) -> (Option<String>, Vec<String>) {
     (primary, sorted)
 }
 
+fn should_redial(changed: bool, recovered: bool, pending_wake: &mut bool) -> bool {
+    std::mem::take(pending_wake) || changed || recovered
+}
+
 /// 定时零发包监测宿主机活跃非回环网卡变化与休眠唤醒：
 /// 即使监听在 `127.0.0.1` 也持续监测宿主机切网/休眠以唤醒中继重连，但不污染非回环局域网快照。
 pub(super) fn spawn_network_watcher(
@@ -102,7 +106,7 @@ pub(super) fn spawn_network_watcher(
                             state.lan_addrs.update(live.clone());
                         }
                     }
-                    if changed || recovered || std::mem::take(&mut pending_wake) {
+                    if should_redial(changed,recovered,&mut pending_wake) {
                         tracing::info!(
                             lan_addrs = ?live,
                             changed,
@@ -307,6 +311,15 @@ mod tests {
             ),
             Duration::from_secs(10),
         ));
+    }
+
+    #[test]
+    fn wake_with_network_change_redials_only_once() {
+        for (changed, recovered) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mut wake = true;
+            assert!(super::should_redial(changed, recovered, &mut wake));
+            assert!(!super::should_redial(false, false, &mut wake));
+        }
     }
 
     #[test]
