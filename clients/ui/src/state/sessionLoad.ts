@@ -7,6 +7,7 @@ import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
 import { currentHubEpoch, expectReply, invoke, invokeWithQuietWait, isHubEpoch } from "./rpc";
+import { mergeSessionSnapshot } from "./sessionIndex";
 import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
 import { isSessionStreamWatched, pendingStreamWatchPromise } from "./streamWatch";
 import {
@@ -217,16 +218,9 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           const { [sessionId]: _errCleared, ...restErrors } = s.sessionLoadErrors;
           const sessions =
             !hasLiveSession && s.sessions.some((x) => x.id === detail.session.id)
-              ? s.sessions.map((x) => {
-                  if (x.id !== detail.session.id || detail.session.updated_at < x.updated_at) {
-                    return x;
-                  }
-                  // mark_session_read 不改 updated_at；并发 get_session 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
-                  const keepRead = detail.session.updated_at === x.updated_at && !x.unread;
-                  return keepRead && detail.session.unread
-                    ? { ...detail.session, unread: false }
-                    : detail.session;
-                })
+              ? s.sessions.map((x) =>
+                  x.id === detail.session.id ? mergeSessionSnapshot(x, detail.session) : x,
+                )
               : s.sessions;
           const queues = isQueueSnapshotFresh
             ? { ...s.queues, [sessionId]: detail.queue }
