@@ -9,11 +9,8 @@ pub(crate) struct CodexUsageTracker {
     thread_total: Option<TurnUsage>,
     turn_start_total: Option<TurnUsage>,
     turn_end_total: Option<TurnUsage>,
-    turn_last: Option<TurnUsage>,
-    /// 当整轮均缺省 `total` 时累计所有 `last` 步骤，防止多步 `last`-only 丢弃前序消耗。
-    turn_last_sum: Option<TurnUsage>,
-    /// 当 `total` 步骤之后再出现仅 `last` 的步骤时单独累加，防止被 `sub_usage` 丢弃。
-    turn_post_total_last_sum: Option<TurnUsage>,
+    /// 上一次累计通知之后，仅由 last 报告的增量。
+    unreported: Option<TurnUsage>,
 }
 
 impl CodexUsageTracker {
@@ -24,9 +21,7 @@ impl CodexUsageTracker {
     pub(crate) fn begin_turn(&mut self) {
         self.turn_start_total = self.thread_total.clone();
         self.turn_end_total = None;
-        self.turn_last = None;
-        self.turn_last_sum = None;
-        self.turn_post_total_last_sum = None;
+        self.unreported = None;
     }
 
     /// 进程空闲或 `thread/resume` 阶段提前捕获累计基线，保证下一轮首步即可精确做差。
@@ -49,22 +44,13 @@ impl CodexUsageTracker {
             .get("last")
             .and_then(parse_usage_obj)
             .or_else(|| total.is_none().then(|| parse_usage_obj(usage)).flatten());
-        if let Some(ref l) = last {
-            self.turn_last = Some(l.clone());
-            if total.is_none() {
-                if self.turn_end_total.is_some() {
-                    self.turn_post_total_last_sum =
-                        Some(match self.turn_post_total_last_sum.take() {
-                            Some(prev) => add_usage(&prev, l),
-                            None => l.clone(),
-                        });
-                } else {
-                    self.turn_last_sum = Some(match self.turn_last_sum.take() {
-                        Some(prev) => add_usage(&prev, l),
-                        None => l.clone(),
-                    });
-                }
-            }
+        if total.is_none()
+            && let Some(l) = last.as_ref()
+        {
+            self.unreported = Some(match self.unreported.take() {
+                Some(sum) => add_usage(&sum, l),
+                None => l.clone(),
+            });
         }
         if let Some(t) = total {
             let regressed_vs_start = self.turn_start_total.as_ref().is_some_and(|base| {
@@ -80,7 +66,7 @@ impl CodexUsageTracker {
                 return;
             }
             if self.turn_start_total.is_none() || regressed_vs_start {
-                let accounted = match (&last, &self.turn_last_sum) {
+                let accounted = match (&last, &self.unreported) {
                     (Some(l), Some(prior)) => Some(add_usage(prior, l)),
                     (Some(l), None) => Some(l.clone()),
                     (None, Some(prior)) => Some(prior.clone()),
@@ -91,28 +77,25 @@ impl CodexUsageTracker {
                     None => TurnUsage::default(),
                 });
             }
-            self.turn_last_sum = None;
-            self.turn_post_total_last_sum = None;
-            self.thread_total = Some(t.clone());
+            self.unreported = None;
             self.turn_end_total = Some(t);
         }
     }
 
     pub(crate) fn finish_turn(&mut self) -> Option<TurnUsage> {
-        let start = self.turn_start_total.take();
-        let end = self.turn_end_total.take();
-        let last = self.turn_last.take();
-        let last_sum = self.turn_last_sum.take();
-        let post_last_sum = self.turn_post_total_last_sum.take();
-        if let (Some(base), Some(fin)) = (start, end) {
-            let mut diff = sub_usage(&fin, &base);
-            if let Some(extra) = post_last_sum {
-                diff = add_usage(&diff, &extra);
-            }
-            // 已有前后累计 total 基线且无后续 last-only 增量时，差值为 0 说明本轮真实零消耗。
-            return (diff.total_tokens > 0).then_some(diff);
+        let extra = self.unreported.take();
+        // 未知历史累计时只结算本轮，等首次 total 到达后再锚定。
+        let base = match self.turn_start_total.take() {
+            Some(base) => base,
+            None => return extra,
+        };
+        let mut end = self.turn_end_total.take().unwrap_or_else(|| base.clone());
+        if let Some(extra) = extra {
+            end = add_usage(&end, &extra);
         }
-        last_sum.or(last)
+        let diff = sub_usage(&end, &base);
+        self.thread_total = Some(end);
+        (diff.total_tokens > 0).then_some(diff)
     }
 }
 
@@ -261,6 +244,33 @@ mod tests {
                 inferences: None,
             })
         );
+    }
+
+    #[test]
+    fn mixed_last_and_total_advance_the_billed_baseline() {
+        let mut tracker = CodexUsageTracker::default();
+        let notice = |last, total: Option<u64>| {
+            let counts =
+                |n: u64| json!({"inputTokens":10*n,"outputTokens":n,"cachedInputTokens":n});
+            json!({"tokenUsage":{"last":counts(last),"total":total.map(counts)}})
+        };
+        for (steps, expected) in [
+            (vec![notice(10, Some(10))], 10),
+            (vec![notice(20, None)], 20),
+            (vec![notice(30, Some(60)), notice(5, None)], 35),
+            (vec![notice(7, Some(72)), notice(7, Some(72))], 7),
+            (vec![notice(4, Some(4))], 4),
+        ] {
+            tracker.begin_turn();
+            for step in steps {
+                tracker.observe_turn(&step);
+            }
+            let u = tracker.finish_turn().expect("本轮用量");
+            assert_eq!(
+                (u.output_tokens, u.cache_read_tokens, u.total_tokens),
+                (expected, expected, expected * 11)
+            );
+        }
     }
 
     #[test]
