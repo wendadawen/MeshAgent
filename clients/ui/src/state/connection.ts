@@ -142,8 +142,31 @@ export function startConnection(b: ClientBridge): () => void {
   cancelCatchupFlush = catchupCtrl.cancel;
   const batcher = createEventBatcher(catchupCtrl);
   drainPendingBatch = batcher.drain;
+  let coreGeneration = 0;
   const off = b.subscribe((event) => {
     if (!rpc.isGeneration(gen)) return;
+    if (event.kind === "core_restarted") {
+      if (event.generation <= coreGeneration) return;
+      coreGeneration = event.generation;
+      stopUpdater(b);
+      void initUpdater(b);
+      const { hubId } = useMesh.getState();
+      if (!hubId) {
+        hubListSeq += 1;
+        void bootstrap(b, gen);
+        return;
+      }
+      void b
+        .takePendingNotification()
+        .then((target) => {
+          if (target && rpc.isGeneration(gen) && coreGeneration === event.generation)
+            handleNotificationClick(target);
+        })
+        .catch(() => undefined);
+      offHubFocus.onHostResume();
+      void b.connect(hubId).catch(() => undefined);
+      return;
+    }
     if (event.kind === "update_changed") return onUpdateEvent(event.update);
     if (event.kind === "stream_lagged") return onStreamLagged(event.hubId, event.latestSeq);
     if (event.kind === "notification_clicked") return void handleNotificationClick(event.target);

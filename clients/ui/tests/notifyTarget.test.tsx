@@ -492,6 +492,29 @@ describe("通知点击定位与跨主机导航", () => {
     expect(useMesh.getState().notificationTarget).toBeNull();
   });
 
+  it("桌面核心重启后只认领一次新通知并继续定位后续点击", async () => {
+    const h = boot([
+      {
+        entry: makeHub("hub-a", "Hub A"),
+        sessions: [testSession("s1", "一", BASE_TS + 1), testSession("s2", "二", BASE_TS)],
+      },
+    ]);
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+    vi.mocked(h.bridge.takePendingNotification).mockResolvedValueOnce({
+      hubId: "hub-a",
+      sessionId: "s2",
+      kind: "done",
+    });
+    act(() => {
+      h.emit({ kind: "core_restarted", generation: 1 });
+      h.emit({ kind: "core_restarted", generation: 1 });
+    });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s2"));
+    expect(h.bridge.takePendingNotification).toHaveBeenCalledTimes(2);
+    h.tap({ hubId: "hub-a", sessionId: "s1", kind: "done" });
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s1"));
+  });
+
   it("闪断重连期间点击系统通知，重连跳过 sessions 同步后仍自动落位且允许后续再次点击", async () => {
     const s1 = testSession("s1", "当前会话", BASE_TS + 2_000);
     const s2 = testSession("s2", "目标会话", BASE_TS + 1_000, { unread: true });

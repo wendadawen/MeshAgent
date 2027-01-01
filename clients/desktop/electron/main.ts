@@ -120,6 +120,7 @@ let windowStore: WindowStateStore | null = null;
 let hideGeneration = 0;
 let crashTimestamps: number[] = [];
 let coreRestartCount = 0;
+let coreGeneration = 0;
 let coreRestartTimer: NodeJS.Timeout | null = null;
 let coreStableTimer: NodeJS.Timeout | null = null;
 let netWatchTimer: NodeJS.Timeout | null = null;
@@ -509,7 +510,9 @@ app
               );
               hubSync.scheduleSync();
             }
-            if (!win.isDestroyed()) win.webContents.send("mesh:host-resume");
+            if (!win.isDestroyed()) win.webContents.send("mesh:bridge-event", {
+              kind: "core_restarted", generation: ++coreGeneration,
+            });
           } catch (err) {
             dialog.showErrorBox(
               "MeshAgent 桌面核心重启失败",

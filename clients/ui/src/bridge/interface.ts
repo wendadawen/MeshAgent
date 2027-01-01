@@ -90,6 +90,7 @@ export interface NotifyTarget {
 
 /** 桥接层推送给状态层的统一事件。 */
 export type BridgeEvent =
+  | { kind: "core_restarted"; generation: number }
   | { kind: "state_changed"; hubId: string; connection: HubConnectionState }
   | { kind: "envelope"; hubId: string; envelope: EventEnvelope }
   | { kind: "envelope_batch"; hubId: string; envelopes: EventEnvelope[] }
