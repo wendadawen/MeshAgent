@@ -10,18 +10,22 @@ use tokio::net::UnixListener;
 use super::AppState;
 
 pub(super) fn listen(dir: &Path, state: &Arc<AppState>) {
+    // 必须在发现文件发布成功后才消费恢复意图，启动失败仍由下次启动重试。
+    if let Err(err) = crate::fs_util::ensure_runtime_subdir(dir, None) {
+        tracing::warn!(%err, "无法准备本机切换目录");
+        return;
+    }
     let resume = dir.join(HUB_RESUME_FILE);
-    let _ = std::fs::remove_file(&resume);
+    if let Err(err) = crate::fs_util::remove_verified_file(&resume) {
+        tracing::warn!(%err, "无法清除已完成的切换记录");
+    }
     if !super::discovery::is_embedded_hub() {
         return;
     }
     let pid = std::process::id();
     let path = dir.join(idle_stop_socket(pid));
-    let listener = crate::fs_util::ensure_runtime_subdir(dir, None).and_then(|_| {
-        let _ = std::fs::remove_file(&path);
-        UnixListener::bind(&path)
-    });
-    let listener = match listener {
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
         Ok(l) => l,
         Err(err) => {
             tracing::warn!(%err, "无法启用内嵌 Hub 空闲切换");

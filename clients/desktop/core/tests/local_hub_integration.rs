@@ -405,16 +405,28 @@ async fn interrupted_idle_switch_resumes_only_the_embedded_hub()
     let _cleanup = ManagedHubGuard(&hub);
     hub.start().await?;
     let pid = read_discovery_pid(dir.path())?;
-    let mut channel = tokio::net::UnixStream::connect(
-        dir.path().join(mesh_protocol::idle_stop_socket(pid as u32)),
-    )
-    .await?;
+    let socket = dir.path().join(mesh_protocol::idle_stop_socket(pid as u32));
+    timeout(START_WAIT, async {
+        while !tokio::fs::try_exists(&socket).await? {
+            tokio::task::yield_now().await;
+        }
+        std::io::Result::Ok(())
+    })
+    .await??;
+    let mut channel = tokio::net::UnixStream::connect(socket).await?;
     channel.write_u32(pid as u32).await?;
     assert_eq!(timeout(STOP_WAIT, channel.read_u8()).await??, 1);
     let resume = dir.path().join(mesh_protocol::HUB_RESUME_FILE);
     assert!(resume.exists());
     hub.resume_interrupted_switch().await?;
     assert_ne!(read_discovery_pid(dir.path())?, pid);
+    timeout(START_WAIT, async {
+        while tokio::fs::try_exists(&resume).await? {
+            tokio::task::yield_now().await;
+        }
+        std::io::Result::Ok(())
+    })
+    .await??;
     assert!(!resume.exists());
     Ok(())
 }
