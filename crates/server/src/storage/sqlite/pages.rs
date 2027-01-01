@@ -142,30 +142,51 @@ impl SqliteStore {
         .await
     }
 
+    /// 按索引逆序流式取候选。保留刚跨预算的一条和继续标记，不把巨大单轮全部搬到内存。
+    pub(crate) async fn history_window(
+        &self,
+        id: &str,
+        before: Option<u64>,
+        limit: u32,
+        budget: usize,
+    ) -> Result<(Vec<EventEnvelope>, bool), StoreError> {
+        use futures_util::TryStreamExt;
+        let Some(end) = before_seq_end(before) else {
+            return Ok((Vec::new(), false));
+        };
+        let sql = format!(
+            "SELECT {EVENT_COLS} FROM events WHERE session_id=? AND seq BETWEEN 0 AND ? ORDER BY seq DESC LIMIT ?"
+        );
+        let mut rows = sqlx::query_as::<_, EventRow>(&sql)
+            .bind(id)
+            .bind(end)
+            .bind(limit.saturating_add(1))
+            .fetch(&self.pool);
+        let mut page = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(row) = rows.try_next().await.map_err(query_err)? {
+            if page.len() == limit as usize || bytes > budget {
+                more = true;
+                break;
+            }
+            bytes += row.payload_json.len();
+            page.push(row.decode()?);
+        }
+        page.reverse();
+        Ok((page, more))
+    }
+
     pub async fn history_candidates(
         &self,
         session_id: &str,
         before_seq: Option<u64>,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, StoreError> {
-        let Some(end) = before_seq_end(before_seq) else {
-            return Ok(Vec::new());
-        };
-        let mut page = self
-            .event_page(
-                Some(session_id),
-                0,
-                end,
-                PageOptions {
-                    order: Order::Desc,
-                    hydrate_blobs: false,
-                    event_types: None,
-                    limit,
-                },
-            )
-            .await?;
-        page.reverse();
-        Ok(page)
+        Ok(self
+            .history_window(session_id, before_seq, limit, usize::MAX)
+            .await?
+            .0)
     }
 
     pub async fn finish_history_page(
@@ -407,27 +428,32 @@ fn hydrated_bytes(dir: Option<&Path>, env: &EventEnvelope) -> Result<usize, Stor
 }
 
 /// 直接统计 JSON 编码字节，不为内联图片再分配一份缓冲。至少保留最新事件以便游标推进，
-/// 且不把最新回合的 `UserMessage`（含大图）从该回合头部截断丢弃（BUG-891）。
+/// 单条已超预算时仍独占一页，避免游标停在同一条。
 pub(super) fn trim_history_bytes(
     dir: Option<&Path>,
     events: &mut Vec<EventEnvelope>,
     budget: usize,
 ) -> Result<bool, StoreError> {
-    let last_user_idx = events
-        .iter()
-        .rposition(|e| matches!(e.event, Event::UserMessage { .. }));
     let mut bytes = crate::util::CountingWriter(2); // 数组方括号
+    let mut saw_user = false;
     for (idx, event) in events.iter().enumerate().rev() {
         let newest = idx + 1 == events.len();
         bytes.0 += usize::from(!newest);
         bytes.0 = bytes.0.saturating_add(hydrated_bytes(dir, event)?);
         if bytes.0 > budget {
-            let cut = last_user_idx
-                .filter(|&u| u <= idx)
-                .unwrap_or(idx + usize::from(!newest));
+            // 完整大图提问只与尚未超预算的同轮尾部同页，不能带入上一轮或放宽整轮工具输出。
+            let keep_image = !newest
+                && !saw_user
+                && bytes.0 <= 16 * 1024 * 1024
+                && matches!(&event.event,Event::UserMessage{images,..} if !images.is_empty());
+            let cut = idx + usize::from(!newest && !keep_image);
             events.drain(..cut);
             return Ok(cut > 0);
         }
+        saw_user |= matches!(
+            event.event,
+            Event::UserMessage { .. } | Event::AgentSwitched { .. }
+        );
     }
     Ok(false)
 }

@@ -1,10 +1,10 @@
-//! `frame_fit` 单元回归测试（含 JSON 转义膨胀与 200 条含 ANSI `ToolFinished` 事件降级）。
+//! `frame_fit` 单元回归测试（含 JSON 转义膨胀与 200 条含 ANSI `ToolFinished` 事件连续分页）。
 
 use super::*;
-use mesh_protocol::{EventEnvelope, ImageAttachment};
+use mesh_protocol::{Event, EventEnvelope, ImageAttachment};
 
 #[test]
-fn degrades_oversized_history_page_instead_of_locking_out() {
+fn single_item_over_frame_limit_reports_error() {
     let huge = EventEnvelope {
         seq: 1,
         ts: 1,
@@ -27,24 +27,17 @@ fn degrades_oversized_history_page_instead_of_locking_out() {
     };
     let bytes = fit_frame(frame, 1024, true).ok().flatten().unwrap();
     let decoded: ServerFrame = serde_json::from_slice(&bytes).unwrap();
-    let ServerFrame::Response {
-        result: RpcResult::Ok(reply),
-        ..
-    } = decoded
-    else {
-        panic!("oversized history page should degrade instead of failing");
-    };
-    let Reply::SessionHistoryPage { events, .. } = *reply else {
-        panic!("expected SessionHistoryPage");
-    };
-    let Event::UserMessage { images, .. } = &events[0].event else {
-        panic!("expected UserMessage");
-    };
-    assert!(images[0].data_base64.is_empty());
+    assert!(matches!(
+        decoded,
+        ServerFrame::Response {
+            result: RpcResult::Err(_),
+            ..
+        }
+    ));
 }
 
 #[test]
-fn degrades_oversized_session_detail_queue_images() {
+fn oversized_queue_images_are_never_silently_cleared() {
     use mesh_protocol::{PermissionMode, ProviderKind, QueuedMessage, Session, SessionStatus};
     let img = ImageAttachment {
         name: "q.png".into(),
@@ -101,70 +94,41 @@ fn degrades_oversized_session_detail_queue_images() {
     assert!(matches!(
         decoded,
         ServerFrame::Response {
-            result: RpcResult::Ok(reply),
+            result: RpcResult::Err(_),
             ..
-        } if matches!(reply.as_ref(), Reply::SessionDetail { queue, .. } if queue[0].images[0].data_base64.is_empty())
+        }
     ));
 }
 
 #[test]
-fn degrades_text_thinking_tool_started_collab_turn_events_and_queue_text() {
-    let mut s = "a".repeat(16 * 1024 + 10);
-    assert!(truncate_with_suffix(
-        &mut s,
-        16 * 1024,
-        DEGRADED_TOOL_SUFFIX
-    ));
-    assert!(s.len() <= 16 * 1024, "截断后长度不得反向膨胀");
-
-    let mut text_ev = Event::TextDelta {
-        text: "x".repeat(20 * 1024),
-    };
-    assert!(degrade_oversized_event(
-        &mut text_ev,
-        DEGRADED_TOOL_TEXT_BYTES
-    ));
-    let mut think_ev = Event::ThinkingDelta {
-        text: "y".repeat(20 * 1024),
-    };
-    assert!(degrade_oversized_event(
-        &mut think_ev,
-        DEGRADED_TOOL_TEXT_BYTES
-    ));
-    let mut started_ev = Event::ToolStarted {
-        call_id: "c1".into(),
-        name: "sh".into(),
-        input_summary: "z".repeat(20 * 1024),
-    };
-    assert!(degrade_oversized_event(
-        &mut started_ev,
-        DEGRADED_TOOL_TEXT_BYTES
-    ));
-
-    let mut collab_reply = Reply::CollabTurnEvents {
-        events: vec![EventEnvelope {
-            seq: 1,
-            ts: 1,
-            session_id: Some("c1".into()),
-            event: Event::ToolFinished {
-                call_id: "c1".into(),
-                ok: true,
-                output_summary: "o".repeat(20 * 1024),
-                input_summary: None,
+fn oversized_body_events_require_resync_without_truncation() {
+    for event in [
+        Event::TextDelta {
+            text: "x".repeat(20000),
+        },
+        Event::ThinkingDelta {
+            text: "y".repeat(20000),
+        },
+        Event::ToolStarted {
+            call_id: "c".into(),
+            name: "sh".into(),
+            input_summary: "z".repeat(20000),
+        },
+    ] {
+        let frame = ServerFrame::Event {
+            envelope: EventEnvelope {
+                seq: 5,
+                ts: 1,
+                session_id: None,
+                event,
             },
-        }],
-        has_more: false,
-    };
-    assert!(degrade_oversized_reply(
-        &mut collab_reply,
-        DEGRADED_TOOL_TEXT_BYTES,
-        false
-    ));
-    assert!(matches!(
-        collab_reply,
-        Reply::CollabTurnEvents { events, .. }
-            if matches!(&events[0].event, Event::ToolFinished { output_summary, .. } if output_summary.len() <= DEGRADED_TOOL_TEXT_BYTES)
-    ));
+        };
+        let raw = fit_frame(frame, 18000, true).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ServerFrame>(&raw).unwrap(),
+            ServerFrame::StreamResync { latest_seq: 5 }
+        );
+    }
 }
 
 #[test]
@@ -175,11 +139,11 @@ fn json_escaped_len_matches_serde_json_exactly() {
     }
     sample.push_str("中文🚀\u{2028}\u{2029}");
     let encoded = serde_json::to_vec(&sample).unwrap();
-    assert_eq!(json_escaped_len(&sample), encoded.len() - 2);
+    assert_eq!(crate::util::json_serialized_len(&sample), encoded.len());
 }
 
 #[test]
-fn degrades_200_ansi_tool_finished_events_within_32_mib_budget() {
+fn pages_200_ansi_tool_finished_events_within_32_mib_budget() {
     // 每条含 16 KiB 原始 ANSI `\x1b`，JSON 转义膨胀 6 倍（单字段约 96 KiB，双字段 200 条约 38.4 MiB）。
     let ansi_16k = "\x1b".repeat(16 * 1024);
     let events: Vec<EventEnvelope> = (1..=200u64)
@@ -214,27 +178,27 @@ fn degrades_200_ansi_tool_finished_events_within_32_mib_budget() {
     else {
         panic!("200 条含 ANSI ToolFinished 回合必须降级成功而非返回错误");
     };
-    let Reply::SessionHistoryPage { events, .. } = *reply else {
-        panic!("expected SessionHistoryPage");
+    let Reply::SessionHistoryPage { events, has_more } = *reply else {
+        panic!("必须返回历史页");
     };
-    assert_eq!(events.len(), 200, "JSON 预算降级后应保留全部 200 条事件");
-    for env in &events {
-        if let Event::ToolFinished {
+    assert!(has_more && !events.is_empty() && events.len() < 200);
+    for (index, env) in events.iter().rev().enumerate() {
+        assert_eq!(env.seq, 200 - index as u64);
+        let Event::ToolFinished {
             output_summary,
             input_summary,
             ..
         } = &env.event
-        {
-            assert!(json_escaped_len(output_summary) <= DEGRADED_TOOL_TEXT_BYTES);
-            if let Some(inp) = input_summary {
-                assert!(json_escaped_len(inp) <= DEGRADED_TOOL_TEXT_BYTES);
-            }
-        }
+        else {
+            panic!("事件类型错误")
+        };
+        assert_eq!(output_summary, &ansi_16k);
+        assert_eq!(input_summary.as_ref(), Some(&ansi_16k));
     }
 }
 
 #[test]
-fn halves_excessive_events_preserving_paging_direction_and_sets_has_more() {
+fn pages_excessive_events_preserving_paging_direction_and_sets_has_more() {
     let mk_events = |count: u64| -> Vec<EventEnvelope> {
         (1..=count)
             .map(|seq| EventEnvelope {

@@ -247,8 +247,7 @@ async fn pagination_handles_seq_zero_negative_seq_clamping_type_mismatch_and_man
 }
 
 #[tokio::test]
-async fn trim_history_bytes_keeps_latest_turn_user_message_when_reply_exceeds_budget()
--> Result<(), StoreError> {
+async fn history_budget_returns_question_on_next_page_without_loss() -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     let _old = store
         .append_event(
@@ -281,8 +280,13 @@ async fn trim_history_bytes_keeps_latest_turn_user_message_when_reply_exceeds_bu
     assert!(trimmed);
     assert_eq!(
         page.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        vec![last_user.seq, huge_reply.seq]
+        vec![huge_reply.seq]
     );
+    let next = store
+        .history_candidates("s1", Some(huge_reply.seq), 10)
+        .await?;
+    let (next, _) = store.finish_history_page(next, 500).await?;
+    assert_eq!(next.last(), Some(&last_user));
     Ok(())
 }
 

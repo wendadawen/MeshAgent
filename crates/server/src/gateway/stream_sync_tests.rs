@@ -38,14 +38,10 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
     )
     .unwrap()
     .unwrap();
-    let ServerFrame::Event { envelope } = serde_json::from_slice(&bytes).unwrap() else {
-        unreachable!()
-    };
-    let Event::QueueUpdated { queue, .. } = envelope.event else {
-        unreachable!()
-    };
-    assert_eq!(envelope.seq, 47);
-    assert!(queue[0].images[0].name == "图.png" && queue[0].images[0].data_base64.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<ServerFrame>(&bytes).unwrap(),
+        ServerFrame::StreamResync { latest_seq: 47 }
+    );
     assert!(
         fit_frame(ev_frame(Event::BgTasksChanged), 1, true)
             .unwrap()
