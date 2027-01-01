@@ -19,7 +19,6 @@ const QrScanner = lazy(() =>
 
 const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g;
 const PAIR_CODE_RE = /^ma1-\S+$/;
-const PAIR_TIMEOUT_MS = 20_000;
 
 function sanitizePairingCode(raw: string): string {
   return raw.replace(ZERO_WIDTH_RE, "").trim();
@@ -49,36 +48,12 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const ime = useCompositionGuard();
   const mountedRef = useMountedRef();
   const busyRef = useRef(false);
-  const attemptSeqRef = useRef(0);
-  const timeoutRef = useRef<number | null>(null);
-
-  const clearPairTimer = () => {
-    if (timeoutRef.current !== null) {
-      window.clearTimeout(timeoutRef.current);
-      timeoutRef.current = null;
-    }
-  };
-
   useEffect(() => {
     if (capabilities().canStartLocalHub) void refreshLocalHub();
   }, []);
 
-  useEffect(
-    () => () => {
-      attemptSeqRef.current += 1;
-      busyRef.current = false;
-      clearPairTimer();
-    },
-    [],
-  );
-
   const abortAndClose = () => {
-    if (busyRef.current) return;
-    attemptSeqRef.current += 1;
-    busyRef.current = false;
-    clearPairTimer();
-    if (mountedRef.current) setBusy(false);
-    closeDialog();
+    if (!busyRef.current) closeDialog();
   };
 
   useModalBack(() => {
@@ -92,23 +67,11 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
     const prevHubId = prevState.hubId;
     const prevHubIds = new Set(prevState.hubs.map((h) => h.hubId));
     const prevToastIds = new Set(prevState.toasts.map((t) => t.id));
-    const seq = (attemptSeqRef.current += 1);
     busyRef.current = true;
     setBusy(true);
-    clearPairTimer();
-    timeoutRef.current = window.setTimeout(() => {
-      timeoutRef.current = null;
-      if (!mountedRef.current || attemptSeqRef.current !== seq) return;
-      attemptSeqRef.current += 1;
-      busyRef.current = false;
-      setBusy(false);
-      setError("配对超时，请检查配对码与网络后重试");
-    }, PAIR_TIMEOUT_MS);
-
     void task().then(
       (added) => {
-        if (!mountedRef.current || attemptSeqRef.current !== seq) return;
-        clearPairTimer();
+        if (!mountedRef.current) return;
         busyRef.current = false;
         setBusy(false);
         const nextState = useMesh.getState();
@@ -116,7 +79,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
           const pairedNewHub = nextState.hubs.find((h) => !prevHubIds.has(h.hubId));
           if (pairedNewHub && prevHubId && nextState.hubId === prevHubId) {
             toast(`已添加「${pairedNewHub.name}」`);
-          }
+          } else toast("配对成功");
           setCode("");
           closeDialog();
           return;
@@ -132,8 +95,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         setError(message);
       },
       () => {
-        if (!mountedRef.current || attemptSeqRef.current !== seq) return;
-        clearPairTimer();
+        if (!mountedRef.current) return;
         busyRef.current = false;
         setBusy(false);
         setError(fallbackError);

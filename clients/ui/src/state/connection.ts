@@ -384,9 +384,20 @@ async function pairWith(run: (b: ClientBridge) => Promise<HubEntry>): Promise<Hu
   const b = rpc.requireBridge();
   const gen = rpc.currentGeneration();
   const entry = await run(b);
-  if (!rpc.isGeneration(gen) || !(await refreshHubList(b, gen))) return entry;
+  if (!rpc.isGeneration(gen)) return entry;
+  // 原生返回时凭证已落盘，立即展示结果，后续建连失败单独提示。
+  hubListSeq += 1;
+  useMesh.setState(({ hubs }) => ({
+    hubs: hubs.some((h) => h.hubId === entry.hubId)
+      ? hubs.map((h) => (h.hubId === entry.hubId ? entry : h))
+      : [...hubs, entry],
+  }));
   const currentHubId = useMesh.getState().hubId;
-  if (!currentHubId || currentHubId === entry.hubId) await connectHub(entry.hubId);
+  if (!currentHubId || currentHubId === entry.hubId) {
+    void connectHub(entry.hubId).catch((err) => {
+      if (rpc.isGeneration(gen)) reportError(err);
+    });
+  }
   return entry;
 }
 

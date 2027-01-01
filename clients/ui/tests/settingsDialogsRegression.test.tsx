@@ -200,7 +200,7 @@ describe("设置页并发锁与跨 Hub 隔离", () => {
 });
 
 describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
-  it("AddHubDialog 拒绝非法配对码、剥离零宽字符、拦 IME Enter、超时解锁并支持重配对关窗", async () => {
+  it("AddHubDialog 拒绝非法配对码、剥离零宽字符、拦 IME Enter、迟到成功并支持重配对关窗", async () => {
     const addSpy = vi.spyOn(hubActions, "addHub").mockResolvedValue(true);
     const first = render(<AddHubDialog />);
     const input = screen.getByPlaceholderText("输入 ma1-… 配对码");
@@ -221,23 +221,23 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
     expect(addSpy).toHaveBeenCalledWith("ma1-abc123");
     first.unmount();
 
-    // 挂起超时解除锁定并显示内联错误，关闭按钮可直接关窗
+    // 原生兑换完成前持续锁定，迟到的成功仍关窗。
     vi.useFakeTimers();
     const closeSpy = vi.spyOn(ui, "closeDialog");
-    vi.spyOn(hubActions, "addHub").mockImplementation(() => new Promise<boolean>(() => {}));
+    const pending = deferred<boolean>();
+    addSpy.mockReturnValueOnce(pending.promise);
     const timeoutView = render(<AddHubDialog />);
     const tInput = screen.getByPlaceholderText("输入 ma1-… 配对码") as HTMLInputElement;
     fireEvent.change(tInput, { target: { value: "ma1-hang" } });
     fireEvent.click(screen.getByRole("button", { name: "连接" }));
     expect(tInput.disabled).toBe(true);
     act(() => vi.advanceTimersByTime(20_000));
-    expect(tInput.disabled).toBe(false);
-    expect(screen.getByRole("alert").textContent).toContain("配对超时");
-    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
-    expect(closeSpy).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "连接" }));
+    expect(tInput.disabled).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
     expect((screen.getByRole("button", { name: "关闭" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(closeSpy).not.toHaveBeenCalled();
+    await act(async () => pending.resolve(true));
     expect(closeSpy).toHaveBeenCalledTimes(1);
     timeoutView.unmount();
     vi.useRealTimers();
