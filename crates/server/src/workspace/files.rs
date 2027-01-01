@@ -1,7 +1,7 @@
 //! 本机目录选择与工作区只读文件浏览、预览及搜索（放开非敏感外部软链浏览，严格拦截敏感凭据）。
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use mesh_protocol::{DirEntryInfo, FileChunk, FileContent, FileEntry, FileSearchMatch};
 
@@ -15,12 +15,11 @@ use super::file_search;
 #[cfg(test)]
 use file_search::{MAX_SEARCH_FILE_BYTES, MAX_SEARCH_MATCHES};
 
-/// 本机文件系统实现（缓存不可变 `Arc<PathPolicy>`，目录遍历合入单次 `spawn_blocking`）。
+/// 本机文件系统实现（每次请求独立核验硬链接，目录遍历合入单次 `spawn_blocking`）。
 #[derive(Clone)]
 pub struct LocalFileSystem {
     data_dir: PathBuf,
     searches: Arc<file_search::Searches>,
-    policy_cache: Arc<OnceLock<Arc<PathPolicy>>>,
 }
 
 impl std::fmt::Debug for LocalFileSystem {
@@ -31,26 +30,11 @@ impl std::fmt::Debug for LocalFileSystem {
     }
 }
 
-/// 提取 Unix 多硬链接文件 `(dev, ino)` 供批量移出异步运行时核查（`nlink <= 1` 或非 Unix 返回 `None`）。
-fn multi_hardlink_inode(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        (meta.is_file() && meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        None
-    }
-}
-
 impl LocalFileSystem {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         Self {
             data_dir,
             searches: Default::default(),
-            policy_cache: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -90,21 +74,11 @@ fn map_fs_io_err(err: std::io::Error) -> WorkspaceError {
     }
 }
 
-/// 校验工作区相对路径安全性：跨平台拒绝空路径、NUL 字节、前导 `/` 或 `\`、Windows 盘符（含 `C:foo`）与 `..` 穿越段。
+/// 使用宿主文件系统的路径分量，保留合法冒号与反斜杠。
 pub fn ensure_safe_rel_path(path: &str) -> Result<&str, WorkspaceError> {
     if path.is_empty() || path.contains('\0') {
         return Err(WorkspaceError::InvalidPath(format!(
             "无效的文件路径: {path}"
-        )));
-    }
-    let bytes = path.as_bytes();
-    if path.starts_with('/')
-        || path.starts_with('\\')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        || path.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return Err(WorkspaceError::InvalidPath(format!(
-            "禁止越界访问路径: {path}"
         )));
     }
     for comp in Path::new(path).components() {
@@ -184,7 +158,7 @@ async fn resolve_browse_path_with_policy(
         ));
     }
     let rel = rel_path.unwrap_or_default();
-    if rel.starts_with('\\') || external_files::is_absolute_path_str(rel) {
+    if external_files::is_absolute_path_str(rel) {
         return Err(WorkspaceError::InvalidPath(
             "目录必须是工作区相对路径".into(),
         ));
@@ -222,16 +196,10 @@ pub(crate) async fn check_rel_file_ancestors(
 
 impl LocalFileSystem {
     async fn load_path_policy(&self) -> Result<Arc<PathPolicy>, WorkspaceError> {
-        if let Some(cached) = self.policy_cache.get() {
-            return Ok(Arc::clone(cached));
-        }
         let data = self.data_dir.clone();
-        let cache = Arc::clone(&self.policy_cache);
-        tokio::task::spawn_blocking(move || {
-            Arc::clone(cache.get_or_init(|| Arc::new(PathPolicy::new(&data))))
-        })
-        .await
-        .map_err(|err| WorkspaceError::Io(err.to_string()))
+        tokio::task::spawn_blocking(move || Arc::new(PathPolicy::new(&data)))
+            .await
+            .map_err(|err| WorkspaceError::Io(err.to_string()))
     }
 
     /// 列出指定路径下的子目录（`path` 为空时默认用户主目录），单次 `spawn_blocking` 完成遍历与敏感拦截。

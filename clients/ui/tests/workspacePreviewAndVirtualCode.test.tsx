@@ -354,18 +354,20 @@ describe("工作区预览、虚拟滚动与路径安全回归", () => {
     expect(screen.queryByRole("img")).toBeNull();
   });
 
-  it("isSafeRepoRelativePath 与 repoPathToWorkspacePath 拦截路径穿越、绝对前缀与盘符", () => {
+  it("isSafeRepoRelativePath 与 repoPathToWorkspacePath 拦截路径穿越、绝对前缀", () => {
     for (const bad of [
       "../../etc/passwd",
       "sub/../../../x",
       "/etc/passwd",
-      "C:\\Windows\\win.ini",
+
       "~/.ssh/id_rsa",
       "a\u0000b",
     ]) {
       expect(isSafeRepoRelativePath(bad)).toBe(false);
       expect(repoPathToWorkspacePath(bad, "sub")).toBe("");
     }
+    expect(isSafeRepoRelativePath("C:\\Windows\\win.ini")).toBe(true);
+    expect(repoPathToWorkspacePath("A:工作")).toBe("A:工作");
     expect(isSafeRepoRelativePath(" leading.ts")).toBe(true);
     expect(repoPathToWorkspacePath("sub/ trailing.ts ", "sub")).toBe(" trailing.ts ");
     expect(repoPathToWorkspacePath("docs/b.md", "sub")).toBe("../docs/b.md");

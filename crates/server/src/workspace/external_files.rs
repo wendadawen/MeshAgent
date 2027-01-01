@@ -94,6 +94,8 @@ fn is_sensitive_session_internal(path: &Path, data: &Path) -> bool {
 /// Hub 内部状态与桌面端 Electron `userData` 路径过滤：完全放开宿主机普通业务文件（含 `.env`、点目录与外部路径），
 /// 仅屏蔽 MeshAgent Hub 自身 `data_dir` 运行态/数据库/令牌目录及 Electron `userData`（含 `hubs-v4.json`、`DevToolsActivePort`、浏览器 Cookie）。
 pub struct PathPolicy {
+    #[cfg(unix)]
+    inodes: std::sync::OnceLock<io::Result<HashSet<(u64, u64)>>>,
     data_roots: Vec<PathBuf>,
     electron_user_data_roots: Vec<PathBuf>,
 }
@@ -114,6 +116,8 @@ impl PathPolicy {
             std::env::consts::OS,
         );
         Self {
+            #[cfg(unix)]
+            inodes: Default::default(),
             data_roots,
             electron_user_data_roots,
         }
@@ -128,6 +132,8 @@ impl PathPolicy {
             push_root_variants(&mut electron_user_data_roots, root);
         }
         Self {
+            #[cfg(unix)]
+            inodes: Default::default(),
             data_roots,
             electron_user_data_roots,
         }
@@ -167,14 +173,14 @@ impl PathPolicy {
                 .any(|root| path_starts_with_safe(&normalized, root))
     }
 
-    /// 批量校验一批 Unix `(dev, ino)` 是否指向 Hub 数据目录敏感文件或 Electron `userData` 文件；
-    /// 仅遍历受保护目录一遍，超预算或读取失败时 fail-closed 返回全部候选。
-    #[cfg(unix)]
-    pub(in crate::workspace) fn find_sensitive_inodes(
-        &self,
-        targets: &[(u64, u64)],
-    ) -> HashSet<(u64, u64)> {
-        scan_sensitive_inodes(&self.data_roots, &self.electron_user_data_roots, targets)
+    /// sessions 与会话目录允许穿越到工作区，最终目标仍按完整路径校验。
+    pub(crate) fn may_traverse(&self, path: &Path) -> bool {
+        !self.is_sensitive(path)
+            || self.data_roots.iter().any(|root| {
+                let sessions = root.join("sessions");
+                path_starts_with_safe(path, &sessions)
+                    && path.components().count() <= sessions.components().count() + 1
+            })
     }
 
     /// 校验已获取元数据的普通文件是否通过 Unix 硬链接（`nlink > 1`）指向 Hub 数据目录或 Electron `userData` 敏感文件。
@@ -188,9 +194,16 @@ impl PathPolicy {
             {
                 return false;
             }
-            !self
-                .find_sensitive_inodes(&[(meta.dev(), meta.ino())])
-                .is_empty()
+            let index = self.inodes.get_or_init(|| {
+                scan_sensitive_inodes(&self.data_roots, &self.electron_user_data_roots)
+            });
+            match index {
+                Ok(set) => set.contains(&(meta.dev(), meta.ino())),
+                Err(err) => {
+                    tracing::warn!(%err,"无法核对受保护文件的硬链接");
+                    true
+                }
+            }
         }
         #[cfg(not(unix))]
         {
@@ -417,23 +430,16 @@ fn is_hub_internal_under(target_path: &Path, data_root: &Path) -> bool {
     {
         let lower = name.to_ascii_lowercase();
         let is_top_level = target_path.components().count() == data_root.components().count() + 1;
-        if is_top_level
-            && lower.starts_with('.')
-            && (lower.ends_with(".tmp")
-                || lower.starts_with(".server.")
-                || lower.starts_with(".pairing.")
-                || lower.starts_with(".hub.")
-                || lower.starts_with(".mesh."))
-        {
+        if !is_top_level {
+            return false;
+        }
+        if lower.starts_with('.') && lower.ends_with(".tmp") {
             return true;
         }
-        return lower.ends_with(".db")
-            || lower.ends_with(".db-wal")
-            || lower.ends_with(".db-shm")
-            || lower.ends_with(".db-journal")
-            || lower.ends_with(".key")
-            || lower.ends_with(".token")
-            || lower == crate::fs_util::HUB_LOCK_FILE
+        return matches!(
+            lower.as_str(),
+            "mesh.db" | "mesh.db.lock" | "mesh.db-wal" | "mesh.db-shm" | "mesh.db-journal"
+        ) || lower == crate::fs_util::HUB_LOCK_FILE
             || lower == "server.json"
             || lower == "pairing.code"
             || lower == "server.log"

@@ -38,6 +38,10 @@ fn path_policy_protects_hub_internals_and_allows_user_files() {
 
     // 宿主机上的任意用户文件（含 .env、点目录、系统文件与工作区文件）全部放行，不再人为设限。
     for allowed in [
+        "/tmp/mesh-data/sessions/s1/workspace/server.json",
+        "/tmp/mesh-data/sessions/s1/workspace/server.log",
+        "/tmp/mesh-data/sessions/s1/workspace/demo.db",
+        "/tmp/mesh-data/sessions/s1/workspace/mesh.db",
         "/tmp/mesh-data/sessions/s1/workspace/report.md",
         "/tmp/mesh-data/sessions/s1/workspace/sub/../report.md",
         "/tmp/mesh-data/sessions/s1/workspace/.env",
@@ -211,20 +215,27 @@ fn path_starts_with_mode_folds_unicode_case_and_nfd_nfc() {
 
 #[cfg(unix)]
 #[test]
-fn sensitive_inode_scan_catches_backups_and_archive_subdirs() {
+fn sensitive_inode_scan_distinguishes_hub_files_from_same_named_business_files() {
     let tmp = crate::workspace::test_support::TestDir::new("ext-inode-backups");
     let data = tmp.path().join("hub-data");
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(data.join("backups")).unwrap();
     std::fs::create_dir_all(data.join("archive")).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
-    let db = data.join("backups/mesh.db");
-    let key = data.join("archive/node.key");
+    std::fs::create_dir_all(data.join("secrets")).unwrap();
+    let db = data.join("mesh.db");
+    let key = data.join("secrets/node.key");
+    for rel in ["backups/mesh.db", "archive/node.key"] {
+        std::fs::write(data.join(rel), "普通文件").unwrap();
+        std::fs::hard_link(data.join(rel), ws.join(rel.split_once('/').unwrap().1)).unwrap();
+    }
     std::fs::write(&db, "SQLITE").unwrap();
     std::fs::write(&key, "KEY").unwrap();
     std::fs::hard_link(&db, ws.join("b.txt")).unwrap();
     std::fs::hard_link(&key, ws.join("k.txt")).unwrap();
     let policy = PathPolicy::new(&data);
+    assert!(!policy.is_sensitive_file(&ws.join("mesh.db")));
+    assert!(!policy.is_sensitive_file(&ws.join("node.key")));
     assert!(policy.is_sensitive_file(&ws.join("b.txt")));
     assert!(policy.is_sensitive_file(&ws.join("k.txt")));
     let canon_ws = std::fs::canonicalize(&ws).unwrap();
@@ -354,13 +365,13 @@ fn electron_cache_dirs_do_not_exhaust_inode_scan_budget_while_cookies_stay_prote
     let did = (dm.dev(), dm.ino());
     let sid = (sm.dev(), sm.ino());
     let bid = (bm.dev(), bm.ino());
-    // 小预算（40）远小于缓存文件总数（80），跳过纯缓存后仍精准命中 Cookies、Crashpad 与 Service Worker 且不误拦普通硬链。
-    let hits = inode_scan::scan_sensitive_inodes_with_budget(
-        &[data],
-        &[electron_ud],
-        &[cid, did, sid, bid],
-        40,
-    );
+    // 历史输出不能挤掉普通硬链接。
+    let output = data.join("browser-output");
+    std::fs::create_dir_all(&output)?;
+    for i in 0..45 {
+        std::fs::write(output.join(i.to_string()), "")?;
+    }
+    let hits = inode_scan::scan_sensitive_inodes(&[data], &[electron_ud])?;
     assert!(hits.contains(&cid), "必须命中 Cookies 硬链");
     assert!(hits.contains(&did), "必须命中 Crashpad dump 硬链");
     assert!(hits.contains(&sid), "必须命中 Service Worker 硬链");

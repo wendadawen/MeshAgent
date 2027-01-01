@@ -351,21 +351,24 @@ async fn list_files_and_list_dirs_unconditionally_filter_hub_internals_under_roo
 }
 
 #[test]
-fn ensure_safe_rel_path_blocks_windows_and_backslash_traversals_on_all_platforms() {
-    for bad in [
+fn ensure_safe_rel_path_uses_native_components() {
+    #[cfg(unix)]
+    for name in [
         r"..\secret",
         r"a\..\b",
         "C:foo",
         r"C:\Windows\win.ini",
         r"\\server\share\secret",
-        "/etc/passwd",
-        "a\0b",
     ] {
+        assert_eq!(ensure_safe_rel_path(name).unwrap(), name);
+    }
+    for bad in ["../secret", "a/../b", "/etc/passwd", "a\0b"] {
         assert!(
             ensure_safe_rel_path(bad).is_err(),
             "跨平台必须拒绝非法相对路径: {bad}"
         );
     }
+    assert!(ensure_safe_rel_path("A:工作").is_ok());
     assert!(ensure_safe_rel_path("src/main.rs").is_ok());
     assert!(ensure_safe_rel_path("./src/main.rs").is_ok());
 }

@@ -191,12 +191,6 @@ fn open_regular_file_sync(
             "目标不是已授权的普通文件".into(),
         ));
     }
-    if policy.is_sensitive_inode(&before) {
-        return Err(WorkspaceError::FileAccessDenied(
-            "受保护的敏感凭据硬链接路径".into(),
-        ));
-    }
-
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     super::external_files::apply_no_follow_nonblock(&mut options);
@@ -207,7 +201,7 @@ fn open_regular_file_sync(
             "目标不是已授权的普通文件".into(),
         ));
     }
-    if policy.is_sensitive_inode(&after) {
+    if policy.is_sensitive(path) || policy.is_sensitive_inode(&after) {
         return Err(WorkspaceError::FileAccessDenied(
             "受保护的敏感凭据硬链接路径".into(),
         ));

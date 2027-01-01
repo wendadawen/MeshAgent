@@ -4,16 +4,13 @@ use crate::workspace::external_files::PathPolicy;
 use crate::workspace::traits::WorkspaceError;
 use mesh_protocol::GitStatusFile;
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(super) struct RepoPaths {
     root: PathBuf,
     policy: PathPolicy,
-    /// 单次 `RepoPaths` 生命周期内缓存已核验的多硬链接 `(dev, ino)` 结果，避免数百文件重复全盘扫描。
-    #[cfg(unix)]
-    inode_cache: RefCell<HashMap<(u64, u64), bool>>,
 }
 
 impl RepoPaths {
@@ -21,40 +18,11 @@ impl RepoPaths {
         Self {
             root: root.to_owned(),
             policy: PathPolicy::new(data),
-            #[cfg(unix)]
-            inode_cache: RefCell::new(HashMap::new()),
         }
     }
 
     pub(super) fn overlaps_data_dir(&self) -> bool {
         self.policy.overlaps_data_dir(&self.root)
-    }
-
-    fn is_sensitive_file_cached(&self, target: &Path) -> bool {
-        if self.policy.is_sensitive(target) {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let Ok(meta) = std::fs::symlink_metadata(target) else {
-                return false;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() <= 1 {
-                return false;
-            }
-            let key = (meta.dev(), meta.ino());
-            if let Some(&hit) = self.inode_cache.borrow().get(&key) {
-                return hit;
-            }
-            let sensitive = self.policy.is_sensitive_inode(&meta);
-            self.inode_cache.borrow_mut().insert(key, sensitive);
-            sensitive
-        }
-        #[cfg(not(unix))]
-        {
-            self.policy.is_sensitive_file(target)
-        }
     }
 
     // 先查逻辑名再查真实目标与底层 inode，任一命中即拦截（覆盖软链与硬链接窃密）。
@@ -63,8 +31,9 @@ impl RepoPaths {
             return false;
         }
         let joined = self.root.join(rel);
-        self.is_sensitive_file_cached(&joined)
-            || std::fs::canonicalize(&joined).is_ok_and(|path| self.is_sensitive_file_cached(&path))
+        self.policy.is_sensitive_file(&joined)
+            || std::fs::canonicalize(&joined)
+                .is_ok_and(|path| path != joined && self.policy.is_sensitive_file(&path))
     }
 
     /// 未跟踪文件只能取仓库内普通文件：复用 `O_NOFOLLOW`、逐级父目录、`(dev, ino)` 与敏感硬链接校验，杜绝 TOCTOU 软链绕过。

@@ -160,7 +160,7 @@ pub(super) fn list_files_sync(
     let cursor = after
         .and_then(|s| s.split_once(':'))
         .map(|(kind, name)| (kind == "d", name));
-    let mut hardlinks: Vec<(FileEntry, (u64, u64))> = Vec::new();
+
     let mut truncated = false;
     for next in reader {
         let entry = next.map_err(map_fs_io_err)?;
@@ -194,7 +194,9 @@ pub(super) fn list_files_sync(
         } else {
             sym_meta
         };
-        let hl_inode = multi_hardlink_inode(&child_meta);
+        if policy.is_sensitive_inode(&child_meta) {
+            continue;
+        }
         let logical = Path::new(rel_base).join(&name);
         let Some(rel) = to_slash_path(&logical) else {
             continue;
@@ -216,24 +218,8 @@ pub(super) fn list_files_sync(
             git_staged: false,
             git_path: None,
         };
-        if let Some(inode) = hl_inode {
-            hardlinks.push((item, inode));
-        } else if push_bounded(&mut heap, FileHeapItem::new(item), limit) {
+        if push_bounded(&mut heap, FileHeapItem::new(item), limit) {
             truncated = true;
-        }
-    }
-    if !hardlinks.is_empty() {
-        #[cfg(unix)]
-        let blocked_inodes =
-            policy.find_sensitive_inodes(&hardlinks.iter().map(|(_, id)| *id).collect::<Vec<_>>());
-        #[cfg(not(unix))]
-        let blocked_inodes = std::collections::HashSet::<(u64, u64)>::new();
-        for (entry, inode) in hardlinks {
-            if !blocked_inodes.contains(&inode)
-                && push_bounded(&mut heap, FileHeapItem::new(entry), limit)
-            {
-                truncated = true;
-            }
         }
     }
     let entries: Vec<_> = heap
