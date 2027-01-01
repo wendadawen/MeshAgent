@@ -173,7 +173,6 @@ describe("useUpdateAction 单一真源、NetworkPage 离线警示与 CollabRows 
           status: "running",
           start_seq: 1,
           end_seq: null,
-          summary: "运行中",
           error: null,
           handled_at: null,
           created_at: Date.now() - 1000,

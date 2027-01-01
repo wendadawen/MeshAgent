@@ -54,7 +54,6 @@ function makeTurn(
     status,
     start_seq: 1,
     end_seq: status === "running" ? null : 2,
-    summary: null,
     error: null,
     handled_at: handled,
     created_at: ts,
@@ -290,9 +289,9 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
         session_id: "a-run",
       }),
     );
-    expect(invokeSpy.mock.calls.some(([, cmd]) => cmd.type === "interrupt_session_all")).toBe(
-      false,
-    );
+    expect(
+      invokeSpy.mock.calls.map(([, cmd]) => cmd).filter((cmd) => cmd.type === "interrupt_session"),
+    ).toEqual([{ type: "interrupt_session", session_id: "a-run" }]);
 
     fireEvent.click(within(collab).getByRole("button", { name: /历史协作（6）/ }));
     const histList = within(collab).getByRole("list", { name: "历史协作列表" });

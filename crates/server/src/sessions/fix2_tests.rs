@@ -163,19 +163,16 @@ async fn queue_update_and_decisions_enforce_byte_quotas_and_error_stops_system_q
             id: "q1".into(),
             text: big.clone(),
             images: vec![],
-            queued_at: 1,
         });
         st.queue.push_back(mesh_protocol::QueuedMessage {
             id: "q2".into(),
             text: big.clone(),
             images: vec![],
-            queued_at: 2,
         });
         st.queue.push_back(mesh_protocol::QueuedMessage {
             id: "q3".into(),
             text: "x".into(),
             images: vec![],
-            queued_at: 3,
         });
     }
     assert!(matches!(

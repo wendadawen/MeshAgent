@@ -22,20 +22,20 @@ async fn session_crud_search_and_archive() -> Result<(), StoreError> {
         .save_session(&sample_session("s3", "Old", "/archive", 40, true))
         .await?;
 
-    let active = store.list_sessions(false, None).await?;
+    let active = store.list_sessions(false).await?;
     assert_eq!(active.len(), 2);
     assert_eq!(active[0].id, "s2");
     assert_eq!(active[1].id, "s1");
 
-    let found = store.list_sessions(false, Some("hello")).await?;
+    let found = store.search_sessions("hello", false, None).await?;
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].id, "s1");
+    assert_eq!(found[0].session_id, "s1");
 
-    let by_cwd = store.list_sessions(true, Some("BETA")).await?;
+    let by_cwd = store.search_sessions("BETA", true, None).await?;
     assert_eq!(by_cwd.len(), 1);
-    assert_eq!(by_cwd[0].id, "s2");
+    assert_eq!(by_cwd[0].session_id, "s2");
 
-    let all = store.list_sessions(true, None).await?;
+    let all = store.list_sessions(true).await?;
     assert_eq!(all.len(), 3);
     let loaded = store.get_session("s1").await?;
     let Some(loaded) = loaded else {

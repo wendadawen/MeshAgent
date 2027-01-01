@@ -133,11 +133,11 @@ pub(super) async fn search_sessions(
                 FROM session_search_fts f JOIN session_search_docs d ON d.doc_id=f.rowid
                 WHERE session_search_fts MATCH ?1 GROUP BY d.session_id
              ), top_hits AS MATERIALIZED (
-                SELECT b.*,s.title,s.cwd,s.archived,s.updated_at FROM best b JOIN sessions s ON s.id=b.session_id
+                SELECT b.*,s.updated_at FROM best b JOIN sessions s ON s.id=b.session_id
                 WHERE s.parent_id IS NULL AND (?2<>0 OR s.archived=0)
                 ORDER BY b.score,s.updated_at DESC,b.session_id LIMIT ?3
              )
-             SELECT t.session_id,t.title,t.cwd,t.archived,t.updated_at,f.raw_text FROM top_hits t
+             SELECT t.session_id,f.raw_text FROM top_hits t
              JOIN session_search_fts f ON f.rowid=t.doc_id
              ORDER BY t.score,t.updated_at DESC,t.session_id",
         )
@@ -157,7 +157,7 @@ pub(super) async fn search_sessions(
     use futures_util::TryStreamExt as _;
     let mut seen_sessions = std::collections::HashSet::new();
     let mut rows = sqlx::query(
-        "SELECT f.session_id, s.title, s.cwd, s.archived, f.raw_text, s.updated_at \
+        "SELECT f.session_id, f.raw_text \
          FROM session_search_fts f JOIN sessions s ON s.id = f.session_id \
          WHERE session_search_fts MATCH ?1 AND s.parent_id IS NULL AND (?2 <> 0 OR s.archived = 0) \
          ORDER BY bm25(session_search_fts) ASC, s.updated_at DESC, f.rowid ASC \
@@ -188,16 +188,10 @@ fn decode_search_row(
     row: &sqlx::sqlite::SqliteRow,
     trimmed: &str,
 ) -> Result<(SessionSearchHit, String), sqlx::Error> {
-    let cwd_raw: String = row.try_get("cwd")?;
     let raw_text: String = row.try_get("raw_text")?;
-    let title: String = row.try_get("title")?;
     let hit = SessionSearchHit {
         session_id: row.try_get("session_id")?,
-        title,
-        cwd: (!cwd_raw.trim().is_empty()).then_some(cwd_raw),
-        archived: row.try_get::<i64, _>("archived")? != 0,
         snippet: extract_snippet(&raw_text, trimmed),
-        updated_at: row.try_get("updated_at")?,
     };
     Ok((hit, raw_text))
 }

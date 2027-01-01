@@ -16,4 +16,4 @@ tabs: Array<RemoteBrowserTab>,
 /**
  * 本帧画面对应的标签页 ID（会话尚无打开网页时为空）。
  */
-active_tab_id?: string, title: string, url: string, mime_type: string, image_base64: string, width: number, height: number, captured_at: number, };
+active_tab_id?: string, title: string, url: string, mime_type: string, image_base64: string, width: number, height: number, };

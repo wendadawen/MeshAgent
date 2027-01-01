@@ -310,7 +310,7 @@ pub async fn serve(config: GatewayConfig, deps: GatewayDeps) -> Result<ServerHan
         .map_err(|err| ServerError::Transport(err.to_string()))?;
     let settings = prepare_sessions(Arc::clone(&store), &sessions, node_name).await?;
     let active_sessions: Vec<String> = store
-        .list_sessions(false, None)
+        .list_sessions(false)
         .await
         .map_err(|err| ServerError::Storage(err.to_string()))?
         .into_iter()

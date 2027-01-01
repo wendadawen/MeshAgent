@@ -4,4 +4,4 @@ import type { ImageAttachment } from "./ImageAttachment";
 /**
  * 忙时排队等待发送的用户消息。
  */
-export type QueuedMessage = { id: string, text: string, images: Array<ImageAttachment>, queued_at: number, };
+export type QueuedMessage = { id: string, text: string, images: Array<ImageAttachment>, };

@@ -21,7 +21,7 @@ function resolveScenario(explicit?: MockScenario): MockScenario {
 }
 
 const isBusy = (s: Session) => s.status === "running" || s.status === "waiting_approval";
-const strip = (t: CollabTurn): CollabTurn => ({ ...t, summary: null, error: null });
+const strip = (t: CollabTurn): CollabTurn => ({ ...t, error: null });
 const fin = (id: string, s: Session, ok: boolean, interrupted = false, detail?: string): Event =>
   testTurnFinished(id, ok, {
     interrupted,
@@ -80,7 +80,6 @@ export function createMockCollab(
       status: st,
       start_seq,
       end_seq: end ?? (st === "running" ? null : mid),
-      summary: null,
       error: null,
       handled_at: handled,
       created_at: ts,
@@ -205,16 +204,10 @@ export function createMockCollab(
           has_more: evs.length > limit,
         };
       }
-      case "interrupt_session":
-      case "interrupt_session_all": {
+      case "interrupt_session": {
         const s = need(cmd.session_id);
         if (s.archived) throw mockError("session_archived");
-        let n = stopOne(s, s.parent_id) ? 1 : 0;
-        if (cmd.type === "interrupt_session_all" && !s.parent_id) {
-          for (const c of ctx.sessions)
-            if (c.parent_id === s.id && !c.archived && stopOne(c, s.id)) n += 1;
-        }
-        if (n === 0) throw mockError("session_idle");
+        if (!stopOne(s, s.parent_id)) throw mockError("session_idle");
         return { type: "ok" };
       }
       case "archive_session": {

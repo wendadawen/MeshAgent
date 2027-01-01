@@ -166,10 +166,9 @@ async fn dispatch_inner(
             ErrorCode::Unsupported,
             "SetFocus 仅允许由连接主循环按序处理",
         )),
-        C::ListSessions {
-            include_archived,
-            query,
-        } => session::list_sessions(state, include_archived, query).await,
+        C::ListSessions { include_archived } => {
+            session::list_sessions(state, include_archived).await
+        }
         C::SearchSessions {
             query,
             include_archived,
@@ -255,10 +254,7 @@ async fn dispatch_inner(
             session::run_op(state, link_id, session_id, SessionOp::ResumeQueue).await
         }
         C::InterruptSession { session_id } => {
-            session::run_op(state, link_id, session_id, SessionOp::Interrupt(false)).await
-        }
-        C::InterruptSessionAll { session_id } => {
-            session::run_op(state, link_id, session_id, SessionOp::Interrupt(true)).await
+            session::run_op(state, link_id, session_id, SessionOp::Interrupt).await
         }
         C::GetCollabTurnEvents {
             parent_id,

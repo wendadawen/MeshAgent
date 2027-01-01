@@ -260,7 +260,6 @@ describe("fix2-ui-state-sync regressions", () => {
           handled_at: null,
           start_seq: 1,
           end_seq: null,
-          summary: null,
           error: null,
         },
       ],

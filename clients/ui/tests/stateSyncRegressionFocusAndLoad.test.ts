@@ -427,7 +427,7 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
       sessions: [s1],
       collabs: { s1: [oldChild] },
       collabDirty: { s1: true },
-      queues: { s1: [{ id: "q-live", text: "最新排队", images: [], queued_at: 20 }] },
+      queues: { s1: [{ id: "q-live", text: "最新排队", images: [] }] },
     });
     recordQueueSeq("s1", 20);
     addPendingSend({ key: "k1", sessionId: "s1", text: "你好", images: [], ts: 2000 });

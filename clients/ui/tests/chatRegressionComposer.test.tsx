@@ -340,7 +340,7 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
       >
         <QueueTray
           sessionId="s1"
-          queue={[{ id: "q1", text: "原文", images: [], queued_at: 1 }]}
+          queue={[{ id: "q1", text: "原文", images: [] }]}
           held={false}
           interactive
           archived={false}

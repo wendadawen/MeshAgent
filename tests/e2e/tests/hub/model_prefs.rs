@@ -98,7 +98,6 @@ async fn model_prefs_persist_sync_isolate_and_ignore_noise() -> Result<(), Strin
         "a",
         Command::ListSessions {
             include_archived: false,
-            query: None,
         },
     )
     .await?;

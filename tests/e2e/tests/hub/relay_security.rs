@@ -397,7 +397,6 @@ async fn relay_and_lan_reject_browser_origin_and_malformed_upgrades() -> Result<
         "e2e-origin-healthy",
         Command::ListSessions {
             include_archived: false,
-            query: None,
         },
         Reply::Sessions { sessions } => sessions
     );

@@ -65,7 +65,6 @@ describe("对话与输入核心交互回归", () => {
       id: "q1",
       text: "带图消息",
       images: [FULL_IMG],
-      queued_at: 10,
     };
     const cmds: Command[] = [];
     const { bridge, emit } = createTestBridge({
@@ -95,7 +94,7 @@ describe("对话与输入核心交互回归", () => {
     // 1. 原地编辑排队消息直接下发 update_queued_message，不破坏当前草稿。
     setDraft("s1", { text: "写到一半的草稿", images: [] });
     useMesh.setState({
-      queues: { s1: [{ id: "q1", text: "带图消息", images: [STRIPPED_IMG], queued_at: 10 }] },
+      queues: { s1: [{ id: "q1", text: "带图消息", images: [STRIPPED_IMG] }] },
     });
     const view = render(<Composer session={s1} />);
     fireEvent.click(screen.getByTitle("编辑排队消息"));
@@ -144,8 +143,14 @@ describe("对话与输入核心交互回归", () => {
       steer: false,
       idempotency_key: "k-q",
     });
-    expect(queuedReply.type === "message_accepted" && queuedReply.queue_id).toBeTruthy();
-    const queueId = queuedReply.type === "message_accepted" ? queuedReply.queue_id! : "";
+    expect(queuedReply.type === "message_accepted" && queuedReply.queued).toBeTruthy();
+    const detail = await mockBridge.invoke(MOCK_HUB_ID, {
+      type: "get_session",
+      session_id: "s-agy",
+      limit: 10,
+    });
+    if (detail.type !== "session_detail" || !detail.queue[0]) throw new Error("待撤回项未进入队列");
+    const queueId = detail.queue[0].id;
     const cancelled = await mockBridge.invoke(MOCK_HUB_ID, {
       type: "cancel_queued_message",
       session_id: "s-agy",

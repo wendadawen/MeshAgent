@@ -9,7 +9,7 @@ use super::*;
 use crate::storage::StoredLink;
 
 #[tokio::test]
-async fn unicode_case_fold_in_list_sessions_and_external_mcps_and_link_errors()
+async fn unicode_case_fold_in_search_sessions_and_external_mcps_and_link_errors()
 -> Result<(), StoreError> {
     let store = SqliteStore::open_in_memory().await?;
     store
@@ -21,8 +21,8 @@ async fn unicode_case_fold_in_list_sessions_and_external_mcps_and_link_errors()
             false,
         ))
         .await?;
-    assert_eq!(store.list_sessions(false, Some("café")).await?.len(), 1);
-    assert_eq!(store.list_sessions(false, Some("über")).await?.len(), 1);
+    assert_eq!(store.search_sessions("café", false, None).await?.len(), 1);
+    assert_eq!(store.search_sessions("über", false, None).await?.len(), 1);
 
     let mcp1 = ExternalMcpServer {
         name: "CAFÉ".into(),

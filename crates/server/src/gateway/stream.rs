@@ -410,10 +410,7 @@ fn apply_focus(
 }
 
 fn is_emergency_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::InterruptSession { .. } | Command::InterruptSessionAll { .. } | Command::StopHub
-    )
+    matches!(command, Command::InterruptSession { .. } | Command::StopHub)
 }
 
 #[cfg(test)]

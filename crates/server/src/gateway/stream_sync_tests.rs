@@ -22,7 +22,6 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
     let msg = QueuedMessage {
         id: "q".into(),
         text: "正文".into(),
-        queued_at: 2,
         images: vec![img],
     };
     let ev_frame = |event| ServerFrame::Event {

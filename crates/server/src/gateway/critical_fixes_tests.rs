@@ -282,21 +282,12 @@ async fn bug912_emergency_controls_bypass_saturated_regular_inflight_and_stay_bo
         } if err.code == ErrorCode::RateLimited
     ));
 
-    // 2. 常规槽满载时 InterruptSession / InterruptSessionAll / StopHub 均立即穿透进入业务分发，不被 RateLimited 饿死。
-    for (id, command) in [
-        (
-            2,
-            Command::InterruptSession {
-                session_id: session.id.clone(),
-            },
-        ),
-        (
-            3,
-            Command::InterruptSessionAll {
-                session_id: session.id.clone(),
-            },
-        ),
-    ] {
+    // 2. 常规槽满载时 InterruptSession / StopHub 均立即穿透进入业务分发，不被 RateLimited 饿死。
+    {
+        let id = 2;
+        let command = Command::InterruptSession {
+            session_id: session.id.clone(),
+        };
         assert!(
             handle_client_with_emergency(&conn, &emergency, ClientFrame::Request { id, command })
                 .await
@@ -337,12 +328,6 @@ async fn bug912_emergency_controls_bypass_saturated_regular_inflight_and_stay_bo
         (
             5,
             Command::InterruptSession {
-                session_id: session.id.clone(),
-            },
-        ),
-        (
-            6,
-            Command::InterruptSessionAll {
                 session_id: session.id.clone(),
             },
         ),

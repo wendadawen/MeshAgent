@@ -107,7 +107,6 @@ pub enum Reply {
     },
     MessageAccepted {
         queued: bool,
-        queue_id: Option<String>,
     },
     /// 撤回排队消息后返回包含原始图片附件的完整排队项，供前端无损还原至输入框。
     QueuedMessage {
@@ -266,8 +265,8 @@ impl fmt::Debug for Reply {
             Self::CollabTurnEvents { events, has_more } => {
                 fmt_reply_struct!(f, "CollabTurnEvents", events, has_more)
             }
-            Self::MessageAccepted { queued, queue_id } => {
-                fmt_reply_struct!(f, "MessageAccepted", queued, queue_id)
+            Self::MessageAccepted { queued } => {
+                fmt_reply_struct!(f, "MessageAccepted", queued)
             }
             Self::QueuedMessage { message } => fmt_reply_struct!(f, "QueuedMessage", message),
             Self::Processes { processes } => fmt_reply_struct!(f, "Processes", processes),

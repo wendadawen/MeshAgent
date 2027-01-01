@@ -44,7 +44,6 @@ export interface RemoteSnapshotPayload {
   image_base64: string;
   width: number;
   height: number;
-  captured_at: number;
 }
 
 interface EncodedFrame {
@@ -386,7 +385,6 @@ export async function captureSessionSnapshot(
       image_base64: "",
       width: 0,
       height: 0,
-      captured_at: Date.now(),
     };
   }
 
@@ -434,7 +432,6 @@ export async function captureSessionSnapshot(
       image_base64: frame?.base64 ?? "",
       width: frame?.width ?? 0,
       height: frame?.height ?? 0,
-      captured_at: Date.now(),
     };
   })();
 

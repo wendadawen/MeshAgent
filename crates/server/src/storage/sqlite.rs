@@ -408,15 +408,7 @@ impl SqliteStore {
         Ok(max_val)
     }
 
-    pub async fn list_sessions(
-        &self,
-        include_archived: bool,
-        query: Option<&str>,
-    ) -> Result<Vec<Session>, StoreError> {
-        let needle = query
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_lowercase);
+    pub async fn list_sessions(&self, include_archived: bool) -> Result<Vec<Session>, StoreError> {
         let order = "ORDER BY CASE WHEN last_user_message_at > 0 THEN last_user_message_at ELSE updated_at END DESC, created_at DESC, id ASC";
         let rows = if include_archived {
             let sql = format!("SELECT {SESSION_COLS} FROM sessions {order}");
@@ -426,20 +418,7 @@ impl SqliteStore {
             sqlx::query(&sql).fetch_all(&self.pool).await
         }
         .map_err(query_err)?;
-        let sessions = decode_session_rows(rows)?;
-        let Some(needle) = needle else {
-            return Ok(sessions);
-        };
-        Ok(sessions
-            .into_iter()
-            .filter(|session| {
-                session.title.to_lowercase().contains(&needle)
-                    || session
-                        .cwd
-                        .as_deref()
-                        .is_some_and(|cwd| cwd.to_lowercase().contains(&needle))
-            })
-            .collect())
+        decode_session_rows(rows)
     }
 
     pub async fn append_event(

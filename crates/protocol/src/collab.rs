@@ -43,9 +43,6 @@ pub struct CollabTurn {
     )]
     #[cfg_attr(test, ts(type = "number | null"))]
     pub end_seq: Option<u64>,
-    /// 有界短摘要，不落全量正文。
-    #[serde(default)]
-    pub summary: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
@@ -109,7 +106,6 @@ mod tests {
             status: CollabTurnStatus::Done,
             start_seq: Some(10),
             end_seq: Some(25),
-            summary: Some("已完成检查".into()),
             error: None,
             handled_at: Some(1_700_000_200),
             created_at: 1_700_000_000,
@@ -139,7 +135,6 @@ mod tests {
         )?;
         assert_eq!(minimal_turn.start_seq, None);
         assert_eq!(minimal_turn.end_seq, None);
-        assert_eq!(minimal_turn.summary, None);
         assert_eq!(minimal_turn.error, None);
         assert_eq!(minimal_turn.handled_at, None);
         assert_eq!(minimal_turn.finished_at, None);
@@ -185,15 +180,12 @@ mod tests {
     fn collab_commands_and_replies_roundtrip() -> Result<(), serde_json::Error> {
         use crate::{Event, EventEnvelope, Reply};
 
-        let stop_all: Command =
-            serde_json::from_str(r#"{"type":"interrupt_session_all","session_id":"p1"}"#)?;
-        assert_eq!(
-            stop_all,
-            Command::InterruptSessionAll {
-                session_id: "p1".into()
-            }
+        assert!(
+            serde_json::from_str::<Command>(
+                r#"{"type":"interrupt_session_all","session_id":"p1"}"#
+            )
+            .is_err()
         );
-
         let minimal_read: Command = serde_json::from_str(
             r#"{"type":"get_collab_turn_events","parent_id":"p1","child_id":"c1","turn_id":"t1"}"#,
         )?;

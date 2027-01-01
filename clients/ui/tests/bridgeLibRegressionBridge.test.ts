@@ -462,7 +462,6 @@ describe("Mock 桥接契约与安全边界", () => {
     const list = await bridge.invoke("mock", {
       type: "list_sessions",
       include_archived: true,
-      query: null,
     });
     const sid =
       list.type === "sessions" ? list.sessions.find((s) => !s.archived && !s.parent_id)?.id : null;
@@ -558,17 +557,22 @@ describe("Mock 桥接契约与安全边界", () => {
       images: [],
       steer: false,
     });
-    if (q1.type !== "message_accepted" || !q1.queue_id) throw new Error("expected q1");
-    if (q2.type !== "message_accepted" || !q2.queue_id) throw new Error("expected q2");
+    if (q1.type !== "message_accepted" || !q1.queued) throw new Error("expected q1");
+    if (q2.type !== "message_accepted" || !q2.queued) throw new Error("expected q2");
+    const page = await bridge.invoke("mock", { type: "get_session", session_id: sid, limit: 10 });
+    if (page.type !== "session_detail") throw new Error("未收到会话详情");
+    const [first, second] = page.queue;
+    if (!first || !second) throw new Error("两条排队消息未完整返回");
+    expect([first.text, second.text]).toEqual(["promoted-1", "promoted-2"]);
     await bridge.invoke("mock", {
       type: "promote_queued_message",
       session_id: sid,
-      queue_id: q1.queue_id,
+      queue_id: first.id,
     });
     await bridge.invoke("mock", {
       type: "promote_queued_message",
       session_id: sid,
-      queue_id: q2.queue_id,
+      queue_id: second.id,
     });
     await vi.waitFor(
       () => {

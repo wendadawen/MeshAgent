@@ -166,7 +166,7 @@ async fn list_and_get_session_reject_undecodable_rows() -> Result<(), StoreError
         .await
         .map_err(query_err)?;
 
-    assert!(store.list_sessions(true, None).await.is_err());
+    assert!(store.list_sessions(true).await.is_err());
     assert!(store.list_child_sessions("p", true).await.is_err());
     assert!(store.get_session("good").await?.is_some());
     assert!(store.get_session("bad-enum").await.is_err());

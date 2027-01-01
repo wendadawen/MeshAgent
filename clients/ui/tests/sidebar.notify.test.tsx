@@ -387,7 +387,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
         usage: null,
       },
     });
-    const q1: QueuedMessage = { id: "q1", text: "补充一步", images: [], queued_at: 2_000 };
+    const q1: QueuedMessage = { id: "q1", text: "补充一步", images: [] };
     const parent = makeSession({ id: "p-main", title: "主任务", unread: true });
     const child = makeSession({ id: "c-1", parent_id: "p-main", title: "子任务", status: "idle" });
     useMesh.setState({

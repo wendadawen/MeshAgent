@@ -220,7 +220,7 @@ impl SessionManager {
         let mut current = self
             .engine
             .store
-            .list_sessions(false, None)
+            .list_sessions(false)
             .await
             .map_err(|e| SessionError::Storage(e.to_string()))?;
         self.overlay_live_sessions(&mut current).await;

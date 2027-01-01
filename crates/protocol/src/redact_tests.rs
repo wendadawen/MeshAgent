@@ -357,7 +357,6 @@ fn remote_browser_debug_redacts_url_and_base64() {
         image_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ".into(),
         width: 800,
         height: 600,
-        captured_at: 1_700_000_000_000,
     };
     let reply = Reply::WebRemoteSnapshot(snap.clone());
     for (label, text) in [

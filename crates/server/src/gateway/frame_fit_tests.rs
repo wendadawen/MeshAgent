@@ -80,7 +80,6 @@ fn oversized_queue_images_are_never_silently_cleared() {
                 id: "q1".into(),
                 text: "hi".into(),
                 images: vec![img],
-                queued_at: 1,
             }],
             queue_held: false,
             pending_approvals: Vec::new(),

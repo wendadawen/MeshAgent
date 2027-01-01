@@ -548,7 +548,6 @@ mod tests {
                 status: CollabTurnStatus::Done,
                 start_seq: None,
                 end_seq: None,
-                summary: None,
                 error: None,
                 handled_at: None,
                 created_at: 0,

@@ -30,7 +30,6 @@ async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> 
                 mime_type: "image/png".into(),
                 data_base64: "YQ==".into(),
             }],
-            queued_at: 1,
         },
         resume: true,
     };

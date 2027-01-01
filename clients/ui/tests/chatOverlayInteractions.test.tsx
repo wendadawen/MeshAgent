@@ -456,7 +456,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
   });
 
   it("Composer.recallQueued 连点仅撤回并回填一次；ModelMenu 离线禁用写入按钮", async () => {
-    const queuedItem = { id: "q1", text: "排队文本", images: [], queued_at: 100 };
+    const queuedItem = { id: "q1", text: "排队文本", images: [] };
     const cancelGate = deferred<typeof queuedItem | null>();
     const cancelSpy = vi
       .spyOn(actions, "cancelQueued")

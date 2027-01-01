@@ -125,11 +125,8 @@ pub enum Command {
     },
     /// 列出 Hub 本机目录用于新建会话时选择项目路径。
     ListDirs { path: Option<String> },
-    /// 查询会话列表（支持按关键词搜索与控制是否含归档会话）。
-    ListSessions {
-        include_archived: bool,
-        query: Option<String>,
-    },
+    /// 查询会话列表。
+    ListSessions { include_archived: bool },
     /// 跨会话全文搜索（基于 Hub SQLite FTS5 索引标题、路径与对话正文）。
     SearchSessions {
         query: String,
@@ -219,8 +216,6 @@ pub enum Command {
     ResumeQueue { session_id: String },
     /// 打断当前正在执行的轮次。
     InterruptSession { session_id: String },
-    /// 停止全部：打断顶层主会话及其全部直属且未归档子会话（不影响后台任务）。
-    InterruptSessionAll { session_id: String },
     /// 只读分页读取某轮协作的受限事件快照（严格截断至 `[start_seq, end_seq]`，绝不消费 `handled_at`）。
     GetCollabTurnEvents {
         parent_id: String,

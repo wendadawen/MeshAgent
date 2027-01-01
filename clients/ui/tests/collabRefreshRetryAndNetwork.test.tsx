@@ -30,7 +30,6 @@ function makeChild(turnStatus: "running" | "done"): CollabChild {
         status: turnStatus,
         start_seq: 1,
         end_seq: turnStatus === "done" ? 2 : null,
-        summary: "摘要",
         error: null,
         handled_at: null,
         created_at: Date.now() - 1000,
@@ -320,7 +319,7 @@ describe("CollabRows pendingForceRefreshRef 边界行为", () => {
     const baseChild = makeChild("running");
     const childWithoutSummary: CollabChild = {
       ...baseChild,
-      turns: [{ ...baseChild.turns[0]!, summary: null, error: null }],
+      turns: [{ ...baseChild.turns[0]!, error: null }],
     };
     useMesh.setState({
       collabTurnEvents: {

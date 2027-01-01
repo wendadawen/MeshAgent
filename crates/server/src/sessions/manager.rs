@@ -338,12 +338,11 @@ impl SessionManager {
     pub async fn list_sessions(
         &self,
         include_archived: bool,
-        query: Option<&str>,
     ) -> Result<Vec<Session>, SessionError> {
         let mut sessions = self
             .engine
             .store
-            .list_sessions(include_archived, query)
+            .list_sessions(include_archived)
             .await
             .map_err(engine::map_store)?;
         self.overlay_live_sessions(&mut sessions).await;
@@ -375,7 +374,7 @@ impl SessionManager {
                 );
             }
         }
-        match self.engine.store.list_sessions(false, None).await {
+        match self.engine.store.list_sessions(false).await {
             Ok(sessions) => {
                 for session in sessions {
                     if session.archived || seen_ids.contains(&session.id) {

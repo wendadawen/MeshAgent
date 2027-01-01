@@ -183,7 +183,7 @@ describe("前端异步消息与重连追赶可靠性", () => {
           if (cmd.idempotency_key) sendKeys.push(cmd.idempotency_key);
           if (mode === "timeout") return Promise.reject(fail("timeout", "网络超时"));
           if (mode === "invalid") return Promise.reject(fail("invalid_input", "内容不合法"));
-          return { type: "message_accepted", queued: false, queue_id: null };
+          return { type: "message_accepted", queued: false };
         }
         if (cmd.type === "create_session") return { type: "session", ...created };
         return undefined;
@@ -368,7 +368,7 @@ describe("前端异步消息与重连追赶可靠性", () => {
     ingest([
       env(20, "s1", {
         type: "queue_updated",
-        queue: [{ id: "q-live", text: "实时排队", images: [], queued_at: 20 }],
+        queue: [{ id: "q-live", text: "实时排队", images: [] }],
       }),
     ]);
     detailReq.resolve(

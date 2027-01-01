@@ -128,7 +128,7 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
         session_id: "s1",
         event: {
           type: "queue_updated",
-          queue: [{ id: "q1", text: "旧排队", queued_at: 100, images: [] }],
+          queue: [{ id: "q1", text: "旧排队", images: [] }],
           held: true,
         },
       },
@@ -171,7 +171,7 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
     const sess = testSession({ status: "idle" });
     useMesh.setState({
       sessions: [sess],
-      queues: { s1: [{ id: "q1", text: "待发", queued_at: 1, images: [] }] },
+      queues: { s1: [{ id: "q1", text: "待发", images: [] }] },
       runStartedAt: { s1: 1234 },
       timelines: { s1: { ...EMPTY_TIMELINE, loaded: true, lastSeq: 10 } },
     });

@@ -51,7 +51,6 @@ impl fmt::Debug for RemoteBrowserSnapshot {
             .field("image_base64_len", &self.image_base64.len())
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("captured_at", &self.captured_at)
             .finish()
     }
 }

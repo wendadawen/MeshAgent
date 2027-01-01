@@ -376,7 +376,6 @@ mod tests {
                         id: "q1".into(),
                         text: "queued".into(),
                         images: vec![],
-                        queued_at: 12,
                     }],
                     held: true,
                 },

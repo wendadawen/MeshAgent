@@ -27,9 +27,7 @@ fn turn(
     round: u32,
     status: CollabTurnStatus,
 ) -> CollabTurn {
-    let mut t = sample_turn(id, parent_id, child_id, round, status);
-    t.summary = Some("不应落盘的摘要".into());
-    t
+    sample_turn(id, parent_id, child_id, round, status)
 }
 
 async fn seed(store: &SqliteStore, rows: &[(&str, Option<&str>, bool)]) -> Result<(), StoreError> {
@@ -97,7 +95,7 @@ async fn upsert_guards_identity_terminal_state_and_idempotency() -> Result<(), S
 
     let mut t1 = turn("t1", "p1", "c1", 1, CollabTurnStatus::Running);
     let inserted = store.upsert_collab_turn(&t1).await?;
-    assert_eq!(inserted.summary, None, "collab_turns 不应持久化原文/摘要");
+    assert_eq!(inserted, t1);
 
     // 显式处理回执不得消费 Running 轮次。
     assert!(

@@ -247,12 +247,7 @@ pub struct Session {
 #[cfg_attr(test, derive(TS))]
 pub struct SessionSearchHit {
     pub session_id: String,
-    pub title: String,
-    pub cwd: Option<String>,
-    pub archived: bool,
     pub snippet: String,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub updated_at: i64,
 }
 
 /// 单个会话后台常驻 CLI 子进程的实时快照（PID、内存占用与活跃时间）。
@@ -296,8 +291,6 @@ pub struct QueuedMessage {
     pub text: String,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub images: Vec<ImageAttachment>,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub queued_at: i64,
 }
 
 /// 审批或提问的决策者来源。

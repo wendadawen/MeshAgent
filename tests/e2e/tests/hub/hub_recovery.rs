@@ -42,7 +42,7 @@ async fn finish_turn1(
     cwd: &Path,
 ) -> Result<(String, String, u64), String> {
     let session_id = create_session(pool, "e2e-admin", cwd).await?;
-    let (queued, _) = send_text(pool, "e2e-admin", &session_id, "你好 MeshAgent", false).await?;
+    let queued = send_text(pool, "e2e-admin", &session_id, "你好 MeshAgent", false).await?;
     if queued {
         return Err("第 1 轮不应排队".into());
     }
@@ -82,7 +82,7 @@ async fn verify_turn2(
     }
     ensure_strict_seq(&restored.events, 0)?;
 
-    let (queued, _) = send_text(&pool, "e2e-resume", session_id, "第二轮", false).await?;
+    let queued = send_text(&pool, "e2e-resume", session_id, "第二轮", false).await?;
     if queued {
         return Err("第 2 轮不应排队".into());
     }
@@ -237,7 +237,7 @@ async fn duplicate_hub_in_same_data_dir_is_blocked_by_lock_without_resetting_ses
     let id = create_session(&pool, "e2e-lock", work.path()).await?;
     // 通过真实 [slow] 回合让该会话处于活跃 Running 态（不破坏 SqliteStore 单写者目录锁），
     // 等待首段 TextDelta 落盘进入阻塞等待后再记录基线序号。
-    let (queued, _) = send_text(&pool, "e2e-lock", &id, "[slow]", false).await?;
+    let queued = send_text(&pool, "e2e-lock", &id, "[slow]", false).await?;
     assert!(!queued, "空闲时 [slow] 不应排队");
     let slow_deadline = Instant::now() + EVENT_TIMEOUT;
     let (mut saw_start, mut saw_user, mut saw_delta) = (false, false, false);

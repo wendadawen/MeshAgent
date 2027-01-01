@@ -59,7 +59,7 @@ describe("短闪断静默宽限与无感恢复", () => {
         const custom = opts?.onInvoke?.(cmd);
         if (custom !== undefined) return await custom;
         if (cmd.type === "send_message") {
-          return { type: "message_accepted", queued: false, queue_id: null };
+          return { type: "message_accepted", queued: false };
         }
         return undefined;
       },

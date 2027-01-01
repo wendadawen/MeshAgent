@@ -38,7 +38,6 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
                     id: "q1".into(),
                     text: "pending".into(),
                     images: vec![],
-                    queued_at: 1,
                 }],
                 held: true,
             },

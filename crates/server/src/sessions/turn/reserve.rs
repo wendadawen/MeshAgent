@@ -235,7 +235,6 @@ pub(super) async fn reserve_turn(
                     status: CollabTurnStatus::Running,
                     start_seq: started_seq,
                     end_seq: None,
-                    summary: None,
                     error: None,
                     handled_at: None,
                     created_at: now_ms(),

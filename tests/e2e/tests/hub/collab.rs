@@ -1,5 +1,5 @@
 //! 对话内协作协议与网关端到端测试：顶层最新页协作状态、按轮只读受限事件快照、
-//! 停止全部范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
+//! 停止子会话范围隔离与平等 Link 协作控制及未配对/撤销拒绝。
 
 use crate::common::{
     EVENT_TIMEOUT, Running, pairing, rpc, rpc_expect, send_text, temp_dir, wait_for_event,
@@ -167,7 +167,6 @@ async fn seed_collab_turn(
         status: CollabTurnStatus::Done,
         start_seq: Some(started.seq),
         end_seq: Some(finished.seq),
-        summary: None,
         error: None,
         handled_at: None,
         created_at: 1_700_000_010,
@@ -188,7 +187,7 @@ fn find_collab<'a>(items: &'a [CollabChild], child_id: &str) -> Result<&'a Colla
 }
 
 #[tokio::test]
-async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String> {
+async fn collab_detail_turn_events_isolation_and_stop_child() -> Result<(), String> {
     let data = temp_dir()?;
     let (parent_id, other_parent, child_detach, child_stay, turn_detach_id, start_seq, end_seq) = {
         let store = SqliteStore::open(data.path())
@@ -304,7 +303,7 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         None
     );
 
-    // 3. 停止全部：父空闲但直属子忙时可打断直属子，且不影响无关独立会话。
+    // 3. 停止子会话：父空闲但直属子忙时可打断直属子，且不影响无关独立会话。
     send_text(&pool, hub, &other_parent, "[slow] 持续任务", false).await?;
     wait_text_delta(&mut events, &other_parent, "", EVENT_TIMEOUT).await?;
     send_text(&pool, hub, &child_stay, "[slow] 持续任务", false).await?;
@@ -313,8 +312,8 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
         rpc(
             &pool,
             hub,
-            Command::InterruptSessionAll {
-                session_id: parent_id.clone()
+            Command::InterruptSession {
+                session_id: child_stay.clone()
             }
         )
         .await?,
@@ -326,13 +325,13 @@ async fn collab_detail_turn_events_isolation_and_stop_all() -> Result<(), String
     assert_eq!(
         other_live.status,
         SessionStatus::Running,
-        "停止全部不得误停无关独立会话"
+        "停止子会话不得误停无关独立会话"
     );
     pairing::assert_remote_code(
         &pool,
         hub,
-        Command::InterruptSessionAll {
-            session_id: parent_id,
+        Command::InterruptSession {
+            session_id: child_stay,
         },
         ErrorCode::SessionIdle,
     )
@@ -377,20 +376,20 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
     let (first_hub, peer_hub) = ("e2e-collab-first", "e2e-collab-peer");
     let (first_pool, mut first_events) = running.connect(first_hub).await?;
 
-    // 1. 未配对连接一律拒绝协作读取与停止全部指令。
+    // 1. 未配对连接一律拒绝协作读取与停止子会话指令。
     pairing::assert_unpaired_unauthorized(
         running.ws_url(),
         running.pub_key(),
         [
             turn_events_cmd(&ask_p, &ask_of_ask, &turn_id, None, Some(50)),
-            Command::InterruptSessionAll {
+            Command::InterruptSession {
                 session_id: auto_p.clone(),
             },
         ],
     )
     .await?;
 
-    // 2. 第二台真实配对端平等拥有协作读/停止全部能力，同时仍严格遵守父子会话归属。
+    // 2. 第二台真实配对端平等拥有协作读/停止子会话能力，同时仍严格遵守父子会话归属。
     let (peer_info, peer_token, peer_pool, mut peer_events) = running
         .pair_link(&first_pool, first_hub, peer_hub, "协作测试端")
         .await?;
@@ -429,7 +428,18 @@ async fn paired_links_share_collab_controls_while_unpaired_and_revoked_are_denie
         rpc(
             &peer_pool,
             peer_hub,
-            Command::InterruptSessionAll {
+            Command::InterruptSession {
+                session_id: ask_of_auto.clone()
+            }
+        )
+        .await?,
+        Reply::Ok
+    );
+    assert_eq!(
+        rpc(
+            &peer_pool,
+            peer_hub,
+            Command::InterruptSession {
                 session_id: auto_p.clone()
             }
         )

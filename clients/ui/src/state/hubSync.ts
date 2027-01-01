@@ -324,7 +324,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
     const listToken = captureSessionListToken();
     notifyNav.markSessionsLoading(epoch);
     try {
-      const reply = await invoke({ type: "list_sessions", include_archived: true, query: null });
+      const reply = await invoke({ type: "list_sessions", include_archived: true });
       if (!current() || !claimReadSyncSeq("sessions", seq)) return;
       if (reply.type !== "sessions") return;
       restoreSessionList(reply.sessions, listToken);

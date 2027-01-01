@@ -120,7 +120,7 @@ it("忙时已有排队消息且输入为空：再按一次 Enter 或点击立即
   const running = { ...session, provider: "agy" as const, status: "running" as const };
   useMesh.setState({
     sessions: [running],
-    queues: { s1: [{ id: "q1", text: "稍后执行", images: [], queued_at: 0 }] },
+    queues: { s1: [{ id: "q1", text: "稍后执行", images: [] }] },
   });
   render(<Composer session={running} />);
   expect(screen.getByTitle("立即发送")).toBeTruthy();

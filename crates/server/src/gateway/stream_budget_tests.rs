@@ -157,7 +157,6 @@ fn heavy_read_commands_include_workspace_search_and_git_graph() {
     }));
     assert!(!super::is_heavy_read_command(&Command::ListSessions {
         include_archived: false,
-        query: None,
     }));
 }
 

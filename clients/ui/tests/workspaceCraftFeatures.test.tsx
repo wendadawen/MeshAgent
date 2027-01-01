@@ -142,7 +142,7 @@ describe("核心交互与工作区能力回归", () => {
     render(
       <QueueTray
         sessionId="s1"
-        queue={[{ id: "q1", text: "第一条排队", images: [], queued_at: 10 }]}
+        queue={[{ id: "q1", text: "第一条排队", images: [] }]}
         held={true}
         interactive={true}
         archived={false}
@@ -290,10 +290,6 @@ describe("核心交互与工作区能力回归", () => {
             hits: [
               {
                 session_id: "s2",
-                title: "架构讨论",
-                cwd: "/repo/mesh",
-                archived: false,
-                updated_at: 100,
                 snippet: "这里提到了 FTS5 全文搜索实现细节",
               },
             ],

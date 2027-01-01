@@ -172,7 +172,7 @@ async fn concurrent_reorder_pinned_sessions_keeps_unique_descending_pinned_at() 
         m.reorder_pinned_sessions(&rev)
     );
     let _ = (r1?, r2?);
-    let mut listed = m.list_sessions(false, None).await?;
+    let mut listed = m.list_sessions(false).await?;
     listed.retain(|s| s.pinned_at.is_some());
     listed.sort_by_key(|a| std::cmp::Reverse(a.pinned_at));
     let stamps: Vec<i64> = listed.iter().filter_map(|s| s.pinned_at).collect();
@@ -346,7 +346,6 @@ async fn promote_idle_before_commit_failure_restores_original_fifo_order() -> Te
                 id: id.into(),
                 text: id.into(),
                 images: Vec::new(),
-                queued_at: 1,
             });
         }
     }

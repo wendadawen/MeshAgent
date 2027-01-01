@@ -244,9 +244,9 @@ async fn live_events_and_list_snapshots_strip_payloads_while_turn_read_keeps_err
     );
     assert_eq!(ctx.collab_since(seq_before_mark).await?.len(), 1);
 
-    // 4. 实时事件与列表快照均不含 summary 或原始 error 字符串；授权按轮读取与事件回放保留错误详情。
+    // 4. 实时事件与列表快照均不含 原始 error 字符串；授权按轮读取与事件回放保留错误详情。
     for turn in ctx.collab_since(base_seq).await? {
-        assert_eq!((turn.summary.as_ref(), turn.error.as_ref()), (None, None));
+        assert!(turn.error.is_none());
         let raw = serde_json::to_string(&turn)?;
         assert!(!raw.contains("SECRET_BODY_ALPHA") && !raw.contains("子任务执行失败"));
     }
@@ -257,7 +257,7 @@ async fn live_events_and_list_snapshots_strip_payloads_while_turn_read_keeps_err
         .await?;
     let children = ctx.children().await?;
     for turn in listed.iter().chain(children[0].turns.iter()) {
-        assert_eq!((turn.summary.as_ref(), turn.error.as_ref()), (None, None));
+        assert!(turn.error.is_none());
     }
     assert_eq!(
         ctx.read_turn(&child_id, Some(&t_fail))
@@ -419,7 +419,6 @@ async fn read_collab_turn_filters_rollback_in_desc_and_guards_running_next_turn(
         status: Done,
         start_seq: Some(saved[0].seq),
         end_seq: saved.last().map(|e| e.seq),
-        summary: None,
         error: None,
         handled_at: None,
         created_at: 1,
@@ -477,7 +476,6 @@ async fn read_collab_turn_filters_rollback_in_desc_and_guards_running_next_turn(
         status: Running,
         start_seq: Some(run_start),
         end_seq: None,
-        summary: None,
         error: None,
         handled_at: None,
         created_at: 3,
@@ -515,7 +513,6 @@ async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestRe
                 status,
                 start_seq: Some(1),
                 end_seq: finished_at.map(|_| 2),
-                summary: None,
                 error: (status == Error).then(|| "boom".into()),
                 handled_at: None,
                 created_at: round as i64,

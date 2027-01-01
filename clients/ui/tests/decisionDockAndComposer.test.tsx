@@ -187,7 +187,6 @@ describe("停靠决策卡与子会话原地审批", () => {
                 status: "running",
                 start_seq: 1,
                 end_seq: null,
-                summary: "正在运行回归测试",
                 error: null,
                 handled_at: null,
                 created_at: Date.now() - 12_000,
@@ -237,9 +236,9 @@ describe("停靠决策卡与子会话原地审批", () => {
       }),
     );
 
-    // 协作区子会话行展示运行耗时与单行进展摘要。
+    // 协作区显示子会话名称和运行耗时。
     fireEvent.click(screen.getByRole("button", { name: /协作/ }));
-    expect(screen.getByText("正在运行回归测试")).toBeTruthy();
+    expect(screen.getByText("修复单测")).toBeTruthy();
     expect(screen.getByText(/1[0-9]s/)).toBeTruthy();
   });
 

@@ -134,7 +134,7 @@ describe("client 状态与桥接终审回归", () => {
     ingest([
       env(45, "s1", {
         type: "queue_updated",
-        queue: [{ id: "q-stale", text: "旧排队", images: [], queued_at: 1 }],
+        queue: [{ id: "q-stale", text: "旧排队", images: [] }],
       }),
     ]);
     req2.resolve(
@@ -401,7 +401,6 @@ describe("client 状态与桥接终审回归", () => {
       status: "running",
       start_seq: 1,
       end_seq: null,
-      summary: null,
       error: null,
       handled_at: null,
       created_at: 100,

@@ -71,7 +71,7 @@ async fn cleanup_preserves_every_decodable_event_and_backs_up_once()
     let profiles = store.get_agent_profiles("s").await?;
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].external_id.as_deref(), Some("abc"));
-    assert_eq!(store.list_sessions(false, None).await?.len(), 1);
+    assert_eq!(store.list_sessions(false).await?.len(), 1);
     assert_eq!(store.list_events_since(0, 1).await?, [first]);
     assert_eq!(
         store.get_meta("event_contract").await?.as_deref(),
