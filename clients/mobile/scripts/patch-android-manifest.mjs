@@ -403,7 +403,10 @@ function findBlockRange(masked, headerRe, start = 0, end = masked.length) {
 
 export function patchBuildGradleKts(rawSource) {
   // 业务逻辑全部在 Rust 与 WebView 中，默认关闭 R8 全量字节码裁剪（节省约 40-50s），需要时可通过 MESH_ANDROID_MINIFY=1 开启。
-  let source = rawSource;
+  // 已初始化的 Gradle 工程会保留首次生成时的最低版本。
+  const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const minSdk = config.bundle.android.minSdkVersion;
+  let source = rawSource.replace(/^(\s*)minSdk\s*=\s*\d+\b/m, (_, indent) => `${indent}minSdk = ${minSdk}`);
   const masked = maskKotlinComments(source);
   const buildTypes = findBlockRange(masked, /\bbuildTypes\s*\{/g);
   const releaseBlock = buildTypes

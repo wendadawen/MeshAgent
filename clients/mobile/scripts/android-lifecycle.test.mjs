@@ -1,3 +1,4 @@
+import { patchBuildGradleKts } from "./patch-android-manifest.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -45,6 +46,10 @@ test("热点关闭和共享接口清空也唤醒，粘性广播只初始化", ()
 test("最低系统支持公共下载目录，删除私有目录回退", () => {
   const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url)));
   assert.equal(config.bundle.android.minSdkVersion, 29);
+  const oldProject = "android { defaultConfig {\n minSdk = 24\n } buildTypes { release { isMinifyEnabled = true } } }";
+  const patched = patchBuildGradleKts(oldProject);
+  assert.ok(patched.includes("minSdk = " + config.bundle.android.minSdkVersion));
+  assert.equal(patchBuildGradleKts(patched), patched);
   const saver = source("AndroidFileSaver");
   assert.doesNotMatch(saver, /getExternalFilesDir|filesDir|\.part/);
   assert.match(saver, /MediaStore\.Downloads\.RELATIVE_PATH, Environment\.DIRECTORY_DOWNLOADS/);
