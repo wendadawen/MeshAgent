@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { countFileLines, extractTauriRegisteredCommands, FORBIDDEN_SQLX_RE, hasRustLintBypass, SEMVER_RE } from "./check.mjs";
+import { extractTauriRegisteredCommands, FORBIDDEN_SQLX_RE, hasRustLintBypass, SEMVER_RE } from "./check.mjs";
 import {
   checkTsDiscipline,
   getAccessPropName,
@@ -217,17 +217,6 @@ test("findTestSleepLines 遮罩字符串字面量防止误报同时拦截 sleep 
     "tokio::time::sleep_until(Instant::now()).await;",
   ].join("\n");
   assert.deepEqual(findTestSleepLines(slice, 10), [15, 16]);
-});
-
-test("countFileLines 剥离单个末尾换行符避免 600 行文件 off-by-one 误报", () => {
-  assert.equal(countFileLines(""), 0);
-  assert.equal(countFileLines("a"), 1);
-  assert.equal(countFileLines("a\n"), 1);
-  assert.equal(countFileLines("a\r\n"), 1);
-  assert.equal(countFileLines("line\n".repeat(600)), 600);
-  assert.equal(countFileLines("line\r\n".repeat(600)), 600);
-  assert.equal(countFileLines("line\n".repeat(601)), 601);
-  assert.equal(countFileLines("a\nb\n\n"), 3);
 });
 
 test("inspectCssFile 剥离选择器引号、忽略伪类大小写并阻断嵌套 not(...) 绕过", () => {

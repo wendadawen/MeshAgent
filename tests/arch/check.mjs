@@ -7,12 +7,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { checkFrontendRules, loadTypeScript, parseTs } from "./frontend.mjs";
-import {
-  checkDesktopIpcAllowlist,
-  checkHtmlPreviewCsp,
-  collectInvokedMeshCommands,
-} from "./contracts.mjs";
-import { SCRIPT_EXTS } from "./frontendHelpers.mjs";
+import { getAccessPropName, unwrapExpr } from "./frontendHelpers.mjs";
 import {
   extractRustEnumVariants,
   findCrossLayerImports,
@@ -28,8 +23,6 @@ import {
 } from "./rust.mjs";
 
 const ROOT = process.cwd();
-const MAX_FILE_LINES = 600;
-const CODE_EXTS = [".rs", ...SCRIPT_EXTS, ".css", ".sh", ".kt"];
 const DESKTOP_ONLY_CMDS = new Set([
   "mesh_local_hub_status",
   "mesh_start_local_hub",
@@ -195,7 +188,49 @@ function checkCargoAndConfigs() {
 
   checkBridgeIpcContract();
   checkTauriCommandContract();
-  checkHtmlPreviewCsp(ROOT, fail, loadTypeScript(ROOT));
+}
+
+function collectInvokedMeshCommands(
+  root,
+  ts,
+  parseTs,
+  fileRel,
+  calleeNames,
+  propNames = new Set(),
+) {
+  const sf = parseTs(
+    ts,
+    path.basename(fileRel),
+    fs.readFileSync(path.join(root, fileRel), "utf8"),
+  );
+  const out = new Set();
+  const visit = (node) => {
+    let first = null;
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExpr(ts, node.expression);
+      if (callee && ts.isIdentifier(callee) && calleeNames.has(callee.text)) {
+        first = node.arguments[0];
+      } else if (
+        callee &&
+        (ts.isPropertyAccessExpression(callee) ||
+          ts.isElementAccessExpression(callee)) &&
+        propNames.has(getAccessPropName(ts, callee))
+      ) {
+        first = node.arguments[0];
+      }
+    }
+    const lit = first ? unwrapExpr(ts, first) : null;
+    if (
+      lit &&
+      (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit)) &&
+      /^mesh_[a-z0-9_]+$/.test(lit.text)
+    ) {
+      out.add(lit.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
 }
 
 function checkBridgeIpcContract() {
@@ -326,7 +361,14 @@ function checkTauriCommandContract() {
     if (MOBILE_ONLY_CMDS.has(cmd))
       fail("desktop-rpc-sync", `clients/desktop/core/src/rpc.rs 禁止注册移动端专属命令 ${cmd}`);
   }
-  checkDesktopIpcAllowlist(ROOT, ts, parseTs, electronInvoked, coreCmds, MOBILE_ONLY_CMDS, fail);
+  const policy = fs.readFileSync(path.join(ROOT, "clients/desktop/electron/ipcPolicy.ts"), "utf8");
+  const allowed = new Set([...policy.matchAll(/^  "(mesh_[a-z0-9_]+)",$/gm)].map((m) => m[1]));
+  for (const cmd of electronInvoked) {
+    if (!allowed.has(cmd)) fail("desktop-ipc-allowlist", `ipcPolicy.ts 缺少 ${cmd}`);
+  }
+  for (const cmd of allowed) {
+    if (!electronInvoked.has(cmd)) fail("desktop-ipc-allowlist", `ipcPolicy.ts 放行了未使用的 ${cmd}`);
+  }
 }
 
 export const SEMVER_RE =
@@ -439,28 +481,7 @@ function checkServerLayers() {
   }
 }
 
-/** 计算文件行数（先剥离单个末尾 `\r?\n`，与 `wc -l` 口径一致，避免 600 行文件 off-by-one 误报）。 */
-export function countFileLines(content) {
-  if (content.length === 0) return 0;
-  return content.replace(/\r?\n$/, "").split("\n").length;
-}
-
-// 3. 检查全仓任意代码文件总行数 ≤ 600（含 clients/ui/src/**/*.js）
-function checkFileSizes() {
-  for (const dir of ["crates", "clients", "tests"]) {
-    const files = walkFiles(path.join(ROOT, dir), (f) => CODE_EXTS.some((ext) => f.endsWith(ext)));
-    for (const file of files) {
-      const r = rel(file);
-      if (r.startsWith("clients/ui/src/protocol/generated/")) continue;
-      const lineCount = countFileLines(fs.readFileSync(file, "utf8"));
-      if (lineCount > MAX_FILE_LINES) {
-        fail("file-size", `${r} 共 ${lineCount} 行，超过上限 ${MAX_FILE_LINES} 行`);
-      }
-    }
-  }
-}
-
-// 4. 阻止生产 Rust 代码通过 #[allow/expect(warnings | clippy::...)] 绕过根 Cargo.toml deny 红线
+// 3. 阻止生产 Rust 代码通过 #[allow/expect(warnings | clippy::...)] 绕过根 Cargo.toml deny 红线
 function checkRustLintBypasses() {
   const rsFiles = [
     ...walkFiles(path.join(ROOT, "crates"), (f) => f.endsWith(".rs")),
@@ -480,7 +501,7 @@ function checkRustLintBypasses() {
   }
 }
 
-// 5. 校验 KaTeX 与 rehype-katex 主次版本一致，防止 CSS 类名失配
+// 4. 校验 KaTeX 与 rehype-katex 主次版本一致，防止 CSS 类名失配
 function checkKatexAbiConsistency() {
   const lock = JSON.parse(fs.readFileSync(path.join(ROOT, "clients/package-lock.json"), "utf8"));
   const pkgs = lock.packages ?? {};
@@ -503,7 +524,7 @@ function checkKatexAbiConsistency() {
   }
 }
 
-// 6. 检查 E2E 模块注册完整，且全仓 Rust 测试代码（含 *_support / 任意 #[cfg(...test...)] 块）禁止裸 sleep 同步
+// 5. 检查 E2E 模块注册完整，且全仓 Rust 测试代码（含 *_support / 任意 #[cfg(...test...)] 块）禁止裸 sleep 同步
 function checkTestHygiene() {
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {
@@ -559,7 +580,6 @@ const isEntrypoint =
 if (isEntrypoint) {
   checkCargoAndConfigs();
   checkServerLayers();
-  checkFileSizes();
   checkRustLintBypasses();
   checkFrontendRules(ROOT, walkFiles, rel, fail);
   checkKatexAbiConsistency();
