@@ -15,6 +15,7 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 2048;
 pub(super) const SUMMARY_EVENT_TYPES: &[&str] = &[
     "user_message",
     "user_steered",
+    "turn_started",
     "text_delta",
     "stream_rollback",
     "tool_started",
@@ -25,6 +26,7 @@ pub(super) const SUMMARY_EVENT_TYPES: &[&str] = &[
 const RECOVERY_EVENT_TYPES: &[&str] = &[
     "user_message",
     "user_steered",
+    "turn_started",
     "text_delta",
     "stream_rollback",
     "tool_started",
@@ -258,8 +260,19 @@ pub(super) fn render_event_summary<'a>(
         *chars = 0;
     };
 
+    let mut current_turn = None;
     for env in events {
         match &env.event {
+            Event::TurnStarted { turn_id, .. } => {
+                flush_reply(
+                    &mut blocks,
+                    &mut flushed_replies,
+                    &mut reply,
+                    &mut reply_chars,
+                );
+                flushed_replies.clear();
+                current_turn = Some(turn_id);
+            }
             Event::TextDelta { text } => {
                 reply_chars = reply_chars.saturating_add(text.chars().count());
                 reply.push_str(text);
@@ -299,8 +312,12 @@ pub(super) fn render_event_summary<'a>(
                     &mut reply,
                     &mut reply_chars,
                 );
-                // 跨用户/插话边界后的回滚不得再抹除上一轮已刷入的助手回复块。
-                flushed_replies.clear();
+                // 仅同一轮的插话可跨越，缺少轮首时保留此前的答复。
+                if !matches!(&env.event, Event::UserSteered{turn_id,..} if Some(turn_id)==current_turn)
+                {
+                    flushed_replies.clear();
+                    current_turn = None;
+                }
                 let stripped = strip_continuity_preamble(text.as_str());
                 let raw_shown = if opts.trim_user_text {
                     stripped.trim()

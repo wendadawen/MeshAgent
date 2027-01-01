@@ -265,6 +265,7 @@ async fn authorized_files_download_original_bytes_and_scope_boundaries_hold() ->
                 hub,
                 Command::ListDirs {
                     path: Some(dir.display().to_string()),
+                    after: None,
                 },
                 Reply::Dirs { selection_error, .. } => selection_error
             );

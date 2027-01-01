@@ -261,6 +261,51 @@ fn summary_keeps_images_empty_failed_tools_rollback_across_tool_and_truncation_e
 }
 
 #[test]
+fn same_turn_rollback_preserves_steer_in_summary() {
+    let events = [
+        env(
+            1,
+            Event::TurnStarted {
+                turn_id: "t".into(),
+                kind: TurnKind::Chat,
+            },
+        ),
+        env(
+            2,
+            Event::TextDelta {
+                text: "已确认废稿🚀".into(),
+            },
+        ),
+        env(
+            3,
+            Event::UserSteered {
+                turn_id: "t".into(),
+                text: "补充".into(),
+                images: vec![],
+            },
+        ),
+        env(
+            4,
+            Event::StreamRollback {
+                channel: StreamChannel::Text,
+                chars: 3,
+            },
+        ),
+        env(
+            5,
+            Event::TextDelta {
+                text: "终稿".into(),
+            },
+        ),
+    ];
+    let summary = render_disconnected_tail(&events);
+    assert!(!summary.contains("废稿"));
+    for kept in ["已确认", "补充", "终稿"] {
+        assert!(summary.contains(kept));
+    }
+}
+
+#[test]
 fn stream_rollback_does_not_erase_assistant_reply_across_user_or_steer_boundary() {
     let events = vec![
         env(

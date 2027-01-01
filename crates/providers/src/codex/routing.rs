@@ -69,10 +69,11 @@ async fn deliver(
         return;
     };
     // 取消态仍须放行 tokenUsage/updated 以记录本轮消耗并推高基线，避免把中断轮消耗转嫁到下一轮。
-    if state.flags.is_cancelled()
+    let cancelled = state.flags.is_cancelled();
+    if cancelled
         && !matches!(
             method.as_str(),
-            "turn/completed" | "thread/tokenUsage/updated"
+            "turn/completed" | "thread/tokenUsage/updated" | "item/completed"
         )
     {
         return;
@@ -140,7 +141,7 @@ async fn deliver(
     if matches!(method.as_str(), "item/started" | "item/completed")
         && params.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction")
     {
-        if method == "item/completed" {
+        if !cancelled && method == "item/completed" {
             let status = params
                 .pointer("/item/status")
                 .and_then(Value::as_str)
@@ -198,8 +199,12 @@ async fn deliver(
     if method == "item/completed" {
         let (events, resolved_tool, buffered_output) = {
             let mut stream = state.turn_stream.lock().await;
-            let events = stream.completion_events(&params);
-            let resolved_tool = stream.claim_tool_completion_resolved(&params);
+            let events = if cancelled {
+                Vec::new()
+            } else {
+                stream.completion_events(&params)
+            };
+            let resolved_tool = stream.claim_tool_completion_resolved(&params, cancelled);
             let output = resolved_tool
                 .is_some()
                 .then(|| stream.take_command_output(&params))

@@ -5,16 +5,10 @@ use serde_json::json;
 use super::*;
 
 fn start_msg(model: Option<&str>, usage: Option<Value>) -> Value {
-    let mut message = serde_json::Map::new();
-    if let Some(m) = model {
-        message.insert("model".into(), json!(m));
-    }
-    if let Some(u) = usage {
-        message.insert("usage".into(), u);
-    }
+    let message = json!({"model":model,"usage":usage});
     json!({
         "type": "stream_event",
-        "event": { "type": "message_start", "message": Value::Object(message) }
+        "event": { "type": "message_start", "message": message }
     })
 }
 
@@ -90,7 +84,7 @@ fn parses_claude_streaming_deltas_tools_and_error_results() {
                 total_tokens: 60,
                 cache_read_tokens: 40,
                 cache_creation_tokens: 5,
-                inferences: None,
+                ..TurnUsage::default()
             })
         ))
     );
@@ -152,6 +146,7 @@ fn measures_streamed_request_instead_of_turn_totals_and_ignores_cost_field() {
                 total_tokens: 663_046,
                 cache_read_tokens: 0,
                 cache_creation_tokens: 0,
+                inference_totals: None,
                 inferences: Some(vec![TurnInference {
                     model: Some("claude-sonnet".into()),
                     input_tokens: 68_000,
@@ -299,10 +294,13 @@ fn records_multi_step_inferences_filtering_subagents_synthetic_and_capping_at_64
         &json!({ "type": "result", "usage": { "input_tokens": 9999, "output_tokens": 9999 } }),
         t0 + Duration::from_secs(20),
     );
-    let steps = capped
-        .and_then(|(_, _, u)| u)
-        .and_then(|u| u.inferences)
-        .unwrap_or_default();
+    let usage = capped.and_then(|(_, _, u)| u).expect("用量");
+    let raw = serde_json::to_value(&usage).expect("序列化");
+    assert_eq!(
+        raw["inference_totals"],
+        json!({"steps":69,"output_tokens":2484,"stream_ms":1380})
+    );
+    let steps = usage.inferences.unwrap_or_default();
     assert_eq!(steps.len(), MAX_TURN_INFERENCES);
     assert_eq!(steps[0].input_tokens, 1);
     assert_eq!(
@@ -380,7 +378,7 @@ fn skips_incomplete_unclosed_fallback_steps_and_isolates_turns() {
             total_tokens: 5_110,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            inferences: None,
+            ..TurnUsage::default()
         })
     );
 

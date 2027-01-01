@@ -328,8 +328,9 @@ impl ProviderRegistry {
             let warm = {
                 let mut guard = self.state.quota_cache.lock().await;
                 guard.get_mut(&kind).and_then(|entry| {
-                    if entry.disk_warm {
+                    if entry.disk_warm && entry.generation == driver.quota_generation() {
                         entry.disk_warm = false;
+                        entry.prune(kind, crate::quota::now_epoch_ms());
                         Some(entry.snapshot.clone())
                     } else {
                         None
@@ -545,9 +546,27 @@ fn ensure_quota_flight(
                 driver.probe_quota().await
             })
             .await;
+            let generation = driver.quota_generation();
             let mut cache = task_state.quota_cache.lock().await;
+            if generation != driver.quota_generation() {
+                return (
+                    ProviderQuotaSnapshot {
+                        stale: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
             let is_stale = task_state.quota_flight.is_stale(kind, id);
-            apply_quota_probe(&mut cache, kind, probed, is_stale)
+            let invalidated = cache
+                .get(&kind)
+                .is_some_and(|entry| entry.generation != generation);
+            if invalidated {
+                cache.remove(&kind);
+            }
+            let (snapshot, persist) =
+                apply_quota_probe(&mut cache, kind, generation, probed, is_stale);
+            (snapshot, persist || invalidated)
         },
     )
 }

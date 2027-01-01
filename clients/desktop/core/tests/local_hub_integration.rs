@@ -241,17 +241,18 @@ async fn local_hub_starts_pairs_first_link_and_stops_by_command() -> Result<(), 
 #[cfg(unix)]
 mod signals {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
     use tokio::io::AsyncReadExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type SignalWatcher = tokio::task::JoinHandle<std::io::Result<String>>;
 
     // 通过公开启动接口托管脚本。用具名管道 `alive` 将测试监听套接字与子进程生命周期绑定，
     // 防止提前释放临时端口被并行测试复用，同时在子进程退出时立即释放端口。
     async fn managed_shell(
         dir: &Path,
         trap: &str,
-    ) -> Result<(LocalHub, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>> {
+    ) -> Result<(LocalHub, SignalWatcher), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let alive = dir.join("alive");
@@ -262,17 +263,17 @@ mod signals {
         let alive_for_watch = alive.clone();
         let watcher = tokio::spawn(async move {
             let _keep = listener;
-            if let Ok(mut rd) = tokio::fs::File::open(&alive_for_watch).await {
-                let mut buf = [0u8; 1];
-                let _ = rd.read(&mut buf).await;
-            }
+            // 沿同一条管道接收 TERM 回执和退出 EOF，信号处理期间无需再创建文件。
+            let mut rd = tokio::fs::File::open(&alive_for_watch).await?;
+            let mut reply = String::new();
+            rd.read_to_string(&mut reply).await?;
+            Ok(reply)
         });
         let script = dir.join("mesh-server");
         std::fs::write(
-            &script,
+            script.with_extension("sh"),
             format!(
-                r#"#!/bin/sh
-cd "$MESHAGENT_HOME" || exit 1
+                r#"cd "$MESHAGENT_HOME" || exit 1
 mkfifo hold || exit 1
 exec 3<>hold
 exec 4>alive
@@ -282,7 +283,13 @@ read -r line <&3
 "#
             ),
         )?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        symlink(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../tests/fixtures/run-script.sh"
+            ),
+            &script,
+        )?;
         let hub = LocalHub::with_options(LocalHubOptions {
             data_dir: Some(dir.to_owned()),
             server_bin: Some(script),
@@ -307,17 +314,13 @@ read -r line <&3
     #[tokio::test]
     async fn stop_managed_sends_sigterm_before_sigkill() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let (hub, watcher) = managed_shell(dir.path(), "printf term >term.flag; exit 0").await?;
+        let (hub, watcher) = managed_shell(dir.path(), "printf term >&4; exit 0").await?;
         timeout(
             STOP_WAIT,
             tokio::task::spawn_blocking(move || hub.stop_managed()),
         )
         .await??;
-        timeout(STOP_WAIT, watcher).await??;
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("term.flag"))?,
-            "term"
-        );
+        assert_eq!(timeout(STOP_WAIT, watcher).await???, "term");
         Ok(())
     }
 
@@ -328,7 +331,7 @@ read -r line <&3
         let _cleanup = ManagedHubGuard(&hub);
         // 进程忽略 TERM 且阻塞在自身持有的管道上，只有强杀并确认退出后才能报告成功。
         assert!(timeout(STOP_WAIT, hub.stop_embedded_for_update()).await??);
-        timeout(STOP_WAIT, watcher).await??;
+        assert!(timeout(STOP_WAIT, watcher).await???.is_empty());
         assert!(!timeout(STOP_WAIT, hub.stop_embedded_for_update()).await??);
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! `ClaudeSession::drop` 生命周期与跨线程析构回收测试。
 
-use std::os::unix::fs::PermissionsExt;
+use crate::test_support::install_shell_script;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,9 +20,7 @@ async fn dropping_claude_session_terminates_child_releases_state_and_removes_mcp
     let bin = dir.join("fake-claude");
     let args_log = dir.join("args.log");
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-printf '%s\n' "$@" > "{}"
+        r#"printf '%s\n' "$@" > "{}"
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
 id=${{id%%\"*}}
@@ -31,15 +29,7 @@ while IFS= read -r _; do :; done
 "#,
         args_log.display()
     );
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, &script);
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),
@@ -111,24 +101,13 @@ async fn dropping_claude_session_on_plain_os_thread_kills_child_without_runtime(
     let dir = std::env::temp_dir().join(format!("mesh-claude-os-drop-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create dir");
     let bin = dir.join("fake-claude");
-    let script = r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-IFS= read -r line
+    let script = r#"IFS= read -r line
 id=${line#*\"request_id\":\"}
 id=${id%%\"*}
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
 while IFS= read -r _; do :; done
 "#;
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    // 预热脚本可执行页，避免高并发测试下首次 exec 触发控制握手超时。
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, script);
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),
@@ -179,9 +158,7 @@ fn dropping_claude_session_with_frozen_runtime_and_pinned_channel_kills_process_
     let bin = dir.join("fake-claude");
     let grand_file = dir.join("grand.pid");
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-exec 3<&0
+        r#"exec 3<&0
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
 id=${{id%%\"*}}
@@ -192,15 +169,7 @@ while IFS= read -r _; do :; done
 "#,
         grand_file.display()
     );
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, &script);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -296,9 +265,7 @@ async fn dropping_claude_session_on_live_runtime_runs_terminate_with_turn_sigter
     let term_flag = dir.join("got_term");
     let hold_fifo = dir.join("hold.fifo");
     let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-trap 'echo GOT_TERM > "{}"; exit 0' TERM
+        r#"trap 'echo GOT_TERM > "{}"; exit 0' TERM
 IFS= read -r line
 id=${{line#*\"request_id\":\"}}
 id=${{id%%\"*}}
@@ -311,15 +278,7 @@ read -r _ <&4
         hold_fifo.display(),
         hold_fifo.display(),
     );
-    std::fs::write(&bin, script).expect("write script");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    assert!(
-        std::process::Command::new(&bin)
-            .arg("--warmup")
-            .status()
-            .expect("warmup")
-            .success()
-    );
+    install_shell_script(&bin, &script);
 
     let spec = SessionLaunchSpec {
         cwd: dir.clone(),
@@ -357,8 +316,8 @@ read -r _ <&4
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn claude_cache_ttl_injects_process_env_and_settings_without_touching_global() {
+#[test]
+fn claude_cache_ttl_injects_process_env_and_settings_without_touching_global() {
     use mesh_protocol::{ClaudeCacheTtl, ClaudeCacheTtlConfig};
     use serde_json::Value;
 
@@ -390,87 +349,49 @@ async fn claude_cache_ttl_injects_process_env_and_settings_without_touching_glob
             None,
             None,
         ),
+        (
+            "mixed",
+            ClaudeCacheTtlConfig {
+                main: ClaudeCacheTtl::Auto,
+                subagent: ClaudeCacheTtl::OneHour,
+            },
+            None,
+            Some("1h"),
+        ),
     ];
 
     for (tag, cfg, want_main, want_sub) in cases {
-        let dir =
-            std::env::temp_dir().join(format!("mesh-claude-ttl-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let args_log = dir.join("args.log");
-        let env_log = dir.join("env.log");
-        let bin = dir.join("fake-claude.sh");
-        let script = format!(
-            "#!/bin/sh\n\
-printf '%s\\n' \"$@\" > \"{}\"\n\
-printf 'MAIN=%s\\nSUB=%s\\n' \"${{CLAUDE_CODE_PROMPT_CACHE_TTL:-}}\" \"${{CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL:-}}\" > \"{}\"\n\
-while IFS= read -r line; do\n\
-  case \"$line\" in\n\
-    *'\"subtype\":\"initialize\"'*)\n\
-      id=$(printf '%s' \"$line\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
-      printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{{}}}}}}\\n' \"$id\"\n\
-      ;;\n\
-  esac\n\
-done\n",
-            args_log.display(),
-            env_log.display()
+        use crate::claude::control::{ClaudeLaunchArgs, build_claude_args_with_options};
+        let mut env = Vec::new();
+        super::append_cache_env(&mut env, cfg);
+        let value = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        assert_eq!(value("CLAUDE_CODE_PROMPT_CACHE_TTL"), want_main, "{tag}");
+        assert_eq!(
+            value("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"),
+            want_sub,
+            "{tag}"
         );
-        std::fs::write(&bin, script).expect("write script");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let spec = SessionLaunchSpec {
-            cwd: dir.clone(),
-            model: "sonnet".into(),
-            effort: None,
-            fast: false,
-            thinking: false,
-            context_tier: None,
-            permission: PermissionMode::Auto,
-            external_id: None,
-            mcp_servers: Vec::new(),
-            auto_compact: None,
-            claude_cache_ttl: Some(cfg),
-            system_prompt: None,
-        };
-        let (session, _rx) = ClaudeSession::open(
-            bin,
-            spec,
-            Arc::new(ClaudeQuotaCache::default()),
-            Arc::new(ClaudeInitCache::default()),
-        )
-        .expect("open session");
-        session.warm_up().await.expect("warm up");
-        session.stop().await.expect("stop");
-
-        let env_text = std::fs::read_to_string(&env_log).expect("read env");
-        assert!(
-            env_text.contains(&format!("MAIN={}\n", want_main.unwrap_or(""))),
-            "{tag}: env={env_text}"
-        );
-        assert!(
-            env_text.contains(&format!("SUB={}\n", want_sub.unwrap_or(""))),
-            "{tag}: env={env_text}"
-        );
-        let args: Vec<String> = std::fs::read_to_string(&args_log)
-            .expect("read args")
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        let args = build_claude_args_with_options(&ClaudeLaunchArgs {
+            model: "sonnet",
+            cache_ttl: Some(cfg),
+            ..Default::default()
+        })
+        .expect("构造参数");
         let settings_idx = args
             .iter()
             .position(|a| a == "--settings")
             .expect("应包含 --settings");
         let parsed: Value =
             serde_json::from_str(&args[settings_idx + 1]).expect("合法 --settings JSON");
-        assert_eq!(
-            parsed.get("promptCacheTtl").and_then(Value::as_str),
-            want_main,
-            "{tag}: settings={parsed}"
-        );
-        assert_eq!(
-            parsed.get("subagentPromptCacheTtl").and_then(Value::as_str),
-            want_sub,
-            "{tag}: settings={parsed}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        for (key, want) in [
+            ("promptCacheTtl", want_main),
+            ("subagentPromptCacheTtl", want_sub),
+        ] {
+            assert_eq!(
+                parsed.get(key).cloned(),
+                want.map(Value::from),
+                "{tag}: settings={parsed}"
+            );
+        }
     }
 }

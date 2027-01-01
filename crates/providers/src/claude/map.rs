@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use mesh_protocol::{MAX_TURN_INFERENCES, StreamChannel, TurnInference, TurnUsage};
+use mesh_protocol::{
+    InferenceTotals, MAX_TURN_INFERENCES, StreamChannel, TurnInference, TurnUsage,
+};
 use serde_json::Value;
 
 use crate::claude::result_class::{ResultClassification, classify_result};
@@ -33,7 +35,9 @@ pub(crate) struct ClaudeTurnParser {
     context: ContextTracker,
     active_stream: Option<ActiveStream>,
     inferences: Vec<TurnInference>,
+    totals: InferenceTotals,
     model: Option<String>,
+    pub(super) applied_model: Option<String>,
     compact: CompactTracker,
     last_result_meta: ResultClassification,
 }
@@ -74,7 +78,9 @@ impl ClaudeTurnParser {
         self.context.reset();
         self.active_stream = None;
         self.inferences.clear();
+        self.totals = InferenceTotals::default();
         self.model = None;
+        self.applied_model = None;
         self.compact.reset_turn();
         self.last_result_meta = ResultClassification::default();
     }
@@ -97,6 +103,12 @@ impl ClaudeTurnParser {
         target
             .map(|step| self.output.rollback(&step))
             .unwrap_or_default()
+    }
+
+    pub(super) fn finish_cancelled_tools(&mut self, msg: &Value) -> Vec<DriverEvent> {
+        // 未发出开始事件的工具不能在打断后补登。
+        self.pending_tool_blocks.clear();
+        self.push(msg).0
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
@@ -198,10 +210,8 @@ impl ClaudeTurnParser {
                     } else {
                         self.unconfirmed_draft = None;
                         self.output.confirm_all_current();
-                        if self.inferences.len() < MAX_TURN_INFERENCES
-                            && let Some(inference) = step.into_inference(now)
-                        {
-                            self.inferences.push(inference);
+                        if let Some(inference) = step.into_inference(now) {
+                            self.record_inference(inference);
                         }
                     }
                 }
@@ -456,6 +466,25 @@ impl ClaudeTurnParser {
         flushed
     }
 
+    fn record_inference(&mut self, step: TurnInference) {
+        let totals = &mut self.totals;
+        totals.steps = totals.steps.saturating_add(1);
+        if step.output_tokens > 0 {
+            let previous = if totals.output_tokens == 0 {
+                Some(0)
+            } else {
+                totals.stream_ms
+            };
+            totals.stream_ms = previous
+                .zip(step.stream_ms)
+                .and_then(|(a, b)| a.checked_add(b));
+            totals.output_tokens = totals.output_tokens.saturating_add(step.output_tokens);
+        }
+        if self.inferences.len() < MAX_TURN_INFERENCES {
+            self.inferences.push(step);
+        }
+    }
+
     fn on_result(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
         if let Some(id) = ["uuid", "request_id"]
             .into_iter()
@@ -470,13 +499,18 @@ impl ClaudeTurnParser {
         self.unconfirmed_draft = None;
         self.active_block_index = None;
         let inferences = std::mem::take(&mut self.inferences);
+        let totals = std::mem::take(&mut self.totals);
         let mut usage = msg.get("usage").and_then(parse_usage);
         if let Some(ref mut turn_usage) = usage
             && !inferences.is_empty()
         {
+            turn_usage.inference_totals =
+                (totals.steps as usize > inferences.len()).then_some(totals);
             turn_usage.inferences = Some(inferences);
         }
-        if let Some(limit) = parse_context_window(msg, self.model.as_deref()) {
+        if let Some(limit) =
+            parse_context_window(msg, self.model.as_deref(), self.applied_model.as_deref())
+        {
             out.push(match self.context.last_used() {
                 Some(used) => DriverEvent::ContextUpdated {
                     used,

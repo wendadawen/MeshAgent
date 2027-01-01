@@ -186,6 +186,10 @@ pub trait DriverSession: Send + Sync {
             pid: None,
         }
     }
+    /// 当前连接可否直接接收下一轮，不需要重新握手或替换进程。
+    async fn ready_for_turn(&self) -> bool {
+        self.process_status().await.alive
+    }
     /// 主动预热并建立底层常驻 CLI 子进程连接（已在运行则直接返回）。
     async fn warm_up(&self) -> Result<(), ProviderError> {
         Ok(())
@@ -225,6 +229,10 @@ pub trait SessionDriver: Send + Sync {
     async fn invalidate_quota_caches(&self) {}
     /// 探测 Hub 本机 CLI 可用状态、版本号与可选模型族列表。
     async fn probe(&self) -> ProviderInfo;
+    /// 本进程内的账号代次。不同代次的额度不能互相回填。
+    fn quota_generation(&self) -> u64 {
+        0
+    }
     /// 探测本机该厂商的登录态、套餐与官方剩余额度（各厂商独立封装在各自的 `quota.rs` 中，失败时安全降级）。
     async fn probe_quota(&self) -> ProviderQuotaSnapshot {
         ProviderQuotaSnapshot::default()

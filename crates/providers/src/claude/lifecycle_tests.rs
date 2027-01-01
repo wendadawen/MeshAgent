@@ -78,7 +78,6 @@ async fn install_channel_records_applied_state_and_activates_pump() {
             channel: Arc::clone(&ch),
             activate_tx: activate,
             model: "opus[1m]".into(),
-            target_rev: 0,
             target: ModelTarget {
                 model: "opus".into(),
                 context_tier: Some("1m".into()),

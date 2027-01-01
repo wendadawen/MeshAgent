@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +16,16 @@ use crate::common::*;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const RUN_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/run-script.sh");
+
 fn make_probe_tool(root: &Path, name: &str, marker: &str) -> TestResult {
     let file = root.join(name);
     fs::create_dir_all(file.parent().ok_or("缺少工具目录")?)?;
-    fs::write(&file, format!("#!/bin/sh\nprintf '%s\\n' '{marker}'\n"))?;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+    fs::write(
+        file.with_extension("sh"),
+        format!("printf '%s\\n' '{marker}'\n"),
+    )?;
+    symlink(RUN_SCRIPT, file)?;
     Ok(())
 }
 
@@ -128,8 +133,8 @@ async fn steer_does_not_stop_or_replay() -> TestResult {
     if std::env::var_os("MESH_TEST_STEER_WORKER").is_none() {
         let home = temp_dir()?;
         let bin = home.path().join("mock-codex");
-        fs::write(&bin, STEER_CLI)?;
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        fs::write(bin.with_extension("cjs"), STEER_CLI)?;
+        symlink(RUN_SCRIPT, &bin)?;
         return crate::run_worker(
             "session_flows::steer_does_not_stop_or_replay",
             Duration::from_secs(55),
@@ -288,8 +293,8 @@ async fn worker_completion_does_not_end_parent_turn() -> TestResult {
     if std::env::var_os("MESH_TEST_CODEX_OWNER").is_none() {
         let home = temp_dir()?;
         let bin = home.path().join("codex");
-        fs::write(&bin, OWNERSHIP_CLI)?;
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        fs::write(bin.with_extension("cjs"), OWNERSHIP_CLI)?;
+        symlink(RUN_SCRIPT, &bin)?;
         return crate::run_worker(
             "session_flows::worker_completion_does_not_end_parent_turn",
             Duration::from_secs(40),

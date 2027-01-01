@@ -178,7 +178,7 @@ describe("v0.10.46 专项回归", () => {
     expect(audioCtor).not.toHaveBeenCalled();
   });
 
-  it("Claude 设置页可分别配置主会话与子代理 Prompt 缓存 TTL，且 SessionInfo 按有效 TTL 倒计时", async () => {
+  it("Claude 设置页可分别配置主会话与子代理 Prompt 缓存 TTL，会话信息只展示实际缓存用量", async () => {
     const claudeProvider = PROVIDERS.find((p) => p.kind === "claude")!;
     const updates: Array<Extract<Command, { type: "update_hub_settings" }>> = [];
     let settings = testHubSettings("Mac", {
@@ -224,7 +224,6 @@ describe("v0.10.46 专项回归", () => {
 
     cleanup();
 
-    // SessionInfo 倒计时：主会话 1h 窗口在 10 分钟前仍显示“缓存保鲜”，子代理 5m 窗口在 10 分钟前已过期隐藏。
     const tenMinAgo = Date.now() - 10 * 60_000;
     const mainSession = testSession({ id: "m1", provider: "claude", parent_id: null });
     const childSession = testSession({ id: "c1", provider: "claude", parent_id: "m1" });
@@ -256,7 +255,8 @@ describe("v0.10.46 专项回归", () => {
     });
 
     const { rerender } = render(<SessionInfo session={mainSession} />);
-    expect(screen.getByText("缓存保鲜")).toBeTruthy();
+    expect(screen.getByText("命中 500")).toBeTruthy();
+    expect(screen.queryByText("缓存保鲜")).toBeNull();
 
     rerender(<SessionInfo session={childSession} />);
     expect(screen.queryByText("缓存保鲜")).toBeNull();

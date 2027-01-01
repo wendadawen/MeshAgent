@@ -125,8 +125,11 @@ fn init_cache_detects_account_switch_and_clears_on_logout() {
         "account": { "email": "a@example.com", "workspaceId": "w1" },
         "models": [{ "value": "sonnet", "displayName": "Sonnet" }]
     });
-    assert!(!cache.record_session_init(&acc1));
+    assert!(cache.record_session_init(&acc1), "未知归属的额度须失效");
+    let first = cache.quota_generation();
+    assert_ne!(first, 0);
     assert!(!cache.record_account(extract_init_account(&acc1).as_ref()));
+    assert_eq!(cache.quota_generation(), first);
 
     let acc2 = json!({
         "claude_code_version": "2.1.341",
@@ -134,10 +137,11 @@ fn init_cache_detects_account_switch_and_clears_on_logout() {
         "models": [{ "value": "opus", "displayName": "Opus" }]
     });
     assert!(cache.record_session_init(&acc2));
+    assert_ne!(cache.quota_generation(), first);
     assert!(!cache.record_account(extract_init_account(&acc2).as_ref()));
 
     cache.clear();
-    assert!(!cache.record_session_init(&acc1));
+    assert!(cache.record_session_init(&acc1), "未知归属的额度须失效");
 }
 
 #[test]

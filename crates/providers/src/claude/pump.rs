@@ -230,17 +230,17 @@ pub(super) async fn pump_claude(
     handshake_error: Arc<HandshakeErrorSlot>,
     _mcp_file: Option<PrivateTempFile>,
 ) {
-    let mut activated = false;
+    let mut quota_generation = None;
     let mut pending_init: Option<Value> = None;
     loop {
-        let next = if activated {
+        let next = if quota_generation.is_some() {
             rx.recv().await
         } else {
             tokio::select! {
                 biased;
                 res = &mut activate_rx => {
                     if res.is_ok() {
-                        activated = true;
+                        quota_generation = Some(state.init_cache.quota_generation());
                         handshake_error.mark_drained();
                         if let Some(init_msg) = pending_init.take()
                             && !handle_inbound_message(&state, &channel, &init_msg).await
@@ -260,7 +260,7 @@ pub(super) async fn pump_claude(
         let Some(msg) = next else {
             break;
         };
-        if !activated {
+        let Some(generation) = quota_generation else {
             match str_field(&msg, "type") {
                 Some("control_response") => resolve_control_response(&state, &channel, &msg).await,
                 Some("system") if str_field(&msg, "subtype") == Some("init") => {
@@ -284,7 +284,8 @@ pub(super) async fn pump_claude(
                 _ => {}
             }
             continue;
-        }
+        };
+        state.observe_quota(&channel, generation, &msg).await;
         if !handle_inbound_message(&state, &channel, &msg).await {
             break;
         }
@@ -544,23 +545,24 @@ pub(super) async fn handle_inbound_message(
         handle_control_request(state, channel, conn_gen, msg).await;
         return true;
     }
-    if msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some() {
-        state.quota_cache.record_msg(msg);
-    }
     let turn_state = state.flags.current_and_cancelled_for_conn(conn_gen);
     let turn_gen = turn_state.map(|(g, _)| g);
     let cancelled = turn_state.is_some_and(|(_, c)| c) || state.flags.is_stopped();
     let is_init = msg_type == Some("system") && str_field(msg, "subtype") == Some("init");
     if !is_init
         && (turn_gen.is_none()
-            || (cancelled && msg_type != Some("result"))
+            || (cancelled && !matches!(msg_type, Some("result" | "user")))
             || Some(*state.sent_turn.lock().await) != turn_gen
             || state.flags.current_for_conn(conn_gen) != turn_gen)
     {
         return true;
     }
-    let (events, finish) = state.parser.lock().await.push(msg);
-    if !cancelled || is_init {
+    let (events, finish) = if cancelled && msg_type == Some("user") {
+        (state.parser.lock().await.finish_cancelled_tools(msg), None)
+    } else {
+        state.parser.lock().await.push(msg)
+    };
+    if !cancelled || is_init || msg_type == Some("user") {
         for event in events {
             if let DriverEvent::ExternalId { external_id } = &event {
                 *state.external_id.lock().await = Some(external_id.clone());

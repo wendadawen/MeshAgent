@@ -293,7 +293,7 @@ fn tracks_per_bucket_updated_at_and_evicts_no_reset_after_ttl() {
             .iter_mut()
             .find(|e| e.bucket.id.as_deref() == Some("custom_no_reset"))
             .expect("custom bucket");
-        entry.updated_at = now_ms - NO_RESET_BUCKET_TTL_MS;
+        entry.updated_at = now_ms - crate::quota::NO_RESET_BUCKET_TTL_MS;
     }
     let (after, _) = cache.snapshot_with_timestamp(true);
     assert!(
@@ -472,4 +472,10 @@ fn gateway_usage_outcome_updates_plan_cache_and_transient_flags() {
     let transient = apply_gateway_usage_outcome(base, &cache, GatewayUsageOutcome::TransientError);
     assert!(transient.transient_failure);
     assert!(transient.checked_at.is_none());
+}
+
+impl ClaudeQuotaCache {
+    fn record_msg(&self, msg: &serde_json::Value) {
+        self.record_msg_if(msg, || true);
+    }
 }

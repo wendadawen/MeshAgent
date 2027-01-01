@@ -81,6 +81,13 @@ impl AsRef<JsonRpcClient> for LiveCodex {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Selection {
+    pub model: String,
+    pub effort: Option<String>,
+    pub fast: bool,
+}
+
 pub(super) struct CodexState {
     pub bin: PathBuf,
     pub cwd: PathBuf,
@@ -89,15 +96,12 @@ pub(super) struct CodexState {
     pub system_prompt: Option<String>,
     pub events: mpsc::UnboundedSender<DriverEvent>,
     pub external_id: Mutex<Option<String>>,
-    pub model: Mutex<String>,
-    pub effort: Mutex<Option<String>>,
-    pub fast: Mutex<bool>,
+    /// 切换和读取使用同一把锁，远端确认后才发布整组配置。
+    pub selection: Mutex<Selection>,
     pub permission: Mutex<PermissionMode>,
     pub conn: ConnSlot<LiveCodex>,
     /// 串行化初始化握手与失效摘槽，绝不持 `conn` 锁跨越 20-50 秒启动，确保 `stop()`/`process_status()` 即时响应。
     pub ready_gate: Mutex<()>,
-    /// 串行化 `thread/settings/update` 发送，防止并发切换 `fast` 乱序覆盖服务端档位。
-    pub settings_gate: Mutex<()>,
     pub approvals: PendingMap<PendingApproval>,
     pub questions: PendingMap<PendingQuestion>,
     pub active_turn_id: Mutex<Option<String>>,
@@ -115,11 +119,31 @@ pub(super) struct CodexState {
 }
 
 impl CodexState {
-    pub(super) async fn ensure_ready(self: &Arc<Self>) -> Result<Arc<LiveCodex>, ProviderError> {
+    pub(super) async fn ensure_ready(
+        self: &Arc<Self>,
+    ) -> Result<(Arc<LiveCodex>, Selection), ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
-        if let Some(existing) = self.conn.get_alive().await {
-            return Ok(existing);
+        let selection = self.selection.lock().await.clone();
+        if let Some((existing, generation)) = self.conn.get_with_gen().await
+            && !existing.rpc.is_closed()
+            && existing.rpc.is_writable()
+        {
+            // 运行中清空的显式覆盖留到下次预热处理，避免发消息时才发现需要重建。
+            if self.flags.current_for_conn(generation).is_some()
+                || !existing
+                    .needs_reset_for(&selection.model, selection.effort.as_deref())
+                    .await
+            {
+                return Ok((existing, selection));
+            }
+            self.conn
+                .detach_if_and_shutdown(
+                    |cur| Arc::ptr_eq(cur, &existing),
+                    &self.events,
+                    &self.flags,
+                )
+                .await;
         }
 
         let launch = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens)?;
@@ -149,8 +173,6 @@ impl CodexState {
         // 打开或恢复线程前先清零旧线程用量基线，避免 `conn.install` 后立即到达的 `tokenUsage` 被覆盖。
         self.usage_tracker.lock().await.reset_thread();
 
-        let model = self.model.lock().await.clone();
-        let fast = *self.fast.lock().await;
         let policy = approval_policy(*self.permission.lock().await);
         let saved_id = self.external_id.lock().await.clone();
         let open_fut = open_or_resume_thread(
@@ -158,10 +180,10 @@ impl CodexState {
             OpenThreadReq {
                 saved_id,
                 cwd: &cwd_text,
-                model: &model,
+                model: &selection.model,
                 policy,
                 developer_instructions: self.system_prompt.as_deref(),
-                fast,
+                fast: selection.fast,
                 mcp_servers: &self.mcp_servers,
             },
         );
@@ -182,7 +204,7 @@ impl CodexState {
         let live = Arc::new(LiveCodex {
             rpc: Arc::clone(&rpc),
             thread_id: thread_id.clone(),
-            applied_override: Mutex::new((explicit_codex_model(&model), None)),
+            applied_override: Mutex::new((explicit_codex_model(&selection.model), None)),
         });
         self.conn
             .install_and_notify(Arc::clone(&live), &self.flags, &self.events)
@@ -194,7 +216,7 @@ impl CodexState {
             let _ = self.events.send(DriverEvent::SessionReset { reason });
         }
         publish_external_id(&self.external_id, &self.events, thread_id).await;
-        Ok(live)
+        Ok((live, selection))
     }
 
     /// `CodexSession::drop` 异步兜底回收：关停底层连接并清空待决请求与早到通知，断开强引用链。

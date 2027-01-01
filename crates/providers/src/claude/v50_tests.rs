@@ -119,6 +119,26 @@ fn v50_983_and_372_text_matching_avoids_doubling_and_rolls_back_replaced_draft()
 }
 
 #[test]
+fn serial_tools_free_slots_without_replaying_completed_calls() {
+    let mut parser = ClaudeTurnParser::new(None);
+    for id in 0..=super::stream::MAX_TRACKED_ITEMS {
+        let id = format!("edit-{id}");
+        let start = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"Edit","input":{"file_path":"x","old_string":"old","new_string":"new"}}]}});
+        assert!(
+            matches!(parser.push(&start).0.as_slice(),[DriverEvent::ToolStarted{call_id,..}] if call_id==&id),
+            "{id}"
+        );
+        let done =
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id}]}});
+        assert!(
+            matches!(parser.push(&done).0.as_slice(),[DriverEvent::ToolFinished{call_id,ok:true,output_summary,..}] if call_id==&id && output_summary.contains("+new"))
+        );
+        assert!(parser.push(&start).0.is_empty());
+        assert!(parser.push(&done).0.is_empty());
+    }
+}
+
+#[test]
 fn v50_080_continuation_after_tool_result_with_same_message_id_is_emitted() {
     let mut parser = ClaudeTurnParser::new(None);
     parser.push(
@@ -293,10 +313,18 @@ fn v50_076_077_078_079_result_class_and_usage_edges() {
         }
     });
     assert_eq!(
-        parse_context_window(&msg, Some("claude-sonnet-4-5[1M]")),
+        parse_context_window(&msg, Some("claude-sonnet-4-5[1M]"), Some("sonnet")),
         Some(1_000_000)
     );
 
+    assert_eq!(
+        parse_context_window(&msg, Some("claude-sonnet-4-5"), None),
+        None
+    );
+    assert_eq!(
+        parse_context_window(&msg, Some("claude-sonnet-4-5"), Some("sonnet")),
+        Some(200_000)
+    );
     // V50-079：无 spend 仅 monthly_limit=0 时才报零消费上限；有有效 spend 时不得矛盾。
     let (b_zero, _) = parse_get_usage_response(&json!({
         "rate_limits": { "extra_usage": { "is_enabled": true, "monthly_limit": 0 } }
@@ -383,4 +411,87 @@ fn v50_648_081_651_652_653_654_988_quota_and_probe_edges() {
     icache.record_model_1m_map([("custom-gw".to_owned(), true)].into_iter().collect());
     icache.record_session_init(&json!({"account":{"email":"a@x.com"},"models":[]}));
     assert!(!icache.supports_1m_suffix("custom-gw"));
+}
+
+#[tokio::test]
+async fn context_window_uses_applied_tier_during_turn() {
+    use crate::claude::conn::{ClaudeState, tests::spawn_activated_pump};
+    use crate::claude::session::ClaudeSession;
+    use crate::test_support::{duplex_ndjson, recv_event};
+    use crate::traits::{DriverSession, TurnInput};
+    let (state, mut events) = ClaudeState::for_test(mesh_protocol::PermissionMode::Auto, None);
+    let (ch, inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(ch.clone()).await;
+    spawn_activated_pump(&state, &ch, inbound);
+    let session = ClaudeSession::from_state(state);
+    let (res, ()) = tokio::join!(
+        session.set_model("sonnet", None, false, false, Some("1m")),
+        async {
+            let req = peer.recv().await;
+            assert_eq!(req["request"]["model"], "sonnet[1m]");
+            peer.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":req["request_id"]}})).await;
+        }
+    );
+    res.expect("切到 1M");
+    session
+        .send_turn(TurnInput::text("继续"))
+        .await
+        .expect("发送");
+    assert_eq!(peer.recv().await["type"], "user");
+    session
+        .set_model("sonnet", None, false, false, Some("200k"))
+        .await
+        .expect("下一轮改回普通档");
+    peer.send(&json!({"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":250000}}}})).await;
+    peer.send(&json!({"type":"result","subtype":"success","modelUsage":{"claude-sonnet-4-5":{"contextWindow":200000},"claude-sonnet-4-5[1M]":{"contextWindow":1000000},"haiku":{"contextWindow":200000}}})).await;
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ContextUpdated { limit: None, .. }
+    ));
+    let window = recv_event(&mut events).await;
+    assert!(
+        matches!(
+            window,
+            DriverEvent::ContextUpdated {
+                used: 250000,
+                limit: Some(1000000)
+            }
+        ),
+        "{window:?}"
+    );
+}
+
+#[tokio::test]
+async fn old_session_cannot_restore_previous_account_limits() {
+    use crate::claude::conn::{ClaudeState, tests::spawn_activated_pump};
+    use crate::test_support::{duplex_ndjson, recv_event};
+    let (state, mut events) = ClaudeState::for_test(mesh_protocol::PermissionMode::Auto, None);
+    let (ch, inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(ch.clone()).await;
+    state
+        .init_cache
+        .record_session_init(&json!({"account":{"workspaceId":"a"}}));
+    spawn_activated_pump(&state, &ch, inbound);
+    for id in ["old", "new"] {
+        peer.send(&json!({"rate_limit_info":{"rateLimitType":"five_hour","utilization":0.99}}))
+            .await;
+        peer.send(&json!({"type":"system","subtype":"init","session_id":id}))
+            .await;
+        assert!(matches!(
+            recv_event(&mut events).await,
+            DriverEvent::ExternalId { .. }
+        ));
+        let buckets = state.quota_cache.snapshot_with_timestamp(true).0;
+        if id == "old" {
+            assert_eq!(buckets.len(), 1);
+            assert!(
+                state
+                    .init_cache
+                    .record_session_init(&json!({"account":{"workspaceId":"b"}}))
+            );
+            state.quota_cache.clear();
+        } else {
+            assert!(buckets.is_empty());
+        }
+    }
 }

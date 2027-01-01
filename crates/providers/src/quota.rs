@@ -10,6 +10,24 @@ pub(crate) const FIVE_HOUR_MINS: u64 = 5 * 60;
 pub(crate) const SEVEN_DAY_MINS: u64 = 7 * 24 * 60;
 pub(crate) const THIRTY_DAY_MINS: u64 = 30 * 24 * 60;
 
+/// Claude 未上报重置时间时，只信任五分钟内的额度观测。
+pub(crate) const NO_RESET_BUCKET_TTL_MS: i64 = 5 * 60 * 1000;
+
+pub(crate) fn quota_bucket_valid(
+    kind: mesh_protocol::ProviderKind,
+    bucket: &QuotaBucket,
+    checked_at: i64,
+    now: i64,
+) -> bool {
+    match bucket.resets_at {
+        Some(ts) => ts > now && ts <= MAX_JS_EPOCH_MS,
+        None => {
+            kind != mesh_protocol::ProviderKind::Claude
+                || now.saturating_sub(checked_at) < NO_RESET_BUCKET_TTL_MS
+        }
+    }
+}
+
 /// 返回当前 Unix 毫秒时间戳。
 pub(crate) fn now_epoch_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

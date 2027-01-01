@@ -88,6 +88,24 @@ fn snapshot_only_advances_matching_unicode_prefix() {
 }
 
 #[test]
+fn revised_tail_keeps_confirmed_unicode_prefix_once() {
+    let mut parser = ClaudeTurnParser::new(None);
+    stream(
+        &mut parser,
+        json!({"type":"message_start","message":{"id":"a"}}),
+    );
+    delta(&mut parser, "确认🚀草稿");
+    let snapshot = |text| assistant("a", json!([{"type":"text","index":0,"text":text}]));
+    assert!(parser.push(&snapshot("确认🚀")).0.is_empty());
+    let events = parser.push(&snapshot("确认🚀终稿")).0;
+    assert!(
+        matches!(events.as_slice(),[DriverEvent::StreamRollback{channel:StreamChannel::Text,chars:2},DriverEvent::TextDelta{text}] if text=="终稿")
+    );
+    assert!(parser.push(&snapshot("确认🚀终稿")).0.is_empty());
+    assert!(parser.push(&snapshot("冲突")).0.is_empty());
+}
+
+#[test]
 fn non_streamed_answer_after_tool_is_deduplicated_by_message_id() {
     let mut parser = ClaudeTurnParser::new(None);
     stream(

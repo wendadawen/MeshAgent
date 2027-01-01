@@ -267,7 +267,6 @@ async fn stop_emits_turn_finished_while_waiting_and_set_model_reject_rolls_back(
             applied_fast: None,
             applied_thinking: None,
             applied_model: None,
-            last_good_target: None,
         }),
         permission: tokio::sync::Mutex::new(PermissionMode::Ask),
         channel: crate::session_kit::ConnSlot::default(),
@@ -373,7 +372,7 @@ async fn claude_respond_approval_and_question_reject_cancelled_turn() {
 }
 
 #[tokio::test]
-async fn claude_last_good_target_not_polluted_by_concurrent_target_switch() {
+async fn concurrent_switch_keeps_latest_target_separate_from_applied_model() {
     use super::conn::ModelTarget;
     use super::pump::handle_inbound_message;
     use crate::test_support::duplex_ndjson;
@@ -390,32 +389,30 @@ async fn claude_last_good_target_not_polluted_by_concurrent_target_switch() {
         fast: false,
         thinking: false,
     };
-    let rev1 = state
+    state
         .model_state
         .lock()
         .await
         .set_target("haiku".into(), None, None, false, false);
 
-    // 1) 热切 rev1 期间并发切换为未验证的 "opus-unverified"（rev2）：rev1 完成后不得将 rev2 写入 last_good_target。
+    // 第一条热切响应只能更新已应用模型，不得覆盖新的目标。
     let reconcile_task = tokio::spawn({
         let state = Arc::clone(&state);
         let ch = Arc::clone(&ch);
         let target_v1 = target_v1.clone();
         async move {
             state
-                .reconcile_live_selection(&ch, "haiku", rev1, &target_v1)
+                .reconcile_live_selection(&ch, "haiku", &target_v1)
                 .await
         }
     });
     let ctrl = peer.recv().await;
     let req_id = ctrl["request_id"].as_str().expect("req_id").to_owned();
-    let rev2 = state.model_state.lock().await.set_target(
-        "opus-unverified".into(),
-        None,
-        None,
-        false,
-        false,
-    );
+    state
+        .model_state
+        .lock()
+        .await
+        .set_target("opus-unverified".into(), None, None, false, false);
     handle_inbound_message(
         &state,
         &ch,
@@ -426,12 +423,12 @@ async fn claude_last_good_target_not_polluted_by_concurrent_target_switch() {
     )
     .await;
     assert!(reconcile_task.await.expect("join").is_ok());
-    assert!(
-        state.model_state.lock().await.last_good_target.is_none(),
-        "修订号已前进时旧热切绝不得污染 last_good_target"
-    );
+    {
+        let m = state.model_state.lock().await;
+        assert_eq!(m.model, "opus-unverified");
+        assert_eq!(m.applied_model.as_deref(), Some("haiku"));
+    }
 
-    // 2) 当修订号匹配时，仅写入已验证的 ModelTarget。
     let target_v2 = state.model_state.lock().await.snapshot_target();
     let reconcile2 = tokio::spawn({
         let state = Arc::clone(&state);
@@ -439,7 +436,7 @@ async fn claude_last_good_target_not_polluted_by_concurrent_target_switch() {
         let target_v2 = target_v2.clone();
         async move {
             state
-                .reconcile_live_selection(&ch, "opus-unverified", rev2, &target_v2)
+                .reconcile_live_selection(&ch, "opus-unverified", &target_v2)
                 .await
         }
     });
@@ -456,8 +453,8 @@ async fn claude_last_good_target_not_polluted_by_concurrent_target_switch() {
     .await;
     assert!(reconcile2.await.expect("join2").is_ok());
     assert_eq!(
-        state.model_state.lock().await.last_good_target,
-        Some(target_v2)
+        state.model_state.lock().await.applied_model.as_deref(),
+        Some(target_v2.model.as_str())
     );
     ch.shutdown().await;
 }
@@ -498,4 +495,46 @@ async fn claude_stop_shuts_down_handshake_channel_and_aborts_apply_model() {
         .expect("join")
         .expect_err("应返回停机错误");
     assert!(err.to_string().contains("会话已停止"));
+}
+
+#[tokio::test]
+async fn interrupt_keeps_completed_edit_once() {
+    use crate::test_support::{duplex_ndjson, recv_event};
+    let (state, mut events) = ClaudeState::for_test(PermissionMode::Auto, None);
+    let session = ClaudeSession::from_state(Arc::clone(&state));
+    let (ch, inbound, mut peer) = duplex_ndjson(4096);
+    state.channel.set(Arc::clone(&ch)).await;
+    super::conn::tests::spawn_activated_pump(&state, &ch, inbound);
+    session
+        .send_turn(TurnInput::text("edit"))
+        .await
+        .expect("发送");
+    assert_eq!(peer.recv().await["type"], "user");
+    let start = |id| {
+        json!({"type":"assistant","message":{"content":[
+        {"type":"tool_use","id":id,"name":"Edit","input":{"file_path":"x","old_string":"old","new_string":"new"}}]}})
+    };
+    peer.send(&start("edit")).await;
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::ToolStarted { .. }
+    ));
+    session.interrupt().await.expect("打断");
+    assert_eq!(peer.recv().await["request"]["subtype"], "interrupt");
+    peer.send(&start("late")).await;
+    for id in ["late", "edit", "edit"] {
+        peer.send(&json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":false}]}})).await;
+    }
+    peer.send(&json!({"type":"result","subtype":"success","result":"迟到"}))
+        .await;
+    assert!(
+        matches!(recv_event(&mut events).await,DriverEvent::ToolFinished{call_id,ok:true,output_summary,..} if call_id=="edit" && output_summary.contains("+new"))
+    );
+    assert!(matches!(
+        recv_event(&mut events).await,
+        DriverEvent::TurnFinished {
+            interrupted: true,
+            ..
+        }
+    ));
 }

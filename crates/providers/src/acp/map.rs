@@ -242,7 +242,7 @@ pub(crate) fn parse_prompt_usage(result: &Value) -> Option<TurnUsage> {
         total_tokens,
         cache_read_tokens,
         cache_creation_tokens,
-        inferences: None,
+        ..TurnUsage::default()
     })
 }
 

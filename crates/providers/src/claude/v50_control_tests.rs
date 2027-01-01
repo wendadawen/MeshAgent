@@ -126,12 +126,6 @@ async fn v50_740_and_743_set_model_validation_and_rejection_rollback() {
     let (state, _events) = ClaudeState::for_test(PermissionMode::Auto, None);
     let (ch, _inbound, mut peer) = duplex_ndjson(8192);
     state.channel.set(Arc::clone(&ch)).await;
-    {
-        let mut m = state.model_state.lock().await;
-        let rev = m.revision;
-        let snap = m.snapshot_target();
-        m.mark_target_good_if_rev(rev, snap);
-    }
     let session = ClaudeSession::from_state(Arc::clone(&state));
 
     // V50-743：空闲态非法 `-` 前缀直接拒绝且不杀健康进程。
@@ -156,7 +150,7 @@ async fn v50_740_and_743_set_model_validation_and_rejection_rollback() {
                 thinking: false,
             };
             state
-                .reconcile_live_selection(&ch, "unknown-m", 0, &target)
+                .reconcile_live_selection(&ch, "unknown-m", &target)
                 .await
         }
     });
@@ -177,7 +171,7 @@ async fn v50_740_and_743_set_model_validation_and_rejection_rollback() {
         Some("sonnet")
     );
 
-    // V50-740：活跃轮延迟 set_model 在下轮 ensure_channel 被拒后回滚 model_state。
+    // 活跃轮已确认的新目标在首次应用失败后仍须重试。
     let turn_gen = state.flags.try_begin_turn().expect("begin");
     assert!(
         session
@@ -202,7 +196,19 @@ async fn v50_740_and_743_set_model_validation_and_rejection_rollback() {
     )
     .await;
     assert!(ensure_task.await.expect("join2").is_err());
-    assert_eq!(state.model_state.lock().await.model, "sonnet");
+    assert_eq!(state.model_state.lock().await.model, "bad-deferred");
+    let retry = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { state.ensure_channel().await }
+    });
+    let ctrl = peer.recv().await;
+    assert_eq!(ctrl["request"]["model"], "bad-deferred");
+    handle_inbound_message(&state,&ch,&json!({"type":"control_response","response":{"subtype":"success","request_id":ctrl["request_id"]}})).await;
+    assert!(retry.await.expect("重试").is_ok());
+    assert_eq!(
+        state.model_state.lock().await.applied_model.as_deref(),
+        Some("bad-deferred")
+    );
 }
 
 #[tokio::test]

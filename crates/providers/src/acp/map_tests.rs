@@ -127,7 +127,7 @@ fn maps_acp_session_updates_and_permission_requests() {
             total_tokens: 125,
             cache_read_tokens: 80,
             cache_creation_tokens: 0,
-            inferences: None,
+            ..TurnUsage::default()
         })
     );
 
@@ -150,7 +150,7 @@ fn maps_acp_session_updates_and_permission_requests() {
             total_tokens: 29599,
             cache_read_tokens: 12215,
             cache_creation_tokens: 0,
-            inferences: None,
+            ..TurnUsage::default()
         })
     );
 
@@ -172,7 +172,7 @@ fn maps_acp_session_updates_and_permission_requests() {
             total_tokens: 29740,
             cache_read_tokens: 12215,
             cache_creation_tokens: 0,
-            inferences: None,
+            ..TurnUsage::default()
         })
     );
 }

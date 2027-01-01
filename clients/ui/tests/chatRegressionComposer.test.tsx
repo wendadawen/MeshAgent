@@ -170,7 +170,7 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     expect(topView.container.textContent).not.toContain("\u202e");
   });
 
-  it("NewChat 芯片校验期锁定且宽窄屏不重挂输入舱；SessionInfo 归档禁启、隐藏跳轮询与缓存保鲜", async () => {
+  it("NewChat 芯片校验期锁定且宽窄屏不重挂输入舱；SessionInfo 归档禁启、隐藏时暂停轮询", async () => {
     const gate = deferred<Awaited<ReturnType<typeof hubActions.listDirs>>>();
     vi.spyOn(hubActions, "listDirs").mockReturnValue(gate.promise);
     useMesh.setState({ sessions: [testSession({ id: "s1", cwd: "/repo/alpha" })], activeId: null });
@@ -195,8 +195,6 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     ncView.unmount();
 
     vi.useFakeTimers();
-    const now = 1_000_000;
-    vi.setSystemTime(now);
     const refreshSpy = vi.spyOn(hubActions, "refreshProcesses").mockResolvedValue(undefined);
     const archived = testSession({
       id: "ar-1",
@@ -205,7 +203,7 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
       status: "idle",
     });
     useMesh.setState({ sessions: [archived], processes: [] });
-    const infoView = render(<SessionInfo session={archived} />);
+    render(<SessionInfo session={archived} />);
     expect((screen.getByRole("button", { name: "启动" }) as HTMLButtonElement).disabled).toBe(true);
 
     refreshSpy.mockClear();
@@ -213,38 +211,6 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     await act(async () => vi.advanceTimersByTime(10_000));
     expect(refreshSpy).not.toHaveBeenCalled();
     hiddenSpy.mockRestore();
-
-    vi.setSystemTime(now);
-    const cacheSession = mkMock("s-cache", "idle", "claude");
-    const cacheUsage = {
-      input_tokens: 10,
-      output_tokens: 10,
-      total_tokens: 20,
-      cache_read_tokens: 100,
-      cache_creation_tokens: 0,
-    };
-    const showCache = (key: string, finishedAt: number) => {
-      act(() =>
-        useMesh.setState({
-          sessions: [cacheSession],
-          timelines: {
-            "s-cache": {
-              ...EMPTY_TIMELINE,
-              loaded: true,
-              entries: [testTurn({ key, state: "done", finishedAt, parts: [], usage: cacheUsage })],
-            },
-          },
-        }),
-      );
-      infoView.rerender(<SessionInfo session={cacheSession} />);
-    };
-    showCache("t-fut", now + 60_000);
-    expect(screen.queryByText("缓存保鲜")).toBeNull();
-    // Claude 主会话默认 Prompt Cache TTL 为 1h（子代理为 5m）。
-    showCache("t-exp", now - (60 * 60_000 - 1000));
-    expect(screen.getByText("缓存保鲜")).toBeTruthy();
-    act(() => vi.advanceTimersByTime(2000));
-    expect(screen.queryByText("缓存保鲜")).toBeNull();
   });
 });
 

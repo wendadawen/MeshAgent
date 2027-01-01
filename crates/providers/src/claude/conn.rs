@@ -56,7 +56,6 @@ pub(super) struct LaunchedChannel {
     pub channel: Arc<NdjsonChannel>,
     pub activate_tx: oneshot::Sender<()>,
     pub model: String,
-    pub target_rev: u64,
     pub target: ModelTarget,
     pub reset_reason: Option<String>,
 }
@@ -99,6 +98,20 @@ pub(super) struct ClaudeState {
 }
 
 impl ClaudeState {
+    pub(super) async fn observe_quota(
+        &self,
+        ch: &Arc<NdjsonChannel>,
+        generation: u64,
+        msg: &Value,
+    ) {
+        if (msg.get("rate_limits").is_some() || msg.get("rate_limit_info").is_some())
+            && self.channel.generation_of(ch).await.is_some()
+        {
+            self.quota_cache
+                .record_msg_if(msg, || self.init_cache.quota_generation() == generation);
+        }
+    }
+
     pub(super) fn wire_model(&self, model: &str, context_tier: Option<&str>) -> String {
         super::claude_wire_model_with_cache(model, context_tier, Some(&self.init_cache))
     }
@@ -146,7 +159,7 @@ impl ClaudeState {
     ) -> Result<Arc<NdjsonChannel>, ProviderError> {
         let _ready = self.ready_gate.lock().await;
         self.flags.ensure_running()?;
-        let (target_rev, target, desired_model, existing) = {
+        let (target, desired_model, existing) = {
             let m = self.model_state.lock().await;
             let wire = self.wire_model(&m.model, m.context_tier.as_deref());
             let existing = self.channel.get_alive().await;
@@ -155,27 +168,19 @@ impl ClaudeState {
             {
                 return Ok(Arc::clone(ch));
             }
-            (m.revision, m.snapshot_target(), wire, existing)
+            (m.snapshot_target(), wire, existing)
         };
         if let Some(existing) = existing {
             match self
-                .reconcile_live_selection(&existing, &desired_model, target_rev, &target)
+                .reconcile_live_selection(&existing, &desired_model, &target)
                 .await
             {
                 Ok(ReconcileOutcome::Applied) => return Ok(existing),
                 Ok(ReconcileOutcome::NeedsRestart) => {
                     self.detach_channel_and_reset_applied(&existing).await;
                 }
-                Err(err) => {
-                    // 活跃轮延迟的 set_model 在下轮 ensure_channel 被拒后须回滚至最近有效目标，避免永久卡死（V50-740）。
-                    let mut m = self.model_state.lock().await;
-                    if m.revision == target_rev
-                        && let Some(prev) = m.last_good_target.clone()
-                    {
-                        m.restore_target(prev);
-                    }
-                    return Err(err);
-                }
+                // 目标已由 Hub 确认。失败只中止本轮，下次仍按目标重试。
+                Err(err) => return Err(err),
             }
         }
         let saved_id = self.external_id.lock().await.clone();
@@ -230,7 +235,6 @@ impl ClaudeState {
             channel,
             activate_tx,
             model: effective_model,
-            target_rev,
             target,
             reset_reason,
         })
@@ -243,7 +247,6 @@ impl ClaudeState {
         &self,
         channel: &Arc<NdjsonChannel>,
         target_model: &str,
-        target_rev: u64,
         target: &ModelTarget,
     ) -> Result<ReconcileOutcome, ProviderError> {
         let target_effort = target.effort.as_deref();
@@ -315,12 +318,6 @@ impl ClaudeState {
                 }
             }
         }
-        if self.channel.generation_of(channel).await.is_some() {
-            self.model_state
-                .lock()
-                .await
-                .mark_target_good_if_rev(target_rev, target.clone());
-        }
         Ok(ReconcileOutcome::Applied)
     }
 
@@ -343,7 +340,6 @@ impl ClaudeState {
             channel,
             activate_tx,
             model,
-            target_rev,
             target,
             reset_reason,
         } = launched;
@@ -362,7 +358,6 @@ impl ClaudeState {
             m.applied_fast = Some(target.fast);
             m.applied_thinking = Some(target.thinking);
             m.applied_model = Some(model);
-            m.mark_target_good_if_rev(target_rev, target);
         }
         if let Some(reason) = reset_reason {
             *self.external_id.lock().await = None;

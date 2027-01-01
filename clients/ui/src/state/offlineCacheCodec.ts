@@ -528,6 +528,12 @@ function isValidUsage(v: unknown): boolean {
     isFiniteNum(v.total_tokens) &&
     isFiniteNum(v.cache_read_tokens) &&
     isFiniteNum(v.cache_creation_tokens) &&
+    (v.inference_totals === undefined ||
+      (isRecord(v.inference_totals) &&
+        isFiniteNum(v.inference_totals.steps) &&
+        isFiniteNum(v.inference_totals.output_tokens) &&
+        (v.inference_totals.stream_ms === undefined ||
+          isFiniteNum(v.inference_totals.stream_ms)))) &&
     (v.inferences === undefined ||
       (Array.isArray(v.inferences) && v.inferences.every(isValidTurnInference)))
   );

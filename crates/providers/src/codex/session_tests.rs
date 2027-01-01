@@ -291,7 +291,7 @@ async fn concurrent_set_model_serializes_service_tier_and_converges_on_latest_fa
 
     t1.await.unwrap().unwrap();
     t2.await.unwrap().unwrap();
-    assert!(!*session.state.fast.lock().await);
+    assert!(!session.state.selection.lock().await.fast);
 }
 
 #[tokio::test]
@@ -563,4 +563,32 @@ async fn multi_question_preserves_native_values_without_description() {
         response["result"]["answers"],
         json!({"mode":{"answers":["全量"]},"publish":{"answers":["否"]}})
     );
+}
+
+#[tokio::test]
+async fn warm_up_retires_deferred_override_before_handoff() {
+    let (mut state, events) = CodexState::for_test();
+    state.bin = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let (session, _events, _peer) = CodexSession::attach_duplex_for_test(state, events, "t").await;
+    let live = session.state.conn.get().await.expect("连接");
+    session
+        .set_model("model-a", Some("high"), false, false, None)
+        .await
+        .expect("原模型");
+    live.record_override(Some("model-a".into()), Some("high".into()))
+        .await;
+    assert!(session.ready_for_turn().await);
+    session.begin_turn_for_test("turn").await;
+    session
+        .set_model("default", None, false, false, None)
+        .await
+        .expect("恢复默认");
+    session.warm_up().await.expect("本轮继续使用旧连接");
+    assert!(!live.rpc.is_closed());
+    let turn = session.state.flags.current().expect("活跃轮次");
+    session.state.finish_turn(turn, true, false, None).await;
+    assert!(!session.ready_for_turn().await);
+    // 重建时二进制不可用，须在 Hub 组装交接前暴露失败。
+    assert!(session.warm_up().await.is_err());
+    assert!(live.rpc.is_closed());
 }

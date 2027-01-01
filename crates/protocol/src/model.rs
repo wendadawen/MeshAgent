@@ -9,7 +9,7 @@ use ts_rs::TS;
 pub use crate::model_prefs::{
     ClaudeCacheTtl, ClaudeCacheTtlConfig, HubSettings, ModelPref, ModelPrefs, ModelSelection,
 };
-pub use crate::usage::{MAX_TURN_INFERENCES, TurnInference, TurnUsage};
+pub use crate::usage::{InferenceTotals, MAX_TURN_INFERENCES, TurnInference, TurnUsage};
 
 /// 反序列化须在 JS 安全整数范围内的 `u64`（缺失或 `null` 归零，超 `2^53 - 1` 拒绝）。
 pub(crate) fn deserialize_safe_u64_or_null<'de, D>(deserializer: D) -> Result<u64, D::Error>

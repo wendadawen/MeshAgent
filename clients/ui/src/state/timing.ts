@@ -44,6 +44,7 @@ interface InferenceStepMetrics {
 }
 
 interface TurnInferencesSummary {
+  total: number;
   steps: InferenceStepMetrics[];
   capped: boolean;
 }
@@ -245,12 +246,12 @@ function calcInferenceStep(inf: TurnInference, index: number): InferenceStepMetr
 /** 仅依据原生上报的 TurnUsage.inferences 整理逐次推理指标；无边界时返回空列表。 */
 export function calcTurnInferences(turn: TurnEntry): TurnInferencesSummary {
   const raw = turn.usage?.inferences;
-  if (!raw?.length) return { steps: [], capped: false };
-  const capped = raw.length > MAX_TURN_INFERENCES;
+  if (!raw?.length) return { steps: [], total: 0, capped: false };
+  const total = turn.usage?.inference_totals?.steps ?? raw.length;
   const steps = raw
     .slice(0, MAX_TURN_INFERENCES)
     .map((inf, idx) => calcInferenceStep(inf, idx + 1));
-  return { steps, capped };
+  return { steps, total, capped: total > steps.length };
 }
 
 function formatMs(ms: number): string {
@@ -319,7 +320,9 @@ export function calcTurnLlmMs(turn: TurnEntry): number {
  * 3. 无 `usage` 时退回流式文本估算。
  */
 export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated: boolean } | null {
-  const inferences = turn.usage?.inferences;
+  // 明细截断后只能用完整主会话观测，不能把子代理的输出计入分子。
+  const totals = turn.usage?.inference_totals;
+  const inferences = totals ? [totals] : turn.usage?.inferences;
   if (inferences && inferences.length > 0) {
     let validOut = 0;
     let validMs = 0;
@@ -353,7 +356,7 @@ export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated:
         ? llmMs - ttft.value
         : llmMs;
     const rate = turn.usage.output_tokens / (decodeMs / 1000);
-    return Number.isFinite(rate) && rate > 0.2 ? { rate, estimated: false } : null;
+    return Number.isFinite(rate) && rate > 0.2 ? { rate, estimated: !!totals } : null;
   }
   if (
     Number.isFinite(turn.genEstTokens) &&

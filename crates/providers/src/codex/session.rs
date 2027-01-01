@@ -10,7 +10,7 @@ use mesh_protocol::{ApprovalDecision, PermissionMode};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 
-use crate::codex::conn::CodexState;
+use crate::codex::conn::{CodexState, Selection};
 use crate::codex::elicitation::{reply_for_cancel, reply_for_decision};
 use crate::codex::map::build_turn_input;
 use crate::codex::quota::CodexQuotaCache;
@@ -84,13 +84,14 @@ impl CodexSession {
             system_prompt: trim_non_empty(spec.system_prompt.as_deref()),
             events,
             external_id: Mutex::new(trim_non_empty(spec.external_id.as_deref())),
-            model: Mutex::new(spec.model.trim().to_string()),
-            effort: Mutex::new(cleaned_effort),
-            fast: Mutex::new(spec.fast),
+            selection: Mutex::new(Selection {
+                model: spec.model.trim().to_string(),
+                effort: cleaned_effort,
+                fast: spec.fast,
+            }),
             permission: Mutex::new(spec.permission),
             conn: ConnSlot::default(),
             ready_gate: Mutex::new(()),
-            settings_gate: Mutex::new(()),
             approvals: PendingMap::default(),
             questions: PendingMap::default(),
             active_turn_id: Mutex::new(None),
@@ -310,17 +311,9 @@ impl DriverSession for CodexSession {
         let cleaned_effort = validate_codex_options(effort, thinking, context_tier)?;
         let trimmed_model = model.trim().to_string();
         {
-            let _settings = self.state.settings_gate.lock().await;
+            let mut selection = self.state.selection.lock().await;
             self.state.flags.ensure_running()?;
-            *self.state.model.lock().await = trimmed_model.clone();
-            *self.state.effort.lock().await = cleaned_effort.clone();
-            let prev_fast = {
-                let mut guard = self.state.fast.lock().await;
-                let prev = *guard;
-                *guard = fast;
-                prev
-            };
-            if prev_fast != fast
+            if selection.fast != fast
                 && let Some(live) = self.state.conn.get_alive().await
             {
                 let service_tier = if fast { "fast" } else { "default" };
@@ -333,13 +326,17 @@ impl DriverSession for CodexSession {
                     )
                     .await
                 {
-                    *self.state.fast.lock().await = prev_fast;
                     return Err(ProviderError::Process(redact_mcp_secrets(
                         &format!("Codex 更新 serviceTier={service_tier} 失败: {err}"),
                         &self.state.mcp_servers,
                     )));
                 }
             }
+            *selection = Selection {
+                model: trimmed_model.clone(),
+                effort: cleaned_effort.clone(),
+                fast,
+            };
         }
         // 持久线程曾下发显式 model/effort 后切回 default/None 时，空闲即拆链防下轮沿用旧覆盖。
         if !self.state.flags.is_active()
@@ -369,6 +366,16 @@ impl DriverSession for CodexSession {
         let turn_gen = self.begin_turn_state().await?;
         tokio::spawn(run_compact(Arc::clone(&self.state), turn_gen));
         Ok(())
+    }
+
+    async fn ready_for_turn(&self) -> bool {
+        let Some(live) = self.state.conn.get_alive().await else {
+            return false;
+        };
+        let next = self.state.selection.lock().await;
+        !live
+            .needs_reset_for(&next.model, next.effort.as_deref())
+            .await
     }
 
     async fn process_status(&self) -> DriverProcessStatus {
@@ -418,7 +425,7 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod drop_tests {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::test_support::install_shell_script;
 
     use super::*;
 
@@ -427,9 +434,7 @@ mod drop_tests {
         let dir = std::env::temp_dir().join(format!("mesh-codex-drop-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
         let bin = dir.join("fake-codex");
-        let script = r#"#!/bin/sh
-if [ "$1" = "--warmup" ]; then exit 0; fi
-while IFS= read -r line; do
+        let script = r#"while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       id=${line#*\"id\":}
@@ -444,15 +449,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&bin, script).expect("write script");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert!(
-            std::process::Command::new(&bin)
-                .arg("--warmup")
-                .status()
-                .expect("warmup")
-                .success()
-        );
+        install_shell_script(&bin, script);
 
         let spec = SessionLaunchSpec {
             cwd: dir.clone(),

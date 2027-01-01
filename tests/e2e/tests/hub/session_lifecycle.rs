@@ -45,7 +45,16 @@ async fn verify_baseline(pool: &HubPool, hub_id: &str) -> Result<(), String> {
         }
         other => return Err(format!("ListProviders 失败: {other:?}")),
     }
-    match rpc(pool, hub_id, Command::ListDirs { path: None }).await? {
+    match rpc(
+        pool,
+        hub_id,
+        Command::ListDirs {
+            path: None,
+            after: None,
+        },
+    )
+    .await?
+    {
         Reply::Dirs { current, .. } if !current.is_empty() => Ok(()),
         Reply::Dirs { .. } => Err("目录列表缺少当前路径".into()),
         other => Err(format!("ListDirs 失败: {other:?}")),
@@ -294,6 +303,7 @@ async fn verify_daily(
         Command::WorkspaceListFiles {
             session_id: session_id.into(),
             path: None,
+            after: None,
         },
         ErrorCode::SessionArchived,
     )

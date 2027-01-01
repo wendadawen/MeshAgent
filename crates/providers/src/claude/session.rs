@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mesh_protocol::{ApprovalDecision, ErrorCode, PermissionMode};
+use mesh_protocol::{ApprovalDecision, ClaudeCacheTtlConfig, ErrorCode, PermissionMode};
 use serde_json::json;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use uuid::Uuid;
@@ -28,6 +28,17 @@ use crate::stdio::ndjson::NdjsonChannel;
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
 };
+
+fn append_cache_env(env: &mut Vec<(String, String)>, cfg: ClaudeCacheTtlConfig) {
+    for (key, ttl) in [
+        ("CLAUDE_CODE_PROMPT_CACHE_TTL", cfg.main),
+        ("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL", cfg.subagent),
+    ] {
+        if let Some(value) = ttl.as_cli_str() {
+            env.push((key.into(), value.into()));
+        }
+    }
+}
 
 const INTERRUPT_SEND_TIMEOUT: Duration = Duration::from_millis(1500);
 const DEFAULT_CANCEL_GRACE_MS: u64 = 5_000;
@@ -64,14 +75,8 @@ impl ClaudeSession {
             Some(ClaudeAutoCompact::Tokens(tokens)) => auto_compact_tokens = Some(tokens),
             None => {}
         }
-        // 进程级注入 Prompt Cache TTL（不修改用户全局 ~/.claude/settings.json），并同步通过 --settings 覆写生效。
         if let Some(cfg) = spec.claude_cache_ttl {
-            if let Some(ttl) = cfg.main.as_cli_str() {
-                env.push(("CLAUDE_CODE_PROMPT_CACHE_TTL".into(), ttl.into()));
-            }
-            if let Some(ttl) = cfg.subagent.as_cli_str() {
-                env.push(("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL".into(), ttl.into()));
-            }
+            append_cache_env(&mut env, cfg);
         }
         let parser_ext_id = external_id.clone();
         let (stopped_tx, _) = watch::channel(false);
@@ -96,7 +101,6 @@ impl ClaudeSession {
                 applied_fast: None,
                 applied_thinking: None,
                 applied_model: None,
-                last_good_target: None,
             }),
             permission: Mutex::new(spec.permission),
             channel: ConnSlot::default(),
@@ -224,6 +228,8 @@ impl DriverSession for ClaudeSession {
                         .bind_turn(&channel, &state.flags, turn_gen)
                         .await
                     {
+                        let applied = state.model_state.lock().await.applied_model.clone();
+                        state.parser.lock().await.applied_model = applied;
                         *sent = turn_gen;
                         state.sent_turn_notify.notify_waiters();
                         Some(conn_gen)
@@ -448,7 +454,7 @@ impl DriverSession for ClaudeSession {
         if let Some(ch) = self.state.channel.get_alive().await {
             let outcome = self
                 .state
-                .reconcile_live_selection(&ch, &wire_model, my_rev, &target)
+                .reconcile_live_selection(&ch, &wire_model, &target)
                 .await;
             match outcome {
                 Ok(ReconcileOutcome::NeedsRestart) => {

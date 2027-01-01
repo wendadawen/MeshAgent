@@ -14,6 +14,7 @@ struct CountingDriver {
     kind: ProviderKind,
     calls: Arc<AtomicUsize>,
     quota_calls: Arc<AtomicUsize>,
+    account: AtomicU64,
     include_models: Arc<AtomicBool>,
     available: Arc<AtomicBool>,
     quota_mode: Arc<std::sync::Mutex<QuotaMode>>,
@@ -25,6 +26,7 @@ struct CountingDriver {
 enum QuotaMode {
     Ok(u8),
     Transient,
+    PlanOnly,
     LoggedOut,
 }
 
@@ -34,6 +36,7 @@ impl CountingDriver {
             kind,
             calls: Arc::new(AtomicUsize::new(0)),
             quota_calls: Arc::new(AtomicUsize::new(0)),
+            account: AtomicU64::new(0),
             include_models: Arc::new(AtomicBool::new(true)),
             available: Arc::new(AtomicBool::new(true)),
             quota_mode: Arc::new(std::sync::Mutex::new(QuotaMode::Ok(80))),
@@ -47,6 +50,10 @@ impl CountingDriver {
 impl SessionDriver for CountingDriver {
     fn kind(&self) -> ProviderKind {
         self.kind
+    }
+
+    fn quota_generation(&self) -> u64 {
+        self.account.load(Ordering::SeqCst)
     }
 
     async fn probe(&self) -> ProviderInfo {
@@ -116,6 +123,11 @@ impl SessionDriver for CountingDriver {
                 confirmed_logged_out: false,
             },
             QuotaMode::Transient => crate::quota::transient_quota_failure(),
+            QuotaMode::PlanOnly => ProviderQuotaSnapshot {
+                logged_in: true,
+                plan_label: Some("Max".into()),
+                ..crate::quota::transient_quota_failure()
+            },
             QuotaMode::LoggedOut => crate::quota::logged_out_quota(),
         }
     }
@@ -244,6 +256,14 @@ async fn transient_failures_preserve_cached_models_and_quota_as_stale() -> Resul
     assert_eq!(q_stale[0].1.stale, Some(true));
     assert_eq!(q_stale[0].1.checked_at, q_checked);
     assert_eq!(q_stale[0].1.buckets[0].remaining_percent, Some(80));
+
+    *driver.quota_mode.lock().expect("探测状态") = QuotaMode::PlanOnly;
+    driver.account.fetch_add(1, Ordering::SeqCst);
+    let changed = reg.probe_quotas(Some(ProviderKind::Claude)).await;
+    assert!(changed[0].1.buckets.is_empty());
+    assert!(changed[0].1.logged_in);
+    assert_eq!(changed[0].1.plan_label.as_deref(), Some("Max"));
+    assert_eq!(changed[0].1.checked_at, None);
 
     // 明确登出：必须清除旧额度缓存。
     if let Ok(mut g) = driver.quota_mode.lock() {
@@ -509,6 +529,7 @@ async fn stale_model_flight_does_not_overwrite_newer_cache_or_persist() {
     let (_, q_persist) = crate::registry_probe::apply_quota_probe(
         &mut qcache,
         ProviderKind::Agy,
+        0,
         Ok(fresh_q),
         false,
     );
@@ -518,8 +539,13 @@ async fn stale_model_flight_does_not_overwrite_newer_cache_or_persist() {
         plan_label: Some("stale".into()),
         ..Default::default()
     };
-    let (_, stale_persist) =
-        crate::registry_probe::apply_quota_probe(&mut qcache, ProviderKind::Agy, Ok(stale_q), true);
+    let (_, stale_persist) = crate::registry_probe::apply_quota_probe(
+        &mut qcache,
+        ProviderKind::Agy,
+        0,
+        Ok(stale_q),
+        true,
+    );
     assert!(!stale_persist);
     assert_eq!(
         qcache
