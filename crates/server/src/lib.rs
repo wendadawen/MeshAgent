@@ -360,11 +360,12 @@ async fn start_server_inner(
     let sessions_for_wake = Arc::downgrade(&sessions);
     bg_tasks.set_wake_callback(Arc::new(move |notice| {
         let Some(s) = sessions_for_wake.upgrade() else {
-            return Box::pin(async { Ok(()) });
+            return Box::pin(async { Err("会话管理器已退出".into()) });
         };
         Box::pin(async move {
             match s.send_system_message(&notice.session_id, notice.message).await {
-                Ok(_) => Ok(()),
+                Ok(false) => Ok(()),
+                Ok(true) | Err(SessionError::Busy) => Err("会话忙，等待重试".into()),
                 Err(SessionError::Archived | SessionError::NotFound(_)) => {
                     tracing::info!(session_id = %notice.session_id, "会话已归档或不存在，结束后台任务唤醒投递");
                     Ok(())

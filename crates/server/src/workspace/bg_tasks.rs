@@ -180,7 +180,9 @@ impl BackgroundTaskManager {
         }
         // 在启动系统进程前先订阅停机并原子校验归档/停机状态与预留并发名额，避免超限或归档后仍拉起外部 Shell。
         let stopping = self.stopping.subscribe();
-        let slot = self.reserve_spawn_slot(session_id).await?;
+        let slot = self
+            .reserve_spawn_slot(session_id, notify_on_finish)
+            .await?;
         let mut proc_cmd = build_shell_command(&cmd_text, &cwd);
         proc_cmd
             .stdin(Stdio::null())
@@ -200,6 +202,13 @@ impl BackgroundTaskManager {
 
         let (task, cancel_rx) =
             ManagedTask::new(BgTaskKind::Command, name, cmd_text, pid, pid_start, None);
+        if notify_on_finish {
+            // 命令运行期间先保存意外中断通知，正常退出时由最终结果替换。
+            lock_unpoisoned(&task.state).wake_pending = Some(format!(
+                "[后台任务中断] 「{}」（task_id: {}），Hub 已停止。",
+                task.name, task.id
+            ));
+        }
         let driver = PendingDriver::Command(Box::new(delivery::CommandDriverSpec {
             mgr: Arc::clone(self),
             child,
@@ -400,6 +409,7 @@ impl BackgroundTaskManager {
             self.store.clone(),
             Arc::clone(&self.tasks),
             self.io_locks.get_or_create(session_id),
+            self.wake_gates.get_or_create(session_id),
             self.ephemeral_tx.clone(),
             session_id.to_owned(),
             task_id.to_owned(),
@@ -450,7 +460,13 @@ impl BackgroundTaskManager {
     #[cfg(test)]
     async fn ensure_capacity(&self, session_id: &str) -> Result<(), WorkspaceError> {
         let guard = self.tasks.lock().await;
-        check_capacity_locked(&guard, session_id, self.reserved_spawns.count(session_id))
+        check_capacity_locked(
+            &guard,
+            session_id,
+            self.reserved_spawns.count(session_id),
+            self.reserved_spawns.wakes(session_id),
+            true,
+        )
     }
 
     async fn find_task(

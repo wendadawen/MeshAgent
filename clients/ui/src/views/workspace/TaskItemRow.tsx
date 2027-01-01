@@ -253,6 +253,7 @@ function bgStatusMeta(task: BgTaskInfo): {
   dotCls: string | undefined;
   err?: boolean;
 } {
+  if (task.status === "pending") return { label: "待送达", dotCls: styles.dotTimer };
   if (task.status === "running") {
     return task.kind === "timer"
       ? { label: "定时中", dotCls: styles.dotTimer }
@@ -292,7 +293,7 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
     onStopClick,
   } = props;
   const status = bgStatusMeta(task);
-  const isRunning = task.status === "running";
+  const isRunning = task.status === "running" || task.status === "pending";
   const stopLabel = task.kind === "timer" ? "取消" : "停止";
 
   return (

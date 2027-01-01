@@ -271,6 +271,7 @@ pub enum BgTaskKind {
 #[serde(rename_all = "snake_case")]
 pub enum BgTaskStatus {
     Running,
+    Pending,
     Completed,
     Failed,
     Stopped,

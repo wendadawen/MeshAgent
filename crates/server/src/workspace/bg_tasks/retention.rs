@@ -30,45 +30,57 @@ pub(super) fn check_text_limit(text: &str) -> Result<(), WorkspaceError> {
 /// 按会话追踪在途 `spawn_command` 预留名额，防止并发突破上限前多起外部 Shell。
 #[derive(Default)]
 pub(super) struct SpawnReservations {
-    counts: Arc<StdMutex<HashMap<String, usize>>>,
+    counts: Arc<StdMutex<HashMap<String, (usize, usize)>>>,
 }
 
 impl SpawnReservations {
     pub(super) fn count(&self, session_id: &str) -> usize {
         crate::util::lock_unpoisoned(&self.counts)
             .get(session_id)
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |n| n.0)
     }
 
     pub(super) fn total_count(&self) -> usize {
-        crate::util::lock_unpoisoned(&self.counts).values().sum()
+        crate::util::lock_unpoisoned(&self.counts)
+            .values()
+            .map(|n| n.0)
+            .sum()
     }
 
     pub(super) fn active_session_ids(&self) -> HashSet<String> {
         crate::util::lock_unpoisoned(&self.counts)
             .iter()
-            .filter(|&(_, &count)| count > 0)
+            .filter(|&(_, &count)| count.0 > 0)
             .map(|(sid, _)| sid.clone())
             .collect()
     }
 
-    pub(super) fn reserve(&self, session_id: &str) -> SpawnSlotGuard {
+    pub(super) fn wakes(&self, session_id: &str) -> usize {
+        crate::util::lock_unpoisoned(&self.counts)
+            .get(session_id)
+            .map_or(0, |n| n.1)
+    }
+
+    pub(super) fn reserve(&self, session_id: &str, notify: bool) -> SpawnSlotGuard {
         let mut map = crate::util::lock_unpoisoned(&self.counts);
-        *map.entry(session_id.to_owned()).or_insert(0) += 1;
+        let counts = map.entry(session_id.to_owned()).or_default();
+        counts.0 += 1;
+        counts.1 += usize::from(notify);
         SpawnSlotGuard {
             counts: Arc::clone(&self.counts),
             session_id: session_id.to_owned(),
             active: true,
+            notify,
         }
     }
 }
 
 /// 在途启动名额 RAII 守卫：成功入表时显式释放，失败或取消时 Drop 自动归还。
 pub(super) struct SpawnSlotGuard {
-    counts: Arc<StdMutex<HashMap<String, usize>>>,
+    counts: Arc<StdMutex<HashMap<String, (usize, usize)>>>,
     session_id: String,
     active: bool,
+    notify: bool,
 }
 
 impl SpawnSlotGuard {
@@ -83,8 +95,9 @@ impl SpawnSlotGuard {
         self.active = false;
         let mut map = crate::util::lock_unpoisoned(&self.counts);
         if let Some(slot) = map.get_mut(&self.session_id) {
-            *slot = slot.saturating_sub(1);
-            if *slot == 0 {
+            slot.0 -= 1;
+            slot.1 -= usize::from(self.notify);
+            if slot.0 == 0 {
                 map.remove(&self.session_id);
             }
         }
@@ -101,6 +114,8 @@ pub(super) fn check_capacity_locked(
     tasks: &HashMap<String, SessionTasks>,
     session_id: &str,
     reserved_running: usize,
+    reserved_wakes: usize,
+    notify: bool,
 ) -> Result<(), WorkspaceError> {
     let running = tasks
         .get(session_id)
@@ -111,12 +126,9 @@ pub(super) fn check_capacity_locked(
         )));
     }
     let pending_wake = tasks.get(session_id).map_or(0, |b| {
-        b.items
-            .iter()
-            .filter(|t| !t.is_running() && t.pending().is_some())
-            .count()
+        b.items.iter().filter(|t| t.needs_wake_slot()).count()
     });
-    if pending_wake >= MAX_PENDING_WAKE_PER_SESSION {
+    if notify && pending_wake + reserved_wakes >= MAX_PENDING_WAKE_PER_SESSION {
         return Err(WorkspaceError::InvalidPath(format!(
             "单会话待投递唤醒积压已达上限（{MAX_PENDING_WAKE_PER_SESSION}）"
         )));
@@ -126,7 +138,7 @@ pub(super) fn check_capacity_locked(
 
 pub(super) enum Retention {
     Running(i64),
-    Pending(i64),
+    Pending,
     Finished(i64),
 }
 
@@ -139,7 +151,7 @@ pub(super) fn retention(
     if status == BgTaskStatus::Running {
         Retention::Running(started)
     } else if pending {
-        Retention::Pending(finished.unwrap_or(started))
+        Retention::Pending
     } else {
         Retention::Finished(finished.unwrap_or(started))
     }
@@ -147,7 +159,7 @@ pub(super) fn retention(
 
 /// 按 `(时间, 位置)` 裁剪超额记录并保持剩余项原有相对顺序。
 /// - 运行中任务默认全保留；指定 `max_running` 时按开始时刻保留最新项。
-/// - 未确认唤醒最多保留最近 `MAX_PENDING_WAKE_PER_SESSION` 项，防止回调异常时无限积压。
+/// - 未确认唤醒已在准入时预留，全部保留。
 /// - 已结束任务按完成时刻（缺省回退开始时刻）保留最近 `max_finished` 项。
 pub(super) fn retain_recent<T>(
     items: &mut Vec<T>,
@@ -156,20 +168,21 @@ pub(super) fn retain_recent<T>(
     mut key_of: impl FnMut(&T) -> Retention,
 ) {
     let mut running = Vec::new();
-    let mut pending = Vec::new();
+    let mut pending = 0;
     let mut finished = Vec::new();
     let mut keep = vec![false; items.len()];
     for (idx, item) in items.iter().enumerate() {
         match key_of(item) {
             Retention::Running(ts) => running.push((ts, idx)),
-            Retention::Pending(ts) => pending.push((ts, idx)),
+            Retention::Pending => {
+                keep[idx] = true;
+                pending += 1;
+            }
             Retention::Finished(ts) => finished.push((ts, idx)),
         }
     }
-    let kept_pending = pending.len().min(MAX_PENDING_WAKE_PER_SESSION);
-    let history_slots = max_finished.saturating_sub(kept_pending);
+    let history_slots = max_finished.saturating_sub(pending);
     mark_recent(&mut keep, running, max_running);
-    mark_recent(&mut keep, pending, Some(MAX_PENDING_WAKE_PER_SESSION));
     mark_recent(&mut keep, finished, Some(history_slots));
     let mut mask = keep.into_iter();
     items.retain(|_| mask.next().unwrap_or(false));

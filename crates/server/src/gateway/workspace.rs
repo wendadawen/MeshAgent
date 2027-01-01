@@ -300,7 +300,13 @@ pub(super) async fn bg_task_stop(
     task_id: &str,
 ) -> Result<Reply, ErrorPayload> {
     state.sessions.get_session(session_id).await?;
-    state.bg_tasks.stop(session_id, task_id).await?;
+    let task = state.bg_tasks.stop(session_id, task_id).await?;
+    if task.status != mesh_protocol::BgTaskStatus::Stopped {
+        return Err(ErrorPayload::new(
+            mesh_protocol::ErrorCode::InvalidInput,
+            "任务已结束，无法撤回",
+        ));
+    }
     Ok(Reply::Ok)
 }
 
