@@ -130,26 +130,6 @@
   gap: 8px;
 }
 
-.diffTag {
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-3);
-}
-
-.srcBtn {
-  display: grid;
-  flex: none;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  margin-right: 4px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-4);
-  transition:
-    background-color 0.14s var(--ease),
-    color 0.14s var(--ease);
-}
-
 @media (hover: hover) and (pointer: fine) {
   .head:hover {
     background: var(--color-hover);
@@ -157,15 +137,6 @@
 
   .rowWrap:hover {
     background: var(--color-hover);
-  }
-
-  .rowWrap:hover .diffTag {
-    color: var(--color-accent);
-  }
-
-  .srcBtn:hover {
-    background: var(--color-active);
-    color: var(--color-text);
   }
 }
 
@@ -186,16 +157,5 @@
 
   .stats {
     font-size: var(--fs-sm);
-  }
-
-  .srcBtn {
-    width: 34px;
-    height: 34px;
-    border-radius: var(--radius-md);
-  }
-
-  .srcBtn > svg {
-    width: 15px;
-    height: 15px;
   }
 }
