@@ -113,6 +113,7 @@ export function Row(props: {
         {props.hint && hintOpen ? <p className={styles.hintNote}>{props.hint}</p> : null}
       </div>
       {props.children}
+      {props.onClick ? <Icon name="chevR" size={14} className={styles.rowIco} /> : null}
     </>
   );
   const rowCls = props.stacked ? `${styles.row} ${styles.rowStacked}` : styles.row;
@@ -128,6 +129,36 @@ export function Row(props: {
 export function Value(props: { children: ReactNode; tone?: "ok" | "off" }) {
   const tone = props.tone === "ok" ? styles.ok : props.tone === "off" ? styles.off : "";
   return <span className={`${styles.value} ${tone}`}>{props.children}</span>;
+}
+
+/** 列表末尾的「添加」。 */
+export function AddRow(props: { disabled?: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className={`${styles.row} ${styles.click} ${styles.add}`}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
+      <Icon name="plus" size={14} />
+      添加
+    </button>
+  );
+}
+
+/** 弹窗表单里的一项：字段名在上，出错原因在下。 */
+export function Field(props: { label: string; error?: string | null; children: ReactNode }) {
+  return (
+    <label className={styles.field}>
+      <span>{props.label}</span>
+      {props.children}
+      {props.error ? (
+        <span className={styles.fieldErr} role="alert">
+          {props.error}
+        </span>
+      ) : null}
+    </label>
+  );
 }
 
 export function EmptyRow(props: { children: ReactNode }) {

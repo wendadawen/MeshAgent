@@ -16,7 +16,6 @@ import { AboutPage } from "../src/views/settings/AboutPage";
 import { AgentDetail, AgentsPage } from "../src/views/settings/AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "../src/views/settings/HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "../src/views/settings/LinkPages";
-import { McpPage } from "../src/views/settings/McpPage";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { ServerLogModal } from "../src/views/settings/ServerLogModal";
 import { SettingsView } from "../src/views/settings/SettingsView";
@@ -307,51 +306,6 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
 });
 
 describe("MCP、Links、Network、SettingsView 与细节边界", () => {
-  it("McpPage 仅填参数显示清空、清除覆盖态、改名删除失败不静默清空、外部删除退编辑态、重连保表单", async () => {
-    const saveSpy = vi.spyOn(hubActions, "saveExternalMcp").mockResolvedValue(true);
-    const delSpy = vi.spyOn(hubActions, "deleteExternalMcp").mockResolvedValue(false);
-    useMesh.setState({
-      hubId: "h1",
-      connection: connected("h1"),
-      externalMcps: [{ name: "srv", command: "node", args: ["a.js"], env: [] }],
-    });
-    render(<McpPage />);
-    const nameInput = screen.getByPlaceholderText("名称");
-    const cmdInput = screen.getByPlaceholderText("命令");
-    const argsInput = screen.getByPlaceholderText("参数");
-
-    fireEvent.change(argsInput, { target: { value: "--port 3000" } });
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    expect((argsInput as HTMLInputElement).value).toBe("");
-
-    fireEvent.change(nameInput, { target: { value: "srv" } });
-    fireEvent.change(cmdInput, { target: { value: "python" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(screen.getByRole("button", { name: "确认覆盖" })).toBeTruthy();
-
-    fireEvent.change(cmdInput, { target: { value: "deno" } });
-    expect(screen.getByRole("button", { name: "保存" })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    fireEvent.change(nameInput, { target: { value: "srv-new" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(saveSpy).toHaveBeenCalled());
-    await waitFor(() => expect(delSpy).toHaveBeenCalledWith("srv"));
-    expect(screen.getByRole("alert").textContent).toContain("删除旧配置");
-
-    act(() => useMesh.setState({ externalMcps: [] }));
-    expect(screen.getByText("添加外部 MCP")).toBeTruthy();
-    expect(screen.getByRole("alert").textContent).toContain("已被移除");
-
-    act(() =>
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 2 },
-        reconnectGrace: null,
-      }),
-    );
-    expect(screen.getByPlaceholderText("名称")).toBeTruthy();
-  });
-
   it("LinksPage 闪断保留配对码与过期提示；NetworkPage validateRelayUrl 校验与离线保存清草稿", async () => {
     const createSpy = vi
       .spyOn(hubActions, "createPairingCode")

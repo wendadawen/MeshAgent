@@ -32,7 +32,7 @@ const HUB_PAGES: [Page, string, IconName][] = [
   ["links", "Link", "phone"],
   ["network", "网络", "globe"],
   ["agents", "Agents", "cpu"],
-  ["mcp", "扩展与 MCP", "plug"],
+  ["mcp", "MCP", "plug"],
 ];
 const TITLES = Object.fromEntries(
   [...LINK_PAGES, ...HUB_PAGES, ["about", "关于", "info"]].map(([k, t]) => [k, t]),
@@ -255,7 +255,7 @@ export function SettingsView(props: { narrow: boolean }) {
       case "agents":
         return <AgentsPage key={hubKey} onOpen={setAgent} />;
       case "mcp":
-        return <McpPage key={hubKey} onDirtyChange={onDirtyChange} />;
+        return <McpPage key={hubKey} />;
       case "about":
         return <AboutPage />;
     }

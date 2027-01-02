@@ -59,6 +59,35 @@
   }
 }
 
+.add {
+  gap: 6px;
+  font-size: var(--fs-ui);
+  color: var(--color-accent);
+}
+
+.add:disabled {
+  opacity: 0.45;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field + .field {
+  margin-top: 14px;
+}
+
+.field > span {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.field > .fieldErr {
+  color: var(--color-err-fg);
+}
+
 .rowText {
   flex: 1;
   min-width: 0;

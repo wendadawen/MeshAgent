@@ -222,11 +222,6 @@ export function isSessionsScopeSynced(epoch: number): boolean {
   return syncedEpoch === epoch && syncedScopes.has("sessions");
 }
 
-/** 标记指定代际已完成外部 MCP 清单同步。 */
-export function markMcpsScopeSynced(epoch: number) {
-  markScopeSynced("mcps", epoch);
-}
-
 function applyPendingNotificationIfReady(epoch: number) {
   const opened = notifyNav.applyNotificationOnSessionsReady(
     useMesh.getState().hubId,
@@ -370,10 +365,7 @@ async function readScope(scope: ReadScope, epoch: number, current: () => boolean
       });
       markScopeSynced("links", epoch);
     } else if (reply.type === "external_mcps") {
-      useMesh.setState((s) => ({
-        externalMcps: reply.servers,
-        mcpsSyncedRev: s.mcpsSyncedRev + 1,
-      }));
+      useMesh.setState({ externalMcps: reply.servers });
       markScopeSynced("mcps", epoch);
     }
   } catch (err) {

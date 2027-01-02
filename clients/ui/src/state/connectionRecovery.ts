@@ -304,7 +304,6 @@ export function clearHubState(
   }
   useMesh.setState((s) => ({
     ...createEmptyHubState(),
-    mcpsSyncedRev: s.mcpsSyncedRev + 1,
     ...(dropHubId
       ? {
           hubs: s.hubs.filter((h) => h.hubId !== dropHubId),

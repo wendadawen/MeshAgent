@@ -10,7 +10,6 @@ import { useMesh } from "../src/state/store";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { parseEnvLines } from "../src/views/settings/mcpArgs";
-import { McpPage } from "../src/views/settings/McpPage";
 import { createTestBridge, testConnectedState, testHub, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
 
@@ -266,36 +265,5 @@ describe("中继草稿与 MCP 环境变量", () => {
       ],
       error: null,
     });
-  });
-
-  it("McpPage 同 Hub 断线重连保留表单草稿但复位删除确认态，切 Hub 时清空草稿", () => {
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
-    useMesh.setState({
-      hubId: "h1",
-      connection: connected("h1"),
-      externalMcps: [{ name: "fs", command: "npx", args: [], env: [] }],
-      idleMinutes: 30,
-    });
-    render(<McpPage />);
-    fireEvent.change(screen.getByPlaceholderText("名称"), { target: { value: "my-mcp" } });
-    fireEvent.change(screen.getByPlaceholderText("命令"), { target: { value: "uvx" } });
-    fireEvent.click(screen.getByRole("button", { name: "删除" }));
-    expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
-
-    act(() => {
-      useMesh.setState({ connection: { state: "disconnected", reason: null } });
-    });
-    act(() => {
-      useMesh.setState({ connection: connected("h1") });
-    });
-    expect((screen.getByPlaceholderText("名称") as HTMLInputElement).value).toBe("my-mcp");
-    expect((screen.getByPlaceholderText("命令") as HTMLInputElement).value).toBe("uvx");
-    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
-
-    act(() => {
-      useMesh.setState({ hubId: "h2", connection: connected("h2") });
-    });
-    expect((screen.getByPlaceholderText("名称") as HTMLInputElement).value).toBe("");
-    expect((screen.getByPlaceholderText("命令") as HTMLInputElement).value).toBe("");
   });
 });

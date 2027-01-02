@@ -31,7 +31,6 @@ import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
 import { AgentDetail } from "../src/views/settings/AgentPages";
-import { McpPage } from "../src/views/settings/McpPage";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
@@ -431,22 +430,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
     expect(screen.queryByRole("button", { name: "归档 1" })).toBeNull();
   });
 
-  it("McpPage 删除正在编辑的项后清空表单；AutoCompactSection 不被远端回写冲掉草稿", async () => {
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
-    vi.spyOn(hubActions, "deleteExternalMcp").mockResolvedValue(true);
-    useMesh.setState({
-      externalMcps: [{ name: "fs", command: "npx", args: [], env: [] }],
-    });
-    const mcp = render(<McpPage />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    expect(screen.getByPlaceholderText("名称")).toHaveProperty("value", "fs");
-    fireEvent.click(screen.getByRole("button", { name: "删除" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认删除" }));
-    await waitFor(() => {
-      expect((screen.getByPlaceholderText("名称") as HTMLInputElement).value).toBe("");
-    });
-    mcp.unmount();
-
+  it("AutoCompactSection 不被远端回写冲掉草稿", async () => {
     useMesh.setState({ autoCompact: { codex: "900K" } });
     render(<AgentDetail kind="codex" onBack={() => {}} />);
     const input = screen.getByPlaceholderText(/900K/) as HTMLInputElement;

@@ -25,11 +25,9 @@ import { normalizeRelayUrl } from "../lib/format";
 import {
   applyHubSettingsReply,
   bumpHubNetworkSeq,
-  claimReadSyncSeq,
   claimSyncSeq,
   currentHubNetworkSeq,
   hasNonEmptyRawRelay,
-  markMcpsScopeSynced,
   nextSyncSeq,
   probeQuotas,
 } from "./hubSync";
@@ -527,25 +525,6 @@ export async function loadPending(): Promise<PendingItem[]> {
   return items.sort((a, b) => b.ts - a.ts);
 }
 
-/** 刷新 Hub 通用外部 MCP 清单；仅在拿到最新 external_mcps 回包并通过序号守卫时返回 true，同步推进 mcpsSyncedRev。 */
-export async function loadExternalMcps(): Promise<boolean> {
-  if (!isConnected()) return false;
-  const seq = nextSyncSeq();
-  return runEpoch(async (epoch) => {
-    const reply = await invoke({ type: "list_external_mcps" });
-    if (!isHubEpoch(epoch) || reply.type !== "external_mcps") return false;
-    if (claimReadSyncSeq("mcps", seq)) {
-      useMesh.setState((s) => ({
-        externalMcps: reply.servers,
-        mcpsSyncedRev: s.mcpsSyncedRev + 1,
-      }));
-      markMcpsScopeSynced(epoch);
-      return true;
-    }
-    return false;
-  }, false);
-}
-
 async function mutateExternalMcps(
   cmd:
     | { type: "save_external_mcp"; server: ExternalMcpServer }
@@ -556,13 +535,7 @@ async function mutateExternalMcps(
   return runAction(async (epoch) => {
     const reply = expectReply(await invoke(cmd), "external_mcps");
     if (!isHubEpoch(epoch)) return false;
-    if (claimSyncSeq("mcps", seq)) {
-      useMesh.setState((s) => ({
-        externalMcps: reply.servers,
-        mcpsSyncedRev: s.mcpsSyncedRev + 1,
-      }));
-      markMcpsScopeSynced(epoch);
-    }
+    if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
     return true;
   }, false);
 }

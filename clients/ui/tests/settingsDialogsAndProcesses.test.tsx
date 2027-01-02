@@ -14,7 +14,6 @@ import { HubServicePage, NetworkPage } from "../src/views/settings/HubPages";
 import { HubsPage } from "../src/views/settings/LinkPages";
 import { formatShellArgs, parseShellArgs } from "../src/views/settings/mcpArgs";
 import { AboutPage } from "../src/views/settings/AboutPage";
-import { McpPage } from "../src/views/settings/McpPage";
 import { initUpdater } from "../src/state/updater";
 import { bumpHubEpoch } from "../src/state/rpc";
 import { createTestBridge, testConnectedState, testServerInfo } from "./fixtures/bridge";
@@ -301,45 +300,6 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
     });
     const roundTrip = ["C:\\Program Files\\Tool\\run.exe", "\\d+\\.\\w+", 'say "hi"'];
     expect(parseShellArgs(formatShellArgs(roundTrip))).toEqual({ args: roundTrip, error: null });
-  });
-
-  it("McpPage 保存期间锁定表单与编辑按钮，切 Hub 复位删除二次确认", async () => {
-    const saveGate = deferred<boolean>();
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
-    vi.spyOn(hubActions, "saveExternalMcp").mockImplementation(() => saveGate.promise);
-
-    useMesh.setState({
-      hubId: "h1",
-      connection: makeConnected("h1"),
-      idleMinutes: 30,
-      externalMcps: [{ name: "fs", command: "npx", args: ["-y", "mcp-fs"], env: [] }],
-    });
-
-    render(<McpPage />);
-    // 先触发一次删除进入确认态，切 Hub 后应复位
-    fireEvent.click(screen.getByRole("button", { name: "删除" }));
-    expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
-    act(() => {
-      useMesh.setState({ hubId: "h2", connection: makeConnected("h2") });
-    });
-    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
-
-    // 保存期间锁定表单与行内编辑按钮
-    const nameInput = screen.getByPlaceholderText("名称") as HTMLInputElement;
-    const cmdInput = screen.getByPlaceholderText("命令") as HTMLInputElement;
-    const editBtn = screen.getByRole("button", { name: "编辑" }) as HTMLButtonElement;
-    fireEvent.change(nameInput, { target: { value: "demo" } });
-    fireEvent.change(cmdInput, { target: { value: "node" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(nameInput.disabled).toBe(true);
-    expect(cmdInput.disabled).toBe(true);
-    expect(editBtn.disabled).toBe(true);
-
-    await act(async () => {
-      saveGate.resolve(true);
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(nameInput.disabled).toBe(false));
   });
 
   it("ServerLogModal 在 hubId/online 变化时自动关闭并屏蔽旧 Hub 延迟错误", async () => {

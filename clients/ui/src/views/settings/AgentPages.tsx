@@ -76,7 +76,6 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
               <Value tone={p.available ? "ok" : "off"}>
                 {p.available ? "可用" : p.stale ? "待重试" : "未安装"}
               </Value>
-              <Icon name="chevR" size={14} className={styles.rowIco} />
             </Row>
           );
         })}

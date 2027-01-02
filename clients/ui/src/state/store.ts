@@ -136,8 +136,6 @@ export interface MeshState extends HubScopedState {
   focusTick: number;
   /** 每次审批/提问/上报/解决事件递增，驱动全局「待处理」实时刷新。 */
   pendingVersion: number;
-  /** 全局单调递增的外部 MCP 同步代际（线上拉取/写入/切 Hub 重置时推进，供 McpPage 结束等待）。 */
-  mcpsSyncedRev: number;
   toasts: Toast[];
 }
 
@@ -218,7 +216,6 @@ export const useMesh = create<MeshState>()(() => ({
   lightbox: null,
   focusTick: 0,
   pendingVersion: 0,
-  mcpsSyncedRev: 0,
   toasts: [],
 }));
 

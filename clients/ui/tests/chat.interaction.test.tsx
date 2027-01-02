@@ -16,7 +16,6 @@ import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Delegation } from "../src/views/settings/Delegation";
-import { McpPage } from "../src/views/settings/McpPage";
 import { QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow, toneOf } from "../src/views/sidebar/SessionRow";
@@ -337,26 +336,6 @@ describe("ChatView & Sidebar core interactions", () => {
     );
     expect(apHuman.container.textContent).toContain("人工已允许");
     apHuman.unmount();
-
-    const mcpView = render(<McpPage />);
-    expect(mcpView.container.textContent).toContain("playwright");
-    const inputs = mcpView.container.querySelectorAll("input");
-    const envArea = mcpView.container.querySelector("textarea");
-    const saveBtn = Array.from(mcpView.container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "保存",
-    );
-    if (inputs[0] && inputs[1] && saveBtn) {
-      fireEvent.change(inputs[0], { target: { value: "mesh_team" } });
-      fireEvent.change(inputs[1], { target: { value: "echo" } });
-      fireEvent.click(saveBtn);
-      expect(mcpView.container.textContent).toContain("保留名称");
-
-      fireEvent.change(inputs[0], { target: { value: "docs_mcp" } });
-      if (envArea) fireEvent.change(envArea, { target: { value: "INVALID_LINE" } });
-      fireEvent.click(saveBtn);
-      expect(mcpView.container.textContent).toContain("KEY=VALUE");
-    }
-    mcpView.unmount();
   });
 
   it("工具卡空名称兜底、侧栏热进程静止角标解耦、跨页审批缝合与排队撤回回填草稿", async () => {

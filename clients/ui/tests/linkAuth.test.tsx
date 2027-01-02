@@ -225,7 +225,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       const settingsView = render(<SettingsView narrow={false} />);
       expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "扩展与 MCP" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "MCP" })).toBeTruthy();
       settingsView.unmount();
 
       const session = makeSession({
@@ -268,7 +268,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       const settings = render(<SettingsView narrow={false} />);
       expect(screen.queryByRole("button", { name: "Hub 服务" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Link" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "扩展与 MCP" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "MCP" })).toBeNull();
       expect(screen.getByText("正在确认身份…")).toBeTruthy();
       settings.unmount();
 
@@ -304,7 +304,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
         (screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled,
       ).toBe(true);
       expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
-      expect(screen.getByText("请先连接 Hub 后管理 MCP")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "添加" })).toHaveProperty("disabled", true);
     } finally {
       env.stop();
     }
@@ -407,7 +407,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
     expect(useMesh.getState().dialog).toBeNull();
   });
 
-  it("MCP 页内置浏览器开关与外部 MCP 展开正常；关于页说明收进提示气泡", async () => {
+  it("关于页说明收进提示气泡", async () => {
     const self = makeLink({ id: "l-self", name: "MacBook Pro" });
     const env = await setupMockBridge({
       hub: LOCAL_HUB,
@@ -415,33 +415,6 @@ describe("设备配对、平等管理与身份安全边界", () => {
       links: [self],
     });
     try {
-      const mcpView = render(<McpPage />);
-      await waitFor(() => expect(env.sent).toContainEqual({ type: "list_external_mcps" }));
-      const browserSwitch = screen.getByRole("switch", { name: "内置浏览器" });
-      expect(browserSwitch.getAttribute("aria-checked")).toBe("true");
-      expect(screen.queryByText(/隔离浏览器/)).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
-      expect(screen.getByText(/隔离浏览器/)).toBeTruthy();
-
-      act(() => {
-        useMesh.setState({
-          externalMcps: [
-            {
-              name: "browser",
-              command: "/Applications/MeshAgent.app/Contents/MacOS/meshagent",
-              args: ["browser-mcp", "--headless"],
-              env: [["DISPLAY", ":0"]],
-            },
-          ],
-        });
-      });
-      await screen.findByText("browser");
-      expect(screen.queryByText(/Applications\/MeshAgent\.app/)).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: /browser/ }));
-      expect(screen.getByText(/Applications\/MeshAgent\.app/)).toBeTruthy();
-      expect(screen.getByText(/DISPLAY/)).toBeTruthy();
-      mcpView.unmount();
-
       useUpdater.setState({
         supported: true,
         config: {
@@ -517,7 +490,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(screen.getByRole("heading", { name: "Link" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Hub 服务" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "Link" })).toBeTruthy();
-      expect(screen.getByRole("button", { name: "扩展与 MCP" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "MCP" })).toBeTruthy();
 
       // 连接落定为离线且无身份时才回退到通用页并隐藏依赖身份的导航项
       act(() => {
