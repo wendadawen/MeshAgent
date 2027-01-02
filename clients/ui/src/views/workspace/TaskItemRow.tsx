@@ -4,9 +4,11 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import type { BgTaskInfo, SessionProcessEntry } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
-import { BOTTOM_EPSILON } from "../chat/chatWindow";
 import { paneErrorText, PaneError } from "./fileReviewHelpers";
 import styles from "./TasksTab.module.css";
+
+/** 离底部这么近就算在看最新日志，继续跟随。 */
+const BOTTOM_EPSILON = 36;
 
 const INTERNAL_PROC_PATTERNS = [
   "mcp-bridge",
