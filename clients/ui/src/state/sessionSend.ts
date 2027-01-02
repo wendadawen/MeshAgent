@@ -267,8 +267,9 @@ async function sendMessageWithKey(
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const hubGen = currentHubGen(targetHubId);
-  const sendKey =
-    explicitKey ?? (draftSnapshot && resendKeyOf(draftSnapshot)) ?? newIdempotencyKey();
+  // 还有图片在处理时内容已和超时那次不同，不能沿用原键。
+  const reusable = Array.isArray(images) && draftSnapshot ? resendKeyOf(draftSnapshot) : undefined;
+  const sendKey = explicitKey ?? reusable ?? newIdempotencyKey();
   let cleared = false;
   if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
     // 发出前立即乐观清空本次发送的草稿，避免等待 RPC 期间新输入与旧文本粘连。

@@ -745,3 +745,23 @@ it("新建页只贴了一张图就发送、图片却处理失败：不建空会�
   await act(async () => new Promise((r) => setTimeout(r)));
   expect(invokeMock.mock.calls.map(([c]) => c.type)).not.toContain("create_session");
 });
+
+it("超时回填的原文又加了一张处理中的图再发送：内容变了，换新的发送键", async () => {
+  invokeMock.mockRejectedValueOnce({ code: "timeout", detail: "" });
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "看图" } });
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() => expect(sentKeys()).toHaveLength(2));
+  expect(new Set(sentKeys()).size).toBe(2);
+});
+
+const sentKeys = () =>
+  invokeMock.mock.calls.flatMap(([c]) => (c.type === "send_message" ? [c.idempotency_key] : []));
