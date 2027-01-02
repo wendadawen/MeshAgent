@@ -1,4 +1,4 @@
-# GitHub Actions 自动化检查（前端与 Rust 后端两路并行，零自定义镜像、零 apt-get、与 Makefile 单一真源对齐）
+# GitHub Actions 自动化检查（前端、Rust 和真实浏览器验收并行）
 
 name: CI
 
@@ -65,3 +65,36 @@ jobs:
           key: cargo-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - name: 运行统一 Rust 验收门禁
         run: make check-rust RUST_EXCLUDE="--exclude mesh-mobile"
+
+  browser:
+    name: 真实浏览器验收 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/package.json
+          cache: npm
+          cache-dependency-path: clients/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug
+          key: browser-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: npm --prefix clients ci --no-audit --no-fund
+      - run: make -j2 test-browser
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-${{ matrix.os }}
+          path: target/browser/failure-*
+          if-no-files-found: ignore

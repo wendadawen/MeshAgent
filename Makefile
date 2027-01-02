@@ -25,7 +25,7 @@ RELEASE_CARGO_FLAGS ?= --locked
 # 本地构建默认走完整 `build`（含 tsc）；CI 发版前已跑过全量类型检查，可传 `UI_BUILD_SCRIPT=bundle` 跳过重复检查
 UI_BUILD_SCRIPT ?= build
 
-.PHONY: help install dev build release release-mac-upload setup-mac-cert fmt check-fast check-rust test test-ui clean
+.PHONY: help install dev build release release-mac-upload setup-mac-cert fmt check-fast check-rust test test-ui test-browser clean
 
 help:
 	@echo ""
@@ -40,6 +40,7 @@ help:
 	@echo "  make fmt                格式化全部后端与前端代码"
 	@echo "  make check-fast         本机变更范围快检（~20s，仅回归受影响的包与端）"
 	@echo "  make test-ui            前端格式、类型与行为测试（开发自检）"
+	@echo "  make test-browser       真实浏览器端到端测试（需安装 Chrome）"
 	@echo "  make test               完整验收（提交前必跑）"
 	@echo "  make clean              清理全部编译缓存"
 	@echo ""
@@ -115,6 +116,21 @@ test-ui:
 	npm --prefix clients/ui run check
 	npm --prefix clients/ui test
 
+# 浏览器验收和完整验收共用构建物，避免触发 tauri-build。
+BROWSER_UI = VITE_MESH_BRIDGE= npm --prefix clients/ui run bundle -- --outDir "$$TARGET_DIR/ui-dist-check" --emptyOutDir
+BROWSER_BINS = --example browser_hub --bin mesh-desktop-core
+BROWSER_TEST = node tests/browser/scenarios.mjs
+
+.PHONY: browser-ui browser-bin
+browser-ui:
+	$(BROWSER_UI)
+
+browser-bin:
+	cargo build --locked -p mesh-e2e -p mesh-desktop-core $(BROWSER_BINS)
+
+test-browser: browser-bin browser-ui
+	$(BROWSER_TEST)
+
 RUST_EXCLUDE ?=
 # Rust 后端与原生核心统一验收门禁（本地全量包含 mesh-mobile；Linux CI 传 RUST_EXCLUDE="--exclude mesh-mobile" 跳过 Android 壳）
 check-rust:
@@ -147,14 +163,15 @@ test:
 			&& npm --prefix clients/desktop run test:electron \
 			&& npm --prefix clients/ui run check \
 			&& npm --prefix clients/ui test \
-			&& npm --prefix clients/ui run bundle -- --outDir "$$TARGET_DIR/ui-dist-check" --emptyOutDir) & p1=$$!; \
+			&& $(BROWSER_UI)) & p1=$$!; \
 		(cargo clippy --locked --workspace --all-targets -- -D warnings \
 			&& cargo check --locked -p mesh-updater --no-default-features \
 			&& cargo clippy --locked -p mesh-updater --features android --all-targets -- -D warnings \
-			&& cargo build --locked --workspace --bin mesh-server \
+			&& cargo build --locked --workspace --bin mesh-server $(BROWSER_BINS) \
 			&& MESH_E2E_QUICK_DOWNLOAD=0 cargo test --locked --workspace --exclude mesh-protocol --lib --bins --tests \
 			&& cargo test --locked -p mesh-updater --features android --lib) & p2=$$!; \
 		s=0; wait $$p1 || s=1; wait $$p2 || s=1; exit $$s
+	$(BROWSER_TEST)
 
 clean:
 	@test -n "$$ROOT_DIR" && test "$$ROOT_DIR" != "__MESH_NL_ERR__" && test -n "$$TARGET_DIR" && test "$$TARGET_DIR" != "__MESH_NL_ERR__" && test "$$TARGET_DIR" != "/" || { echo "错误：路径解析失败" >&2; exit 1; }

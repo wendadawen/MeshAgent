@@ -13,6 +13,30 @@ pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Out
     if ctrl.cancel.load(Ordering::SeqCst) {
         return Outcome::Interrupted;
     }
+    // 组合已有的模拟动作，每一段由真实提问或审批的答复放行。
+    if let Some(script) = text.strip_prefix("[steps]") {
+        for step in script.split('|') {
+            let outcome = match step {
+                "[ask_question]" => question_turn(shared, ctrl).await,
+                "[need_approval]" => approval_turn(shared, ctrl, step).await,
+                chunk => {
+                    if !send(
+                        shared,
+                        DriverEvent::TextDelta {
+                            text: chunk.to_owned(),
+                        },
+                    ) {
+                        return Outcome::Closed;
+                    }
+                    continue;
+                }
+            };
+            if !matches!(outcome, Outcome::Done(_)) {
+                return outcome;
+            }
+        }
+        return Outcome::Done(None);
+    }
     if text.contains("[mcps]") {
         let names = shared
             .mcp_servers

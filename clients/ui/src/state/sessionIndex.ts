@@ -184,6 +184,14 @@ function sameSession(a: Session, b: Session) {
   );
 }
 
+/** 标为已读不改时间戳。同毫秒内执行结束仍会产生新未读，其余同刻快照不能撤销已读。 */
+export function mergeSessionSnapshot(old: Session | undefined, incoming: Session): Session {
+  if (!old || old.updated_at < incoming.updated_at) return incoming;
+  if (old.updated_at > incoming.updated_at) return old;
+  const finished = isStatusBusy(old.status) && !isStatusBusy(incoming.status);
+  return !finished && !old.unread && incoming.unread ? { ...incoming, unread: false } : incoming;
+}
+
 /** 按事件顺序维护局部快照；只在首次写入时复制数组，排序延迟到提交。 */
 export class SessionBatch {
   private added?: Map<string, number>;
@@ -214,12 +222,7 @@ export class SessionBatch {
   upsert(incoming: Session) {
     const pos = this.added?.get(incoming.id) ?? sessionPositions(this.base).get(incoming.id);
     const old = pos === undefined ? undefined : this.list[pos];
-    if (old && old.updated_at > incoming.updated_at) return false;
-    // mark_session_read 不改 updated_at；同时间戳快照不得把乐观消读的 unread: false 覆写回 true。
-    const effective =
-      old && old.updated_at === incoming.updated_at && !old.unread && incoming.unread
-        ? { ...incoming, unread: false }
-        : incoming;
+    const effective = mergeSessionSnapshot(old, incoming);
     if (old && sameSession(old, effective)) return false;
     if (this.list === this.base) this.list = this.base.slice();
     if (this.busyCounts) {
@@ -330,19 +333,7 @@ export function mergeRestoredSessions(
       if (!incoming || typeof incoming.id !== "string" || !incoming.id) continue;
       incomingIds.add(incoming.id);
       const prev = mergedById.get(incoming.id) ?? localById.get(incoming.id);
-      if (prev && prev.updated_at > incoming.updated_at) {
-        mergedById.set(incoming.id, prev);
-      } else if (
-        prev &&
-        prev.updated_at === incoming.updated_at &&
-        !prev.unread &&
-        incoming.unread
-      ) {
-        // mark_session_read 不改 updated_at；并发 list_sessions 若早于 Hub 落盘已读，同时间戳快照不得把已消掉的未读绿点覆写回来。
-        mergedById.set(incoming.id, { ...incoming, unread: false });
-      } else {
-        mergedById.set(incoming.id, incoming);
-      }
+      mergedById.set(incoming.id, mergeSessionSnapshot(prev, incoming));
     }
   }
   const mergedList = [...mergedById.values()];

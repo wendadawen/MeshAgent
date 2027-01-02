@@ -101,6 +101,19 @@ it("同值快照和相同水位复用列表与索引，变化时只换命中项�
   expect(sessions).toEqual([parent, sibling]);
 });
 
+it("同一毫秒内从运行切到完成时保留新未读，已读后旧快照不复活", () => {
+  const done = { ...sibling, status: "idle" as const, unread: true };
+  const read = { ...done, unread: false };
+  const running = { ...read, status: "running" as const };
+  useMesh.setState({ sessions: [running] });
+  const update = (seq: number, session: typeof done) =>
+    env(seq, { type: "session_updated", session }, "s");
+  ingest([update(1, done)]);
+  expect(useMesh.getState().sessions[0]?.unread).toBe(true);
+  ingest([update(2, read), update(3, done)]);
+  expect(useMesh.getState().sessions[0]?.unread).toBe(false);
+});
+
 it("同批创建、忙闲切换与归档依次生效，通知只看当时状态", () => {
   const child = { ...sibling, parent_id: "p", status: "running" as const };
   useMesh.setState({
