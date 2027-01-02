@@ -285,7 +285,6 @@ describe("HTML 预览净化、大纲语义与文件树回归", () => {
         filter={{ dirtyOnly: false, showHidden: true }}
         onToggle={vi.fn()}
         onOpen={vi.fn()}
-        onInsert={vi.fn()}
       />,
     );
     const leaf = screen.getByRole("treeitem", { name: /leaf\.ts/ });

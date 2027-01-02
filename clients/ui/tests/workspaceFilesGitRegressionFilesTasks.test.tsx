@@ -127,7 +127,6 @@ describe("FilesTab、FileTree、FileContextMenu 与 PathBreadcrumbs 回归", () 
         filter={{ dirtyOnly: false, showHidden: true }}
         onToggle={onToggle}
         onOpen={() => {}}
-        onInsert={() => {}}
         onContextMenu={onCtx}
       />,
     );
@@ -258,7 +257,6 @@ describe("FilesTab、FileTree、FileContextMenu 与 PathBreadcrumbs 回归", () 
         scrollRef={{ current: scroller }}
         onToggle={vi.fn()}
         onOpen={vi.fn()}
-        onInsert={vi.fn()}
       />
     );
     const view = render(renderTree(true), { container: scroller });

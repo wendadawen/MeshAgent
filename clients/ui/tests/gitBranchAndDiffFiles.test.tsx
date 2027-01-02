@@ -341,7 +341,8 @@ describe("DiffLines、FileDiffView 与 FilesTab 交互", () => {
     render(<FilesTab session={s1} />);
     const dirBtn = await screen.findByText("src");
 
-    fireEvent.click(screen.getByRole("button", { name: "引用目录 src" }));
+    fireEvent.contextMenu(dirBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "引用目录到输入框" }));
     expect(useMesh.getState().composerInsert?.text).toBe("@src");
 
     fireEvent.contextMenu(screen.getByText("app.ts"));

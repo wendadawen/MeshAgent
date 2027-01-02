@@ -160,7 +160,6 @@ export const FileTree = memo(function FileTree(props: {
   scrollRef?: RefObject<HTMLDivElement | null>;
   onToggle: (chain: FileEntry[], ancestors: Set<string>) => void;
   onOpen: (entry: FileEntry) => void;
-  onInsert: (path: string) => void;
   onContextMenu?: (entry: FileEntry, x: number, y: number) => void;
 }) {
   const {
@@ -175,7 +174,6 @@ export const FileTree = memo(function FileTree(props: {
     scrollRef,
     onToggle,
     onOpen,
-    onInsert,
     onContextMenu,
   } = props;
   const handleDragStart = (e: DragEvent<HTMLElement>, entryPath: string) => {
@@ -506,15 +504,6 @@ export const FileTree = memo(function FileTree(props: {
                   />
                 ) : null}
               </button>
-              <button
-                type="button"
-                className={styles.refBtn}
-                title="引用目录到输入框"
-                aria-label={`引用目录 ${sanitizeBidiDisplay(compact.tail.path)}`}
-                onClick={() => onInsert(compact.tail.path)}
-              >
-                <Icon name="inter" size={11} />
-              </button>
             </div>
           );
         }
@@ -571,15 +560,6 @@ export const FileTree = memo(function FileTree(props: {
                   {entry.git_status}
                 </span>
               ) : null}
-            </button>
-            <button
-              type="button"
-              className={styles.refBtn}
-              title="插入路径到输入框"
-              aria-label={`插入路径 ${sanitizeBidiDisplay(entry.path)}`}
-              onClick={() => onInsert(entry.path)}
-            >
-              <Icon name="inter" size={11} />
             </button>
           </div>
         );

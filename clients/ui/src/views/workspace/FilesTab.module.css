@@ -123,53 +123,10 @@
   --tree-d: 8;
 }
 
-.refBtn {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 0;
-  height: 24px;
-  margin-right: 0;
-  overflow: hidden;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-3);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity 0.12s var(--ease),
-    background 0.12s var(--ease),
-    color 0.12s var(--ease);
-}
-
-:global([data-kb-focus="1"]) .refBtn:focus-visible {
-  width: 24px;
-  margin-right: 2px;
-  opacity: 1;
-  pointer-events: auto;
-  outline: 2px solid var(--color-accent-ring);
-}
-
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .row {
     height: calc(36px * var(--fz));
     font-size: var(--fs-ui);
-  }
-
-  .refBtn {
-    position: relative;
-    width: 28px;
-    height: 28px;
-    margin-right: 2px;
-    overflow: visible;
-    opacity: 0.72;
-    pointer-events: auto;
-  }
-
-  .refBtn::before {
-    content: "";
-    position: absolute;
-    inset: -6px;
   }
 }
 
@@ -538,18 +495,6 @@
 
   .rowWrap[data-active="true"]:hover {
     background: var(--color-active);
-  }
-
-  .rowWrap:hover .refBtn {
-    width: 24px;
-    margin-right: 2px;
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .refBtn:hover {
-    background: var(--color-active);
-    color: var(--color-accent);
   }
 
   .row[data-ignored="true"]:hover {

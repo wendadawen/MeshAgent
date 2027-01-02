@@ -520,7 +520,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   scrollRef={listScrollRef}
                   onToggle={fs.toggleDirChain}
                   onOpen={handleOpenEntry}
-                  onInsert={handleInsertRef}
                   onContextMenu={(entry, x, y) => setCtxMenu({ entry, x, y })}
                 />
               )}
