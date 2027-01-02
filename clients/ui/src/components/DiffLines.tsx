@@ -483,7 +483,7 @@ export const DiffLines = memo(function DiffLines(props: {
       }
     }
     content = (
-      <pre ref={rootRef} className={cls}>
+      <pre ref={rootRef} className={cls} data-view-scroll={isPane ? "" : undefined}>
         {toolbar}
         <section
           className={styles.fileSection}
@@ -499,7 +499,7 @@ export const DiffLines = memo(function DiffLines(props: {
     );
   } else {
     content = (
-      <pre ref={rootRef} className={cls}>
+      <pre ref={rootRef} className={cls} data-view-scroll={isPane ? "" : undefined}>
         {toolbar}
         {blocks.map((block, bi) => {
           const collapsed = Boolean(collapsedMap[block.key]);

@@ -153,6 +153,22 @@ async function navigate(m) {
   assert.equal((await item.boundingBox()).y, y);
   assert.equal(await list.evaluate((e) => e.scrollTop), pos);
 }
+async function resume(d) {
+  const p = d.page;
+  await open(p, "长对话");
+  await p.getByTitle("展开工作区").click();
+  await p.getByText("sample.txt", { exact: true }).first().click();
+  const code = await box(p.locator('[data-code-line="1"]'));
+  await code.evaluate((e) => (e.scrollTop = 1900));
+  await paint(p);
+  await open(p, "双端同步");
+  await p.locator("[data-code-line]").first().waitFor({ state: "detached" });
+  await open(p, "长对话");
+  const back = await box(p.locator("[data-code-line]").first());
+  await paint(p);
+  assert.equal(await back.evaluate((e) => e.scrollTop), 1900);
+  await p.getByTitle("收起工作区").click();
+}
 async function decisions(d) {
   const p = d.page;
   await p.getByRole("button", { name: /^更多 \(/ }).click();
@@ -182,6 +198,7 @@ await run(async (d, m, gate) => {
   await sync(d, m);
   console.log("5 · 文件与返回");
   await navigate(m);
+  await resume(d);
   console.log("6 · 提问和审批");
   await decisions(d);
 });

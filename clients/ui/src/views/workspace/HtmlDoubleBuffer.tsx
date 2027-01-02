@@ -41,6 +41,8 @@ export function HtmlDoubleBuffer(props: {
   html: string;
   active?: boolean;
   refreshTick?: number;
+  initialTop?: number;
+  onScrollTop?: (top: number) => void;
   onOpenExternal: (url: string) => void;
   onCopyLink: (url: string) => void;
   onOpenLocal?: (href: string) => boolean;
@@ -69,7 +71,9 @@ export function HtmlDoubleBuffer(props: {
   const activeIdxRef = useRef<0 | 1>(0);
   const seqRef = useRef(0);
   const revisionRef = useRef(0);
-  const scrollRef = useRef({ x: 0, y: 0 });
+  const scrollRef = useRef({ x: 0, y: props.initialTop ?? 0 });
+  const onScrollTopRef = useRef(props.onScrollTop);
+  onScrollTopRef.current = props.onScrollTop;
   const pendingSwapRef = useRef<PendingSwap | null>(null);
   const postSwapRafRef = useRef<number | null>(null);
   const lastShortcutAtRef = useRef(0);
@@ -211,6 +215,7 @@ export function HtmlDoubleBuffer(props: {
         if (clamped) {
           cancelPostSwapRaf();
           scrollRef.current = clamped;
+          onScrollTopRef.current?.(clamped.y);
         }
         return;
       }

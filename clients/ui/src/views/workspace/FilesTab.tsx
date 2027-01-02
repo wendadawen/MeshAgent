@@ -1,6 +1,6 @@
 // 工作区「文件」标签页：窄屏单栏目录树/预览，宽屏（≥720px）自动进化为可拖宽左树右码双栏工作台与多文件标签栏。
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMinWidth } from "../../components/asyncHooks";
 import {
   closeCodeTab,
@@ -19,12 +19,16 @@ import { readWorkspaceFile } from "../../state/workspace";
 import { useHubSlotGuard, useNarrow, useSplitPaneDrag } from "../hooks";
 import { FileContextMenu, FileTreeMoreMenu, type FileContextMenuState } from "./FileContextMenu";
 import { FilePreviewPane } from "./filePreview";
+import { saveFileResume, takeFileResume, type FileView } from "./fileResume";
 import {
   FileSearchResults,
   FilesEmptyEditor,
+  LoadingSpin,
+  OpeningFile,
   buildPreviewEntry,
   canReviewDeletedFile,
   makeDeletedPreviewFile,
+  paneErrorText,
   resolvePreviewGitMeta,
   toHistoryItem,
   toReloadOpenOptions,
@@ -79,24 +83,34 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   const splitWorkbench = useMinWidth(rootRef, SPLIT_WORKBENCH_MIN_WIDTH);
   const narrow = useNarrow();
-  const [preview, setPreview] = useState<PreviewEntry | null>(null);
-  const [history, setHistory] = useState<PreviewHistoryItem[]>([]);
-  const historyRef = useRef<PreviewHistoryItem[]>([]);
+  const [resume] = useState(() => takeFileResume(scopeKey, savedActivePath));
+  const [preview, setPreview] = useState<PreviewEntry | null>(
+    resume && !resume.entry.needsReload ? resume.entry : null,
+  );
+  const [history, setHistory] = useState<PreviewHistoryItem[]>(resume?.history ?? []);
+  const historyRef = useRef(history);
+  const viewRef = useRef<FileView | null>(resume?.view ?? null);
+  const resumeViewRef = useRef(resume?.view ?? null);
   const originNav = useFileReturnTarget(session.id, active, Boolean(preview), narrow);
   const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
   const loadingFile = loadingFilePath !== null;
+  const [openError, setOpenError] = useState<{ path: string; text: string } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const previewRef = useRef<PreviewEntry | null>(null);
   previewRef.current = preview;
   const pendingReviewIdxRef = useRef<number | null>(null);
-  const autoRestoredRef = useRef<string | null>(null);
   const lastRevealedFileRef = useRef<string | null>(null);
   const previewJumpSeqRef = useRef(0);
   const navPushRef = useRef<(loc: NavLocation) => void>(() => undefined);
 
   const splitWorkbenchRef = useRef(splitWorkbench);
   splitWorkbenchRef.current = splitWorkbench;
-  const showTree = splitWorkbench ? filesTreePinned : !preview;
+  const pendingRequest = fileOpenRequest?.sessionId === session.id ? fileOpenRequest : null;
+  const pendingPath = pendingRequest && !pendingRequest.kind ? pendingRequest.path : null;
+  // 正在看或正要看的文件：还没读到内容时也算，窄栏不会先闪一下目录树。
+  const openPath =
+    preview?.file.path ?? pendingPath ?? loadingFilePath ?? openError?.path ?? savedActivePath;
+  const showTree = splitWorkbench ? filesTreePinned : !openPath;
   const activeTabPath = preview?.file.path ?? savedActivePath;
 
   const onTreeDrag = useSplitPaneDrag({
@@ -139,6 +153,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       const alive = guard.begin("file");
       fs.clearFocusDir();
       setLoadingFilePath(rel);
+      setOpenError(null);
       const samePrev =
         opts?.keepHistory && previewRef.current?.file.path === rel ? previewRef.current : null;
       const applyPreview = (file: FileContent, deleted = false) => {
@@ -192,7 +207,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           applyPreview(makeDeletedPreviewFile(rel), true);
           return "ok";
         }
-        reportError(err);
+        if (previewRef.current) reportError(err);
+        else setOpenError({ path: rel, text: paneErrorText(err) });
         return code === "path_not_found" ? "missing" : "failed";
       } finally {
         if (alive()) setLoadingFilePath(null);
@@ -230,6 +246,16 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   });
   navPushRef.current = navHistory.push;
 
+  /** 关掉预览：当前文件不再算打开着，切走再回来也停在目录树。 */
+  const closePreview = useCallback(() => {
+    guard.invalidate("file");
+    setLoadingFilePath(null);
+    setOpenError(null);
+    setPreview(null);
+    resumeViewRef.current = null;
+    setActiveCodeTab(scopeKey, null);
+  }, [guard, scopeKey]);
+
   const focusTreePane = useCallback(
     (clearHistory: boolean) => {
       if (splitWorkbenchRef.current) {
@@ -237,12 +263,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           usePrefs.getState().set({ filesTreePinned: true });
         return;
       }
-      guard.invalidate("file");
-      setPreview(null);
+      closePreview();
       if (clearHistory) updateHistory([]);
-      setLoadingFilePath(null);
     },
-    [guard, updateHistory],
+    [closePreview, updateHistory],
   );
 
   const revealDir = useCallback(
@@ -283,36 +307,43 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       if (nextActive) {
         void openFile(nextActive, { keepHistory: true });
       } else {
-        guard.invalidate("file");
-        setLoadingFilePath(null);
-        setPreview(null);
+        closePreview();
       }
     },
-    [scopeKey, guard, openFile],
+    [scopeKey, closePreview, openFile],
   );
 
-  const hasPendingOpenRequest = fileOpenRequest?.sessionId === session.id;
-  // 切换会话回切或从其他标签切回时，宽屏工作台按已保存的激活标签自动恢复文件内容，避免只剩激活标签栏与空白编辑器。
+  // 切走再回来：先显示离开时的内容，再按磁盘最新内容更新一次。
+  const refreshedRef = useRef(!resume);
   useEffect(() => {
-    if (!activeTabPath) {
-      autoRestoredRef.current = null;
-      return;
-    }
-    if (!active || !connected || !splitWorkbench || preview || loadingFile || hasPendingOpenRequest)
-      return;
-    if (autoRestoredRef.current === activeTabPath) return;
-    autoRestoredRef.current = activeTabPath;
-    void openFile(activeTabPath, { keepHistory: true });
+    if (!active || !connected || loadingFile || openError || pendingRequest) return;
+    if (preview && refreshedRef.current) return;
+    const entry = preview ?? resume?.entry;
+    const path = preview?.file.path ?? savedActivePath;
+    if (!path) return;
+    refreshedRef.current = true;
+    void openFile(
+      path,
+      entry?.file.path === path
+        ? toReloadOpenOptions(entry, { skipNavHistory: true })
+        : { keepHistory: true },
+    );
   }, [
     active,
     connected,
-    splitWorkbench,
-    preview,
     loadingFile,
-    hasPendingOpenRequest,
-    activeTabPath,
+    openError,
+    pendingRequest,
+    preview,
+    resume,
+    savedActivePath,
     openFile,
   ]);
+
+  useLayoutEffect(
+    () => () => saveFileResume(scopeKey, previewRef.current, historyRef.current, viewRef.current),
+    [scopeKey],
+  );
 
   useEffect(() => {
     if (!preview) {
@@ -337,6 +368,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   useEffect(() => {
     if (!fileOpenRequest || fileOpenRequest.sessionId !== session.id) return;
     clearFileOpenRequest(fileOpenRequest.tick);
+    resumeViewRef.current = null;
     if (fileOpenRequest.returnTo) originNav.setReturnTo(fileOpenRequest.returnTo);
     if (fileOpenRequest.kind === "dir") {
       void revealDir(fileOpenRequest.path);
@@ -379,21 +411,17 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   );
 
   const handlePreviewBack = () => {
-    guard.invalidate("file");
-    setLoadingFilePath(null);
     const stack = historyRef.current;
-    if (stack.length === 0) {
-      setPreview(null);
+    const prev = stack.at(-1);
+    if (!prev) {
+      closePreview();
       originNav.consumeReturn();
       return;
     }
-    const prev = stack[stack.length - 1] ?? null;
+    guard.invalidate("file");
+    setLoadingFilePath(null);
     const nextStack = stack.slice(0, -1);
     updateHistory(nextStack);
-    if (!prev) {
-      setPreview(null);
-      return;
-    }
     if (prev.needsReload) {
       void openFile(
         prev.file.path,
@@ -488,7 +516,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   visible={showTree}
                   focusDir={fs.focusDir}
                   activeFilePath={splitWorkbench ? activeTabPath : null}
-                  loadingFilePath={!splitWorkbench && !preview ? loadingFilePath : null}
                   revealFileTick={fs.revealTick}
                   scrollRef={listScrollRef}
                   onToggle={fs.toggleDirChain}
@@ -521,7 +548,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           />
         ) : null}
 
-        <div hidden={!splitWorkbench && !preview} className={editorClass}>
+        <div hidden={!splitWorkbench && showTree} className={editorClass}>
           {showTabBar && !preview ? (
             <OpenFileTabs
               tabs={openTabs}
@@ -531,11 +558,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               onClose={handleCloseTab}
             />
           ) : null}
-          {loadingFile && preview ? (
-            <div className={styles.diffNotice} role="status" aria-live="polite">
-              正在读取文件…
-            </div>
-          ) : null}
+          {loadingFile && preview ? <LoadingSpin floating /> : null}
           {preview ? (
             <FilePreviewPane
               sessionId={session.id}
@@ -555,6 +578,12 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                   />
                 ) : undefined
               }
+              resumeView={
+                resume?.entry.file.path === preview.file.path ? resumeViewRef.current : null
+              }
+              onViewChange={(view) => {
+                viewRef.current = view;
+              }}
               onRecordNav={navHistory.push}
               file={preview.file}
               deleted={preview.deleted}
@@ -586,12 +615,17 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
                 )
               }
             />
-          ) : splitWorkbench ? (
-            <FilesEmptyEditor
-              loading={loadingFile}
-              treePinned={filesTreePinned}
-              onToggleTree={toggleTreePinned}
+          ) : openPath && (loadingFile || openError || pendingPath || !splitWorkbench) ? (
+            <OpeningFile
+              path={openPath}
+              active={active}
+              error={openError?.text}
+              backTitle={originNav.backTitle}
+              onBack={splitWorkbench ? undefined : handlePreviewBack}
+              onRetry={() => void openFile(openPath, { keepHistory: true })}
             />
+          ) : splitWorkbench ? (
+            <FilesEmptyEditor treePinned={filesTreePinned} onToggleTree={toggleTreePinned} />
           ) : null}
         </div>
       </div>

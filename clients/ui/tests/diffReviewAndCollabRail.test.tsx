@@ -418,8 +418,8 @@ describe("Git 压缩目录树、返回原位置与宽屏协作栏", () => {
     render(<FilesTab session={session} active />);
     // 1) 从 Git 标签跳进文件预览 -> 返回应直接切回 Git 标签
     act(() => openWorkspaceFile(session.id, "a.ts"));
-    const backToGit = await screen.findByTitle("返回 Git");
-    fireEvent.click(backToGit);
+    await waitFor(() => expect(document.querySelector("[data-code-line]")).not.toBeNull());
+    fireEvent.click(screen.getByTitle("返回 Git"));
     expect(useMesh.getState().panels[session.id]?.tab).toBe("git");
 
     // 2) 从对话（工作区关闭态）跳进文件预览 -> 返回应直接收起工作区回到对话
@@ -427,8 +427,8 @@ describe("Git 压缩目录树、返回原位置与宽屏协作栏", () => {
       panels: { [session.id]: { open: false, tab: "git" } },
     });
     act(() => openWorkspaceFile(session.id, "a.ts"));
-    const backToChat = await screen.findByTitle("返回对话");
-    fireEvent.click(backToChat);
+    await waitFor(() => expect(document.querySelector("[data-code-line]")).not.toBeNull());
+    fireEvent.click(screen.getByTitle("返回对话"));
     expect(useMesh.getState().panels[session.id]?.open).toBe(false);
     expect(useMesh.getState().panels[session.id]?.tab).toBe("git");
   });

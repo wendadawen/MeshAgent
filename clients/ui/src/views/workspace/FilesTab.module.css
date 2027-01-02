@@ -304,6 +304,29 @@
   color: var(--git-fg, var(--color-text-3));
 }
 
+.spin {
+  display: flex;
+  justify-content: center;
+  padding: 20px;
+  color: var(--color-text-4);
+  animation: spin-late 0.15s var(--ease) 0.3s backwards;
+}
+
+.spinFloating {
+  position: absolute;
+  top: var(--top-h);
+  right: 0;
+  z-index: 1;
+  padding: 8px 12px;
+  pointer-events: none;
+}
+
+@keyframes spin-late {
+  from {
+    opacity: 0;
+  }
+}
+
 .diffEmptyActs {
   display: flex;
   align-items: center;

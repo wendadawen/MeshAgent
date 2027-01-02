@@ -117,16 +117,12 @@ describe("useNavHistory 纯栈状态机与快捷键匹配", () => {
     const capsSpy = vi.spyOn(connection, "capabilities");
     try {
       capsSpy.mockReturnValue({ ...baseCaps, platform: "macos" });
-      const macView = render(
-        <FilesEmptyEditor loading={false} treePinned onToggleTree={vi.fn()} />,
-      );
+      const macView = render(<FilesEmptyEditor treePinned onToggleTree={vi.fn()} />);
       expect(macView.getByText("⌘P")).toBeTruthy();
       macView.unmount();
 
       capsSpy.mockReturnValue({ ...baseCaps, platform: "windows" });
-      const winView = render(
-        <FilesEmptyEditor loading={false} treePinned onToggleTree={vi.fn()} />,
-      );
+      const winView = render(<FilesEmptyEditor treePinned onToggleTree={vi.fn()} />);
       expect(winView.getByText("Ctrl+P")).toBeTruthy();
       expect(winView.queryByText("⌘P")).toBeNull();
       winView.unmount();

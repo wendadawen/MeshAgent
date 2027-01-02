@@ -292,38 +292,40 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
-  it("切走会话再切回时宽屏工作台按已保存激活标签自动恢复文件正文，不残留空白引导页", async () => {
-    const restoreWidth = mockContainerWidth(960);
+  it.each([520, 960])("面板宽 %i 时切走会话再切回，仍在看刚才的文件", async (width) => {
+    const restoreWidth = mockContainerWidth(width);
     try {
       const otherSession: Session = { ...session, id: "s-other", title: "另一个会话" };
       vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
         path: "",
         entries: [makeEntry("hw/tree_hub.sv")],
       });
-      const readSpy = vi
-        .spyOn(workspace, "readWorkspaceFile")
-        .mockResolvedValue(makeFile("hw/tree_hub.sv", "module tree_hub; endmodule\n"));
+      vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(
+        makeFile("hw/tree_hub.sv", "module tree_hub; endmodule\n"),
+      );
+      const line = () => view.container.querySelector('[data-code-line="1"]');
 
       const view = render(<FilesTab session={session} />);
       fireEvent.click(await view.findByText("tree_hub.sv"));
-      await waitFor(() =>
-        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-          "module tree_hub",
-        ),
-      );
-      expect(readSpy).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(line()?.textContent).toContain("module tree_hub"));
+      view.rerender(<FilesTab session={otherSession} />);
+      expect(line()).toBeNull();
 
-      // 切换到其他会话再切回原会话：FilesPane 卸载重挂，仍应自动重读 tree_hub.sv 而非落回空白引导态
+      // 回来的第一帧就是原文件，随后按磁盘内容更新。
+      vi.mocked(workspace.readWorkspaceFile).mockResolvedValue(
+        makeFile("hw/tree_hub.sv", "module tree_hub_v2; endmodule\n"),
+      );
+      view.rerender(<FilesTab session={session} />);
+      expect(line()?.textContent).toContain("module tree_hub;");
+      await waitFor(() => expect(line()?.textContent).toContain("module tree_hub_v2"));
+
+      if (width >= 720) return;
+      // 主动回到目录树后，切走再回来停在目录树。
+      fireEvent.click(view.getByTitle("返回文件树"));
       view.rerender(<FilesTab session={otherSession} />);
       view.rerender(<FilesTab session={session} />);
-
-      await waitFor(() =>
-        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-          "module tree_hub",
-        ),
-      );
-      expect(view.container.querySelector("[data-files-empty]")).toBeNull();
-      expect(readSpy).toHaveBeenCalledTimes(2);
+      await view.findByRole("treeitem", { name: /tree_hub\.sv/ });
+      expect(line()).toBeNull();
     } finally {
       restoreWidth();
     }
@@ -408,7 +410,7 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
-  it("窄屏单栏点击文件时不插入顶部跳动提示，返回目录后也不保留常态深色选中底", async () => {
+  it("窄栏从对话或目录树打开文件，内容没到之前不露出目录树，返回后目录树不留选中底", async () => {
     const restoreWidth = mockContainerWidth(390);
     try {
       vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
@@ -423,25 +425,21 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
           }),
       );
 
+      openWorkspaceFile(session.id, "README.md");
       const view = render(<FilesTab session={session} />);
-      const tree = await view.findByRole("tree", { name: "工作区文件树" });
-      const rowBtn = await within(tree).findByRole("treeitem", { name: /README\.md/ });
-      fireEvent.click(rowBtn);
-
-      // 加载期间仅在行内显示省略号，不得在目录树上方插入「正在读取文件…」导致整页下跳。
-      expect(view.queryByText("正在读取文件…")).toBeNull();
-      expect(rowBtn.textContent).toContain("…");
-
-      await act(async () => {
-        resolveFile(makeFile("README.md", "# hello\n"));
-        await Promise.resolve();
-      });
-      const backBtn = await view.findByRole("button", { name: "返回文件树" });
-      fireEvent.click(backBtn);
-
-      const rowAfterBack = await within(tree).findByRole("treeitem", { name: /README\.md/ });
-      expect(rowAfterBack.getAttribute("aria-selected")).toBeNull();
-      expect(rowAfterBack.closest('[data-active="true"]')).toBeNull();
+      const shownTree = () => view.queryByRole("tree", { name: "工作区文件树" });
+      const head = () => view.container.querySelector("[data-detail-head]");
+      expect(head()?.textContent).toContain("README.md");
+      for (let i = 0; i < 2; i += 1) {
+        await act(async () => undefined);
+        expect(shownTree()).toBeNull();
+        await act(async () => resolveFile(makeFile("README.md", "# hello\n")));
+        await view.findByText("hello");
+        fireEvent.click(view.getByTitle(/^返回/));
+        const row = await view.findByRole("treeitem", { name: /README\.md/ });
+        expect(row.getAttribute("aria-selected")).toBeNull();
+        if (i === 0) fireEvent.click(row);
+      }
     } finally {
       restoreWidth();
     }

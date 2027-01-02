@@ -38,6 +38,7 @@ import {
   parseDelimitedWithMeta,
   SAFE_RASTER_IMAGE_MIMES,
 } from "./filePreviewHelpers";
+import { useResumeScroll, type FileView, type FileViewMode } from "./fileResume";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
@@ -79,6 +80,8 @@ export function FilePreviewPane(props: {
   onSelectDir?: (dirPath: string) => void;
   onRefresh: () => void;
   inlineTabs?: ReactNode;
+  resumeView?: FileView | null;
+  onViewChange?: (view: FileView) => void;
 }) {
   const {
     file,
@@ -134,7 +137,11 @@ export function FilePreviewPane(props: {
         ? "preview"
         : "source";
 
-  const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(resolveInitialMode);
+  const [resumeView] = useState(props.resumeView);
+  const resumePathRef = useRef(file.path);
+  const [viewMode, setViewMode] = useState<FileViewMode>(
+    () => resumeView?.mode ?? resolveInitialMode(),
+  );
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -143,6 +150,12 @@ export function FilePreviewPane(props: {
   const [outlineJump, setOutlineJump] = useState<{ line: number; tick: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canSplitDiff = useMinWidth(rootRef, 620);
+  useResumeScroll(rootRef, resumeView && resumeView.mode !== "source" ? resumeView.top : undefined);
+  const { onViewChange } = props;
+  useEffect(() => {
+    const resting = resumeView?.mode === viewMode && resumePathRef.current === file.path;
+    onViewChange?.({ mode: viewMode, top: resting ? resumeView.top : 0 });
+  }, [onViewChange, viewMode, resumeView, file.path]);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
@@ -389,6 +402,10 @@ export function FilePreviewPane(props: {
       tabIndex={-1}
       data-diff-search-scope=""
       data-pane-detail={props.embeddedInSplit ? undefined : ""}
+      onScrollCapture={(e) => {
+        const el = e.target as HTMLElement;
+        if ("viewScroll" in el.dataset) onViewChange?.({ mode: viewMode, top: el.scrollTop });
+      }}
       className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={ctrl.isFullscreen || undefined}
       role={ctrl.isFullscreen ? "dialog" : undefined}
@@ -528,13 +545,15 @@ export function FilePreviewPane(props: {
             html={file.content}
             active={active}
             refreshTick={refreshTick}
+            initialTop={resumeView?.mode === "preview" ? resumeView.top : 0}
+            onScrollTop={(top) => onViewChange?.({ mode: viewMode, top })}
             onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
             onOpenLocal={handleOpenPreviewLocal}
           />
         )
       ) : isMarkdown && effectiveViewMode === "preview" ? (
-        <div className={styles.mdWrap}>
+        <div className={styles.mdWrap} data-view-scroll="">
           <Markdown
             containerRef={mdRootRef}
             text={file.content}
@@ -553,7 +572,7 @@ export function FilePreviewPane(props: {
               <span>仅展示前 200 行</span>
             </div>
           ) : null}
-          <div className={styles.tableWrap}>
+          <div className={styles.tableWrap} data-view-scroll="">
             <table className={styles.csvTable}>
               <thead>
                 <tr>
