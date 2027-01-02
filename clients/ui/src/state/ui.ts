@@ -4,6 +4,7 @@ import { isSafeKey, ownGet, writeClipboardText } from "../lib/utils";
 import {
   EMPTY_DRAFT,
   patchNewChatDraft,
+  prependHubDraft,
   reviseDraft,
   syncHubDraftText,
   type NewChatPatch,
@@ -215,6 +216,26 @@ export function fillComposer(sessionId: string, text: string) {
       focusTick: s.focusTick + 1,
     };
   });
+}
+
+const focusDraft = (patch: Partial<MeshState>) => (s: MeshState) => ({
+  ...patch,
+  focusTick: s.focusTick + 1,
+});
+
+/** 把发过的消息放回输入框接着改，已写的内容保留在后面。 */
+export function editAgain(sessionId: string, message: Draft) {
+  const { text, images } = message;
+  useMesh.setState((s) => focusDraft(prependHubDraft(s, s.hubId, sessionId, { text, images }))(s));
+}
+
+/** 引用一段话：接在已写内容后面，光标停在引用下方。 */
+export function quoteToDraft(sessionId: string, text: string) {
+  const cur = draftOf(sessionId);
+  const quoted = text.trim().replace(/^/gm, "> ");
+  const before = cur.text.trim() ? `${cur.text.trimEnd()}\n\n` : "";
+  setDraft(sessionId, { text: `${before}${quoted}\n\n`, images: cur.images });
+  useMesh.setState(focusDraft({}));
 }
 
 /** 跨端剪贴板写入：Android 优先走原生 ClipboardManager，其余平台走 Clipboard API 并自动回退到隐藏 textarea。 */

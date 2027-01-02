@@ -577,7 +577,7 @@ describe("超长用户消息折叠", () => {
     const anchorSpy = vi.fn();
     window.addEventListener(CHAT_TOGGLE_EVENT, anchorSpy);
     try {
-      render(<UserMessage entry={{ text: longText, images: [], ts: 1000 }} />);
+      render(<UserMessage sessionId="s" entry={{ text: longText, images: [], ts: 1000 }} />);
       const toggle = screen.getByRole("button", { name: "展开全部" });
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
       fireEvent.click(toggle);

@@ -128,12 +128,16 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
   it("UserMessage searching 展开收起不锁死；TurnView 保留 steer 顺序、搜索命中思考块与过滤负耗时", () => {
     const longText = "甲".repeat(700);
     const msgView = render(
-      <UserMessage entry={{ text: longText, images: [], ts: 1000 }} searching />,
+      <UserMessage sessionId="s" entry={{ text: longText, images: [], ts: 1000 }} searching />,
     );
     fireEvent.click(screen.getByRole("button", { name: "收起" }));
     expect(screen.getByRole("button", { name: "展开全部" })).toBeTruthy();
     msgView.rerender(
-      <UserMessage entry={{ text: longText, images: [], ts: 1000 }} searching={false} />,
+      <UserMessage
+        sessionId="s"
+        entry={{ text: longText, images: [], ts: 1000 }}
+        searching={false}
+      />,
     );
     expect(screen.getByRole("button", { name: "展开全部" })).toBeTruthy();
     msgView.unmount();

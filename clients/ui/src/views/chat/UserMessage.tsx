@@ -3,6 +3,7 @@ import { memo, useEffect, useMemo, useRef, useState, type MouseEvent } from "rea
 import { notifyChatToggle } from "../../components/chatToggle";
 import { Icon } from "../../components/Icon";
 import { CopyButton, ImageAttachments } from "../../components/controls";
+import { MenuItem } from "../../components/overlays";
 import { clock, fullTime } from "../../lib/format";
 import {
   parseSystemWakeMessage,
@@ -10,7 +11,8 @@ import {
   type SystemWakeTone,
 } from "../../lib/systemMessage";
 import type { Draft } from "../../state/types";
-import { copyQuietly, openLightbox } from "../../state/ui";
+import { copyQuietly, copyText, editAgain, openLightbox, quoteToDraft } from "../../state/ui";
+import { PressMenu, usePressMenu } from "../PressMenu";
 import styles from "./ChatView.module.css";
 import wakeStyles from "./SystemWake.module.css";
 
@@ -37,6 +39,7 @@ const WAKE_TONE_CLASS: Record<SystemWakeTone, string | undefined> = {
 };
 
 export const UserMessage = memo(function UserMessage({
+  sessionId,
   entry,
   steer,
   unseen,
@@ -49,6 +52,7 @@ export const UserMessage = memo(function UserMessage({
   userOpen,
   onToggleUser,
 }: {
+  sessionId: string;
   entry: Draft & { ts: number };
   steer?: boolean;
   /** 插话没被模型看到，这一轮就结束了。 */
@@ -65,6 +69,17 @@ export const UserMessage = memo(function UserMessage({
   const [localExpanded, setLocalExpanded] = useState(false);
   const [searchCollapsed, setSearchCollapsed] = useState(false);
   const bubbleWrapRef = useRef<HTMLDivElement>(null);
+  const menu = usePressMenu();
+  const closeMenu = () => menu.setOpen(false);
+  const pressBind = sending
+    ? {}
+    : {
+        onPointerDown: menu.bind.onPointerDown,
+        // 选中了文字时右键给系统的复制菜单。
+        onContextMenu: (e: MouseEvent) => {
+          if (window.getSelection()?.isCollapsed !== false) menu.bind.onContextMenu(e);
+        },
+      };
   const localScopeKey = userKey ?? String(entry.ts);
   useEffect(() => {
     setLocalExpanded(false);
@@ -123,6 +138,7 @@ export const UserMessage = memo(function UserMessage({
                   ? `${styles.bubble} ${wakeStyles.bubbleFull} ${wakeStyles.collapsed}`
                   : `${styles.bubble} ${wakeStyles.bubbleFull}`
               }
+              {...pressBind}
             >
               {entry.text}
             </div>
@@ -137,7 +153,9 @@ export const UserMessage = memo(function UserMessage({
             </button>
           </div>
         ) : (
-          <div className={styles.bubble}>{entry.text}</div>
+          <div className={styles.bubble} {...pressBind}>
+            {entry.text}
+          </div>
         )
       ) : null}
       {sending ? (
@@ -150,6 +168,34 @@ export const UserMessage = memo(function UserMessage({
           <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
           {entry.text ? (
             <CopyButton title="复制" text={entry.text} onCopy={copyQuietly} iconSize={12} />
+          ) : null}
+          {menu.open ? (
+            <PressMenu title="消息" label="消息操作" onClose={closeMenu}>
+              <MenuItem
+                icon="copy"
+                label="复制"
+                onClick={() => {
+                  closeMenu();
+                  void copyText(entry.text);
+                }}
+              />
+              <MenuItem
+                icon="inter"
+                label="引用"
+                onClick={() => {
+                  closeMenu();
+                  quoteToDraft(sessionId, entry.text);
+                }}
+              />
+              <MenuItem
+                icon="compose"
+                label="重新编辑"
+                onClick={() => {
+                  closeMenu();
+                  editAgain(sessionId, entry);
+                }}
+              />
+            </PressMenu>
           ) : null}
         </div>
       )}

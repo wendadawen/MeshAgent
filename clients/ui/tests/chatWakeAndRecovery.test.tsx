@@ -184,7 +184,10 @@ describe("UserMessage 折叠系统唤醒条渲染", () => {
 
   it("后台任务消息默认折叠成单行摘要，点击后展开完整日志且支持搜索自动展开", () => {
     const { container, rerender } = render(
-      <UserMessage entry={{ text: SAMPLE_BG_OK, images: [], ts: 1_700_000_000_000 }} />,
+      <UserMessage
+        sessionId="s"
+        entry={{ text: SAMPLE_BG_OK, images: [], ts: 1_700_000_000_000 }}
+      />,
     );
     expect(container.querySelector('[data-system-wake="bg_task"]')).toBeTruthy();
     const toggle = screen.getByRole("button", { name: /最终全量 CI 验收/ });
@@ -199,14 +202,21 @@ describe("UserMessage 折叠系统唤醒条渲染", () => {
     fireEvent.click(toggle);
     expect(screen.queryByText(/ALL_CHECKS_PASSED/)).toBeNull();
     rerender(
-      <UserMessage entry={{ text: SAMPLE_BG_OK, images: [], ts: 1_700_000_000_000 }} searching />,
+      <UserMessage
+        sessionId="s"
+        entry={{ text: SAMPLE_BG_OK, images: [], ts: 1_700_000_000_000 }}
+        searching
+      />,
     );
     expect(screen.getByText(/ALL_CHECKS_PASSED/)).toBeTruthy();
   });
 
   it("定时唤醒支持逾期提示；普通消息与插话保持原始用户气泡", () => {
     const { container, rerender } = render(
-      <UserMessage entry={{ text: SAMPLE_OVERDUE, images: [], ts: 1_700_000_000_000 }} />,
+      <UserMessage
+        sessionId="s"
+        entry={{ text: SAMPLE_OVERDUE, images: [], ts: 1_700_000_000_000 }}
+      />,
     );
     expect(container.querySelector('[data-system-wake="timer"]')).toBeTruthy();
     expect(screen.getByText("已逾期 4m 10s")).toBeTruthy();
@@ -216,12 +226,21 @@ describe("UserMessage 折叠系统唤醒条渲染", () => {
     expect(screen.getByText(/拉取失败日志/)).toBeTruthy();
 
     rerender(
-      <UserMessage entry={{ text: SAMPLE_BG_OK, images: [], ts: 1_700_000_000_000 }} steer />,
+      <UserMessage
+        sessionId="s"
+        entry={{ text: SAMPLE_BG_OK, images: [], ts: 1_700_000_000_000 }}
+        steer
+      />,
     );
     expect(container.querySelector("[data-system-wake]")).toBeNull();
     expect(screen.getByText("插话")).toBeTruthy();
 
-    rerender(<UserMessage entry={{ text: "普通用户消息", images: [], ts: 1_700_000_000_000 }} />);
+    rerender(
+      <UserMessage
+        sessionId="s"
+        entry={{ text: "普通用户消息", images: [], ts: 1_700_000_000_000 }}
+      />,
+    );
     expect(container.querySelector("[data-system-wake]")).toBeNull();
     expect(screen.getByText("普通用户消息")).toBeTruthy();
   });

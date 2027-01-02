@@ -8,12 +8,14 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
+import { tapFeedback } from "../../components/haptics";
 import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { interrupt, send } from "../../state/actions";
 import type { SendKey } from "../../state/prefs";
 import { usePendingQueue } from "../../state/pendingSends";
 import type { Draft, ImageAttachment, QueuedMessage } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
+import { sentTexts } from "../../state/sentTexts";
 import { useActionCooldown } from "./ComposerActions";
 import { hasProcessingImages, takeProcessingImages } from "./composerImages";
 import { handleMentionKeyDown, type MentionMatch } from "./FileMentionPopover";
@@ -99,9 +101,11 @@ export function useComposerSubmit(opts: {
   const stopCooldown = useActionCooldown(cooldownKey);
   const sendCooldown = useActionCooldown(cooldownKey);
   const lastSubmittedDraftRef = useRef<Draft | null>(null);
+  const recallRef = useRef<{ at: number; text: string } | null>(null);
 
   useEffect(() => {
     lastSubmittedDraftRef.current = null;
+    recallRef.current = null;
   }, [sid]);
 
   // 第二次回车比 Hub 的排队确认来得早：记下来，队首一到就立即发送。
@@ -124,6 +128,7 @@ export function useComposerSubmit(opts: {
     if (archived || !interactive || !ready || !liveInput || (!imagesOk && hasImages)) return;
     closeMention();
     closeModel();
+    if (fromClick && !hasKeyboard) tapFeedback();
     const wasComposing = composingRef.current;
     composingRef.current = false;
     const clearOpts = { blurInput: !hasKeyboard, resetIme: wasComposing };
@@ -174,6 +179,7 @@ export function useComposerSubmit(opts: {
         return;
       }
       stopCooldown.trigger();
+      if (!hasKeyboard) tapFeedback();
       void interrupt(sid);
       if (hasKeyboard) focusInput();
     },
@@ -189,6 +195,26 @@ export function useComposerSubmit(opts: {
     ],
   );
   const stopFromClick = useCallback(() => stopNow(true), [stopNow]);
+
+  /** 空框按 ↑ 调出上一条发过的消息，没改动前继续按可往更早翻，↓ 往回翻到空。 */
+  const recallSent = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const dir = e.key === "ArrowUp" ? 1 : e.key === "ArrowDown" ? -1 : 0;
+    if (!dir || onStartSend || archived) return false;
+    if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey) return false;
+    const el = e.currentTarget;
+    const cur = recallRef.current;
+    const walking = cur !== null && el.value === cur.text && el.selectionStart === el.value.length;
+    if (!walking && (el.value !== "" || dir < 0)) return false;
+    const images = draftOf(sid).images;
+    const sent = sentTexts(sid);
+    const at = (walking ? cur.at : -1) + dir;
+    const text = at < 0 ? "" : sent[at];
+    if (text === undefined) return walking;
+    e.preventDefault();
+    recallRef.current = at < 0 ? null : { at, text };
+    setDraft(sid, { text, images });
+    return true;
+  };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.defaultPrevented) return;
@@ -244,6 +270,7 @@ export function useComposerSubmit(opts: {
         return;
       }
     }
+    if (recallSent(e)) return;
     if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
     const wantsAltMode =

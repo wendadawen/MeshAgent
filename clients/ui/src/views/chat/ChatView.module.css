@@ -369,6 +369,14 @@
   }
 }
 
+/* 手机长按气泡弹菜单，不同时选字。 */
+@media (hover: none) and (pointer: coarse) {
+  .bubble {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .umeta {
     position: static;
