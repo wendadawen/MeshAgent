@@ -245,8 +245,12 @@ describe("跨端模型偏好与本机隔离", () => {
       fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
       expect(useMesh.getState().newChat?.selected?.provider).toBe("codex");
       expect(screen.queryByRole("button", { name: /确认|使用/ })).toBeNull();
+      fireEvent.click(screen.getByTitle("刷新模型"));
+      expect(commands.at(-1)?.command).toEqual({ type: "list_providers", force_refresh: true });
+      await waitFor(() => expect(screen.getByTitle("刷新模型")).toBeTruthy());
+      expect(useMesh.getState().modelPrefs.last_provider).toBe("agy");
       fireEvent.change(screen.getByRole("textbox"), { target: { value: "保留我的草稿" } });
-      expect(commands.slice(before)).toEqual([]);
+      expect(commands.slice(before).map((c) => c.command.type)).toEqual(["list_providers"]);
 
       hubA.modelPrefs = {
         last_provider: "claude",

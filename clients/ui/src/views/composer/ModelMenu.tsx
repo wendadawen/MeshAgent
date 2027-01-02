@@ -3,10 +3,11 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { useSubmitLock } from "../../components/asyncHooks";
-import { Button, Segmented, Switch } from "../../components/controls";
+import { Button, IconButton, Segmented, Switch } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { MenuSep, Popover } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
+import { refreshProviders } from "../../state/hubActions";
 import { formatContextTier, modelParams, VENDOR_NAME } from "../../lib/format";
 import {
   type AgentModelSelection,
@@ -48,6 +49,7 @@ export function ModelMenu({
   const offlineLock = !connected;
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
+  const { busy: refreshing, run: runRefresh } = useSubmitLock();
   const [query, setQuery] = useState("");
   const ime = useCompositionGuard();
   const pending = usePendingModel(onChoose ? null : session.id);
@@ -210,38 +212,50 @@ export function ModelMenu({
       onDismiss={onClose}
       className={styles.mpop}
     >
-      {showAgentTabs ? (
-        <div
-          className={styles.agents}
-          role="tablist"
-          aria-label="选择 Agent"
-          onKeyDown={onTabKeyDown}
+      <div className={styles.mhead}>
+        {showAgentTabs ? (
+          <div
+            className={styles.agents}
+            role="tablist"
+            aria-label="选择 Agent"
+            onKeyDown={onTabKeyDown}
+          >
+            {availableProviders.map((p) => {
+              const tabId = `${tablistId}-tab-${p.kind}`;
+              const selected = choice.provider === p.kind;
+              return (
+                <button
+                  key={p.kind}
+                  id={tabId}
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(p.kind, el);
+                    else tabRefs.current.delete(p.kind);
+                  }}
+                  type="button"
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  aria-selected={selected}
+                  aria-controls={panelId}
+                  disabled={isProviderDisabled(p)}
+                  onClick={() => chooseAgent(p.kind)}
+                >
+                  {VENDOR_NAME[p.kind]}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <span className={styles.agents}>{VENDOR_NAME[choice.provider]}</span>
+        )}
+        <IconButton
+          size="sm"
+          title={refreshing ? "刷新中…" : "刷新模型"}
+          disabled={refreshing || offlineLock}
+          onClick={() => runRefresh(refreshProviders)}
         >
-          {availableProviders.map((p) => {
-            const tabId = `${tablistId}-tab-${p.kind}`;
-            const selected = choice.provider === p.kind;
-            return (
-              <button
-                key={p.kind}
-                id={tabId}
-                ref={(el) => {
-                  if (el) tabRefs.current.set(p.kind, el);
-                  else tabRefs.current.delete(p.kind);
-                }}
-                type="button"
-                role="tab"
-                tabIndex={selected ? 0 : -1}
-                aria-selected={selected}
-                aria-controls={panelId}
-                disabled={isProviderDisabled(p)}
-                onClick={() => chooseAgent(p.kind)}
-              >
-                {VENDOR_NAME[p.kind]}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+          <Icon name="refresh" size={13} spin={refreshing} />
+        </IconButton>
+      </div>
       <div
         id={showAgentTabs ? panelId : undefined}
         className={styles.mpanel}
