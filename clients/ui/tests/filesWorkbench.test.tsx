@@ -1,6 +1,16 @@
 // 工作区「文件」宽屏双栏工作台、多文件标签栏与符号引用搜索联动测试。
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeCodeReaderScopeKey, useCodeReader } from "../src/state/codeReader";
 import { usePrefs } from "../src/state/prefs";
@@ -10,6 +20,7 @@ import { openWorkspaceFile, openWorkspaceSearch } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { computeTabParents } from "../src/views/workspace/OpenFileTabs";
+import { useMoreLines } from "../src/views/workspace/useMoreLines";
 import { testFile as makeFile } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
 
@@ -458,6 +469,27 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     } finally {
       height.mockRestore();
     }
+  });
+
+  it("一行就有几兆的文件：已读到的部分不变少，行尾标明没读完，后面的行照常接上", async () => {
+    const head = "x".repeat(4000);
+    const file = { ...makeFile("min.js", head), size: 5_000_000, truncated: true };
+    vi.spyOn(workspace, "readWorkspaceLines").mockResolvedValue({
+      start: 1,
+      total: 2,
+      lines: [`${"x".repeat(1000)}…`, "end"],
+    });
+    const { result } = renderHook(() =>
+      useMoreLines(
+        session.id,
+        file,
+        useMemo(() => [head], []),
+      ),
+    );
+    act(() => result.current.more());
+    await waitFor(() => expect(result.current.hasMore).toBe(false));
+    expect(result.current.failed).toBe(false);
+    expect(result.current.lines).toEqual([`${head}…`, "end"]);
   });
 
   it("窄栏从对话或目录树打开文件，内容没到之前不露出目录树，返回后目录树不留选中底", async () => {

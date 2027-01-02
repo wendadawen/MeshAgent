@@ -15,6 +15,7 @@ struct LineWindow {
     out: Vec<Vec<u8>>,
     bytes: usize,
     full: bool,
+    clipped: bool,
 }
 
 impl LineWindow {
@@ -26,6 +27,7 @@ impl LineWindow {
             out: Vec::new(),
             bytes: 0,
             full: false,
+            clipped: false,
         }
     }
 
@@ -54,11 +56,17 @@ impl LineWindow {
             self.full = true;
             return;
         }
-        // 单独一行就超过上限时只保留开头，后面的行仍能继续读。
+        // 单独一行就超过上限时只保留开头，末尾用「…」标明，后面的行仍能继续读。
         let take = text.len().min(room);
         if let Some(last) = self.out.last_mut() {
             last.extend_from_slice(&text[..take]);
             self.bytes += take;
+            if take < text.len() && !self.clipped {
+                self.clipped = true;
+                let whole = last.len() - last.utf8_chunks().last().map_or(0, |c| c.invalid().len());
+                last.truncate(whole);
+                last.extend_from_slice("…".as_bytes());
+            }
         }
     }
 
@@ -116,7 +124,8 @@ mod tests {
                 assert!(page.lines.iter().map(String::len).sum::<usize>() <= MAX_BYTES + 3);
                 got.extend(page.lines);
             }
-            assert!(long.starts_with(got[1200].trim_end_matches(char::REPLACEMENT_CHARACTER)));
+            let clipped = got[1200].strip_suffix('…').unwrap();
+            assert!(!clipped.is_empty() && long.starts_with(clipped));
             got[1200].clone_from(&long);
             assert_eq!(got, source);
         }

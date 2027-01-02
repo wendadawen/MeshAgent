@@ -41,8 +41,12 @@ export function useMoreLines(sessionId: string, file: FileContent, head: readonl
       .then((page) => {
         if (!alive()) return;
         const [first = "", ...rest] = page.lines;
-        if (cut !== null && !first.startsWith(cut) && !cut.startsWith(first)) throw new Error();
-        const fresh = cut !== null && cut.length > first.length ? [cut, ...rest] : page.lines;
+        // 单行就超过一段上限时 Hub 只回开头并以「…」收尾，已读得更长就留着已读的，同样标明没读完。
+        const clipped =
+          cut !== null && cut !== first && cut.length >= first.length && first.endsWith("…");
+        if (cut !== null && !(clipped ? cut.startsWith(first.slice(0, -1)) : first.startsWith(cut)))
+          throw new Error();
+        const fresh = clipped ? [`${cut}…`, ...rest] : page.lines;
         setTail({
           ...tail,
           lines: [...tail.lines, ...fresh],
