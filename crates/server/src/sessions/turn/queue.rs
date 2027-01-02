@@ -90,6 +90,9 @@ pub(in crate::sessions) async fn try_steer(
     match driver.steer(&input).await {
         Ok(()) if matches!(deferred, DeferredSteer::System) => Ok(SteerOutcome::Steered),
         Ok(()) => {
+            if let Some(turn) = live.inner.lock().await.current_turn.as_mut() {
+                turn.quiet = false;
+            }
             if let Err(err) = engine::publish(
                 engine,
                 Some(&session_id),

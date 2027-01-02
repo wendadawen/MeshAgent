@@ -163,7 +163,7 @@ impl SessionManager {
         launch_turn_as(
             &self.engine,
             &live,
-            TurnSpec::hidden_system(&prompt),
+            TurnSpec::hidden_system(&prompt).quiet(),
             LaunchMode::Warm,
         )
         .await?;

@@ -72,6 +72,8 @@ pub(super) struct TurnSpec {
     answering_question_id: Option<String>,
     /// 覆盖按派工关系推断的答复来源。
     answered_by: Option<DecisionActor>,
+    /// 处理子会话提问的唤醒轮：成功收尾不点红点、不发通知。
+    quiet: bool,
     /// 是否由用户主动发送消息触发（为真时推进 `last_user_message_at`，已置顶时同步上浮 `pinned_at`）。
     record_user_message_at: bool,
     bumped_pinned_at: Option<i64>,
@@ -90,9 +92,15 @@ impl TurnSpec {
             clear_auto_continue_paused: false,
             answering_question_id: None,
             answered_by: None,
+            quiet: false,
             record_user_message_at: false,
             bumped_pinned_at: None,
         }
+    }
+
+    pub(super) fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
     }
 
     pub(super) fn answered_by(mut self, actor: DecisionActor) -> Self {
@@ -222,6 +230,7 @@ async fn launch(
         clear_auto_continue_paused,
         answering_question_id,
         answered_by,
+        quiet,
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
@@ -271,6 +280,7 @@ async fn launch(
             require_driver: !cold,
             background,
             answering_question_id: answering_question_id.clone(),
+            quiet,
             record_user_message_at,
             bumped_pinned_at,
         },
@@ -363,6 +373,7 @@ pub(super) async fn begin_compact(
         require_driver: true,
         background: false,
         answering_question_id: None,
+        quiet: false,
         record_user_message_at: false,
         bumped_pinned_at: None,
     };

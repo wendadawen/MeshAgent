@@ -412,6 +412,7 @@ async fn retry_receipts_after_rollback_without_another_parent_turn() -> TestResu
     let finished = crate::sessions::live::FinishedTurn {
         session: h.manager.get_session(&pid).await?,
         receipts: vec![result.turn_id],
+        quiet: false,
         released_answer: None,
         turn_id: Uuid::new_v4().to_string(),
         model_label: "mock-a".into(),

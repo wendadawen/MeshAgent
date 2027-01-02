@@ -233,16 +233,26 @@ async fn busy_parent_gets_question_steered_once_and_answers_in_same_turn() -> Re
 }
 
 #[tokio::test]
-async fn turn_ending_during_steer_wakes_parent() -> Result<(), String> {
+async fn turn_ending_during_steer_wakes_parent_quietly() -> Result<(), String> {
     let rig = Rig::new(true, true).await?;
     let mut rx = rig.h.manager.subscribe();
     let parent = rig.working_parent(&mut rx).await?;
     let mut finished = rig.h.manager.subscribe();
     let asked = ask(&rig.h, &mut rx, &parent.id, "[ask_question]").await?;
     rig.steering.notified().await;
-    // 第一轮是原来的工作，第二轮是被提问唤醒的轮次。
+    // 第一轮是原来的工作，第二轮是被提问唤醒的静默轮。
     wait_turn_done(&mut finished, &parent.id, false).await?;
-    wait_turn_done(&mut finished, &parent.id, false).await?;
+    let wake = wait_session_ev(&mut finished, &parent.id, |e| {
+        matches!(e, Event::TurnFinished { .. })
+    })
+    .await?;
+    assert!(matches!(
+        wake.event,
+        Event::TurnFinished {
+            suppress_notify: true,
+            ..
+        }
+    ));
     assert_eq!(rig.notices().await, 1);
     assert!(rig.steered.lock().await.is_empty());
     assert_eq!(count_system_turns(&rig.h.manager, &parent.id).await?, 1);

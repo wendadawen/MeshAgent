@@ -31,6 +31,7 @@ pub(super) struct ReserveSpec<'a> {
     pub(super) background: bool,
     /// 本轮为回答某条指定 `deferred` 异步提问而启动（提交时绑定 `turn_id` 防重复提交）。
     pub(super) answering_question_id: Option<String>,
+    pub(super) quiet: bool,
     /// 是否由用户主动发送消息触发（推进 `last_user_message_at` 并按需上浮已置顶会话）。
     pub(super) record_user_message_at: bool,
     pub(super) bumped_pinned_at: Option<i64>,
@@ -60,6 +61,7 @@ pub(super) async fn reserve_turn(
         require_driver,
         background,
         answering_question_id,
+        quiet,
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
@@ -120,6 +122,7 @@ pub(super) async fn reserve_turn(
             background,
         );
         active_turn.git_base_sha = git_base_sha;
+        active_turn.quiet = quiet;
         active_turn.answering_question_id = answering_question_id.clone();
         let open_gate = kind == TurnKind::Chat && collab.is_none();
         let cleared_queue_held =
@@ -147,7 +150,7 @@ pub(super) async fn reserve_turn(
             );
         }
         session.status = SessionStatus::Running;
-        session.unread = false;
+        session.unread &= quiet;
         session.updated_at = updated_at;
         if record_user_message_at {
             session.last_user_message_at = session.last_user_message_at.max(updated_at);
@@ -260,7 +263,7 @@ pub(super) async fn reserve_turn(
             }
             state.session.pending_summary = session.pending_summary.clone();
             state.session.status = SessionStatus::Running;
-            state.session.unread = false;
+            state.session.unread &= quiet;
             state.session.updated_at = updated_at;
             if record_user_message_at {
                 state.session.last_user_message_at = session.last_user_message_at;

@@ -22,8 +22,8 @@ pub(in crate::sessions) async fn settle_turn_atomic(
 ) -> Result<(), SessionError> {
     let mut last = live.persist_gate.lock().await;
     let stale_snapshot = finished.rev <= *last;
-    let suppress_notify =
-        stale_snapshot && finished.session.unread && !live.inner.lock().await.session.unread;
+    let suppress_notify = finished.quiet
+        || (stale_snapshot && finished.session.unread && !live.inner.lock().await.session.unread);
     let TurnOutcome {
         ok,
         interrupted,

@@ -35,6 +35,7 @@ pub(in crate::sessions) struct FinishedTurn {
     pub emit_compact_boundary: bool,
     pub git_base_sha: Option<String>,
     pub receipts: Vec<String>,
+    pub quiet: bool,
 }
 
 pub(in crate::sessions) type SessionSnapshot = (u64, Session);
@@ -136,6 +137,8 @@ impl LiveState {
     pub(in crate::sessions) fn mark_wait_start(&mut self) {
         if let Some(turn) = self.current_turn.as_mut() {
             turn.mark_wait_start();
+            // 这一轮找过用户了，收尾照常提醒。
+            turn.quiet = false;
         }
     }
 
@@ -234,8 +237,12 @@ impl LiveState {
             SessionStatus::Error
         };
         // 非打断、未归档的顶层会话无论成功或出错均标为未读；附着子会话与被打断回合保持已读。
-        self.session.unread =
-            !interrupted && !self.session.archived && self.session.parent_id.is_none();
+        // 静默轮里若又向用户提了问，照常提醒。
+        let quiet = turn.quiet && done && self.pending_questions.iter().all(|q| q.awaiting_parent);
+        if !quiet {
+            self.session.unread =
+                !interrupted && !self.session.archived && self.session.parent_id.is_none();
+        }
         crate::sessions::pump::sync_pending_summary(self);
         let now = now_ms();
         self.session.updated_at = now.max(self.session.updated_at.saturating_add(1));
@@ -245,6 +252,7 @@ impl LiveState {
         Some(FinishedTurn {
             released_answer,
             receipts: turn.receipts,
+            quiet,
             session,
             turn_id,
             model_label,

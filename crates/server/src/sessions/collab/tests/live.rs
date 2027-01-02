@@ -528,6 +528,7 @@ async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestRe
         let fin = crate::sessions::live::FinishedTurn {
             released_answer: None,
             receipts: Vec::new(),
+            quiet: false,
             session: child_session.clone(),
             turn_id: tid.clone(),
             model_label: "mock".into(),
