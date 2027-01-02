@@ -1,12 +1,11 @@
 //! 协作工具入参严格校验、敏感目录拦截与 JSON 转义后字节预算裁剪。
 
-use std::path::Path;
 use std::sync::Arc;
 
 use mesh_protocol::ModelInfo;
 use serde_json::Value;
 
-use crate::sessions::{MAX_SESSION_TITLE_CHARS, reject_system_dir as shared_reject_system_dir};
+use crate::sessions::MAX_SESSION_TITLE_CHARS;
 use crate::team::TeamCoordinator;
 
 /// 单次派工任务/子会话消息/回答的最大 UTF-8 字节数（与网关单条消息上限保持一致）。
@@ -132,11 +131,6 @@ pub(super) fn validate_model_option_choices(
     Ok(())
 }
 
-/// 拒绝将已规范化后的系统敏感目录（含其子目录或根目录）作为子会话工作目录。
-pub(super) fn reject_system_dir(canonical: &Path) -> Result<(), String> {
-    shared_reject_system_dir(canonical)
-}
-
 /// 计算单个字符在 JSON 字符串内容（不含外层双引号）中的转义字节长度。
 fn json_escaped_char_len(ch: char) -> usize {
     match ch {
@@ -256,12 +250,6 @@ mod tests {
         assert!(validate_explicit_title("a\x1bb").is_err());
         assert_eq!(strip_forbidden_text_chars("a\u{202E}\x1b\rb"), "ab");
         assert!(validate_text_len("task", &"x".repeat(MAX_TASK_BYTES + 1)).is_err());
-        #[cfg(unix)]
-        {
-            assert!(reject_system_dir(Path::new("/etc")).is_err());
-            assert!(reject_system_dir(Path::new("/private/etc/ssh")).is_err());
-            assert!(reject_system_dir(Path::new("/")).is_err());
-        }
     }
 
     #[tokio::test]

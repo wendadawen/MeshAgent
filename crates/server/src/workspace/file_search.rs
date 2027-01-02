@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mesh_protocol::FileSearchMatch;
 
-use super::external_files::{self, PathPolicy};
+use super::external_files::PathPolicy;
 use super::file_content::decode_text_preview;
 use super::files::to_slash_path;
 use super::git::{list_paths, resolve_repo_root_with_timeout};
@@ -179,7 +179,7 @@ impl SimpleIgnore {
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        external_files::apply_no_follow_nonblock(&mut options);
+        crate::fs_util::apply_no_follow_nonblock(&mut options);
         let Ok(file) = options.open(&path) else {
             return self.clone();
         };

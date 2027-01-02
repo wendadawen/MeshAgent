@@ -255,7 +255,7 @@ impl SnapshotStore {
         }
         let mut options = fs::OpenOptions::new();
         options.read(true);
-        crate::workspace::external_files::apply_no_follow_nonblock(&mut options);
+        crate::fs_util::apply_no_follow_nonblock(&mut options);
         let file = match options.open(path) {
             Ok(f) => f,
             Err(err) => {
