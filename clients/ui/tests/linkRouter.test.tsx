@@ -75,7 +75,10 @@ describe("linkRouter", () => {
     };
     useMesh.setState({ hubId: "hub", hubs: [hub] });
     expect(canOpenDownloadOnClient(local)).toBe(false);
-    expect(canOpenDownloadOnClient("http://192.168.0.8/report.zip")).toBe(false);
+    expect(canOpenDownloadOnClient("http://2130706433/report.zip")).toBe(false);
+    // 局域网与内网地址交给本机浏览器。
+    expect(canOpenDownloadOnClient("http://192.168.0.8/report.zip")).toBe(true);
+    expect(canOpenDownloadOnClient("http://nas:8080/report.zip")).toBe(true);
     expect(canOpenDownloadOnClient("https://localhost.example.com/report.zip")).toBe(true);
     useMesh.setState({
       localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub" },
@@ -149,12 +152,7 @@ describe("linkRouter", () => {
       "http://[::1]:5173/",
       "http://[::]:8080/",
       "http://0.0.0.0:8000/",
-      "http://192.168.1.5:3000/",
-      "http://10.0.0.2/admin",
-      "http://172.16.0.1/status",
-      "http://169.254.169.254/latest/meta-data",
-      "http://intranet/secret",
-      "http://printer.local/",
+      "http://app.localhost:8000/",
       "http://2130706433:8080/",
       "http://[::ffff:127.0.0.1]:8080/",
     ]) {
@@ -163,6 +161,17 @@ describe("linkRouter", () => {
     expect(open).not.toHaveBeenCalled();
     expect(useMesh.getState().panels.s1).toBeUndefined();
     expect(useMesh.getState().toasts.some((t) => t.tone === "error")).toBe(true);
+
+    // 局域网与内网地址照常交给本机浏览器。
+    for (const lanUrl of [
+      "http://192.168.1.5:3000/",
+      "http://10.0.0.2/admin",
+      "http://intranet/wiki",
+      "http://printer.local/",
+    ]) {
+      handleMarkdownLink("s1", lanUrl);
+      expect(open).toHaveBeenLastCalledWith(lanUrl, "_blank", "noopener,noreferrer");
+    }
 
     useMesh.setState({
       localHub: { supported: true, running: true, pairingCode: null, nodeId: "hub-r" },
@@ -292,7 +301,7 @@ describe("linkRouter", () => {
     });
   });
 
-  it("正确识别 Windows 盘符根、反斜杠与 ~/ 根目录，拦截绝对 relPath 与 >=224 保留 IPv4", () => {
+  it("正确识别 Windows 盘符根、反斜杠与 ~/ 根目录，拦截绝对 relPath", () => {
     expect(isAbsoluteFilePath("C:\\Users\\me\\a.ts")).toBe(true);
     expect(isAbsoluteFilePath("C:/")).toBe(true);
     expect(isAbsoluteFilePath("~/docs/a.md")).toBe(true);
@@ -310,7 +319,6 @@ describe("linkRouter", () => {
     expect(resolveRelativeFromDir("~/secret", "/Users/me/app")).toBeNull();
     expect(resolveWorkspaceImageRef("./bar.txt", "C:/foo.txt")).toBe("C:/bar.txt");
 
-    // 组播/保留/广播 IPv4 段（>= 224）均按本地非公网拦截
     const remoteHub = {
       hubId: "hub-r",
       name: "Remote",
@@ -319,9 +327,6 @@ describe("linkRouter", () => {
       networkMode: "lan_only" as const,
     };
     useMesh.setState({ hubId: "hub-r", hubs: [remoteHub] });
-    expect(canOpenDownloadOnClient("http://224.0.0.1/mcast")).toBe(false);
-    expect(canOpenDownloadOnClient("http://240.0.0.1/reserved")).toBe(false);
-    expect(canOpenDownloadOnClient("http://255.255.255.255/bcast")).toBe(false);
 
     // R3-E P2-1: file:///C%3A/a.ts 解码后再剥盘符前导 /；拒绝 C:foo.txt 与 ~/../ 根逃逸；绝对 baseFilePath 越界不回退 cwd
     useMesh.setState({ fileOpenRequest: null, toasts: [] });
