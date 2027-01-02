@@ -21,12 +21,7 @@ import {
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
 import { appendStream, reconcilePending, rollbackTurn } from "../src/state/timelineHelpers";
-import {
-  EMPTY_TIMING,
-  calcTokRate,
-  calcTurnTiming,
-  recordStreamTiming,
-} from "../src/state/timing";
+import { EMPTY_TIMING, calcTokRate, calcTurnTiming, recordStreamTiming } from "../src/state/timing";
 import type { Timeline, TurnEntry } from "../src/state/types";
 import { insertToComposer, openWorkspaceCommit, openWorkspaceFile } from "../src/state/ui";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
@@ -366,14 +361,11 @@ describe("timelineCache、timeline 与 timing 回归", () => {
     });
     const shortStep = { ...zeroInf, output_tokens: 200, stream_ms: 50 };
     expect(
-      calcTokRate({ ...fallbackTurn, usage: mkUsage(200, { inferences: [shortStep] }) })
-        ?.rate,
+      calcTokRate({ ...fallbackTurn, usage: mkUsage(200, { inferences: [shortStep] }) })?.rate,
     ).toBe(100);
     expect(calcTokRate(fallbackTurn)).toEqual({ rate: 40, estimated: false });
     expect(
-      calcTokRate(
-        baseTurn({ state: "done", durationMs: 1000, usage: mkUsage(Number.NaN) }),
-      ),
+      calcTokRate(baseTurn({ state: "done", durationMs: 1000, usage: mkUsage(Number.NaN) })),
     ).toBeNull();
   });
 });
