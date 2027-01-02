@@ -21,6 +21,7 @@ import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
 import { useConfirmAction } from "../hooks";
 import { AddRow, Card, Group, NOTIFY_ROWS, Row, THEME_OPTIONS, Value } from "./parts";
+import { SHORTCUTS } from "./shortcuts";
 import linkStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -128,6 +129,16 @@ export function GeneralPage() {
                 onChange={(next) => setPrefs({ sendKey: next })}
               />
             </Row>
+          </Card>
+          <Group title="快捷键" />
+          <Card>
+            {SHORTCUTS.map(([label, mac, other]) => (
+              <Row key={label} label={label}>
+                <Value>
+                  <kbd>{caps.platform === "macos" ? mac : other}</kbd>
+                </Value>
+              </Row>
+            ))}
           </Card>
         </>
       ) : null}
