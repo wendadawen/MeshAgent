@@ -726,3 +726,22 @@ it("新建页图片没处理完就发送、建会话却失败：文字和图片�
     expect(draftOf(draft.key)).toMatchObject({ text: "首条", images: [{ name: "a.png" }] }),
   );
 });
+
+it("新建页只贴了一张图就发送、图片却处理失败：不建空会话", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  openNewChat({ noDir: true });
+  render(
+    <NewChat
+      draft={useMesh.getState().newChat!}
+      narrow={false}
+      collapsed={false}
+      onExpand={() => {}}
+    />,
+  );
+  fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [imageFile("a.png")] } });
+  await act(async () => fireEvent.click(screen.getByTitle("发送")));
+  await act(async () => gate.resolve(null));
+  await act(async () => new Promise((r) => setTimeout(r)));
+  expect(invokeMock.mock.calls.map(([c]) => c.type)).not.toContain("create_session");
+});
