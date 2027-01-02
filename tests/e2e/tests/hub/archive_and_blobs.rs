@@ -74,6 +74,7 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
             )
             .await
             .map_err(|e| e.to_string())?;
+        store.close().await;
     }
 
     let mut running = Running::boot(data.path()).await?;

@@ -172,7 +172,7 @@ async fn mark_session_running(data_dir: &Path, session_id: &str) -> Result<u64, 
         .await
         .map_err(|err| err.to_string())?;
     let seq = store.latest_seq().await.map_err(|err| err.to_string())?;
-    drop(store);
+    store.close().await;
     Ok(seq)
 }
 
