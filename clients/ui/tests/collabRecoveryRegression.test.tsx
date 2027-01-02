@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientBridge } from "../src/bridge/interface";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
-import type { CollabChild, CollabTurn, Session } from "../src/protocol";
+import type { CollabChild, CollabTurn } from "../src/protocol";
 import { ensureLoaded } from "../src/state/actions";
 import {
   childState,
@@ -21,7 +21,7 @@ import { loadCollabTurnEvents, touchCollabTurnKey } from "../src/state/collabora
 import * as connection from "../src/state/connection";
 import { setBridge } from "../src/state/rpc";
 import { reconcileRestoredTimelines } from "../src/state/sessionIndex";
-import { ingest, restoreSessionList, useMesh } from "../src/state/store";
+import { restoreSessionList, useMesh } from "../src/state/store";
 import { findMatchingEntries } from "../src/views/chat/ChatSearchBar";
 import { ChatView } from "../src/views/chat/ChatView";
 import { clearCollabViewMemory } from "../src/views/chat/Collaboration";
@@ -30,14 +30,7 @@ import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Workspace } from "../src/views/workspace/Workspace";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
-import {
-  deferred,
-  testApprovalEvent,
-  testEnvelope,
-  testSession,
-  testTimeline,
-  testTurn,
-} from "./fixtures/domain";
+import { testSession, testTimeline, testTurn } from "./fixtures/domain";
 import { COLLAB_PARENT_ID, createCollabMockBridge } from "./fixtures/mockCollab";
 import { stubMatchMedia } from "./fixtures/stubs";
 
@@ -316,61 +309,6 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
     expect(within(histList).queryByRole("button", { name: /^停止 / })).toBeNull();
   });
 
-  it("展开中的运行轮次进入或退出待审批时重拉明细", async () => {
-    const turnCalls: string[] = [];
-    await bootCollab((bridge) => {
-      const rawInvoke = bridge.invoke.bind(bridge);
-      vi.spyOn(bridge, "invoke").mockImplementation(async (hubId, cmd) => {
-        if (cmd.type === "get_collab_turn_events") turnCalls.push(cmd.turn_id);
-        return rawInvoke(hubId, cmd);
-      });
-    });
-
-    renderChat();
-    const collab = screen.getByRole("region", { name: "协作会话" });
-    fireEvent.click(within(collab).getByRole("button", { name: /协作/ }));
-    const childRow = collab.querySelector('[data-collab-child="s-collab-4"]') as HTMLElement;
-    fireEvent.click(within(childRow).getByRole("button", { name: "展开 归档压测 轮次" }));
-    fireEvent.click(within(childRow).getByRole("button", { name: /第 2 轮/ }));
-    await waitFor(() => expect(turnCalls).toEqual(["ct-4-2"]));
-
-    const child = useMesh.getState().sessions.find((s) => s.id === "s-collab-4")!;
-    act(() => {
-      ingest([
-        testEnvelope(
-          useMesh.getState().lastSeq + 1,
-          child.id,
-          testApprovalEvent("ap-run", child.id, {
-            tool_name: "bash",
-            summary: "ls",
-            created_at: Date.now(),
-          }),
-          Date.now(),
-        ),
-      ]);
-    });
-    await waitFor(() => expect(turnCalls).toHaveLength(2));
-
-    const pushStatus = (status: Session["status"]) =>
-      act(() =>
-        ingest([
-          {
-            seq: useMesh.getState().lastSeq + 1,
-            ts: Date.now(),
-            session_id: child.id,
-            event: {
-              type: "session_updated",
-              session: { ...child, status, updated_at: Date.now() },
-            },
-          },
-        ]),
-      );
-    pushStatus("waiting_approval");
-    await waitFor(() => expect(turnCalls).toHaveLength(3));
-    pushStatus("running");
-    await waitFor(() => expect(turnCalls).toHaveLength(4));
-  });
-
   it("全结清后从会话信息跳入工作区协作标签并往返子会话；面板 LRU 记忆恢复展开态与滚位", async () => {
     await bootCollab();
     act(() => {
@@ -403,75 +341,38 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
     fireEvent.click(screen.getByRole("button", { name: "4 项" }));
     const list = await screen.findByRole("list", { name: "协作项列表" });
     const row = list.querySelector('[data-collab-child="s-collab-1"]') as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: "展开 协议核对 轮次" }));
-    expect(within(row).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
-
     fireEvent.click(within(row).getByRole("button", { name: /^协议核对/ }));
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
     fireEvent.click(await screen.findByRole("button", { name: "返回主会话" }));
     await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
 
-    // 重启验证协作面板 LRU 记忆与异步拉取撑高后的入屏露出
+    // 重启验证对话内协作卡片的展开态与滚动位置记忆
     cleanup();
     stopBoot?.();
     stopBoot = null;
     clearCollabViewMemory();
 
-    const turnGate = deferred<{ type: "collab_turn_events"; has_more: boolean; events: [] }>();
-    await bootCollab((bridge) => {
-      const rawInvoke = bridge.invoke.bind(bridge);
-      vi.spyOn(bridge, "invoke").mockImplementation((hubId, cmd) =>
-        cmd.type === "get_collab_turn_events" ? turnGate.promise : rawInvoke(hubId, cmd),
-      );
-    });
+    await bootCollab();
+    const view = renderChat();
+    const collabRegion = screen.getByRole("region", { name: "协作会话" });
+    fireEvent.click(within(collabRegion).getByRole("button", { name: /协作/ }));
+    fireEvent.click(within(collabRegion).getByRole("button", { name: /历史协作/ }));
+    const memRow = view.container.querySelector('[data-collab-child="s-collab-1"]') as HTMLElement;
+    const scrollBody = view.container.querySelector('[class*="scrollBody"]') as HTMLElement;
+    scrollBody.scrollTop = 128;
+    fireEvent.scroll(scrollBody);
 
-    const releaseEvents: CustomEvent<{
-      trigger: HTMLElement | null;
-      container: HTMLElement | null;
-    }>[] = [];
-    const onRelease = (e: Event) => {
-      releaseEvents.push(
-        e as CustomEvent<{ trigger: HTMLElement | null; container: HTMLElement | null }>,
-      );
-    };
-    window.addEventListener("mesh:release-stick", onRelease);
-    try {
-      const view = renderChat();
-      const collabRegion = screen.getByRole("region", { name: "协作会话" });
-      fireEvent.click(within(collabRegion).getByRole("button", { name: /协作/ }));
-      fireEvent.click(within(collabRegion).getByRole("button", { name: /历史协作/ }));
-      const memRow = view.container.querySelector(
-        '[data-collab-child="s-collab-1"]',
-      ) as HTMLElement;
-      fireEvent.click(within(memRow).getByRole("button", { name: "展开 协议核对 轮次" }));
-      fireEvent.click(within(memRow).getByRole("button", { name: /第 1 轮/ }));
-      const countBeforeAsync = releaseEvents.length;
-      expect(releaseEvents.at(-1)?.detail.container).toBeTruthy();
-
-      await act(async () => {
-        turnGate.resolve({ type: "collab_turn_events", has_more: false, events: [] });
-        await Promise.resolve();
-      });
-      await waitFor(() => expect(releaseEvents.length).toBeGreaterThan(countBeforeAsync));
-
-      const scrollBody = view.container.querySelector('[class*="scrollBody"]') as HTMLElement;
-      scrollBody.scrollTop = 128;
-      fireEvent.scroll(scrollBody);
-
-      fireEvent.click(within(memRow).getByRole("button", { name: /^协议核对/ }));
-      await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
-      fireEvent.click(await screen.findByRole("button", { name: "返回主会话" }));
-      await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
-      const restoredRow = view.container.querySelector(
-        '[data-collab-child="s-collab-1"]',
-      ) as HTMLElement;
-      expect(within(restoredRow).getByRole("button", { name: /第 1 轮/ })).toBeTruthy();
-      expect((view.container.querySelector('[class*="scrollBody"]') as HTMLElement).scrollTop).toBe(
-        128,
-      );
-    } finally {
-      window.removeEventListener("mesh:release-stick", onRelease);
-    }
+    fireEvent.click(within(memRow).getByRole("button", { name: /^协议核对/ }));
+    await waitFor(() => expect(useMesh.getState().activeId).toBe("s-collab-1"));
+    fireEvent.click(await screen.findByRole("button", { name: "返回主会话" }));
+    await waitFor(() => expect(useMesh.getState().activeId).toBe(COLLAB_PARENT_ID));
+    const restoredRow = view.container.querySelector(
+      '[data-collab-child="s-collab-1"]',
+    ) as HTMLElement;
+    expect(restoredRow).not.toBeNull();
+    expect((view.container.querySelector('[class*="scrollBody"]') as HTMLElement).scrollTop).toBe(
+      128,
+    );
   });
 
   it("TurnView 自动折叠/搜索命中展开、TurnFooter 错误详情仅开时触发、Flow 顶提示与未加载点击不误清通知目标", () => {

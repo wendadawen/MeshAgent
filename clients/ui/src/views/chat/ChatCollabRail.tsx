@@ -118,7 +118,6 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
             session={rootSession}
             activeSessionId={session.id}
             active={active}
-            hideHead
             minimal
           />
         ) : (

@@ -7,13 +7,12 @@ import * as connection from "../src/state/connection";
 import * as hubActions from "../src/state/hubActions";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
-import { ReadOnlyEntry } from "../src/views/chat/CollabTurnBody";
 import { collectTurnFileChanges } from "../src/views/chat/TurnChangesBar";
 import { useSmoothText } from "../src/views/hooks";
 import { LinksPage } from "../src/views/settings/HubPages";
 import { useShellShortcuts } from "../src/views/useShellShortcuts";
 import { testCaps, testConnectedState, testHub, testLink } from "./fixtures/bridge";
-import { resetMeshState, testSession, testTurn } from "./fixtures/domain";
+import { resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
 
 const crashFlags = vi.hoisted(() => ({
@@ -407,7 +406,7 @@ describe("AppShell Lightbox data URL 解析", () => {
   });
 });
 
-describe("TurnChangesBar、CollabTurnBody 与 LinksPage 边界回归", () => {
+describe("TurnChangesBar 与 LinksPage 边界回归", () => {
   it("TurnChangesBar 对反复出现的 Applied 1 edit 长对抗输入无回溯且输出准确", () => {
     const adversarial = "Applied 1 edit ".repeat(2200);
     const res = collectTurnFileChanges(
@@ -443,51 +442,6 @@ describe("TurnChangesBar、CollabTurnBody 与 LinksPage 边界回归", () => {
       "/repo",
     );
     expect(normal.files.map((f) => f.path)).toEqual(["src/demo.ts"]);
-  });
-
-  it("CollabTurnBody 渲染用户/插话纯图片附件并校验 tool.durationMs 为有限非负数", () => {
-    const img = { name: "shot.png", mime_type: "image/png", data_base64: "QUJD" };
-    const userView = render(
-      <ReadOnlyEntry
-        parentId="p1"
-        entry={{ kind: "user", key: "u1", ts: 1, text: "", images: [img] }}
-      />,
-    );
-    expect(userView.container.querySelector("img")).not.toBeNull();
-    userView.unmount();
-
-    const turn = testTurn({
-      key: "t1",
-      parts: [
-        { kind: "steer", id: "st1", ts: 2, text: "", images: [img] },
-        {
-          kind: "tool",
-          id: "tl1",
-          name: "bash",
-          input: "echo ok",
-          output: "ok",
-          ok: true,
-          startedAt: 3,
-          durationMs: Number.NaN,
-        },
-        {
-          kind: "tool",
-          id: "tl2",
-          name: "bash",
-          input: "echo neg",
-          output: "neg",
-          ok: true,
-          startedAt: 4,
-          durationMs: -50,
-        },
-      ],
-    });
-    const turnView = render(<ReadOnlyEntry parentId="p1" entry={turn} />);
-    expect(turnView.container.querySelector("img")).not.toBeNull();
-    expect(turnView.container.textContent).toContain("补充图片");
-    expect(turnView.container.textContent).not.toContain("NaN");
-    expect(turnView.container.textContent).not.toContain("-0.");
-    turnView.unmount();
   });
 
   it("LinksPage 配对码超过二维码容量时先降级 L 级，仍超限则渲染明确提示文案", async () => {

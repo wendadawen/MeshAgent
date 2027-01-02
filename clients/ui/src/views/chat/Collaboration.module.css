@@ -1,4 +1,4 @@
-/* 主对话协作区：纯白轻盈圆角卡片，单行直白状态汇总与紧凑子项排版。 */
+/* 主对话协作区：圆角卡片，单行状态汇总与两行子项。 */
 
 .panel {
   margin: var(--space-3) 0 var(--space-2);
@@ -47,13 +47,6 @@
   color: var(--color-text);
 }
 
-.ratio {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
 .counts {
   display: block;
   flex: 1;
@@ -89,15 +82,12 @@
   padding: 4px;
 }
 
-.item {
-  border-top: none;
-}
-
-.itemMinimal + .itemMinimal {
+.item + .item {
   margin-top: 1px;
 }
 
 .childRowHead {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -145,21 +135,11 @@
   padding: 6px 8px;
 }
 
-.childActions {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  padding-right: 6px;
-}
-
-.childActionsHover {
-  padding-right: 4px;
-}
-
-.childActionBtn,
+/* 停止只在桌面悬停时盖在行尾；手机进对话后再停。 */
 .childStopBtn {
-  flex: none;
+  position: absolute;
+  right: 6px;
+  display: none;
   color: var(--color-text-3);
 }
 
@@ -196,26 +176,6 @@
   padding: 6px 8px;
   border-radius: var(--radius-md);
   color: var(--color-text-4);
-}
-
-.paneHead {
-  display: flex;
-  flex: none;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px 4px;
-}
-
-.paneTitle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text-2);
-  overflow-wrap: anywhere;
 }
 
 .paneBody {
@@ -323,24 +283,11 @@
 }
 
 .childSub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding-left: 18px;
+  overflow: hidden;
+  padding-left: 12px;
   font-size: var(--fs-2xs);
   color: var(--color-text-3);
-}
-
-.model {
-  min-width: 0;
-  overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.roundsCount {
-  flex: none;
   white-space: nowrap;
 }
 
@@ -353,27 +300,8 @@
   white-space: nowrap;
 }
 
-.childPreview {
-  display: block;
-  min-width: 0;
-  padding-left: 18px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.childPreviewErr {
-  color: var(--color-err-fg);
-}
-
 .active {
   color: var(--color-accent);
-}
-
-.ok {
-  color: var(--color-ok-fg);
 }
 
 .warn {
@@ -384,108 +312,14 @@
   color: var(--color-err-fg);
 }
 
-.rounds {
-  list-style: none;
-  margin: 0;
-  padding: 0 10px 6px 26px;
-}
-
-.turn {
-  border-top: none;
-}
-
-.turnToggle {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 4px;
-  border-radius: var(--radius-sm);
-  text-align: left;
-}
-
-.turnTitle {
-  flex: none;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text);
-}
-
-.preview {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
 .emptyNote {
   padding: 0 10px 8px 28px;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
 }
 
-.body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 2px 0 6px 6px;
-  padding: 4px 0 4px 10px;
-  border-left: 1px solid var(--color-line);
-  color: var(--color-text);
-  font-size: var(--fs-sm);
-  overflow-wrap: anywhere;
-}
-
-.errRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.moreLink,
-.retryLink {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 4px;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  transition: color 0.14s var(--ease);
-}
-
-.retryLink {
-  flex: none;
-  color: var(--color-text-2);
-}
-
-.moreLink:disabled,
-.retryLink:disabled {
-  opacity: 0.45;
-  pointer-events: none;
-}
-
-.prompt {
-  padding: 6px 8px;
-  border-radius: var(--radius-md);
-  background: var(--color-bubble);
-  color: var(--color-text-2);
-  white-space: pre-wrap;
-}
-
-.note {
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-  white-space: pre-wrap;
-}
-
 :global([data-kb-focus="1"]) .summary:focus-visible,
 :global([data-kb-focus="1"]) .childBtn:focus-visible,
-:global([data-kb-focus="1"]) .turnToggle:focus-visible,
 :global([data-kb-focus="1"]) .historyToggle:focus-visible {
   outline: 2px solid var(--color-accent-ring);
   outline-offset: -2px;
@@ -506,38 +340,40 @@
   }
 
   .childBtn {
-    padding: 7px 6px 7px 10px;
+    justify-content: center;
+    height: 56px;
+    padding: 0 12px;
+    gap: 3px;
   }
 
-  .childTop {
-    gap: 5px;
+  .parentWrap .childBtn {
+    height: 44px;
   }
 
-  .childActions {
-    gap: 2px;
-    padding-right: var(--space-2);
+  .name {
+    font-size: var(--fs-body);
   }
 
-  .childActionBtn,
-  .childStopBtn {
-    width: 28px;
-    height: 28px;
+  .childSub,
+  .elapsed,
+  .badge {
+    font-size: var(--fs-sm);
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .childActionsHover {
-    display: none;
+  .childRowHead:hover .childStopBtn,
+  .childRowHead:focus-within .childStopBtn {
+    display: grid;
   }
 
-  .childRowHead:hover .childActionsHover,
-  .childRowHead:focus-within .childActionsHover {
-    display: inline-flex;
+  .childRowHead:has(.childStopBtn):hover :is(.elapsed, .badge),
+  .childRowHead:has(.childStopBtn):focus-within :is(.elapsed, .badge) {
+    visibility: hidden;
   }
 
   .summary:hover,
   .childRowHead:hover,
-  .turnToggle:hover,
   .historyToggle:hover {
     background: var(--color-hover);
   }
@@ -549,10 +385,5 @@
   .childStopBtn:not(:disabled):hover {
     color: var(--color-err-fg);
     background: var(--color-err-soft);
-  }
-
-  .moreLink:hover,
-  .retryLink:hover {
-    color: var(--color-text);
   }
 }

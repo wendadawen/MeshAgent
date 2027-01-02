@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { makeSession, PROVIDERS } from "../src/bridge/mockData";
+import { PROVIDERS } from "../src/bridge/mockData";
 import type { CollabChild } from "../src/protocol";
 import * as actions from "../src/state/actions";
 import * as connection from "../src/state/connection";
@@ -10,20 +10,17 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Entry, Part, TurnEntry } from "../src/state/types";
-import { writeClipboard } from "../src/state/ui";
 import {
   alignToViewportAnchor,
   captureViewportAnchor,
   findSearchHitRect,
 } from "../src/views/chat/chatViewportAnchor";
 import { computeChatWindow, resolveChatWindow } from "../src/views/chat/chatWindow";
-import { ChildRow } from "../src/views/chat/CollabRows";
 import {
   clearCollabViewMemory,
   Collaboration,
   CollaborationTab,
 } from "../src/views/chat/Collaboration";
-import { ReadOnlyEntry } from "../src/views/chat/CollabTurnBody";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { encodeChildDigest, parseChildDigest } from "../src/views/chat/decisionDockModel";
 import { collectTurnFileChanges, TurnChangesBar } from "../src/views/chat/TurnChangesBar";
@@ -418,18 +415,7 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
 });
 
 describe("Collaboration / CollabRows / DecisionDock 回归", () => {
-  it("ReadOnlyEntry 透传复制、归档出错子会话入历史、协作记忆展开态且 ChildRow 容错未知状态与 Infinity", () => {
-    const roView = render(
-      <ReadOnlyEntry
-        parentId="p1"
-        entry={testTurn({ key: "rt1", parts: [toolPart("t1", "bash", "echo hi", "hello")] })}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /echo hi/i }));
-    fireEvent.click(screen.getByTitle("复制输出"));
-    expect(writeClipboard).toHaveBeenCalledWith("hello");
-    roView.unmount();
-
+  it("归档出错子会话入历史，协作卡片重新挂载后保持展开", () => {
     const parent = testSession({ id: "p1", title: "父会话" });
     const archivedErr = testSession({
       id: "c1",
@@ -479,49 +465,11 @@ describe("Collaboration / CollabRows / DecisionDock 回归", () => {
     useMesh.setState({ sessions: [parent2], collabs: { p2: [child] } });
     const memView = render(<Collaboration session={parent2} />);
     fireEvent.click(screen.getByRole("button", { name: /协作/ }));
-    fireEvent.click(screen.getByText("子任务").closest("button")!);
-    fireEvent.click(screen.getByRole("button", { name: /第 1 轮/ }));
     memView.unmount();
 
     const remount = render(<Collaboration session={parent2} />);
-    expect(screen.getByRole("button", { name: /第 1 轮/ }).getAttribute("aria-expanded")).toBe(
-      "true",
-    );
+    expect(screen.getByText("子任务")).toBeTruthy();
     remount.unmount();
-
-    const pRow = makeSession({ id: "p-row", title: "主会话", provider: "codex", model: "mock" });
-    useMesh.setState({ sessions: [pRow] });
-    render(
-      <ul>
-        <ChildRow
-          hubId="h1"
-          parent={pRow}
-          child={{
-            ...child,
-            turns: [
-              {
-                ...child.turns[0]!,
-                status: "future_unknown_state" as "done",
-                created_at: Number.POSITIVE_INFINITY,
-                finished_at: null,
-              },
-            ],
-          }}
-          open
-          openTurns={{}}
-          connected
-          stopping={false}
-          canOpen
-          pageActive
-          onToggleChild={() => undefined}
-          onToggleTurn={() => undefined}
-          onStopChild={() => undefined}
-          onOpenChild={() => undefined}
-        />
-      </ul>,
-    );
-    expect(screen.getByText("未知")).toBeTruthy();
-    expect(screen.queryByText("0ms")).toBeNull();
   });
 
   it("DecisionDock 跨 Hub 重置折叠态并静默过期报错、断网禁用审批，childDigest 防换行/NUL 注入", async () => {
