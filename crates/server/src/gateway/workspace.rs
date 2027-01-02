@@ -240,7 +240,7 @@ pub(super) async fn git_commit(
     Ok(Reply::WorkspaceGitCommit(detail))
 }
 
-pub(super) async fn git_branch_diff(
+pub(super) async fn git_compare(
     state: &AppState,
     session_id: &str,
     base_ref: Option<&str>,
@@ -250,9 +250,9 @@ pub(super) async fn git_branch_diff(
     let root = session_root_dir(state, session_id).await?;
     let detail = state
         .git
-        .git_branch_diff(&root, base_ref, path, include_diff)
+        .git_compare(&root, base_ref, path, include_diff)
         .await?;
-    Ok(Reply::WorkspaceGitBranchDiff(detail))
+    Ok(Reply::WorkspaceGitCompare(detail))
 }
 
 pub(super) async fn session_process_tree(

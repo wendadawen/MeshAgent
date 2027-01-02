@@ -1,10 +1,10 @@
-//! 分支总改动 Diff（`merge-base` 至当前工作区）：包含已提交、暂存、未暂存与未跟踪新文件的全量净改动。
+//! 对比 Diff（`merge-base` 至当前工作区）：包含已提交、暂存、未暂存与未跟踪新文件的全量净改动。
 
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 
-use mesh_protocol::{GitBranchDiff, GitFileChange};
+use mesh_protocol::{GitCompare, GitFileChange};
 
 use super::file_content::decode_text_preview;
 use super::files::{ensure_safe_rel_path, to_slash_path};
@@ -266,13 +266,13 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
     best.map(|(_, name)| name)
 }
 
-fn empty_branch_diff(
+fn empty_compare(
     current_branch: Option<String>,
     base_ref: Option<String>,
     commit_count: u32,
     note: impl Into<String>,
-) -> GitBranchDiff {
-    GitBranchDiff {
+) -> GitCompare {
+    GitCompare {
         current_branch,
         base_ref,
         commit_count,
@@ -303,7 +303,7 @@ fn count_untracked_lines(
     u32::try_from(text.lines().count()).ok()
 }
 
-async fn load_single_file_branch_diff(
+async fn load_single_file_compare_diff(
     repo_root: &Path,
     data_dir: &Path,
     merge_base: &str,
@@ -338,7 +338,7 @@ async fn load_single_file_branch_diff(
     run_single_file_full_diff(repo_root, data_dir, &args).await
 }
 
-async fn load_full_branch_diff(
+async fn load_full_compare_diff(
     repo_root: &Path,
     data_dir: &Path,
     merge_base: &str,
@@ -381,13 +381,13 @@ async fn load_full_branch_diff(
 }
 
 /// 读取当前分支相对切出/指定基线分支（`merge-base` 至当前工作区）的总体净改动。
-pub(super) async fn load_git_branch_diff(
+pub(super) async fn load_git_compare(
     dir: &Path,
     data_dir: &Path,
     base_ref: Option<&str>,
     path: Option<&str>,
     include_diff: bool,
-) -> Result<GitBranchDiff, WorkspaceError> {
+) -> Result<GitCompare, WorkspaceError> {
     let clean_path = path
         .filter(|s| !s.is_empty())
         .map(|raw| {
@@ -398,7 +398,7 @@ pub(super) async fn load_git_branch_diff(
         })
         .transpose()?;
     let Some(repo_root) = resolve_repo_root(dir).await? else {
-        return Ok(empty_branch_diff(None, None, 0, "当前目录不是 Git 仓库"));
+        return Ok(empty_compare(None, None, 0, "当前目录不是 Git 仓库"));
     };
 
     let current_branch = read_current_branch(&repo_root).await;
@@ -407,7 +407,7 @@ pub(super) async fn load_git_branch_diff(
         None => detect_base_ref(&repo_root, current_branch.as_deref()).await,
     };
     let Some(base) = resolved_base else {
-        return Ok(empty_branch_diff(
+        return Ok(empty_compare(
             current_branch,
             None,
             0,
@@ -418,7 +418,7 @@ pub(super) async fn load_git_branch_diff(
     let merge_base = match run_git_stdout(&repo_root, &["merge-base", &base, "HEAD"]).await {
         Ok(out) if !out.trim().is_empty() => out.trim().to_owned(),
         _ => {
-            return Ok(empty_branch_diff(
+            return Ok(empty_compare(
                 current_branch,
                 Some(base.clone()),
                 0,
@@ -436,8 +436,8 @@ pub(super) async fn load_git_branch_diff(
 
     if let Some(p) = clean_path.as_deref() {
         let (diff, truncated) =
-            load_single_file_branch_diff(&repo_root, data_dir, &merge_base, p).await?;
-        return Ok(GitBranchDiff {
+            load_single_file_compare_diff(&repo_root, data_dir, &merge_base, p).await?;
+        return Ok(GitCompare {
             current_branch,
             base_ref: Some(base),
             commit_count,
@@ -451,12 +451,12 @@ pub(super) async fn load_git_branch_diff(
     if include_diff {
         let untracked = collect_untracked_paths(&repo_root, data_dir).await?;
         let (diff, diff_capped) =
-            load_full_branch_diff(&repo_root, data_dir, &merge_base, untracked).await?;
+            load_full_compare_diff(&repo_root, data_dir, &merge_base, untracked).await?;
         let note = diff
             .trim()
             .is_empty()
             .then(|| format!("相对 {base} 暂无改动"));
-        return Ok(GitBranchDiff {
+        return Ok(GitCompare {
             current_branch,
             base_ref: Some(base),
             commit_count,
@@ -519,7 +519,7 @@ pub(super) async fn load_git_branch_diff(
     .await?;
 
     let note = files.is_empty().then(|| format!("相对 {base} 暂无改动"));
-    Ok(GitBranchDiff {
+    Ok(GitCompare {
         current_branch,
         base_ref: Some(base),
         commit_count,
@@ -531,5 +531,5 @@ pub(super) async fn load_git_branch_diff(
 }
 
 #[cfg(test)]
-#[path = "git_branch_diff_tests.rs"]
+#[path = "git_compare_tests.rs"]
 mod tests;

@@ -1,4 +1,4 @@
-// Git 提交拓扑轨道、「分支」页改动清单与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
+// Git 提交拓扑轨道、「对比」页改动清单与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
 
 import { memo, useMemo } from "react";
 import { Icon } from "../../components/Icon";
@@ -108,8 +108,8 @@ export const CommitContinuationRail = memo(function CommitContinuationRail({
   );
 });
 
-/** 「分支」页：首行是对比基准与增删总数，跟着列表滑走。 */
-export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
+/** 「对比」页：首行是对比基准与增删总数，跟着列表滑走。 */
+export const GitCompareList = memo(function GitCompareList(props: {
   sessionId: string;
   baseRef: string | null;
   baseGroups: SelectGroup[];
@@ -125,7 +125,7 @@ export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
 }) {
   const { baseRef, baseGroups, totalCount, totals, loading, error } = props;
   return (
-    <div className={styles.changeList} data-branch-diff-box="">
+    <div className={styles.changeList} data-compare-box="">
       <div className={styles.baseRow}>
         <span className={styles.baseArrow} aria-hidden="true">
           ←

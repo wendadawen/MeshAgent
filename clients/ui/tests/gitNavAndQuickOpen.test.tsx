@@ -105,7 +105,7 @@ describe("GitTab 三切页与连续翻阅", () => {
       has_unstaged: true,
       has_staged: false,
     }));
-    vi.spyOn(workspace, "loadGitBranchDiff").mockImplementation(async (_sid, opts) => ({
+    vi.spyOn(workspace, "loadGitCompare").mockImplementation(async (_sid, opts) => ({
       current_branch: "dev",
       base_ref: "main",
       commit_count: 1,
@@ -116,12 +116,12 @@ describe("GitTab 三切页与连续翻阅", () => {
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     fireEvent.click(await screen.findByTitle("both.ts"));
     await waitFor(() => expect(container.textContent).toContain("+未提交 both.ts"));
-    fireEvent.click(await screen.findByRole("tab", { name: "分支" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "对比" }));
     await waitFor(() => expect(container.textContent).toContain("+分支 both.ts"));
     fireEvent.click(screen.getByRole("tab", { name: /^改动/ }));
     fireEvent.click(await screen.findByTitle("only-dirty.ts"));
     await waitFor(() => expect(container.textContent).toContain("+未提交 only-dirty.ts"));
-    fireEvent.click(screen.getByRole("tab", { name: "分支" }));
+    fireEvent.click(screen.getByRole("tab", { name: "对比" }));
     await waitFor(() => expect(container.querySelector("[data-git-empty]")).not.toBeNull());
     width.mockRestore();
   });

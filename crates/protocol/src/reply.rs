@@ -14,8 +14,8 @@ use crate::model::{
     Session, SessionProcessInfo, SessionSearchHit, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, FileChunk, FileContent, FileEntry, FileLines, FileSearchMatch, GitBranchDiff,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
+    BgTaskInfo, FileChunk, FileContent, FileEntry, FileLines, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitCompare, GitDiffCommitRef, GitDiffSource, GitStatusFile,
     RemoteBrowserSnapshot, SessionProcessEntry,
 };
 
@@ -180,7 +180,7 @@ pub enum Reply {
         commit: Option<GitDiffCommitRef>,
     },
     WorkspaceGitCommit(GitCommitDetail),
-    WorkspaceGitBranchDiff(GitBranchDiff),
+    WorkspaceGitCompare(GitCompare),
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },
@@ -331,9 +331,7 @@ impl fmt::Debug for Reply {
                 commit
             ),
             Self::WorkspaceGitCommit(v) => f.debug_tuple("WorkspaceGitCommit").field(v).finish(),
-            Self::WorkspaceGitBranchDiff(v) => {
-                f.debug_tuple("WorkspaceGitBranchDiff").field(v).finish()
-            }
+            Self::WorkspaceGitCompare(v) => f.debug_tuple("WorkspaceGitCompare").field(v).finish(),
             Self::SessionProcessTree { processes } => {
                 fmt_reply_struct!(f, "SessionProcessTree", processes)
             }

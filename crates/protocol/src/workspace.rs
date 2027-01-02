@@ -236,7 +236,7 @@ pub struct GitCommitDetail {
 /// 当前分支相对基线分支（切出点 `merge-base` 至当前工作区）的总体净改动。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
-pub struct GitBranchDiff {
+pub struct GitCompare {
     pub current_branch: Option<String>,
     /// 实际对比的基线分支名（手动指定或自动探测切出分支）。
     pub base_ref: Option<String>,

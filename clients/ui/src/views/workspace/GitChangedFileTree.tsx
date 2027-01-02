@@ -1,4 +1,4 @@
-// Git 变更文件目录树渲染组件：未提交改动、分支总改动与提交详情共用，支持按目录折叠、大列表默认收起与一键全部折叠/展开。
+// Git 变更文件目录树渲染组件：未提交改动、对比改动与提交详情共用，支持按目录折叠、大列表默认收起与一键全部折叠/展开。
 
 import { useCallback, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";

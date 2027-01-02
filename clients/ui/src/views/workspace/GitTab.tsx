@@ -14,7 +14,7 @@ import { FilterInput } from "../../components/FilterInput";
 import {
   CommitContinuationRail,
   CommitRail,
-  GitBranchDiffBox,
+  GitCompareList,
   GitCommitFilesPanel,
 } from "./GitCommitDetail";
 import { LoadingSpin, PaneError } from "./fileReviewHelpers";
@@ -26,7 +26,7 @@ import {
 } from "./GitChangedFileTree";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitDiffPanes";
 import { compactCommitRefs } from "./gitGraph";
-import { useGitBranchDiff } from "./useGitBranchDiff";
+import { useGitCompare } from "./useGitCompare";
 import { fileDiffKey, useGitTabState } from "./useGitTabState";
 import detailStyles from "./GitCommitDetail.module.css";
 import styles from "./GitTab.module.css";
@@ -36,7 +36,7 @@ const SPLIT_GIT_MIN_WIDTH = 760;
 const DIFF_SAFE_MIN_WIDTH = 340;
 const EMPTY_BRANCHES: readonly GitBranchInfo[] = [];
 
-type GitSubView = "commits" | "dirty" | "branch";
+type GitSubView = "commits" | "dirty" | "compare";
 
 /** Git 页唯一的「⋯」：当前切页用得到的低频操作都收在这里。 */
 function GitMoreMenu(props: {
@@ -101,9 +101,9 @@ function GitMoreMenu(props: {
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
   const now = useNow(active ? 60_000 : null);
-  const closeBranchDiffRef = useRef<() => void>(() => undefined);
-  const git = useGitTabState(session, active, () => closeBranchDiffRef.current());
-  const branchDiff = useGitBranchDiff({
+  const closeCompareDiffRef = useRef<() => void>(() => undefined);
+  const git = useGitTabState(session, active, () => closeCompareDiffRef.current());
+  const compare = useGitCompare({
     sessionId: session.id,
     active,
     graphTick: git.graphTick,
@@ -111,7 +111,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     branches: git.graph?.branches ?? EMPTY_BRANCHES,
     onClearOtherDiffs: git.clearSubDiffs,
   });
-  closeBranchDiffRef.current = branchDiff.closeDiff;
+  closeCompareDiffRef.current = compare.closeDiff;
   const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -129,11 +129,11 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     if (graphReady) setSubView((cur) => cur ?? (dirtyCount > 0 ? "dirty" : "commits"));
   }, [graphReady, dirtyCount]);
   const effectiveView: GitSubView =
-    (subView === "dirty" && dirtyCount === 0) || (subView === "branch" && !branchDiff.visible)
+    (subView === "dirty" && dirtyCount === 0) || (subView === "compare" && !compare.visible)
       ? "commits"
       : (subView ?? (dirtyCount > 0 ? "dirty" : "commits"));
   // 三个切页共用一个滚动区，各记各的位置。
-  const viewTopRef = useRef<Record<GitSubView, number>>({ dirty: 0, commits: 0, branch: 0 });
+  const viewTopRef = useRef<Record<GitSubView, number>>({ dirty: 0, commits: 0, compare: 0 });
   useLayoutEffect(() => {
     if (listRef.current) listRef.current.scrollTop = viewTopRef.current[effectiveView];
   }, [effectiveView]);
@@ -185,16 +185,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const activeDiffEntry = git.activeFileDiff
     ? git.fileDiffCache.get(fileDiffKey(git.activeFileDiff.sha, git.activeFileDiff.path))
     : undefined;
-  const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff || branchDiff.activeDiff);
-  const branchFileIdx =
-    branchDiff.activeDiff && branchDiff.activeDiff.path !== null
-      ? branchDiff.files.findIndex((f) => f.path === branchDiff.activeDiff?.path)
+  const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff || compare.activeDiff);
+  const compareFileIdx =
+    compare.activeDiff && compare.activeDiff.path !== null
+      ? compare.files.findIndex((f) => f.path === compare.activeDiff?.path)
       : -1;
-  const canStepBranch =
-    branchDiff.activeDiff !== null &&
-    branchDiff.activeDiff.path !== null &&
-    branchDiff.files.length >= 2 &&
-    branchFileIdx >= 0;
+  const canStepCompare =
+    compare.activeDiff !== null &&
+    compare.activeDiff.path !== null &&
+    compare.files.length >= 2 &&
+    compareFileIdx >= 0;
   const dirtyIdx =
     git.dirtyDiff && git.dirtyDiff.path !== null
       ? git.dirtyFiles.findIndex(
@@ -229,8 +229,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   };
 
   const openDirty = git.openDirtyDiff;
-  const openBranch = branchDiff.openDiff;
-  const closeBranch = branchDiff.closeDiff;
+  const openCompare = compare.openDiff;
+  const closeCompare = compare.closeDiff;
   const dirtyPath = git.dirtyDiff?.path;
   const dirtyStaged = Boolean(git.dirtyDiff?.staged);
   const dirtyItems = useMemo<GitChangedFileItem[]>(
@@ -242,44 +242,44 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         staged: f.staged,
         selected: dirtyPath === f.path && dirtyStaged === Boolean(f.staged),
         onSelect: () => {
-          closeBranch();
+          closeCompare();
           void openDirty(f);
         },
       })),
-    [git.dirtyFiles, dirtyPath, dirtyStaged, closeBranch, openDirty],
+    [git.dirtyFiles, dirtyPath, dirtyStaged, closeCompare, openDirty],
   );
-  const branchPath = branchDiff.activeDiff?.path;
-  const branchItems = useMemo<GitChangedFileItem[]>(
+  const comparePath = compare.activeDiff?.path;
+  const compareItems = useMemo<GitChangedFileItem[]>(
     () =>
-      branchDiff.files.map((f) => ({
+      compare.files.map((f) => ({
         key: f.path,
         path: f.path,
         status: f.status,
         additions: f.additions,
         deletions: f.deletions,
-        selected: branchPath === f.path,
+        selected: comparePath === f.path,
         canOpenFile: f.status !== "D",
-        onSelect: () => void openBranch(f.path),
+        onSelect: () => void openCompare(f.path),
       })),
-    [branchDiff.files, branchPath, openBranch],
+    [compare.files, comparePath, openCompare],
   );
   /** 切页时右侧只留属于新页的差异：新列表里有同一个文件就接着看，没有就清空。 */
   const switchView = (next: GitSubView) => {
     setSubView(next);
-    const path = dirtyPath ?? git.activeFileDiff?.path ?? branchPath;
+    const path = dirtyPath ?? git.activeFileDiff?.path ?? comparePath;
     if (!showingSub || next === effectiveView) return;
     const commit = git.expandedSha ? git.commitDetails.get(git.expandedSha) : undefined;
     const sameDirty = git.dirtyFiles.find((f) => f.path === path);
-    closeBranch();
+    closeCompare();
     git.clearSubDiffs();
     if (next === "dirty" && sameDirty) void openDirty(sameDirty);
-    else if (next === "branch" && path && branchDiff.files.some((f) => f.path === path))
-      void openBranch(path);
+    else if (next === "compare" && path && compare.files.some((f) => f.path === path))
+      void openCompare(path);
     else if (next === "commits" && path && commit?.files.some((f) => f.path === path))
       git.fetchSingleFileDiff(commit.sha, path);
   };
   const dirtyList = useGitFileList(dirtyItems, session.id);
-  const branchList = useGitFileList(branchItems, branchDiff.baseRef ?? "");
+  const compareList = useGitFileList(compareItems, compare.baseRef ?? "");
 
   const diffPane = git.dirtyDiff ? (
     <GitDirtyDiffPane
@@ -337,34 +337,34 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         git.fetchSingleFileDiff(git.activeFileDiff.sha, git.activeFileDiff.path);
       }}
     />
-  ) : branchDiff.activeDiff ? (
+  ) : compare.activeDiff ? (
     <GitDirtyDiffPane
       sessionId={session.id}
-      title={branchDiff.activeDiff.title}
-      path={branchDiff.activeDiff.path}
+      title={compare.activeDiff.title}
+      path={compare.activeDiff.path}
       repoPrefix={git.graph?.repo_prefix}
-      diff={branchDiff.activeDiff.diff}
-      truncated={branchDiff.activeDiff.truncated}
-      loading={branchDiff.loadingDiff}
-      error={branchDiff.diffErr}
-      fileIndex={canStepBranch ? branchFileIdx : undefined}
-      fileCount={canStepBranch ? branchDiff.files.length : undefined}
+      diff={compare.activeDiff.diff}
+      truncated={compare.activeDiff.truncated}
+      loading={compare.loadingDiff}
+      error={compare.diffErr}
+      fileIndex={canStepCompare ? compareFileIdx : undefined}
+      fileCount={canStepCompare ? compare.files.length : undefined}
       embeddedInSplit={splitGit}
       sidebarOpen={sidebarOpen}
       onToggleSidebar={splitGit ? toggleSidebar : undefined}
       onStepFile={
-        canStepBranch
+        canStepCompare
           ? (delta) => {
-              const next = branchDiff.files[branchFileIdx + delta];
-              if (next) void branchDiff.openDiff(next.path);
+              const next = compare.files[compareFileIdx + delta];
+              if (next) void compare.openDiff(next.path);
             }
           : undefined
       }
       onRetry={() => {
-        if (!branchDiff.activeDiff) return;
-        void branchDiff.openDiff(branchDiff.activeDiff.path);
+        if (!compare.activeDiff) return;
+        void compare.openDiff(compare.activeDiff.path);
       }}
-      onClose={branchDiff.closeDiff}
+      onClose={compare.closeDiff}
     />
   ) : null;
 
@@ -388,7 +388,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     [
                       { id: "dirty", label: "改动", show: dirtyCount > 0, count: dirtyCount },
                       { id: "commits", label: "提交", show: true, count: 0 },
-                      { id: "branch", label: "分支", show: branchDiff.visible, count: 0 },
+                      { id: "compare", label: "对比", show: compare.visible, count: 0 },
                     ] as const
                   )
                     .filter((t) => t.show)
@@ -416,18 +416,18 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               list={
                 effectiveView === "dirty"
                   ? dirtyList
-                  : effectiveView === "branch"
-                    ? branchList
+                  : effectiveView === "compare"
+                    ? compareList
                     : null
               }
               onOpenAll={
                 effectiveView === "dirty"
                   ? () => {
-                      closeBranch();
+                      closeCompare();
                       void openDirty(null);
                     }
-                  : effectiveView === "branch" && branchDiff.files.length > 0
-                    ? () => void openBranch(null)
+                  : effectiveView === "compare" && compare.files.length > 0
+                    ? () => void openCompare(null)
                     : undefined
               }
               onSearch={effectiveView === "commits" ? () => setSearchOpen(true) : undefined}
@@ -483,20 +483,20 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                   repoPrefix={git.graph?.repo_prefix}
                 />
               </div>
-            ) : effectiveView === "branch" ? (
-              <GitBranchDiffBox
+            ) : effectiveView === "compare" ? (
+              <GitCompareList
                 sessionId={session.id}
-                baseRef={branchDiff.baseRef}
-                baseGroups={branchDiff.baseGroups}
-                onSelectBase={branchDiff.selectBase}
-                list={branchList}
-                totalCount={branchDiff.files.length}
-                totals={branchDiff.totals}
-                truncated={branchDiff.summary?.truncated}
+                baseRef={compare.baseRef}
+                baseGroups={compare.baseGroups}
+                onSelectBase={compare.selectBase}
+                list={compareList}
+                totalCount={compare.files.length}
+                totals={compare.totals}
+                truncated={compare.summary?.truncated}
                 repoPrefix={git.graph?.repo_prefix}
-                loading={branchDiff.loadingSummary}
-                error={branchDiff.summaryErr}
-                onRetry={branchDiff.retrySummary}
+                loading={compare.loadingSummary}
+                error={compare.summaryErr}
+                onRetry={compare.retrySummary}
               />
             ) : (
               <>
@@ -528,7 +528,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     }
                     standalone
                     onSelectFile={(path) => {
-                      branchDiff.closeDiff();
+                      compare.closeDiff();
                       git.fetchSingleFileDiff(standaloneDetail.sha, path);
                     }}
                     onClose={() => git.setExpandedSha(null)}
@@ -629,7 +629,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                                       : null
                                   }
                                   onSelectFile={(path) => {
-                                    branchDiff.closeDiff();
+                                    compare.closeDiff();
                                     git.fetchSingleFileDiff(expandedDetail.sha, path);
                                   }}
                                 />

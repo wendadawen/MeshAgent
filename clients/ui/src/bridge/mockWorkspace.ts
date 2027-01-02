@@ -179,7 +179,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           diff: "",
           truncated: false,
         };
-      case "workspace_git_branch_diff": {
+      case "workspace_git_compare": {
         const base = command.base_ref || "origin/main";
         const files = [
           { path: DIRTY_PATH, status: "M", additions: 14, deletions: 3 },
@@ -187,7 +187,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         ];
         if (command.path) {
           return {
-            type: "workspace_git_branch_diff",
+            type: "workspace_git_compare",
             current_branch: "main",
             base_ref: base,
             commit_count: 1,
@@ -197,7 +197,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           };
         }
         return {
-          type: "workspace_git_branch_diff",
+          type: "workspace_git_compare",
           current_branch: "main",
           base_ref: base,
           commit_count: 1,

@@ -383,7 +383,7 @@ pub enum Command {
         path: Option<String>,
     },
     /// 查询当前分支相对切出/指定基线分支（`merge-base` 至当前工作区）的总体净改动。
-    WorkspaceGitBranchDiff {
+    WorkspaceGitCompare {
         session_id: String,
         #[serde(default)]
         base_ref: Option<String>,

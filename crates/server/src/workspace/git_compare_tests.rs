@@ -31,7 +31,7 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     git(root, &["branch", "copy"]);
     std::fs::write(root.join("empty"), "")?;
     std::fs::write(root.join("large"), "x\n".repeat(150000))?;
-    let manual = load_git_branch_diff(root, data.path(), Some("release/v2"), None, false).await?;
+    let manual = load_git_compare(root, data.path(), Some("release/v2"), None, false).await?;
     for (path, lines) in [("empty", 0), ("large", 150000)] {
         assert_eq!(
             manual
@@ -45,7 +45,7 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     }
     std::fs::remove_file(root.join("large"))?;
 
-    let summary = load_git_branch_diff(root, data.path(), None, None, false).await?;
+    let summary = load_git_compare(root, data.path(), None, None, false).await?;
     assert_eq!(summary.current_branch.as_deref(), Some("feat/work"));
     assert_eq!(summary.base_ref.as_deref(), Some("release/v2"));
     assert_eq!(summary.commit_count, 1);
@@ -68,23 +68,23 @@ async fn auto_detects_forked_branch_and_combines_committed_worktree_and_untracke
     assert_eq!(untracked_entry.additions, 2);
 
     // 单文件净 diff 同时包含已提交 + 工作区改动，未跟踪文件可生成合成 diff。
-    let single = load_git_branch_diff(root, data.path(), None, Some("base.txt"), false).await?;
+    let single = load_git_compare(root, data.path(), None, Some("base.txt"), false).await?;
     assert!(single.diff.contains("+committed"));
     assert!(single.diff.contains("+worktree_edit"));
 
     let single_untracked =
-        load_git_branch_diff(root, data.path(), None, Some("untracked.md"), false).await?;
+        load_git_compare(root, data.path(), None, Some("untracked.md"), false).await?;
     assert!(single_untracked.diff.contains("+draft 1"));
     assert!(single_untracked.diff.contains("+draft 2"));
 
     std::fs::write(root.join("aaa.bin"), [0, 1, 2])?;
     // 全量净 diff（include_diff = true）同时包含跟踪文件与未跟踪新文件。
-    let full = load_git_branch_diff(root, data.path(), None, None, true).await?;
+    let full = load_git_compare(root, data.path(), None, None, true).await?;
     assert!(full.diff.contains("+worktree_edit"));
     assert!(full.diff.contains("+draft 1"));
 
     // 手动切换基线到 main 时，release.txt 也会纳入总体净改动且 commit_count 为 2。
-    let vs_main = load_git_branch_diff(root, data.path(), Some("main"), None, false).await?;
+    let vs_main = load_git_compare(root, data.path(), Some("main"), None, false).await?;
     assert_eq!(vs_main.base_ref.as_deref(), Some("main"));
     assert_eq!(vs_main.commit_count, 2);
     assert!(vs_main.files.iter().any(|f| f.path == "release.txt"));
@@ -115,7 +115,7 @@ async fn nearest_ancestor_ignores_child_branch_when_reflog_absent() -> TestRes {
         std::fs::remove_file(reflog_path)?;
     }
 
-    let res = load_git_branch_diff(root, data.path(), None, None, false).await?;
+    let res = load_git_compare(root, data.path(), None, None, false).await?;
     assert_eq!(
         res.base_ref.as_deref(),
         Some("main"),
@@ -147,23 +147,23 @@ async fn rejects_bad_ref_and_protects_hub_sensitive_files() -> TestRes {
 
     // 选项注入基线名必须报错拒绝。
     assert!(
-        load_git_branch_diff(root, &secret_dir, Some("--exec=id"), None, false)
+        load_git_compare(root, &secret_dir, Some("--exec=id"), None, false)
             .await
             .is_err()
     );
 
     // Hub 私有目录文件不得出现在清单或全量 diff 中，单文件请求必须显式拒绝。
-    let summary = load_git_branch_diff(root, &secret_dir, Some("main"), None, false).await?;
+    let summary = load_git_compare(root, &secret_dir, Some("main"), None, false).await?;
     assert!(summary.files.iter().all(|f| !f.path.contains("hubdata")));
     assert!(summary.files.iter().any(|f| f.path == "app.rs"));
 
-    let full = load_git_branch_diff(root, &secret_dir, Some("main"), None, true).await?;
+    let full = load_git_compare(root, &secret_dir, Some("main"), None, true).await?;
     assert!(!full.diff.contains("ROTATED_SECRET"));
     assert!(!full.diff.contains("UNTRACKED_SECRET"));
     assert!(full.diff.contains("fn b()"));
 
     assert!(
-        load_git_branch_diff(
+        load_git_compare(
             root,
             &secret_dir,
             Some("main"),
@@ -183,7 +183,7 @@ async fn single_file_diffs_return_full_context_and_fallback_when_oversized() -> 
     let data = TestDir::new("git-full-ctx-data");
     let ops = crate::workspace::git::LocalGitOps::with_data_dir(data.path().to_path_buf());
 
-    // 1) 常规 120 行文件仅改动中间第 60 行：提交详情、工作区未暂存、已暂存与分支单文件 Diff 均返回完整上下文（含首行与末行）。
+    // 1) 常规 120 行文件仅改动中间第 60 行：提交详情、工作区未暂存、已暂存与对比单文件 Diff 均返回完整上下文（含首行与末行）。
     let make_body = |mid: &str| {
         (1..=120)
             .map(|i| {
@@ -245,8 +245,7 @@ async fn single_file_diffs_return_full_context_and_fallback_when_oversized() -> 
     assert!(unstaged.diff.contains("+line_060 = 'worktree';"));
     assert!(unstaged.diff.contains(" line_120 = 120;"));
 
-    let branch =
-        load_git_branch_diff(root, data.path(), Some("main"), Some("big.py"), false).await?;
+    let branch = load_git_compare(root, data.path(), Some("main"), Some("big.py"), false).await?;
     assert!(branch.diff.contains(" line_001 = 1;"));
     assert!(branch.diff.contains("+line_060 = 'worktree';"));
     assert!(branch.diff.contains(" line_120 = 120;"));

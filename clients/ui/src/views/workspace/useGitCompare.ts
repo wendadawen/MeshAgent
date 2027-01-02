@@ -1,18 +1,18 @@
-// Git 分支总改动状态 Hook：自动探测切出分支并加载切出点至工作区的全量净改动清单与按需单文件/全量 Diff。
+// Git 对比改动状态 Hook：自动探测切出分支并加载切出点至工作区的全量净改动清单与按需单文件/全量 Diff。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { paneErrorText } from "./fileReviewHelpers";
 import { useMesh } from "../../state/store";
-import type { GitBranchDiff, GitBranchInfo, GitFileChange } from "../../state/types";
-import { loadGitBranchDiff } from "../../state/workspace";
+import type { GitCompare, GitBranchInfo, GitFileChange } from "../../state/types";
+import { loadGitCompare } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
 import { buildCompareBaseGroups } from "./gitGraph";
 
-const MAX_BRANCH_DIFF_CACHE = 24;
+const MAX_COMPARE_CACHE = 24;
 const FULL_DIFF_CACHE_KEY = "\0__ALL__";
 
-export interface BranchDiffView {
+export interface CompareDiffView {
   baseRef: string;
   title: string;
   path: string | null;
@@ -20,7 +20,7 @@ export interface BranchDiffView {
   truncated: boolean;
 }
 
-export function useGitBranchDiff(opts: {
+export function useGitCompare(opts: {
   sessionId: string;
   active: boolean;
   graphTick: number;
@@ -31,10 +31,10 @@ export function useGitBranchDiff(opts: {
   const { sessionId, active, graphTick, currentBranch, branches, onClearOtherDiffs } = opts;
   const connected = useMesh((s) => s.connection.state === "connected");
   const [manualBase, setManualBase] = useState<string | null>(null);
-  const [summary, setSummary] = useState<GitBranchDiff | null>(null);
+  const [summary, setSummary] = useState<GitCompare | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [summaryErr, setSummaryErr] = useState<string | null>(null);
-  const [activeDiff, setActiveDiff] = useState<BranchDiffView | null>(null);
+  const [activeDiff, setActiveDiff] = useState<CompareDiffView | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [diffErr, setDiffErr] = useState<string | null>(null);
 
@@ -58,7 +58,7 @@ export function useGitBranchDiff(opts: {
       setLoadingSummary(true);
       setSummaryErr(null);
       try {
-        const res = await loadGitBranchDiff(sessionId, {
+        const res = await loadGitCompare(sessionId, {
           baseRef: baseOverride,
           includeDiff: false,
         });
@@ -82,7 +82,7 @@ export function useGitBranchDiff(opts: {
     setLoadingDiff(false);
   }, [guard]);
 
-  // 切换会话、断连或图谱刷新时同步关闭分支 Diff、作废在途请求并重拉分支总改动摘要。
+  // 切换会话、断连或图谱刷新时同步关闭对比 Diff、作废在途请求并重拉对比改动摘要。
   useEffect(() => {
     cacheRef.current.clear();
     closeDiff();
@@ -165,7 +165,7 @@ export function useGitBranchDiff(opts: {
       setDiffErr(null);
       setActiveDiff({ baseRef: base, title, path: filePath, diff: "", truncated: false });
       try {
-        const res = await loadGitBranchDiff(sessionId, {
+        const res = await loadGitCompare(sessionId, {
           baseRef: base,
           path: filePath ?? undefined,
           includeDiff: filePath === null,
@@ -174,7 +174,7 @@ export function useGitBranchDiff(opts: {
         const cache = cacheRef.current;
         cache.delete(cacheKey);
         cache.set(cacheKey, { diff: res.diff, truncated: res.truncated });
-        while (cache.size > MAX_BRANCH_DIFF_CACHE) {
+        while (cache.size > MAX_COMPARE_CACHE) {
           const oldest = cache.keys().next().value;
           if (oldest === undefined) break;
           cache.delete(oldest);

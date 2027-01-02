@@ -60,7 +60,7 @@ base_sha?: string,
 /**
  * 可选回合终点 `HEAD` 哈希。
  */
-head_sha?: string, } | { "type": "workspace_git_commit", session_id: string, sha: string, path?: string, } | { "type": "workspace_git_branch_diff", session_id: string, base_ref: string | null, path?: string, 
+head_sha?: string, } | { "type": "workspace_git_commit", session_id: string, sha: string, path?: string, } | { "type": "workspace_git_compare", session_id: string, base_ref: string | null, path?: string, 
 /**
  * 为 `true` 且 `path` 为空时返回全量有界总 diff；为 `false` 且 `path` 为空时仅返回文件统计清单。
  */

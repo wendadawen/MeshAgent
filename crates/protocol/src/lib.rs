@@ -51,9 +51,9 @@ pub use serde_util::MAX_SAFE_JS_INT;
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
     BgTaskInfo, BgTaskKind, BgTaskStatus, FileChunk, FileContent, FileEntry, FileLines,
-    FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo,
-    GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile,
-    RemoteBrowserSnapshot, RemoteBrowserTab, SessionProcessEntry,
+    FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitCompare, GitDiffCommitRef,
+    GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile, RemoteBrowserSnapshot,
+    RemoteBrowserTab, SessionProcessEntry,
 };
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ mod ts_export {
         ClaudeCacheTtl, ClaudeCacheTtlConfig, CollabChild, CollabTurn, CollabTurnStatus, Command,
         ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
         Event, EventEnvelope, ExternalMcpServer, FileChunk, FileContent, FileEntry, FileLines,
-        FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo,
+        FileSearchMatch, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitCompare,
         GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile, HubScope,
         HubSettings, HubStorageCleanupResult, HubStorageStats, ImageAttachment, InferenceTotals,
         LinkInfo, ModelInfo, ModelPref, ModelPrefs, ModelSelection, PermissionMode, ProviderInfo,
@@ -160,7 +160,7 @@ mod ts_export {
             FileChunk,
             FileContent,
             FileSearchMatch,
-            GitBranchDiff,
+            GitCompare,
             GitBranchInfo,
             GitCommitInfo,
             GitDiffScope,

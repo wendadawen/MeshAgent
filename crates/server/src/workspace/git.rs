@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mesh_protocol::{FileLines, GitBranchDiff, GitCommitDetail};
+use mesh_protocol::{FileLines, GitCommitDetail, GitCompare};
 
 use crate::workspace::git_diff_filter::{filter_sensitive_diff, with_repo_paths};
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};
-use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
+use crate::workspace::{git_compare, git_file_diff, git_graph};
 
 #[path = "git_exec.rs"]
 mod exec;
@@ -77,15 +77,14 @@ impl LocalGitOps {
         git_graph::load_git_commit_detail(dir, &self.data_dir, sha, path).await
     }
 
-    pub async fn git_branch_diff(
+    pub async fn git_compare(
         &self,
         dir: &Path,
         base_ref: Option<&str>,
         path: Option<&str>,
         include_diff: bool,
-    ) -> Result<GitBranchDiff, WorkspaceError> {
-        git_branch_diff::load_git_branch_diff(dir, &self.data_dir, base_ref, path, include_diff)
-            .await
+    ) -> Result<GitCompare, WorkspaceError> {
+        git_compare::load_git_compare(dir, &self.data_dir, base_ref, path, include_diff).await
     }
 }
 

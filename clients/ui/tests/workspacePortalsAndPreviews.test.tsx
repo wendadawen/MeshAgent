@@ -287,7 +287,7 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
     expect(listSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("GitTab 分支模式无重复开关、刷新重拉 branchDiff、返回键退出、截断单文件透传 ignoreWs", async () => {
+  it("GitTab 对比模式无重复开关、刷新重拉 compare、返回键退出、截断单文件透传 ignoreWs", async () => {
     useMesh.setState({
       hubId: "hub-git",
       connection: testConnectedState("hub-git", "Hub"),
@@ -327,8 +327,8 @@ describe("P1-6 & P2-1: Files/Git/Web/Review 状态联动、队列与输入法防
     const view = render(<GitTab session={session} active />);
     await view.findByText("feat: demo");
 
-    // 顶栏已精简为单行：不含「分支总改动」与「忽略空白」冗余按钮
-    expect(view.queryByRole("button", { name: "分支总改动" })).toBeNull();
+    // 顶栏已精简为单行：不含「对比改动」与「忽略空白」冗余按钮
+    expect(view.queryByRole("button", { name: "对比改动" })).toBeNull();
     expect(view.queryByRole("button", { name: "忽略空白" })).toBeNull();
 
     fireEvent.click(view.getByText("feat: demo"));

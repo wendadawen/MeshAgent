@@ -7,7 +7,7 @@ import type {
   FileEntry,
   FileLines,
   FileSearchMatch,
-  GitBranchDiff,
+  GitCompare,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
@@ -174,19 +174,19 @@ export async function loadGitCommit(
   return detail;
 }
 
-export async function loadGitBranchDiff(
+export async function loadGitCompare(
   sessionId: string,
   opts: { baseRef?: string | null; path?: string; includeDiff?: boolean } = {},
-): Promise<GitBranchDiff> {
+): Promise<GitCompare> {
   const { type: _, ...detail } = await call(
     {
-      type: "workspace_git_branch_diff",
+      type: "workspace_git_compare",
       session_id: sessionId,
       base_ref: opts.baseRef ?? null,
       ...(opts.path ? { path: opts.path } : {}),
       ...(opts.includeDiff ? { include_diff: true } : {}),
     },
-    "workspace_git_branch_diff",
+    "workspace_git_compare",
   );
   return detail;
 }

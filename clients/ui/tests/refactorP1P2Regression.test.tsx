@@ -41,7 +41,7 @@ import { initUpdater, onUpdateEvent, stopUpdater, useUpdater } from "../src/stat
 import * as workspace from "../src/state/workspace";
 import { useSingleImagePicker } from "../src/views/composer/composerImages";
 import { SettingsView } from "../src/views/settings/SettingsView";
-import { useGitBranchDiff } from "../src/views/workspace/useGitBranchDiff";
+import { useGitCompare } from "../src/views/workspace/useGitCompare";
 import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testEnvelope, testSession, testTurnFinished } from "./fixtures/domain";
 
@@ -232,8 +232,8 @@ describe("P1 Bug 修复回归", () => {
     }
   });
 
-  it("Bug #7: useGitBranchDiff 在刷新 graphTick 或断连时同步关闭当前分支 Diff", async () => {
-    vi.spyOn(workspace, "loadGitBranchDiff").mockImplementation(async (_sid, opts) => ({
+  it("Bug #7: useGitCompare 在刷新 graphTick 或断连时同步关闭当前分支 Diff", async () => {
+    vi.spyOn(workspace, "loadGitCompare").mockImplementation(async (_sid, opts) => ({
       base_ref: "main",
       current_branch: "feat/a",
       merge_base: "abc1234",
@@ -250,7 +250,7 @@ describe("P1 Bug 修复回归", () => {
 
     const { result, rerender } = renderHook(
       ({ graphTick }: { graphTick: number }) =>
-        useGitBranchDiff({
+        useGitCompare({
           sessionId: "s1",
           active: true,
           graphTick,

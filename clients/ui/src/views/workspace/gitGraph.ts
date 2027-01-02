@@ -171,7 +171,7 @@ export function compactCommitRefs(refs: readonly string[]): CompactCommitRef[] {
   return out;
 }
 
-/** 构造分支总改动「对比基线」下拉分组（排除当前分支自身，本地优先、远程其次）。 */
+/** 构造对比改动「对比基线」下拉分组（排除当前分支自身，本地优先、远程其次）。 */
 export function buildCompareBaseGroups(
   branches: readonly GitBranchInfo[],
   currentBranch?: string | null,

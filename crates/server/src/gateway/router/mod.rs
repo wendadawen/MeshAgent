@@ -442,14 +442,14 @@ async fn dispatch_inner(
             let active = require_active_session(state, &session_id).await?;
             workspace::git_commit(state, &active.id, &sha, path.as_deref()).await
         }
-        C::WorkspaceGitBranchDiff {
+        C::WorkspaceGitCompare {
             session_id,
             base_ref,
             path,
             include_diff,
         } => {
             let active = require_active_session(state, &session_id).await?;
-            workspace::git_branch_diff(
+            workspace::git_compare(
                 state,
                 &active.id,
                 base_ref.as_deref(),

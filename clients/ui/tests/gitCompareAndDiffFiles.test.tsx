@@ -1,4 +1,4 @@
-// Git 三切页「提交 · 改动 · 分支」、DiffLines 折叠展开、FileDiffView 与 FilesTab 右键/脏目录展开综合回归测试。
+// Git 三切页「提交 · 改动 · 对比」、DiffLines 折叠展开、FileDiffView 与 FilesTab 右键/脏目录展开综合回归测试。
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 
-describe("GitTab 分支总改动独立切页", () => {
+describe("GitTab 对比改动独立切页", () => {
   beforeEach(() => {
     resetMeshState({
       hubId: "hub-1",
@@ -25,7 +25,7 @@ describe("GitTab 分支总改动独立切页", () => {
     vi.restoreAllMocks();
   });
 
-  it("顶栏不展示突兀蓝块，点击「分支」切页独享目录树并支持单文件步进、切换基线与全部 Diff", async () => {
+  it("顶栏不展示突兀蓝块，点击「对比」切页独享目录树并支持单文件步进、切换基线与全部 Diff", async () => {
     const session = testSession({ id: "s-branch", cwd: "/repo" });
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
       branch: "feat/login",
@@ -38,8 +38,8 @@ describe("GitTab 分支总改动独立切页", () => {
       commits: [],
     });
 
-    const branchSpy = vi
-      .spyOn(workspace, "loadGitBranchDiff")
+    const compareSpy = vi
+      .spyOn(workspace, "loadGitCompare")
       .mockImplementation(async (_sid, opts = {}) => {
         const base = opts.baseRef ?? "main";
         if (opts.path) {
@@ -80,9 +80,9 @@ describe("GitTab 分支总改动独立切页", () => {
 
     const { container } = render(<GitTab session={session} />);
 
-    const branchTab = await screen.findByRole("tab", { name: "分支" });
+    const compareTab = await screen.findByRole("tab", { name: "对比" });
     expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
-    expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
+    expect(container.querySelector("[data-compare-box]")).toBeNull();
 
     fireEvent.click(screen.getByTitle("Git 操作"));
     fireEvent.click(screen.getByRole("menuitem", { name: "搜索提交" }));
@@ -90,9 +90,9 @@ describe("GitTab 分支总改动独立切页", () => {
       target: { value: "feature" },
     });
     await waitFor(() => expect(workspace.loadGitGraph).toHaveBeenCalledTimes(2));
-    expect(branchSpy).toHaveBeenCalledTimes(1);
-    fireEvent.click(branchTab);
-    const box = container.querySelector("[data-branch-diff-box]") as HTMLElement;
+    expect(compareSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(compareTab);
+    const box = container.querySelector("[data-compare-box]") as HTMLElement;
     expect(box).not.toBeNull();
     expect(within(box).queryByPlaceholderText("筛选文件")).toBeNull();
     expect(within(box).getByText("+17")).toBeTruthy();
@@ -108,7 +108,7 @@ describe("GitTab 分支总改动独立切页", () => {
     fireEvent.click(within(box).getByRole("button", { name: "main" }));
     fireEvent.click(await screen.findByRole("option", { name: "release/v2" }));
     await screen.findByTitle("src/release.ts");
-    expect(branchSpy).toHaveBeenCalledWith("s-branch", {
+    expect(compareSpy).toHaveBeenCalledWith("s-branch", {
       baseRef: "release/v2",
       includeDiff: false,
     });
@@ -135,7 +135,7 @@ describe("GitTab 分支总改动独立切页", () => {
       ],
       commits: [],
     });
-    vi.spyOn(workspace, "loadGitBranchDiff").mockResolvedValue({
+    vi.spyOn(workspace, "loadGitCompare").mockResolvedValue({
       current_branch: "feat/big",
       base_ref: "main",
       commit_count: 1,
@@ -145,7 +145,7 @@ describe("GitTab 分支总改动独立切页", () => {
     });
 
     render(<GitTab session={session} />);
-    fireEvent.click(await screen.findByRole("tab", { name: "分支" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "对比" }));
     expect(screen.getByTitle("alpha")).toBeTruthy();
     expect(screen.getByTitle("beta")).toBeTruthy();
     expect(screen.queryByTitle("alpha/file-0.ts")).toBeNull();
@@ -167,13 +167,13 @@ describe("GitTab 分支总改动独立切页", () => {
       branches: [{ name: "main", current: true, remote: false, ahead: 0, behind: 0 }],
       commits: [],
     });
-    const branchSpy = vi.spyOn(workspace, "loadGitBranchDiff");
+    const compareSpy = vi.spyOn(workspace, "loadGitCompare");
 
     const { container } = render(<GitTab session={session} />);
     await screen.findByText("暂无提交记录");
     expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["提交"]);
-    expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
-    expect(branchSpy).not.toHaveBeenCalled();
+    expect(container.querySelector("[data-compare-box]")).toBeNull();
+    expect(compareSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -263,7 +263,7 @@ describe("DiffLines、FileDiffView 与 FilesTab 交互", () => {
     expect(screen.queryByRole("button", { name: "添加批注" })).toBeNull();
   });
 
-  it("GitTab 单行顶栏支持未提交跳文件面板，且不展示分支总改动、忽略空白、Worktree 入口与同仓库横幅", async () => {
+  it("GitTab 单行顶栏支持未提交跳文件面板，且不展示对比改动、忽略空白、Worktree 入口与同仓库横幅", async () => {
     const s1 = makeSession({
       id: "s1",
       title: "主会话",
@@ -296,7 +296,7 @@ describe("DiffLines、FileDiffView 与 FilesTab 交互", () => {
     expect(useMesh.getState().fileOpenRequest?.path).toBe("src/index.ts");
     expect(useMesh.getState().panels.s1?.tab).toBe("files");
 
-    expect(screen.queryByRole("button", { name: "分支总改动" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "对比改动" })).toBeNull();
     expect(screen.queryByRole("button", { name: "忽略空白" })).toBeNull();
     expect(screen.queryByText(/正在同一仓库工作/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Worktree/i })).toBeNull();
