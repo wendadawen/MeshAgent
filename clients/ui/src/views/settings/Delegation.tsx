@@ -24,7 +24,6 @@ interface DelegationProps {
   canEdit: boolean;
   busy: boolean;
   onToggle: (provider: ProviderKind, modelId: string) => void;
-  onClear: () => void;
   onChangeMaxRunningChildren: (limit: number) => void;
 }
 
@@ -87,13 +86,6 @@ export function Delegation(props: DelegationProps) {
       <Group
         title={props.ready && selectedCount > 0 ? `协作模型 · ${selectedCount}` : "协作模型"}
         hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
-        extra={
-          props.ready && selectedCount > 0 ? (
-            <Button size="xs" disabled={!editable} onClick={props.onClear}>
-              清空
-            </Button>
-          ) : null
-        }
       />
       <Card>
         {!props.ready ? (
@@ -114,6 +106,7 @@ export function Delegation(props: DelegationProps) {
               >
                 <Button
                   size="xs"
+                  variant="link"
                   disabled={!editable}
                   aria-label={`撤销 ${item.vendorLabel} ${item.label}`}
                   onClick={() => props.onToggle(item.provider, item.modelId)}

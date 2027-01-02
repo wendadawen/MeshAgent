@@ -234,7 +234,7 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
     });
 
     render(<HubServicePage />);
-    fireEvent.click(screen.getByRole("button", { name: "查看" }));
+    fireEvent.click(screen.getByRole("button", { name: "日志" }));
     expect(screen.getByRole("dialog", { name: "Hub 服务日志" })).toBeTruthy();
 
     // 切 Hub 时弹窗立即关闭

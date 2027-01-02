@@ -90,6 +90,11 @@ export function Row(props: {
   stacked?: boolean;
   icon?: ReactNode;
   onClick?: () => void;
+  disabled?: boolean;
+  /** 整行点击的结果：默认进入下一级或打开，`copy` 为复制。 */
+  trail?: "chevR" | "copy";
+  /** 传入即为折叠行，值为当前是否展开。 */
+  expanded?: boolean;
   children?: ReactNode;
 }) {
   const [hintOpen, setHintOpen] = useState(false);
@@ -117,12 +122,24 @@ export function Row(props: {
         {props.hint && hintOpen ? <p className={styles.hintNote}>{props.hint}</p> : null}
       </div>
       {props.children}
-      {props.onClick ? <Icon name="chevR" size={14} className={styles.rowIco} /> : null}
+      {props.onClick ? (
+        <Icon
+          name={props.expanded ? "chevD" : (props.trail ?? "chevR")}
+          size={14}
+          className={styles.rowIco}
+        />
+      ) : null}
     </>
   );
   const rowCls = props.stacked ? `${styles.row} ${styles.rowStacked}` : styles.row;
   return props.onClick ? (
-    <button type="button" className={`${rowCls} ${styles.click}`} onClick={props.onClick}>
+    <button
+      type="button"
+      className={`${rowCls} ${styles.click}`}
+      disabled={props.disabled}
+      aria-expanded={props.expanded}
+      onClick={props.onClick}
+    >
       {body}
     </button>
   ) : (

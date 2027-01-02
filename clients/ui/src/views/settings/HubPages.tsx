@@ -4,7 +4,7 @@ import { create as createQr } from "qrcode";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { HubNetworkDiagnostics } from "../../bridge/interface";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, Segmented, Tag, TextInput } from "../../components/controls";
+import { Button, CopyButton, Segmented, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { Dialog } from "../../components/overlays";
 import { relAgo } from "../../lib/format";
@@ -12,10 +12,10 @@ import * as hubActions from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
 import { canDiagnoseHubNetwork, diagnoseHubNetwork } from "../../state/rpc";
 import { useHubStatus } from "../../state/selectors";
-import { useMesh } from "../../state/store";
-import { copyText } from "../../state/ui";
+import { toast, useMesh } from "../../state/store";
+import { copyQuietly } from "../../state/ui";
 import { useConfirmAction, useHubActionLock, useModalBack, useNow } from "../hooks";
-import { Card, EmptyRow, Field, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
+import { AddRow, Card, Field, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 /** 中继地址提交前校验（与服务端 crates/transport validate_relay_url 规则一致；空串允许清空）。 */
 export function validateRelayUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -93,7 +93,6 @@ export function LinksPage() {
   const [pair, setPair] = useState<{ code: string; expiresAt: number; known: Set<string> } | null>(
     null,
   );
-  const [pairError, setPairError] = useState<string | null>(null);
   const actionLock = useHubActionLock<string>();
   const wasOnlineRef = useRef(online);
   const linksLenRef = useRef(links.length);
@@ -110,14 +109,12 @@ export function LinksPage() {
   useEffect(() => {
     actionLock.reset();
     setPair(null);
-    setPairError(null);
   }, [hubId, actionLock.reset]);
 
   useEffect(() => {
     if (revoked) {
       actionLock.reset();
       setPair(null);
-      setPairError(null);
     }
   }, [revoked, actionLock.reset]);
 
@@ -140,70 +137,20 @@ export function LinksPage() {
   };
 
   const { busyKey, busy } = actionLock;
+  const startPairing = () =>
+    void run("pair", hubActions.createPairingCode, (res) => {
+      if (!res) return;
+      if (!(res.expiresAt > Date.now())) {
+        toast("配对码已过期", "alert", "请检查本机与 Hub 的时间是否一致", "error");
+        return;
+      }
+      setPair({ ...res, known: new Set(links.map((link) => link.id)) });
+    });
   const act = (key: string, task: () => Promise<unknown>) => trigger(key, () => run(key, task));
 
   return (
     <>
-      <Group title="配对" />
       <Card>
-        {pair && left > 0 ? (
-          <div className={hubStyles.pairCard}>
-            <QrCode value={pair.code} label="Hub 配对二维码" />
-            <div className={hubStyles.pairBody}>
-              <div className={hubStyles.pairHead}>
-                <span className={hubStyles.pairMeta}>
-                  剩余 {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
-                </span>
-                <span className={styles.spacer} />
-                <Button size="xs" onClick={() => copyText(pair.code)}>
-                  <Icon name="copy" size={13} />
-                  复制
-                </Button>
-                <IconButton size="sm" title="关闭" onClick={() => setPair(null)}>
-                  <Icon name="x" size={14} />
-                </IconButton>
-              </div>
-              <div className={hubStyles.pairCode} title={pair.code}>
-                {pair.code}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <Row
-            label="添加新 Link"
-            sub={
-              pairError ? (
-                <span role="alert" className={hubStyles.warnText}>
-                  {pairError}
-                </span>
-              ) : undefined
-            }
-          >
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!online || busy}
-              onClick={() =>
-                void run("pair", hubActions.createPairingCode, (res) => {
-                  if (!res) return;
-                  if (!Number.isFinite(res.expiresAt) || res.expiresAt <= Date.now()) {
-                    setPair(null);
-                    setPairError("配对码已过期，请检查本机与 Hub 时钟同步后重试");
-                    return;
-                  }
-                  setPairError(null);
-                  setPair({ ...res, known: new Set(links.map((link) => link.id)) });
-                })
-              }
-            >
-              {busyKey === "pair" ? "生成中…" : "生成配对码"}
-            </Button>
-          </Row>
-        )}
-      </Card>
-      <Group title="已配对" />
-      <Card>
-        {links.length === 0 ? <EmptyRow>无</EmptyRow> : null}
         {links.map((d) => {
           const isSelf = currentLink !== null && d.id === currentLink.id;
           const rk = `r:${d.id}`;
@@ -225,18 +172,41 @@ export function LinksPage() {
               {!currentLink || isSelf ? null : (
                 <Button
                   size="xs"
-                  variant={revoking ? "danger" : undefined}
+                  variant={revoking ? "dangerLink" : "link"}
                   disabled={!online || busy}
                   onClick={() => act(rk, () => hubActions.revokeLink(d.id))}
                 >
-                  {busyKey === rk ? "踢出中…" : revoking ? "确认踢出" : "踢下线"}
+                  {busyKey === rk ? "移除中…" : revoking ? "确认移除" : "移除"}
                 </Button>
               )}
             </Row>
           );
         })}
+        <AddRow disabled={!online || busy} onClick={startPairing} />
       </Card>
+      {pair && left > 0 ? (
+        <PairDialog code={pair.code} left={left} onClose={() => setPair(null)} />
+      ) : null}
     </>
+  );
+}
+
+function PairDialog(props: { code: string; left: number; onClose: () => void }) {
+  useModalBack(props.onClose);
+  const { code, left } = props;
+  return (
+    <Dialog title="添加 Link" narrow onClose={props.onClose}>
+      <div className={hubStyles.pair}>
+        <QrCode value={code} label="Hub 配对二维码" />
+        <div className={hubStyles.pairCode}>
+          <span>{code}</span>
+          <CopyButton title="复制配对码" text={code} onCopy={copyQuietly} />
+        </div>
+        <span className={hubStyles.pairMeta}>
+          {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} 后失效
+        </span>
+      </div>
+    </Dialog>
   );
 }
 
@@ -295,7 +265,8 @@ export function NetworkPage() {
                   sub={diag ? diag.summary : "检测同网段发现、局域网直连与中继连通性"}
                 >
                   <Button
-                    size="sm"
+                    size="xs"
+                    variant="link"
                     disabled={diagLock.busy}
                     onClick={() =>
                       void diagLock.run(

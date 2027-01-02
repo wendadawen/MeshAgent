@@ -20,13 +20,6 @@
   flex: 1;
 }
 
-.inline {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
 .card {
   overflow: hidden;
   border-radius: var(--radius-lg);
@@ -54,7 +47,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .click:hover {
+  .click:hover:not(:disabled) {
     background: var(--color-hover);
   }
 }
@@ -65,12 +58,29 @@
   color: var(--color-accent);
 }
 
-.add:disabled {
+.add:disabled,
+.click:disabled {
   opacity: 0.45;
 }
 
 .inlineInput {
   width: min(240px, 60%);
+}
+
+/* 折叠行展开后的明细：标签在左，数值在右。 */
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 14px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.detail > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .field {
@@ -79,7 +89,23 @@
   gap: 6px;
 }
 
-.field + .field {
+.field + /* 折叠行展开后的明细：标签在左，数值在右。 */
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 14px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.detail > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field {
   margin-top: 14px;
 }
 
@@ -153,6 +179,12 @@
   font-family: var(--font-mono);
 }
 
+/* 下拉自带点按内距，抵掉后箭头与其他行的文字右缘对齐。 */
+.row [role="combobox"] {
+  margin-right: -6px;
+  font-size: var(--fs-ui);
+}
+
 .rowIco {
   flex: none;
   color: var(--color-text-3);
@@ -161,8 +193,8 @@
 .value {
   max-width: 60%;
   overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-ui);
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-2);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -302,14 +334,14 @@
 
   .row {
     min-height: 48px;
-    padding: 12px 14px;
-    flex-wrap: wrap;
+    padding: 7px 14px;
   }
 
   .rowStacked {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
+    padding: 12px 14px;
   }
 
   .rowStacked [role="radiogroup"] {

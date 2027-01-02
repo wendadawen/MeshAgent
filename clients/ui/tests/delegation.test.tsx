@@ -320,8 +320,7 @@ it("切换 Hub 清空旧设置并作废在途旧写回包，不串显不串写",
   }
 });
 
-it("Delegation 纯 props 组件：不可编辑态只读，可编辑态可清空与修改并发上限", () => {
-  const onClear = vi.fn();
+it("Delegation 纯 props 组件：不可编辑态只读，可编辑态可修改并发上限", () => {
   const onChangeMaxRunningChildren = vi.fn();
   const base = {
     providers: [prov("codex", true, [["gpt-5.4", "GPT-5.4"]])],
@@ -331,20 +330,16 @@ it("Delegation 纯 props 组件：不可编辑态只读，可编辑态可清空�
     ready: true,
     busy: false,
     onToggle: vi.fn(),
-    onClear,
     onChangeMaxRunningChildren,
   };
   const { rerender } = render(<Delegation {...base} canEdit={false} />);
   expect((screen.getByRole("checkbox", { name: "GPT-5.4" }) as HTMLButtonElement).disabled).toBe(
     true,
   );
-  expect((screen.getByRole("button", { name: "清空" }) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole("combobox", { name: "并发上限" }) as HTMLButtonElement).disabled).toBe(
     true,
   );
   rerender(<Delegation {...base} canEdit />);
-  fireEvent.click(screen.getByRole("button", { name: "清空" }));
-  expect(onClear).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("combobox", { name: "并发上限" }));
   fireEvent.click(screen.getByRole("option", { name: "64" }));
   expect(onChangeMaxRunningChildren).toHaveBeenCalledWith(64);

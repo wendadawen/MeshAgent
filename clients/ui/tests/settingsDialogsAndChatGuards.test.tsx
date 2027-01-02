@@ -62,7 +62,7 @@ afterEach(() => {
 });
 
 describe("设置页、MCP、本机重启与更新文案", () => {
-  it("HubServicePage 重启换新在存在后台任务时弹二次确认框，且返回键可取消", async () => {
+  it("HubServicePage 更新 Hub在存在后台任务时弹二次确认框，且返回键可取消", async () => {
     const upgradeSpy = vi.spyOn(hubActions, "upgradeLocalHub").mockResolvedValue();
     vi.spyOn(hubActions, "refreshProcesses").mockResolvedValue();
     vi.spyOn(connection, "capabilities").mockReturnValue(
@@ -85,7 +85,7 @@ describe("设置页、MCP、本机重启与更新文案", () => {
       sessions: [],
     });
     render(<HubServicePage />);
-    fireEvent.click(screen.getByRole("button", { name: "重启换新" }));
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
     expect(upgradeSpy).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog", { name: "更新会中断 2 个任务" })).toBeTruthy();
 
@@ -95,7 +95,7 @@ describe("设置页、MCP、本机重启与更新文案", () => {
     expect(screen.queryByRole("dialog", { name: "更新会中断 2 个任务" })).toBeNull();
     expect(upgradeSpy).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "重启换新" }));
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
     fireEvent.click(screen.getByRole("button", { name: "现在更新" }));
     await waitFor(() => expect(upgradeSpy).toHaveBeenCalledTimes(1));
   });

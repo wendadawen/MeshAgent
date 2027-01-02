@@ -234,7 +234,7 @@ describe("搜索与筛选能力", () => {
     cleanup();
 
     const hubView = render(<HubServicePage />);
-    fireEvent.click(await hubView.findByText("查看"));
+    fireEvent.click(hubView.getByRole("button", { name: "日志" }));
     await hubView.findByText(/MeshAgent Hub 已启动/);
     const hubFilter = hubView.getByPlaceholderText("筛选日志…");
     fireEvent.change(hubFilter, { target: { value: "INFO 已启动" } });
@@ -439,8 +439,8 @@ describe("搜索与筛选能力", () => {
   });
 
   it("Hub 服务日志筛选按 Esc 仅清空筛选不关闭弹窗", async () => {
-    const { findByText, getByPlaceholderText, queryByText } = render(<HubServicePage />);
-    fireEvent.click(await findByText("查看"));
+    const { findByText, getByPlaceholderText, getByRole, queryByText } = render(<HubServicePage />);
+    fireEvent.click(getByRole("button", { name: "日志" }));
     await findByText(/MeshAgent Hub 已启动/);
     const filterInput = getByPlaceholderText("筛选日志…");
     fireEvent.change(filterInput, { target: { value: "INFO" } });

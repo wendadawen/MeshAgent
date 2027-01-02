@@ -2,14 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton, Select, Tag, TextInput } from "../../components/controls";
+import { IconButton, Select, Tag, TextInput } from "../../components/controls";
 import { clock, limit, version, VENDOR_NAME } from "../../lib/format";
 import {
-  clearDelegatedModels,
   refreshProviders,
   setClaudeCacheTtl,
   setProviderAutoCompact,
-  setProviderEnabledModels,
   toggleDelegatedModel,
   togglePinnedModel,
   toggleProviderModel,
@@ -22,7 +20,6 @@ import { useHubActionLock } from "../hooks";
 import { Delegation } from "./Delegation";
 import { Card, CustomSelect, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
 import agentStyles from "./SettingsPages.module.css";
-import styles from "./Settings.module.css";
 
 export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
   const online = useMesh((s) => s.connection.state === "connected");
@@ -90,7 +87,6 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
         onToggle={(provider, modelId) =>
           void runDelegation(() => toggleDelegatedModel(provider, modelId))
         }
-        onClear={() => void runDelegation(clearDelegatedModels)}
         onChangeMaxRunningChildren={(limit) =>
           void runDelegation(() => updateHubSettings({ maxRunningChildren: limit }))
         }
@@ -140,12 +136,6 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
         )}
         <Card>
           <EmptyRow>未找到该 Agent 配置或已下线</EmptyRow>
-          <div className={styles.row}>
-            <span className={styles.spacer} />
-            <Button size="sm" onClick={props.onBack}>
-              返回列表
-            </Button>
-          </div>
         </Card>
       </>
     );
@@ -155,7 +145,6 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   const pinned = modelPrefs.pinned_models?.[provider.kind] ?? [];
   const isEnabled = (id: string) => !hidden.includes(id);
   const isPinned = (id: string) => pinned.includes(id);
-  const hasHiddenFilter = hidden.some((id) => allIds.includes(id));
   const enabledCount = allIds.filter(isEnabled).length;
   const keyword = query.trim().toLowerCase();
   const pinnedOrder = new Map(pinned.map((id, idx) => [id, idx]));
@@ -172,12 +161,6 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
         (m) => m.label.toLowerCase().includes(keyword) || m.id.toLowerCase().includes(keyword),
       )
     : ordered;
-  const filteredIds = filtered.map((m) => m.id);
-  const filteredEnabledCount = filteredIds.filter(isEnabled).length;
-  const clearNextIds = keyword
-    ? allIds.filter((id) => isEnabled(id) && !filteredIds.includes(id))
-    : [];
-
   return (
     <>
       {props.narrow ? null : (
@@ -193,45 +176,14 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
       <Group
         title={`模型显示（${enabledCount}/${provider.models.length}）`}
         extra={
-          <>
-            <Button
-              size="xs"
-              disabled={!online || refreshing}
-              onClick={() => void runRefresh(refreshProviders)}
-            >
-              <Icon name="refresh" size={12} spin={refreshing} />
-              {refreshing ? "刷新中…" : "刷新"}
-            </Button>
-            {provider.models.length > 0 ? (
-              <>
-                <Button
-                  size="xs"
-                  disabled={!canEdit || modelBusy || !hasHiddenFilter}
-                  onClick={() =>
-                    void runModelEdit(() => setProviderEnabledModels(provider.kind, null, allIds))
-                  }
-                >
-                  全选
-                </Button>
-                <Button
-                  size="xs"
-                  title={keyword ? "清空当前筛选模型" : "清空全部模型"}
-                  disabled={
-                    !canEdit ||
-                    modelBusy ||
-                    (keyword ? filteredEnabledCount === 0 : enabledCount === 0)
-                  }
-                  onClick={() =>
-                    void runModelEdit(() =>
-                      setProviderEnabledModels(provider.kind, clearNextIds, allIds),
-                    )
-                  }
-                >
-                  清空
-                </Button>
-              </>
-            ) : null}
-          </>
+          <IconButton
+            size="sm"
+            title="刷新模型"
+            disabled={!online || refreshing}
+            onClick={() => void runRefresh(refreshProviders)}
+          >
+            <Icon name="refresh" size={13} spin={refreshing} />
+          </IconButton>
         }
       />
       <Card>

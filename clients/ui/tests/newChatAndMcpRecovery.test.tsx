@@ -259,7 +259,7 @@ describe("ServerLogModal / NotifyPage / TopBar 边界保护", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText(/已截断，仅显示末尾片段/)).toBeTruthy();
+    expect(await screen.findByText(/只显示末尾/)).toBeTruthy();
     expect(screen.queryByText(/500 行/)).toBeNull();
   });
 
@@ -278,7 +278,7 @@ describe("ServerLogModal / NotifyPage / TopBar 边界保护", () => {
     );
 
     render(<NotifyPage />);
-    const goBtn = await screen.findByRole("button", { name: "去设置" });
+    const goBtn = await screen.findByRole("button", { name: /^忽略电池优化/ });
     fireEvent.click(goBtn);
     await waitFor(() => expect(reportSpy).toHaveBeenCalledTimes(1));
   });

@@ -78,7 +78,7 @@ describe("设置页并发锁与跨 Hub 隔离", () => {
     expect(screen.getByText("Link Two")).toBeTruthy();
   });
 
-  it("HubServicePage 停止在途时禁用重启换新按钮；HubsPage 移除 h1 在途时禁用 h2 切换按钮", async () => {
+  it("HubServicePage 停止在途时禁用更新按钮；HubsPage 移除 h1 在途时禁用 h2 切换按钮", async () => {
     const stopGate = deferred<void>();
     vi.spyOn(hubActions, "stopHub").mockReturnValue(stopGate.promise);
     const upgradeSpy = vi.spyOn(hubActions, "upgradeLocalHub").mockResolvedValue();
@@ -94,10 +94,10 @@ describe("设置页并发锁与跨 Hub 隔离", () => {
       connection: connected("h1", "Local"),
     });
     const svc = render(<HubServicePage />);
-    const stopBtn = screen.getByRole("button", { name: "停止" }) as HTMLButtonElement;
-    const upgradeBtn = screen.getByRole("button", { name: "重启换新" }) as HTMLButtonElement;
+    const stopBtn = screen.getByRole("button", { name: "停止 Hub" }) as HTMLButtonElement;
+    const upgradeBtn = screen.getByRole("button", { name: "更新" }) as HTMLButtonElement;
     fireEvent.click(stopBtn);
-    fireEvent.click(screen.getByRole("button", { name: "确认停止" }));
+    fireEvent.click(screen.getByRole("button", { name: "停止" }));
     expect(stopBtn.disabled).toBe(true);
     expect(upgradeBtn.disabled).toBe(true);
     fireEvent.click(upgradeBtn);
@@ -138,7 +138,7 @@ describe("设置页并发锁与跨 Hub 隔离", () => {
       .mockReturnValue(refreshGate.promise);
     useMesh.setState({ hubId: "h1", connection: connected("h1"), providers: PROVIDERS });
     const detail = render(<AgentDetail kind="claude" onBack={vi.fn()} />);
-    const btn = screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement;
+    const btn = screen.getByRole("button", { name: "刷新模型" }) as HTMLButtonElement;
     fireEvent.click(btn);
     expect(btn.disabled).toBe(true);
     act(() => useMesh.setState({ connection: { state: "disconnected", reason: null } }));
@@ -318,10 +318,12 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
       links: [testLink("l-h1", "Self")],
     });
     const linksView = render(<LinksPage />);
-    fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("已过期"));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    await waitFor(() =>
+      expect(useMesh.getState().toasts.map((t) => t.text)).toContain("配对码已过期"),
+    );
 
-    fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
     await screen.findByText("ma1-valid");
     act(() =>
       useMesh.setState({
@@ -398,50 +400,6 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     expect(screen.queryByText(/置顶 2/)).toBeNull();
     agents.unmount();
 
-    const onBack = vi.fn();
-    useMesh.setState({ providers: [] });
-    const missing = render(<AgentDetail kind="claude" onBack={onBack} />);
-    fireEvent.click(screen.getByRole("button", { name: "返回列表" }));
-    expect(onBack).toHaveBeenCalledTimes(1);
-    missing.unmount();
-
-    const setEnabledSpy = vi
-      .spyOn(hubActions, "setProviderEnabledModels")
-      .mockResolvedValue(undefined);
-    const baseModel = PROVIDERS[0]!.models[0]!;
-    const multi = {
-      ...PROVIDERS[0]!,
-      kind: "claude" as const,
-      available: true,
-      auto_compact: {
-        mode: "configurable" as const,
-        supports_off: true,
-        supports_percent: true,
-        presets: ["80%"],
-      },
-      models: Array.from({ length: 7 }, (_, i) => ({
-        ...baseModel,
-        id: `m-${i}`,
-        label: i === 0 ? "Alpha" : `Beta ${i}`,
-      })),
-    };
-    useMesh.setState({
-      providers: [multi],
-      modelPrefs: { by_provider: {} },
-      autoCompact: { claude: "80%" },
-      connection: connected("h1"),
-      idleMinutes: 30,
-    });
-    const detail = render(<AgentDetail kind="claude" onBack={vi.fn()} />);
-    fireEvent.change(screen.getByPlaceholderText("搜索模型…"), { target: { value: "Alpha" } });
-    fireEvent.click(screen.getByRole("button", { name: "清空" }));
-    expect(setEnabledSpy).toHaveBeenCalledWith(
-      "claude",
-      ["m-1", "m-2", "m-3", "m-4", "m-5", "m-6"],
-      ["m-0", "m-1", "m-2", "m-3", "m-4", "m-5", "m-6"],
-    );
-    detail.unmount();
-
     // NotifyPage 电池优化防连点与查询失败提示
     const batGate = deferred<void>();
     vi.spyOn(connection, "capabilities").mockReturnValue(
@@ -475,9 +433,11 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
       return () => {};
     });
     const notify1 = render(<NotifyPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "打开通知设置" }));
+    fireEvent.click(await screen.findByRole("button", { name: "系统通知已关闭" }));
     expect(openSettings).toHaveBeenCalledOnce();
-    const goBtn = (await screen.findByRole("button", { name: "去设置" })) as HTMLButtonElement;
+    const goBtn = (await screen.findByRole("button", {
+      name: /^忽略电池优化/,
+    })) as HTMLButtonElement;
     fireEvent.click(goBtn);
     expect(goBtn.disabled).toBe(true);
     fireEvent.click(goBtn);

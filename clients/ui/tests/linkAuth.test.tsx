@@ -153,7 +153,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
     });
     try {
       render(<LinksPage />);
-      fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+      fireEvent.click(screen.getByRole("button", { name: "添加" }));
       await screen.findByText("ma1-mock-equal-code");
       expect(env.sent.find((c) => c.type === "create_pairing_code")).toEqual({
         type: "create_pairing_code",
@@ -163,7 +163,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(screen.getByText("ma1-mock-equal-code")).toBeTruthy();
       act(() => useMesh.setState({ links: [self, makeLink({ id: "other", name: "手机" })] }));
       expect(screen.queryByText("ma1-mock-equal-code")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+      fireEvent.click(screen.getByRole("button", { name: "添加" }));
       await screen.findByText("ma1-mock-equal-code");
       useMesh.setState({ hubId: REMOTE_HUB.hubId, hubName: REMOTE_HUB.name });
       await waitFor(() => expect(screen.queryByText("ma1-mock-equal-code")).toBeNull());
@@ -188,7 +188,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
     });
   });
 
-  it("已配对端平等管理：二次确认踢下线、禁止自撤销、可访问 Hub 设置并切换全自动", async () => {
+  it("已配对端平等管理：二次确认移除、禁止自撤销、可访问 Hub 设置并切换全自动", async () => {
     const self = makeLink({ id: "l-phone", name: "iPhone" });
     const peer = makeLink({ id: "l-mac", name: "工作室 Mac" });
     const env = await setupMockBridge({
@@ -203,18 +203,18 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(screen.getByText("本 Link")).toBeTruthy();
 
       const peerRow = screen.getByText("工作室 Mac").closest("div")?.parentElement;
-      fireEvent.click(within(peerRow!).getByRole("button", { name: "踢下线" }));
-      expect(within(peerRow!).getByRole("button", { name: "确认踢出" })).toBeTruthy();
+      fireEvent.click(within(peerRow!).getByRole("button", { name: "移除" }));
+      expect(within(peerRow!).getByRole("button", { name: "确认移除" })).toBeTruthy();
       expect(env.sent).toEqual([]);
 
-      fireEvent.click(within(peerRow!).getByRole("button", { name: "确认踢出" }));
+      fireEvent.click(within(peerRow!).getByRole("button", { name: "确认移除" }));
       await waitFor(() =>
         expect(env.sent).toContainEqual({ type: "revoke_link", link_id: peer.id }),
       );
       await waitFor(() => expect(screen.queryByText("工作室 Mac")).toBeNull());
 
       const selfRow = screen.getByText("iPhone").closest("div")?.parentElement;
-      expect(within(selfRow!).queryByRole("button", { name: "踢下线" })).toBeNull();
+      expect(within(selfRow!).queryByRole("button", { name: "移除" })).toBeNull();
       expect(await hubActions.revokeLink(self.id)).toBe(false);
       expect(env.sent.filter((c) => c.type === "revoke_link")).toEqual([
         { type: "revoke_link", link_id: peer.id },
@@ -280,13 +280,13 @@ describe("设备配对、平等管理与身份安全边界", () => {
         </>,
       );
 
-      // 身份未确认时无法识别本机，严禁渲染踢下线按钮防误自撤
-      expect(screen.queryByRole("button", { name: "踢下线" })).toBeNull();
+      // 身份未确认时无法识别本机，严禁渲染移除按钮防误自撤
+      expect(screen.queryByRole("button", { name: "移除" })).toBeNull();
       // 在线态不再由 hasLink 假门禁拦截页面渲染
       expect(
-        (screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled,
+        (screen.getAllByRole("button", { name: "添加" })[0] as HTMLButtonElement).disabled,
       ).toBe(false);
-      expect(screen.getByRole("button", { name: "停止" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "停止 Hub" })).toBeTruthy();
 
       // 身份确认后撤销断线：立即清空 currentLink、links 与 externalMcps，并进入离线只读态
       env.confirmLink(self);
@@ -300,10 +300,12 @@ describe("设备配对、平等管理与身份安全边界", () => {
       expect(useMesh.getState().links).toEqual([]);
       expect(useMesh.getState().externalMcps).toEqual([]);
       expect(
-        (screen.getByRole("button", { name: "生成配对码" }) as HTMLButtonElement).disabled,
+        (screen.getAllByRole("button", { name: "添加" })[0] as HTMLButtonElement).disabled,
       ).toBe(true);
-      expect(screen.queryByRole("button", { name: "停止" })).toBeNull();
-      expect(screen.getByRole("button", { name: "添加" })).toHaveProperty("disabled", true);
+      expect(screen.queryByRole("button", { name: "停止 Hub" })).toBeNull();
+      for (const btn of screen.getAllByRole("button", { name: "添加" })) {
+        expect(btn).toHaveProperty("disabled", true);
+      }
     } finally {
       env.stop();
     }
@@ -327,7 +329,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
     }
   });
 
-  it("保留本机端和远端停服二次确认：远端明确提示无法远程重启，切换 Hub 自动复位", async () => {
+  it("停止 Hub 需弹窗确认：远端说明只能在电脑上重新启动，切换 Hub 自动收起", async () => {
     const self = makeLink({ id: "l-self", name: "手机 Link" });
 
     const remoteEnv = await setupMockBridge({
@@ -338,12 +340,11 @@ describe("设备配对、平等管理与身份安全边界", () => {
     });
     try {
       const { unmount } = render(<HubServicePage />);
-      fireEvent.click(screen.getByRole("button", { name: "停止" }));
-      expect(screen.getByRole("button", { name: "确认停止" })).toBeTruthy();
-      expect(screen.getByRole("alert").textContent).toContain("需在宿主机重启");
+      fireEvent.click(screen.getByRole("button", { name: "停止 Hub" }));
+      expect(screen.getByRole("dialog").textContent).toContain("只能在 Hub 所在的电脑上重新启动");
       expect(remoteEnv.sent.some((c) => c.type === "stop_hub")).toBe(false);
 
-      fireEvent.click(screen.getByRole("button", { name: "确认停止" }));
+      fireEvent.click(screen.getByRole("button", { name: "停止" }));
       await waitFor(() => expect(remoteEnv.sent).toContainEqual({ type: "stop_hub" }));
       unmount();
     } finally {
@@ -359,14 +360,12 @@ describe("设备配对、平等管理与身份安全边界", () => {
     });
     try {
       render(<HubServicePage />);
-      fireEvent.click(screen.getByRole("button", { name: "停止" }));
-      expect(screen.getByRole("button", { name: "确认停止" })).toBeTruthy();
-      expect(screen.getByRole("alert").textContent).toContain("可在本机重启");
+      fireEvent.click(screen.getByRole("button", { name: "停止 Hub" }));
+      expect(screen.getByRole("dialog").textContent).not.toContain("重新启动");
       expect(localEnv.sent.some((c) => c.type === "stop_hub")).toBe(false);
 
       useMesh.setState({ hubId: REMOTE_HUB.hubId, hubName: REMOTE_HUB.name });
-      await waitFor(() => expect(screen.getByRole("button", { name: "停止" })).toBeTruthy());
-      expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(localEnv.sent.some((c) => c.type === "stop_hub")).toBe(false);
     } finally {
       localEnv.stop();

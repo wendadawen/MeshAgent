@@ -22,7 +22,7 @@ import { connectHub, startConnection } from "../src/state/connection";
 import { commitCreatedNewChatDraft } from "../src/state/drafts";
 import {
   setProviderAutoCompact,
-  setProviderEnabledModels,
+  toggleProviderModel,
   toggleDelegatedModel,
 } from "../src/state/hubActions";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
@@ -104,8 +104,8 @@ describe("UI state 核心缺陷回归", () => {
     stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().idleMinutes).toBe(30));
 
-    const p1 = setProviderEnabledModels("claude", ["sonnet"], ["sonnet", "haiku"]);
-    const p2 = setProviderEnabledModels("codex", ["gpt-5"], ["gpt-5", "o3"]);
+    const p1 = toggleProviderModel("claude", "haiku");
+    const p2 = toggleProviderModel("codex", "o3");
     const p3 = setProviderAutoCompact("claude", "85%");
     const p4 = toggleDelegatedModel("codex", "gpt-5");
 

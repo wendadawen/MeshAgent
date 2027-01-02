@@ -76,8 +76,8 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     });
 
     render(<StorageCard online={false} />);
-    expect(screen.getByText("存储空间")).toBeTruthy();
-    expect(screen.getByText("未连接 Hub")).toBeTruthy();
+    expect(screen.getByText("存储")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^总占用/ })).toHaveProperty("disabled", true);
     const btn = screen.getByRole("button", { name: "清理" }) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
     expect(loadSpy).not.toHaveBeenCalled();
@@ -103,21 +103,14 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     render(<StorageCard online={true} />);
     await screen.findByText("17.5 MB");
-    expect(
-      screen.getByText(
-        "数据库 2 MB · 浏览器缓存 12 MB · 网页快照 3 MB · 日志 512 KB · 附件及其他 1 KB",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByText("保留对话与登录态")).toBeTruthy();
+    expect(screen.queryByText("浏览器缓存")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^总占用/ }));
+    expect(screen.getByText("浏览器缓存").parentElement?.textContent).toBe("浏览器缓存12 MB");
 
     fireEvent.click(screen.getByRole("button", { name: "清理" }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledTimes(1));
     await screen.findByText("1.5 MB");
-    expect(
-      screen.getByText(
-        "数据库 1 MB · 浏览器缓存 0 B · 网页快照 0 B · 日志 512 KB · 附件及其他 1 KB",
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText("浏览器缓存").parentElement?.textContent).toBe("浏览器缓存0 B");
     expect(useMesh.getState().toasts.some((t) => t.text === "已释放 16 MB")).toBe(true);
   });
 
@@ -163,7 +156,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     useMesh.setState({ hubId: "h1", connection: makeConnected("h1"), toasts: [] });
     render(<StorageCard online={true} />);
-    await screen.findByText("读取存储占用失败");
+    await screen.findByText("读取失败");
 
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(loadSpy).toHaveBeenCalledTimes(2);
@@ -195,7 +188,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     });
 
     render(<HubServicePage />);
-    expect(screen.getByText("存储空间")).toBeTruthy();
+    expect(screen.getByText("存储")).toBeTruthy();
     expect(screen.getByRole("button", { name: "清理" })).toBeTruthy();
     await screen.findByText("17.5 MB");
   });
