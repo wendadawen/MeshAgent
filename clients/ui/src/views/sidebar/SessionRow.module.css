@@ -217,6 +217,8 @@
 .childIdleDot,
 .childWatchDot {
   flex: none;
+  /* 与 12px 状态图标同宽占位，标题才能对齐。 */
+  margin-inline: 3.5px;
   width: 5px;
   height: 5px;
   border-radius: var(--radius-full);
