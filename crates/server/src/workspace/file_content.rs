@@ -193,7 +193,7 @@ fn open_regular_file_sync(
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    super::external_files::apply_no_follow_nonblock(&mut options);
+    crate::fs_util::apply_no_follow_nonblock(&mut options);
     let file = options.open(path).map_err(io_error)?;
     let after = file.metadata().map_err(io_error)?;
     if !after.is_file() {

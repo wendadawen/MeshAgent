@@ -247,36 +247,6 @@ async fn record_install_attempt(
     Ok(record)
 }
 
-/// 恢复指定路径的安装记录（此前无记录则删除当前记录）并返回真实 I/O 结果。
-async fn restore_install_record(
-    path: &Path,
-    previous: Option<&InstallRecord>,
-) -> Result<(), String> {
-    let _guard = install_record_lock().lock().await;
-    let Some(prev) = previous else {
-        return match tokio::fs::remove_file(path).await {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!("删除安装记录失败: {err}")),
-        };
-    };
-    save_json_atomic(path, prev, "安装记录").await
-}
-
-/// 安装失败时恢复本轮尝试前的历史安装记录（此前无记录则删除当前记录），失败时记录告警日志。
-pub async fn restore_install_record_in_dir(
-    app_data_dir: Option<&Path>,
-    previous: Option<&InstallRecord>,
-) {
-    let Some(dir) = app_data_dir else {
-        return;
-    };
-    let path = dir.join(INSTALL_RECORD_FILE_NAME);
-    if let Err(err) = restore_install_record(&path, previous).await {
-        tracing::warn!(path = %path.display(), error = %err, "恢复历史安装记录失败");
-    }
-}
-
 /// 核对应用配置目录中的安装记录并自动清理已成功升级或损坏的记录。
 pub async fn evaluate_install_record_in_dir(
     app_data_dir: Option<&Path>,

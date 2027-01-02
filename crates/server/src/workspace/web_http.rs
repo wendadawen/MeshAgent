@@ -9,6 +9,7 @@ use crate::workspace::traits::WorkspaceError;
 
 #[path = "web_http_url.rs"]
 mod url_guard;
+use url_guard::has_forbidden_ctrl_or_ws;
 pub(super) use url_guard::{collect_blocked_ports, parse_cdp_navigate_url};
 
 pub(super) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,10 +53,6 @@ fn parse_cdp_target(item: &serde_json::Value) -> Option<CdpTargetInfo> {
         url: item["url"].as_str().unwrap_or("about:blank").to_owned(),
         ws_url,
     })
-}
-
-fn has_forbidden_ctrl_or_ws(s: &str) -> bool {
-    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
 /// 校验并规范化本机回环 CDP WebSocket URL（将 `localhost` 改写为 `127.0.0.1` 防止 DNS Rebinding）。

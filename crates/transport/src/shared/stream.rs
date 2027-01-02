@@ -186,10 +186,6 @@ impl FrameReadBuf {
         self.stash_pos = 0;
     }
 
-    pub fn has_buffered(&self) -> bool {
-        self.stash_pos < self.stash.len() || self.pos < self.len
-    }
-
     fn take_slice(&mut self, max: usize) -> &[u8] {
         if self.stash_pos < self.stash.len() {
             let end = (self.stash_pos + max).min(self.stash.len());

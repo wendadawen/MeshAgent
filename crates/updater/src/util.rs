@@ -14,6 +14,16 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const MAX_SEMVER_LEN: usize = 128;
 
 /// 剥离首尾空白及可选单层 `v`/`V` 前缀。
+/// 将单个 ASCII 十六进制字符转换为数值（大小写均可），非法字符返回 `None`。
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub(crate) fn strip_v_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     trimmed

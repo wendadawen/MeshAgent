@@ -24,6 +24,7 @@ import {
   kindOf,
   toolSummary,
 } from "./toolMeta";
+import { describeCommand, describeMeshTool } from "./commandTitle";
 import styles from "./ToolCard.module.css";
 
 const PREVIEW_CHARS = 2000;
@@ -147,10 +148,15 @@ export const ToolCard = memo(function ToolCard(props: {
   const output = props.output ?? "";
   const headSummary = useMemo(() => {
     const nl = command.indexOf("\n");
-    const commandFirst = nl === -1 ? command : command.slice(0, nl);
-    const raw = commandFirst || (props.ok === null ? "执行中…" : firstNonEmptyLine(output));
-    return clipHeadSummary(raw);
-  }, [command, output, props.ok]);
+    const title =
+      describeMeshTool(props.name, command) ??
+      (kind.label === "终端"
+        ? describeCommand(command)
+        : nl === -1
+          ? command
+          : command.slice(0, nl));
+    return clipHeadSummary(title || (props.ok === null ? "执行中…" : firstNonEmptyLine(output)));
+  }, [props.name, kind.label, command, output, props.ok]);
   const longCmd = command.length > PREVIEW_CMD_CHARS;
   const effectiveFullCmd = props.searchHit ? !searchCmdCollapsed : fullCmd;
   const shownCmd =

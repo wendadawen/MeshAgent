@@ -1,24 +1,16 @@
 //! 桌面端内置浏览器注册与断线宽限注销（瞬态重连不清空在用 AI 会话浏览器配额）。
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, ErrorPayload, Reply};
 use uuid::Uuid;
 
+use super::is_loopback_peer;
 use crate::gateway::AppState;
 
 /// 桌面端连接意外闪断时的浏览器注册宽限期；重连并重新注册同一 `(port, token)` 时无缝保活配额。
 pub(in crate::gateway) const DESKTOP_BROWSER_GRACE_PERIOD: Duration = Duration::from_secs(15);
-
-fn is_loopback_peer(peer: &str) -> bool {
-    if cfg!(test) && peer == "local" {
-        return true;
-    }
-    peer.parse::<SocketAddr>()
-        .is_ok_and(|addr| addr.ip().to_canonical().is_loopback())
-}
 
 /// 在 `desktop_browser_conn` 同一把锁下串行注销 `web_preview` 与清理归属记录，消除双锁竞态。
 fn unregister_browser_under_lock(state: &AppState, conn_id: Uuid) {

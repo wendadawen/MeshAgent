@@ -1,12 +1,6 @@
 //! 跨平台路径归一化、Windows 前缀剥离、APFS/Win Unicode 折叠与 `O_NOFOLLOW | O_NONBLOCK` 安全打开标记。
 
-use std::fs::OpenOptions;
 use std::path::{Component, Path, PathBuf};
-
-/// 在 Unix 上为 `OpenOptions` 同时附加 `O_NOFOLLOW | O_NONBLOCK`（单一真源委托给 `fs_util` / `mesh_execution`）。
-pub(in crate::workspace) fn apply_no_follow_nonblock(options: &mut OpenOptions) {
-    crate::fs_util::apply_no_follow_nonblock(options);
-}
 
 /// 剥离 Windows 扩展长度前缀与 Win32 设备前缀（大小写不敏感匹配 `UNC\`/`UNC/`），保留原始分隔符。
 /// 覆盖 `\\?\`、`//?/`、`\\.\`、`//./` 及对应 `UNC` 变体。

@@ -270,3 +270,12 @@ async fn probe_gateway_usage_parses_200_and_classifies_404_302_503_safely() {
         GatewayUsageOutcome::TransientError
     );
 }
+
+/// 中转网关查一次常要 3～5 秒，时限必须留足余量，又不能拖过界面 30 秒的请求时限。
+#[test]
+fn gateway_timeout_covers_slow_relays_within_request_limit() {
+    assert!(GATEWAY_USAGE_TIMEOUT >= Duration::from_secs(10));
+    let total = crate::claude::quota::QUOTA_TOTAL_TIMEOUT + GATEWAY_USAGE_TIMEOUT;
+    assert!(total < crate::registry::QUOTA_PROBE_TIMEOUT);
+    assert!(crate::registry::QUOTA_PROBE_TIMEOUT < Duration::from_secs(30));
+}

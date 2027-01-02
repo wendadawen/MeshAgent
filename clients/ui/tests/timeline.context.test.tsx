@@ -444,7 +444,9 @@ describe("timeline contextHistory & cross-page stitching", () => {
         duration="0.1s"
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: /查看提交内容/ }));
     expect(screen.getByText("git show 1a2b3c4d5e:src/ops.py | sed -n '1,120p'")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /查看提交内容/ }));
 
     rerender(<ToolCard name="search" input="" output={null} ok={null} duration={null} />);
     expect(screen.getByText("执行中…")).toBeTruthy();
