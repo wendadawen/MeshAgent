@@ -7,11 +7,7 @@ import { EMPTY_LOCAL_HUB } from "../src/state/localHub";
 import { useMesh } from "../src/state/store";
 import { countActiveSessions, initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
 import { UpdateBanner } from "../src/views/UpdateBanner";
-import {
-  classifyUpdateError,
-  triggerCheckForUpdates,
-  triggerInstallUpdate,
-} from "../src/views/useUpdateAction";
+import { triggerCheckForUpdates } from "../src/views/useUpdateAction";
 import { AboutPage } from "../src/views/settings/AboutPage";
 import { createTestBridge } from "./fixtures/bridge";
 
@@ -192,13 +188,18 @@ describe("updaterFlow", () => {
     await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
   });
 
-  it("keeps read-only DMG suppression warning visible and skips automatic startup check", async () => {
+  it("keeps read-only DMG suppression warning visible and never checks on startup", async () => {
     const checkUpdate = vi.fn(async () => ({ status: "idle" as const, current: "0.7.0" }));
     const warning =
       "检测到上次更新至 v0.8.0 未生效，请检查应用是否位于只读磁盘映像或手动拖入应用程序目录";
     const { bridge } = createTestBridge({
       capabilities: { canAutoUpdate: true },
-      getUpdateState: async () => ({ status: "error", current: "0.7.0", message: warning }),
+      getUpdateState: async () => ({
+        status: "error",
+        current: "0.7.0",
+        message: warning,
+        reason: "not_applied",
+      }),
       getUpdateConfig: async () => ({
         mode: "direct",
         customUrl: "",
@@ -213,6 +214,7 @@ describe("updaterFlow", () => {
       status: "error",
       current: "0.7.0",
       message: warning,
+      reason: "not_applied",
     });
 
     render(<UpdateBanner />);
@@ -282,26 +284,7 @@ describe("updaterFlow", () => {
     ).toBe("https://mirror.example.com/");
   });
 
-  it("resets lastActionPhase on available/ready transitions to prevent cross-phase error pollution", async () => {
-    const { bridge } = createTestBridge({
-      capabilities: { canAutoUpdate: true },
-      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
-      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
-      installUpdate: async () => undefined,
-    });
-    await initUpdater(bridge);
-    onUpdateEvent({ status: "available", current: "0.7.0", version: "0.8.0", notes: null });
-
-    await triggerInstallUpdate();
-    // 安装收尾或状态切回 available/ready 后，后续无明确阶段标记的网络错误不应串味为 download。
-    onUpdateEvent({ status: "ready", current: "0.7.0", version: "0.8.0", notes: null });
-    onUpdateEvent({ status: "error", current: "0.7.0", message: "network timeout" });
-    expect(
-      classifyUpdateError({ status: "error", current: "0.7.0", message: "network timeout" }),
-    ).toBe("check");
-  });
-
-  it("keeps download error phase when checkForUpdates rejects without replacing existing error state", async () => {
+  it("keeps the download error when checkForUpdates rejects without replacing it", async () => {
     const { bridge } = createTestBridge({
       capabilities: { canAutoUpdate: true },
       getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
@@ -311,19 +294,17 @@ describe("updaterFlow", () => {
       },
     });
     await initUpdater(bridge);
-    onUpdateEvent({ status: "downloading", current: "0.7.0", version: "0.8.0", percent: 40 });
-    onUpdateEvent({ status: "error", current: "0.7.0", message: "connection reset" });
-    expect(useUpdater.getState().actionPhase).toBe("download");
-    expect(
-      classifyUpdateError({ status: "error", current: "0.7.0", message: "connection reset" }),
-    ).toBe("download");
+    const failed = {
+      status: "error" as const,
+      current: "0.7.0",
+      message: "connection reset",
+      reason: "download" as const,
+      version: "0.8.0",
+    };
+    onUpdateEvent(failed);
 
     await triggerCheckForUpdates();
-    // checkUpdate 直接 reject 未改写既有 error 态时，不得把原有下载错误翻转为“检查更新失败”。
-    expect(useUpdater.getState().actionPhase).toBe("download");
-    expect(
-      classifyUpdateError({ status: "error", current: "0.7.0", message: "connection reset" }),
-    ).toBe("download");
+    expect(useUpdater.getState().state).toEqual(failed);
   });
 
   it("桌面端本机 Hub 正忙且协议兼容时一键热更新仅重启窗口，协议变更时支持空闲后自动更新与取消预约", async () => {
@@ -491,15 +472,17 @@ describe("updaterFlow", () => {
     }
   });
 
-  it("initUpdater skipAutoCheck 同步跳过 available/downloading/installing 且离线重开不误清待装横幅", async () => {
-    for (const status of ["available", "downloading", "installing"] as const) {
+  it("initUpdater 只读原生状态、不自行检查，且离线重开不误清待装横幅", async () => {
+    for (const status of ["idle", "available", "downloading", "installing"] as const) {
       const checkUpdate = vi.fn(async () => ({ status: "up_to_date" as const, current: "0.7.0" }));
       const initial =
-        status === "available"
-          ? { status, current: "0.7.0", version: "0.8.0", notes: "new" }
-          : status === "downloading"
-            ? { status, current: "0.7.0", version: "0.8.0", percent: 55 }
-            : { status, current: "0.7.0", version: "0.8.0" };
+        status === "idle"
+          ? { status, current: "0.7.0" }
+          : status === "available"
+            ? { status, current: "0.7.0", version: "0.8.0", notes: "new" }
+            : status === "downloading"
+              ? { status, current: "0.7.0", version: "0.8.0", percent: 55 }
+              : { status, current: "0.7.0", version: "0.8.0" };
       const { bridge } = createTestBridge({
         capabilities: { canAutoUpdate: true },
         getUpdateState: async () => initial,
@@ -516,7 +499,6 @@ describe("updaterFlow", () => {
       capabilities: { canAutoUpdate: true },
       getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
       getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: true }),
-      checkUpdate: async () => ({ status: "error", current: "0.7.0", message: "offline" }),
     });
     await initUpdater(bridge);
     onUpdateEvent({ status: "ready", current: "0.7.0", version: "0.8.0", notes: "apk" });
@@ -554,33 +536,6 @@ describe("updaterFlow", () => {
       current: "0.7.0",
       version: "0.8.1",
       notes: "latest",
-    });
-
-    // 下载失败落入 error 态时保留原有 version 与 protocolVersion
-    onUpdateEvent({
-      status: "available",
-      current: "0.7.0",
-      version: "0.9.0",
-      notes: "breaking",
-      protocolVersion: 3,
-    });
-    onUpdateEvent({
-      status: "downloading",
-      current: "0.7.0",
-      version: "0.9.0",
-      percent: 40,
-    });
-    onUpdateEvent({
-      status: "error",
-      current: "0.7.0",
-      message: "连接中断",
-    });
-    expect(useUpdater.getState().state).toEqual({
-      status: "error",
-      current: "0.7.0",
-      message: "连接中断",
-      version: "0.9.0",
-      protocolVersion: 3,
     });
   });
 });

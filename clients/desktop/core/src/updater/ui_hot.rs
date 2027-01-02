@@ -4,12 +4,12 @@ use std::path::PathBuf;
 
 use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
-    EMBEDDED_PUBKEY, ProbeOutcome, ResolvedUiBundle, UiCheckRequest, UiPlatform, UpdateKind,
-    UpdateStateDto, UpdaterConfig, VerifiedDesktopRelease, VerifiedUiRelease, check_desktop_update,
-    check_native_then_ui, cleanup_stale_ui_bundles, clear_active_ui_bundle,
-    confirm_active_ui_bundle, download_verified_desktop_archive, download_verified_ui_bundle,
-    github_repo, install_ui_bundle_from_archive, load_active_ui_bundle,
-    verify_cached_desktop_archive, verify_cached_ui_bundle,
+    EMBEDDED_PUBKEY, ProbeOutcome, ResolvedUiBundle, UiCheckRequest, UiPlatform, UpdateErrorReason,
+    UpdateKind, UpdateStateDto, UpdateTarget, UpdaterConfig, VerifiedDesktopRelease,
+    VerifiedUiRelease, check_desktop_update, check_native_then_ui, cleanup_stale_ui_bundles,
+    clear_active_ui_bundle, confirm_active_ui_bundle, download_verified_desktop_archive,
+    download_verified_ui_bundle, github_repo, install_ui_bundle_from_archive,
+    load_active_ui_bundle, verify_cached_desktop_archive, verify_cached_ui_bundle,
 };
 use serde::Serialize;
 
@@ -50,6 +50,14 @@ impl PendingDesktopRelease {
         match self {
             Self::Native(_) => UpdateKind::Native,
             Self::Ui(_) => UpdateKind::Ui,
+        }
+    }
+
+    pub(crate) fn target(&self) -> UpdateTarget {
+        UpdateTarget {
+            version: self.version().to_owned(),
+            protocol_version: self.protocol_version(),
+            update_kind: self.update_kind(),
         }
     }
 }
@@ -238,6 +246,7 @@ impl UpdaterManager {
         ui_release: VerifiedUiRelease,
     ) -> Result<(), ErrorPayload> {
         let version = ui_release.version.clone();
+        let target = Some(pending.release.target());
         let cfg = self.get_config().await;
         let archive_path = match self
             .ensure_verified_archive(&current, &mut pending, &cfg)
@@ -246,7 +255,12 @@ impl UpdaterManager {
             Ok(path) => path,
             Err(err) => {
                 self.core.set_pending(Some(pending));
-                return Err(self.fail(ErrorCode::Unknown, format!("下载更新失败: {err}")));
+                return Err(self.fail(
+                    ErrorCode::Unknown,
+                    UpdateErrorReason::Download,
+                    target,
+                    format!("下载更新失败: {err}"),
+                ));
             }
         };
 
@@ -268,11 +282,16 @@ impl UpdaterManager {
             Ok(Ok(bundle)) => bundle,
             Ok(Err(err)) => {
                 self.core.set_pending(Some(pending));
-                return Err(self.fail(ErrorCode::Unknown, err));
+                return Err(self.fail(ErrorCode::Unknown, UpdateErrorReason::Install, target, err));
             }
             Err(err) => {
                 self.core.set_pending(Some(pending));
-                return Err(self.fail(ErrorCode::Unknown, format!("解包前端热更任务异常: {err}")));
+                return Err(self.fail(
+                    ErrorCode::Unknown,
+                    UpdateErrorReason::Install,
+                    target,
+                    format!("解包前端热更任务异常: {err}"),
+                ));
             }
         };
 

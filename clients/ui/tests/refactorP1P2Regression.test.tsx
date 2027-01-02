@@ -32,7 +32,6 @@ import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { clearComposerInsert, insertToComposer, resetComposerInserts } from "../src/state/ui";
 import * as collabRefresh from "../src/state/collabRefresh";
-import { initUpdater, onUpdateEvent, stopUpdater, useUpdater } from "../src/state/updater";
 import * as workspace from "../src/state/workspace";
 import { useSingleImagePicker } from "../src/views/composer/composerImages";
 import { SettingsView } from "../src/views/settings/SettingsView";
@@ -197,34 +196,6 @@ describe("P1 Bug 修复回归", () => {
       } as unknown as ChangeEvent<HTMLInputElement>);
     });
     expect(onFile).not.toHaveBeenCalled();
-  });
-
-  it("Bug #5: 前端热更新进入 error 态保留 updateKind: 'ui'，避免重试误走 Hub 强制重启", async () => {
-    const { bridge } = createTestBridge({
-      capabilities: { canAutoUpdate: true },
-      getUpdateState: async () => ({
-        status: "available",
-        current: "0.7.0",
-        version: "0.7.1",
-        notes: "",
-        updateKind: "ui",
-      }),
-    });
-    await initUpdater(bridge);
-    try {
-      expect(useUpdater.getState().state.status).toBe("available");
-      act(() => {
-        onUpdateEvent({ status: "error", current: "0.7.0", message: "network glitch" });
-      });
-      const st = useUpdater.getState().state;
-      expect(st.status).toBe("error");
-      if (st.status === "error") {
-        expect(st.updateKind).toBe("ui");
-        expect(st.version).toBe("0.7.1");
-      }
-    } finally {
-      stopUpdater(bridge);
-    }
   });
 
   it("Bug #7: useGitBranchDiff 在刷新 graphTick 或断连时同步关闭当前分支 Diff", async () => {

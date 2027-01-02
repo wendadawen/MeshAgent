@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::mirror::{MirrorMode, UpdaterConfig, load_config, normalize_mirror_prefix, save_config};
-use crate::{SetUpdateConfigInput, UpdateStateDto};
+use crate::{SetUpdateConfigInput, UpdateErrorReason, UpdateStateDto, UpdateTarget};
 
 const CONFIG_FILE_NAME: &str = "updater.json";
 
@@ -97,7 +97,14 @@ impl<P> UpdaterCore<P> {
     }
 
     /// 统一发布错误状态并原样返回错误消息，供桌面端与移动端构造协议错误载荷。
-    pub fn publish_error<F>(&self, current: String, message: String, emit: F) -> String
+    pub fn publish_error<F>(
+        &self,
+        current: String,
+        reason: UpdateErrorReason,
+        target: Option<UpdateTarget>,
+        message: String,
+        emit: F,
+    ) -> String
     where
         F: FnOnce(UpdateBridgeEvent<'_>),
     {
@@ -105,6 +112,8 @@ impl<P> UpdaterCore<P> {
             UpdateStateDto::Error {
                 current,
                 message: message.clone(),
+                reason,
+                target,
             },
             emit,
         );
@@ -246,6 +255,43 @@ mod tests {
         core.set_pending(Some("v0.7.0"));
         assert_eq!(core.take_pending(), Some("v0.7.0"));
         assert!(core.take_pending().is_none());
+    }
+
+    #[test]
+    fn publish_error_serializes_reason_and_target_for_frontend() {
+        let core: UpdaterCore<()> = UpdaterCore::default();
+        core.publish_error(
+            "0.9.0".into(),
+            UpdateErrorReason::Download,
+            Some(UpdateTarget {
+                version: "0.9.1".into(),
+                protocol_version: Some(6),
+                update_kind: crate::UpdateKind::Ui,
+            }),
+            "连接中断".into(),
+            |_| {},
+        );
+        assert_eq!(
+            serde_json::to_value(core.snapshot("0.9.0")).unwrap(),
+            serde_json::json!({
+                "status": "error", "current": "0.9.0", "message": "连接中断",
+                "reason": "download", "version": "0.9.1", "protocolVersion": 6,
+                "updateKind": "ui"
+            })
+        );
+        core.publish_error(
+            "0.9.0".into(),
+            UpdateErrorReason::NotApplied,
+            None,
+            "x".into(),
+            |_| {},
+        );
+        assert_eq!(
+            serde_json::to_value(core.snapshot("0.9.0")).unwrap(),
+            serde_json::json!({
+                "status": "error", "current": "0.9.0", "message": "x", "reason": "not_applied"
+            })
+        );
     }
 
     #[test]

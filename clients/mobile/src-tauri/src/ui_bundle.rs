@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
-    ResolvedUiBundle, UpdateKind, UpdateStateDto, VerifiedUiRelease, cleanup_stale_ui_bundles,
-    clear_active_ui_bundle, confirm_active_ui_bundle, download_verified_ui_bundle,
-    install_ui_bundle_from_archive, load_active_ui_bundle, serve_ui_bundle_file_in_canon_root,
-    verify_cached_ui_bundle,
+    ResolvedUiBundle, UpdateErrorReason, UpdateKind, UpdateStateDto, VerifiedUiRelease,
+    cleanup_stale_ui_bundles, clear_active_ui_bundle, confirm_active_ui_bundle,
+    download_verified_ui_bundle, install_ui_bundle_from_archive, load_active_ui_bundle,
+    serve_ui_bundle_file_in_canon_root, verify_cached_ui_bundle,
 };
 use tauri::http::{HeaderValue, Request, Response, StatusCode, header};
 use tauri::{AppHandle, Manager};
@@ -356,6 +356,7 @@ pub async fn install_mobile_ui_bundle(
         dest_dir,
     } = ctx;
     let version = ui_release.version.clone();
+    let target = pending.release.target();
     let archive_path = if let Some(cached) = pending.cached_path.clone()
         && verify_cached_ui_bundle(&cached, dest_dir, &ui_release.sha256, ui_release.size).await
     {
@@ -385,6 +386,8 @@ pub async fn install_mobile_ui_bundle(
                     state,
                     current,
                     ErrorCode::Transport,
+                    UpdateErrorReason::Download,
+                    target,
                     message,
                 ));
             }
@@ -403,7 +406,15 @@ pub async fn install_mobile_ui_bundle(
 
     let fail_storage = |pending: PendingMobileUpdate, message: String| -> ErrorPayload {
         state.set_pending(Some(pending));
-        publish_update_error(app, state, current.clone(), ErrorCode::Storage, message)
+        publish_update_error(
+            app,
+            state,
+            current.clone(),
+            ErrorCode::Storage,
+            UpdateErrorReason::Install,
+            target.clone(),
+            message,
+        )
     };
     let data_dir = match app.path().app_data_dir() {
         Ok(dir) => dir,

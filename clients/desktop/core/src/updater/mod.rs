@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
-    ProbeOutcome, ResolvedUiBundle, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateKind,
-    UpdateStateDto, UpdaterConfig, UpdaterCore, apply_config_in_dir, format_suppressed_message,
-    is_same_version, is_version_suppressed, load_config_in_dir, load_install_record_in_dir,
-    now_unix_ms,
+    ProbeOutcome, ResolvedUiBundle, SetUpdateConfigInput, UPDATES_CACHE_DIR, UpdateErrorReason,
+    UpdateKind, UpdateStateDto, UpdateTarget, UpdaterConfig, UpdaterCore, apply_config_in_dir,
+    format_suppressed_message, is_same_version, is_version_suppressed, load_config_in_dir,
+    load_install_record_in_dir, now_unix_ms,
 };
 use serde::Deserialize;
 
@@ -143,10 +143,18 @@ impl UpdaterManager {
         })
     }
 
-    pub(crate) fn fail(&self, code: ErrorCode, message: String) -> ErrorPayload {
+    pub(crate) fn fail(
+        &self,
+        code: ErrorCode,
+        reason: UpdateErrorReason,
+        target: Option<UpdateTarget>,
+        message: String,
+    ) -> ErrorPayload {
         self.publish(UpdateStateDto::Error {
             current: self.effective_version(),
             message: message.clone(),
+            reason,
+            target,
         });
         ErrorPayload::new(code, message)
     }
@@ -252,6 +260,8 @@ impl UpdaterManager {
                     }
                     return Err(self.fail(
                         ErrorCode::Unknown,
+                        UpdateErrorReason::Check,
+                        None,
                         format!("无法向官方源确认更新状态: {err}"),
                     ));
                 }
@@ -261,7 +271,12 @@ impl UpdaterManager {
                     current: current.to_owned(),
                 }))
             }
-            Err(err) => Err(self.fail(ErrorCode::Unknown, format!("检查更新失败: {err}"))),
+            Err(err) => Err(self.fail(
+                ErrorCode::Unknown,
+                UpdateErrorReason::Check,
+                None,
+                format!("检查更新失败: {err}"),
+            )),
         }
     }
 
@@ -319,6 +334,8 @@ impl UpdaterManager {
                         if let Some(err) = official_error {
                             return Err(self.fail(
                                 ErrorCode::Unknown,
+                                UpdateErrorReason::Check,
+                                None,
                                 format!("无法向官方源确认更新状态: {err}"),
                             ));
                         }
@@ -326,12 +343,18 @@ impl UpdaterManager {
                         return Ok(());
                     }
                     Err(err) => {
-                        return Err(self.fail(ErrorCode::Unknown, format!("检查更新失败: {err}")));
+                        return Err(self.fail(
+                            ErrorCode::Unknown,
+                            UpdateErrorReason::Check,
+                            None,
+                            format!("检查更新失败: {err}"),
+                        ));
                     }
                 }
             }
         };
 
+        let target = Some(pending.release.target());
         if let PendingDesktopRelease::Ui(ui_release) = pending.release.clone() {
             return self
                 .install_ui_hot_update(current, pending, ui_release)
@@ -343,7 +366,12 @@ impl UpdaterManager {
                 Ok(path) => path,
                 Err(msg) => {
                     self.core.set_pending(Some(pending));
-                    return Err(self.fail(ErrorCode::InvalidInput, msg));
+                    return Err(self.fail(
+                        ErrorCode::InvalidInput,
+                        UpdateErrorReason::Install,
+                        target,
+                        msg,
+                    ));
                 }
             };
 
@@ -358,7 +386,12 @@ impl UpdaterManager {
             Ok(path) => path,
             Err(err) => {
                 self.core.set_pending(Some(pending));
-                return Err(self.fail(ErrorCode::Unknown, format!("下载更新失败: {err}")));
+                return Err(self.fail(
+                    ErrorCode::Unknown,
+                    UpdateErrorReason::Download,
+                    target,
+                    format!("下载更新失败: {err}"),
+                ));
             }
         };
 
@@ -425,7 +458,7 @@ impl UpdaterManager {
                 release: pending.release,
                 cached_path: Some(archive_path),
             }));
-            return Err(self.fail(ErrorCode::Unknown, err));
+            return Err(self.fail(ErrorCode::Unknown, UpdateErrorReason::Install, target, err));
         }
 
         let _ = tokio::fs::remove_file(&archive_path).await;
@@ -502,6 +535,8 @@ impl UpdaterManager {
                 self.publish(UpdateStateDto::Error {
                     current,
                     message: format_suppressed_message(release.version()),
+                    reason: UpdateErrorReason::NotApplied,
+                    target: Some(release.target()),
                 });
                 return BgCheckOutcome::Ran;
             }

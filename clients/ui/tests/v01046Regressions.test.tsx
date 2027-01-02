@@ -41,7 +41,6 @@ beforeEach(() => {
     supported: false,
     checking: false,
     installing: false,
-    actionPhase: null,
     dismissedVersion: null,
     state: { status: "idle", current: "" },
   });

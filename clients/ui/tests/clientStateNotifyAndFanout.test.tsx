@@ -2,7 +2,7 @@
 
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HubConnectionState, UpdateState } from "../src/bridge/interface";
+import type { HubConnectionState } from "../src/bridge/interface";
 import { createMockBridge } from "../src/bridge/mock";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
@@ -18,7 +18,6 @@ import { usePrefs } from "../src/state/prefs";
 import { ingest, useMesh } from "../src/state/store";
 import type { Session } from "../src/state/types";
 import { setDraft } from "../src/state/ui";
-import { checkForUpdates, initUpdater, useUpdater } from "../src/state/updater";
 import * as workspace from "../src/state/workspace";
 import * as workspaceEvents from "../src/state/workspaceEvents";
 import { buildArchivePlan } from "../src/views/sidebar/archiveConfirm";
@@ -413,25 +412,5 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
       ],
     );
     expect(out).toEqual([]);
-  });
-
-  it("手动检查到更新后，静默检查的迟到错误不能覆盖结果", async () => {
-    const silentCheck = deferred<UpdateState>();
-    let checkN = 0;
-    const { bridge: updBridge } = createTestBridge({
-      capabilities: { canAutoUpdate: true },
-      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: true }),
-      checkUpdate: async () =>
-        (checkN += 1) === 1
-          ? silentCheck.promise
-          : { status: "available", current: "0.6.5", version: "0.7.0", notes: "new" },
-    });
-    const pInit = initUpdater(updBridge);
-    await waitFor(() => expect(checkN).toBe(1));
-    await checkForUpdates();
-    expect(useUpdater.getState().state.status).toBe("available");
-    silentCheck.resolve({ status: "error", current: "0.6.5", message: "timeout" });
-    await pInit;
-    expect(useUpdater.getState().state.status).toBe("available");
   });
 });

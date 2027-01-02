@@ -15,7 +15,6 @@ afterEach(() => {
     supported: false,
     checking: false,
     installing: false,
-    actionPhase: null,
     dismissedVersion: null,
     state: { status: "idle", current: "" },
   });
@@ -71,6 +70,10 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
         status: "error",
         current: "0.10.4",
         message: "network reset",
+        reason: "download",
+        version: "1.0.0",
+        protocolVersion: 6,
+        updateKind: "native",
       });
     });
 
@@ -104,11 +107,11 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
       status: "error" as const,
       current: "0.10.4",
       message: "连接中断",
+      reason: "download" as const,
       protocolVersion: 6,
     };
     useUpdater.setState({
       supported: true,
-      actionPhase: "download",
       state: errorWithProto,
     });
     render(<UpdateBanner />);
@@ -145,11 +148,10 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
     fireEvent.click(btn);
     await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
   });
-  it("仅依据 state/updater 传入的 error.protocolVersion 判断协议不匹配，不跨版本残留局部缓存", async () => {
+  it("仅依据原生端给出的 error.protocolVersion 判断协议不匹配，不跨版本残留局部缓存", async () => {
     const installUpdate = await setupUpdate(0);
     useUpdater.setState({
       supported: true,
-      actionPhase: "download",
       state: {
         status: "available",
         current: "0.10.4",
@@ -159,14 +161,14 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
       },
     });
     const view = render(<UpdateBanner />);
-    // 若 updater 落入无 protocolVersion 的 error 态，组件不应凭借局部缓存误判为协议不匹配，而应走保活热更新直接重试。
+    // 原生端给出无 protocolVersion 的 error 态时，组件不应凭借局部缓存误判为协议不匹配，而应走保活热更新直接重试。
     act(() => {
       useUpdater.setState({
-        actionPhase: "download",
         state: {
           status: "error",
           current: "0.10.4",
           message: "下载失败",
+          reason: "download",
         },
       });
     });

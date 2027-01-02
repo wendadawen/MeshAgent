@@ -95,6 +95,27 @@ pub enum UpdateKind {
     Ui,
 }
 
+/// 更新失败原因。前端据此决定提示与重试方式，不解析错误文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateErrorReason {
+    Check,
+    Download,
+    Install,
+    /// 上次安装后仍在运行旧版本。
+    NotApplied,
+}
+
+/// 失败时要装的那个版本。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateTarget {
+    pub version: String,
+    #[serde(rename = "protocolVersion", skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u16>,
+    #[serde(rename = "updateKind")]
+    pub update_kind: UpdateKind,
+}
+
 /// 推给前端的更新状态快照（桌面端与移动端共享同一契约）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -148,6 +169,10 @@ pub enum UpdateStateDto {
     Error {
         current: String,
         message: String,
+        reason: UpdateErrorReason,
+        /// 检查阶段失败时没有目标版本。
+        #[serde(flatten)]
+        target: Option<UpdateTarget>,
     },
 }
 
