@@ -25,7 +25,7 @@ import { clearNotificationTarget, consumeNotificationTarget } from "../../state/
 import { usePrefs } from "../../state/prefs";
 import { sessionById } from "../../state/sessionIndex";
 import { useActiveSession, useTimeline } from "../../state/selectors";
-import { draftImagesRestored, useMesh } from "../../state/store";
+import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
@@ -88,17 +88,10 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     if (sessionId && connected && docVisible && !loaded && !loadError) void ensureLoaded(sessionId);
   }, [sessionId, connected, docVisible, loaded, loadError, loadGen]);
 
-  // 宽屏没有可看的会话时直接进入新建会话；要等会话列表和草稿都到齐，否则会抢在恢复上次会话或草稿之前。
+  // 宽屏没有可看的会话时直接进入新建会话；要等会话列表到齐，否则会抢在恢复上次会话之前。
   const idle = !props.narrow && connected && !sessionId && !start;
   useEffect(() => {
-    if (!idle || !isSessionsScopeSynced(currentHubEpoch())) return;
-    let live = true;
-    void draftImagesRestored().then(() => {
-      if (live) openNewChat();
-    });
-    return () => {
-      live = false;
-    };
+    if (idle && isSessionsScopeSynced(currentHubEpoch())) openNewChat();
   }, [idle, loadGen]);
 
   if (start) return <NewChat key={start.id} draft={start} {...props} />;

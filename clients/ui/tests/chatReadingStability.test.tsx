@@ -1,6 +1,6 @@
 // 阅读与定位防跳动回归：覆盖尾部新消息、跨虚拟化阈值、折叠夹底、跨帧回合收尾、微幅跟底、发信回底、折叠展开与搜索居中。
 
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
@@ -8,6 +8,7 @@ import { ingest, useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import type { Entry } from "../src/state/types";
 import { locateEntry, pickRange } from "../src/views/chat/chatWindow";
+import { useChatScroll } from "../src/views/chat/useChatScroll";
 import { Flow } from "../src/views/chat/Flow";
 import { resetMeshState, testTurnFinished } from "./fixtures/domain";
 
@@ -124,5 +125,104 @@ describe("时间线收尾、翻页提示与挂载窗口", () => {
     // 比已加载的都早：停在最早一条；无法按序号归属的才算找不到。
     expect(locateEntry(entries, "t2")).toBe(0);
     expect(locateEntry(entries, "pending-1")).toBe(-1);
+  });
+
+  it("跳进还没挂载的旧消息后切走，回来仍停在那一段", () => {
+    const entries: Entry[] = Array.from({ length: 100 }, (_, i) => ({
+      kind: "user",
+      key: `u${i}`,
+      ts: i,
+      text: `消息 ${i}`,
+      images: [],
+    }));
+    let scrollTop = 0;
+    // 每条高 100，占位块按滚动钩子写入的高度参与排版。
+    const HEIGHT = 100;
+    const spacer = (el: Element) =>
+      Number.parseFloat((el as HTMLElement).style.getPropertyValue("--v-h") || "0");
+    const heightOf = (el: Element) => ((el as HTMLElement).dataset.entryKey ? HEIGHT : spacer(el));
+    const proto = HTMLElement.prototype;
+    const total = (box: Element) =>
+      Array.from(box.firstElementChild?.children ?? []).reduce((sum, c) => sum + heightOf(c), 0);
+    const saved = (["scrollHeight", "clientHeight", "scrollTop"] as const).map(
+      (k) => [k, Object.getOwnPropertyDescriptor(proto, k)] as const,
+    );
+    Object.defineProperties(proto, {
+      scrollHeight: {
+        configurable: true,
+        get(this: HTMLElement) {
+          return total(this);
+        },
+      },
+      clientHeight: { configurable: true, get: () => 600 },
+      scrollTop: { configurable: true, get: () => scrollTop, set: (v: number) => (scrollTop = v) },
+    });
+    vi.spyOn(proto, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.box) return new DOMRect(0, 0, 600, 600);
+      let y = -scrollTop;
+      for (let el = this.previousElementSibling; el; el = el.previousElementSibling) {
+        y += heightOf(el);
+      }
+      return new DOMRect(0, y, 600, heightOf(this));
+    });
+
+    function Chat() {
+      const c = useChatScroll({
+        entries,
+        firstSeq: 0,
+        lastSeq: 99,
+        loaded: true,
+        hasMore: false,
+        loadingMore: false,
+        loadEarlierFailed: false,
+        connected: true,
+        memoryKey: "hub:long",
+        activeMatchKey: null,
+        activeMatchPartId: null,
+        activeMatchQuery: "",
+        searchNavTick: 0,
+        notificationTarget: null,
+        onLoadEarlier: () => {},
+        onNotificationTargetApplied: () => {},
+      });
+      return (
+        <div data-box="1" ref={c.scroll} onScroll={c.onScroll}>
+          <div ref={c.flow}>
+            <div ref={c.topSpacerRef} />
+            {entries.slice(c.range.start, c.range.end + 1).map((e) => (
+              <div key={e.key} data-entry-key={e.key} />
+            ))}
+            <div ref={c.bottomSpacerRef} />
+          </div>
+        </div>
+      );
+    }
+    function Switcher() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen((v) => !v)}>
+            切换
+          </button>
+          {open ? <Chat /> : null}
+        </>
+      );
+    }
+    try {
+      const view = render(<Switcher />);
+      const box = () => view.container.querySelector<HTMLElement>("[data-box]")!;
+      // 一下滚到顶部附近：那一刻这里只有占位块。
+      scrollTop = 300;
+      fireEvent.scroll(box());
+      expect(view.container.querySelector('[data-entry-key="u3"]')).not.toBeNull();
+      fireEvent.click(screen.getByText("切换"));
+      scrollTop = 0;
+      fireEvent.click(screen.getByText("切换"));
+      expect(scrollTop).toBe(300);
+    } finally {
+      saved.forEach(([k, d]) =>
+        d ? Object.defineProperty(proto, k, d) : Reflect.deleteProperty(proto, k),
+      );
+    }
   });
 });

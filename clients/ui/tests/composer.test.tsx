@@ -4,7 +4,10 @@ import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, useMesh } from "../src/state/store";
-import { insertToComposer } from "../src/state/ui";
+import { openNewChat } from "../src/state/actions";
+import { draftOf, insertToComposer } from "../src/state/ui";
+import { NewChat } from "../src/views/chat/NewChat";
+import { Flow } from "../src/views/chat/Flow";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
@@ -14,6 +17,7 @@ import { deferred, resetMeshState, testEnvelope } from "./fixtures/domain";
 import { invokeMock, stubInvoke } from "./fixtures/invoke";
 import { stubMatchMedia } from "./fixtures/stubs";
 
+const EMPTY_RANGE = { start: 0, end: -1, topPx: 0, bottomPx: 0 };
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
   Object.defineProperty(new File(["x"], name, { type: "image/png" }), "size", { value: size });
@@ -649,4 +653,163 @@ it("手机在模型菜单里切换需审批；Mac 菜单里没有这一项，仍
     session_id: session.id,
     permission: "ask",
   });
+});
+
+it("焦点在右侧工作区时打字和缩放键不被抢回输入框", () => {
+  render(
+    <>
+      <div data-workspace-panel="true">
+        <div tabIndex={0} data-testid="viewport" />
+      </div>
+      <Composer session={session} />
+    </>,
+  );
+  const viewport = screen.getByTestId("viewport");
+  viewport.focus();
+  fireEvent.keyDown(viewport, { key: "+" });
+  expect(document.activeElement).toBe(viewport);
+});
+
+it("只有一张处理中的图片时按回车就发出它，不会去发排队的队首", async () => {
+  const running = { ...session, status: "running" as const };
+  useMesh.setState({
+    sessions: [running],
+    queues: { s1: [{ id: "q1", text: "排队的", images: [] }] },
+  });
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  render(<Composer session={running} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "send_message", images: [expect.anything()] }),
+    ),
+  );
+});
+
+it("新建页图片没处理完就发送：输入框立即清空，之后写的字不混进首条消息", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  invokeMock.mockImplementation(async (c) =>
+    c.type === "create_session"
+      ? { type: "session", ...session, id: "created" }
+      : defaultHubReply(c),
+  );
+  openNewChat({ noDir: true });
+  render(
+    <NewChat
+      draft={useMesh.getState().newChat!}
+      narrow={false}
+      collapsed={false}
+      onExpand={() => {}}
+    />,
+  );
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  fireEvent.change(input, { target: { value: "首条" } });
+  fireEvent.click(screen.getByTitle("发送"));
+  expect(input.value).toBe("");
+  fireEvent.change(input, { target: { value: "后来写的" } });
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "send_message",
+        text: "首条",
+        images: [expect.objectContaining({ name: "a.png" })],
+      }),
+    ),
+  );
+  expect(draftOf("created").text).toBe("后来写的");
+});
+
+it("新建页图片没处理完就发送、建会话却失败：文字和图片都回到新建页", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  invokeMock.mockRejectedValue({ code: "invalid_input", detail: "不行" });
+  openNewChat({ noDir: true });
+  const draft = useMesh.getState().newChat!;
+  render(<NewChat draft={draft} narrow={false} collapsed={false} onExpand={() => {}} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  fireEvent.change(input, { target: { value: "首条" } });
+  await act(async () => fireEvent.click(screen.getByTitle("发送")));
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() =>
+    expect(draftOf(draft.key)).toMatchObject({ text: "首条", images: [{ name: "a.png" }] }),
+  );
+});
+
+it("新建页只贴了一张图就发送、图片却处理失败：不建空会话", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  openNewChat({ noDir: true });
+  render(
+    <NewChat
+      draft={useMesh.getState().newChat!}
+      narrow={false}
+      collapsed={false}
+      onExpand={() => {}}
+    />,
+  );
+  fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [imageFile("a.png")] } });
+  await act(async () => fireEvent.click(screen.getByTitle("发送")));
+  await act(async () => gate.resolve(null));
+  await act(async () => new Promise((r) => setTimeout(r)));
+  expect(invokeMock.mock.calls.map(([c]) => c.type)).not.toContain("create_session");
+});
+
+it("超时回填的原文又加了一张处理中的图再发送：内容变了，换新的发送键", async () => {
+  invokeMock.mockRejectedValueOnce({ code: "timeout", detail: "" });
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "看图" } });
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() => expect(sentKeys()).toHaveLength(2));
+  expect(new Set(sentKeys()).size).toBe(2);
+});
+
+const sentKeys = () =>
+  invokeMock.mock.calls.flatMap(([c]) => (c.type === "send_message" ? [c.idempotency_key] : []));
+
+it("只发一张还在处理的图：对话里立刻有图片占位", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  render(
+    <>
+      <Flow
+        session={session}
+        entries={[]}
+        loaded
+        loadingMore={false}
+        range={EMPTY_RANGE}
+        topSpacerRef={{ current: null }}
+        bottomSpacerRef={{ current: null }}
+      />
+      <Composer session={session} />
+    </>,
+  );
+  fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [imageFile("a.png")] } });
+  await act(async () => fireEvent.click(screen.getByTitle("发送")));
+  expect(screen.getByRole("status", { name: "正在处理图片" })).toBeTruthy();
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  expect(screen.queryByRole("status", { name: "正在处理图片" })).toBeNull();
 });

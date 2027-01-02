@@ -285,7 +285,12 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
         confirmSends(
           useMesh,
           sessionId,
-          new Set([...acceptedBefore, ...sendKeysOf([...pageEvents, ...buffer.events])]),
+          new Set([
+            ...acceptedBefore,
+            ...sendKeysOf([...pageEvents, ...buffer.events]),
+            // 排队事件可能已被挤出最新一页，排队条目本身也带着发送键。
+            ...detail.queue.flatMap((item) => item.send_key ?? []),
+          ]),
           true,
         );
         scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);

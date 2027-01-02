@@ -13,7 +13,7 @@ import { useQueueHeld } from "../../state/queueMeta";
 import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { Draft, PermissionMode, Session } from "../../state/types";
+import type { Draft, ImageAttachment, PermissionMode, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, openLightbox, setDraft } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import { ComposerToolbar, sameComposerSession } from "./ComposerActions";
@@ -41,7 +41,8 @@ type FirstMessage = {
   ready: boolean;
   onChoose: (choice: AgentSelection) => void;
   onPermission: (permission: PermissionMode) => void;
-  onSend: (draft: Draft) => Promise<boolean>;
+  /** `takeImages` 取走还在处理的图片，随首条消息发出。 */
+  onSend: (draft: Draft, takeImages?: () => Promise<ImageAttachment[]> | null) => Promise<boolean>;
 };
 
 function isBlockingOverlayOpen(): boolean {
@@ -74,7 +75,7 @@ function shouldKeepCurrentFocus(inputEl: HTMLTextAreaElement | null): boolean {
   }
   return Boolean(
     active.closest(
-      'aside, [role="search"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-mesh-popover]',
+      'aside, [data-workspace-panel], [role="search"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-mesh-popover]',
     ),
   );
 }

@@ -58,11 +58,12 @@ function parseRaw(raw: string | null): Map<string, TimedEntry<PersistedDraft>> {
     for (const [sid, entry] of Object.entries(sessions as Record<string, unknown>)) {
       if (!isSafeKey(sid) || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const e = entry as Record<string, unknown>;
-      if (typeof e.text !== "string" || e.text.length === 0) continue;
+      if (typeof e.text !== "string") continue;
       const text = sliceUtf16Safe(e.text, MAX_PERSISTED_TEXT_CHARS);
-      if (!text) continue;
       const unsent = e.unsent as Draft["unsent"];
       const value = { text, ...(unsent && text.length >= unsent.chars ? { unsent } : {}) };
+      // 只发图片的消息没有文字，发送键仍要留住。
+      if (!text && !value.unsent) continue;
       out.set(entryKey(hub, sid), { value, updatedAt: sanitizeUpdatedAt(e.updatedAt) });
     }
   }
@@ -160,18 +161,20 @@ export function persistDraftText(hubId: string, sessionId: string, draft: Draft 
   if (!isSafeKey(hubId) || !isSafeKey(sessionId)) return;
   const key = entryKey(hubId, sessionId);
   const text = sliceUtf16Safe(draft?.text ?? "", MAX_PERSISTED_TEXT_CHARS);
-  if (!text) store.delete(key);
+  if (!text && !draft?.unsent) store.delete(key);
   else store.set(key, { text, ...(draft?.unsent ? { unsent: draft.unsent } : {}) });
 }
 
-/** 读出一台 Hub 的全部草稿文字，图片由 `loadDraftImages` 稍后补上。 */
-export function loadPersistedDrafts(hubId: string): Record<string, Draft> {
-  const drafts = nullRecord<Draft>();
+/** 读出各 Hub 落盘的草稿文字；图片另存在 IndexedDB。 */
+export function loadPersistedDrafts(): Record<string, Record<string, Draft>> {
+  const hubs = nullRecord<Record<string, Draft>>();
   for (const [key, value] of store.entries()) {
     const pair = parseKey(key);
-    if (pair?.[0] === hubId) drafts[pair[1]] = { ...value, images: [] };
+    if (!pair) continue;
+    const drafts = (hubs[pair[0]] ??= nullRecord<Draft>());
+    drafts[pair[1]] = { ...value, images: [] };
   }
-  return drafts;
+  return hubs;
 }
 
 const NEW_CHAT_STORAGE_KEY = "meshagent:new_chat:v1";

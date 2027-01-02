@@ -101,7 +101,12 @@ export const UserMessage = memo(function UserMessage({
   return (
     <div className={styles.user}>
       {steer ? <span className={styles.steer}>插话</span> : null}
-      <ImageAttachments images={entry.images} onOpen={openLightbox} />
+      <ImageAttachments
+        images={entry.images}
+        // 待发消息没文字也没图，只可能是图片还在处理。
+        processing={sending && !entry.text && entry.images.length === 0 ? 1 : 0}
+        onOpen={openLightbox}
+      />
       {entry.text ? (
         foldable ? (
           <div

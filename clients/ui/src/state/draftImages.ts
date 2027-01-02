@@ -1,5 +1,6 @@
 // 草稿图片落盘：体积远超 localStorage 配额，单独存 IndexedDB；不可用时只留在内存。
 
+import { INDEXED_DB_OPEN_TIMEOUT_MS } from "./offlineCacheIdb";
 import type { ImageAttachment } from "./types";
 
 const DB_NAME = "meshagent-drafts";
@@ -71,13 +72,16 @@ export function saveDraftImages(hubId: string, sessionId: string, images: ImageA
   });
 }
 
-export async function loadDraftImages(
-  hubId: string,
-): Promise<Pick<ImageRecord, "sessionId" | "images">[]> {
-  const rows = await enqueue("readonly", (store) =>
-    settled(store.getAll(hubRange(hubId)) as IDBRequest<ImageRecord[]>),
-  );
-  return rows ?? [];
+/** 启动时一次读出全部带图草稿；存储卡住时不能拖住连接。 */
+export function loadDraftImages(): Promise<ImageRecord[]> {
+  const rows = enqueue("readonly", (store) => settled(store.getAll() as IDBRequest<ImageRecord[]>));
+  let timer: number | undefined;
+  const giveUp = new Promise<undefined>((resolve) => {
+    timer = window.setTimeout(resolve, INDEXED_DB_OPEN_TIMEOUT_MS);
+  });
+  return Promise.race([rows, giveUp])
+    .then((found) => found ?? [])
+    .finally(() => window.clearTimeout(timer));
 }
 
 export function clearDraftImages(hubId: string) {

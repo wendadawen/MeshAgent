@@ -104,18 +104,26 @@ export function openNewChat(options: { dir?: string | null; noDir?: boolean } = 
 const startingChats = new Set<string>();
 
 /** 先固定新会话归属，再发送首条消息，等待期间切换会话不会改变投递目标。 */
-export async function startChat(id: string, input: NewSession, draft: Draft): Promise<boolean> {
+export async function startChat(
+  id: string,
+  input: NewSession,
+  draft: Draft,
+  takeImages?: () => Promise<ImageAttachment[]> | null,
+): Promise<boolean> {
   clearNotificationTarget();
   const state = useMesh.getState();
   if (
     state.newChat?.id !== id ||
     !isInteractive(state) ||
-    (!draft.text.trim() && !draft.images.length)
+    (!draft.text.trim() && !draft.images.length && !takeImages)
   )
     return false;
   const targetHubId = state.hubId;
   const hubGen = currentHubGen(targetHubId);
   return withLock(startingChats, id, false, () => {
+    // 点发送时还没处理完的图片跟着首条消息走，失败时连同它们一起放回。
+    const processing = takeImages?.() ?? null;
+    let whole = draft;
     let cleared = false;
     if (isHubGen(targetHubId, hubGen)) {
       // 与已有会话保持一致：提交瞬间乐观清空新建草稿，避免等待建会话期间续打文字与已发首句粘连。
@@ -125,8 +133,21 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
         return patch;
       });
     }
+    const putBack = () => {
+      if (cleared && isHubGen(targetHubId, hubGen)) {
+        useMesh.setState((s) => prependHubDraft(s, targetHubId, NEW_CHAT_KEY, whole));
+      }
+    };
     return runEpoch(
       async (epoch) => {
+        if (processing) {
+          whole = { ...draft, images: await processing };
+          // 图片处理失败后什么都不剩，就不建空会话；等待期间换了 Hub 则原样放回。
+          if (!isHubEpoch(epoch) || (!whole.text.trim() && !whole.images.length)) {
+            putBack();
+            return false;
+          }
+        }
         const reply = expectReply(
           await invokeWithQuietWait({
             type: "create_session",
@@ -147,7 +168,7 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
         const { type: _t, ...session } = reply;
         if (!isHubEpoch(epoch)) {
           useMesh.setState((s) => {
-            const next = commitCreatedNewChatDraft(s, targetHubId, id, session.id, draft);
+            const next = commitCreatedNewChatDraft(s, targetHubId, id, session.id, whole);
             if (s.hubId !== targetHubId) return next;
             recordLocalSessionCreated(session.id);
             return {
@@ -189,17 +210,17 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
           permission: input.permission,
           dir: input.dir,
         });
-        const firstKey = resendKeyOf(draft) ?? newIdempotencyKey();
+        const firstKey = (!processing && resendKeyOf(draft)) || newIdempotencyKey();
         const res = await sendMessageWithKey(
           session.id,
           draft.text,
-          draft.images,
+          whole.images,
           false,
           undefined,
           firstKey,
         );
         if (!res.ok && isHubGen(targetHubId, hubGen)) {
-          const restored = res.uncertain ? markUnsent(draft, firstKey) : draft;
+          const restored = res.uncertain ? markUnsent(whole, firstKey) : whole;
           // 创建成功后发送失败时，在对应 Hub 真实会话里恢复草稿，重试不再创建空会话。
           useMesh.setState((s) => prependHubDraft(s, targetHubId, session.id, restored));
         }
@@ -207,9 +228,7 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
       },
       false,
       (err, epoch) => {
-        if (cleared && isHubGen(targetHubId, hubGen)) {
-          useMesh.setState((s) => prependHubDraft(s, targetHubId, NEW_CHAT_KEY, draft));
-        }
+        putBack();
         if (isHubEpoch(epoch)) reportActionError(err);
       },
     );
@@ -249,8 +268,9 @@ async function sendMessageWithKey(
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const hubGen = currentHubGen(targetHubId);
-  const sendKey =
-    explicitKey ?? (draftSnapshot && resendKeyOf(draftSnapshot)) ?? newIdempotencyKey();
+  // 还有图片在处理时内容已和超时那次不同，不能沿用原键。
+  const reusable = Array.isArray(images) && draftSnapshot ? resendKeyOf(draftSnapshot) : undefined;
+  const sendKey = explicitKey ?? reusable ?? newIdempotencyKey();
   let cleared = false;
   if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
     // 发出前立即乐观清空本次发送的草稿，避免等待 RPC 期间新输入与旧文本粘连。

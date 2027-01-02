@@ -2,7 +2,7 @@
 import { loadPersistedDrafts, persistDraftText } from "../../src/state/draftPersistence";
 
 export const savedDraftText = (hubId: string, sessionId: string): string =>
-  loadPersistedDrafts(hubId)[sessionId]?.text ?? "";
+  loadPersistedDrafts()[hubId]?.[sessionId]?.text ?? "";
 
 export const saveDraftText = (hubId: string, sessionId: string, text: string) =>
   persistDraftText(hubId, sessionId, { text, images: [] });
