@@ -30,6 +30,7 @@ interface ElectronHostApi {
   onCoreRestart?(handler: (generation: number) => void): () => void;
   onHostResume(listener: (info?: HostResumeInfo) => void): () => void;
   window: {
+    setBadge(count: number): void;
     isFullScreen(): Promise<boolean>;
     onFullScreenChange(listener: (fullscreen: boolean) => void): () => void;
   };
@@ -154,6 +155,7 @@ export function createElectronBridge(): ClientBridge {
         }
       };
     },
+    setBadge: (count: number) => host.window.setBadge(count),
     isFullScreen: () => host.window.isFullScreen(),
     onFullScreenChange: (listener: (fullscreen: boolean) => void) =>
       host.window.onFullScreenChange(listener),

@@ -25,6 +25,7 @@ import { PREVIEW_SCHEME } from "./mainHelpers.js";
 import {
   createDesktopNetworkWatcher,
   installApplicationMenu,
+  installMainWindowContextMenu,
   installMainWindowNavGuards,
   registerDesktopProtocols,
   scheduleRelaunchAndQuit,
@@ -286,6 +287,7 @@ app
     );
 
     installMainWindowNavGuards(win, devUrl);
+    installMainWindowContextMenu(win);
     win.webContents.on("did-start-navigation", (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
         tabManager.setVisible(false);

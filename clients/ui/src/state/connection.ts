@@ -38,7 +38,12 @@ import {
 import * as localHub from "./localHub";
 import { clearAllPendingModels } from "./modelSwitch";
 import * as notifyNav from "./notificationTarget";
-import { bindActiveSessionSync, bindNotifyPrefs, bindNotifyToastCleanup } from "./notify";
+import {
+  bindActiveSessionSync,
+  bindDockBadge,
+  bindNotifyPrefs,
+  bindNotifyToastCleanup,
+} from "./notify";
 import { clearDispatchedChildren } from "./ingest";
 import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
@@ -173,6 +178,7 @@ export function startConnection(b: ClientBridge): () => void {
   const offActiveSession = bindActiveSessionSync(b);
   const offHubFocus = bindHubFocusSync(b, () => batcher.drain("flush"));
   const offNotifyToast = bindNotifyToastCleanup(b);
+  const offBadge = bindDockBadge(b);
   const offDroppedCleanup = onSessionsDropped((_droppedHubId, droppedIds) => {
     resetComposerInserts(new Set(droppedIds));
     const curActive = useMesh.getState().activeId;
@@ -244,6 +250,7 @@ export function startConnection(b: ClientBridge): () => void {
     stopUpdater(b);
     offCore?.();
     offNotifyToast();
+    offBadge();
     offDroppedCleanup();
     offHubFocus();
     offActiveSession();

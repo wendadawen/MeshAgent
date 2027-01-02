@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import {
   app,
+  clipboard,
   Menu,
   protocol,
   type BrowserWindow,
@@ -221,6 +222,31 @@ export function installMainWindowNavGuards(
   win.webContents.on("will-frame-navigate", guardSubframe);
   win.webContents.on("will-redirect", guardSubframe);
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+}
+
+/** 主界面右键：选中文字可复制，输入框可剪切粘贴，链接可复制；界面自己有菜单的地方不弹。 */
+export function installMainWindowContextMenu(win: BrowserWindow): void {
+  win.webContents.on("context-menu", (_event, params) => {
+    if (win.isDestroyed()) return;
+    const items: MenuItemConstructorOptions[] = [];
+    if (params.linkURL) {
+      items.push({
+        label: "复制链接",
+        click: () => clipboard.writeText(params.linkURL),
+      });
+    }
+    if (params.isEditable) {
+      items.push(
+        { role: "cut", label: "剪切", enabled: params.editFlags.canCut },
+        { role: "copy", label: "复制", enabled: params.editFlags.canCopy },
+        { role: "paste", label: "粘贴", enabled: params.editFlags.canPaste },
+        { role: "selectAll", label: "全选" },
+      );
+    } else if (params.selectionText.trim()) {
+      items.push({ role: "copy", label: "复制" });
+    }
+    if (items.length > 0) Menu.buildFromTemplate(items).popup({ window: win });
+  });
 }
 
 export interface BackgroundCdpInitDeps {

@@ -302,6 +302,8 @@ export interface ClientBridge {
   /** 注册宿主从后台回到前台的恢复通知，返回取消注册函数。 */
   onCoreRestart?(handler: (generation: number) => void): () => void;
   onHostResume(handler: (info?: HostResumeInfo) => void): () => void;
+  /** 在程序坞图标上显示待处理数，0 为清除（不支持的平台省略）。 */
+  setBadge?: (count: number) => void;
   /** 查询桌面主窗口当前是否处于全屏状态（不支持的平台省略）。 */
   isFullScreen?: () => Promise<boolean>;
   /** 订阅桌面主窗口全屏状态变化，返回取消订阅函数（不支持的平台省略）。 */

@@ -37,6 +37,9 @@ contextBridge.exposeInMainWorld("__MESH_ELECTRON__", {
     return () => ipcRenderer.removeListener("mesh:host-resume", handler);
   },
   window: {
+    setBadge(count) {
+      ipcRenderer.send("mesh:window-set-badge", count);
+    },
     isFullScreen() {
       return ipcRenderer.invoke("mesh:window-is-fullscreen");
     },

@@ -14,7 +14,7 @@ const electron = stub(`
 const stubs = {
   electron,
   "./browserManager.js":stub("export class BrowserTabManager {}"),
-  "./mainShell.js":stub("export function installApplicationMenu(){} export function installMainWindowNavGuards(){} export function registerDesktopProtocols(){} export function startCdpIsolationInBackground(){} export function createDesktopNetworkWatcher(){return null} export function scheduleRelaunchAndQuit(){}"),
+  "./mainShell.js":stub("export function installApplicationMenu(){} export function installMainWindowNavGuards(){} export function installMainWindowContextMenu(){} export function registerDesktopProtocols(){} export function startCdpIsolationInBackground(){} export function createDesktopNetworkWatcher(){return null} export function scheduleRelaunchAndQuit(){}"),
   "./ipcGuard.js":stub("export const APP_SCHEME='meshagent';export function registerDesktopIpcHandlers(){}"),
   "./remoteSnapshot.js":stub("export function closeSnapshotCdpPool(){}"),
   "./browserSecurity.js":stub("export class BlockedPortRegistry {}"),

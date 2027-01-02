@@ -1,6 +1,7 @@
 // Electron 主窗口 IPC 通道注册（策略与白名单定义见 ipcPolicy.ts）。
 
 import {
+  app,
   ipcMain,
   type BrowserWindow,
   type IpcMainEvent,
@@ -128,6 +129,10 @@ export function registerDesktopIpcHandlers(deps: DesktopIpcDeps): void {
     if (typeof url === "string" && event.senderFrame?.url === url) onUiReady(url);
   });
   trustedHandle("mesh:window-is-fullscreen", () => win.isFullScreen());
+  trustedOn("mesh:window-set-badge", (_e, count: unknown) => {
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return;
+    app.setBadgeCount(count);
+  });
   trustedHandle("mesh:browser-get-state", () => tabManager.snapshot());
   trustedOn("mesh:browser-set-session", (_e, sessionId: unknown) => {
     if (!isValidSessionId(sessionId)) return;

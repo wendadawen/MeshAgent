@@ -125,7 +125,11 @@ describe("Tauri 桥接错误处理、订阅就绪与平台适配", () => {
       invoke: elInvoke,
       onBridgeEvent: () => () => undefined,
       onHostResume: () => () => undefined,
-      window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+      window: {
+        setBadge: () => undefined,
+        isFullScreen: async () => false,
+        onFullScreenChange: () => () => undefined,
+      },
       browser: {} as DesktopBrowserBridge,
     };
     const elBridge = createElectronBridge();

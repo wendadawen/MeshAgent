@@ -155,7 +155,11 @@ describe("通知点击定位与跨主机导航", () => {
       invoke: elInvoke,
       onBridgeEvent: () => () => undefined,
       onHostResume: () => () => undefined,
-      window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+      window: {
+        setBadge: () => undefined,
+        isFullScreen: async () => false,
+        onFullScreenChange: () => () => undefined,
+      },
       browser: {} as DesktopBrowserBridge,
     };
     const target: NotifyTarget = {

@@ -269,7 +269,11 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
       invoke: elInvoke,
       onBridgeEvent: () => () => undefined,
       onHostResume: () => () => undefined,
-      window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+      window: {
+        setBadge: () => undefined,
+        isFullScreen: async () => false,
+        onFullScreenChange: () => () => undefined,
+      },
       browser: {
         getState: async () => ({ tabs: [], activeId: null, visible: false }),
         subscribe: () => () => undefined,
@@ -343,7 +347,11 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
           invoke: noopAsync,
           onBridgeEvent: () => () => undefined,
           onHostResume: () => () => undefined,
-          window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+          window: {
+            setBadge: () => undefined,
+            isFullScreen: async () => false,
+            onFullScreenChange: () => () => undefined,
+          },
           browser,
         };
         expect(createElectronBridge().capabilities.canAutoUpdate).toBe(expected);
@@ -372,7 +380,11 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
         invoke: elInvoke,
         onBridgeEvent: () => () => undefined,
         onHostResume: onHostResumeSpy,
-        window: { isFullScreen: async () => false, onFullScreenChange: () => () => undefined },
+        window: {
+          setBadge: () => undefined,
+          isFullScreen: async () => false,
+          onFullScreenChange: () => () => undefined,
+        },
         browser,
       };
       const el = createElectronBridge();

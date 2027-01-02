@@ -5,7 +5,8 @@ import { errorText, fail, reportError } from "./errors";
 import { isDesktopWindowBlurred } from "./focusSync";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
 import { usePrefs } from "./prefs";
-import { isViewingSession, useMesh } from "./store";
+import { isViewingSession, useMesh, type MeshState } from "./store";
+import { computeTriageQueue } from "./triage";
 import type { Alert } from "./types";
 
 const ALERT_TEXT: Record<Exclude<Alert["kind"], "failed">, string> = {
@@ -120,6 +121,27 @@ export function bindNotifyToastCleanup(bridge?: ClientBridge | null): () => void
   };
   flush();
   return subscribeSessionVisibility(flush, flush, { focus: flush });
+}
+
+/** 程序坞角标：当前 Hub 上等你审批或回答的会话数，未读完成不算。 */
+export function bindDockBadge(bridge: ClientBridge): () => void {
+  const setBadge = bridge.setBadge?.bind(bridge);
+  if (!setBadge) return () => undefined;
+  let shown = -1;
+  const sync = (sessions: MeshState["sessions"]) => {
+    const waiting = computeTriageQueue(sessions).filter((x) => x.level === "waiting").length;
+    if (waiting === shown) return;
+    shown = waiting;
+    setBadge(waiting);
+  };
+  sync(useMesh.getState().sessions);
+  const off = useMesh.subscribe((s, prev) => {
+    if (s.sessions !== prev.sessions) sync(s.sessions);
+  });
+  return () => {
+    off();
+    setBadge(0);
+  };
 }
 
 /** 按本 Link 的通知开关决定是否发系统原生通知与提示音（前台聚焦时仅以侧栏与待处理状态展示，不再弹打扰浮窗）。 */

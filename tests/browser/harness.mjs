@@ -196,6 +196,7 @@ async function link(browser, name, env, cleanups, log, hubId, fail) {
       },
       onHostResume: () => () => {},
       window: {
+        setBadge() {},
         isFullScreen: async () => false,
         onFullScreenChange: () => () => {},
       },

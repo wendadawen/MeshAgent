@@ -200,6 +200,7 @@ describe("Electron 桥接与 native browser 能力探测", () => {
       onBridgeEvent,
       onHostResume,
       window: {
+        setBadge: () => undefined,
         isFullScreen,
         onFullScreenChange,
       },
