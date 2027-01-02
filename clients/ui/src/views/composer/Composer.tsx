@@ -16,7 +16,7 @@ import type { Draft, PermissionMode, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, openLightbox, setDraft } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import { ComposerToolbar, sameComposerSession } from "./ComposerActions";
-import { useComposerAttachments } from "./composerImages";
+import { useComposerAttachments, useProcessingImages } from "./composerImages";
 import {
   applyAtMention,
   detectAtMention,
@@ -85,6 +85,7 @@ export const Composer = memo(
     const hubId = useMesh((s) => s.hubId);
     const storeDraft = useMesh((s) => s.drafts[sid]);
     const draftImages = storeDraft?.images ?? draftOf(sid).images;
+    const processingImages = useProcessingImages(hubId, sid);
     const focusTick = useMesh((s) => s.focusTick);
     const composerInsert = useMesh((s) => s.composerInsert);
     const interactive = useMesh(isInteractive);
@@ -166,7 +167,8 @@ export const Composer = memo(
     const model = models.find((m) => m.id === activeModel);
     const shortModelName = model?.label ?? activeModel;
     const imagesOk = model?.supports_image ?? true;
-    const hasInput = hasText || draftImages.length > 0;
+    const imageCount = draftImages.length + processingImages;
+    const hasInput = hasText || imageCount > 0;
     const canMention = Boolean(!props.start && !archived && props.session?.cwd);
     const showMention = Boolean(canMention && mention);
     useDismiss(boxRef, showMention, closeMention);
@@ -309,8 +311,7 @@ export const Composer = memo(
     const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue, isQueueItemBusy } =
       useComposerQueue(sid);
 
-    const canSend =
-      !archived && interactive && ready && hasInput && (imagesOk || draftImages.length === 0);
+    const canSend = !archived && interactive && ready && hasInput && (imagesOk || imageCount === 0);
 
     const { sending, stopCooling, sendCooling, submit, stopFromClick, onKeyDown } =
       useComposerSubmit({
@@ -431,6 +432,7 @@ export const Composer = memo(
           />
           <ImageAttachments
             images={draftImages}
+            processing={processingImages}
             align="composer"
             onOpen={openLightbox}
             onRemove={removeImage}

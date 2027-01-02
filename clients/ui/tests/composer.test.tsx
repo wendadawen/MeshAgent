@@ -196,6 +196,57 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
   );
 });
 
+it("图片还没处理完就发送：占位可见，文字和图片一起发出，之后选的图留给下一条", async () => {
+  const gates = [deferred<ImageAttachment | null>(), deferred<ImageAttachment | null>()];
+  let reads = 0;
+  vi.spyOn(ComposerParts, "readImage").mockImplementation(() => gates[reads++]!.promise);
+  const img = (name: string) => ({ name, mime_type: "image/png", data_base64: btoa(name) });
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  const paste = (name: string) =>
+    fireEvent.paste(input, { clipboardData: { files: [imageFile(name)] } });
+  const sent = () =>
+    vi
+      .mocked(connection.invoke)
+      .mock.calls.flatMap(([c]) => (c.type === "send_message" ? [c] : []));
+
+  // 没写字、只有处理中的图也能发。
+  paste("a.png");
+  expect(screen.getAllByRole("status", { name: "正在处理图片" })).toHaveLength(1);
+  fireEvent.change(input, { target: { value: "看图" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.queryByRole("status", { name: "正在处理图片" })).toBeNull();
+  expect((input as HTMLTextAreaElement).value).toBe("");
+  paste("b.png");
+  expect(sent()).toHaveLength(0);
+
+  await act(async () => gates[0]!.resolve(img("a.png")));
+  await waitFor(() => expect(sent()).toHaveLength(1));
+  expect(sent()[0]).toMatchObject({ text: "看图", images: [{ name: "a.png" }] });
+
+  await act(async () => gates[1]!.resolve(img("b.png")));
+  await waitFor(() =>
+    expect(useMesh.getState().drafts[session.id]?.images.map((i) => i.name)).toEqual(["b.png"]),
+  );
+  expect(sent()).toHaveLength(1);
+});
+
+it("图片没处理完就发送却失败：文字和处理好的图片都回到输入框", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  vi.mocked(connection.invoke).mockRejectedValue({ code: "invalid_input", detail: "不行" });
+  render(<Composer session={session} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() =>
+    expect(useMesh.getState().drafts[session.id]?.images.map((i) => i.name)).toEqual(["a.png"]),
+  );
+});
+
 it("Mac 中文输入法组词与上屏补发 keyCode 229 不误发，随后真实回车立即发送", async () => {
   render(<Composer session={session} />);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
@@ -469,7 +520,7 @@ it("并行粘贴按会话串行合并，后一批基于最新草稿校验 16 张
     clipboardData: { files: Array.from({ length: 5 }, (_, i) => imageFile(`b-${i}.png`, 32)) },
   });
   // 单批小图并发解码上限为 2，且第二批排队等待第一批落盘后才校验剩余张数。
-  expect(pending).toHaveLength(2);
+  await until(() => pending.length === 2);
   await drain(14, 2);
   await until(() => pending.length === 2);
   expect(pending).toHaveLength(2);

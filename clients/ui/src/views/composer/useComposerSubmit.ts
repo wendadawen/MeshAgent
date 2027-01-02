@@ -11,8 +11,9 @@ import {
 import { interrupt, send } from "../../state/actions";
 import type { SendKey } from "../../state/prefs";
 import type { Draft, QueuedMessage } from "../../state/types";
-import { draftOf } from "../../state/ui";
+import { draftOf, setDraft } from "../../state/ui";
 import { useActionCooldown } from "./ComposerActions";
+import { imagesSettled, takeProcessingImages } from "./composerImages";
 import { handleMentionKeyDown, type MentionMatch } from "./FileMentionPopover";
 import type { FileSearchMatch } from "../../state/types";
 
@@ -106,11 +107,11 @@ export function useComposerSubmit(opts: {
   const submit = async (inline = canSteer, fromClick = false) => {
     if (fromClick && sendCooldown.isCooling()) return;
     flushText(sid, inputRef.current?.value ?? textRef.current, hubId);
-    const current = draftOf(sid);
-    const liveInput = current.text.trim().length > 0 || current.images.length > 0;
-    const canSubmit =
-      !archived && interactive && ready && liveInput && (imagesOk || current.images.length === 0);
-    if (!canSubmit) return;
+    const settled = imagesSettled(sid);
+    let current = draftOf(sid);
+    const hasImages = current.images.length > 0 || settled !== undefined;
+    const liveInput = current.text.trim().length > 0 || hasImages;
+    if (archived || !interactive || !ready || !liveInput || (!imagesOk && hasImages)) return;
     closeMention();
     closeModel();
     const wasComposing = composingRef.current;
@@ -121,6 +122,11 @@ export function useComposerSubmit(opts: {
       sendingRef.current = true;
       setSending(true);
       try {
+        // 首条消息要先建会话，图片放进草稿后自动接着发。
+        if (settled) {
+          await settled;
+          current = draftOf(sid);
+        }
         const pending = onStartSend(current);
         if (draftOf(sid).text === "") clearAfterSend(current.text, clearOpts);
         await pending;
@@ -132,11 +138,17 @@ export function useComposerSubmit(opts: {
     }
     // 仅拦同条草稿的重复连击；点击发送额外加 500ms 防双击保护，新输入的 Enter 提交不受阻。
     if (lastSubmittedDraftRef.current === current) return;
+    // 只有图片、没写过字时还没有草稿条目；先建好，发送失败才有地方放回。
+    if (settled && current.images.length === 0 && !current.text) {
+      setDraft(sid, current);
+      current = draftOf(sid);
+    }
+    const images = takeProcessingImages(sid) ?? current.images;
     lastSubmittedDraftRef.current = current;
     if (fromClick) sendCooldown.trigger();
     // 刚发出消息后触发空框提权冷却，避免连按两次 Enter 紧接着把队首消息误提权打断当前轮次。
     promoteCooldown.trigger();
-    const pending = send(sid, current.text, current.images, inline, current);
+    const pending = send(sid, current.text, images, inline, current);
     if (draftOf(sid).text === "") clearAfterSend(current.text, clearOpts);
     onSent?.();
     try {

@@ -85,6 +85,19 @@ export function addPendingSend(item: PendingSendItem) {
   });
 }
 
+/** 图片处理好后补进同一条待发消息。 */
+export function setPendingSendImages(sessionId: string, key: string, images: ImageAttachment[]) {
+  usePendingSendsStore.setState((s) => {
+    const prev = ownGet(s.bySession, sessionId);
+    if (!prev) return s;
+    return {
+      bySession: Object.assign(nullRecord(), s.bySession, {
+        [sessionId]: prev.map((x) => (x.key === key ? { ...x, images } : x)),
+      }),
+    };
+  });
+}
+
 export function removePendingSend(sessionId: string, key: string) {
   clearTimer(sessionId, key);
   let removed: PendingSendItem | null = null;

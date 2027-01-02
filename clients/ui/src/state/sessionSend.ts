@@ -29,6 +29,7 @@ import {
   removePendingSend,
   runWithPreDispatchGate,
   schedulePendingSendCleanup,
+  setPendingSendImages,
 } from "./pendingSends";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isInteractive } from "./reconnectGrace";
@@ -257,7 +258,7 @@ export function observedTurnId(sid: string): string | undefined {
 async function sendMessageWithKey(
   sessionId: string,
   text: string,
-  images: ImageAttachment[],
+  source: ImageAttachment[] | Promise<ImageAttachment[]>,
   steer: boolean,
   draftSnapshot?: Draft,
   explicitKey?: string,
@@ -266,7 +267,8 @@ async function sendMessageWithKey(
   clearNotificationTarget();
   const turnId = steer ? observedTurnId(sessionId) : retryOf;
   const body = text.trim();
-  if (!body && images.length === 0) return { ok: false, uncertain: false };
+  let images = Array.isArray(source) ? source : [];
+  if (!body && Array.isArray(source) && images.length === 0) return { ok: false, uncertain: false };
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const hubGen = currentHubGen(targetHubId);
@@ -290,16 +292,27 @@ async function sendMessageWithKey(
   }
   const restoreDraft = (uncertain: boolean) => {
     if (!cleared || !draftSnapshot || !isHubGen(targetHubId, hubGen)) return;
-    const base: Draft = { text: draftSnapshot.text, images: draftSnapshot.images };
+    const base: Draft = { text: draftSnapshot.text, images };
     const restored = uncertain ? attachDraftSendKey(base, idempotencyKey) : base;
     useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, restored));
   };
   const imageChars = images.reduce((sum, img) => sum + img.data_base64.length, 0);
-  const prepare = imageChars >= HEAVY_IMAGE_BASE64_CHARS ? afterNextPaint : null;
+  const prepare = !Array.isArray(source)
+    ? async () => {
+        images = await source.catch(() => []);
+        if (showOptimistic) setPendingSendImages(sessionId, idempotencyKey, images);
+      }
+    : imageChars >= HEAVY_IMAGE_BASE64_CHARS
+      ? afterNextPaint
+      : null;
   return runWithPreDispatchGate(sessionId, prepare, async () => {
     if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) {
       if (showOptimistic) removePendingSend(sessionId, idempotencyKey);
       restoreDraft(false);
+      return { ok: false, uncertain: false };
+    }
+    if (!body && images.length === 0) {
+      if (showOptimistic) removePendingSend(sessionId, idempotencyKey);
       return { ok: false, uncertain: false };
     }
     let keepUntilEvent = false;
@@ -334,10 +347,11 @@ async function sendMessageWithKey(
   });
 }
 
+/** 图片还在处理时传 Promise：消息立即显示并清空草稿，图片就绪后再发出。 */
 export async function send(
   sessionId: string,
   text: string,
-  images: ImageAttachment[],
+  images: ImageAttachment[] | Promise<ImageAttachment[]>,
   steer = false,
   draftSnapshot?: Draft,
   retryOf?: string,
