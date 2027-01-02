@@ -191,7 +191,10 @@ impl BackgroundTaskManager {
         let finished_at = now_ms().max(task.started_at);
         let pending = task.wake_message(&end, finished_at);
         let TaskEnd {
-            status, exit_code, ..
+            status,
+            exit_code,
+            log_note,
+            ..
         } = end;
         let prospective = {
             let guard = self.tasks.lock().await;
@@ -205,33 +208,32 @@ impl BackgroundTaskManager {
             if !task.is_running() {
                 return;
             }
-            if status == BgTaskStatus::Stopped {
-                lock_unpoisoned(&task.state)
-                    .log
-                    .append_line("[Hub 重启中断] Hub 停止时结束了该命令，未自动重新执行。");
-            }
             build_updated_snapshot(
                 session_id,
                 bucket,
                 task,
-                status,
-                exit_code,
-                finished_at,
-                pending.clone(),
+                SnapshotUpdate {
+                    status,
+                    exit_code,
+                    finished_at,
+                    wake_pending: pending.clone(),
+                    log_note,
+                },
             )
         };
-        let (status, note, pending) = match self
+        let (status, note, pending, persisted) = match self
             .store
             .write_or_remove(session_id.to_owned(), Some(prospective))
             .await
         {
-            Ok(()) => (status, None, pending),
+            Ok(()) => (status, log_note, pending, true),
             Err(err) => {
                 tracing::warn!(session_id, task_id = %task.id, %err, "后台任务终态落盘失败，标记未送达并跳过唤醒");
                 (
                     BgTaskStatus::Failed,
                     Some("[状态落盘失败] 任务已结束，但结果未能持久化且未发送唤醒通知。"),
                     pending,
+                    false,
                 )
             }
         };
@@ -249,7 +251,7 @@ impl BackgroundTaskManager {
         if needs_delivery && !self.is_session_closed(session_id) {
             let _wake = wake_gate.lock().await;
             if !self.is_session_closed(session_id) {
-                self.deliver_pending(session_id, task, wake_gate, note.is_none())
+                self.deliver_pending(session_id, task, wake_gate, persisted)
                     .await;
             }
         }
@@ -437,10 +439,13 @@ pub(super) async fn stop_detached(
             &session_id,
             bucket,
             &task,
-            BgTaskStatus::Stopped,
-            None,
-            now,
-            None,
+            SnapshotUpdate {
+                status: BgTaskStatus::Stopped,
+                exit_code: None,
+                finished_at: now,
+                wake_pending: None,
+                log_note: None,
+            },
         );
         (task, now, snap)
     };
