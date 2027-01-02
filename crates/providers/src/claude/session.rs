@@ -114,6 +114,8 @@ impl ClaudeSession {
             quota_cache,
             init_cache,
             flags: TurnFlags::default(),
+            steers: Default::default(),
+            steer_gate: Mutex::new(()),
             sent_turn: Mutex::new(0),
             sent_turn_notify: Notify::new(),
             stopped_tx,
@@ -220,6 +222,7 @@ impl DriverSession for ClaudeSession {
                 }
                 () = channel.begin_turn() => {}
             }
+            let opening = Uuid::new_v4().to_string();
             let bound_conn = {
                 let mut sent = state.sent_turn.lock().await;
                 if state.flags.running(turn_gen) {
@@ -231,6 +234,7 @@ impl DriverSession for ClaudeSession {
                         let applied = state.model_state.lock().await.applied_model.clone();
                         state.parser.lock().await.applied_model = applied;
                         *sent = turn_gen;
+                        state.steer_ledger().begin(turn_gen, opening.clone());
                         state.sent_turn_notify.notify_waiters();
                         Some(conn_gen)
                     } else {
@@ -259,7 +263,9 @@ impl DriverSession for ClaudeSession {
                 return;
             };
             // 不持 `sent_turn` 跨越 stdin 写入，避免子进程 stdout 背压与入站泵/interrupt 互锁。
-            let result = channel.send(&build_user_frame(&input)).await;
+            let mut frame = build_user_frame(&input);
+            frame["uuid"] = opening.into();
+            let result = channel.send(&frame).await;
             if result.is_ok() {
                 input.accepted(&state.events);
             }
@@ -318,6 +324,10 @@ impl DriverSession for ClaudeSession {
             }
         });
         Ok(())
+    }
+
+    async fn steer(&self, input: &TurnInput) -> Result<(), ProviderError> {
+        self.state.steer_turn(input).await
     }
 
     async fn respond_approval(
@@ -529,13 +539,18 @@ impl DriverSession for ClaudeSession {
 async fn interrupt_bound_channel(state: &Arc<ClaudeState>, ch: &Arc<NdjsonChannel>, turn_gen: u64) {
     let frame = build_control_request(
         &Uuid::new_v4().to_string(),
-        json!({ "subtype": "interrupt" }),
+        // 不带 `cancel_queued` 时，排着的插话会在打断后自己开跑。
+        json!({ "subtype": "interrupt", "cancel_queued": true }),
     );
     let children = ch.turn_children().await;
     let sent_ok = if state.flags.current() == Some(turn_gen) {
+        let send = async {
+            let _gate = state.steer_gate.lock().await;
+            ch.send(&frame).await
+        };
         !ch.is_closed()
             && matches!(
-                tokio::time::timeout(INTERRUPT_SEND_TIMEOUT, ch.send(&frame)).await,
+                tokio::time::timeout(INTERRUPT_SEND_TIMEOUT, send).await,
                 Ok(Ok(()))
             )
     } else {

@@ -15,6 +15,7 @@ use crate::claude::control::{
     parse_control_approval, parse_control_question, result_error_with_code,
 };
 use crate::claude::result_class::classify_result;
+use crate::claude::steer::HeldResult;
 use crate::json_util::str_field;
 use crate::process::PrivateTempFile;
 use crate::redact::redact_mcp_secrets;
@@ -526,7 +527,7 @@ async fn handle_control_request(
 }
 
 pub(super) async fn handle_inbound_message(
-    state: &ClaudeState,
+    state: &Arc<ClaudeState>,
     channel: &Arc<NdjsonChannel>,
     msg: &Value,
 ) -> bool {
@@ -545,10 +546,17 @@ pub(super) async fn handle_inbound_message(
         handle_control_request(state, channel, conn_gen, msg).await;
         return true;
     }
+    if msg_type == Some("command_lifecycle") {
+        state.on_command_lifecycle(conn_gen, msg).await;
+        return true;
+    }
     let turn_state = state.flags.current_and_cancelled_for_conn(conn_gen);
     let turn_gen = turn_state.map(|(g, _)| g);
     let cancelled = turn_state.is_some_and(|(_, c)| c) || state.flags.is_stopped();
     let is_init = msg_type == Some("system") && str_field(msg, "subtype") == Some("init");
+    if is_init {
+        state.steer_ledger().segment_started();
+    }
     if !is_init
         && (turn_gen.is_none()
             || (cancelled && !matches!(msg_type, Some("result" | "user")))
@@ -580,15 +588,34 @@ pub(super) async fn handle_inbound_message(
     }
     if let (Some(turn_gen), Some((ok, err, usage))) = (turn_gen, finish) {
         let meta = state.parser.lock().await.take_result_meta();
-        let cancelled = state
+        let stopping = state
             .flags
             .current_and_cancelled_for_conn(conn_gen)
             .is_some_and(|(g, c)| g == turn_gen && c)
-            || state.flags.is_stopped()
-            || meta.interrupted;
+            || state.flags.is_stopped();
+        let cancelled = stopping || meta.interrupted;
         let error = err
             .filter(|_| !cancelled)
             .map(|detail| result_error_with_code(&detail, meta.error_code, &state.mcp_servers));
+        if !stopping {
+            let held = HeldResult {
+                ok,
+                error: error.clone(),
+                usage: usage.clone(),
+            };
+            let hold = state.steer_ledger().hold(turn_gen, &held);
+            if let Some(hold) = hold {
+                state.parser.lock().await.continue_segment();
+                state.watch_followup(channel, turn_gen, hold);
+                return true;
+            }
+        } else {
+            // CLI 没撤掉排着的插话时只能结束进程，否则停止后它会自己跑起来。
+            let pending = state.steer_ledger().seal();
+            if pending {
+                state.detach_channel_and_reset_applied(channel).await;
+            }
+        }
         state
             .finish_turn_for_conn(turn_gen, channel, ok && !cancelled, cancelled, error, usage)
             .await;

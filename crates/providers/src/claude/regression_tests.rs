@@ -281,6 +281,8 @@ async fn stop_emits_turn_finished_while_waiting_and_set_model_reject_rolls_back(
         quota_cache: Arc::new(ClaudeQuotaCache::default()),
         init_cache: Arc::new(ClaudeInitCache::default()),
         flags: crate::session_kit::TurnFlags::default(),
+        steers: Default::default(),
+        steer_gate: Default::default(),
         sent_turn: tokio::sync::Mutex::new(0),
         sent_turn_notify: tokio::sync::Notify::new(),
         stopped_tx,

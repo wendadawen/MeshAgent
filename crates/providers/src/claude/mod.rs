@@ -10,6 +10,9 @@ mod pump;
 mod quota;
 mod result_class;
 mod session;
+mod steer;
+#[cfg(test)]
+mod steer_tests;
 mod stream;
 mod text_output;
 mod usage;
@@ -101,7 +104,7 @@ impl SessionDriver for ClaudeDriver {
             version,
             default_model,
             models,
-            false,
+            true,
             true,
         )
     }

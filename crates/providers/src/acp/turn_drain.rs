@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use crate::acp::conn::{AcpState, SteerSubmission};
 use crate::acp::map::parse_prompt_usage;
 use crate::acp::turn_runner::CANCEL_NOTIFY_TIMEOUT;
+use crate::session_kit::merge_turn_usage;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcResponseWaiter};
 use crate::traits::ProviderError;
 
@@ -167,31 +168,6 @@ pub(super) async fn send_pending_steer(
         spawn_prompt_waiter(inflight, true, item.blocks, seq_before, retries, waiter);
     }
     Ok(())
-}
-
-pub(super) fn merge_turn_usage(acc: &mut Option<TurnUsage>, next: Option<TurnUsage>) {
-    let Some(next) = next else {
-        return;
-    };
-    match acc {
-        Some(total) => {
-            total.input_tokens = total.input_tokens.saturating_add(next.input_tokens);
-            total.output_tokens = total.output_tokens.saturating_add(next.output_tokens);
-            total.total_tokens = total.total_tokens.saturating_add(next.total_tokens);
-            total.cache_read_tokens = total
-                .cache_read_tokens
-                .saturating_add(next.cache_read_tokens);
-            total.cache_creation_tokens = total
-                .cache_creation_tokens
-                .saturating_add(next.cache_creation_tokens);
-            if let Some(more) = next.inferences {
-                let list = total.inferences.get_or_insert_with(Vec::new);
-                let remain = 64usize.saturating_sub(list.len());
-                list.extend(more.into_iter().take(remain));
-            }
-        }
-        None => *acc = Some(next),
-    }
 }
 
 /// 取消态统一摘除插话句柄并清空未重发队列，在宽限期内回收全部已派发 `session/prompt`。
