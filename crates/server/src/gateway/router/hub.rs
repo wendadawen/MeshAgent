@@ -69,8 +69,8 @@ pub(super) async fn create_pairing_code(
     let current = state.settings.get().await;
     let mut lan_addrs = state.lan_addrs();
     let remote = mesh_transport::filter_remote_lan_addrs(lan_addrs.clone());
-    // 纯回环且无中继时保留同机入口，异机仍可按节点发现。
-    if !remote.is_empty() || current.relay_url.is_some() {
+    // 没有局域网地址时保留同机入口，中继不通也能在本机配对。异机仍可按节点发现或走中继。
+    if !remote.is_empty() {
         lan_addrs = remote;
     }
     let (code, expires_at) = state
