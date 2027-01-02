@@ -1,12 +1,11 @@
 // 后台任务单行、展开后的命令与日志、任务/进程树纯辅助工具（内聚合并减少碎片文件）。
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { FilterInput, filterLogLines } from "../../components/FilterInput";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton } from "../../components/controls";
 import { errorLine } from "../../state/errors";
 import type { BgTaskInfo, SessionProcessEntry } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
+import { BOTTOM_EPSILON } from "../chat/chatWindow";
 import styles from "./TasksTab.module.css";
 
 const INTERNAL_PROC_PATTERNS = [
@@ -133,7 +132,7 @@ export function processDepths(
   return out;
 }
 
-/** 每个展开的任务独占日志状态；按任务稳定字段与刷新信号触发读取，轮询与补读串行。 */
+/** 展开任务的日志：打开停在最底部并跟随，往上滑就不动；轮询与补读串行。 */
 export function TaskLog({
   task,
   active = true,
@@ -144,19 +143,13 @@ export function TaskLog({
   syncTick?: number;
 }) {
   const { owner, id, status, finished_at: finishedAt, exit_code: exitCode } = task;
-  const [log, setLog] = useState({ text: "", truncated: false });
-  const [loading, setLoading] = useState(true);
+  // null：尚未读到日志。
+  const [log, setLog] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [refresh, setRefresh] = useState(0);
-  const [logFilter, setLogFilter] = useState("");
   const inFlight = useRef<Promise<void> | null>(null);
-  const filteredLog = useMemo(() => filterLogLines(log.text, logFilter), [log.text, logFilter]);
-
-  useEffect(() => {
-    setLog({ text: "", truncated: false });
-    setError(null);
-    setLoading(true);
-  }, [owner, id]);
+  const preRef = useRef<HTMLPreElement>(null);
+  const followRef = useRef(true);
+  const latestRef = useRef("");
 
   useEffect(() => {
     if (!active) return;
@@ -167,21 +160,17 @@ export function TaskLog({
         const res = await readBgTaskLog(owner, id);
         if (!disposed) {
           setError(null);
+          latestRef.current = res.log;
+          // 长日志只返回末尾一段，开头被裁掉时换上去会让正在看的行移位，回到底部再换。
           setLog((prev) =>
-            prev.text === res.log && prev.truncated === res.truncated
-              ? prev
-              : { text: res.log, truncated: res.truncated },
+            followRef.current || prev === null || res.log.startsWith(prev) ? res.log : prev,
           );
         }
       } catch (err) {
-        if (!disposed) {
-          const detail = errorLine(err);
-          setError(detail ? `日志读取失败：${detail}` : "日志读取失败，请点击刷新重试");
-        }
+        if (!disposed) setError(`日志读取失败：${errorLine(err)}`);
       } finally {
-        if (!disposed) {
-          setLoading(false);
-          if (status === "running") timer = setTimeout(schedule, LOG_POLL_INTERVAL_MS);
+        if (!disposed && status === "running") {
+          timer = setTimeout(schedule, LOG_POLL_INTERVAL_MS);
         }
       }
     };
@@ -198,51 +187,31 @@ export function TaskLog({
       disposed = true;
       clearTimeout(timer);
     };
-  }, [active, owner, id, status, finishedAt, exitCode, syncTick, refresh]);
+  }, [active, owner, id, status, finishedAt, exitCode, syncTick]);
+
+  useLayoutEffect(() => {
+    const el = preRef.current;
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
+  }, [log, active]);
+
+  const onScroll = () => {
+    const el = preRef.current;
+    if (!el) return;
+    followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_EPSILON;
+    if (followRef.current && log !== null) setLog(latestRef.current);
+  };
 
   return (
-    <div className={styles.logBox}>
-      <div className={styles.logBar}>
-        <span className={styles.logMeta}>
-          {loading ? "读取日志中…" : log.truncated ? "尾部日志" : "日志"}
-          {filteredLog.active ? ` · 匹配 ${filteredLog.matched} / ${filteredLog.total} 行` : ""}
-        </span>
-        <IconButton
-          size="sm"
-          title="刷新日志"
-          aria-label="刷新日志"
-          disabled={loading}
-          onClick={() => {
-            setLoading(true);
-            setRefresh((n) => n + 1);
-          }}
-        >
-          <Icon name="refresh" size={14} />
-        </IconButton>
-      </div>
-      <FilterInput
-        variant="compact"
-        value={logFilter}
-        placeholder="筛选日志…"
-        ariaLabel="筛选后台任务日志"
-        clearLabel="清空筛选"
-        onChange={setLogFilter}
-      />
-      {error && log.text ? (
+    <>
+      {error && log ? (
         <div className={styles.statusErr} role="alert">
-          刷新失败：{error}
+          {error}
         </div>
       ) : null}
-      <pre className={styles.logPre}>
-        {error && !log.text
-          ? error
-          : !log.text
-            ? "暂无输出"
-            : filteredLog.active && filteredLog.matched === 0
-              ? "无匹配日志行"
-              : filteredLog.text}
+      <pre ref={preRef} className={styles.logPre} onScroll={onScroll}>
+        {log ? log : (error ?? (log === null ? "读取中…" : "暂无输出"))}
       </pre>
-    </div>
+    </>
   );
 }
 

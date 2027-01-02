@@ -24,7 +24,6 @@ import { HubServicePage } from "../src/views/settings/HubPages";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { findMatchingLineNumbers } from "../src/views/workspace/filePreviewHelpers";
 import { GitTab } from "../src/views/workspace/GitTab";
-import { TasksTab } from "../src/views/workspace/TasksTab";
 
 describe("搜索与筛选能力", () => {
   let stopBoot: (() => void) | null = null;
@@ -222,18 +221,7 @@ describe("搜索与筛选能力", () => {
     await findByText(/^1 \/ \d+$/);
   });
 
-  it("TasksTab 后台任务日志与 Hub 服务日志均支持按关键词筛选", async () => {
-    const session = useMesh.getState().sessions[0]!;
-    const procView = render(<TasksTab session={session} />);
-    fireEvent.click(await procView.findByText("监控发布流水线"));
-    await procView.findByText(/CI passed/);
-    const procFilter = procView.getByPlaceholderText("筛选日志…");
-    fireEvent.change(procFilter, { target: { value: "CI passed" } });
-    await procView.findByText(/匹配 1 \/ \d+ 行/);
-    fireEvent.change(procFilter, { target: { value: "not-found-xyz" } });
-    await procView.findByText("无匹配日志行");
-    cleanup();
-
+  it("Hub 服务日志支持按关键词筛选", async () => {
     const hubView = render(<HubServicePage />);
     fireEvent.click(await hubView.findByText("查看"));
     await hubView.findByText(/MeshAgent Hub 已启动/);

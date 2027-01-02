@@ -56,7 +56,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     vi.useRealTimers();
   });
 
-  it("首次日志未返回时列表刷新，尾随读取完成后释放刷新按钮", async () => {
+  it("首次日志未返回时列表刷新，等上一次读完再补读", async () => {
     const first = deferred<ReturnType<typeof makeLog>>();
     vi.spyOn(workspace, "listBgTasks").mockResolvedValue([makeTask({ id: "a", name: "任务" })]);
     const read = vi
@@ -80,7 +80,6 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     await flushMicrotasks();
     expect(read).toHaveBeenCalledTimes(2);
     expect(view.getByText("最新输出")).toBeTruthy();
-    expect(view.getByRole("button", { name: "刷新日志" })).toHaveProperty("disabled", false);
   });
 
   it("进程展开期间每 5 秒更新一次，读取失败写在列表位置，收起后停止", async () => {

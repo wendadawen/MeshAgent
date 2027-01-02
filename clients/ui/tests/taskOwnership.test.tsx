@@ -54,8 +54,7 @@ async function armExpandedRefresh(
   await act(() => vi.advanceTimersByTimeAsync(5000));
   fireEvent.click(view.getByRole("button", { name: "停止" }));
   expect(view.getByRole("button", { name: "确认停止" })).toBeTruthy();
-  act(() => bgChanged(sessionId));
-  fireEvent.click(view.getByRole("button", { name: "刷新日志" }));
+  await act(async () => bgChanged(sessionId));
 }
 
 describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
@@ -135,7 +134,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(listTasksSpy).toHaveBeenCalledWith(sessB.id);
   });
 
-  it("从父会话切到子会话遇到同 owner+id 任务时，清理展开日志、筛选词和停止二次确认，且保留搜索功能", async () => {
+  it("从父会话切到子会话遇到同 owner+id 任务时，清理展开日志和停止二次确认", async () => {
     const child = makeChildSess(sessA, "child-1", "子会话");
     useMesh.setState({ sessions: [sessA, child] });
 
@@ -153,22 +152,20 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("共享子任务");
 
-    // 展开日志并输入筛选词
+    // 展开日志
     fireEvent.click(view.getByText("共享子任务"));
     await view.findByText(/ERROR old failure/);
-    const filterInput = view.getByLabelText("筛选后台任务日志");
-    fireEvent.change(filterInput, { target: { value: "ERROR" } });
-    expect(view.getByText(/匹配 1 \/ 2 行/)).toBeTruthy();
 
     // 触发一次未决的旧日志刷新，并进入“确认停止”待确认态
-    fireEvent.click(view.getByRole("button", { name: "刷新日志" }));
+    await act(async () => bgChanged(child.id));
+    expect(workspace.readBgTaskLog).toHaveBeenCalledTimes(2);
     fireEvent.click(view.getByRole("button", { name: "停止" }));
     expect(view.getByRole("button", { name: "确认停止" })).toBeTruthy();
 
     // 切到子会话：即使任务 owner+id 完全一致，也应清理展开日志与二次确认
     view.rerender(<TasksTab session={child} />);
     await view.findByText("共享子任务");
-    expect(view.queryByLabelText("筛选后台任务日志")).toBeNull();
+    expect(view.queryByText(/ERROR old failure/)).toBeNull();
     expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
     expect(view.getByRole("button", { name: "停止" })).toBeTruthy();
 
@@ -178,19 +175,9 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     });
     expect(view.queryByText(/STALE PARENT LOG/)).toBeNull();
 
-    // 在子会话重新展开日志：旧筛选词已清空，且原本日志搜索与 Esc 清空正常保留
+    // 在子会话重新展开日志
     fireEvent.click(view.getByText("共享子任务"));
     await view.findByText(/WARN cache miss/);
-    const childFilter = view.getByLabelText("筛选后台任务日志") as HTMLInputElement;
-    expect(childFilter.value).toBe("");
-
-    fireEvent.change(childFilter, { target: { value: "warn miss" } });
-    expect(view.getByText(/匹配 1 \/ 3 行/)).toBeTruthy();
-    expect(view.queryByText(/step 1 ok/)).toBeNull();
-
-    fireEvent.keyDown(childFilter, { key: "Escape" });
-    expect(childFilter.value).toBe("");
-    await view.findByText(/step 1 ok/);
   });
 
   it("主会话与子会话存在同名且相同 ID 任务时，停止确认、停止路由与竞态日志均按原始归属隔离", async () => {

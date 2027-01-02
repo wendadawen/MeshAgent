@@ -362,6 +362,39 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     expect(cyclicDepths.get(11)).toBe(0);
   });
 
+  it("日志打开停在最底部并跟随，往上滑就不动，回到底部再换上最新内容", async () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(1000);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(200);
+    const reply = (log: string) => ({ task_id: "t1", log, truncated: true });
+    const read = vi
+      .spyOn(workspace, "readBgTaskLog")
+      .mockResolvedValueOnce(reply("a\nb"))
+      .mockResolvedValueOnce(reply("a\nb\nc"))
+      .mockResolvedValue(reply("c\nd"));
+    const task = { ...makeTask("t1", "completed"), owner: "s1" };
+    const view = render(<TaskLog task={task} />);
+    const pre = view.container.querySelector("pre")!;
+    await waitFor(() => expect(pre.textContent).toBe("a\nb"));
+    expect(pre.scrollTop).toBe(1000);
+
+    pre.scrollTop = 100;
+    fireEvent.scroll(pre);
+    view.rerender(<TaskLog task={task} syncTick={1} />);
+    await waitFor(() => expect(pre.textContent).toBe("a\nb\nc"));
+    expect(pre.scrollTop).toBe(100);
+
+    // 开头被裁掉的新日志先不换，避免正在看的行移位。
+    view.rerender(<TaskLog task={task} syncTick={2} />);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    await act(() => Promise.resolve());
+    expect(pre.textContent).toBe("a\nb\nc");
+
+    pre.scrollTop = 800;
+    fireEvent.scroll(pre);
+    expect(pre.textContent).toBe("c\nd");
+    expect(pre.scrollTop).toBe(1000);
+  });
+
   it("任务行失败显示退出码，点开看完整命令；定时任务没有日志", async () => {
     const s1 = testSession({ id: "s1" });
     useMesh.setState({ sessions: [s1] });
@@ -445,7 +478,9 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     const second = render(<TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} />);
     await screen.findByText("line 1");
     const toastsBefore = useMesh.getState().toasts.length;
-    fireEvent.click(screen.getByRole("button", { name: "刷新日志" }));
+    second.rerender(
+      <TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} syncTick={1} />,
+    );
     await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(3));
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(screen.getByText(/disk offline/)).toBeTruthy();

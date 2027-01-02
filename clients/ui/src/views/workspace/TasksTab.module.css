@@ -182,24 +182,6 @@
   user-select: text;
 }
 
-.logBox {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.logBar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.logMeta {
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
 .logPre {
   margin: 0;
   max-height: 220px;
