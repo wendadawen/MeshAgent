@@ -167,7 +167,7 @@ describe("核心页面与状态机运行时防回归", () => {
           onExpand={() => {}}
         />,
       );
-      expect(screen.getByText("新建会话")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "项目目录：无项目" })).toBeTruthy();
       expect(screen.getByRole("button", { name: /Claude 4/ })).toBeTruthy();
     } finally {
       stop();

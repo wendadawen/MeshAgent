@@ -59,7 +59,7 @@ interface Prefs {
 }
 
 export const SIZE = {
-  side: { def: 268, min: 220, max: 440 },
+  side: { def: 288, min: 220, max: 440 },
   panel: { def: 520, min: 280 },
   filesTree: { def: 260, min: 180, max: 520 },
   gitSidebar: { def: 300, min: 220, max: 560 },

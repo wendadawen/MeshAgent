@@ -166,7 +166,7 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     expect(topView.container.textContent).not.toContain("\u202e");
   });
 
-  it("NewChat 芯片校验期锁定且宽窄屏不重挂输入舱；SessionInfo 归档禁启、隐藏时暂停轮询", async () => {
+  it("NewChat 换目录校验期锁定且宽窄屏不重挂输入舱；SessionInfo 归档禁启、隐藏时暂停轮询", async () => {
     const gate = deferred<Awaited<ReturnType<typeof hubActions.listDirs>>>();
     vi.spyOn(hubActions, "listDirs").mockReturnValue(gate.promise);
     useMesh.setState({ sessions: [testSession({ id: "s1", cwd: "/repo/alpha" })], activeId: null });
@@ -185,10 +185,11 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     ncView.rerender(<NewChat draft={draft} narrow collapsed={false} onExpand={noop} />);
     expect(screen.getByRole("textbox")).toBe(ta);
 
-    fireEvent.click(screen.getByRole("button", { name: "alpha" }));
-    await waitFor(() => expect(screen.getByText("正在校验项目目录…")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /^项目目录/ }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /^alpha/ }));
+    expect(screen.getByTitle("正在校验项目目录…")).toBeTruthy();
     act(() => gate.resolve({ type: "dirs", current: "/repo/alpha", parent: "/repo", entries: [] }));
-    await waitFor(() => expect(screen.getByText("/repo/alpha")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle("/repo/alpha")).toBeTruthy());
     ncView.unmount();
 
     vi.useFakeTimers();
@@ -201,7 +202,7 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     });
     useMesh.setState({ sessions: [archived], processes: [] });
     render(<SessionInfo session={archived} />);
-    expect((screen.getByRole("button", { name: "启动" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "启动" })).toBeNull();
 
     refreshSpy.mockClear();
     const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);

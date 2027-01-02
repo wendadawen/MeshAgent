@@ -90,6 +90,7 @@ export function openNewChat(options: { dir?: string | null; noDir?: boolean } = 
   resetComposerInserts();
   useMesh.setState({
     activeId: null,
+    returnStack: [],
     mode: "chat",
     narrowView: "chat",
     dialog: null,

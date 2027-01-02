@@ -260,7 +260,8 @@ describe("NewChat 按 provider 恢复模型选择", () => {
     const view = render(
       <NewChat draft={draft} narrow={false} collapsed={false} onExpand={vi.fn()} />,
     );
-    fireEvent.click(screen.getByRole("radio", { name: "Claude Code" }));
+    fireEvent.click(screen.getByRole("button", { name: /GPT|gpt/ }));
+    fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
     const claudeSelected = useMesh.getState().newChat?.selected;
     expect(claudeSelected?.provider).toBe("claude");
     expect(claudeSelected?.model).toBe("claude-opus-4");
@@ -270,7 +271,7 @@ describe("NewChat 按 provider 恢复模型选择", () => {
     view.rerender(
       <NewChat draft={updatedDraft} narrow={false} collapsed={false} onExpand={vi.fn()} />,
     );
-    fireEvent.click(screen.getByRole("radio", { name: "Codex" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
     const codexSelected = useMesh.getState().newChat?.selected;
     expect(codexSelected?.provider).toBe("codex");
     expect(codexSelected?.model).toBe("gpt-5-mini");

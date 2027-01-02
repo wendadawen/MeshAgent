@@ -266,7 +266,7 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
     expect(screen.getByText("归档父会话")).toBeTruthy();
   });
 
-  it("清空搜索不强开已手动折叠分组，断连复位整组归档 armed，大分组离屏活跃会话可折叠不回弹", () => {
+  it("清空搜索不强开已手动折叠分组，大分组离屏活跃会话可折叠不回弹", () => {
     const s1 = testSession({ id: "s1", title: "项一", cwd: "/repo/a", updated_at: 5_000 });
     useMesh.setState({ sessions: [s1], activeId: "s1" });
     const view = render(<SessionList query="" narrow={false} />);
@@ -278,11 +278,6 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
     view.rerender(<SessionList query="" narrow={false} />);
     expect(screen.getByRole("button", { name: "a" }).getAttribute("aria-expanded")).toBe("false");
 
-    fireEvent.click(screen.getByTitle(/归档「a」全部 1 个会话/));
-    expect(screen.getByRole("button", { name: "归档 1" })).toBeTruthy();
-    act(() => useMesh.setState({ connection: { state: "disconnected", reason: null } }));
-    act(() => useMesh.setState({ connection: testConnectedState("h1", "主机A") }));
-    expect(screen.queryByRole("button", { name: "归档 1" })).toBeNull();
     view.unmount();
 
     // 虚拟化大分组活跃会话离屏时仍可手动折叠不回弹
@@ -298,16 +293,31 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
     expect(bigBtn.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("不同位置的同名项目补上级目录区分，不重名的仍只显示目录名", () => {
+    const at = (id: string, cwd: string) => testSession({ id, title: id, cwd });
+    useMesh.setState({
+      sessions: [
+        at("a", "/Users/me/work/repo"),
+        at("b", "/Users/me/tmp/repo"),
+        at("c", "/Users/me/code/solo"),
+      ],
+    });
+    render(<SessionList query="" narrow={false} />);
+    for (const name of ["work/repo", "tmp/repo", "solo"]) {
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    }
+  });
+
   it("归档确认框打开期锁住旁路归档，剔除远端已归档会话，epoch 变更提示用户", async () => {
     const s1 = testSession({ id: "a1", title: "活跃一", cwd: "/repo/a", status: "running" });
     const s2 = testSession({ id: "a2", title: "活跃二", cwd: "/repo/a", status: "running" });
     useMesh.setState({ sessions: [s1, s2], activeId: "a1" });
     vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
 
     render(<SessionList query="" narrow={false} />);
-    fireEvent.click(screen.getByTitle(/归档「a」全部 2 个会话/));
-    fireEvent.click(screen.getByRole("button", { name: "归档 2" }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "a" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "归档 2 个会话" }));
     const confirmBtn = await screen.findByRole("button", { name: "确认停止并归档" });
 
     for (const btn of screen.getAllByTitle("归档")) {
@@ -321,8 +331,8 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
     expect(archiveSpy).not.toHaveBeenCalledWith("a1", true);
 
     useMesh.setState({ sessions: [s1], activeId: "a1", toasts: [] });
-    fireEvent.click(screen.getByTitle(/归档「a」全部 1 个会话/));
-    fireEvent.click(screen.getByRole("button", { name: "归档 1" }));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "a" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "归档 1 个会话" }));
     const confirmBtn2 = await screen.findByRole("button", { name: "确认停止并归档" });
     vi.spyOn(connectionMod, "isHubEpoch").mockReturnValueOnce(false);
     fireEvent.click(confirmBtn2);
@@ -351,14 +361,13 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
         narrow={false}
         online
         checkingArchive={false}
-        armed={false}
         activeId={null}
         waitingCollabParents={new Set()}
         busyCollabParents={new Set()}
         scrollRef={scrollRef}
         onToggleClosed={() => {}}
         onToggleExpanded={() => {}}
-        onTriggerArchive={() => {}}
+        onArchive={() => {}}
         renderRow={(x) => <div key={x.id}>{x.id}</div>}
       />,
     );
@@ -452,7 +461,7 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
       connection: { state: "reconnecting", attempt: 1 },
       reconnectGrace: { via: "lan", meta: "局域网 · 4ms" },
     });
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     render(<Sidebar narrow={false} onCollapse={() => {}} />);
 
     fireEvent.click(screen.getByRole("button", { name: /已归档/ }));

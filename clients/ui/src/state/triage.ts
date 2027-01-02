@@ -1,8 +1,7 @@
 // 统一待处理分诊优先级计算、视觉退让分级与最近双会话 MRU 乒乓切换。
 
-import { useMemo } from "react";
 import { useMesh } from "./store";
-import type { Session } from "./types";
+import { needsUser, type Session } from "./types";
 
 /** 可行动待处理等级：待审批/待回答（含子会话冒泡） > 未读失败 > 未读完成。 */
 export type TriageLevel = "waiting" | "error" | "unread";
@@ -30,7 +29,7 @@ function triageInfoOf(
 ): { level: TriageLevel; rank: number; waitingCollab: boolean } | null {
   if (session.archived || session.parent_id) return null;
   const waitingCollab = waitingParents.has(session.id);
-  if (session.status === "waiting_approval" || waitingCollab) {
+  if (needsUser(session) || waitingCollab) {
     return { level: "waiting", rank: TRIAGE_RANK.waiting, waitingCollab };
   }
   if (session.status === "error" && session.unread) {
@@ -49,7 +48,7 @@ export function attentionOf(
   busyCollab = false,
 ): SessionAttention {
   if (session.archived) return "idle";
-  if (session.status === "waiting_approval" || waitingCollab) return "waiting";
+  if (needsUser(session) || waitingCollab) return "waiting";
   if (session.status === "error" && session.unread) return "error";
   if (session.unread) return "unread";
   if (session.status === "running" || busyCollab) return "running";
@@ -76,7 +75,7 @@ export function computeTriageQueue(
     if (s.archived || !s.parent_id) continue;
     // 当前正在查看的子会话不应把父会话再次冒成待处理目标，避免跳转到父会话形成死循环。
     if (excludeId && s.id === excludeId) continue;
-    if (s.status !== "waiting_approval") continue;
+    if (!needsUser(s)) continue;
     if (activeTopIds.has(s.parent_id)) {
       waitingParents.add(s.parent_id);
       const prevTs = waitingChildTs.get(s.parent_id) ?? 0;
@@ -112,24 +111,6 @@ export function getNextTriageSession(
   currentId?: string | null,
 ): TriageItem | null {
   return computeTriageQueue(sessions, currentId)[0] ?? null;
-}
-
-/** 订阅当前 Hub 除本会话外的待处理总数、最高紧急等级与下一跳转目标。 */
-export function useTriageSummary(excludeId?: string | null): {
-  count: number;
-  next: TriageItem | null;
-  topLevel: TriageLevel | null;
-} {
-  const sessions = useMesh((s) => s.sessions);
-  return useMemo(() => {
-    const queue = computeTriageQueue(sessions, excludeId);
-    const next = queue[0] ?? null;
-    return {
-      count: queue.length,
-      next,
-      topLevel: next?.level ?? null,
-    };
-  }, [sessions, excludeId]);
 }
 
 const MAX_MRU = 12;

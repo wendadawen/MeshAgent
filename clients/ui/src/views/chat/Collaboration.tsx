@@ -20,34 +20,16 @@ import { ChildRow, ParentFamilyRow, resolveChildState } from "./CollabRows";
 import { notifyChatToggle } from "../../components/chatToggle";
 import styles from "./Collaboration.module.css";
 
-const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
 const EMPTY_SESSIONS: readonly Session[] = [];
 const MAX_COLLAB_MEMORY = 32;
 
 interface CollabViewMemory {
   open: boolean;
   showHistory: boolean;
-  openChild: Record<string, boolean>;
-  openTurnsByChild: Record<string, Record<string, boolean>>;
   scrollTop: number;
 }
 
 const collabMemory = new Map<string, CollabViewMemory>();
-
-function cloneOpenTurns(
-  src: Record<string, Record<string, boolean>> | undefined,
-): Record<string, Record<string, boolean>> {
-  const out: Record<string, Record<string, boolean>> = {};
-  if (!src) return out;
-  for (const [childId, turns] of Object.entries(src)) {
-    const copy: Record<string, boolean> = {};
-    for (const [turnId, val] of Object.entries(turns)) {
-      if (val) copy[turnId] = true;
-    }
-    if (Object.keys(copy).length > 0) out[childId] = copy;
-  }
-  return out;
-}
 
 function readCollabMemory(key: string): CollabViewMemory | null {
   if (!key) return null;
@@ -60,22 +42,9 @@ function readCollabMemory(key: string): CollabViewMemory | null {
 
 function writeCollabMemory(key: string, value: CollabViewMemory) {
   if (!key) return;
-  const hasOpenChild = Object.values(value.openChild).some(Boolean);
-  const hasOpenTurns = Object.values(value.openTurnsByChild).some((m) =>
-    Object.values(m).some(Boolean),
-  );
-  if (!value.open && !value.showHistory && !hasOpenChild && !hasOpenTurns && value.scrollTop <= 0) {
-    collabMemory.delete(key);
-    return;
-  }
   collabMemory.delete(key);
-  collabMemory.set(key, {
-    open: value.open,
-    showHistory: value.showHistory,
-    openChild: { ...value.openChild },
-    openTurnsByChild: cloneOpenTurns(value.openTurnsByChild),
-    scrollTop: Math.max(0, Math.round(value.scrollTop)),
-  });
+  if (!value.open && !value.showHistory && value.scrollTop <= 0) return;
+  collabMemory.set(key, { ...value, scrollTop: Math.max(0, Math.round(value.scrollTop)) });
   while (collabMemory.size > MAX_COLLAB_MEMORY) {
     const oldest = collabMemory.keys().next().value;
     if (oldest === undefined) break;
@@ -93,15 +62,10 @@ function useCollabListState(
   children: readonly CollabChild[],
   pageActive = true,
   metadataOnly = false,
-  initial?: {
-    showHistory?: boolean;
-    openChild?: Record<string, boolean>;
-    openTurnsByChild?: Record<string, Record<string, boolean>>;
-  } | null,
+  initial?: { showHistory?: boolean } | null,
   minimal = false,
   activeSessionId?: string,
 ) {
-  const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const dirty = useMesh((s) => Boolean(s.collabDirty[session.id]));
   const openableKey = useMesh((s) => {
@@ -112,12 +76,6 @@ function useCollabListState(
     return key;
   });
   const [showHistory, setShowHistory] = useState(() => Boolean(initial?.showHistory));
-  const [openChild, setOpenChild] = useState<Record<string, boolean>>(() =>
-    initial?.openChild ? { ...initial.openChild } : {},
-  );
-  const [openTurnsByChild, setOpenTurnsByChild] = useState<Record<string, Record<string, boolean>>>(
-    () => cloneOpenTurns(initial?.openTurnsByChild),
-  );
   const { busyKeys: stoppingChild, run: runStopChild } = useKeyedLock();
 
   useEffect(() => {
@@ -145,15 +103,6 @@ function useCollabListState(
     activeSessionId && history.some((c) => c.child_id === activeSessionId),
   );
 
-  const handleToggleChild = useCallback((childId: string) => {
-    setOpenChild((m) => ({ ...m, [childId]: !m[childId] }));
-  }, []);
-  const handleToggleTurn = useCallback((childId: string, turnId: string) => {
-    setOpenTurnsByChild((prev) => ({
-      ...prev,
-      [childId]: { ...prev[childId], [turnId]: !prev[childId]?.[turnId] },
-    }));
-  }, []);
   const handleStopChild = useCallback(
     (childId: string) => runStopChild(childId, () => interrupt(childId)),
     [runStopChild],
@@ -167,20 +116,15 @@ function useCollabListState(
       {list.map((child) => (
         <ChildRow
           key={child.child_id}
-          hubId={hubId}
           parent={session}
           child={child}
           metadataOnly={metadataOnly}
           minimal={minimal}
           current={activeSessionId === child.child_id}
-          open={Boolean(openChild[child.child_id])}
-          openTurns={openTurnsByChild[child.child_id] ?? EMPTY_OPEN_TURNS}
           connected={connected}
           stopping={stoppingChild.has(child.child_id)}
           canOpen={sessionIds.has(child.child_id)}
           pageActive={pageActive}
-          onToggleChild={handleToggleChild}
-          onToggleTurn={handleToggleTurn}
           onStopChild={handleStopChild}
           onOpenChild={handleOpenChild}
         />
@@ -194,8 +138,6 @@ function useCollabListState(
     hasActiveBatch,
     showHistory: showHistory || activeInHistory,
     setShowHistory,
-    openChild,
-    openTurnsByChild,
     renderChildList,
   };
 }
@@ -250,15 +192,11 @@ function CollaborationPanel(props: {
   const snapshotRef = useRef<CollabViewMemory>({
     open,
     showHistory: ctrl.showHistory,
-    openChild: ctrl.openChild,
-    openTurnsByChild: ctrl.openTurnsByChild,
     scrollTop: scrollTopRef.current,
   });
   snapshotRef.current = {
     open,
     showHistory: ctrl.showHistory,
-    openChild: ctrl.openChild,
-    openTurnsByChild: ctrl.openTurnsByChild,
     scrollTop: scrollTopRef.current,
   };
 
@@ -272,7 +210,7 @@ function CollaborationPanel(props: {
 
   useEffect(() => {
     writeCollabMemory(memoryKey, snapshotRef.current);
-  }, [memoryKey, open, ctrl.showHistory, ctrl.openChild, ctrl.openTurnsByChild]);
+  }, [memoryKey, open, ctrl.showHistory]);
 
   useLayoutEffect(
     () => () => {
@@ -414,7 +352,6 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
   session: Session;
   activeSessionId?: string;
   active?: boolean;
-  hideHead?: boolean;
   minimal?: boolean;
 }) {
   const pageActive = props.active ?? true;
@@ -429,7 +366,6 @@ export const CollaborationTab = memo(function CollaborationTab(props: {
       session={session}
       activeSessionId={props.activeSessionId ?? session.id}
       pageActive={pageActive}
-      hideHead={props.hideHead}
       minimal={props.minimal}
     />
   );
@@ -440,7 +376,6 @@ function CollaborationTabInner(props: {
   session: Session;
   activeSessionId: string;
   pageActive: boolean;
-  hideHead?: boolean;
   minimal?: boolean;
 }) {
   const { memoryKey, session, activeSessionId, pageActive } = props;
@@ -493,15 +428,11 @@ function CollaborationTabInner(props: {
   const snapshotRef = useRef<CollabViewMemory>({
     open: true,
     showHistory: ctrl.showHistory,
-    openChild: ctrl.openChild,
-    openTurnsByChild: ctrl.openTurnsByChild,
     scrollTop: paneScrollTopRef.current,
   });
   snapshotRef.current = {
     open: true,
     showHistory: ctrl.showHistory,
-    openChild: ctrl.openChild,
-    openTurnsByChild: ctrl.openTurnsByChild,
     scrollTop: paneScrollTopRef.current,
   };
 
@@ -512,7 +443,7 @@ function CollaborationTabInner(props: {
 
   useEffect(() => {
     writeCollabMemory(memoryKey, snapshotRef.current);
-  }, [memoryKey, ctrl.showHistory, ctrl.openChild, ctrl.openTurnsByChild]);
+  }, [memoryKey, ctrl.showHistory]);
 
   useLayoutEffect(
     () => () => {
@@ -523,30 +454,12 @@ function CollaborationTabInner(props: {
   );
 
   const primaryList = ctrl.hasActiveBatch ? ctrl.active : ctrl.history;
-  const stats = useMemo(() => {
-    if (!metadataOnly) return summarizeCollab(children);
-    let done = 0;
-    for (const child of children) {
-      if (resolveChildState(child, true) === "done") done += 1;
-    }
-    return { done, total: children.length };
-  }, [children, metadataOnly]);
 
   return (
     <div
       className={props.minimal ? `${styles.paneWrap} ${styles.paneMinimal}` : styles.paneWrap}
       aria-label="协作列表视图"
     >
-      {!props.hideHead ? (
-        <div className={styles.paneHead}>
-          <span className={styles.paneTitle}>
-            <span>协作</span>
-            <span className={styles.ratio}>
-              {stats.done > 0 ? `完成 ${stats.done}/${stats.total}` : `共 ${stats.total} 项`}
-            </span>
-          </span>
-        </div>
-      ) : null}
       <div
         ref={paneBodyRef}
         className={styles.paneBody}

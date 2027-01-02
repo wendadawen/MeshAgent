@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderQuota } from "../src/protocol";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
-import { isBurnPaceFast, QuotaBuckets, QuotaPopover } from "../src/views/sidebar/QuotaStrip";
+import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import bucketStyles from "../src/views/sidebar/QuotaPopover.module.css";
 import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
@@ -39,68 +39,45 @@ describe("额度补拉与告警阈值", () => {
         }),
     );
     useMesh.setState({ quotas: [], connection: connected });
-    render(<QuotaPopover currentProvider="codex" currentModel="gpt" />);
+    render(<QuotaPopover />);
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole("button", { name: "刷新中…" })).toBeTruthy();
+    expect(screen.getByTitle("刷新中…")).toBeTruthy();
 
     act(() => useMesh.setState({ connection: disconnected, quotas: [] }));
     act(() => useMesh.setState({ connection: connected, quotas: [] }));
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole("button", { name: "刷新中…" })).toBeTruthy();
+    expect(screen.getByTitle("刷新中…")).toBeTruthy();
 
     await act(async () => {
       gates[0]?.();
     });
-    expect(screen.getByRole("button", { name: "刷新中…" })).toBeTruthy();
+    expect(screen.getByTitle("刷新中…")).toBeTruthy();
 
     await act(async () => {
       gates[1]?.();
     });
-    await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle("刷新")).toBeTruthy());
   });
 
-  it("已有额度时重连不补拉，额度被清空后再连上会补拉", async () => {
+  it("打开弹层即刷新，各额度按剩余多少着色", async () => {
     const refresh = vi.spyOn(hubActions, "refreshQuotas").mockResolvedValue(undefined);
-    useMesh.setState({ quotas: [sampleQuota], connection: disconnected });
-    const view = render(<QuotaPopover currentProvider="codex" currentModel="gpt" />);
-    act(() => useMesh.setState({ connection: connected }));
-    await act(async () => {
-      await Promise.resolve();
+    const bucket = (label: string, remaining_percent: number) => ({
+      label,
+      remaining_percent,
+      resets_at: null,
     });
-    expect(refresh).not.toHaveBeenCalled();
-
-    view.unmount();
-    useMesh.setState({ quotas: [sampleQuota], connection: connected });
-    render(<QuotaPopover currentProvider="codex" currentModel="gpt" />);
-    expect(refresh).not.toHaveBeenCalled();
-    act(() => useMesh.setState({ connection: disconnected, quotas: [] }));
-    act(() => useMesh.setState({ connection: connected, quotas: [] }));
+    useMesh.setState({
+      quotas: [{ ...sampleQuota, buckets: [bucket("每周", 20), bucket("5 小时", 5)] }],
+      connection: connected,
+    });
+    render(<QuotaPopover />);
     await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
-  });
-
-  it("QuotaBuckets 按各自 zeroAt / lowAt 阈值着色并支持无百分比详情", () => {
-    const low = render(
-      <QuotaBuckets
-        zeroAt={0}
-        lowAt={20}
-        items={[{ key: "a", label: "套餐", remainingPercent: 5, resetText: null }]}
-      />,
-    );
-    expect(low.getByText("剩余 5%").className).toBe(bucketStyles.pctLow);
-    low.unmount();
-
-    const zero = render(
-      <QuotaBuckets
-        zeroAt={5}
-        lowAt={20}
-        items={[{ key: "a", label: "套餐", remainingPercent: 5, resetText: null }]}
-      />,
-    );
-    expect(zero.getByText("剩余 5%").className).toBe(bucketStyles.pctZero);
+    expect(screen.getByText("20%").className).toContain(bucketStyles.pctWarn);
+    expect(screen.getByText("5%").className).toContain(bucketStyles.pctErr);
   });
 
   it("按结构化 scope/id 归类额度池并克制提示消耗偏快与 stale 状态", () => {
-    const now = 1_700_000_000_000;
+    const now = Date.now();
     const windowMins = 300;
     const windowMs = windowMins * 60_000;
     // 即使 label 不含任何厂商关键字，也能按 scope 精确匹配模型池。
@@ -156,7 +133,8 @@ describe("额度补拉与告警阈值", () => {
     ).toBe(false);
 
     useMesh.setState({ quotas, connection: connected });
-    render(<QuotaPopover currentProvider="agy" currentModel="gemini-2.5-pro" />);
+    render(<QuotaPopover />);
+    expect(screen.getByText("偏快")).toBeTruthy();
     expect(screen.getByText(/上次/)).toBeTruthy();
     expect(screen.getByText("同步失败，暂未获取")).toBeTruthy();
     expect(screen.queryByText("未登录")).toBeNull();
@@ -231,8 +209,23 @@ describe("额度补拉与告警阈值", () => {
     const items = summarizeQuotaStrip(quotas);
     expect(items).toHaveLength(3);
     expect(items[0]).toMatchObject({ provider: "codex", remaining: 68 });
-    expect(items[1]).toMatchObject({ provider: "agy", remaining: 93 });
+    expect(items[1]).toMatchObject({ provider: "agy", remaining: 99 });
     expect(items[2]).toMatchObject({ provider: "claude", remaining: null });
+
+    // 一个独立模型池用光不代表整家没额度；有总额度时以总额度为准。
+    const week = (scope: string, remaining_percent: number) => ({
+      scope,
+      window_duration_mins: 10_080,
+      label: scope,
+      remaining_percent,
+      resets_at: null,
+    });
+    const pools = summarizeQuotaStrip([
+      { ...quotas[1]!, buckets: [week("claude_gpt", 0), week("gemini", 73)] },
+      { ...quotas[0]!, buckets: [week("opus", 0), week("global", 60)] },
+    ]);
+    expect(pools[1]).toMatchObject({ provider: "agy", remaining: 73 });
+    expect(pools[2]).toMatchObject({ provider: "claude", remaining: 60 });
 
     const monthlyOnly = summarizeQuotaStrip([
       {

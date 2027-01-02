@@ -16,7 +16,6 @@ import { useCopyFeedback, useKeyedLock, useSubmitLock } from "../src/components/
 import { ProgressBar, Segmented } from "../src/components/controls";
 import { ErrorBoundary, formatBoundaryError } from "../src/components/ErrorBoundary";
 import { Popover } from "../src/components/overlays";
-import { QuotaBuckets } from "../src/views/sidebar/QuotaStrip";
 import { useVirtualWindow } from "../src/components/useVirtualWindow";
 import { formatFileMention, normalizeQuotaPercent, safeBidiText } from "../src/lib/format";
 import { ERROR_MESSAGES } from "../src/protocol";
@@ -204,23 +203,6 @@ describe("额度钳位、基础控件、格式化与虚拟窗口回归", () => {
     expect(formatFileMention("dir/a\u202e\nb.ts", 3, 5)).toBe("@dir/a b.ts:L3-L5");
     expect(safeBidiText("report_\u202efdp.exe")).toBe("report_[U+202E]fdp.exe");
     expect(PANEL_WIDTH_MAX).toBe(1600);
-
-    const qView = render(
-      <QuotaBuckets
-        zeroAt={5}
-        lowAt={20}
-        items={[
-          { key: "nan", label: "坏值", remainingPercent: Number.NaN, resetText: null },
-          { key: "neg", label: "负值", remainingPercent: -15, resetText: null },
-          { key: "big", label: "超值", remainingPercent: 140, resetText: null },
-        ]}
-      />,
-    );
-    expect(qView.container.textContent).not.toContain("NaN%");
-    expect(qView.container.textContent).toContain("暂不适用");
-    expect(qView.container.textContent).toContain("剩余 0%");
-    expect(qView.container.textContent).toContain("剩余 100%");
-    qView.unmount();
 
     const summary = summarizeQuotaStrip([
       {

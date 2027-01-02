@@ -36,8 +36,7 @@ const ATTENTION_TONE: Partial<Record<SessionAttention, DotTone>> = {
 const ATTENTION_TAG: Partial<Record<SessionAttention, { label: string; cls: string | undefined }>> =
   {
     waiting: { label: "待处理", cls: styles.tagWait },
-    error: { label: "失败", cls: styles.tagErr },
-    unread: { label: "未读", cls: styles.tagUnread },
+    error: { label: "出错", cls: styles.tagErr },
   };
 
 interface QuickItem {
@@ -165,7 +164,9 @@ export function QuickSwitcher(props: { open: boolean; onClose: () => void }) {
               : "无项目");
         return (
           <>
-            {ATTENTION_TONE[attention] ? <StatusDot tone={ATTENTION_TONE[attention]} /> : null}
+            <span className={styles.status}>
+              {ATTENTION_TONE[attention] ? <StatusDot tone={ATTENTION_TONE[attention]} /> : null}
+            </span>
             <span className={styles.body}>
               <span className={styles.title}>
                 <bdi>{safeBidiText(titleOf(session))}</bdi>

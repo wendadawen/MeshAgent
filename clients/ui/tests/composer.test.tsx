@@ -12,6 +12,7 @@ import type { Command, ImageAttachment, Reply } from "../src/protocol";
 import { defaultHubReply, testCaps, testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testEnvelope } from "./fixtures/domain";
 import { invokeMock, stubInvoke } from "./fixtures/invoke";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
@@ -33,6 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it("斜杠不弹菜单、不接管导航键，回车按原文发送", async () => {
@@ -66,7 +68,7 @@ it.each(["/compact", "/clear", "/model", "/help", "/tmp/file.md"])(
   },
 );
 
-it("从会话信息手动压缩上下文，运行中或归档后禁用", async () => {
+it("从会话信息手动压缩上下文，运行中或归档后不显示", async () => {
   render(<SessionInfo session={session} />);
   const button = screen.getByRole("button", { name: "压缩上下文" });
   fireEvent.click(button);
@@ -77,9 +79,9 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
     }),
   );
   act(() => useMesh.setState({ sessions: [{ ...session, status: "running" }] }));
-  expect(button.hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByRole("button", { name: /压缩上下文|休眠/ })).toBeNull();
   act(() => useMesh.setState({ sessions: [{ ...session, archived: true }] }));
-  expect(button.hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByRole("button", { name: /压缩上下文|启动/ })).toBeNull();
 });
 
 it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输入后换成发送；停止针对原会话", async () => {
@@ -629,4 +631,22 @@ it("桌面端存在 [data-decision-dock] 或搜索框聚焦时不抢焦点；移
   expect(document.activeElement).toBe(mobileInput);
   expect(fireEvent.mouseDown(screen.getByRole("button", { name: /当前权限/ }))).toBe(false);
   expect(document.activeElement).toBe(mobileInput);
+});
+
+it("手机在模型菜单里切换需审批；Mac 菜单里没有这一项，仍用输入框里的按钮", () => {
+  const open = () => fireEvent.click(screen.getByRole("button", { expanded: false }));
+  const view = render(<Composer session={session} />);
+  open();
+  expect(screen.queryByRole("switch", { name: "需审批" })).toBeNull();
+  view.unmount();
+
+  stubMatchMedia(true);
+  render(<Composer session={session} />);
+  open();
+  fireEvent.click(screen.getByRole("switch", { name: "需审批" }));
+  expect(invokeMock).toHaveBeenCalledWith({
+    type: "set_session_permission",
+    session_id: session.id,
+    permission: "ask",
+  });
 });

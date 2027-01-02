@@ -64,20 +64,18 @@
   min-height: 36px;
   padding: 0 var(--space-4);
   border-radius: var(--radius-lg);
-  background: var(--color-accent-soft);
-  box-shadow:
-    inset 3px 0 0 var(--color-accent),
-    0 0 0 1px var(--color-line);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
   font-size: var(--fs-sm);
-  color: var(--color-accent);
+  color: var(--color-text);
   text-align: left;
 }
 
-.pillWarn {
-  background: var(--color-warn-soft);
-  box-shadow:
-    inset 3px 0 0 var(--color-warn),
-    0 0 0 1px var(--color-line);
+.ico {
+  color: var(--color-accent);
+}
+
+.icoWarn {
   color: var(--color-warn-fg);
 }
 
@@ -110,15 +108,8 @@
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-md);
   background: var(--color-surface-sub);
-  box-shadow: inset 2px 0 0 var(--color-accent);
   font-size: var(--fs-sm);
   color: var(--color-text-2);
-}
-
-.pendingAnchorWarn {
-  background: var(--color-warn-soft);
-  box-shadow: inset 2px 0 0 var(--color-warn);
-  color: var(--color-warn-fg);
 }
 
 .pendingAnchorText {
@@ -140,15 +131,7 @@
   }
 
   .pill:hover {
-    box-shadow:
-      inset 3px 0 0 var(--color-accent),
-      0 0 0 1px var(--color-accent-ring);
-  }
-
-  .pillWarn:hover {
-    box-shadow:
-      inset 3px 0 0 var(--color-warn),
-      0 0 0 1px var(--color-warn-ring);
+    background: var(--color-surface-hover);
   }
 }
 

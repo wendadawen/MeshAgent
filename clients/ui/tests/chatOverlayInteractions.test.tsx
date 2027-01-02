@@ -28,11 +28,9 @@ import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Composer } from "../src/views/composer/Composer";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
-import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { McpPage } from "../src/views/settings/McpPage";
-import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testTurn } from "./fixtures/domain";
@@ -373,64 +371,6 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
     await waitFor(() => expect(btn.textContent).toBe("休眠"));
   });
 
-  it("DirPicker 离线点击不清空已选目录并禁用导航按钮", () => {
-    const onChange = vi.fn();
-    useMesh.setState({
-      connection: { state: "disconnected", reason: null },
-      sessions: [
-        makeSession({
-          id: "s1",
-          title: "目录会话",
-          provider: "codex",
-          model: "gpt-5",
-          cwd: "/tmp/proj",
-        }),
-      ],
-    });
-    render(<DirPicker initial={null} selected="/tmp/proj" onChange={onChange} />);
-    // 挂载时未校验的新作用域会先清空一次缓存选择，随后离线点击导航不应再次清空或触发请求。
-    onChange.mockClear();
-    const chip = screen.getByRole("button", { name: "proj" }) as HTMLButtonElement;
-    expect(chip.disabled).toBe(true);
-    fireEvent.click(chip);
-    expect(onChange).not.toHaveBeenCalled();
-  });
-
-  it("SessionList 切 Hub 复位分组归档确认态", () => {
-    useMesh.setState({
-      hubId: "h1",
-      sessions: [
-        makeSession({
-          id: "s1",
-          title: "会话1",
-          provider: "codex",
-          model: "gpt-5",
-          cwd: "/tmp/same",
-        }),
-      ],
-    });
-    render(<SessionList query="" narrow={false} />);
-    fireEvent.click(screen.getByTitle("归档「same」全部 1 个会话"));
-    expect(screen.getByRole("button", { name: "归档 1" })).toBeTruthy();
-
-    act(() => {
-      useMesh.setState({
-        hubId: "h2",
-        connection: testConnectedState("h2", "Hub 2"),
-        sessions: [
-          makeSession({
-            id: "s2",
-            title: "会话2",
-            provider: "codex",
-            model: "gpt-5",
-            cwd: "/tmp/same",
-          }),
-        ],
-      });
-    });
-    expect(screen.queryByRole("button", { name: "归档 1" })).toBeNull();
-  });
-
   it("McpPage 删除正在编辑的项后清空表单；AutoCompactSection 不被远端回写冲掉草稿", async () => {
     vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
     vi.spyOn(hubActions, "deleteExternalMcp").mockResolvedValue(true);
@@ -550,5 +490,10 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
         { item_id: "i-1", option_ids: ["o-1"], text: "" },
       ]),
     );
+
+    // 卡片其余位置点一下就进会话，不再单独放「查看」。
+    expect(useMesh.getState().activeId).toBeNull();
+    fireEvent.click(screen.getByText("示例模型部署模板"));
+    expect(useMesh.getState().activeId).toBe("s-q-long");
   });
 });

@@ -29,18 +29,6 @@ type DraftPatch = Partial<Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts">>;
 
 export const EMPTY_DRAFT: Draft = { text: "", images: [] };
 
-/** 读取新建草稿在指定 provider 下缓存的模型选择。 */
-export function getNewChatProviderSelection(
-  draft: NewChatDraft,
-  provider: ProviderKind,
-): AgentModelSelection | undefined {
-  if (draft.selected?.provider === provider) return draft.selected;
-  return ownGet(
-    draft.selectedByProvider as Record<string, AgentModelSelection> | undefined,
-    provider,
-  );
-}
-
 export type NewChatPatch = Partial<Omit<NewChatDraft, "key" | "id">>;
 
 /** 更新新建草稿并同步写入按 provider 维度的模型选择缓存，切回原 provider 不丢选项。 */

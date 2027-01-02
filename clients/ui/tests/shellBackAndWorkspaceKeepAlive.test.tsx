@@ -8,7 +8,7 @@ import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import type { FileContent } from "../src/state/types";
-import { togglePanel } from "../src/state/ui";
+import { setNarrowView, togglePanel } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { AppShell } from "../src/views/AppShell";
 import { ChatView } from "../src/views/chat/ChatView";
@@ -22,6 +22,7 @@ import {
   testTimeline,
 } from "./fixtures/domain";
 import { createPdfTextLayerMock, stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 const pdfMock = vi.hoisted(() => {
   const TextLayer = vi.fn();
@@ -154,6 +155,59 @@ describe("返回栈优先级、断点稳定性与隐藏 PDF 防幽灵拦截", ()
     } finally {
       offView();
     }
+  });
+
+  it.each([
+    [
+      "顶部箭头",
+      () => fireEvent.click(document.querySelector('main header button[title="返回"]')!),
+    ],
+    ["系统返回", () => act(() => void dispatchBack())],
+  ])("手机打开子会话后，%s回到打开它的地方：协作列表原位、对话或首页", async (_name, back) => {
+    makeDynamicMatchMedia(true);
+    stubInvoke().mockRejectedValue(new Error("离线"));
+    const parent = testSession({ id: "p", title: "主会话甲" });
+    const kids = ["k1", "k2"].map((id) =>
+      testSession({ id, title: `子会话 ${id}`, parent_id: "p", status: "running" }),
+    );
+    useMesh.setState({
+      sessions: [parent, ...kids],
+      activeId: "p",
+      narrowView: "panel",
+      panels: { p: { open: true, tab: "collab" } },
+      timelines: { p: testTimeline([]), k1: testTimeline([]), k2: testTimeline([]) },
+    });
+    const view = render(<AppShell />);
+    const where = () => {
+      const s = useMesh.getState();
+      return s.narrowView === "list" ? "list" : `${s.activeId}:${s.narrowView}`;
+    };
+    const list = () => view.container.querySelector<HTMLElement>('[class*="paneBody"]')!;
+    const openChild = (id: string) =>
+      fireEvent.click(list().querySelector(`[data-collab-child="${id}"] button`)!);
+
+    await screen.findByLabelText("协作列表视图");
+    list().scrollTop = 180;
+    fireEvent.scroll(list());
+    for (const id of ["k1", "k2"]) {
+      openChild(id);
+      expect(where()).toBe(`${id}:chat`);
+      back();
+      expect(where()).toBe("p:panel");
+      await screen.findByLabelText("协作列表视图");
+      expect(list().scrollTop).toBe(180);
+    }
+
+    // 从首页直接点开子会话：返回首页。中途点标题上方的主会话名，返回时先回子会话，不来回打转。
+    act(() => setNarrowView("list"));
+    fireEvent.click(view.container.querySelector('aside [data-session-id="k1"] button')!);
+    expect(where()).toBe("k1:chat");
+    fireEvent.click(screen.getByRole("button", { name: "返回主会话" }));
+    expect(where()).toBe("p:chat");
+    back();
+    expect(where()).toBe("k1:chat");
+    back();
+    expect(where()).toBe("list");
   });
 
   it("FilePreviewPane 向 PdfPreview 透传 active，隐藏标签页下 PDF 目录/搜索绝不吞返回键", async () => {

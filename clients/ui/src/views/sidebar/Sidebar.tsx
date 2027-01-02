@@ -1,4 +1,4 @@
-// 左侧栏：Hub、新建会话、搜索、待处理、会话列表、已归档抽屉与设置入口。
+// 左侧栏：Hub、待处理、新建会话，以及一起滚动的搜索、额度、会话列表、已归档抽屉与设置入口。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
@@ -6,12 +6,10 @@ import { IconButton, StatusDot } from "../../components/controls";
 import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { escapeCssIdent } from "../../lib/utils";
 import { archive, openNewChat, selectSession } from "../../state/actions";
-import { capabilities } from "../../state/connection";
 import { isInteractive } from "../../state/reconnectGrace";
-import { sessionById } from "../../state/sessionIndex";
-import { runningWorkOf } from "../../state/sessionIndex";
+import { runningWorkOf, sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
-import { openDialog, openSettings } from "../../state/ui";
+import { openSettings } from "../../state/ui";
 import { QuotaStrip } from "./QuotaStrip";
 import { SessionList } from "./SessionList";
 import { SessionRow, sessionRowHeight, SidebarActiveCtx } from "./SessionRow";
@@ -124,14 +122,13 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   }, [archOpen, activeArchivedIndex, effectiveActiveId, query, props.narrow, archTwoLine]);
   const online = useMesh(isInteractive);
   const connected = useMesh((s) => s.connection.state === "connected");
-  const canScan = capabilities().canScanQr;
 
   return (
     <SidebarActiveCtx.Provider value={sideActive}>
       <div className={styles.side}>
         <div className={styles.top}>
           <HubMenu />
-          <span className={styles.spacer} />
+          <InboxMenu />
           {props.narrow ? (
             <>
               <IconButton
@@ -142,14 +139,6 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
               >
                 <Icon name="compose" size={16} />
               </IconButton>
-              {canScan ? (
-                <IconButton
-                  title="扫码添加 Hub"
-                  onClick={() => openDialog({ kind: "addHub", scan: true })}
-                >
-                  <Icon name="scan" size={16} />
-                </IconButton>
-              ) : null}
               <IconButton title="设置" onClick={() => openSettings()}>
                 <Icon name="gear" size={16} />
               </IconButton>
@@ -161,45 +150,42 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
           )}
         </div>
 
-        <div className={styles.actions}>
-          {!props.narrow ? (
-            <button
-              type="button"
-              className={styles.newBtn}
-              disabled={!online}
-              onClick={() => openNewChat()}
-            >
-              <Icon name="compose" size={14} />
-              新建会话
-            </button>
-          ) : null}
-          <label className={styles.search}>
-            <Icon name="search" size={14} />
-            <input
-              value={query}
-              placeholder="搜索会话"
-              autoComplete="off"
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (shouldIgnoreImeKeyDown(e)) return;
-                if (e.key === "Escape" && query) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setQuery("");
-                }
-              }}
-            />
-            {query ? (
-              <IconButton size="row" title="清空搜索" onClick={() => setQuery("")}>
-                <Icon name="x" size={13} />
-              </IconButton>
-            ) : null}
-          </label>
-          <InboxMenu />
-        </div>
+        {props.narrow ? null : (
+          <button
+            type="button"
+            className={styles.newBtn}
+            disabled={!online}
+            onClick={() => openNewChat()}
+          >
+            <Icon name="compose" size={14} />
+            新建会话
+          </button>
+        )}
 
         <div className={styles.listWrap}>
           <div ref={listScrollRef} className={styles.list}>
+            <label className={styles.search}>
+              <Icon name="search" size={14} />
+              <input
+                value={query}
+                placeholder="搜索会话"
+                autoComplete="off"
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (shouldIgnoreImeKeyDown(e)) return;
+                  if (e.key === "Escape" && query) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setQuery("");
+                  }
+                }}
+              />
+              {query ? (
+                <IconButton size="row" title="清空搜索" onClick={() => setQuery("")}>
+                  <Icon name="x" size={13} />
+                </IconButton>
+              ) : null}
+            </label>
             {!query.trim() ? <QuotaStrip /> : null}
             <SessionList query={query} narrow={props.narrow} scrollRef={listScrollRef} />
             {archived.length > 0 && !query.trim() ? (

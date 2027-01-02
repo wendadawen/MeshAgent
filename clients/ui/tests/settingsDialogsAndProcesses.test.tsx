@@ -53,7 +53,7 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
         entries: [{ name: "Projects", path: "/Users/me/Projects" }],
       });
 
-    render(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    render(<DirPicker initial={null} onChange={() => {}} />);
     expect(screen.getByText(/等待连接 Hub/)).toBeTruthy();
     expect(listSpy).not.toHaveBeenCalled();
 
@@ -90,7 +90,7 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
     const onChange = vi.fn();
     useMesh.setState({ hubId: "h1", connection: makeConnected("h1"), sessions: [] });
 
-    render(<DirPicker initial={null} selected={null} onChange={onChange} />);
+    render(<DirPicker initial={null} onChange={onChange} />);
     await screen.findByText("Projects");
     fireEvent.click(screen.getByRole("button", { name: "Projects" }));
     expect(listSpy).toHaveBeenCalledWith("/Users/me/Projects");
@@ -154,13 +154,13 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
       .mockRejectedValueOnce({ code: "not_found", detail: "目录不存在" });
     useMesh.setState({ hubId: "h1", connection: makeConnected("h1"), sessions: [] });
 
-    const { rerender } = render(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    const { rerender } = render(<DirPicker initial={null} onChange={() => {}} />);
     await screen.findByText("Projects");
-    rerender(<DirPicker initial={null} selected={null} onChange={() => {}} />);
-    rerender(<DirPicker initial={null} selected={null} onChange={() => {}} />);
+    rerender(<DirPicker initial={null} onChange={() => {}} />);
+    rerender(<DirPicker initial={null} onChange={() => {}} />);
     expect(listSpy).toHaveBeenCalledTimes(1);
 
-    const filterInput = screen.getByPlaceholderText(/筛选或输入路径/);
+    const filterInput = screen.getByPlaceholderText("搜索");
     fireEvent.change(filterInput, { target: { value: "/bad" } });
     fireEvent.keyDown(filterInput, { key: "Enter" });
     await screen.findByText(/内容不存在或已被删除/);

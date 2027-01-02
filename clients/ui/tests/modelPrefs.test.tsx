@@ -24,7 +24,6 @@ import {
 import { resolveLastChoice, usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
-import { NewChat } from "../src/views/chat/NewChat";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState } from "./fixtures/domain";
@@ -189,14 +188,8 @@ describe("跨端模型偏好与本机隔离", () => {
     const stopB = startConnection(bridge);
     try {
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("codex"));
-      const { unmount } = render(
-        <NewChat
-          draft={{ key: "new-chat", id: "b-draft", dir: null, noDir: true }}
-          narrow={false}
-          collapsed={false}
-          onExpand={() => {}}
-        />,
-      );
+      openNewChat({ noDir: true });
+      const { unmount } = render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
       expect(screen.getByRole("button", { name: /GPT-5/ })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: /GPT-5/ }));
       fireEvent.click(screen.getByRole("tab", { name: "Claude Code" }));
@@ -226,7 +219,7 @@ describe("跨端模型偏好与本机隔离", () => {
     }
   });
 
-  it("仅浏览不提交；远端偏好更新不覆盖新建手选草稿与草稿正文", async () => {
+  it("新建会话选 Agent 立即生效且不写回 Hub；远端偏好更新不覆盖新建手选草稿与草稿正文", async () => {
     const hubA = await makeHub("hub-a", "主力 Mac", {
       last_provider: "agy",
       by_provider: {
@@ -248,13 +241,16 @@ describe("跨端模型偏好与本机隔离", () => {
 
       const before = commands.length;
       fireEvent.click(screen.getByRole("button", { name: /Gemini 2.5 Pro/ }));
+      // 新建会话点标签立即生效，不需要再确认；也不写回 Hub 偏好。
       fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
-      expect(commands.slice(before)).toEqual([]);
+      expect(useMesh.getState().newChat?.selected?.provider).toBe("codex");
+      expect(screen.queryByRole("button", { name: /确认|使用/ })).toBeNull();
+      fireEvent.click(screen.getByTitle("刷新模型"));
+      expect(commands.at(-1)?.command).toEqual({ type: "list_providers", force_refresh: true });
+      await waitFor(() => expect(screen.getByTitle("刷新模型")).toBeTruthy());
       expect(useMesh.getState().modelPrefs.last_provider).toBe("agy");
-
-      fireEvent.click(screen.getByRole("button", { name: "使用此模型" }));
       fireEvent.change(screen.getByRole("textbox"), { target: { value: "保留我的草稿" } });
-      expect(commands.slice(before)).toEqual([]);
+      expect(commands.slice(before).map((c) => c.command.type)).toEqual(["list_providers"]);
 
       hubA.modelPrefs = {
         last_provider: "claude",

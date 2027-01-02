@@ -84,22 +84,6 @@ export function nextRelAgoDelayMs(ts: number, now: number): number | null {
   return Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(50, nextBoundary - rawAge + 50));
 }
 
-/** 侧栏行尾：「刚刚 / 3 分钟 / 2 小时 / 昨天 / 4 天 / 2 个月」 */
-export function relShort(ts: number, now: number): string {
-  const d = toValidDate(ts);
-  const n = toValidDate(now);
-  if (!d || !n) return "—";
-  const s = (now - ts) / 1000;
-  if (!Number.isFinite(s) || s < 60) return "刚刚";
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时`;
-  const daysAgo = calendarDaysAgo(d, n);
-  if (daysAgo <= 0) return `${Math.max(1, Math.floor(s / 3600))} 小时`;
-  if (daysAgo === 1) return "昨天";
-  if (daysAgo < 30) return `${daysAgo} 天`;
-  return `${Math.floor(daysAgo / 30)} 个月`;
-}
-
 /** 极简紧凑相对时间：「<1m / 3m / 2h / 4d / 2mo」 */
 export function relCompact(ts: number, now: number): string {
   if (!toValidDate(ts) || !toValidDate(now)) return "—";
@@ -212,7 +196,7 @@ export function tokens(n: number): string {
   return `${(v / 1e6).toFixed(2).replace(/\.0+$|(\.\d*[1-9])0+$/, "$1")}M`;
 }
 
-/** 距额度重置的友好倒计时（如「2 小时 20 分后重置」「5 天 18 小时后重置」）。 */
+/** 距额度重置还有多久（如「2 小时 20 分」「5 天 18 小时」）。 */
 export function formatResetIn(resetsAt: number | null, now: number): string | null {
   if (resetsAt === null || !toValidDate(resetsAt) || !toValidDate(now)) return null;
   const diffMs = resetsAt - now;
@@ -222,9 +206,9 @@ export function formatResetIn(resetsAt: number | null, now: number): string | nu
   const days = Math.floor(totalMins / (60 * 24));
   const hours = Math.floor((totalMins % (60 * 24)) / 60);
   const mins = totalMins % 60;
-  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
-  if (hours > 0) return mins > 0 ? `${hours} 小时 ${mins} 分后重置` : `${hours} 小时后重置`;
-  return `${mins} 分钟后重置`;
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours > 0) return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+  return `${mins} 分钟`;
 }
 
 /** 上下文上限「256k / 1M」 */

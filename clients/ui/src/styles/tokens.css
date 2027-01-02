@@ -45,7 +45,7 @@
   --radius-full: 999px;
 
   /* 可拖动尺寸的当前值由偏好层写入，这里是默认值。 */
-  --side-w: 268px;
+  --side-w: 288px;
   --panel-w: 420px;
   --input-min: 0px;
   --top-h: max(48px, calc(48px * var(--fz)));

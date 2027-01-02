@@ -18,6 +18,7 @@ import { clearNotificationTarget } from "./notificationTarget";
 import { scheduleShellCacheWrite } from "./offlineCache";
 import { usePrefs } from "./prefs";
 import { expectReply, invokeWithQuietWait, newIdempotencyKey, runEpoch, withLock } from "./rpc";
+import type { ReturnPoint } from "./types";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
 import { reorderPinned } from "./sessionOps";
 import { markLeftSessionRead, markSessionRead } from "./sessionRead";
@@ -31,8 +32,8 @@ import {
   startChat,
 } from "./sessionSend";
 import { toast, useMesh } from "./store";
-import { upsertFreshSession } from "./sessionIndex";
-import { takePendingComposerInsert } from "./ui";
+import { sessionById, upsertFreshSession } from "./sessionIndex";
+import { nextReturnStack, setNarrowView, takePendingComposerInsert } from "./ui";
 
 export {
   cancelQueued,
@@ -58,6 +59,23 @@ async function mutate(command: Command): Promise<void> {
 }
 
 export function selectSession(sessionId: string) {
+  showSession(sessionId, "chat", nextReturnStack(useMesh.getState(), sessionId));
+}
+
+/** 手机返回一层：工作区回对话，对话回到来时的那一处，没有来路就回首页。 */
+export function goBack() {
+  const s = useMesh.getState();
+  if (s.narrowView === "panel") {
+    setNarrowView(sessionById(s.sessions, s.activeId) ? "chat" : "list");
+    return;
+  }
+  const at = s.returnStack.findLastIndex((p) => sessionById(s.sessions, p.sessionId));
+  const point = s.returnStack[at];
+  if (point) showSession(point.sessionId, point.view, s.returnStack.slice(0, at));
+  else setNarrowView("list");
+}
+
+function showSession(sessionId: string, view: ReturnPoint["view"], returnStack: ReturnPoint[]) {
   markLeftSessionRead(sessionId);
   clearNotificationTarget();
   const prev = useMesh.getState();
@@ -74,7 +92,8 @@ export function selectSession(sessionId: string) {
       activeId: sessionId,
       newChat: null,
       mode: "chat",
-      narrowView: "chat",
+      narrowView: view,
+      returnStack,
       // 跨会话切换时清理不属于目标会话的未消费脉冲请求，防止切回原会话幽灵触发。
       ...(switching && s.fileOpenRequest?.sessionId !== sessionId ? { fileOpenRequest: null } : {}),
       ...(switching && s.gitCommitRequest?.sessionId !== sessionId
@@ -208,11 +227,15 @@ export const setPermission = (sessionId: string, permission: PermissionMode) =>
 export const rename = (sessionId: string, title: string) =>
   run(() => mutate({ type: "rename_session", session_id: sessionId, title }));
 
-export function archive(sessionId: string, archived: boolean) {
+/** 归档或恢复会话，返回是否成功。 */
+export function archive(sessionId: string, archived: boolean): Promise<boolean> {
   if (archived) clearNotificationTarget();
   return runEpoch(
-    () => mutate({ type: "archive_session", session_id: sessionId, archived }),
-    undefined,
+    async () => {
+      await mutate({ type: "archive_session", session_id: sessionId, archived });
+      return true;
+    },
+    false,
     (err, epoch) => {
       if (!isHubEpoch(epoch)) return;
       const error = toError(err);

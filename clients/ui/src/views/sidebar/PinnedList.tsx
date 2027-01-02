@@ -11,12 +11,11 @@ import {
 } from "react";
 import { Icon } from "../../components/Icon";
 import type { Session } from "../../state/types";
+import { LONG_PRESS_MS, TOUCH_MOVE_PX } from "./PressMenu";
 import styles from "./SessionList.module.css";
 
 const MOUSE_DRAG_THRESHOLD = 5;
 const HANDLE_DRAG_THRESHOLD = 3;
-const TOUCH_SCROLL_CANCEL_PX = 8;
-const TOUCH_HOLD_MS = 230;
 const SUPPRESS_CLICK_MS = 260;
 
 interface DragMetrics {
@@ -136,8 +135,6 @@ export function PinnedList(props: {
       heights.push(rect.height);
     }
     const centers = tops.map((t, i) => t + heights[i]! / 2);
-    const step =
-      tops.length >= 2 ? Math.max(24, Math.round(tops[1]! - tops[0]!)) : Math.max(32, heights[0]!);
     const firstTop = tops[0]!;
     const lastBottom = tops[tops.length - 1]! + heights[heights.length - 1]!;
     const myTop = tops[index]!;
@@ -147,7 +144,8 @@ export function PinnedList(props: {
       startY,
       minDy: firstTop - myTop,
       maxDy: lastBottom - myHeight - myTop,
-      step,
+      // 其余行让出的正是被拖行自己的高度（行下带子代理时各行高度不同）。
+      step: myHeight,
       centers,
     };
   }, []);
@@ -201,13 +199,6 @@ export function PinnedList(props: {
       } catch {
         // 某些触摸环境中目标节点不可捕获时回落到窗口事件。
       }
-      if (s.pointerType === "touch" && typeof navigator !== "undefined" && "vibrate" in navigator) {
-        try {
-          navigator.vibrate(10);
-        } catch {
-          // 无震动权限时静默忽略。
-        }
-      }
       const next: ActiveDrag = { id: s.id, fromIndex: index, overIndex: index };
       dragRef.current = next;
       setDrag(next);
@@ -231,7 +222,7 @@ export function PinnedList(props: {
             if (idx >= 0) activateDrag(idx);
           }
         } else if (s.pointerType === "touch") {
-          if (Math.hypot(dx, dy) > TOUCH_SCROLL_CANCEL_PX) {
+          if (Math.hypot(dx, dy) > TOUCH_MOVE_PX) {
             finishDrag(false);
           }
         } else if (Math.abs(dy) >= MOUSE_DRAG_THRESHOLD) {
@@ -331,7 +322,7 @@ export function PinnedList(props: {
     if (!fromHandle && e.pointerType === "touch") {
       sessionRef.current.holdTimer = window.setTimeout(() => {
         activateDrag(index);
-      }, TOUCH_HOLD_MS);
+      }, LONG_PRESS_MS);
     }
   };
 

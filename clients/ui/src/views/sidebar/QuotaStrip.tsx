@@ -11,12 +11,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, ProgressBar, Tag } from "../../components/controls";
+import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover, useNarrowSheet } from "../../components/overlays";
 import { clock, formatResetIn, normalizeQuotaPercent, VENDOR_NAME } from "../../lib/format";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { refreshQuotas } from "../../state/hubActions";
-import { useActiveSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind, ProviderQuota, QuotaBucket } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
@@ -97,27 +96,6 @@ export function useQuotaLoader(options: { onlyWhenEmpty: boolean }) {
   return { online, loading, reload };
 }
 
-function modelPoolFor(provider: ProviderKind, model: string): string | null {
-  const lower = model.toLowerCase();
-  if (provider === "agy") {
-    return lower.includes("claude") || lower.includes("gpt") || /\bo[134]\b/.test(lower)
-      ? "claude_gpt"
-      : "gemini";
-  }
-  if (provider === "claude") {
-    if (lower.includes("sonnet")) return "sonnet";
-    if (lower.includes("opus")) return "opus";
-  }
-  return null;
-}
-
-function matchesModelPool(provider: ProviderKind, model: string, bucket: QuotaBucket): boolean {
-  const target = modelPoolFor(provider, model);
-  if (!bucket.scope) return false;
-  if (provider === "agy") return bucket.scope === target;
-  return bucket.scope === "global" || (target !== null && bucket.scope === target);
-}
-
 /** 基于窗口总时长与剩余时间推算消耗节奏是否明显偏快（克制阈值防刚开窗误报）。 */
 export function isBurnPaceFast(bucket: QuotaBucket, nowMs: number): boolean {
   if (
@@ -144,142 +122,96 @@ function fallbackSummary(q: ProviderQuota): string {
   return q.provider === "claude" ? "首轮对话后同步" : "暂无官方额度";
 }
 
-interface QuotaBucketItem {
-  key: string;
-  label: string;
-  remainingPercent: number | null;
-  resetText: string | null;
-  detail?: string | null;
-  paceWarn?: boolean;
-}
+const ZERO_AT = 5;
+const LOW_AT = 20;
 
-function pctClass(rem: number, zeroAt: number, lowAt: number): string | undefined {
-  if (rem <= zeroAt) return styles.pctZero;
-  if (rem <= lowAt) return styles.pctLow;
-  return styles.pct;
-}
-
-export function QuotaBuckets(props: { items: QuotaBucketItem[]; zeroAt: number; lowAt: number }) {
+/** 一个额度一行：名称 | 剩余条 | 百分比 | 重置倒计时，各家同列对齐。 */
+function QuotaRow(props: { bucket: QuotaBucket; now: number }) {
+  const { bucket: b, now } = props;
+  const rem = normalizeQuotaPercent(b.remaining_percent);
+  const tone = rem === null || rem > LOW_AT ? "" : rem <= ZERO_AT ? styles.pctErr : styles.pctWarn;
   return (
-    <div className={styles.compact}>
-      {props.items.map((item) => {
-        const rem = normalizeQuotaPercent(item.remainingPercent);
-        return (
-          <div key={item.key} className={styles.compactItem}>
-            <div className={styles.compactRow}>
-              <span className={styles.compactLabel} title={item.label}>
-                {item.label}
-              </span>
-              <span className={styles.compactMeta}>
-                {item.paceWarn && rem !== null && rem > 0 ? (
-                  <span className={styles.paceWarn}>偏快</span>
-                ) : null}
-                {rem !== null ? (
-                  <span className={pctClass(rem, props.zeroAt, props.lowAt)}>剩余 {rem}%</span>
-                ) : (
-                  <span className={styles.na}>暂不适用</span>
-                )}
-              </span>
-            </div>
-            {rem !== null ? (
-              <ProgressBar
-                percent={rem}
-                variant="meter"
-                tone="remaining"
-                warnAt={props.lowAt}
-                errAt={props.zeroAt}
-              />
+    <div className={styles.row}>
+      <span className={styles.label} title={b.label}>
+        {b.label}
+      </span>
+      {rem === null ? (
+        <span className={styles.detail}>{b.detail ?? "暂不适用"}</span>
+      ) : (
+        <>
+          <span className={styles.meterWrap}>
+            <ProgressBar
+              percent={rem}
+              variant="thin"
+              tone="remaining"
+              warnAt={LOW_AT}
+              errAt={ZERO_AT}
+            />
+          </span>
+          <span className={`${styles.pct} ${tone}`}>
+            {rem > 0 && isBurnPaceFast(b, now) ? (
+              <span className={styles.paceWarn}>偏快</span>
             ) : null}
-            {item.detail ? <div className={styles.detail}>{item.detail}</div> : null}
-            {item.resetText ? <div className={styles.reset}>{item.resetText}</div> : null}
-          </div>
-        );
-      })}
+            {rem}%
+          </span>
+          <span className={styles.reset}>{formatResetIn(b.resets_at, now)}</span>
+          {b.detail ? <span className={styles.detail}>{b.detail}</span> : null}
+        </>
+      )}
     </div>
   );
 }
 
-export function QuotaPopover(props: {
-  currentProvider: ProviderKind;
-  currentModel: string;
-  hideMobileTitle?: boolean;
-}) {
+export function QuotaPopover() {
   const quotas = useMesh((s) => s.quotas);
-  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: true });
+  const { online, loading, reload } = useQuotaLoader({ onlyWhenEmpty: false });
   const now = useNow(30_000);
-  const raw = quotas.filter((q) => q.provider !== "mock" || quotas.length === 1);
-  const list = [...raw].sort((a, b) =>
-    a.provider === props.currentProvider ? -1 : b.provider === props.currentProvider ? 1 : 0,
-  );
+  const list = quotas
+    .filter((q) => q.provider !== "mock" || quotas.length === 1)
+    .sort((a, b) => MAIN_PROVIDERS.indexOf(a.provider) - MAIN_PROVIDERS.indexOf(b.provider));
 
   return (
     <section className={styles.wrap} aria-label="官方额度">
-      <div
-        className={
-          props.hideMobileTitle ? `${styles.head} ${styles.headHideMobileTitle}` : styles.head
-        }
-      >
+      <div className={styles.head}>
         <span className={styles.headTitle}>官方额度</span>
-        <Button size="xs" disabled={!online || loading} onClick={() => void reload()}>
-          <Icon name="refresh" size={12} spin={loading} />
-          {loading ? "刷新中…" : "刷新"}
-        </Button>
+        <IconButton
+          size="sm"
+          title={loading ? "刷新中…" : "刷新"}
+          disabled={!online || loading}
+          onClick={() => void reload()}
+        >
+          <Icon name="refresh" size={13} spin={loading} />
+        </IconButton>
       </div>
       {list.length === 0 ? (
         <div className={styles.empty}>
           {loading ? "正在读取各 Agent 官方额度…" : "暂无额度数据"}
         </div>
       ) : (
-        <div className={styles.list}>
-          {list.map((q) => {
-            const active = q.provider === props.currentProvider;
-            const buckets =
-              active && (q.provider === "agy" || q.provider === "claude")
-                ? [...q.buckets].sort((a, b) => {
-                    const am = matchesModelPool(q.provider, props.currentModel, a) ? 0 : 1;
-                    const bm = matchesModelPool(q.provider, props.currentModel, b) ? 0 : 1;
-                    return am - bm;
-                  })
-                : q.buckets;
-            return (
-              <div
-                key={q.provider}
-                className={active ? `${styles.item} ${styles.itemCur}` : styles.item}
-              >
-                <div className={styles.itemHead}>
-                  <VendorMark kind={q.provider} size="mark" />
-                  <span className={styles.vendor}>{VENDOR_NAME[q.provider]}</span>
-                  {active ? <Tag accent>当前</Tag> : null}
-                  {q.plan_label &&
-                  q.plan_label.trim().toLowerCase() !== VENDOR_NAME[q.provider].toLowerCase() ? (
-                    <Tag>{q.plan_label}</Tag>
-                  ) : null}
-                  {q.stale && q.logged_in ? (
-                    <span className={styles.staleHint}>
-                      {q.checked_at ? `上次 ${clock(q.checked_at)}` : "上次同步"}
-                    </span>
-                  ) : null}
-                </div>
-                {buckets.length > 0 ? (
-                  <QuotaBuckets
-                    zeroAt={5}
-                    lowAt={20}
-                    items={buckets.map((b, idx) => ({
-                      key: `${b.id ?? b.label}:${idx}`,
-                      label: b.label,
-                      remainingPercent: b.remaining_percent,
-                      resetText: formatResetIn(b.resets_at, now),
-                      detail: b.detail ?? null,
-                      paceWarn: isBurnPaceFast(b, now),
-                    }))}
-                  />
-                ) : (
-                  <div className={styles.fallback}>{fallbackSummary(q)}</div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+        list.map((q) => (
+          <div key={q.provider}>
+            <div className={styles.itemHead}>
+              <VendorMark kind={q.provider} />
+              <span className={styles.vendor}>{VENDOR_NAME[q.provider]}</span>
+              {q.plan_label &&
+              q.plan_label.trim().toLowerCase() !== VENDOR_NAME[q.provider].toLowerCase() ? (
+                <span className={styles.plan}>{q.plan_label}</span>
+              ) : null}
+              {q.stale && q.logged_in ? (
+                <span className={styles.staleHint}>
+                  {q.checked_at ? `上次 ${clock(q.checked_at)}` : "上次同步"}
+                </span>
+              ) : null}
+            </div>
+            {q.buckets.length > 0 ? (
+              q.buckets.map((b, idx) => (
+                <QuotaRow key={`${b.id ?? b.label}:${idx}`} bucket={b} now={now} />
+              ))
+            ) : (
+              <div className={styles.fallback}>{fallbackSummary(q)}</div>
+            )}
+          </div>
+        ))
       )}
     </section>
   );
@@ -323,37 +255,31 @@ interface StripEntry {
   label: string;
 }
 
-/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度最小剩余百分比（排除 5 小时窗口）。 */
+/** 一家厂商在总览里显示的剩余百分比：有总额度看总额度，只有互相独立的模型池时看剩余最多的一池。 */
+function stripRemaining(buckets: readonly QuotaBucket[]): number | null {
+  const byScope = new Map<string, number>();
+  for (const b of pickStripBuckets(buckets)) {
+    const pct = normalizeQuotaPercent(b.remaining_percent);
+    if (pct === null) continue;
+    const scope = b.scope ?? "global";
+    byScope.set(scope, Math.min(pct, byScope.get(scope) ?? 100));
+  }
+  if (byScope.size === 0) return null;
+  return byScope.get("global") ?? Math.max(...byScope.values());
+}
+
+/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度剩余（排除 5 小时窗口）。 */
 export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntry[] {
   const onlyMock = quotas.length === 1 && quotas[0]?.provider === "mock";
   const targets: readonly ProviderKind[] = onlyMock ? ["mock"] : MAIN_PROVIDERS;
-  const byProvider = new Map<ProviderKind, ProviderQuota>();
-  for (const q of quotas) byProvider.set(q.provider, q);
-
   return targets.map((provider) => {
-    const q = byProvider.get(provider);
-    let minPct: number | null = null;
-    if (q && (q.logged_in || q.stale)) {
-      for (const b of pickStripBuckets(q.buckets)) {
-        const pct = normalizeQuotaPercent(b.remaining_percent);
-        if (pct === null) continue;
-        if (minPct === null || pct < minPct) minPct = pct;
-      }
-    }
-    return { provider, remaining: minPct, label: VENDOR_NAME[provider] };
+    const q = quotas.find((x) => x.provider === provider);
+    return {
+      provider,
+      remaining: q && (q.logged_in || q.stale) ? stripRemaining(q.buckets) : null,
+      label: VENDOR_NAME[provider],
+    };
   });
-}
-
-function QuotaStripPopoverBody() {
-  const active = useActiveSession();
-  const fallbackProvider = useMesh((s) => s.providers.find((p) => p.available)?.kind ?? "codex");
-  return (
-    <QuotaPopover
-      currentProvider={active?.provider ?? fallbackProvider}
-      currentModel={active?.model ?? ""}
-      hideMobileTitle
-    />
-  );
 }
 
 export const QuotaStrip = memo(function QuotaStrip() {
@@ -396,11 +322,11 @@ export const QuotaStrip = memo(function QuotaStrip() {
               const toneCls =
                 entry.remaining === null
                   ? styles.pctMuted
-                  : entry.remaining <= 5
+                  : entry.remaining <= ZERO_AT
                     ? styles.pctErr
-                    : entry.remaining <= 20
+                    : entry.remaining <= LOW_AT
                       ? styles.pctWarn
-                      : styles.stripPct;
+                      : "";
               return (
                 <span
                   key={entry.provider}
@@ -413,7 +339,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
                 >
                   <span className={styles.cellTop}>
                     <VendorMark kind={entry.provider} />
-                    <span className={toneCls}>
+                    <span className={`${styles.stripPct} ${toneCls}`}>
                       {entry.remaining !== null ? `${entry.remaining}%` : "—"}
                     </span>
                   </span>
@@ -421,7 +347,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
                     <ProgressBar
                       percent={entry.remaining ?? 0}
                       variant="thin"
-                      warnAt={20}
+                      warnAt={LOW_AT}
                       tone="remaining"
                     />
                   </span>
@@ -444,7 +370,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
             role={asSheet ? undefined : "dialog"}
             aria-label={asSheet ? undefined : "官方额度"}
           >
-            <QuotaStripPopoverBody />
+            <QuotaPopover />
           </div>
         </Popover>
       ) : null}

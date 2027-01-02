@@ -3,7 +3,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Lightbox, Toasts } from "../components/overlays";
-import { selectSession } from "../state/actions";
+import { goBack } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
 import { pruneCodeReaderHubs } from "../state/codeReader";
 import {
@@ -175,20 +175,9 @@ export function AppShell() {
         useMesh.setState({ mode: "chat", narrowView: isNarrow ? "list" : s.narrowView });
         return true;
       }
-      if (isNarrow && s.narrowView === "panel") {
-        setNarrowView(s.activeId && sessionById(s.sessions, s.activeId) ? "chat" : "list");
-        return true;
-      }
-      if (isNarrow && s.narrowView === "chat") {
-        const cur = s.activeId ? sessionById(s.sessions, s.activeId) : undefined;
-        if (cur?.parent_id && sessionById(s.sessions, cur.parent_id)) {
-          selectSession(cur.parent_id);
-          return true;
-        }
-        setNarrowView("list");
-        return true;
-      }
-      return false;
+      if (!isNarrow || s.narrowView === "list") return false;
+      goBack();
+      return true;
     }, BACK_PRIORITY.shell);
   }, []);
 

@@ -442,6 +442,10 @@
   }
 }
 
+.infoPath {
+  margin-right: -6px;
+}
+
 .upath span {
   overflow: hidden;
   text-overflow: ellipsis;

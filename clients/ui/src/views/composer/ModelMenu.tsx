@@ -3,10 +3,11 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "../../components/Icon";
 import { useSubmitLock } from "../../components/asyncHooks";
-import { Button, Segmented, Switch } from "../../components/controls";
+import { Button, IconButton, Segmented, Switch } from "../../components/controls";
 import { shouldIgnoreImeKeyDown } from "../../components/keys";
-import { MenuSep, Popover } from "../../components/overlays";
+import { MenuSep, Popover, useNarrowSheet } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
+import { refreshProviders } from "../../state/hubActions";
 import { formatContextTier, modelParams, VENDOR_NAME } from "../../lib/format";
 import {
   type AgentModelSelection,
@@ -19,6 +20,7 @@ import {
 import { usePendingModel } from "../../state/modelSwitch";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
+import type { ModelPref } from "../../protocol";
 import type { ProviderKind, Session } from "../../state/types";
 import layout from "../../components/layout.module.css";
 import styles from "./ModelMenu.module.css";
@@ -27,17 +29,25 @@ const MODEL_SEARCH_THRESHOLD = 8;
 
 type Selection = ModelSelection;
 export type AgentSelection = AgentModelSelection;
+/** 各 Agent 上次用的模型；新建草稿与已有会话共用。 */
+export type AgentModelMemory = Partial<Record<ProviderKind, ModelPref | ModelSelection>>;
 
 export function ModelMenu({
   session,
   busy,
   onChoose,
   onClose,
+  ask,
+  askDisabled,
+  onAskChange,
 }: {
-  session: AgentSelection & Pick<Session, "id"> & { agent_models?: Session["agent_models"] };
+  session: AgentSelection & Pick<Session, "id"> & { agent_models?: AgentModelMemory };
   busy: boolean;
   onChoose?: (next: AgentSelection) => void;
   onClose?: () => void;
+  ask?: boolean;
+  askDisabled?: boolean;
+  onAskChange?: (ask: boolean) => void;
 }) {
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
@@ -45,6 +55,8 @@ export function ModelMenu({
   const offlineLock = !connected;
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
+  const { busy: refreshing, run: runRefresh } = useSubmitLock();
+  const asSheet = useNarrowSheet(true);
   const [query, setQuery] = useState("");
   const pending = usePendingModel(onChoose ? null : session.id);
   const activeSession = useMemo(
@@ -55,12 +67,11 @@ export function ModelMenu({
   const models = useVisibleModels(choice.provider, choice.model);
   const current = models.find((model) => model.id === choice.model);
   const tiers = current?.context_tiers ?? [];
-  const resetProvider = onChoose ? null : session.provider;
 
   useEffect(() => {
     setDraft(null);
     setQuery("");
-  }, [session.id, resetProvider]);
+  }, [session.id, session.provider]);
 
   const showSearch = models.length >= MODEL_SEARCH_THRESHOLD;
   const filteredModels = useMemo(() => {
@@ -143,7 +154,9 @@ export function ModelMenu({
     const pref = saved ?? modelPrefs.by_provider[provider];
     const prior = pref ? prefToSelection(pref) : undefined;
     const { selection } = resolveProviderModel(info, available, prior);
-    setDraft({ provider, ...selection });
+    // 新建会话还没有上下文，点标签直接生效；已有会话要确认后才切换。
+    if (onChoose) onChoose({ provider, ...selection });
+    else setDraft({ provider, ...selection });
   };
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -176,11 +189,6 @@ export function ModelMenu({
       offlineLock
     )
       return;
-    if (onChoose) {
-      onChoose(draft);
-      onClose?.();
-      return;
-    }
     const target = draft;
     runSubmit(async () => {
       const ok = await switchSessionAgent({
@@ -210,38 +218,50 @@ export function ModelMenu({
       onDismiss={onClose}
       className={styles.mpop}
     >
-      {showAgentTabs ? (
-        <div
-          className={styles.agents}
-          role="tablist"
-          aria-label="选择 Agent"
-          onKeyDown={onTabKeyDown}
+      <div className={styles.mhead}>
+        {showAgentTabs ? (
+          <div
+            className={styles.agents}
+            role="tablist"
+            aria-label="选择 Agent"
+            onKeyDown={onTabKeyDown}
+          >
+            {availableProviders.map((p) => {
+              const tabId = `${tablistId}-tab-${p.kind}`;
+              const selected = choice.provider === p.kind;
+              return (
+                <button
+                  key={p.kind}
+                  id={tabId}
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(p.kind, el);
+                    else tabRefs.current.delete(p.kind);
+                  }}
+                  type="button"
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  aria-selected={selected}
+                  aria-controls={panelId}
+                  disabled={isProviderDisabled(p)}
+                  onClick={() => chooseAgent(p.kind)}
+                >
+                  {VENDOR_NAME[p.kind]}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <span className={styles.agents}>{VENDOR_NAME[choice.provider]}</span>
+        )}
+        <IconButton
+          size="sm"
+          title={refreshing ? "刷新中…" : "刷新模型"}
+          disabled={refreshing || offlineLock}
+          onClick={() => runRefresh(refreshProviders)}
         >
-          {availableProviders.map((p) => {
-            const tabId = `${tablistId}-tab-${p.kind}`;
-            const selected = choice.provider === p.kind;
-            return (
-              <button
-                key={p.kind}
-                id={tabId}
-                ref={(el) => {
-                  if (el) tabRefs.current.set(p.kind, el);
-                  else tabRefs.current.delete(p.kind);
-                }}
-                type="button"
-                role="tab"
-                tabIndex={selected ? 0 : -1}
-                aria-selected={selected}
-                aria-controls={panelId}
-                disabled={isProviderDisabled(p)}
-                onClick={() => chooseAgent(p.kind)}
-              >
-                {VENDOR_NAME[p.kind]}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+          <Icon name="refresh" size={13} spin={refreshing} />
+        </IconButton>
+      </div>
       <div
         id={showAgentTabs ? panelId : undefined}
         className={styles.mpanel}
@@ -368,6 +388,17 @@ export function ModelMenu({
           </div>
         ) : null}
       </div>
+      {asSheet && onAskChange ? (
+        <div className={styles.mopt}>
+          需审批
+          <Switch
+            on={Boolean(ask)}
+            label="需审批"
+            disabled={askDisabled}
+            onChange={(next) => onAskChange(next)}
+          />
+        </div>
+      ) : null}
       <div
         className={
           draft
@@ -403,9 +434,7 @@ export function ModelMenu({
                     ? "空闲后可切换"
                     : submitting
                       ? "切换中…"
-                      : onChoose
-                        ? "使用此模型"
-                        : "确认切换"}
+                      : "确认切换"}
           </Button>
         ) : busy ? (
           <span>下一轮生效</span>

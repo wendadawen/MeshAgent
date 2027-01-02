@@ -1,5 +1,12 @@
 /* Mod+K 会话快切列表项专属样式（面板壳样式复用 CommandPalette.module.css）。 */
 
+.status {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 14px;
+}
+
 .body {
   display: flex;
   flex: 1;
@@ -46,8 +53,4 @@
 
 .tagErr {
   color: var(--color-err-fg);
-}
-
-.tagUnread {
-  color: var(--color-accent);
 }

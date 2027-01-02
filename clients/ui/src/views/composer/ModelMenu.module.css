@@ -126,10 +126,21 @@
   white-space: nowrap;
 }
 
-.agents {
+.mhead {
   display: flex;
   flex: none;
+  align-items: center;
+  padding-right: 6px;
+}
+
+.agents {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
   overflow-x: auto;
+  scrollbar-width: none;
   padding: 4px var(--space-2);
   gap: 2px;
 }

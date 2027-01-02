@@ -301,6 +301,50 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
     );
   });
 
+  it("手机长按：松手弹出菜单且不打开会话，按住移动则拖动排序，短按照常打开", () => {
+    vi.useFakeTimers();
+    try {
+      stubInvoke().mockResolvedValue({ type: "sessions", sessions: [] });
+      useMesh.setState({ activeId: null });
+      const view = render(<Sidebar narrow onCollapse={() => {}} />);
+      const items = [...view.container.querySelectorAll<HTMLElement>("[data-pin-id]")];
+      items.forEach((el, i) =>
+        vi
+          .spyOn(el, "getBoundingClientRect")
+          .mockReturnValue(DOMRect.fromRect({ y: i * 56, width: 300, height: 56 })),
+      );
+      const touch = { pointerId: 7, pointerType: "touch", button: 0, clientX: 90 };
+      const press = (title: string, holdMs: number, moveTo?: number) => {
+        const main = screen.getByText(title).closest("button")!;
+        fireEvent.pointerDown(main, { ...touch, clientY: 20 });
+        act(() => vi.advanceTimersByTime(holdMs));
+        if (moveTo) fireEvent.pointerMove(main, { ...touch, clientY: moveTo });
+        fireEvent.pointerUp(main, { ...touch, clientY: moveTo ?? 20 });
+        fireEvent.click(main, { detail: 1 });
+        act(() => vi.advanceTimersByTime(600));
+      };
+
+      press("置顶一", 500);
+      expect(screen.getByRole("menuitem", { name: "归档" })).toBeTruthy();
+      expect(useMesh.getState().activeId).toBeNull();
+      fireEvent.keyDown(document.body, { key: "Escape" });
+
+      press("置顶一", 500, 90);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(
+        [...view.container.querySelectorAll<HTMLElement>("[data-pin-id]")].map(
+          (el) => el.dataset.pinId,
+        ),
+      ).toEqual(["p2", "p1", "p3"]);
+
+      press("普通会话", 80);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(useMesh.getState().activeId).toBe("n1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("重排 RPC 失败时自动回滚至原置顶顺序", async () => {
     stubInvoke().mockRejectedValueOnce(new Error("网络异常"));
     const view = render(<Sidebar narrow={false} onCollapse={() => {}} />);
@@ -317,7 +361,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
     expect(useMesh.getState().sessions.find((s) => s.id === "p1")?.pinned_at).toBe(3_000);
   });
 
-  it("置顶会话展示所属项目名与完整路径提示，无项目显示「无项目」，待审批时与审批摘要同行展示", () => {
+  it("置顶会话展示所属项目名与完整路径提示，无项目显示「无项目」，待审批时第二行不变", () => {
     useMesh.setState({
       sessions: [
         makePinned("p-mesh", "MeshAgent开发", 3_000, "/Users/dev/code/MeshAgent"),
@@ -340,7 +384,8 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
 
     const waitPin = view.container.querySelector('[data-pin-id="p-wait"]') as HTMLElement;
     expect(waitPin.textContent).toContain("DemoApp");
-    expect(waitPin.textContent).toContain("等待审批：运行 cargo test");
+    expect(waitPin.textContent).toContain("待审批");
+    expect(waitPin.textContent).not.toContain("cargo test");
 
     const nonePin = view.container.querySelector('[data-pin-id="p-none"]') as HTMLElement;
     expect(nonePin.textContent).toContain("无项目");

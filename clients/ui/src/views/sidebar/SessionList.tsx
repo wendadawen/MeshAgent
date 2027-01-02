@@ -1,24 +1,20 @@
 // 侧栏会话列表：仅按顶层主会话组织，搜索归并协作记录到原主会话，归档前整体确认活跃工作。
 
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useMountedRef } from "../../components/asyncHooks";
 import { archive, ensureLoaded, pin, reorderPinned, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { escapeCssIdent, RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
-import { baseName, titleOf } from "../../lib/format";
+import { escapeCssIdent } from "../../lib/utils";
+import { baseName, homePath, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { useConfirmAction } from "../hooks";
-import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
+import {
+  archiveWithUndo,
+  ArchiveConfirmDialog,
+  buildArchivePlan,
+  type ArchivePlan,
+} from "./archiveConfirm";
 import {
   selectVisibleSidebarChildren,
   SidebarChildList,
@@ -29,7 +25,6 @@ import { PinnedList } from "./PinnedList";
 import { buildGroupShownAndOffsets, SessionGroupCard, type SessionGroup } from "./SessionGroupCard";
 import { SessionRow, sessionRowHeight } from "./SessionRow";
 import rowStyles from "./SessionRow.module.css";
-import { collectShiftGuardEntries, createSidebarShiftGuard } from "./shiftGuard";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import {
   mergeContentSearchHits,
@@ -58,6 +53,14 @@ function groupByDir(list: Session[]): SessionGroup[] {
     map.set(key, g);
   }
   const groups = [...map.values()];
+  // 不同目录重名时补上级目录，直到能区分开。
+  for (let depth = 2; depth <= 8; depth += 1) {
+    const clashes = groups.filter((g) => groups.some((x) => x !== g && x.name === g.name));
+    if (clashes.length === 0) break;
+    for (const g of clashes) {
+      if (g.dir) g.name = homePath(g.dir).split("/").slice(-depth).join("/");
+    }
+  }
   return [...groups.filter((g) => g.dir !== null), ...groups.filter((g) => g.dir === null)];
 }
 
@@ -91,11 +94,8 @@ export function SessionList(props: {
   pendingArchiveRef.current = pendingArchive;
   const mountedRef = useMountedRef();
   const checkSeqRef = useRef(0);
-  const shiftGuardRef = useRef(createSidebarShiftGuard());
-  const userLayoutChangeRef = useRef(false);
   const lastExpandedActiveRef = useRef<string | null>(null);
   const lastScrolledActiveRef = useRef<string | null>(null);
-  const { armed, trigger, disarm } = useConfirmAction();
 
   useEffect(() => {
     checkSeqRef.current += 1;
@@ -105,25 +105,9 @@ export function SessionList(props: {
     setClosed({});
     setExpanded({});
     setChildModes({});
-    shiftGuardRef.current.reset();
     lastExpandedActiveRef.current = null;
     lastScrolledActiveRef.current = null;
-    disarm();
-  }, [hubId, disarm]);
-
-  // 断线/重连后复位整组归档二次确认危险态，避免重连恢复后误点直接归档（V50-009）。
-  useEffect(() => {
-    if (!connected) disarm();
-  }, [connected, disarm]);
-
-  const markUserLayoutChange = useCallback(() => {
-    userLayoutChangeRef.current = true;
-    shiftGuardRef.current.clearLocks();
-  }, []);
-
-  useEffect(() => {
-    markUserLayoutChange();
-  }, [props.query, markUserLayoutChange]);
+  }, [hubId]);
 
   const {
     top,
@@ -158,63 +142,21 @@ export function SessionList(props: {
     );
   }, [activeId, effectiveActiveId]);
 
-  const { busyChildCounts, waitingCollabNotes } = useMemo(() => {
+  const busyChildCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    const waitNotes = new Map<string, string>();
     for (const s of sessions) {
       if (s.archived || !s.parent_id) continue;
       if (s.status === "running" || s.status === "waiting_approval") {
         counts.set(s.parent_id, (counts.get(s.parent_id) ?? 0) + 1);
       }
-      if (s.status === "waiting_approval" && !waitNotes.has(s.parent_id)) {
-        waitNotes.set(
-          s.parent_id,
-          s.pending_summary ? `协作待处理：${s.pending_summary}` : "协作等待审批或回答",
-        );
-      }
     }
-    return { busyChildCounts: counts, waitingCollabNotes: waitNotes };
+    return counts;
   }, [sessions]);
 
   const handlePrefetch = useCallback((sessionId: string) => {
     if (useMesh.getState().connection.state !== "connected") return;
     void ensureLoaded(sessionId);
   }, []);
-
-  const handleRowClickGuard = useCallback(
-    (sessionId: string, detail: number) =>
-      shiftGuardRef.current.shouldBlockClick(sessionId, detail),
-    [],
-  );
-
-  useLayoutEffect(() => {
-    const container = scrollRef.current;
-    if (!container) return;
-    const entries = collectShiftGuardEntries(container);
-    const userInitiated = userLayoutChangeRef.current;
-    userLayoutChangeRef.current = false;
-    shiftGuardRef.current.record(entries, userInitiated);
-  }, [
-    sessions,
-    closed,
-    expanded,
-    childModes,
-    props.query,
-    props.narrow,
-    effectiveActiveId,
-    scrollRef,
-  ]);
-
-  const archiveIds = useCallback(
-    (ids: string[], epoch: number): Promise<void> =>
-      runWithConcurrency(
-        ids,
-        RPC_FANOUT_CONCURRENCY,
-        (id) => archive(id, true),
-        () => isHubEpoch(epoch),
-      ),
-    [],
-  );
 
   const requestArchive = useCallback(
     async (targets: Session[], title: string) => {
@@ -236,7 +178,7 @@ export function SessionList(props: {
           return;
         }
         if (plan.reasons.length > 0) setPendingArchive({ plan, epoch, hubId: requestHubId });
-        else await archiveIds(plan.sessionIds, epoch);
+        else await archiveWithUndo(plan.sessionIds, plan.title);
       } finally {
         if (checkSeqRef.current === seq) {
           checkingArchiveRef.current = false;
@@ -244,7 +186,7 @@ export function SessionList(props: {
         }
       }
     },
-    [archiveIds, mountedRef],
+    [mountedRef],
   );
 
   const confirmArchive = useCallback(async () => {
@@ -267,82 +209,52 @@ export function SessionList(props: {
     checkingArchiveRef.current = true;
     setCheckingArchive(true);
     try {
-      await archiveIds(remainingIds, current.epoch);
+      await archiveWithUndo(remainingIds, current.plan.title);
     } finally {
       if (checkSeqRef.current === seq) {
         checkingArchiveRef.current = false;
         if (mountedRef.current) setCheckingArchive(false);
       }
     }
-  }, [pendingArchive, archiveIds, mountedRef]);
+  }, [pendingArchive, mountedRef]);
 
-  const handlePin = useCallback(
-    (sessionId: string) => {
-      const state = useMesh.getState();
-      const target = sessionById(state.sessions, sessionId);
-      if (!target || state.connection.state !== "connected") return;
-      markUserLayoutChange();
-      void pin(sessionId, target.pinned_at === null);
-    },
-    [markUserLayoutChange],
-  );
+  const handlePin = useCallback((sessionId: string) => {
+    const state = useMesh.getState();
+    const target = sessionById(state.sessions, sessionId);
+    if (!target || state.connection.state !== "connected") return;
+    void pin(sessionId, target.pinned_at === null);
+  }, []);
 
-  const handleReorderPinned = useCallback(
-    (sessionIds: string[]) => {
-      if (useMesh.getState().connection.state !== "connected") return;
-      markUserLayoutChange();
-      void reorderPinned(sessionIds);
-    },
-    [markUserLayoutChange],
-  );
+  const handleReorderPinned = useCallback((sessionIds: string[]) => {
+    if (useMesh.getState().connection.state !== "connected") return;
+    void reorderPinned(sessionIds);
+  }, []);
 
   const handleArchive = useCallback(
     (sessionId: string) => {
       const state = useMesh.getState();
       const target = sessionById(state.sessions, sessionId);
       if (!target || state.connection.state !== "connected") return;
-      markUserLayoutChange();
       if (target.archived) void archive(sessionId, false);
       else void requestArchive([target], titleOf(target));
     },
-    [requestArchive, markUserLayoutChange],
+    [requestArchive],
   );
 
   const handleSelect = useCallback((sessionId: string) => selectSession(sessionId), []);
-  const handleToggleClosed = useCallback(
-    (key: string, nextClosed: boolean) => {
-      markUserLayoutChange();
-      setClosed((m) => ({ ...m, [key]: nextClosed }));
-    },
-    [markUserLayoutChange],
+  const handleToggleClosed = useCallback((key: string, nextClosed: boolean) => {
+    setClosed((m) => ({ ...m, [key]: nextClosed }));
+  }, []);
+  const handleToggleExpanded = useCallback((key: string, nextExpanded: boolean) => {
+    setExpanded((m) => ({ ...m, [key]: nextExpanded }));
+  }, []);
+  const handleChildMode = useCallback((parentId: string, next: ChildListMode) => {
+    setChildModes((m) => ({ ...m, [parentId]: next }));
+  }, []);
+  const handleArchiveGroup = useCallback(
+    (group: SessionGroup) => void requestArchive(group.sessions, group.name),
+    [requestArchive],
   );
-  const handleToggleExpanded = useCallback(
-    (key: string, nextExpanded: boolean) => {
-      markUserLayoutChange();
-      setExpanded((m) => ({ ...m, [key]: nextExpanded }));
-    },
-    [markUserLayoutChange],
-  );
-  const handleChildMode = useCallback(
-    (parentId: string, next: ChildListMode) => {
-      markUserLayoutChange();
-      setChildModes((m) => ({ ...m, [parentId]: next }));
-    },
-    [markUserLayoutChange],
-  );
-  const handleTriggerGroupArchive = useCallback(
-    (group: SessionGroup) => trigger(group.key, () => requestArchive(group.sessions, group.name)),
-    [trigger, requestArchive],
-  );
-
-  const effectiveNoteOf = (s: Session, note?: string) => {
-    if (note !== undefined) return note;
-    if (s.archived) return undefined;
-    if (s.pending_summary) return s.pending_summary;
-    return waitingCollabParents.has(s.id)
-      ? (waitingCollabNotes.get(s.id) ?? "协作等待审批或回答")
-      : undefined;
-  };
 
   const archiveBusy = checkingArchive || pendingArchive !== null;
 
@@ -369,14 +281,13 @@ export function SessionList(props: {
         waitingCollab={waitingCollab}
         busyChildCount={s.archived ? 0 : (busyChildCounts.get(s.id) ?? 0)}
         project={project}
-        note={effectiveNoteOf(s, note)}
+        note={note}
         twoLine={twoLine}
         actionsDisabled={!connected || archiveBusy}
         onSelect={handleSelect}
         onPin={handlePin}
         onArchive={handleArchive}
         onPrefetch={handlePrefetch}
-        onRowClickGuard={handleRowClickGuard}
       />
     );
     if (!kids || kids.length === 0) return parentNode;
@@ -432,7 +343,6 @@ export function SessionList(props: {
       lastExpandedActiveRef.current = effectiveActiveId;
       const ownerGroup = groups.find((g) => g.sessions.some((s) => s.id === effectiveActiveId));
       if (ownerGroup && closed[ownerGroup.key]) {
-        markUserLayoutChange();
         setClosed((m) => (m[ownerGroup.key] ? { ...m, [ownerGroup.key]: false } : m));
         return;
       }
@@ -491,7 +401,6 @@ export function SessionList(props: {
     busyCollabParents,
     childCountsByParent,
     scrollRef,
-    markUserLayoutChange,
   ]);
   const hits = useMemo(() => (q ? searchMainSessions(sessions, q) : []), [q, sessions]);
   const {
@@ -578,7 +487,6 @@ export function SessionList(props: {
           narrow={props.narrow}
           online={connected}
           checkingArchive={archiveBusy}
-          armed={armed === g.key}
           activeId={effectiveActiveId}
           waitingCollabParents={waitingCollabParents}
           busyCollabParents={busyCollabParents}
@@ -586,7 +494,7 @@ export function SessionList(props: {
           scrollRef={scrollRef}
           onToggleClosed={handleToggleClosed}
           onToggleExpanded={handleToggleExpanded}
-          onTriggerArchive={handleTriggerGroupArchive}
+          onArchive={handleArchiveGroup}
           renderRow={(s) => row(s, undefined, undefined, undefined, true)}
         />
       ))}

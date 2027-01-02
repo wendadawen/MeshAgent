@@ -3,7 +3,7 @@
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
-import { Button, StatusDot } from "../../components/controls";
+import { Button, IconButton, StatusDot } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover, useNarrowSheet } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
@@ -13,33 +13,14 @@ import { loadPending, switchHub } from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { PendingItem } from "../../state/types";
+import { needsUser, type PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useHubActionLock, useNow } from "../hooks";
 import { safeBidiText } from "../../lib/format";
+import { handleMenuKeyNav } from "./PressMenu";
 import { SidebarActiveCtx } from "./SessionRow";
 import layout from "../../components/layout.module.css";
 import styles from "./SidebarMenus.module.css";
-
-function handleMenuKeyNav(e: globalThis.KeyboardEvent) {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
-  const root = e.currentTarget;
-  if (!(root instanceof HTMLElement)) return;
-  const items = Array.from(
-    root.querySelectorAll<HTMLButtonElement>(
-      '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)',
-    ),
-  );
-  if (items.length === 0) return;
-  e.preventDefault();
-  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-  let nextIdx = 0;
-  if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
-  else if (e.key === "ArrowUp")
-    nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
-  else if (e.key === "End") nextIdx = items.length - 1;
-  items[nextIdx]?.focus({ preventScroll: true });
-}
 
 export function HubMenu() {
   const [open, setOpen] = useState(false);
@@ -176,7 +157,7 @@ export function InboxMenu() {
   const waitingVersion = useMemo(() => {
     const parts: string[] = [];
     for (const s of sessions) {
-      if (!s.archived && (s.status === "waiting_approval" || Boolean(s.pending_summary))) {
+      if (needsUser(s)) {
         parts.push(`${s.id}:${s.status}:${s.pending_summary ?? ""}`);
       }
     }
@@ -242,18 +223,19 @@ export function InboxMenu() {
   if (items.length === 0) return null;
   return (
     <div className={styles.anchor} ref={ref}>
-      <button
-        type="button"
+      <IconButton
+        title="待处理"
+        aria-label={`待处理 ${items.length}`}
+        active={open}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? inboxId : undefined}
         className={styles.inbox}
         onClick={() => setOpen((v) => !v)}
       >
-        <Icon name="inbox" size={15} className={styles.inboxIco} />
-        待处理
+        <Icon name="inbox" size={16} />
         <span className={styles.badge}>{items.length}</span>
-      </button>
+      </IconButton>
       {open ? (
         <InboxPopover
           key={hubId ?? "none"}
@@ -345,14 +327,18 @@ function InboxPopover(props: {
           const disabled = !props.online || busyIds.has(itemKey) || resolved;
           return (
             <div key={itemKey} className={styles.ibxItem}>
-              <div className={styles.ibxHead}>
+              <button
+                type="button"
+                className={styles.ibxHead}
+                onClick={() => props.onOpen(item.sessionId)}
+              >
                 <StatusDot tone="waiting" />
                 {s ? <VendorMark kind={s.provider} /> : null}
                 <span className={layout.truncateFlex}>
                   <bdi>{safeBidiText(titleOf(s))}</bdi>
                 </span>
                 <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
-              </div>
+              </button>
               {parent ? (
                 <div className={styles.ibxSub}>
                   子会话 · <bdi>{safeBidiText(titleOf(parent))}</bdi>
@@ -370,16 +356,6 @@ function InboxPopover(props: {
                   ) : null}
                   <div className={styles.ibxActs}>
                     <Button
-                      variant="primary"
-                      size="xs"
-                      disabled={disabled}
-                      onClick={() =>
-                        submitItem(itemKey, () => decide(item.sessionId, item.id, "allow"))
-                      }
-                    >
-                      允许
-                    </Button>
-                    <Button
                       size="xs"
                       disabled={disabled}
                       onClick={() =>
@@ -388,9 +364,15 @@ function InboxPopover(props: {
                     >
                       拒绝
                     </Button>
-                    <span className={styles.spacer} />
-                    <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                      查看
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      disabled={disabled}
+                      onClick={() =>
+                        submitItem(itemKey, () => decide(item.sessionId, item.id, "allow"))
+                      }
+                    >
+                      允许
                     </Button>
                   </div>
                 </>
@@ -422,12 +404,6 @@ function InboxPopover(props: {
                       ))}
                     </div>
                   ) : null}
-                  <div className={styles.ibxActs}>
-                    <span className={styles.spacer} />
-                    <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                      查看
-                    </Button>
-                  </div>
                 </>
               )}
             </div>

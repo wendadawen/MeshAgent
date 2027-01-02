@@ -232,10 +232,10 @@ describe("停靠决策卡与子会话原地审批", () => {
       }),
     );
 
-    // 协作区子会话行展示真实标题与运行耗时。
+    // 协作区子会话行展示真实标题与需要处理的状态。
     fireEvent.click(screen.getByRole("button", { name: /协作/ }));
-    expect(screen.getByText(child.title)).toBeTruthy();
-    expect(screen.getByText(/12s/)).toBeTruthy();
+    const childRow = screen.getByText(child.title).closest("button")!;
+    expect(childRow.textContent).toContain("待审批");
   });
 
   it("多题提问支持 1/N 步进向导、单选 200ms 自动翻页（末题不自动提交）、数字键与切会话保答案", () => {

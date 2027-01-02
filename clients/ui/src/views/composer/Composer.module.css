@@ -352,8 +352,10 @@
     inset: -4px -3px;
   }
 
+  /* 手机上全自动是常态，不占位置；开关在模型菜单里，只有「需审批」才显示盾牌提醒。 */
   .grip,
-  .permLabel {
+  .permLabel,
+  .permAuto {
     display: none;
   }
 

@@ -1,8 +1,7 @@
-// Phase 4-A4 综合单测：视觉退让、PREVIEW=3 放行、500ms shiftGuard、悬停预加载、
+// Phase 4-A4 综合单测：视觉退让、PREVIEW=3 放行、悬停预加载、
 // 顶栏待处理分诊跳转、Mod+K 快切、Ctrl+Tab 乒乓、布局持久化与最大化、窄屏 FAB 与 Bottom Sheet。
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dialog } from "../src/components/overlays";
 import * as actionsMod from "../src/state/actions";
@@ -23,7 +22,6 @@ import { TopBar } from "../src/views/chat/TopBar";
 import { QuickSwitcher } from "../src/views/sidebar/QuickSwitcher";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { SessionRow } from "../src/views/sidebar/SessionRow";
-import { SHIFT_GUARD_MS, createSidebarShiftGuard } from "../src/views/sidebar/shiftGuard";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { DEFAULT_TEST_CAPS, testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
@@ -51,7 +49,7 @@ function mockMatchMedia(hoverFine: boolean) {
   }));
 }
 
-describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () => {
+describe("侧栏视觉退让、PREVIEW=3与悬停预加载", () => {
   beforeEach(() => {
     resetMruSessions();
     usePrefs.setState({
@@ -74,31 +72,39 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
   });
 
   it("SessionRow 正确标记视觉退让分级，不展示突兀的历史子会话计数角标，活跃协作仅用左侧状态点表达", () => {
-    const cases: { session: Session; waitingCollab?: boolean; busyChild?: number; exp: string }[] =
-      [
-        { session: makeSession({ id: "i", title: "空闲" }), exp: "idle" },
-        { session: makeSession({ id: "r", title: "运行中", status: "running" }), exp: "running" },
-        { session: makeSession({ id: "u", title: "未读完成", unread: true }), exp: "unread" },
-        {
-          session: makeSession({ id: "e", title: "未读失败", status: "error", unread: true }),
-          exp: "error",
-        },
-        {
-          session: makeSession({ id: "w", title: "待审批", status: "waiting_approval" }),
-          exp: "waiting",
-        },
-        {
-          session: makeSession({ id: "wc", title: "子审批冒泡" }),
-          waitingCollab: true,
-          busyChild: 1,
-          exp: "waiting",
-        },
-        {
-          session: makeSession({ id: "rc", title: "子运行中" }),
-          busyChild: 2,
-          exp: "running",
-        },
-      ];
+    const cases: {
+      session: Session;
+      waitingCollab?: boolean;
+      busyChild?: number;
+      exp: string;
+      word?: string;
+    }[] = [
+      { session: makeSession({ id: "i", title: "空闲" }), exp: "idle" },
+      { session: makeSession({ id: "r", title: "运行中", status: "running" }), exp: "running" },
+      { session: makeSession({ id: "u", title: "未读完成", unread: true }), exp: "unread" },
+      {
+        session: makeSession({ id: "e", title: "未读失败", status: "error", unread: true }),
+        exp: "error",
+        word: "出错",
+      },
+      {
+        session: makeSession({ id: "w", title: "等命令", status: "waiting_approval" }),
+        exp: "waiting",
+        word: "待审批",
+      },
+      {
+        session: makeSession({ id: "wc", title: "子命令冒泡" }),
+        waitingCollab: true,
+        busyChild: 1,
+        exp: "waiting",
+        word: "待审批",
+      },
+      {
+        session: makeSession({ id: "rc", title: "子运行中" }),
+        busyChild: 2,
+        exp: "running",
+      },
+    ];
     for (const c of cases) {
       const view = render(
         <SessionRow
@@ -114,6 +120,9 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
       );
       const row = view.container.querySelector(`[data-session-id="${c.session.id}"]`);
       expect(row?.getAttribute("data-attention")).toBe(c.exp);
+      for (const word of ["待审批", "出错"]) {
+        expect(view.queryAllByText(word)).toHaveLength(word === c.word ? 1 : 0);
+      }
       expect(row?.querySelector('button[title*="子会话"]')).toBeNull();
       expect(row?.querySelector('[aria-label*="个协作"]')).toBeNull();
       view.unmount();
@@ -154,44 +163,27 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
     expect(groupHeader?.textContent).toContain("1");
   });
 
-  it("shiftGuard 在非用户重排后锁定 500ms 阻止指针误击，放行键盘激活与用户主动操作", () => {
-    let clock = 1_000;
-    const guard = createSidebarShiftGuard({ lockMs: SHIFT_GUARD_MS, now: () => clock });
-    guard.record([
-      { id: "a", top: 0 },
-      { id: "b", top: 32 },
-    ]);
-    expect(guard.isLocked("a")).toBe(false);
-
-    // 后台事件导致 b 上浮、a 下移：两者均锁定 500ms。
-    guard.record([
-      { id: "b", top: 0 },
-      { id: "a", top: 32 },
-    ]);
-    expect(guard.isLocked("a")).toBe(true);
-    expect(guard.shouldBlockClick("a", 1)).toBe(true);
-    expect(guard.shouldBlockClick("a", 0)).toBe(false); // 键盘激活放行
-
-    clock += SHIFT_GUARD_MS - 1;
-    expect(guard.isLocked("a")).toBe(true);
-    clock += 1;
-    expect(guard.isLocked("a")).toBe(false);
-
-    // 用户主动触发变更立刻解除锁定。
-    guard.record([
-      { id: "a", top: 0 },
-      { id: "b", top: 32 },
-    ]);
-    expect(guard.isLocked("a")).toBe(true);
-    guard.record(
-      [
-        { id: "b", top: 0 },
-        { id: "a", top: 32 },
-      ],
-      true,
-    );
-    expect(guard.isLocked("a")).toBe(false);
-    expect(guard.isLocked("b")).toBe(false);
+  it("会话开始等审批时行高不变、命令不进列表，移位后的第一次点击立即打开会话", () => {
+    const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
+    const busy = makeSession({ id: "a", title: "改下载", status: "running", updated_at: 3_000 });
+    const other = makeSession({ id: "b", title: "看报告", updated_at: 2_000 });
+    useMesh.setState({ sessions: [busy, other], activeId: null });
+    const view = render(<SessionList query="" narrow={false} />);
+    const rowClass = () => view.container.querySelector('[data-session-id="a"]')!.className;
+    expect(rowClass()).not.toContain("rowSub");
+    act(() => {
+      useMesh.setState({
+        sessions: [
+          other,
+          { ...busy, status: "waiting_approval", pending_summary: "git push origin main" },
+          makeSession({ id: "k", title: "子代理", parent_id: "b", status: "running" }),
+        ],
+      });
+    });
+    expect(rowClass()).not.toContain("rowSub");
+    expect(view.queryByText(/git push/)).toBeNull();
+    fireEvent.click(view.getByText("看报告"), { detail: 1 });
+    expect(selectSpy).toHaveBeenCalledWith("b");
   });
 
   it("SessionRow 仅在桌面 hover 设备悬停满 150ms 后触发预加载，提前移出则取消", () => {
@@ -222,58 +214,6 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
     vi.advanceTimersByTime(150);
     expect(onPrefetch).toHaveBeenCalledTimes(1);
     expect(onPrefetch).toHaveBeenCalledWith("pref-1");
-  });
-
-  it("侧栏正常滚动导致视口坐标偏移 >12px 后，立即点击会话行绝不被 shiftGuard 误吞", () => {
-    vi.useFakeTimers();
-    const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
-    const s1 = makeSession({ id: "sc-1", title: "滚动会话一", updated_at: 2_000 });
-    const s2 = makeSession({ id: "sc-2", title: "滚动会话二", updated_at: 1_000 });
-    useMesh.setState({ sessions: [s1, s2], activeId: null });
-
-    let scrollTop = 0;
-    const containerTop = 100;
-    const contentTops: Record<string, number> = { "sc-1": 0, "sc-2": 44 };
-
-    function ScrollHarness() {
-      const ref = useRef<HTMLDivElement | null>(null);
-      return (
-        <div ref={ref} data-testid="scroll-host">
-          <SessionList query="" narrow={false} scrollRef={ref} />
-        </div>
-      );
-    }
-
-    const view = render(<ScrollHarness />);
-    const host = view.getByTestId("scroll-host");
-    Object.defineProperty(host, "scrollTop", {
-      get: () => scrollTop,
-      configurable: true,
-    });
-    vi.spyOn(host, "getBoundingClientRect").mockImplementation(
-      () => ({ top: containerTop }) as DOMRect,
-    );
-    for (const id of ["sc-1", "sc-2"]) {
-      const el = view.container.querySelector(`[data-session-id="${id}"]`) as HTMLElement;
-      vi.spyOn(el, "getBoundingClientRect").mockImplementation(
-        () => ({ top: containerTop + contentTops[id]! - scrollTop }) as DOMRect,
-      );
-    }
-
-    // 先记录稳定基线并等待初始布局锁窗口过期，随后模拟用户向下滚动 80px 并触发后台重绘。
-    act(() => {
-      useMesh.setState({ sessions: [{ ...s1 }, { ...s2 }] });
-    });
-    vi.advanceTimersByTime(SHIFT_GUARD_MS + 50);
-
-    scrollTop = 80;
-    act(() => {
-      useMesh.setState({ sessions: [{ ...s1 }, { ...s2, unread: true }] });
-    });
-
-    // 滚动后 0ms 内立即用真实指针点击（detail=1），绝不被 shiftGuard 吞掉。
-    fireEvent.click(view.getByText("滚动会话二"), { detail: 1 });
-    expect(selectSpy).toHaveBeenCalledWith("sc-2");
   });
 });
 
@@ -355,9 +295,13 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
       });
     });
 
-    const pill = view.getByRole("button", { name: "待处理 2，跳到下一待处理会话" });
+    const pill = view.getByRole("button", { name: "待处理 1，跳到下一待处理会话" });
     fireEvent.click(pill);
     expect(selectSpy).toHaveBeenCalledWith("w");
+
+    // 未读不算待处理；手机返回首页就能看到，不放在返回键旁边。
+    view.rerender(<TopBar session={cur} narrow collapsed={false} onExpand={() => {}} />);
+    expect(view.queryByLabelText(/待处理/)).toBeNull();
 
     // 桌面端侧栏已展开时隐藏顶栏待处理胶囊，避免与侧栏收件箱重复。
     view.rerender(<TopBar session={cur} narrow={false} collapsed={false} onExpand={() => {}} />);

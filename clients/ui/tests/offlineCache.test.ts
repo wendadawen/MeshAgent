@@ -6,11 +6,7 @@ import type { Reply } from "../src/protocol";
 import { removeHub, startConnection } from "../src/state/connection";
 import { hydrateHubOffline } from "../src/state/hubSync";
 import { applyCollabTurnUpdated, patchCollabOnSessionUpdated } from "../src/state/collabModel";
-import {
-  getNewChatProviderSelection,
-  patchNewChatDraft,
-  switchHubDrafts,
-} from "../src/state/drafts";
+import { patchNewChatDraft, switchHubDrafts } from "../src/state/drafts";
 import {
   CACHE_SCHEMA_VERSION,
   OFFLINE_CACHE_LIMITS,
@@ -509,8 +505,8 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       { selected: codexSel },
     );
     draft = patchNewChatDraft(draft, { selected: claudeSel });
-    expect(getNewChatProviderSelection(draft, "codex")).toEqual(codexSel);
-    expect(getNewChatProviderSelection(draft, "claude")).toEqual(claudeSel);
+    expect(draft.selectedByProvider?.codex).toEqual(codexSel);
+    expect(draft.selectedByProvider?.claude).toEqual(claudeSel);
     expect(Object.prototype.hasOwnProperty.call(draft.selectedByProvider, "__proto__")).toBe(false);
     expect(Object.prototype.hasOwnProperty.call(draft.selectedByProvider, "constructor")).toBe(
       false,

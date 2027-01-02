@@ -1,4 +1,4 @@
-// 线性图标与厂商标识：小标（18px）、图块（34px）与空态大图块（52px）。
+// 线性图标与厂商标识：小标（16px 无底色）、图块（34px）与空态大图块（52px）。
 
 import type { ProviderKind } from "../protocol";
 import { ICONS, VENDOR_GLYPHS, type IconName } from "./iconPaths";
@@ -34,9 +34,9 @@ function VendorGlyph(props: { kind: ProviderKind; size?: number }) {
   );
 }
 
-const MARK_GLYPH = { mark: 15, tile: 25, hero: 38 } as const;
+const MARK_GLYPH = { mark: 16, tile: 25, hero: 38 } as const;
 
-/** 厂商色标识：mark 18px 小标、tile 34px 图块、hero 52px 空态图块。 */
+/** 厂商色标识：mark 16px 无底色小标、tile 34px 图块、hero 52px 空态图块。 */
 export function VendorMark(props: {
   kind: ProviderKind;
   size?: keyof typeof MARK_GLYPH;

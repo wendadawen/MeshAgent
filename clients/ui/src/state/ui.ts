@@ -12,13 +12,14 @@ import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
 import { markLeftSessionRead } from "./sessionRead";
-import { toast, useMesh, type Dialog } from "./store";
+import { toast, useMesh, type Dialog, type MeshState } from "./store";
 import type {
   Draft,
   ImageAttachment,
   NarrowView,
   PanelState,
   PanelTab,
+  ReturnPoint,
   ReviewFileItem,
   WorkspaceReturnTarget,
 } from "./types";
@@ -183,6 +184,18 @@ export function closeDialog() {
 
 export function openLightbox(src: string | null) {
   useMesh.setState({ lightbox: src });
+}
+
+/** 切到另一会话后的来路：首页、设置或宽屏出发清空；目标已在来路上时退到那一格，不来回打转。 */
+export function nextReturnStack(
+  s: Pick<MeshState, "activeId" | "mode" | "narrowView" | "returnStack">,
+  sessionId: string,
+): ReturnPoint[] {
+  if (!isNarrowViewport() || !s.activeId || s.mode !== "chat" || s.narrowView === "list") return [];
+  if (s.activeId === sessionId) return s.returnStack;
+  const stack = [...s.returnStack, { sessionId: s.activeId, view: s.narrowView }];
+  const seen = stack.findIndex((p) => p.sessionId === sessionId);
+  return seen < 0 ? stack : stack.slice(0, seen);
 }
 
 /** 填入草稿并让输入框获得焦点（空会话的建议用）。 */

@@ -1,4 +1,4 @@
-/* 新建会话页样式：极简无框画布，全页仅输入舱为实体卡片，Agent 切换与目录条均采用无框行内轻交互。 */
+/* 新建会话页样式：目录一行加输入框；桌面居中，手机贴底紧挨键盘。 */
 
 .screen {
   position: relative;
@@ -62,282 +62,89 @@
   align-items: center;
   justify-content: center;
   min-height: 0;
+  padding: var(--space-6);
   overflow-y: auto;
-  padding: var(--space-6) var(--space-6) var(--space-8);
-  gap: var(--space-3);
 }
 
 .stage {
-  display: flex;
   flex: none;
-  flex-direction: column;
-  align-items: center;
   width: min(100%, 640px);
 }
 
-.heroWrap {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  align-items: center;
-  width: 100%;
-  gap: var(--space-4);
-}
-
-.hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-2);
-  text-align: center;
-}
-
-.title {
-  margin: 0;
-  font-size: var(--fs-xl);
-  font-weight: 600;
-  letter-spacing: var(--ls-tight);
-  line-height: 1.3;
-  color: var(--color-text);
-}
-
-.subtitle {
-  margin: 0;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-.agentBar {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-  touch-action: pan-x;
-}
-
-.agentSeg {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px 0 8px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  font-size: var(--fs-sm);
-  font-weight: 400;
-  color: var(--color-text-3);
-  white-space: nowrap;
-  transition:
-    background-color 0.14s var(--ease),
-    color 0.14s var(--ease);
-}
-
-.agentSegOn {
-  background: var(--color-hover);
-  color: var(--color-text);
-  font-weight: 500;
-}
-
-.dirStrip {
+.dirBar {
   display: flex;
   align-items: center;
-  width: 100%;
-  margin-top: var(--space-2);
-  overflow-x: auto;
-  scrollbar-width: none;
-  touch-action: pan-x;
-  overscroll-behavior-x: contain;
-}
-
-.dirTrack {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  margin: 0 auto;
+  gap: 8px;
+  height: 32px;
+  margin-bottom: 6px;
   padding: 0 4px;
 }
 
-.dirGroup {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
+.dirAnchor {
   min-width: 0;
-  max-width: min(56vw, 320px);
 }
 
-.dirGroupEmpty {
-  flex: none;
-  max-width: none;
-}
-
-.dirSep {
-  flex: none;
-  width: 1px;
-  height: 12px;
-  margin: 0 4px;
-  background: var(--color-line-strong);
-}
-
-.dirRow {
+.dirBtn {
   display: inline-flex;
-  flex: 0 1 auto;
   align-items: center;
   gap: 6px;
-  min-width: 0;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  text-align: left;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  color: var(--color-text-3);
   transition: background-color 0.14s var(--ease);
 }
 
-.dirRow:active {
+.dirBtn:active {
   background: var(--color-active);
 }
 
-.dirClearBtn {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-4);
-  transition:
-    background-color 0.14s var(--ease),
-    color 0.14s var(--ease);
-}
-
-.dirClearBtn:disabled {
-  opacity: 0.4;
-}
-
-.dirIcon {
-  flex: none;
-  color: var(--color-text-4);
-}
-
-.dirIconOn {
-  flex: none;
-  color: var(--color-text-2);
-}
-
-.dirName,
-.dirNameMuted {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--fs-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .dirName {
+  overflow: hidden;
+  font-size: var(--fs-ui);
   font-weight: 500;
   color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.dirNameMuted {
-  font-weight: 400;
-  color: var(--color-text-3);
+.dirError {
+  flex: none;
+  font-size: var(--fs-sm);
+  color: var(--color-err-fg);
 }
 
-.dirPath {
-  flex: 0 2 auto;
+.dirError button {
+  padding: 4px 6px;
+  color: var(--color-accent);
+}
+
+.dirItem {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.dirItemPath {
   min-width: 0;
   overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dirChev {
-  flex: none;
-  color: var(--color-text-4);
-}
-
-.quickBar {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-}
-
-.quickChip {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  max-width: 148px;
-  height: 26px;
-  padding: 0 7px;
-  border-radius: var(--radius-sm);
-  background: transparent;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
-  white-space: nowrap;
-  transition:
-    background-color 0.14s var(--ease),
-    color 0.14s var(--ease);
-}
-
-.quickChipText {
-  overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.quickChip:disabled {
-  opacity: 0.45;
-}
-
-@media (hover: hover) {
-  .agentBar::-webkit-scrollbar,
-  .dirStrip::-webkit-scrollbar {
-    display: none;
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .agentSeg:not(.agentSegOn):hover {
+  .dirBtn:hover {
     background: var(--color-hover);
-    color: var(--color-text);
-  }
-
-  .dirRow:hover {
-    background: var(--color-hover);
-  }
-
-  .dirClearBtn:not(:disabled):hover {
-    background: var(--color-hover);
-    color: var(--color-text-2);
-  }
-
-  .quickChip:not(:disabled):hover {
-    background: var(--color-hover);
-    color: var(--color-text);
   }
 }
 
-:global([data-kb-focus="1"]) .agentSeg:focus-visible,
-:global([data-kb-focus="1"]) .dirRow:focus-visible,
-:global([data-kb-focus="1"]) .dirClearBtn:focus-visible,
-:global([data-kb-focus="1"]) .quickChip:focus-visible {
+:global([data-kb-focus="1"]) .dirBtn:focus-visible {
   outline: none;
   box-shadow: inset 0 0 0 2px var(--color-accent-ring);
-}
-
-.composeDock {
-  flex: none;
-  width: min(100%, 640px);
 }
 
 .dialogConfirm {
@@ -358,88 +165,13 @@
 }
 
 @media (max-width: 959px) {
-  .layout {
-    justify-content: flex-start;
-    align-items: stretch;
-    gap: 0;
-    padding: 0;
-    overflow: hidden;
-  }
-
-  .stage {
-    flex: 1;
-    width: 100%;
-    min-height: 0;
-    overflow-y: auto;
-    padding: var(--space-4) var(--space-4) var(--space-3);
-  }
-
-  .heroWrap {
-    gap: var(--space-4);
-    margin: auto 0;
-  }
-
   /* 窄屏 AppShell 主容器已统一适配底部安全区，留出与 ChatView 一致的四边阴影净空。 */
-  .composeDock {
-    width: 100%;
+  .layout {
+    justify-content: flex-end;
     padding: var(--space-2) var(--space-4) var(--space-4);
-    background: var(--color-bg);
   }
 
-  .agentSeg {
-    height: 34px;
-    padding: 0 11px 0 8px;
-  }
-
-  .dirStrip {
-    padding: 0;
-  }
-
-  .dirGroup {
-    max-width: 70vw;
-  }
-
-  .dirRow {
-    height: 32px;
-    padding: 0 8px;
-  }
-
-  .dirClearBtn {
-    width: 28px;
-    height: 28px;
-  }
-
-  .dirPath {
-    display: none;
-  }
-
-  .quickChip {
-    height: 30px;
-    padding: 0 8px;
-  }
-}
-
-@media (max-width: 959px) and (max-height: 560px) {
-  .stage {
-    padding: var(--space-2) var(--space-4);
-  }
-
-  .heroWrap {
-    gap: var(--space-3);
-  }
-
-  .hero {
-    gap: var(--space-1);
-  }
-
-  .title {
-    font-size: var(--fs-lg);
-  }
-}
-
-@media (max-width: 959px), (pointer: coarse) {
-  .agentSeg,
-  .quickChip {
-    min-height: 32px;
+  .dirName {
+    font-size: var(--fs-body);
   }
 }

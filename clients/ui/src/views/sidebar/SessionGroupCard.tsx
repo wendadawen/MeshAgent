@@ -2,11 +2,14 @@
 
 import { useMemo, type ReactNode, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { MenuItem } from "../../components/overlays";
+import { homePath } from "../../lib/format";
 import { openNewChat } from "../../state/actions";
 import { attentionOf } from "../../state/triage";
-import type { Session } from "../../state/types";
+import { needsUser, type Session } from "../../state/types";
 import { childRowHeight } from "./ChildSessionRow";
+import { PressMenu, usePressMenu } from "./PressMenu";
 import { sessionRowHeight } from "./SessionRow";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./SessionList.module.css";
@@ -31,8 +34,7 @@ export function buildGroupShownAndOffsets(
   childCountsByParent?: ReadonlyMap<string, number>,
 ): { shown: Session[]; rowOffsets: number[] } {
   const mustKeep = (s: Session) =>
-    s.status === "waiting_approval" ||
-    (!s.archived && Boolean(s.pending_summary)) ||
+    needsUser(s) ||
     waitingCollabParents.has(s.id) ||
     s.status === "running" ||
     busyCollabParents.has(s.id) ||
@@ -48,9 +50,8 @@ export function buildGroupShownAndOffsets(
   const kidH = childRowHeight(narrow);
   for (let i = 0; i < shown.length; i += 1) {
     const s = shown[i]!;
-    const twoLine = !s.archived && (Boolean(s.pending_summary) || waitingCollabParents.has(s.id));
     const kids = childCountsByParent?.get(s.id) ?? 0;
-    total += sessionRowHeight(narrow, twoLine) + kids * kidH;
+    total += sessionRowHeight(narrow) + kids * kidH;
     rowOffsets[i + 1] = total;
   }
   return { shown, rowOffsets };
@@ -92,7 +93,6 @@ export function SessionGroupCard(props: {
   narrow: boolean;
   online: boolean;
   checkingArchive: boolean;
-  armed: boolean;
   activeId: string | null;
   waitingCollabParents: ReadonlySet<string>;
   busyCollabParents: ReadonlySet<string>;
@@ -100,7 +100,7 @@ export function SessionGroupCard(props: {
   scrollRef?: RefObject<HTMLDivElement | null>;
   onToggleClosed: (key: string, nextClosed: boolean) => void;
   onToggleExpanded: (key: string, nextExpanded: boolean) => void;
-  onTriggerArchive: (group: SessionGroup) => void;
+  onArchive: (group: SessionGroup) => void;
   renderRow: (session: Session) => ReactNode;
 }) {
   const {
@@ -110,6 +110,8 @@ export function SessionGroupCard(props: {
     waitingCollabParents,
     busyCollabParents,
   } = props;
+  const menu = usePressMenu();
+  const closeMenu = () => menu.setOpen(false);
   const { shown, rowOffsets } = useMemo(
     () =>
       buildGroupShownAndOffsets(
@@ -145,6 +147,7 @@ export function SessionGroupCard(props: {
           className={styles.groupMain}
           title={g.dir ?? undefined}
           onClick={() => props.onToggleClosed(g.key, !isClosed)}
+          {...menu.bind}
         >
           <Icon name={isClosed ? "folder" : "chevD"} size={15} className={styles.groupIco} />
           <span className={styles.groupName}>{g.name}</span>
@@ -155,29 +158,20 @@ export function SessionGroupCard(props: {
             </span>
           ) : null}
         </button>
+        {menu.open ? (
+          <PressMenu title={g.dir ? homePath(g.dir) : g.name} label="项目操作" onClose={closeMenu}>
+            <MenuItem
+              icon="archive"
+              disabled={!props.online || props.checkingArchive}
+              label={`归档 ${g.sessions.length} 个会话`}
+              onClick={() => {
+                closeMenu();
+                props.onArchive(g);
+              }}
+            />
+          </PressMenu>
+        ) : null}
         <span className={styles.groupActs}>
-          {!props.narrow ? (
-            props.armed ? (
-              <Button
-                size="xs"
-                variant="danger"
-                disabled={!props.online || props.checkingArchive}
-                onClick={() => props.onTriggerArchive(g)}
-              >
-                归档 {g.sessions.length}
-              </Button>
-            ) : (
-              <IconButton
-                size="row"
-                className={styles.groupAct}
-                disabled={!props.online || props.checkingArchive}
-                title={`归档「${g.name}」全部 ${g.sessions.length} 个会话`}
-                onClick={() => props.onTriggerArchive(g)}
-              >
-                <Icon name="archive" size={14} />
-              </IconButton>
-            )
-          ) : null}
           <IconButton
             size="row"
             className={styles.groupAct}
@@ -194,7 +188,7 @@ export function SessionGroupCard(props: {
           {props.scrollRef ? (
             <SidebarVirtualList
               items={shown}
-              rowHeight={sessionRowHeight(props.narrow, false)}
+              rowHeight={sessionRowHeight(props.narrow)}
               offsets={rowOffsets}
               scrollRef={props.scrollRef}
               renderItem={(s) => props.renderRow(s)}

@@ -4,7 +4,8 @@ import { Button } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { useMesh } from "../../state/store";
+import { archive, pin, reorderPinned } from "../../state/actions";
+import { dismissToast, toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { listBgTasks } from "../../state/workspace";
 import { useModalBack } from "../hooks";
@@ -81,6 +82,43 @@ export async function buildArchivePlan(
   ].filter((x): x is string => Boolean(x));
 
   return { title, sessionIds: latest.live.map((s) => s.id), reasons };
+}
+
+/** 归档一组会话，成功后弹出可撤销提示；撤销时一并恢复原来的置顶与顺序。 */
+export async function archiveWithUndo(ids: string[], title: string) {
+  const epoch = currentHubEpoch();
+  const before = useMesh.getState().sessions;
+  const pinnedOrder = before
+    .filter((s) => s.pinned_at !== null)
+    .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0))
+    .map((s) => s.id);
+  const done: string[] = [];
+  const each = (list: string[], task: (id: string) => Promise<void>) =>
+    runWithConcurrency(list, RPC_FANOUT_CONCURRENCY, task, () => isHubEpoch(epoch));
+  await each(ids, async (id) => {
+    if (await archive(id, true)) done.push(id);
+  });
+  if (done.length === 0 || !isHubEpoch(epoch)) return;
+  const toastId = toast(
+    done.length > 1 ? `已归档「${title}」的 ${done.length} 个会话` : `已归档「${title}」`,
+    "check",
+    "",
+    "info",
+    {
+      label: "撤销",
+      onClick: () => {
+        dismissToast(toastId);
+        void (async () => {
+          await each(done, async (id) => {
+            if ((await archive(id, false)) && pinnedOrder.includes(id)) await pin(id, true);
+          });
+          if (isHubEpoch(epoch) && done.some((id) => pinnedOrder.includes(id))) {
+            await reorderPinned(pinnedOrder);
+          }
+        })();
+      },
+    },
+  );
 }
 
 export function ArchiveConfirmDialog(props: {

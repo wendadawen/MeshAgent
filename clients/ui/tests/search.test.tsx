@@ -100,9 +100,9 @@ describe("搜索与筛选能力", () => {
   it("DirPicker 支持目录关键词筛选与绝对路径直跳", async () => {
     const onSelect = vi.fn();
     const { findByPlaceholderText, findByText, queryByText } = render(
-      <DirPicker initial={null} selected={null} onChange={onSelect} />,
+      <DirPicker initial={null} onChange={onSelect} />,
     );
-    const input = await findByPlaceholderText("筛选或输入路径…");
+    const input = await findByPlaceholderText("搜索");
     await findByText("Documents");
     expect(onSelect).toHaveBeenLastCalledWith(null);
     fireEvent.change(input, { target: { value: "doc" } });
@@ -132,7 +132,8 @@ describe("搜索与筛选能力", () => {
     expect(useMesh.getState().newChat?.dir).toBeNull();
 
     // 打开目录选择器选择合法子目录并确认生效。
-    fireEvent.click(view.getByTitle("选择项目目录"));
+    fireEvent.click(view.getByRole("button", { name: /^项目目录/ }));
+    fireEvent.click(view.getByRole("menuitem", { name: "其他目录…" }));
     await view.findByText("Documents");
     expect(listing).toHaveBeenCalledWith(null);
     const confirmBtn = () =>
@@ -146,7 +147,8 @@ describe("搜索与筛选能力", () => {
     expect(create.disabled).toBe(false);
 
     // 再次打开切到受保护目录：确认按钮禁用且取消后保留原已选目录。
-    fireEvent.click(view.getByTitle(/Documents$/));
+    fireEvent.click(view.getByRole("button", { name: /^项目目录/ }));
+    fireEvent.click(view.getByRole("menuitem", { name: "其他目录…" }));
     await view.findByTitle("上级");
     fireEvent.click(view.getByTitle("上级"));
     await view.findByText(/请进入子目录|内部数据目录|不可选/);
@@ -155,7 +157,8 @@ describe("搜索与筛选能力", () => {
     expect(useMesh.getState().newChat?.dir).toMatch(/Documents$/);
 
     // 主动点「无项目」仍可随时切换自由对话并保持可发。
-    fireEvent.click(view.getByRole("button", { name: "无项目" }));
+    fireEvent.click(view.getByRole("button", { name: /^项目目录/ }));
+    fireEvent.click(view.getByRole("menuitemcheckbox", { name: "无项目" }));
     expect(useMesh.getState().newChat?.noDir).toBe(true);
     expect(create.disabled).toBe(false);
   });
@@ -280,14 +283,12 @@ describe("搜索与筛选能力", () => {
         },
       ],
     });
-    const { getAllByText, getByText } = render(
-      <QuotaPopover currentProvider="agy" currentModel="gemini-3" />,
-    );
+    const { getAllByText, getByText } = render(<QuotaPopover />);
     // 厂商标题与重复 plan_label 去重后只出现一次 "Antigravity"
     expect(getAllByText("Antigravity").length).toBe(1);
     expect(getByText("Gemini · 7 天")).toBeTruthy();
-    expect(getByText("剩余 100%")).toBeTruthy();
-    expect(getByText(/6 天 23 小时后重置/)).toBeTruthy();
+    expect(getByText("100%")).toBeTruthy();
+    expect(getByText("6 天 23 小时")).toBeTruthy();
   });
 
   it("ToolCard 截断超长单行命令顶栏摘要与展开预览，防止省略号后溢出空白", () => {

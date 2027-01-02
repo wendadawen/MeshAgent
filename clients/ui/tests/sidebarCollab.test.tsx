@@ -9,11 +9,8 @@ import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
-import { AppShell } from "../src/views/AppShell";
-import { TopBar } from "../src/views/chat/TopBar";
 import { testConnectedState } from "./fixtures/bridge";
-import { resetMeshState, testSession, testTask, testTimeline } from "./fixtures/domain";
-import { stubMatchMedia } from "./fixtures/stubs";
+import { resetMeshState, testSession, testTask } from "./fixtures/domain";
 import { stubInvoke } from "./fixtures/invoke";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
@@ -89,7 +86,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
 
   it("搜索能通过原主会话找到协作记录，且不提供子级独立归档或恢复菜单", async () => {
     const selectSpy = vi.spyOn(actionsMod, "selectSession").mockImplementation(() => {});
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     const activeParent = makeSession({ id: "p1", title: "登录重构" });
     const activeKid = makeSession({
       id: "c1",
@@ -123,7 +120,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
   });
 
   it("已归档抽屉仅展示已归档主会话，不重复塞入未归档主会话，也不列出子会话独立恢复", async () => {
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     const activeParent = makeSession({ id: "p-live", title: "活跃主会话" });
     const legacyKid = makeSession({
       id: "c-legacy",
@@ -201,17 +198,8 @@ describe("侧栏主会话视图与父归档整体确认", () => {
 
     // 现有「待处理」入口唯一且可直批子会话工具审批，不新增第二个收件箱
     await waitFor(() => expect(invokeSpy).toHaveBeenCalledWith({ type: "list_pending" }));
-    await waitFor(() => {
-      const btns = Array.from(view.container.querySelectorAll("button")).filter((b) =>
-        b.textContent?.includes("待处理"),
-      );
-      expect(btns).toHaveLength(1);
-    });
-    const inboxBtns = Array.from(view.container.querySelectorAll("button")).filter((b) =>
-      b.textContent?.includes("待处理"),
-    );
-    expect(inboxBtns).toHaveLength(1);
-    fireEvent.click(inboxBtns[0]!);
+    const inboxBtn = await view.findByRole("button", { name: "待处理 1" });
+    fireEvent.click(inboxBtn);
     const allowBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "允许",
     );
@@ -220,14 +208,63 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(decideSpy).toHaveBeenCalledWith("c-wait", "ap-1", "allow");
   });
 
+  it("归档后弹出可撤销提示，撤销恢复会话与原置顶顺序；4 秒后提示消失", async () => {
+    vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
+    const sent: unknown[] = [];
+    stubInvoke().mockImplementation(async (cmd) => {
+      sent.push(cmd);
+      const patch = (id: string, v: Partial<Session>) =>
+        useMesh.setState((s) => ({
+          sessions: s.sessions.map((x) => (x.id === id ? { ...x, ...v } : x)),
+        }));
+      if (cmd.type === "archive_session") {
+        patch(cmd.session_id, { archived: cmd.archived, pinned_at: null });
+      }
+      if (cmd.type === "pin_session") patch(cmd.session_id, { pinned_at: 9_000 });
+      if (cmd.type === "reorder_pinned_sessions") return { type: "sessions", sessions: [] };
+      return { type: "ok" };
+    });
+    useMesh.setState({
+      sessions: [
+        makeSession({ id: "a", title: "置顶甲", pinned_at: 3_000 }),
+        makeSession({ id: "b", title: "置顶乙", pinned_at: 2_000 }),
+      ],
+    });
+    const view = render(<SessionList query="" narrow={false} />);
+    const pins = () =>
+      [...view.container.querySelectorAll<HTMLElement>("[data-pin-id]")].map(
+        (el) => el.dataset.pinId,
+      );
+    const archiveB = async () => {
+      fireEvent.click(view.getByTitle("置顶乙").querySelector('button[title="归档"]')!);
+      await waitFor(() => expect(useMesh.getState().toasts).toHaveLength(1));
+      return useMesh.getState().toasts[0]!;
+    };
+
+    const tip = await archiveB();
+    expect(tip.text).toBe("已归档「置顶乙」");
+    expect(pins()).toEqual(["a"]);
+    await act(async () => tip.action!.onClick());
+    await waitFor(() => expect(pins()).toEqual(["a", "b"]));
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await archiveB();
+      act(() => vi.advanceTimersByTime(4_100));
+      expect(useMesh.getState().toasts).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("归档核查期间新打开的菜单不能遮住确认框，系统返回只取消本次归档", async () => {
-    const archive = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archive = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     useMesh.setState({ sessions: [makeSession({ id: "p", title: "主会话", status: "running" })] });
     const view = render(<SessionList query="" narrow />);
-    const more = view.getByTitle("更多操作");
-    fireEvent.click(more);
-    fireEvent.click(view.getByText("归档"));
-    fireEvent.click(more);
+    fireEvent.contextMenu(view.getByText("主会话"));
+    fireEvent.click(view.getByRole("menuitem", { name: "归档" }));
+    fireEvent.contextMenu(view.getByText("主会话"));
     await view.findByRole("dialog", { name: "确认归档会话" });
     expect(document.querySelector("[data-mesh-popover]")).toBeNull();
     act(() => expect(dispatchBack()).toBe(true));
@@ -236,7 +273,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
   });
 
   it("父归档涉及运行中附属协作或主执行时必须整体确认，取消不归档，确认后仅调用归档", async () => {
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     const invokeSpy = stubInvoke();
     const parent = makeSession({ id: "p1", title: "主会话" });
     const runningKid = makeSession({
@@ -276,7 +313,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
   });
 
   it("已连接时父归档按 BgTaskList 核查后台命令与定时器，已完成任务与已脱离会话不误拦截", async () => {
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     const listBgSpy = vi.spyOn(workspaceMod, "listBgTasks").mockImplementation(async (sid) => {
       if (sid === "p-bg") {
         return [
@@ -331,21 +368,15 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(archiveSpy).not.toHaveBeenCalled();
   });
 
-  it("项目分组归档包含运行中会话时，二次确认后仍须经过整体确认弹窗", async () => {
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+  it("项目分组归档包含运行中会话时，点菜单后仍须经过整体确认弹窗", async () => {
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     const s1 = makeSession({ id: "g1", title: "空闲会话", cwd: "/tmp/proj" });
     const s2 = makeSession({ id: "g2", title: "运行中会话", cwd: "/tmp/proj", status: "running" });
     useMesh.setState({ sessions: [s1, s2] });
 
     const view = render(<SessionList query="" narrow={false} />);
-    const groupArch = view.container.querySelector('button[title="归档「proj」全部 2 个会话"]');
-    expect(groupArch).not.toBeNull();
-    if (groupArch) fireEvent.click(groupArch);
-    const armBtn = Array.from(view.container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "归档 2",
-    );
-    expect(armBtn).toBeDefined();
-    if (armBtn) fireEvent.click(armBtn);
+    fireEvent.contextMenu(view.getByRole("button", { name: "proj" }));
+    fireEvent.click(view.getByRole("menuitem", { name: "归档 2 个会话" }));
 
     await waitFor(() => expect(document.body.textContent).toContain("1 个执行中的主会话"));
     expect(archiveSpy).not.toHaveBeenCalled();
@@ -433,46 +464,6 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(childRow?.className).toMatch(/childRowOn/);
     expect(parentRow?.className).not.toMatch(/rowOn/);
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
-  });
-
-  it("移动端在子会话中仅保留单个返回按钮，顶栏返回与系统返回手势优先回到父会话", () => {
-    stubMatchMedia(true);
-    const parent = makeSession({ id: "p-mob", title: "移动主会话" });
-    const child = makeSession({ id: "c-mob", parent_id: "p-mob", title: "移动子会话" });
-    useMesh.setState({
-      sessions: [parent, child],
-      activeId: "c-mob",
-      mode: "chat",
-      narrowView: "chat",
-      timelines: {
-        "p-mob": testTimeline([]),
-        "c-mob": testTimeline([]),
-      },
-    });
-
-    // TopBar 窄屏仅渲染一个返回主会话按钮（不再出现双返回按钮），点击直返父会话。
-    const selectSpy = vi.spyOn(actionsMod, "selectSession");
-    const top = render(<TopBar session={child} narrow collapsed={false} onExpand={() => {}} />);
-    const backButtons = top.getAllByRole("button", { name: /返回/ });
-    expect(backButtons).toHaveLength(1);
-    fireEvent.click(backButtons[0]!);
-    expect(selectSpy).toHaveBeenCalledWith("p-mob");
-    top.unmount();
-
-    // AppShell 移动端系统返回手势：在子会话中先回到父会话，再按一次才退到会话列表。
-    selectSpy.mockRestore();
-    useMesh.setState({ activeId: "c-mob", narrowView: "chat", mode: "chat" });
-    render(<AppShell />);
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(useMesh.getState().activeId).toBe("p-mob");
-    expect(useMesh.getState().narrowView).toBe("chat");
-
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(useMesh.getState().narrowView).toBe("list");
   });
 
   it("活跃子代理超过 3 个时默认折叠为「更多 (N)」可展开收起，且置顶含子会话包层标记 data-row-bundle 不叠加缩进", () => {

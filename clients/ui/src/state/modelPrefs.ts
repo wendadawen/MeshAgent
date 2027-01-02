@@ -165,7 +165,7 @@ export function rememberModelPref(
   };
 }
 
-export function prefToSelection(pref: ModelPref): ModelSelection {
+export function prefToSelection(pref: ModelPref | ModelSelection): ModelSelection {
   return {
     model: pref.model,
     effort: pref.effort ?? null,

@@ -358,7 +358,7 @@
 
 .dot-waiting {
   position: relative;
-  background: var(--color-warn-fg);
+  background: var(--color-warn);
 }
 
 .dot-waiting::after {
@@ -366,7 +366,7 @@
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  background: var(--color-warn-fg);
+  background: var(--color-warn);
   pointer-events: none;
   animation: pulse 1.6s ease-out infinite;
 }

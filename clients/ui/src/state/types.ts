@@ -12,6 +12,7 @@ import type {
   ProviderKind,
   QuestionItem,
   QuestionOption,
+  Session,
   SessionStatus,
   TurnUsage,
 } from "../protocol";
@@ -268,6 +269,12 @@ export interface ReviewFileItem {
   diff?: string;
 }
 
+/** 手机上从一个会话去另一个会话时离开的位置，返回时回到这里。 */
+export interface ReturnPoint {
+  sessionId: string;
+  view: "chat" | "panel";
+}
+
 /** 跨页跳转进工作区「文件」或「Git」前记录的原始位置，用于返回键精准回到上一页。 */
 export type WorkspaceReturnTarget =
   { kind: "chat"; prevTab: PanelTab } | { kind: "tab"; tab: PanelTab };
@@ -359,6 +366,11 @@ export type PendingItem =
     };
 
 export type NarrowView = "list" | "chat" | "panel";
+
+/** 会话是否在等用户：待审批、待回答，或空闲但仍挂着异步提问。 */
+export function needsUser(s: Pick<Session, "status" | "archived" | "pending_summary">): boolean {
+  return !s.archived && (s.status === "waiting_approval" || Boolean(s.pending_summary));
+}
 
 /** 会话或子协作是否正处于活跃生成/等待审批态。 */
 export function isStatusBusy(status: SessionStatus | undefined): boolean {

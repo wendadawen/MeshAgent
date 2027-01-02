@@ -1,23 +1,24 @@
 // 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文入口胶囊、搜索与工作区开关。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { markSessionRead, rename, selectSession } from "../../state/actions";
+import { goBack, markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
-import { limit, safeBidiText, tailPath, titleOf, tokens } from "../../lib/format";
+import { limit, safeBidiText, titleOf, tokens } from "../../lib/format";
 import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
-import { attentionOf, useTriageSummary } from "../../state/triage";
+import { attentionOf, computeTriageQueue } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { copyText, setNarrowView, togglePanel } from "../../state/ui";
+import { togglePanel } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import { SessionInfo } from "./SessionInfo";
+import { SessionPath } from "./SessionPath";
 import styles from "./TopBar.module.css";
 
 /** 上限为 0 表示尚未接入，只显示已用量；负数或非有限数值均钳制保护。 */
@@ -98,30 +99,25 @@ const ContextButton = memo(function ContextButton(props: {
   );
 });
 
-const TriagePill = memo(function TriagePill(props: { sessionId: string; narrow: boolean }) {
-  const triage = useTriageSummary(props.sessionId);
-  if (triage.count === 0 || !triage.next) return null;
-  const triageChipCls =
-    triage.topLevel === "waiting"
-      ? `${styles.triageChip} ${styles.triageWait}`
-      : triage.topLevel === "error"
-        ? `${styles.triageChip} ${styles.triageErr}`
-        : `${styles.triageChip} ${styles.triageUnread}`;
-
+/** 侧栏收起时的待处理入口，与侧栏「待处理」同口径：只算待审批与待回答。 */
+const TriagePill = memo(function TriagePill(props: { sessionId: string }) {
+  const sessions = useMesh((s) => s.sessions);
+  const waiting = useMemo(
+    () => computeTriageQueue(sessions, props.sessionId).filter((x) => x.level === "waiting"),
+    [sessions, props.sessionId],
+  );
+  const next = waiting[0];
+  if (!next) return null;
   return (
     <button
       type="button"
       className={styles.triagePill}
-      title={`跳到下一待处理：${titleOf(triage.next.session)}`}
-      aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
-      onClick={() => {
-        selectSession(triage.next!.session.id);
-      }}
+      title={`跳到下一待处理：${titleOf(next.session)}`}
+      aria-label={`待处理 ${waiting.length}，跳到下一待处理会话`}
+      onClick={() => selectSession(next.session.id)}
     >
-      <span className={triageChipCls}>
-        <span className={styles.triageDot} aria-hidden="true" />
-        <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
-      </span>
+      <span className={styles.triageDot} aria-hidden="true" />
+      待处理 {waiting.length}
     </button>
   );
 });
@@ -206,32 +202,16 @@ export const TopBar = memo(
       void markSessionRead(session.id);
     }, [session.id, props.narrow]);
 
-    const hasParent = Boolean(parent);
     const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
-    const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
     const parentTone: DotTone = parent ? attentionOf(parent, false) : "idle";
     const commitHubId = hubId;
     const rawSessionTitle = titleOf(session);
     const safeSessionTitle = safeBidiText(rawSessionTitle);
-    const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
-    const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
-    const navigateBack = () => {
-      const s = useMesh.getState();
-      if (session.parent_id && sessionById(s.sessions, session.parent_id)) {
-        selectSession(session.parent_id);
-      } else {
-        setNarrowView("list");
-      }
-    };
 
     return (
       <header className={styles.top} onPointerDownCapture={markVisibleRead}>
         {props.narrow ? (
-          <IconButton
-            title={hasParent ? parentBackTitle : "返回"}
-            aria-label={hasParent ? "返回主会话" : "返回"}
-            onClick={navigateBack}
-          >
+          <IconButton title="返回" onClick={goBack}>
             <Icon name="back" />
           </IconButton>
         ) : props.collapsed ? (
@@ -240,19 +220,17 @@ export const TopBar = memo(
           </IconButton>
         ) : null}
 
-        {props.narrow || props.collapsed ? (
-          <TriagePill sessionId={session.id} narrow={props.narrow} />
-        ) : null}
+        {!props.narrow && props.collapsed ? <TriagePill sessionId={session.id} /> : null}
 
-        <div className={styles.titleWrap}>
-          {!props.narrow && hasParent ? (
+        <div className={parent ? `${styles.titleWrap} ${styles.titleWrapChild}` : styles.titleWrap}>
+          {parent ? (
             <>
               <button
                 type="button"
                 className={styles.parentCrumb}
-                title={parentBackTitle}
+                title={`返回主会话：${parentTitle}`}
                 aria-label="返回主会话"
-                onClick={navigateBack}
+                onClick={() => selectSession(parent.id)}
               >
                 {parentTone !== "idle" ? <StatusDot tone={parentTone} /> : null}
                 <span className={styles.parentCrumbName}>
@@ -275,23 +253,12 @@ export const TopBar = memo(
               if (sessionById(s.sessions, session.id)?.archived) return;
               void rename(session.id, next);
             }}
-            className={
-              !props.narrow && hasParent ? `${styles.title} ${styles.titleChild}` : styles.title
-            }
+            className={parent ? `${styles.title} ${styles.titleChild}` : styles.title}
             inputClassName={styles.titleInput}
             cancelTick={cancelTitleTick}
             onEditingChange={setEditingTitle}
           />
-          {safeCwd && safeCwdTail ? (
-            <button
-              type="button"
-              className={styles.path}
-              title={safeCwd}
-              onClick={() => copyText(session.cwd!, "已复制路径")}
-            >
-              <bdi>{safeCwdTail}</bdi>
-            </button>
-          ) : null}
+          {session.cwd ? <SessionPath cwd={session.cwd} className={styles.path} /> : null}
         </div>
 
         <div className={styles.right}>

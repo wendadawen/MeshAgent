@@ -509,13 +509,15 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
       <div className={styles.dock} data-decision-dock-collapsed="">
         <button
           type="button"
-          className={
-            active.part.kind === "approval" ? `${styles.pill} ${styles.pillWarn}` : styles.pill
-          }
+          className={styles.pill}
           aria-expanded={false}
           onClick={() => setCollapsed(false)}
         >
-          <Icon name={active.part.kind === "approval" ? "alert" : "help"} size={14} />
+          {active.part.kind === "approval" ? (
+            <Icon name="alert" size={14} className={styles.icoWarn} />
+          ) : (
+            <Icon name="help" size={14} className={styles.ico} />
+          )}
           <span className={styles.pillText}>{labelText}</span>
           {active.sourceTitle ? (
             <span className={styles.pillSource}>· {active.sourceTitle}</span>

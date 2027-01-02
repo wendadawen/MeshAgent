@@ -170,7 +170,7 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
     });
   });
 
-  it("新建会话页支持直接切换 Agent 分段栏与一键点击最近项目直选目录", async () => {
+  it("新建会话页只有一行目录，点开菜单选最近项目", async () => {
     const projSession = makeSession({
       id: "s-proj",
       title: "DemoApp开发",
@@ -189,18 +189,19 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
 
     render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
 
-    const codexTab = screen.getByRole("radio", { name: "Codex" });
-    fireEvent.click(codexTab);
-    expect(useMesh.getState().newChat?.selected?.provider).toBe("codex");
-    expect(codexTab.getAttribute("aria-checked")).toBe("true");
-
-    const demoBtn = screen.getByRole("button", { name: "DemoApp" });
-    fireEvent.click(demoBtn);
+    fireEvent.click(screen.getByRole("button", { name: "项目目录：无项目" }));
+    const items = screen.getByRole("menu").querySelectorAll("button");
+    expect([...items].map((el) => el.textContent)).toEqual([
+      "DemoApp/repo/DemoApp",
+      "无项目",
+      "其他目录…",
+    ]);
+    fireEvent.click(screen.getByText("DemoApp"));
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith({ type: "list_dirs", path: "/repo/DemoApp" }),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(useMesh.getState().newChat?.dir).toBe("/repo/DemoApp");
+    await waitFor(() => expect(useMesh.getState().newChat?.dir).toBe("/repo/DemoApp"));
     expect(useMesh.getState().newChat?.noDir).toBe(false);
   });
 

@@ -25,7 +25,7 @@ import { McpPage } from "../src/views/settings/McpPage";
 import { SettingsView } from "../src/views/settings/SettingsView";
 import { SessionGroupCard } from "../src/views/sidebar/SessionGroupCard";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
-import { DESKTOP_ROW_HEIGHT, DESKTOP_SUB_ROW_HEIGHT } from "../src/views/sidebar/SessionRow";
+import { DESKTOP_ROW_HEIGHT } from "../src/views/sidebar/SessionRow";
 import { formatActiveWorkNote, useUpdateAction } from "../src/views/useUpdateAction";
 import { testCaps, testConnectedState, testHub, testLink, testServerInfo } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";
@@ -338,14 +338,14 @@ describe("草稿离页刷盘、收件箱失败恢复、审批静默重连、侧�
     );
   });
 
-  it("SessionGroupCard 单条会话进入待处理时虚表按逐行偏移计算，不将全部行跳为 52px", () => {
+  it("SessionGroupCard 长分组里有会话等审批时，未挂载部分的占位高度不变", () => {
     const sessions = Array.from({ length: 50 }, (_, i) =>
       testSession({
         id: `g-${i}`,
         title: `会话 ${i}`,
         cwd: "/repo",
-        status: i === 2 ? "waiting_approval" : "idle",
-        pending_summary: i === 2 ? "等待审批" : undefined,
+        status: i === 48 ? "waiting_approval" : "idle",
+        pending_summary: i === 48 ? "等待审批" : undefined,
       }),
     );
     const scrollRef = createRef<HTMLDivElement>();
@@ -358,14 +358,13 @@ describe("草稿离页刷盘、收件箱失败恢复、审批静默重连、侧�
           narrow={false}
           online
           checkingArchive={false}
-          armed={false}
           activeId={null}
           waitingCollabParents={new Set()}
           busyCollabParents={new Set()}
           scrollRef={scrollRef}
           onToggleClosed={vi.fn()}
           onToggleExpanded={vi.fn()}
-          onTriggerArchive={vi.fn()}
+          onArchive={vi.fn()}
           renderRow={(s) => (
             <div key={s.id} data-row={s.id}>
               {s.title}
@@ -376,45 +375,6 @@ describe("草稿离页刷盘、收件箱失败恢复、审批静默重连、侧�
     );
     const spacers = container.querySelectorAll('div[aria-hidden="true"]');
     const bottomSpacer = spacers[spacers.length - 1] as HTMLElement;
-    // 默认窗口挂载 0..39 共 40 行，剩余 10 行（40..49）均为空闲单行 36px，不会因第 2 行待处理被误抬为 52px。
     expect(parseInt(bottomSpacer.style.height, 10)).toBe(10 * DESKTOP_ROW_HEIGHT);
-    expect(DESKTOP_SUB_ROW_HEIGHT).toBeGreaterThan(DESKTOP_ROW_HEIGHT);
-
-    // 当待处理行位于未挂载的尾部（i = 48）时，底部垫片仅该行增加 (52 - 36)px。
-    const tailWaiting = sessions.map((s, i) => ({
-      ...s,
-      status: i === 48 ? ("waiting_approval" as const) : ("idle" as const),
-      pending_summary: i === 48 ? "等待审批" : undefined,
-    }));
-    const tailView = render(
-      <div ref={scrollRef}>
-        <SessionGroupCard
-          group={{ key: "/repo", name: "repo", dir: "/repo", sessions: tailWaiting }}
-          closed={false}
-          expanded
-          narrow={false}
-          online
-          checkingArchive={false}
-          armed={false}
-          activeId={null}
-          waitingCollabParents={new Set()}
-          busyCollabParents={new Set()}
-          scrollRef={scrollRef}
-          onToggleClosed={vi.fn()}
-          onToggleExpanded={vi.fn()}
-          onTriggerArchive={vi.fn()}
-          renderRow={(s) => (
-            <div key={s.id} data-row={s.id}>
-              {s.title}
-            </div>
-          )}
-        />
-      </div>,
-    );
-    const tailSpacers = tailView.container.querySelectorAll('div[aria-hidden="true"]');
-    const tailBottom = tailSpacers[tailSpacers.length - 1] as HTMLElement;
-    expect(parseInt(tailBottom.style.height, 10)).toBe(
-      9 * DESKTOP_ROW_HEIGHT + DESKTOP_SUB_ROW_HEIGHT,
-    );
   });
 });
