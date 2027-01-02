@@ -46,6 +46,15 @@ function formatTabLabel(title: string, url: string): string {
   return "新标签页";
 }
 
+function formatDisplayUrl(raw: string | null | undefined): string | null {
+  const clean = raw?.trim() ?? "";
+  if (!clean || clean === "about:blank") return null;
+  const stripped = clean.replace(/^https?:\/\//i, "");
+  const slash = stripped.indexOf("/");
+  if (slash === stripped.length - 1) return stripped.slice(0, -1);
+  return stripped;
+}
+
 export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   const { sessionId, active } = props;
   const hubId = useMesh((s) => s.hubId);
@@ -263,6 +272,8 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
     snapshot?.available && activeTab
       ? formatTabLabel(snapshot.title || activeTab.title, snapshot.url || activeTab.url)
       : "网页";
+  const activeUrl =
+    snapshot?.available && activeTab ? formatDisplayUrl(snapshot.url || activeTab.url) : null;
   const headerTooltip = (snapshot?.url || activeTab?.url || headerTitle).trim();
   const statusHint = unsupported ? "不支持" : fetchError ? "同步受阻" : null;
 
@@ -281,9 +292,16 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
           <IconButton title="返回网页" onClick={() => setZoomed(null)}>
             <Icon name="back" size={15} />
           </IconButton>
-          <span className={styles.title} title={headerTooltip}>
-            {headerTitle}
-          </span>
+          <div className={styles.titleStack}>
+            <span className={styles.title} title={headerTooltip}>
+              {headerTitle}
+            </span>
+            {activeUrl && activeUrl !== headerTitle ? (
+              <span className={styles.url} title={headerTooltip}>
+                {activeUrl}
+              </span>
+            ) : null}
+          </div>
         </div>
         <ImageZoomView
           src={zoomed.src}
@@ -320,9 +338,16 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
         ) : (
           <div className={styles.meta}>
             <Icon name="globe" size={13} className={styles.metaIcon} />
-            <span className={styles.title} title={headerTooltip}>
-              {headerTitle}
-            </span>
+            <div className={styles.titleStack}>
+              <span className={styles.title} title={headerTooltip}>
+                {headerTitle}
+              </span>
+              {activeUrl && activeUrl !== headerTitle ? (
+                <span className={styles.url} title={headerTooltip}>
+                  {activeUrl}
+                </span>
+              ) : null}
+            </div>
           </div>
         )}
         {statusHint ? <span className={styles.statusTag}>{statusHint}</span> : null}
@@ -345,6 +370,11 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
           <Icon name="refresh" size={13} className={loading ? styles.spin : undefined} />
         </IconButton>
       </div>
+      {tabs.length > 1 && activeUrl ? (
+        <div className={styles.urlBar} title={headerTooltip}>
+          {activeUrl}
+        </div>
+      ) : null}
 
       <div className={styles.stage}>
         {!connected ? (
