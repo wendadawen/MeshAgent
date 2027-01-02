@@ -1,7 +1,5 @@
 //! 协作轮次核心行为回归：4 项 8 轮主动处理 0 次唤醒、未处理合并 1 次、用户直聊边界与大批量提示词防截断。
 
-use std::time::Duration;
-
 use mesh_protocol::{CollabTurn, CollabTurnStatus, Event, PermissionMode, TurnKind};
 use serde_json::json;
 
@@ -69,7 +67,7 @@ async fn run_four_children_eight_rounds(
 
 #[tokio::test]
 async fn four_children_eight_rounds_actively_read_triggers_zero_wakeups() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h
@@ -97,7 +95,7 @@ async fn four_children_eight_rounds_actively_read_triggers_zero_wakeups() -> Res
 
 #[tokio::test]
 async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h
@@ -168,7 +166,7 @@ async fn four_children_eight_rounds_unhandled_merges_into_single_continue() -> R
 
 #[tokio::test]
 async fn direct_user_chat_isolation() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h

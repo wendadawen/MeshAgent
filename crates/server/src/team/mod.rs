@@ -36,9 +36,6 @@ use crate::workspace::loopback_mcp::{
 
 /// 内置协作 MCP 保留名称（复用会话层唯一真源，禁止外部 MCP 冲突）。
 use crate::sessions::TEAM_MCP_NAME;
-/// 子会话待父会话回答提问的默认超时时长（90 秒无响应自动上报给人）。
-const DEFAULT_ESCALATION_TIMEOUT: Duration = Duration::from_secs(90);
-
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const TITLE_PREVIEW_CHARS: usize = 32;
 const TEAM_MCP_INSTRUCTIONS: &str = "MeshAgent multi-model delegation tools. Prefer mesh_team_* over built-in subagents for parallel, independent, or multi-model subtasks so the user can monitor, approve, and stop child sessions in the UI. Call mesh_team_list_models first, spawn via mesh_team_spawn_child, and collect results with mesh_team_read_child. Children run in separate provider conversations, so specify writable paths inside cwd or a shared folder rather than parent-private scratch/brain directories.";
@@ -75,9 +72,10 @@ pub struct TeamCoordinator {
     /// `recover_after_lag` 单飞合并标记：防止广播滞后风暴并发重扫，同时确保滞后尾波补跑一次。
     lag_recovery_running: AtomicBool,
     lag_recovery_pending: std::sync::atomic::AtomicU64,
-    escalation_timeout: Duration,
-    /// 统一托管待决提问去重键与兜底上报定时器状态（同步单锁，永不跨 `.await` 持锁）。
+    /// 待父提问的计时与投递状态（同步单锁，永不跨 `.await` 持锁）。
     questions: StdMutex<questions::QuestionTrack>,
+    /// 串行化计时落盘，防止旧快照覆盖新快照。
+    question_saving: Mutex<()>,
     /// 按 `parent_id` 串行化提问唤醒与自动续跑，防止并发 `try_continue_parent` 抢跑或重复唤醒。
     parent_wake_locks: crate::util::KeyedLocks,
     /// `mesh_team_spawn_child` 短期幂等去重缓存（原子占位 + 参数指纹校验，5 分钟 LRU）。
@@ -94,28 +92,6 @@ impl TeamCoordinator {
     pub async fn start(
         sessions: Arc<SessionManager>,
         data_dir: PathBuf,
-    ) -> Result<Arc<Self>, ServerError> {
-        let escalation_timeout = match std::env::var("MESHAGENT_TEAM_ESCALATION_SECS") {
-            Ok(raw) => match raw.parse::<u64>() {
-                Ok(secs) if secs > 0 => Duration::from_secs(secs),
-                _ => {
-                    tracing::warn!(
-                        value = %raw,
-                        "MESHAGENT_TEAM_ESCALATION_SECS 不是正整数，改用默认 {} 秒",
-                        DEFAULT_ESCALATION_TIMEOUT.as_secs()
-                    );
-                    DEFAULT_ESCALATION_TIMEOUT
-                }
-            },
-            Err(_) => DEFAULT_ESCALATION_TIMEOUT,
-        };
-        Self::start_with_escalation_timeout(sessions, data_dir, escalation_timeout).await
-    }
-
-    pub(crate) async fn start_with_escalation_timeout(
-        sessions: Arc<SessionManager>,
-        data_dir: PathBuf,
-        escalation_timeout: Duration,
     ) -> Result<Arc<Self>, ServerError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -144,8 +120,8 @@ impl TeamCoordinator {
             delegation_refresh: Mutex::new(initial_enabled),
             lag_recovery_running: AtomicBool::new(false),
             lag_recovery_pending: std::sync::atomic::AtomicU64::new(u64::MAX),
-            escalation_timeout,
             questions: StdMutex::new(questions::QuestionTrack::default()),
+            question_saving: Mutex::new(()),
             parent_wake_locks: crate::util::KeyedLocks::default(),
             dedup: SpawnDedup::default(),
             on_child_archived: StdMutex::new(None),
@@ -241,6 +217,7 @@ impl TeamCoordinator {
 
     /// 监听端口已绑定，忙态已复位且 MCP 和后台任务均已就绪。
     pub(crate) async fn restore(self: &Arc<Self>) {
+        self.load_questions().await;
         events::recover_after_lag(self, 0).await;
     }
 

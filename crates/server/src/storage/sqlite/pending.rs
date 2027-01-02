@@ -87,26 +87,24 @@ impl SqliteStore {
         sid: Option<&str>,
         include_queued: bool,
     ) -> Result<Vec<mesh_protocol::QuestionRequest>, StoreError> {
-        let rows:Vec<(String,bool)>=sqlx::query_as(
+        let rows:Vec<String>=sqlx::query_scalar(
             "WITH activity AS (
                 SELECT e.session_id AS sid,e.seq,e.event_type AS kind,
                     CASE e.event_type
                         WHEN 'question_requested' THEN json_extract(payload_json,'$.request.id')
-                        WHEN 'question_resolved' THEN json_extract(payload_json,'$.question_id')
-                        ELSE json_extract(payload_json,'$.request_id')
+                        ELSE json_extract(payload_json,'$.question_id')
                     END AS qid
                 FROM sessions s CROSS JOIN events e ON e.session_id=s.id
                 WHERE s.archived=0 AND (?1 IS NULL OR s.id=?1)
-                  AND e.event_type IN ('question_requested','question_resolved','request_escalated')
+                  AND e.event_type IN ('question_requested','question_resolved')
                   AND json_valid(payload_json)
             ), latest AS (
                 SELECT sid,qid,
                     MAX(seq) FILTER(WHERE kind='question_requested') AS asked,
-                    MAX(seq) FILTER(WHERE kind='question_resolved') AS answered,
-                    MAX(seq) FILTER(WHERE kind='request_escalated') AS escalated
+                    MAX(seq) FILTER(WHERE kind='question_resolved') AS answered
                 FROM activity GROUP BY sid,qid
             )
-            SELECT e.payload_json, COALESCE(escalated,0)>COALESCE(answered,0)
+            SELECT e.payload_json
             FROM latest JOIN events e ON e.seq=asked
             WHERE asked>COALESCE(answered,0)
                 AND (?2 OR NOT EXISTS(SELECT 1 FROM pending_messages p WHERE p.session_id=sid AND p.question_id=qid))
@@ -114,14 +112,10 @@ impl SqliteStore {
             .bind(sid).bind(include_queued).fetch_all(&self.pool).await.map_err(query_err)?;
         Ok(rows
             .into_iter()
-            .filter_map(|(json, escalated)| {
-                let Event::QuestionRequested { mut request } = serde_json::from_str(&json).ok()?
-                else {
+            .filter_map(|json| {
+                let Event::QuestionRequested { request } = serde_json::from_str(&json).ok()? else {
                     return None;
                 };
-                if escalated {
-                    request.awaiting_parent = false;
-                }
                 request.deferred.then_some(request)
             })
             .collect())

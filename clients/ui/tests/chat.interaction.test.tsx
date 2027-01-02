@@ -2,7 +2,7 @@
 
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApprovalCard } from "../src/components/DecisionCards";
+import { ApprovalCard, QuestionCard } from "../src/components/DecisionCards";
 import { Markdown } from "../src/components/Markdown";
 import { ToolCard, ToolGroup } from "../src/components/ToolCard";
 import * as actionsMod from "../src/state/actions";
@@ -327,6 +327,20 @@ describe("ChatView & Sidebar core interactions", () => {
     );
     expect(apHuman.container.textContent).toContain("人工已允许");
     apHuman.unmount();
+
+    const hubAnswered = render(
+      <QuestionCard
+        prompt="选哪个方案？"
+        answer="按推荐做法继续"
+        by="hub"
+        isChild
+        cancelled={false}
+        onAnswer={() => {}}
+      />,
+    );
+    expect(hubAnswered.container.textContent).toContain("主会话未及时答复，已让它自行决定");
+    expect(hubAnswered.container.textContent).not.toContain("人工已回答");
+    hubAnswered.unmount();
   });
 
   it("工具卡空名称兜底、侧栏热进程静止角标解耦、跨页审批缝合与排队撤回回填草稿", async () => {

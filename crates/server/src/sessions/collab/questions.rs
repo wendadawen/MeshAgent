@@ -1,9 +1,12 @@
 //! 待父处理提问快照与代答校验。
-use crate::sessions::live::LiveSession;
+use crate::sessions::engine;
+use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::{SessionError, SessionManager};
-use mesh_protocol::{QuestionRequest, Session};
+use mesh_protocol::{QuestionRequest, Session, SessionStatus};
 use std::collections::HashSet;
 use std::sync::Arc;
+const QUESTION_CLOCKS_KEY: &str = "collab_question_clocks";
+
 /// 直属未归档子会话中等待父会话处理的待决提问快照（直接查询内存活跃态 `lives`，无影子状态）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCollabQuestion {
@@ -13,11 +16,13 @@ pub struct PendingCollabQuestion {
     pub request_id: String,
     pub prompt: String,
     pub deferred: bool,
+    /// 异步提问要等子会话空闲、且没有回答在途时才接得了回答。
+    pub answerable: bool,
     pub created_at: i64,
 }
 
 impl PendingCollabQuestion {
-    fn snapshot(session: &Session, parent_id: &str, q: &QuestionRequest) -> Self {
+    fn snapshot(session: &Session, parent_id: &str, q: &QuestionRequest, in_flight: bool) -> Self {
         let mut lines = Vec::new();
         for (index, item) in q.items.iter().enumerate() {
             let mut line = format!("{}. {}", index + 1, item.prompt);
@@ -43,6 +48,7 @@ impl PendingCollabQuestion {
             request_id: q.id.clone(),
             prompt: lines.join("\n"),
             deferred: q.deferred,
+            answerable: !(q.deferred && (is_busy(session.status) || in_flight)),
             created_at: q.created_at,
         }
     }
@@ -76,13 +82,54 @@ pub(in crate::sessions) fn check_parent_answer(
             .any(|opt| opt.id == answer || opt.label.eq_ignore_ascii_case(answer))
     {
         return Err(SessionError::InvalidInput(
-            "请使用所列选项的 ID 或原文回答，或转交给人处理".into(),
+            "请使用所列选项的 ID 或原文回答".into(),
         ));
     }
     Ok(())
 }
 
 impl SessionManager {
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.engine.is_shutting_down()
+    }
+
+    /// 会话是否停在等用户回答或审批上。
+    pub(crate) async fn waiting_for_user(&self, session_id: &str) -> bool {
+        let live = self.lives.lock().await.get(session_id).cloned();
+        if let Some(live) = live {
+            let state = live.inner.lock().await;
+            return match state.session.status {
+                SessionStatus::WaitingApproval => true,
+                // 异步提问发出后这一轮可能还在跑，同样算在等用户。
+                SessionStatus::Idle | SessionStatus::Running => {
+                    state.pending_questions.iter().any(|q| {
+                        !q.awaiting_parent && !state.in_flight_deferred_answers.contains_key(&q.id)
+                    })
+                }
+                SessionStatus::Error => false,
+            };
+        }
+        !crate::sessions::records::load_pending_deferred_questions(&self.engine, session_id)
+            .await
+            .is_empty()
+    }
+
+    pub(crate) async fn load_question_clocks(&self) -> Result<Option<String>, SessionError> {
+        self.engine
+            .store
+            .get_meta(QUESTION_CLOCKS_KEY)
+            .await
+            .map_err(engine::map_store)
+    }
+
+    pub(crate) async fn save_question_clocks(&self, json: &str) -> Result<(), SessionError> {
+        self.engine
+            .store
+            .set_meta(QUESTION_CLOCKS_KEY, json)
+            .await
+            .map_err(engine::map_store)
+    }
+
     /// 按单个已知 `child_id` 精确查询其未归档待父处理提问，避免回扫全表或其他兄弟子会话。
     pub async fn list_collab_pending_questions_for_child(
         &self,
@@ -101,7 +148,10 @@ impl SessionManager {
                 .pending_questions
                 .iter()
                 .filter(|q| q.awaiting_parent)
-                .map(|q| PendingCollabQuestion::snapshot(&state.session, pid, q))
+                .map(|q| {
+                    let in_flight = state.in_flight_deferred_answers.contains_key(&q.id);
+                    PendingCollabQuestion::snapshot(&state.session, pid, q, in_flight)
+                })
                 .collect();
             sort_pending_questions(&mut items);
             return items;
@@ -120,7 +170,7 @@ impl SessionManager {
         let mut items: Vec<PendingCollabQuestion> = deferred
             .into_iter()
             .filter(|q| q.awaiting_parent)
-            .map(|q| PendingCollabQuestion::snapshot(&session, pid, &q))
+            .map(|q| PendingCollabQuestion::snapshot(&session, pid, &q, false))
             .collect();
         sort_pending_questions(&mut items);
         items
@@ -151,7 +201,13 @@ impl SessionManager {
                 continue;
             }
             for q in state.pending_questions.iter().filter(|q| q.awaiting_parent) {
-                items.push(PendingCollabQuestion::snapshot(&state.session, pid, q));
+                let in_flight = state.in_flight_deferred_answers.contains_key(&q.id);
+                items.push(PendingCollabQuestion::snapshot(
+                    &state.session,
+                    pid,
+                    q,
+                    in_flight,
+                ));
             }
         }
         match self
@@ -174,7 +230,7 @@ impl SessionManager {
                     )
                     .await;
                     for q in deferred.into_iter().filter(|q| q.awaiting_parent) {
-                        items.push(PendingCollabQuestion::snapshot(&session, pid, &q));
+                        items.push(PendingCollabQuestion::snapshot(&session, pid, &q, false));
                     }
                 }
             }

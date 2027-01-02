@@ -37,6 +37,8 @@ pub(super) struct ActiveTurn {
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
     pub receipts: Vec<String>,
+    /// 处理子会话提问的唤醒轮，期间没有用户插话。
+    pub quiet: bool,
     started_at: Instant,
     wait_started_at: Option<Instant>,
     wait_accumulated_ms: u64,
@@ -66,6 +68,7 @@ impl ActiveTurn {
                 ..CompactTurnState::default()
             }),
             receipts: Vec::new(),
+            quiet: false,
             answering_question_id: None,
             answer: None,
             handoff: None,

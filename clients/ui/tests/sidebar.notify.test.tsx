@@ -198,7 +198,6 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
         }),
         1002,
       ),
-      testEnvelope(13, "s-notify", { type: "request_escalated", request_id: "q-escalated" }, 1003),
     ]);
     announceAlerts(bridge, alerts);
     expect(notify).toHaveBeenNthCalledWith(1, "架构排查", "已完成", {
@@ -218,12 +217,6 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
       sessionId: "s-notify",
       kind: "question",
       requestId: "q-9",
-    });
-    expect(notify).toHaveBeenNthCalledWith(4, "架构排查", "等待回答", {
-      hubId: "hub-real",
-      sessionId: "s-notify",
-      kind: "question",
-      requestId: "q-escalated",
     });
     for (const [, , target] of notify.mock.calls) {
       expect(JSON.stringify(target)).not.toContain("SECRET_TOKEN");

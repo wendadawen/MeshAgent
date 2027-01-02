@@ -132,14 +132,13 @@ pub(super) fn tool_definitions() -> Value {
         },
         {
             "name": "mesh_team_decide_request",
-            "description": "Answer a child session's pending question (answer) or escalate it to the user (escalate); tool approvals go directly to the user.",
+            "description": "Answer a child session's pending question. If only the user can decide, ask the user in your own conversation first, then pass the answer here. Tool approvals go directly to the user.",
             "inputSchema": {
                 "type": "object",
-                "required": ["child_id", "request_id", "action"],
+                "required": ["child_id", "request_id", "answer"],
                 "properties": {
                     "child_id": { "type": "string" },
                     "request_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["answer", "escalate"] },
                     "answer": {"description":"单题自由文本，或按题目标识提交选项和文字。","oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","required":["item_id","option_ids","text"],"properties":{"item_id":{"type":"string"},"option_ids":{"type":"array","items":{"type":"string"}},"text":{"type":"string"}}}}]}
                 }
             },

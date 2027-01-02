@@ -20,7 +20,7 @@ impl Engine {
         let Some(pid) = live.inner.lock().await.session.parent_id.clone() else {
             return Ok(None);
         };
-        // 转人工只改变裁决者。按原始提问事件判断来源，出队和冷启动也走同一入口。
+        // 谁来回答都不改变归属。按原始提问事件判断来源，出队和冷启动也走同一入口。
         let mut end = None;
         loop {
             let events = self

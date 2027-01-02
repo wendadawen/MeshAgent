@@ -255,8 +255,7 @@ mod tests {
     #[tokio::test]
     async fn archive_failed_child_skips_cleanup_when_child_not_archived() -> Result<(), String> {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Duration;
-        let h = crate::team::tests::make_harness(Duration::from_secs(5)).await?;
+        let h = crate::team::tests::make_harness().await?;
         let cleaned = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cleaned);
         h.coord.set_child_archive_cleanup(Arc::new(move |_| {

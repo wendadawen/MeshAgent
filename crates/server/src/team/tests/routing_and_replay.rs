@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mesh_protocol::{
     ApprovalDecision, CollabTurnStatus, DecisionActor, Event, PermissionMode, TurnKind,
@@ -22,7 +21,7 @@ use crate::team::events::on_turn_finished;
 #[tokio::test]
 async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() -> Result<(), String>
 {
-    let h = make_harness(Duration::from_millis(250)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
 
@@ -92,7 +91,6 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
             &json!({
                 "child_id": q_ask_child,
                 "request_id": q_ask_id,
-                "action": "answer",
                 "answer": [{"item_id":"q-0","option_ids":["a"],"text":""}]
             }),
         )
@@ -108,123 +106,18 @@ async fn tool_approval_goes_directly_to_human_while_question_routes_to_parent() 
     })
     .await?;
     wait_turn_ok(&mut rx, &q_ask_child, &q_ask_turn).await?;
-
-    // 3. Auto 模式父会话：子会话普通提问同样路由父会话，支持主动 escalate 与超时自动上报。
-    let auto_parent = h.create_parent("Auto父会话", PermissionMode::Auto).await?;
-    let (esc_child, esc_turn) = h
-        .spawn_mock_child(&auto_parent.id, "主动升级子", "[ask_question]")
-        .await?;
-    let esc_q_id = wait_question_request(&mut rx, &esc_child, Some(true))
-        .await?
-        .id;
-    h.coord
-        .call_tool(
-            &auto_parent.id,
-            "mesh_team_decide_request",
-            &json!({
-                "child_id": esc_child,
-                "request_id": esc_q_id,
-                "action": "escalate"
-            }),
-        )
-        .await?;
-    wait_session_ev(
-        &mut rx,
-        &esc_child,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &esc_q_id),
-    )
-    .await?;
-    // 升级后父会话无权再回答，仅人可回答。
-    assert!(
-        h.coord
-            .call_tool(
-                &auto_parent.id,
-                "mesh_team_decide_request",
-                &json!({
-                    "child_id": esc_child,
-                    "request_id": esc_q_id,
-                    "action": "answer",
-                    "answer": "抢答失败"
-                }),
-            )
-            .await
-            .is_err()
-    );
-    h.manager
-        .respond_question(&esc_child, &esc_q_id, "人工拍板")
-        .await
-        .map_err(err)?;
-    wait_session_ev(&mut rx, &esc_child, |ev| {
-        matches!(
-            ev,
-            Event::QuestionResolved {
-                resolved_by: DecisionActor::Human,
-                ..
-            }
-        )
-    })
-    .await?;
-    wait_turn_ok(&mut rx, &esc_child, &esc_turn).await?;
-
-    // 4. 传错 action 不得杀死超时自动上报定时器；超时后上报给人，父会话无权再回答。
-    let (to_child, to_turn) = h
-        .spawn_mock_child(&auto_parent.id, "超时升级子", "[ask_question]")
-        .await?;
-    let to_q_id = wait_question_request(&mut rx, &to_child, Some(true))
-        .await?
-        .id;
-    assert!(
-        h.coord
-            .call_tool(
-                &auto_parent.id,
-                "mesh_team_decide_request",
-                &json!({
-                    "child_id": to_child,
-                    "request_id": to_q_id,
-                    "action": "bad_action"
-                }),
-            )
-            .await
-            .is_err()
-    );
-    wait_session_ev(
-        &mut rx,
-        &to_child,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &to_q_id),
-    )
-    .await?;
-    assert!(
-        h.coord
-            .call_tool(
-                &auto_parent.id,
-                "mesh_team_decide_request",
-                &json!({
-                    "child_id": to_child,
-                    "request_id": to_q_id,
-                    "action": "answer",
-                    "answer": "超时后不能抢答"
-                }),
-            )
-            .await
-            .is_err()
-    );
-    h.manager
-        .respond_question(&to_child, &to_q_id, "超时人工回答")
-        .await
-        .map_err(err)?;
-    wait_turn_ok(&mut rx, &to_child, &to_turn).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn detached_and_foreign_children_reject_mcp_stop_answer_and_escalate() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+async fn detached_and_foreign_children_reject_mcp_stop_and_answer() -> Result<(), String> {
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent_a = h.create_parent("父A", PermissionMode::Auto).await?;
     let parent_b = h.create_parent("父B", PermissionMode::Auto).await?;
 
-    // 1. 跨父隔离：父 B 不能停止、代答或上报父 A 的子会话，也不能误删父 A 的待提问记录。
+    // 1. 跨父隔离：父 B 不能停止、代答父 A 的子会话，也不能误删父 A 的待提问记录。
     let (child_a, turn_a) = h
         .spawn_mock_child(&parent_a.id, "A子", "[ask_question]")
         .await?;
@@ -249,22 +142,7 @@ async fn detached_and_foreign_children_reject_mcp_stop_answer_and_escalate() -> 
                 &json!({
                     "child_id": child_a,
                     "request_id": q_a_id,
-                    "action": "answer",
                     "answer": "跨父抢答"
-                }),
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        h.coord
-            .call_tool(
-                &parent_b.id,
-                "mesh_team_decide_request",
-                &json!({
-                    "child_id": child_a,
-                    "request_id": q_a_id,
-                    "action": "escalate"
                 }),
             )
             .await
@@ -278,7 +156,6 @@ async fn detached_and_foreign_children_reject_mcp_stop_answer_and_escalate() -> 
             &json!({
                 "child_id": child_a,
                 "request_id": q_a_id,
-                "action": "answer",
                 "answer": "父A正常代答"
             }),
         )
@@ -294,7 +171,7 @@ async fn make_manual_harness() -> TestResult<(TeamHarness, Arc<Notify>)> {
         vec![scripted_mock_driver(Arc::clone(&release))],
     )
     .await?;
-    let coord = make_manual_coordinator(&hub, Duration::from_secs(30)).await?;
+    let coord = make_manual_coordinator(&hub).await?;
     Ok((TeamHarness { hub, coord }, release))
 }
 

@@ -16,7 +16,7 @@ use crate::team::prompts::format_question_wake_prompt;
 
 #[tokio::test]
 async fn list_children_returns_only_recent_turns_with_total() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(30)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
     let mut rx = h.manager.subscribe();
@@ -56,7 +56,7 @@ async fn list_children_returns_only_recent_turns_with_total() -> Result<(), Stri
 
 #[tokio::test]
 async fn lag_recovery_rewakes_pending_question_that_was_never_notified() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(30)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
     let mut rx = h.manager.subscribe();
@@ -85,7 +85,7 @@ async fn lag_recovery_rewakes_pending_question_that_was_never_notified() -> Resu
 
 #[tokio::test]
 async fn refresh_keeps_previous_state_when_probe_gives_no_result() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(30)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let parent = h.create_parent("主会话", PermissionMode::Auto).await?;
     assert!(!h.coord.mcp_for_session(&parent).is_empty());
@@ -119,16 +119,17 @@ fn question_wake_prompt_truncates_long_body_and_preserves_tail_instruction() {
         request_id: "req-1".into(),
         prompt: long_prompt,
         deferred: false,
+        answerable: true,
         created_at: 100,
     };
-    let wake = format_question_wake_prompt(&item, 90);
+    let wake = format_question_wake_prompt(&item);
     assert!(
         wake.chars().count() < 16_000,
         "唤醒提示不得触及 16k 截断上限"
     );
     assert!(wake.contains("第一行\n"), "应保留问题多行结构");
     assert!(
-        wake.contains("mesh_team_decide_request") && wake.contains("90 秒内未处理将自动上报给人"),
+        wake.contains("mesh_team_decide_request") && wake.contains("5 分钟内无人回答"),
         "末尾工具调用与超时指令必须完整保留: {wake}"
     );
 }
@@ -136,7 +137,7 @@ fn question_wake_prompt_truncates_long_body_and_preserves_tail_instruction() {
 #[tokio::test]
 async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
 -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(30)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let sub = h.work_dir.join("nested").join("pkg");
     tokio::fs::create_dir_all(&sub).await.map_err(err)?;
@@ -225,7 +226,7 @@ async fn spawn_child_resolves_relative_cwd_against_parent_and_stores_canonical()
 #[tokio::test]
 async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_dynamically()
 -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(30)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     assert_eq!(
         h.manager.max_running_children(),
@@ -324,7 +325,7 @@ async fn spawn_child_allows_over_64_completed_and_caps_concurrent_running_dynami
 #[tokio::test]
 async fn spawn_child_inherits_model_default_thinking_when_omitted_and_respects_explicit_false()
 -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(30)).await?;
+    let h = make_harness().await?;
     h.set_delegated(super::mock_delegation_map(&["mock-pro"]))
         .await?;
     let parent = h.create_parent("默认思考父", PermissionMode::Auto).await?;
@@ -393,7 +394,7 @@ async fn concurrent_child_completion_prioritizes_unnotified_question_over_contin
         vec![Arc::new(MockDriver::new()) as Arc<dyn SessionDriver>],
     )
     .await?;
-    let coord = make_manual_coordinator(&hub, Duration::from_secs(30)).await?;
+    let coord = make_manual_coordinator(&hub).await?;
     let parent = hub
         .create_session(
             ProviderKind::Mock,
@@ -454,131 +455,24 @@ async fn concurrent_child_completion_prioritizes_unnotified_question_over_contin
 }
 
 #[tokio::test]
-async fn lag_recovery_escalates_already_notified_question_for_error_parent_and_keeps_concurrent_keys()
--> Result<(), String> {
-    use super::{TestHub, make_manual_coordinator, question_lifecycle, wait_session_ev};
-    use mesh_protocol::{Event, SessionStatus};
-    use std::collections::HashSet;
-    use std::sync::Arc;
-    use tokio::sync::Notify;
+async fn lag_recovery_keeps_concurrently_tracked_questions() -> Result<(), String> {
+    use crate::team::tests::{TestHub, make_manual_coordinator};
 
-    let release = Arc::new(Notify::new());
-    let hub = TestHub::with_drivers(
-        "team-lag-err",
-        vec![question_lifecycle::scripted_mock_driver(Arc::clone(
-            &release,
-        ))],
-    )
-    .await?;
-    let coord = make_manual_coordinator(&hub, Duration::from_secs(30)).await?;
-    let parent = hub
-        .create_session(
-            ProviderKind::Mock,
-            Some("mock-fast"),
-            Some("出错父会话"),
-            Some(PermissionMode::Auto),
-        )
-        .await?;
-    let mut rx = hub.manager.subscribe();
-
-    // 1. 差集裁剪校验：查询真源期间并发新增的 Q2 绝不被 prev_keys \ active_keys 误删。
+    let hub = TestHub::with_mock("team-lag").await?;
+    let coord = make_manual_coordinator(&hub).await?;
     let stale_key = ("c-old".to_owned(), "q-old".to_owned(), 1i64);
     let fresh_key = ("c-new".to_owned(), "q-new".to_owned(), 2i64);
     coord.track_question(&stale_key);
-    coord.mark_notified(&stale_key);
     let prev = coord.snapshot_question_keys();
     coord.track_question(&fresh_key);
-    coord.mark_notified(&fresh_key);
-    coord.retain_notified_questions(&prev, &HashSet::new());
-    assert_eq!(coord.snapshot_question_keys(), HashSet::from([fresh_key]));
-    // 2. 已通知过的待决提问，若滞后期间父会话真实失败转为 Error，补扫必须直接上报给人并清理去重键。
-    let (child_id, _) =
-        super::spawn_mock_child(&coord, &parent.id, "滞后提问子", "[ask_question]").await?;
-    let q = wait_question_request(&mut rx, &child_id, Some(true)).await?;
-    let q_key = (child_id.clone(), q.id.clone(), q.created_at);
-    coord.track_question(&q_key);
-    coord.mark_notified(&q_key);
-    hub.manager
-        .send_message(&parent.id, "[fail_on_signal]", Vec::new(), false)
-        .await
-        .map_err(err)?;
-    wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(ev, Event::TurnStarted { .. })
-    })
-    .await?;
-    release.notify_one();
-    wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(ev, Event::TurnFinished { ok: false, .. })
-    })
-    .await?;
+    coord.retain_questions(&prev, &std::collections::HashSet::new());
     assert_eq!(
-        hub.manager
-            .get_session(&parent.id)
-            .await
-            .map_err(err)?
-            .status,
-        SessionStatus::Error
+        coord.snapshot_question_keys(),
+        std::collections::HashSet::from([fresh_key])
     );
-
-    recover_after_lag(&coord, 0).await;
-    wait_session_ev(
-        &mut rx,
-        &child_id,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &q.id),
-    )
-    .await?;
-    assert!(
-        !crate::util::lock_unpoisoned(&coord.questions)
-            .pending
-            .contains_key(&q_key)
-    );
-    assert!(
-        hub.manager
-            .list_collab_pending_questions(Some(&parent.id))
-            .await
-            .is_empty()
-    );
-
-    // 3. 已通知过的待决提问，若滞后期间空闲父会话处于 auto_continue_paused，补扫同样必须直通上报给人。
-    let paused_parent = hub
-        .create_session(
-            ProviderKind::Mock,
-            Some("mock-fast"),
-            Some("暂停父会话"),
-            Some(PermissionMode::Auto),
-        )
-        .await?;
-    let (paused_child, _) =
-        super::spawn_mock_child(&coord, &paused_parent.id, "暂停提问子", "[ask_question]").await?;
-    let pq = wait_question_request(&mut rx, &paused_child, Some(true)).await?;
-    let pq_key = (paused_child.clone(), pq.id.clone(), pq.created_at);
-    coord.track_question(&pq_key);
-    coord.mark_notified(&pq_key);
-    hub.store
-        .set_auto_continue_paused(&paused_parent.id, true)
-        .await
-        .map_err(err)?;
-
-    recover_after_lag(&coord, 0).await;
-    wait_session_ev(
-        &mut rx,
-        &paused_child,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &pq.id),
-    )
-    .await?;
-    assert!(
-        !crate::util::lock_unpoisoned(&coord.questions)
-            .pending
-            .contains_key(&pq_key)
-    );
-    assert!(
-        hub.manager
-            .list_collab_pending_questions(Some(&paused_parent.id))
-            .await
-            .is_empty()
-    );
-
     coord.shutdown();
+    assert!(coord.track_question(&stale_key).is_none());
+    assert!(coord.snapshot_question_keys().is_empty());
     hub.manager.shutdown_all().await;
     Ok(())
 }

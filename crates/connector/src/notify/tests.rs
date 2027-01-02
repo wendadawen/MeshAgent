@@ -124,12 +124,6 @@ pub(super) fn question(id: &str, sid: &str, awaiting_parent: bool, deferred: boo
     }
 }
 
-fn escalated(request_id: &str) -> Event {
-    Event::RequestEscalated {
-        request_id: request_id.to_owned(),
-    }
-}
-
 pub(super) fn note(title: &str, body: &str) -> (String, String) {
     (title.to_owned(), body.to_owned())
 }
@@ -222,10 +216,6 @@ fn suppresses_attached_child_turns_but_keeps_human_requests_and_main_results() {
     );
     assert!(send(&n, "h1", 5, Some("c1"), question("q2", "c1", true, false)).is_empty());
     assert_eq!(
-        send(&n, "h1", 6, Some("c1"), escalated("q2")),
-        vec![note("调研子任务", "子会话提问已上报，需人工回答")]
-    );
-    assert_eq!(
         send(&n, "h1", 7, Some("p1"), finish("pt1", true, false, None)),
         vec![note("主会话", "已完成")]
     );
@@ -293,7 +283,6 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
         )
         .is_empty()
     );
-    assert!(send(&n, "h1", 15, Some("s1"), escalated("ap1")).is_empty());
     assert!(send(&n, "h1", 16, Some("s1"), question("qd", "s1", true, false)).is_empty());
     let resolved = Event::QuestionResolved {
         question_id: "qd".into(),
@@ -301,7 +290,6 @@ fn deduplicates_same_event_and_suppresses_already_resolved_requests() {
         resolved_by: DecisionActor::ParentSession,
     };
     assert!(send(&n, "h1", 17, Some("s1"), resolved).is_empty());
-    assert!(send(&n, "h1", 18, Some("s1"), escalated("qd")).is_empty());
 }
 
 #[test]
@@ -337,7 +325,6 @@ fn catchup_suppresses_spam_and_summarizes_only_unresolved_human_requests() {
         env(15, Some("p1"), finish("t-catchup", true, false, None)),
         env(16, Some("c1"), approval("ap-c", "c1", "Edit", None)),
         env(17, Some("c1"), question("q-esc", "c1", true, false)),
-        env(18, Some("c1"), escalated("q-esc")),
         env(0, Some("p1"), Event::BgTasksChanged),
         env(19, Some("c1"), finish("ct-catchup", true, false, None)),
     ];

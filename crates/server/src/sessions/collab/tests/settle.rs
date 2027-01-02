@@ -453,6 +453,7 @@ async fn failed_collab_commit_rolls_back_session_and_finish_event() -> TestResul
     let finished = crate::sessions::live::FinishedTurn {
         released_answer: None,
         receipts: Vec::new(),
+        quiet: false,
         rev: 1,
         session: child_session,
         turn_id: turn_id.clone(),

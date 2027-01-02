@@ -1,9 +1,12 @@
-//! 审批与提问裁决及升级：支持人工审批纠偏、父代答异步提问锁外探测与待父请求升级。
+//! 审批与提问裁决：支持人工审批纠偏与父代答异步提问锁外探测。
+
+use std::sync::Arc;
 
 use mesh_protocol::QuestionAnswer;
 use mesh_protocol::{
     ApprovalDecision, DecisionActor, Event, PermissionMode, ProviderKind, SessionStatus,
 };
+use mesh_providers::DriverSession;
 use uuid::Uuid;
 
 enum Submission<'a> {
@@ -19,7 +22,7 @@ fn answer_error(error: mesh_providers::ProviderError) -> SessionError {
 }
 
 use crate::sessions::SessionError;
-use crate::sessions::live::{is_busy, provider_err};
+use crate::sessions::live::{LiveSession, is_busy, provider_err};
 use crate::sessions::manager::SessionManager;
 use crate::sessions::pump::is_stale_approval_error;
 use crate::sessions::queue_state::{check_message_text_bytes, check_queue_enqueue_budget};
@@ -83,7 +86,7 @@ impl SessionManager {
             |state| {
                 let mut next = state.session.clone();
                 let remaining_approvals = state.pending.iter().any(|item| item.id != approval_id);
-                if !remaining_approvals && !state.has_blocking_questions() {
+                if !remaining_approvals && !state.has_user_blocking_questions() {
                     next.status = if state.current_turn.is_some() {
                         SessionStatus::Running
                     } else {
@@ -262,8 +265,6 @@ impl SessionManager {
                 };
                 if let Some((provider, model)) = pre {
                     if !self.is_model_delegated(provider, &model).await? {
-                        // 子会话切换至未授权厂商/模型后立即升级待父提问为人裁决，避免父无权答且人工不可见的僵局。
-                        let _ = self.escalate_request(session_id, question_id).await;
                         return Err(SessionError::InvalidInput(format!(
                             "模型 {}:{} 未获全局派工授权或当前不可用",
                             provider.as_str(),
@@ -295,7 +296,7 @@ impl SessionManager {
                 };
                 if expected_parent.is_some() && !item.awaiting_parent {
                     return Err(SessionError::InvalidInput(
-                        "该提问已升级给人处理，父会话无权再裁决".into(),
+                        "该提问由用户回答，父会话无权代答".into(),
                     ));
                 }
                 if expected_parent.is_some()
@@ -336,7 +337,6 @@ impl SessionManager {
                 Err((provider, model)) => {
                     drop(action);
                     if !self.is_model_delegated(provider, &model).await? {
-                        let _ = self.escalate_request(session_id, question_id).await;
                         return Err(SessionError::InvalidInput(format!(
                             "模型 {}:{} 未获全局派工授权或当前不可用",
                             provider.as_str(),
@@ -456,6 +456,24 @@ impl SessionManager {
         let Some(driver) = driver else {
             return Err(SessionError::Provider("会话驱动未就绪".into()));
         };
+        self.answer_blocking_question(&live, &driver, question_id, answers, answer, actor)
+            .await?;
+        if by_user {
+            self.bump_after_user_input(&live).await;
+        }
+        Ok(())
+    }
+
+    /// 把答复交回仍在等待的驱动并落盘。
+    pub(super) async fn answer_blocking_question(
+        &self,
+        live: &LiveSession,
+        driver: &Arc<dyn DriverSession>,
+        question_id: &str,
+        answers: &[QuestionAnswer],
+        answer: &str,
+        actor: DecisionActor,
+    ) -> Result<(), SessionError> {
         driver
             .respond_question(question_id, answers)
             .await
@@ -476,7 +494,9 @@ impl SessionManager {
                     .filter(|item| item.id != question_id)
                     .cloned()
                     .collect();
-                let has_blocking = next_questions.iter().any(|q| !q.deferred);
+                let has_blocking = next_questions
+                    .iter()
+                    .any(|q| !q.deferred && !q.awaiting_parent);
                 if state.pending.is_empty() && !has_blocking {
                     next.status = if state.current_turn.is_some() {
                         SessionStatus::Running
@@ -506,9 +526,6 @@ impl SessionManager {
             },
         )
         .await?;
-        if by_user {
-            self.bump_after_user_input(&live).await;
-        }
         Ok(())
     }
 }

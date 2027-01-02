@@ -279,7 +279,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
               }
             : part;
       } else if (prev?.kind === "question" && part.kind === "question") {
-        // 已答提问或已升级提问不得被重放的 question_requested 覆写回未决态。
+        // 已答提问不得被重放的 question_requested 覆写回未决态。
         merged[i] =
           prev.answer !== null && part.answer === null
             ? {
@@ -290,9 +290,7 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
                 awaitingParent: prev.awaitingParent,
                 cancelled: prev.cancelled,
               }
-            : prev.awaitingParent === false && part.awaitingParent
-              ? { ...part, awaitingParent: false }
-              : part;
+            : part;
       } else merged[i] = part;
     } else if ((part.kind === "think" || part.kind === "text") && last?.kind === part.kind) {
       merged[merged.length - 1] = { ...last, text: last.text + part.text };
@@ -349,8 +347,6 @@ export function applyDecision(entries: Entry[], key: string, value: OrphanDecisi
           awaitingParent: false,
           cancelled: false,
         };
-      else if (part.kind === "question" && value.kind === "escalated")
-        updated = { ...part, awaitingParent: false };
       if (!updated) continue;
       (parts ??= entry.parts.slice())[j] = updated;
       matched = true;

@@ -108,7 +108,6 @@ describe("alertBatch 纯状态机收敛、水位与回退", () => {
         qRes(4, "s1", "q-1"),
         apEv(5, "s2", "ap-2"),
         apEv(6, "s2", "ap-2"),
-        env(7, "s2", { type: "request_escalated", request_id: "ap-2" }),
         finEv(8, "s1", "t-1"),
         finEv(9, "s1", "t-1"),
       ],
@@ -116,7 +115,7 @@ describe("alertBatch 纯状态机收敛、水位与回退", () => {
     );
     expect(out).toEqual([tgt("s1", "done", "t-1"), tgt("s2", "approval", "ap-2")]);
 
-    const esc = env(12, "s2", { type: "request_escalated", request_id: "ap-2" });
+    const esc = apEv(12, "s2", "ap-2");
     const next = run(
       b,
       [apEv(10, "s1", "ap-open"), finEv(11, "s1", "t-1"), esc],
@@ -211,7 +210,7 @@ describe("alertBatch 纯状态机收敛、水位与回退", () => {
     run(bounded, bEvs, bAls);
     expect(bounded.flushCatchup("hub-a").map((a) => a.target?.requestId)).toEqual(["ap-2", "ap-3"]);
     expect(bounded.flushCatchup("hub-a")).toEqual([]);
-    const esc3 = env(11, "s1", { type: "request_escalated", request_id: "ap-3" });
+    const esc3 = apEv(11, "s1", "ap-3");
     expect(run(bounded, [esc3], [al("s1", "approval", "ap-3")])).toEqual([]);
 
     // leaveHub 回退未收敛补齐的 handledTurns，防止重放复活僵尸审批

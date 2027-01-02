@@ -218,7 +218,7 @@ pub(super) async fn on_question(
             let mut preview_questions = state.pending_questions.clone();
             if let Some(idx) = existing_idx {
                 let old = &preview_questions[idx];
-                // 同 ID 刷新仅更新问题内容，保留首次等待方式与已上报状态。
+                // 同 ID 刷新仅更新问题内容，保留首次等待方式。
                 request.created_at = old.created_at;
                 request.awaiting_parent = old.awaiting_parent;
                 request.deferred = old.deferred;
@@ -231,7 +231,9 @@ pub(super) async fn on_question(
             }
             let mut candidate = state.session.clone();
             if !request.deferred {
-                candidate.status = SessionStatus::WaitingApproval;
+                if !request.awaiting_parent {
+                    candidate.status = SessionStatus::WaitingApproval;
+                }
             } else if state.current_turn.is_none()
                 && !state.session.archived
                 && state.session.parent_id.is_none()
@@ -266,7 +268,9 @@ pub(super) async fn on_question(
             }
             if !request.deferred {
                 state.mark_wait_start();
-                state.session.status = SessionStatus::WaitingApproval;
+                if !request.awaiting_parent {
+                    state.session.status = SessionStatus::WaitingApproval;
+                }
             } else if candidate.unread {
                 state.session.unread = true;
                 state.unread_at = candidate.updated_at;

@@ -11,9 +11,11 @@ use uuid::Uuid;
 use crate::sessions::{
     CreateChildParams, SessionError, normalize_model_options, reject_system_dir,
 };
+use crate::team::events_wake::key;
 use crate::team::payload_cap::{
     MAX_TOOL_JSON_BYTES, bound_list_children_payload, bound_read_child_payload,
 };
+use crate::team::prompts::format_question_wake_prompt;
 use crate::team::validate::{
     ChildOrphanGuard, archive_failed_child, optional_strict_bool, optional_strict_str,
     required_strict_str, strip_forbidden_text_chars, truncate_json_escaped_tail,
@@ -52,7 +54,7 @@ pub(super) async fn prepare_tool(
         return Err("子会话不能再调用协作 MCP 拉起孙会话".into());
     }
     let mut delivered = None;
-    let result = match tool {
+    let mut result = match tool {
         "mesh_team_list_models" => handle_list_models(coord).await?,
         "mesh_team_list_children" => handle_list_children(coord, &parent).await?,
         "mesh_team_spawn_child" => handle_spawn_child(coord, &parent, args).await?,
@@ -74,6 +76,44 @@ pub(super) async fn prepare_tool(
         "mesh_team_decide_request" => handle_decide_request(coord, &parent, args).await?,
         other => return Err(format!("未知协作工具: {other}")),
     };
+    // 不能插话的父会话，在下一次工具返回时看到还没交给它的提问；持锁到确认送达，避免同时插话。
+    let wake = if coord.snapshot_question_keys().is_empty() {
+        None
+    } else {
+        let lock = coord.parent_wake_locks.get_or_create(parent_id);
+        Some(lock.lock_owned().await)
+    };
+    let mut notices = Vec::new();
+    let mut keys = Vec::new();
+    if wake.is_some() {
+        for item in coord
+            .sessions
+            .list_collab_pending_questions(Some(parent_id))
+            .await
+        {
+            let key = key(&item);
+            if item.answerable && coord.question(&key).is_some_and(|q| q.awaiting_delivery()) {
+                notices.push(format_question_wake_prompt(&item));
+                keys.push(key);
+            }
+        }
+    }
+    if !keys.is_empty()
+        && let Some(body) = result.as_object_mut()
+    {
+        body.insert("notice".into(), notices.join("\n\n").into());
+        let coord = Arc::clone(coord);
+        let receipt = delivered.take();
+        delivered = Some(Box::pin(async move {
+            let _wake = wake;
+            if let Some(receipt) = receipt {
+                receipt.await;
+            }
+            for key in keys {
+                coord.mark_delivered(&key).await;
+            }
+        }) as futures_util::future::BoxFuture<'static, ()>);
+    }
     let text = serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?;
     Ok(BridgeReply {
         response: BridgeResponse { ok: true, text },
@@ -510,48 +550,25 @@ async fn handle_decide_request(
 ) -> Result<Value, String> {
     let child_id = required_strict_str(args, "child_id")?;
     let request_id = required_strict_str(args, "request_id")?.to_owned();
-    let action = required_strict_str(args, "action")?;
-    let reply = match action {
-        "answer" => {
-            verify_owned_active_child(coord, &parent.id, child_id).await?;
-            if let Some(raw) = args.get("answer").filter(|v| v.is_array()) {
-                let answers: Vec<mesh_protocol::QuestionAnswer> =
-                    serde_json::from_value(raw.clone())
-                        .map_err(|_| "请按题目标识提交选项和文字".to_owned())?;
-                coord
-                    .sessions
-                    .respond_question_items(child_id, &request_id, &answers, Some(&parent.id))
-                    .await
-            } else {
-                let answer = required_strict_str(args, "answer")?;
-                validate_text_len("answer", answer)?;
-                coord
-                    .sessions
-                    .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
-                    .await
-            }
-            .map_err(|err| err.to_string())?;
-            json!({ "status": "answered", "request_id": request_id })
-        }
-        "escalate" => {
-            let escalated = coord
-                .sessions
-                .escalate_owned_child_request(&parent.id, child_id, &request_id)
-                .await
-                .map_err(|err| err.to_string())?;
-            if !escalated {
-                return Err(format!("待决请求不存在或已处理: {request_id}"));
-            }
-            json!({ "status": "escalated", "request_id": request_id, "changed": escalated })
-        }
-        other => {
-            return Err(format!(
-                "不支持的 action: {other}，父会话仅可回答普通提问（answer）或上报给人（escalate），无权审批工具权限"
-            ));
-        }
-    };
-    coord.remove_notified_question(child_id, &request_id);
-    Ok(reply)
+    verify_owned_active_child(coord, &parent.id, child_id).await?;
+    if let Some(raw) = args.get("answer").filter(|v| v.is_array()) {
+        let answers: Vec<mesh_protocol::QuestionAnswer> = serde_json::from_value(raw.clone())
+            .map_err(|_| "请按题目标识提交选项和文字".to_owned())?;
+        coord
+            .sessions
+            .respond_question_items(child_id, &request_id, &answers, Some(&parent.id))
+            .await
+    } else {
+        let answer = required_strict_str(args, "answer")?;
+        validate_text_len("answer", answer)?;
+        coord
+            .sessions
+            .respond_owned_child_question(&parent.id, child_id, &request_id, answer)
+            .await
+    }
+    .map_err(|err| err.to_string())?;
+    coord.mark_parent_answered(child_id, &request_id).await;
+    Ok(json!({ "status": "answered", "request_id": request_id }))
 }
 
 fn map_dispatch_error(err: SessionError) -> String {

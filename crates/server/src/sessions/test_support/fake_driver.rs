@@ -163,11 +163,17 @@ impl DriverSession for FakeSession {
     }
 
     async fn steer(&self, input: &TurnInput) -> Result<(), ProviderError> {
-        if let Some(inner) = &self.inner {
-            return inner.steer(input).await;
-        }
         if !self.cfg.native_steer {
+            if let Some(inner) = &self.inner {
+                return inner.steer(input).await;
+            }
             return Err(ProviderError::Unsupported("no steer".into()));
+        }
+        if let Some(hook) = &self.cfg.steer_hook {
+            hook(&TurnContext {
+                text: &input.text,
+                tx_slot: &self.tx_slot,
+            })?;
         }
         self.cfg.steered.lock().await.push(input.text.clone());
         if self.cfg.uncertain_steer {

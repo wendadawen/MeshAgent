@@ -252,7 +252,7 @@ const TURN_STATES = new Set(["live", "done", "stopped", "error"]);
 const PROVIDER_KINDS = new Set(["mock", "codex", "claude", "agy"]);
 const SESSION_STATUSES = new Set(["idle", "running", "waiting_approval", "error"]);
 const APPROVAL_DECISIONS = new Set(["allow", "deny"]);
-const DECISION_ACTORS = new Set(["human", "parent_session"]);
+const DECISION_ACTORS = new Set(["human", "parent_session", "hub"]);
 const CONTEXT_RESETS = new Set(["compact", "switch"]);
 
 function isValidImage(v: unknown): boolean {
@@ -318,8 +318,6 @@ function isValidOrphanDecision(v: unknown): boolean {
       );
     case "delivery":
       return isBool(v.pending);
-    case "escalated":
-      return true;
     default:
       return false;
   }

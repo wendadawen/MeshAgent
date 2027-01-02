@@ -259,6 +259,8 @@ export function QuestionCard(props: {
           <SourceBadge sourceTitle={props.sourceTitle} onOpenSource={props.onOpenSource} />
           {!props.cancelled && props.by === "parent_session" ? (
             <span className={styles.chip}>父会话已回答</span>
+          ) : !props.cancelled && props.by === "hub" ? (
+            <span className={styles.chip}>主会话未及时答复，已让它自行决定</span>
           ) : !props.cancelled && props.isChild ? (
             <span className={styles.chip}>人工已回答</span>
           ) : null}

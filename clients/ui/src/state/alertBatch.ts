@@ -24,8 +24,6 @@ interface HubAlertState {
   catchupBaseSeq: number | null;
   /** 补齐窗口内仍未解决的真人决策（按 `sessionId\0requestId` 归并，有界 FIFO）。 */
   catchupPending: Map<string, PendingDecision>;
-  /** 已知异步提问键，用于 `request_escalated` 继承 deferred 属性。 */
-  deferredRequests: Set<string>;
   /** 已处理/提醒过的轮次键 `sessionId\0turnId`（有界 FIFO）。 */
   handledTurns: Set<string>;
   /** 本轮补齐窗口内新写入 `handledTurns` 的轮次键，未收敛回退时同步回滚防重放跳过清理。 */
@@ -59,7 +57,6 @@ const emptyHubState = (): HubAlertState => ({
   catchupUntil: null,
   catchupBaseSeq: null,
   catchupPending: new Map(),
-  deferredRequests: new Set(),
   handledTurns: new Set(),
   catchupAddedTurns: new Set(),
   notifiedRequests: new Set(),
@@ -116,13 +113,6 @@ function dropSessionPending(
 ) {
   for (const [key, item] of pending) {
     if (item.sid === sid && !(keepDeferred && item.deferred)) pending.delete(key);
-  }
-}
-
-function dropSessionDeferred(deferred: Set<string>, sid: string) {
-  const prefix = `${sid}\0`;
-  for (const key of deferred) {
-    if (key.startsWith(prefix)) deferred.delete(key);
   }
 }
 
@@ -239,7 +229,6 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
             addBounded(state.resolvedRequests, key, limit);
             state.catchupPending.delete(key);
             livePending.delete(key);
-            state.deferredRequests.delete(key);
           };
           const recordDecision = (
             kind: "approval" | "question",
@@ -287,22 +276,15 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
               }
               dropSessionPending(state.catchupPending, sid, false);
               dropSessionPending(livePending, sid, false);
-              dropSessionDeferred(state.deferredRequests, sid);
             } else if (prevArchivedTs !== undefined && ts >= prevArchivedTs) {
               state.archivedSessions.delete(sid);
             }
           } else if (ev.type === "question_requested") {
             if (state.archivedSessions.has(sid)) continue;
             const id = cleanId(ev.request.id);
-            if (id && ev.request.deferred)
-              addBounded(state.deferredRequests, makeKey(sid, id), limit);
             if (!ev.request.awaiting_parent) recordDecision("question", id, ev.request.deferred);
           } else if (ev.type === "approval_requested") {
             recordDecision("approval", cleanId(ev.request.id), false);
-          } else if (ev.type === "request_escalated") {
-            const id = cleanId(ev.request_id);
-            const deferred = Boolean(id && state.deferredRequests.has(makeKey(sid, id)));
-            recordDecision("question", id, deferred);
           } else if (ev.type === "turn_finished") {
             const turnId = cleanId(ev.turn_id);
             const turnKey = turnId ? makeKey(sid, turnId) : null;
@@ -312,7 +294,6 @@ export function createAlertBatcher(maxKeys = MAX_DEDUP_KEYS): AlertBatcher {
               const keepDeferred = ev.ok && !ev.interrupted && !state.archivedSessions.has(sid);
               dropSessionPending(state.catchupPending, sid, keepDeferred);
               dropSessionPending(livePending, sid, keepDeferred);
-              if (!keepDeferred) dropSessionDeferred(state.deferredRequests, sid);
               if (!ev.interrupted && !state.archivedSessions.has(sid)) {
                 const alert = alertIndex.get(
                   alertKey(sid, ev.ok ? "done" : "failed", turnId ?? ""),

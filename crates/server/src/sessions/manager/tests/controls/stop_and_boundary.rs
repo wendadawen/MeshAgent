@@ -80,7 +80,7 @@ async fn interrupt_owned_child_rechecks_ownership_and_isolates_unrelated() -> Te
 }
 
 #[tokio::test]
-async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> TestResult {
+async fn owned_child_question_rechecks_ownership_and_archive() -> TestResult {
     let hub = question_hub(None).await?;
     let m = &hub.manager;
     let mut rx = m.subscribe();
@@ -108,14 +108,9 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
         .await?;
     }
 
-    // 跨父代答与上报均在子锁内被拒，不得改变 A 子待父状态。
+    // 跨父代答在子锁内被拒，不得改变 A 子待父状态。
     assert!(matches!(
         m.respond_owned_child_question(&parent_b.id, &child_a, "q-1", "跨父代答")
-            .await,
-        Err(SessionError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        m.escalate_owned_child_request(&parent_b.id, &child_a, "q-1")
             .await,
         Err(SessionError::InvalidInput(_))
     ));
@@ -132,24 +127,16 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
         .await?;
     wait_done(&mut rx, &child_a, false).await?;
 
-    // B 父正常上报后无权再代答；再次上报幂等返回 Ok(false)。
-    assert!(
-        m.escalate_owned_child_request(&parent_b.id, &child_b, "q-1")
-            .await?
-    );
-    assert!(
-        !m.escalate_owned_child_request(&parent_b.id, &child_b, "q-1")
-            .await?
-    );
-    assert!(matches!(
-        m.respond_owned_child_question(&parent_b.id, &child_b, "q-1", "升级后抢答")
-            .await,
-        Err(SessionError::InvalidInput(_))
-    ));
+    // 用户直接回答后，父会话的迟到代答作废。
     m.respond_question(&child_b, "q-1", "B人工答复").await?;
     wait_done(&mut rx, &child_b, false).await?;
+    assert!(
+        m.respond_owned_child_question(&parent_b.id, &child_b, "q-1", "迟到代答")
+            .await
+            .is_err()
+    );
 
-    // 父归档级联子归档后，停止/代答/上报均被拒绝。
+    // 父归档级联子归档后，停止与代答均被拒绝。
     m.archive_session(&parent_b.id, true).await?;
     assert!(matches!(
         m.interrupt_owned_child(&parent_b.id, &child_b).await,
@@ -157,11 +144,6 @@ async fn owned_child_question_and_escalate_recheck_ownership_and_archive() -> Te
     ));
     assert!(matches!(
         m.respond_owned_child_question(&parent_b.id, &child_b, "q-1", "归档代答")
-            .await,
-        Err(SessionError::Archived)
-    ));
-    assert!(matches!(
-        m.escalate_owned_child_request(&parent_b.id, &child_b, "q-1")
             .await,
         Err(SessionError::Archived)
     ));

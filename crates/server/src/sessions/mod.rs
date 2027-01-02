@@ -29,7 +29,7 @@ pub(crate) mod test_support;
 
 pub use collab::{
     CollabTurnOutput, DELEGATED_MODELS_KEY, PendingCollabQuestion, PendingCollabTurn,
-    clean_delegated_models, clean_model_ids,
+    QuestionDelivery, clean_delegated_models, clean_model_ids,
 };
 pub use engine::{ExtraMcpProvider, IdleExemptProvider, ToolAutoApproveChecker};
 pub(crate) use manager::MAX_MESSAGE_IMAGES_BASE64_BYTES;

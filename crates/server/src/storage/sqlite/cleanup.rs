@@ -159,7 +159,41 @@ async fn clean_profiles(tx: &mut Transaction<'_, Sqlite>) -> Result<(), StoreErr
     Ok(())
 }
 
+/// 一次性清掉已取消的「上报给人」事件；已经交给用户的提问仍归用户。
+/// 单独记标记，不抬事件版本，回退到旧版本仍能打开数据库。
+async fn drop_escalations(pool: &SqlitePool) -> Result<(), StoreError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(query_err)?;
+    let done: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM meta WHERE key='escalations_removed')")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(query_err)?;
+    if done {
+        return Ok(());
+    }
+    for sql in [
+        "UPDATE events SET payload_json=json_set(payload_json,'$.request.awaiting_parent',json('false')) \
+         WHERE event_type='question_requested' AND json_valid(payload_json) \
+           AND EXISTS(SELECT 1 FROM events e WHERE e.session_id=events.session_id \
+             AND e.event_type='request_escalated' AND e.seq>events.seq AND json_valid(e.payload_json) \
+             AND json_extract(e.payload_json,'$.request_id')=json_extract(events.payload_json,'$.request.id'))",
+        "DELETE FROM events WHERE event_type='request_escalated'",
+        "INSERT INTO meta(key,value) VALUES ('escalations_removed','1')",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(query_err)?;
+    }
+    tx.commit().await.map_err(query_err)
+}
+
 pub(super) async fn run(pool: &SqlitePool, dir: &Path) -> Result<(), StoreError> {
+    // 须早于按契约清理事件，否则归用户的提问会丢掉这层归属。
+    drop_escalations(pool).await?;
     let version: Option<String> =
         sqlx::query_scalar("SELECT value FROM meta WHERE key='event_contract'")
             .fetch_optional(pool)

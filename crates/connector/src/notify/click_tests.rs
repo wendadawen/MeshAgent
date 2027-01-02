@@ -248,16 +248,6 @@ fn live_notifications_carry_real_ids_lowercase_kind_and_no_sensitive_text() {
             env(4, Some("s1"), question("q1", "s1", false)),
             json!({ "hubId": "h1", "sessionId": "s1", "kind": "question", "requestId": "q1" }),
         ),
-        (
-            env(
-                5,
-                Some("c1"),
-                Event::RequestEscalated {
-                    request_id: "q2".into(),
-                },
-            ),
-            json!({ "hubId": "h1", "sessionId": "c1", "kind": "question", "requestId": "q2" }),
-        ),
     ];
     for (envelope, expected_extra) in cases {
         let (out, _) = n.process_envelope("h1", &envelope);

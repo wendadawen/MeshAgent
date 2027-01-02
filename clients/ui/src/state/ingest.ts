@@ -417,9 +417,6 @@ export function runIngest(
         ev.type === "question_resolved"
       ) {
         pendingVersion += 1;
-      } else if (ev.type === "request_escalated") {
-        pendingVersion += 1;
-        pushAlert(sid, "question", null, { requestId: ev.request_id });
       }
     }
     let invalidatedAny = false;

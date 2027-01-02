@@ -175,7 +175,7 @@ async fn warmup_rebuilds_prompt_after_partial_read() -> TestResult {
 }
 
 #[tokio::test]
-async fn stopped_child_transfers_deferred_question_to_human() -> TestResult {
+async fn stopped_child_deferred_question_stays_out_of_user_pending() -> TestResult {
     let h = setup().await?;
     h.manager
         .set_extra_mcp_provider(Arc::new(|_, _, _| vec![]))
@@ -197,14 +197,9 @@ async fn stopped_child_transfers_deferred_question_to_human() -> TestResult {
         detail
             .pending_questions
             .iter()
-            .any(|q| q.id == "q-def" && !q.awaiting_parent)
+            .any(|q| q.id == "q-def" && q.awaiting_parent)
     );
-    assert!(
-        h.manager
-            .respond_owned_child_question(&pid, &cid, "q-def", "重启")
-            .await
-            .is_err()
-    );
+    assert!(h.manager.list_pending().await.1.is_empty());
     assert!(
         h.manager
             .list_collab_turns(&pid, None, true)
@@ -418,6 +413,7 @@ async fn retry_receipts_after_rollback_without_another_parent_turn() -> TestResu
     let finished = crate::sessions::live::FinishedTurn {
         session: h.manager.get_session(&pid).await?,
         receipts: vec![result.turn_id],
+        quiet: false,
         released_answer: None,
         turn_id: Uuid::new_v4().to_string(),
         model_label: "mock-a".into(),
