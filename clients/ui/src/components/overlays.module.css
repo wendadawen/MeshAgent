@@ -489,6 +489,25 @@
   }
 }
 
+/* 下拖关闭时跟手，松手没关就弹回。 */
+@media (max-width: 959px) {
+  .popSheet,
+  .dlg {
+    transition: transform 0.22s var(--ease-spring);
+  }
+
+  .popSheet[data-dragging],
+  .dlg[data-dragging] {
+    animation: none;
+    transform: translateY(var(--sheet-y, 0));
+    transition: none;
+  }
+
+  [data-sheet-head] {
+    touch-action: none;
+  }
+}
+
 @keyframes sheet-in {
   from {
     opacity: 0.92;

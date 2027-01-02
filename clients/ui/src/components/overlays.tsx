@@ -1,5 +1,6 @@
 // 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览（重导出）。
 
+import { useSheetDrag } from "./sheetDrag";
 import {
   useCallback,
   useEffect,
@@ -163,6 +164,7 @@ export function Popover(props: {
 
   useOverlayVisualViewport(sheetOvlRef, asSheet);
   useFocusTrap(popRef, asSheet, () => !blurredInputRef.current);
+  useSheetDrag(popRef, onDismiss, asSheet);
   useRegisterOverlayMask(true);
 
   // 桌面端 Portal 脱离触发按钮 Tab 序：移焦至弹层、约束 Tab/Shift+Tab 不逃逸背景，按 Escape 安全归还焦点。
@@ -300,9 +302,9 @@ export function Popover(props: {
               aria-label={sheetTitle || "面板"}
               className={cx(styles.popSheet, props.className)}
             >
-              <span className={styles.sheetHandle} aria-hidden="true" />
+              <span className={styles.sheetHandle} data-sheet-head="" aria-hidden="true" />
               {sheetTitle ? (
-                <div className={styles.popSheetHead}>
+                <div className={styles.popSheetHead} data-sheet-head="">
                   <span className={styles.popSheetTitle}>{sheetTitle}</span>
                   {onDismiss ? (
                     <button
@@ -396,6 +398,7 @@ export function Dialog(props: {
   close.current = onClose;
   useOverlayVisualViewport(ovlRef, true);
   useFocusTrap(dialogRef, true);
+  useSheetDrag(dialogRef, onClose, useNarrowSheet(true) && !closeDisabled);
   useRegisterOverlayMask(true);
   useEffect(() => {
     const offEscape = registerEscapeHandler(() => {
@@ -417,8 +420,8 @@ export function Dialog(props: {
         aria-modal="true"
         aria-label={props.title}
       >
-        <span className={styles.sheetHandle} aria-hidden="true" />
-        <div className={styles.dlgHead}>
+        <span className={styles.sheetHandle} data-sheet-head="" aria-hidden="true" />
+        <div className={styles.dlgHead} data-sheet-head="">
           <div className={styles.dlgTitle}>{props.title}</div>
           <button
             type="button"
