@@ -14,6 +14,8 @@ const ABORT_SIGKILL_DELAY_MS = 1500;
 
 const METHOD_TIMEOUT_MS: Readonly<Record<string, number>> = {
   mesh_update_check: 120_000,
+  // 升级后首次启动要整理旧库，须长于核心侧等待 Hub 就绪的上限。
+  mesh_start_local_hub: 660_000,
   mesh_update_install: 960_000,
 };
 

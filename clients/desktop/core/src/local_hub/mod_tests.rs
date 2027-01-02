@@ -591,3 +591,26 @@ async fn preserve_hub_update_gate_blocks_spawn_without_killing_running_child() -
     hub.stop_managed();
     Ok(())
 }
+
+/// 升级后首次启动要整理旧库，可能远超平时的就绪时间：进程还在就不能停掉它。
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn slow_first_start_keeps_waiting_for_the_live_hub() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let bin = dir.path().join("slow-hub");
+    std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").map_err(|err| err.to_string())?;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| err.to_string())?;
+    let hub = LocalHub::with_options(LocalHubOptions {
+        data_dir: Some(dir.path().join("data")),
+        server_bin: Some(bin),
+        graceful_stop_timeout: Some(Duration::from_millis(100)),
+        ..Default::default()
+    });
+    let waited = tokio::time::timeout(Duration::from_secs(120), hub.start()).await;
+    assert!(waited.is_err(), "不应提前放弃: {waited:?}");
+    assert!(hub.peek_managed_pid().is_some());
+    hub.stop_managed();
+    Ok(())
+}

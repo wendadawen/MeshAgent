@@ -26,6 +26,8 @@ use std::time::Duration;
 use serde::Serialize;
 
 const READY_WAIT: Duration = Duration::from_secs(15);
+/// 刚拉起的 Hub 只要进程还在就继续等：大版本升级后首次启动要整理几 GB 的旧库，中途停掉会从头再来。
+const SPAWN_READY_WAIT: Duration = Duration::from_secs(600);
 pub(super) const POLL_STEP: Duration = Duration::from_millis(50);
 /// 对齐服务端 `SHUTDOWN_WAIT_TIMEOUT`（16s），预留 2s 收尾余量后再升级强杀。
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(18);
@@ -438,7 +440,12 @@ impl LocalHub {
             tracing::info!(path = %binary.display(), "已启动同机 Hub");
         }
 
-        let deadline = tokio::time::Instant::now() + READY_WAIT;
+        let wait = if expected_pid.is_some() {
+            SPAWN_READY_WAIT
+        } else {
+            READY_WAIT
+        };
+        let deadline = tokio::time::Instant::now() + wait;
         while tokio::time::Instant::now() < deadline {
             if self.is_updating() {
                 if self.is_ready(&dir).await {
@@ -464,7 +471,7 @@ impl LocalHub {
             poll.tick().await;
         }
         self.stop_managed_async().await;
-        Err(format!("同机 Hub 未在 {} 秒内就绪", READY_WAIT.as_secs()))
+        Err(format!("同机 Hub 未在 {} 秒内就绪", wait.as_secs()))
     }
 
     fn graceful_stop_timeout(&self) -> Duration {
