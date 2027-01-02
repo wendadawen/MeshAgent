@@ -27,6 +27,7 @@ use crate::claude::map::ClaudeTurnParser;
 use crate::claude::probe::ClaudeInitCache;
 use crate::claude::pump::{new_handshake_error_slot, pump_claude};
 use crate::claude::quota::ClaudeQuotaCache;
+use crate::claude::steer::SteerLedger;
 use crate::process::PrivateTempFile;
 use crate::redact::redact_mcp_secrets;
 use crate::session_kit::{
@@ -88,6 +89,9 @@ pub(super) struct ClaudeState {
     pub quota_cache: Arc<ClaudeQuotaCache>,
     pub init_cache: Arc<ClaudeInitCache>,
     pub flags: TurnFlags,
+    pub steers: SyncMutex<SteerLedger>,
+    /// 串行插话写入与打断写入。
+    pub steer_gate: Mutex<()>,
     /// 最近已发送输入的轮号；开轮、写入与收尾串行，采集基线期间不接收旧轮结果。
     pub sent_turn: Mutex<u64>,
     pub sent_turn_notify: Notify,
@@ -485,6 +489,8 @@ impl ClaudeState {
             return;
         };
         self.sent_turn_notify.notify_waiters();
+        let carried = self.steer_ledger().close(turn_gen);
+        let usage = usage.or(carried);
         let _ = tokio::time::timeout(
             STOP_DRAIN_TIMEOUT,
             self.cancel_pending_requests(channel, false),

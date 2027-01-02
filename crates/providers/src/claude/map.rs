@@ -16,6 +16,7 @@ use crate::claude::text_output::TextOutput;
 pub(crate) use crate::claude::usage::summarize_input;
 use crate::claude::usage::{ClaudeToolTracker, extract_model, parse_context_window, parse_usage};
 use crate::json_util::str_field;
+use crate::session_kit::merge_turn_usage;
 use crate::traits::DriverEvent;
 
 /// 单轮结束摘要：`(ok, error, usage)`。
@@ -36,6 +37,12 @@ pub(crate) struct ClaudeTurnParser {
     active_stream: Option<ActiveStream>,
     inferences: Vec<TurnInference>,
     totals: InferenceTotals,
+    /// 上一段 `result` 的用量与推理统计，插话让本轮接着做时并入下一段。
+    settled: (Option<TurnUsage>, Vec<TurnInference>, InferenceTotals),
+    /// 此前各段的累计用量。
+    carried: Option<TurnUsage>,
+    /// 续段的首个正文前补空行。
+    paragraph_break: bool,
     model: Option<String>,
     pub(super) applied_model: Option<String>,
     compact: CompactTracker,
@@ -79,10 +86,20 @@ impl ClaudeTurnParser {
         self.active_stream = None;
         self.inferences.clear();
         self.totals = InferenceTotals::default();
+        self.settled = Default::default();
+        self.carried = None;
+        self.paragraph_break = false;
         self.model = None;
         self.applied_model = None;
         self.compact.reset_turn();
         self.last_result_meta = ResultClassification::default();
+    }
+
+    /// 插话让 CLI 接着做下一段：正文去重从头开始，用量继续累加。
+    pub(super) fn continue_segment(&mut self) {
+        self.paragraph_break |= self.output.has_emitted();
+        self.output = TextOutput::default();
+        (self.carried, self.inferences, self.totals) = std::mem::take(&mut self.settled);
     }
 
     fn seal_pending_drafts(&mut self) {
@@ -112,7 +129,17 @@ impl ClaudeTurnParser {
     }
 
     pub(crate) fn push(&mut self, msg: &Value) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
-        self.push_at(msg, Instant::now())
+        let (mut events, finish) = self.push_at(msg, Instant::now());
+        if self.paragraph_break
+            && let Some(at) = events
+                .iter()
+                .position(|e| matches!(e, DriverEvent::TextDelta { .. }))
+        {
+            self.paragraph_break = false;
+            let text = "\n\n".into();
+            events.insert(at, DriverEvent::TextDelta { text });
+        }
+        (events, finish)
     }
 
     fn push_at(&mut self, msg: &Value, now: Instant) -> (Vec<DriverEvent>, Option<TurnOutcome>) {
@@ -500,7 +527,9 @@ impl ClaudeTurnParser {
         self.active_block_index = None;
         let inferences = std::mem::take(&mut self.inferences);
         let totals = std::mem::take(&mut self.totals);
-        let mut usage = msg.get("usage").and_then(parse_usage);
+        let mut usage = self.carried.take();
+        merge_turn_usage(&mut usage, msg.get("usage").and_then(parse_usage));
+        self.settled = (usage.clone(), inferences.clone(), totals.clone());
         if let Some(ref mut turn_usage) = usage
             && !inferences.is_empty()
         {

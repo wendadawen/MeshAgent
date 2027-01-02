@@ -16,11 +16,12 @@ use super::prompt::ActivePrompt;
 use super::question_flow::cancel_pending_questions_for_turn;
 use super::turn_drain::{
     MAX_STEER_INTERACTION_RETRIES, PromptOutcome, RetrySteer, cancel_and_drain, following_steer,
-    has_midturn_retry, is_steer_blocked_by_interaction, merge_turn_usage, send_pending_steer,
-    spawn_prompt_waiter, wait_midturn_retry_trigger,
+    has_midturn_retry, is_steer_blocked_by_interaction, send_pending_steer, spawn_prompt_waiter,
+    wait_midturn_retry_trigger,
 };
 use crate::session_kit::{
-    STOP_DRAIN_TIMEOUT, classify_driver_error, is_channel_exit_detail, redacted_error,
+    STOP_DRAIN_TIMEOUT, classify_driver_error, is_channel_exit_detail, merge_turn_usage,
+    redacted_error,
 };
 use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{ProviderError, TurnInput};

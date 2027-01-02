@@ -54,6 +54,10 @@ impl TextOutput {
         (!text.is_empty()).then_some(text)
     }
 
+    pub(super) fn has_emitted(&self) -> bool {
+        self.turn_emitted
+    }
+
     pub(super) fn begin(&mut self, id: Option<&str>) {
         if let Some(committed) = self.current_committed_text() {
             self.last_committed_text = Some(committed);

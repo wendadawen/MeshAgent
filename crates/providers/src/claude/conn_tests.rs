@@ -44,6 +44,8 @@ impl ClaudeState {
             quota_cache: Arc::new(ClaudeQuotaCache::default()),
             init_cache: Arc::new(ClaudeInitCache::default()),
             flags: TurnFlags::default(),
+            steers: Default::default(),
+            steer_gate: Mutex::new(()),
             sent_turn: Mutex::new(0),
             sent_turn_notify: Notify::new(),
             stopped_tx,

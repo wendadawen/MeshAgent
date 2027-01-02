@@ -108,6 +108,32 @@ pub(crate) fn classify_driver_error(
     }
 }
 
+/// 同一轮分段上报的用量相加。
+pub(crate) fn merge_turn_usage(acc: &mut Option<TurnUsage>, next: Option<TurnUsage>) {
+    let Some(next) = next else {
+        return;
+    };
+    match acc {
+        Some(total) => {
+            total.input_tokens = total.input_tokens.saturating_add(next.input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(next.output_tokens);
+            total.total_tokens = total.total_tokens.saturating_add(next.total_tokens);
+            total.cache_read_tokens = total
+                .cache_read_tokens
+                .saturating_add(next.cache_read_tokens);
+            total.cache_creation_tokens = total
+                .cache_creation_tokens
+                .saturating_add(next.cache_creation_tokens);
+            if let Some(more) = next.inferences {
+                let list = total.inferences.get_or_insert_with(Vec::new);
+                let remain = 64usize.saturating_sub(list.len());
+                list.extend(more.into_iter().take(remain));
+            }
+        }
+        None => *acc = Some(next),
+    }
+}
+
 /// 构造未安装或不可用 CLI 的标准 `ProviderInfo`。
 pub(crate) fn unavailable_provider_info(
     kind: ProviderKind,
