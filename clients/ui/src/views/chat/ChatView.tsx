@@ -286,9 +286,7 @@ function ActiveChatView(props: {
         onExpand={props.onExpand}
         searchOpen={searchOpen}
         onToggleSearch={toggleSearch}
-        collabRailActiveCount={
-          collabRail.canShow && !collabRail.visible ? collabRail.activeCount : undefined
-        }
+        collabCount={collabRail.count}
         onOpenCollabRail={collabRail.canShow && !collabRail.visible ? collabRail.open : undefined}
       />
       {searchOpen ? (

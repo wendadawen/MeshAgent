@@ -1,6 +1,6 @@
 // 文件变更/Diff 审阅、Git 压缩目录树、返回原位置导航与宽屏右侧协作栏回归单测。
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
@@ -533,6 +533,9 @@ describe("Git 压缩目录树、返回原位置与宽屏协作栏", () => {
         <ChatView narrow={false} collapsed={false} onExpand={() => {}} />,
       );
       const curRail = () => container.querySelector("[data-collab-rail]") as HTMLElement;
+      // 标签上的数字与“完成 x/N”的总数一致
+      expect(within(curRail()).getByRole("tab", { name: "协作2" })).toBeTruthy();
+      expect(curRail().textContent).toContain("完成 0/2");
       expect(curRail()).not.toBeNull();
       expect(curRail().querySelector('[data-collab-parent="p-fam"]')).not.toBeNull();
       expect(

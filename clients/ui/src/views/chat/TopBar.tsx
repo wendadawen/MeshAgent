@@ -138,7 +138,7 @@ export const TopBar = memo(
     onExpand: () => void;
     searchOpen?: boolean;
     onToggleSearch?: () => void;
-    collabRailActiveCount?: number;
+    collabCount?: number;
     onOpenCollabRail?: () => void;
   }) {
     const { session } = props;
@@ -300,11 +300,7 @@ export const TopBar = memo(
                 onClick={props.onOpenCollabRail}
               >
                 <Icon name="spark" size={13} />
-                <span>
-                  {props.collabRailActiveCount && props.collabRailActiveCount > 0
-                    ? `协作 ${props.collabRailActiveCount}`
-                    : "协作"}
-                </span>
+                <span>{props.collabCount ? `协作 ${props.collabCount}` : "协作"}</span>
               </button>
             ) : null}
             {props.onToggleSearch ? (
@@ -333,7 +329,7 @@ export const TopBar = memo(
     prev.searchOpen === next.searchOpen &&
     prev.onExpand === next.onExpand &&
     prev.onToggleSearch === next.onToggleSearch &&
-    prev.collabRailActiveCount === next.collabRailActiveCount &&
+    prev.collabCount === next.collabCount &&
     prev.onOpenCollabRail === next.onOpenCollabRail &&
     prev.session.id === next.session.id &&
     prev.session.parent_id === next.session.parent_id &&

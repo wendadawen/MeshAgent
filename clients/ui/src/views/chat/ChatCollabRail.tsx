@@ -20,6 +20,12 @@ const TasksTab = lazy(() => import("../workspace/TasksTab").then((m) => ({ defau
 
 type RailTab = "collab" | "tasks";
 
+/** 家族子会话总数，所有“协作 N”都用它，与列表里的“完成 x/N”同一口径。 */
+const useFamilySize = (rootId: string) =>
+  useMesh(
+    (s) => s.collabs[rootId]?.length || s.sessions.filter((x) => x.parent_id === rootId).length,
+  );
+
 /** 宽屏（≥1440px）对话右侧家族协作栏可见性与开关：主会话与任一子代理均常驻承接，零折返切换。 */
 export function useChatCollabRail(session: Session, narrow: boolean) {
   const wideCollabRail = useWideCollabRail();
@@ -37,11 +43,7 @@ export function useChatCollabRail(session: Session, narrow: boolean) {
   // 身处子代理对话中或存在未结清协作时默认展开右侧家族栏，方便在主会话与兄弟子代理之间一键互切。
   const visible =
     canShow && (isChildView || hasActiveCollab ? !collabRailCollapsed : manualRailOpen);
-  const activeCount = useMemo(() => {
-    if (!hasActiveCollab) return 0;
-    const st = summarizeCollab(collabChildren);
-    return st.running + st.waiting + st.watching + st.preparing;
-  }, [hasActiveCollab, collabChildren]);
+  const count = useFamilySize(rootId);
 
   const open = useCallback(() => {
     setManualRailOpen(true);
@@ -52,7 +54,7 @@ export function useChatCollabRail(session: Session, narrow: boolean) {
     usePrefs.getState().set({ collabRailCollapsed: true });
   }, []);
 
-  return { canShow, visible, activeCount, open, collapse };
+  return { canShow, visible, count, open, collapse };
 }
 
 export const ChatCollabRail = memo(function ChatCollabRail(props: {
@@ -67,11 +69,8 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
     session.parent_id ? (sessionById(s.sessions, session.parent_id) ?? session) : session,
   );
   const children = useMesh((s) => s.collabs[rootId] ?? EMPTY_COLLAB);
-  const fallbackChildCount = useMesh((s) =>
-    children.length > 0 ? children.length : s.sessions.filter((x) => x.parent_id === rootId).length,
-  );
-  const stats = useMemo(() => summarizeCollab(children), [children]);
-  const liveCount = stats.running + stats.waiting + stats.watching + stats.preparing;
+  const count = useFamilySize(rootId);
+  const watching = useMemo(() => summarizeCollab(children).watching, [children]);
 
   return (
     <aside className={styles.rail} aria-label="协作与任务侧栏" data-collab-rail="">
@@ -85,11 +84,7 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
             onClick={() => setTab("collab")}
           >
             <span>协作</span>
-            {liveCount > 0 ? (
-              <span className={styles.count}>{liveCount}</span>
-            ) : fallbackChildCount > 0 ? (
-              <span className={styles.count}>{fallbackChildCount}</span>
-            ) : null}
+            {count > 0 ? <span className={styles.count}>{count}</span> : null}
           </button>
           <button
             type="button"
@@ -99,7 +94,7 @@ export const ChatCollabRail = memo(function ChatCollabRail(props: {
             onClick={() => setTab("tasks")}
           >
             <span>任务</span>
-            {stats.watching > 0 ? <span className={styles.count}>{stats.watching}</span> : null}
+            {watching > 0 ? <span className={styles.count}>{watching}</span> : null}
           </button>
         </div>
         <IconButton
