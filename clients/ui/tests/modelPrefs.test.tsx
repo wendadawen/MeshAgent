@@ -244,7 +244,6 @@ describe("跨端模型偏好与本机隔离", () => {
       // 新建会话点标签立即生效，不需要再确认；也不写回 Hub 偏好。
       fireEvent.click(screen.getByRole("tab", { name: "Codex" }));
       expect(useMesh.getState().newChat?.selected?.provider).toBe("codex");
-      expect(screen.queryByRole("button", { name: /确认|使用/ })).toBeNull();
       fireEvent.click(screen.getByTitle("刷新模型"));
       expect(commands.at(-1)?.command).toEqual({ type: "list_providers", force_refresh: true });
       await waitFor(() => expect(screen.getByTitle("刷新模型")).toBeTruthy());

@@ -73,14 +73,15 @@ export function ProcessCard(props: { online: boolean }) {
     [sessions],
   );
 
+  const toggling = (sessionId: string) =>
+    busyKeys.has(`sleep:${sessionId}`) || busyKeys.has(`wake:${sessionId}`);
+
   const runOne = (
     sessionId: string,
     kind: "sleep" | "wake",
     action: (id: string) => Promise<void>,
   ) => {
-    if (!props.online || busyKeys.has(`sleep:${sessionId}`) || busyKeys.has(`wake:${sessionId}`)) {
-      return;
-    }
+    if (!props.online || toggling(sessionId)) return;
     runProc(`${kind}:${sessionId}`, () => action(sessionId));
   };
 
@@ -93,9 +94,7 @@ export function ProcessCard(props: { online: boolean }) {
     <Button
       size="xs"
       variant="link"
-      disabled={
-        !props.online || busyKeys.has(`sleep:${sessionId}`) || busyKeys.has(`wake:${sessionId}`)
-      }
+      disabled={!props.online || toggling(sessionId)}
       onClick={() => runOne(sessionId, kind, run)}
     >
       {busyKeys.has(`${kind}:${sessionId}`) ? `${label}中…` : label}

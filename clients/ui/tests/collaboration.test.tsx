@@ -121,7 +121,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     },
   );
 
-  it("主会话归档后，协作项仍能点进去看完整过程", async () => {
+  it("主会话归档后，协作项仍能点进子会话", async () => {
     await bootCollab(async (bridge) => {
       await bridge.invoke(MOCK_HUB_ID, {
         type: "archive_session",
