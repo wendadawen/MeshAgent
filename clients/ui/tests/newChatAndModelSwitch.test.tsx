@@ -205,6 +205,14 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
     expect(useMesh.getState().newChat?.noDir).toBe(false);
   });
 
+  it("没有可用 Agent 时只给一个去设置的按钮，点开即到 Agents 页", () => {
+    useMesh.setState({ providers: PROVIDERS.map((p) => ({ ...p, available: false })) });
+    openNewChat({ noDir: true });
+    render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "去设置" }));
+    expect(useMesh.getState()).toMatchObject({ mode: "settings", settingsPage: "agents" });
+  });
+
   it("显式以无目录创建会话时清空 lastByHub.dir，不回写旧目录", async () => {
     usePrefs.getState().setLastForHub("hub", { permission: "auto", dir: "/repo/old" });
     openNewChat({ noDir: true });

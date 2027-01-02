@@ -14,7 +14,7 @@ import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { NewChatDraft } from "../../state/types";
-import { updateNewChat } from "../../state/ui";
+import { openSettings, updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
 import { useModalBack } from "../hooks";
@@ -312,9 +312,15 @@ export function NewChat(props: {
           ),
       }}
     />
+  ) : providers.length ? (
+    <div className={styles.status}>
+      <Button variant="primary" onClick={() => openSettings("agents")}>
+        去设置
+      </Button>
+    </div>
   ) : (
     <p className={styles.status} role="status">
-      {providers.length ? "没有可用模型，请在设置中检查 Agent。" : "正在读取 Agent…"}
+      正在读取 Agent…
     </p>
   );
 
