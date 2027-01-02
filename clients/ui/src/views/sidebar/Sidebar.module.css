@@ -92,8 +92,10 @@
 .list {
   flex: 1;
   min-height: 0;
-  padding: 2px 8px 10px;
+  padding: 2px 0 10px 8px;
   overflow-y: auto;
+  /* 右侧 8px 留白正好是滚动条的位置，与顶部各行右缘对齐。 */
+  scrollbar-gutter: stable;
 }
 
 .listWrap {
@@ -236,6 +238,7 @@
   }
   /* 窄屏 AppShell 已适配底部安全区，避免重复叠加 env(safe-area-inset-bottom)。 */
   .list {
+    scrollbar-gutter: auto;
     padding: 4px 14px 24px;
   }
   .archInline {
