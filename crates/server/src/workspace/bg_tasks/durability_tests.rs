@@ -113,6 +113,82 @@ async fn failed_wake_is_durable_and_only_acknowledgement_clears_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn busy_backlog_is_sent_once_without_results_already_read() {
+    let data = TestDir::new("backlog");
+    let h = RecoveryHarness::open(data.path());
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let flag = Arc::clone(&busy);
+    h.mgr.set_wake_callback(Arc::new(move |notice| {
+        let refused = flag.load(std::sync::atomic::Ordering::SeqCst);
+        tx.send((refused, notice.message)).unwrap();
+        Box::pin(async move {
+            if refused {
+                Err("会话忙".into())
+            } else {
+                Ok(())
+            }
+        })
+    }));
+    let gate = h.mgr.wake_gates.get_or_create("s1");
+    let mut ids = Vec::new();
+    for name in ["编译", "单测", "打包"] {
+        let (cmd, _rx) = ManagedTask::new(
+            BgTaskKind::Command,
+            Some(name.into()),
+            name.into(),
+            None,
+            None,
+            None,
+        );
+        h.mgr
+            .persist_and_insert_with_slot("s1", cmd.clone(), None, delivery::PendingDriver::Noop)
+            .await
+            .unwrap();
+        let end = TaskEnd {
+            status: BgTaskStatus::Completed,
+            exit_code: Some(0),
+            persist: true,
+            wake: true,
+        };
+        let ctx = TaskCtx {
+            session_id: "s1",
+            task: &cmd,
+            wake_gate: &gate,
+        };
+        h.mgr.finish_and_notify(ctx, end).await;
+        ids.push(cmd.id.clone());
+    }
+    let (info, _, _) = h.mgr.read_log_as_agent("s1", &ids[0], 100).await.unwrap();
+    assert_eq!(info.status, BgTaskStatus::Completed);
+    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    let message = timeout(Duration::from_secs(120), async {
+        loop {
+            let (refused, message) = rx.recv().await.unwrap();
+            if !refused {
+                return message;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(message.contains("单测") && message.contains("打包"));
+    assert!(!message.contains("编译"), "已读过的结果不再提醒");
+    // 越过全部退避时限，确认没有第二条。
+    tokio::time::advance(Duration::from_secs(200)).await;
+    shutdown(&h.mgr).await;
+    while let Ok((refused, _)) = rx.try_recv() {
+        assert!(refused, "合并送达后不应再次提醒");
+    }
+    assert!(
+        snapshot(&data)
+            .tasks
+            .iter()
+            .all(|t| t.wake_pending.is_none())
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn transient_failure_retries_without_restart_and_shutdown_drains_ack_write() {
     let data = TestDir::new("retry");
     let h = RecoveryHarness::open(data.path());

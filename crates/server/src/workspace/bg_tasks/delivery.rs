@@ -3,6 +3,9 @@ use super::clock::now_ms;
 use super::task::TaskEnd;
 use super::*;
 
+/// 合并提醒的总字数上限，超出的留到下一条。
+const MAX_WAKE_BATCH_CHARS: usize = 12_000;
+
 /// 收尾提交所需的任务上下文：所属会话、任务本身与该会话的唤醒闸门。
 pub(super) struct TaskCtx<'a> {
     pub(super) session_id: &'a str,
@@ -294,21 +297,41 @@ impl BackgroundTaskManager {
         acknowledged: &mut bool,
     ) -> bool {
         if !*acknowledged {
-            let Some(message) = task.pending() else {
-                return true;
+            let dispatch_id = lock_unpoisoned(&task.state).dispatch_id.clone();
+            // 会话忙时攒下的提醒合成一条，避免逐条各跑一轮。不同派工的提醒分开送。
+            let (batch, message) = {
+                let guard = self.tasks.lock().await;
+                let Some(bucket) = guard
+                    .get(sid)
+                    .filter(|b| b.items.iter().any(|t| Arc::ptr_eq(t, task)))
+                else {
+                    return true;
+                };
+                let Some(first) = task.pending().filter(|_| !task.is_running()) else {
+                    return true;
+                };
+                let (mut batch, mut message) = (vec![Arc::clone(task)], first);
+                let mut chars = message.chars().count();
+                for other in &bucket.items {
+                    if Arc::ptr_eq(other, task)
+                        || other.is_running()
+                        || lock_unpoisoned(&other.state).dispatch_id != dispatch_id
+                    {
+                        continue;
+                    }
+                    let Some(text) = other.pending() else {
+                        continue;
+                    };
+                    chars += text.chars().count();
+                    if chars > MAX_WAKE_BATCH_CHARS {
+                        break;
+                    }
+                    message.push_str("\n\n");
+                    message.push_str(&text);
+                    batch.push(Arc::clone(other));
+                }
+                (batch, message)
             };
-            if !self
-                .tasks
-                .lock()
-                .await
-                .get(sid)
-                .is_some_and(|b| b.items.iter().any(|t| Arc::ptr_eq(t, task)))
-            {
-                return true;
-            }
-            let dispatch_id = crate::util::lock_unpoisoned(&task.state)
-                .dispatch_id
-                .clone();
             let cb = crate::util::lock_unpoisoned(&self.on_wake).clone();
             let mut stopping = self.stopping.subscribe();
             let result = match cb {
@@ -325,12 +348,14 @@ impl BackgroundTaskManager {
             }
             *acknowledged = true;
             // 回调确认后禁止撤回，后续快照也应反映已送达。
-            lock_unpoisoned(&task.state).wake_pending = None;
+            for sent in &batch {
+                lock_unpoisoned(&sent.state).wake_pending = None;
+            }
             self.emit_changed(sid);
         }
         self.flush_pending(sid, task).await
     }
-    async fn flush_pending(&self, sid: &str, task: &Arc<ManagedTask>) -> bool {
+    pub(super) async fn flush_pending(&self, sid: &str, task: &Arc<ManagedTask>) -> bool {
         let io_lock = self.io_locks.get_or_create(sid);
         let _io = io_lock.lock().await;
         let snapshot = {

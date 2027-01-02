@@ -420,6 +420,24 @@ impl BackgroundTaskManager {
             .text_and_truncated(max_chars.clamp(1, 65_536)))
     }
 
+    /// Agent 主动读取日志。已结束命令的结果此刻已交到它手里，不再另发完工提醒。
+    pub(super) async fn read_log_as_agent(
+        &self,
+        session_id: &str,
+        task_id: &str,
+        max_chars: usize,
+    ) -> Result<(BgTaskInfo, String, bool), WorkspaceError> {
+        let task = self.find_task(session_id, task_id).await?;
+        let (log, truncated) = self.read_log(session_id, task_id, max_chars).await?;
+        let acknowledged = task.kind == BgTaskKind::Command && !task.is_running() && {
+            lock_unpoisoned(&task.state).wake_pending.take().is_some()
+        };
+        if acknowledged && !self.flush_pending(session_id, &task).await {
+            tracing::warn!(session_id, task_id, "任务结果已读取，提醒撤销未能保存");
+        }
+        Ok((task.snapshot(), log, truncated))
+    }
+
     #[cfg(test)]
     pub(super) async fn append_log_for_test(
         &self,

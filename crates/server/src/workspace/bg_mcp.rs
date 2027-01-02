@@ -322,15 +322,17 @@ impl BgMcpServer {
                 let max_bytes = optional_positive_usize(args, "max_bytes")?
                     .map(|n| n.min(DEFAULT_MCP_OUTPUT_MAX_BYTES))
                     .unwrap_or(DEFAULT_MCP_OUTPUT_MAX_BYTES);
-                let (raw_log, char_truncated) = self
+                let (info, raw_log, char_truncated) = self
                     .bg
-                    .read_log(sid, task_id, tail_chars)
+                    .read_log_as_agent(sid, task_id, tail_chars)
                     .await
                     .map_err(|e| e.to_string())?;
                 // 按 JSON 转义后字节数截断尾部，避免 ANSI 控制符（\u001b）经 JSON 转义 6 倍膨胀击穿 24 KiB 上限。
                 let (log, byte_truncated) = truncate_json_escaped_tail(&raw_log, max_bytes);
                 serde_json::to_string_pretty(&json!({
                     "task_id": task_id,
+                    "status": info.status,
+                    "exit_code": info.exit_code,
                     "truncated": char_truncated || byte_truncated,
                     "log": log,
                 }))
