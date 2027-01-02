@@ -71,7 +71,7 @@ describe("GitTab 三切页与连续翻阅", () => {
     expect(screen.getByTitle("src/auto.ts")).toBeTruthy();
 
     // 分支名在「提交」页列表顶部，切换分支后仍在提交页
-    fireEvent.click(screen.getByRole("tab", { name: "提交" }));
+    fireEvent.click(screen.getByRole("tab", { name: /^提交/ }));
     fireEvent.click(screen.getByTitle("main"));
     expect(await screen.findByRole("option", { name: "全部分支" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("option", { name: /feat\/x/ }));
@@ -117,12 +117,12 @@ describe("GitTab 三切页与连续翻阅", () => {
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     fireEvent.click(await screen.findByTitle("both.ts"));
     await waitFor(() => expect(container.textContent).toContain("+未提交 both.ts"));
-    fireEvent.click(await screen.findByRole("tab", { name: "对比" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^对比/ }));
     await waitFor(() => expect(container.textContent).toContain("+分支 both.ts"));
     fireEvent.click(screen.getByRole("tab", { name: /^改动/ }));
     fireEvent.click(await screen.findByTitle("only-dirty.ts"));
     await waitFor(() => expect(container.textContent).toContain("+未提交 only-dirty.ts"));
-    fireEvent.click(screen.getByRole("tab", { name: "对比" }));
+    fireEvent.click(screen.getByRole("tab", { name: /^对比/ }));
     await waitFor(() => expect(container.querySelector("[data-git-empty]")).not.toBeNull());
     width.mockRestore();
   });

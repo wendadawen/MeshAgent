@@ -35,6 +35,8 @@ describe("GitTab 分支信息行", () => {
     });
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     await screen.findByTitle("logo.png");
+    // 页签按文件数算，同一文件两边都改只算一个。
+    expect(screen.getByRole("tab", { name: "改动 2 个文件" }).textContent).toBe("改动2");
     expect(line(container)).toBe(`${BRANCH}↑3↓1+120−30`);
     expect(
       screen.getByTitle(`3 个提交未推送到 origin/${BRANCH}，origin/${BRANCH} 上有 1 个提交未拉取`),
@@ -123,6 +125,10 @@ describe("GitTab 提交页信息行", () => {
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     const ahead = await screen.findByRole("button", { name: "比 main 多 42 个提交 · 少 3 个" });
     expect(line(container)).toBe(`${BRANCH}↑1比 main 多 42 个提交 · 少 3 个`);
+    // 大数缩写，悬停与无障碍标签给准确数字。
+    const tab = screen.getByRole("tab", { name: "提交 1642 个" });
+    expect([tab.textContent, tab.title]).toEqual(["提交1.6k", "提交 1642 个"]);
+    expect(screen.getByRole("tab", { name: "对比 1 个文件" }).textContent).toBe("对比1");
     // 未推送写进悬停说明，不加文字标签；有两位作者时行内带作者。
     expect(screen.getByRole("button", { name: /提交 a/ }).title).toContain("未推送");
     expect(screen.getByRole("button", { name: /提交 b/ }).title).not.toContain("未推送");

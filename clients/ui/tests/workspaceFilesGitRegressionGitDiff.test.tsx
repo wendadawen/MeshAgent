@@ -148,7 +148,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     fireEvent.click(await screen.findByTitle("dirty.ts"));
 
     fireEvent.click(await screen.findByTitle("返回"));
-    fireEvent.click(screen.getByRole("tab", { name: "提交" }));
+    fireEvent.click(screen.getByRole("tab", { name: /^提交/ }));
     fireEvent.click(screen.getByRole("button", { name: /feat: first/ }));
     fireEvent.click(await screen.findByTitle("src/a.ts"));
     await waitFor(() => expect(container.textContent).toContain("+commit line"));

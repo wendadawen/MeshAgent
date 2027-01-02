@@ -83,7 +83,7 @@ describe("GitTab 对比改动独立切页", () => {
 
     const { container } = render(<GitTab session={session} />);
 
-    const compareTab = await screen.findByRole("tab", { name: "对比" });
+    const compareTab = await screen.findByRole("tab", { name: /^对比/ });
     expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
     expect(container.querySelector("[data-compare-box]")).toBeNull();
 
@@ -149,7 +149,7 @@ describe("GitTab 对比改动独立切页", () => {
     });
 
     render(<GitTab session={session} />);
-    fireEvent.click(await screen.findByRole("tab", { name: "对比" }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^对比/ }));
     expect(screen.getByTitle("alpha")).toBeTruthy();
     expect(screen.getByTitle("beta")).toBeTruthy();
     expect(screen.queryByTitle("alpha/file-0.ts")).toBeNull();

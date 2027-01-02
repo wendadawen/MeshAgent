@@ -122,7 +122,11 @@
 
 .subTab {
   display: inline-flex;
+  flex: none;
+  justify-content: center;
   align-items: center;
+  /* 定宽放得下「1.6k」，条数变化时页签不挪位。 */
+  min-width: 6.5em;
   gap: 5px;
   height: 26px;
   padding: 0 8px;

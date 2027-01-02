@@ -14,6 +14,7 @@ import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { SearchableSelect } from "../../components/SearchableSelect";
+import { tokens } from "../../lib/format";
 import { SIZE, usePrefs } from "../../state/prefs";
 import type { GitBranchInfo, Session } from "../../state/types";
 import { useDismiss, useNow, useSplitPaneDrag } from "../hooks";
@@ -155,7 +156,11 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [subView, setSubView] = useState<GitSubView | null>(null);
 
-  const dirtyCount = git.dirtyFiles.length;
+  // 同一文件暂存与未暂存各有一条，页签按文件数算。
+  const dirtyCount = useMemo(
+    () => new Set(git.dirtyFiles.map((f) => f.path)).size,
+    [git.dirtyFiles],
+  );
   const graphReady = git.graph !== null;
   // 首次读到仓库时定下默认页：有未提交改动先看改动，之后只随用户切换。
   useEffect(() => {
@@ -463,9 +468,27 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               {graphReady
                 ? (
                     [
-                      { id: "dirty", label: "改动", show: dirtyCount > 0, count: dirtyCount },
-                      { id: "commits", label: "提交", show: true, count: 0 },
-                      { id: "compare", label: "对比", show: compare.visible, count: 0 },
+                      {
+                        id: "dirty",
+                        label: "改动",
+                        show: dirtyCount > 0,
+                        count: dirtyCount,
+                        unit: "个文件",
+                      },
+                      {
+                        id: "commits",
+                        label: "提交",
+                        show: true,
+                        count: git.graph?.total_commits ?? 0,
+                        unit: "个",
+                      },
+                      {
+                        id: "compare",
+                        label: "对比",
+                        show: compare.visible,
+                        count: compare.files.length,
+                        unit: "个文件",
+                      },
                     ] as const
                   )
                     .filter((t) => t.show)
@@ -475,6 +498,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         type="button"
                         role="tab"
                         aria-selected={effectiveView === t.id}
+                        title={t.count > 0 ? `${t.label} ${t.count} ${t.unit}` : undefined}
+                        aria-label={t.count > 0 ? `${t.label} ${t.count} ${t.unit}` : undefined}
                         className={
                           effectiveView === t.id
                             ? `${styles.subTab} ${styles.subTabOn}`
@@ -483,7 +508,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         onClick={() => switchView(t.id)}
                       >
                         <span>{t.label}</span>
-                        {t.count > 0 ? <span className={styles.subTabCount}>{t.count}</span> : null}
+                        {t.count > 0 ? (
+                          <span className={styles.subTabCount}>{tokens(t.count)}</span>
+                        ) : null}
                       </button>
                     ))
                 : null}
