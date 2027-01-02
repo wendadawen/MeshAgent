@@ -256,6 +256,21 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       })),
     [branchDiff.files, branchPath, openBranch],
   );
+  /** 切页时右侧只留属于新页的差异：新列表里有同一个文件就接着看，没有就清空。 */
+  const switchView = (next: GitSubView) => {
+    setSubView(next);
+    const path = dirtyPath ?? git.activeFileDiff?.path ?? branchPath;
+    if (!showingSub || next === effectiveView) return;
+    const commit = git.expandedSha ? git.commitDetails.get(git.expandedSha) : undefined;
+    const sameDirty = git.dirtyFiles.find((f) => f.path === path);
+    closeBranch();
+    git.clearSubDiffs();
+    if (next === "dirty" && sameDirty) void openDirty(sameDirty);
+    else if (next === "branch" && path && branchDiff.files.some((f) => f.path === path))
+      void openBranch(path);
+    else if (next === "commits" && path && commit?.files.some((f) => f.path === path))
+      git.fetchSingleFileDiff(commit.sha, path);
+  };
   const dirtyList = useGitFileList(dirtyItems, session.id);
   const branchList = useGitFileList(branchItems, branchDiff.baseRef ?? "");
 
@@ -381,7 +396,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                             ? `${styles.subTab} ${styles.subTabOn}`
                             : styles.subTab
                         }
-                        onClick={() => setSubView(t.id)}
+                        onClick={() => switchView(t.id)}
                       >
                         <span>{t.label}</span>
                         {t.count > 0 ? <span className={styles.subTabCount}>{t.count}</span> : null}

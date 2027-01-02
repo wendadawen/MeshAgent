@@ -84,6 +84,48 @@ describe("GitTab 三切页与连续翻阅", () => {
     expect(selected()).toBe("提交");
   });
 
+  it("宽屏切页时右侧换成同一文件在新页的差异，新页没有这个文件就清空", async () => {
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1000);
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: "dev",
+      dirty_files: [
+        { path: "both.ts", status: "M", staged: false },
+        { path: "only-dirty.ts", status: "M", staged: false },
+      ],
+      branches: [
+        { name: "dev", current: true, remote: false, ahead: 0, behind: 0 },
+        { name: "main", current: false, remote: false, ahead: 0, behind: 0 },
+      ],
+      commits: [],
+    });
+    vi.spyOn(workspace, "loadGitDiff").mockImplementation(async (_sid, path) => ({
+      diff: `@@ -1 +1 @@\n+未提交 ${path}`,
+      truncated: false,
+      source: "unstaged",
+      has_unstaged: true,
+      has_staged: false,
+    }));
+    vi.spyOn(workspace, "loadGitBranchDiff").mockImplementation(async (_sid, opts) => ({
+      current_branch: "dev",
+      base_ref: "main",
+      commit_count: 1,
+      files: [{ path: "both.ts", status: "M", additions: 1, deletions: 0 }],
+      diff: opts?.path ? `@@ -1 +1 @@\n+分支 ${opts.path}` : "",
+      truncated: false,
+    }));
+    const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
+    fireEvent.click(await screen.findByTitle("both.ts"));
+    await waitFor(() => expect(container.textContent).toContain("+未提交 both.ts"));
+    fireEvent.click(await screen.findByRole("tab", { name: "分支" }));
+    await waitFor(() => expect(container.textContent).toContain("+分支 both.ts"));
+    fireEvent.click(screen.getByRole("tab", { name: /^改动/ }));
+    fireEvent.click(await screen.findByTitle("only-dirty.ts"));
+    await waitFor(() => expect(container.textContent).toContain("+未提交 only-dirty.ts"));
+    fireEvent.click(screen.getByRole("tab", { name: "分支" }));
+    await waitFor(() => expect(container.querySelector("[data-git-empty]")).not.toBeNull());
+    width.mockRestore();
+  });
+
   it("未提交改动单文件 Diff 顶栏支持上一个/下一个连续翻阅与新 Diff 引擎换行开关", async () => {
     const s1 = testSession({ id: "s1", cwd: "/repo" });
     const dirtyFiles: GitStatusFile[] = [
