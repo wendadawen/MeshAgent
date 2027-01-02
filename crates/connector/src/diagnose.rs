@@ -47,10 +47,6 @@ pub struct RouteProbeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkDiagnostics {
-    pub hub_id: String,
-    pub network_mode: NetworkMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_via: Option<ConnectionVia>,
     pub udp_discovered: Vec<String>,
     pub routes: Vec<RouteProbeResult>,
     pub summary: String,
@@ -172,9 +168,6 @@ pub async fn diagnose_hub(
     let summary = summarize(config.network_mode, active_via, &udp_discovered, &routes);
 
     NetworkDiagnostics {
-        hub_id: config.hub_id.clone(),
-        network_mode: config.network_mode,
-        active_via,
         udp_discovered: udp_discovered.iter().map(|u| display_target(u)).collect(),
         routes,
         summary,

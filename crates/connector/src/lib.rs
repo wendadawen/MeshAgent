@@ -11,6 +11,7 @@ mod pool;
 mod store;
 mod store_fs;
 mod traits;
+mod util;
 
 pub use bridge::{BRIDGE_EVENT_NAME, BridgeEventDto, HubClient, run_event_forwarder};
 pub use conn::ConnectionProfile;
