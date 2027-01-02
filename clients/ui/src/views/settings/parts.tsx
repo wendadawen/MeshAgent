@@ -1,6 +1,6 @@
 // 设置页通用排版与设置项标签单一真源：分组标题、卡片、行、空状态行与选项字典。
 
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Select, TextInput } from "../../components/controls";
 import { Icon } from "../../components/Icon";
@@ -148,12 +148,17 @@ export function CustomSelect(props: {
 }) {
   const { value, options } = props;
   const [draft, setDraft] = useState<string | null>(null);
+  // 记录上次已提交的值，防止保存禁用触发失焦或失败后点开别处重复提交同一份内容。
+  const submittedRef = useRef<string | null>(null);
   const lock = useSubmitLock(reportError);
   const known = options.some((o) => o.value === value);
   const disabled = props.disabled || lock.busy;
   const save = (next: string) =>
     lock.run(async () => {
-      if (next === value || (await props.onChange(next))) setDraft(null);
+      if (next === value || (await props.onChange(next))) {
+        submittedRef.current = null;
+        setDraft(null);
+      }
     });
   if (draft === null) {
     return (
@@ -170,11 +175,29 @@ export function CustomSelect(props: {
             ],
           },
         ]}
-        onChange={(next) => (next === CUSTOM ? setDraft(known ? "" : value) : save(next))}
+        onChange={(next) => {
+          if (next === CUSTOM) {
+            submittedRef.current = null;
+            setDraft(known ? "" : value);
+          } else {
+            save(next);
+          }
+        }}
       />
     );
   }
-  const finish = () => (draft.trim() ? save(draft.trim()) : setDraft(null));
+  const finish = (explicit: boolean) => {
+    if (disabled || lock.busyRef.current) return;
+    const next = draft.trim();
+    if (!next) {
+      submittedRef.current = null;
+      setDraft(null);
+      return;
+    }
+    if (!explicit && submittedRef.current === next) return;
+    submittedRef.current = next;
+    save(next);
+  };
   return (
     <TextInput
       autoFocus
@@ -183,13 +206,17 @@ export function CustomSelect(props: {
       value={draft}
       disabled={disabled}
       placeholder={props.placeholder}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={finish}
+      onChange={(e) => {
+        submittedRef.current = null;
+        setDraft(e.target.value);
+      }}
+      onBlur={() => finish(false)}
       onKeyDown={(e) => {
         if (shouldIgnoreImeKeyDown(e)) return;
-        if (e.key === "Enter") finish();
+        if (e.key === "Enter") finish(true);
         else if (e.key === "Escape") {
           e.stopPropagation();
+          submittedRef.current = null;
           setDraft(null);
         }
       }}

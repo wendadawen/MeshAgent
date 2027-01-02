@@ -61,6 +61,10 @@ describe("一行一项设置", () => {
     expect(save).toHaveBeenLastCalledWith("claude", "800K");
     await waitFor(() => expect(input()).toHaveProperty("disabled", false));
     expect(input()).toHaveProperty("value", " 800K ");
+    // 禁用期间的焦点修正或保存失败后点开别处触发失焦，都不应重复保存或收起输入框。
+    fireEvent.blur(input());
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(input()).toHaveProperty("value", " 800K ");
 
     save.mockClear();
     fireEvent.keyDown(input(), { key: "Escape" });
