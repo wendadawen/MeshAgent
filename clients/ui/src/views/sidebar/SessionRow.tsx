@@ -17,7 +17,7 @@ import { MenuItem, Popover } from "../../components/overlays";
 import { fullTime, relCompact, safeBidiText, tick, titleOf, VENDOR_NAME } from "../../lib/format";
 import { escapeCssIdent } from "../../lib/utils";
 import { attentionOf, type SessionAttention } from "../../state/triage";
-import type { Session } from "../../state/types";
+import { needsUser, type Session } from "../../state/types";
 import { useDismiss, useNow } from "../hooks";
 import styles from "./SessionRow.module.css";
 
@@ -123,13 +123,16 @@ export const SidebarActiveCtx = createContext(true);
 /** 行尾一格：需要处理时写「待审批 / 出错」，其余显示运行计时或相对时间。 */
 function RowTail(props: {
   attention: SessionAttention;
+  answer: boolean;
   running: boolean;
   runStartedAt: number | null;
   updatedAt: number;
 }) {
   const active = useContext(SidebarActiveCtx);
   const now = useNow(active ? (props.running ? 1000 : 30_000) : null);
-  if (props.attention === "waiting") return <span className={styles.timeWarn}>待审批</span>;
+  if (props.attention === "waiting") {
+    return <span className={styles.timeWarn}>{props.answer ? "待回答" : "待审批"}</span>;
+  }
   if (props.attention === "error") return <span className={styles.timeErr}>出错</span>;
   return props.running ? (
     <span className={`${styles.time} ${styles.timeRun}`}>
@@ -158,17 +161,17 @@ export const SessionRow = memo(function SessionRow(props: {
   onPin?: (sessionId: string) => void;
   onArchive?: (sessionId: string) => void;
   onPrefetch?: (sessionId: string) => void;
-  onRowClickGuard?: (sessionId: string, detail: number) => boolean;
 }) {
   const { session, onPrefetch } = props;
   const waitingCollab = Boolean(props.waitingCollab);
   const busyChildCount = props.busyChildCount ?? 0;
   const baseTone: DotTone = toneOf(session, props.unread);
-  const tone: DotTone = waitingCollab
-    ? "waiting"
-    : busyChildCount > 0 && baseTone === "idle"
-      ? "running"
-      : baseTone;
+  const tone: DotTone =
+    waitingCollab || needsUser(session)
+      ? "waiting"
+      : busyChildCount > 0 && baseTone === "idle"
+        ? "running"
+        : baseTone;
   const attention: SessionAttention = attentionOf(
     { ...session, unread: props.unread },
     waitingCollab,
@@ -308,7 +311,7 @@ export const SessionRow = memo(function SessionRow(props: {
   const cls = [
     styles.row,
     attention !== "idle" && attention !== "running" ? styles.rowStrong : "",
-    props.twoLine || hasSub ? styles.rowSub : "",
+    props.twoLine ? styles.rowSub : "",
     props.active ? styles.rowOn : "",
   ]
     .filter(Boolean)
@@ -339,13 +342,7 @@ export const SessionRow = memo(function SessionRow(props: {
         type="button"
         className={styles.rowMain}
         data-row-main=""
-        onClick={(e) => {
-          if (props.onRowClickGuard?.(session.id, e.detail)) {
-            e.preventDefault();
-            return;
-          }
-          props.onSelect(session.id);
-        }}
+        onClick={() => props.onSelect(session.id)}
       >
         <span
           className={styles.statusSlot}
@@ -390,6 +387,7 @@ export const SessionRow = memo(function SessionRow(props: {
         <span className={styles.timeSlot}>
           <RowTail
             attention={attention}
+            answer={needsUser(session) && session.status !== "waiting_approval"}
             running={running}
             runStartedAt={props.runStartedAt}
             updatedAt={session.updated_at}

@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
 import type { CollabChild } from "../../protocol";
 import { tick, titleOf } from "../../lib/format";
-import type { Session } from "../../state/types";
+import { needsUser, type Session } from "../../state/types";
 import { useNow } from "../hooks";
 import { safeBidiText } from "../../lib/format";
 import { SidebarActiveCtx } from "./SessionRow";
@@ -63,7 +63,7 @@ export function sliceSidebarChildren(
 }
 
 function childPriority(session: Session, bgTaskCount: number): number {
-  if (session.status === "waiting_approval") return 0;
+  if (needsUser(session)) return 0;
   if (session.status === "running") return 1;
   if (bgTaskCount > 0) return 2;
   if (session.status === "error" || session.unread) return 3;
@@ -89,11 +89,7 @@ export function selectVisibleSidebarChildren(
     if (s.archived || !s.parent_id) continue;
     const bgTaskCount = bgByChild.get(s.id) ?? 0;
     const shouldShow =
-      s.id === activeId ||
-      s.status === "waiting_approval" ||
-      s.status === "running" ||
-      s.unread ||
-      bgTaskCount > 0;
+      s.id === activeId || needsUser(s) || s.status === "running" || s.unread || bgTaskCount > 0;
     if (!shouldShow) continue;
     let list = byParent.get(s.parent_id);
     if (!list) {
@@ -157,18 +153,17 @@ export const ChildSessionRow = memo(function ChildSessionRow(props: {
     }, HOVER_PREFETCH_MS);
   }, [onPrefetch, session.archived, session.id, clearPrefetch]);
 
-  const tone: DotTone | "watch" =
-    session.status === "waiting_approval"
-      ? "waiting"
-      : session.status === "running"
-        ? "running"
-        : bgTaskCount > 0
-          ? "watch"
-          : session.status === "error" && session.unread
-            ? "error"
-            : session.unread
-              ? "unread"
-              : "idle";
+  const tone: DotTone | "watch" = needsUser(session)
+    ? "waiting"
+    : session.status === "running"
+      ? "running"
+      : bgTaskCount > 0
+        ? "watch"
+        : session.status === "error" && session.unread
+          ? "error"
+          : session.unread
+            ? "unread"
+            : "idle";
   const safeTitle = safeBidiText(titleOf(session));
   const rowCls = active ? `${styles.childRow} ${styles.childRowOn}` : styles.childRow;
 
@@ -199,8 +194,10 @@ export const ChildSessionRow = memo(function ChildSessionRow(props: {
         </span>
         {session.status === "running" && runStartedAt !== null ? (
           <ChildRunTime runStartedAt={runStartedAt} />
-        ) : session.status === "waiting_approval" ? (
-          <span className={`${styles.childMeta} ${styles.childMetaWarn}`}>待审批</span>
+        ) : needsUser(session) ? (
+          <span className={`${styles.childMeta} ${styles.childMetaWarn}`}>
+            {session.status === "waiting_approval" ? "待审批" : "待回答"}
+          </span>
         ) : bgTaskCount > 0 ? (
           <span className={styles.childMeta}>
             {bgTaskCount > 1 ? `后台 ${bgTaskCount}` : "后台任务"}

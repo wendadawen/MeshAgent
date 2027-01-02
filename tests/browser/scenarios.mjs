@@ -6,9 +6,8 @@ const composer = (p) => p.getByPlaceholder("发消息给 Mock");
 const entries = (p) => p.locator("[data-entry-key]");
 const button = (p, name) => p.getByRole("button", { name, exact: true });
 const turn = (p) => entries(p).last();
-// 列表自动重排时会短暂拦截鼠标点击，切换夹具用键盘。文件导航另测点击。
 async function open(p, title) {
-  await row(p, title).locator("[data-row-main]").press("Enter");
+  await row(p, title).locator("[data-row-main]").click();
   await composer(p).waitFor();
 }
 async function send(p, message) {

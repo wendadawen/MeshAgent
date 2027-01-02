@@ -10,6 +10,7 @@ import type {
   ProviderKind,
   QuestionItem,
   QuestionOption,
+  Session,
   SessionStatus,
   TurnUsage,
 } from "../protocol";
@@ -338,6 +339,11 @@ export type PendingItem =
     };
 
 export type NarrowView = "list" | "chat" | "panel";
+
+/** 会话是否在等用户：待审批、待回答，或空闲但仍挂着异步提问。 */
+export function needsUser(s: Pick<Session, "status" | "archived" | "pending_summary">): boolean {
+  return !s.archived && (s.status === "waiting_approval" || Boolean(s.pending_summary));
+}
 
 /** 会话或子协作是否正处于活跃生成/等待审批态。 */
 export function isStatusBusy(status: SessionStatus | undefined): boolean {

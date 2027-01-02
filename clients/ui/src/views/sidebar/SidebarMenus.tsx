@@ -13,7 +13,7 @@ import { loadPending, switchHub } from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { PendingItem } from "../../state/types";
+import { needsUser, type PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useHubActionLock, useNow } from "../hooks";
 import { safeBidiText } from "../../lib/format";
@@ -176,7 +176,7 @@ export function InboxMenu() {
   const waitingVersion = useMemo(() => {
     const parts: string[] = [];
     for (const s of sessions) {
-      if (!s.archived && (s.status === "waiting_approval" || Boolean(s.pending_summary))) {
+      if (needsUser(s)) {
         parts.push(`${s.id}:${s.status}:${s.pending_summary ?? ""}`);
       }
     }

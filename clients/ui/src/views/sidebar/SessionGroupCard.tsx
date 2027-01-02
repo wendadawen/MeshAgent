@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { openNewChat } from "../../state/actions";
 import { attentionOf } from "../../state/triage";
-import type { Session } from "../../state/types";
+import { needsUser, type Session } from "../../state/types";
 import { childRowHeight } from "./ChildSessionRow";
 import { sessionRowHeight } from "./SessionRow";
 import { SidebarVirtualList } from "./SidebarVirtualList";
@@ -31,8 +31,7 @@ export function buildGroupShownAndOffsets(
   childCountsByParent?: ReadonlyMap<string, number>,
 ): { shown: Session[]; rowOffsets: number[] } {
   const mustKeep = (s: Session) =>
-    s.status === "waiting_approval" ||
-    (!s.archived && Boolean(s.pending_summary)) ||
+    needsUser(s) ||
     waitingCollabParents.has(s.id) ||
     s.status === "running" ||
     busyCollabParents.has(s.id) ||
@@ -48,9 +47,8 @@ export function buildGroupShownAndOffsets(
   const kidH = childRowHeight(narrow);
   for (let i = 0; i < shown.length; i += 1) {
     const s = shown[i]!;
-    const twoLine = !s.archived && (Boolean(s.pending_summary) || waitingCollabParents.has(s.id));
     const kids = childCountsByParent?.get(s.id) ?? 0;
-    total += sessionRowHeight(narrow, twoLine) + kids * kidH;
+    total += sessionRowHeight(narrow) + kids * kidH;
     rowOffsets[i + 1] = total;
   }
   return { shown, rowOffsets };
@@ -194,7 +192,7 @@ export function SessionGroupCard(props: {
           {props.scrollRef ? (
             <SidebarVirtualList
               items={shown}
-              rowHeight={sessionRowHeight(props.narrow, false)}
+              rowHeight={sessionRowHeight(props.narrow)}
               offsets={rowOffsets}
               scrollRef={props.scrollRef}
               renderItem={(s) => props.renderRow(s)}

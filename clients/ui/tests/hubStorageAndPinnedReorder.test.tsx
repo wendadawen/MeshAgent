@@ -320,7 +320,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
     expect(useMesh.getState().sessions.find((s) => s.id === "p1")?.pinned_at).toBe(3_000);
   });
 
-  it("置顶会话展示所属项目名与完整路径提示，无项目显示「无项目」，待审批时与审批摘要同行展示", () => {
+  it("置顶会话展示所属项目名与完整路径提示，无项目显示「无项目」，待审批时第二行不变", () => {
     useMesh.setState({
       sessions: [
         makePinned("p-mesh", "MeshAgent开发", 3_000, "/Users/dev/code/MeshAgent"),
@@ -343,7 +343,8 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
 
     const waitPin = view.container.querySelector('[data-pin-id="p-wait"]') as HTMLElement;
     expect(waitPin.textContent).toContain("DemoApp");
-    expect(waitPin.textContent).toContain("等待审批：运行 cargo test");
+    expect(waitPin.textContent).toContain("待审批");
+    expect(waitPin.textContent).not.toContain("cargo test");
 
     const nonePin = view.container.querySelector('[data-pin-id="p-none"]') as HTMLElement;
     expect(nonePin.textContent).toContain("无项目");

@@ -100,7 +100,8 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
 
     await waitFor(() => expect(loadSpy).toHaveBeenCalled());
     const inboxBtn = await screen.findByRole("button", { name: /待处理/ });
-    expect(screen.getAllByText("请选择部署环境").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("待回答")).toBeTruthy();
+    expect(screen.getByText("请选择部署环境")).toBeTruthy();
     expect(screen.queryByText("不应显示的摘要")).toBeNull();
 
     fireEvent.click(inboxBtn);

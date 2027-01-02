@@ -6,6 +6,7 @@ import type { CollabTurnEventsState } from "./collabModel";
 import { cleanId } from "../lib/format";
 import {
   isStatusBusy,
+  needsUser,
   type Alert,
   type ProviderKind,
   type QueuedMessage,
@@ -106,7 +107,7 @@ function groupSessions(sessions: readonly Session[]) {
     const ids = children.get(item.parent_id);
     if (ids) ids.push(item.id);
     else children.set(item.parent_id, [item.id]);
-    if (item.status === "waiting_approval") waitingParents.add(item.parent_id);
+    if (needsUser(item)) waitingParents.add(item.parent_id);
     if (busyParent(item)) busyParents.add(item.parent_id);
   }
   for (const ids of children.values()) ids.sort();
