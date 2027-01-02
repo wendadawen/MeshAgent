@@ -241,6 +241,27 @@
   color: var(--color-text-4);
 }
 
+.previewMeta {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+  white-space: nowrap;
+}
+
+.previewStatAdd {
+  color: var(--color-ok-fg);
+}
+
+.previewStatDel {
+  color: var(--color-err-fg);
+}
+
 .previewActions {
   display: flex;
   flex: none;

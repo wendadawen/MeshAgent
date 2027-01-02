@@ -531,4 +531,56 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     expect(view.container.querySelector(".hljs-comment")).not.toBeNull();
     expect(view.container.querySelector(".hljs-type")).not.toBeNull();
   });
+
+  it("文件预览顶栏显示行数与大小、未读完加 +、差异态换增删数，且更多菜单不再重复大小", async () => {
+    vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
+      diff: ["diff --git a/src/a.ts b/src/a.ts", "@@ -1,2 +1,3 @@", "-old", "+new1", "+new2"].join(
+        "\n",
+      ),
+      truncated: false,
+      source: "unstaged",
+      has_unstaged: true,
+      has_staged: false,
+    });
+
+    const fullFile = makeFile("src/a.ts", "a\nb\nc", { size: 11 * 1024 });
+    const view = render(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={fullFile}
+        gitStatus="M"
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(view.container.querySelector("[data-preview-meta]")?.textContent).toBe("3 行 · 11 KB");
+
+    fireEvent.click(view.getByTitle("更多操作"));
+    expect(view.getByRole("menu", { name: "文件操作" }).textContent).not.toContain("11 KB");
+    fireEvent.click(view.getByRole("menuitem", { name: "查看 Diff" }));
+    await waitFor(() => {
+      expect(view.container.querySelector("[data-preview-meta]")?.textContent).toBe("+2−1");
+    });
+
+    // 未读完文件行数带 +，空文件不留占位
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile("src/big.ts", "1\n2", { size: 2048, truncated: true })}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(view.container.querySelector("[data-preview-meta]")?.textContent).toBe("2+ 行 · 2 KB");
+
+    view.rerender(
+      <FilePreviewPane
+        sessionId={baseSession.id}
+        file={makeFile("src/empty.ts", "", { size: 0 })}
+        onBack={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(view.container.querySelector("[data-preview-meta]")).toBeNull();
+  });
 });
