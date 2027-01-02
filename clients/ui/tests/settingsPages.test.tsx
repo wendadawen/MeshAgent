@@ -14,6 +14,7 @@ import { NetworkPage } from "../src/views/settings/HubPages";
 import { McpPage } from "../src/views/settings/McpPage";
 import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";
+import { stubInvoke } from "./fixtures/invoke";
 
 beforeEach(() => {
   resetMeshState({
@@ -208,5 +209,52 @@ describe("外部 MCP", () => {
     await act(async () => gate.resolve(false));
     expect(screen.getByLabelText("命令")).toHaveProperty("value", "uvx");
     expect(dialog.getByRole("button", { name: "保存" })).toHaveProperty("disabled", false);
+  });
+});
+
+describe("改设置时断线", () => {
+  const writes: [string, () => Promise<unknown>][] = [
+    ["Hub 名称等整表设置", () => hubActions.updateHubSettings({ idleMinutes: 5 })],
+    ["自动压缩", () => hubActions.setProviderAutoCompact("claude", "85%")],
+    ["缓存时长", () => hubActions.setClaudeCacheTtl({ main: "1h" })],
+    ["显示模型", () => hubActions.toggleProviderModel("claude", "m")],
+    ["置顶模型", () => hubActions.togglePinnedModel("claude", "m")],
+    ["协作模型", () => hubActions.toggleDelegatedModel("claude", "m")],
+    ["MCP 保存", () => hubActions.saveExternalMcp({ name: "a", command: "x", args: [], env: [] })],
+    ["MCP 删除", () => hubActions.deleteExternalMcp("a")],
+    ["Link 改名", () => hubActions.renameCurrentLink("新名字")],
+    ["生成配对码", () => hubActions.createPairingCode()],
+    ["停止 Hub", () => hubActions.stopHub()],
+  ];
+  const errors = () =>
+    useMesh
+      .getState()
+      .toasts.filter((t) => t.tone === "error")
+      .map((t) => t.text);
+
+  it.each(writes)("%s：没连上时提示，不发指令", async (_name, write) => {
+    const invoke = stubInvoke();
+    useMesh.setState({ connection: { state: "disconnected", reason: null } });
+    await act(async () => void (await write()));
+    expect(errors()).toEqual(["Hub 未连接"]);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("发出后掉线同样提示；已经切到别的 Hub 就不打扰", async () => {
+    let reply = deferred<never>();
+    stubInvoke().mockImplementation(() => reply.promise);
+    const drop = async (after: () => void) => {
+      reply = deferred<never>();
+      const done = hubActions.updateHubSettings({ idleMinutes: 5 });
+      after();
+      reply.reject({ code: "disconnected", detail: "" });
+      await act(async () => void (await done));
+    };
+    await drop(() => useMesh.setState({ connection: { state: "reconnecting", attempt: 1 } }));
+    expect(errors()).toEqual(["Hub 未连接"]);
+
+    useMesh.setState({ toasts: [], connection: testConnectedState("h1", "办公机") });
+    await drop(() => useMesh.setState({ hubId: "h2" }));
+    expect(errors()).toEqual([]);
   });
 });

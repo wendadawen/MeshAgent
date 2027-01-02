@@ -38,6 +38,13 @@ import type { PendingItem } from "./types";
 
 const isConnected = () => useMesh.getState().connection.state === "connected";
 
+/** 用户要改东西时没连上：提示一声并返回 false。 */
+function requireConnection(): boolean {
+  if (isConnected()) return true;
+  alertError(fail("disconnected"));
+  return false;
+}
+
 async function runSafe(task: () => Promise<unknown>) {
   try {
     await task();
@@ -46,12 +53,21 @@ async function runSafe(task: () => Promise<unknown>) {
   }
 }
 
+/** 改 Hub 设置的唯一出口：没连上或中途失败都要提示，避免控件悄悄弹回原值；已切到别的 Hub 则不打扰。 */
+async function writeHub<T>(task: (epoch: number) => Promise<T>, fallback: T): Promise<T> {
+  if (!requireConnection()) return fallback;
+  const hubId = useMesh.getState().hubId;
+  return runEpoch(task, fallback, (err) => {
+    if (useMesh.getState().hubId === hubId) alertError(err);
+  });
+}
+
 /** 启动同机 Hub（只有 Hub 所在机器能启动）。 */
 export const startHub = () => runSafe(startLocalHub);
 
 /** 停止当前 Hub（所有已配对 Link 完全平等，在线即可操作，服务端校验兜底）。 */
 export const stopHub = () =>
-  isConnected() ? runEpoch(() => invoke({ type: "stop_hub" }), undefined) : Promise.resolve();
+  requireConnection() ? runEpoch(() => invoke({ type: "stop_hub" }), undefined) : Promise.resolve();
 
 /** 重启同机 Hub 以切换到最新内嵌版本（停服或重拉超时/异常一律显式告警，不被连接静默集吞掉）。 */
 export async function upgradeLocalHub() {
@@ -122,9 +138,8 @@ export async function setHubNetwork(patch: HubNetworkPatch): Promise<boolean> {
 
 /** 修改本 Link 在当前 Hub 上显示的名称。 */
 export async function renameCurrentLink(name: string) {
-  if (!isConnected()) return;
   const seq = nextSyncSeq();
-  await runEpoch(async (epoch) => {
+  await writeHub(async (epoch) => {
     const reply = await invoke({ type: "rename_current_link", name });
     if (isHubEpoch(epoch) && reply.type === "link" && claimSyncSeq("links", seq)) {
       const { type: _, ...currentLink } = reply;
@@ -148,13 +163,19 @@ interface HubSettingsPatch {
 
 const settingsWriteQueues = new Map<number, Promise<void>>();
 
+/** 途中重连过、改动没发出去：还停在这台 Hub 上就提示。 */
+function notSent(hubId: string | null): false {
+  if (useMesh.getState().hubId === hubId) alertError(fail("disconnected"));
+  return false;
+}
+
 /** 按 Hub 代际号串行排队整表设置写操作，出队执行时再读取最新仓库状态，防并发覆盖丢更新。 */
-function enqueueSettingsWrite<T>(task: () => Promise<T>, fallback: T): Promise<T> {
+function enqueueSettingsWrite(task: () => Promise<boolean>): Promise<boolean> {
   const epoch = currentHubEpoch();
+  const hubId = useMesh.getState().hubId;
+  const guarded = async () => (isHubEpoch(epoch) ? task() : notSent(hubId));
   const prev = settingsWriteQueues.get(epoch);
-  const runTask = prev
-    ? prev.then(() => (isHubEpoch(epoch) ? task() : fallback))
-    : (async () => (isHubEpoch(epoch) ? await task() : fallback))();
+  const runTask = prev ? prev.then(guarded) : guarded();
   const tail = runTask.then(
     () => undefined,
     () => undefined,
@@ -167,7 +188,6 @@ function enqueueSettingsWrite<T>(task: () => Promise<T>, fallback: T): Promise<T
 }
 
 async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
-  if (!isConnected()) return false;
   if (
     patch.idleMinutes !== undefined &&
     (!Number.isInteger(patch.idleMinutes) || patch.idleMinutes < 0)
@@ -186,60 +206,54 @@ async function submitHubSettings(patch: HubSettingsPatch): Promise<boolean> {
   }
   const targetHubId = useMesh.getState().hubId;
   const reqSeq = nextSyncSeq();
-  return runEpoch(
-    async (epoch) => {
-      const reply = await invoke({
-        type: "update_hub_settings",
-        name: patch.name ?? null,
-        idle_minutes: patch.idleMinutes ?? null,
-        ...(patch.delegatedModels !== undefined
-          ? { delegated_models: cleanIdMap(patch.delegatedModels) }
-          : {}),
-        ...(patch.maxRunningChildren !== undefined
-          ? { max_running_children: patch.maxRunningChildren }
-          : {}),
-        relay_url: patch.relayUrl ?? null,
-        ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
-        ...(patch.claudeCacheTtl !== undefined ? { claude_cache_ttl: patch.claudeCacheTtl } : {}),
-        ...(patch.browserMcpEnabled !== undefined
-          ? { browser_mcp_enabled: patch.browserMcpEnabled }
-          : {}),
-        ...(patch.hiddenModels !== undefined
-          ? { hidden_models: cleanIdMap(patch.hiddenModels) }
-          : {}),
-        ...(patch.pinnedModels !== undefined
-          ? { pinned_models: cleanIdMap(patch.pinnedModels) }
-          : {}),
-      });
-      if (reply.type !== "hub_settings") return false;
-      if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return false;
-      applyHubSettingsReply(targetHubId, reply, false, reqSeq, false);
-      if (patch.relayUrl !== undefined && targetHubId) {
-        // 同步剥离查询口令后的中继地址到目标 Hub；远端非空（含纯 \uFEFF）但归一化为空时不盲目清空本机配置。
-        const nonEmpty = hasNonEmptyRawRelay(reply.relay_url);
-        const clean = nonEmpty ? normalizeRelayUrl(reply.relay_url) : "";
-        if (!nonEmpty || clean) {
-          bumpHubNetworkSeq();
-          try {
-            await updateHubNetwork(targetHubId, { relayUrl: clean });
-          } catch (err) {
-            if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
-            return false;
-          }
+  return writeHub(async (epoch) => {
+    const reply = await invoke({
+      type: "update_hub_settings",
+      name: patch.name ?? null,
+      idle_minutes: patch.idleMinutes ?? null,
+      ...(patch.delegatedModels !== undefined
+        ? { delegated_models: cleanIdMap(patch.delegatedModels) }
+        : {}),
+      ...(patch.maxRunningChildren !== undefined
+        ? { max_running_children: patch.maxRunningChildren }
+        : {}),
+      relay_url: patch.relayUrl ?? null,
+      ...(patch.autoCompact !== undefined ? { auto_compact: patch.autoCompact } : {}),
+      ...(patch.claudeCacheTtl !== undefined ? { claude_cache_ttl: patch.claudeCacheTtl } : {}),
+      ...(patch.browserMcpEnabled !== undefined
+        ? { browser_mcp_enabled: patch.browserMcpEnabled }
+        : {}),
+      ...(patch.hiddenModels !== undefined
+        ? { hidden_models: cleanIdMap(patch.hiddenModels) }
+        : {}),
+      ...(patch.pinnedModels !== undefined
+        ? { pinned_models: cleanIdMap(patch.pinnedModels) }
+        : {}),
+    });
+    if (reply.type !== "hub_settings") return false;
+    if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) return false;
+    applyHubSettingsReply(targetHubId, reply, false, reqSeq, false);
+    if (patch.relayUrl !== undefined && targetHubId) {
+      // 同步剥离查询口令后的中继地址到目标 Hub；远端非空（含纯 \uFEFF）但归一化为空时不盲目清空本机配置。
+      const nonEmpty = hasNonEmptyRawRelay(reply.relay_url);
+      const clean = nonEmpty ? normalizeRelayUrl(reply.relay_url) : "";
+      if (!nonEmpty || clean) {
+        bumpHubNetworkSeq();
+        try {
+          await updateHubNetwork(targetHubId, { relayUrl: clean });
+        } catch (err) {
+          if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
+          return false;
         }
       }
-      return true;
-    },
-    false,
-    (err, epoch) => {
-      if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
-    },
-  );
+    }
+    return true;
+  }, false);
 }
 
 /** 修改 Hub 名称、空闲休眠时长、自定义启用模型、全局派工授权、自动压缩策略、内置浏览器开关或 WSS 中继地址（只传要改的字段）。 */
 export function updateHubSettings(patch: HubSettingsPatch): Promise<boolean> {
-  return enqueueSettingsWrite(() => submitHubSettings(patch), false);
+  return enqueueSettingsWrite(() => submitHubSettings(patch));
 }
 
 interface HubSettingsSnapshot {
@@ -251,35 +265,28 @@ interface HubSettingsSnapshot {
 
 /** 整表字段直接基于本次 get_hub_settings 规范化后的最新回包构造补丁，杜绝并发 SyncScope 丢弃后覆写他端字段。 */
 function editSettings(build: (latest: HubSettingsSnapshot) => HubSettingsPatch): Promise<boolean> {
-  return enqueueSettingsWrite(() => {
-    const targetHubId = useMesh.getState().hubId;
-    return runEpoch(
-      async (epoch) => {
-        const { hubId, idleMinutes } = useMesh.getState();
-        if (!hubId || idleMinutes === null || !isConnected()) return false;
-        const seq = nextSyncSeq();
-        const netSeq = currentHubNetworkSeq();
-        const reply = expectReply(await invoke({ type: "get_hub_settings" }), "hub_settings");
-        if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return false;
-        if (!applyHubSettingsReply(hubId, reply, true, seq, true, netSeq)) {
-          toast("设置已被其他操作更新，请重试", "alert");
-          return false;
-        }
-        if (!isHubEpoch(epoch)) return false;
-        const latest: HubSettingsSnapshot = {
-          delegatedModels: reply.delegated_models ?? {},
-          autoCompact: reply.auto_compact ?? {},
-          claudeCacheTtl: reply.claude_cache_ttl ?? DEFAULT_CLAUDE_CACHE_TTL,
-          modelPrefs: normalizeModelPrefs(reply.model_prefs),
-        };
-        return submitHubSettings(build(latest));
-      },
-      false,
-      (err, epoch) => {
-        if (isHubEpoch(epoch) && useMesh.getState().hubId === targetHubId) alertError(err);
-      },
-    );
-  }, false);
+  return enqueueSettingsWrite(() =>
+    writeHub(async (epoch) => {
+      const { hubId, idleMinutes } = useMesh.getState();
+      if (!hubId || idleMinutes === null) return false;
+      const seq = nextSyncSeq();
+      const netSeq = currentHubNetworkSeq();
+      const reply = expectReply(await invoke({ type: "get_hub_settings" }), "hub_settings");
+      if (!isHubEpoch(epoch) || useMesh.getState().hubId !== hubId) return notSent(hubId);
+      if (!applyHubSettingsReply(hubId, reply, true, seq, true, netSeq)) {
+        toast("设置已被其他操作更新，请重试", "alert");
+        return false;
+      }
+      if (!isHubEpoch(epoch)) return false;
+      const latest: HubSettingsSnapshot = {
+        delegatedModels: reply.delegated_models ?? {},
+        autoCompact: reply.auto_compact ?? {},
+        claudeCacheTtl: reply.claude_cache_ttl ?? DEFAULT_CLAUDE_CACHE_TTL,
+        modelPrefs: normalizeModelPrefs(reply.model_prefs),
+      };
+      return submitHubSettings(build(latest));
+    }, false),
+  );
 }
 
 /** 切换单个模型的全局派工授权（保留其余厂商及失效/未探测项；设置未拉取前禁止盲写）。 */
@@ -413,8 +420,7 @@ export const sleepSession = (sessionId: string) => toggleSessionProcess("sleep_s
 
 /** 生成新的一次性配对码（所有配对端完全平等，不区分设备等级）。 */
 export async function createPairingCode(): Promise<{ code: string; expiresAt: number } | null> {
-  if (!isConnected()) return null;
-  return runEpoch(async (epoch) => {
+  return writeHub(async (epoch) => {
     const reply = expectReply(await invoke({ type: "create_pairing_code" }), "pairing_code");
     return isHubEpoch(epoch) ? { code: reply.code, expiresAt: reply.expires_at * 1000 } : null;
   }, null);
@@ -422,8 +428,8 @@ export async function createPairingCode(): Promise<{ code: string; expiresAt: nu
 
 export async function revokeLink(linkId: string): Promise<boolean> {
   const current = useMesh.getState().currentLink;
-  if (!isConnected() || !current || current.id === linkId) return false;
-  return runEpoch(async (epoch) => {
+  if (!current || current.id === linkId) return false;
+  return writeHub(async (epoch) => {
     await invoke({ type: "revoke_link", link_id: linkId });
     if (!isHubEpoch(epoch)) return false;
     await refreshLinks();
@@ -483,9 +489,8 @@ async function mutateExternalMcps(
     | { type: "save_external_mcp"; server: ExternalMcpServer }
     | { type: "delete_external_mcp"; name: string },
 ): Promise<boolean> {
-  if (!isConnected()) return false;
   const seq = nextSyncSeq();
-  return runEpoch(async (epoch) => {
+  return writeHub(async (epoch) => {
     const reply = expectReply(await invoke(cmd), "external_mcps");
     if (!isHubEpoch(epoch)) return false;
     if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
