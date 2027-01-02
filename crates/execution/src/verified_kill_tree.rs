@@ -331,11 +331,12 @@ pub(super) fn expand_live_tracked(
         idx.expand_ppid_descendants(ctx, &mut seeds);
     }
 
+    // 快照不是同一瞬间拍的：目标还在列、它刚派生的进程却可能已经过继。途中新出现的孤儿来源未定，不算兄弟。
     if let Some(group) = idx.inner.by_pgid.get(&ctx.target.pgid) {
         ctx.other_members.extend(
             group
                 .iter()
-                .filter(|r| !seeds.contains(&r.pid) && !tracked.contains_key(&r.pid))
+                .filter(|r| r.ppid > 1 && !seeds.contains(&r.pid) && !tracked.contains_key(&r.pid))
                 .map(|r| (r.pid, r.started.clone())),
         );
     }

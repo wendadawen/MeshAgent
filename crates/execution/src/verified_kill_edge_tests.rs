@@ -382,25 +382,31 @@ async fn non_leader_target_spawning_grandchild_in_term_trap_and_exiting_fast_is_
          104 100 100 S Mon Dec 5 10:00:02 2026\n\
          108 1 100 S Mon Dec 5 10:00:01 2026\n",
     );
-    let snap2 = parse_process_records_with_stat(
-        "50 1 50 Ss Mon Dec 5 10:00:00 2026\n\
-         100 50 100 Ss Mon Dec 5 10:00:01 2026\n\
-         104 100 100 S Mon Dec 5 10:00:02 2026\n\
-         108 1 100 S Mon Dec 5 10:00:01 2026\n",
-    );
-    let ops = FastExitOps {
-        last: std::sync::Mutex::new(snap0.clone()),
-        snaps: std::sync::Mutex::new(std::collections::VecDeque::from([snap0, snap1, snap2])),
-        calls: std::sync::Mutex::new(Vec::new()),
-    };
-    kill_process_tree_with(&ops, 50, 100, 101, ZERO_POLICY)
-        .await
-        .expect("快退派生的同组孙进程必须被补扫并终止");
-    let calls = ops.calls.lock().expect("calls").clone();
-    assert_eq!(
-        calls,
-        vec![(101, ProcessSignal::Term), (102, ProcessSignal::Kill)]
-    );
+    // 全机快照不是同一瞬间拍的：可能 101 仍在列，而它刚派生的 102 已经过继。
+    let mut torn = snap1.clone();
+    for r in torn.iter_mut().filter(|r| r.pid == 101) {
+        r.zombie = false;
+    }
+    for snaps in [vec![snap0.clone(), snap1.clone()], vec![snap0, torn, snap1]] {
+        let ops = FastExitOps {
+            last: std::sync::Mutex::new(snaps[0].clone()),
+            snaps: std::sync::Mutex::new(snaps.into()),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let policy = KillPolicy {
+            term_grace: Duration::from_millis(20),
+            poll_step: Duration::from_millis(1),
+            ..ZERO_POLICY
+        };
+        kill_process_tree_with(&ops, 50, 100, 101, policy)
+            .await
+            .expect("快退派生的同组孙进程必须被补扫并终止");
+        let calls = ops.calls.lock().expect("calls").clone();
+        assert_eq!(
+            calls,
+            vec![(101, ProcessSignal::Term), (102, ProcessSignal::Kill)]
+        );
+    }
 }
 
 #[cfg(unix)]
