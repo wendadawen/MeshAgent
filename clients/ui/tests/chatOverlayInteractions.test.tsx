@@ -477,7 +477,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       drafts: { [session.id]: { text: "", images: [] } },
     });
     const comp = render(<Composer session={session} />);
-    const deleteBtn = comp.container.querySelector('button[title="删除排队消息"]')!;
+    const deleteBtn = comp.container.querySelector('button[title="撤回到输入框"]')!;
     fireEvent.click(deleteBtn);
     fireEvent.click(deleteBtn);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
@@ -485,6 +485,7 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       cancelGate.resolve(queuedItem);
       await Promise.resolve();
     });
+    expect(useMesh.getState().drafts[session.id]?.text).toBe("排队文本");
     comp.unmount();
 
     useMesh.setState({ connection: { state: "disconnected", reason: null } });

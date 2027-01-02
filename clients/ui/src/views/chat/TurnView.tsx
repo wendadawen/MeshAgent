@@ -20,7 +20,7 @@ import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types"
 import { openLightbox, writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import { TurnChangesBar } from "./TurnChangesBar";
 import { TurnFooter } from "./TurnFooter";
 import { Thinking } from "./TurnThinking";
@@ -342,8 +342,7 @@ const StepsFold = memo(function StepsFold(props: {
           aria-expanded={open}
           aria-label={[open ? "收起执行过程" : "查看执行过程", title].filter(Boolean).join(" · ")}
           onClick={(e) => {
-            if (open) anchorChatCollapse(e.currentTarget, sectionRef.current);
-            else releaseChatStick(e.currentTarget, sectionRef.current);
+            notifyChatToggle(e.currentTarget, sectionRef.current);
             if (onToggle) onToggle();
             else setLocalOpen((v) => !v);
           }}

@@ -10,6 +10,7 @@ import {
   type DragEvent,
   type RefObject,
 } from "react";
+import { create } from "zustand";
 import { runWithConcurrency } from "../../lib/utils";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { toast, useMesh } from "../../state/store";
@@ -60,20 +61,49 @@ export function imageFingerprint(img: ImageAttachment): string {
   return `${img.mime_type}:${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
-/** 同一会话的粘贴/选图串行合并，后一批基于队列中已写入的最新草稿校验张数与总大小。 */
-const imageAddQueue = new Map<string, Promise<void>>();
+/** 一个会话正在处理的图片：逐批串行，处理好的放进草稿；已点发送的则跟着那条消息走。 */
+interface ImageIntake {
+  done: Promise<void>;
+  /** 点发送时从草稿取走的图片，之后处理好的继续补在后面。 */
+  taken: ImageAttachment[] | null;
+}
 
-function enqueueImageAdd(sessionId: string, task: () => Promise<void>): void {
-  const prev = imageAddQueue.get(sessionId);
-  const run = prev ? prev.then(task, task) : task();
-  const settled = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  imageAddQueue.set(sessionId, settled);
-  void settled.finally(() => {
-    if (imageAddQueue.get(sessionId) === settled) imageAddQueue.delete(sessionId);
-  });
+const intakes = new Map<string, ImageIntake>();
+/** 各会话输入框里还在处理的张数，用来显示占位。 */
+const useProcessing = create<Record<string, number>>()(() => ({}));
+const intakeKey = (sessionId: string) => `${useMesh.getState().hubId ?? ""}:${sessionId}`;
+
+function enqueueImages(key: string, count: number, task: (intake: ImageIntake) => Promise<void>) {
+  const intake = intakes.get(key) ?? { done: Promise.resolve(), taken: null };
+  intakes.set(key, intake);
+  useProcessing.setState((s) => ({ [key]: (s[key] ?? 0) + count }));
+  const done = intake.done
+    .then(() => task(intake))
+    .catch(() => undefined)
+    .then(() => {
+      if (intakes.get(key) !== intake) return;
+      useProcessing.setState((s) => ({ [key]: (s[key] ?? 0) - count }));
+      if (intake.done === done) intakes.delete(key);
+    });
+  intake.done = done;
+}
+
+export const useProcessingImages = (hubId: string | null, sessionId: string): number =>
+  useProcessing((s) => s[`${hubId ?? ""}:${sessionId}`] ?? 0);
+
+/** 等正在处理的图片都放进草稿。 */
+export const imagesSettled = (sessionId: string) => intakes.get(intakeKey(sessionId))?.done;
+
+/** 点发送时图片还没处理完：连同草稿里已有的一起交给这条消息，之后新选的图不再混进来。 */
+export function takeProcessingImages(sessionId: string): Promise<ImageAttachment[]> | null {
+  const key = intakeKey(sessionId);
+  const intake = intakes.get(key);
+  if (!intake) return null;
+  const taken = draftOf(sessionId).images;
+  intake.taken = taken;
+  intakes.delete(key);
+  useProcessing.setState({ [key]: 0 });
+  return intake.done.then(() => intake.taken ?? taken);
 }
 
 function isSessionArchived(sessionId: string): boolean {
@@ -90,9 +120,9 @@ function addComposerImages(opts: {
   const { sessionId, files, allowImages, getAllowImages, modelName } = opts;
   const epoch = currentHubEpoch();
   const originHubId = useMesh.getState().hubId;
-  const queueKey = `${originHubId ?? ""}:${sessionId}`;
   const notify = (msg: string) => toast(msg, "alert");
-  enqueueImageAdd(queueKey, async () => {
+  const count = files.filter((f) => resolveImageMime(f).kind === "ok").length;
+  enqueueImages(intakeKey(sessionId), allowImages ? count : 0, async (intake) => {
     const stillValid = () =>
       isHubEpoch(epoch) &&
       useMesh.getState().hubId === originHubId &&
@@ -136,7 +166,7 @@ function addComposerImages(opts: {
     if (rawExceeded) notify("单张原图不能超过 50 MB");
     if (singleExceeded) notify("单张图片不能超过 10 MB");
     if (valid.length === 0) return;
-    const existingImages = draftOf(sessionId).images;
+    const existingImages = intake.taken ?? draftOf(sessionId).images;
     if (existingImages.length >= MAX_IMAGES) {
       notify(`一次最多 ${MAX_IMAGES} 张图片`);
       return;
@@ -257,7 +287,7 @@ function addComposerImages(opts: {
     let latestOverflow = false;
     let latestDup = 0;
     let latestCountOverflow = false;
-    updateDraftImages(sessionId, (currentImages) => {
+    const merge = (currentImages: ImageAttachment[]) => {
       const seenFingerprints = new Set(currentImages.map(imageFingerprint));
       let latestBytes = currentImages.reduce((sum, img) => sum + imageBase64Bytes(img), 0);
       const merged = [...currentImages];
@@ -284,7 +314,9 @@ function addComposerImages(opts: {
         merged.push(img);
       }
       return merged.length !== currentImages.length ? merged : currentImages;
-    });
+    };
+    if (intake.taken) intake.taken = merge(intake.taken);
+    else updateDraftImages(sessionId, merge);
     const totalDup = duplicateCount + latestDup;
     if (totalDup > 0) notify(`已跳过 ${totalDup} 张重复图片`);
     if (countOverflow || latestCountOverflow) notify(`一次最多 ${MAX_IMAGES} 张图片`);

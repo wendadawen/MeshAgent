@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CHAT_TOGGLE_EVENT } from "../src/components/chatToggle";
 import {
   DecisionCommandPreview,
   splitHeadTailCommand,
@@ -19,11 +20,6 @@ import {
 import type { ImageAttachment, Session, TurnEntry } from "../src/state/types";
 import { clearCollabViewMemory, Collaboration } from "../src/views/chat/Collaboration";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
-import {
-  clearScrollMemory,
-  readScrollPosition,
-  rememberScrollPosition,
-} from "../src/views/chat/scrollMemory";
 import { TurnView } from "../src/views/chat/TurnView";
 import { UserMessage } from "../src/views/chat/UserMessage";
 import { Composer } from "../src/views/composer/Composer";
@@ -65,7 +61,6 @@ const makeApprovalPart = (id: string, command: string, ts = 1001, reason: string
 beforeEach(() => {
   window.localStorage.clear();
   clearCollabViewMemory();
-  clearScrollMemory();
   resetQuestionDraftsForTest();
   resetMeshState({
     hubId: "hub-1",
@@ -91,7 +86,6 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearCollabViewMemory();
-  clearScrollMemory();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -351,7 +345,7 @@ describe("停靠决策卡与子会话原地审批", () => {
     expect(onCollapse).toHaveBeenCalledTimes(1);
   });
 
-  it("流内待决占位条点击、notificationTarget.requestId 均展开并切换 DecisionDock，去源会话清理旧滚位并携带 requestId", async () => {
+  it("流内待决占位条点击、notificationTarget.requestId 均展开并切换 DecisionDock，去源会话携带 requestId", async () => {
     const parent = makeSession({ id: "parent", title: "主会话", status: "waiting_approval" });
     const child = makeSession({
       id: "child-src",
@@ -439,16 +433,14 @@ describe("停靠决策卡与子会话原地审批", () => {
       });
     });
     const srcBtn = await screen.findByRole("button", { name: /子会话 · 子任务/ });
-    rememberScrollPosition("hub-1:child-src", { top: 420, anchorKey: "old", anchorOffset: 0 });
     fireEvent.click(srcBtn);
-    expect(readScrollPosition("hub-1:child-src")).toBeNull();
     expect(useMesh.getState().activeId).toBe("child-src");
     expect(useMesh.getState().notificationTarget?.requestId).toBe("cap-src");
   });
 });
 
 describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
-  it("运行中空白显示停止键并支持 500ms 防误连击，有草稿时保留停止键且支持发送与 Esc 中断", () => {
+  it("运行中空白显示停止键并支持 500ms 防误连击，有草稿时换成发送键且 Esc 仍可中断", () => {
     vi.useFakeTimers();
     const running = makeSession({ id: "r1", status: "running" });
     useMesh.setState({ sessions: [running], activeId: running.id });
@@ -469,9 +461,9 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
       vi.advanceTimersByTime(ACTION_GUARD_MS + 20);
     });
 
-    // 输入内容后仍保留停止键（方便移动端免删草稿中断），同时展示插话按钮且键盘 Esc 仍可触发中断。
+    // 输入内容后同一位置换成插话按钮，键盘 Esc 仍可触发中断。
     fireEvent.change(input, { target: { value: "补充一句" } });
-    expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
     expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
     fireEvent.keyDown(input, { key: "Escape" });
     expect(invokeMock).toHaveBeenCalledTimes(2);
@@ -576,10 +568,10 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
 });
 
 describe("超长用户消息折叠", () => {
-  it("超长消息默认折叠并支持一键展开全部与收起，收起触发 anchor-collapse", () => {
+  it("超长消息默认折叠并支持一键展开全部与收起，每次都通知对话滚动区", () => {
     const longText = Array.from({ length: 16 }, (_, i) => `第 ${i + 1} 行内容`).join("\n");
     const anchorSpy = vi.fn();
-    window.addEventListener("mesh:anchor-collapse", anchorSpy);
+    window.addEventListener(CHAT_TOGGLE_EVENT, anchorSpy);
     try {
       render(<UserMessage entry={{ text: longText, images: [], ts: 1000 }} />);
       const toggle = screen.getByRole("button", { name: "展开全部" });
@@ -588,9 +580,9 @@ describe("超长用户消息折叠", () => {
       const collapse = screen.getByRole("button", { name: "收起" });
       expect(collapse.getAttribute("aria-expanded")).toBe("true");
       fireEvent.click(collapse);
-      expect(anchorSpy).toHaveBeenCalledTimes(1);
+      expect(anchorSpy).toHaveBeenCalledTimes(2);
     } finally {
-      window.removeEventListener("mesh:anchor-collapse", anchorSpy);
+      window.removeEventListener(CHAT_TOGGLE_EVENT, anchorSpy);
     }
   });
 });

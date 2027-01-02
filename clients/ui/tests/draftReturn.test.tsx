@@ -254,17 +254,17 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     expect(draftOf("same-id")).toMatchObject({ text: "失败留存", images: [IMG_A] });
 
-    // 3. 排队删除在途切到 B：不写入 B 同名会话草稿，也不覆盖原 Hub A 草稿。
+    // 3. 排队撤回在途切到 B：不写入 B 同名会话，原文和图片回到 Hub A 的草稿前面。
     useMesh.setState({
-      queues: { "same-id": [{ id: "q1", text: "待删除内容", images: [IMG_NEW_A] }] },
+      queues: { "same-id": [{ id: "q1", text: "待撤回内容", images: [IMG_NEW_A] }] },
     });
     const view = render(<Composer session={sA} />);
-    fireEvent.click(screen.getByTitle("删除排队消息"));
+    fireEvent.click(screen.getByTitle("撤回到输入框"));
     await connectHub("hub-b");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     cancelD.resolve({
       type: "queued_message",
-      message: { id: "q1", text: "待删除内容", images: [IMG_NEW_A] },
+      message: { id: "q1", text: "待撤回内容", images: [IMG_NEW_A] },
     });
     await Promise.resolve();
     await Promise.resolve();
@@ -272,8 +272,8 @@ describe("draftReturn 草稿往返保护", () => {
     await connectHub("hub-a");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     expect(draftOf("same-id")).toMatchObject({
-      text: "失败留存",
-      images: [IMG_A],
+      text: "待撤回内容\n失败留存",
+      images: [IMG_NEW_A, IMG_A],
     });
     view.unmount();
 
@@ -309,23 +309,23 @@ describe("draftReturn 草稿往返保护", () => {
     openNewChat();
     expect(draftOf(newKey)).toEqual({ text: "", images: [] });
 
-    // 5. 删除在途移除原 Hub：回包成功绝不复活旧草稿。
+    // 5. 撤回在途移除原 Hub：回包成功绝不复活旧草稿。
     cancelD = deferred<Reply>();
     selectSession("same-id");
     useMesh.setState({
       queues: { "same-id": [{ id: "q2", text: "已删主机排队", images: [] }] },
     });
     render(<Composer session={sA} />);
-    fireEvent.click(screen.getByTitle("删除排队消息"));
+    fireEvent.click(screen.getByTitle("撤回到输入框"));
     await removeHub("hub-a");
     await waitFor(() => expect(useMesh.getState().hubId).toBe("hub-b"));
     expect(JSON.stringify(window.localStorage)).not.toContain("A 草稿");
-    cancelD.resolve({
-      type: "queued_message",
-      message: { id: "q2", text: "已删主机排队", images: [] },
-    });
-    await Promise.resolve();
-    await Promise.resolve();
+    await act(async () =>
+      cancelD.resolve({
+        type: "queued_message",
+        message: { id: "q2", text: "已删主机排队", images: [] },
+      }),
+    );
     await pairHub("hub-a");
     await connectHub("hub-a");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("created-a"));

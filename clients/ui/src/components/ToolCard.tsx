@@ -14,6 +14,7 @@ import { sliceUtf16Safe } from "../lib/format";
 import { observeElementResize, useCopyFeedback } from "./asyncHooks";
 import { DiffLines } from "./DiffLines";
 import { parseUnifiedDiff, type DiffFileBlock, type ParsedDiffLine } from "./diffParser";
+import { notifyChatToggle } from "./chatToggle";
 import { Icon } from "./Icon";
 import {
   clipHeadSummary,
@@ -36,24 +37,6 @@ const EXPAND_STEP_CHARS = 20_000;
 const COLORIZE_MAX_CHARS = 20_000;
 const COLORIZE_MAX_LINES = 400;
 const MAX_RENDER_CHARS = 200_000;
-/** 通过标准 DOM 冒泡通知上层对话滚动容器释放贴底或收起回锚，保持 components 纯展示零跨层依赖。 */
-const RELEASE_STICK_EVENT = "mesh:release-stick";
-const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
-function dispatchHint(type: string, target: EventTarget | null, container?: HTMLElement | null) {
-  if (target instanceof HTMLElement) {
-    target.dispatchEvent(
-      new CustomEvent(type, {
-        bubbles: true,
-        detail: { trigger: target, container: container ?? null },
-      }),
-    );
-  }
-}
-const releaseStick = (t: EventTarget | null, c?: HTMLElement | null) =>
-  dispatchHint(RELEASE_STICK_EVENT, t, c);
-const anchorCollapse = (t: EventTarget | null, c?: HTMLElement | null) =>
-  dispatchHint(ANCHOR_COLLAPSE_EVENT, t, c);
-
 interface EditDiffView {
   added: number;
   removed: number;
@@ -137,8 +120,7 @@ export const ToolCard = memo(function ToolCard(props: {
   const { copied, copy } = useCopyFeedback(props.onCopy);
   const isOpen = props.forceOpen ? !forceCollapsed : open;
   const toggleCard = (target: EventTarget | null) => {
-    if (isOpen) anchorCollapse(target, rootRef.current);
-    else releaseStick(target, rootRef.current);
+    notifyChatToggle(target, rootRef.current);
     if (props.forceOpen) setForceCollapsed(isOpen);
     else setOpen(!isOpen);
     props.onToggle?.();
@@ -337,8 +319,7 @@ export const ToolCard = memo(function ToolCard(props: {
               type="button"
               className={styles.more}
               onClick={(e) => {
-                if (effectiveFullCmd) anchorCollapse(e.currentTarget, rootRef.current);
-                else releaseStick(e.currentTarget, rootRef.current);
+                notifyChatToggle(e.currentTarget, rootRef.current);
                 if (props.searchHit) setSearchCmdCollapsed((v) => !v);
                 else setFullCmd((v) => !v);
               }}
@@ -364,8 +345,7 @@ export const ToolCard = memo(function ToolCard(props: {
                   type="button"
                   className={styles.more}
                   onClick={(e) => {
-                    if (canExpandMore) releaseStick(e.currentTarget, rootRef.current);
-                    else anchorCollapse(e.currentTarget, rootRef.current);
+                    notifyChatToggle(e.currentTarget, rootRef.current);
                     if (props.searchHit) {
                       setSearchOutCollapsed((v) => !v);
                       return;
@@ -482,8 +462,7 @@ export const ToolGroup = memo(function ToolGroup(props: {
         className={styles.head}
         aria-expanded={isExpanded}
         onClick={(e) => {
-          if (isExpanded) anchorCollapse(e.currentTarget, groupRef.current);
-          else releaseStick(e.currentTarget, groupRef.current);
+          notifyChatToggle(e.currentTarget, groupRef.current);
           if (activeHitKey) {
             setSearchCollapsedFor((cur) => (cur === activeHitKey ? null : activeHitKey));
           } else {
@@ -513,7 +492,7 @@ export const ToolGroup = memo(function ToolGroup(props: {
               type="button"
               className={styles.groupHint}
               onClick={(e) => {
-                releaseStick(e.currentTarget, groupRef.current);
+                notifyChatToggle(e.currentTarget, groupRef.current);
                 if (activeHitKey) setSearchCollapsedFor(null);
                 else setExpanded(true);
               }}

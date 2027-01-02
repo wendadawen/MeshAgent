@@ -143,42 +143,30 @@ function FlowBody(props: FlowProps) {
   }
   const last = entries.length - 1;
   const visibleEntries = entries.slice(range.start, range.end + 1);
-  const canLoadEarlier = props.connected !== false;
   return (
     <>
-      {props.loadingMore ? (
-        <div className={styles.moreWrap}>
-          <span className={styles.moreHint}>
-            <Icon name="spin" size={12} spin />
-            加载更早消息…
-          </span>
-        </div>
-      ) : props.loadEarlierFailed && props.onLoadEarlier ? (
-        <div className={styles.moreWrap}>
-          <button
-            type="button"
-            className={styles.moreRetry}
-            disabled={!canLoadEarlier}
-            onClick={props.onLoadEarlier}
-          >
-            <Icon name="refresh" size={12} />
-            加载更早消息失败，点击重试
-          </button>
-        </div>
-      ) : props.hasMore && props.onLoadEarlier ? (
-        <div className={styles.moreWrap}>
-          <button
-            type="button"
-            className={styles.moreBtn}
-            disabled={!canLoadEarlier}
-            onClick={props.onLoadEarlier}
-          >
-            加载更早消息
-          </button>
-        </div>
-      ) : props.loaded && hadMoreRef.current && entries.length > 0 ? (
-        <div className={styles.moreWrap} data-flow-origin="">
-          <span className={styles.moreHint}>已是最初消息</span>
+      {hadMoreRef.current ? (
+        <div className={styles.moreWrap} data-flow-origin={props.hasMore ? undefined : ""}>
+          {props.loadEarlierFailed ? (
+            <button
+              type="button"
+              className={styles.moreRetry}
+              disabled={props.connected === false}
+              onClick={props.onLoadEarlier}
+            >
+              <Icon name="refresh" size={12} />
+              加载更早消息失败，点击重试
+            </button>
+          ) : props.hasMore ? (
+            props.loadingMore ? (
+              <span className={styles.moreHint}>
+                <Icon name="spin" size={12} spin />
+                加载更早消息…
+              </span>
+            ) : null
+          ) : props.loaded ? (
+            <span className={styles.moreHint}>已是最初消息</span>
+          ) : null}
         </div>
       ) : null}
       {range.topPx > 0 ? <div ref={props.topSpacerRef} className={styles.virtualSpacer} /> : null}
@@ -233,7 +221,7 @@ function FlowBody(props: FlowProps) {
       {pendingSends.length > 0 && (entries.length === 0 || range.end >= last)
         ? pendingSends.map((item) => (
             <div key={`pending:${item.key}`} className={styles.entry}>
-              <UserMessage entry={item} sending />
+              <UserMessage entry={item} steer={item.mode === "steer"} sending />
             </div>
           ))
         : null}

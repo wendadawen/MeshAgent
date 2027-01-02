@@ -19,8 +19,6 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { useUpdater } from "../src/state/updater";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
-import { bindChatScrollRuntime } from "../src/views/chat/chatScrollObserver";
-import { createChatScrollState } from "../src/views/chat/chatWindow";
 import { useComposerDraft } from "../src/views/composer/useComposerDraft";
 import { HubServicePage } from "../src/views/settings/HubPages";
 import { McpPage } from "../src/views/settings/McpPage";
@@ -418,68 +416,5 @@ describe("草稿离页刷盘、收件箱失败恢复、审批静默重连、侧�
     expect(parseInt(tailBottom.style.height, 10)).toBe(
       9 * DESKTOP_ROW_HEIGHT + DESKTOP_SUB_ROW_HEIGHT,
     );
-  });
-
-  it("chatScrollObserver 在 followBottom 返回 false 时不覆写 lastScrollH，保留折叠前高度", () => {
-    const roHolder: { cb?: ResizeObserverCallback } = {};
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        constructor(cb: ResizeObserverCallback) {
-          roHolder.cb = cb;
-        }
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
-    );
-    const box = document.createElement("div");
-    let sh = 2000;
-    Object.defineProperty(box, "clientHeight", { get: () => 600 });
-    Object.defineProperty(box, "scrollHeight", { get: () => sh });
-    const state = createChatScrollState(1, 10, 10);
-    state.lastClientH = 600;
-    state.lastScrollH = 2000;
-    state.lastScrollTop = 1400;
-    const scrollRef = { current: box };
-    const flowRef = { current: document.createElement("div") };
-    const dockRef = { current: document.createElement("div") };
-    const cleanupRuntime = bindChatScrollRuntime({
-      state,
-      optsRef: {
-        current: {
-          entries: [],
-          firstSeq: 1,
-          lastSeq: 10,
-          loaded: true,
-          hasMore: false,
-          loadingMore: false,
-          onLoadEarlier: vi.fn(),
-        },
-      },
-      scrollRef,
-      flowRef,
-      dockRef,
-      entryObserverRef: { current: null },
-      bottomEpsilon: 24,
-      getPillThresholds: () => ({ showAt: 220, hideAt: 120 }),
-      setPill: vi.fn(),
-      setWin: vi.fn(),
-      syncMetrics: vi.fn(),
-      setProgrammaticScroll: vi.fn(),
-      alignViewport: vi.fn(() => null),
-      followBottom: () => false,
-      settleJump: vi.fn(),
-      syncWindowTop: vi.fn(),
-      maybeAutoFill: () => false,
-      onPullTopLoadEarlier: vi.fn(),
-      cancelRafs: vi.fn(),
-    });
-    sh = 1300;
-    expect(roHolder.cb).toBeDefined();
-    roHolder.cb?.([], {} as ResizeObserver);
-    expect(state.lastScrollH).toBe(2000);
-    expect(state.lastClientH).toBe(600);
-    cleanupRuntime();
   });
 });

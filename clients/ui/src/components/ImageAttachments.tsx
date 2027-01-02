@@ -24,6 +24,8 @@ function isSafeBase64Image(mime: string, rawBase64: string): string | null {
 
 export const ImageAttachments = memo(function ImageAttachments(props: {
   images: ImageAttachment[];
+  /** 还在处理的张数，排在末尾占位。 */
+  processing?: number;
   align?: "end" | "composer";
   onOpen?: (src: string) => void;
   onRemove?: (index: number) => void;
@@ -36,7 +38,8 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
     setFailedTick((t) => t + 1);
   }, []);
 
-  if (props.images.length === 0) return null;
+  const processing = props.processing ?? 0;
+  if (props.images.length === 0 && processing === 0) return null;
   const cls = props.align === "composer" ? `${styles.atts} ${styles.attsComposer}` : styles.atts;
   return (
     <div className={cls}>
@@ -118,6 +121,13 @@ export const ImageAttachments = memo(function ImageAttachments(props: {
           </div>
         );
       })}
+      {Array.from({ length: processing }, (_, i) => (
+        <div key={`processing:${i}`} className={styles.att} role="status" aria-label="正在处理图片">
+          <span className={styles.attPlaceholder}>
+            <Icon name="spin" size={14} spin />
+          </span>
+        </div>
+      ))}
     </div>
   );
 });

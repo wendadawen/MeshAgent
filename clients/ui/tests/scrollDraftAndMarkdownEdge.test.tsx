@@ -11,8 +11,6 @@ import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import { insertToComposer } from "../src/state/ui";
-import { needsWindowShift } from "../src/views/chat/chatScrollObserver";
-import { Harness, makeEntries } from "./fixtures/chatScroll";
 import { useComposerDraft } from "../src/views/composer/useComposerDraft";
 import { SidebarVirtualList } from "../src/views/sidebar/SidebarVirtualList";
 import { saveDraftText } from "./fixtures/drafts";
@@ -22,114 +20,6 @@ afterEach(() => {
   useMesh.setState({ hubId: null, drafts: {}, activeId: null });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-});
-
-describe("chat scroll adversarial fixes", () => {
-  it("首尾边界超大条目超出 pruneLimit 时不触发无效切窗重算", () => {
-    const entries = makeEntries(40);
-    const heights = new Map<string, number>();
-    heights.set("e-0", 3500);
-    heights.set("e-39", 3500);
-    const offsets: number[] = [];
-    let y = 0;
-    for (const e of entries) {
-      offsets.push(y);
-      y += heights.get(e.key) ?? 160;
-    }
-
-    // 处于 start=0 的超大条目内部滚动（bottom 缓冲未超pruneLimit）时不应因 topBuf 超限触发裁剪切窗。
-    expect(
-      needsWindowShift(
-        { start: 0, end: 10, topPx: 0, bottomPx: 4000 },
-        entries,
-        heights,
-        2800,
-        600,
-        false,
-        offsets,
-      ),
-    ).toBe(false);
-
-    // 处于 end=39 的超大条目内部向上滚动（top 缓冲未超 pruneLimit）时也不应因 botBuf 超限触发裁剪切窗。
-    const tailStart = 32;
-    const tailScroll = offsets[tailStart]! + 400;
-    expect(
-      needsWindowShift(
-        { start: tailStart, end: 39, topPx: offsets[tailStart]!, bottomPx: 0 },
-        entries,
-        heights,
-        tailScroll,
-        600,
-        false,
-        offsets,
-      ),
-    ).toBe(false);
-  });
-
-  it("隐藏期间收到新消息并在粘底态切回 visible 时立即追平到底部", () => {
-    const entries = makeEntries(5);
-    let scrollHeight = 400;
-    const clientHeight = 200;
-
-    const { getByTestId, rerender } = render(<Harness visible lastSeq={5} entries={entries} />);
-    const scroller = getByTestId("scroll");
-    Object.defineProperty(scroller, "clientHeight", { get: () => clientHeight });
-    Object.defineProperty(scroller, "scrollHeight", { get: () => scrollHeight });
-
-    // 首次挂载打开并贴底（400 - 200 = 200）。
-    rerender(<Harness visible lastSeq={5} entries={entries} />);
-    // 切到隐藏视图期间来了新消息，scrollHeight 变高但不能贴底。
-    rerender(<Harness visible={false} lastSeq={5} entries={entries} />);
-    scrollHeight = 900;
-    rerender(<Harness visible={false} lastSeq={6} entries={makeEntries(6)} />);
-    expect(scroller.scrollTop).toBe(0);
-
-    // 切回可见后因 s.stick 仍为 true，应立刻贴到新底部 700。
-    rerender(<Harness visible lastSeq={6} entries={makeEntries(6)} />);
-    expect(scroller.scrollTop).toBe(700);
-  });
-
-  it("窗口 blur 后复位挂起的 touch hold，恢复自动贴底跟随", () => {
-    const entries = makeEntries(3);
-    let scrollHeight = 500;
-    const { getByTestId, rerender } = render(<Harness lastSeq={3} entries={entries} />);
-    const scroller = getByTestId("scroll");
-    Object.defineProperty(scroller, "clientHeight", { get: () => 200 });
-    Object.defineProperty(scroller, "scrollHeight", { get: () => scrollHeight });
-
-    fireEvent.touchStart(scroller, { touches: [{ clientY: 100 }] });
-    // 模拟系统切后台吞掉 touchend，仅触发 window blur。
-    act(() => {
-      window.dispatchEvent(new Event("blur"));
-    });
-    scrollHeight = 800;
-    rerender(<Harness lastSeq={4} entries={makeEntries(4)} />);
-    expect(scroller.scrollTop).toBe(600);
-  });
-
-  it("搜索目标先于 entries 到达时，加载完成后仍会触发定位", () => {
-    const scrollIntoView = vi.fn();
-
-    const { getByTestId, rerender } = render(
-      <Harness entries={[]} lastSeq={0} activeMatchKey="e-2" />,
-    );
-    const scroller = getByTestId("scroll");
-    Object.defineProperty(scroller, "clientHeight", { get: () => 200 });
-    Object.defineProperty(scroller, "scrollHeight", { get: () => 600 });
-
-    // 目标尚不存在时不应误消费 lastMatchKey。
-    expect(scrollIntoView).not.toHaveBeenCalled();
-
-    rerender(
-      <Harness
-        entries={makeEntries(4)}
-        lastSeq={4}
-        activeMatchKey="e-2"
-        onScrollIntoView={scrollIntoView}
-      />,
-    );
-    expect(scrollIntoView).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("composer draft concurrent rollback and shrink fixes", () => {

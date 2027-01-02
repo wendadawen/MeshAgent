@@ -1,41 +1,9 @@
 // 审批命令预览：超长命令头尾双段截断、高亮不可见/控制字符与高危片段（纯展示组件）。
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { notifyChatToggle } from "./chatToggle";
 import { Icon } from "./Icon";
 import styles from "./DecisionCards.module.css";
-
-const RELEASE_STICK_EVENT = "mesh:release-stick";
-const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
-
-function dispatchScrollHint(
-  type: typeof RELEASE_STICK_EVENT | typeof ANCHOR_COLLAPSE_EVENT,
-  trigger: EventTarget | null,
-  container?: HTMLElement | null,
-  rafRef?: { current: number | null },
-) {
-  if (!(trigger instanceof HTMLElement)) return;
-  if (trigger.closest("[data-docked]")) {
-    // 停靠审批卡位于 .scroll 的兄弟节点内，冒泡事件到不了 .scroll；改在停靠卡自身滚动容器内露出锚点。
-    if (type === ANCHOR_COLLAPSE_EVENT) {
-      if (rafRef?.current != null) window.cancelAnimationFrame(rafRef.current);
-      const id = window.requestAnimationFrame(() => {
-        if (rafRef) rafRef.current = null;
-        const target = container ?? trigger;
-        if (typeof target.scrollIntoView === "function") {
-          target.scrollIntoView({ block: "nearest" });
-        }
-      });
-      if (rafRef) rafRef.current = id;
-    }
-    return;
-  }
-  trigger.dispatchEvent(
-    new CustomEvent(type, {
-      bubbles: true,
-      detail: { trigger, container: container ?? null },
-    }),
-  );
-}
 
 const HEAD_MAX_CHARS = 240;
 const TAIL_MAX_CHARS = 240;
@@ -277,19 +245,9 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
   const { command, compact } = props;
   const [expanded, setExpanded] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const rafRef = useRef<number | null>(null);
   useEffect(() => {
     setExpanded(false);
   }, [command]);
-  useEffect(
-    () => () => {
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-    },
-    [],
-  );
   const split = useMemo(() => splitHeadTailCommand(command), [command]);
   const hasInvisible = useMemo(() => hasSuspiciousInvisible(command), [command]);
   const hasDanger = useMemo(() => hasDangerToken(command), [command]);
@@ -333,7 +291,7 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
                 aria-expanded={false}
                 aria-label={`展开省略的 ${split.omittedChars} 字符`}
                 onClick={(e) => {
-                  dispatchScrollHint(RELEASE_STICK_EVENT, e.currentTarget, wrapRef.current);
+                  notifyChatToggle(e.currentTarget, wrapRef.current);
                   setExpanded(true);
                 }}
               >
@@ -350,7 +308,11 @@ export function DecisionCommandPreview(props: { command: string; compact?: boole
           className={styles.cmdCollapseBtn}
           aria-expanded={true}
           onClick={(e) => {
-            dispatchScrollHint(ANCHOR_COLLAPSE_EVENT, e.currentTarget, wrapRef.current, rafRef);
+            notifyChatToggle(e.currentTarget, wrapRef.current);
+            // 停靠卡不在对话滚动区里，收起后由自己露出命令开头。
+            if (e.currentTarget.closest("[data-docked]")) {
+              requestAnimationFrame(() => wrapRef.current?.scrollIntoView?.({ block: "nearest" }));
+            }
             setExpanded(false);
           }}
         >

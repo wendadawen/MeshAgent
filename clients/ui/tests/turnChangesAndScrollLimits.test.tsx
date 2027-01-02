@@ -10,9 +10,6 @@ import type { Part } from "../src/state/types";
 import { NewChat } from "../src/views/chat/NewChat";
 import { collectTurnFileChanges } from "../src/views/chat/TurnChangesBar";
 import { Thinking } from "../src/views/chat/TurnThinking";
-import { createChatScrollActions } from "../src/views/chat/chatScrollActions";
-import { MAX_AUTO_FILL_PAGES } from "../src/views/chat/chatScrollInput";
-import { createChatScrollState, type ChatScrollOptions } from "../src/views/chat/chatWindow";
 import { testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testModel, testSession } from "./fixtures/domain";
 
@@ -26,30 +23,6 @@ function editPart(id: string, output: string): Part {
     ok: true,
     startedAt: 1,
     durationMs: 1,
-  };
-}
-
-function makeScrollBox(clientHeight: number, scrollHeight: number, scrollTop = 0) {
-  const box = document.createElement("div");
-  let ch = clientHeight;
-  let sh = scrollHeight;
-  let st = scrollTop;
-  Object.defineProperty(box, "clientHeight", { get: () => ch, configurable: true });
-  Object.defineProperty(box, "scrollHeight", { get: () => sh, configurable: true });
-  Object.defineProperty(box, "scrollTop", {
-    get: () => st,
-    set: (v: number) => {
-      st = v;
-    },
-    configurable: true,
-  });
-  return {
-    box,
-    setDims(next: { clientHeight?: number; scrollHeight?: number; scrollTop?: number }) {
-      if (next.clientHeight !== undefined) ch = next.clientHeight;
-      if (next.scrollHeight !== undefined) sh = next.scrollHeight;
-      if (next.scrollTop !== undefined) st = next.scrollTop;
-    },
   };
 }
 
@@ -184,74 +157,6 @@ describe("TurnThinking Markdown onOpenLink 拦截", () => {
       doneLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })),
     ).toBe(false);
     expect(linkSpy).toHaveBeenCalledWith("s-1", "docs/spec.md");
-  });
-});
-
-describe("chatScrollActions 连续纯协作事件自动补页有界上限", () => {
-  it("最多连续自动补页 MAX_AUTO_FILL_PAGES 次；手动拉取、真实滚动与满屏可重置计数", () => {
-    const onLoadEarlier = vi.fn();
-    const { box, setDims } = makeScrollBox(600, 200, 0);
-    const state = createChatScrollState(1000, 1000, 0);
-    const optsRef = {
-      current: {
-        entries: [],
-        firstSeq: 1000,
-        lastSeq: 1000,
-        loaded: true,
-        hasMore: true,
-        loadingMore: false,
-        connected: true,
-        onLoadEarlier,
-      } satisfies ChatScrollOptions,
-    };
-    const act = createChatScrollActions({
-      state,
-      optsRef,
-      scrollRef: { current: box },
-      flowRef: { current: null },
-      setPill: vi.fn(),
-      setWin: vi.fn(),
-    });
-
-    const results: boolean[] = [];
-    for (let i = 0; i < MAX_AUTO_FILL_PAGES + 4; i += 1) {
-      optsRef.current.firstSeq = 1000 - i * 50;
-      results.push(act.maybeAutoFill(box));
-    }
-    expect(results.slice(0, MAX_AUTO_FILL_PAGES).every(Boolean)).toBe(true);
-    expect(results.slice(MAX_AUTO_FILL_PAGES).every((v) => !v)).toBe(true);
-    expect(onLoadEarlier).toHaveBeenCalledTimes(MAX_AUTO_FILL_PAGES);
-
-    act.triggerLoadEarlier();
-    expect(onLoadEarlier).toHaveBeenCalledTimes(MAX_AUTO_FILL_PAGES + 1);
-    optsRef.current.firstSeq = 200;
-    expect(act.maybeAutoFill(box)).toBe(true);
-    expect(onLoadEarlier).toHaveBeenCalledTimes(MAX_AUTO_FILL_PAGES + 2);
-
-    for (let i = 1; i < MAX_AUTO_FILL_PAGES; i += 1) {
-      optsRef.current.firstSeq = 200 - i * 10;
-      expect(act.maybeAutoFill(box)).toBe(true);
-    }
-    optsRef.current.firstSeq = 90;
-    expect(act.maybeAutoFill(box)).toBe(false);
-
-    state.lastClientH = 600;
-    state.lastScrollH = 500;
-    state.lastScrollTop = 100;
-    setDims({ scrollHeight: 400, scrollTop: 0 });
-    act.handleScroll();
-    expect(act.maybeAutoFill(box)).toBe(false);
-
-    setDims({ scrollHeight: 900, scrollTop: 120 });
-    act.handleScroll();
-    setDims({ scrollHeight: 200, scrollTop: 0 });
-    optsRef.current.firstSeq = 80;
-    expect(act.maybeAutoFill(box)).toBe(true);
-
-    state.autoFillPages = MAX_AUTO_FILL_PAGES;
-    setDims({ scrollHeight: 900 });
-    expect(act.maybeAutoFill(box)).toBe(false);
-    expect(state.autoFillPages).toBe(0);
   });
 });
 

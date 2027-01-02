@@ -8,7 +8,7 @@ import { handleMarkdownLink } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import { writeClipboard } from "../../state/ui";
 import { useNow, useSmoothText } from "../hooks";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import styles from "./Flow.module.css";
 
 // 限制在 Markdown 增量分块阈值（320）内，实时滑窗直接走单块 light 渲染，彻底避免 60fps 重复分块与冲刷全局缓存。
@@ -96,8 +96,7 @@ export const Thinking = memo(function Thinking(props: {
         className={styles.thinkHead}
         aria-expanded={isOpen}
         onClick={(e) => {
-          if (isOpen) anchorChatCollapse(e.currentTarget, thinkRef.current);
-          else releaseChatStick(e.currentTarget, thinkRef.current);
+          notifyChatToggle(e.currentTarget, thinkRef.current);
           if (props.forceOpen) {
             setSearchCollapsed((v) => !v);
             return;

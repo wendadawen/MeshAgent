@@ -8,14 +8,8 @@ import * as actions from "../src/state/actions";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
-import type { Entry, Part, TurnEntry } from "../src/state/types";
+import type { Part, TurnEntry } from "../src/state/types";
 import { writeClipboard } from "../src/state/ui";
-import {
-  alignToViewportAnchor,
-  captureViewportAnchor,
-  findSearchHitRect,
-} from "../src/views/chat/chatViewportAnchor";
-import { computeChatWindow, resolveChatWindow } from "../src/views/chat/chatWindow";
 import { ChildRow } from "../src/views/chat/CollabRows";
 import {
   clearCollabViewMemory,
@@ -67,20 +61,6 @@ const approvalPart = (
   cancelled: false,
 });
 
-const makeEntries = (count: number): Entry[] =>
-  Array.from({ length: count }, (_, i) =>
-    testTurn({
-      key: `e-${i}`,
-      turnId: `t-${i}`,
-      ts: 1000 + i * 1000,
-      hasStart: true,
-      state: "done",
-      parts: [{ kind: "text", id: `p-${i}`, text: `msg-${i}` }],
-      durationMs: 1000,
-      finishedAt: 2000 + i * 1000,
-    }),
-  );
-
 beforeEach(() => {
   stubMatchMedia(false);
   clearCollabViewMemory();
@@ -99,90 +79,6 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
-});
-
-describe("chatWindow 与视口锚点数学回归", () => {
-  it("computeChatWindow 兜底 NaN/Infinity；resolveChatWindow 失效锚点与大幅跳滚不锁死旧窗", () => {
-    const entries = makeEntries(80);
-    const heights = new Map<string, number>();
-    const rNaN = computeChatWindow(entries, heights, Number.NaN, 700, false, null);
-    expect(rNaN.end).toBeGreaterThan(rNaN.start);
-    const rInf = computeChatWindow(entries, heights, Number.POSITIVE_INFINITY, 700, false, null);
-    expect(rInf.end).toBeGreaterThan(rInf.start);
-
-    const base = {
-      entries,
-      heights,
-      viewHeight: 700,
-      narrow: false,
-      anchorTail: false,
-      windowFocus: null,
-      freeReading: true,
-      prevRange: { start: 0, end: 15, topPx: 0, bottomPx: 10_000 },
-      prevVirtualized: true,
-      prevLen: 80,
-    };
-    expect(
-      resolveChatWindow({
-        ...base,
-        winTop: 0,
-        winChanged: false,
-        liveScrollTop: 18_000,
-        anchorIndex: -1,
-      }).start,
-    ).toBeGreaterThan(15);
-    expect(
-      resolveChatWindow({
-        ...base,
-        winTop: 20_000,
-        winChanged: true,
-        liveScrollTop: 20_000,
-        anchorIndex: 2,
-      }).start,
-    ).toBeGreaterThan(20);
-  });
-
-  it("同条目上方子块增高时子锚点精确回补 scrollTop；findSearchHitRect 无 mark 仍定位匹配区间", () => {
-    const box = document.createElement("div");
-    const flow = document.createElement("div");
-    const entry = document.createElement("div");
-    entry.dataset.entryKey = "e-1";
-    const mermaid = document.createElement("div");
-    const para = document.createElement("p");
-    entry.append(mermaid, para);
-    flow.append(entry);
-    box.append(flow);
-
-    Object.defineProperty(box, "scrollTop", { value: 500, writable: true, configurable: true });
-    Object.defineProperty(box, "scrollHeight", { value: 3000, configurable: true });
-    Object.defineProperty(box, "clientHeight", { value: 400, configurable: true });
-    vi.spyOn(box, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 400));
-    vi.spyOn(entry, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -200, 400, 800));
-    vi.spyOn(mermaid, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -200, 400, 150));
-    vi.spyOn(para, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 20, 400, 120));
-
-    const anchor = captureViewportAnchor(box, flow);
-    expect(anchor?.sub).toBeTruthy();
-    vi.spyOn(para, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 620, 400, 120));
-    expect(alignToViewportAnchor(box, flow, anchor)).toBe(true);
-    expect(box.scrollTop).toBe(1100);
-
-    const host = document.createElement("div");
-    host.textContent = "prefix target keyword suffix";
-    const origCreateRange = document.createRange;
-    const mockRange = {
-      setStart: vi.fn(),
-      setEnd: vi.fn(),
-      getBoundingClientRect: () => new DOMRect(10, 420, 80, 18),
-    };
-    document.createRange = () => mockRange as unknown as Range;
-    try {
-      expect(findSearchHitRect(host, "keyword")?.top).toBe(420);
-      expect(mockRange.setStart).toHaveBeenCalled();
-    } finally {
-      document.createRange = origCreateRange;
-    }
-  });
 });
 
 describe("TurnChangesBar 路径提取、ReDoS、BiDi 与大数钳制", () => {

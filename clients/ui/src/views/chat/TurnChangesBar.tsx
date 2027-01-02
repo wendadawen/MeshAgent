@@ -12,7 +12,7 @@ import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { Part } from "../../state/types";
 import { openWorkspaceFile } from "../../state/ui";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import styles from "./TurnChangesBar.module.css";
 
 const EDIT_TOOL_RE =
@@ -435,8 +435,7 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         className={styles.head}
         aria-expanded={open}
         onClick={(e) => {
-          if (open) anchorChatCollapse(e.currentTarget, wrapRef.current);
-          else releaseChatStick(e.currentTarget, wrapRef.current);
+          notifyChatToggle(e.currentTarget, wrapRef.current);
           if (props.onToggle) props.onToggle();
           else setLocalOpen((v) => !v);
         }}

@@ -1,13 +1,14 @@
 // 输入舱：排队胶囊、待发图片、自动增高的输入框、@ 文件提及与底部工具栏。
 
-import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
 import { ImageAttachments } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { hasBlockingOverlay, useCompositionGuard } from "../../components/keys";
 import { setPermission } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { VENDOR_NAME } from "../../lib/format";
 import { usePendingModel } from "../../state/modelSwitch";
 import { usePrefs } from "../../state/prefs";
+import { usePendingQueue } from "../../state/pendingSends";
 import { useQueueHeld } from "../../state/queueMeta";
 import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
@@ -16,7 +17,7 @@ import type { Draft, PermissionMode, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, openLightbox, setDraft } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import { ComposerToolbar, sameComposerSession } from "./ComposerActions";
-import { useComposerAttachments } from "./composerImages";
+import { useComposerAttachments, useProcessingImages } from "./composerImages";
 import {
   applyAtMention,
   detectAtMention,
@@ -74,6 +75,42 @@ function shouldKeepCurrentFocus(inputEl: HTMLTextAreaElement | null): boolean {
   );
 }
 
+/** 桌面端看消息时不用再点回输入框：点过消息区就把光标还回去；选中文字时不动，开始打字再聚焦。 */
+function useTypingFocus(inputRef: RefObject<HTMLTextAreaElement | null>, enabled: boolean) {
+  useEffect(() => {
+    if (!enabled) return;
+    const focusHere = () => {
+      if (isBlockingOverlayOpen() || hasBlockingOverlay()) return;
+      if (shouldKeepCurrentFocus(inputRef.current)) return;
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    let frame = 0;
+    const onClick = (e: MouseEvent) => {
+      // 键盘触发的点击 detail 为 0，焦点留在原按钮上。
+      if (e.detail === 0 || !(e.target instanceof Element)) return;
+      if (!e.target.closest("[data-chat-flow]")) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        // 有待答的提问时数字键要留给选项，等真正打字再聚焦。
+        if (window.getSelection()?.isCollapsed !== false && !hasVisibleDecisionDock()) focusHere();
+      });
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === " " && document.activeElement?.matches("button, a, summary, [role]")) return;
+      if (/^[1-9]$/.test(e.key) && hasVisibleDecisionDock()) return;
+      focusHere();
+    };
+    document.addEventListener("click", onClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("click", onClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [inputRef, enabled]);
+}
+
 export const Composer = memo(
   function Composer(
     props:
@@ -85,11 +122,13 @@ export const Composer = memo(
     const hubId = useMesh((s) => s.hubId);
     const storeDraft = useMesh((s) => s.drafts[sid]);
     const draftImages = storeDraft?.images ?? draftOf(sid).images;
+    const processingImages = useProcessingImages(hubId, sid);
     const focusTick = useMesh((s) => s.focusTick);
     const composerInsert = useMesh((s) => s.composerInsert);
     const interactive = useMesh(isInteractive);
     const queue = useQueue(sid);
     const queueHeld = useQueueHeld(sid);
+    const hasQueue = usePendingQueue(sid).length > 0 || queue.length > 0;
     const models = useModels(session.provider);
     const sendKey = usePrefs((s) => s.sendKey);
     const setPrefs = usePrefs((s) => s.set);
@@ -165,7 +204,8 @@ export const Composer = memo(
     const model = models.find((m) => m.id === activeModel);
     const shortModelName = model?.label ?? activeModel;
     const imagesOk = model?.supports_image ?? true;
-    const hasInput = hasText || draftImages.length > 0;
+    const imageCount = draftImages.length + processingImages;
+    const hasInput = hasText || imageCount > 0;
     const canMention = Boolean(!props.start && !archived && props.session?.cwd);
     const showMention = Boolean(canMention && mention);
     useDismiss(boxRef, showMention, closeMention);
@@ -220,6 +260,8 @@ export const Composer = memo(
       setDraft(sid, next);
       clearComposerInsert(composerInsert.tick);
     }, [composerInsert, sid, hubId, archived, flushText, closeMention]);
+
+    useTypingFocus(input, hasKeyboard && !archived);
 
     const prevFocusTickRef = useRef(focusTick);
     const pendingFocusRafRef = useRef<number | null>(null);
@@ -305,11 +347,10 @@ export const Composer = memo(
       [mention, commitLocalText, closeMention],
     );
 
-    const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue, isQueueItemBusy } =
-      useComposerQueue(sid);
+    const { sendQueuedItem, editQueuedItem, returnQueuedItem, resumeHeldQueue, isQueueItemBusy } =
+      useComposerQueue(sid, returnFocusFromQueue);
 
-    const canSend =
-      !archived && interactive && ready && hasInput && (imagesOk || draftImages.length === 0);
+    const canSend = !archived && interactive && ready && hasInput && (imagesOk || imageCount === 0);
 
     const { sending, stopCooling, sendCooling, submit, stopFromClick, onKeyDown } =
       useComposerSubmit({
@@ -377,7 +418,7 @@ export const Composer = memo(
 
     const boxClass = [
       styles.box,
-      queue.length > 0 ? styles.boxWithQueue : "",
+      hasQueue ? styles.boxWithQueue : "",
       focused ? styles.focus : "",
       dropping ? styles.drop : "",
     ]
@@ -396,7 +437,7 @@ export const Composer = memo(
           isBusy={isQueueItemBusy}
           onSendNow={!archived && interactive ? sendQueuedItem : undefined}
           onEdit={editQueuedItem}
-          onDelete={deleteQueuedItem}
+          onReturn={returnQueuedItem}
           onResume={resumeHeldQueue}
           onReturnFocus={returnFocusFromQueue}
         />
@@ -430,6 +471,7 @@ export const Composer = memo(
           />
           <ImageAttachments
             images={draftImages}
+            processing={processingImages}
             align="composer"
             onOpen={openLightbox}
             onRemove={removeImage}

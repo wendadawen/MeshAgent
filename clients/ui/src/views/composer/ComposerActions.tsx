@@ -131,21 +131,15 @@ export const ComposerActions = memo(function ComposerActions(props: {
   } = props;
 
   const primary = canSteer ? "插话" : busy ? "加入排队" : "发送";
-  const showStop = busy && !archived;
-  const showSend = !busy || archived || hasInput;
+  const showStop = busy && !archived && !hasInput;
   const isMac = capabilities().platform === "macos";
   const modLabel = isMac ? "⌘" : "Ctrl+";
-  const shiftModLabel = isMac ? "⇧⌘" : "Ctrl+Shift+";
-  const hint =
-    canSteer && hasKeyboard && !archived
-      ? sendKey === "enter"
-        ? `Enter 插话 · ${modLabel}Enter 排队`
-        : `${modLabel}Enter 插话 · ${shiftModLabel}Enter 排队`
-      : null;
+  const queueKeys =
+    sendKey === "enter" ? `${modLabel}Enter` : isMac ? "⇧⌘Enter" : "Ctrl+Shift+Enter";
+  const title = canSteer && hasKeyboard ? `插话（${queueKeys} 排队）` : primary;
 
   return (
     <div className={styles.actions}>
-      {hint ? <span className={styles.keyHint}>{hint}</span> : null}
       {showStop ? (
         <button
           type="button"
@@ -160,13 +154,12 @@ export const ComposerActions = memo(function ComposerActions(props: {
         >
           <Icon name="stop" size={12} />
         </button>
-      ) : null}
-      {showSend ? (
+      ) : (
         <button
           type="button"
           className={styles.send}
           disabled={!canSend || sending || sendCooling}
-          title={primary}
+          title={title}
           aria-label={primary}
           onMouseDown={(e) => {
             if (hasKeyboard) e.preventDefault();
@@ -175,7 +168,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
         >
           <Icon name="up" size={16} />
         </button>
-      ) : null}
+      )}
     </div>
   );
 });

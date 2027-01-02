@@ -2,6 +2,14 @@
 
 import { afterEach, beforeEach, vi } from "vitest";
 
+// jsdom 没有布局，也就没有尺寸变化；需要触发回调的用例自行替换。
+class IdleResizeObserver implements ResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+globalThis.ResizeObserver ??= IdleResizeObserver;
+
 const unexpectedErrors: string[] = [];
 let spy: ReturnType<typeof vi.spyOn> | null = null;
 

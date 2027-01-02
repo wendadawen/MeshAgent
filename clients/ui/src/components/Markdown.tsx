@@ -26,6 +26,7 @@ import {
   hasCrossBlockDefinitions,
   updateStreamingBlocks,
 } from "./markdownBlocks";
+import { splitGrowing } from "./markdownGrowing";
 import { MarkdownBlockquote } from "./markdownCallout";
 import {
   CodeBlock,
@@ -405,13 +406,31 @@ function getCachedMarkdownNode(
   return rendered;
 }
 
+type Unwrap = "list" | "thead" | "tbody";
+
+/** 去掉最外层的列表或表格标签，只留列表项或表格行，供多组拼进同一个外层。 */
+const unwrapPlugin = (kind: Unwrap) => () => (tree: HastNode) => {
+  const find = (node: HastNode, tags: readonly string[]) =>
+    node.children?.find((c) => c.type === "element" && tags.includes(c.tagName ?? ""));
+  const outer = find(tree, kind === "list" ? ["ul", "ol"] : ["table"]);
+  const inner = outer && kind !== "list" ? find(outer, [kind]) : outer;
+  // 表格与列表的标签之间不能有空白文本。
+  tree.children = inner?.children?.filter((c) => c.type === "element") ?? [];
+};
+const UNWRAP_PLUGINS = {
+  list: unwrapPlugin("list"),
+  thead: unwrapPlugin("thead"),
+  tbody: unwrapPlugin("tbody"),
+};
+
 const MarkdownBlock = memo(function MarkdownBlock(props: {
   source: string;
   light?: boolean;
   allowCache?: boolean;
   idPrefix: string;
+  unwrap?: Unwrap;
 }) {
-  const { source, light = false, allowCache = true, idPrefix } = props;
+  const { source, light = false, allowCache = true, idPrefix, unwrap } = props;
   const hasStar = source.includes("*") || source.includes("~~") || source.includes("_");
   const hasMath = source.includes("$") || source.includes("\\(") || source.includes("\\[");
   const hasHtml = source.includes("<");
@@ -429,14 +448,15 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
     const applyMath = wantMath && katexReady;
     const applyHtml = !light && hasHtml;
     const applyHighlight = !light && hasFence;
+    const plugins = getRehypePlugins(
+      applyHtml,
+      applyMath,
+      applyHighlight,
+      needsIdPrefix ? idPrefix : undefined,
+    );
     return {
       remarkPlugins: getRemarkPlugins(hasStar, applyMath),
-      rehypePlugins: getRehypePlugins(
-        applyHtml,
-        applyMath,
-        applyHighlight,
-        needsIdPrefix ? idPrefix : undefined,
-      ),
+      rehypePlugins: unwrap ? [...(plugins ?? []), UNWRAP_PLUGINS[unwrap]] : plugins,
       cacheable:
         allowCache &&
         !light &&
@@ -450,6 +470,7 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
     light,
     allowCache,
     idPrefix,
+    unwrap,
     hasStar,
     hasMath,
     wantMath,
@@ -473,6 +494,57 @@ const MarkdownBlock = memo(function MarkdownBlock(props: {
       </ReactMarkdown>
     );
   }, [cacheable, source, remarkPlugins, rehypePlugins, syntaxReady]);
+});
+
+/** 流式输出中的一块：长列表与长表格分组渲染，只有最后一组随新内容重新解析。 */
+const StreamingBlock = memo(function StreamingBlock(props: {
+  source: string;
+  light: boolean;
+  allowCache: boolean;
+  idPrefix: string;
+}) {
+  const { source, light, allowCache, idPrefix } = props;
+  const growing = useMemo(() => splitGrowing(source), [source]);
+  if (!growing)
+    return (
+      <MarkdownBlock source={source} light={light} allowCache={allowCache} idPrefix={idPrefix} />
+    );
+  const part = (text: string, key: string, unwrap?: Unwrap, tail = false) => (
+    <MarkdownBlock
+      key={key}
+      source={text}
+      light={light && tail}
+      allowCache={false}
+      idPrefix={`${idPrefix}-${key}`}
+      unwrap={unwrap}
+    />
+  );
+  const groups = growing.groups.map((text, i) =>
+    part(
+      text,
+      `g${i}`,
+      growing.kind === "list" ? "list" : "tbody",
+      i === growing.groups.length - 1,
+    ),
+  );
+  const className = growing.kind === "list" && growing.task ? "contains-task-list" : undefined;
+  return (
+    <>
+      {growing.lead ? part(growing.lead, "lead") : null}
+      {growing.kind === "table" ? (
+        <MarkdownTable>
+          <thead>{part(growing.head, "head", "thead")}</thead>
+          <tbody>{groups}</tbody>
+        </MarkdownTable>
+      ) : growing.ordered ? (
+        <ol start={growing.start === 1 ? undefined : growing.start} className={className}>
+          {groups}
+        </ol>
+      ) : (
+        <ul className={className}>{groups}</ul>
+      )}
+    </>
+  );
 });
 
 export const Markdown = memo(function Markdown(props: {
@@ -506,7 +578,6 @@ export const Markdown = memo(function Markdown(props: {
     if (
       !streaming &&
       stickyBlocksRef.current &&
-      stickyBlocksRef.current.length > 1 &&
       props.text === blockCacheRef.current.rawSource &&
       !hasCrossBlockDefinitions(props.text)
     ) {
@@ -547,25 +618,19 @@ export const Markdown = memo(function Markdown(props: {
     e.clipboardData.setData("text/plain", latex);
     e.preventDefault();
   }, []);
-  const renderedBlocks =
-    blocks && blocks.length > 1 ? (
-      blocks.map((block, idx) => (
-        <MarkdownBlock
-          key={idx}
-          source={block}
-          light={streaming && idx === blocks.length - 1}
-          allowCache={allowCache}
-          idPrefix={`${idPrefix}-b${idx}`}
-        />
-      ))
-    ) : (
-      <MarkdownBlock
-        source={blocks ? (blocks[0] ?? "") : fullSource}
-        light={streaming && props.text.length > 320}
-        allowCache={allowCache}
-        idPrefix={idPrefix}
+  const renderedBlocks = blocks ? (
+    blocks.map((block, idx) => (
+      <StreamingBlock
+        key={idx}
+        source={block}
+        light={streaming && idx === blocks.length - 1}
+        allowCache={!streaming && blocks.length === 1}
+        idPrefix={blocks.length > 1 ? `${idPrefix}-b${idx}` : idPrefix}
       />
-    );
+    ))
+  ) : (
+    <MarkdownBlock source={fullSource} allowCache={allowCache} idPrefix={idPrefix} />
+  );
 
   return (
     <MarkdownCtx.Provider value={runtime}>

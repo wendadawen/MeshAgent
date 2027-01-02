@@ -20,11 +20,6 @@ import { pendingSendsOf } from "../src/state/pendingSends";
 import { ingest, useMesh } from "../src/state/store";
 import type { Part } from "../src/state/types";
 import { Flow } from "../src/views/chat/Flow";
-import {
-  clearScrollMemory,
-  readScrollPosition,
-  rememberScrollPosition,
-} from "../src/views/chat/scrollMemory";
 import { collectTurnFileChanges, TurnChangesBar } from "../src/views/chat/TurnChangesBar";
 import { compressImageIfNeeded, computeScaledSize } from "../src/views/composer/imageCompress";
 import { QueueTray } from "../src/views/composer/QueueTray";
@@ -40,7 +35,6 @@ afterEach(() => {
   stopConn?.();
   stopConn = null;
   cleanup();
-  clearScrollMemory();
   setQueueHeld("s1", false);
   resetMeshState();
 });
@@ -134,9 +128,9 @@ describe("核心交互与工作区能力回归", () => {
     view.unmount();
   });
 
-  it("QueueTray 支持原地编辑、搁置态继续队列与静默删除", async () => {
+  it("QueueTray 支持原地编辑、搁置态继续队列与撤回", async () => {
     const onEdit = vi.fn(async () => true);
-    const onDelete = vi.fn();
+    const onReturn = vi.fn();
     const onResume = vi.fn(async () => true);
     const onSendNow = vi.fn();
 
@@ -149,7 +143,7 @@ describe("核心交互与工作区能力回归", () => {
         archived={false}
         onSendNow={onSendNow}
         onEdit={onEdit}
-        onDelete={onDelete}
+        onReturn={onReturn}
         onResume={onResume}
       />,
     );
@@ -164,8 +158,8 @@ describe("核心交互与工作区能力回归", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(onEdit).toHaveBeenCalledWith("q1", "修改后内容"));
 
-    fireEvent.click(screen.getByTitle("删除排队消息"));
-    expect(onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "q1" }));
+    fireEvent.click(screen.getByTitle("撤回到输入框"));
+    expect(onReturn).toHaveBeenCalledWith(expect.objectContaining({ id: "q1" }));
   });
 
   it("ApprovalCard 默认折叠拒绝说明，展开输入后提交 deny + reason", async () => {
@@ -250,18 +244,6 @@ describe("核心交互与工作区能力回归", () => {
 
     const dataUrl = svgElementToDataUrl(svg);
     expect(dataUrl.startsWith("data:image/svg+xml;base64,")).toBe(true);
-  });
-
-  it("scrollMemory 遵守 32 条 LRU 淘汰并在命中时刷新热度", () => {
-    for (let i = 0; i < 32; i += 1) {
-      rememberScrollPosition(`h:s${i}`, { top: i * 10, anchorKey: `e${i}`, anchorOffset: 0 });
-    }
-    // 命中 s0 将其刷新为最新，再插入 s32 应淘汰 s1 而保留 s0。
-    expect(readScrollPosition("h:s0")?.top).toBe(0);
-    rememberScrollPosition("h:s32", { top: 320, anchorKey: "e32", anchorOffset: 0 });
-    expect(readScrollPosition("h:s0")?.top).toBe(0);
-    expect(readScrollPosition("h:s1")).toBeNull();
-    expect(readScrollPosition("h:s32")?.top).toBe(320);
   });
 
   it("QuickSwitcher 展示待审批摘要并融合 FTS5 对话内容命中且去重", async () => {
