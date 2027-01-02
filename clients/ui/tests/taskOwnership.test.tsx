@@ -390,6 +390,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.getByText("node hub-b.js")).toBeTruthy();
     expect(view.queryByText("STALE HUB-A LOG")).toBeNull();
     expect(view.queryByText("python hub-a-stale.py")).toBeNull();
+    expect(view.queryByRole("alert")).toBeNull();
     expect(useMesh.getState().toasts).toHaveLength(0);
   });
 

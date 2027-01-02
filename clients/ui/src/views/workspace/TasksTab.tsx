@@ -4,10 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
+import { Button } from "../../components/controls";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { capabilities } from "../../state/connection";
 import { openDesktopBrowserUrl } from "../../state/desktopBrowser";
-import { errorLine, fail, reportError, toError } from "../../state/errors";
+import { errorLine, reportError } from "../../state/errors";
 import { titleOf } from "../../lib/format";
 import { isOnThisMachine } from "../../state/localHub";
 import { useTaskOwnerIds } from "../../state/selectors";
@@ -88,6 +89,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const [showInternal, setShowInternal] = useState(false);
   const [expandedPids, setExpandedPids] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
+  // 按会话记录任务列表读取失败原因。
+  const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
   const [busyKeys, setBusyKeys] = useState<string[]>([]);
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [ownerLogRevs, setOwnerLogRevs] = useState<Record<string, number>>({});
@@ -174,8 +177,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     setLoading(true);
     try {
       const fetched = new Map<string, OwnedBgTask[]>();
-      const errors: unknown[] = [];
-      const seenErr = new Set<string>();
+      const failed = new Map<string, string>();
       // 限制多子会话并发扇出，避免一次性触发服务端单连接在途并发上限。
       await runWithConcurrency(
         targetOwners,
@@ -189,24 +191,22 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
               tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) })),
             );
           } catch (err) {
-            const parsed = toError(err);
-            const sig = `${parsed.code}\0${parsed.detail}`;
-            if (!seenErr.has(sig)) {
-              seenErr.add(sig);
-              errors.push(err);
-            }
+            failed.set(owner, errorLine(err));
           }
         },
         alive,
       );
       if (!alive()) return;
-      if (errors.length === 1) {
-        reportError(errors[0]);
-      } else if (errors.length > 1) {
-        reportError(
-          fail("unknown", `${errors.length} 个会话任务刷新失败：${errorLine(errors[0])}`),
-        );
-      }
+      const settled = targetOwners.filter((owner) => ownerAlive.get(owner)?.());
+      setLoadErrors((cur) => {
+        const next = { ...cur };
+        for (const owner of settled) {
+          const reason = failed.get(owner);
+          if (reason === undefined) delete next[owner];
+          else next[owner] = reason;
+        }
+        return next;
+      });
       const prev = snapshotRef.current;
       const next: OwnedBgTask[] = [];
       for (const owner of targetOwners) {
@@ -242,8 +242,13 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         setTaskSnapshot(merged);
         setOwnerLogRevs((prev) => ({ ...prev, [owner]: (prev[owner] ?? 0) + 1 }));
         syncTaskUi(merged);
+        setLoadErrors((cur) => {
+          const next = { ...cur };
+          delete next[owner];
+          return next;
+        });
       } catch (err) {
-        if (alive()) reportError(err);
+        if (alive()) setLoadErrors((cur) => ({ ...cur, [owner]: errorLine(err) }));
       }
     },
     [connected, syncTaskUi, guard],
@@ -438,6 +443,14 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   // 基于完整进程表计算层级，避免隐藏内置进程切断父链导致子进程塌陷到根级。
   const depths = useMemo(() => processDepths(list, visibleProcs), [list, visibleProcs]);
 
+  const failures = owners.flatMap((owner) => loadErrors[owner] ?? []);
+  const loadError =
+    failures.length === 0
+      ? null
+      : failures.length === 1
+        ? `任务读取失败：${failures[0]}`
+        : `${failures.length} 个会话任务读取失败：${failures[0]}`;
+
   const renderTaskItem = (task: OwnedBgTask) => {
     const stopKey = `bg:${task.key}`;
     const ownerLabel = task.owner === session.id ? null : (ownerTitles[task.owner] ?? "新会话");
@@ -463,6 +476,15 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   return (
     <div className={`${chrome.root} ${styles.tasksRoot}`}>
       <div className={`${chrome.paneList} ${styles.list}`}>
+        {loadError ? (
+          <div className={styles.loadError} role="alert">
+            <span>{loadError}</span>
+            <Button size="xs" disabled={loading} onClick={() => void refresh()}>
+              重试
+            </Button>
+          </div>
+        ) : null}
+
         {runningTasks.length > 0 ? (
           <div className={styles.rows}>{runningTasks.map(renderTaskItem)}</div>
         ) : null}
@@ -483,7 +505,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
               <div className={styles.rows}>{historyTasks.map(renderTaskItem)}</div>
             ) : null}
           </div>
-        ) : runningTasks.length === 0 && !loading ? (
+        ) : runningTasks.length === 0 && !loading && !loadError ? (
           <div className={styles.empty}>暂无后台任务</div>
         ) : null}
 

@@ -201,6 +201,19 @@
   color: var(--color-text-4);
 }
 
+.loadError {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  text-align: center;
+  font-size: var(--fs-sm);
+  color: var(--color-err-fg);
+  overflow-wrap: anywhere;
+}
+
 .treeToggle {
   display: flex;
   flex: none;

@@ -414,18 +414,24 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     expect(screen.queryByText("make release")).toBeNull();
   });
 
-  it("多子会话刷新失败聚合 1 条 Toast；手动折叠已结束后新任务归入不强行重展开", async () => {
+  it("多子会话读取失败在原处合并成一条并可重试；手动折叠已结束后新任务归入不强行重展开", async () => {
     const parent = testSession({ id: "parent" });
     const child1 = testSession({ id: "child-1", parent_id: "parent" });
     const child2 = testSession({ id: "child-2", parent_id: "parent" });
     useMesh.setState({ sessions: [parent, child1, child2] });
-    vi.spyOn(workspace, "listBgTasks").mockImplementation(async (sid) => {
+    const failing = vi.spyOn(workspace, "listBgTasks").mockImplementation(async (sid) => {
       throw { code: "unknown", detail: `failed-${sid}` };
     });
 
     const errView = render(<TasksTab session={parent} />);
-    await waitFor(() => expect(useMesh.getState().toasts.length).toBe(1));
-    expect(useMesh.getState().toasts[0]?.detail).toContain("3 个会话任务刷新失败");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("3 个会话任务读取失败");
+    expect(screen.queryByText("暂无后台任务")).toBeNull();
+    expect(useMesh.getState().toasts).toHaveLength(0);
+    failing.mockResolvedValue([]);
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("暂无后台任务")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
     errView.unmount();
     vi.restoreAllMocks();
 
