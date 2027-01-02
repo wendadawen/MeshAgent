@@ -204,7 +204,7 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     });
     useMesh.setState({ sessions: [archived], processes: [] });
     render(<SessionInfo session={archived} />);
-    expect((screen.getByRole("button", { name: "启动" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "启动" })).toBeNull();
 
     refreshSpy.mockClear();
     const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);

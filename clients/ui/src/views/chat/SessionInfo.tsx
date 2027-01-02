@@ -38,18 +38,13 @@ function CreatedAgo({ ts }: { ts: number }) {
 }
 
 function IdleCountdown(props: {
-  busy: boolean;
   status: Session["status"];
   lastActiveAt: number;
   idleMinutes: number | null;
 }) {
-  const now = useNow(props.busy ? null : 1000);
+  const now = useNow(1000);
   return (
-    <>
-      {props.busy
-        ? "运行中"
-        : idleCountdownText(props.status, props.lastActiveAt, now, props.idleMinutes, "compact")}
-    </>
+    <>{idleCountdownText(props.status, props.lastActiveAt, now, props.idleMinutes, "compact")}</>
   );
 }
 
@@ -161,10 +156,10 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
           <span>上下文</span>
           <span className={styles.procAct}>
             <b>{contextText(session)}</b>
-            {canCompact ? (
+            {canCompact && !busy && !session.archived ? (
               <Button
                 size="xs"
-                disabled={!online || session.archived || busy || compactLock.busy}
+                disabled={!online || compactLock.busy}
                 onClick={() => compactLock.run(() => compact(session.id))}
               >
                 压缩上下文
@@ -177,7 +172,7 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
             <ProgressBar percent={pct} variant="meter" warnAt={75} />
           </div>
         )}
-        {timelineStats.contextHistory.length > 0 ? (
+        {timelineStats.contextHistory.length > 1 ? (
           <ContextChart
             points={timelineStats.contextHistory}
             peak={timelineStats.contextPeak}
@@ -205,49 +200,37 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
           <span>进程</span>
           <span className={styles.procAct}>
             <StatusDot tone={alive ? (busy ? "running" : "online") : "offline"} />
-            <span>{alive ? (busy ? "运行中" : "常驻") : "已休眠"}</span>
-            <Button
-              size="xs"
-              disabled={
-                !online || procAction !== null || (alive && busy) || (!alive && session.archived)
-              }
-              title={
-                alive && busy
-                  ? "运行中无法休眠"
-                  : !alive && session.archived
-                    ? "已归档会话无法启动"
-                    : undefined
-              }
-              onClick={() => void toggleProcess()}
-            >
-              {procAction === "sleeping"
-                ? "休眠中…"
-                : procAction === "waking"
-                  ? "启动中…"
-                  : alive
-                    ? "休眠"
-                    : "启动"}
-            </Button>
+            <span>
+              {alive ? (busy ? "运行中" : "常驻") : "已休眠"}
+              {alive && proc ? ` · ${memorySize(proc.memory_bytes)}` : ""}
+            </span>
+            {(alive && busy) || (!alive && session.archived) ? null : (
+              <Button
+                size="xs"
+                disabled={!online || procAction !== null}
+                onClick={() => void toggleProcess()}
+              >
+                {procAction === "sleeping"
+                  ? "休眠中…"
+                  : procAction === "waking"
+                    ? "启动中…"
+                    : alive
+                      ? "休眠"
+                      : "启动"}
+              </Button>
+            )}
           </span>
         </div>
-        {alive && proc ? (
-          <>
-            <Row label="资源">
-              <span className={styles.mono}>
-                {proc.pid !== null ? `PID ${proc.pid}` : "—"} · {memorySize(proc.memory_bytes)}
-              </span>
-            </Row>
-            <Row label="闲置">
-              <span className={styles.mono}>
-                <IdleCountdown
-                  busy={busy}
-                  status={session.status}
-                  lastActiveAt={proc.last_active_at}
-                  idleMinutes={idleMinutes}
-                />
-              </span>
-            </Row>
-          </>
+        {alive && proc && !busy ? (
+          <Row label="闲置">
+            <span className={styles.mono}>
+              <IdleCountdown
+                status={session.status}
+                lastActiveAt={proc.last_active_at}
+                idleMinutes={idleMinutes}
+              />
+            </span>
+          </Row>
         ) : null}
         <Row
           label="模型"

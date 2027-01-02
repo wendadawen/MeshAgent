@@ -73,7 +73,7 @@ it.each(["/compact", "/clear", "/model", "/help", "/tmp/file.md"])(
   },
 );
 
-it("从会话信息手动压缩上下文，运行中或归档后禁用", async () => {
+it("从会话信息手动压缩上下文，运行中或归档后不显示", async () => {
   render(<SessionInfo session={session} />);
   const button = screen.getByRole("button", { name: "压缩上下文" });
   fireEvent.click(button);
@@ -84,9 +84,9 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
     }),
   );
   act(() => useMesh.setState({ sessions: [{ ...session, status: "running" }] }));
-  expect(button.hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByRole("button", { name: /压缩上下文|休眠/ })).toBeNull();
   act(() => useMesh.setState({ sessions: [{ ...session, archived: true }] }));
-  expect(button.hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByRole("button", { name: /压缩上下文|启动/ })).toBeNull();
 });
 
 it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输入后切为主提交钮；停止针对原会话", async () => {

@@ -373,7 +373,7 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
 });
 
 describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac 快捷键与 ProcessCard 档位", () => {
-  it("打开 TopBar 的 SessionInfo 后，store 中会话进入运行态立即同步禁用压缩按钮", () => {
+  it("打开 TopBar 的 SessionInfo 后，store 中会话进入运行态立即收起压缩按钮", () => {
     vi.spyOn(connection, "invoke").mockResolvedValue({ type: "processes", processes: [] });
     const s1 = makeSession({
       id: "s-live",
@@ -394,8 +394,8 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
         sessions: [{ ...s1, status: "running", process_alive: true, effort: "high" }],
       });
     });
-    expect(compactBtn.disabled).toBe(true);
-    expect(screen.getByText("运行中")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
+    expect(screen.getAllByText("运行中")).toHaveLength(1);
   });
 
   it("TurnView 向 ToolCard 与 ToolGroup 透传统一 writeClipboard 原生剪贴板", async () => {
