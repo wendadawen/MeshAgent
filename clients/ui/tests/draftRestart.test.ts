@@ -10,14 +10,19 @@ import { draftOf, setDraft, updateNewChat } from "../src/state/ui";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
 
+type Row = { hubId: string; sessionId: string; images: ImageAttachment[] };
 const disk = vi.hoisted(() => ({
-  rows: new Map<string, { sessionId: string; images: ImageAttachment[] }>(),
+  rows: new Map<string, Row>(),
+  writes: [] as string[],
   gate: Promise.resolve(),
 }));
 vi.mock("../src/state/draftImages", () => ({
   saveDraftImages: (hubId: string, sessionId: string, images: ImageAttachment[]) => {
-    if (images.length > 0) disk.rows.set(`${hubId}/${sessionId}`, { sessionId, images });
-    else disk.rows.delete(`${hubId}/${sessionId}`);
+    const key = `${hubId}/${sessionId}`;
+    if (images.length > 0) {
+      disk.writes.push(key);
+      disk.rows.set(key, { hubId, sessionId, images });
+    } else disk.rows.delete(key);
   },
   loadDraftImages: async () => {
     const rows = [...disk.rows.values()];
@@ -100,17 +105,26 @@ it("新建会话与已有会话的草稿、图片和所选项重启后都还在�
   expect(useMesh.getState().newChat?.selected).toBeUndefined();
 });
 
-it("图片还没读完就把草稿发了出去：图片不再冒出来", async () => {
-  setDraft("s1", { text: "看图", images: [IMG] });
+it("只贴了图的新建草稿：图片读完之前不连 Hub，连上后图片和所选项都还在，也不重写图片", async () => {
+  openNewChat({ dir: "/picked" });
+  const { key, id } = useMesh.getState().newChat!;
+  updateNewChat(id, { permission: "ask" });
+  setDraft(key, { text: "", images: [IMG] });
+
   const gate = deferred<void>();
   disk.gate = gate.promise;
-  await restart();
-  const draft = draftOf("s1");
-  expect(draft).toEqual({ text: "看图", images: [] });
-  await send("s1", draft.text, draft.images, false, draft);
-  gate.resolve();
+  disk.writes.length = 0;
+  const booting = restart();
   await new Promise((r) => setTimeout(r));
-  expect(draftOf("s1")).toEqual({ text: "", images: [] });
+  expect(useMesh.getState().hubId).toBeNull();
+  gate.resolve();
+  await booting;
+
+  openNewChat();
+  expect(draftOf(key).images).toEqual([IMG]);
+  expect(useMesh.getState().newChat).toMatchObject({ dir: "/picked", permission: "ask" });
+  // 读出来的图片原样放回；重写会刷新时间戳，挤掉别的 Hub 更新的草稿图片。
+  expect(disk.writes).toEqual([]);
 });
 
 it("超时未确认的草稿重启后仍认得原来的发送键，原样重发由 Hub 去重", async () => {

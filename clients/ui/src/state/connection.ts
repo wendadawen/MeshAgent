@@ -23,7 +23,7 @@ import {
   trackHubDisconnect,
 } from "./connectionRecovery";
 import { bindDesktopBrowser } from "./desktopBrowser";
-import { dropHubDrafts, switchHubDrafts } from "./drafts";
+import { adoptStoredDrafts, dropHubDrafts, readStoredDrafts, switchHubDrafts } from "./drafts";
 import { fail, reportError } from "./errors";
 import { bindHubFocusSync } from "./focusSync";
 import {
@@ -287,6 +287,9 @@ async function refreshHubList(b: ClientBridge, gen: number): Promise<HubEntry[] 
 async function bootstrap(b: ClientBridge, gen: number) {
   let resolvedNotify = false;
   try {
+    const stored = await readStoredDrafts();
+    if (!rpc.isGeneration(gen)) return;
+    useMesh.setState((st) => adoptStoredDrafts(st, stored));
     await refreshLocalHub(gen).catch(() => undefined);
     if (!rpc.isGeneration(gen)) return;
     const listSeq = (hubListSeq += 1);

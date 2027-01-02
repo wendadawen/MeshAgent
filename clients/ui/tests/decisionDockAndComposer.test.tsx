@@ -11,7 +11,7 @@ import { ApprovalCard } from "../src/components/DecisionCards";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
-import { clearPersistedDraftsForHub } from "../src/state/draftPersistence";
+import { clearPersistedDraftsForHub, loadPersistedDrafts } from "../src/state/draftPersistence";
 import {
   getQuestionDraft,
   patchQuestionDraft,
@@ -560,7 +560,11 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
 
     useMesh.setState({
       hubId: "hub-b",
-      ...switchHubDrafts({ drafts: {}, newChat: null, hubDrafts: {} }, null, "hub-b"),
+      ...switchHubDrafts(
+        { drafts: {}, newChat: null, hubDrafts: loadPersistedDrafts() },
+        null,
+        "hub-b",
+      ),
     });
     render(<Composer session={makeSession({ id: "same" })} />);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("来自 Hub B 的草稿");

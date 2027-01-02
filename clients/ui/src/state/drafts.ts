@@ -1,7 +1,7 @@
 // 按 Hub 隔离的草稿：只存在本机，不上传、不跨 Hub 混用。
 
-import { isSafeKey, ownGet } from "../lib/utils";
-import { saveDraftImages } from "./draftImages";
+import { isSafeKey, nullRecord, ownGet } from "../lib/utils";
+import { loadDraftImages, saveDraftImages } from "./draftImages";
 import {
   clearPersistedDraftsForHub,
   loadPersistedDrafts,
@@ -138,7 +138,30 @@ export function dropHubDrafts(
   return rest;
 }
 
-/** 切换 Hub：旧 Hub 的草稿留在内存，目标 Hub 本次运行首次打开时从磁盘读出。 */
+/** 读出各 Hub 落盘的草稿。文字和图片一次拼好，仓库里不会出现缺图的半份草稿。 */
+export async function readStoredDrafts(): Promise<DraftSlice["hubDrafts"]> {
+  const rows = await loadDraftImages();
+  const hubs = loadPersistedDrafts();
+  for (const { hubId, sessionId, images } of rows) {
+    const drafts = (hubs[hubId] ??= nullRecord<Draft>());
+    drafts[sessionId] = { ...(drafts[sessionId] ?? EMPTY_DRAFT), images };
+  }
+  return Object.fromEntries(
+    Object.entries(hubs).map(([hubId, drafts]) => [hubId, pruneDrafts(drafts)]),
+  );
+}
+
+/** 连接任何 Hub 之前放进内存；本次运行里已有的草稿更新，原样保留。 */
+export function adoptStoredDrafts(
+  s: Pick<DraftSlice, "hubId" | "hubDrafts">,
+  stored: DraftSlice["hubDrafts"],
+): Pick<DraftSlice, "hubDrafts"> {
+  const hubDrafts = { ...stored, ...s.hubDrafts };
+  if (s.hubId) delete hubDrafts[s.hubId];
+  return { hubDrafts };
+}
+
+/** 切换 Hub：旧 Hub 的草稿留在内存，换上目标 Hub 的那份。 */
 export function switchHubDrafts(
   s: Pick<DraftSlice, "drafts" | "newChat" | "hubDrafts">,
   prevHubId: string | null,
@@ -149,7 +172,7 @@ export function switchHubDrafts(
   }
   const hubDrafts = { ...s.hubDrafts };
   if (prevHubId) hubDrafts[prevHubId] = pruneDrafts(s.drafts);
-  const drafts = nextHubId ? (ownGet(hubDrafts, nextHubId) ?? loadPersistedDrafts(nextHubId)) : {};
+  const drafts = nextHubId ? (ownGet(hubDrafts, nextHubId) ?? {}) : {};
   if (nextHubId) delete hubDrafts[nextHubId];
   return { drafts, newChat: null, hubDrafts };
 }
@@ -173,31 +196,13 @@ export function persistDraftChanges(s: DraftsState, prev: DraftsState) {
       if (old?.text !== next?.text || old?.unsent !== next?.unsent) {
         persistDraftText(hubId, sid, next);
       }
-      // 空草稿总是清图：重启后图片可能还没读完就已发送或清空。
+      // 空草稿总是清图：启动时读图超时的话内存里没有，磁盘上仍可能有。
       if (!hasDraft(next)) saveDraftImages(hubId, sid, []);
       else if (old?.images !== next.images && (old?.images.length || next.images.length)) {
         saveDraftImages(hubId, sid, next.images);
       }
     }
   }
-}
-
-/** 重启后补上异步读出的图片；期间已发送、清空或另选图片的草稿不动。 */
-export function restoreDraftImages(
-  s: DraftSlice,
-  hubId: string,
-  loaded: Record<string, Draft>,
-  rows: readonly { sessionId: string; images: ImageAttachment[] }[],
-): DraftPatch {
-  return patchTargetHub(s, hubId, (drafts) => {
-    const next = { ...drafts };
-    for (const { sessionId, images } of rows) {
-      const cur = ownGet(drafts, sessionId);
-      if (cur?.images.length || (ownGet(loaded, sessionId)?.text && !cur?.text)) continue;
-      next[sessionId] = { ...(cur ?? EMPTY_DRAFT), images };
-    }
-    return next;
-  });
 }
 
 /** 按归属 Hub 更新草稿（当前 Hub 写 `drafts`，已切离的写 `hubDrafts`，已移除 Hub 忽略）。 */

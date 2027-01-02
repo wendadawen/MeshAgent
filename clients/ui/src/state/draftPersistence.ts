@@ -164,14 +164,16 @@ export function persistDraftText(hubId: string, sessionId: string, draft: Draft 
   else store.set(key, { text, ...(draft?.unsent ? { unsent: draft.unsent } : {}) });
 }
 
-/** 读出一台 Hub 的全部草稿文字，图片由 `loadDraftImages` 稍后补上。 */
-export function loadPersistedDrafts(hubId: string): Record<string, Draft> {
-  const drafts = nullRecord<Draft>();
+/** 读出各 Hub 落盘的草稿文字；图片另存在 IndexedDB。 */
+export function loadPersistedDrafts(): Record<string, Record<string, Draft>> {
+  const hubs = nullRecord<Record<string, Draft>>();
   for (const [key, value] of store.entries()) {
     const pair = parseKey(key);
-    if (pair?.[0] === hubId) drafts[pair[1]] = { ...value, images: [] };
+    if (!pair) continue;
+    const drafts = (hubs[pair[0]] ??= nullRecord<Draft>());
+    drafts[pair[1]] = { ...value, images: [] };
   }
-  return drafts;
+  return hubs;
 }
 
 const NEW_CHAT_STORAGE_KEY = "meshagent:new_chat:v1";

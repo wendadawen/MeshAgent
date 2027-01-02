@@ -4,9 +4,8 @@ import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { CollabChild, EventEnvelope } from "../protocol";
 import type { CollabTurnEventsState } from "./collabModel";
-import { loadDraftImages } from "./draftImages";
 import { saveNewChat } from "./draftPersistence";
-import { persistDraftChanges, restoreDraftImages } from "./drafts";
+import { persistDraftChanges } from "./drafts";
 import { isNarrowViewport } from "../lib/format";
 import { runIngest, runRestoreSessionList } from "./ingest";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
@@ -317,14 +316,6 @@ export function isViewingSession(
 useMesh.subscribe((s, prev) => {
   persistDraftChanges(s, prev);
   if (s.hubId && s.newChat && s.newChat !== prev.newChat) saveNewChat(s.hubId, s.newChat);
-  if (s.hubId && s.hubId !== prev.hubId && !(s.hubId in prev.hubDrafts)) {
-    const hubId = s.hubId;
-    void loadDraftImages(hubId).then((rows) => {
-      if (rows.length > 0) {
-        useMesh.setState((cur) => restoreDraftImages(cur, hubId, s.drafts, rows));
-      }
-    });
-  }
   if (s.hubId !== prev.hubId) {
     forgetTimelines();
     clearQueueHeld();
