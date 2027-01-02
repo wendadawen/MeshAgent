@@ -11,7 +11,7 @@ import {
 } from "react";
 import { Icon } from "../../components/Icon";
 import type { Session } from "../../state/types";
-import { LONG_PRESS_MS, TOUCH_MOVE_PX } from "./PressMenu";
+import { LONG_PRESS_MS, TOUCH_MOVE_PX } from "../PressMenu";
 import styles from "./SessionList.module.css";
 
 const MOUSE_DRAG_THRESHOLD = 5;

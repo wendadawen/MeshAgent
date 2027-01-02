@@ -85,6 +85,7 @@ const REQUIRED_PERMISSIONS = [
   ["uses-permission", "android.permission.FOREGROUND_SERVICE"],
   ["uses-permission", "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING"],
   ["uses-permission", "android.permission.POST_NOTIFICATIONS"],
+  ["uses-permission", "android.permission.VIBRATE"],
   ["uses-permission", "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"],
 ].map(([tag, name, extra = ""]) => ({ tag, name, xml: `<${tag} android:name="${name}"${extra} />` }));
 

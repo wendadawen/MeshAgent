@@ -9,7 +9,8 @@ import { openNewChat } from "../../state/actions";
 import { attentionOf } from "../../state/triage";
 import { needsUser, type Session } from "../../state/types";
 import { childRowHeight } from "./ChildSessionRow";
-import { PressMenu, usePressMenu } from "./PressMenu";
+import { copyText } from "../../state/ui";
+import { PressMenu, usePressMenu } from "../PressMenu";
 import { sessionRowHeight } from "./SessionRow";
 import { SidebarVirtualList } from "./SidebarVirtualList";
 import styles from "./SessionList.module.css";
@@ -169,6 +170,16 @@ export function SessionGroupCard(props: {
                 props.onArchive(g);
               }}
             />
+            {g.dir ? (
+              <MenuItem
+                icon="copy"
+                label="复制路径"
+                onClick={() => {
+                  closeMenu();
+                  void copyText(g.dir ?? "", "已复制路径");
+                }}
+              />
+            ) : null}
           </PressMenu>
         ) : null}
         <span className={styles.groupActs}>

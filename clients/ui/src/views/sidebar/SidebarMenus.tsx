@@ -17,7 +17,7 @@ import { needsUser, type PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useHubActionLock, useNow } from "../hooks";
 import { safeBidiText } from "../../lib/format";
-import { handleMenuKeyNav } from "./PressMenu";
+import { handleMenuKeyNav } from "../PressMenu";
 import { SidebarActiveCtx } from "./SessionRow";
 import layout from "../../components/layout.module.css";
 import styles from "./SidebarMenus.module.css";

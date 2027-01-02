@@ -2,13 +2,14 @@
 
 import { useEffect, type RefObject } from "react";
 import { flushSync } from "react-dom";
+import { tapFeedback } from "../components/haptics";
 import { hasBlockingOverlay, isEditableTarget } from "../components/keys";
 import { dispatchBack, dispatchViewBack, hasInnerBack } from "../state/back";
 import { sessionById } from "../state/sessionIndex";
 import { stepTrail } from "../state/sessionTrail";
 import { useMesh } from "../state/store";
 import { openPanelBehind, togglePanel } from "../state/ui";
-import { LONG_PRESS_MS } from "./sidebar/PressMenu";
+import { LONG_PRESS_MS } from "./PressMenu";
 
 /** 手指走出这么远才判断方向。 */
 const SLOP_PX = 10;
@@ -84,6 +85,7 @@ function pageDrag(stage: HTMLElement, app: HTMLElement, dir: 1 | -1): Drag | nul
       const flick = along > FLICK_MIN_PX && v > FLICK_PX_PER_MS;
       // 快松手时往回带就是反悔。
       if ((far && v > -FLICK_PX_PER_MS) || flick) {
+        tapFeedback();
         flushSync(() => {
           if (dir > 0) dispatchBack();
           else if (active) togglePanel(active.id, true);
@@ -122,6 +124,7 @@ function rowDrag(target: EventTarget | null, root: HTMLElement, dir: 1 | -1): Dr
         Math.abs(speed) > FLICK_PX_PER_MS ? speed < 0 : at(dx) < -width * (base ? 0.7 : 0.4);
       if (!open) return closeRow(row);
       row.style.setProperty("--row-x", `${-width}px`);
+      if (!base) tapFeedback();
       row.dataset.swiped = "";
       delete row.dataset.swiping;
     },

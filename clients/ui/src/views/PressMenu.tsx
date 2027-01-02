@@ -1,4 +1,4 @@
-// 侧栏行与分组名的快捷菜单：桌面右键、手机长按松手弹出；长按后移动则交给拖动或滚动。
+// 快捷菜单：桌面右键、手机长按松手弹出；长按后移动则交给拖动或滚动。
 
 import {
   useEffect,
@@ -8,8 +8,9 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { Popover, suppressNextClick } from "../../components/overlays";
-import { useDismiss } from "../hooks";
+import { tapFeedback } from "../components/haptics";
+import { Popover, suppressNextClick } from "../components/overlays";
+import { useDismiss } from "./hooks";
 
 export const LONG_PRESS_MS = 400;
 export const TOUCH_MOVE_PX = 8;
@@ -28,7 +29,7 @@ export function usePressMenu() {
     let held = false;
     const timer = window.setTimeout(() => {
       held = true;
-      navigator.vibrate?.(10);
+      tapFeedback();
     }, LONG_PRESS_MS);
     const stop = () => {
       window.clearTimeout(timer);

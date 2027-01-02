@@ -8,6 +8,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
 } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
@@ -16,8 +17,10 @@ import { fullTime, relCompact, safeBidiText, tick, titleOf, VENDOR_NAME } from "
 import { escapeCssIdent } from "../../lib/utils";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import { needsUser, type Session } from "../../state/types";
+import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
-import { PressMenu, usePressMenu } from "./PressMenu";
+import { PressMenu, usePressMenu } from "../PressMenu";
+import { RenameDialog } from "./RenameDialog";
 import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
@@ -185,6 +188,7 @@ export const SessionRow = memo(function SessionRow(props: {
         ? `协作进行中（${busyChildCount}）`
         : TONE_TITLE[tone];
   const { open: menuOpen, setOpen: setMenuOpen, bind: pressMenu } = usePressMenu();
+  const [renaming, setRenaming] = useState(false);
   const rowRef = useRef<HTMLDivElement>(null);
   const mainRef = useRef<HTMLButtonElement>(null);
   const prevMenuOpenRef = useRef(false);
@@ -396,6 +400,17 @@ export const SessionRow = memo(function SessionRow(props: {
           </span>
           {menuOpen ? (
             <PressMenu title={safeTitle} label="会话操作" onClose={closeMenu}>
+              {!session.archived ? (
+                <MenuItem
+                  icon="compose"
+                  disabled={actsDisabled}
+                  label="改名"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setRenaming(true);
+                  }}
+                />
+              ) : null}
               {canPin ? (
                 <MenuItem
                   icon="pin"
@@ -420,8 +435,19 @@ export const SessionRow = memo(function SessionRow(props: {
                   }}
                 />
               ) : null}
+              {session.cwd ? (
+                <MenuItem
+                  icon="copy"
+                  label="复制路径"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    void copyText(session.cwd ?? "", "已复制路径");
+                  }}
+                />
+              ) : null}
             </PressMenu>
           ) : null}
+          {renaming ? <RenameDialog session={session} onClose={() => setRenaming(false)} /> : null}
         </>
       ) : null}
     </div>

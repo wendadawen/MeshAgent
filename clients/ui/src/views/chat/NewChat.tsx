@@ -18,7 +18,7 @@ import { openSettings, updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
 import { useModalBack } from "../hooks";
-import { PressMenu } from "../sidebar/PressMenu";
+import { PressMenu } from "../PressMenu";
 import { LowQuota } from "../sidebar/QuotaStrip";
 import styles from "./NewChat.module.css";
 
@@ -332,7 +332,7 @@ export function NewChat(props: {
   );
 
   return (
-    <section className={styles.screen} data-vendor={choice?.provider}>
+    <section className={styles.screen} data-vendor={choice?.provider} data-drop-zone="">
       {props.narrow || props.collapsed ? (
         <header className={styles.header}>
           {props.narrow ? (
