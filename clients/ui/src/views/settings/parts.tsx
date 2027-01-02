@@ -49,31 +49,16 @@ export function formatAppVersion(
   return undefined;
 }
 
-export function Group(props: { title: string; hint?: string; extra?: ReactNode }) {
-  const [hintOpen, setHintOpen] = useState(false);
+export function Group(props: { title: string; extra?: ReactNode }) {
   return (
-    <div className={styles.group}>
-      <div className={styles.groupBar}>
-        <span>{props.title}</span>
-        {props.hint ? (
-          <button
-            type="button"
-            className={hintOpen ? `${styles.hint} ${styles.hintOn}` : styles.hint}
-            aria-label="查看说明"
-            aria-expanded={hintOpen}
-            onClick={() => setHintOpen((v) => !v)}
-          >
-            <Icon name="info" size={13} />
-          </button>
-        ) : null}
-        {props.extra ? (
-          <>
-            <span className={styles.spacer} />
-            {props.extra}
-          </>
-        ) : null}
-      </div>
-      {props.hint && hintOpen ? <p className={styles.hintNote}>{props.hint}</p> : null}
+    <div className={styles.groupBar}>
+      <span>{props.title}</span>
+      {props.extra ? (
+        <>
+          <span className={styles.spacer} />
+          {props.extra}
+        </>
+      ) : null}
     </div>
   );
 }
@@ -85,8 +70,6 @@ export function Card(props: { children: ReactNode }) {
 export function Row(props: {
   label: ReactNode;
   sub?: ReactNode;
-  hint?: string;
-  mono?: boolean;
   stacked?: boolean;
   icon?: ReactNode;
   onClick?: () => void;
@@ -97,29 +80,12 @@ export function Row(props: {
   expanded?: boolean;
   children?: ReactNode;
 }) {
-  const [hintOpen, setHintOpen] = useState(false);
   const body = (
     <>
       {props.icon}
       <div className={styles.rowText}>
-        <b>
-          {props.label}
-          {props.hint && !props.onClick ? (
-            <button
-              type="button"
-              className={hintOpen ? `${styles.hint} ${styles.hintOn}` : styles.hint}
-              aria-label="查看说明"
-              aria-expanded={hintOpen}
-              onClick={() => setHintOpen((v) => !v)}
-            >
-              <Icon name="info" size={13} />
-            </button>
-          ) : null}
-        </b>
-        {props.sub ? (
-          <small className={props.mono ? styles.mono : undefined}>{props.sub}</small>
-        ) : null}
-        {props.hint && hintOpen ? <p className={styles.hintNote}>{props.hint}</p> : null}
+        <b>{props.label}</b>
+        {props.sub ? <small>{props.sub}</small> : null}
       </div>
       {props.children}
       {props.onClick ? (

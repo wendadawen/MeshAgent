@@ -278,7 +278,7 @@ describe("ServerLogModal / NotifyPage / TopBar 边界保护", () => {
     );
 
     render(<NotifyPage />);
-    const goBtn = await screen.findByRole("button", { name: /^忽略电池优化/ });
+    const goBtn = await screen.findByRole("button", { name: /^允许后台运行/ });
     fireEvent.click(goBtn);
     await waitFor(() => expect(reportSpy).toHaveBeenCalledTimes(1));
   });

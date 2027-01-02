@@ -15,7 +15,7 @@ import { useHubStatus } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import { copyQuietly } from "../../state/ui";
 import { useConfirmAction, useHubActionLock, useModalBack, useNow } from "../hooks";
-import { AddRow, Card, Field, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
+import { AddRow, Card, Field, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 /** 中继地址提交前校验（与服务端 crates/transport validate_relay_url 规则一致；空串允许清空）。 */
 export function validateRelayUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -230,9 +230,8 @@ export function NetworkPage() {
 
   return (
     <>
-      <Group title="连接" />
       <Card>
-        <Row label="连接方式" sub={meta} hint="优先局域网，不通走中继" stacked>
+        <Row label="连接方式" sub={meta} stacked>
           {current ? (
             <Segmented
               value={current.networkMode}
@@ -260,10 +259,7 @@ export function NetworkPage() {
             </Row>
             {canDiagnoseHubNetwork() ? (
               <>
-                <Row
-                  label="连接诊断"
-                  sub={diag ? diag.summary : "检测同网段发现、局域网直连与中继连通性"}
-                >
+                <Row label="连接诊断" sub={diag?.summary}>
                   <Button
                     size="xs"
                     variant="link"
@@ -278,7 +274,7 @@ export function NetworkPage() {
                       )
                     }
                   >
-                    {diagLock.busy ? "诊断中…" : diag ? "重新诊断" : "开始诊断"}
+                    {diagLock.busy ? "检测中…" : diag ? "重新检测" : "检测"}
                   </Button>
                 </Row>
                 {diag ? (

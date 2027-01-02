@@ -431,7 +431,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       unmount();
 
       render(<HubServicePage />);
-      expect(screen.getByRole("combobox", { name: "空闲休眠" })).toBeTruthy();
+      expect(screen.getByRole("combobox", { name: "空闲多久后休眠" })).toBeTruthy();
     } finally {
       env.stop();
     }

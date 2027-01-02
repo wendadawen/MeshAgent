@@ -185,10 +185,9 @@ export function NotifyPage() {
       </Card>
       {caps.canManageBatteryOptimization ? (
         <>
-          <Group title="后台保活" />
           <Card>
             <Row
-              label="忽略电池优化"
+              label="允许后台运行"
               disabled={batteryLock.busy}
               onClick={
                 batteryState === "restricted"
@@ -281,7 +280,7 @@ export function HubsPage() {
               key={hub.hubId}
               icon={<Icon name="monitor" size={18} className={styles.rowIco} />}
               label={hub.name}
-              sub={hub.relayUrl ? "支持远程中继" : "仅局域网"}
+              sub={hub.relayUrl ? "局域网 · 中继" : "局域网"}
             >
               <Button
                 size="xs"

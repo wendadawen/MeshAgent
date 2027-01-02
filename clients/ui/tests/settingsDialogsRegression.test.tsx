@@ -436,7 +436,7 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     fireEvent.click(await screen.findByRole("button", { name: "系统通知已关闭" }));
     expect(openSettings).toHaveBeenCalledOnce();
     const goBtn = (await screen.findByRole("button", {
-      name: /^忽略电池优化/,
+      name: /^允许后台运行/,
     })) as HTMLButtonElement;
     fireEvent.click(goBtn);
     expect(goBtn.disabled).toBe(true);

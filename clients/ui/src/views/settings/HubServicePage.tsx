@@ -26,8 +26,6 @@ import { ServerLogModal } from "./ServerLogModal";
 import hubStyles from "./HubPages.module.css";
 import styles from "./Settings.module.css";
 
-const CLEANUP_HINT = "保留对话与登录态";
-
 const STORAGE_PARTS = [
   ["数据库", "db_bytes"],
   ["浏览器缓存", "browser_cache_bytes"],
@@ -128,7 +126,7 @@ export function StorageCard(props: { online: boolean }) {
             ))}
           </div>
         ) : null}
-        <Row label="缓存" sub={CLEANUP_HINT}>
+        <Row label="缓存">
           <Button
             size="xs"
             variant="link"
@@ -264,9 +262,9 @@ export function HubServicePage() {
         <Row label="地址">
           <Value>{current?.lanUrls[0]?.replace(/^wss?:\/\/|\/ws$/g, "") ?? "—"}</Value>
         </Row>
-        <Row label="空闲休眠" hint="超时休眠，发消息时恢复">
+        <Row label="空闲多久后休眠">
           <Select
-            title="空闲休眠"
+            title="空闲多久后休眠"
             value={String(idleMinutes ?? "")}
             disabled={!online || idleMinutes === null}
             groups={[{ options: idleOptions(idleMinutes) }]}

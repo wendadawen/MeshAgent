@@ -112,7 +112,6 @@ export function ArchiveConfirmDialog(props: {
             <li key={item}>{item}</li>
           ))}
         </ul>
-        <div className={styles.confirmNote}>协作记录随主会话归档，恢复后不重跑任务。</div>
       </div>
     </Dialog>
   );

@@ -74,12 +74,12 @@ describe("网络模式与断网切回", () => {
     try {
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
       render(<NetworkPage />);
-      fireEvent.click(screen.getByRole("button", { name: "开始诊断" }));
+      fireEvent.click(screen.getByRole("button", { name: "检测" }));
       await screen.findByText(/Wi-Fi 开启了设备隔离/);
       expect(screen.getByText("未收到广播回应")).toBeTruthy();
       expect(screen.getByText("192.168.0.101:39771")).toBeTruthy();
       expect(screen.getByText("正常 · 42 ms")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "重新诊断" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重新检测" })).toBeTruthy();
     } finally {
       stop();
     }

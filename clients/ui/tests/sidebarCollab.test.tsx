@@ -253,7 +253,6 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     if (archBtn) fireEvent.click(archBtn);
 
     await waitFor(() => expect(document.body.textContent).toContain("1 个进行中的附属协作"));
-    expect(document.body.textContent).toContain("协作记录随主会话归档");
     expect(archiveSpy).not.toHaveBeenCalled();
 
     const cancelBtn = Array.from(document.body.querySelectorAll("button")).find(

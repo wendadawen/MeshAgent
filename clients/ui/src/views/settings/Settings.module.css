@@ -1,16 +1,10 @@
 /* 设置子页通用排版：分组标题、圆角卡片、设置行、内联改名提示、模型复选行与移动端分组底板层次。 */
 
-.group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 22px 0 8px;
-}
-
 .groupBar {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin: 22px 0 8px;
   font-size: var(--fs-sm);
   font-weight: 500;
   color: var(--color-text-3);
@@ -135,48 +129,12 @@
   word-break: normal;
 }
 
-.hint {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border-radius: var(--radius-full);
-  color: var(--color-text-4);
-}
-
-:global([data-kb-focus="1"]) .hint:focus-visible,
-.hintOn {
-  color: var(--color-accent);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hint:hover {
-    color: var(--color-accent);
-  }
-}
-
-.hintNote {
-  margin-top: 4px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-sm);
-  font-weight: 400;
-  line-height: 1.5;
-  color: var(--color-text-2);
-  word-break: break-word;
-}
-
 .rowText small {
   display: block;
   margin-top: 1px;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
   word-break: break-word;
-}
-
-.mono {
-  font-family: var(--font-mono);
 }
 
 /* 下拉自带点按内距，抵掉后箭头与其他行的文字右缘对齐。 */
@@ -319,17 +277,13 @@
 }
 
 @media (max-width: 959px) {
-  .group {
+  .groupBar {
     margin: 18px 0 6px;
     padding: 0 4px;
   }
 
-  .group:first-child {
+  .groupBar:first-child {
     margin-top: 4px;
-  }
-
-  .hintNote {
-    background: var(--color-surface-sub);
   }
 
   .row {

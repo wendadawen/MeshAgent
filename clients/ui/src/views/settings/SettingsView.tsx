@@ -10,7 +10,7 @@ import { usePrefs } from "../../state/prefs";
 import { useMesh } from "../../state/store";
 import { useUpdater } from "../../state/updater";
 import { AboutPage } from "./AboutPage";
-import { AgentDetail, AgentsPage } from "./AgentPages";
+import { AgentDetail, AgentsPage, COLLAB, CollabPage } from "./AgentPages";
 import { HubServicePage, LinksPage, NetworkPage } from "./HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "./LinkPages";
 import { McpPage } from "./McpPage";
@@ -197,6 +197,8 @@ export function SettingsView(props: { narrow: boolean }) {
   const hubKey = hubId ?? "none";
 
   const content = () => {
+    if (current === "agents" && agent === COLLAB)
+      return <CollabPage key={hubKey} narrow={props.narrow} onBack={() => setAgent(null)} />;
     if (current === "agents" && agent)
       return (
         <AgentDetail
@@ -238,7 +240,9 @@ export function SettingsView(props: { narrow: boolean }) {
           <span className={navStyles.topTitle}>
             {narrowSub
               ? current === "agents" && agent
-                ? (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
+                ? agent === COLLAB
+                  ? "协作"
+                  : (VENDOR_NAME[agent as keyof typeof VENDOR_NAME] ?? agent)
                 : TITLES[current]
               : "设置"}
           </span>

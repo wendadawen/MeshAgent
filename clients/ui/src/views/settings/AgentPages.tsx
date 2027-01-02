@@ -1,6 +1,6 @@
-// 「Agents」设置：厂商列表与单个厂商的模型显示控制、自动压缩策略与 CLI 维护。
+// 「Agents」设置：厂商列表、协作子页，与单个厂商的模型显示、自动压缩和缓存时长。
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, Select, Tag, TextInput } from "../../components/controls";
 import { clock, limit, version, VENDOR_NAME } from "../../lib/format";
@@ -21,14 +21,15 @@ import { Delegation } from "./Delegation";
 import { Card, CustomSelect, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
 import agentStyles from "./SettingsPages.module.css";
 
-export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
-  const online = useMesh((s) => s.connection.state === "connected");
-  const idleMinutes = useMesh((s) => s.idleMinutes);
+/** 「协作」子页在 Agents 下的标识，与厂商标识并列。 */
+export const COLLAB = "collab";
+
+export function AgentsPage(props: { onOpen: (kind: string) => void }) {
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
-  const delegatedModels = useMesh((s) => s.delegatedModels);
-  const maxRunningChildren = useMesh((s) => s.maxRunningChildren);
-  const [delegationBusy, runDelegation] = useAgentAction(online && idleMinutes !== null);
+  const delegated = useMesh((s) =>
+    Object.values(s.delegatedModels).reduce((n, ids) => n + (ids?.length ?? 0), 0),
+  );
 
   return (
     <>
@@ -67,7 +68,6 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
                     ? "探测超时 · 待重试"
                     : "未检测到 CLI"
               }
-              mono
             >
               <Value tone={p.available ? "ok" : "off"}>
                 {p.available ? "可用" : p.stale ? "待重试" : "未安装"}
@@ -76,19 +76,49 @@ export function AgentsPage(props: { onOpen: (kind: ProviderKind) => void }) {
           );
         })}
       </Card>
+      <Card>
+        <Row label="协作" onClick={() => props.onOpen(COLLAB)}>
+          <Value tone={delegated > 0 ? undefined : "off"}>
+            {delegated > 0 ? `${delegated} 个模型` : "未启用"}
+          </Value>
+        </Row>
+      </Card>
+    </>
+  );
+}
+
+function SubPageHead(props: { onBack: () => void; children: ReactNode }) {
+  return (
+    <div className={agentStyles.detailHead}>
+      <IconButton title="返回" onClick={props.onBack}>
+        <Icon name="back" />
+      </IconButton>
+      {props.children}
+    </div>
+  );
+}
+
+export function CollabPage(props: { narrow?: boolean; onBack: () => void }) {
+  const online = useMesh((s) => s.connection.state === "connected");
+  const ready = useMesh((s) => s.idleMinutes !== null);
+  const providers = useMesh((s) => s.providers);
+  const delegatedModels = useMesh((s) => s.delegatedModels);
+  const maxRunningChildren = useMesh((s) => s.maxRunningChildren);
+  const [busy, run] = useAgentAction(online && ready);
+  return (
+    <>
+      {props.narrow ? null : <SubPageHead onBack={props.onBack}>协作</SubPageHead>}
       <Delegation
         providers={providers}
         vendorNames={VENDOR_NAME}
         delegatedModels={delegatedModels}
         maxRunningChildren={maxRunningChildren}
-        ready={idleMinutes !== null}
+        ready={ready}
         canEdit={online}
-        busy={delegationBusy}
-        onToggle={(provider, modelId) =>
-          void runDelegation(() => toggleDelegatedModel(provider, modelId))
-        }
+        busy={busy}
+        onToggle={(provider, modelId) => void run(() => toggleDelegatedModel(provider, modelId))}
         onChangeMaxRunningChildren={(limit) =>
-          void runDelegation(() => updateHubSettings({ maxRunningChildren: limit }))
+          void run(() => updateHubSettings({ maxRunningChildren: limit }))
         }
       />
     </>
@@ -127,12 +157,9 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
     return (
       <>
         {props.narrow ? null : (
-          <div className={agentStyles.detailHead}>
-            <IconButton title="返回" onClick={props.onBack}>
-              <Icon name="back" />
-            </IconButton>
+          <SubPageHead onBack={props.onBack}>
             <span>{VENDOR_NAME[props.kind as ProviderKind] ?? props.kind}</span>
-          </div>
+          </SubPageHead>
         )}
         <Card>
           <EmptyRow>未找到该 Agent 配置或已下线</EmptyRow>
@@ -164,17 +191,13 @@ export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () 
   return (
     <>
       {props.narrow ? null : (
-        <div className={agentStyles.detailHead}>
-          <IconButton title="返回" onClick={props.onBack}>
-            <Icon name="back" />
-          </IconButton>
+        <SubPageHead onBack={props.onBack}>
           <VendorMark kind={provider.kind} size="tile" />
           {VENDOR_NAME[provider.kind]}
-          {provider.protocol ? <Tag>{provider.protocol}</Tag> : null}
-        </div>
+        </SubPageHead>
       )}
       <Group
-        title={`模型显示（${enabledCount}/${provider.models.length}）`}
+        title={`显示的模型 · ${enabledCount}/${provider.models.length}`}
         extra={
           <IconButton
             size="sm"
