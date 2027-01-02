@@ -514,6 +514,7 @@ mod tests {
                         id: "q1".into(),
                         text: "queued".into(),
                         images: vec![],
+                        send_key: None,
                     }],
                     held: true,
                 },

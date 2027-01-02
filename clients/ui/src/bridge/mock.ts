@@ -264,7 +264,11 @@ export function createMockBridge(
         return { type: "session", ...s };
       }
       case "send_message":
-        return send(need(command.session_id).id, command.text, command.images, command.steer);
+        return send(
+          need(command.session_id).id,
+          { text: command.text, images: command.images, send_key: command.idempotency_key },
+          command.steer,
+        );
       case "promote_queued_message": {
         const list = [...(queues.get(command.session_id) ?? [])];
         const idx = list.findIndex((q) => q.id === command.queue_id);
@@ -277,7 +281,11 @@ export function createMockBridge(
           stop(command.session_id);
           return { type: "message_accepted", queued: false };
         }
-        return send(command.session_id, item.text, item.images, false);
+        return send(
+          command.session_id,
+          { text: item.text, images: item.images, send_key: item.send_key },
+          false,
+        );
       }
       case "cancel_queued_message": {
         const prev = queues.get(command.session_id) ?? [];

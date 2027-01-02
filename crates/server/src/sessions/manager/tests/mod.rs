@@ -373,6 +373,7 @@ async fn small_history_pages_do_not_expose_overscanned_turns()
     let message = |text: &str| Event::UserMessage {
         text: text.into(),
         images: vec![],
+        send_key: None,
     };
     let delta = || Event::TextDelta {
         text: "增量".into(),
@@ -428,6 +429,7 @@ async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
     let user = || Event::UserMessage {
         text: "开始".into(),
         images: vec![],
+        send_key: None,
     };
     let mut all = h
         .store

@@ -9,10 +9,10 @@ import * as actions from "../src/state/actions";
 import * as connection from "../src/state/connection";
 import { bindHubFocusSync } from "../src/state/focusSync";
 import * as hubActions from "../src/state/hubActions";
-import { addPendingSend, clearAllPendingSends, usePendingSends } from "../src/state/pendingSends";
+import { addPendingSend, clearAllPendingSends } from "../src/state/pendingSends";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, loadingBuffers, useMesh } from "../src/state/store";
-import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Entry } from "../src/state/types";
 import {
   ChatSearchBar,
@@ -497,14 +497,20 @@ describe("焦点同步、长对话滚动恢复与新会话首条乐观消息回�
       rectSpy.mockRestore();
     }
 
-    addPendingSend({ key: "p1", sessionId: "s1", text: "首条提问", images: [], ts: 100 });
+    addPendingSend({
+      key: "p1",
+      sessionId: "s1",
+      text: "首条提问",
+      images: [],
+      ts: 100,
+      mode: "send",
+    });
     loadingBuffers.set("s1", { events: [], stale: false });
     function FlowHarness() {
       const tl = useMesh((s) => s.timelines.s1 ?? EMPTY_TIMELINE);
       const end = Math.max(0, tl.entries.length - 1);
       return (
         <div>
-          <span data-testid="pending-count">{usePendingSends("s1").length}</span>
           <Flow
             session={baseSession}
             entries={tl.entries}
@@ -520,22 +526,5 @@ describe("焦点同步、长对话滚动恢复与新会话首条乐观消息回�
     render(<FlowHarness />);
     expect(screen.getByText("首条提问")).toBeTruthy();
     expect(screen.queryByText("正在加载会话…")).toBeNull();
-
-    const ev = {
-      seq: 1,
-      ts: 101,
-      session_id: "s1",
-      event: { type: "user_message" as const, text: "首条提问", images: [] },
-    };
-    act(() => ingest([ev]));
-    expect(screen.getByTestId("pending-count").textContent).toBe("1");
-    expect(screen.queryByText("正在加载会话…")).toBeNull();
-    act(() =>
-      useMesh.setState({
-        timelines: { s1: { ...foldEvents([ev], EMPTY_TIMELINE), loaded: true } },
-      }),
-    );
-    expect(screen.getByTestId("pending-count").textContent).toBe("0");
-    expect(screen.getAllByText("首条提问")).toHaveLength(1);
   });
 });

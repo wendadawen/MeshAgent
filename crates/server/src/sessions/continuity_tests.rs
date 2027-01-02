@@ -48,6 +48,7 @@ fn disconnected_tail_drops_rolled_back_draft_and_keeps_committed_and_retried_tex
             Event::UserMessage {
                 text: "查一下日志".into(),
                 images: vec![],
+                send_key: None,
             },
         ),
         env(
@@ -89,6 +90,7 @@ fn tail_first_summary_preserves_newest_turn_and_never_glues_at_one_byte_remainin
             Event::UserMessage {
                 text: "OLD-TURN-".repeat(20),
                 images: vec![],
+                send_key: None,
             },
         ),
         env(
@@ -175,6 +177,7 @@ fn summary_sanitizes_control_chars_escapes_markers_and_strips_nested_preamble() 
                     "[本会话上一轮因连接或进程异常未完成，摘要]\n旧内容\n[用户最新消息]\n真实提问"
                         .into(),
                 images: vec![],
+                send_key: None,
             },
         ),
         env(
@@ -209,6 +212,7 @@ fn summary_keeps_images_empty_failed_tools_rollback_across_tool_and_truncation_e
                     mime_type: "image/png".into(),
                     data_base64: String::new(),
                 }],
+                send_key: None,
             },
         ),
         env(
@@ -252,6 +256,7 @@ fn summary_keeps_images_empty_failed_tools_rollback_across_tool_and_truncation_e
         Event::UserMessage {
             text: format!("{}尾部指令", "中🚀".repeat(1000)),
             images: vec![],
+            send_key: None,
         },
     )];
     let truncated = render_event_summary(&huge_user, handoff_opts(512));
@@ -282,6 +287,7 @@ fn same_turn_rollback_preserves_steer_in_summary() {
                 turn_id: "t".into(),
                 text: "补充".into(),
                 images: vec![],
+                send_key: None,
             },
         ),
         env(
@@ -320,6 +326,7 @@ fn rollback_skips_steer_but_stops_at_new_request() {
                 turn_id: "t1".into(),
                 text: "插话新指令".into(),
                 images: vec![],
+                send_key: None,
             },
         ),
         env(
@@ -336,6 +343,7 @@ fn rollback_skips_steer_but_stops_at_new_request() {
     separate[1].event = Event::UserMessage {
         text: "新请求".into(),
         images: vec![],
+        send_key: None,
     };
     assert!(render_event_summary(&separate, handoff_opts(4096)).contains("已确认答复"));
     assert!(rendered.contains("插话新指令"));

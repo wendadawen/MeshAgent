@@ -163,12 +163,14 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
         Event::UserMessage {
             text: "hi".into(),
             images: vec![img.clone()],
+            send_key: None,
         },
         Event::QueueUpdated {
             queue: vec![QueuedMessage {
                 id: "q1".into(),
                 text: "later".into(),
                 images: vec![img.clone()],
+                send_key: None,
             }],
             held: true,
         },
@@ -275,6 +277,7 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
             turn_id: "turn-1".into(),
             text: "steer".into(),
             images: vec![img],
+            send_key: None,
         },
     ];
 

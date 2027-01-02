@@ -108,6 +108,7 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
             mime_type: "image/png".into(),
             data_base64: "not-valid-base64!!!".into(),
         }],
+        send_key: None,
     };
     assert!(store.append_event(Some("s1"), bad_img).await.is_err());
 
@@ -127,6 +128,7 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
             mime_type: "image/png".into(),
             data_base64: wrapped,
         }],
+        send_key: None,
     };
     store.append_event(Some("s1"), ok_ev).await?;
     let raw_pool =
@@ -155,6 +157,7 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
             Event::UserMessage {
                 text: format!("mention mesh-blob:sha256:{fake_digest}"),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -274,6 +277,7 @@ async fn offline_cleanup_removes_retired_tail_and_keeps_newest_turn_user_message
             Event::UserMessage {
                 text: "keep-me".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -318,6 +322,7 @@ async fn offline_cleanup_removes_retired_tail_and_keeps_newest_turn_user_message
                     mime_type: "image/png".into(),
                     data_base64: big_b64,
                 }],
+                send_key: None,
             },
         )
         .await?;

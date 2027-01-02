@@ -1,7 +1,13 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { isSafeKey, ownGet, writeClipboardText } from "../lib/utils";
-import { EMPTY_DRAFT, patchNewChatDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
+import {
+  EMPTY_DRAFT,
+  patchNewChatDraft,
+  reviseDraft,
+  syncHubDraftText,
+  type NewChatDraft,
+} from "./drafts";
 import { persistHubDraft } from "./draftPersistence";
 import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
@@ -30,9 +36,9 @@ export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "ke
 
 export function setDraft(sessionId: string, draft: Draft) {
   if (!isSafeKey(sessionId)) return;
-  const next: Draft = { text: draft.text, images: draft.images };
   useMesh.setState((s) => {
-    persistHubDraft(s.hubId, sessionId, next.text);
+    persistHubDraft(s.hubId, sessionId, draft.text);
+    const next = reviseDraft(ownGet(s.drafts, sessionId), draft.text, draft.images);
     return { drafts: { ...s.drafts, [sessionId]: next } };
   });
 }
@@ -50,7 +56,7 @@ export function updateDraftImages(
     return {
       drafts: {
         ...s.drafts,
-        [sessionId]: { text: cur.text, images: nextImages },
+        [sessionId]: reviseDraft(cur, cur.text, nextImages),
       },
     };
   });
@@ -66,7 +72,7 @@ export function syncDraftText(sessionId: string, text: string) {
     return {
       drafts: {
         ...s.drafts,
-        [sessionId]: { text, images: cur?.images ?? EMPTY_DRAFT.images },
+        [sessionId]: reviseDraft(cur, text),
       },
     };
   });

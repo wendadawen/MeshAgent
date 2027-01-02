@@ -426,6 +426,19 @@ export function useComposerDraft(opts: {
       flushText(sid, merged, hubId);
       return;
     }
+    // 未确认的原文被核销时，同样保留 200ms 内接着写的内容。
+    const unsent = prevDraft?.unsent;
+    if (
+      dirtyRef.current &&
+      unsent &&
+      !effectiveDraft?.unsent &&
+      localText.startsWith(unsent.text)
+    ) {
+      const rest = localText.slice(unsent.text.length).replace(/^\r?\n/, "");
+      applyDomText(rest, true);
+      flushText(sid, rest, hubId);
+      return;
+    }
     clearDraftTimer();
     dirtyRef.current = false;
     lastSyncedStoreRef.current = effectiveDraft;

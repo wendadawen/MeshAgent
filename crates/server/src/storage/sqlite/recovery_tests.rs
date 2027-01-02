@@ -309,6 +309,7 @@ async fn rolled_back_session_events_clean_new_blobs_without_removing_committed_o
                         data_base64: STANDARD.encode(&committed_bytes),
                     },
                 ],
+                send_key: None,
             }],
         )
         .await;

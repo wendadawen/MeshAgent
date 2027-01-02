@@ -16,6 +16,7 @@ fn single_item_over_frame_limit_reports_error() {
                 mime_type: "image/png".into(),
                 data_base64: "A".repeat(4096),
             }],
+            send_key: None,
         },
     };
     let frame = ServerFrame::Response {
@@ -80,6 +81,7 @@ fn oversized_queue_images_are_never_silently_cleared() {
                 id: "q1".into(),
                 text: "hi".into(),
                 images: vec![img],
+                send_key: None,
             }],
             queue_held: false,
             pending_approvals: Vec::new(),

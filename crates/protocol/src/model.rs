@@ -291,6 +291,10 @@ pub struct QueuedMessage {
     pub text: String,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub images: Vec<ImageAttachment>,
+    /// 发出这条消息的 `SendMessage.idempotency_key`，出队后随 `UserMessage` 一起带回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub send_key: Option<String>,
 }
 
 /// 审批或提问的决策者来源。

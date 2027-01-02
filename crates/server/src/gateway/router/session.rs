@@ -216,16 +216,26 @@ pub(super) async fn send_message(
         &format!("send:{link_id}:{session_id}"),
     )?;
     let fp = if key.is_some() {
-        idem_fingerprint(&("send", &session_id, &text, &images, steer, &turn_id))?
+        // 同一个键就是同一条消息。超时重发时轮次可能已结束，插话与否不参与比对。
+        idem_fingerprint(&("send", &session_id, &text, &images))?
     } else {
         String::new()
     };
     let link_id = link_id.to_owned();
+    // 键的长度与字符已由 `idem_key` 校验，原样回传才能与客户端本地记录相等。
+    let send_key = idempotency_key.filter(|_| key.is_some());
     run_detached_idempotent(state, key, fp, |s| async move {
         s.auth.link(&link_id).await?;
         let (queued, _) = s
             .sessions
-            .send_observed(&session_id, &text, images, steer, turn_id.as_deref())
+            .send_observed(
+                &session_id,
+                &text,
+                images,
+                steer,
+                turn_id.as_deref(),
+                send_key.as_deref(),
+            )
             .await?;
         Ok(Reply::MessageAccepted { queued })
     })

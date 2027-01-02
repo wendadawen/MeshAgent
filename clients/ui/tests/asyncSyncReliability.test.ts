@@ -211,7 +211,7 @@ describe("前端异步消息与重连追赶可靠性", () => {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
 
     const dRetry = useMesh.getState().drafts.s1!;
-    expect(dRetry).toEqual({ text: "弱网消息", images: [] });
+    expect(dRetry).toMatchObject({ text: "弱网消息", images: [] });
     mode = "ok";
     expect(await send("s1", dRetry.text, dRetry.images, true, dRetry)).toBe(true);
     expect(sendKeys).toHaveLength(2);
@@ -262,7 +262,7 @@ describe("前端异步消息与重连追赶可靠性", () => {
       ),
     ).toBe(false);
     const createdDraft = useMesh.getState().drafts["s-new"]!;
-    expect(createdDraft).toEqual(firstDraft);
+    expect(createdDraft).toMatchObject(firstDraft);
     mode = "ok";
     expect(await send("s-new", createdDraft.text, createdDraft.images, false, createdDraft)).toBe(
       true,

@@ -246,7 +246,8 @@ mod tests {
             event,
             Event::UserMessage {
                 text: "hello".into(),
-                images: Vec::new()
+                images: Vec::new(),
+                send_key: None,
             }
         );
 

@@ -446,6 +446,7 @@ mod tests {
                 mesh_protocol::Event::UserMessage {
                     text: "child history".into(),
                     images: Vec::new(),
+                    send_key: None,
                 },
             )
             .await

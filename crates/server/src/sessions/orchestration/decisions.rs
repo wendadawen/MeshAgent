@@ -119,7 +119,8 @@ impl SessionManager {
         if let Some(note) = trimmed_reason {
             // 审批拒绝附言严禁误闭合无关 deferred 提问；若已送达驱动但事件发布失败，绝不二次入队双投递。
             let should_enqueue =
-                match try_steer(&self.engine, &live, &note, &[], DeferredSteer::Ignore).await {
+                match try_steer(&self.engine, &live, &note, &[], None, DeferredSteer::Ignore).await
+                {
                     Ok(SteerOutcome::Steered) => false,
                     Ok(SteerOutcome::SteeredPersistFailed(err)) => {
                         tracing::warn!(
@@ -413,6 +414,7 @@ impl SessionManager {
                     &live,
                     answer,
                     &[],
+                    None,
                     DeferredSteer::AnswerQuestion(question_id),
                 )
                 .await?

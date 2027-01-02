@@ -131,6 +131,7 @@ pub(super) fn user_image_event(text: &str, name: &str, raw: &[u8]) -> (Event, St
             mime_type: "image/png".into(),
             data_base64: b64.clone(),
         }],
+        send_key: None,
     };
     (event, b64)
 }

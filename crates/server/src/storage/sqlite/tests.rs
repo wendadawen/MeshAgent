@@ -58,6 +58,7 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
             Event::UserMessage {
                 text: "a".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -75,6 +76,7 @@ async fn events_are_strictly_monotonic() -> Result<(), StoreError> {
             Event::UserMessage {
                 text: "c".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -381,6 +383,7 @@ async fn switch_profiles_and_batched_resume_commit() -> Result<(), StoreError> {
                 Event::UserMessage {
                     text: "继续".into(),
                     images: Vec::new(),
+                    send_key: None,
                 },
                 Event::TurnStarted {
                     turn_id: "t4".into(),

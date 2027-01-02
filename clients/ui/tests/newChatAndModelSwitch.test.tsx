@@ -111,7 +111,7 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
     );
     expect(useMesh.getState().activeId).toBe(previous.id);
     expect(useMesh.getState().drafts[previous.id]).toBeUndefined();
-    expect(useMesh.getState().drafts[created.id]).toEqual(draft);
+    expect(useMesh.getState().drafts[created.id]).toMatchObject(draft);
   });
 
   it("新建暂离切回沿用原幂等键；建会话失败留稿可重发，成功发出后不再复活", async () => {

@@ -237,6 +237,7 @@ async fn hub_storage_stats_cleanup_reclaims_cache_outputs_and_orphans() -> Resul
                         mime_type: "image/png".into(),
                         data_base64: live_b64.clone(),
                     }],
+                    send_key: None,
                 },
             )
             .await
@@ -247,6 +248,7 @@ async fn hub_storage_stats_cleanup_reclaims_cache_outputs_and_orphans() -> Resul
                 Event::UserMessage {
                     text: archived_text.to_owned(),
                     images: Vec::new(),
+                    send_key: None,
                 },
             )
             .await
@@ -385,7 +387,7 @@ async fn hub_storage_stats_cleanup_reclaims_cache_outputs_and_orphans() -> Resul
     let (active_session, active_history) = session_events(&pool, hub_id, active_id).await?;
     assert_eq!(active_session.provider, ProviderKind::Mock);
     let kept_img = active_history.iter().find_map(|env| match &env.event {
-        Event::UserMessage { text, images } if text == active_text => {
+        Event::UserMessage { text, images, .. } if text == active_text => {
             images.first().map(|img| img.data_base64.as_str())
         }
         _ => None,

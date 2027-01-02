@@ -207,6 +207,7 @@ async fn recover_disconnected_tail_recovers_user_message_beyond_256_events() -> 
     events.push(Event::UserMessage {
         text: "LONG-TURN-ORIGIN-PROMPT".into(),
         images: vec![],
+        send_key: None,
     });
     for i in 0..260 {
         events.push(Event::TextDelta {
@@ -271,7 +272,7 @@ async fn explicit_retries_inject_request_once() -> TestResult {
     for attempt in 0..6 {
         fail.store(attempt < 5, Ordering::SeqCst);
         hub.manager
-            .send_observed(&s.id, "仅输出一次", vec![], false, retry.as_deref())
+            .send_observed(&s.id, "仅输出一次", vec![], false, retry.as_deref(), None)
             .await?;
         let ev = wait_event(&mut rx, |e| matches!(e.event, Event::TurnFinished { .. })).await?;
         if let Event::TurnFinished { turn_id, ok, .. } = ev.event {

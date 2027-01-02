@@ -28,16 +28,7 @@ import {
   scheduleShellCacheWrite,
   setOfflineCacheBackend,
 } from "../src/state/offlineCache";
-import {
-  addPendingSend,
-  afterNextPaint,
-  clearAllPendingSends,
-  computePendingImageDigest,
-  consumePendingSend,
-  hasPendingSends,
-  removePendingSend,
-  schedulePendingSendCleanup,
-} from "../src/state/pendingSends";
+import { addPendingSend, afterNextPaint, clearAllPendingSends } from "../src/state/pendingSends";
 import { usePrefs } from "../src/state/prefs";
 import {
   clearQueueHeld,
@@ -542,19 +533,8 @@ describe("连接生命周期、主机切换防串台、back 与辅助模块", ()
     clearComposerInsert(other!.tick);
     expect(useMesh.getState().composerInsert).toBeNull();
 
-    const [imgA, imgB] = [
-      [{ mime_type: "image/png", name: "a.png", data_base64: "AAAA1111" }],
-      [{ mime_type: "image/png", name: "b.png", data_base64: "BBBB2222" }],
-    ];
-    addPendingSend({ key: "k1", sessionId: "s1", text: "", images: imgA, ts: 1 });
-    addPendingSend({ key: "k2", sessionId: "s1", text: "", images: imgB, ts: 2 });
-    consumePendingSend("s1", "", 1, undefined, computePendingImageDigest(imgB));
-    expect(hasPendingSends("s1")).toBe(true);
-    removePendingSend("s1", "k1");
-    schedulePendingSendCleanup("s1", "k1", 3000);
-    expect([hasPendingSends("s1"), hasPendingSends("constructor")]).toEqual([false, false]);
     const protoSend = { key: "k3", sessionId: "constructor", text: "hi", images: [], ts: 1 };
-    expect(() => addPendingSend(protoSend)).not.toThrow();
+    expect(() => addPendingSend({ ...protoSend, mode: "send" })).not.toThrow();
 
     vi.useFakeTimers();
     const cancelRaf = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);

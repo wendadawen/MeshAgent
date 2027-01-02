@@ -450,6 +450,7 @@ async fn catchup_counts_full_wire_bytes_before_loading_images()
                     mime_type: "image/png".into(),
                     data_base64: "AAAA".repeat(150),
                 }],
+                send_key: None,
             },
         )
         .await?;

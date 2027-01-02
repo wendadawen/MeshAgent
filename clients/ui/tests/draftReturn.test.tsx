@@ -254,7 +254,7 @@ describe("draftReturn 草稿往返保护", () => {
     expect(await pFail).toBe(false);
     await connectHub("hub-a");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
-    expect(draftOf("same-id")).toEqual({ text: "失败留存", images: [IMG_A] });
+    expect(draftOf("same-id")).toMatchObject({ text: "失败留存", images: [IMG_A] });
 
     // 3. 排队删除在途切到 B：不写入 B 同名会话草稿，也不覆盖原 Hub A 草稿。
     useMesh.setState({
@@ -273,7 +273,7 @@ describe("draftReturn 草稿往返保护", () => {
     expect(draftOf("same-id")).toEqual({ text: "相同文案", images: [] });
     await connectHub("hub-a");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
-    expect(draftOf("same-id")).toEqual({
+    expect(draftOf("same-id")).toMatchObject({
       text: "失败留存",
       images: [IMG_A],
     });
@@ -365,7 +365,7 @@ describe("draftReturn 草稿往返保护", () => {
     setDraft("s1", { text: "后续新敲文字", images: [IMG_B] });
     sendD.reject(new Error("网络超时"));
     expect(await p2).toBe(false);
-    expect(draftOf("s1")).toEqual({
+    expect(draftOf("s1")).toMatchObject({
       text: "发送失败文本\n后续新敲文字",
       images: [IMG_A, IMG_B],
     });

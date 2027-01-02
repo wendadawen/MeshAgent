@@ -296,6 +296,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 data_base64: "YWJj".repeat(100),
             }],
+            send_key: None,
         }];
         for i in 0..180 {
             batch.push(Event::ToolFinished {

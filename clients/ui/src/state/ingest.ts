@@ -11,12 +11,8 @@ import {
 import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import {
-  clearPendingSendsForSession,
-  computePendingImageDigest,
-  consumePendingSend,
-  hasPendingSends,
-} from "./pendingSends";
+import { dropReceivedDraft } from "./drafts";
+import { clearPendingSendsForSession, dropPendingSends, markSendReceived } from "./pendingSends";
 import { clearQuestionDraftsForSession } from "./questionDrafts";
 import {
   applyQueueHeldUpdates,
@@ -106,10 +102,33 @@ function hasBusyDispatchedChild(
   return false;
 }
 
-export interface DeferredPendingItem {
-  text: string;
-  imageCount: number;
-  imageDigest?: string;
+/** 事件里带回的发送键：已开始的消息与仍在排队的消息都算送达。 */
+export function sendKeysOf(events: readonly EventEnvelope[]): Set<string> {
+  const keys = new Set<string>();
+  for (const { event } of events) {
+    if (event.type === "user_message" || event.type === "user_steered") {
+      if (event.send_key) keys.add(event.send_key);
+    } else if (event.type === "queue_updated") {
+      for (const item of event.queue) if (item.send_key) keys.add(item.send_key);
+    }
+  }
+  return keys;
+}
+
+/** 按发送键核销：收回回填的草稿；消息已经可见时撤下本地待发消息。 */
+export function confirmSends(
+  store: StoreApi<MeshState>,
+  sid: string,
+  keys: ReadonlySet<string>,
+  visible: boolean,
+) {
+  if (keys.size === 0) return;
+  for (const key of keys) markSendReceived(key);
+  const unsent = store.getState().drafts[sid]?.unsent?.key;
+  if (unsent && keys.has(unsent)) {
+    store.setState((s) => dropReceivedDraft(s, s.hubId, sid, unsent));
+  }
+  if (visible) dropPendingSends(sid, keys);
 }
 
 type ViewingCheck = (
@@ -243,7 +262,6 @@ export function runIngest(
   store: StoreApi<MeshState>,
   loadingBuffers: Map<string, LoadingBuffer>,
   isViewing: ViewingCheck,
-  deferPendingConsume: (sid: string, item: DeferredPendingItem) => void,
   batch: EventEnvelope[],
 ): Alert[] {
   const alerts: Alert[] = [];
@@ -261,12 +279,7 @@ export function runIngest(
   if (bgChangedSessions.size > 0) markParentsCollabDirty(store, bgChangedSessions);
   if (regular.length === 0) return alerts;
   const activeHubId = store.getState().hubId;
-  const consumedPending: Array<{
-    sid: string;
-    text: string;
-    imageCount: number;
-    imageDigest: string;
-  }> = [];
+  const arrived = new Map<string, EventEnvelope[]>();
   const heldUpdates: Array<{ sid: string; held: boolean }> = [];
   const heldBySid = new Map<string, boolean>();
   const archivedIds = new Set<string>();
@@ -406,15 +419,12 @@ export function runIngest(
         if (pending) pending.push(env);
         else bySession.set(sid, [env]);
       }
-      if (ev.type === "user_message") {
-        const images = ev.images ?? [];
-        const imageDigest = computePendingImageDigest(images);
-        if (tl?.loaded) {
-          consumedPending.push({ sid, text: ev.text, imageCount: images.length, imageDigest });
-        } else if (hasPendingSends(sid)) {
-          deferPendingConsume(sid, { text: ev.text, imageCount: images.length, imageDigest });
-        }
-      } else if (ev.type === "queue_updated") {
+      if (ev.type === "user_message" || ev.type === "user_steered" || ev.type === "queue_updated") {
+        const list = arrived.get(sid);
+        if (list) list.push(env);
+        else arrived.set(sid, [env]);
+      }
+      if (ev.type === "queue_updated") {
         if (batchSessions.get(sid)?.archived) continue;
         if (isFreshQueueSeq(sid, env.seq)) {
           recordQueueSeq(sid, env.seq);
@@ -536,8 +546,11 @@ export function runIngest(
   });
   applyQueueHeldUpdates(heldUpdates);
   for (const sid of archivedIds) clearQueueSession(sid);
-  for (const item of consumedPending) {
-    consumePendingSend(item.sid, item.text, item.imageCount, undefined, item.imageDigest);
+  for (const [sid, events] of arrived) {
+    // 历史未加载时消息还看不见，待发消息留到 ensureLoaded 核销；排队栏不依赖历史。
+    const queued = events.filter((env) => env.event.type === "queue_updated");
+    confirmSends(store, sid, sendKeysOf(queued), true);
+    confirmSends(store, sid, sendKeysOf(events), Boolean(store.getState().timelines[sid]?.loaded));
   }
   const after = store.getState();
   if (after.hubId && after.hubId === activeHubId) {

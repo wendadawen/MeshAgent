@@ -23,6 +23,7 @@ fn oversized_queue_response_and_events_follow_frame_budget() {
         id: "q".into(),
         text: "正文".into(),
         images: vec![img],
+        send_key: None,
     };
     let ev_frame = |event| ServerFrame::Event {
         envelope: mk_env(47, None, event),

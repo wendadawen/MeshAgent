@@ -59,6 +59,7 @@ fn queued(id: &str) -> QueuedMessage {
         id: id.into(),
         text: id.into(),
         images: Vec::new(),
+        send_key: None,
     }
 }
 

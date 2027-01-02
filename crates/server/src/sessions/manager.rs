@@ -446,7 +446,7 @@ impl SessionManager {
         } else {
             None
         };
-        self.send_observed(session_id, text, images, steer, target.as_deref())
+        self.send_observed(session_id, text, images, steer, target.as_deref(), None)
             .await
     }
 
@@ -457,6 +457,7 @@ impl SessionManager {
         mut images: Vec<ImageAttachment>,
         steer: bool,
         expected: Option<&str>,
+        send_key: Option<&str>,
     ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
         check_message_text_bytes(text)?;
@@ -517,6 +518,7 @@ impl SessionManager {
                     &live,
                     text,
                     &images,
+                    send_key,
                     crate::sessions::turn::DeferredSteer::Ignore,
                 )
                 .await?
@@ -533,7 +535,8 @@ impl SessionManager {
             let queue_id = if steered {
                 None
             } else {
-                Some(enqueue(&self.engine, &live, text.to_owned(), images).await?)
+                let key = send_key.map(str::to_owned);
+                Some(enqueue(&self.engine, &live, text.to_owned(), images, key).await?)
             };
             self.record_busy_user_message_ts(&live, bumped_pinned_at, send_now)
                 .await;
@@ -541,6 +544,7 @@ impl SessionManager {
         } else {
             let mut spec =
                 TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bumped_pinned_at);
+            spec.send_key = send_key.map(str::to_owned);
             if let Some(id) = expected {
                 self.validate_retry(session_id, id).await?;
                 spec.retry_of = Some(id.to_owned());

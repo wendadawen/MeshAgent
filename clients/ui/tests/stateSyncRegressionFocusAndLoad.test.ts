@@ -7,7 +7,7 @@ import type { Command, Event, Reply, Session } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
 import { bindHubFocusSync } from "../src/state/focusSync";
 import { setModel } from "../src/state/modelSwitch";
-import { addPendingSend, clearAllPendingSends, hasPendingSends } from "../src/state/pendingSends";
+import { addPendingSend, clearAllPendingSends, pendingSendsOf } from "../src/state/pendingSends";
 import { clearQueueHeld, getQueueSeq, recordQueueSeq } from "../src/state/queueMeta";
 import { currentHubEpoch, setBridge } from "../src/state/rpc";
 import { ensureLoaded, loadEarlier } from "../src/state/sessionLoad";
@@ -438,7 +438,14 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
       queues: { s1: [{ id: "q-live", text: "最新排队", images: [] }] },
     });
     recordQueueSeq("s1", 20);
-    addPendingSend({ key: "k1", sessionId: "s1", text: "你好", images: [], ts: 2000 });
+    addPendingSend({
+      key: "k1",
+      sessionId: "s1",
+      text: "你好",
+      images: [],
+      ts: 2000,
+      mode: "send",
+    });
 
     const gate = deferred<Reply>();
     setBridge({ ...createMockBridge(), invoke: vi.fn().mockImplementation(() => gate.promise) });
@@ -448,9 +455,15 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
     loadingBuffers
       .get("s1")
       ?.events.push(env(5, { type: "session_updated", session: renamed }, 2000));
-    gate.resolve(testDetail(s1, [uMsg(4, "你好", 2000)], { queue_held: false }));
+    gate.resolve(
+      testDetail(
+        s1,
+        [env(4, { type: "user_message", text: "你好", images: [], send_key: "k1" }, 2000)],
+        { queue_held: false },
+      ),
+    );
     await p;
-    expect(hasPendingSends("s1")).toBe(false);
+    expect(pendingSendsOf("s1")).toHaveLength(0);
     expect(useMesh.getState().collabs.s1).toEqual([]);
     expect(useMesh.getState().collabDirty.s1).toBeUndefined();
     expect(useMesh.getState().sessions[0]?.title).toBe("新标题");
@@ -563,7 +576,14 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
     openWorkspaceFile("s-old", "src/app.ts");
     openWorkspaceCommit("s-old", "abc123");
     insertToComposer("s-old", "@src/app.ts");
-    addPendingSend({ key: "ps-1", sessionId: "s-old", text: "旧库在途消息", images: [], ts: 1 });
+    addPendingSend({
+      key: "ps-1",
+      sessionId: "s-old",
+      text: "旧库在途消息",
+      images: [],
+      ts: 1,
+      mode: "send",
+    });
     const pendingModel = setModel("s-old", "gpt-5-mini", null, false, false);
     const epochBefore = currentHubEpoch();
     sessions = [];
@@ -579,7 +599,7 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
     });
     // 待插入输入框的引用属于未发送内容，与草稿一样保留
     expect(useMesh.getState().composerInsert?.text).toBe("@src/app.ts");
-    expect(hasPendingSends("s-old")).toBe(false);
+    expect(pendingSendsOf("s-old")).toHaveLength(0);
 
     setModelGate.resolve({ type: "session", ...oldSess, model: "gpt-5-mini", updated_at: 200 });
     await pendingModel;

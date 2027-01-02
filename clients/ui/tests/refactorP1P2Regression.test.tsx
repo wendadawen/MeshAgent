@@ -22,12 +22,7 @@ import { getFileScroll, saveFileScroll, useCodeReader } from "../src/state/codeR
 import { startConnection } from "../src/state/connection";
 import { createEventBatcher } from "../src/state/connectionBatch";
 import { markParentsCollabDirty } from "../src/state/ingest";
-import {
-  addPendingSend,
-  clearAllPendingSends,
-  consumePendingSend,
-  hasPendingSends,
-} from "../src/state/pendingSends";
+import { clearAllPendingSends } from "../src/state/pendingSends";
 import {
   patchQuestionDraft,
   resetQuestionDraftsForTest,
@@ -340,20 +335,13 @@ describe("P1 Bug 修复回归", () => {
 });
 
 describe("P2 边界 Bug 与核心性能不变量回归", () => {
-  it("Bug #11a/b/c/e: clearComposerInsert 按 activeId 出队、pendingSend 容忍时钟偏移、questionDrafts 纯读、alertBatch 按 seq 排序", () => {
+  it("Bug #11a/b/c/e: clearComposerInsert 按 activeId 出队、questionDrafts 纯读、alertBatch 按 seq 排序", () => {
     resetMeshState({ activeId: "s1" });
     insertToComposer("s1", "a");
     insertToComposer("s2", "other");
     const first = useMesh.getState().composerInsert;
     clearComposerInsert(first!.tick);
     expect(useMesh.getState().composerInsert).toBeNull();
-
-    addPendingSend({ key: "p1", sessionId: "s1", text: "hello", images: [], ts: 100_000 });
-    consumePendingSend("s1", "hello", 0, undefined, undefined, 96_000);
-    expect(hasPendingSends("s1")).toBe(false);
-    addPendingSend({ key: "p2", sessionId: "s1", text: "hello", images: [], ts: 100_000 });
-    consumePendingSend("s1", "hello", 0, undefined, undefined, 90_000);
-    expect(hasPendingSends("s1")).toBe(true);
 
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
     patchQuestionDraft("h1", "s1", "q1", { singleDraft: "draft-val" });

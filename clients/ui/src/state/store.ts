@@ -6,16 +6,10 @@ import type { CollabChild, EventEnvelope } from "../protocol";
 import type { CollabTurnEventsState } from "./collabModel";
 import type { HubDraftCache, NewChatDraft } from "./drafts";
 import { isNarrowViewport } from "../lib/format";
-import { runIngest, runRestoreSessionList, type DeferredPendingItem } from "./ingest";
+import { runIngest, runRestoreSessionList } from "./ingest";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import {
-  clearAllPendingSends,
-  computePendingImageDigest,
-  consumePendingSend,
-  hasPendingSends,
-  onPendingSendRemoved,
-} from "./pendingSends";
+import { clearAllPendingSends } from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
 import { appendCappedToast } from "./sessionIndex";
 import { isSessionStreamWatched } from "./streamWatch";
@@ -342,55 +336,14 @@ export function resumeVisibleTimeline() {
   }
 }
 
-/** 仅对存在本地待消乐观发送的会话暂存未加载完成期的 user_message，待时间线 loaded 后补消气泡。 */
-const deferredPendingConsumes = new Map<string, DeferredPendingItem[]>();
-
-function deferPendingConsume(sid: string, item: DeferredPendingItem) {
-  const list = deferredPendingConsumes.get(sid);
-  if (list) list.push(item);
-  else deferredPendingConsumes.set(sid, [item]);
-}
-
-onPendingSendRemoved((sid, item) => {
-  const list = deferredPendingConsumes.get(sid);
-  if (!list?.length) return;
-  if (!hasPendingSends(sid)) {
-    deferredPendingConsumes.delete(sid);
-    return;
-  }
-  const digest = computePendingImageDigest(item.images);
-  const idx = list.findIndex(
-    (x) =>
-      x.text === item.text &&
-      x.imageCount === item.images.length &&
-      (x.imageDigest === undefined || x.imageDigest === digest),
-  );
-  if (idx >= 0) {
-    list.splice(idx, 1);
-    if (list.length === 0) deferredPendingConsumes.delete(sid);
-  }
-});
-
 useMesh.subscribe((s, prev) => {
   if (s.hubId !== prev.hubId) {
     forgetTimelines();
     clearQueueHeld();
     clearAllPendingSends();
-    deferredPendingConsumes.clear();
   } else {
     if (s.timelines !== prev.timelines) {
       forgetTimelines(s.timelines);
-      for (const [sid, list] of deferredPendingConsumes) {
-        if (!hasPendingSends(sid)) {
-          deferredPendingConsumes.delete(sid);
-          continue;
-        }
-        if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
-        deferredPendingConsumes.delete(sid);
-        for (const item of list) {
-          consumePendingSend(sid, item.text, item.imageCount, undefined, item.imageDigest);
-        }
-      }
     }
     if (
       s.hubId &&
@@ -417,7 +370,7 @@ export function restoreSessionList(list: Session[], listToken?: number) {
 
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
-  return runIngest(useMesh, loadingBuffers, isViewingSession, deferPendingConsume, batch);
+  return runIngest(useMesh, loadingBuffers, isViewingSession, batch);
 }
 
 // 状态仓库被热更新替换会丢掉已建立的连接与状态，开发模式下直接整页刷新重连。

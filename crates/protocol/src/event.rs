@@ -83,6 +83,10 @@ pub enum Event {
         text: String,
         #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         images: Vec<ImageAttachment>,
+        /// 发出这条消息的 `SendMessage.idempotency_key`，界面据此核销本地待发消息与回填草稿。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        send_key: Option<String>,
     },
     /// 排队等待发送的消息队列发生变化。
     QueueUpdated {
@@ -226,6 +230,9 @@ pub enum Event {
         text: String,
         #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         images: Vec<ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        send_key: Option<String>,
     },
 }
 

@@ -9,12 +9,12 @@ import type {
 } from "../protocol";
 import { currentHubEpoch, currentHubGen, invoke, isHubEpoch, isHubGen } from "./connection";
 import {
-  attachDraftSendKey,
   clearSentDraft,
   commitCreatedNewChatDraft,
+  markUnsent,
   prepareNewChatState,
   prependHubDraft,
-  readDraftSendKey,
+  resendKeyOf,
   restoreFailedNewChatDraft,
 } from "./drafts";
 import { reportActionError, toError, unexpected } from "./errors";
@@ -23,12 +23,12 @@ import { rememberModelPref, toModelPref } from "./modelPrefs";
 import { clearNotificationTarget } from "./notificationTarget";
 import { scheduleShellCacheWrite } from "./offlineCache";
 import {
+  acceptPendingSend,
   addPendingSend,
   afterNextPaint,
+  failPendingSend,
   HEAVY_IMAGE_BASE64_CHARS,
-  removePendingSend,
   runWithPreDispatchGate,
-  schedulePendingSendCleanup,
 } from "./pendingSends";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isInteractive } from "./reconnectGrace";
@@ -213,7 +213,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
           permission: input.permission,
           dir: input.dir,
         });
-        const firstKey = readDraftSendKey(draft) || makeIdempotencyKey();
+        const firstKey = resendKeyOf(draft) ?? makeIdempotencyKey();
         const res = await sendMessageWithKey(
           session.id,
           draft.text,
@@ -223,8 +223,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
           firstKey,
         );
         if (!res.ok && isHubGen(targetHubId, hubGen)) {
-          const base: Draft = { text: draft.text, images: draft.images };
-          const restored = res.uncertain ? attachDraftSendKey(base, firstKey) : base;
+          const restored = res.uncertain ? markUnsent(draft, firstKey) : draft;
           // 创建成功后发送失败时，在对应 Hub 真实会话里恢复草稿，重试不再创建空会话。
           useMesh.setState((s) => prependHubDraft(s, targetHubId, session.id, restored));
         }
@@ -270,7 +269,8 @@ async function sendMessageWithKey(
   const epoch = currentHubEpoch();
   const targetHubId = useMesh.getState().hubId;
   const hubGen = currentHubGen(targetHubId);
-  const idempotencyKey = explicitKey || readDraftSendKey(draftSnapshot) || makeIdempotencyKey();
+  const sendKey =
+    explicitKey ?? (draftSnapshot && resendKeyOf(draftSnapshot)) ?? makeIdempotencyKey();
   let cleared = false;
   if (draftSnapshot && isHubGen(targetHubId, hubGen)) {
     // 发出前立即乐观清空本次发送的草稿，避免等待 RPC 期间新输入与旧文本粘连。
@@ -280,9 +280,9 @@ async function sendMessageWithKey(
       return patch;
     });
   }
-  const showOptimistic = !steer && !isBusy(sessionId) && isHubGen(targetHubId, hubGen);
-  if (showOptimistic) {
-    addPendingSend({ key: idempotencyKey, sessionId, text: body, images, ts: Date.now() });
+  if (isHubGen(targetHubId, hubGen)) {
+    const mode = steer ? "steer" : isBusy(sessionId) ? "queue" : "send";
+    addPendingSend({ key: sendKey, sessionId, text: body, images, ts: Date.now(), mode });
   }
   const st0 = useMesh.getState();
   if (!st0.timelines[sessionId]?.loaded && st0.sessionLoadErrors[sessionId]) {
@@ -290,19 +290,17 @@ async function sendMessageWithKey(
   }
   const restoreDraft = (uncertain: boolean) => {
     if (!cleared || !draftSnapshot || !isHubGen(targetHubId, hubGen)) return;
-    const base: Draft = { text: draftSnapshot.text, images: draftSnapshot.images };
-    const restored = uncertain ? attachDraftSendKey(base, idempotencyKey) : base;
+    const restored = uncertain ? markUnsent(draftSnapshot, sendKey) : draftSnapshot;
     useMesh.setState((s) => prependHubDraft(s, targetHubId, sessionId, restored));
   };
   const imageChars = images.reduce((sum, img) => sum + img.data_base64.length, 0);
   const prepare = imageChars >= HEAVY_IMAGE_BASE64_CHARS ? afterNextPaint : null;
   return runWithPreDispatchGate(sessionId, prepare, async () => {
     if (!isHubEpoch(epoch) || useMesh.getState().hubId !== targetHubId) {
-      if (showOptimistic) removePendingSend(sessionId, idempotencyKey);
+      failPendingSend(sessionId, sendKey);
       restoreDraft(false);
       return { ok: false, uncertain: false };
     }
-    let keepUntilEvent = false;
     try {
       const reply = await mutateWithReply(
         {
@@ -312,24 +310,19 @@ async function sendMessageWithKey(
           images,
           steer,
           ...(turnId ? { turn_id: turnId } : {}),
-          idempotency_key: idempotencyKey,
+          idempotency_key: sendKey,
         },
         true,
       );
-      keepUntilEvent =
-        showOptimistic && !(reply && reply.type === "message_accepted" && reply.queued);
+      acceptPendingSend(sessionId, sendKey, reply.type === "message_accepted" && reply.queued);
       return { ok: true, uncertain: false };
     } catch (err) {
+      // 回包丢了，但 Hub 已经把这条消息推回来：就是发送成功。
+      if (failPendingSend(sessionId, sendKey)) return { ok: true, uncertain: false };
       const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
       restoreDraft(uncertain);
       if (isHubEpoch(epoch)) reportActionError(err);
       return { ok: false, uncertain };
-    } finally {
-      // 同 Hub 重连递增 epoch 不清空 pendingSends，故仅校验 hubId 仍为目标主机并兜底排程清理防气泡永久卡死。
-      if (showOptimistic && useMesh.getState().hubId === targetHubId) {
-        if (isHubEpoch(epoch) && !keepUntilEvent) removePendingSend(sessionId, idempotencyKey);
-        else schedulePendingSendCleanup(sessionId, idempotencyKey);
-      }
     }
   });
 }

@@ -175,6 +175,7 @@ async fn history_byte_budget_returns_latest_tail_and_cursor_keeps_every_event() 
                 mime_type: "image/png".into(),
                 data_base64: "a".repeat(HISTORY_PAGE_BYTES / 2),
             }],
+            send_key: None,
         };
         seqs.push(h.store.append_event(Some(&session.id), event).await?.seq);
     }

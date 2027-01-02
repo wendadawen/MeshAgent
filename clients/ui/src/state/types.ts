@@ -237,6 +237,8 @@ export interface Timeline {
 export interface Draft {
   text: string;
   images: ImageAttachment[];
+  /** 开头这段文字与前几张图来自一次未确认是否送达的发送；Hub 带回同一个键时从草稿里去掉。 */
+  unsent?: { key: string; text: string; images: number };
 }
 
 /** 回合变更连续审阅清单中的单个文件条目。 */

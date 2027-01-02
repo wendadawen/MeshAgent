@@ -3,7 +3,7 @@
 import { hasOwn, isSafeKey, ownGet } from "../lib/utils";
 import { clearPersistedDraftsForHub, persistHubDraft } from "./draftPersistence";
 import type { AgentModelSelection } from "./modelPrefs";
-import type { Draft, PermissionMode, ProviderKind } from "./types";
+import type { Draft, ImageAttachment, PermissionMode, ProviderKind } from "./types";
 
 export interface NewChatDraft {
   key: string;
@@ -82,38 +82,47 @@ export function patchNewChatDraft(
   };
 }
 
-const draftSendKeys = new WeakMap<Draft, string>();
-
-/** 读取挂在草稿快照引用上的重试幂等键（未绑定时返回 undefined）。 */
-export function readDraftSendKey(draft: Draft | undefined | null): string | undefined {
-  return draft ? draftSendKeys.get(draft) : undefined;
+/** 修改草稿内容；开头仍是未确认的原文时保留其标记。 */
+export function reviseDraft(
+  cur: Draft | undefined,
+  text: string,
+  images: ImageAttachment[] = cur?.images ?? EMPTY_DRAFT.images,
+): Draft {
+  const unsent = cur?.unsent;
+  const intact =
+    unsent &&
+    text.startsWith(unsent.text) &&
+    images.length >= unsent.images &&
+    cur.images.slice(0, unsent.images).every((img, i) => img === images[i]);
+  return { text, images, ...(intact ? { unsent } : {}) };
 }
 
-/** 为草稿快照绑定发送幂等键（仅与当前不可变对象关联，用户编辑产生新对象时自动失效）。 */
-export function attachDraftSendKey(draft: Draft, key: string): Draft {
-  draftSendKeys.set(draft, key);
-  return draft;
+/** 草稿仍是未确认的原文时返回其发送键，原样重发由 Hub 去重。 */
+export function resendKeyOf(draft: Draft): string | undefined {
+  const unsent = draft.unsent;
+  return unsent && draft.text === unsent.text && draft.images.length === unsent.images
+    ? unsent.key
+    : undefined;
 }
+
+export const markUnsent = (draft: Draft, key: string): Draft => ({
+  text: draft.text,
+  images: draft.images,
+  unsent: { key, text: draft.text, images: draft.images.length },
+});
 
 const hasDraft = (draft: Draft | undefined | null): draft is Draft =>
   Boolean(draft && (draft.text.length > 0 || draft.images.length > 0));
 
-function mergeDrafts(first: Draft, second: Draft | undefined, maxImages?: number): Draft {
-  const hasSecond = hasDraft(second);
-  const images = hasSecond ? [...first.images, ...second.images] : first.images;
+function mergeDrafts(first: Draft, second: Draft | undefined): Draft {
+  if (!hasDraft(second)) return first;
   const text =
-    hasSecond && first.text.trim() && second.text.trim()
+    first.text.trim() && second.text.trim()
       ? `${first.text}\n${second.text}`
       : first.text.trim()
         ? first.text
-        : second?.text || first.text || "";
-  const sliced = maxImages ? images.slice(0, maxImages) : images;
-  const merged: Draft = { text, images: sliced };
-  // 仅当未拼入新草稿且图片未被截断时延续原幂等键；内容发生变化必须换新键。
-  const key =
-    !hasSecond && sliced.length === first.images.length ? draftSendKeys.get(first) : undefined;
-  if (key) draftSendKeys.set(merged, key);
-  return merged;
+        : second.text || first.text;
+  return reviseDraft(first, text, [...first.images, ...second.images]);
 }
 
 function pruneDrafts(drafts: Record<string, Draft>): Record<string, Draft> {
@@ -415,12 +424,11 @@ export function syncHubDraftText(
     const cur = ownGet(drafts, sessionId);
     if ((cur?.text ?? "") === text) return null;
     persistHubDraft(targetHubId, sessionId, text);
-    const images = cur?.images ?? EMPTY_DRAFT.images;
-    if (!isCurrent && text.length === 0 && images.length === 0) {
+    if (!isCurrent && text.length === 0 && !cur?.images.length) {
       const { [sessionId]: _empty, ...rest } = drafts;
       return { drafts: rest };
     }
-    return { drafts: { ...drafts, [sessionId]: { text, images } } };
+    return { drafts: { ...drafts, [sessionId]: reviseDraft(cur, text) } };
   });
 }
 
@@ -430,12 +438,30 @@ export function prependHubDraft(
   targetHubId: string | null,
   sessionId: string,
   draft: Draft,
-  maxImages?: number,
 ): DraftPatch {
   if (!isSafeKey(sessionId)) return {};
   return patchTargetHub(s, targetHubId, (drafts) => {
-    const merged = mergeDrafts(draft, ownGet(drafts, sessionId), maxImages);
+    const merged = mergeDrafts(draft, ownGet(drafts, sessionId));
     persistHubDraft(targetHubId, sessionId, merged.text);
     return { drafts: { ...drafts, [sessionId]: merged } };
+  });
+}
+
+/** Hub 已收到这次发送：去掉回填在草稿开头的原文，保留其后新写的内容。 */
+export function dropReceivedDraft(
+  s: DraftSlice,
+  targetHubId: string | null,
+  sessionId: string,
+  key: string,
+): DraftPatch {
+  return patchTargetHub(s, targetHubId, (drafts) => {
+    const cur = ownGet(drafts, sessionId);
+    if (!cur?.unsent || cur.unsent.key !== key) return null;
+    const rest: Draft = {
+      text: cur.text.slice(cur.unsent.text.length).replace(/^\r?\n/, ""),
+      images: cur.images.slice(cur.unsent.images),
+    };
+    persistHubDraft(targetHubId, sessionId, rest.text);
+    return { drafts: { ...drafts, [sessionId]: rest } };
   });
 }

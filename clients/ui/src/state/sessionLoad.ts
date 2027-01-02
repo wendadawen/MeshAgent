@@ -4,7 +4,8 @@ import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
-import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
+import { confirmSends, sendKeysOf } from "./ingest";
+import { pendingSendsOf } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
 import { currentHubEpoch, expectReply, invoke, invokeWithQuietWait, isHubEpoch } from "./rpc";
 import { mergeSessionSnapshot } from "./sessionIndex";
@@ -59,7 +60,6 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   const targetHubId = s0.hubId;
   const targetSess = s0.sessions.find((x) => x.id === sessionId);
   const existedAtStart = Boolean(targetSess);
-  const prevLastSeq = s0.timelines[sessionId]?.lastSeq ?? 0;
   if (!s0.timelines[sessionId] && targetSess?.status !== "waiting_approval") {
     // 切换至尚未加载的会话时异步水合离线快照，绑定 (hubId, sessionId) 水合代际防过期回包覆写。
     const hydrationToken = captureHydrationGen(targetHubId, sessionId);
@@ -115,6 +115,8 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   loadingBuffers.set(sessionId, buffer);
   if (s0.sessionLoadErrors[sessionId]) clearSessionLoadError(sessionId);
   let shouldRetryStale = false;
+  // 请求发出前已受理的消息必然在这次返回的历史或排队里。
+  const acceptedBefore = pendingSendsOf(sessionId).flatMap((x) => (x.accepted ? [x.key] : []));
   try {
     const reply = await invokeWithQuietWait(
       {
@@ -262,24 +264,12 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
             ...next,
           };
         });
-        // get_session 直接带回的真实 user_message 也应消除对应本地乐观发送气泡；
-        // 冷加载（prevLastSeq=0）时携带 imageDigest 与事件时间戳，在 consumePendingSend 内按 pendingSend.ts - 容差匹配，
-        // 避免 detail.session.updated_at 被助手回复推新后漏消或历史同文误消。
-        if (hasPendingSends(sessionId)) {
-          for (const env of detail.events) {
-            if (env.event.type !== "user_message") continue;
-            if (prevLastSeq > 0 && env.seq <= prevLastSeq) continue;
-            const images = env.event.images ?? [];
-            consumePendingSend(
-              sessionId,
-              env.event.text,
-              images.length,
-              undefined,
-              computePendingImageDigest(images),
-              prevLastSeq > 0 ? undefined : env.ts,
-            );
-          }
-        }
+        confirmSends(
+          useMesh,
+          sessionId,
+          new Set([...acceptedBefore, ...sendKeysOf([...detail.events, ...buffer.events])]),
+          true,
+        );
         scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);
       }
     }
