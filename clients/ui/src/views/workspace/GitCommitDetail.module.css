@@ -267,6 +267,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
 }
 
