@@ -388,6 +388,7 @@ export function FilePreviewPane(props: {
       ref={rootRef}
       tabIndex={-1}
       data-diff-search-scope=""
+      data-pane-detail={props.embeddedInSplit ? undefined : ""}
       className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={ctrl.isFullscreen || undefined}
       role={ctrl.isFullscreen ? "dialog" : undefined}

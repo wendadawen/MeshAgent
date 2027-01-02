@@ -427,7 +427,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
 
   const showTabBar = splitWorkbench
     ? openTabs.length > 0
-    : Boolean(preview) && openTabs.length >= 2;
+    : !narrow && Boolean(preview) && openTabs.length >= 2;
   const editorClass = splitWorkbench ? workbenchStyles.editorArea : chrome.paneCol;
   const treeClass = splitWorkbench
     ? `${workbenchStyles.treeSidebar} ${styles.treeRoot}`

@@ -219,6 +219,11 @@
     background: var(--color-bg);
   }
 
+  /* 手机打开文件或差异后只留详情自己的一行表头。 */
+  .panel:has(> .body > .tabPane:not([hidden]) [data-pane-detail]) > .tabBar {
+    display: none;
+  }
+
   .tab {
     height: 34px;
     padding: 0 9px;

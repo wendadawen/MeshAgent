@@ -50,6 +50,48 @@
   padding: 8px 10px;
 }
 
+/* 文件与差异详情共用的单行表头：手机上它是面板唯一的表头。 */
+.detailHead {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  align-items: center;
+  height: 38px;
+  padding: 0 8px;
+  background: var(--color-bg);
+}
+
+.pathStack {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.pathName {
+  overflow: hidden;
+  padding-inline: 2px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pathStack .monoScroll {
+  flex: none;
+  padding-inline: 0;
+  font-size: var(--fs-2xs);
+  line-height: 20px;
+  color: var(--color-text-3);
+}
+
+.pathStack .pathInner {
+  margin-left: 0;
+  padding-left: 2px;
+}
+
 .paneList {
   flex: 1;
   min-height: 0;
@@ -262,6 +304,12 @@
     padding: 4px 6px;
     gap: 4px;
   }
+
+  .detailHead {
+    gap: 2px;
+    height: var(--top-h);
+    padding: 0 8px 0 6px;
+  }
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
@@ -270,5 +318,18 @@
     min-width: 20px;
     justify-content: center;
     padding: 0 3px;
+  }
+}
+
+@media (max-width: 959px) {
+  .pathStack .pathSeg {
+    height: 20px;
+    min-width: 0;
+    padding: 0 2px;
+    color: var(--color-text-3);
+  }
+
+  .pathStack .pathSeg:first-child {
+    padding-left: 0;
   }
 }

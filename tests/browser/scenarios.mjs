@@ -138,6 +138,9 @@ async function navigate(m) {
     .getByText(/打开了真实文件/)
     .first()
     .waitFor();
+  // 打开文件后标签行让位，整屏只剩文件自己的一个返回。
+  const backs = p.locator("aside").getByRole("button", { name: /^返回/ });
+  assert.equal(await backs.count(), 1);
   await p.getByTitle("返回文件树").click();
   await p.getByText("sample.txt", { exact: true }).first().waitFor();
   await p.locator("aside").getByRole("button", { name: "返回", exact: true }).click();

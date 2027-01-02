@@ -158,14 +158,14 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
       : (props.backTitle ?? "返回文件树");
 
   return (
-    <div className={styles.previewHead}>
+    <div className={chrome.detailHead} data-detail-head="">
       {!showTreeToggle || props.showSplitBack ? (
         <IconButton
-          size="row"
+          size={narrow ? "md" : "row"}
           title={resolvedBackTitle}
           onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
         >
-          <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
+          <Icon name={props.isFullscreen ? "x" : "back"} size={narrow ? 15 : 14} />
         </IconButton>
       ) : null}
       {showTreeToggle ? (
@@ -245,11 +245,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             onClick={props.onToggleSearch}
           >
             <Icon name="search" size={14} />
-          </IconButton>
-        ) : null}
-        {!props.isFullscreen && narrow ? (
-          <IconButton size="row" title="全屏阅读" onClick={props.onEnterFullscreen}>
-            <Icon name="maximize" size={14} />
           </IconButton>
         ) : null}
         <div className={styles.moreAnchor} ref={moreRef}>

@@ -11,7 +11,7 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
-:global([data-platform="macos"]:not([data-fullscreen])) .fullscreen .previewHead {
+:global([data-platform="macos"]:not([data-fullscreen])) .fullscreen [data-detail-head] {
   padding-left: calc(var(--macos-traffic-w) + 12px);
 }
 
@@ -61,12 +61,6 @@
 
 :global([data-split-workbench="true"]) .size {
   display: none;
-}
-
-:global([data-split-workbench="true"]) .previewHead {
-  height: 36px;
-  min-height: 36px;
-  padding: 0 8px;
 }
 
 .rowWrap {
@@ -266,24 +260,12 @@
   white-space: nowrap;
 }
 
-.previewHead {
-  display: flex;
-  flex: none;
-  flex-wrap: nowrap;
-  gap: 4px;
-  align-items: center;
-  height: 38px;
-  min-height: 38px;
-  padding: 0 8px;
-  background: var(--color-bg);
-}
-
-.previewHead [data-path-breadcrumbs] {
+[data-detail-head] [data-path-breadcrumbs] {
   flex: 1 1 0;
   min-width: 0;
 }
 
-.previewHead [data-path-breadcrumbs].inlinePath {
+[data-detail-head] [data-path-breadcrumbs].inlinePath {
   flex: 1 1 120px;
   min-width: 0;
   margin-left: 8px;
@@ -523,25 +505,6 @@
   flex: none;
   height: var(--v-h, 0px);
   pointer-events: none;
-}
-
-@media (max-width: 639px) {
-  .previewHead [data-path-breadcrumbs].inlinePath {
-    display: none;
-  }
-}
-
-@media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .previewHead {
-    flex-wrap: nowrap;
-    gap: 2px;
-    min-height: 44px;
-    padding: 4px 6px;
-  }
-
-  .previewActions {
-    gap: 2px;
-  }
 }
 
 @media (hover: hover) and (pointer: fine) {

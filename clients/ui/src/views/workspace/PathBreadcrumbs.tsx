@@ -3,6 +3,7 @@
 import { Fragment, useLayoutEffect, useMemo, useRef } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
+import { useNarrow } from "../hooks";
 import { sanitizeBidiDisplay } from "./filesTreeHelpers";
 import chrome from "./workspaceChrome.module.css";
 
@@ -46,13 +47,34 @@ export function extractParentDir(path: string): string {
   return path.slice(0, idx);
 }
 
-export function PathBreadcrumbs(props: {
+interface PathBreadcrumbsProps {
   path: string;
   alignEnd?: boolean;
   dirOnly?: boolean;
   className?: string;
   onSelectDir?: (dirPath: string) => void;
-}) {
+}
+
+/** 手机上文件名单独一行，目录以小字放在下面左右滑动；其他宽度保持单行路径。 */
+export function PathBreadcrumbs(props: PathBreadcrumbsProps) {
+  const narrow = useNarrow();
+  if (!narrow || props.dirOnly) return <PathLine {...props} />;
+  const dir = extractParentDir(props.path);
+  return (
+    <div className={chrome.pathStack}>
+      <span className={chrome.pathName}>
+        <bdi>
+          {sanitizeBidiDisplay(
+            dir ? props.path.slice(dir.length).replace(/^[/\\]/, "") : props.path,
+          )}
+        </bdi>
+      </span>
+      {dir ? <PathLine {...props} dirOnly /> : null}
+    </div>
+  );
+}
+
+function PathLine(props: PathBreadcrumbsProps) {
   const { path, alignEnd = false, dirOnly = false, className, onSelectDir } = props;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const parsed = useMemo(() => splitPathBreadcrumbs(path), [path]);

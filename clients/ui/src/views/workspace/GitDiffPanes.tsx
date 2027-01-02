@@ -197,8 +197,12 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
     fileCount >= 2;
 
   return (
-    <div className={chrome.root} data-diff-search-scope="">
-      <div className={chrome.paneHeader}>
+    <div
+      className={chrome.root}
+      data-diff-search-scope=""
+      data-pane-detail={embeddedInSplit ? undefined : ""}
+    >
+      <div className={chrome.detailHead} data-detail-head="">
         {embeddedInSplit ? (
           onToggleSidebar ? (
             <IconButton
@@ -213,7 +217,7 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
           ) : null
         ) : (
           <IconButton title="返回" onClick={onClose}>
-            <Icon name="back" size={14} />
+            <Icon name="back" size={15} />
           </IconButton>
         )}
         <PathBreadcrumbs
