@@ -3,9 +3,9 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
-import { IconButton, StatusDot, type DotTone } from "../../components/controls";
+import { IconButton, StatusDot } from "../../components/controls";
 import { Popover } from "../../components/overlays";
-import { markSessionRead, rename, selectSession } from "../../state/actions";
+import { goBack, markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
 import { limit, safeBidiText, tailPath, titleOf, tokens } from "../../lib/format";
@@ -15,8 +15,9 @@ import { sessionById } from "../../state/sessionIndex";
 import { useTriageSummary } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { copyText, setNarrowView, togglePanel } from "../../state/ui";
+import { copyText, togglePanel } from "../../state/ui";
 import { useDismiss } from "../hooks";
+import { toneOf } from "../sidebar/SessionRow";
 import { SessionInfo } from "./SessionInfo";
 import styles from "./TopBar.module.css";
 
@@ -211,43 +212,18 @@ export const TopBar = memo(
       void markSessionRead(session.id);
     }, [session.id, props.narrow]);
 
-    const hasParent = Boolean(parent);
     const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
-    const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
-    const parentTone: DotTone = !parent
-      ? "idle"
-      : parent.status === "waiting_approval"
-        ? "waiting"
-        : parent.status === "running"
-          ? "running"
-          : parent.status === "error" && !parent.archived
-            ? "error"
-            : parent.unread && !parent.archived
-              ? "unread"
-              : "idle";
+    const parentTone = parent ? toneOf(parent, parent.unread) : "idle";
     const commitHubId = hubId;
     const rawSessionTitle = titleOf(session);
     const safeSessionTitle = safeBidiText(rawSessionTitle);
     const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
     const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
-    const navigateBack = () => {
-      markVisibleRead();
-      const s = useMesh.getState();
-      if (session.parent_id && sessionById(s.sessions, session.parent_id)) {
-        selectSession(session.parent_id);
-      } else {
-        setNarrowView("list");
-      }
-    };
 
     return (
       <header className={styles.top} onPointerDownCapture={markVisibleRead}>
         {props.narrow ? (
-          <IconButton
-            title={hasParent ? parentBackTitle : "返回"}
-            aria-label={hasParent ? "返回主会话" : "返回"}
-            onClick={navigateBack}
-          >
+          <IconButton title="返回" onClick={goBack}>
             <Icon name="back" />
           </IconButton>
         ) : props.collapsed ? (
@@ -264,15 +240,15 @@ export const TopBar = memo(
           />
         ) : null}
 
-        <div className={styles.titleWrap}>
-          {!props.narrow && hasParent ? (
+        <div className={parent ? `${styles.titleWrap} ${styles.titleWrapChild}` : styles.titleWrap}>
+          {parent ? (
             <>
               <button
                 type="button"
                 className={styles.parentCrumb}
-                title={parentBackTitle}
+                title={`返回主会话：${parentTitle}`}
                 aria-label="返回主会话"
-                onClick={navigateBack}
+                onClick={() => selectSession(parent.id)}
               >
                 {parentTone !== "idle" ? <StatusDot tone={parentTone} /> : null}
                 <span className={styles.parentCrumbName}>
@@ -295,9 +271,7 @@ export const TopBar = memo(
               if (sessionById(s.sessions, session.id)?.archived) return;
               void rename(session.id, next);
             }}
-            className={
-              !props.narrow && hasParent ? `${styles.title} ${styles.titleChild}` : styles.title
-            }
+            className={parent ? `${styles.title} ${styles.titleChild}` : styles.title}
             inputClassName={styles.titleInput}
             cancelTick={cancelTitleTick}
             onEditingChange={setEditingTitle}

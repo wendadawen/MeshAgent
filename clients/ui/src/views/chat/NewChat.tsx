@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
-import { startChat } from "../../state/actions";
+import { goBack, startChat } from "../../state/actions";
 import { getNewChatProviderSelection, type NewChatDraft } from "../../state/drafts";
 import { baseName, homePath, VENDOR_NAME } from "../../lib/format";
 import type { ErrorCode } from "../../protocol";
@@ -20,7 +20,7 @@ import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ProviderKind } from "../../state/types";
-import { setNarrowView, updateNewChat } from "../../state/ui";
+import { updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
 import { useModalBack } from "../hooks";
@@ -342,7 +342,7 @@ export function NewChat(props: {
       {props.narrow || props.collapsed ? (
         <header className={styles.header}>
           {props.narrow ? (
-            <IconButton title="返回会话列表" onClick={() => setNarrowView("list")}>
+            <IconButton title="返回会话列表" onClick={goBack}>
               <Icon name="back" />
             </IconButton>
           ) : (

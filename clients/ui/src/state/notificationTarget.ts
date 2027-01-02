@@ -9,7 +9,7 @@ import { ensureLoaded } from "./sessionLoad";
 import { markSessionRead } from "./sessionRead";
 import { toast, useMesh } from "./store";
 import { touchTimeline } from "./timelineCache";
-import { takePendingComposerInsert } from "./ui";
+import { nextReturnStack, takePendingComposerInsert } from "./ui";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
 const PERMANENT_CONNECT_ERRORS = new Set([
@@ -361,6 +361,7 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     const switching = s.activeId !== session.id;
     return {
       ...stashCurrentNewChat(s),
+      returnStack: nextReturnStack(s, session.id),
       activeId: session.id,
       newChat: null,
       mode: "chat",

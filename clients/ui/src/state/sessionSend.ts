@@ -102,6 +102,7 @@ export function openNewChat(
   resetComposerInserts();
   useMesh.setState((s) => ({
     activeId: null,
+    returnStack: [],
     mode: "chat",
     narrowView: "chat",
     dialog: null,

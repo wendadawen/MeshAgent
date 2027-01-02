@@ -248,6 +248,12 @@ export interface ReviewFileItem {
   diff?: string;
 }
 
+/** 手机上从一个会话去另一个会话时离开的位置，返回时回到这里。 */
+export interface ReturnPoint {
+  sessionId: string;
+  view: "chat" | "panel";
+}
+
 /** 跨页跳转进工作区「文件」或「Git」前记录的原始位置，用于返回键精准回到上一页。 */
 export type WorkspaceReturnTarget =
   { kind: "chat"; prevTab: PanelTab } | { kind: "tab"; tab: PanelTab };

@@ -97,11 +97,10 @@ function canHoverPrefetch(): boolean {
 
 /** 左侧状态点仅反映会话对话状态，不再混入后台热进程存活呼吸灯以免产生“仍在运行”的误解。 */
 export function toneOf(session: Session, unread: boolean): DotTone {
+  if (needsUser(session)) return "waiting";
   switch (session.status) {
     case "running":
       return "running";
-    case "waiting_approval":
-      return "waiting";
     case "error":
       return unread && !session.archived ? "error" : "idle";
     default:
@@ -166,12 +165,11 @@ export const SessionRow = memo(function SessionRow(props: {
   const waitingCollab = Boolean(props.waitingCollab);
   const busyChildCount = props.busyChildCount ?? 0;
   const baseTone: DotTone = toneOf(session, props.unread);
-  const tone: DotTone =
-    waitingCollab || needsUser(session)
-      ? "waiting"
-      : busyChildCount > 0 && baseTone === "idle"
-        ? "running"
-        : baseTone;
+  const tone: DotTone = waitingCollab
+    ? "waiting"
+    : busyChildCount > 0 && baseTone === "idle"
+      ? "running"
+      : baseTone;
   const attention: SessionAttention = attentionOf(
     { ...session, unread: props.unread },
     waitingCollab,

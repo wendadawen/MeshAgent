@@ -10,11 +10,8 @@ import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
-import { AppShell } from "../src/views/AppShell";
-import { TopBar } from "../src/views/chat/TopBar";
 import { testConnectedState } from "./fixtures/bridge";
-import { resetMeshState, testSession, testTask, testTimeline } from "./fixtures/domain";
-import { stubMatchMedia } from "./fixtures/stubs";
+import { resetMeshState, testSession, testTask } from "./fixtures/domain";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -424,46 +421,6 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(childRow?.className).toMatch(/childRowOn/);
     expect(parentRow?.className).not.toMatch(/rowOn/);
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
-  });
-
-  it("移动端在子会话中仅保留单个返回按钮，顶栏返回与系统返回手势优先回到父会话", () => {
-    stubMatchMedia(true);
-    const parent = makeSession({ id: "p-mob", title: "移动主会话" });
-    const child = makeSession({ id: "c-mob", parent_id: "p-mob", title: "移动子会话" });
-    useMesh.setState({
-      sessions: [parent, child],
-      activeId: "c-mob",
-      mode: "chat",
-      narrowView: "chat",
-      timelines: {
-        "p-mob": testTimeline([]),
-        "c-mob": testTimeline([]),
-      },
-    });
-
-    // TopBar 窄屏仅渲染一个返回主会话按钮（不再出现双返回按钮），点击直返父会话。
-    const selectSpy = vi.spyOn(actionsMod, "selectSession");
-    const top = render(<TopBar session={child} narrow collapsed={false} onExpand={() => {}} />);
-    const backButtons = top.getAllByRole("button", { name: /返回/ });
-    expect(backButtons).toHaveLength(1);
-    fireEvent.click(backButtons[0]!);
-    expect(selectSpy).toHaveBeenCalledWith("p-mob");
-    top.unmount();
-
-    // AppShell 移动端系统返回手势：在子会话中先回到父会话，再按一次才退到会话列表。
-    selectSpy.mockRestore();
-    useMesh.setState({ activeId: "c-mob", narrowView: "chat", mode: "chat" });
-    render(<AppShell />);
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(useMesh.getState().activeId).toBe("p-mob");
-    expect(useMesh.getState().narrowView).toBe("chat");
-
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(useMesh.getState().narrowView).toBe("list");
   });
 
   it("活跃子代理超过 3 个时默认折叠为「更多 (N)」可展开收起，且置顶含子会话包层标记 data-row-bundle 不叠加缩进", () => {

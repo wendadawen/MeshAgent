@@ -329,11 +329,46 @@
   }
 
   .title {
+    max-width: 100%;
     margin-left: 0;
     padding: 2px var(--space-1);
     font-size: var(--fs-lg);
     font-weight: 600;
     letter-spacing: var(--ls-tight);
+  }
+
+  /* 子会话标题上方一行主会话名，点它去主会话。 */
+  .titleWrapChild {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+
+  .titleChild {
+    padding-block: 0;
+    font-size: var(--fs-body);
+    line-height: 1.4;
+  }
+
+  .parentCrumb {
+    position: relative;
+    flex: none;
+    max-width: 100%;
+    margin: 0;
+    padding: 0 var(--space-1);
+    font-size: var(--fs-2xs);
+    line-height: 1.4;
+  }
+
+  .parentCrumb::before {
+    content: "";
+    position: absolute;
+    inset: -10px -8px -2px;
+  }
+
+  .parentCrumb > [data-tone],
+  .crumbSep {
+    display: none;
   }
 
   .titleInput {

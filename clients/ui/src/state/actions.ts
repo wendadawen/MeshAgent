@@ -19,7 +19,7 @@ import { clearNotificationTarget } from "./notificationTarget";
 import { scheduleShellCacheWrite } from "./offlineCache";
 import { usePrefs } from "./prefs";
 import { expectReply, invokeWithQuietWait, runEpoch, withLock } from "./rpc";
-import { isStatusBusy } from "./types";
+import { isStatusBusy, type ReturnPoint } from "./types";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
 import { reorderPinned } from "./sessionOps";
 import { markSessionRead as markSessionReadCore } from "./sessionRead";
@@ -32,9 +32,9 @@ import {
   startChat,
 } from "./sessionSend";
 import { toast, useMesh } from "./store";
-import { upsertFreshSession } from "./sessionIndex";
+import { sessionById, upsertFreshSession } from "./sessionIndex";
 import { touchTimeline } from "./timelineCache";
-import { takePendingComposerInsert } from "./ui";
+import { nextReturnStack, setNarrowView, takePendingComposerInsert } from "./ui";
 
 export {
   cancelQueued,
@@ -71,6 +71,23 @@ export function markSessionRead(sessionId: string, options?: { allowHidden?: boo
 }
 
 export function selectSession(sessionId: string) {
+  showSession(sessionId, "chat", nextReturnStack(useMesh.getState(), sessionId));
+}
+
+/** 手机返回一层：工作区回对话，对话回到来时的那一处，没有来路就回首页。 */
+export function goBack() {
+  const s = useMesh.getState();
+  if (s.narrowView === "panel") {
+    setNarrowView(sessionById(s.sessions, s.activeId) ? "chat" : "list");
+    return;
+  }
+  const at = s.returnStack.findLastIndex((p) => sessionById(s.sessions, p.sessionId));
+  const point = s.returnStack[at];
+  if (point) showSession(point.sessionId, point.view, s.returnStack.slice(0, at));
+  else setNarrowView("list");
+}
+
+function showSession(sessionId: string, view: ReturnPoint["view"], returnStack: ReturnPoint[]) {
   touchTimeline(sessionId);
   clearNotificationTarget();
   const prev = useMesh.getState();
@@ -88,7 +105,8 @@ export function selectSession(sessionId: string) {
       activeId: sessionId,
       newChat: null,
       mode: "chat",
-      narrowView: "chat",
+      narrowView: view,
+      returnStack,
       // 跨会话切换时清理不属于目标会话的未消费脉冲请求，防止切回原会话幽灵触发。
       ...(switching && s.fileOpenRequest?.sessionId !== sessionId ? { fileOpenRequest: null } : {}),
       ...(switching && s.gitCommitRequest?.sessionId !== sessionId

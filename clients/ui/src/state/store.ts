@@ -42,6 +42,7 @@ import type {
   ProviderKind,
   ProviderQuota,
   QueuedMessage,
+  ReturnPoint,
   Session,
   SessionProcessInfo,
   Timeline,
@@ -93,6 +94,8 @@ interface HubScopedState {
   /** 按 Hub + 父子 + 轮次归属缓存的只读协作过程事件。 */
   collabTurnEvents: Record<string, CollabTurnEventsState>;
   panels: Record<string, PanelState>;
+  /** 手机会话间跳转的来路，末尾是上一处；空表示返回首页。 */
+  returnStack: ReturnPoint[];
   /** 跨组件向指定会话输入框插入引用文本的脉冲信号。 */
   composerInsert: { sessionId: string; text: string; tick: number } | null;
   /** 跨组件请求在工作区「文件」标签页直接打开指定文件（可直达 Diff 审阅与本轮连续翻阅）或定位指定目录。 */
@@ -189,6 +192,7 @@ export function createEmptyHubState(): HubScopedState {
     activeId: null,
     sessionLoadGen: 0,
     panels: {},
+    returnStack: [],
     composerInsert: null,
     fileOpenRequest: null,
     gitCommitRequest: null,
