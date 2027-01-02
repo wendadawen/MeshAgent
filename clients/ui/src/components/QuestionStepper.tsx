@@ -10,7 +10,7 @@ import {
   isNativeImeEvent,
   isPlainEnter,
   parseDigitHotkey,
-  useCompositionGuard,
+  shouldIgnoreImeKeyDown,
 } from "./keys";
 import styles from "./QuestionStepper.module.css";
 
@@ -114,7 +114,6 @@ export function QuestionStepper(props: {
     latestPickedRef.current = safePicked;
   }
   const [customFocused, setCustomFocused] = useState(false);
-  const ime = useCompositionGuard();
 
   const clearAdvanceTimer = useCallback(() => {
     if (advanceTimerRef.current !== null) {
@@ -387,10 +386,8 @@ export function QuestionStepper(props: {
               }}
               onBlur={() => setCustomFocused(false)}
               onChange={(e) => onDraftChange({ singleDraft: e.target.value })}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
-                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (shouldIgnoreImeKeyDown(e)) return;
                 if (isPlainEnter(e)) {
                   e.preventDefault();
                   submitSingle();
@@ -422,10 +419,8 @@ export function QuestionStepper(props: {
                 draft.customs && typeof draft.customs === "object" ? draft.customs : {};
               onDraftChange({ customs: { ...baseCustoms, [currentItemKey]: e.target.value } });
             }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) return;
+              if (shouldIgnoreImeKeyDown(e)) return;
               if (isPlainEnter(e) && isLast && canSubmit) {
                 e.preventDefault();
                 submitAll();

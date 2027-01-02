@@ -275,7 +275,6 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
   onHoverIndex: (idx: number) => void;
   onSelect: (path: string) => void;
   onDismiss?: () => void;
-  onInteractStart?: () => void;
 }) {
   const {
     listboxId = "file-mention-listbox",
@@ -286,7 +285,6 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
     onHoverIndex,
     onSelect,
     onDismiss,
-    onInteractStart,
   } = props;
   const popRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -356,8 +354,6 @@ export const FileMentionPopover = memo(function FileMentionPopover(props: {
       tabIndex={-1}
       className={styles.popover}
       data-file-mention="true"
-      onPointerDownCapture={onInteractStart}
-      onTouchStartCapture={onInteractStart}
       onPointerDown={(e) => {
         // 桌面端点击弹层头部/空白/选项均保持输入框焦点；触屏与列表原生滚动条不阻断默认行为。
         if (e.pointerType === "touch") return;

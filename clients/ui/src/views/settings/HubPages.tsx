@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { HubNetworkDiagnostics } from "../../bridge/interface";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Tag, TextInput } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { normalizeRelayUrl, relAgo } from "../../lib/format";
 import * as hubActions from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
@@ -269,20 +269,18 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
   const [diagBusy, setDiagBusy] = useState(false);
   const diagSeqRef = useRef(0);
   const saveLock = useHubActionLock<"save" | "mode">();
-  const ime = useCompositionGuard();
   const canDiagnose = canDiagnoseHubNetwork();
 
   // 只在切换 Hub 时重置草稿与提示。连接抖动与远端回写不覆盖未保存内容，重连也不自动抹掉离线 ?token= 警示。
   useEffect(() => {
     saveLock.reset();
-    ime.reset();
     diagSeqRef.current += 1;
     setDraftRelay(null);
     setRelayError(null);
     setOfflineTokenNotice(false);
     setDiag(null);
     setDiagBusy(false);
-  }, [hubId, saveLock.reset, ime.reset]);
+  }, [hubId, saveLock.reset]);
 
   const runDiagnose = async () => {
     if (!hubId || diagBusy) return;
@@ -419,10 +417,8 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
                   if (relayError) setRelayError(null);
                   if (offlineTokenNotice) setOfflineTokenNotice(false);
                 }}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
                 onKeyDown={(e) => {
-                  if (ime.shouldIgnoreKeyDown(e)) return;
+                  if (shouldIgnoreImeKeyDown(e)) return;
                   if (e.key === "Enter" && dirty && !saving) {
                     e.preventDefault();
                     void saveRelay();

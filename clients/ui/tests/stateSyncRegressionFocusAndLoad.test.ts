@@ -119,7 +119,7 @@ afterEach(() => {
 });
 
 describe("focusSync 与 streamWatch 回归", () => {
-  it("单调 pushSeq 防 ABA 锁死与失焦重入确认屏障，同 Hub 断线保过滤并支持退避重试与 WKWebView blur 强同步", async () => {
+  it("单调 pushSeq 防 ABA 锁死与失焦重入确认屏障，同 Hub 断线保过滤并支持退避重试与 blur 强同步", async () => {
     const s1 = testSession({ id: "s1", title: "A" });
     const s2 = testSession({ id: "s2", title: "B" });
     const gates: Array<ReturnType<typeof deferred<Reply>>> = [];

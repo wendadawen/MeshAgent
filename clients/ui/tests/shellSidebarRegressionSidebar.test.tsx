@@ -99,10 +99,8 @@ describe("侧栏 BiDi、QuickSwitcher、HubMenu、InboxMenu 与 QuotaStrip", () 
     expect(screen.getByRole("listbox", { name: "会话列表" })).toBeTruthy();
     expect(screen.getAllByRole("option")[0]?.getAttribute("tabindex")).toBe("-1");
 
-    // IME compositionend 后伴随 Escape 不误关弹层
-    fireEvent.compositionStart(combo);
-    fireEvent.compositionEnd(combo);
-    fireEvent.keyDown(combo, { key: "Escape" });
+    // 组词中的 Escape 只取消候选，不关弹层
+    fireEvent.keyDown(combo, { key: "Escape", isComposing: true });
     expect(onClose).not.toHaveBeenCalled();
 
     // 面板内 pointerDown 后拖到遮罩 click 不关闭弹层

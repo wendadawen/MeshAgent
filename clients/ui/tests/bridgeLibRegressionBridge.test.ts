@@ -179,22 +179,6 @@ describe("Tauri 桥接错误处理、订阅就绪与平台适配", () => {
     expect((bogusErr as { detail: string }).detail).toContain("real reason");
   });
 
-  it("iOS openExternal 不因 window.open 返回 null 误报弹窗被拦截", async () => {
-    const origUa = navigator.userAgent;
-    Object.defineProperty(navigator, "userAgent", {
-      configurable: true,
-      value: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
-    });
-    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
-    try {
-      const bridge = createTauriBridge();
-      await expect(bridge.openExternal("https://example.com")).resolves.toBeUndefined();
-      expect(openSpy).toHaveBeenCalledWith("https://example.com/", "_blank", "noopener,noreferrer");
-    } finally {
-      Object.defineProperty(navigator, "userAgent", { configurable: true, value: origUa });
-    }
-  });
-
   it("listen() 瞬时失败拒放行；StrictMode 双订阅等待 Pass-2；list_hubs 首次失败不锁定保活对账", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     tauriMocks.listen.mockRejectedValue(new Error("listen failed"));

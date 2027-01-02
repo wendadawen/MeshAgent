@@ -354,7 +354,6 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
   padding: 14px 16px;
@@ -364,7 +363,6 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
   padding: 8px 10px;
@@ -397,7 +395,6 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
   padding: 6px 0;
@@ -445,7 +442,6 @@
   text-align: right;
   font-size: var(--fs-sm);
   color: var(--color-text-4);
-  -webkit-user-select: none;
   user-select: none;
 }
 

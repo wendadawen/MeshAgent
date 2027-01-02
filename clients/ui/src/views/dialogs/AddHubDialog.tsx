@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { useMountedRef } from "../../components/asyncHooks";
 import { Button, TextInput } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { Dialog, useRegisterOverlayMask } from "../../components/overlays";
 import { toast, useMesh } from "../../state/store";
 import { capabilities, refreshLocalHub, requestCamera } from "../../state/connection";
@@ -43,7 +43,6 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(Boolean(props.initialScan && canScan));
   useRegisterOverlayMask(scanning);
-  const ime = useCompositionGuard();
   const mountedRef = useMountedRef();
   const busyRef = useRef(false);
   useEffect(() => {
@@ -173,16 +172,8 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
             setCode(e.target.value);
             if (error) setError("");
           }}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
-            if (ime.shouldIgnoreKeyDown(e)) {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-              }
-              return;
-            }
+            if (shouldIgnoreImeKeyDown(e)) return;
             if (e.key === "Enter") {
               e.preventDefault();
               void connectWith(code);

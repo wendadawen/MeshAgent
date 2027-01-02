@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./Icon";
-import { useCompositionGuard } from "./keys";
+import { shouldIgnoreImeKeyDown } from "./keys";
 import {
   registerEscapeHandler,
   useBackdropDismiss,
@@ -70,7 +70,6 @@ export function CommandPalette<T>(props: CommandPaletteProps<T>) {
   const backdrop = useBackdropDismiss(() => onCloseRef.current());
 
   const listboxId = useId();
-  const ime = useCompositionGuard();
   const safeIdx = items.length > 0 ? Math.min(activeIdx, items.length - 1) : 0;
 
   useEffect(() => {
@@ -140,16 +139,8 @@ export function CommandPalette<T>(props: CommandPaletteProps<T>) {
               onQueryChange(e.target.value);
               setActiveIdx(0);
             }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }
-                return;
-              }
+              if (shouldIgnoreImeKeyDown(e)) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 if (items.length > 0) {

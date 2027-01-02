@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useMountedRef } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { Button, Switch, TextInput } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import {
   deleteExternalMcp,
   loadExternalMcps,
@@ -65,7 +65,6 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   const reloadTimerRef = useRef<number | null>(null);
   const prevConnectedRef = useRef(connected);
   const actionLock = useHubActionLock<string>();
-  const ime = useCompositionGuard();
   const { armed: delArmed, trigger: triggerDel, disarm: disarmDel } = useConfirmAction();
 
   const saving = actionLock.busyKey === "save";
@@ -112,8 +111,7 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   // 删除二次确认态在断线/重连时仍复位，避免重连后误点确认删除。
   useEffect(() => {
     actionLock.reset();
-    ime.reset();
-  }, [hubId, actionLock.reset, ime.reset]);
+  }, [hubId, actionLock.reset]);
 
   useEffect(() => {
     disarmDel();
@@ -354,7 +352,7 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
   };
 
   const onInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (ime.shouldIgnoreKeyDown(e)) return;
+    if (shouldIgnoreImeKeyDown(e)) return;
     if (e.key === "Enter" && !writeDisabled && name.trim() && command.trim()) {
       e.preventDefault();
       void submit();
@@ -458,8 +456,6 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
               setName(e.target.value);
               clearFormNotice();
             }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={onInputKeyDown}
           />
           <TextInput
@@ -471,8 +467,6 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
               setCommand(e.target.value);
               clearFormNotice();
             }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={onInputKeyDown}
           />
         </div>
@@ -486,8 +480,6 @@ export function McpPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
               setArgsText(e.target.value);
               clearFormNotice();
             }}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={onInputKeyDown}
           />
         </div>

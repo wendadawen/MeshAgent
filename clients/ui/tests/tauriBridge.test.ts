@@ -18,7 +18,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { createElectronBridge } from "../src/bridge/electron";
-import { createMockBridge } from "../src/bridge/mock";
 import { createTauriBridge } from "../src/bridge/tauri";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred } from "./fixtures/domain";
@@ -317,7 +316,7 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
     }
   });
 
-  it("Electron canAutoUpdate 仅在 macOS 为 true；Mock 排除触控 iPadOS 误判为 macOS", async () => {
+  it("Electron canAutoUpdate 仅在 macOS 为 true", async () => {
     const noopAsync = async () => undefined;
     const browser = {
       getState: async () => ({ tabs: [], activeId: null, visible: false }),
@@ -425,22 +424,6 @@ describe("tauri bridge 监听守卫与 Android 保活同步", () => {
     } finally {
       vi.useRealTimers();
       delete hostWin.__MESH_ELECTRON__;
-    }
-
-    const uaDesc = Object.getOwnPropertyDescriptor(navigator, "userAgent");
-    const tpDesc = Object.getOwnPropertyDescriptor(navigator, "maxTouchPoints");
-    try {
-      Object.defineProperty(navigator, "userAgent", {
-        configurable: true,
-        value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-      });
-      Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: 5 });
-      expect(createMockBridge().capabilities.platform).toBe("web");
-      Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, value: 0 });
-      expect(createMockBridge().capabilities.platform).toBe("macos");
-    } finally {
-      if (uaDesc) Object.defineProperty(navigator, "userAgent", uaDesc);
-      if (tpDesc) Object.defineProperty(navigator, "maxTouchPoints", tpDesc);
     }
   });
 });

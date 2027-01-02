@@ -17,7 +17,6 @@
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
   overscroll-behavior-y: contain;
   touch-action: pan-x pan-y;
@@ -184,7 +183,6 @@
   overflow-x: auto;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
-  -webkit-overflow-scrolling: touch;
   padding: var(--space-1) 0;
 }
 
@@ -401,7 +399,6 @@
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
-  -webkit-overflow-scrolling: touch;
 }
 
 .splitScrollPaneLeft {

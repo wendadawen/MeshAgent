@@ -424,7 +424,7 @@ describe("Select 单次键盘触发、overlayCore 监听过滤与 IME、QuickSwi
     expect(cafMock).toHaveBeenCalledWith(42);
   });
 
-  it("Popover 忽略 WKWebView keyCode=229/Process 输入法按键；QuickSwitcher 绑定 --ovl-top/--ovl-h", () => {
+  it("Popover 忽略 keyCode 229 输入法按键；QuickSwitcher 绑定 --ovl-top/--ovl-h", () => {
     const origVv = window.visualViewport;
     const listeners = new Map<string, Set<EventListener>>();
     const fakeVv = {
