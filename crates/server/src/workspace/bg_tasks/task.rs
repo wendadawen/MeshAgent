@@ -120,13 +120,14 @@ impl ManagedTask {
             name: record.name,
             kind: record.kind,
             command: record.command,
-            pid_start: record.pid_start,
+            // 上一个 Hub 的进程都已结束，恢复后不再沿用旧进程号。
+            pid_start: None,
             started_at: record.started_at,
             fire_at: record.fire_at,
             mono_deadline: None,
             state: StdMutex::new(TaskState {
                 status: record.status,
-                pid: record.pid,
+                pid: None,
                 exit_code: record.exit_code,
                 finished_at: record.finished_at,
                 log,
