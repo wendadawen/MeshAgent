@@ -34,7 +34,7 @@ import type { SessionStats } from "./SessionStats";
 /**
  * 对应指令的强类型返回载荷。
  */
-export type Reply = { "type": "ok" } | { "type": "hub_settings" } & HubSettings | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", token: string, } | { "type": "links", links: Array<LinkInfo>, } | { "type": "link" } & LinkInfo | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "quotas", quotas: Array<ProviderQuota>, } | { "type": "dirs", next?: string, current: string, parent: string | null, entries: Array<DirEntryInfo>, 
+export type Reply = { "type": "ok" } | { "type": "focused", seq: number, } | { "type": "hub_settings" } & HubSettings | { "type": "pairing_code", code: string, expires_at: number, } | { "type": "paired", token: string, } | { "type": "links", links: Array<LinkInfo>, } | { "type": "link" } & LinkInfo | { "type": "providers", providers: Array<ProviderInfo>, } | { "type": "quotas", quotas: Array<ProviderQuota>, } | { "type": "dirs", next?: string, current: string, parent: string | null, entries: Array<DirEntryInfo>, 
 /**
  * 当前目录可浏览但不能用于新建会话时，给出原因。
  */

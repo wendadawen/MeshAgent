@@ -148,7 +148,6 @@ export const Composer = memo(
       hubId,
       storeDraft,
       inputRef: input,
-      isNewChat: Boolean(props.start),
       onExternalTextChange: closeMention,
     });
 

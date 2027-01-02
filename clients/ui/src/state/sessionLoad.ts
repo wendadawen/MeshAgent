@@ -4,26 +4,33 @@ import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
-import { computePendingImageDigest, consumePendingSend, hasPendingSends } from "./pendingSends";
+import { confirmSends, sendKeysOf } from "./ingest";
+import { pendingSendsOf } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
 import { currentHubEpoch, expectReply, invoke, invokeWithQuietWait, isHubEpoch } from "./rpc";
 import { mergeSessionSnapshot } from "./sessionIndex";
-import { loadingBuffers, resumeVisibleTimeline, useMesh, type LoadingBuffer } from "./store";
-import { isSessionStreamWatched, pendingStreamWatchPromise } from "./streamWatch";
+import { loadingBuffers, useMesh, type LoadingBuffer } from "./store";
+import { hasTurnEvent, isSessionStreamWatched, pendingStreamWatchPromise } from "./streamWatch";
 import {
   captureHydrationGen,
-  hasUnwatchedBodyGapRisk,
   invalidateSessionHydration,
   isHydrationCurrent,
   pruneTimelines,
-  touchTimeline,
-  trackPage,
 } from "./timelineCache";
-import { EMPTY_TIMELINE, foldEvents, prependOlderEvents, seedSessionStats } from "./timeline";
+import {
+  EMPTY_TIMELINE,
+  foldEvents,
+  keepEarlier,
+  prependOlderEvents,
+  seedSessionStats,
+  startsClean,
+} from "./timeline";
 import { reconcilePending } from "./timelineHelpers";
 import type { Timeline } from "./types";
 
 const MAX_STALE_RETRIES = 2;
+/** 离开期间新增内容较多时，最多再往前补这么多页去接上已翻出的旧内容。 */
+const MAX_BRIDGE_PAGES = 4;
 const pageRequests = new Map<string, symbol>();
 
 function setSessionLoadError(sessionId: string, message: string) {
@@ -52,14 +59,11 @@ export function retryLoadSession(sessionId: string): Promise<void> {
 /** 首次打开会话时拉取最新一段历史；加载期间到达的实时事件先缓存再按序补上。 */
 export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise<void> {
   const epoch = currentHubEpoch();
-  touchTimeline(sessionId);
-  if (useMesh.getState().activeId === sessionId) resumeVisibleTimeline();
   const s0 = useMesh.getState();
   if (!s0.hubId || s0.timelines[sessionId]?.loaded || loadingBuffers.has(sessionId)) return;
   const targetHubId = s0.hubId;
   const targetSess = s0.sessions.find((x) => x.id === sessionId);
   const existedAtStart = Boolean(targetSess);
-  const prevLastSeq = s0.timelines[sessionId]?.lastSeq ?? 0;
   if (!s0.timelines[sessionId] && targetSess?.status !== "waiting_approval") {
     // 切换至尚未加载的会话时异步水合离线快照，绑定 (hubId, sessionId) 水合代际防过期回包覆写。
     const hydrationToken = captureHydrationGen(targetHubId, sessionId);
@@ -115,16 +119,14 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   loadingBuffers.set(sessionId, buffer);
   if (s0.sessionLoadErrors[sessionId]) clearSessionLoadError(sessionId);
   let shouldRetryStale = false;
+  // 请求发出前已受理的消息必然在这次返回的历史或排队里。
+  const acceptedBefore = pendingSendsOf(sessionId).flatMap((x) => (x.accepted ? [x.key] : []));
   try {
-    const reply = await invokeWithQuietWait(
-      {
-        type: "get_session",
-        session_id: sessionId,
-        limit: null,
-      },
-      true,
-      invoke,
-    );
+    const reply = await invokeWithQuietWait({
+      type: "get_session",
+      session_id: sessionId,
+      limit: null,
+    });
     if (!isHubEpoch(epoch) || loadingBuffers.get(sessionId) !== buffer) return;
     if (buffer.stale) {
       if (staleAttempt < MAX_STALE_RETRIES) {
@@ -136,20 +138,50 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
       }
     } else {
       const detail = expectReply(reply, "session_detail");
-      const visibleDetailEvents = detail.events.filter(
-        (e) => e.event.type !== "collab_turn_updated",
-      );
-      const base = seedSessionStats(foldEvents(visibleDetailEvents, EMPTY_TIMELINE), detail.stats);
+      const old = useMesh.getState().timelines[sessionId];
+      let pageEvents = detail.events;
+      let hasMore = detail.has_more;
+      const fold = () =>
+        foldEvents(
+          pageEvents.filter((e) => e.event.type !== "collab_turn_updated"),
+          EMPTY_TIMELINE,
+        );
+      let page = fold();
+      const unjoined = () =>
+        old &&
+        !old.fromCache &&
+        (old.firstSeq ?? Infinity) < (page.firstSeq ?? Infinity) &&
+        ((page.firstSeq ?? Infinity) > old.lastSeq || !startsClean(page));
+      for (let i = 0; i < MAX_BRIDGE_PAGES && hasMore && pageEvents[0] && unjoined(); i += 1) {
+        const earlier = expectReply(
+          await invoke({
+            type: "get_session_history",
+            session_id: sessionId,
+            before_seq: pageEvents[0].seq,
+            limit: null,
+          }),
+          "session_history_page",
+        );
+        if (!isHubEpoch(epoch) || loadingBuffers.get(sessionId) !== buffer) return;
+        if (earlier.events.length === 0) break;
+        pageEvents = [...earlier.events, ...pageEvents];
+        hasMore = earlier.has_more;
+        page = fold();
+      }
+      const base = { ...seedSessionStats(page, detail.stats), hasMore };
       const detailSeq = Math.max(base.lastSeq, detail.stats?.as_of_seq ?? 0);
       const reconciled = reconcilePending(base, detail.pending_approvals, detail.pending_questions);
-      const liveBufferEvents = buffer.events.filter((e) => e.event.type !== "collab_turn_updated");
-      const freshBufferEvents = liveBufferEvents.filter((e) => e.seq > base.lastSeq);
-      const hasUnwatchedGap =
-        !isSessionStreamWatched(sessionId) &&
-        hasUnwatchedBodyGapRisk(reconciled, freshBufferEvents);
-      // 以 loaded=true 折叠缓冲事件，确保无匹配开回合的 turn_finished 能触发脏态重拉而非静默丢回合。
-      const folded = foldEvents(liveBufferEvents, { ...reconciled, loaded: true });
-      if (hasUnwatchedGap || !folded.loaded) {
+      const freshEvents = buffer.events.filter(
+        (e) => e.event.type !== "collab_turn_updated" && e.seq > base.lastSeq,
+      );
+      // 没订阅正文时，进行中的轮次只拿到了这一刻的内容：先显示出来，打开时再拉一次。
+      const complete =
+        isSessionStreamWatched(sessionId) ||
+        (reconciled.open === null && !hasTurnEvent(freshEvents));
+      const folded = complete
+        ? foldEvents(freshEvents, { ...reconciled, loaded: true })
+        : reconciled;
+      if (complete && !folded.loaded) {
         if (staleAttempt < MAX_STALE_RETRIES) {
           shouldRetryStale = true;
         } else if (existedAtStart && !useMesh.getState().sessions.some((x) => x.id === sessionId)) {
@@ -182,30 +214,24 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
             : getQueueSeq(sessionId) === 0);
         // 首屏仅含不可见协作事件且服务端仍有更早历史时，以最小协作 seq 兜底作为翻页游标，避免永久截断历史。
         let resolvedFirstSeq = folded.firstSeq;
-        if (detail.has_more && resolvedFirstSeq === null) {
+        if (hasMore && resolvedFirstSeq === null) {
           let minCollabSeq = Infinity;
-          for (const e of detail.events) {
+          for (const e of pageEvents) {
             if (e.event.type === "collab_turn_updated" && e.seq > 0 && e.seq < minCollabSeq) {
               minCollabSeq = e.seq;
             }
           }
           if (Number.isFinite(minCollabSeq)) resolvedFirstSeq = minCollabSeq;
         }
-        const timeline: Timeline = {
+        const timeline: Timeline = keepEarlier(useMesh.getState().timelines[sessionId], {
           ...folded,
           firstSeq: resolvedFirstSeq,
-          loaded: true,
-          hasMore: detail.has_more && detail.events.length > 0 && resolvedFirstSeq !== null,
+          loaded: complete,
+          hasMore: hasMore && pageEvents.length > 0 && resolvedFirstSeq !== null,
           loadingMore: false,
           loadEarlierFailed: false,
-        };
-        // 线上历史已就位：先作废该会话未结算的旧离线水合，并在 setState 外统计页体积避免 updater 副作用。
+        });
         invalidateSessionHydration(targetHubId, sessionId);
-        trackPage(sessionId, detail.events, true);
-        trackPage(
-          sessionId,
-          liveBufferEvents.filter((e) => e.seq > detailSeq),
-        );
         if (isQueueSnapshotFresh) {
           setQueueHeld(
             sessionId,
@@ -262,24 +288,12 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
             ...next,
           };
         });
-        // get_session 直接带回的真实 user_message 也应消除对应本地乐观发送气泡；
-        // 冷加载（prevLastSeq=0）时携带 imageDigest 与事件时间戳，在 consumePendingSend 内按 pendingSend.ts - 容差匹配，
-        // 避免 detail.session.updated_at 被助手回复推新后漏消或历史同文误消。
-        if (hasPendingSends(sessionId)) {
-          for (const env of detail.events) {
-            if (env.event.type !== "user_message") continue;
-            if (prevLastSeq > 0 && env.seq <= prevLastSeq) continue;
-            const images = env.event.images ?? [];
-            consumePendingSend(
-              sessionId,
-              env.event.text,
-              images.length,
-              undefined,
-              computePendingImageDigest(images),
-              prevLastSeq > 0 ? undefined : env.ts,
-            );
-          }
-        }
+        confirmSends(
+          useMesh,
+          sessionId,
+          new Set([...acceptedBefore, ...sendKeysOf([...pageEvents, ...buffer.events])]),
+          true,
+        );
         scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);
       }
     }
@@ -375,8 +389,6 @@ export async function loadEarlier(sessionId: string) {
           : olderEvents.length === 0 && minOlderCollabSeq < beforeSeq
             ? { ...foldedOlder, firstSeq: minOlderCollabSeq, hasMore: true }
             : { ...foldedOlder, hasMore: false };
-      touchTimeline(sessionId);
-      trackPage(sessionId, olderEvents);
       useMesh.setState((s) => {
         const cur = s.timelines[sessionId];
         if (!cur || !cur.loaded || !cur.loadingMore || cur.firstSeq !== beforeSeq) return s;

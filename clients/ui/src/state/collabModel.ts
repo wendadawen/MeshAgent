@@ -120,7 +120,7 @@ export function mergeCollabSnapshot(
   });
 }
 
-function sessionChild(s: Session, turns: CollabTurn[] = [], activeBgTasks = 0): CollabChild {
+function sessionChild(s: Session, turns: CollabTurn[] = []): CollabChild {
   return {
     child_id: s.id,
     title: s.title,
@@ -128,7 +128,7 @@ function sessionChild(s: Session, turns: CollabTurn[] = [], activeBgTasks = 0): 
     model: s.model,
     status: s.status,
     archived: s.archived,
-    active_bg_tasks: s.archived ? 0 : activeBgTasks,
+    active_bg_tasks: s.active_bg_tasks,
     turns,
   };
 }
@@ -347,11 +347,12 @@ export function patchCollabOnSessionUpdated(
     cur.provider === nextSession.provider &&
     cur.model === nextSession.model &&
     cur.status === nextSession.status &&
-    cur.archived === nextSession.archived
+    cur.archived === nextSession.archived &&
+    cur.active_bg_tasks === nextSession.active_bg_tasks
   ) {
     return same;
   }
-  const nextChild = sessionChild(nextSession, curTurns, cur.active_bg_tasks ?? 0);
+  const nextChild = sessionChild(nextSession, curTurns);
   const nextList = base.slice();
   nextList[idx] = nextChild;
   const crossed = (cur.status === "waiting_approval") !== (nextChild.status === "waiting_approval");

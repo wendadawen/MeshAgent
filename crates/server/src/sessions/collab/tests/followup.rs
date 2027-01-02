@@ -344,6 +344,7 @@ async fn replay_byte_cap_keeps_next_page_and_stops_before_direct_chat() -> TestR
                     mime_type: "image/png".into(),
                     data_base64: "A".repeat(9 * 1024 * 1024),
                 }],
+                send_key: None,
             },
         )
         .await?;

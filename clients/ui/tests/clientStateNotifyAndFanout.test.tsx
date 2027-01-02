@@ -371,16 +371,17 @@ describe("client 队列、归档、草稿与更新边界回归", () => {
     ingest([env(5, "s1", { type: "session_updated", session: { ...s1, archived: true } })]);
     expect(useMesh.getState().queues.s1 ?? []).toEqual([]);
 
+    // 换个项目点新建：只有一份草稿，写好的内容跟着换到新目录，切 Hub 后仍在原 Hub 名下。
     openNewChat({ dir: "/repo-1", noDir: false });
-    const k1 = useMesh.getState().newChat!.key;
-    setDraft(k1, { text: "旧新建", images: [] });
+    const { key } = useMesh.getState().newChat!;
+    setDraft(key, { text: "写了一半", images: [] });
     selectSession("s1");
     openNewChat({ dir: "/repo-2", noDir: false });
-    const k2 = useMesh.getState().newChat!.key;
-    setDraft(k2, { text: "新新建", images: [] });
+    expect(useMesh.getState().newChat?.dir).toBe("/repo-2");
+    expect(useMesh.getState().drafts[key]?.text).toBe("写了一半");
     await connectHub("hub-b");
-    expect(useMesh.getState().hubDrafts["hub-a"]?.newChat?.key).toBe(k2);
-    expect(useMesh.getState().hubDrafts["hub-a"]?.drafts[k1]).toBeUndefined();
+    expect(useMesh.getState().drafts[key]).toBeUndefined();
+    expect(useMesh.getState().hubDrafts["hub-a"]?.[key]?.text).toBe("写了一半");
   });
 
   it("补齐期间已归档的会话不再发出待决提醒", () => {

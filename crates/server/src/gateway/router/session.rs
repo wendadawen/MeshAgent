@@ -32,7 +32,8 @@ pub(super) type CreateExtras = (
 );
 pub(super) type ModelOpts = (Option<String>, Option<bool>, Option<bool>, Option<String>);
 
-/// 单会话脱钩写操作，统一收口为 `run_detached`，断连不中断落盘与广播。
+/// 单会话脱钩写操作，断连不中断落盘与广播。
+#[derive(serde::Serialize)]
 pub(super) enum SessionOp {
     PromoteQueue(String),
     CancelQueue(String),
@@ -216,16 +217,26 @@ pub(super) async fn send_message(
         &format!("send:{link_id}:{session_id}"),
     )?;
     let fp = if key.is_some() {
-        idem_fingerprint(&("send", &session_id, &text, &images, steer, &turn_id))?
+        // 同一个键就是同一条消息。超时重发时轮次可能已结束，插话与否不参与比对。
+        idem_fingerprint(&("send", &session_id, &text, &images))?
     } else {
         String::new()
     };
     let link_id = link_id.to_owned();
+    // 键的长度与字符已由 `idem_key` 校验，原样回传才能与客户端本地记录相等。
+    let send_key = idempotency_key.filter(|_| key.is_some());
     run_detached_idempotent(state, key, fp, |s| async move {
         s.auth.link(&link_id).await?;
         let (queued, _) = s
             .sessions
-            .send_observed(&session_id, &text, images, steer, turn_id.as_deref())
+            .send_observed(
+                &session_id,
+                &text,
+                images,
+                steer,
+                turn_id.as_deref(),
+                send_key.as_deref(),
+            )
             .await?;
         Ok(Reply::MessageAccepted { queued })
     })
@@ -236,7 +247,18 @@ pub(super) async fn run_op(
     state: &Arc<AppState>,
     link_id: &str,
     session_id: String,
+    op: SessionOp,
+) -> Result<Reply, ErrorPayload> {
+    run_keyed_op(state, link_id, session_id, op, None).await
+}
+
+/// 带键的操作断线补发时只执行一次，第二次直接拿到第一次的结果。
+pub(super) async fn run_keyed_op(
+    state: &Arc<AppState>,
+    link_id: &str,
+    session_id: String,
     mut op: SessionOp,
+    idempotency_key: Option<String>,
 ) -> Result<Reply, ErrorPayload> {
     let session_id = validate_id(&session_id, "会话 ID")?.to_owned();
     match &mut op {
@@ -293,8 +315,17 @@ pub(super) async fn run_op(
     ) {
         let _ = require_active_session(state, &session_id).await?;
     }
+    let key = idem_key(
+        idempotency_key.as_deref(),
+        &format!("op:{link_id}:{session_id}"),
+    )?;
+    let fp = if key.is_some() {
+        idem_fingerprint(&op)?
+    } else {
+        String::new()
+    };
     let link_id = link_id.to_owned();
-    run_detached(state, |s| async move {
+    run_detached_idempotent(state, key, fp, |s| async move {
         s.auth.link(&link_id).await?;
         let reply = match op {
             SessionOp::PromoteQueue(qid) => {

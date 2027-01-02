@@ -22,8 +22,8 @@ pub(super) struct ReserveSpec<'a> {
     pub(super) queued_id: Option<String>,
     pub(super) retry_of: Option<String>,
     pub(super) kind: TurnKind,
-    /// 需落盘为 `UserMessage` 的文本与附件；`None` 表示不展示用户消息。
-    pub(super) user_payload: Option<(&'a str, Vec<ImageAttachment>)>,
+    /// 需落盘为 `UserMessage` 的文本、附件与发送键；`None` 表示不展示用户消息。
+    pub(super) user_payload: Option<(&'a str, Vec<ImageAttachment>, Option<String>)>,
     pub(super) collab: Option<CollabDispatch>,
     pub(super) clear_auto_continue_paused: bool,
     /// 冷启动异步预热路径不要求驱动已就绪。
@@ -100,7 +100,7 @@ pub(super) async fn reserve_turn(
         };
         let has_stale_driver = !require_driver && state.driver.is_some();
         let auto_title = if kind == TurnKind::Chat
-            && let Some((text, images)) = &user_payload
+            && let Some((text, images, _)) = &user_payload
             && state.session.title.is_empty()
         {
             title_from_message(text, images)
@@ -190,10 +190,11 @@ pub(super) async fn reserve_turn(
     if let Some(turn_id) = retry_of {
         events.push(Event::TurnRetried { turn_id });
     }
-    if let Some((text, images)) = user_payload {
+    if let Some((text, images, send_key)) = user_payload {
         events.push(Event::UserMessage {
             text: text.to_owned(),
             images,
+            send_key,
         });
     }
     events.push(Event::TurnStarted {

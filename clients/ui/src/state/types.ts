@@ -1,12 +1,14 @@
 // 界面数据模型：由 Hub 事件折叠出的对话条目，以及只存在本 Link 的界面状态。
 
 import type { NotifyTarget } from "../bridge/interface";
+import type { AgentModelSelection } from "./modelPrefs";
 import type {
   ApprovalDecision,
   ContextSample,
   DecisionActor,
   ErrorPayload,
   ImageAttachment,
+  PermissionMode,
   ProviderKind,
   QuestionItem,
   QuestionOption,
@@ -209,6 +211,8 @@ export interface Timeline {
   lastSeq: number;
   /** 是否已向 Hub 拉取过初始历史。 */
   loaded: boolean;
+  /** 来自离线快照，正文和图片可能被截短，只用于等待期间显示。 */
+  fromCache?: true;
   /** 服务端是否还有更早的历史事件可向前加载。 */
   hasMore: boolean;
   /** 是否正在向前翻页加载更早消息。 */
@@ -237,7 +241,24 @@ export interface Timeline {
 export interface Draft {
   text: string;
   images: ImageAttachment[];
+  /** 开头这段文字与前几张图来自一次未确认是否送达的发送；Hub 带回同一个键时从草稿里去掉。 */
+  unsent?: { key: string; chars: number; images: number };
 }
+
+/** 每台 Hub 只有一份新建会话草稿，文字与图片存在 `drafts[key]`。 */
+export interface NewChatDraft {
+  key: typeof NEW_CHAT_KEY;
+  /** 本次新建的身份，也是创建会话的幂等键；建成后换新。 */
+  id: string;
+  dir: string | null;
+  noDir: boolean;
+  selected?: AgentModelSelection;
+  /** 按 provider 维度缓存本草稿页选过的模型与参数，切回原 provider 不丢失。 */
+  selectedByProvider?: Partial<Record<ProviderKind, AgentModelSelection>>;
+  permission?: PermissionMode;
+}
+
+export const NEW_CHAT_KEY = "new-chat";
 
 /** 回合变更连续审阅清单中的单个文件条目。 */
 export interface ReviewFileItem {

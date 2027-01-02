@@ -8,14 +8,17 @@ use mesh_protocol::Event;
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub(super) async fn ensure(pool: &SqlitePool) -> Result<(), StoreError> {
+    // 会话用 UPSERT 保存，外层冲突策略会盖掉触发器里的 `OR IGNORE`，因此显式判重。
     for ddl in [
         "CREATE TABLE IF NOT EXISTS search_pending (session_id TEXT NOT NULL, source_key TEXT NOT NULL,
           PRIMARY KEY(session_id,source_key)) WITHOUT ROWID",
         "CREATE TRIGGER IF NOT EXISTS search_new AFTER INSERT ON sessions WHEN new.parent_id IS NULL
-          BEGIN INSERT OR IGNORE INTO search_pending VALUES(new.id,'meta'); END",
+          BEGIN INSERT INTO search_pending SELECT new.id,'meta'
+            WHERE NOT EXISTS(SELECT 1 FROM search_pending WHERE session_id=new.id AND source_key='meta'); END",
         "CREATE TRIGGER IF NOT EXISTS search_change AFTER UPDATE OF title,cwd,parent_id ON sessions
           WHEN new.title<>old.title OR new.cwd<>old.cwd OR new.parent_id IS NOT old.parent_id
-          BEGIN INSERT OR IGNORE INTO search_pending VALUES(new.id,'meta'); END",
+          BEGIN INSERT INTO search_pending SELECT new.id,'meta'
+            WHERE NOT EXISTS(SELECT 1 FROM search_pending WHERE session_id=new.id AND source_key='meta'); END",
         "CREATE TRIGGER IF NOT EXISTS search_remove AFTER DELETE ON sessions
           BEGIN DELETE FROM search_pending WHERE session_id=old.id; END",
         "CREATE TRIGGER IF NOT EXISTS search_event AFTER INSERT ON events

@@ -4,28 +4,17 @@ import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { CollabChild, EventEnvelope } from "../protocol";
 import type { CollabTurnEventsState } from "./collabModel";
-import type { HubDraftCache, NewChatDraft } from "./drafts";
+import { loadDraftImages } from "./draftImages";
+import { saveNewChat } from "./draftPersistence";
+import { persistDraftChanges, restoreDraftImages } from "./drafts";
 import { isNarrowViewport } from "../lib/format";
-import { runIngest, runRestoreSessionList, type DeferredPendingItem } from "./ingest";
+import { runIngest, runRestoreSessionList } from "./ingest";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
-import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import {
-  clearAllPendingSends,
-  computePendingImageDigest,
-  consumePendingSend,
-  hasPendingSends,
-  onPendingSendRemoved,
-} from "./pendingSends";
+import { scheduleShellCacheWrite } from "./offlineCache";
+import { clearAllPendingSends } from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
 import { appendCappedToast } from "./sessionIndex";
-import { isSessionStreamWatched } from "./streamWatch";
-import {
-  forgetTimelines,
-  hasPendingStreamBody,
-  pruneTimelines,
-  resumeTimeline,
-  touchTimeline,
-} from "./timelineCache";
+import { forgetTimelines, pruneTimelines, touchTimeline } from "./timelineCache";
 import type {
   ActiveNotificationTarget,
   Alert,
@@ -37,6 +26,7 @@ import type {
   LinkInfo,
   ModelPrefs,
   NarrowView,
+  NewChatDraft,
   PanelState,
   ProviderInfo,
   ProviderKind,
@@ -127,8 +117,8 @@ export interface MeshState extends HubScopedState {
   settingsPage: string | null;
   narrowView: NarrowView;
   drafts: Record<string, Draft>;
-  /** 仅存内存、按 Hub 隔离的本地草稿缓存（切离主机的草稿及当前主机暂离的新建草稿元信息）。 */
-  hubDrafts: Record<string, HubDraftCache>;
+  /** 切离的 Hub 在本次运行中的草稿。 */
+  hubDrafts: Record<string, Record<string, Draft>>;
   dialog: Dialog | null;
   lightbox: string | null;
   /** 每次递增都让输入框获得焦点。 */
@@ -324,74 +314,22 @@ export function isViewingSession(
   return true;
 }
 
-/** 窄屏列表返回、通知跳转和宿主恢复都可能绕过 selectSession。 */
-export function resumeVisibleTimeline() {
-  const s = useMesh.getState();
-  const id = s.activeId;
-  if (!id || !isViewingSession(s, id)) return;
-  const tl = s.timelines[id];
-  if (!tl) return;
-  touchTimeline(id);
-  const canPersist = isSessionStreamWatched(id) || hasPendingStreamBody(id);
-  const next = resumeTimeline(id, tl);
-  const timelines = pruneTimelines(next === tl ? s.timelines : { ...s.timelines, [id]: next }, id);
-  if (timelines !== s.timelines) useMesh.setState({ timelines });
-  const kept = timelines[id];
-  if (s.hubId && canPersist && next !== tl && kept?.loaded) {
-    scheduleTimelineCacheWrite(s.hubId, id, kept);
-  }
-}
-
-/** 仅对存在本地待消乐观发送的会话暂存未加载完成期的 user_message，待时间线 loaded 后补消气泡。 */
-const deferredPendingConsumes = new Map<string, DeferredPendingItem[]>();
-
-function deferPendingConsume(sid: string, item: DeferredPendingItem) {
-  const list = deferredPendingConsumes.get(sid);
-  if (list) list.push(item);
-  else deferredPendingConsumes.set(sid, [item]);
-}
-
-onPendingSendRemoved((sid, item) => {
-  const list = deferredPendingConsumes.get(sid);
-  if (!list?.length) return;
-  if (!hasPendingSends(sid)) {
-    deferredPendingConsumes.delete(sid);
-    return;
-  }
-  const digest = computePendingImageDigest(item.images);
-  const idx = list.findIndex(
-    (x) =>
-      x.text === item.text &&
-      x.imageCount === item.images.length &&
-      (x.imageDigest === undefined || x.imageDigest === digest),
-  );
-  if (idx >= 0) {
-    list.splice(idx, 1);
-    if (list.length === 0) deferredPendingConsumes.delete(sid);
-  }
-});
-
 useMesh.subscribe((s, prev) => {
+  persistDraftChanges(s, prev);
+  if (s.hubId && s.newChat && s.newChat !== prev.newChat) saveNewChat(s.hubId, s.newChat);
+  if (s.hubId && s.hubId !== prev.hubId && !(s.hubId in prev.hubDrafts)) {
+    const hubId = s.hubId;
+    void loadDraftImages(hubId).then((rows) => {
+      if (rows.length > 0) {
+        useMesh.setState((cur) => restoreDraftImages(cur, hubId, s.drafts, rows));
+      }
+    });
+  }
   if (s.hubId !== prev.hubId) {
     forgetTimelines();
     clearQueueHeld();
     clearAllPendingSends();
-    deferredPendingConsumes.clear();
   } else {
-    if (s.timelines !== prev.timelines) {
-      forgetTimelines(s.timelines);
-      for (const [sid, list] of deferredPendingConsumes) {
-        if (!hasPendingSends(sid)) {
-          deferredPendingConsumes.delete(sid);
-          continue;
-        }
-        if (!s.timelines[sid]?.loaded || prev.timelines[sid]?.loaded) continue;
-        deferredPendingConsumes.delete(sid);
-        for (const item of list) {
-          consumePendingSend(sid, item.text, item.imageCount, undefined, item.imageDigest);
-        }
-      }
-    }
     if (
       s.hubId &&
       s.connection.state === "connected" &&
@@ -401,13 +339,11 @@ useMesh.subscribe((s, prev) => {
       scheduleShellCacheWrite(s.hubId, s.sessions, s.activeId);
     }
   }
-  if (
-    s.activeId !== prev.activeId ||
-    s.narrowView !== prev.narrowView ||
-    s.mode !== prev.mode ||
-    s.notificationTarget !== prev.notificationTarget
-  )
-    resumeVisibleTimeline();
+  if (s.activeId && s.activeId !== prev.activeId) {
+    touchTimeline(s.activeId);
+    const timelines = pruneTimelines(s.timelines, s.activeId);
+    if (timelines !== s.timelines) useMesh.setState({ timelines });
+  }
 });
 
 /** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并让等待态或状态矛盾会话重拉详情。 */
@@ -417,7 +353,7 @@ export function restoreSessionList(list: Session[], listToken?: number) {
 
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function ingest(batch: EventEnvelope[]): Alert[] {
-  return runIngest(useMesh, loadingBuffers, isViewingSession, deferPendingConsume, batch);
+  return runIngest(useMesh, loadingBuffers, isViewingSession, batch);
 }
 
 // 状态仓库被热更新替换会丢掉已建立的连接与状态，开发模式下直接整页刷新重连。

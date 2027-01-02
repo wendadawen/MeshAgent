@@ -27,7 +27,7 @@ import {
   addPendingSend,
   clearAllPendingSends,
   clearPendingSendsForSession,
-  hasPendingSends,
+  pendingSendsOf,
 } from "../src/state/pendingSends";
 import { PANEL_WIDTH_MAX } from "../src/state/prefs";
 import {
@@ -491,18 +491,25 @@ describe("asyncHooks / views/hooks / App 启动与 State 跨模块清理回归",
     expect(getQuestionDraft("hub-1", "s2", "q2").singleDraft).toBe("draft-s2");
     expect(getQuestionDraft("hub-2", "s1", "q1").singleDraft).toBe("draft-h2-s1");
 
-    addPendingSend({ key: "k1", sessionId: "s1", text: "hi", images: [], ts: 1 });
-    addPendingSend({ key: "k2", sessionId: "s2", text: "yo", images: [], ts: 2 });
+    addPendingSend({ key: "k1", sessionId: "s1", text: "hi", images: [], ts: 1, mode: "send" });
+    addPendingSend({ key: "k2", sessionId: "s2", text: "yo", images: [], ts: 2, mode: "send" });
     clearPendingSendsForSession("s1");
-    expect(hasPendingSends("s1")).toBe(false);
-    expect(hasPendingSends("s2")).toBe(true);
+    expect(pendingSendsOf("s1")).toHaveLength(0);
+    expect(pendingSendsOf("s2")).toHaveLength(1);
 
     const [keep, drop] = [mkSession("keep-s", 20), mkSession("drop-s", 10)];
     useMesh.setState({ sessions: [keep, drop] });
     setQueueHeld("keep-s", true, 5);
     setQueueHeld("drop-s", true, 8);
     patchQuestionDraft("hub-1", "drop-s", "q1", { singleDraft: "stale" });
-    addPendingSend({ key: "pk1", sessionId: "drop-s", text: "pending", images: [], ts: 3 });
+    addPendingSend({
+      key: "pk1",
+      sessionId: "drop-s",
+      text: "pending",
+      images: [],
+      ts: 3,
+      mode: "send",
+    });
     runRestoreSessionList(useMesh, loadingBuffers, [keep]);
     expect([
       isQueueHeld("keep-s"),
@@ -510,7 +517,7 @@ describe("asyncHooks / views/hooks / App 启动与 State 跨模块清理回归",
       isQueueHeld("drop-s"),
       getQueueSeq("drop-s"),
       getQuestionDraft("hub-1", "drop-s", "q1").singleDraft,
-      hasPendingSends("drop-s"),
+      pendingSendsOf("drop-s").length > 0,
     ]).toEqual([true, 5, false, 0, "", false]);
 
     const sArch = mkSession("s-arch", 10, false);
@@ -525,13 +532,7 @@ describe("asyncHooks / views/hooks / App 启动与 State 跨模块清理回归",
         session: { ...sArch, updated_at: 20, archived: true },
       },
     };
-    runIngest(
-      useMesh,
-      loadingBuffers,
-      () => false,
-      () => undefined,
-      [archEv],
-    );
+    runIngest(useMesh, loadingBuffers, () => false, [archEv]);
     expect([isQueueHeld("s-arch"), getQueueSeq("s-arch")]).toEqual([false, 0]);
 
     vi.resetModules();

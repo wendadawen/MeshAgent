@@ -24,7 +24,7 @@ import { alertBatch } from "../src/state/alertBatch";
 import { toast } from "../src/state/store";
 import { testConnectedState } from "./fixtures/bridge";
 import { loadingBuffers, useMesh } from "../src/state/store";
-import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
+import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { resetMeshState, testApprovalEvent } from "./fixtures/domain";
 import {
@@ -193,9 +193,7 @@ describe("漏帧恢复、重连与通知分流", () => {
       hasMore: true,
     };
     const ev6 = env(6, "s-u", { type: "user_message", text: "跳号新消息", images: [] });
-    expect(applyTimelineBatch("s-u", unloaded, [ev6], true)).toBe(unloaded);
-    expect(applyTimelineBatch("s-u", unloaded, [ev6], false)).toBe(unloaded);
-    expect(resumeTimeline("s-u", unloaded)).toBe(unloaded);
+    expect(applyTimelineBatch("s-u", unloaded, [ev6])).toBe(unloaded);
 
     const historySpy = vi.fn();
     const s1 = sess("s1", "主会话");
@@ -213,17 +211,6 @@ describe("漏帧恢复、重连与通知分流", () => {
     useMesh.setState({ activeId: "s1", timelines: { s1: unloaded } });
     await loadEarlier("s1");
     expect(historySpy).not.toHaveBeenCalled();
-  });
-
-  it("后台批次溢出时立即标旧并取消翻页", () => {
-    const base = { ...EMPTY_TIMELINE, loaded: true, loadingMore: true };
-    const overflow = Array.from({ length: 260 }, (_, i) =>
-      env(i + 1, "bg", { type: "text_delta", text: "x" }),
-    );
-    expect(applyTimelineBatch("bg", base, overflow, false)).toMatchObject({
-      loaded: false,
-      loadingMore: false,
-    });
   });
 
   it("stream_lagged 调用 discardCatchup 丢弃半截补齐审批，杜绝弹出僵尸审批 Toast", async () => {

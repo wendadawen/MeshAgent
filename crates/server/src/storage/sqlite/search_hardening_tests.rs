@@ -97,6 +97,7 @@ async fn fts_rejects_bad_schema_and_cascades_session_delete() -> Result<(), Stor
             Event::UserMessage {
                 text: "CASCADE_DEL_TOKEN".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -168,6 +169,7 @@ async fn fts_tokenizes_middle_dot_emoji_fullwidth_eszett_and_over_32_clauses()
             Event::UserMessage {
                 text: msg_with_all.clone(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -179,6 +181,7 @@ async fn fts_tokenizes_middle_dot_emoji_fullwidth_eszett_and_over_32_clauses()
             Event::UserMessage {
                 text: missing_tail,
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -201,6 +204,7 @@ async fn fts_handles_pre_session_events_reparent_cleanup_and_orphan_rowid() -> R
             Event::UserMessage {
                 text: "EARLY_EVENT_BEFORE_SESSION".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -293,6 +297,7 @@ async fn fts_recovers_from_queue_overflow_in_process_and_corrupt_backfill_meta_o
         Event::UserMessage {
             text: "HEALTHY_BEFORE_BLOB".into(),
             images: vec![],
+            send_key: None,
         },
     )
     .await?;
@@ -308,6 +313,7 @@ async fn fts_recovers_from_queue_overflow_in_process_and_corrupt_backfill_meta_o
         Event::UserMessage {
             text: "HEALTHY_AFTER_BLOB".into(),
             images: vec![],
+            send_key: None,
         },
     )
     .await?;
@@ -416,6 +422,7 @@ async fn fts_backfill_preserves_dirty_flags_on_sqlite_busy_and_recovers() -> Res
             Event::UserMessage {
                 text: "DROPPED_EVENT_NEED_RESCAN".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -526,6 +533,7 @@ async fn fts_handles_seq_zero_delete_session_and_over_32_dedup_multidoc_kana()
     let ev_json = serde_json::to_string(&Event::UserMessage {
         text: "AT_SEQ_ZERO_TOKEN".into(),
         images: vec![],
+        send_key: None,
     })
     .map_err(super::codec::codec_err)?;
     sqlx::query("INSERT INTO events (seq, ts, session_id, event_type, payload_json) VALUES (0, 1, 's0', 'user_message', ?)")
@@ -587,5 +595,18 @@ async fn fts_handles_seq_zero_delete_session_and_over_32_dedup_multidoc_kana()
     tx.commit().await.map_err(query_err)?;
     let hits = store.search_sessions(&query, false, Some(5)).await?;
     assert_eq!((hits.len(), hits[0].session_id.as_str()), (1, "s-multi"));
+    Ok(())
+}
+
+/// 索引还没来得及处理时改标题，保存不能因为待索引登记重复而失败。
+#[tokio::test]
+async fn renaming_before_index_catches_up_still_saves() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    store.shutdown_search().await;
+    let mut s = sample_session("s-rename", "旧标题", "/work", 10, false);
+    store.save_session(&s).await?;
+    s.title = "新标题".into();
+    store.save_session(&s).await?;
+    assert_eq!(store.list_sessions(true).await?[0].title, "新标题");
     Ok(())
 }

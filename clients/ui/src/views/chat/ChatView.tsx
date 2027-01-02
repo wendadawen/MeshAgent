@@ -87,7 +87,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     if (sessionId && connected && docVisible && !loaded && !loadError) void ensureLoaded(sessionId);
   }, [sessionId, connected, docVisible, loaded, loadError, loadGen]);
 
-  if (start) return <NewChat key={start.key} draft={start} {...props} />;
+  if (start) return <NewChat key={start.id} draft={start} {...props} />;
   if (!session) {
     return (
       <section className={styles.chat}>
@@ -364,19 +364,8 @@ function ChatScroll(props: {
   const connected = useMesh((s) => s.connection.state === "connected");
   const loadError = useMesh((s) => s.sessionLoadErrors[props.session.id] ?? null);
   const narrowView = useMesh((s) => s.narrowView);
-  const prevNarrowViewRef = useRef(narrowView);
   const pageActive = !props.narrow || narrowView === "chat";
 
-  // 窄屏从当前可见对话返回会话列表（如系统返回手势）时主动消读，防止列表页残留未读绿点。
-  useEffect(() => {
-    const prev = prevNarrowViewRef.current;
-    prevNarrowViewRef.current = narrowView;
-    if (!props.narrow || prev !== "chat" || narrowView !== "list") return;
-    const s = useMesh.getState();
-    if (s.mode === "chat" && s.activeId === props.session.id && !s.dialog && !s.lightbox) {
-      void markSessionRead(props.session.id);
-    }
-  }, [props.narrow, narrowView, props.session.id]);
   const read = useCallback(() => {
     const s = useMesh.getState();
     const target = s.notificationTarget;

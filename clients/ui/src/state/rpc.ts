@@ -9,7 +9,7 @@ import {
   type SaveFileInput,
 } from "../bridge/interface";
 import type { Command, Reply } from "../protocol";
-import { fail, reportError, toError, unexpected } from "./errors";
+import { fail, reportActionError, reportError, toError, unexpected } from "./errors";
 import { parseSafeHttpUrl } from "../lib/format";
 import { isOnThisMachine } from "./localHub";
 import {
@@ -162,6 +162,12 @@ export function invoke(command: Command): Promise<Reply> {
   return bridge.invoke(hubId, command);
 }
 
+/** 一次用户操作的幂等键：断线补发时沿用，Hub 只执行一次。 */
+export const newIdempotencyKey = (): string =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 /** 按键防重入锁：同一键在飞期间直接返回回落值，结束时自动释放。 */
 export async function withLock<T>(
   set: Set<string>,
@@ -178,12 +184,18 @@ export async function withLock<T>(
   }
 }
 
-/** 在静默重连宽限期内自动等待恢复再发出指令；可选在临界断线竞态下幂等补发一次（支持透传外层 invoke 保持测试 spy）。 */
-export async function invokeWithQuietWait(
-  command: Command,
-  retryOnDisconnect = false,
-  invokeFn: (command: Command) => Promise<Reply> = invoke,
-): Promise<Reply> {
+/** 重复执行结果不变的指令，不带键也能补发。 */
+const REPEATABLE: ReadonlySet<Command["type"]> = new Set<Command["type"]>([
+  "get_session",
+  "mark_session_read",
+  "update_queued_message",
+]);
+const canResend = (command: Command) =>
+  REPEATABLE.has(command.type) ||
+  ("idempotency_key" in command && command.idempotency_key !== undefined);
+
+/** 闪断期间先等恢复再发；请求撞上断线且重复执行无害时，恢复后补发一次。 */
+export async function invokeWithQuietWait(command: Command): Promise<Reply> {
   const epoch = currentHubEpoch();
   const isCurrent = () => isHubEpoch(epoch);
   if (isQuietReconnecting(useMesh.getState())) {
@@ -193,25 +205,24 @@ export async function invokeWithQuietWait(
   const startConn = useMesh.getState().connection;
   const startConnGen = startConn.state === "connected" ? startConn.connGen : undefined;
   try {
-    return await invokeFn(command);
+    return await invoke(command);
   } catch (err) {
-    // 幂等操作撞上断线临界竞态：若在途已无感切链恢复为新 connGen 或进入静默宽限并恢复，则补发一次。
+    if (!canResend(command)) throw err;
     const nowConn = useMesh.getState().connection;
     const alreadyRecovered =
       startConnGen !== undefined &&
       nowConn.state === "connected" &&
       nowConn.connGen !== undefined &&
       nowConn.connGen !== startConnGen;
+    const { code } = toError(err);
+    // 请求挂在已经换掉的旧链路上，超时也等同断线。
+    const lost = code === "disconnected" || (code === "timeout" && alreadyRecovered);
     if (
-      retryOnDisconnect &&
-      (toError(err).code === "disconnected" ||
-        (command.type === "mark_session_read" &&
-          alreadyRecovered &&
-          toError(err).code === "timeout")) &&
+      lost &&
       isCurrent() &&
       (alreadyRecovered || ((await awaitQuietReconnectAfterDisconnect(isCurrent)) && isCurrent()))
     ) {
-      return await invokeFn(command);
+      return await invoke(command);
     }
     throw err;
   }
@@ -229,7 +240,7 @@ export function expectReply<T extends Reply["type"]>(
   return reply as Extract<Reply, { type: T }>;
 }
 
-/** 在当前 Hub 代际内执行异步任务；失败且仍处同一代际时统一上报错误并返回回落值。 */
+/** 执行用户操作：失败时返回回落值；仍是同一台 Hub 就提示，在线时超时也提示。后台读取自带 `onError` 静音。 */
 export async function runEpoch<T>(
   task: (epoch: number) => Promise<T>,
   fallback: T,
@@ -240,7 +251,7 @@ export async function runEpoch<T>(
     return await task(epoch);
   } catch (err) {
     if (onError) onError(err, epoch);
-    else if (isHubEpoch(epoch)) reportError(err);
+    else if (isHubEpoch(epoch)) reportActionError(err);
     return fallback;
   }
 }

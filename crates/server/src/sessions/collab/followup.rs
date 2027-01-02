@@ -63,8 +63,56 @@ impl Engine {
 }
 
 impl SessionManager {
+    /// 后台任务有变化时重发会话，各端据此显示值守中的会话。未驻留的会话只广播，不加载也不重写。
+    async fn publish_background_load(&self, sid: &str) {
+        if self.engine.is_shutting_down() {
+            return;
+        }
+        let live = self.lives.lock().await.get(sid).cloned();
+        let result = match live {
+            Some(live) => live
+                .commit_session_update(&self.engine, |state| Ok(state.session.clone()), |_, _| {})
+                .await
+                .map(|_| ()),
+            None => match self.get_session(sid).await {
+                Ok(session) if !session.archived => {
+                    let session = Box::new(session);
+                    let event = Event::SessionUpdated { session };
+                    crate::sessions::engine::publish(&self.engine, Some(sid), event)
+                        .await
+                        .map(|_| ())
+                }
+                _ => Ok(()),
+            },
+        };
+        if let Err(err) = result {
+            tracing::warn!(session_id = sid, "更新会话后台任务数失败: {err}");
+        }
+    }
+
     pub(crate) fn bind_background_tasks(self: &Arc<Self>, bg: &Arc<BackgroundTaskManager>) {
         let _ = self.engine.background.set(Arc::downgrade(bg));
+        let manager = Arc::downgrade(self);
+        let mut changes = bg.subscribe_changes();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                let changed = changes.recv().await;
+                let Some(manager) = manager.upgrade() else {
+                    return;
+                };
+                let sessions: Vec<String> = match changed {
+                    Ok(env) => env.session_id.into_iter().collect(),
+                    Err(RecvError::Lagged(_)) => {
+                        manager.lives.lock().await.keys().cloned().collect()
+                    }
+                    Err(RecvError::Closed) => return,
+                };
+                for sid in sessions {
+                    manager.publish_background_load(&sid).await;
+                }
+            }
+        });
         let manager = Arc::downgrade(self);
         bg.set_dispatch_source(Arc::new(move |sid| {
             let manager = manager.clone();

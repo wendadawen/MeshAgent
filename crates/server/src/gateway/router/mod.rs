@@ -225,19 +225,19 @@ async fn dispatch_inner(
         C::PromoteQueuedMessage {
             session_id,
             queue_id,
+            idempotency_key,
         } => {
-            session::run_op(
-                state,
-                link_id,
-                session_id,
-                SessionOp::PromoteQueue(queue_id),
-            )
-            .await
+            let op = SessionOp::PromoteQueue(queue_id);
+            session::run_keyed_op(state, link_id, session_id, op, idempotency_key).await
         }
         C::CancelQueuedMessage {
             session_id,
             queue_id,
-        } => session::run_op(state, link_id, session_id, SessionOp::CancelQueue(queue_id)).await,
+            idempotency_key,
+        } => {
+            let op = SessionOp::CancelQueue(queue_id);
+            session::run_keyed_op(state, link_id, session_id, op, idempotency_key).await
+        }
         C::UpdateQueuedMessage {
             session_id,
             queue_id,
@@ -273,17 +273,19 @@ async fn dispatch_inner(
             approval_id,
             decision,
             reason,
+            idempotency_key,
         } => {
             let op = SessionOp::RespondApproval(approval_id, decision, reason);
-            session::run_op(state, link_id, session_id, op).await
+            session::run_keyed_op(state, link_id, session_id, op, idempotency_key).await
         }
         C::RespondQuestion {
             session_id,
             question_id,
             answer,
+            idempotency_key,
         } => {
             let op = SessionOp::RespondQuestion(question_id, answer);
-            session::run_op(state, link_id, session_id, op).await
+            session::run_keyed_op(state, link_id, session_id, op, idempotency_key).await
         }
         C::SetSessionModel {
             session_id,

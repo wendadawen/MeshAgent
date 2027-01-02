@@ -7,7 +7,6 @@ import * as actionsMod from "../src/state/actions";
 import { alertError, fail } from "../src/state/errors";
 import { announceAlerts } from "../src/state/notify";
 import { ingest, useMesh } from "../src/state/store";
-import * as connection from "../src/state/connection";
 import type { EventEnvelope } from "../src/protocol";
 import type { QueuedMessage, Session } from "../src/state/types";
 import { TopBar } from "../src/views/chat/TopBar";
@@ -25,6 +24,7 @@ import {
   testTurnFinished,
 } from "./fixtures/domain";
 import { sampleQuotas } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -50,7 +50,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
   it("手动归档出错明确提示子会话及失败原因且不篡改归档态", async () => {
     const child = makeSession({ id: "c1", title: "修复任务", parent_id: "p" });
     useMesh.setState({ sessions: [child], lastSeq: 1 });
-    vi.spyOn(connection, "invoke").mockRejectedValue(fail("workspace", "快照提交失败"));
+    stubInvoke().mockRejectedValue(fail("workspace", "快照提交失败"));
     await actionsMod.archive(child.id, true);
     expect(useMesh.getState().toasts).toMatchObject([
       { text: "子会话「修复任务」归档失败", tone: "error", detail: "快照提交失败" },

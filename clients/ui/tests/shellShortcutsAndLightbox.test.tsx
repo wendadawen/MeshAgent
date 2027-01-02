@@ -104,6 +104,7 @@ vi.mock("../src/components/overlays", async (importOriginal) => {
 });
 
 import { AppShell, parseImageDataUrl } from "../src/views/AppShell";
+import { stubInvoke } from "./fixtures/invoke";
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -118,7 +119,7 @@ beforeEach(() => {
     dialogs: false,
   });
   vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ platform: "macos" }));
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
   usePrefs.setState({ sideCollapsed: false, panelExpanded: false, panelMaximized: false });
   resetMeshState({
     hubId: "h1",

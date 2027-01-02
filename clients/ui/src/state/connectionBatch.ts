@@ -125,7 +125,9 @@ export function shouldSkipSyncedOnReconnect(
     return false;
   }
   const hasVolatileSession =
-    prevState.sessions.some((s) => !s.archived && (isStatusBusy(s.status) || s.process_alive)) ||
+    prevState.sessions.some(
+      (s) => !s.archived && (isStatusBusy(s.status) || s.process_alive || s.active_bg_tasks > 0),
+    ) ||
     Object.values(prevState.collabs).some((list) =>
       list.some(
         (c) =>

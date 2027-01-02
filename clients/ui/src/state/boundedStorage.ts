@@ -80,6 +80,7 @@ export interface BoundedRecordStore<V> {
   get(key: string): V | undefined;
   /** 纯内存读取快照（仅冷启动首次水合），严禁在 React getSnapshot 中触发写盘或合并副作用。 */
   getCached(key: string): V | undefined;
+  entries(): [string, V][];
   set(key: string, value: V): void;
   delete(key: string, immediate?: boolean): boolean;
   deleteWhere(predicate: (key: string) => boolean, immediate?: boolean): boolean;
@@ -293,6 +294,10 @@ export function createBoundedRecordStore<V>(config: BoundedStoreConfig<V>): Boun
     getCached(key) {
       ensureColdHydrated();
       return memory.get(key)?.value;
+    },
+    entries() {
+      ensureSynced();
+      return Array.from(memory, ([key, entry]) => [key, entry.value]);
     },
     set(key, value) {
       ensureSynced();

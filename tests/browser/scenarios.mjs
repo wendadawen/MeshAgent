@@ -167,6 +167,57 @@ async function decisions(d) {
     .waitFor();
   await button(p, "发送").waitFor();
 }
+// 翻出旧消息后切走再回来，内容与阅读位置都不变。
+async function history(link) {
+  const p = link.page;
+  await open(p, "长对话");
+  const chat = await box(p.getByText(/^历史回答/).last());
+  const older = link.wait("get_session_history");
+  const at = await chat.evaluate((e) => (e.scrollTop = 0));
+  await older;
+  await p.waitForFunction(({ chat, at }) => chat.scrollTop > at, { chat, at });
+  await paint(p);
+  await chat.evaluate((e) => (e.scrollTop = 300));
+  await paint(p);
+  const place = await anchor(chat);
+  await open(p, "网络恢复");
+  await open(p, "长对话");
+  const text = p.getByText(place.text, { exact: true });
+  await text.waitFor();
+  await paint(p);
+  const back = await anchor(await box(text));
+  assert.equal(back.text, place.text);
+  assert.ok(Math.abs(back.top - place.top) < 1);
+}
+// 重载等于进程被系统回收：只剩磁盘上的草稿。
+async function restart(link) {
+  const p = link.page;
+  const fresh = p.getByRole("button", { name: "新建会话" }).first();
+  const input = p.getByPlaceholder("发消息给 Mock");
+  const image = p.locator('img[src^="data:image/"]');
+  await fresh.click();
+  await p.getByRole("button", { name: "project", exact: true }).first().waitFor();
+  await input.fill("重启前写了一半");
+  await p.locator('input[type="file"]').setInputFiles({
+    name: "草稿图.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  });
+  await image.waitFor();
+  const before = await p.locator("main").innerText();
+  await p.reload();
+  await p.locator("[data-session-id]").first().waitFor();
+  await fresh.click();
+  await image.waitFor();
+  assert.equal(await input.inputValue(), "重启前写了一半");
+  assert.equal(await p.locator("main").innerText(), before);
+  await input.fill("");
+  await p.getByLabel("移除", { exact: true }).click();
+  await image.waitFor({ state: "detached" });
+}
 await run(async (d, m, gate) => {
   console.log("1 · 流式断网与接续");
   await network(d, m, gate);
@@ -181,4 +232,8 @@ await run(async (d, m, gate) => {
   await navigate(m);
   console.log("6 · 提问和审批");
   await decisions(d);
+  console.log("7 · 翻出的旧消息");
+  await history(d);
+  console.log("8 · 重启后草稿");
+  for (const link of [d, m]) await restart(link);
 });

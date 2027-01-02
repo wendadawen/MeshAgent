@@ -11,7 +11,6 @@ import {
   patchNewChatDraft,
   switchHubDrafts,
 } from "../src/state/drafts";
-import { commitCreatedNewChatDraft } from "../src/state/drafts";
 import {
   CACHE_SCHEMA_VERSION,
   OFFLINE_CACHE_LIMITS,
@@ -36,7 +35,7 @@ import { createIndexedDbBackend } from "../src/state/offlineCacheIdb";
 import { currentHubEpoch } from "../src/state/rpc";
 import { loadingBuffers, useMesh } from "../src/state/store";
 import { createAlertBatcher } from "../src/state/alertBatch";
-import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
+import { applyTimelineBatch } from "../src/state/timelineCache";
 import { reconcilePending } from "../src/state/timelineHelpers";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { resetMeshState } from "./fixtures/domain";
@@ -308,7 +307,7 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       ),
     ).toBe(true);
 
-    // 4. collabModel 与 commitCreatedNewChatDraft 防御原型链键
+    // 4. collabModel 防御原型链键
     expect(() =>
       applyCollabTurnUpdated(
         {
@@ -337,24 +336,9 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
     expect(() =>
       patchCollabOnSessionUpdated({}, {}, { ...s1, parent_id: "__proto__" }),
     ).not.toThrow();
-
-    const draftSlice = {
-      hubId: "h1",
-      hubs: [{ hubId: "h1" }],
-      drafts: {},
-      newChat: null,
-      hubDrafts: {},
-    };
-    const emptyDraft = { text: "hi", images: [] };
-    expect(
-      commitCreatedNewChatDraft(draftSlice, "h1", "constructor", "s1", emptyDraft, true, true),
-    ).toEqual({});
-    expect(
-      commitCreatedNewChatDraft(draftSlice, "h1", "k1", "__proto__", emptyDraft, true, true),
-    ).toEqual({});
   });
 
-  it("timelineCache 后台乱序不吞消息、合成 pending-* 回合决议闭合、alertBatch 拦截归档提醒", () => {
+  it("同批乱序不吞消息、合成 pending-* 回合决议闭合、alertBatch 拦截归档提醒", () => {
     const delta = (seq: number, text: string) => env(seq, "s1", { type: "text_delta", text });
     const base = {
       ...foldEvents([
@@ -363,56 +347,8 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       ]),
       loaded: true,
     };
-    applyTimelineBatch("s1", base, [delta(10, "C")], false);
-    const visible = applyTimelineBatch("s1", base, [delta(5, "B")], true);
+    const visible = applyTimelineBatch("s1", base, [delta(10, "C"), delta(5, "B")]);
     expect(visible.entries[0]).toMatchObject({ parts: [{ text: "ABC" }] });
-    // 1. 后台会话乱序收到 seq=12 再 seq=11：保留 seq=11 且不提前推进 tl.lastSeq 过间隙
-    forgetTimelines();
-    const baseTl = {
-      ...foldEvents(
-        [env(10, "s-ooo", { type: "user_message", text: "q", images: [] })],
-        EMPTY_TIMELINE,
-      ),
-      loaded: true,
-    };
-    const after12 = applyTimelineBatch(
-      "s-ooo",
-      baseTl,
-      [env(12, "s-ooo", { type: "text_delta", text: "world" })],
-      false,
-    );
-    expect(after12.lastSeq).toBe(10);
-    const after11 = applyTimelineBatch(
-      "s-ooo",
-      after12,
-      [
-        env(11, "s-ooo", { type: "turn_started", turn_id: "t-ooo", kind: "chat" }),
-        env(13, "s-ooo", {
-          type: "turn_finished",
-          turn_id: "t-ooo",
-          ok: true,
-          interrupted: false,
-          error: null,
-          duration_ms: 10,
-          wait_ms: 0,
-          provider: "claude",
-          model: "sonnet",
-          usage: null,
-        }),
-      ],
-      false,
-    );
-    expect(after11.lastSeq).toBe(10);
-    const resumed = resumeTimeline("s-ooo", after11);
-    expect(resumed.lastSeq).toBe(13);
-    expect(resumed.open).toBeNull();
-    const oooTurn = resumed.entries[1];
-    expect(oooTurn?.kind === "turn" && oooTurn.state).toBe("done");
-    expect(
-      oooTurn?.kind === "turn" &&
-        oooTurn.parts.some((p) => p.kind === "text" && p.text === "world"),
-    ).toBe(true);
-
     // 2. 合成 pending-* 回合解决全部非 deferred 审批后立即收口为 state:"done" 且 open:null
     const pendingTl = reconcilePending(
       { ...EMPTY_TIMELINE, loaded: true, lastSeq: 1 },
@@ -562,7 +498,8 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
     };
     let draft = patchNewChatDraft(
       {
-        key: "k1",
+        key: "new-chat",
+        id: "n1",
         dir: null,
         noDir: true,
         selectedByProvider: JSON.parse(
@@ -587,7 +524,7 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       "h1",
       null,
     );
-    expect(Object.keys(switched.hubDrafts.h1?.drafts ?? {})).toEqual(["s1"]);
-    expect(Object.getPrototypeOf(switched.hubDrafts.h1?.drafts)).toBeNull();
+    expect(Object.keys(switched.hubDrafts.h1 ?? {})).toEqual(["s1"]);
+    expect(Object.getPrototypeOf(switched.hubDrafts.h1)).toBeNull();
   });
 });

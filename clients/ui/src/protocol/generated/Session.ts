@@ -65,6 +65,14 @@ auto_compact_threshold?: number,
  */
 process_alive: boolean, 
 /**
+ * 未结束的后台命令、待触发定时器与待送达结果的总数（纯运行态，不落盘）。
+ */
+active_bg_tasks: number, 
+/**
+ * 其中正在运行、Hub 重启会中断的后台命令数（纯运行态，不落盘）。
+ */
+running_commands: number, 
+/**
  * 当前会话待处理审批或提问的一句话摘要（纯运行态，供侧栏与收件箱快速辨识，不落盘）。
  */
 pending_summary?: string, created_at: number, updated_at: number, 

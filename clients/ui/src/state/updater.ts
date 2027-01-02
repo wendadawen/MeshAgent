@@ -10,9 +10,7 @@ import type {
   UpdateState,
 } from "../bridge/interface";
 import { errorText, reportActionError, toError } from "./errors";
-import { countActiveSessionsCached } from "./sessionIndex";
 import { toast } from "./store";
-import type { SessionStatus } from "./types";
 
 export type UpdateActionPhase = "check" | "download" | "install";
 
@@ -71,13 +69,6 @@ function nextActionPhase(
     return installing ? "download" : null;
   }
   return null;
-}
-
-/** 统计当前处于运行或等待审批状态的未归档会话数，用于重启更新前提醒（WeakMap 按数组引用缓存）。 */
-export function countActiveSessions(
-  sessions: readonly { status: SessionStatus; archived?: boolean }[],
-): number {
-  return countActiveSessionsCached(sessions);
 }
 
 /** 识别「上次更新未生效」（如只读 DMG）防循环提示，避免被静默检查逻辑吞掉。 */

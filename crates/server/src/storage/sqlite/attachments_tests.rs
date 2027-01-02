@@ -226,6 +226,7 @@ async fn commit_gen_blocks_toctou_and_isolates_store_instances() -> TestResult {
                 data_base64: STANDARD.encode(img_fail),
             },
         ],
+        send_key: None,
     };
     assert!(encode_event(&store2, &att2, partial_event).await.is_err());
     assert!(!blob_path(&att2, &ok_digest).unwrap().exists());
@@ -244,6 +245,7 @@ async fn rejects_forged_blob_ref_prefix_on_write_paths() -> TestResult {
             mime_type: "image/png".into(),
             data_base64: format!("{BLOB_REF_PREFIX}{}", "a".repeat(64)),
         }],
+        send_key: None,
     };
     assert!(matches!(
         store.append_event(Some("s1"), forged.clone()).await,
@@ -534,6 +536,7 @@ async fn leading_whitespace_blob_ref_is_consistent_across_has_blob_and_hydrate()
             mime_type: "image/png".into(),
             data_base64: format!("  {BLOB_REF_PREFIX}{digest}"),
         }],
+        send_key: None,
     };
     assert!(has_blob(&ev));
     assert_eq!(

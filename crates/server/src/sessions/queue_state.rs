@@ -351,6 +351,7 @@ pub(in crate::sessions) fn queued_meta(msg: &QueuedMessage) -> QueuedMessage {
                 data_base64: String::new(),
             })
             .collect(),
+        send_key: msg.send_key.clone(),
     }
 }
 

@@ -25,6 +25,7 @@ async fn fts_mark_events_dirty_completes_without_infinite_rescan_loop() -> Resul
     let ev = Event::UserMessage {
         text: "RESCAN_TERMINATES_CLEANLY".into(),
         images: vec![],
+        send_key: None,
     };
     store.append_event(Some("s-loop"), ev).await?;
     store.flush_search().await;
@@ -152,6 +153,7 @@ async fn fts_flush_else_branch_retains_rescan_state_and_merges_waiters() -> Resu
     let ev = Event::UserMessage {
         text: "ELSE_WAIT_BODY".into(),
         images: vec![],
+        send_key: None,
     };
     store.append_event(Some("s-el"), ev).await?;
     store.flush_search().await;
@@ -404,6 +406,7 @@ async fn fts_run_worker_retains_waiters_on_err_and_rescan_failure_without_early_
             Event::UserMessage {
                 text: "RW_RETRY_BODY".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;

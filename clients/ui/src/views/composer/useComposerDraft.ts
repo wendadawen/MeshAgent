@@ -3,7 +3,8 @@
 // 并在 200ms 停顿、IME 结束、失焦、发送前与切会话时同步到全局 store，根治打字“慢半拍”。
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { flushPersistedDrafts, loadPersistedHubDraft } from "../../state/draftPersistence";
+import { flushPersistedDrafts } from "../../state/draftPersistence";
+import { hasStoredDraft } from "../../state/drafts";
 import { useMesh } from "../../state/store";
 import type { Draft } from "../../state/types";
 import { syncDraftText, syncDraftTextForHub } from "../../state/ui";
@@ -125,35 +126,14 @@ export function useComposerHeightDrag(
   });
 }
 
-const DRAFTS_STORAGE_KEY = "meshagent:drafts:v1";
-
-function readDraftTextFromRaw(raw: string | null, hubId: string, sid: string): string {
-  if (!raw) return "";
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
-    const bucket = (parsed as Record<string, unknown>)[hubId];
-    if (!bucket || typeof bucket !== "object" || Array.isArray(bucket)) return "";
-    const entry = (bucket as Record<string, unknown>)[sid];
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "";
-    const text = (entry as Record<string, unknown>).text;
-    return typeof text === "string" ? text : "";
-  } catch {
-    return "";
-  }
-}
-
 export function useComposerDraft(opts: {
   sid: string;
   hubId: string | null;
   storeDraft: Draft | undefined;
   inputRef: RefObject<HTMLTextAreaElement | null>;
-  isNewChat?: boolean;
   onExternalTextChange?: () => void;
 }) {
-  const { sid, hubId, storeDraft, inputRef, isNewChat = false, onExternalTextChange } = opts;
-  const isNewChatRef = useRef(isNewChat);
-  isNewChatRef.current = isNewChat;
+  const { sid, hubId, storeDraft, inputRef, onExternalTextChange } = opts;
   const onExternalTextChangeRef = useRef(onExternalTextChange);
   onExternalTextChangeRef.current = onExternalTextChange;
   const initialText = storeDraft?.text ?? "";
@@ -361,15 +341,6 @@ export function useComposerDraft(opts: {
     if (!initializedRef.current) {
       initializedRef.current = true;
       prevScopeRef.current = { sid, hubId };
-      if (!textRef.current && hubId && useMesh.getState().hubId === hubId) {
-        const restored = loadPersistedHubDraft(hubId, sid);
-        if (restored) {
-          syncDraftText(sid, restored);
-          lastSyncedStoreRef.current = useMesh.getState().drafts[sid];
-          applyDomText(restored, false);
-          return;
-        }
-      }
       const el = inputRef.current;
       if (el && el.value !== textRef.current) el.value = textRef.current;
       scheduleResize(false);
@@ -385,14 +356,7 @@ export function useComposerDraft(opts: {
         syncDraftTextForHub(prev.hubId, prev.sid, textRef.current);
       }
       prevScopeRef.current = { sid, hubId };
-      let fresh = useMesh.getState().drafts[sid];
-      if (!fresh?.text && hubId && useMesh.getState().hubId === hubId) {
-        const restored = loadPersistedHubDraft(hubId, sid);
-        if (restored) {
-          syncDraftText(sid, restored);
-          fresh = useMesh.getState().drafts[sid];
-        }
-      }
+      const fresh = useMesh.getState().drafts[sid];
       lastSyncedStoreRef.current = fresh;
       // 切会话时强制允许收缩高度，避免短多行草稿切到长单行草稿后残留多余空白。
       applyDomText(fresh?.text ?? "", true);
@@ -426,6 +390,19 @@ export function useComposerDraft(opts: {
       flushText(sid, merged, hubId);
       return;
     }
+    // 未确认的原文被核销时，同样保留 200ms 内接着写的内容。
+    const unsent = prevDraft?.unsent;
+    if (
+      dirtyRef.current &&
+      unsent &&
+      !effectiveDraft?.unsent &&
+      localText.startsWith(prevSynced.slice(0, unsent.chars))
+    ) {
+      const rest = localText.slice(unsent.chars).replace(/^\r?\n/, "");
+      applyDomText(rest, true);
+      flushText(sid, rest, hubId);
+      return;
+    }
     clearDraftTimer();
     dirtyRef.current = false;
     lastSyncedStoreRef.current = effectiveDraft;
@@ -434,36 +411,6 @@ export function useComposerDraft(opts: {
       onExternalTextChangeRef.current?.();
     }
   }, [storeDraft, sid, hubId, clearDraftTimer, applyDomText, flushText, inputRef, scheduleResize]);
-
-  // 多标签页修改或清空持久化草稿时同步当前已挂载的输入框，过滤非当前 sid 变更并保护防抖内本地输入。
-  useEffect(() => {
-    if (!hubId || typeof window === "undefined") return;
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== null && e.key !== DRAFTS_STORAGE_KEY) return;
-      if (useMesh.getState().hubId !== hubId) return;
-      if (dirtyRef.current) return;
-      if (e.key === DRAFTS_STORAGE_KEY && (e.oldValue !== null || e.newValue !== null)) {
-        const oldText = readDraftTextFromRaw(e.oldValue, hubId, sid);
-        const newText = readDraftTextFromRaw(e.newValue, hubId, sid);
-        if (oldText === newText) return;
-      }
-      const remoteText = loadPersistedHubDraft(hubId, sid);
-      if (
-        remoteText === textRef.current &&
-        remoteText === (lastSyncedStoreRef.current?.text ?? "")
-      ) {
-        return;
-      }
-      clearDraftTimer();
-      dirtyRef.current = false;
-      syncDraftText(sid, remoteText);
-      lastSyncedStoreRef.current = useMesh.getState().drafts[sid];
-      applyDomText(remoteText, true);
-      onExternalTextChangeRef.current?.();
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [hubId, sid, clearDraftTimer, applyDomText]);
 
   // 容器宽度变化（缩放窗口、收起侧栏、开关工作区）时重算自适应高度，避免换行裁切或底部留白。
   useEffect(() => {
@@ -513,8 +460,7 @@ export function useComposerDraft(opts: {
     };
   }, [sid, hubId, inputRef, flushText, scheduleResize]);
 
-  // 仅在真正卸载时冲洗未落盘脏草稿；NewChat 仅在已提交/销毁（既非活跃也未暂存且无实时草稿）时跳过，
-  // 切会话、切 Hub、快捷键、点击通知等离页动作仍同步落盘最后 200ms 防抖输入。
+  // 卸载时写回最后 200ms 内的输入；草稿已随新会话建成或会话删除而移走时不写，避免留下孤儿。
   useEffect(
     () => () => {
       if (draftTimerRef.current !== null) {
@@ -524,20 +470,7 @@ export function useComposerDraft(opts: {
       if (dirtyRef.current) {
         dirtyRef.current = false;
         const scope = prevScopeRef.current;
-        if (isNewChatRef.current) {
-          const state = useMesh.getState();
-          const stillActive = state.newChat?.key === scope.sid;
-          const stashedInHub =
-            scope.hubId !== null &&
-            Object.prototype.hasOwnProperty.call(state.hubDrafts, scope.hubId) &&
-            state.hubDrafts[scope.hubId]?.newChat?.key === scope.sid;
-          const hasLiveDraft =
-            state.hubId === scope.hubId &&
-            Object.prototype.hasOwnProperty.call(state.drafts, scope.sid);
-          if (!stillActive && !stashedInHub && !hasLiveDraft) {
-            return;
-          }
-        }
+        if (!hasStoredDraft(useMesh.getState(), scope.hubId, scope.sid)) return;
         syncDraftTextForHub(scope.hubId, scope.sid, textRef.current);
       }
     },

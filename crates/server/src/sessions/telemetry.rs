@@ -461,6 +461,8 @@ mod tests {
                 pinned_at: None,
                 unread: false,
                 process_alive: true,
+                active_bg_tasks: 0,
+                running_commands: 0,
                 pending_summary: None,
             })
         };

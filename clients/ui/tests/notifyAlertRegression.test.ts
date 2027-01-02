@@ -20,7 +20,6 @@ import { clearQueueHeld } from "../src/state/queueMeta";
 import { currentHubEpoch } from "../src/state/rpc";
 import { dismissToast, ingest, toast, useMesh } from "../src/state/store";
 import { clearWatchedStreamSession } from "../src/state/streamWatch";
-import { EMPTY_TIMELINE } from "../src/state/timeline";
 import type { Alert, QueuedMessage } from "../src/state/types";
 import { emitWorkspaceEvent, onWorkspaceEvent } from "../src/state/workspaceEvents";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
@@ -273,7 +272,7 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
     vi.restoreAllMocks();
   });
 
-  it("同批请求+解决不发通知但不丢 ingest 与未读；重连补齐静默旧完成且子审批可点击回跳", async () => {
+  it("同批请求+解决不发通知但不丢未读；重连补齐静默旧完成且子审批可点击回跳", async () => {
     vi.useFakeTimers();
     setDocFocusState(false, false);
     const hub: HubEntry = testHub("hub-1", "主力机", { lanUrls: ["ws://127.0.0.1:9000"] });
@@ -302,22 +301,13 @@ describe("通知分流、notificationTarget、ingest 规则与连接恢复", () 
 
     stopConn = startConnection(h.bridge);
     await vi.advanceTimersByTimeAsync(0);
-    useMesh.setState({
-      activeId: "other-view",
-      mode: "chat",
-      timelines: { "s-main": { ...EMPTY_TIMELINE, loaded: true } },
-    });
-    ingest([tStart(10, "s-main", "t-init")]);
+    useMesh.setState({ activeId: "other-view", mode: "chat" });
 
     emitEnv(apEv(11, "s-main", "ap-same"));
     emitEnv(apRes(12, "s-main", "ap-same"));
     await vi.advanceTimersByTimeAsync(20);
     expect(notify).not.toHaveBeenCalled();
     expect(useMesh.getState().lastSeq).toBe(12);
-    const turn = useMesh.getState().timelines["s-main"]?.entries[0];
-    expect(turn?.kind === "turn" ? turn.parts : []).toMatchObject([
-      { kind: "approval", id: "ap-same", decision: "allow" },
-    ]);
     expect(useMesh.getState().sessions.find((s) => s.id === "s-main")?.unread).toBe(true);
     expect(h.invoked.some((x) => x.command.type === "mark_session_read")).toBe(false);
 

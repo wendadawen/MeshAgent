@@ -97,6 +97,7 @@ async fn collab_detail_turn_events_isolation_and_stop_child() -> Result<(), Stri
         let msg = Event::UserMessage {
             text: "主对话历史".into(),
             images: Vec::new(),
+            send_key: None,
         };
         store
             .append_event(Some(&parent_id), msg)

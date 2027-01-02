@@ -15,6 +15,7 @@ import { useUpdater } from "../src/state/updater";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
+import { runningWorkOf } from "../src/state/sessionIndex";
 import { resolveLocalActiveWork } from "../src/views/useUpdateAction";
 import {
   createTestBridge,
@@ -94,39 +95,32 @@ describe("v0.10.46 专项回归", () => {
     });
   });
 
-  it("resolveLocalActiveWork 本机在线信任实时会话且绝不混入远端 Hub 会话，正确累加后台命令任务", () => {
-    // 本机 Hub 在线且会话已加载：stale localHub.activeSessions=3 不得虚报，仅统计实时 1 会话 + 2 后台命令。
-    expect(
+  it("「运行中」只有一种算法：侧栏、更新提示同数；看远端 Hub 时更新提示只算本机", () => {
+    const sessions = [
+      testSession({ id: "run", title: "跑着", status: "running", running_commands: 1 }),
+      testSession({ id: "wait", title: "等审批", status: "waiting_approval" }),
+      testSession({ id: "timer", title: "只剩定时器", active_bg_tasks: 1 }),
+      testSession({ id: "alive", title: "进程没退", process_alive: true }),
+      testSession({ id: "old", title: "已归档", status: "running", archived: true }),
+    ];
+    const live = runningWorkOf(sessions);
+    expect(live).toEqual({ sessions: 2, commands: 1, total: 3 });
+    const localHub = { supported: true, running: true, activeSessions: 1, activeBgTasks: 4 };
+    const at = (isLocalHubActive: boolean) =>
       resolveLocalActiveWork({
-        isLocalHubActive: true,
+        isLocalHubActive,
         online: true,
         hasLoadedSessions: true,
-        liveActiveSessions: 1,
-        localHub: { supported: true, running: true, activeSessions: 3, activeBgTasks: 2 },
-      }),
-    ).toEqual({ sessionWork: 1, bgTasks: 2, activeWork: 3, localSessionsBusy: 1 });
-
-    // 本机在线但所有会话刚结束，stale localHub.activeSessions=1 立即归零。
-    expect(
-      resolveLocalActiveWork({
-        isLocalHubActive: true,
-        online: true,
-        hasLoadedSessions: true,
-        liveActiveSessions: 0,
-        localHub: { supported: true, running: true, activeSessions: 1, activeBgTasks: 0 },
-      }),
-    ).toEqual({ sessionWork: 0, bgTasks: 0, activeWork: 0, localSessionsBusy: 0 });
-
-    // 当前在看远端 Hub（3 个远端活跃会话）：本机仅 0 个活跃会话，不得误把远端会话算到本机更新确认里。
-    expect(
-      resolveLocalActiveWork({
-        isLocalHubActive: false,
-        online: true,
-        hasLoadedSessions: true,
-        liveActiveSessions: 3,
-        localHub: { supported: true, running: true, activeSessions: 0, activeBgTasks: 1 },
-      }),
-    ).toEqual({ sessionWork: 0, bgTasks: 1, activeWork: 1, localSessionsBusy: 0 });
+        live,
+        localHub,
+      });
+    expect(at(true)).toMatchObject({ sessionWork: 2, bgTasks: 1, activeWork: live.total });
+    expect(at(false)).toEqual({
+      sessionWork: 1,
+      bgTasks: 4,
+      activeWork: 5,
+      localSessionsBusy: 0,
+    });
   });
 
   it("QuotaStrip 渲染在侧栏可滚动列表容器内部，随会话列表一起滚动", () => {

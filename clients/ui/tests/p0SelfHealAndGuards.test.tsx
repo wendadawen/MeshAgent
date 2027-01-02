@@ -2,12 +2,7 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { markLiveStateStaleForRecovery } from "../src/state/connectionRecovery";
-import {
-  addPendingSend,
-  clearAllPendingSends,
-  consumePendingSend,
-  usePendingSends,
-} from "../src/state/pendingSends";
+import { clearAllPendingSends } from "../src/state/pendingSends";
 import { clearQueueHeld, setQueueHeld, useQueueHeld } from "../src/state/queueMeta";
 import { createEmptyHubState, ingest, restoreSessionList, useMesh } from "../src/state/store";
 import { Flow } from "../src/views/chat/Flow";
@@ -16,16 +11,6 @@ import { makeSession } from "../src/bridge/mockData";
 
 function QueueHeldProbe(props: { sid: string }) {
   return <span data-testid="held">{useQueueHeld(props.sid) ? "held" : "open"}</span>;
-}
-
-function PendingProbe(props: { sid: string }) {
-  return (
-    <span data-testid="pending">
-      {usePendingSends(props.sid)
-        .map((x) => x.text)
-        .join(",")}
-    </span>
-  );
 }
 
 function testSession(extra: Partial<Parameters<typeof makeSession>[0]> = {}) {
@@ -222,22 +207,6 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
     const btn = screen.getByRole("button", { name: /同步最新消息失败（请求超时），点击重试/ });
     btn.click();
     expect(onRetry).toHaveBeenCalledTimes(1);
-  });
-
-  it("consumePendingSend 内容不匹配时绝不误删在途发送气泡", () => {
-    addPendingSend({ key: "k1", sessionId: "s1", text: "我的带图消息", images: [], ts: 1 });
-    const { getByTestId } = render(<PendingProbe sid="s1" />);
-    expect(getByTestId("pending").textContent).toBe("我的带图消息");
-
-    act(() => {
-      consumePendingSend("s1", "另一台设备的消息", 0);
-    });
-    expect(getByTestId("pending").textContent).toBe("我的带图消息");
-
-    act(() => {
-      consumePendingSend("s1", "我的带图消息", 0);
-    });
-    expect(getByTestId("pending").textContent).toBe("");
   });
 
   it("TurnChangesBar 重建回落 Diff 时不重复拼接 ++/-- 前缀", () => {

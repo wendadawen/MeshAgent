@@ -4,7 +4,6 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as actionsMod from "../src/state/actions";
 import { dispatchBack } from "../src/state/back";
-import * as connection from "../src/state/connection";
 import { restoreSessionList, useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
@@ -15,6 +14,7 @@ import { TopBar } from "../src/views/chat/TopBar";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession, testTask, testTimeline } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 const makeSession = (overrides: Partial<Session> & { id: string; title: string }) =>
   testSession({
@@ -164,7 +164,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
   });
 
   it("不隐藏等待真人处理的协作：主行标黄、超出预览不被折叠，待处理入口仍可直接审批", async () => {
-    const invokeSpy = vi.spyOn(connection, "invoke").mockResolvedValue({
+    const invokeSpy = stubInvoke().mockResolvedValue({
       type: "pending",
       approvals: [
         {
@@ -237,7 +237,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
 
   it("父归档涉及运行中附属协作或主执行时必须整体确认，取消不归档，确认后仅调用归档", async () => {
     const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
-    const invokeSpy = vi.spyOn(connection, "invoke");
+    const invokeSpy = stubInvoke();
     const parent = makeSession({ id: "p1", title: "主会话" });
     const runningKid = makeSession({
       id: "c1",

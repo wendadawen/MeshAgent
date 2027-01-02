@@ -290,7 +290,7 @@ async fn queue_previews_strip_images_but_cancel_and_launch_keep_originals() -> T
     m.respond_approval(&sid, "ap-1", ApprovalDecision::Allow, None)
         .await?;
     wait_event(&mut rx, |event| {
-        matches!(event, Event::UserMessage { text, images } if text == "续跑" && images.as_slice() == std::slice::from_ref(&image))
+        matches!(event, Event::UserMessage { text, images, ..  } if text == "续跑" && images.as_slice() == std::slice::from_ref(&image))
     }).await?;
     wait_event(&mut rx, |event| {
         matches!(event, Event::TurnFinished { ok: true, .. })
@@ -540,6 +540,92 @@ async fn deny_with_reason_prechecks_queue_budget_before_resolving_approval() -> 
         .await?;
     let after = m.get_session_detail(&sid, None).await?;
     assert!(after.pending_approvals.is_empty());
+    m.shutdown_all().await;
+    Ok(())
+}
+
+/// 直接发送、插话、排队后自动出队、立即发送四条路径都带回客户端发送键。
+#[tokio::test]
+async fn send_key_follows_message_through_every_path() -> TestResult {
+    use crate::sessions::test_support::TestHub;
+    use crate::sessions::test_support::fake_driver::{FakeDriver, FakeDriverConfig};
+    use mesh_providers::{DriverEvent, SessionDriver};
+
+    let held = Arc::new(std::sync::Mutex::new(None));
+    let hold = Arc::clone(&held);
+    let mut cfg = FakeDriverConfig::new(ProviderKind::Mock);
+    cfg.native_steer = true;
+    cfg.turn_hook = Some(Arc::new(move |ctx| {
+        ctx.emit(DriverEvent::TextDelta { text: "答".into() });
+        if ctx.text == "直发" {
+            if let Ok(mut slot) = hold.lock() {
+                *slot = ctx.clone_tx();
+            }
+        } else {
+            ctx.finish(true);
+        }
+        Ok(true)
+    }));
+    let hub = TestHub::with_drivers(
+        "send-key",
+        vec![Arc::new(FakeDriver::from_config(cfg)) as Arc<dyn SessionDriver>],
+    )
+    .await?;
+    let m = &hub.manager;
+    let mut rx = m.subscribe();
+    let sid = m
+        .create_session(mock_params(hub.cwd(), None, None))
+        .await?
+        .id;
+    m.send_observed(&sid, "直发", Vec::new(), false, None, Some("k-send"))
+        .await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TextDelta { .. })).await?;
+    let turn = m.observed_turn(&sid).await?;
+    m.send_observed(
+        &sid,
+        "插话",
+        Vec::new(),
+        true,
+        turn.as_deref(),
+        Some("k-steer"),
+    )
+    .await?;
+    m.send_observed(&sid, "排队", Vec::new(), false, None, Some("k-queue"))
+        .await?;
+    let detail = m.get_session_detail(&sid, None).await?;
+    assert_eq!(detail.queue[0].send_key.as_deref(), Some("k-queue"));
+    if let Ok(slot) = held.lock()
+        && let Some(tx) = slot.as_ref()
+    {
+        let _ = tx.send(DriverEvent::TurnFinished {
+            ok: true,
+            interrupted: false,
+            error: None,
+            usage: None,
+        });
+    }
+    let mut finished = 0;
+    wait_event(&mut rx, |e| {
+        finished += usize::from(matches!(e, Event::TurnFinished { .. }));
+        finished == 2
+    })
+    .await?;
+    let keys: Vec<_> = m
+        .get_session_detail(&sid, None)
+        .await?
+        .events
+        .into_iter()
+        .filter_map(|env| match env.event {
+            Event::UserMessage { text, send_key, .. }
+            | Event::UserSteered { text, send_key, .. } => Some((text, send_key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [("直发", "k-send"), ("插话", "k-steer"), ("排队", "k-queue")]
+            .map(|(t, k)| (t.to_owned(), Some(k.to_owned())))
+    );
     m.shutdown_all().await;
     Ok(())
 }

@@ -212,6 +212,7 @@ fn qmsg(id: &str) -> QueuedMessage {
         id: id.into(),
         text: "next".into(),
         images: vec![],
+        send_key: None,
     }
 }
 

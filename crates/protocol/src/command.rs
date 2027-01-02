@@ -208,11 +208,19 @@ pub enum Command {
     PromoteQueuedMessage {
         session_id: String,
         queue_id: String,
+        /// 同一次操作在断线补发时沿用，Hub 据此只执行一次。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        idempotency_key: Option<String>,
     },
     /// 取消队列中尚未发送的消息。
     CancelQueuedMessage {
         session_id: String,
         queue_id: String,
+        /// 同一次操作在断线补发时沿用，Hub 据此只执行一次。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        idempotency_key: Option<String>,
     },
     /// 原地修改排队中尚未发送的消息正文。
     UpdateQueuedMessage {
@@ -253,12 +261,20 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         reason: Option<String>,
+        /// 同一次操作在断线补发时沿用，Hub 据此只执行一次。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        idempotency_key: Option<String>,
     },
     /// 回答 Agent 发起的提问。
     RespondQuestion {
         session_id: String,
         question_id: String,
         answer: Vec<QuestionAnswer>,
+        /// 同一次操作在断线补发时沿用，Hub 据此只执行一次。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        idempotency_key: Option<String>,
     },
     /// 切换会话使用的模型族、推理强度、快速档与思考模式（运行中下一轮生效）。
     SetSessionModel {

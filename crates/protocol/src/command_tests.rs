@@ -443,6 +443,8 @@ fn session_detail_always_serializes_empty_collab_array() -> Result<(), serde_jso
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 100,
         updated_at: 100,

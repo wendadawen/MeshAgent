@@ -39,6 +39,7 @@ pub(in crate::sessions) async fn try_steer(
     live: &LiveSession,
     text: &str,
     images: &[ImageAttachment],
+    send_key: Option<&str>,
     deferred: DeferredSteer<'_>,
 ) -> Result<SteerOutcome, SessionError> {
     // 忙态斜杠命令（如 /compact、/clear 或自定义命令）绝不走轮内插话，一律排入等待队列；显式回答提问除外。
@@ -94,6 +95,7 @@ pub(in crate::sessions) async fn try_steer(
                     turn_id,
                     text: text.to_owned(),
                     images: input.images,
+                    send_key: send_key.map(str::to_owned),
                 },
             )
             .await
@@ -119,8 +121,9 @@ pub(in crate::sessions) async fn enqueue(
     live: &LiveSession,
     text: String,
     images: Vec<ImageAttachment>,
+    send_key: Option<String>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, true, false, None).await
+    enqueue_inner(engine, live, (text, images, send_key), true, false, None).await
 }
 
 /// 忙态人工回答 `deferred` 提问并原子解除协作自动继续暂停标记（入队失败绝不误解除暂停）。
@@ -135,8 +138,7 @@ pub(in crate::sessions) async fn enqueue_with_resume(
     enqueue_inner(
         engine,
         live,
-        text,
-        images,
+        (text, images, None),
         true,
         clear_auto_continue_paused,
         question_id,
@@ -151,14 +153,13 @@ pub(in crate::sessions) async fn enqueue_preserving_gate(
     text: String,
     images: Vec<ImageAttachment>,
 ) -> Result<String, SessionError> {
-    enqueue_inner(engine, live, text, images, false, false, None).await
+    enqueue_inner(engine, live, (text, images, None), false, false, None).await
 }
 
 async fn enqueue_inner(
     engine: &Engine,
     live: &LiveSession,
-    text: String,
-    images: Vec<ImageAttachment>,
+    (text, images, send_key): (String, Vec<ImageAttachment>, Option<String>),
     resume_gate: bool,
     clear_auto_continue_paused: bool,
     question_id: Option<&str>,
@@ -169,6 +170,7 @@ async fn enqueue_inner(
         id: id.clone(),
         text,
         images,
+        send_key,
     };
     let preview = queued_meta(&message);
     live.commit_queue_edit_with_resume(
@@ -229,6 +231,7 @@ async fn launch_next(
     };
     let mut spec = TurnSpec::chat(&msg.text, msg.images, resume);
     spec.queued_id = Some(msg.id);
+    spec.send_key = msg.send_key;
     if let Some(id) = qid {
         spec = spec.with_answering_question(&id);
     }

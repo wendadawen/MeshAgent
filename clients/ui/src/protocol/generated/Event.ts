@@ -18,7 +18,11 @@ import type { TurnUsage } from "./TurnUsage";
 /**
  * 标准化实时事件（屏蔽底层各厂商 CLI 输出差异）。
  */
-export type Event = { "type": "hub_invalidated", scope: HubScope, } | { "type": "session_updated", session: Session, } | { "type": "collab_turn_updated", turn: CollabTurn, } | { "type": "user_message", text: string, images: Array<ImageAttachment>, } | { "type": "queue_updated", queue: Array<QueuedMessage>, 
+export type Event = { "type": "hub_invalidated", scope: HubScope, } | { "type": "session_updated", session: Session, } | { "type": "collab_turn_updated", turn: CollabTurn, } | { "type": "user_message", text: string, images: Array<ImageAttachment>, 
+/**
+ * 发出这条消息的 `SendMessage.idempotency_key`，界面据此核销本地待发消息与回填草稿。
+ */
+send_key?: string, } | { "type": "queue_updated", queue: Array<QueuedMessage>, 
 /**
  * 队列当前是否处于搁置态（如打断或续跑失败后暂停自动出队）。
  */
@@ -34,4 +38,4 @@ git_base_sha?: string,
 /**
  * 本轮产生新提交时的结束 `HEAD` 哈希（仅本轮有提交时下发，供变更卡精准回看提交 Diff）。
  */
-git_head_sha?: string, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, };
+git_head_sha?: string, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, send_key?: string, };

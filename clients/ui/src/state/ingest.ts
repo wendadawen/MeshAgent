@@ -11,12 +11,8 @@ import {
 import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import {
-  clearPendingSendsForSession,
-  computePendingImageDigest,
-  consumePendingSend,
-  hasPendingSends,
-} from "./pendingSends";
+import { dropReceivedDraft } from "./drafts";
+import { clearPendingSendsForSession, dropPendingSends, markSendReceived } from "./pendingSends";
 import { clearQuestionDraftsForSession } from "./questionDrafts";
 import {
   applyQueueHeldUpdates,
@@ -36,17 +32,7 @@ import {
   SessionBatch,
 } from "./sessionIndex";
 import type { LoadingBuffer, MeshState } from "./store";
-import {
-  hasStreamBodyEvent,
-  isSessionStreamWatched,
-  shouldMarkUnwatchedStale,
-} from "./streamWatch";
-import {
-  applyTimelineBatch,
-  clearPendingTimeline,
-  invalidateSessionHydration,
-  pruneTimelines,
-} from "./timelineCache";
+import { applyTimelineBatch, invalidateSessionHydration } from "./timelineCache";
 import { isStatusBusy, type Alert, type QueuedMessage, type Session } from "./types";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 
@@ -106,10 +92,33 @@ function hasBusyDispatchedChild(
   return false;
 }
 
-export interface DeferredPendingItem {
-  text: string;
-  imageCount: number;
-  imageDigest?: string;
+/** 事件里带回的发送键：已开始的消息与仍在排队的消息都算送达。 */
+export function sendKeysOf(events: readonly EventEnvelope[]): Set<string> {
+  const keys = new Set<string>();
+  for (const { event } of events) {
+    if (event.type === "user_message" || event.type === "user_steered") {
+      if (event.send_key) keys.add(event.send_key);
+    } else if (event.type === "queue_updated") {
+      for (const item of event.queue) if (item.send_key) keys.add(item.send_key);
+    }
+  }
+  return keys;
+}
+
+/** 按发送键核销：收回回填的草稿；消息已经可见时撤下本地待发消息。 */
+export function confirmSends(
+  store: StoreApi<MeshState>,
+  sid: string,
+  keys: ReadonlySet<string>,
+  visible: boolean,
+) {
+  if (keys.size === 0) return;
+  for (const key of keys) markSendReceived(key);
+  const unsent = store.getState().drafts[sid]?.unsent?.key;
+  if (unsent && keys.has(unsent)) {
+    store.setState((s) => dropReceivedDraft(s, s.hubId, sid, unsent));
+  }
+  if (visible) dropPendingSends(sid, keys);
 }
 
 type ViewingCheck = (
@@ -164,7 +173,6 @@ export function runRestoreSessionList(
       }
     }
     for (const id of [...droppedIds, ...contradictedIds]) {
-      clearPendingTimeline(id);
       invalidatedIds.add(id);
       const pending = loadingBuffers.get(id);
       if (pending) pending.stale = true;
@@ -210,63 +218,26 @@ export function runRestoreSessionList(
   }
 }
 
-/** 按后台任务变更的子会话集合标脏对应父会话的协作快照，返回本次标脏的父会话 ID 列表。 */
-export function markParentsCollabDirty(
-  store: StoreApi<MeshState>,
-  sessionIds: Iterable<string>,
-): string[] {
-  const cur = store.getState();
-  const dirtyParents: string[] = [];
-  for (const sid of sessionIds) {
-    const parentId = cur.sessions.find((x) => x.id === sid)?.parent_id;
-    if (
-      parentId &&
-      !cur.collabDirty[parentId] &&
-      !dirtyParents.includes(parentId) &&
-      (parentId in cur.collabs || cur.activeId === parentId)
-    ) {
-      dirtyParents.push(parentId);
-    }
-  }
-  if (dirtyParents.length > 0) {
-    store.setState((s) => {
-      const nextDirty = { ...s.collabDirty };
-      for (const pid of dirtyParents) nextDirty[pid] = true;
-      return { collabDirty: nextDirty };
-    });
-  }
-  return dirtyParents;
-}
-
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function runIngest(
   store: StoreApi<MeshState>,
   loadingBuffers: Map<string, LoadingBuffer>,
   isViewing: ViewingCheck,
-  deferPendingConsume: (sid: string, item: DeferredPendingItem) => void,
   batch: EventEnvelope[],
 ): Alert[] {
   const alerts: Alert[] = [];
   if (batch.length === 0) return alerts;
   const regular: EventEnvelope[] = [];
-  const bgChangedSessions = new Set<string>();
   for (const env of batch) {
     if (isEphemeralWorkspaceEvent(env)) {
       emitWorkspaceEvent(env);
-      if (env.session_id) bgChangedSessions.add(env.session_id);
     } else {
       regular.push(env);
     }
   }
-  if (bgChangedSessions.size > 0) markParentsCollabDirty(store, bgChangedSessions);
   if (regular.length === 0) return alerts;
   const activeHubId = store.getState().hubId;
-  const consumedPending: Array<{
-    sid: string;
-    text: string;
-    imageCount: number;
-    imageDigest: string;
-  }> = [];
+  const arrived = new Map<string, EventEnvelope[]>();
   const heldUpdates: Array<{ sid: string; held: boolean }> = [];
   const heldBySid = new Map<string, boolean>();
   const archivedIds = new Set<string>();
@@ -296,7 +267,6 @@ export function runIngest(
       sessionLoadGen,
     } = s;
     const bySession = new Map<string, EventEnvelope[]>();
-    const loadingBySession = new Map<string, EventEnvelope[]>();
     const pushAlert = (
       sid: string,
       kind: Alert["kind"],
@@ -393,28 +363,19 @@ export function runIngest(
         continue;
       }
       if (!sid) continue;
-      const loadingBuf = loadingBuffers.get(sid);
-      if (loadingBuf) {
-        loadingBuf.events.push(env);
-        const list = loadingBySession.get(sid);
-        if (list) list.push(env);
-        else loadingBySession.set(sid, [env]);
-      }
+      loadingBuffers.get(sid)?.events.push(env);
       const tl = timelines[sid];
       if (tl?.loaded) {
         const pending = bySession.get(sid);
         if (pending) pending.push(env);
         else bySession.set(sid, [env]);
       }
-      if (ev.type === "user_message") {
-        const images = ev.images ?? [];
-        const imageDigest = computePendingImageDigest(images);
-        if (tl?.loaded) {
-          consumedPending.push({ sid, text: ev.text, imageCount: images.length, imageDigest });
-        } else if (hasPendingSends(sid)) {
-          deferPendingConsume(sid, { text: ev.text, imageCount: images.length, imageDigest });
-        }
-      } else if (ev.type === "queue_updated") {
+      if (ev.type === "user_message" || ev.type === "user_steered" || ev.type === "queue_updated") {
+        const list = arrived.get(sid);
+        if (list) list.push(env);
+        else arrived.set(sid, [env]);
+      }
+      if (ev.type === "queue_updated") {
         if (batchSessions.get(sid)?.archived) continue;
         if (isFreshQueueSeq(sid, env.seq)) {
           recordQueueSeq(sid, env.seq);
@@ -485,37 +446,18 @@ export function runIngest(
         pushAlert(sid, "question", null, { requestId: ev.request_id });
       }
     }
-    // 按单会话整批判断 loadingBuf 是否收到过滤残缺回合，避免把同批含正文与 turn_finished 拆成单条误标 stale。
-    for (const [id, events] of loadingBySession) {
-      const buf = loadingBuffers.get(id);
-      if (buf && shouldMarkUnwatchedStale(id, events)) buf.stale = true;
-    }
     let invalidatedAny = false;
     for (const [id, events] of bySession) {
       const tl = timelines[id];
       if (!tl) continue;
-      if (shouldMarkUnwatchedStale(id, events)) {
-        clearPendingTimeline(id);
-        if (timelines === s.timelines) timelines = { ...timelines };
-        timelines[id] = { ...tl, loaded: false, loadingMore: false };
-        invalidatedAny = true;
-        continue;
-      }
-      const next = applyTimelineBatch(id, tl, events, isViewing(s, id));
+      const next = applyTimelineBatch(id, tl, events);
       if (next === tl) continue;
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
-      if (tl.loaded && !next.loaded) invalidatedAny = true;
-      else if (
-        next.loaded &&
-        (isSessionStreamWatched(id) || hasStreamBodyEvent(events)) &&
-        hasSettledTimelineCacheEvent(events)
-      ) {
-        settledTimelines.push(id);
-      }
+      if (!next.loaded) invalidatedAny = true;
+      else if (hasSettledTimelineCacheEvent(events)) settledTimelines.push(id);
     }
     if (invalidatedAny) sessionLoadGen += 1;
-    if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
     trackedLastSeq = lastSeq;
     const sessions = batchSessions.finish();
     sessionsChanged = sessions !== s.sessions;
@@ -536,8 +478,11 @@ export function runIngest(
   });
   applyQueueHeldUpdates(heldUpdates);
   for (const sid of archivedIds) clearQueueSession(sid);
-  for (const item of consumedPending) {
-    consumePendingSend(item.sid, item.text, item.imageCount, undefined, item.imageDigest);
+  for (const [sid, events] of arrived) {
+    // 历史未加载时消息还看不见，待发消息留到 ensureLoaded 核销；排队栏不依赖历史。
+    const queued = events.filter((env) => env.event.type === "queue_updated");
+    confirmSends(store, sid, sendKeysOf(queued), true);
+    confirmSends(store, sid, sendKeysOf(events), Boolean(store.getState().timelines[sid]?.loaded));
   }
   const after = store.getState();
   if (after.hubId && after.hubId === activeHubId) {
