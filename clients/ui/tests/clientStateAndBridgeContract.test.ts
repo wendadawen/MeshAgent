@@ -21,7 +21,6 @@ import { refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { connectHub, removeHub, startConnection } from "../src/state/connection";
 import {
   setProviderAutoCompact,
-  setProviderEnabledModels,
   stopHub,
   toggleProviderModel,
   upgradeLocalHub,
@@ -270,7 +269,6 @@ describe("client 状态与桥接终审回归", () => {
 
     expect(useMesh.getState().idleMinutes).toBeNull();
     await toggleProviderModel("claude", "sonnet");
-    await setProviderEnabledModels("claude", ["sonnet"], ["sonnet"]);
     expect(await setProviderAutoCompact("claude", "85%")).toBe(false);
     expect(updated).toBe(false);
 

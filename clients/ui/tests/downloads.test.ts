@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SaveFileInput } from "../src/bridge/interface";
 import type { Reply } from "../src/protocol";
 import { downloadWorkspaceFile } from "../src/state/downloads";
-import { appendCappedToast } from "../src/state/sessionIndex";
 import { toast, useMesh } from "../src/state/store";
 
 const bridge = vi.hoisted(() => ({ invoke: vi.fn(), saveNativeFile: vi.fn() }));
@@ -15,32 +14,6 @@ vi.mock("../src/state/connection", () => ({
   currentHubEpoch: () => 0,
   isHubEpoch: () => true,
 }));
-
-it("提示满额时先淘汰普通消息，保留错误和操作入口", () => {
-  const nextToasts = appendCappedToast(
-    [
-      { id: 1, text: "错误", icon: "alert", tone: "error", detail: "详情" },
-      { id: 2, text: "普通", icon: "check", tone: "info", detail: "" },
-      {
-        id: 3,
-        text: "动作",
-        icon: "alert",
-        tone: "info",
-        detail: "",
-        action: { label: "看", onClick: () => {} },
-      },
-    ],
-    {
-      id: 4,
-      text: "新动作",
-      icon: "alert",
-      tone: "info",
-      detail: "",
-      action: { label: "看", onClick: () => {} },
-    },
-  );
-  expect(nextToasts.map((t) => t.id)).toEqual([1, 3, 4]);
-});
 
 function chunk(offset: number, data_base64: string): Reply {
   return {
@@ -140,16 +113,9 @@ describe("完整文件下载", () => {
     const dlToast = useMesh.getState().toasts.find((item) => item.action?.label === "取消下载");
     expect(dlToast?.pinned).toBe(true);
 
-    // 即使已塞满其他动作/错误 Toast，活跃下载的取消入口仍不被驱逐。
+    // 期间的其他提示不会顶掉下载进度。
     toast("错误1", "alert", "详情", "error");
-    toast("通知1", "alert", "", "info", { label: "看", onClick: () => undefined });
-    toast("通知2", "alert", "", "info", { label: "看", onClick: () => undefined });
     expect(useMesh.getState().toasts.some((item) => item.id === dlToast?.id)).toBe(true);
-    const capped = appendCappedToast(
-      [dlToast!, ...useMesh.getState().toasts.filter((t) => t.id !== dlToast!.id)],
-      { id: 999, text: "新", icon: "check", tone: "info", detail: "" },
-    );
-    expect(capped.some((item) => item.id === dlToast!.id)).toBe(true);
 
     // 用户取消但旧 saveNativeFile 尚未 settle：再次下载被去重，不并发双写。
     dlToast!.action!.onClick();

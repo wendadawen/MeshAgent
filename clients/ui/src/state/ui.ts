@@ -220,9 +220,13 @@ export function writeClipboard(text: string): Promise<boolean> {
 export async function copyText(text: string, message = "已复制"): Promise<boolean> {
   if (!text) return false;
   const ok = await writeClipboard(text).catch(() => false);
-  toast(ok ? message : "复制失败，请手动长按选择复制", ok ? "copy" : "alert");
+  if (!ok) toast("复制失败，请手动长按选择复制", "alert");
+  else if (message) toast(message, "copy");
   return ok;
 }
+
+/** 供自带对勾反馈的复制按钮使用：成功不弹提示，失败仍说明。 */
+export const copyQuietly = (text: string) => copyText(text, "");
 
 export const FILE_MENTION_DRAG_MIME = "application/x-mesh-file-mention";
 

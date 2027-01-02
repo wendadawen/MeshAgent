@@ -13,7 +13,6 @@ import { EMPTY_MODEL_PREFS } from "./modelPrefs";
 import { scheduleShellCacheWrite } from "./offlineCache";
 import { clearAllPendingSends } from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
-import { appendCappedToast } from "./sessionIndex";
 import { forgetTimelines, pruneTimelines, touchTimeline } from "./timelineCache";
 import type {
   ActiveNotificationTarget,
@@ -105,6 +104,8 @@ export interface ReconnectGrace {
 export interface MeshState extends HubScopedState {
   /** 本 Link 保存的 Hub（按添加顺序）。 */
   hubs: HubEntry[];
+  /** 启动时已读过本 Link 保存的 Hub；为 false 时 `hubs` 为空不代表没有 Hub。 */
+  hubsLoaded: boolean;
   /** 当前所选 Hub；还没有任何 Hub 时为 null。 */
   hubId: string | null;
   connection: HubConnectionState;
@@ -128,8 +129,6 @@ export interface MeshState extends HubScopedState {
   focusTick: number;
   /** 每次审批/提问/上报/解决事件递增，驱动全局「待处理」实时刷新。 */
   pendingVersion: number;
-  /** 全局单调递增的外部 MCP 同步代际（线上拉取/写入/切 Hub 重置时推进，供 McpPage 结束等待）。 */
-  mcpsSyncedRev: number;
   toasts: Toast[];
 }
 
@@ -194,6 +193,7 @@ export function createEmptyHubState(): HubScopedState {
 export const useMesh = create<MeshState>()(() => ({
   ...createEmptyHubState(),
   hubs: [],
+  hubsLoaded: false,
   hubId: null,
   connection: { state: "disconnected", reason: null },
   reconnectGrace: null,
@@ -210,34 +210,17 @@ export const useMesh = create<MeshState>()(() => ({
   lightbox: null,
   focusTick: 0,
   pendingVersion: 0,
-  mcpsSyncedRev: 0,
   toasts: [],
 }));
 
 const TOAST_MS = 2000;
 const ERROR_TOAST_MS = 2800;
+/** 带按钮的提示要留出点按时间。 */
 const ACTION_TOAST_MS = 4000;
 let toastSeq = 0;
-const toastTimers = new Map<number, number>();
+let toastTimer = 0;
 
-function clearToastTimer(id: number) {
-  const timer = toastTimers.get(id);
-  if (timer !== undefined) {
-    window.clearTimeout(timer);
-    toastTimers.delete(id);
-  }
-}
-
-function scheduleToastDismiss(id: number, ms: number) {
-  clearToastTimer(id);
-  const timer = window.setTimeout(() => {
-    toastTimers.delete(id);
-    dismissToast(id);
-  }, ms);
-  toastTimers.set(id, timer);
-}
-
-/** 弹出轻提示；全局最多同屏显示 3 条，相同提示再次触发时续期，仅 pinned 的提示常驻。 */
+/** 弹出轻提示：新的替换旧的，到时自动消失；只有 `pinned`（下载进度）会一直保留到主动关闭。 */
 export function toast(
   text: string,
   icon: ToastIcon = "check",
@@ -246,54 +229,23 @@ export function toast(
   action?: Toast["action"],
   pinned = false,
 ) {
-  const cleanDetail = detail.trim() ? detail : "";
-  const ttl = action ? ACTION_TOAST_MS : tone === "error" ? ERROR_TOAST_MS : TOAST_MS;
-  if (!action) {
-    const existing = useMesh
-      .getState()
-      .toasts.find(
-        (t) =>
-          !t.action &&
-          t.text === text &&
-          t.detail === cleanDetail &&
-          t.tone === tone &&
-          t.icon === icon,
-      );
-    if (existing) {
-      scheduleToastDismiss(existing.id, ttl);
-      return existing.id;
-    }
-  }
   const id = (toastSeq += 1);
-  const item: Toast = {
-    id,
-    text,
-    icon,
-    tone,
-    detail: cleanDetail,
-    action,
-    ...(pinned ? { pinned: true } : {}),
-  };
-  useMesh.setState((s) => {
-    const next = appendCappedToast(s.toasts, item);
-    if (toastTimers.size > 0) {
-      const alive = new Set(next.map((t) => t.id));
-      for (const tid of [...toastTimers.keys()]) {
-        if (!alive.has(tid)) clearToastTimer(tid);
-      }
-    }
-    return { toasts: next };
-  });
-  if (!pinned) scheduleToastDismiss(id, ttl);
+  const item: Toast = { id, text, icon, tone, detail: detail.trim() && detail, action, pinned };
+  useMesh.setState((s) => ({ toasts: [...s.toasts.filter((t) => t.pinned), item] }));
+  if (!pinned) {
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(
+      () => dismissToast(id),
+      action ? ACTION_TOAST_MS : tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
+    );
+  }
   return id;
 }
 
 export function dismissToast(id: number) {
-  clearToastTimer(id);
-  useMesh.setState((s) => {
-    if (!s.toasts.some((t) => t.id === id)) return s;
-    return { toasts: s.toasts.filter((t) => t.id !== id) };
-  });
+  useMesh.setState((s) =>
+    s.toasts.some((t) => t.id === id) ? { toasts: s.toasts.filter((t) => t.id !== id) } : s,
+  );
 }
 
 export interface LoadingBuffer {
@@ -317,12 +269,16 @@ export function isViewingSession(
   return true;
 }
 
+let draftImages: Promise<void> = Promise.resolve();
+/** 当前 Hub 的草稿图片读回之后兑现：在此之前不知道是否有只带图片的草稿。 */
+export const draftImagesRestored = () => draftImages;
+
 useMesh.subscribe((s, prev) => {
   persistDraftChanges(s, prev);
   if (s.hubId && s.newChat && s.newChat !== prev.newChat) saveNewChat(s.hubId, s.newChat);
   if (s.hubId && s.hubId !== prev.hubId && !(s.hubId in prev.hubDrafts)) {
     const hubId = s.hubId;
-    void loadDraftImages(hubId).then((rows) => {
+    draftImages = loadDraftImages(hubId).then((rows) => {
       if (rows.length > 0) {
         useMesh.setState((cur) => restoreDraftImages(cur, hubId, s.drafts, rows));
       }

@@ -12,7 +12,7 @@ use tracing::warn;
 
 use crate::codex::elicitation::{CodexApprovalKind, reply_for_cancel};
 use crate::codex::inbound::pump_inbound;
-use crate::codex::launch::build_codex_launch;
+use crate::codex::launch::build_codex_args;
 use crate::codex::map::{approval_policy, build_thread_params};
 use crate::codex::quota::CodexQuotaCache;
 use crate::codex::stream::CodexTurnStream;
@@ -146,16 +146,16 @@ impl CodexState {
                 .await;
         }
 
-        let launch = build_codex_launch(&self.mcp_servers, self.auto_compact_tokens)?;
+        let args = build_codex_args(&self.mcp_servers, self.auto_compact_tokens);
         let cwd_text = utf8_path(&self.cwd)?;
         let init_params = super::codex_init_params();
         let mut stopped_rx = self.stopped_tx.subscribe();
         let launch_fut = JsonRpcClient::launch_with_init(
             JsonRpcLaunch {
                 bin: &self.bin,
-                args: &launch.args,
+                args: &args,
                 cwd: &self.cwd,
-                env: &launch.extra_env,
+                env: &[],
                 init_params,
                 timeout: INIT_TIMEOUT,
                 redactor: Some(build_mcp_redactor(&self.mcp_servers)),
@@ -378,6 +378,7 @@ pub(super) async fn open_or_resume_thread(
             req.policy,
             req.developer_instructions,
             req.fast,
+            req.mcp_servers,
         );
         match rpc
             .call_detailed("thread/resume", params, Some(THREAD_TIMEOUT))
@@ -408,6 +409,7 @@ pub(super) async fn open_or_resume_thread(
         req.policy,
         req.developer_instructions,
         req.fast,
+        req.mcp_servers,
     );
     let res = rpc
         .call("thread/start", params, Some(THREAD_TIMEOUT))

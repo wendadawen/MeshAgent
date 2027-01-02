@@ -9,6 +9,7 @@ import { baseName, homePath, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
+import { NoHubPrompt } from "../NoHubPrompt";
 import {
   archiveWithUndo,
   ArchiveConfirmDialog,
@@ -458,7 +459,9 @@ export function SessionList(props: {
   if (top.length === 0) {
     return (
       <>
-        <div className={styles.empty}>暂无会话</div>
+        <div className={styles.empty}>
+          {hubId ? "暂无会话" : props.narrow ? <NoHubPrompt /> : null}
+        </div>
         {modal}
       </>
     );

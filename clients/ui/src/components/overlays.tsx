@@ -1,7 +1,15 @@
 // 浮层类积木：Portal 视口自适应弹层与菜单项、弹窗、提示条、大图预览（重导出）。
 
-import { useCallback, useEffect, useRef, type ReactNode, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
+import { isNarrowViewport } from "../lib/format";
 import { Button } from "./controls";
 import { Icon, type IconName } from "./Icon";
 import { isNativeImeEvent } from "./keys";
@@ -46,6 +54,7 @@ export {
 
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 const POP_GAP = 6;
+const TOAST_GAP = 12;
 
 function isTextEditable(el: Element | null): boolean {
   return (
@@ -377,7 +386,7 @@ export function Dialog(props: {
   closeDisabled?: boolean;
   footer?: ReactNode;
   narrow?: boolean;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const { onClose, closeDisabled = false } = props;
   const ovlRef = useRef<HTMLDivElement>(null);
@@ -421,7 +430,7 @@ export function Dialog(props: {
             <Icon name="x" size={16} />
           </button>
         </div>
-        <div className={styles.dlgBody}>{props.children}</div>
+        {props.children ? <div className={styles.dlgBody}>{props.children}</div> : null}
         {props.footer ? <div className={styles.dlgFoot}>{props.footer}</div> : null}
       </div>
     </div>,
@@ -429,7 +438,26 @@ export function Dialog(props: {
   );
 }
 
-/** 全局轻提示：与主题同色系的极简通透浮条；普通与错误提示均短时自动消失，仅带操作按钮的提示保留常驻。 */
+/** 把提示放到当前操作区（最上层弹窗，否则输入区）上方居中，避免盖住按钮；都没有时靠底部。 */
+function placeToasts(el: HTMLElement) {
+  const anchor = [
+    ...document.querySelectorAll<HTMLElement>('[role="dialog"], [data-toast-anchor]'),
+  ].findLast((node) => !node.closest("[inert]"));
+  const rect = anchor?.getBoundingClientRect();
+  if (!rect) {
+    el.style.removeProperty("--toast-x");
+    el.style.removeProperty("--toast-b");
+    return;
+  }
+  const height = window.innerHeight;
+  const bottom = Math.min(height - rect.top + TOAST_GAP, height - el.offsetHeight - TOAST_GAP);
+  el.style.setProperty("--toast-b", `${Math.round(bottom)}px`);
+  // 窄屏翻页动画期间锚点仍在横移，直接取屏幕中线。
+  const center = isNarrowViewport() ? window.innerWidth / 2 : rect.left + rect.width / 2;
+  el.style.setProperty("--toast-x", `${Math.round(center)}px`);
+}
+
+/** 全局轻提示：内容由调用方控制，平时只有一条，下载进度可同时保留。 */
 export function Toasts(props: {
   items: {
     id: number;
@@ -441,9 +469,13 @@ export function Toasts(props: {
   }[];
   onClose: (id: number) => void;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (ref.current) placeToasts(ref.current);
+  }, [props.items]);
   if (props.items.length === 0) return null;
   return (
-    <div className={styles.toasts}>
+    <div ref={ref} className={styles.toasts}>
       {props.items.map((t) => {
         const isError = t.tone === "error";
         const interactive = Boolean(t.action) || isError;
@@ -456,6 +488,7 @@ export function Toasts(props: {
             : t.icon === "alert"
               ? styles.toastIcoWarn
               : styles.toastIcoMuted;
+        const { action } = t;
         return (
           <div
             key={t.id}
@@ -467,9 +500,16 @@ export function Toasts(props: {
               <span className={styles.toastText}>{t.text}</span>
               {showSub ? <span className={styles.toastSub}>{sub}</span> : null}
             </div>
-            {t.action ? (
-              <Button size="xs" className={styles.toastAction} onClick={t.action.onClick}>
-                {t.action.label}
+            {action ? (
+              <Button
+                size="xs"
+                variant="link"
+                onClick={() => {
+                  props.onClose(t.id);
+                  action.onClick();
+                }}
+              >
+                {action.label}
               </Button>
             ) : null}
             {interactive ? (

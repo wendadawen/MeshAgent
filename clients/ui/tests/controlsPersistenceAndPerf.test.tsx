@@ -57,16 +57,32 @@ describe("R1-1B 持久化统一、删 Hub 清理与操作型 Toast", () => {
     resetMeshState();
   });
 
-  it("带 action 的操作型 Toast 同时渲染关闭按钮，点击关闭移除提示", () => {
-    const onAct = vi.fn();
-    toast("正在下载文件", "monitor", "", "info", { label: "取消", onClick: onAct });
+  it("只显示最新一条提示；带按钮的 4 秒后消失，点按钮后立即收起；下载进度一直保留", () => {
+    vi.useFakeTimers();
+    try {
+      const texts = () => useMesh.getState().toasts.map((t) => t.text);
+      toast("下载 a.zip", "monitor", "", "info", { label: "取消", onClick: vi.fn() }, true);
+      toast("已切换");
+      toast("读取失败", "alert", "", "error");
+      expect(texts()).toEqual(["下载 a.zip", "读取失败"]);
 
-    render(<Toasts items={useMesh.getState().toasts} onClose={dismissToast} />);
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(onAct).toHaveBeenCalledTimes(1);
-    const closeBtn = screen.getByRole("button", { name: "关闭" });
-    fireEvent.click(closeBtn);
-    expect(useMesh.getState().toasts).toHaveLength(0);
+      const undo = vi.fn();
+      toast("已归档", "check", "", "info", { label: "撤销", onClick: undo });
+      vi.advanceTimersByTime(3_900);
+      expect(texts()).toEqual(["下载 a.zip", "已归档"]);
+      vi.advanceTimersByTime(200);
+      expect(texts()).toEqual(["下载 a.zip"]);
+
+      toast("已归档", "check", "", "info", { label: "撤销", onClick: undo });
+      render(<Toasts items={useMesh.getState().toasts} onClose={dismissToast} />);
+      fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+      expect(undo).toHaveBeenCalledTimes(1);
+      expect(texts()).toEqual(["下载 a.zip"]);
+      vi.advanceTimersByTime(60_000);
+      expect(texts()).toEqual(["下载 a.zip"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("removeHub 彻底清理 questionDrafts 与 prefs.lastByHub/lastHubId", async () => {

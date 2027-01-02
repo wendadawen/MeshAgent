@@ -16,7 +16,7 @@ import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { runningWorkOf } from "../src/state/sessionIndex";
-import { resolveLocalActiveWork } from "../src/views/useUpdateAction";
+import { resolveLocalWork } from "../src/views/useUpdateAction";
 import {
   createTestBridge,
   defaultHubReply,
@@ -95,32 +95,29 @@ describe("v0.10.46 专项回归", () => {
     });
   });
 
-  it("「运行中」只有一种算法：侧栏、更新提示同数；看远端 Hub 时更新提示只算本机", () => {
-    const sessions = [
+  it("「运行中」只有一种算法：在线以实时会话为准，连着远端 Hub 时用本机快照，读不到时为未知", () => {
+    const live = runningWorkOf([
       testSession({ id: "run", title: "跑着", status: "running", running_commands: 1 }),
       testSession({ id: "wait", title: "等审批", status: "waiting_approval" }),
       testSession({ id: "timer", title: "只剩定时器", active_bg_tasks: 1 }),
       testSession({ id: "alive", title: "进程没退", process_alive: true }),
       testSession({ id: "old", title: "已归档", status: "running", archived: true }),
-    ];
-    const live = runningWorkOf(sessions);
+    ]);
     expect(live).toEqual({ sessions: 2, commands: 1, total: 3 });
-    const localHub = { supported: true, running: true, activeSessions: 1, activeBgTasks: 4 };
-    const at = (isLocalHubActive: boolean) =>
-      resolveLocalActiveWork({
-        isLocalHubActive,
-        online: true,
-        hasLoadedSessions: true,
-        live,
-        localHub,
-      });
-    expect(at(true)).toMatchObject({ sessionWork: 2, bgTasks: 1, activeWork: live.total });
-    expect(at(false)).toEqual({
-      sessionWork: 1,
-      bgTasks: 4,
-      activeWork: 5,
-      localSessionsBusy: 0,
+    const localHub = { running: true, activeSessions: 1, activeBgTasks: 4 };
+    expect(resolveLocalWork({ localHub, live })).toEqual({
+      total: 3,
+      detail: "2 个会话 · 1 个后台命令",
     });
+    expect(resolveLocalWork({ localHub, live: null }).total).toBe(5);
+    expect(
+      resolveLocalWork({
+        localHub: { ...localHub, activeSessions: 0, activeBgTasks: 0 },
+        live: null,
+      }),
+    ).toEqual({ total: 0, detail: null });
+    expect(resolveLocalWork({ localHub: { running: true }, live: null }).total).toBeNull();
+    expect(resolveLocalWork({ localHub: { running: false }, live }).total).toBe(0);
   });
 
   it("QuotaStrip 渲染在侧栏可滚动列表容器内部，随会话列表一起滚动", () => {
@@ -221,12 +218,8 @@ describe("v0.10.46 专项回归", () => {
     });
 
     render(<AgentDetail kind="claude" onBack={() => undefined} />);
-    expect(screen.getByText("Prompt 缓存 TTL")).toBeTruthy();
-
-    // 点击「主会话」行的 5m 按钮，提交主会话 5m、子代理保持 5m。
-    const fiveMinBtns = screen.getAllByRole("button", { name: "5m" });
-    expect(fiveMinBtns).toHaveLength(2);
-    fireEvent.click(fiveMinBtns[0]!);
+    fireEvent.click(screen.getByRole("combobox", { name: "主会话缓存时长" }));
+    fireEvent.click(screen.getByRole("option", { name: "5 分钟" }));
     await waitFor(() => {
       expect(updates).toHaveLength(1);
     });

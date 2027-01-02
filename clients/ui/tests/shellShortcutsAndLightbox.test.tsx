@@ -461,11 +461,11 @@ describe("TurnChangesBar 与 LinksPage 边界回归", () => {
     });
 
     render(<LinksPage />);
-    fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
     expect(await screen.findByRole("img", { name: "Hub 配对二维码" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
-    fireEvent.click(screen.getByRole("button", { name: "生成配对码" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
     expect(await screen.findByText("配对码过长，请直接复制")).toBeTruthy();
   });
 });

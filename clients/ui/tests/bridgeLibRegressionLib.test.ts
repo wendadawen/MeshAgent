@@ -42,7 +42,6 @@ import {
   idleCountdownText,
   isNarrowViewport,
   limit,
-  memorySize,
   modelLabel,
   nextDayLabelDelayMs,
   nextRelAgoDelayMs,
@@ -267,14 +266,12 @@ describe("format 时间、数值、SemVer、URL、路径与 UTF-16 边界", () =
     expect(limit(999.6)).toBe("1k");
     expect(limit(999_500)).toBe("1M");
 
-    expect(formatBytes(Number.NaN)).toBe("0 B");
+    expect(formatBytes(null)).toBe("—");
     expect(formatBytes(-1)).toBe("0 B");
-    expect(formatBytes(1023.6)).toBe("1.0 KB");
-    expect(formatBytes(1024 * 1024 - 1)).toBe("1.0 MB");
-
-    expect(memorySize(Number.NaN)).toBe("—");
-    expect(memorySize(1023.6 * 1024)).toBe("1 MB");
-    expect(memorySize(1023.6 * 1024 * 1024)).toBe("1.0 GB");
+    expect(formatBytes(1023.6)).toBe("1 KB");
+    expect(formatBytes(1024 * 1024 - 1)).toBe("1 MB");
+    expect(formatBytes(142.4 * 1024 * 1024)).toBe("142 MB");
+    expect(formatBytes(3.03e9)).toBe("2.8 GB");
 
     expect(formatTokRate(Number.NaN, false)).toBe("0.0t/s");
     expect(formatTokRate(9.96, false)).toBe("10t/s");

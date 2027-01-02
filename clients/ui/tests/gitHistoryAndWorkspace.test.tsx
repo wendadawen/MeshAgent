@@ -9,7 +9,6 @@ import { Markdown } from "../src/components/Markdown";
 import type { GitCommitInfo } from "../src/protocol";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
-import { HubServicePage } from "../src/views/settings/HubPages";
 import { QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import {
@@ -328,12 +327,6 @@ describe("工作区套件、提问卡片与服务日志", () => {
       logs.mockRestore();
       stop.mockRestore();
     }
-  });
-
-  it("HubServicePage 可打开服务日志并查看内容", async () => {
-    const { findByText } = render(<HubServicePage />);
-    fireEvent.click(await findByText("查看"));
-    await findByText(/MeshAgent Hub 已启动/);
   });
 
   it("QuotaPopover 经真实 bridge 首载与手动刷新，展示加载态且不发送排行请求", async () => {

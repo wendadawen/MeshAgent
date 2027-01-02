@@ -1,16 +1,10 @@
 /* 设置子页通用排版：分组标题、圆角卡片、设置行、内联改名提示、模型复选行与移动端分组底板层次。 */
 
-.group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin: 22px 0 8px;
-}
-
 .groupBar {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin: 22px 0 8px;
   font-size: var(--fs-sm);
   font-weight: 500;
   color: var(--color-text-3);
@@ -18,13 +12,6 @@
 
 .spacer {
   flex: 1;
-}
-
-.inline {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
 }
 
 .card {
@@ -35,7 +22,7 @@
 }
 
 .card + .card {
-  margin-top: 8px;
+  margin-top: 16px;
 }
 
 .row {
@@ -48,16 +35,81 @@
   text-align: left;
 }
 
-.row + .row,
-.empty + .row,
+.card > * + .row,
 .row + .empty {
   box-shadow: 0 -1px 0 var(--color-line);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .click:hover {
+  .click:hover:not(:disabled) {
     background: var(--color-hover);
   }
+}
+
+.add {
+  gap: 6px;
+  font-size: var(--fs-ui);
+  color: var(--color-accent);
+}
+
+.add:disabled,
+.click:disabled {
+  opacity: 0.45;
+}
+
+.inlineInput {
+  width: min(240px, 60%);
+}
+
+/* 折叠行展开后的明细：标签在左，数值在右。 */
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 14px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.detail > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field + /* 折叠行展开后的明细：标签在左，数值在右。 */
+.detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 14px;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.detail > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field {
+  margin-top: 14px;
+}
+
+.field > span {
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+}
+
+.field > .fieldErr {
+  color: var(--color-err-fg);
 }
 
 .rowText {
@@ -77,38 +129,6 @@
   word-break: normal;
 }
 
-.hint {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border-radius: var(--radius-full);
-  color: var(--color-text-4);
-}
-
-:global([data-kb-focus="1"]) .hint:focus-visible,
-.hintOn {
-  color: var(--color-accent);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .hint:hover {
-    color: var(--color-accent);
-  }
-}
-
-.hintNote {
-  margin-top: 4px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-sub);
-  font-size: var(--fs-sm);
-  font-weight: 400;
-  line-height: 1.5;
-  color: var(--color-text-2);
-  word-break: break-word;
-}
-
 .rowText small {
   display: block;
   margin-top: 1px;
@@ -117,8 +137,10 @@
   word-break: break-word;
 }
 
-.mono {
-  font-family: var(--font-mono);
+/* 下拉自带点按内距，抵掉后箭头与其他行的文字右缘对齐。 */
+.row [role="combobox"] {
+  margin-right: -6px;
+  font-size: var(--fs-ui);
 }
 
 .rowIco {
@@ -129,8 +151,8 @@
 .value {
   max-width: 60%;
   overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-ui);
+  font-variant-numeric: tabular-nums;
   color: var(--color-text-2);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -255,29 +277,25 @@
 }
 
 @media (max-width: 959px) {
-  .group {
+  .groupBar {
     margin: 18px 0 6px;
     padding: 0 4px;
   }
 
-  .group:first-child {
+  .groupBar:first-child {
     margin-top: 4px;
-  }
-
-  .hintNote {
-    background: var(--color-surface-sub);
   }
 
   .row {
     min-height: 48px;
-    padding: 12px 14px;
-    flex-wrap: wrap;
+    padding: 7px 14px;
   }
 
   .rowStacked {
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
+    padding: 12px 14px;
   }
 
   .rowStacked [role="radiogroup"] {

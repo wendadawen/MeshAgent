@@ -466,7 +466,7 @@ describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac
       ],
     });
     render(<ProcessCard online />);
-    fireEvent.click(screen.getByRole("button", { name: "展开" }));
+    fireEvent.click(screen.getByRole("button", { name: /^已休眠会话/ }));
     expect(screen.getByText(/Opus 4\.6.*1M/)).toBeTruthy();
   });
 

@@ -5,7 +5,7 @@ import { Dialog } from "../../components/overlays";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { archive, pin, reorderPinned } from "../../state/actions";
-import { dismissToast, toast, useMesh } from "../../state/store";
+import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { listBgTasks } from "../../state/workspace";
 import { useModalBack } from "../hooks";
@@ -99,7 +99,7 @@ export async function archiveWithUndo(ids: string[], title: string) {
     if (await archive(id, true)) done.push(id);
   });
   if (done.length === 0 || !isHubEpoch(epoch)) return;
-  const toastId = toast(
+  toast(
     done.length > 1 ? `已归档「${title}」的 ${done.length} 个会话` : `已归档「${title}」`,
     "check",
     "",
@@ -107,7 +107,6 @@ export async function archiveWithUndo(ids: string[], title: string) {
     {
       label: "撤销",
       onClick: () => {
-        dismissToast(toastId);
         void (async () => {
           await each(done, async (id) => {
             if ((await archive(id, false)) && pinnedOrder.includes(id)) await pin(id, true);
@@ -150,7 +149,6 @@ export function ArchiveConfirmDialog(props: {
             <li key={item}>{item}</li>
           ))}
         </ul>
-        <div className={styles.confirmNote}>协作记录随主会话归档，恢复后不重跑任务。</div>
       </div>
     </Dialog>
   );

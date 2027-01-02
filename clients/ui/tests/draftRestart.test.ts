@@ -1,5 +1,6 @@
 // 进程被系统回收后重新打开：草稿文字、图片与新建会话的选项都还在。
-import { waitFor } from "@testing-library/react";
+import { cleanup, render, waitFor } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ImageAttachment, Reply } from "../src/protocol";
 import { openNewChat, send, startChat } from "../src/state/actions";
@@ -7,6 +8,7 @@ import { startConnection } from "../src/state/connection";
 import { flushPersistedDrafts, resetPersistedDraftsForTest } from "../src/state/draftPersistence";
 import { useMesh } from "../src/state/store";
 import { draftOf, setDraft, updateNewChat } from "../src/state/ui";
+import { ChatView } from "../src/views/chat/ChatView";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
 
@@ -65,6 +67,7 @@ beforeEach(async () => {
   await launch();
 });
 afterEach(() => {
+  cleanup();
   stop?.();
   stop = null;
 });
@@ -123,4 +126,20 @@ it("超时未确认的草稿重启后仍认得原来的发送键，原样重发�
   flushPersistedDrafts();
   await restart();
   expect(draftOf("s1")).toMatchObject({ text: "你好", unsent: { key } });
+});
+
+it("宽屏自动进入新建会话时，先等草稿图片读回，不覆盖保存的目录", async () => {
+  openNewChat({ dir: "/picked" });
+  setDraft(useMesh.getState().newChat!.key, { text: "", images: [IMG] });
+  const gate = deferred<void>();
+  disk.gate = gate.promise;
+  await restart();
+  useMesh.setState({ activeId: null });
+  render(createElement(ChatView, { narrow: false, collapsed: false, onExpand: () => {} }));
+  await new Promise((r) => setTimeout(r));
+  expect(useMesh.getState().newChat).toBeNull();
+
+  gate.resolve();
+  await waitFor(() => expect(useMesh.getState().newChat?.dir).toBe("/picked"));
+  expect(draftOf(useMesh.getState().newChat!.key).images).toEqual([IMG]);
 });

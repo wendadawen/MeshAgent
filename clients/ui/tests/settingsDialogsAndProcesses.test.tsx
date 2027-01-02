@@ -2,22 +2,17 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeSession, PROVIDERS } from "../src/bridge/mockData";
+import { makeSession } from "../src/bridge/mockData";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import * as ui from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
-import { AgentDetail } from "../src/views/settings/AgentPages";
-import { HubServicePage, NetworkPage } from "../src/views/settings/HubPages";
+import { HubServicePage } from "../src/views/settings/HubPages";
 import { HubsPage } from "../src/views/settings/LinkPages";
 import { formatShellArgs, parseShellArgs } from "../src/views/settings/mcpArgs";
-import { AboutPage } from "../src/views/settings/AboutPage";
-import { McpPage } from "../src/views/settings/McpPage";
-import { initUpdater } from "../src/state/updater";
-import { bumpHubEpoch } from "../src/state/rpc";
-import { createTestBridge, testConnectedState, testServerInfo } from "./fixtures/bridge";
+import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { deferred } from "./fixtures/domain";
 
@@ -199,100 +194,6 @@ describe("P1-D7a & P1-D7b: DirPicker 断线等待重连与 AddHubDialog 防重�
   });
 });
 
-describe("P1-D8a & P1-D8b: AgentDetail 就绪门控与 NetworkPage 脱敏清草稿", () => {
-  it("AgentDetail 在 idleMinutes=null 时禁用模型与压缩编辑，切 Hub 或切厂商清空未保存草稿", () => {
-    useMesh.setState({
-      hubId: "h1",
-      connection: makeConnected("h1"),
-      idleMinutes: null,
-      providers: PROVIDERS,
-      autoCompact: {},
-    });
-
-    const { rerender } = render(<AgentDetail kind="claude" onBack={() => {}} />);
-    const clearBtn = screen.getByRole("button", { name: "清空" }) as HTMLButtonElement;
-    const compactInput = screen.getByPlaceholderText(/85%/) as HTMLInputElement;
-    expect(clearBtn.disabled).toBe(true);
-    expect(compactInput.disabled).toBe(true);
-
-    // 厂商列表先到时，未编辑的输入应跟随晚到的设置基线。
-    act(() => {
-      useMesh.setState({ idleMinutes: 30, autoCompact: { claude: "82%" } });
-    });
-    expect(compactInput.disabled).toBe(false);
-    expect(compactInput.value).toBe("82%");
-    expect(screen.getByRole("button", { name: "保存" })).toHaveProperty("disabled", true);
-    fireEvent.change(compactInput, { target: { value: "77%" } });
-    expect(compactInput.value).toBe("77%");
-
-    act(() => {
-      useMesh.setState({ hubId: "h2", connection: makeConnected("h2"), autoCompact: {} });
-    });
-    expect(compactInput.value).toBe("");
-
-    // 切厂商同样重置草稿
-    fireEvent.change(compactInput, { target: { value: "66%" } });
-    rerender(<AgentDetail kind="codex" onBack={() => {}} />);
-    const codexInput = screen.getByPlaceholderText(/900K/) as HTMLInputElement;
-    expect(codexInput.value).toBe("");
-  });
-
-  it("NetworkPage 保存含 ?token= 的同域名中继后清空明文并重置脏态，切 Hub 清空草稿", async () => {
-    const saveGate = deferred<boolean>();
-    const updateSpy = vi
-      .spyOn(hubActions, "updateHubSettings")
-      .mockImplementation(() => saveGate.promise);
-
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [
-        {
-          hubId: "h1",
-          name: "Hub 1",
-          lanUrls: ["ws://127.0.0.1:39771/ws"],
-          relayUrl: "wss://relay.example.com",
-          networkMode: "auto",
-        },
-        {
-          hubId: "h2",
-          name: "Hub 2",
-          lanUrls: ["ws://127.0.0.1:39772/ws"],
-          relayUrl: null,
-          networkMode: "auto",
-        },
-      ],
-      connection: makeConnected("h1"),
-      relayUrl: "wss://relay.example.com",
-    });
-
-    render(<NetworkPage />);
-    const input = screen.getByPlaceholderText("wss://relay.example.com") as HTMLInputElement;
-    const saveBtn = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
-    fireEvent.change(input, { target: { value: "wss://relay.example.com?token=secret123" } });
-    fireEvent.click(saveBtn);
-    expect(updateSpy).toHaveBeenCalledTimes(1);
-    expect(input.disabled).toBe(true);
-
-    // 后端返回脱敏后的同域 URL，应主动清空输入框里的 ?token= 并复位脏态
-    await act(async () => {
-      saveGate.resolve(true);
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(input.value).toBe("wss://relay.example.com"));
-    expect(saveBtn.disabled).toBe(true);
-
-    // 切 Hub 即使两端 savedRelay 均为 "" 也清空旧草稿
-    act(() => {
-      useMesh.setState({ relayUrl: null });
-    });
-    fireEvent.change(input, { target: { value: "wss://draft-only.example.com" } });
-    act(() => {
-      useMesh.setState({ hubId: "h2", connection: makeConnected("h2"), relayUrl: null });
-    });
-    expect(input.value).toBe("");
-  });
-});
-
 describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () => {
   it('parseShellArgs 双引号内仅转义 \\" 与 \\\\，保留 Windows 路径和正则并与 formatShellArgs 对称', () => {
     expect(parseShellArgs('"C:\\Users\\demo\\app" "\\d+" "a \\"b\\" c" "end\\\\"')).toEqual({
@@ -301,45 +202,6 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
     });
     const roundTrip = ["C:\\Program Files\\Tool\\run.exe", "\\d+\\.\\w+", 'say "hi"'];
     expect(parseShellArgs(formatShellArgs(roundTrip))).toEqual({ args: roundTrip, error: null });
-  });
-
-  it("McpPage 保存期间锁定表单与编辑按钮，切 Hub 复位删除二次确认", async () => {
-    const saveGate = deferred<boolean>();
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
-    vi.spyOn(hubActions, "saveExternalMcp").mockImplementation(() => saveGate.promise);
-
-    useMesh.setState({
-      hubId: "h1",
-      connection: makeConnected("h1"),
-      idleMinutes: 30,
-      externalMcps: [{ name: "fs", command: "npx", args: ["-y", "mcp-fs"], env: [] }],
-    });
-
-    render(<McpPage />);
-    // 先触发一次删除进入确认态，切 Hub 后应复位
-    fireEvent.click(screen.getByRole("button", { name: "删除" }));
-    expect(screen.getByRole("button", { name: "确认删除" })).toBeTruthy();
-    act(() => {
-      useMesh.setState({ hubId: "h2", connection: makeConnected("h2") });
-    });
-    expect(screen.queryByRole("button", { name: "确认删除" })).toBeNull();
-
-    // 保存期间锁定表单与行内编辑按钮
-    const nameInput = screen.getByPlaceholderText("名称") as HTMLInputElement;
-    const cmdInput = screen.getByPlaceholderText("命令") as HTMLInputElement;
-    const editBtn = screen.getByRole("button", { name: "编辑" }) as HTMLButtonElement;
-    fireEvent.change(nameInput, { target: { value: "demo" } });
-    fireEvent.change(cmdInput, { target: { value: "node" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(nameInput.disabled).toBe(true);
-    expect(cmdInput.disabled).toBe(true);
-    expect(editBtn.disabled).toBe(true);
-
-    await act(async () => {
-      saveGate.resolve(true);
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(nameInput.disabled).toBe(false));
   });
 
   it("ServerLogModal 在 hubId/online 变化时自动关闭并屏蔽旧 Hub 延迟错误", async () => {
@@ -372,7 +234,7 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
     });
 
     render(<HubServicePage />);
-    fireEvent.click(screen.getByRole("button", { name: "查看" }));
+    fireEvent.click(screen.getByRole("button", { name: "日志" }));
     expect(screen.getByRole("dialog", { name: "Hub 服务日志" })).toBeTruthy();
 
     // 切 Hub 时弹窗立即关闭
@@ -458,60 +320,4 @@ describe("P2-19: parseShellArgs、McpPage、ServerLogModal 与 ProcessCard", () 
     });
     await waitFor(() => expect(btnB.disabled).toBe(false));
   });
-});
-
-it("同 Hub 重连后旧请求收尾只释放各自按钮，不覆盖编辑内容", async () => {
-  useMesh.setState({
-    hubId: "h1",
-    connection: makeConnected("h1"),
-    idleMinutes: 30,
-    providers: PROVIDERS,
-    autoCompact: {},
-  });
-  const model = deferred<void>();
-  const refresh = deferred<void>();
-  const compact = deferred<boolean>();
-  vi.spyOn(hubActions, "setProviderEnabledModels").mockReturnValue(model.promise);
-  vi.spyOn(hubActions, "refreshProviders").mockReturnValue(refresh.promise);
-  vi.spyOn(hubActions, "setProviderAutoCompact").mockReturnValue(compact.promise);
-  const view = render(<AgentDetail kind="claude" onBack={vi.fn()} />);
-  const clear = view.getByRole("button", { name: "清空" });
-  const detect = view.getByRole("button", { name: "刷新" });
-  const input = view.getByPlaceholderText(/85%/);
-  fireEvent.click(clear);
-  fireEvent.click(detect);
-  fireEvent.change(input, { target: { value: "79%" } });
-  fireEvent.click(view.getByRole("button", { name: "保存" }));
-  for (const el of [clear, detect, input]) expect(el).toHaveProperty("disabled", true);
-  bumpHubEpoch();
-  await act(async () => {
-    model.resolve();
-    refresh.resolve();
-    compact.resolve(true);
-    await Promise.all([model.promise, refresh.promise, compact.promise]);
-  });
-  for (const el of [clear, detect, input]) expect(el).toHaveProperty("disabled", false);
-  expect(input).toHaveProperty("value", "79%");
-});
-
-it("镜像保存成功后采用原生端规范化 URL，不遗留脏态", async () => {
-  const { bridge } = createTestBridge({
-    capabilities: { canAutoUpdate: true },
-    getUpdateConfig: async () => ({
-      mode: "custom",
-      customUrl: "https://old.example/",
-      autoCheck: false,
-    }),
-    setUpdateConfig: async (input) => ({
-      ...input,
-      customUrl: `${input.customUrl}/`,
-    }),
-  });
-  await initUpdater(bridge);
-  const view = render(<AboutPage />);
-  const field = view.getByPlaceholderText("https://你的加速镜像域名/");
-  fireEvent.change(field, { target: { value: "https://new.example" } });
-  fireEvent.click(view.getByRole("button", { name: "保存" }));
-  await waitFor(() => expect(field).toHaveProperty("value", "https://new.example/"));
-  expect(view.getByRole("button", { name: "保存" })).toHaveProperty("disabled", true);
 });

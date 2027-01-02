@@ -315,6 +315,7 @@ async function bootstrap(b: ClientBridge, gen: number) {
   } catch (err) {
     if (rpc.isGeneration(gen)) reportError(err);
   } finally {
+    if (rpc.isGeneration(gen)) useMesh.setState({ hubsLoaded: true });
     if (rpc.isGeneration(gen) && !resolvedNotify) {
       notifyNav.resolveBootstrapNotification(null, connectFromNotification, rpc.currentHubEpoch);
     }

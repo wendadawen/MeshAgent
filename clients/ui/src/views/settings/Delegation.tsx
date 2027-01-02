@@ -1,4 +1,4 @@
-// Hub 全局协作授权展示组件：纯 props 驱动，分 Agent 勾选并支持撤销失效/未安装项。
+// 「协作」子页：并发上限，以及哪些模型可以被派去协作；失效或未安装的授权可单独撤销。
 
 import { VendorMark } from "../../components/Icon";
 import { Button, Select, Tag } from "../../components/controls";
@@ -24,7 +24,6 @@ interface DelegationProps {
   canEdit: boolean;
   busy: boolean;
   onToggle: (provider: ProviderKind, modelId: string) => void;
-  onClear: () => void;
   onChangeMaxRunningChildren: (limit: number) => void;
 }
 
@@ -72,7 +71,6 @@ export function Delegation(props: DelegationProps) {
 
   return (
     <>
-      <Group title="协作" />
       <Card>
         <Row label="并发上限">
           <Select
@@ -86,14 +84,6 @@ export function Delegation(props: DelegationProps) {
       </Card>
       <Group
         title={props.ready && selectedCount > 0 ? `协作模型 · ${selectedCount}` : "协作模型"}
-        hint="仅勾选模型可参与协作调度，与“模型显示”独立。"
-        extra={
-          props.ready && selectedCount > 0 ? (
-            <Button size="xs" disabled={!editable} onClick={props.onClear}>
-              清空
-            </Button>
-          ) : null
-        }
       />
       <Card>
         {!props.ready ? (
@@ -114,6 +104,7 @@ export function Delegation(props: DelegationProps) {
               >
                 <Button
                   size="xs"
+                  variant="link"
                   disabled={!editable}
                   aria-label={`撤销 ${item.vendorLabel} ${item.label}`}
                   onClick={() => props.onToggle(item.provider, item.modelId)}

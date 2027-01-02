@@ -8,41 +8,11 @@
 }
 
 .updateNotes {
-  padding: 0 14px 12px;
-}
-
-.updateNotesHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
-.updateNotesBody {
-  padding: 8px 10px;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
-  background: var(--color-code-bg);
+  max-height: 320px;
+  padding: 4px 14px 14px;
+  overflow-y: auto;
+  font-size: var(--fs-sm);
   color: var(--color-text-2);
-  font-size: var(--fs-sm);
-  line-height: 1.55;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
-.updateNotesClamp {
-  max-height: 96px;
-  overflow: hidden;
-}
-
-.updateWarn {
-  color: var(--color-warn-fg);
-  font-size: var(--fs-sm);
-  font-weight: 500;
 }
 
 .nameEditWrap {
@@ -63,7 +33,7 @@
   padding: 2px 6px;
   overflow: hidden;
   border-radius: var(--radius-sm);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-ui);
   color: var(--color-text-2);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -75,7 +45,7 @@
   border-radius: var(--radius-sm);
   background: var(--color-surface);
   box-shadow: 0 0 0 1.5px var(--color-accent-ring);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-ui);
   text-align: right;
 }
 
@@ -123,51 +93,6 @@
   word-break: break-all;
 }
 
-.shortInput {
-  width: 140px;
-}
-
-.mcpItem + .mcpItem {
-  box-shadow: 0 -1px 0 var(--color-line);
-}
-
-.mcpName {
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: normal;
-}
-
-.mcpToggle {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  text-align: left;
-}
-
-.mcpDetail {
-  margin: -2px 14px 12px 35px;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  background: var(--color-code-bg);
-}
-
-.mcpCmd {
-  font-family: var(--font-mono);
-  font-size: var(--fs-sm);
-  line-height: 1.5;
-  color: var(--color-text-2);
-  overflow-wrap: anywhere;
-  user-select: text;
-}
-
-.mcpMeta {
-  margin-top: 4px;
-  font-size: var(--fs-2xs);
-  color: var(--color-text-3);
-}
-
 .mcpEnv {
   width: 100%;
   resize: vertical;
@@ -180,15 +105,14 @@
   font-size: var(--fs-sm);
 }
 
+.mcpEnv::placeholder {
+  color: var(--color-text-4);
+}
+
 .mcpEnv:focus {
   outline: none;
   background: var(--color-surface);
   box-shadow: inset 0 0 0 1.5px var(--color-accent-ring);
-}
-
-.mcpErr {
-  font-size: var(--fs-sm);
-  color: var(--color-err-fg);
 }
 
 .detailHead {
@@ -250,47 +174,6 @@
   color: var(--color-accent);
 }
 
-.compactBody {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  box-shadow: 0 -1px 0 var(--color-line);
-}
-
-.compactChips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.compactChip {
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-  transition:
-    background 0.12s var(--ease),
-    color 0.12s var(--ease);
-}
-
-.compactChipOn {
-  background: var(--color-surface-sub);
-  font-weight: 500;
-  color: var(--color-accent);
-}
-
-.compactChip:disabled {
-  opacity: 0.5;
-}
-
-.compactForm {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
 @media (hover: hover) and (pointer: fine) {
   .procLink:hover {
     color: var(--color-accent);
@@ -300,21 +183,6 @@
   .pinBtn:not(:disabled):not(.pinBtnOn):hover {
     background: var(--color-hover);
     color: var(--color-text);
-  }
-
-  .compactChip:not(:disabled):not(.compactChipOn):hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
-@media (max-width: 959px) {
-  .shortInput {
-    width: 100%;
-  }
-
-  .mcpToggle {
-    flex: 1 1 100%;
   }
 }
 

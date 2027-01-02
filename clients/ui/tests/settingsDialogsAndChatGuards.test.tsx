@@ -21,14 +21,11 @@ import { useUpdater } from "../src/state/updater";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { useComposerDraft } from "../src/views/composer/useComposerDraft";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { McpPage } from "../src/views/settings/McpPage";
-import { SettingsView } from "../src/views/settings/SettingsView";
 import { SessionGroupCard } from "../src/views/sidebar/SessionGroupCard";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { DESKTOP_ROW_HEIGHT } from "../src/views/sidebar/SessionRow";
-import { formatActiveWorkNote, useUpdateAction } from "../src/views/useUpdateAction";
 import { testCaps, testConnectedState, testHub, testLink, testServerInfo } from "./fixtures/bridge";
-import { deferred, resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";
+import { resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";
 
 const connected = (hubId: string, name = `Hub ${hubId}`) =>
   testConnectedState(hubId, name, {
@@ -63,101 +60,7 @@ afterEach(() => {
 });
 
 describe("设置页、MCP、本机重启与更新文案", () => {
-  it("SettingsView 未保存二次确认弹窗接入 useModalBack，系统返回键可关闭弹窗解除死锁", () => {
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [testHub("h1", "Hub 1")],
-      connection: connected("h1"),
-      currentLink: testLink("l-h1", "Self"),
-      settingsPage: "network",
-    });
-    render(<SettingsView narrow={false} />);
-    fireEvent.change(screen.getByPlaceholderText("wss://relay.example.com"), {
-      target: { value: "wss://dirty.example" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "关于" }));
-    expect(screen.getByRole("dialog", { name: "放弃未保存的更改？" })).toBeTruthy();
-
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(screen.queryByRole("dialog", { name: "放弃未保存的更改？" })).toBeNull();
-    expect(screen.getByRole("heading", { name: "网络" })).toBeTruthy();
-  });
-
-  it("McpPage 断线清空 externalMcps 时保持编辑态，重连拉取失败继续保持，成功拉取后再核对", async () => {
-    const reloadGate = deferred<boolean>();
-    vi.spyOn(hubActions, "loadExternalMcps")
-      .mockResolvedValueOnce(true)
-      .mockImplementationOnce(() => reloadGate.promise)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-    useMesh.setState({
-      hubId: "h1",
-      connection: connected("h1"),
-      externalMcps: [{ name: "srv", command: "node", args: ["a.js"], env: [] }],
-    });
-    render(<McpPage />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-
-    act(() => {
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 1 },
-        reconnectGrace: { via: "lan", meta: "局域网" },
-        externalMcps: [],
-      });
-    });
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-
-    // 重连瞬间清单尚为空，等待 loadExternalMcps 完成期间不得踢回新增模式。
-    act(() => {
-      useMesh.setState({ connection: connected("h1"), externalMcps: [] });
-    });
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-
-    await act(async () => {
-      useMesh.setState({
-        externalMcps: [{ name: "srv", command: "node", args: ["a.js"], env: [] }],
-      });
-      reloadGate.resolve(true);
-      await Promise.resolve();
-    });
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-    expect(screen.queryByText("添加外部 MCP")).toBeNull();
-
-    // 再次断线重连但拉取返回 false 时，保持 awaitingReload 不误踢编辑态。
-    act(() => {
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 1 },
-        reconnectGrace: { via: "lan", meta: "局域网" },
-        externalMcps: [],
-      });
-    });
-    await act(async () => {
-      useMesh.setState({ connection: connected("h1"), externalMcps: [] });
-      await Promise.resolve();
-    });
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-    expect(screen.queryByText("添加外部 MCP")).toBeNull();
-
-    // 下次重连拉取成功（仍为空列表）后，正常退出编辑态并提示已移除。
-    act(() => {
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 1 },
-        reconnectGrace: { via: "lan", meta: "局域网" },
-        externalMcps: [],
-      });
-    });
-    await act(async () => {
-      useMesh.setState({ connection: connected("h1"), externalMcps: [] });
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(screen.getByText("添加外部 MCP")).toBeTruthy());
-    expect(screen.getByRole("alert").textContent).toContain("已被移除");
-  });
-
-  it("HubServicePage 重启换新在存在后台任务时弹二次确认框，且返回键可取消", async () => {
+  it("HubServicePage 更新 Hub在存在后台任务时弹二次确认框，且返回键可取消", async () => {
     const upgradeSpy = vi.spyOn(hubActions, "upgradeLocalHub").mockResolvedValue();
     vi.spyOn(hubActions, "refreshProcesses").mockResolvedValue();
     vi.spyOn(connection, "capabilities").mockReturnValue(
@@ -180,45 +83,19 @@ describe("设置页、MCP、本机重启与更新文案", () => {
       sessions: [],
     });
     render(<HubServicePage />);
-    fireEvent.click(screen.getByRole("button", { name: "重启换新" }));
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
     expect(upgradeSpy).not.toHaveBeenCalled();
-    expect(screen.getByRole("dialog", { name: "确认重启本机 Hub？" })).toBeTruthy();
-    expect(screen.getByText(/2 个后台任务正在运行/)).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "更新会中断 2 个任务" })).toBeTruthy();
 
     act(() => {
       expect(dispatchBack()).toBe(true);
     });
-    expect(screen.queryByRole("dialog", { name: "确认重启本机 Hub？" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "更新会中断 2 个任务" })).toBeNull();
     expect(upgradeSpy).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "重启换新" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认重启" }));
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
+    fireEvent.click(screen.getByRole("button", { name: "现在更新" }));
     await waitFor(() => expect(upgradeSpy).toHaveBeenCalledTimes(1));
-  });
-
-  it("useUpdateAction 在仅后台任务运行且无法预约时绝不显示 0 个会话", () => {
-    expect(formatActiveWorkNote(0, 2, "重启")).toBe(
-      "当前有 2 个后台任务正在运行，重启将中断当前任务",
-    );
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [testHub("h1", "Remote")],
-      sessions: [],
-      localHub: {
-        supported: true,
-        running: true,
-        pairingCode: null,
-        activeSessions: 0,
-        activeBgTasks: 3,
-      },
-    });
-    useUpdater.setState({
-      supported: true,
-      state: { status: "ready", current: "0.9.0", version: "0.9.1", notes: null },
-    });
-    const { result } = renderHook(() => useUpdateAction());
-    expect(result.current.confirmNote).toContain("3 个后台任务");
-    expect(result.current.confirmNote).not.toContain("0 个会话");
   });
 });
 

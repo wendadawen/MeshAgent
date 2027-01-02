@@ -1,13 +1,14 @@
-// Hub 服务日志弹窗：从 HubPages.tsx 拆出以控制单文件体量；切 Hub 或断线时自动关闭并丢弃过期回包。
+// Hub 服务日志弹窗：切 Hub 或断线时自动关闭并丢弃过期回包。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "../../components/controls";
+import { Icon } from "../../components/Icon";
+import { CopyButton, IconButton } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import * as conn from "../../state/connection";
 import { errorLine, reportError, toError } from "../../state/errors";
 import { formatBytes } from "../../lib/format";
 import { useMesh } from "../../state/store";
-import { copyText } from "../../state/ui";
+import { copyQuietly } from "../../state/ui";
 import { readServerLog } from "../../state/workspace";
 import { useHubSlotGuard, useModalBack } from "../hooks";
 import { FilterInput, filterLogLines } from "../../components/FilterInput";
@@ -103,25 +104,33 @@ export function ServerLogModal(props: {
       <div className={styles.logBar}>
         <span className={styles.logMeta}>
           {formatBytes(sizeBytes)}
-          {truncated ? " · 已截断，仅显示末尾片段" : ""}
+          {truncated ? " · 只显示末尾" : ""}
           {filterResult.active ? ` · 匹配 ${filterResult.matched} / ${filterResult.total} 行` : ""}
         </span>
         <div className={styles.logActs}>
-          <Button size="xs" disabled={loading} onClick={() => void load()}>
-            {loading ? "读取中…" : loadError ? "重试" : "刷新"}
-          </Button>
-          <Button
-            size="xs"
-            disabled={!filterResult.text}
-            onClick={() => copyText(filterResult.text, "已复制日志")}
-          >
-            复制
-          </Button>
           {props.canOpenLocal && logPath ? (
-            <Button size="xs" onClick={() => conn.openLocalPath(logPath)}>
-              {conn.capabilities().platform === "macos" ? "访达显示" : "打开目录"}
-            </Button>
+            <IconButton
+              size="sm"
+              title={conn.capabilities().platform === "macos" ? "在访达中显示" : "打开目录"}
+              onClick={() => conn.openLocalPath(logPath)}
+            >
+              <Icon name="folder" size={14} />
+            </IconButton>
           ) : null}
+          <CopyButton
+            title="复制日志"
+            text={filterResult.text}
+            onCopy={copyQuietly}
+            iconSize={14}
+          />
+          <IconButton
+            size="sm"
+            title={loadError ? "重试" : "刷新"}
+            disabled={loading}
+            onClick={() => void load()}
+          >
+            <Icon name="refresh" size={14} spin={loading} />
+          </IconButton>
         </div>
       </div>
       <FilterInput

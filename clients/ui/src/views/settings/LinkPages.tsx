@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { useKeyedLock, useSubmitLock } from "../../components/asyncHooks";
-import { Button, IconButton, Segmented, Switch, Tag } from "../../components/controls";
+import { Button, Segmented, Switch, Tag } from "../../components/controls";
 import {
   capabilities,
   isIgnoringBatteryOptimizations,
@@ -20,7 +20,7 @@ import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { openDialog } from "../../state/ui";
 import { useConfirmAction } from "../hooks";
-import { Card, EmptyRow, Group, NOTIFY_ROWS, Row, THEME_OPTIONS, Value } from "./parts";
+import { AddRow, Card, Group, NOTIFY_ROWS, Row, THEME_OPTIONS, Value } from "./parts";
 import linkStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -171,15 +171,11 @@ export function NotifyPage() {
     <>
       <Card>
         {blocked && (
-          <Row label="系统通知已关闭">
-            <Button
-              size="xs"
-              disabled={notificationLock.busy}
-              onClick={() => notificationLock.run(openNotificationSettings)}
-            >
-              打开通知设置
-            </Button>
-          </Row>
+          <Row
+            label="系统通知已关闭"
+            disabled={notificationLock.busy}
+            onClick={() => notificationLock.run(openNotificationSettings)}
+          />
         )}
         {NOTIFY_ROWS.map(({ key, label }) => (
           <Row key={key} label={label}>
@@ -189,29 +185,25 @@ export function NotifyPage() {
       </Card>
       {caps.canManageBatteryOptimization ? (
         <>
-          <Group title="后台保活" />
           <Card>
-            <Row label="忽略电池优化" hint="防止省电断连与漏通知">
-              <span className={styles.inline}>
-                <Value tone={batteryState === "ignored" ? "ok" : "off"}>
-                  {batteryState === "loading"
-                    ? "检测中…"
-                    : batteryState === "ignored"
-                      ? "已放行"
-                      : batteryState === "error"
-                        ? "检测失败"
-                        : "受限制"}
-                </Value>
-                {batteryState === "restricted" ? (
-                  <Button
-                    size="xs"
-                    disabled={batteryLock.busy}
-                    onClick={() => batteryLock.run(() => requestIgnoreBatteryOptimizations())}
-                  >
-                    {batteryLock.busy ? "打开中…" : "去设置"}
-                  </Button>
-                ) : null}
-              </span>
+            <Row
+              label="允许后台运行"
+              disabled={batteryLock.busy}
+              onClick={
+                batteryState === "restricted"
+                  ? () => batteryLock.run(requestIgnoreBatteryOptimizations)
+                  : undefined
+              }
+            >
+              <Value tone={batteryState === "ignored" ? "ok" : "off"}>
+                {batteryState === "loading"
+                  ? "检测中…"
+                  : batteryState === "ignored"
+                    ? "已允许"
+                    : batteryState === "error"
+                      ? "检测失败"
+                      : "未允许"}
+              </Value>
             </Row>
           </Card>
         </>
@@ -254,38 +246,20 @@ export function HubsPage() {
   const renderRemove = (hubId: string) => {
     const removing = removingIds.has(hubId);
     const disabled = removing || switchingId !== null;
-    return armed === hubId ? (
+    return (
       <Button
         size="xs"
-        variant="danger"
+        variant={armed === hubId ? "dangerLink" : "link"}
         disabled={disabled}
         onClick={() => trigger(hubId, () => runRemove(hubId))}
       >
-        确认移除
+        {removing ? "移除中…" : armed === hubId ? "确认移除" : "移除"}
       </Button>
-    ) : (
-      <IconButton
-        title="移除"
-        disabled={disabled}
-        onClick={() => trigger(hubId, () => runRemove(hubId))}
-      >
-        <Icon name="trash" size={14} />
-      </IconButton>
     );
   };
   return (
     <>
-      <Group
-        title="已添加"
-        extra={
-          <Button size="xs" onClick={() => openDialog({ kind: "addHub" })}>
-            <Icon name="plus" size={13} />
-            添加 Hub
-          </Button>
-        }
-      />
       <Card>
-        {hubs.length === 0 ? <EmptyRow>还没有添加 Hub</EmptyRow> : null}
         {hubs.map((hub) =>
           hub.hubId === current?.hubId ? (
             <Row
@@ -306,10 +280,11 @@ export function HubsPage() {
               key={hub.hubId}
               icon={<Icon name="monitor" size={18} className={styles.rowIco} />}
               label={hub.name}
-              sub={hub.relayUrl ? "支持远程中继" : "仅局域网"}
+              sub={hub.relayUrl ? "局域网 · 中继" : "局域网"}
             >
               <Button
                 size="xs"
+                variant="link"
                 disabled={switchingId !== null || removingAny}
                 onClick={() => runSwitch(hub.hubId)}
               >
@@ -319,6 +294,7 @@ export function HubsPage() {
             </Row>
           ),
         )}
+        <AddRow onClick={() => openDialog({ kind: "addHub" })} />
       </Card>
     </>
   );

@@ -13,20 +13,8 @@ import {
 import { registerHostResume, type HubConnectionState } from "../src/bridge/interface";
 import type { Command, Reply, SessionProcessInfo } from "../src/protocol";
 import * as connection from "../src/state/connection";
-import { clearHubState } from "../src/state/connectionRecovery";
-import {
-  loadExternalMcps,
-  refreshProcesses,
-  setHubNetwork,
-  togglePinnedModel,
-} from "../src/state/hubActions";
-import {
-  claimReadSyncSeq,
-  claimSyncSeq,
-  markMcpsScopeSynced,
-  nextSyncSeq,
-} from "../src/state/hubSync";
-import { currentHubEpoch } from "../src/state/rpc";
+import { refreshProcesses, setHubNetwork, togglePinnedModel } from "../src/state/hubActions";
+import { claimReadSyncSeq, claimSyncSeq, nextSyncSeq } from "../src/state/hubSync";
 import { useMesh } from "../src/state/store";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { stubInvoke } from "./fixtures/invoke";
@@ -464,44 +452,5 @@ describe("refreshProcesses", () => {
     ).toBe(true);
     expect(updateSpy).toHaveBeenCalledTimes(1);
     expect(connectSpy).not.toHaveBeenCalled();
-  });
-
-  it("loadExternalMcps 返回布尔成功状态、推进 mcpsSyncedRev，并发让出序号与切 Hub 均单调递增", async () => {
-    useMesh.setState({
-      hubId: "hub-a",
-      connection: testConnectedState("hub-a", "Hub"),
-      mcpsSyncedRev: 0,
-    });
-    stubInvoke().mockResolvedValueOnce({
-      type: "external_mcps",
-      servers: [{ name: "demo", command: "npx", args: [], env: [] }],
-    });
-    expect(await loadExternalMcps()).toBe(true);
-    expect(useMesh.getState().externalMcps.map((s) => s.name)).toEqual(["demo"]);
-    expect(useMesh.getState().mcpsSyncedRev).toBe(1);
-
-    // 模拟并发 refreshHub 抢占更高读序号且已完成同步：loadExternalMcps 返回 false，不再重复虚增 mcpsSyncedRev
-    let releaseSlow!: (reply: Reply) => void;
-    stubInvoke().mockImplementationOnce(
-      () =>
-        new Promise<Reply>((resolve) => {
-          releaseSlow = resolve;
-        }),
-    );
-    const revBefore = useMesh.getState().mcpsSyncedRev;
-    const slowLoad = loadExternalMcps();
-    claimReadSyncSeq("mcps", nextSyncSeq());
-    markMcpsScopeSynced(currentHubEpoch());
-    releaseSlow({ type: "external_mcps", servers: [] });
-    expect(await slowLoad).toBe(false);
-    expect(useMesh.getState().mcpsSyncedRev).toBe(revBefore);
-
-    const revBeforeReset = useMesh.getState().mcpsSyncedRev;
-    clearHubState("hub-a", null);
-    expect(useMesh.getState().mcpsSyncedRev).toBe(revBeforeReset + 1);
-
-    useMesh.setState({ hubId: "hub-a", connection: testConnectedState("hub-a", "Hub") });
-    stubInvoke().mockRejectedValueOnce({ code: "timeout", detail: "超时" });
-    expect(await loadExternalMcps()).toBe(false);
   });
 });

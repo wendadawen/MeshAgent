@@ -13,7 +13,7 @@ import {
   formatCacheSummary,
   fullTime,
   idleCountdownText,
-  memorySize,
+  formatBytes,
   modelLabel,
   modelParams,
   relAgo,
@@ -202,7 +202,7 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
             <StatusDot tone={alive ? (busy ? "running" : "online") : "offline"} />
             <span>
               {alive ? (busy ? "运行中" : "常驻") : "已休眠"}
-              {alive && proc ? ` · ${memorySize(proc.memory_bytes)}` : ""}
+              {alive && proc ? ` · ${formatBytes(proc.memory_bytes)}` : ""}
             </span>
             {(alive && busy) || (!alive && session.archived) ? null : (
               <Button

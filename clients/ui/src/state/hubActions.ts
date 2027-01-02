@@ -25,11 +25,9 @@ import { normalizeRelayUrl } from "../lib/format";
 import {
   applyHubSettingsReply,
   bumpHubNetworkSeq,
-  claimReadSyncSeq,
   claimSyncSeq,
   currentHubNetworkSeq,
   hasNonEmptyRawRelay,
-  markMcpsScopeSynced,
   nextSyncSeq,
   probeQuotas,
 } from "./hubSync";
@@ -305,14 +303,6 @@ export function setClaudeCacheTtl(patch: Partial<ClaudeCacheTtlConfig>): Promise
   }));
 }
 
-/** 清空当前 Hub 的全部派工授权（显式提交 {}，绝不扩大权限）。 */
-export function clearDelegatedModels(): Promise<boolean> {
-  return enqueueSettingsWrite(async () => {
-    if (useMesh.getState().idleMinutes === null) return false;
-    return submitHubSettings({ delegatedModels: {} });
-  }, false);
-}
-
 export async function refreshQuotas(provider?: ProviderKind, silent = false) {
   await runEpoch(
     (epoch) => probeQuotas(epoch, provider),
@@ -340,40 +330,6 @@ export async function toggleProviderModel(provider: ProviderKind, modelId: strin
     };
     if (hiding && nextPinned[provider]?.includes(modelId)) {
       const rest = nextPinned[provider]!.filter((id) => id !== modelId);
-      if (rest.length > 0) nextPinned[provider] = rest;
-      else delete nextPinned[provider];
-    }
-    return { hiddenModels: nextHidden, pinnedModels: nextPinned };
-  });
-}
-
-/** 批量设置单个厂商模型可见性（传 `null` 恢复全部显示；传 `[]` 将当前已知模型加入黑名单，未来新旗舰仍默认可见）。 */
-export async function setProviderEnabledModels(
-  provider: ProviderKind,
-  ids: string[] | null,
-  allIds: string[],
-): Promise<void> {
-  await editSettings(({ modelPrefs }) => {
-    const nextHidden: Partial<Record<ProviderKind, string[]>> = {
-      ...(modelPrefs.hidden_models ?? {}),
-    };
-    if (ids === null) {
-      delete nextHidden[provider];
-    } else if (ids.length === 0) {
-      if (allIds.length > 0) nextHidden[provider] = [...new Set(allIds)];
-      else delete nextHidden[provider];
-    } else {
-      const hidden = allIds.filter((id) => !ids.includes(id));
-      if (hidden.length > 0) nextHidden[provider] = hidden;
-      else delete nextHidden[provider];
-    }
-    const hiddenSet = new Set(nextHidden[provider] ?? []);
-    const nextPinned: Partial<Record<ProviderKind, string[]>> = {
-      ...(modelPrefs.pinned_models ?? {}),
-    };
-    const curPinned = nextPinned[provider];
-    if (curPinned && hiddenSet.size > 0) {
-      const rest = curPinned.filter((id) => !hiddenSet.has(id));
       if (rest.length > 0) nextPinned[provider] = rest;
       else delete nextPinned[provider];
     }
@@ -522,25 +478,6 @@ export async function loadPending(): Promise<PendingItem[]> {
   return items.sort((a, b) => b.ts - a.ts);
 }
 
-/** 刷新 Hub 通用外部 MCP 清单；仅在拿到最新 external_mcps 回包并通过序号守卫时返回 true，同步推进 mcpsSyncedRev。 */
-export async function loadExternalMcps(): Promise<boolean> {
-  if (!isConnected()) return false;
-  const seq = nextSyncSeq();
-  return runEpoch(async (epoch) => {
-    const reply = await invoke({ type: "list_external_mcps" });
-    if (!isHubEpoch(epoch) || reply.type !== "external_mcps") return false;
-    if (claimReadSyncSeq("mcps", seq)) {
-      useMesh.setState((s) => ({
-        externalMcps: reply.servers,
-        mcpsSyncedRev: s.mcpsSyncedRev + 1,
-      }));
-      markMcpsScopeSynced(epoch);
-      return true;
-    }
-    return false;
-  }, false);
-}
-
 async function mutateExternalMcps(
   cmd:
     | { type: "save_external_mcp"; server: ExternalMcpServer }
@@ -551,13 +488,7 @@ async function mutateExternalMcps(
   return runEpoch(async (epoch) => {
     const reply = expectReply(await invoke(cmd), "external_mcps");
     if (!isHubEpoch(epoch)) return false;
-    if (claimSyncSeq("mcps", seq)) {
-      useMesh.setState((s) => ({
-        externalMcps: reply.servers,
-        mcpsSyncedRev: s.mcpsSyncedRev + 1,
-      }));
-      markMcpsScopeSynced(epoch);
-    }
+    if (claimSyncSeq("mcps", seq)) useMesh.setState({ externalMcps: reply.servers });
     return true;
   }, false);
 }

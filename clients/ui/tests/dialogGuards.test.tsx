@@ -23,7 +23,6 @@ import * as ui from "../src/state/ui";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { useConfirmAction } from "../src/views/hooks";
-import { McpPage } from "../src/views/settings/McpPage";
 import { StorageCard } from "../src/views/settings/HubServicePage";
 import { useShellShortcuts } from "../src/views/useShellShortcuts";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
@@ -138,7 +137,7 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
     vi.spyOn(hubStorage, "cleanupHubStorage").mockReturnValue(gate.promise);
 
     const view = render(<StorageCard online />);
-    await waitFor(() => expect(screen.getByText("1.0 KB")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("1 KB")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "清理" }));
     expect(screen.getByRole("button", { name: "清理中…" })).toBeTruthy();
 
@@ -153,16 +152,6 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
     });
     await waitFor(() => expect(screen.getByRole("button", { name: "清理" })).toBeTruthy());
     gate.resolve({ reclaimed_bytes: 0, storage: makeStats() });
-  });
-
-  it("McpPage 环境变量 textarea 禁用自动填充与拼写检查", () => {
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
-    render(<McpPage />);
-    const ta = screen.getByPlaceholderText("每行一条 KEY=VALUE") as HTMLTextAreaElement;
-    expect(ta.getAttribute("autocomplete")).toBe("off");
-    expect(ta.getAttribute("autocorrect")).toBe("off");
-    expect(ta.getAttribute("autocapitalize")).toBe("none");
-    expect(ta.getAttribute("spellcheck")).toBe("false");
   });
 
   it("useConfirmAction 同步防双击：同帧多次调用仅触发一次 action", () => {

@@ -1,4 +1,4 @@
-// 更新横幅与关于页共用的更新状态机、错误分阶段识别、重启确认与说明展开逻辑（actionPhase 单一真源由 state/updater.ts 维护）。
+// 更新横幅与关于页共用：错误分阶段识别、安装与中断确认（actionPhase 单一真源由 state/updater.ts 维护）。
 
 import { useEffect, useState } from "react";
 import type { InstallUpdateOptions, LocalHubStatus, UpdateState } from "../bridge/interface";
@@ -7,7 +7,6 @@ import { runningWorkOf, type RunningWork } from "../state/sessionIndex";
 import { useMesh } from "../state/store";
 import {
   cancelDeferredUpdate,
-  checkForUpdates,
   installUpdate,
   isInstallNotAppliedError,
   useUpdater,
@@ -16,8 +15,6 @@ import {
 
 type UpdateErrorPhase = "not_applied" | "check" | "download";
 
-const LONG_NOTES_CHARS = 120;
-const LONG_NOTES_LINES = 3;
 const DOWNLOAD_ERR_RE = /下载|安装|写入|缓存目录|只读|写权限|SHA-256|安装包|更新包|APK/i;
 const CHECK_ERR_RE = /检查更新|更新清单|公钥|探测失败/i;
 
@@ -54,36 +51,6 @@ function formatUpdateError(
   return `${prefix}：${msg}`;
 }
 
-/** 手动检查更新（阶段仅在真正进入 checking 或写回新 error 时由 updater store 更新）。 */
-export function triggerCheckForUpdates(): Promise<void> {
-  return checkForUpdates();
-}
-
-/** 手动下载/安装更新（阶段与 dismissedVersion 清理均由 updater store 单源维护）。 */
-export function triggerInstallUpdate(options?: InstallUpdateOptions): Promise<void> {
-  return installUpdate(options);
-}
-
-/** 取消已预约的「空闲后自动更新」。 */
-export function triggerCancelDeferredUpdate(): Promise<void> {
-  return cancelDeferredUpdate();
-}
-
-/** 按活跃会话数与后台任务数生成准确的中断提示，避免后台任务运行时误报「0 个会话」。 */
-export function formatActiveWorkNote(
-  sessionWork: number,
-  bgTasks: number,
-  actionLabel = "重启",
-): string {
-  if (sessionWork > 0 && bgTasks > 0) {
-    return `当前有 ${sessionWork} 个会话与 ${bgTasks} 个后台任务正在运行，${actionLabel}将中断当前工作`;
-  }
-  if (bgTasks > 0) {
-    return `当前有 ${bgTasks} 个后台任务正在运行，${actionLabel}将中断当前任务`;
-  }
-  return `当前有 ${sessionWork} 个会话正在运行，${actionLabel}将中断当前轮次`;
-}
-
 /** 从更新状态中安全读取可选协议版本号（兼容 error 态后续携带 protocolVersion 字段）。 */
 function readUpdateProtocolVersion(update: UpdateState): number | null {
   if (update.status === "ready" || update.status === "available") {
@@ -96,192 +63,113 @@ function readUpdateProtocolVersion(update: UpdateState): number | null {
   return null;
 }
 
-/** 本机 Hub 重启会中断的工作：正连着本机就用实时会话，否则用本机 Hub 自己写的快照，不混入远端 Hub。 */
-export function resolveLocalActiveWork(params: {
-  online: boolean;
-  isLocalHubActive: boolean;
-  hasLoadedSessions: boolean;
-  live: RunningWork;
-  localHub: Pick<LocalHubStatus, "supported" | "running" | "activeSessions" | "activeBgTasks">;
-}): { sessionWork: number; bgTasks: number; activeWork: number; localSessionsBusy: number } {
-  const { online, isLocalHubActive, hasLoadedSessions, live, localHub } = params;
-  const useLive = (isLocalHubActive && online && hasLoadedSessions) || !localHub.supported;
-  const sessionWork = useLive
-    ? live.sessions
-    : localHub.running
-      ? (localHub.activeSessions ?? 0)
-      : 0;
-  const bgTasks = useLive ? live.commands : localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
+/** 重启本机 Hub 会中断的任务；`total` 为 null 表示本机没有给出任务数。 */
+export interface LocalWork {
+  total: number | null;
+  /** 会话与后台命令都有时的分项，如「2 个会话 · 1 个后台命令」。 */
+  detail: string | null;
+}
+
+/** 手机没有本机 Hub，更新应用不影响电脑上的任务；正连着本机 Hub 时以实时会话为准。 */
+export function resolveLocalWork(params: {
+  localHub: Pick<LocalHubStatus, "running" | "activeSessions" | "activeBgTasks">;
+  /** 正连着本机 Hub 且会话已加载时的实时任务，否则为 null。 */
+  live: RunningWork | null;
+}): LocalWork {
+  const { localHub, live } = params;
+  if (!localHub.running) return { total: 0, detail: null };
+  const sessions = live?.sessions ?? localHub.activeSessions;
+  const bgTasks = live?.commands ?? localHub.activeBgTasks;
+  if (sessions === undefined || bgTasks === undefined) return { total: null, detail: null };
   return {
-    sessionWork,
-    bgTasks,
-    activeWork: sessionWork + bgTasks,
-    localSessionsBusy: isLocalHubActive ? sessionWork : 0,
+    total: sessions + bgTasks,
+    detail: sessions > 0 && bgTasks > 0 ? `${sessions} 个会话 · ${bgTasks} 个后台命令` : null,
   };
 }
 
-/** 统一管理活跃会话二次确认、无断流热更新分流、协议不兼容空闲预约、更新说明展开与分阶段错误重试。 */
+/** 本机 Hub 当前的任务（横幅、关于页与 Hub 服务页共用同一口径）。 */
+export function useLocalWork(): { work: LocalWork; live: RunningWork | null } {
+  const localHub = useMesh((s) => s.localHub);
+  const live = useMesh((s) =>
+    s.connection.state === "connected" &&
+    s.sessions.length > 0 &&
+    isOnThisMachine(s.hubs.find((h) => h.hubId === s.hubId))
+      ? runningWorkOf(s.sessions)
+      : null,
+  );
+  return { work: resolveLocalWork({ localHub, live }), live };
+}
+
+/** 更新的安装、重试与会中断任务时的确认。 */
 export function useUpdateAction() {
   const update = useUpdater((s) => s.state);
   const checking = useUpdater((s) => s.checking);
   const installing = useUpdater((s) => s.installing);
   const actionPhase = useUpdater((s) => s.actionPhase);
-  const online = useMesh((s) => s.connection.state === "connected");
-  const hasLoadedSessions = useMesh((s) => s.sessions.length > 0);
-  const live = useMesh((s) => runningWorkOf(s.sessions));
   const localHub = useMesh((s) => s.localHub);
-  const isLocalHubActive = useMesh((s) => {
-    const cur = s.hubs.find((h) => h.hubId === s.hubId);
-    return isOnThisMachine(cur);
-  });
-  const [notesOpenFor, setNotesOpenFor] = useState<string | null>(null);
+  const { work, live } = useLocalWork();
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
-
-  const { sessionWork, bgTasks, activeWork, localSessionsBusy } = resolveLocalActiveWork({
-    online,
-    isLocalHubActive,
-    hasLoadedSessions,
-    live,
-    localHub,
-  });
 
   const errorPhase: UpdateErrorPhase | null =
     update.status === "error" ? classifyUpdateError(update, actionPhase) : null;
   const errorMessage =
     update.status === "error" && errorPhase ? formatUpdateError(update, errorPhase) : null;
-  const releaseProto = readUpdateProtocolVersion(update);
-  const hubProto = localHub.protocolVersion ?? null;
-  const protocolMismatch = Boolean(
-    releaseProto !== null && hubProto !== null && releaseProto !== hubProto,
-  );
-  const isUiHotUpdate = "updateKind" in update && update.updateKind === "ui";
-  // 共享前端热更不重启应用/后台；原生包在协议兼容时仅重启前端窗口、保留后台任务不断流。
-  const canPreserveLocalHub =
-    isUiHotUpdate || Boolean(localHub.supported && localHub.running && !protocolMismatch);
-  const canDeferUntilIdle =
-    !isUiHotUpdate && Boolean(localHub.supported && localHub.running && protocolMismatch);
   const canRetryInstall =
     update.status === "error" &&
     errorPhase === "download" &&
     !update.message.includes("请先检查更新") &&
     !update.message.includes("官方发布仓库");
-  const canConfirmInstall =
-    update.status === "ready" || update.status === "available" || canRetryInstall;
+  const canInstall = update.status === "ready" || update.status === "available" || canRetryInstall;
 
-  const targetKey =
-    update.status === "ready" || update.status === "available"
-      ? `ver:${update.version}`
-      : update.status === "error"
-        ? `err:${errorPhase ?? "unknown"}:${canRetryInstall ? 1 : 0}:${update.message}`
-        : null;
+  // 只有原生包与运行中的本机 Hub 协议不同，才需要重启 Hub；其余更新都不影响任务。
+  const releaseProto = readUpdateProtocolVersion(update);
+  const hubProto = localHub.protocolVersion ?? null;
+  const isUiHotUpdate = "updateKind" in update && update.updateKind === "ui";
+  const restartsHub =
+    !isUiHotUpdate &&
+    localHub.running &&
+    releaseProto !== null &&
+    hubProto !== null &&
+    releaseProto !== hubProto;
+  const waiting = update.status === "waiting_idle";
+  const needsConfirm = waiting || (canInstall && restartsHub && work.total !== 0);
 
+  // 确认只对发起时的那次更新有效：版本或状态变了、任务跑完了就自动收起。
+  const targetKey = `${update.status}:${"version" in update ? update.version : ""}`;
+  const confirming = needsConfirm && confirmFor === targetKey;
   useEffect(() => {
-    if (confirmFor && confirmFor !== targetKey) setConfirmFor(null);
-    if (notesOpenFor && notesOpenFor !== targetKey) setNotesOpenFor(null);
-  }, [targetKey, confirmFor, notesOpenFor]);
+    if (confirmFor && !confirming) setConfirmFor(null);
+  }, [confirmFor, confirming]);
 
-  useEffect(() => {
-    if ((activeWork === 0 || canPreserveLocalHub) && confirmFor) setConfirmFor(null);
-  }, [activeWork, canPreserveLocalHub, confirmFor]);
-
-  const notes =
-    (update.status === "ready" || update.status === "available") && update.notes?.trim()
-      ? update.notes.trim()
-      : null;
-  const isLongNotes =
-    notes !== null &&
-    (notes.length > LONG_NOTES_CHARS || notes.split("\n").length > LONG_NOTES_LINES);
-  const notesExpanded = notes !== null && (!isLongNotes || notesOpenFor === targetKey);
-  const needsConfirm = activeWork > 0 && !canPreserveLocalHub;
-  const confirming =
-    targetKey !== null && confirmFor === targetKey && needsConfirm && canConfirmInstall;
-
+  const busy = installing || checking;
+  const localSessionsBusy = live?.sessions ? { localSessionsBusy: live.sessions } : {};
+  const install = (options?: InstallUpdateOptions) => {
+    if (!busy) void installUpdate(options);
+  };
   const requestInstall = () => {
-    if (installing || checking || !targetKey || !canConfirmInstall) return;
-    if (needsConfirm) {
-      setConfirmFor(targetKey);
-      return;
-    }
-    setConfirmFor(null);
-    void triggerInstallUpdate(
-      canPreserveLocalHub && localSessionsBusy > 0 ? { localSessionsBusy } : undefined,
-    );
+    if (busy || !(canInstall || waiting)) return;
+    if (needsConfirm) setConfirmFor(targetKey);
+    else install(localSessionsBusy);
   };
-
-  const confirmInstall = () => {
-    if (installing || checking || !canConfirmInstall) return;
-    setConfirmFor(null);
-    void triggerInstallUpdate(
-      localHub.supported && !isUiHotUpdate
-        ? { forceHubRestart: true, ...(localSessionsBusy > 0 ? { localSessionsBusy } : {}) }
-        : localSessionsBusy > 0
-          ? { localSessionsBusy }
-          : undefined,
-    );
-  };
-
-  const deferInstall = () => {
-    if (installing || checking || !canConfirmInstall) return;
-    setConfirmFor(null);
-    void triggerInstallUpdate({
-      deferIfBusy: true,
-      ...(localSessionsBusy > 0 ? { localSessionsBusy } : {}),
-    });
-  };
-
-  const forceInstallNow = () => {
-    if (installing || checking) return;
-    setConfirmFor(null);
-    void triggerInstallUpdate({ forceHubRestart: true });
-  };
-
-  const cancelDeferred = () => {
-    if (installing || checking) return;
-    void triggerCancelDeferredUpdate();
-  };
-
-  const cancelConfirm = () => {
-    if (installing || checking) return;
-    setConfirmFor(null);
-  };
-
-  const toggleNotes = () => {
-    if (!targetKey) return;
-    setNotesOpenFor((cur) => (cur === targetKey ? null : targetKey));
-  };
-
-  const primaryLabel = isUiHotUpdate
-    ? "立即更新"
-    : update.status === "ready"
-      ? "立即重启更新"
-      : "立即更新";
-  const confirmNote = canDeferUntilIdle
-    ? `本次更新需重启后台，当前有 ${activeWork} 个任务运行中`
-    : formatActiveWorkNote(sessionWork, bgTasks, "重启");
 
   return {
     update,
-    isUiHotUpdate,
-    checking,
-    installing,
-    activeWork,
-    canPreserveLocalHub,
-    canDeferUntilIdle,
-    notes,
-    isLongNotes,
-    notesExpanded,
-    toggleNotes,
-    confirming,
-    confirmNote,
-    primaryLabel,
-    errorPhase,
+    busy,
     errorMessage,
-    canRetryInstall,
+    canInstall,
     requestInstall,
-    confirmInstall,
-    deferInstall,
-    forceInstallNow,
-    cancelDeferred,
-    cancelConfirm,
+    cancelDeferred: () => {
+      if (!busy) void cancelDeferredUpdate();
+    },
+    /** 展示 `InterruptDialog` 所需的属性；不需要确认时为 null。 */
+    confirm: confirming
+      ? {
+          work: waiting ? { total: update.activeWork, detail: null } : work,
+          disabled: busy,
+          onClose: () => setConfirmFor(null),
+          onNow: () => install({ forceHubRestart: true }),
+          onDefer: waiting ? undefined : () => install({ deferIfBusy: true, ...localSessionsBusy }),
+        }
+      : null,
   };
 }

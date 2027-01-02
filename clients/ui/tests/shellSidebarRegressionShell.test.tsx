@@ -33,6 +33,8 @@ import {
   useUpdater,
 } from "../src/state/updater";
 import { AppShell } from "../src/views/AppShell";
+import { ChatView } from "../src/views/chat/ChatView";
+import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 import { ConnBanner, UpdateBanner } from "../src/views/UpdateBanner";
 import { AboutPage } from "../src/views/settings/AboutPage";
 import { useUpdateAction } from "../src/views/useUpdateAction";
@@ -40,6 +42,7 @@ import { Workspace } from "../src/views/workspace/Workspace";
 import viteConfigFn from "../vite.config";
 import { createTestBridge, testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 import { stubMatchMedia } from "./fixtures/stubs";
 import { stubInvoke } from "./fixtures/invoke";
 
@@ -367,8 +370,8 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
       await Promise.all([checkForUpdates(), checkForUpdates()]);
     });
     expect(checkUpdate).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "检查中…" })).toHaveProperty("disabled", true);
-    expect(screen.getByRole("button", { name: "稍后" })).toHaveProperty("disabled", true);
+    expect(retryBtn).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "忽略" })).toHaveProperty("disabled", true);
 
     await act(async () => {
       pending.resolve({ status: "up_to_date", current: "0.8.46" });
@@ -376,9 +379,9 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     });
     expect(useUpdater.getState().checking).toBe(false);
 
-    // 稍后屏蔽同文案错误后，新 checking 周期清理屏蔽并重新展示
+    // 忽略同文案错误后，新 checking 周期清理屏蔽并重新展示
     act(() => onUpdateEvent({ status: "error", current: "0.8.46", message: "network timeout" }));
-    fireEvent.click(screen.getByRole("button", { name: "稍后" }));
+    fireEvent.click(screen.getByRole("button", { name: "忽略" }));
     expect(screen.queryByText("检查更新失败：network timeout")).toBeNull();
     expect(useUpdater.getState().dismissedVersion).toBe("network timeout");
 
@@ -430,7 +433,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         <AboutPage />
       </>,
     );
-    fireEvent.click(screen.getAllByRole("button", { name: "立即更新" })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: "更新" })[0]!);
     await waitFor(() =>
       expect(useUpdater.getState().state).toEqual({
         status: "error",
@@ -441,10 +444,10 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
       }),
     );
     expect(useUpdater.getState().actionPhase).toBe("download");
-    expect(screen.getByRole("combobox", { name: "更新源" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("combobox", { name: "下载线路" })).toHaveProperty("disabled", false);
 
     failMode = "installing";
-    fireEvent.click(screen.getAllByRole("button", { name: "重试更新" })[0]!);
+    fireEvent.click(screen.getAllByRole("button", { name: "重试" })[0]!);
     await waitFor(() =>
       expect(useUpdater.getState().state).toEqual({
         status: "error",
@@ -456,7 +459,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     );
     expect(useUpdater.getState().actionPhase).toBe("install");
 
-    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    await act(() => checkForUpdates());
     await waitFor(() =>
       expect(useUpdater.getState().state).toEqual({
         status: "error",
@@ -481,39 +484,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     expect(useUpdater.getState().actionPhase).toBeNull();
   });
 
-  it("下载失败切检查失败收起确认重启条、checking 禁用确认条，且 formatUpdateError 不重复拼前缀", async () => {
-    const installUpdate = vi.fn(async () => undefined);
-    await setupUpdater({
-      getUpdateState: async () => ({ status: "idle", current: "0.8.46" }),
-      installUpdate,
-    });
-    useMesh.setState({
-      sessions: [testSession({ id: "s1", status: "running", updated_at: 5_000 })],
-    });
-    act(() => {
-      onUpdateEvent({ status: "downloading", current: "0.8.46", version: "0.9.0", percent: 30 });
-      onUpdateEvent({ status: "error", current: "0.8.46", message: "network timeout" });
-    });
-
-    render(<UpdateBanner />);
-    fireEvent.click(screen.getByRole("button", { name: "重试更新" }));
-    expect(screen.getByRole("button", { name: "确认重启更新" })).toBeTruthy();
-
-    act(() => useUpdater.setState({ checking: true }));
-    expect(screen.getByRole("button", { name: "确认重启更新" }).hasAttribute("disabled")).toBe(
-      true,
-    );
-    expect(screen.getByRole("button", { name: "取消" }).hasAttribute("disabled")).toBe(true);
-
-    act(() => {
-      useUpdater.setState({ checking: false });
-      onUpdateEvent({ status: "checking", current: "0.8.46" });
-      onUpdateEvent({ status: "error", current: "0.8.46", message: "network timeout" });
-    });
-    await waitFor(() => expect(screen.queryByRole("button", { name: "确认重启更新" })).toBeNull());
-    expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
-    expect(installUpdate).not.toHaveBeenCalled();
-
+  it("失败原因已带前缀时不重复拼接", () => {
     useUpdater.setState({
       state: { status: "error", current: "0.8.50", message: "检查更新失败" },
       actionPhase: "check",
@@ -527,6 +498,72 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
       }),
     );
     expect(hook.result.current.errorMessage).toBe("下载安装更新失败：磁盘已满");
+  });
+
+  it("凭证失效时横幅给出重新配对，本机 Hub 可在弹窗里一键连回", () => {
+    vi.spyOn(connectionMod, "capabilities").mockReturnValue(testCaps({ canStartLocalHub: true }));
+    vi.spyOn(connectionMod, "refreshLocalHub").mockResolvedValue(undefined);
+    useMesh.setState({
+      hubId: "h1",
+      hubName: "办公机",
+      hubs: [testHub("h1", "办公机")],
+      dialog: null,
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "h1",
+        canQuickConnect: true,
+      },
+      connection: { state: "disconnected", reason: { code: "unauthorized", detail: "" } },
+    });
+    render(
+      <>
+        <ConnBanner />
+        <Dialogs />
+      </>,
+    );
+    expect(screen.getByText("办公机 需要重新配对")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重新配对" }));
+    expect(screen.getByRole("dialog", { name: "添加 Hub" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "一键连接" })).toBeTruthy();
+  });
+
+  it("已连上且没有会话时，宽屏直接显示新建会话输入框", async () => {
+    const h = createMultiHubHarness({ hubs: [testHub("h1", "办公机")], providers: PROVIDERS });
+    stopConn = connectionMod.startConnection(h.bridge);
+    render(<ChatView narrow={false} collapsed={false} onExpand={() => undefined} />);
+    expect(await screen.findByPlaceholderText(/^发消息给/)).toBeTruthy();
+  });
+
+  it("没有 Hub 时中央给出唯一入口；读出保存的 Hub 之前不闪现", () => {
+    const show = (localHubRunning: boolean) =>
+      act(() =>
+        useMesh.setState({
+          hubId: null,
+          hubs: [],
+          hubsLoaded: true,
+          sessions: [],
+          activeId: null,
+          newChat: null,
+          connection: { state: "disconnected", reason: null },
+          localHub: { supported: true, running: localHubRunning, pairingCode: null },
+        }),
+      );
+    show(false);
+    act(() => useMesh.setState({ hubsLoaded: false }));
+    const view = render(
+      <>
+        <ConnBanner />
+        <ChatView narrow={false} collapsed={false} onExpand={() => undefined} />
+      </>,
+    );
+    expect(view.container.textContent).toBe("");
+    show(false);
+    expect(view.container.textContent).toBe("启动 Hub");
+    show(true);
+    expect(view.container.textContent).toBe("添加 Hub");
   });
 
   it("ConnBanner 显式断连提供重连按钮，且正式版高于同号预发布版检出 localOutdated", async () => {

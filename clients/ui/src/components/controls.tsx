@@ -1,6 +1,7 @@
 // 基础控件：按钮、图标按钮、开关、分段选择、下拉选择、输入框、标签、状态点、进度条。
 
 import { useRef, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
+import { useCopyFeedback } from "./asyncHooks";
 import { Icon } from "./Icon";
 import styles from "./controls.module.css";
 import layoutStyles from "./layout.module.css";
@@ -12,7 +13,8 @@ const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).j
 
 export function Button(
   props: ButtonHTMLAttributes<HTMLButtonElement> & {
-    variant?: "primary" | "ghost" | "danger";
+    /** link 为无底色蓝字，dangerLink 为无底色红字。 */
+    variant?: "primary" | "ghost" | "danger" | "link" | "dangerLink";
     size?: "md" | "sm" | "xs";
   },
 ) {
@@ -36,6 +38,27 @@ export function IconButton(
       className={cx(styles.ib, styles[`ib-${size}`], active && styles.ibOn, className)}
       {...rest}
     />
+  );
+}
+
+/** 复制按钮：成功后图标变对勾，不弹提示；失败由 `onCopy` 说明。 */
+export function CopyButton(props: {
+  text: string | (() => string);
+  title: string;
+  onCopy: (text: string) => Promise<boolean>;
+  iconSize?: number;
+  className?: string;
+}) {
+  const { copied, copy } = useCopyFeedback(props.onCopy);
+  return (
+    <IconButton
+      size="sm"
+      title={copied ? "已复制" : props.title}
+      className={cx(copied && styles.copied, props.className)}
+      onClick={() => copy(typeof props.text === "string" ? props.text : props.text())}
+    >
+      <Icon name={copied ? "check" : "copy"} size={props.iconSize ?? 13} />
+    </IconButton>
   );
 }
 
@@ -216,7 +239,7 @@ export function StatusDot(props: { tone: DotTone; large?: boolean; title?: strin
 /** 进度条用 SVG 绘制，宽度是元素属性而非内联样式；支持「已用」与「剩余电量」两种告警方向。 */
 export function ProgressBar(props: {
   percent: number;
-  variant: "thin" | "meter";
+  variant: "thin" | "meter" | "line";
   warnAt: number;
   errAt?: number;
   tone?: "used" | "remaining";

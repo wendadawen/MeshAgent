@@ -39,7 +39,7 @@ MeshAgent 直接复用你本机已登录的官方编程助手 CLI —— **Antig
 前往 [GitHub Releases](https://github.com/wendadawen/MeshAgent/releases) 下载对应安装包：
 
 - **macOS 桌面端（`MeshAgent_*.dmg`）**：拖入「应用程序」即可使用，启动本机 Hub 后自动完成配对，支持应用内签名自动更新。
-- **Android 手机端（`MeshAgent-*.apk`）**：安装后扫描桌面端「设置 → Link → 添加新 Link（生成配对码）」生成的配对二维码即可接入同一 Hub。
+- **Android 手机端（`MeshAgent-*.apk`）**：安装后扫描桌面端「设置 → Link → 添加」显示的二维码即可接入同一 Hub。
 
 ### 2. 准备本机 Agent CLI（Hub 侧）
 

@@ -35,7 +35,6 @@ describe("网络模式与断网切回", () => {
         </>,
       );
       fireEvent.click(screen.getByRole("radio", { name: "仅中继" }));
-      await screen.findByText("未配置中继地址");
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("disconnected"));
       expect((await bridge.listHubs())[0]?.networkMode).toBe("relay_only");
       fireEvent.click(screen.getByRole("button", { name: "切回自动" }));
@@ -75,18 +74,18 @@ describe("网络模式与断网切回", () => {
     try {
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
       render(<NetworkPage />);
-      fireEvent.click(screen.getByRole("button", { name: "开始诊断" }));
+      fireEvent.click(screen.getByRole("button", { name: "检测" }));
       await screen.findByText(/Wi-Fi 开启了设备隔离/);
       expect(screen.getByText("未收到广播回应")).toBeTruthy();
       expect(screen.getByText("192.168.0.101:39771")).toBeTruthy();
       expect(screen.getByText("正常 · 42 ms")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "重新诊断" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "重新检测" })).toBeTruthy();
     } finally {
       stop();
     }
   });
 
-  it("离线时可在本机直接修改中继地址（剥离口令）并立即按新中继重连", async () => {
+  it("离线时可在本机修改中继地址并立即按新中继重连，口令不会被悄悄丢掉", async () => {
     const bridge = createMockBridge();
     const stop = startConnection(bridge);
     try {
@@ -103,9 +102,14 @@ describe("网络模式与断网切回", () => {
       fireEvent.click(screen.getByRole("radio", { name: "仅中继" }));
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("disconnected"));
 
-      const input = screen.getByPlaceholderText("wss://relay.example.com");
+      fireEvent.click(screen.getByRole("button", { name: /^中继地址/ }));
+      const input = screen.getByRole("textbox", { name: "中继地址" });
+      const save = screen.getByRole("button", { name: "保存" });
       fireEvent.change(input, { target: { value: "wss://relay.example.com?token=secret" } });
-      fireEvent.click(screen.getByRole("button", { name: "保存" }));
+      fireEvent.click(save);
+      expect(screen.getByRole("alert").textContent).toContain("连上 Hub 后才能保存 token");
+      fireEvent.change(input, { target: { value: "wss://relay.example.com" } });
+      fireEvent.click(save);
 
       await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
       expect((await bridge.listHubs())[0]?.relayUrl).toBe("wss://relay.example.com");

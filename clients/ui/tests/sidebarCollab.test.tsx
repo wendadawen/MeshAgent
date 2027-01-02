@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as actionsMod from "../src/state/actions";
 import { dispatchBack } from "../src/state/back";
-import { restoreSessionList, useMesh } from "../src/state/store";
+import { restoreSessionList, useMesh, dismissToast } from "../src/state/store";
 import type { BgTaskInfo, Session } from "../src/state/types";
 import * as workspaceMod from "../src/state/workspace";
 import { SessionList } from "../src/views/sidebar/SessionList";
@@ -244,9 +244,12 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     const tip = await archiveB();
     expect(tip.text).toBe("已归档「置顶乙」");
     expect(pins()).toEqual(["a"]);
-    await act(async () => tip.action!.onClick());
+    // 点按钮后收起由提示组件负责，这里照它的做法先关再执行。
+    await act(async () => {
+      dismissToast(tip.id);
+      tip.action!.onClick();
+    });
     await waitFor(() => expect(pins()).toEqual(["a", "b"]));
-    expect(useMesh.getState().toasts).toHaveLength(0);
 
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -290,7 +293,6 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     if (archBtn) fireEvent.click(archBtn);
 
     await waitFor(() => expect(document.body.textContent).toContain("1 个进行中的附属协作"));
-    expect(document.body.textContent).toContain("协作记录随主会话归档");
     expect(archiveSpy).not.toHaveBeenCalled();
 
     const cancelBtn = Array.from(document.body.querySelectorAll("button")).find(

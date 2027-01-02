@@ -1,5 +1,4 @@
-// 新建对话目录校验与 MCP 重连同步回归测试：覆盖瞬时错误重试、快捷目录切换保护、
-// McpPage mcpsSyncedRev 同步解锁与退避恢复，以及日志弹窗/通知页/顶栏标题边界保护。
+// 新建对话目录校验：瞬时错误重试与快捷目录切换保护；日志弹窗、通知页与顶栏标题边界。
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,7 +12,6 @@ import * as workspace from "../src/state/workspace";
 import { NewChat } from "../src/views/chat/NewChat";
 import { TopBar } from "../src/views/chat/TopBar";
 import { NotifyPage } from "../src/views/settings/LinkPages";
-import { McpPage } from "../src/views/settings/McpPage";
 import { ServerLogModal } from "../src/views/settings/ServerLogModal";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
@@ -33,7 +31,6 @@ beforeEach(() => {
     hubs: [testHub("h1", "Hub 1"), testHub("h2", "Hub 2")],
     connection: testConnectedState("h1", "Hub 1"),
     providers: PROVIDERS,
-    mcpsSyncedRev: 0,
     externalMcps: [],
   });
 });
@@ -248,122 +245,6 @@ describe("NewChat 目录校验与快捷切换保护", () => {
   });
 });
 
-describe("McpPage mcpsSyncedRev 驱动解除 awaitingReload 与失败退避恢复", () => {
-  it("并发 refreshHub 抢先推进 mcpsSyncedRev 时，即使主动拉取返 false 也立即解除 awaitingReload", async () => {
-    const loadSpy = vi
-      .spyOn(hubActions, "loadExternalMcps")
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false);
-    useMesh.setState({
-      hubId: "h1",
-      mcpsSyncedRev: 3,
-      externalMcps: [{ name: "srv", command: "node", args: ["a.js"], env: [] }],
-    });
-
-    render(<McpPage />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-
-    act(() => {
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 1 },
-        reconnectGrace: { via: "lan", meta: "局域网" },
-        externalMcps: [],
-      });
-    });
-    await act(async () => {
-      useMesh.setState({ connection: testConnectedState("h1", "Hub 1"), externalMcps: [] });
-      await Promise.resolve();
-    });
-    expect(loadSpy).toHaveBeenCalledTimes(2);
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-
-    act(() => {
-      useMesh.setState({ mcpsSyncedRev: 4, externalMcps: [] });
-    });
-    await waitFor(() => expect(screen.getByText("添加外部 MCP")).toBeTruthy());
-    expect(screen.getByRole("alert").textContent).toContain("已被移除");
-  });
-
-  it("重连拉取单次失败经退避自动恢复；全部失败展示重试入口并阻止未同步改名误删旧名", async () => {
-    vi.useFakeTimers();
-    const saveSpy = vi.spyOn(hubActions, "saveExternalMcp").mockResolvedValue(true);
-    const delSpy = vi.spyOn(hubActions, "deleteExternalMcp").mockResolvedValue(true);
-    const loadSpy = vi
-      .spyOn(hubActions, "loadExternalMcps")
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(false)
-      .mockResolvedValueOnce(true);
-
-    useMesh.setState({
-      hubId: "h1",
-      mcpsSyncedRev: 1,
-      externalMcps: [{ name: "srv", command: "node", args: ["a.js"], env: [] }],
-    });
-    render(<McpPage />);
-    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-
-    act(() => {
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 1 },
-        reconnectGrace: { via: "lan", meta: "局域网" },
-        externalMcps: [],
-      });
-    });
-    await act(async () => {
-      useMesh.setState({ connection: testConnectedState("h1", "Hub 1"), externalMcps: [] });
-      await Promise.resolve();
-    });
-    expect(screen.getByText("编辑「srv」")).toBeTruthy();
-
-    await act(async () => {
-      useMesh.setState({
-        externalMcps: [{ name: "srv", command: "node", args: ["a.js"], env: [] }],
-      });
-      await vi.advanceTimersByTimeAsync(1500);
-    });
-    expect(loadSpy).toHaveBeenCalledTimes(3);
-    expect(screen.queryByRole("button", { name: "重试同步" })).toBeNull();
-
-    act(() => {
-      useMesh.setState({
-        connection: { state: "reconnecting", attempt: 1 },
-        reconnectGrace: { via: "lan", meta: "局域网" },
-        externalMcps: [],
-      });
-    });
-    await act(async () => {
-      useMesh.setState({ connection: testConnectedState("h1", "Hub 1"), externalMcps: [] });
-      await Promise.resolve();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(4000);
-    });
-    expect(screen.getByRole("button", { name: "重试同步" })).toBeTruthy();
-    expect(screen.getByRole("alert").textContent).toContain("同步失败");
-
-    fireEvent.change(screen.getByPlaceholderText("名称"), { target: { value: "srv-renamed" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(saveSpy).not.toHaveBeenCalled();
-    expect(delSpy).not.toHaveBeenCalled();
-    expect(screen.getByText(/尚未同步完成/)).toBeTruthy();
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "重试同步" }));
-      await Promise.resolve();
-    });
-    expect(screen.queryByRole("button", { name: "重试同步" })).toBeNull();
-    expect(screen.getByText("添加外部 MCP")).toBeTruthy();
-  });
-});
-
 describe("ServerLogModal / NotifyPage / TopBar 边界保护", () => {
   it("ServerLogModal 拉取失败展示错误态与重试按钮，字节截断文案准确", async () => {
     vi.spyOn(errors, "reportError").mockImplementation(() => {});
@@ -383,7 +264,7 @@ describe("ServerLogModal / NotifyPage / TopBar 边界保护", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText(/已截断，仅显示末尾片段/)).toBeTruthy();
+    expect(await screen.findByText(/只显示末尾/)).toBeTruthy();
     expect(screen.queryByText(/500 行/)).toBeNull();
   });
 
@@ -402,7 +283,7 @@ describe("ServerLogModal / NotifyPage / TopBar 边界保护", () => {
     );
 
     render(<NotifyPage />);
-    const goBtn = await screen.findByRole("button", { name: "去设置" });
+    const goBtn = await screen.findByRole("button", { name: /^允许后台运行/ });
     fireEvent.click(goBtn);
     await waitFor(() => expect(reportSpy).toHaveBeenCalledTimes(1));
   });

@@ -287,7 +287,7 @@ describe("短闪断静默宽限与无感恢复", () => {
         <StatusProbe />
       </>,
     );
-    expect(screen.getByText("Hub 服务已停止")).toBeTruthy();
+    expect(screen.getByText("Hub 已停止")).toBeTruthy();
     expect(screen.getByTestId("hub-meta").textContent).toBe("已停止");
   });
 

@@ -133,11 +133,6 @@
   color: var(--color-text);
 }
 
-.confirmNote {
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
 @media (hover: hover) and (pointer: fine) {
   .group:hover {
     background: var(--color-hover);

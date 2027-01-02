@@ -35,16 +35,6 @@
   font-weight: 600;
 }
 
-.hstat .warnText,
-.warnText {
-  color: var(--color-warn-fg);
-}
-
-.relayErr {
-  font-size: var(--fs-sm);
-  color: var(--color-err-fg);
-}
-
 .diagList {
   display: flex;
   flex-direction: column;
@@ -91,34 +81,12 @@
   word-break: normal;
 }
 
-.linkActs {
+.pair {
   display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.pairCard {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 16px;
-  padding: 14px;
-}
-
-.pairBody {
-  display: flex;
-  flex: 1;
   flex-direction: column;
-  gap: 8px;
-  min-width: 220px;
-}
-
-.pairHead {
-  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 12px;
+  padding-bottom: 12px;
 }
 
 .pairMeta {
@@ -127,15 +95,24 @@
 }
 
 .pairCode {
-  max-height: 76px;
-  padding: 8px 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  max-height: 88px;
+  padding: 8px 8px 8px 12px;
   overflow-y: auto;
   border-radius: var(--radius-md);
-  background: var(--color-code-bg);
+  background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   line-height: 1.5;
   color: var(--color-text-2);
+}
+
+.pairCode > span {
+  flex: 1;
+  min-width: 0;
   word-break: break-all;
   user-select: all;
 }
@@ -144,8 +121,8 @@
   display: grid;
   flex: none;
   place-items: center;
-  width: 132px;
-  height: 132px;
+  width: 200px;
+  height: 200px;
   padding: 8px;
   border-radius: var(--radius-lg);
   background: var(--color-qr-bg);
@@ -167,8 +144,8 @@
   display: grid;
   flex: none;
   place-items: center;
-  width: 132px;
-  height: 132px;
+  width: 200px;
+  height: 200px;
   padding: var(--space-3);
   border-radius: var(--radius-lg);
   background: var(--color-surface-sub);
@@ -177,16 +154,6 @@
   line-height: 1.45;
   color: var(--color-text-3);
   text-align: center;
-}
-
-@media (max-width: 959px) {
-  .hstat {
-    flex-wrap: wrap;
-  }
-
-  .linkActs {
-    margin-left: auto;
-  }
 }
 
 @media (max-width: 959px), (pointer: coarse) {

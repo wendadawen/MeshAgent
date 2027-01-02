@@ -48,8 +48,11 @@ pub struct LocalHubStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_version: Option<u16>,
     pub embedded: bool,
-    pub active_sessions: usize,
-    pub active_bg_tasks: usize,
+    /// 读不到 Hub 的任务数时省略，不能当作 0。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_sessions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_bg_tasks: Option<usize>,
     pub auto_upgrade_pending: bool,
 }
 
@@ -251,8 +254,8 @@ impl LocalHub {
                 app_version: self.options.app_version.clone(),
                 protocol_version: None,
                 embedded: false,
-                active_sessions: 0,
-                active_bg_tasks: 0,
+                active_sessions: None,
+                active_bg_tasks: None,
                 auto_upgrade_pending: false,
             };
         };
@@ -297,8 +300,8 @@ impl LocalHub {
             app_version: self.options.app_version.clone(),
             protocol_version: meta.protocol_version,
             embedded: meta.embedded,
-            active_sessions,
-            active_bg_tasks,
+            active_sessions: activity_known.then_some(active_sessions),
+            active_bg_tasks: activity_known.then_some(active_bg_tasks),
             auto_upgrade_pending,
         }
     }

@@ -15,7 +15,6 @@ import { NewChat } from "../src/views/chat/NewChat";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
-import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { TurnView } from "../src/views/chat/TurnView";
 import {
@@ -174,10 +173,10 @@ describe("核心页面与状态机运行时防回归", () => {
     }
   });
 
-  it("Link 列表禁止踢掉当前本机 Link，仅对其余设备展示踢下线按钮", () => {
+  it("Link 列表禁止踢掉当前本机 Link，仅对其余设备展示移除按钮", () => {
     render(<LinksPage />);
     expect(screen.getByText("本 Link")).toBeTruthy();
-    const kickButtons = screen.getAllByRole("button", { name: "踢下线" });
+    const kickButtons = screen.getAllByRole("button", { name: "移除" });
     expect(kickButtons).toHaveLength(1);
   });
 
@@ -241,17 +240,7 @@ describe("核心页面与状态机运行时防回归", () => {
     }
   });
 
-  it("进程管理按钮组渲染完整且异常边界可兜住子组件崩溃", () => {
-    const { bridge } = makeFakeBridge();
-    const stop = startConnection(bridge);
-    try {
-      render(<ProcessCard online />);
-      expect(screen.getByRole("button", { name: "刷新" })).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "全部休眠空闲" })).toBeNull();
-    } finally {
-      stop();
-    }
-
+  it("异常边界可兜住子组件崩溃", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     function Boom(): null {
       throw new Error("模拟子页异常");

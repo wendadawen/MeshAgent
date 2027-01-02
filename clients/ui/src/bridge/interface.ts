@@ -175,6 +175,7 @@ export interface LocalHubStatus {
   appVersion?: string | null;
   protocolVersion?: number | null;
   embedded?: boolean;
+  /** 省略表示暂时读不到 Hub 的任务数，不能当作 0。 */
   activeSessions?: number;
   activeBgTasks?: number;
   autoUpgradePending?: boolean;

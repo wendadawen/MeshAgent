@@ -341,7 +341,7 @@ export function NewChat(props: {
       ) : null}
 
       <div className={styles.layout}>
-        <div className={styles.stage}>
+        <div className={styles.stage} data-toast-anchor="">
           {choice ? (
             <div className={styles.dirBar}>
               <div className={styles.dirAnchor}>

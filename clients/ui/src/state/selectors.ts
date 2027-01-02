@@ -102,6 +102,15 @@ export function useHubStatus(): HubStatus {
   return { current, online, localStopped, localOutdated, meta, tone };
 }
 
+/** 凭证被撤销或 Hub 身份变了：同一凭证再连也没用，只能重新配对。 */
+export function useNeedsRepair(): boolean {
+  return useMesh(
+    ({ connection: c }) =>
+      c.state === "disconnected" &&
+      (c.reason?.code === "unauthorized" || c.reason?.code === "hub_key_mismatch"),
+  );
+}
+
 const NO_MODELS: ModelInfo[] = [];
 const NO_QUEUE: QueuedMessage[] = [];
 
