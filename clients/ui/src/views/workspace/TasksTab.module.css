@@ -16,9 +16,53 @@
   background: transparent;
 }
 
-.sectionCount {
+.treeLabel {
+  flex: none;
+}
+
+.sectionMeta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
   color: var(--color-text-4);
+}
+
+.sectionCount {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+}
+
+.sectionStat {
+  flex: none;
+  white-space: nowrap;
+}
+
+.sectionPorts {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sectionSep {
+  flex: none;
+  color: var(--color-text-4);
+}
+
+.sectionErr {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-err-fg);
+  white-space: nowrap;
 }
 
 .rows {

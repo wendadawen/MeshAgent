@@ -80,7 +80,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     stopBoot = null;
   });
 
-  it("切会话后进程树恢复折叠不扫描，延迟返回的旧任务与旧进程列表不得覆盖新会话", async () => {
+  it("切会话后进程树恢复折叠仅预读一次，延迟返回的旧任务与旧进程列表不得覆盖新会话", async () => {
     const tasksA = deferred<BgTaskInfo[]>();
     const treeA = deferred<SessionProcessEntry[]>();
     const treeB = deferred<SessionProcessEntry[]>();
@@ -97,21 +97,22 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
       .mockImplementation((id) => (id === sessA.id ? treeA.promise : treeB.promise));
 
     const view = render(<TasksTab session={sessA} />);
-    expect(listTreeSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessA.id));
 
     // 在会话 A 展开进程树，产生在途慢请求
     fireEvent.click(view.getByText("进程"));
-    await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessA.id));
+    await waitFor(() => expect(listTreeSpy).toHaveBeenCalledTimes(2));
 
-    // 切到会话 B：应恢复折叠，不应自动扫描 B 的进程树
+    // 切到会话 B：恢复折叠态并仅预读一次 B 的进程摘要
     view.rerender(<TasksTab session={sessB} />);
     await view.findByText("会话B任务");
-    expect(listTreeSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessB.id));
+    expect(listTreeSpy).toHaveBeenCalledTimes(3);
     expect(view.getByRole("button", { name: "进程" }).getAttribute("aria-expanded")).toBe("false");
 
     // 展开 B 的进程树并先返回 B 的进程（默认仅展示短进程名，点击后展开完整命令与 PID）
     fireEvent.click(view.getByText("进程"));
-    await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessB.id));
+    await waitFor(() => expect(listTreeSpy).toHaveBeenCalledTimes(4));
     await act(async () => {
       treeB.resolve([makeProc(202, "node server-b.js --port 4000")]);
     });
@@ -285,7 +286,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.queryByText("python worker-a.py")).toBeNull();
   });
 
-  it("断线时清理列表、日志与停止确认并丢弃迟到响应，重连后恢复正常且折叠态不扫描进程树", async () => {
+  it("断线时清理列表、日志与停止确认并丢弃迟到响应，重连后恢复正常且折叠态只读一次不轮询", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const staleTasks = deferred<BgTaskInfo[]>();
     const staleLog = deferred<ReturnType<typeof makeLog>>();
@@ -301,7 +302,9 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const treeSpy = vi
       .spyOn(workspace, "listSessionProcessTree")
       .mockResolvedValueOnce([makeProc(700, "cargo watch --exec check")])
-      .mockReturnValue(staleTree.promise);
+      .mockResolvedValueOnce([makeProc(700, "cargo watch --exec check")])
+      .mockReturnValueOnce(staleTree.promise)
+      .mockResolvedValue([]);
 
     const connectedState = useMesh.getState().connection;
     const view = render(<TasksTab session={sessA} />);
@@ -331,13 +334,15 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.queryByText("STALE DISCONNECTED LOG")).toBeNull();
     expect(view.queryByText("stale-proc")).toBeNull();
 
-    // 重连后自动拉取最新任务，且进程树保持折叠不扫描
+    // 重连后自动拉取最新任务，进程树保持折叠仅预读一次且不定时轮询
     act(() => {
       useMesh.setState({ connection: connectedState });
     });
     await view.findByText("重连后新任务");
     expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
-    expect(treeSpy).toHaveBeenCalledTimes(treeCallsBeforeReconnect);
+    expect(treeSpy).toHaveBeenCalledTimes(treeCallsBeforeReconnect + 1);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(treeSpy).toHaveBeenCalledTimes(treeCallsBeforeReconnect + 1);
   });
 
   it("相同 session.id 切换 Hub 时，重置旧态且旧 Hub 迟到响应与报错不得污染新 Hub", async () => {
@@ -358,6 +363,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const treeSpy = vi
       .spyOn(workspace, "listSessionProcessTree")
       .mockResolvedValueOnce([makeProc(901, "node hub-a.js --a")])
+      .mockResolvedValueOnce([makeProc(901, "node hub-a.js --a")])
       .mockReturnValueOnce(staleTree.promise)
       .mockResolvedValue([makeProc(902, "node hub-b.js --b")]);
 
@@ -365,7 +371,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     await view.findByText("HubA任务");
     await armExpandedRefresh(view, sessA.id, "HubA任务", "hub-a log", "node hub-a.js");
 
-    // 切换到 Hub B（session.id 完全一致）：应天然重建并默认折叠不扫描
+    // 切换到 Hub B（session.id 完全一致）：重置旧态并仅预读一次摘要，折叠态不轮询
     const treeCallsOnHubA = treeSpy.mock.calls.length;
     act(() => {
       useMesh.setState({ hubId: "hub-b" });
@@ -375,7 +381,9 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.queryByText("HubA任务")).toBeNull();
     expect(view.queryByText("hub-a log")).toBeNull();
     expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
-    expect(treeSpy).toHaveBeenCalledTimes(treeCallsOnHubA);
+    expect(treeSpy).toHaveBeenCalledTimes(treeCallsOnHubA + 1);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(treeSpy).toHaveBeenCalledTimes(treeCallsOnHubA + 1);
 
     // 展开 Hub B 进程树后，让 Hub A 迟到响应（含失败 reject）到达，均不得污染或弹错
     fireEvent.click(view.getByText("进程"));

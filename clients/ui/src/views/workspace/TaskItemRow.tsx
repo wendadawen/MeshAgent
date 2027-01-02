@@ -2,6 +2,7 @@
 
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
+import { relCompact } from "../../lib/format";
 import type { BgTaskInfo, SessionProcessEntry } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
 import { paneErrorText, PaneError } from "./fileReviewHelpers";
@@ -56,9 +57,9 @@ function formatDurationMs(ms: number, ceilSeconds = false): string {
   if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
-  if (mins < 60) return `${mins}m ${String(rem).padStart(2, "0")}s`;
+  if (mins < 60) return `${mins}m${String(rem).padStart(2, "0")}s`;
   const hrs = Math.floor(mins / 60);
-  return `${hrs}h ${String(mins % 60).padStart(2, "0")}m`;
+  return `${hrs}h${String(mins % 60).padStart(2, "0")}m`;
 }
 
 export function bgTimingText(task: BgTaskInfo, now: number): string {
@@ -67,8 +68,25 @@ export function bgTimingText(task: BgTaskInfo, now: number): string {
     const left = task.fire_at - now;
     return left > 0 ? `剩余 ${formatDurationMs(left, true)}` : "即将唤醒";
   }
-  const end = task.finished_at ?? now;
-  return formatDurationMs(end - task.started_at);
+  if (task.status === "running" || task.status === "pending") {
+    const end = task.finished_at ?? now;
+    return formatDurationMs(end - task.started_at);
+  }
+  const dur =
+    task.finished_at !== null &&
+    Number.isFinite(task.finished_at) &&
+    Number.isFinite(task.started_at)
+      ? formatDurationMs(task.finished_at - task.started_at)
+      : null;
+  const rel =
+    task.finished_at !== null &&
+    Number.isFinite(task.finished_at) &&
+    Number.isFinite(now) &&
+    now > 0
+      ? relCompact(task.finished_at, now)
+      : null;
+  const ago = rel && rel !== "—" ? `${rel} 前` : null;
+  return [dur, ago].filter(Boolean).join(" · ");
 }
 
 /** 校验并去重合法监听端口（1..65535 的整数）。 */
@@ -273,6 +291,7 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
   const status = bgStatusMeta(task);
   const isRunning = task.status === "running" || task.status === "pending";
   const stopLabel = task.kind === "timer" ? "取消" : "停止";
+  const timing = bgTimingText(task, now);
 
   return (
     <div className={styles.taskItem}>
@@ -300,7 +319,7 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
               {task.exit_code ? `退出 ${task.exit_code}` : status.label}
             </span>
           ) : null}
-          <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
+          {timing ? <span className={styles.taskTime}>{timing}</span> : null}
         </button>
         {isRunning ? (
           <button
