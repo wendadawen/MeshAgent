@@ -155,6 +155,20 @@ async fn followup_text_starts_a_new_paragraph() {
 }
 
 #[tokio::test]
+async fn another_followup_segment_disarms_the_steer_timeout() {
+    let mut rig = Rig::start(true).await;
+    rig.steer("补充").await;
+    rig.peer.send(&result("r1", 10, 5)).await;
+    // 插话还在排队，CLI 先跑了别的续段。
+    rig.peer
+        .send(&json!({ "type": "system", "subtype": "init" }))
+        .await;
+    rig.say("m2", "别的续段").await;
+    assert!(rig.state.steer_ledger().expire(1).is_none());
+    assert!(rig.state.flags.is_active());
+}
+
+#[tokio::test]
 async fn stop_cancels_queued_steer() {
     // 轮中停止与两段之间停止。
     for between_segments in [false, true] {

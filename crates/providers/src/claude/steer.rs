@@ -108,7 +108,7 @@ impl SteerLedger {
         Some(self.holds)
     }
 
-    fn expire(&mut self, hold: u64) -> Option<HeldResult> {
+    pub(super) fn expire(&mut self, hold: u64) -> Option<HeldResult> {
         (self.holds == hold).then(|| self.held.take()).flatten()
     }
 
