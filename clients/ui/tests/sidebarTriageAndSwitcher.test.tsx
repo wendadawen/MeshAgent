@@ -567,7 +567,7 @@ describe("窄屏 Dialog Bottom Sheet 与移动端顶栏新建入口", () => {
         useMesh.setState({ narrowView: v });
       });
       const connText = view.getByText(/测试 Hub 已断开，重连中（2）/);
-      const updateText = view.getByText(/发现新版本 v0\.9\.0/);
+      const updateText = view.getByText(/v0\.9\.0 可更新/);
       expect(connText.closest("main")).toBeNull();
       expect(updateText.closest("main")).toBeNull();
       expect(connText.closest("[inert]")).toBeNull();

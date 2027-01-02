@@ -15,7 +15,7 @@ import { useUpdater } from "../src/state/updater";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
-import { resolveLocalActiveWork } from "../src/views/useUpdateAction";
+import { resolveLocalWork } from "../src/views/useUpdateAction";
 import {
   createTestBridge,
   defaultHubReply,
@@ -94,39 +94,18 @@ describe("v0.10.46 专项回归", () => {
     });
   });
 
-  it("resolveLocalActiveWork 本机在线信任实时会话且绝不混入远端 Hub 会话，正确累加后台命令任务", () => {
-    // 本机 Hub 在线且会话已加载：stale localHub.activeSessions=3 不得虚报，仅统计实时 1 会话 + 2 后台命令。
+  it("本机任务数：在线以实时会话为准，连着远端 Hub 时用本机快照，读不到时为未知", () => {
+    const localHub = { running: true, activeSessions: 3, activeBgTasks: 2 };
+    expect(resolveLocalWork({ localHub, liveSessions: 1 })).toEqual({
+      total: 3,
+      detail: "1 个会话 · 2 个后台命令",
+    });
+    expect(resolveLocalWork({ localHub, liveSessions: null }).total).toBe(5);
     expect(
-      resolveLocalActiveWork({
-        isLocalHubActive: true,
-        online: true,
-        hasLoadedSessions: true,
-        liveActiveSessions: 1,
-        localHub: { supported: true, running: true, activeSessions: 3, activeBgTasks: 2 },
-      }),
-    ).toEqual({ sessionWork: 1, bgTasks: 2, activeWork: 3, localSessionsBusy: 1 });
-
-    // 本机在线但所有会话刚结束，stale localHub.activeSessions=1 立即归零。
-    expect(
-      resolveLocalActiveWork({
-        isLocalHubActive: true,
-        online: true,
-        hasLoadedSessions: true,
-        liveActiveSessions: 0,
-        localHub: { supported: true, running: true, activeSessions: 1, activeBgTasks: 0 },
-      }),
-    ).toEqual({ sessionWork: 0, bgTasks: 0, activeWork: 0, localSessionsBusy: 0 });
-
-    // 当前在看远端 Hub（3 个远端活跃会话）：本机仅 0 个活跃会话，不得误把远端会话算到本机更新确认里。
-    expect(
-      resolveLocalActiveWork({
-        isLocalHubActive: false,
-        online: true,
-        hasLoadedSessions: true,
-        liveActiveSessions: 3,
-        localHub: { supported: true, running: true, activeSessions: 0, activeBgTasks: 1 },
-      }),
-    ).toEqual({ sessionWork: 0, bgTasks: 1, activeWork: 1, localSessionsBusy: 0 });
+      resolveLocalWork({ localHub: { ...localHub, activeBgTasks: 0 }, liveSessions: 0 }),
+    ).toEqual({ total: 0, detail: null });
+    expect(resolveLocalWork({ localHub: { running: true }, liveSessions: null }).total).toBeNull();
+    expect(resolveLocalWork({ localHub: { running: false }, liveSessions: 2 }).total).toBe(0);
   });
 
   it("QuotaStrip 渲染在侧栏可滚动列表容器内部，随会话列表一起滚动", () => {

@@ -410,7 +410,7 @@ export function Dialog(props: {
   closeDisabled?: boolean;
   footer?: ReactNode;
   narrow?: boolean;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const { onClose, closeDisabled = false } = props;
   const ovlRef = useRef<HTMLDivElement>(null);
@@ -454,7 +454,7 @@ export function Dialog(props: {
             <Icon name="x" size={16} />
           </button>
         </div>
-        <div className={styles.dlgBody}>{props.children}</div>
+        {props.children ? <div className={styles.dlgBody}>{props.children}</div> : null}
         {props.footer ? <div className={styles.dlgFoot}>{props.footer}</div> : null}
       </div>
     </div>,

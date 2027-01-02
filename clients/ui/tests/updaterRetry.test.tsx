@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useMesh } from "../src/state/store";
 import { initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
 import { UpdateBanner } from "../src/views/UpdateBanner";
-import { createTestBridge, testHub } from "./fixtures/bridge";
+import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 
 afterEach(() => {
@@ -34,6 +34,7 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
     useMesh.setState({
       hubId: "h1",
       hubs: [testHub("h1", "Mac")],
+      connection: testConnectedState("h1", "Mac"),
       localHub: {
         nodeId: "h1",
         supported: true,
@@ -50,7 +51,7 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
 
     return installUpdate;
   }
-  it("协议变更更新下载失败后点击重试更新，仍保留 protocolMismatch 与空闲后自动更新分流", async () => {
+  it("协议变更更新下载失败后点击重试更新，仍保留 protocolMismatch 与等空闲再更新分流", async () => {
     const installUpdate = await setupUpdate(1);
     render(<UpdateBanner />);
     act(() => {
@@ -74,10 +75,10 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
       });
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "重试更新" }));
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(installUpdate).not.toHaveBeenCalled();
-    expect(screen.getByText(/本次更新需重启后台，当前有 2 个任务运行中/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "空闲后自动更新" }));
+    expect(screen.getByRole("dialog", { name: "更新会中断 2 个任务" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "等空闲再更新" }));
     await waitFor(() =>
       expect(installUpdate).toHaveBeenCalledWith({ deferIfBusy: true, localSessionsBusy: 1 }),
     );
@@ -112,9 +113,9 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
       state: errorWithProto,
     });
     render(<UpdateBanner />);
-    fireEvent.click(screen.getByRole("button", { name: "重试更新" }));
-    expect(screen.getByRole("button", { name: "空闲后自动更新" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "强制重启" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(screen.getByRole("button", { name: "等空闲再更新" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "现在更新" })).toBeTruthy();
   });
 
   it("共享前端热更包（updateKind=ui）忙碌时免二次确认且按钮不显示重启文案", async () => {
@@ -141,7 +142,7 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
         updateKind: "ui",
       });
     });
-    const btn = screen.getByRole("button", { name: "立即更新" });
+    const btn = screen.getByRole("button", { name: "更新" });
     fireEvent.click(btn);
     await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
   });
@@ -170,8 +171,8 @@ describe("UpdateBanner / useUpdateAction 失败重试保留协议不匹配与空
         },
       });
     });
-    fireEvent.click(screen.getByRole("button", { name: "重试更新" }));
-    expect(screen.queryByRole("button", { name: "空闲后自动更新" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(screen.queryByRole("button", { name: "等空闲再更新" })).toBeNull();
     await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
     view.unmount();
   });

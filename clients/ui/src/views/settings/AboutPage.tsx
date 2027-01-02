@@ -3,11 +3,14 @@
 import { useEffect, useState } from "react";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, Select, Switch, TextInput } from "../../components/controls";
+import { Markdown } from "../../components/Markdown";
+import { openExternalUrl } from "../../state/connection";
 import { useMesh } from "../../state/store";
-import { saveUpdateConfig, useUpdater } from "../../state/updater";
+import { checkForUpdates, saveUpdateConfig, useUpdater } from "../../state/updater";
 import type { UpdateMirrorMode } from "../../bridge/interface";
-import { triggerCheckForUpdates, useUpdateAction } from "../useUpdateAction";
-import { Card, formatAppVersion, Group, Row, Value } from "./parts";
+import { InterruptDialog } from "../InterruptDialog";
+import { useUpdateAction } from "../useUpdateAction";
+import { Card, formatAppVersion, Group, Row } from "./parts";
 import aboutStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -27,29 +30,8 @@ export function AboutPage() {
   const customUrl = customDraft ?? config.customUrl;
   const displayMode: UpdateMirrorMode = editingCustom ? "custom" : config.mode;
   const mirrorLock = useSubmitLock();
-  const {
-    update,
-    isUiHotUpdate,
-    installing,
-    activeWork,
-    canPreserveLocalHub,
-    canDeferUntilIdle,
-    notes,
-    isLongNotes,
-    notesExpanded,
-    toggleNotes,
-    confirming,
-    confirmNote,
-    primaryLabel,
-    errorMessage,
-    canRetryInstall,
-    requestInstall,
-    confirmInstall,
-    deferInstall,
-    forceInstallNow,
-    cancelDeferred,
-    cancelConfirm,
-  } = useUpdateAction();
+  const action = useUpdateAction();
+  const { update, busy: acting, confirm } = action;
 
   useEffect(() => {
     // 异步 getUpdateConfig 回包时保留用户正在输入的自定义镜像草稿，仅在无草稿时随模式同步。
@@ -58,35 +40,29 @@ export function AboutPage() {
     }
   }, [config.mode, customDraft]);
 
-  const appVer = formatAppVersion(update.current, connection) ?? "—";
-
-  const hotSwapSuffix =
-    !isUiHotUpdate && canPreserveLocalHub && activeWork > 0 ? "（不断后台）" : "";
+  const appVer = formatAppVersion(update.current, connection) ?? "";
 
   const statusText = (() => {
     switch (update.status) {
-      case "checking":
-        return "正在检查更新…";
       case "up_to_date":
-        return `${appVer} · 已是最新版本`;
+        return "已是最新版本";
       case "available":
-        return `${appVer} · 发现新版本 v${update.version}${hotSwapSuffix}`;
       case "ready":
-        return `${appVer} · v${update.version} 已就绪${hotSwapSuffix}`;
+        return `v${update.version} 可更新`;
       case "waiting_idle":
-        return `${appVer} · 已预约空闲后自动更新至 v${update.version}（${update.activeWork} 个任务运行中）`;
+        return `${update.activeWork} 个任务完成后更新到 v${update.version}`;
       case "downloading":
-        return `正在下载 v${update.version}${update.percent > 0 ? `（${update.percent}%）` : "…"}`;
+        return `正在下载 v${update.version} · ${update.percent}%`;
       case "installing":
-        return isUiHotUpdate
-          ? `正在应用界面更新 v${update.version}…`
-          : `正在准备安装 v${update.version}…`;
+        return `正在更新到 v${update.version}`;
       case "error":
-        return `${appVer} · ${errorMessage ?? update.message}`;
+        return action.errorMessage;
       default:
-        return appVer;
+        return undefined;
     }
   })();
+  const notes =
+    update.status === "ready" || update.status === "available" ? update.notes?.trim() : undefined;
 
   const busy =
     checking ||
@@ -112,91 +88,38 @@ export function AboutPage() {
 
   return (
     <>
-      <Group title="版本与更新" />
       <Card>
-        <Row label="MeshAgent" sub={statusText} mono={update.status === "idle"}>
-          {supported ? (
-            update.status === "waiting_idle" ? (
-              <span className={styles.inline}>
-                <Button size="sm" disabled={installing} onClick={cancelDeferred}>
-                  取消预约
-                </Button>
-                <Button size="sm" variant="primary" disabled={installing} onClick={forceInstallNow}>
-                  强制重启
-                </Button>
-              </span>
-            ) : update.status === "ready" || update.status === "available" ? (
-              <Button size="sm" variant="primary" disabled={installing} onClick={requestInstall}>
-                {installing ? "准备中…" : primaryLabel}
+        <Row label={`MeshAgent ${appVer}`} sub={statusText}>
+          {!supported ? null : update.status === "waiting_idle" ? (
+            <>
+              <Button size="xs" variant="link" disabled={acting} onClick={action.cancelDeferred}>
+                取消
               </Button>
-            ) : canRetryInstall ? (
-              <span className={styles.inline}>
-                <Button size="sm" variant="primary" disabled={installing} onClick={requestInstall}>
-                  {installing ? "准备中…" : "重试更新"}
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={busy || installing}
-                  onClick={() => void triggerCheckForUpdates()}
-                >
-                  检查更新
-                </Button>
-              </span>
-            ) : (
-              <Button size="sm" disabled={busy} onClick={() => void triggerCheckForUpdates()}>
-                {checking || update.status === "checking" ? "检查中…" : "检查更新"}
+              <Button size="xs" variant="link" disabled={acting} onClick={action.requestInstall}>
+                现在更新
               </Button>
-            )
-          ) : (
-            <Value tone="off">不支持应用内更新</Value>
+            </>
+          ) : action.canInstall ? (
+            <Button size="xs" variant="link" disabled={acting} onClick={action.requestInstall}>
+              {update.status === "error" ? "重试" : "更新"}
+            </Button>
+          ) : update.status === "downloading" || update.status === "installing" ? null : (
+            <Button size="xs" variant="link" disabled={busy} onClick={() => void checkForUpdates()}>
+              {checking || update.status === "checking" ? "检查中…" : "检查更新"}
+            </Button>
           )}
         </Row>
-        {confirming ? (
-          <div className={styles.row}>
-            <span className={aboutStyles.updateWarn}>{confirmNote}</span>
-            <span className={styles.spacer} />
-            <Button size="xs" disabled={installing} onClick={cancelConfirm}>
-              稍后
-            </Button>
-            {canDeferUntilIdle ? (
-              <>
-                <Button size="xs" disabled={installing} onClick={confirmInstall}>
-                  强制重启
-                </Button>
-                <Button size="xs" variant="primary" disabled={installing} onClick={deferInstall}>
-                  {installing ? "准备中…" : "空闲后自动更新"}
-                </Button>
-              </>
-            ) : (
-              <Button size="xs" variant="primary" disabled={installing} onClick={confirmInstall}>
-                {installing ? "准备中…" : "确认重启更新"}
-              </Button>
-            )}
-          </div>
-        ) : null}
         {notes ? (
           <div className={aboutStyles.updateNotes}>
-            <div className={aboutStyles.updateNotesHead}>
-              <span>更新说明</span>
-              {isLongNotes ? (
-                <Button size="xs" onClick={toggleNotes}>
-                  {notesExpanded ? "收起日志" : "展开日志"}
-                </Button>
-              ) : null}
-            </div>
-            <div
-              className={`${aboutStyles.updateNotesBody}${isLongNotes && !notesExpanded ? ` ${aboutStyles.updateNotesClamp}` : ""}`}
-            >
-              {notes}
-            </div>
+            <Markdown text={notes} onOpenLink={openExternalUrl} />
           </div>
         ) : null}
         {supported ? (
-          <Row label="启动时自动检查更新">
+          <Row label="自动检查更新">
             <Switch
               on={config.autoCheck}
               disabled={mirrorLock.busy}
-              label="启动时自动检查更新"
+              label="自动检查更新"
               onChange={(autoCheck) => saveMirror({ autoCheck })}
             />
           </Row>
@@ -246,6 +169,7 @@ export function AboutPage() {
           </Card>
         </>
       ) : null}
+      {confirm ? <InterruptDialog {...confirm} /> : null}
     </>
   );
 }

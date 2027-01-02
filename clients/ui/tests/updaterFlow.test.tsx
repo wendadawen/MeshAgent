@@ -1,19 +1,22 @@
-// 更新横幅与关于页交互单测：Ready 态更新日志展示/折叠、无活跃会话直启、有活跃会话二次确认、只读 DMG 防循环提示。
+// 更新横幅与关于页：更新说明位置、中断确认、等待空闲、失败与状态机。
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { EMPTY_LOCAL_HUB } from "../src/state/localHub";
 import { useMesh } from "../src/state/store";
-import { countActiveSessions, initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
-import { UpdateBanner } from "../src/views/UpdateBanner";
 import {
-  classifyUpdateError,
-  triggerCheckForUpdates,
-  triggerInstallUpdate,
-} from "../src/views/useUpdateAction";
+  checkForUpdates,
+  countActiveSessions,
+  initUpdater,
+  installUpdate,
+  onUpdateEvent,
+  useUpdater,
+} from "../src/state/updater";
+import { UpdateBanner } from "../src/views/UpdateBanner";
+import { classifyUpdateError } from "../src/views/useUpdateAction";
 import { AboutPage } from "../src/views/settings/AboutPage";
-import { createTestBridge } from "./fixtures/bridge";
+import { createTestBridge, testConnectedState } from "./fixtures/bridge";
 
 afterEach(() => {
   cleanup();
@@ -46,45 +49,13 @@ describe("updaterFlow", () => {
     ).toBe(2);
   });
 
-  it("renders ready banner with short notes and restarts immediately when no active sessions exist", async () => {
-    const installUpdate = vi.fn(async () => undefined);
+  it("手机更新自己的应用：横幅只有版本和更新，说明在关于页，电脑上有任务也不提示中断", async () => {
+    const install = vi.fn(async () => undefined);
     const { bridge } = createTestBridge({
-      capabilities: { canAutoUpdate: true },
+      capabilities: { canAutoUpdate: true, platform: "android" },
       getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
-      getUpdateConfig: async () => ({
-        mode: "direct",
-        customUrl: "",
-        autoCheck: false,
-      }),
-      installUpdate,
-    });
-    await initUpdater(bridge);
-    onUpdateEvent({
-      status: "ready",
-      current: "0.7.0",
-      version: "0.8.0",
-      notes: "新增后台静默预下载与启动自检",
-    });
-
-    render(<UpdateBanner />);
-    expect(screen.getByText(/v0\.8\.0 已就绪/)).toBeTruthy();
-    expect(screen.getByText("新增后台静默预下载与启动自检")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
-    await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
-  });
-
-  it("toggles long notes and requires secondary confirmation when active sessions are running", async () => {
-    const installUpdate = vi.fn(async () => undefined);
-    const { bridge } = createTestBridge({
-      capabilities: { canAutoUpdate: true },
-      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
-      getUpdateConfig: async () => ({
-        mode: "direct",
-        customUrl: "",
-        autoCheck: false,
-      }),
-      installUpdate,
+      getUpdateConfig: async () => ({ mode: "direct", customUrl: "", autoCheck: false }),
+      installUpdate: install,
     });
     await initUpdater(bridge);
     useMesh.setState({
@@ -93,103 +64,29 @@ describe("updaterFlow", () => {
           id: "s1",
           title: "主任务",
           provider: "claude",
-          model: "claude-sonnet-4-5",
+          model: "m",
           status: "running",
-        }),
-        makeSession({
-          id: "s2",
-          title: "待审批任务",
-          provider: "claude",
-          model: "claude-sonnet-4-5",
-          status: "waiting_approval",
-        }),
-        makeSession({
-          id: "s3",
-          title: "已归档运行中",
-          provider: "claude",
-          model: "claude-sonnet-4-5",
-          status: "running",
-          archived: true,
-        }),
-        makeSession({
-          id: "s4",
-          title: "空闲任务",
-          provider: "claude",
-          model: "claude-sonnet-4-5",
-          status: "idle",
         }),
       ],
     });
-    const longNotes = "第一行更新说明\n第二行修复内容\n第三行性能优化\n第四行细节打磨";
     onUpdateEvent({
       status: "ready",
       current: "0.7.0",
       version: "0.8.1",
-      notes: longNotes,
+      notes: "## 修复\n\n- 归档后可撤销",
+      protocolVersion: 9,
     });
 
-    render(<UpdateBanner />);
-    expect(screen.queryByText(/第四行细节打磨/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "更新说明" }));
-    expect(screen.getByText(/第四行细节打磨/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "收起说明" }));
-    expect(screen.queryByText(/第四行细节打磨/)).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
-    expect(installUpdate).not.toHaveBeenCalled();
-    expect(screen.getByText("当前有 2 个会话正在运行，重启将中断当前轮次")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    expect(installUpdate).not.toHaveBeenCalled();
-    expect(screen.queryByText(/重启将中断当前轮次/)).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认重启更新" }));
-    await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
-  });
-
-  it("shows ready state, collapsible notes, and session confirmation in AboutPage", async () => {
-    const installUpdate = vi.fn(async () => undefined);
-    const { bridge } = createTestBridge({
-      capabilities: { canAutoUpdate: true },
-      getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
-      getUpdateConfig: async () => ({
-        mode: "direct",
-        customUrl: "",
-        autoCheck: false,
-      }),
-      installUpdate,
-    });
-    await initUpdater(bridge);
-    useMesh.setState({
-      sessions: [
-        makeSession({
-          id: "s1",
-          title: "进行中",
-          provider: "claude",
-          model: "claude-sonnet-4-5",
-          status: "running",
-        }),
-      ],
-    });
-    onUpdateEvent({
-      status: "ready",
-      current: "0.7.0",
-      version: "0.9.0",
-      notes: "1. 优化更新体验\n2. 修复重启竞争\n3. 新增防循环保护\n4. 完善中文提示",
-    });
+    const banner = render(<UpdateBanner />);
+    expect(banner.container.textContent).toBe("v0.8.1 可更新更新");
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    banner.unmount();
 
     render(<AboutPage />);
-    expect(screen.getByText(/v0\.9\.0 已就绪/)).toBeTruthy();
-    const toggle = screen.getByRole("button", { name: "展开日志" });
-    fireEvent.click(toggle);
-    expect(screen.getByRole("button", { name: "收起日志" })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
-    expect(installUpdate).not.toHaveBeenCalled();
-    expect(screen.getByText("当前有 1 个会话正在运行，重启将中断当前轮次")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "确认重启更新" }));
-    await waitFor(() => expect(installUpdate).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("heading", { name: "修复" })).toBeTruthy();
+    expect(screen.getByRole("listitem").textContent).toBe("归档后可撤销");
   });
 
   it("keeps read-only DMG suppression warning visible and skips automatic startup check", async () => {
@@ -220,7 +117,7 @@ describe("updaterFlow", () => {
 
     cleanup();
     render(<AboutPage />);
-    expect(screen.getByText(`v0.7.0 · ${warning}`)).toBeTruthy();
+    expect(screen.getByText(warning)).toBeTruthy();
     expect(screen.getByRole("button", { name: "检查更新" })).toHaveProperty("disabled", false);
   });
 
@@ -292,7 +189,7 @@ describe("updaterFlow", () => {
     await initUpdater(bridge);
     onUpdateEvent({ status: "available", current: "0.7.0", version: "0.8.0", notes: null });
 
-    await triggerInstallUpdate();
+    await installUpdate();
     // 安装收尾或状态切回 available/ready 后，后续无明确阶段标记的网络错误不应串味为 download。
     onUpdateEvent({ status: "ready", current: "0.7.0", version: "0.8.0", notes: null });
     onUpdateEvent({ status: "error", current: "0.7.0", message: "network timeout" });
@@ -318,7 +215,7 @@ describe("updaterFlow", () => {
       classifyUpdateError({ status: "error", current: "0.7.0", message: "connection reset" }),
     ).toBe("download");
 
-    await triggerCheckForUpdates();
+    await checkForUpdates();
     // checkUpdate 直接 reject 未改写既有 error 态时，不得把原有下载错误翻转为“检查更新失败”。
     expect(useUpdater.getState().actionPhase).toBe("download");
     expect(
@@ -326,7 +223,7 @@ describe("updaterFlow", () => {
     ).toBe("download");
   });
 
-  it("桌面端本机 Hub 正忙且协议兼容时一键热更新仅重启窗口，协议变更时支持空闲后自动更新与取消预约", async () => {
+  it("桌面端协议兼容时直接更新，协议变更且有任务时弹窗确认，可等空闲、取消或立即更新", async () => {
     const installUpdate = vi.fn(async () => undefined);
     const cancelDeferredUpdate = vi.fn(async () => undefined);
     const { bridge } = createTestBridge({
@@ -348,6 +245,7 @@ describe("updaterFlow", () => {
           networkMode: "auto",
         },
       ],
+      connection: testConnectedState("h1", "Mac"),
       localHub: {
         nodeId: "h1",
         supported: true,
@@ -370,7 +268,7 @@ describe("updaterFlow", () => {
       ],
     });
 
-    // 1) 同协议版本：直显「仅重启窗口，后台任务不断」且一键即走无断流更新
+    // 1) 同协议版本：不影响任务，直接更新。
     onUpdateEvent({
       status: "ready",
       current: "0.10.4",
@@ -379,11 +277,11 @@ describe("updaterFlow", () => {
       protocolVersion: 5,
     });
     const view = render(<UpdateBanner />);
-    expect(screen.getByText(/不断后台/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
     await waitFor(() => expect(installUpdate).toHaveBeenCalledWith({ localSessionsBusy: 1 }));
+    expect(screen.queryByRole("dialog")).toBeNull();
 
-    // 2) 协议版本升级：弹出「空闲后自动更新」与「强制重启」
+    // 2) 协议变更：弹窗说明中断数量，可以等空闲。
     installUpdate.mockClear();
     act(() => {
       onUpdateEvent({
@@ -394,15 +292,17 @@ describe("updaterFlow", () => {
         protocolVersion: 6,
       });
     });
-    fireEvent.click(screen.getByRole("button", { name: "立即重启更新" }));
+    fireEvent.click(screen.getByRole("button", { name: "更新" }));
     expect(installUpdate).not.toHaveBeenCalled();
-    expect(screen.getByText(/本次更新需重启后台，当前有 2 个任务运行中/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "空闲后自动更新" }));
+    const dialog = screen.getByRole("dialog", { name: "更新会中断 2 个任务" });
+    expect(dialog.textContent).toContain("1 个会话 · 1 个后台命令");
+    fireEvent.click(screen.getByRole("button", { name: "等空闲再更新" }));
     await waitFor(() =>
       expect(installUpdate).toHaveBeenCalledWith({ deferIfBusy: true, localSessionsBusy: 1 }),
     );
+    expect(screen.queryByRole("dialog")).toBeNull();
 
-    // 3) waiting_idle 态展示等待任务数，支持取消预约或强制立即重启
+    // 3) 等待中：可取消，也可确认后立即更新。
     installUpdate.mockClear();
     act(() => {
       onUpdateEvent({
@@ -412,15 +312,17 @@ describe("updaterFlow", () => {
         activeWork: 2,
       });
     });
-    expect(screen.getByText(/已预约自动更新至 v1\.0\.0（等待当前 2 个任务空闲）/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "取消预约" }));
+    expect(screen.getByText("2 个任务完成后更新到 v1.0.0")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消更新" }));
     await waitFor(() => expect(cancelDeferredUpdate).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByRole("button", { name: "强制重启" }));
+    fireEvent.click(screen.getByRole("button", { name: "现在更新" }));
+    expect(installUpdate).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "现在更新" }));
     await waitFor(() => expect(installUpdate).toHaveBeenCalledWith({ forceHubRestart: true }));
     view.unmount();
   });
 
-  it("热更新后旧版内嵌 Hub 仍在跑任务时展示空闲自动切新提示，手动点击立即重启需二次确认", async () => {
+  it("应用已更新而本机 Hub 仍是旧版：空闲后自动换新，手动更新需确认", async () => {
     const { bridge } = createTestBridge({
       capabilities: { canAutoUpdate: true, canStartLocalHub: true },
       getUpdateState: async () => ({ status: "idle", current: "0.10.5" }),
@@ -479,13 +381,21 @@ describe("updaterFlow", () => {
       });
 
       render(<UpdateBanner />);
-      expect(screen.getByText("Hub 旧版 v0.10.4（2 任务中，空闲切新）")).toBeTruthy();
+      expect(screen.getByText("空闲后更新 Hub 到 v0.10.5")).toBeTruthy();
 
-      fireEvent.click(screen.getByRole("button", { name: "立即重启" }));
-      expect(screen.getByText("立即重启将中断运行中任务")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "确认重启" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "现在更新" }));
+      expect(screen.getByRole("dialog", { name: "更新会中断 2 个任务" })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "取消" }));
-      expect(screen.queryByText("立即重启将中断运行中任务")).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+
+      // 读不到任务数时如实说明，不当作没有任务。
+      act(() =>
+        useMesh.setState((s) => ({
+          localHub: { ...s.localHub, activeSessions: undefined, activeBgTasks: undefined },
+        })),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "现在更新" }));
+      expect(screen.getByRole("dialog", { name: "更新可能会中断任务" })).toBeTruthy();
     } finally {
       stopConn();
     }
@@ -547,7 +457,7 @@ describe("updaterFlow", () => {
     });
     await initUpdater(availBridge);
     useUpdater.setState({ dismissedVersion: "0.8.0" });
-    await triggerCheckForUpdates();
+    await checkForUpdates();
     expect(useUpdater.getState().dismissedVersion).toBeNull();
     expect(useUpdater.getState().state).toEqual({
       status: "available",

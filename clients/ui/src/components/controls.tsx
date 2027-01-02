@@ -239,7 +239,7 @@ export function StatusDot(props: { tone: DotTone; large?: boolean; title?: strin
 /** 进度条用 SVG 绘制，宽度是元素属性而非内联样式；支持「已用」与「剩余电量」两种告警方向。 */
 export function ProgressBar(props: {
   percent: number;
-  variant: "thin" | "meter";
+  variant: "thin" | "meter" | "line";
   warnAt: number;
   errAt?: number;
   tone?: "used" | "remaining";

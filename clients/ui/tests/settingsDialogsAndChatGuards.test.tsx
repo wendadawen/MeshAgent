@@ -28,7 +28,6 @@ import { SettingsView } from "../src/views/settings/SettingsView";
 import { SessionGroupCard } from "../src/views/sidebar/SessionGroupCard";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { DESKTOP_ROW_HEIGHT, DESKTOP_SUB_ROW_HEIGHT } from "../src/views/sidebar/SessionRow";
-import { formatActiveWorkNote, useUpdateAction } from "../src/views/useUpdateAction";
 import { testCaps, testConnectedState, testHub, testLink, testServerInfo } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";
 
@@ -184,43 +183,17 @@ describe("设置页、MCP、本机重启与更新文案", () => {
     render(<HubServicePage />);
     fireEvent.click(screen.getByRole("button", { name: "重启换新" }));
     expect(upgradeSpy).not.toHaveBeenCalled();
-    expect(screen.getByRole("dialog", { name: "确认重启本机 Hub？" })).toBeTruthy();
-    expect(screen.getByText(/2 个后台任务正在运行/)).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "更新会中断 2 个任务" })).toBeTruthy();
 
     act(() => {
       expect(dispatchBack()).toBe(true);
     });
-    expect(screen.queryByRole("dialog", { name: "确认重启本机 Hub？" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "更新会中断 2 个任务" })).toBeNull();
     expect(upgradeSpy).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "重启换新" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认重启" }));
+    fireEvent.click(screen.getByRole("button", { name: "现在更新" }));
     await waitFor(() => expect(upgradeSpy).toHaveBeenCalledTimes(1));
-  });
-
-  it("useUpdateAction 在仅后台任务运行且无法预约时绝不显示 0 个会话", () => {
-    expect(formatActiveWorkNote(0, 2, "重启")).toBe(
-      "当前有 2 个后台任务正在运行，重启将中断当前任务",
-    );
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [testHub("h1", "Remote")],
-      sessions: [],
-      localHub: {
-        supported: false,
-        running: true,
-        pairingCode: null,
-        activeSessions: 0,
-        activeBgTasks: 3,
-      },
-    });
-    useUpdater.setState({
-      supported: true,
-      state: { status: "ready", current: "0.9.0", version: "0.9.1", notes: null },
-    });
-    const { result } = renderHook(() => useUpdateAction());
-    expect(result.current.confirmNote).toContain("3 个后台任务");
-    expect(result.current.confirmNote).not.toContain("0 个会话");
   });
 });
 

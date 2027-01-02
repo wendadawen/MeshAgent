@@ -5,7 +5,6 @@ import { useMountedRef } from "../../components/asyncHooks";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, Select, StatusDot } from "../../components/controls";
-import { Dialog } from "../../components/overlays";
 import { formatBytes } from "../../lib/format";
 import type { HubStorageStats } from "../../protocol";
 import * as conn from "../../state/connection";
@@ -16,10 +15,10 @@ import { currentHubEpoch, isHubEpoch } from "../../state/rpc";
 import { useHubStatus } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
-import { countActiveSessions } from "../../state/updater";
 import { cleanupHubStorage, loadHubStorage } from "../../state/workspace";
-import { useConfirmAction, useHubActionLock, useModalBack } from "../hooks";
-import { formatActiveWorkNote, resolveLocalActiveWork } from "../useUpdateAction";
+import { useConfirmAction, useHubActionLock } from "../hooks";
+import { InterruptDialog } from "../InterruptDialog";
+import { useLocalWork } from "../useUpdateAction";
 import { Card, Group, Row, Value } from "./parts";
 import { ProcessCard } from "./ProcessCard";
 import { ServerLogModal } from "./ServerLogModal";
@@ -147,9 +146,6 @@ export function HubServicePage() {
   const hubId = useMesh((s) => s.hubId);
   const connection = useMesh((s) => s.connection);
   const busy = useMesh((s) => s.localHubBusy);
-  const localHub = useMesh((s) => s.localHub);
-  const hasLoadedSessions = useMesh((s) => s.sessions.length > 0);
-  const activeSessionCount = useMesh((s) => countActiveSessions(s.sessions));
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const { current, online, localStopped, localOutdated, meta, tone: dotTone } = useHubStatus();
@@ -160,13 +156,7 @@ export function HubServicePage() {
   const canOpenLocal = Boolean(server && isLocal && conn.canOpenLocalPath());
   const canRestartLocal = isLocal && canLocalStart;
   const canStartHere = localStopped && canLocalStart;
-  const { sessionWork, bgTasks, activeWork } = resolveLocalActiveWork({
-    online,
-    isLocalHubActive: isLocal,
-    hasLoadedSessions,
-    liveActiveSessions: activeSessionCount,
-    localHub,
-  });
+  const { work } = useLocalWork();
   const [editingName, setEditingName] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
@@ -176,8 +166,6 @@ export function HubServicePage() {
   const actionBusy = busy || stopping;
   const closeLog = useCallback(() => setLogOpen(false), []);
   const closeRestartConfirm = useCallback(() => setRestartConfirmOpen(false), []);
-
-  useModalBack(closeRestartConfirm, restartConfirmOpen);
 
   useEffect(() => {
     disarmStop();
@@ -207,7 +195,7 @@ export function HubServicePage() {
 
   const handleRestartClick = () => {
     if (stoppingRef.current || actionBusy) return;
-    if (activeWork > 0) {
+    if (work.total !== 0) {
       setRestartConfirmOpen(true);
       return;
     }
@@ -353,30 +341,13 @@ export function HubServicePage() {
           onClose={closeLog}
         />
       ) : null}
-      {restartConfirmOpen ? (
-        <Dialog
-          title="确认重启本机 Hub？"
-          narrow
+      {restartConfirmOpen && work.total !== 0 ? (
+        <InterruptDialog
+          work={work}
+          disabled={actionBusy}
           onClose={closeRestartConfirm}
-          footer={
-            <>
-              <Button onClick={closeRestartConfirm}>取消</Button>
-              <Button
-                variant="danger"
-                disabled={actionBusy}
-                onClick={() => {
-                  closeRestartConfirm();
-                  if (stoppingRef.current || busy) return;
-                  void hubActions.upgradeLocalHub();
-                }}
-              >
-                确认重启
-              </Button>
-            </>
-          }
-        >
-          {formatActiveWorkNote(sessionWork, bgTasks, "重启换新")}
-        </Dialog>
+          onNow={() => void hubActions.upgradeLocalHub()}
+        />
       ) : null}
     </>
   );
