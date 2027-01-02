@@ -89,20 +89,6 @@ function trackHubWrite(
   return task;
 }
 
-async function drainAllWritesForClear(): Promise<void> {
-  globalWriteGen += 1;
-  for (const h of new Set([
-    ...hubWriteGen.keys(),
-    ...Array.from(pendingWrites.values(), (v) => v.hubId),
-    ...hubWriteQueues.keys(),
-  ])) {
-    hubWriteGen.set(h, getHubGen(h) + 1);
-  }
-  cancelAllCacheWrites();
-  const pending = [...Array.from(hubWriteQueues.values()), globalEvictQueue];
-  if (pending.length) await Promise.allSettled(pending);
-}
-
 const backend = (): OfflineCacheBackend => (activeBackend ??= createIndexedDbBackend());
 
 export function setOfflineCacheBackend(custom: OfflineCacheBackend | null) {
@@ -410,14 +396,4 @@ export async function clearHubOfflineCache(hubId: string | null): Promise<void> 
     },
     { bumpSeq: true, fixedGen: clearGen },
   );
-}
-
-/** 清空全部 Hub 持久化离线缓存：先递增代际、取消防抖写并等待在途写入收敛，防止残余数据回写。 */
-export async function clearAllOfflineCache(): Promise<void> {
-  await drainAllWritesForClear();
-  try {
-    await backend().clearAll();
-  } catch {
-    // 清理异常静默忽略，防止阻断上层登出/重置流程
-  }
 }

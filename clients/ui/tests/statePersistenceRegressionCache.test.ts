@@ -22,14 +22,7 @@ import {
 import { createIndexedDbBackend, type OfflineCacheBackend } from "../src/state/offlineCacheIdb";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import type { Session, Timeline, TurnEntry } from "../src/state/types";
-import {
-  deferred,
-  flushMicrotasks,
-  testEnvelope,
-  testSession,
-  testTimeline,
-  testTurn,
-} from "./fixtures/domain";
+import { deferred, testEnvelope, testSession, testTimeline, testTurn } from "./fixtures/domain";
 
 import { createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
 
@@ -158,7 +151,6 @@ describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
       const noop = createIndexedDbBackend();
       expect(await noop.readShell("h1")).toBeNull();
       expect(await noop.listTimelineMeta()).toEqual([]);
-      await expect(noop.clearAll()).resolves.toBeUndefined();
     } finally {
       if (original) Object.defineProperty(globalThis, "indexedDB", original);
     }
@@ -172,9 +164,6 @@ describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
     const readP = hangBackend.readShell("h1");
     await vi.advanceTimersByTimeAsync(120);
     expect(await readP).toBeNull();
-    const clearP = hangBackend.clearAll();
-    await vi.advanceTimersByTimeAsync(120);
-    await expect(clearP).resolves.toBeUndefined();
     vi.useRealTimers();
 
     const upgradeFailFactory = {
@@ -260,14 +249,11 @@ describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
     ]);
   });
 
-  it("UnknownError 不删库、NotFoundError 删库重建、onclose 自愈且旧句柄不击穿新连接、clearAll 串行不丢写、InvalidStateError 永久禁用", async () => {
+  it("UnknownError 不删库、NotFoundError 删库重建、onclose 自愈且旧句柄不击穿新连接、InvalidStateError 永久禁用", async () => {
     let openCount = 0;
     let deleteCount = 0;
     let openMode: "ok" | "unknown" | "notfound_once" | "invalid_state" = "unknown";
-    let gateDelete = false;
-    const deleteGate = deferred<void>();
     const dbs: FakeDbHandle[] = [];
-    const writtenShells: string[] = [];
 
     const factory = {
       open: vi.fn(() => {
@@ -290,11 +276,7 @@ describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
             (req.onerror as (() => void) | undefined)?.();
             return;
           }
-          const db = createFakeIdbDb({
-            onPut: (val) => {
-              if (val.hubId) writtenShells.push(val.hubId);
-            },
-          });
+          const db = createFakeIdbDb({});
           dbs.push(db);
           req.result = db;
           (req.onsuccess as (() => void) | undefined)?.();
@@ -304,11 +286,7 @@ describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
       deleteDatabase: vi.fn(() => {
         deleteCount += 1;
         const req: Record<string, unknown> = {};
-        if (gateDelete) {
-          void deleteGate.promise.then(() => (req.onsuccess as (() => void) | undefined)?.());
-        } else {
-          queueMicrotask(() => (req.onsuccess as (() => void) | undefined)?.());
-        }
+        queueMicrotask(() => (req.onsuccess as (() => void) | undefined)?.());
         return req as unknown as IDBOpenDBRequest;
       }),
     } as unknown as IDBFactory;
@@ -331,37 +309,12 @@ describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
     expect(await idb.readShell("hub-a")).toBeNull();
     expect(openCount).toBe(4);
 
-    // 4. clearAll 独立串行锁：删库在途并发 writeShell 等待删库完成后重开落盘，旧句柄 onclose 不击穿新连接
-    gateDelete = true;
-    const clearTask = idb.clearAll();
-    const writeDuringClear = idb.writeShell({
-      schemaVersion: CACHE_SCHEMA_VERSION,
-      hubId: "hub-after-clear",
-      sessions: [],
-      lastActiveId: null,
-      updatedAt: 1,
-    });
-    await flushMicrotasks();
-    expect(openCount).toBe(4);
-    deleteGate.resolve();
-    await clearTask;
-    await writeDuringClear;
-    expect(openCount).toBe(5);
-    expect(writtenShells).toEqual(["hub-after-clear"]);
-
-    dbs[1]!.onclose?.();
-    await idb.readShell("hub-after-clear");
-    expect(openCount).toBe(5);
-
-    // 5. 开库阶段 InvalidStateError 永久禁用且不重复开库
-    const beforeDel = deleteCount;
-    gateDelete = false;
+    // 4. 开库阶段 InvalidStateError 永久禁用且不重复开库
+    dbs[dbs.length - 1]!.onclose?.();
     openMode = "invalid_state";
-    await idb.clearAll();
     expect(await idb.readShell("hub-a")).toBeNull();
     expect(await idb.readShell("hub-a")).toBeNull();
-    expect(deleteCount).toBe(beforeDel + 1);
-    expect(openCount).toBe(6);
+    expect(openCount).toBe(5);
   });
 });
 

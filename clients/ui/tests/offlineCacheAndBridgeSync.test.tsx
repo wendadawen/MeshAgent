@@ -15,12 +15,10 @@ import { bindActiveSessionSync } from "../src/state/notify";
 import { CACHE_SCHEMA_VERSION } from "../src/state/offlineCacheCodec";
 import {
   cancelAllCacheWrites,
-  clearAllOfflineCache,
   clearHubOfflineCache,
   flushOfflineCacheWrites,
   readShellCache,
   readTimelineCache,
-  scheduleShellCacheWrite,
   setOfflineCacheBackend,
   writeShellCacheNow,
   writeTimelineCacheNow,
@@ -97,7 +95,7 @@ describe("离线缓存分桶清理", () => {
     expect((await readTimelineCache("hub-b", "s-ok"))?.sessionId).toBe("s-ok");
   });
 
-  it.each(["当前 Hub", "全部 Hub"])("清理%s时等待在途写入，旧数据不会复活", async (scope) => {
+  it("清理当前 Hub 时等待在途写入，旧数据不会复活", async () => {
     const started = deferred<void>();
     const gate = deferred<void>();
     const mem = createMemoryOfflineCacheBackend();
@@ -110,14 +108,12 @@ describe("离线缓存分桶清理", () => {
     setOfflineCacheBackend(mem);
     const pending = writeShellCacheNow("hub-a", [sess("s1")], "s1");
     await started.promise;
-    if (scope === "全部 Hub") scheduleShellCacheWrite("hub-b", [sess("s2")], "s2");
-    const clearing = scope === "全部 Hub" ? clearAllOfflineCache() : clearHubOfflineCache("hub-a");
+    const clearing = clearHubOfflineCache("hub-a");
     gate.resolve();
     await Promise.all([pending, clearing]);
     await flushOfflineCacheWrites();
     expect(mem.shells.size).toBe(0);
     expect(await readShellCache("hub-a")).toBeNull();
-    expect(await readShellCache("hub-b")).toBeNull();
   });
 });
 
