@@ -4,13 +4,17 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { useMountedRef } from "../../components/asyncHooks";
 import { archive, ensureLoaded, pin, reorderPinned, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
-import { escapeCssIdent, RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
+import { escapeCssIdent } from "../../lib/utils";
 import { baseName, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { useConfirmAction } from "../hooks";
-import { ArchiveConfirmDialog, buildArchivePlan, type ArchivePlan } from "./archiveConfirm";
+import {
+  archiveWithUndo,
+  ArchiveConfirmDialog,
+  buildArchivePlan,
+  type ArchivePlan,
+} from "./archiveConfirm";
 import {
   selectVisibleSidebarChildren,
   SidebarChildList,
@@ -85,7 +89,6 @@ export function SessionList(props: {
   const checkSeqRef = useRef(0);
   const lastExpandedActiveRef = useRef<string | null>(null);
   const lastScrolledActiveRef = useRef<string | null>(null);
-  const { armed, trigger, disarm } = useConfirmAction();
 
   useEffect(() => {
     checkSeqRef.current += 1;
@@ -97,13 +100,7 @@ export function SessionList(props: {
     setChildModes({});
     lastExpandedActiveRef.current = null;
     lastScrolledActiveRef.current = null;
-    disarm();
-  }, [hubId, disarm]);
-
-  // 断线/重连后复位整组归档二次确认危险态，避免重连恢复后误点直接归档（V50-009）。
-  useEffect(() => {
-    if (!connected) disarm();
-  }, [connected, disarm]);
+  }, [hubId]);
 
   const {
     top,
@@ -154,17 +151,6 @@ export function SessionList(props: {
     void ensureLoaded(sessionId);
   }, []);
 
-  const archiveIds = useCallback(
-    (ids: string[], epoch: number): Promise<void> =>
-      runWithConcurrency(
-        ids,
-        RPC_FANOUT_CONCURRENCY,
-        (id) => archive(id, true),
-        () => isHubEpoch(epoch),
-      ),
-    [],
-  );
-
   const requestArchive = useCallback(
     async (targets: Session[], title: string) => {
       if (
@@ -185,7 +171,7 @@ export function SessionList(props: {
           return;
         }
         if (plan.reasons.length > 0) setPendingArchive({ plan, epoch, hubId: requestHubId });
-        else await archiveIds(plan.sessionIds, epoch);
+        else await archiveWithUndo(plan.sessionIds, plan.title);
       } finally {
         if (checkSeqRef.current === seq) {
           checkingArchiveRef.current = false;
@@ -193,7 +179,7 @@ export function SessionList(props: {
         }
       }
     },
-    [archiveIds, mountedRef],
+    [mountedRef],
   );
 
   const confirmArchive = useCallback(async () => {
@@ -216,14 +202,14 @@ export function SessionList(props: {
     checkingArchiveRef.current = true;
     setCheckingArchive(true);
     try {
-      await archiveIds(remainingIds, current.epoch);
+      await archiveWithUndo(remainingIds, current.plan.title);
     } finally {
       if (checkSeqRef.current === seq) {
         checkingArchiveRef.current = false;
         if (mountedRef.current) setCheckingArchive(false);
       }
     }
-  }, [pendingArchive, archiveIds, mountedRef]);
+  }, [pendingArchive, mountedRef]);
 
   const handlePin = useCallback((sessionId: string) => {
     const state = useMesh.getState();
@@ -258,9 +244,9 @@ export function SessionList(props: {
   const handleChildMode = useCallback((parentId: string, next: ChildListMode) => {
     setChildModes((m) => ({ ...m, [parentId]: next }));
   }, []);
-  const handleTriggerGroupArchive = useCallback(
-    (group: SessionGroup) => trigger(group.key, () => requestArchive(group.sessions, group.name)),
-    [trigger, requestArchive],
+  const handleArchiveGroup = useCallback(
+    (group: SessionGroup) => void requestArchive(group.sessions, group.name),
+    [requestArchive],
   );
 
   const archiveBusy = checkingArchive || pendingArchive !== null;
@@ -494,7 +480,6 @@ export function SessionList(props: {
           narrow={props.narrow}
           online={connected}
           checkingArchive={archiveBusy}
-          armed={armed === g.key}
           activeId={effectiveActiveId}
           waitingCollabParents={waitingCollabParents}
           busyCollabParents={busyCollabParents}
@@ -502,7 +487,7 @@ export function SessionList(props: {
           scrollRef={scrollRef}
           onToggleClosed={handleToggleClosed}
           onToggleExpanded={handleToggleExpanded}
-          onTriggerArchive={handleTriggerGroupArchive}
+          onArchive={handleArchiveGroup}
           renderRow={(s) => row(s, undefined, undefined, undefined, true)}
         />
       ))}

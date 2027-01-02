@@ -250,11 +250,15 @@ export const setPermission = (sessionId: string, permission: PermissionMode) =>
 export const rename = (sessionId: string, title: string) =>
   run(() => mutate({ type: "rename_session", session_id: sessionId, title }));
 
-export function archive(sessionId: string, archived: boolean) {
+/** 归档或恢复会话，返回是否成功。 */
+export function archive(sessionId: string, archived: boolean): Promise<boolean> {
   if (archived) clearNotificationTarget();
   return runEpoch(
-    () => mutate({ type: "archive_session", session_id: sessionId, archived }),
-    undefined,
+    async () => {
+      await mutate({ type: "archive_session", session_id: sessionId, archived });
+      return true;
+    },
+    false,
     (err, epoch) => {
       if (!isHubEpoch(epoch)) return;
       const error = toError(err);

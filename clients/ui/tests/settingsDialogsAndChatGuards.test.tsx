@@ -391,14 +391,13 @@ describe("草稿离页刷盘、收件箱失败恢复、审批静默重连、侧�
           narrow={false}
           online
           checkingArchive={false}
-          armed={false}
           activeId={null}
           waitingCollabParents={new Set()}
           busyCollabParents={new Set()}
           scrollRef={scrollRef}
           onToggleClosed={vi.fn()}
           onToggleExpanded={vi.fn()}
-          onTriggerArchive={vi.fn()}
+          onArchive={vi.fn()}
           renderRow={(s) => (
             <div key={s.id} data-row={s.id}>
               {s.title}

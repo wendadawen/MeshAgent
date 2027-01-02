@@ -60,7 +60,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
 
   it("SessionList 按 pinned_at 倒序置顶，行菜单可触发置顶与归档并保留相对时间", async () => {
     const pinSpy = vi.spyOn(actionsMod, "pin").mockResolvedValue(undefined);
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
     const s1 = makeSession({ id: "s1", title: "早置顶", pinned_at: 1000 });
     const s2 = makeSession({ id: "s2", title: "后置顶", pinned_at: 2000 });
@@ -118,8 +118,8 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(getByTitle("出错已读").querySelector('[title="执行失败"]')).toBeNull();
   });
 
-  it("项目分组归档需二次确认，仅归档该分组内未置顶会话且不误伤置顶会话", async () => {
-    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
+  it("从分组名菜单归档整组，仅归档该分组内未置顶会话且不误伤置顶会话", async () => {
+    const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(true);
     vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
     const pinnedSameDir = makeSession({ id: "p1", title: "置顶保留", cwd: "/tmp", pinned_at: 100 });
     const g1 = makeSession({ id: "g1", title: "临时会话 1", cwd: "/tmp" });
@@ -127,17 +127,8 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     useMesh.setState({ sessions: [pinnedSameDir, g1, g2] });
 
     const view = render(<SessionList query="" narrow={false} />);
-    const archBtn = view.container.querySelector('button[title="归档「tmp」全部 2 个会话"]');
-    expect(archBtn).not.toBeNull();
-    // 第一次点击进入二次确认态，不立即归档
-    if (archBtn) fireEvent.click(archBtn);
-    expect(archiveSpy).not.toHaveBeenCalled();
-
-    const confirmBtn = Array.from(view.container.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "归档 2",
-    );
-    expect(confirmBtn).toBeDefined();
-    if (confirmBtn) fireEvent.click(confirmBtn);
+    fireEvent.contextMenu(view.getByRole("button", { name: "tmp" }));
+    fireEvent.click(view.getByRole("menuitem", { name: "归档 2 个会话" }));
     await waitFor(() => {
       expect(archiveSpy).toHaveBeenCalledTimes(2);
       expect(archiveSpy).toHaveBeenCalledWith("g1", true);

@@ -32,7 +32,6 @@ import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { McpPage } from "../src/views/settings/McpPage";
-import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testTurn } from "./fixtures/domain";
@@ -394,41 +393,6 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
     expect(chip.disabled).toBe(true);
     fireEvent.click(chip);
     expect(onChange).not.toHaveBeenCalled();
-  });
-
-  it("SessionList 切 Hub 复位分组归档确认态", () => {
-    useMesh.setState({
-      hubId: "h1",
-      sessions: [
-        makeSession({
-          id: "s1",
-          title: "会话1",
-          provider: "codex",
-          model: "gpt-5",
-          cwd: "/tmp/same",
-        }),
-      ],
-    });
-    render(<SessionList query="" narrow={false} />);
-    fireEvent.click(screen.getByTitle("归档「same」全部 1 个会话"));
-    expect(screen.getByRole("button", { name: "归档 1" })).toBeTruthy();
-
-    act(() => {
-      useMesh.setState({
-        hubId: "h2",
-        connection: testConnectedState("h2", "Hub 2"),
-        sessions: [
-          makeSession({
-            id: "s2",
-            title: "会话2",
-            provider: "codex",
-            model: "gpt-5",
-            cwd: "/tmp/same",
-          }),
-        ],
-      });
-    });
-    expect(screen.queryByRole("button", { name: "归档 1" })).toBeNull();
   });
 
   it("McpPage 删除正在编辑的项后清空表单；AutoCompactSection 不被远端回写冲掉草稿", async () => {

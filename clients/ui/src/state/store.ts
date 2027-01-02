@@ -226,6 +226,7 @@ export const useMesh = create<MeshState>()(() => ({
 
 const TOAST_MS = 2000;
 const ERROR_TOAST_MS = 2800;
+const ACTION_TOAST_MS = 4000;
 let toastSeq = 0;
 const toastTimers = new Map<number, number>();
 
@@ -237,19 +238,16 @@ function clearToastTimer(id: number) {
   }
 }
 
-function scheduleToastDismiss(id: number, tone: ToastTone) {
+function scheduleToastDismiss(id: number, ms: number) {
   clearToastTimer(id);
-  const timer = window.setTimeout(
-    () => {
-      toastTimers.delete(id);
-      dismissToast(id);
-    },
-    tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
-  );
+  const timer = window.setTimeout(() => {
+    toastTimers.delete(id);
+    dismissToast(id);
+  }, ms);
   toastTimers.set(id, timer);
 }
 
-/** 弹出轻提示；全局最多同屏显示 3 条，相同提示再次触发时续期定时器，不隐藏不同错误详情。 */
+/** 弹出轻提示；全局最多同屏显示 3 条，相同提示再次触发时续期，仅 pinned 的提示常驻。 */
 export function toast(
   text: string,
   icon: ToastIcon = "check",
@@ -259,6 +257,7 @@ export function toast(
   pinned = false,
 ) {
   const cleanDetail = detail.trim() ? detail : "";
+  const ttl = action ? ACTION_TOAST_MS : tone === "error" ? ERROR_TOAST_MS : TOAST_MS;
   if (!action) {
     const existing = useMesh
       .getState()
@@ -271,7 +270,7 @@ export function toast(
           t.icon === icon,
       );
     if (existing) {
-      scheduleToastDismiss(existing.id, tone);
+      scheduleToastDismiss(existing.id, ttl);
       return existing.id;
     }
   }
@@ -295,7 +294,7 @@ export function toast(
     }
     return { toasts: next };
   });
-  if (!action) scheduleToastDismiss(id, tone);
+  if (!pinned) scheduleToastDismiss(id, ttl);
   return id;
 }
 
