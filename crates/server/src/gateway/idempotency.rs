@@ -9,8 +9,10 @@ use crate::gateway::AppState;
 use crate::idempotency::{IdempotencyCache, IdempotencyConfig, ReserveError};
 
 const MAX_COMPLETED: usize = 256;
-const MAX_COMPLETED_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
+/// 撤回排队的回包带着原图，必须记得住，否则断线补发时这条消息就丢了。
+const MAX_SINGLE_ENTRY_BYTES: usize =
+    crate::sessions::MAX_MESSAGE_IMAGES_BASE64_BYTES + 2 * 1024 * 1024;
+const MAX_COMPLETED_BYTES: usize = 2 * MAX_SINGLE_ENTRY_BYTES;
 const MAX_INFLIGHT: usize = 256;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 const TTL: Duration = Duration::from_secs(300);

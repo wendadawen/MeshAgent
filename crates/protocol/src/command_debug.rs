@@ -139,11 +139,25 @@ impl fmt::Debug for Command {
             Self::PromoteQueuedMessage {
                 session_id,
                 queue_id,
-            } => fmt_cmd_struct!(f, "PromoteQueuedMessage", session_id, queue_id),
+                idempotency_key,
+            } => fmt_cmd_struct!(
+                f,
+                "PromoteQueuedMessage",
+                session_id,
+                queue_id,
+                idempotency_key
+            ),
             Self::CancelQueuedMessage {
                 session_id,
                 queue_id,
-            } => fmt_cmd_struct!(f, "CancelQueuedMessage", session_id, queue_id),
+                idempotency_key,
+            } => fmt_cmd_struct!(
+                f,
+                "CancelQueuedMessage",
+                session_id,
+                queue_id,
+                idempotency_key
+            ),
             Self::UpdateQueuedMessage {
                 session_id,
                 queue_id,
@@ -176,19 +190,29 @@ impl fmt::Debug for Command {
                 approval_id,
                 decision,
                 reason,
+                idempotency_key,
             } => fmt_cmd_struct!(
                 f,
                 "RespondApproval",
                 session_id,
                 approval_id,
                 decision,
-                reason
+                reason,
+                idempotency_key
             ),
             Self::RespondQuestion {
                 session_id,
                 question_id,
                 answer,
-            } => fmt_cmd_struct!(f, "RespondQuestion", session_id, question_id, answer),
+                idempotency_key,
+            } => fmt_cmd_struct!(
+                f,
+                "RespondQuestion",
+                session_id,
+                question_id,
+                answer,
+                idempotency_key
+            ),
             Self::SetSessionModel {
                 session_id,
                 model,

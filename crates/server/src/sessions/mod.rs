@@ -32,9 +32,10 @@ pub use collab::{
     clean_delegated_models, clean_model_ids,
 };
 pub use engine::{ExtraMcpProvider, IdleExemptProvider, ToolAutoApproveChecker};
-pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager, SwitchAgentParams};
+pub(crate) use manager::MAX_MESSAGE_IMAGES_BASE64_BYTES;
 #[cfg(test)]
-pub(crate) use manager::{MAX_MESSAGE_IMAGES_BASE64_BYTES, validate_message_images};
+pub(crate) use manager::validate_message_images;
+pub use manager::{DEFAULT_IDLE_MINUTES, SessionDetail, SessionManager, SwitchAgentParams};
 pub use orchestration::CreateChildParams;
 pub use prompt::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
 pub(crate) use queue_state::MAX_MESSAGE_TEXT_BYTES;
