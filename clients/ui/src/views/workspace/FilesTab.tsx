@@ -253,16 +253,6 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     [focusTreePane, fs.revealDir],
   );
 
-  const handleSearchSymbol = useCallback(
-    (symbol: string) => {
-      const trimmed = symbol.trim();
-      if (!trimmed) return;
-      focusTreePane(false);
-      fs.setQuery(trimmed);
-    },
-    [focusTreePane, fs.setQuery],
-  );
-
   const handleSelectTab = useCallback(
     (path: string) => {
       if (previewRef.current?.file.path === path) return;
@@ -342,12 +332,8 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
       void revealDir(fileOpenRequest.path);
       return;
     }
-    if (fileOpenRequest.kind === "search") {
-      handleSearchSymbol(fileOpenRequest.path);
-      return;
-    }
     void openFile(fileOpenRequest.path, toRequestOpenOptions(fileOpenRequest));
-  }, [fileOpenRequest, session.id, openFile, revealDir, handleSearchSymbol, originNav.setReturnTo]);
+  }, [fileOpenRequest, session.id, openFile, revealDir, originNav.setReturnTo]);
 
   useEffect(() => {
     pendingReviewIdxRef.current = preview?.review?.index ?? null;

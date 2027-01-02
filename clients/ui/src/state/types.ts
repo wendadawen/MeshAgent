@@ -269,7 +269,7 @@ export type WorkspaceReturnTarget =
 export interface FileOpenRequest {
   sessionId: string;
   path: string;
-  kind?: "file" | "dir" | "search";
+  kind?: "file" | "dir";
   line?: number;
   endLine?: number;
   initialDiff?: boolean;

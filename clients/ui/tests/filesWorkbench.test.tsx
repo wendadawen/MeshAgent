@@ -1,12 +1,12 @@
-// 工作区「文件」宽屏双栏工作台、多文件标签栏与符号引用搜索联动测试。
+// 工作区「文件」宽屏双栏工作台与多文件标签栏测试。
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeCodeReaderScopeKey, useCodeReader } from "../src/state/codeReader";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
 import type { FileEntry, Session } from "../src/state/types";
-import { openWorkspaceFile, openWorkspaceSearch } from "../src/state/ui";
+import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { computeTabParents } from "../src/views/workspace/OpenFileTabs";
@@ -229,67 +229,6 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     // 通过 store 关闭最后一个标签（模拟全部关闭）回到文件树
     const scopeKey = makeCodeReaderScopeKey(useMesh.getState().hubId, session.id);
     expect(useCodeReader.getState().scopes[scopeKey]?.tabs).toHaveLength(1);
-  });
-
-  it("fileOpenRequest.kind === 'search' 在窄屏自动退出预览并触发全仓搜索展示匹配", async () => {
-    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
-      path: "",
-      entries: [makeEntry("src/main.ts")],
-    });
-    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(
-      makeFile("src/main.ts", "export function targetSymbol() {}"),
-    );
-    const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue({
-      matches: [{ path: "src/caller.ts", line: 12, preview: "targetSymbol();" }],
-      truncated: false,
-    });
-
-    const view = render(<FilesTab session={session} />);
-    fireEvent.click(await view.findByText("main.ts"));
-    await waitFor(() =>
-      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-        "export function targetSymbol",
-      ),
-    );
-
-    act(() => {
-      openWorkspaceSearch(session.id, "targetSymbol");
-    });
-
-    const input = view.getByPlaceholderText("搜索") as HTMLInputElement;
-    await waitFor(() => expect(input.value).toBe("targetSymbol"));
-    await waitFor(() => expect(searchSpy).toHaveBeenCalledWith(session.id, "targetSymbol"));
-    expect(await view.findByText("src/caller.ts:L12")).toBeTruthy();
-    expect(view.queryByTitle("返回文件树")).toBeNull();
-  });
-
-  it("宽屏双栏目录树折叠时空态显示「展开目录树」按钮，且 search 请求会自动展开左侧目录树", async () => {
-    const restoreWidth = mockContainerWidth(960);
-    try {
-      usePrefs.getState().set({ filesTreePinned: false });
-      vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
-        path: "",
-        entries: [makeEntry("src/app.ts")],
-      });
-      const searchSpy = vi.spyOn(workspace, "searchWorkspaceFiles").mockResolvedValue({
-        matches: [{ path: "src/app.ts", line: 3, preview: "needleSymbol" }],
-        truncated: false,
-      });
-
-      const view = render(<FilesTab session={session} />);
-      expect(await view.findByRole("button", { name: "展开目录树" })).toBeTruthy();
-
-      act(() => {
-        openWorkspaceSearch(session.id, "needleSymbol");
-      });
-
-      await waitFor(() => expect(usePrefs.getState().filesTreePinned).toBe(true));
-      await waitFor(() => expect(searchSpy).toHaveBeenCalledWith(session.id, "needleSymbol"));
-      expect(await view.findByText("src/app.ts:L3")).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "展开目录树" })).toBeNull();
-    } finally {
-      restoreWidth();
-    }
   });
 
   it("切走会话再切回时宽屏工作台按已保存激活标签自动恢复文件正文，不残留空白引导页", async () => {
