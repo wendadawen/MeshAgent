@@ -8,6 +8,7 @@ import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import type { BgTaskInfo, Session, SessionProcessEntry } from "../src/state/types";
 import * as workspace from "../src/state/workspace";
+import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { TasksTab } from "../src/views/workspace/TasksTab";
 import { deferred, testTask } from "./fixtures/domain";
 
@@ -30,19 +31,30 @@ const makeLog = (task_id: string, log: string) => ({ task_id, log, truncated: fa
 const makeChildSess = (parent: Session, id: string, title: string): Session =>
   makeSession({ id, title, provider: "codex", model: "gpt-5", parent_id: parent.id });
 
-/** 展开日志与进程树、进入停止二次确认，并触发一轮在途刷新。 */
+const bgChanged = (sessionId: string) =>
+  emitWorkspaceEvent({
+    seq: 1,
+    ts: Date.now(),
+    session_id: sessionId,
+    event: { type: "bg_tasks_changed" },
+  });
+
+/** 展开任务日志与进程、进入停止二次确认，并触发一轮在途刷新。 */
 async function armExpandedRefresh(
   view: ReturnType<typeof render>,
+  sessionId: string,
+  taskName: string,
   logText: string,
   procText: string,
 ) {
-  fireEvent.click(view.getByText("日志"));
+  fireEvent.click(view.getByText(taskName));
   await view.findByText(logText);
-  fireEvent.click(view.getByText("会话进程树"));
+  fireEvent.click(view.getByText("进程"));
   await view.findByText(procText);
-  fireEvent.click(view.getByText("停止"));
-  expect(view.getByText("确认停止")).toBeTruthy();
-  fireEvent.click(view.getByTitle("刷新"));
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  fireEvent.click(view.getByRole("button", { name: "停止" }));
+  expect(view.getByRole("button", { name: "确认停止" })).toBeTruthy();
+  act(() => bgChanged(sessionId));
   fireEvent.click(view.getByRole("button", { name: "刷新日志" }));
 }
 
@@ -62,6 +74,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     cleanup();
     stopBoot?.();
@@ -88,19 +101,17 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(listTreeSpy).not.toHaveBeenCalled();
 
     // 在会话 A 展开进程树，产生在途慢请求
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessA.id));
 
     // 切到会话 B：应恢复折叠，不应自动扫描 B 的进程树
     view.rerender(<TasksTab session={sessB} />);
     await view.findByText("会话B任务");
     expect(listTreeSpy).toHaveBeenCalledTimes(1);
-    expect(view.getByRole("button", { name: /会话进程树/ }).getAttribute("aria-expanded")).toBe(
-      "false",
-    );
+    expect(view.getByRole("button", { name: "进程" }).getAttribute("aria-expanded")).toBe("false");
 
     // 展开 B 的进程树并先返回 B 的进程（默认仅展示短进程名，点击后展开完整命令与 PID）
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await waitFor(() => expect(listTreeSpy).toHaveBeenCalledWith(sessB.id));
     await act(async () => {
       treeB.resolve([makeProc(202, "node server-b.js --port 4000")]);
@@ -143,7 +154,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     await view.findByText("共享子任务");
 
     // 展开日志并输入筛选词
-    fireEvent.click(view.getByText("日志"));
+    fireEvent.click(view.getByText("共享子任务"));
     await view.findByText(/ERROR old failure/);
     const filterInput = view.getByLabelText("筛选后台任务日志");
     fireEvent.change(filterInput, { target: { value: "ERROR" } });
@@ -151,15 +162,15 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     // 触发一次未决的旧日志刷新，并进入“确认停止”待确认态
     fireEvent.click(view.getByRole("button", { name: "刷新日志" }));
-    fireEvent.click(view.getByText("停止"));
-    expect(view.getByText("确认停止")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "停止" }));
+    expect(view.getByRole("button", { name: "确认停止" })).toBeTruthy();
 
     // 切到子会话：即使任务 owner+id 完全一致，也应清理展开日志与二次确认
     view.rerender(<TasksTab session={child} />);
     await view.findByText("共享子任务");
     expect(view.queryByLabelText("筛选后台任务日志")).toBeNull();
-    expect(view.queryByText("确认停止")).toBeNull();
-    expect(view.getByText("停止")).toBeTruthy();
+    expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
+    expect(view.getByRole("button", { name: "停止" })).toBeTruthy();
 
     // 父会话遗留的慢日志返回不得污染子会话
     await act(async () => {
@@ -168,7 +179,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.queryByText(/STALE PARENT LOG/)).toBeNull();
 
     // 在子会话重新展开日志：旧筛选词已清空，且原本日志搜索与 Esc 清空正常保留
-    fireEvent.click(view.getByText("日志"));
+    fireEvent.click(view.getByText("共享子任务"));
     await view.findByText(/WARN cache miss/);
     const childFilter = view.getByLabelText("筛选后台任务日志") as HTMLInputElement;
     expect(childFilter.value).toBe("");
@@ -202,23 +213,27 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const stopSpy = vi.spyOn(workspace, "stopBgTask").mockResolvedValue(undefined);
 
     const view = render(<TasksTab session={sessA} />);
-    const parentRow = (await view.findByText("本会话")).parentElement?.parentElement;
-    const childRow = (await view.findByText("子任务会话")).parentElement?.parentElement;
+    await view.findByText("子任务会话");
+    const [parentRow, childRow] = view
+      .getAllByText("同名构建任务")
+      .map((name) => name.closest("button")?.parentElement?.parentElement);
     if (!parentRow || !childRow) throw new Error("未找到任务行");
+    expect(within(parentRow).queryByText("子任务会话")).toBeNull();
+    expect(within(childRow).getByText("子任务会话")).toBeTruthy();
 
     // 点击子会话行的停止，只有子会话行进入确认态，主会话行保持“停止”
-    fireEvent.click(within(childRow).getByText("停止"));
-    expect(within(childRow).getByText("确认停止")).toBeTruthy();
-    expect(within(parentRow).getByText("停止")).toBeTruthy();
-    expect(within(parentRow).queryByText("确认停止")).toBeNull();
+    fireEvent.click(within(childRow).getByRole("button", { name: "停止" }));
+    expect(within(childRow).getByRole("button", { name: "确认停止" })).toBeTruthy();
+    expect(within(parentRow).getByRole("button", { name: "停止" })).toBeTruthy();
+    expect(within(parentRow).queryByRole("button", { name: "确认停止" })).toBeNull();
 
     // 确认停止只路由到子会话原始归属
-    fireEvent.click(within(childRow).getByText("确认停止"));
+    fireEvent.click(within(childRow).getByRole("button", { name: "确认停止" }));
     await waitFor(() => expect(stopSpy).toHaveBeenCalledExactlyOnceWith(child.id, "same-id"));
 
     // 先点开子会话日志（慢），再改点主会话日志（快），最后子会话慢日志到达不得覆盖主会话日志
-    fireEvent.click(within(childRow).getByText("日志"));
-    fireEvent.click(within(parentRow).getByText("日志"));
+    fireEvent.click(within(childRow).getByText("同名构建任务"));
+    fireEvent.click(within(parentRow).getByText("同名构建任务"));
     await act(async () => {
       parentLog.resolve(makeLog("same-id", "PARENT LOG CONTENT"));
     });
@@ -254,19 +269,19 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("旧会话任务A");
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("python worker-a.py");
 
     // 发起停止后台任务和终止进程（都在途未完成）
-    fireEvent.click(view.getByText("停止"));
-    fireEvent.click(view.getByText("确认停止"));
+    fireEvent.click(view.getByRole("button", { name: "停止" }));
+    fireEvent.click(view.getByRole("button", { name: "确认停止" }));
     fireEvent.click(view.getByText("终止"));
     fireEvent.click(view.getByText("确认终止"));
 
     // 立即切换到会话 B 并展开 B 的进程树
     view.rerender(<TasksTab session={sessB} />);
     await view.findByText("新会话任务B");
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("node fresh-b.js");
 
     // 会话 A 的停止/终止请求延迟完成，不得调用旧闭包把 A 的任务/进程刷进 B
@@ -284,6 +299,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
   });
 
   it("断线时清理列表、日志与停止确认并丢弃迟到响应，重连后恢复正常且折叠态不扫描进程树", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const staleTasks = deferred<BgTaskInfo[]>();
     const staleLog = deferred<ReturnType<typeof makeLog>>();
     const staleTree = deferred<SessionProcessEntry[]>();
@@ -303,7 +319,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const connectedState = useMesh.getState().connection;
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("初始任务");
-    await armExpandedRefresh(view, "initial log", "cargo watch");
+    await armExpandedRefresh(view, sessA.id, "初始任务", "initial log", "cargo watch");
 
     act(() => {
       useMesh.setState({ connection: { state: "disconnected", reason: null } });
@@ -313,10 +329,8 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     expect(view.queryByText("初始任务")).toBeNull();
     expect(view.queryByText("initial log")).toBeNull();
     expect(view.queryByText("cargo watch")).toBeNull();
-    expect(view.queryByText("确认停止")).toBeNull();
-    expect(view.getByRole("button", { name: /会话进程树/ }).getAttribute("aria-expanded")).toBe(
-      "false",
-    );
+    expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
+    expect(view.getByRole("button", { name: "进程" }).getAttribute("aria-expanded")).toBe("false");
 
     // 断线前的旧请求延迟返回，均不得写入页面
     const treeCallsBeforeReconnect = treeSpy.mock.calls.length;
@@ -335,11 +349,12 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
       useMesh.setState({ connection: connectedState });
     });
     await view.findByText("重连后新任务");
-    expect(view.queryByText("确认停止")).toBeNull();
+    expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
     expect(treeSpy).toHaveBeenCalledTimes(treeCallsBeforeReconnect);
   });
 
   it("相同 session.id 切换 Hub 时，重置旧态且旧 Hub 迟到响应与报错不得污染新 Hub", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     useMesh.setState({ hubId: "hub-a", toasts: [] });
 
     const staleTasks = deferred<BgTaskInfo[]>();
@@ -361,7 +376,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
 
     const view = render(<TasksTab session={sessA} />);
     await view.findByText("HubA任务");
-    await armExpandedRefresh(view, "hub-a log", "node hub-a.js");
+    await armExpandedRefresh(view, sessA.id, "HubA任务", "hub-a log", "node hub-a.js");
 
     // 切换到 Hub B（session.id 完全一致）：应天然重建并默认折叠不扫描
     const treeCallsOnHubA = treeSpy.mock.calls.length;
@@ -372,11 +387,11 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     await view.findByText("HubB任务");
     expect(view.queryByText("HubA任务")).toBeNull();
     expect(view.queryByText("hub-a log")).toBeNull();
-    expect(view.queryByText("确认停止")).toBeNull();
+    expect(view.queryByRole("button", { name: "确认停止" })).toBeNull();
     expect(treeSpy).toHaveBeenCalledTimes(treeCallsOnHubA);
 
     // 展开 Hub B 进程树后，让 Hub A 迟到响应（含失败 reject）到达，均不得污染或弹错
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("node hub-b.js");
     await act(async () => {
       staleTasks.reject(new Error("hub-a timeout"));
@@ -401,14 +416,14 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     const killSpy = vi.spyOn(workspace, "killSessionProcess").mockResolvedValue(undefined);
 
     const view = render(<TasksTab session={sessA} />);
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("node worker-a.js");
     fireEvent.click(view.getByText("终止"));
     expect(view.getByText("确认终止")).toBeTruthy();
 
     // 切到会话 B 再展开进程树：即使 PID 相同，也不能直接处于“确认终止”态
     view.rerender(<TasksTab session={sessB} />);
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("node worker-b.js");
     expect(view.queryByText("确认终止")).toBeNull();
     expect(view.getByText("终止")).toBeTruthy();
@@ -416,8 +431,8 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     // 在 B 点击一次进入确认态，再折叠进程树并重新展开，确认态应被清空
     fireEvent.click(view.getByText("终止"));
     expect(view.getByText("确认终止")).toBeTruthy();
-    fireEvent.click(view.getByText("会话进程树"));
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("node worker-b.js");
     expect(view.queryByText("确认终止")).toBeNull();
     expect(killSpy).not.toHaveBeenCalled();
@@ -439,7 +454,7 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
     ]);
 
     const view = render(<TasksTab session={sessA} />);
-    fireEvent.click(view.getByText("会话进程树"));
+    fireEvent.click(view.getByText("进程"));
     await view.findByText("vite");
     expect(view.queryByText(/mcp-bridge/)).toBeNull();
     expect(view.queryByText(/browser-mcp/)).toBeNull();

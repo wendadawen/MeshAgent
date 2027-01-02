@@ -1,4 +1,4 @@
-// 后台任务单行展示卡片、展开日志面板与任务/进程树纯辅助工具（内聚合并减少碎片文件）。
+// 后台任务单行、展开后的命令与日志、任务/进程树纯辅助工具（内聚合并减少碎片文件）。
 
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { FilterInput, filterLogLines } from "../../components/FilterInput";
@@ -248,11 +248,7 @@ export function TaskLog({
 
 export type OwnedBgTask = BgTaskInfo & { owner: string; key: string };
 
-function bgStatusMeta(task: BgTaskInfo): {
-  label: string;
-  dotCls: string | undefined;
-  err?: boolean;
-} {
+function bgStatusMeta(task: BgTaskInfo): { label: string; dotCls: string | undefined } {
   if (task.status === "pending") return { label: "待送达", dotCls: styles.dotTimer };
   if (task.status === "running") {
     return task.kind === "timer"
@@ -260,7 +256,7 @@ function bgStatusMeta(task: BgTaskInfo): {
       : { label: "运行中", dotCls: styles.dotRunning };
   }
   if (task.status === "completed") return { label: "已完成", dotCls: styles.dotDone };
-  if (task.status === "failed") return { label: "失败", dotCls: styles.dotFailed, err: true };
+  if (task.status === "failed") return { label: "失败", dotCls: styles.dotFailed };
   return { label: "已停止", dotCls: styles.dotStopped };
 }
 
@@ -271,11 +267,11 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
   connected: boolean;
   readOnly?: boolean;
   ownerLabel: string | null;
-  logOpen: boolean;
+  open: boolean;
   logSyncTick: number;
   confirmArmed: boolean;
   stopBusy: boolean;
-  onToggleLog: (taskKey: string) => void;
+  onToggle: (taskKey: string) => void;
   onStopClick: (task: OwnedBgTask) => void;
 }) {
   const {
@@ -285,11 +281,11 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
     connected,
     readOnly = false,
     ownerLabel,
-    logOpen,
+    open,
     logSyncTick,
     confirmArmed,
     stopBusy,
-    onToggleLog,
+    onToggle,
     onStopClick,
   } = props;
   const status = bgStatusMeta(task);
@@ -299,50 +295,52 @@ export const TaskItemRow = memo(function TaskItemRow(props: {
   return (
     <div className={styles.taskItem}>
       <div className={styles.taskRow}>
-        <span
-          className={[styles.dot, status.dotCls].filter(Boolean).join(" ")}
-          aria-hidden="true"
-        />
-        <span className={styles.taskName} title={task.command}>
-          {task.name}
-        </span>
-        <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
-        <div className={styles.actions}>
-          {task.kind === "command" ? (
-            <button
-              type="button"
-              className={logOpen ? `${styles.actionBtn} ${styles.actionBtnOn}` : styles.actionBtn}
-              disabled={!connected}
-              onClick={() => onToggleLog(task.key)}
-            >
-              {logOpen ? "收起" : "日志"}
-            </button>
+        <button
+          type="button"
+          className={styles.taskMain}
+          aria-expanded={open}
+          onClick={() => onToggle(task.key)}
+        >
+          <span
+            className={[styles.dot, status.dotCls].filter(Boolean).join(" ")}
+            role="img"
+            aria-label={status.label}
+          />
+          <span className={styles.taskName} title={task.command}>
+            {task.name}
+          </span>
+          {ownerLabel ? <span className={styles.owner}>{ownerLabel}</span> : null}
+          {task.status === "pending" ? (
+            <span className={styles.statusText}>{status.label}</span>
           ) : null}
-          {isRunning ? (
-            <button
-              type="button"
-              className={
-                confirmArmed ? `${styles.actionBtn} ${styles.actionDanger}` : styles.actionBtn
-              }
-              disabled={!connected || readOnly || stopBusy}
-              onClick={() => onStopClick(task)}
-            >
-              {stopBusy ? "处理中…" : confirmArmed ? `确认${stopLabel}` : stopLabel}
-            </button>
+          {task.status === "failed" ? (
+            <span className={styles.statusErr}>
+              {task.exit_code ? `退出 ${task.exit_code}` : status.label}
+            </span>
+          ) : null}
+          <span className={styles.taskTime}>{bgTimingText(task, now)}</span>
+        </button>
+        {isRunning ? (
+          <button
+            type="button"
+            className={confirmArmed ? `${styles.stopBtn} ${styles.actionDanger}` : styles.stopBtn}
+            title={stopLabel}
+            aria-label={confirmArmed ? `确认${stopLabel}` : stopLabel}
+            disabled={!connected || readOnly || stopBusy}
+            onClick={() => onStopClick(task)}
+          >
+            {stopBusy ? "处理中…" : confirmArmed ? stopLabel : <Icon name="stop" size={18} />}
+          </button>
+        ) : null}
+      </div>
+      {open ? (
+        <div className={styles.taskDetail}>
+          <div className={styles.taskCmd}>{task.command}</div>
+          {task.kind === "command" ? (
+            <TaskLog task={task} active={active} syncTick={logSyncTick} />
           ) : null}
         </div>
-      </div>
-      <div className={styles.taskSub}>
-        {ownerLabel ? <span className={styles.owner}>{ownerLabel}</span> : null}
-        <span className={status.err ? styles.statusErr : styles.statusText}>{status.label}</span>
-        {task.exit_code !== null && task.exit_code !== 0 ? (
-          <span className={styles.statusErr}>退出 {task.exit_code}</span>
-        ) : null}
-        <span className={styles.cmdSnippet} title={task.command}>
-          {task.command}
-        </span>
-      </div>
-      {logOpen ? <TaskLog task={task} active={active} syncTick={logSyncTick} /> : null}
+      ) : null}
     </div>
   );
 });

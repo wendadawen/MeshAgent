@@ -7,6 +7,7 @@ import { useMesh } from "../src/state/store";
 import type { BgTaskInfo, FileEntry, SessionProcessEntry } from "../src/state/types";
 import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
+import { emitWorkspaceEvent } from "../src/state/workspaceEvents";
 import { FileContextMenu } from "../src/views/workspace/FileContextMenu";
 import { FileTree } from "../src/views/workspace/FileTree";
 import { FilesTab } from "../src/views/workspace/FilesTab";
@@ -20,7 +21,7 @@ import {
   validListeningPorts,
 } from "../src/views/workspace/TaskItemRow";
 import { testConnectedState } from "./fixtures/bridge";
-import { resetMeshState, testFile, testSession } from "./fixtures/domain";
+import { resetMeshState, testFile, testSession, testTask } from "./fixtures/domain";
 
 function makeTask(id: string, status: BgTaskInfo["status"]): BgTaskInfo {
   return {
@@ -361,7 +362,26 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     expect(cyclicDepths.get(11)).toBe(0);
   });
 
-  it("多子会话刷新失败聚合 1 条 Toast；手动折叠历史任务后新任务归入不强行重展开", async () => {
+  it("任务行失败显示退出码，点开看完整命令；定时任务没有日志", async () => {
+    const s1 = testSession({ id: "s1" });
+    useMesh.setState({ sessions: [s1] });
+    vi.spyOn(workspace, "listBgTasks").mockResolvedValue([
+      testTask({ id: "f", name: "构建", command: "make release", status: "failed", exit_code: 1 }),
+      testTask({ id: "t", name: "提醒", command: "看发版结果", kind: "timer" }),
+    ]);
+    const logs = vi.spyOn(workspace, "readBgTaskLog");
+    render(<TasksTab session={s1} />);
+
+    fireEvent.click(await screen.findByText("提醒"));
+    expect(screen.getByText("看发版结果")).toBeTruthy();
+    expect(logs).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /已结束/ }));
+    expect(screen.getByText("退出 1")).toBeTruthy();
+    expect(screen.queryByText("make release")).toBeNull();
+  });
+
+  it("多子会话刷新失败聚合 1 条 Toast；手动折叠已结束后新任务归入不强行重展开", async () => {
     const parent = testSession({ id: "parent" });
     const child1 = testSession({ id: "child-1", parent_id: "parent" });
     const child2 = testSession({ id: "child-2", parent_id: "parent" });
@@ -388,18 +408,25 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     });
 
     render(<TasksTab session={s1} />);
-    const histToggle = await screen.findByRole("button", { name: /历史任务/ });
+    const histToggle = await screen.findByRole("button", { name: /已结束/ });
     fireEvent.click(histToggle);
     expect(await screen.findByText("task-t1")).toBeTruthy();
 
-    fireEvent.click(screen.getAllByRole("button", { name: "日志" })[1]!);
+    fireEvent.click(screen.getByText("task-t1"));
     fireEvent.click(histToggle);
     expect(histToggle.getAttribute("aria-expanded")).toBe("false");
 
     listSpy.mockResolvedValueOnce([makeTask("t1", "completed"), makeTask("t2", "completed")]);
-    fireEvent.click(screen.getByTitle("刷新"));
+    act(() =>
+      emitWorkspaceEvent({
+        seq: 1,
+        ts: Date.now(),
+        session_id: "s1",
+        event: { type: "bg_tasks_changed" },
+      }),
+    );
     await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole("button", { name: /历史任务/ }).getAttribute("aria-expanded")).toBe(
+    expect(screen.getByRole("button", { name: /已结束/ }).getAttribute("aria-expanded")).toBe(
       "false",
     );
   });

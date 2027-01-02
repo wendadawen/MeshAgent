@@ -225,7 +225,7 @@ describe("搜索与筛选能力", () => {
   it("TasksTab 后台任务日志与 Hub 服务日志均支持按关键词筛选", async () => {
     const session = useMesh.getState().sessions[0]!;
     const procView = render(<TasksTab session={session} />);
-    fireEvent.click(await procView.findByText("日志"));
+    fireEvent.click(await procView.findByText("监控发布流水线"));
     await procView.findByText(/CI passed/);
     const procFilter = procView.getByPlaceholderText("筛选日志…");
     fireEvent.change(procFilter, { target: { value: "CI passed" } });

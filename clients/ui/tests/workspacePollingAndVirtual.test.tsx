@@ -1,6 +1,6 @@
 // TasksTab 日志轮询、VirtualCodeLines 首帧窗口、断线恢复、SVG 净化与全屏菜单 Escape 层级回归测试。
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { FileContent } from "../src/protocol";
@@ -65,7 +65,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
       .mockResolvedValue(makeLog("a", "最新输出"));
     const view = render(<TasksTab session={session} />);
     await flushMicrotasks();
-    fireEvent.click(view.getByText("日志"));
+    fireEvent.click(view.getByText("任务"));
     act(() =>
       emitWorkspaceEvent({
         seq: 1,
@@ -83,6 +83,33 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     expect(view.getByRole("button", { name: "刷新日志" })).toHaveProperty("disabled", false);
   });
 
+  it("进程展开期间每 5 秒更新一次，读取失败写在列表位置，收起后停止", async () => {
+    vi.spyOn(workspace, "listBgTasks").mockResolvedValue([]);
+    const tree = vi
+      .spyOn(workspace, "listSessionProcessTree")
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce({ code: "io_error", detail: "ps 失败" })
+      .mockResolvedValue([]);
+    const view = render(<TasksTab session={session} />);
+    await flushMicrotasks();
+
+    fireEvent.click(view.getByRole("button", { name: "进程" }));
+    await flushMicrotasks();
+    expect(tree).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(tree).toHaveBeenCalledTimes(2);
+    expect(view.getByRole("alert").textContent).toContain("ps 失败");
+    expect(useMesh.getState().toasts).toHaveLength(0);
+
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    expect(view.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(view.getByRole("button", { name: "进程" }));
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(tree).toHaveBeenCalledTimes(3);
+  });
+
   it("展开运行中任务日志后按周期拉取最新输出，任务结束后自动停止轮询", async () => {
     let tasks: BgTaskInfo[] = [makeTask({ id: "t-run", name: "持续构建" })];
     vi.spyOn(workspace, "listBgTasks").mockImplementation(async () => tasks);
@@ -97,7 +124,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     await flushMicrotasks();
     expect(view.getByText("持续构建")).toBeTruthy();
 
-    fireEvent.click(view.getByText("日志"));
+    fireEvent.click(view.getByText("持续构建"));
     await flushMicrotasks();
     expect(readLogSpy).toHaveBeenCalledTimes(1);
     expect(view.getByText("step 1")).toBeTruthy();
@@ -134,7 +161,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     await flushMicrotasks();
     expect(readLogSpy).toHaveBeenCalledTimes(4);
     expect(view.getByText(/done/)).toBeTruthy();
-    expect(view.getByText("已完成")).toBeTruthy();
+    expect(view.getByRole("img", { name: "已完成" })).toBeTruthy();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
@@ -166,19 +193,18 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     const view = render(<TasksTab session={session} />);
     await flushMicrotasks();
 
-    const treeBtn = view.getByRole("button", { name: /会话进程树/ });
-    const historyBtn = view.getByRole("button", { name: /历史任务/ });
+    const treeBtn = view.getByRole("button", { name: /进程/ });
+    const historyBtn = view.getByRole("button", { name: /已结束/ });
     expect(
-      treeBtn.compareDocumentPosition(historyBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+      historyBtn.compareDocumentPosition(treeBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(view.queryByText("完成任务")).toBeNull();
     fireEvent.click(historyBtn);
 
-    const runRow = view.getByText("运行任务").closest("div")?.parentElement;
-    const doneRow = view.getByText("完成任务").closest("div")?.parentElement;
-    if (!runRow || !doneRow) throw new Error("未找到任务行");
+    const runRow = view.getByText("运行任务");
+    const doneRow = view.getByText("完成任务");
 
-    fireEvent.click(within(runRow).getByText("日志"));
+    fireEvent.click(runRow);
     await flushMicrotasks();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
@@ -186,13 +212,13 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     expect(readLogSpy).toHaveBeenCalledTimes(2);
     expect(view.getByText(/poll-1/)).toBeTruthy();
 
-    fireEvent.click(within(runRow).getByText("收起"));
+    fireEvent.click(runRow);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6000);
     });
     expect(readLogSpy).toHaveBeenCalledTimes(2);
 
-    fireEvent.click(within(doneRow).getByText("日志"));
+    fireEvent.click(doneRow);
     await flushMicrotasks();
     expect(readLogSpy).toHaveBeenCalledTimes(3);
     expect(view.getByText("done-log")).toBeTruthy();
@@ -201,7 +227,7 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     });
     expect(readLogSpy).toHaveBeenCalledTimes(3);
 
-    fireEvent.click(within(runRow).getByText("日志"));
+    fireEvent.click(runRow);
     await flushMicrotasks();
     expect(readLogSpy).toHaveBeenCalledTimes(4);
 

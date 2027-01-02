@@ -1,10 +1,9 @@
-// 工作区「任务」标签页：精简列表展示 Hub 托管后台任务/定时器与可折叠会话进程树，默认隐藏内置基础设施进程。
+// 工作区「任务」标签页：后台任务/定时器每个一行，已结束任务与会话进程折叠在下面，默认隐藏内置进程。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
-import { IconButton } from "../../components/controls";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { capabilities } from "../../state/connection";
 import { openDesktopBrowserUrl } from "../../state/desktopBrowser";
@@ -28,11 +27,12 @@ import {
   isInternalInfraProcess,
   processDepths,
   TaskItemRow,
-  validListeningPorts,
   type OwnedBgTask,
 } from "./TaskItemRow";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
+
+const PROC_POLL_INTERVAL_MS = 5000;
 
 const taskKey = (owner: string, id: string) => `${owner}\0${id}`;
 
@@ -72,7 +72,6 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const ownerTitles = useMesh(
     useShallow((s) => {
       const titles: Record<string, string> = {};
-      if (owners.length <= 1) return titles;
       for (const owner of owners) {
         if (owner === session.id) continue;
         titles[owner] = titleOf(s.sessions.find((item) => item.id === owner));
@@ -81,17 +80,17 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     }),
   );
   const [taskSnapshot, setTaskSnapshot] = useState<OwnedBgTask[]>([]);
-  const [list, setList] = useState<SessionProcessEntry[]>([]);
+  // null：进程列表尚未读到。
+  const [procs, setProcs] = useState<SessionProcessEntry[] | null>(null);
+  const [procError, setProcError] = useState<string | null>(null);
   const [treeOpen, setTreeOpen] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [showInternal, setShowInternal] = useState(false);
   const [expandedPids, setExpandedPids] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
-  const [treeLoading, setTreeLoading] = useState(false);
   const [busyKeys, setBusyKeys] = useState<string[]>([]);
-  const [openLogKey, setOpenLogKey] = useState<string | null>(null);
+  const [openKey, setOpenKey] = useState<string | null>(null);
   const [ownerLogRevs, setOwnerLogRevs] = useState<Record<string, number>>({});
-  const [manualLogTick, setManualLogTick] = useState(0);
   const {
     armed: confirmArmed,
     trigger: triggerConfirm,
@@ -109,19 +108,19 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const runningBgCount = runningTasks.length;
   const now = useNow(active && runningBgCount > 0 ? 1000 : null);
 
-  // 仅在正在查看的运行中任务结束归入历史时自动展开历史卡，不覆盖用户随后手动折叠的选择。
-  const openLogInHistory = Boolean(openLogKey && historyTasks.some((t) => t.key === openLogKey));
-  const prevOpenLogRef = useRef<{ key: string | null; inHistory: boolean }>({
+  // 仅在正在查看的运行中任务结束时自动展开「已结束」，不覆盖用户随后手动折叠的选择。
+  const openInHistory = Boolean(openKey && historyTasks.some((t) => t.key === openKey));
+  const prevOpenRef = useRef<{ key: string | null; inHistory: boolean }>({
     key: null,
     inHistory: false,
   });
   useEffect(() => {
-    const prev = prevOpenLogRef.current;
-    prevOpenLogRef.current = { key: openLogKey, inHistory: openLogInHistory };
-    if (openLogKey && openLogInHistory && prev.key === openLogKey && !prev.inHistory) {
+    const prev = prevOpenRef.current;
+    prevOpenRef.current = { key: openKey, inHistory: openInHistory };
+    if (openKey && openInHistory && prev.key === openKey && !prev.inHistory) {
       setShowHistory(true);
     }
-  }, [openLogKey, openLogInHistory]);
+  }, [openKey, openInHistory]);
 
   const guard = useSlotGuard();
   const activeRef = useRef(active);
@@ -150,7 +149,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
 
   const syncTaskUi = useCallback(
     (items: OwnedBgTask[]) => {
-      setOpenLogKey((key) => (key && items.some((item) => item.key === key) ? key : null));
+      setOpenKey((key) => (key && items.some((item) => item.key === key) ? key : null));
       disarmMissing(
         "bg:",
         items.some((t) => isActiveTask(t) && `bg:${t.key}` === liveRef.current.confirmArmed),
@@ -253,19 +252,18 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const refreshTree = useCallback(async () => {
     if (!treeOpen || !connected) return;
     const alive = guard.begin("tree");
-    setTreeLoading(true);
     try {
       const processes = await listSessionProcessTree(session.id);
       if (!alive()) return;
-      setList(processes);
+      setProcs(processes);
+      setProcError(null);
       disarmMissing(
         "proc:",
         processes.some((p) => procKeyOf(p.pid) === liveRef.current.confirmArmed),
       );
     } catch (err) {
-      if (alive()) reportError(err);
-    } finally {
-      if (alive()) setTreeLoading(false);
+      // 定时读取失败写在列表位置，避免每轮都弹提示。
+      if (alive()) setProcError(errorLine(err));
     }
   }, [session.id, connected, treeOpen, disarmMissing, guard]);
 
@@ -273,19 +271,22 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   liveRef.current.refreshOwner = refreshOwner;
   liveRef.current.refreshTree = refreshTree;
 
-  // 失活或重跑时同步作废进程树与各会话后台任务槽位，并复位加载态防刷新按钮永久卡死。
+  // 展开期间定时读取进程列表，上一轮返回后才排下一轮；失活或收起时作废在途回包。
   useEffect(() => {
-    if (!active) {
-      guard.invalidate("tree");
-      setTreeLoading(false);
-      return;
-    }
-    void refreshTree();
-    return () => {
-      guard.invalidate("tree");
-      setTreeLoading(false);
+    if (!active || !treeOpen) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      if (!document.hidden) await refreshTree();
+      if (!disposed) timer = setTimeout(() => void poll(), PROC_POLL_INTERVAL_MS);
     };
-  }, [active, refreshTree, guard]);
+    void poll();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      guard.invalidate("tree");
+    };
+  }, [active, treeOpen, refreshTree, guard]);
 
   useEffect(() => {
     if (!active) {
@@ -337,8 +338,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const toggleTree = useCallback(() => {
     if (treeOpenRef.current) {
       guard.invalidate("tree");
-      setTreeLoading(false);
-      setList([]);
+      setProcs(null);
+      setProcError(null);
       setExpandedPids([]);
       setShowInternal(false);
       setTreeOpen(false);
@@ -418,8 +419,8 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     [canNativeBrowser, isRemoteHub, connected, archived, session.id, guard],
   );
 
-  const toggleTaskLog = useCallback((key: string) => {
-    setOpenLogKey((cur) => (cur === key ? null : key));
+  const toggleTask = useCallback((key: string) => {
+    setOpenKey((cur) => (cur === key ? null : key));
   }, []);
 
   const confirmStopTask = useCallback(
@@ -430,33 +431,16 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     [archived, triggerConfirm, stopTask],
   );
 
+  const list = useMemo(() => procs ?? [], [procs]);
   const userProcs = useMemo(() => list.filter((p) => !isInternalInfraProcess(p.command)), [list]);
   const hiddenInternalCount = list.length - userProcs.length;
   const visibleProcs = showInternal ? list : userProcs;
-  const listeningPortCount = useMemo(
-    () => visibleProcs.reduce((sum, p) => sum + validListeningPorts(p.listening_ports).length, 0),
-    [visibleProcs],
-  );
   // 基于完整进程表计算层级，避免隐藏内置进程切断父链导致子进程塌陷到根级。
   const depths = useMemo(() => processDepths(list, visibleProcs), [list, visibleProcs]);
 
-  const summaryParts: string[] = [];
-  if (runningBgCount > 0) summaryParts.push(`${runningBgCount} 个进行中`);
-  if (treeOpen && visibleProcs.length > 0) summaryParts.push(`${visibleProcs.length} 个进程`);
-  if (treeOpen && listeningPortCount > 0) summaryParts.push(`${listeningPortCount} 个端口`);
-  const summaryText = summaryParts.length > 0 ? summaryParts.join(" · ") : "后台任务";
-
   const renderTaskItem = (task: OwnedBgTask) => {
     const stopKey = `bg:${task.key}`;
-    const isOpen = openLogKey === task.key;
-    const ownerLabel =
-      owners.length > 1
-        ? task.owner === session.id
-          ? "本会话"
-          : (ownerTitles[task.owner] ?? "新会话")
-        : null;
-    const logSyncTick =
-      task.status === "running" ? (ownerLogRevs[task.owner] ?? 0) + manualLogTick : manualLogTick;
+    const ownerLabel = task.owner === session.id ? null : (ownerTitles[task.owner] ?? "新会话");
     return (
       <TaskItemRow
         key={task.key}
@@ -466,11 +450,11 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
         connected={connected}
         readOnly={archived}
         ownerLabel={ownerLabel}
-        logOpen={isOpen}
-        logSyncTick={logSyncTick}
+        open={openKey === task.key}
+        logSyncTick={task.status === "running" ? (ownerLogRevs[task.owner] ?? 0) : 0}
         confirmArmed={confirmArmed === stopKey}
         stopBusy={busyKeys.includes(stopKey)}
-        onToggleLog={toggleTaskLog}
+        onToggle={toggleTask}
         onStopClick={confirmStopTask}
       />
     );
@@ -478,35 +462,35 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
 
   return (
     <div className={`${chrome.root} ${styles.tasksRoot}`}>
-      <div className={styles.header}>
-        <span className={styles.summary}>{summaryText}</span>
-        <IconButton
-          title="刷新"
-          disabled={loading || !connected}
-          onClick={() => {
-            setManualLogTick((n) => n + 1);
-            void refresh();
-            void refreshTree();
-          }}
-        >
-          <Icon name="refresh" size={14} />
-        </IconButton>
-      </div>
-
       <div className={`${chrome.paneList} ${styles.list}`}>
         {runningTasks.length > 0 ? (
+          <div className={styles.rows}>{runningTasks.map(renderTaskItem)}</div>
+        ) : null}
+
+        {historyTasks.length > 0 ? (
           <div className={styles.card}>
-            <div className={styles.sectionHead}>
-              <span>进行中</span>
-              <span className={styles.sectionCount}>{runningTasks.length}</span>
-            </div>
-            <div className={styles.rows}>{runningTasks.map(renderTaskItem)}</div>
+            <button
+              type="button"
+              aria-expanded={showHistory}
+              onClick={() => setShowHistory((v) => !v)}
+              className={styles.treeToggle}
+            >
+              <Icon name={showHistory ? "chevD" : "chevR"} size={13} />
+              <span>已结束</span>
+              <span className={styles.sectionCount}>{historyTasks.length}</span>
+            </button>
+            {showHistory ? (
+              <div className={styles.rows}>{historyTasks.map(renderTaskItem)}</div>
+            ) : null}
           </div>
+        ) : runningTasks.length === 0 && !loading ? (
+          <div className={styles.empty}>暂无后台任务</div>
         ) : null}
 
         <ProcessTreeCard
           treeOpen={treeOpen}
-          treeLoading={treeLoading}
+          loaded={procs !== null}
+          error={procError}
           connected={connected}
           readOnly={archived}
           totalCount={list.length}
@@ -524,28 +508,6 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           onOpenPort={canNativeBrowser ? openPort : undefined}
           isRemoteHub={isRemoteHub}
         />
-
-        {historyTasks.length > 0 ? (
-          <div className={styles.card}>
-            <button
-              type="button"
-              aria-expanded={showHistory}
-              onClick={() => setShowHistory((v) => !v)}
-              className={styles.treeToggle}
-            >
-              <Icon name={showHistory ? "chevD" : "chevR"} size={13} />
-              <span>历史任务</span>
-              <span className={styles.sectionCount}>{historyTasks.length}</span>
-            </button>
-            {showHistory ? (
-              <div className={`${styles.rows} ${styles.historyRows}`}>
-                {historyTasks.map(renderTaskItem)}
-              </div>
-            ) : null}
-          </div>
-        ) : runningTasks.length === 0 && !loading ? (
-          <div className={styles.empty}>暂无后台任务</div>
-        ) : null}
       </div>
     </div>
   );
