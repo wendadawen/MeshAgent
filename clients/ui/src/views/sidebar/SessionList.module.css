@@ -93,13 +93,14 @@
   gap: 2px;
 }
 
-/* 用 visibility 隐藏：禁用态会改写 opacity，断线时不能把它们全露出来。 */
 .groupAct {
-  visibility: hidden;
+  opacity: 0;
+  transition: opacity 0.12s;
 }
 
-.group:focus-within .groupAct {
-  visibility: visible;
+.group:focus-within .groupAct,
+:global([data-kb-focus="1"]) .groupAct:focus-visible {
+  opacity: 1;
 }
 
 .more {
@@ -148,13 +149,13 @@
   }
 
   .group:hover .groupAct {
-    visibility: visible;
+    opacity: 1;
   }
 }
 
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .groupAct {
-    visibility: visible;
+    opacity: 1;
   }
 }
 
