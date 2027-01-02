@@ -610,3 +610,38 @@ async fn renaming_before_index_catches_up_still_saves() -> Result<(), StoreError
     assert_eq!(store.list_sessions(true).await?[0].title, "新标题");
     Ok(())
 }
+
+/// 老库里已有的触发器不会被 `IF NOT EXISTS` 覆盖，升级后打开必须换成当前定义。
+#[tokio::test]
+async fn upgraded_database_replaces_outdated_search_triggers() -> Result<(), StoreError> {
+    let dir = TempDir::new("search-triggers")?;
+    let mut s = sample_session("s-old", "旧标题", "/work", 10, false);
+    let old = SqliteStore::open(dir.path()).await?;
+    old.shutdown_search().await;
+    old.save_session(&s).await?;
+    old.close().await;
+    let raw = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("mesh.db")),
+    )
+    .await
+    .map_err(query_err)?;
+    for ddl in [
+        "DROP TRIGGER search_change",
+        "CREATE TRIGGER search_change AFTER UPDATE OF title,cwd,parent_id ON sessions
+          BEGIN INSERT OR IGNORE INTO search_pending VALUES(new.id,'meta'); END",
+    ] {
+        sqlx::query(ddl).execute(&raw).await.map_err(query_err)?;
+    }
+    raw.close().await;
+
+    let store = SqliteStore::open(dir.path()).await?;
+    store.shutdown_search().await;
+    sqlx::query("INSERT OR IGNORE INTO search_pending VALUES('s-old','meta')")
+        .execute(&store.pool)
+        .await
+        .map_err(query_err)?;
+    s.title = "新标题".into();
+    store.save_session(&s).await?;
+    assert_eq!(store.list_sessions(true).await?[0].title, "新标题");
+    Ok(())
+}

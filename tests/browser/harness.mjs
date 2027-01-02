@@ -108,14 +108,19 @@ async function link(browser, name, env, cleanups, log, hubId, fail) {
     cleanups,
     log,
   );
+  const phone = name === "phone";
   const page = await browser.newPage({
-    viewport: { width: name === "desktop" ? 1440 : 390, height: 820 },
+    viewport: { width: phone ? 390 : 1440, height: 820 },
+    deviceScaleFactor: phone ? 3 : 1,
+    hasTouch: phone,
+    isMobile: phone,
     serviceWorkers: "block",
   });
   page.setDefaultTimeout(deadline);
   page.on("pageerror", fail);
   page.on("console", (msg) => log(name, msg.type(), msg.text()));
   const pending = new Map();
+  const holds = new Map();
   let id = 0;
   const events = new EventEmitter();
   let dispatch = Promise.resolve();
@@ -164,13 +169,15 @@ async function link(browser, name, env, cleanups, log, hubId, fail) {
     const type = params.command?.type ?? method;
     log(name, seq, type, params.command?.session_id);
     try {
-      return await bounded(
+      const result = await bounded(
         new Promise((resolve, reject) => {
           pending.set(seq, { resolve, reject, type, params });
           stdin.write(JSON.stringify({ id: seq, method, params }) + "\n");
         }),
         type + " 没有响应",
       );
+      await holds.get(type);
+      return result;
     } finally {
       pending.delete(seq);
     }
@@ -207,6 +214,15 @@ async function link(browser, name, env, cleanups, log, hubId, fail) {
   return {
     page,
     wait: (type) => bounded(once(events, type), name + " 未收到 " + type),
+    /** 扣住某类响应，调用返回值后才交给页面，用来在数据到达前固定取样。 */
+    hold(type) {
+      const gate = Promise.withResolvers();
+      holds.set(type, gate.promise);
+      return () => {
+        holds.delete(type);
+        gate.resolve();
+      };
+    },
     command: (command) => invoke("mesh_send_command", { hubId, command }),
   };
 }

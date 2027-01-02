@@ -1,6 +1,15 @@
-// 回合内联性能摘要与逐次推理明细表：双端统一精简直出耗时、TPS、输入/输出与缓存命中率，多步明细按需展开。
+// 回合内联性能摘要与逐次推理明细表：双端统一精简直出耗时、速度、首字时间、输入/输出与缓存命中率，窄屏按优先级隐藏，多步明细按需展开。
 
-import { memo, useCallback, type MouseEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type MouseEvent,
+  type RefObject,
+} from "react";
+import { observeElementResize } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import {
   formatCacheSummary,
@@ -11,8 +20,14 @@ import {
   relCompact,
   tokens,
 } from "../../lib/format";
-import { calcFinishedTokRate } from "../../state/timing";
-import { MAX_TURN_INFERENCES, calcTurnInferences, formatStreamMs } from "../../state/timing";
+import {
+  MAX_TURN_INFERENCES,
+  calcFinishedTokRate,
+  calcTurnInferences,
+  calcTurnTiming,
+  formatStreamMs,
+  formatTtft,
+} from "../../state/timing";
 import type { TurnEntry } from "../../state/types";
 import { useScheduledText } from "../hooks";
 import styles from "./TurnTiming.module.css";
@@ -55,6 +70,43 @@ export const TurnTimeLabel = memo(function TurnTimeLabel(props: {
   );
 });
 
+/** 放不下时的隐藏顺序：自低优先级到高优先级，速度最后才隐藏；时间与步数按钮从不隐藏。 */
+const FIT_HIDE_ORDER = ["cache", "input", "output", "ttft", "speed"] as const;
+
+/** 先全部显示，再按优先级逐项隐藏直到不溢出。隐藏项 rect 为 0，不影响判断。 */
+function fitMetrics(strip: HTMLElement | null): void {
+  if (!strip) return;
+  const items = FIT_HIDE_ORDER.map((key) =>
+    strip.querySelector<HTMLElement>(`[data-fit="${key}"]`),
+  );
+  for (const item of items) {
+    if (item) item.hidden = false;
+  }
+  // 子项按文档顺序排列且不换行，任一子项右边界越过条带即溢出；留 1px 余量防亚像素裁切。
+  const overflowing = () => {
+    const limit = strip.getBoundingClientRect().right - 1;
+    return Array.from(strip.children).some((el) => el.getBoundingClientRect().right > limit);
+  };
+  for (const item of items) {
+    if (!overflowing()) return;
+    if (item) item.hidden = true;
+  }
+}
+
+/** 每次渲染后校正内容；父容器宽度变化时重算（只观察父容器，避免随隐藏项收缩形成回环）。 */
+function useFitMetrics(stripRef: RefObject<HTMLDivElement | null>): void {
+  useLayoutEffect(() => {
+    fitMetrics(stripRef.current);
+  });
+  useEffect(
+    () =>
+      observeElementResize(stripRef.current?.parentElement ?? null, () =>
+        fitMetrics(stripRef.current),
+      ),
+    [stripRef],
+  );
+}
+
 export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   turn: TurnEntry;
   finishedAt: number;
@@ -67,7 +119,12 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   onToggleSteps: (e: MouseEvent<HTMLButtonElement>) => void;
 }) {
   const { turn } = props;
+  const stripRef = useRef<HTMLDivElement>(null);
+  useFitMetrics(stripRef);
   const rate = calcFinishedTokRate(turn);
+  const ttft = calcTurnTiming(turn).ttft;
+  const hasTtft = ttft.value !== null;
+  const ttftText = formatTtft(ttft);
   const inferences = calcTurnInferences(turn);
   const usage = turn.usage;
   const inTok = usage ? safeNonNeg(usage.input_tokens) : 0;
@@ -97,6 +154,7 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
 
   return (
     <div
+      ref={stripRef}
       className={props.tone === "error" ? `${styles.strip} ${styles.stripErr}` : styles.strip}
       role="group"
       aria-label="本轮性能摘要"
@@ -113,30 +171,54 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
       />
 
       {rateText ? (
-        <span className={styles.val} title={`生成速率 ${rateText}`}>
+        <span
+          className={`${styles.val} ${styles.speed}`}
+          data-fit="speed"
+          title={`速度 ${rateText}`}
+        >
           {rateText}
+        </span>
+      ) : null}
+
+      {hasTtft ? (
+        <span
+          className={`${styles.val} ${styles.ttft}`}
+          data-fit="ttft"
+          title={`首字时间 ${ttftText}`}
+        >
+          首字 {ttftText}
         </span>
       ) : null}
 
       {usage ? (
         <>
-          <span className={styles.tokenPair}>
-            <span className={styles.val} title={`输入 ${tokens(inTok)}`}>
-              <span className={styles.arrow} aria-hidden="true">
-                ↑
-              </span>
-              {tokens(inTok)}
+          <span
+            className={`${styles.val} ${styles.inp}`}
+            data-fit="input"
+            title={`输入 ${tokens(inTok)}`}
+          >
+            <span className={styles.arrow} aria-hidden="true">
+              ↑
             </span>
-            <span className={styles.val} title={`输出 ${tokens(outTok)}`}>
-              <span className={styles.arrow} aria-hidden="true">
-                ↓
-              </span>
-              {tokens(outTok)}
+            {tokens(inTok)}
+          </span>
+          <span
+            className={`${styles.val} ${styles.outp}`}
+            data-fit="output"
+            title={`输出 ${tokens(outTok)}`}
+          >
+            <span className={styles.arrow} aria-hidden="true">
+              ↓
             </span>
+            {tokens(outTok)}
           </span>
           {cacheText ? (
-            <span className={styles.item} title={`缓存：${cacheText}`}>
-              <span className={styles.val}>{cacheHitLabel ?? cacheText}</span>
+            <span
+              className={`${styles.val} ${styles.cache}`}
+              data-fit="cache"
+              title={`缓存：${cacheText}`}
+            >
+              {cacheHitLabel ?? cacheText}
             </span>
           ) : null}
         </>
