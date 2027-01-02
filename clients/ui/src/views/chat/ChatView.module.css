@@ -118,7 +118,8 @@
 }
 
 /* 跟随底部时由脚本贴底；阅读时交给浏览器锚定，上方内容变高也不动。 */
-.scroll[data-follow] {
+.scroll[data-follow],
+.flow[data-reanchor] {
   overflow-anchor: none;
 }
 

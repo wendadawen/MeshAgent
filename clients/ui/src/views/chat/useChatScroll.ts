@@ -64,6 +64,25 @@ const maxTop = (el: HTMLElement) => el.scrollHeight - el.clientHeight;
 const scrolls = (el: HTMLElement) =>
   el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY);
 
+/** 让浏览器丢掉现有的滚动锚点，下次布局时重新挑。 */
+function reanchor(flow: HTMLElement) {
+  flow.toggleAttribute("data-reanchor", true);
+  void flow.offsetHeight;
+  flow.removeAttribute("data-reanchor");
+}
+
+/** scrollTop 变大而记下的消息在屏幕上没跟着动：是浏览器在补偿上方高度，不是人滚的。 */
+function compensated(box: HTMLElement, reading: ReturnType<typeof capturePosition>, by: number) {
+  if (!reading?.node.isConnected) return false;
+  const viewTop = box.getBoundingClientRect().top;
+  const { top, bottom } = reading.node.getBoundingClientRect();
+  const moved = Math.min(
+    Math.abs(top - viewTop - reading.at.top),
+    Math.abs(bottom - viewTop - reading.at.bottom),
+  );
+  return moved < by / 2;
+}
+
 /** 起点到滚动容器之间，能纵向滚动的内层容器（由内到外）。 */
 function innerScrollers(from: EventTarget | null, box: HTMLElement): HTMLElement[] {
   const found: HTMLElement[] = [];
@@ -264,7 +283,13 @@ export function useChatScroll(options: ChatScrollOptions) {
       // 内容变矮被夹回来时仍然在底部；往上移了又不在底部，只能是人滚的。
       if (top >= lastTop.current - 1 || atBottom(el)) return;
       setFollow(false);
-    } else if (top > lastTop.current && atBottom(el)) setFollow(true);
+    } else if (
+      top > lastTop.current &&
+      atBottom(el) &&
+      !compensated(el, reading.current, top - lastTop.current)
+    ) {
+      setFollow(true);
+    }
     refresh(el);
   }, [atBottom, refresh, setFollow]);
 
@@ -272,6 +297,15 @@ export function useChatScroll(options: ChatScrollOptions) {
     topSpacerRef.current?.style.setProperty("--v-h", `${range.topPx}px`);
     bottomSpacerRef.current?.style.setProperty("--v-h", `${range.bottomPx}px`);
   }, [range.topPx, range.bottomPx]);
+
+  // 视口整个落在占位垫片里时（拖滚动条、快速甩动），浏览器把锚点挂在外层容器上，下次滚动前不再重挑，
+  // 之后上方变高就整屏跳走。消息一挂上就让它重挑。
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    if (!el || !flow.current || follow.current || reading.current) return;
+    reading.current = capturePosition(el, flow.current);
+    if (reading.current) reanchor(flow.current);
+  }, [range.start, range.end]);
 
   // 每次提交后立刻贴底，绘制前不会露出离底的一帧，也不会把内容变矮误认成人在上滚。
   useLayoutEffect(() => {
