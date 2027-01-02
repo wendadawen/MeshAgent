@@ -123,7 +123,7 @@ describe("核心交互与工作区能力回归", () => {
     view.unmount();
   });
 
-  it("QueueTray 支持原地编辑、搁置态继续队列与撤回", async () => {
+  it("QueueTray 支持原地编辑、编辑时仅展示当前条目、搁置态继续队列与撤回", async () => {
     const onEdit = vi.fn(async () => true);
     const onReturn = vi.fn();
     const onResume = vi.fn(async () => true);
@@ -132,7 +132,10 @@ describe("核心交互与工作区能力回归", () => {
     render(
       <QueueTray
         sessionId="s1"
-        queue={[{ id: "q1", text: "第一条排队", images: [] }]}
+        queue={[
+          { id: "q1", text: "第一条排队", images: [] },
+          { id: "q2", text: "第二条排队", images: [] },
+        ]}
         held={true}
         interactive={true}
         archived={false}
@@ -143,17 +146,20 @@ describe("核心交互与工作区能力回归", () => {
       />,
     );
 
-    expect(screen.getByText("队列已暂停 · 1 条")).toBeTruthy();
+    expect(screen.getByText("队列已暂停 · 2 条")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "继续队列" }));
     await waitFor(() => expect(onResume).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(screen.getByTitle("编辑排队消息"));
-    const input = screen.getByLabelText("编辑排队消息") as HTMLInputElement;
+    fireEvent.click(screen.getAllByTitle("编辑排队消息")[0]!);
+    expect(screen.queryByText("第二条排队")).toBeNull();
+    expect(screen.queryByRole("button", { name: /展开|收起/ })).toBeNull();
+    const input = screen.getByLabelText("编辑排队消息") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "修改后内容" } });
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(onEdit).toHaveBeenCalledWith("q1", "修改后内容"));
+    expect(screen.getByText("第二条排队")).toBeTruthy();
 
-    fireEvent.click(screen.getByTitle("撤回到输入框"));
+    fireEvent.click(screen.getAllByTitle("撤回到输入框")[0]!);
     expect(onReturn).toHaveBeenCalledWith(expect.objectContaining({ id: "q1" }));
   });
 

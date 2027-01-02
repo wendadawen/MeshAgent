@@ -15,6 +15,29 @@ import { useMesh } from "../../state/store";
 import type { QueuedMessage } from "../../state/types";
 import styles from "./QueueTray.module.css";
 
+/** 编辑框高度受限时保证光标所在行留在可视区域内。 */
+function revealEditCaret(el: HTMLTextAreaElement) {
+  if (el.scrollHeight <= el.clientHeight) return;
+  const pos = el.selectionEnd ?? el.value.length;
+  if (pos >= el.value.length) {
+    el.scrollTop = el.scrollHeight;
+    return;
+  }
+  if (pos <= 0) {
+    el.scrollTop = 0;
+    return;
+  }
+  const totalLines = el.value.split("\n").length;
+  const caretLine = el.value.slice(0, pos).split("\n").length;
+  const approxY = ((caretLine - 0.5) / totalLines) * el.scrollHeight;
+  const pad = 12;
+  if (approxY < el.scrollTop + pad) {
+    el.scrollTop = Math.max(0, approxY - pad);
+  } else if (approxY > el.scrollTop + el.clientHeight - pad) {
+    el.scrollTop = approxY - el.clientHeight + pad;
+  }
+}
+
 /** 输入舱排队消息操作 Hook：按 item.id 互斥锁住编辑、提权与撤回，并支持搁置态续队。 */
 export function useComposerQueue(sid: string, onReturned: () => void) {
   const { busyKeys, run } = useKeyedLock(reportError);
@@ -147,6 +170,31 @@ export const QueueTray = memo(function QueueTray(props: {
     if (!el) return;
     el.focus({ preventScroll: true });
     el.setSelectionRange(el.value.length, el.value.length);
+    revealEditCaret(el);
+    if (typeof ResizeObserver === "undefined") return;
+    let prevW = el.clientWidth;
+    let prevH = el.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      const widthChanged = w !== prevW;
+      if (widthChanged) {
+        prevW = w;
+        const prevTop = el.scrollTop;
+        el.style.setProperty("--q-ta-h", "0px");
+        const nextH = Math.max(0, el.scrollHeight);
+        lastTaHRef.current = nextH;
+        if (nextH > 0) el.style.setProperty("--q-ta-h", `${nextH}px`);
+        else el.style.removeProperty("--q-ta-h");
+        el.scrollTop = prevTop;
+      }
+      if (widthChanged || h !== prevH) {
+        prevH = el.clientHeight;
+        if (document.activeElement === el) revealEditCaret(el);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [editingId]);
 
   // 退出原地编辑后在桌面端安全归还焦点（仅当焦点落回 body 且无模态浮层时生效）。
@@ -195,13 +243,14 @@ export const QueueTray = memo(function QueueTray(props: {
     }
     if (!shrank || lastTaHRef.current === 0) {
       const sh = el.scrollHeight;
-      if (sh <= el.clientHeight + 1) return;
-      if (sh > 0 && sh !== lastTaHRef.current) {
+      if (sh > el.clientHeight + 1 && sh !== lastTaHRef.current) {
         lastTaHRef.current = sh;
         el.style.setProperty("--q-ta-h", `${sh}px`);
       }
+      if (!switchedItem && document.activeElement === el) revealEditCaret(el);
       return;
     }
+    const prevTop = el.scrollTop;
     el.style.setProperty("--q-ta-h", "0px");
     const nextH = Math.max(0, el.scrollHeight);
     if (nextH > 0) {
@@ -211,14 +260,17 @@ export const QueueTray = memo(function QueueTray(props: {
       lastTaHRef.current = 0;
       el.style.removeProperty("--q-ta-h");
     }
+    el.scrollTop = prevTop;
+    if (document.activeElement === el) revealEditCaret(el);
   }, [editingId, draftText]);
 
   const count = queue.length + sending.length;
   if (count === 0) return null;
 
   const canMutate = interactive && !archived;
+  const editingItem = editingId ? (queue.find((it) => it.id === editingId) ?? null) : null;
   const showHeader = held || count > 1;
-  const collapseMobile = count > 1 && !mobileExpanded && editingId === null;
+  const collapseMobile = count > 1 && !mobileExpanded;
 
   const saving = savingId !== null && savingId === editingId;
 
@@ -226,7 +278,6 @@ export const QueueTray = memo(function QueueTray(props: {
     if (!canMutate || isBusy?.(item.id) || savingIdRef.current !== null) return;
     setEditingId(item.id);
     setDraftText(item.text);
-    setMobileExpanded(true);
   };
 
   const cancelEdit = () => {
@@ -310,19 +361,12 @@ export const QueueTray = memo(function QueueTray(props: {
                 {resuming ? "恢复中…" : "继续队列"}
               </button>
             ) : null}
-            {count > 1 ? (
+            {count > 1 && !editingItem ? (
               <button
                 type="button"
                 className={styles.mobileToggle}
                 aria-expanded={!collapseMobile}
-                disabled={saving && mobileExpanded}
-                onClick={() => {
-                  if (mobileExpanded && editingId !== null) {
-                    if (savingIdRef.current !== null) return;
-                    cancelEdit();
-                  }
-                  setMobileExpanded((v) => !v);
-                }}
+                onClick={() => setMobileExpanded((v) => !v)}
               >
                 {!collapseMobile ? "收起" : "展开"}
                 <Icon name={!collapseMobile ? "chevD" : "chevR"} size={12} />
@@ -331,50 +375,47 @@ export const QueueTray = memo(function QueueTray(props: {
           </span>
         </div>
       ) : null}
-      <div
-        className={collapseMobile ? `${styles.list} ${styles.listCollapsedMobile}` : styles.list}
-      >
-        {queue.map((item) => {
-          const isEditing = editingId === item.id;
-          const itemBusy = Boolean(isBusy?.(item.id));
-          const hasImages = item.images.length > 0;
-          if (isEditing) {
-            return (
-              <div key={item.id} className={`${styles.row} ${styles.rowEdit}`}>
-                <textarea
-                  ref={editInputRef}
-                  rows={1}
-                  className={styles.editInput}
-                  value={draftText}
-                  disabled={!canMutate || saving || itemBusy}
-                  aria-label="编辑排队消息"
-                  placeholder={hasImages ? "补充文字说明…" : "输入消息内容…"}
-                  onChange={(e) => setDraftText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (shouldIgnoreImeKeyDown(e)) return;
-                    if (
-                      e.key === "Enter" &&
-                      capabilities().hasHardwareKeyboard &&
-                      !e.shiftKey &&
-                      !e.metaKey &&
-                      !e.ctrlKey &&
-                      !e.altKey
-                    ) {
-                      e.preventDefault();
-                      void commitEdit(item);
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      cancelEdit();
-                    }
-                  }}
-                />
+      {editingItem ? (
+        (() => {
+          const itemBusy = Boolean(isBusy?.(editingItem.id));
+          const hasImages = editingItem.images.length > 0;
+          return (
+            <div className={styles.editRow}>
+              <textarea
+                ref={editInputRef}
+                rows={1}
+                className={styles.editInput}
+                value={draftText}
+                disabled={!canMutate || saving || itemBusy}
+                aria-label="编辑排队消息"
+                placeholder={hasImages ? "补充文字说明…" : "输入消息内容…"}
+                onChange={(e) => setDraftText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (shouldIgnoreImeKeyDown(e)) return;
+                  if (
+                    e.key === "Enter" &&
+                    capabilities().hasHardwareKeyboard &&
+                    !e.shiftKey &&
+                    !e.metaKey &&
+                    !e.ctrlKey &&
+                    !e.altKey
+                  ) {
+                    e.preventDefault();
+                    void commitEdit(editingItem);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelEdit();
+                  }
+                }}
+              />
+              <span className={styles.acts}>
                 <IconButton
                   size="row"
                   title="保存"
                   aria-label="保存"
                   disabled={!canMutate || saving || itemBusy || (!draftText.trim() && !hasImages)}
-                  onClick={() => void commitEdit(item)}
+                  onClick={() => void commitEdit(editingItem)}
                 >
                   <Icon name="check" size={13} />
                 </IconButton>
@@ -387,56 +428,63 @@ export const QueueTray = memo(function QueueTray(props: {
                 >
                   <Icon name="x" size={13} />
                 </IconButton>
-              </div>
-            );
-          }
-
-          return (
-            <div key={item.id} className={styles.row}>
-              <QueueItemLabel item={item} tagged={!showHeader} />
-              <span className={styles.acts}>
-                {onSendNow ? (
-                  <IconButton
-                    size="row"
-                    title="立即发送"
-                    aria-label="立即发送"
-                    disabled={!canMutate || itemBusy}
-                    onClick={() => onSendNow(item)}
-                  >
-                    <Icon name="up" size={13} />
-                  </IconButton>
-                ) : null}
-                <IconButton
-                  size="row"
-                  title="编辑排队消息"
-                  aria-label="编辑排队消息"
-                  disabled={!canMutate || itemBusy}
-                  onClick={() => beginEdit(item)}
-                >
-                  <Icon name="compose" size={13} />
-                </IconButton>
-                <IconButton
-                  size="row"
-                  title="撤回到输入框"
-                  aria-label="撤回到输入框"
-                  disabled={!canMutate || itemBusy}
-                  onClick={() => onReturn(item)}
-                >
-                  <Icon name="restore" size={13} />
-                </IconButton>
               </span>
             </div>
           );
-        })}
-        {sending.map((item) => (
-          <div key={item.key} className={styles.row}>
-            <QueueItemLabel item={item} tagged={!showHeader} />
-            <span className={styles.sending} role="status" aria-label="发送中">
-              <Icon name="spin" size={12} spin />
-            </span>
-          </div>
-        ))}
-      </div>
+        })()
+      ) : (
+        <div
+          className={collapseMobile ? `${styles.list} ${styles.listCollapsedMobile}` : styles.list}
+        >
+          {queue.map((item) => {
+            const itemBusy = Boolean(isBusy?.(item.id));
+            return (
+              <div key={item.id} className={styles.row}>
+                <QueueItemLabel item={item} tagged={!showHeader} />
+                <span className={styles.acts}>
+                  {onSendNow ? (
+                    <IconButton
+                      size="row"
+                      title="立即发送"
+                      aria-label="立即发送"
+                      disabled={!canMutate || itemBusy}
+                      onClick={() => onSendNow(item)}
+                    >
+                      <Icon name="up" size={13} />
+                    </IconButton>
+                  ) : null}
+                  <IconButton
+                    size="row"
+                    title="编辑排队消息"
+                    aria-label="编辑排队消息"
+                    disabled={!canMutate || itemBusy}
+                    onClick={() => beginEdit(item)}
+                  >
+                    <Icon name="compose" size={13} />
+                  </IconButton>
+                  <IconButton
+                    size="row"
+                    title="撤回到输入框"
+                    aria-label="撤回到输入框"
+                    disabled={!canMutate || itemBusy}
+                    onClick={() => onReturn(item)}
+                  >
+                    <Icon name="restore" size={13} />
+                  </IconButton>
+                </span>
+              </div>
+            );
+          })}
+          {sending.map((item) => (
+            <div key={item.key} className={styles.row}>
+              <QueueItemLabel item={item} tagged={!showHeader} />
+              <span className={styles.sending} role="status" aria-label="发送中">
+                <Icon name="spin" size={12} spin />
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 });
