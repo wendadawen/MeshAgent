@@ -301,6 +301,8 @@ pub enum DecisionActor {
     #[default]
     Human,
     ParentSession,
+    /// 超时无人回答，Hub 代为回复。
+    Hub,
 }
 
 /// 工具审批决策。
@@ -374,7 +376,7 @@ pub struct QuestionRequest {
     /// 为 `true` 时正常结束本轮后保留卡片不取消，回答时自动作为下一条纯文本消息发出。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub deferred: bool,
-    /// 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
+    /// 子会话提问由父会话回答时为 `true`，不进入用户待处理；顶层会话为 `false`。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub awaiting_parent: bool,
     #[cfg_attr(test, ts(type = "number"))]

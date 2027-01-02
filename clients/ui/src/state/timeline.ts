@@ -314,8 +314,6 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
         by: ev.resolved_by ?? "human",
         resolvedAt: env.ts,
       });
-    case "request_escalated":
-      return resolveOrStash(t, ev.request_id, { kind: "escalated" });
     case "context_updated": {
       if (ev.measured === false && !ev.reset) return t;
       const measured = ev.measured !== false;
@@ -464,9 +462,7 @@ function resolveOrStash(t: Timeline, id: string, decision: OrphanDecision): Time
       }
     }
   } else if (!t.loaded || t.hasMore) {
-    const prev = t.orphanDecisions?.[key];
-    if (!prev || decision.kind !== "escalated")
-      t.orphanDecisions = { ...t.orphanDecisions, [key]: decision };
+    t.orphanDecisions = { ...t.orphanDecisions, [key]: decision };
   }
   return t;
 }

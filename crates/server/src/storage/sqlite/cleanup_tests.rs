@@ -202,3 +202,43 @@ async fn unclean_restart_checks_integrity_before_writing() -> Result<(), Box<dyn
     assert!(err.to_string().contains("完整性校验失败"), "{err}");
     Ok(())
 }
+
+#[tokio::test]
+async fn escalation_events_are_removed_and_keep_question_with_user()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = test_support::TempDir::new("drop-escalations")?;
+    let store = SqliteStore::open(dir.path()).await?;
+    let question = |id: &str| {
+        format!(
+            r#"{{"type":"question_requested","request":{{"id":"{id}","session_id":"s","items":[],"deferred":true,"awaiting_parent":true,"created_at":1}}}}"#
+        )
+    };
+    sqlx::query(
+        "INSERT INTO events(ts,session_id,event_type,payload_json) VALUES \
+         (1,'s','question_requested',?),(2,'s','question_requested',?),\
+         (3,'s','request_escalated','{\"type\":\"request_escalated\",\"request_id\":\"up\"}')",
+    )
+    .bind(question("up"))
+    .bind(question("kept"))
+    .execute(&store.pool)
+    .await?;
+    sqlx::query("DELETE FROM meta WHERE key='escalations_removed'")
+        .execute(&store.pool)
+        .await?;
+    store.close().await;
+
+    let store = SqliteStore::open(dir.path()).await?;
+    let flags: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT json_extract(payload_json,'$.request.id'), \
+                json_extract(payload_json,'$.request.awaiting_parent') \
+         FROM events ORDER BY seq",
+    )
+    .fetch_all(&store.pool)
+    .await?;
+    assert_eq!(flags, [("up".into(), false), ("kept".into(), true)]);
+    assert_eq!(
+        store.get_meta("escalations_removed").await?.as_deref(),
+        Some("1")
+    );
+    Ok(())
+}

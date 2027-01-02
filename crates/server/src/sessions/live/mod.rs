@@ -143,6 +143,13 @@ impl LiveState {
         self.pending_questions.iter().any(|q| !q.deferred)
     }
 
+    /// 是否有阻塞提问在等用户（等父会话回答的不算）。
+    pub(in crate::sessions) fn has_user_blocking_questions(&self) -> bool {
+        self.pending_questions
+            .iter()
+            .any(|q| !q.deferred && !q.awaiting_parent)
+    }
+
     pub(in crate::sessions) fn flush_wait_if_clear(&mut self) {
         if self.pending.is_empty()
             && !self.has_blocking_questions()

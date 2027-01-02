@@ -117,6 +117,7 @@ pub(crate) struct FakeDriverConfig {
     pub interrupt_gate: Option<Gate>,
     pub probe_gate: Option<ArmedGate>,
     pub turn_hook: Option<TurnHook>,
+    pub steer_hook: Option<TurnHook>,
 }
 
 impl FakeDriverConfig {
@@ -147,6 +148,7 @@ impl FakeDriverConfig {
             interrupt_gate: None,
             probe_gate: None,
             turn_hook: None,
+            steer_hook: None,
         }
     }
 

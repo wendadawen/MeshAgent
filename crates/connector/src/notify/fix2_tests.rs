@@ -415,23 +415,6 @@ fn v50_842_v50_844_v50_845_and_s107_n1_n2_n3_n7() {
         )
         .is_empty()
     );
-
-    // N7 (q-esc): 跨重连上报的异步提问在补齐窗口内保留 deferred 属性
-    let _ = send(&n, "h5", 1, Some("c1"), question("q-esc", "c1", true, true));
-    n.on_connected("h5", 10);
-    let _ = send(
-        &n,
-        "h5",
-        2,
-        Some("c1"),
-        Event::RequestEscalated {
-            request_id: "q-esc".into(),
-        },
-    );
-    let _ = send(&n, "h5", 3, Some("c1"), finish("ct1", true, false, None));
-    let (sum, _) = n.process_envelope("h5", &env(10, None, Event::BgTasksChanged));
-    assert_eq!(sum.len(), 1);
-    assert_eq!(sum[0].body, "有 1 条待处理的审批或提问");
 }
 
 #[tokio::test(start_paused = true)]

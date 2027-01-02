@@ -15,6 +15,6 @@ items: Array<QuestionItem>,
  */
 deferred: boolean, 
 /**
- * 子会话提问先由父会话裁决期间为 `true`；上报给人或顶层会话为 `false`。
+ * 子会话提问由父会话回答时为 `true`，不进入用户待处理；顶层会话为 `false`。
  */
 awaiting_parent: boolean, created_at: number, };

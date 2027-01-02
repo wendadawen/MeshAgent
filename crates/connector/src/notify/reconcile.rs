@@ -47,7 +47,6 @@ impl HubNotifyState {
         if self.sessions.archived(session_id) {
             return;
         }
-        let sid = session_id.map(str::to_owned);
         match event {
             Event::ApprovalRequested { request } => {
                 // 已由 ListPending 在 reconciled_seq 对账过的历史请求绝不重放为补齐幽灵通知。
@@ -59,31 +58,10 @@ impl HubNotifyState {
                 if seq <= self.reconciled_seq {
                     return;
                 }
-                let id = request.id.trim();
-                if !id.is_empty() && request.deferred {
-                    let key = (sid, id.to_owned());
-                    if !self.catchup_deferred.contains(&key) {
-                        if self.catchup_deferred.len() >= MAX_DEDUP_KEYS {
-                            self.catchup_deferred.pop_front();
-                        }
-                        self.catchup_deferred.push_back(key);
-                    }
-                }
                 if !request.awaiting_parent {
+                    let id = request.id.trim();
                     self.record_catchup_request(seq, session_id, id, true, request.deferred);
                 }
-            }
-            Event::RequestEscalated { request_id } => {
-                if seq <= self.reconciled_seq {
-                    return;
-                }
-                let id = request_id.trim();
-                let key = (sid, id.to_owned());
-                let deferred = !id.is_empty()
-                    && (self.catchup_deferred.contains(&key)
-                        || self.active_deferred_questions.contains_key(&key)
-                        || self.hidden_deferred_questions.contains(&key));
-                self.record_catchup_request(seq, session_id, id, true, deferred);
             }
             Event::TurnFinished {
                 ok, interrupted, ..
@@ -110,8 +88,6 @@ impl HubNotifyState {
         self.catchup_pending.retain(keep);
         self.resync_backup_pending.retain(keep);
         if !keep_deferred {
-            self.catchup_deferred
-                .retain(|(sid, _)| sid.as_deref() != Some(target));
             self.drop_session_deferred(target, up_to_seq);
         }
     }
@@ -119,12 +95,10 @@ impl HubNotifyState {
     pub(super) fn clear_catchup_pending(&mut self) {
         self.catchup_pending.clear();
         self.resync_backup_pending.clear();
-        self.catchup_deferred.clear();
     }
 
     pub(super) fn finish_catchup(&mut self, hub_id: &str, prefs: NotifyPrefs) -> Vec<BuiltNotice> {
         self.catchup_until = None;
-        self.catchup_deferred.clear();
         let mut out: Vec<_> = self
             .completions
             .drain(..)

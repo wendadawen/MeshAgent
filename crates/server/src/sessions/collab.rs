@@ -23,6 +23,7 @@ pub(in crate::sessions) use live::{publish_collab_turn_locked, settle_turn_atomi
 pub use questions::PendingCollabQuestion;
 pub(super) use questions::check_parent_answer;
 pub use read::CollabTurnOutput;
+pub use wake::QuestionDelivery;
 
 pub const DELEGATED_MODELS_KEY: &str = "delegated_models";
 pub(super) const MAX_COLLAB_ERROR_CHARS: usize = 512;

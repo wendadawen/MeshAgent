@@ -30,7 +30,7 @@ async fn unhandled_len(
 
 #[tokio::test]
 async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h
@@ -49,14 +49,8 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
     let sys_before =
         count_parent_system_turns(&h.manager, &mut rx, &parent.id, "before-revoke-barrier").await?;
 
-    // 撤销全部授权：待处理提问应立即转人工；人工回答后子轮次完成，不得唤醒父也不得标记 handled。
+    // 撤销全部授权后提问仍可由用户回答，子轮次完成不得唤醒父也不得标记 handled。
     h.set_delegated(BTreeMap::new()).await?;
-    wait_session_ev(
-        &mut rx,
-        &child_id,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &q_id),
-    )
-    .await?;
     h.manager
         .respond_question(&child_id, &q_id, "人工回答继续")
         .await
@@ -124,15 +118,15 @@ async fn revoking_delegation_preserves_unhandled_turns_until_reauthorized() -> R
 }
 
 #[tokio::test]
-async fn child_question_never_writes_user_message_or_old_queue_and_escalates_when_paused()
+async fn child_question_never_writes_user_message_and_parent_may_answer_while_busy()
 -> Result<(), String> {
-    let h = make_harness(Duration::from_millis(250)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h.create_parent("提问边界父", PermissionMode::Auto).await?;
 
     // 1. 父会话忙且有真人排队时子提问：不写 UserMessage、不塞 system_queue；运行中父仍可直接代答。
-    let (busy_child, bq_id) = with_gated_parent(
+    with_gated_parent(
         &h.manager,
         &mut rx,
         &parent.id,
@@ -156,7 +150,6 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
                     &json!({
                         "child_id": busy_child,
                         "request_id": bq_id,
-                        "action": "answer",
                         "answer": "父忙中主动代答"
                     }),
                 )
@@ -180,7 +173,7 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
                     &json!({ "child_id": busy_child, "turn_id": busy_turn }),
                 )
                 .await?;
-            Ok((busy_child, bq_id))
+            Ok(())
         },
     )
     .await?;
@@ -202,110 +195,6 @@ async fn child_question_never_writes_user_message_or_old_queue_and_escalates_whe
         count_user_messages(&h.manager, &parent.id).await?,
         3,
         "子提问绝不可冒充 UserMessage（仅 3 条真实用户输入）"
-    );
-
-    // 2. 请求已结束时调用受限原语返回 Ok(false)，不唤醒也不写 UserMessage。
-    assert!(
-        !h.manager
-            .try_collab_wake_for_question(&parent.id, &busy_child, &bq_id, 0, || Some(
-                "ended-question".into()
-            ))
-            .await
-            .map_err(err)?
-    );
-
-    // 3. 父会话停止（暂停自动继续）后新到子提问：直接上报给人，不唤醒父也不写 UserMessage。
-    h.manager
-        .send_message(&parent.id, "[ask_question]", Vec::new(), false)
-        .await
-        .map_err(err)?;
-    wait_question_request(&mut rx, &parent.id, None).await?;
-    h.manager.interrupt_session(&parent.id).await.map_err(err)?;
-    wait_turn_done(&mut rx, &parent.id, true).await?;
-    assert!(
-        h.store
-            .is_auto_continue_paused(&parent.id)
-            .await
-            .map_err(err)?
-    );
-
-    let user_before_pause_q = count_user_messages(&h.manager, &parent.id).await?;
-    let (paused_child, paused_turn) = h
-        .spawn_mock_child(&parent.id, "暂停期提问子", "[ask_question]")
-        .await?;
-    let pq_id = wait_question_request(&mut rx, &paused_child, Some(true))
-        .await?
-        .id;
-    wait_session_ev(
-        &mut rx,
-        &paused_child,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &pq_id),
-    )
-    .await?;
-    h.manager
-        .respond_question(&paused_child, &pq_id, "人工直接接手")
-        .await
-        .map_err(err)?;
-    wait_turn_ok(&mut rx, &paused_child, &paused_turn).await?;
-    assert_eq!(
-        count_user_messages(&h.manager, &parent.id).await?,
-        user_before_pause_q,
-        "暂停态子提问不得写入 UserMessage"
-    );
-    assert_eq!(
-        count_system_turns(&h.manager, &parent.id).await?,
-        0,
-        "暂停态子提问不得唤醒父会话"
-    );
-
-    // 4. 父空闲且未暂停时子提问：受限系统唤醒（无 UserMessage），父未答时按超时上报且不循环重唤醒。
-    h.manager
-        .send_message(&parent.id, "resume-parent", Vec::new(), false)
-        .await
-        .map_err(err)?;
-    wait_turn_done(&mut rx, &parent.id, false).await?;
-    // 消费暂停期间完成的那 1 轮，便于单独观察提问唤醒。
-    let _ = h
-        .coord
-        .call_tool(
-            &parent.id,
-            "mesh_team_read_child",
-            &json!({ "child_id": paused_child, "turn_id": paused_turn }),
-        )
-        .await?;
-    let user_before_idle_q = count_user_messages(&h.manager, &parent.id).await?;
-    let (idle_child, idle_turn) = h
-        .spawn_mock_child(&parent.id, "空闲提问子", "[ask_question]")
-        .await?;
-    let iq_id = wait_question_request(&mut rx, &idle_child, Some(true))
-        .await?
-        .id;
-    wait_session_ev(&mut rx, &parent.id, |ev| {
-        matches!(
-            ev,
-            Event::TurnStarted {
-                kind: TurnKind::System,
-                ..
-            }
-        )
-    })
-    .await?;
-    wait_turn_done(&mut rx, &parent.id, false).await?;
-    wait_session_ev(
-        &mut rx,
-        &idle_child,
-        |ev| matches!(ev, Event::RequestEscalated { request_id } if request_id == &iq_id),
-    )
-    .await?;
-    h.manager
-        .respond_question(&idle_child, &iq_id, "超时人工回答")
-        .await
-        .map_err(err)?;
-    wait_turn_ok(&mut rx, &idle_child, &idle_turn).await?;
-    assert_eq!(
-        count_user_messages(&h.manager, &parent.id).await?,
-        user_before_idle_q,
-        "空闲提问唤醒绝不可写入 UserMessage"
     );
     Ok(())
 }
@@ -368,7 +257,7 @@ async fn overlong_merge_batches_only_mark_delivered_turns_handled() -> Result<()
     assert!(batches >= 2);
 
     // 2. 端到端会话层 + 事件循环：450 轮超长未处理成果分批消费，首批后未呈现轮次仍保持未处理，随后自动收敛到 0。
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h.create_parent("超长分批父", PermissionMode::Auto).await?;
@@ -449,7 +338,7 @@ async fn timed_out_read_never_consumes_result() -> Result<(), String> {
         vec![Arc::new(mesh_providers::MockDriver::new())],
     )
     .await?;
-    let coord = super::make_manual_coordinator(&hub, Duration::from_secs(5)).await?;
+    let coord = super::make_manual_coordinator(&hub).await?;
     let pid = hub
         .create_session(
             ProviderKind::Mock,

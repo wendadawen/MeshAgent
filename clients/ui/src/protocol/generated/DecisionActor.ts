@@ -3,4 +3,4 @@
 /**
  * 审批或提问的决策者来源。
  */
-export type DecisionActor = "human" | "parent_session";
+export type DecisionActor = "human" | "parent_session" | "hub";

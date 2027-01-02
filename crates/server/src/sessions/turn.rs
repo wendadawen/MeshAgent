@@ -70,6 +70,8 @@ pub(super) struct TurnSpec {
     clear_auto_continue_paused: bool,
     /// 本轮为回答某条指定 `deferred` 异步提问而发起（用于幂等防重与精准闭合）。
     answering_question_id: Option<String>,
+    /// 覆盖按派工关系推断的答复来源。
+    answered_by: Option<DecisionActor>,
     /// 是否由用户主动发送消息触发（为真时推进 `last_user_message_at`，已置顶时同步上浮 `pinned_at`）。
     record_user_message_at: bool,
     bumped_pinned_at: Option<i64>,
@@ -87,9 +89,15 @@ impl TurnSpec {
             record_user_message: true,
             clear_auto_continue_paused: false,
             answering_question_id: None,
+            answered_by: None,
             record_user_message_at: false,
             bumped_pinned_at: None,
         }
+    }
+
+    pub(super) fn answered_by(mut self, actor: DecisionActor) -> Self {
+        self.answered_by = Some(actor);
+        self
     }
 
     pub(super) fn with_answering_question(mut self, question_id: &str) -> Self {
@@ -213,14 +221,15 @@ async fn launch(
         record_user_message,
         clear_auto_continue_paused,
         answering_question_id,
+        answered_by,
         record_user_message_at,
         bumped_pinned_at,
     } = spec;
-    let actor = if collab.is_some() {
+    let actor = answered_by.unwrap_or(if collab.is_some() {
         DecisionActor::ParentSession
     } else {
         DecisionActor::Human
-    };
+    });
     let collab = match (collab, answering_question_id.as_deref()) {
         (None, Some(qid)) => engine.answer_dispatch(live, qid).await?,
         (dispatch, _) => dispatch,

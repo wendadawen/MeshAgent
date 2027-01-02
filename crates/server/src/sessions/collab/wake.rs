@@ -11,7 +11,9 @@ use crate::sessions::engine;
 use crate::sessions::live::LiveSession;
 use crate::sessions::manager::SessionManager;
 use crate::sessions::queue_state::QueueGate;
-use crate::sessions::turn::{LaunchMode, TurnSpec, launch_turn_as};
+use crate::sessions::turn::{
+    DeferredSteer, LaunchMode, SteerOutcome, TurnSpec, launch_turn_as, try_steer,
+};
 use crate::util::truncate_chars;
 
 const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
@@ -20,7 +22,19 @@ const MAX_COLLAB_CONTINUE_PROMPT_CHARS: usize = 16_000;
 enum WakeGate {
     Ready,
     Busy,
-    Reject(SessionError),
+    Reject,
+}
+
+/// 子会话提问交给父会话的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionDelivery {
+    Woke,
+    Steered,
+    /// 现在交不了，父会话状态变化后再试。
+    Later,
+    SteerUncertain,
+    /// 提问已经结束。
+    Gone,
 }
 
 impl SessionManager {
@@ -93,77 +107,68 @@ impl SessionManager {
         Ok(selected)
     }
 
-    /// 受限协作提问唤醒原语：绝不写 `UserMessage`。
-    /// - `Ok(true)`: 已在父会话空闲、未暂停、具授权且无真人排队/阻塞时发起单次系统续跑；
-    /// - `Ok(false)`: 子会话已归档或该提问已结束/已上报，无需唤醒也无需再上报；
-    /// - `Err(SessionError::Busy)`: 父会话有活跃运行/待审批回合，可暂留待主动答复、回合结束重试或超时上报；
-    /// - `Err(other)`: 父会话已暂停/归档/出错/空闲却挂有人工待处理事项/无协作授权或启动失败，调用方立即上报给人。
-    pub async fn try_collab_wake_for_question(
+    /// 把子会话提问交给父会话：空闲则唤醒，执行中则插进当前轮。绝不写 `UserMessage`。
+    /// `may_steer` 为假表示插话结果不明过，只等空闲时唤醒。
+    pub async fn deliver_collab_question(
         &self,
         parent_id: &str,
         child_id: &str,
         request_id: &str,
         created_at: i64,
-        prompt: impl FnOnce() -> Option<String>,
-    ) -> Result<bool, SessionError> {
+        prompt: &str,
+        may_steer: bool,
+    ) -> Result<QuestionDelivery, SessionError> {
         if self.engine.shutting_down.load(Ordering::SeqCst) {
-            return Ok(false);
+            return Ok(QuestionDelivery::Later);
         }
-        if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
-            .await
-        {
-            return Ok(false);
-        }
+        let awaiting =
+            || self.is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at);
+        let prompt = truncate_chars(prompt, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
         let live = self.live_for(parent_id).await?;
-        let _action = live.action.lock().await;
-        if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
-            .await
-        {
-            return Ok(false);
-        }
-        match self.parent_wake_gate(&live, parent_id).await? {
-            WakeGate::Ready => {}
-            WakeGate::Busy => return Err(SessionError::Busy),
-            WakeGate::Reject(err) => return Err(err),
-        }
-        live.touch().await;
-        if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
-            .await
-        {
-            return Ok(false);
-        }
-        drop(_action);
-        let _action = live.ensure_driver_and_lock(&self.engine).await?;
-        if !self
-            .is_child_question_awaiting_parent(parent_id, child_id, request_id, created_at)
-            .await
-        {
-            return Ok(false);
-        }
-        match self.parent_wake_gate(&live, parent_id).await? {
-            WakeGate::Ready => {}
-            WakeGate::Busy => return Err(SessionError::Busy),
-            WakeGate::Reject(err) => return Err(err),
-        }
-        if !self.child_model_configured(child_id).await? {
-            return Err(SessionError::InvalidInput("子模型授权已撤销".into()));
-        }
-        let raw = prompt().ok_or_else(|| SessionError::InvalidInput("提问已到期".into()))?;
-        let bounded_prompt = truncate_chars(&raw, MAX_COLLAB_CONTINUE_PROMPT_CHARS);
-        if bounded_prompt.is_empty() {
-            return Ok(false);
+        let mut action = live.action.lock().await;
+        let mut warmed = false;
+        loop {
+            if !awaiting().await {
+                return Ok(QuestionDelivery::Gone);
+            }
+            if !self.child_model_configured(child_id).await? {
+                return Ok(QuestionDelivery::Later);
+            }
+            match self.parent_wake_gate(&live, parent_id).await? {
+                WakeGate::Reject => return Ok(QuestionDelivery::Later),
+                WakeGate::Busy if !may_steer => return Ok(QuestionDelivery::Later),
+                WakeGate::Busy => {
+                    let steered =
+                        try_steer(&self.engine, &live, &prompt, &[], DeferredSteer::System).await;
+                    return Ok(match steered {
+                        Ok(SteerOutcome::Steered | SteerOutcome::SteeredPersistFailed(_)) => {
+                            QuestionDelivery::Steered
+                        }
+                        Ok(SteerOutcome::NotSteered) => QuestionDelivery::Later,
+                        Err(err) => {
+                            tracing::warn!(parent_id, "子提问插话结果不明: {err}");
+                            QuestionDelivery::SteerUncertain
+                        }
+                    });
+                }
+                WakeGate::Ready if warmed => break,
+                WakeGate::Ready => {
+                    live.touch().await;
+                    drop(action);
+                    action = live.ensure_driver_and_lock(&self.engine).await?;
+                    warmed = true;
+                }
+            }
         }
         launch_turn_as(
             &self.engine,
             &live,
-            TurnSpec::hidden_system(&bounded_prompt),
+            TurnSpec::hidden_system(&prompt),
             LaunchMode::Warm,
         )
         .await?;
-        Ok(true)
+        drop(action);
+        Ok(QuestionDelivery::Woke)
     }
 
     /// 快速判断指定主会话是否派发过子会话（O(1) 索引探测，供普通无子会话主会话直接短路跳过协作续跑）。
@@ -176,8 +181,8 @@ impl SessionManager {
     }
 
     /// 父会话唤醒统一门禁（调用方持父 `action` 锁）：顶层/归档/错误态/暂停/授权依次判定，
-    /// 全部通过后：空闲且无待决项为 `Ready`；空闲却挂有待真人处理的 `pending_questions` 或搁置 `queue`
-    /// 因不会自然产出 `TurnFinished`，返回 `Reject` 使子提问立即转人工且不消费协作回执；仅有活跃回合时返回 `Busy`。
+    /// 全部通过后：空闲且无待决项为 `Ready`；空闲却挂有待用户处理的提问或搁置队列为 `Reject`，
+    /// 不消费协作回执；仅有活跃回合时为 `Busy`。
     async fn parent_wake_gate(
         &self,
         live: &LiveSession,
@@ -191,12 +196,10 @@ impl SessionManager {
                 ));
             }
             if state.session.archived {
-                return Ok(WakeGate::Reject(SessionError::Archived));
+                return Ok(WakeGate::Reject);
             }
             if state.session.status == SessionStatus::Error {
-                return Ok(WakeGate::Reject(SessionError::InvalidInput(
-                    "父会话处于错误状态，子提问直接转人工".into(),
-                )));
+                return Ok(WakeGate::Reject);
             }
             let ready = state.session.status == SessionStatus::Idle
                 && state.gate != QueueGate::Held
@@ -206,23 +209,17 @@ impl SessionManager {
             (state.session.status, ready)
         };
         if self.collab_auto_continue_paused(parent_id).await? {
-            return Ok(WakeGate::Reject(SessionError::InvalidInput(
-                "父会话已暂停自动继续，子提问直接转人工".into(),
-            )));
+            return Ok(WakeGate::Reject);
         }
         // 仅静态读取已配置授权（不做 CLI 探测，且处于父 `action` 锁内，严禁阻塞在探测上）；
         // 撤销全部授权后父会话不再挂载 mesh_team，已无读取子成果工具，不得唤醒或吞掉成果。
         if !self.has_configured_delegated_models().await? {
-            return Ok(WakeGate::Reject(SessionError::InvalidInput(
-                "全局协作授权已撤销，子提问直接转人工".into(),
-            )));
+            return Ok(WakeGate::Reject);
         }
         if ready {
             Ok(WakeGate::Ready)
         } else if status == SessionStatus::Idle {
-            Ok(WakeGate::Reject(SessionError::InvalidInput(
-                "父会话空闲但挂有人工待处理事项，子提问直接转人工".into(),
-            )))
+            Ok(WakeGate::Reject)
         } else {
             Ok(WakeGate::Busy)
         }

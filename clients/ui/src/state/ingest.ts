@@ -480,9 +480,6 @@ export function runIngest(
           collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
         }
         pendingVersion += 1;
-      } else if (ev.type === "request_escalated") {
-        pendingVersion += 1;
-        pushAlert(sid, "question", null, { requestId: ev.request_id });
       }
     }
     // 按单会话整批判断 loadingBuf 是否收到过滤残缺回合，避免把同批含正文与 turn_finished 拆成单条误标 stale。

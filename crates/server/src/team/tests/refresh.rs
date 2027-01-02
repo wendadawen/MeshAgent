@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 
 use super::{
     ArmedGate, FakeDriver, FakeDriverConfig, TeamCoordinator, TestHub, count_parent_system_turns,
-    err, make_harness, make_team_harness, mock_delegation_map, wait_event, wait_question_request,
+    err, make_harness, make_team_harness, mock_delegation_map, wait_question_request,
     wait_session_ev, wait_turn_done, wait_turn_ok,
 };
 use crate::sessions::SessionManager;
@@ -65,31 +65,6 @@ async fn wait_detached(
     Ok(())
 }
 
-async fn wait_escalated_and_detached(
-    rx: &mut broadcast::Receiver<EventEnvelope>,
-    cid: &str,
-    qid: &str,
-    pid: &str,
-) -> Result<(), String> {
-    // 撤权与下线路径先卸载热驱动再上报提问，两个广播来自不同异步路径，严禁假定固定先后顺序。
-    let (mut escalated, mut detached) = (false, false);
-    wait_event(rx, |env| {
-        if env.session_id.as_deref() == Some(cid)
-            && matches!(&env.event, Event::RequestEscalated { request_id } if request_id == qid)
-        {
-            escalated = true;
-        }
-        if env.session_id.as_deref() == Some(pid)
-            && matches!(&env.event, Event::SessionUpdated { session } if !session.process_alive)
-        {
-            detached = true;
-        }
-        escalated && detached
-    })
-    .await?;
-    Ok(())
-}
-
 fn read_token(coord: &TeamCoordinator, session: &Session) -> Result<String, String> {
     let bridge = coord
         .mcp_for_session(session)
@@ -105,7 +80,7 @@ fn read_token(coord: &TeamCoordinator, session: &Session) -> Result<String, Stri
 
 #[tokio::test]
 async fn settings_sync_partial_model_change_and_external_mcp_reload() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     let mut rx = h.manager.subscribe();
     let parent = h
         .create_parent("普通设置主会话", PermissionMode::Auto)
@@ -215,9 +190,8 @@ async fn settings_sync_partial_model_change_and_external_mcp_reload() -> Result<
 }
 
 #[tokio::test]
-async fn real_delegation_toggle_reloads_mcp_revokes_token_and_escalates_question()
--> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+async fn real_delegation_toggle_reloads_mcp_and_revokes_token() -> Result<(), String> {
+    let h = make_harness().await?;
     let mut rx = h.manager.subscribe();
     let parent = h.create_parent("撤权主会话", PermissionMode::Auto).await?;
     let checker = h.coord.auto_approve_tool_checker();
@@ -235,13 +209,11 @@ async fn real_delegation_toggle_reloads_mcp_revokes_token_and_escalates_question
     let (q_child, _) = h
         .spawn_mock_child(&parent.id, "撤权子", "[ask_question]")
         .await?;
-    let q_id = wait_question_request(&mut rx, &q_child, Some(true))
-        .await?
-        .id;
+    wait_question_request(&mut rx, &q_child, Some(true)).await?;
 
     h.hub.set_delegated(mock_delegation_map(&[])).await?;
     publish(&h.manager, HubScope::Settings).await?;
-    wait_escalated_and_detached(&mut rx, &q_child, &q_id, &parent.id).await?;
+    wait_detached(&mut rx, &parent.id).await?;
     assert!(!checker(&parent, "mcp__mesh_team__mesh_team_spawn_child"));
     assert!(h.coord.resolve_parent_by_token(&team_token).is_none());
     assert!(
@@ -265,11 +237,7 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
         ..FakeDriverConfig::wrapping_mock()
     }));
     let opens = Arc::clone(&driver.cfg.opens);
-    let h = make_team_harness(
-        Duration::from_secs(5),
-        vec![driver as Arc<dyn SessionDriver>],
-    )
-    .await?;
+    let h = make_team_harness(vec![driver as Arc<dyn SessionDriver>]).await?;
 
     let mut rx = h.manager.subscribe();
     let parent = h
@@ -352,17 +320,15 @@ async fn busy_driver_reuse_provider_toggle_concurrent_refresh_and_stale_tool_syn
     assert_mcps(&h.manager, &mut rx, &parent.id, "mcps=mesh_team").await?;
     assert_eq!(opens.lock().await.len(), opens_before_stale);
 
-    // 5. Providers 下线转人并卸载 mesh_team；持续下线不重复重建；过期 sync(true) 不复活。
+    // 5. Providers 下线卸载 mesh_team；持续下线不重复重建；过期 sync(true) 不复活。
     let (p_child, _) = h
         .spawn_mock_child(&parent.id, "下线子", "[ask_question]")
         .await?;
-    let p_id = wait_question_request(&mut rx, &p_child, Some(true))
-        .await?
-        .id;
+    wait_question_request(&mut rx, &p_child, Some(true)).await?;
     available.store(false, Ordering::SeqCst);
     let _ = h.providers.refresh_all().await;
     publish(&h.manager, HubScope::Providers).await?;
-    wait_escalated_and_detached(&mut rx, &p_child, &p_id, &parent.id).await?;
+    wait_detached(&mut rx, &parent.id).await?;
     assert_mcps(&h.manager, &mut rx, &parent.id, "mcps=").await?;
     let opens_down = opens.lock().await.len();
     h.coord.sync_delegation_flag(true);
@@ -402,11 +368,7 @@ async fn startup_does_not_block_on_slow_provider_probe_when_delegated_models_con
     // 启动阶段绝不可同步阻塞等待外部 CLI 探测；慢驱动挂起期间 start 必须立即返回。
     let coord = tokio::time::timeout(
         Duration::from_millis(500),
-        TeamCoordinator::start_with_escalation_timeout(
-            Arc::clone(&hub.manager),
-            hub.data_dir.clone(),
-            Duration::from_secs(5),
-        ),
+        TeamCoordinator::start(Arc::clone(&hub.manager), hub.data_dir.clone()),
     )
     .await
     .map_err(|_| "TeamCoordinator::start 被慢厂商探测阻塞".to_owned())?

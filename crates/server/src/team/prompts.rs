@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use mesh_protocol::CollabTurnStatus;
 
 use crate::sessions::{PendingCollabQuestion, PendingCollabTurn};
+use crate::team::questions::ANSWER_TIMEOUT;
 use crate::team::{TITLE_PREVIEW_CHARS, compact_inline};
 
 /// 严格低于 `sessions/collab/wake.rs` 的 `MAX_COLLAB_CONTINUE_PROMPT_CHARS`（16_000），杜绝因截断吞掉未交付轮次。
@@ -130,16 +131,15 @@ fn batch_header(total_children: usize, total_turns: usize, delivered_turns: usiz
     }
 }
 
-/// 构造子会话提问的父唤醒提示：先对单条 `item.prompt` 保留换行限长，避免末尾工具调用与超时指令被 16k 上限截断。
-pub(super) fn format_question_wake_prompt(
-    item: &PendingCollabQuestion,
-    timeout_secs: u64,
-) -> String {
+/// 构造交给父会话的子提问提示：先对单条 `item.prompt` 保留换行限长，避免末尾指令被 16k 上限截断。
+pub(super) fn format_question_wake_prompt(item: &PendingCollabQuestion) -> String {
     let title = compact_inline(&item.child_title, TITLE_PREVIEW_CHARS);
     let prompt = crate::util::truncate_chars(&item.prompt, QUESTION_PROMPT_MAX_CHARS);
     format!(
-        "[协作提问待处理] 子会话「{title}」（child_id: {}）发起普通提问（request_id: {}）：\n{prompt}\n请调用 `mesh_team_decide_request` 回答（action=\"answer\"）或上报给人处理（action=\"escalate\"）；{timeout_secs} 秒内未处理将自动上报给人。",
-        item.child_id, item.request_id,
+        "[协作提问待处理] 这是系统提示，不是用户消息。子会话「{title}」（child_id: {}）提问（request_id: {}）：\n{prompt}\n请现在调用 `mesh_team_decide_request` 回答，然后继续手头的工作。确实要用户决定时，用提问工具问用户（等待期间不计时），拿到答复再回答子会话。{} 分钟内无人回答，子会话会按它推荐的做法继续。",
+        item.child_id,
+        item.request_id,
+        ANSWER_TIMEOUT.as_secs() / 60,
     )
 }
 

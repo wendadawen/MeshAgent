@@ -1,5 +1,6 @@
+mod answer_flow;
 mod collab_flow;
-mod guardrails_and_escalation;
+mod guardrails;
 mod hardening;
 mod question_lifecycle;
 mod receipts;
@@ -10,7 +11,6 @@ mod routing_and_replay;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use mesh_protocol::{Event, EventEnvelope, HubScope, PermissionMode, ProviderKind, Session};
 use mesh_providers::{MockDriver, SessionDriver};
@@ -109,17 +109,12 @@ impl TeamHarness {
 }
 
 pub(super) async fn make_team_harness(
-    escalation_timeout: Duration,
     drivers: Vec<Arc<dyn SessionDriver>>,
 ) -> Result<TeamHarness, String> {
     let hub = TestHub::with_drivers("team-test", drivers).await?;
-    let coord = TeamCoordinator::start_with_escalation_timeout(
-        Arc::clone(&hub.manager),
-        hub.data_dir.clone(),
-        escalation_timeout,
-    )
-    .await
-    .map_err(err)?;
+    let coord = TeamCoordinator::start(Arc::clone(&hub.manager), hub.data_dir.clone())
+        .await
+        .map_err(err)?;
     hub.manager
         .set_extra_mcp_provider(coord.extra_mcp_provider())
         .await;
@@ -129,15 +124,12 @@ pub(super) async fn make_team_harness(
     Ok(TeamHarness { hub, coord })
 }
 
-pub(super) async fn make_harness(escalation_timeout: Duration) -> Result<TeamHarness, String> {
-    make_team_harness(escalation_timeout, vec![Arc::new(MockDriver::new())]).await
+pub(super) async fn make_harness() -> Result<TeamHarness, String> {
+    make_team_harness(vec![Arc::new(MockDriver::new())]).await
 }
 
 /// 构造不启动后台事件循环的手动 `TeamCoordinator`（供重放与滞后恢复单测使用）。
-pub(super) async fn make_manual_coordinator(
-    hub: &TestHub,
-    escalation_timeout: Duration,
-) -> Result<Arc<TeamCoordinator>, String> {
+pub(super) async fn make_manual_coordinator(hub: &TestHub) -> Result<Arc<TeamCoordinator>, String> {
     hub.set_delegated(mock_delegation_map(&["mock-fast"]))
         .await?;
     let coord = Arc::new(TeamCoordinator {
@@ -149,8 +141,8 @@ pub(super) async fn make_manual_coordinator(
         delegation_refresh: Mutex::new(true),
         lag_recovery_running: AtomicBool::new(false),
         lag_recovery_pending: std::sync::atomic::AtomicU64::new(u64::MAX),
-        escalation_timeout,
         questions: std::sync::Mutex::new(crate::team::questions::QuestionTrack::default()),
+        question_saving: Mutex::new(()),
         parent_wake_locks: crate::util::KeyedLocks::default(),
         dedup: crate::team::dedup::SpawnDedup::default(),
         on_child_archived: std::sync::Mutex::new(None),
@@ -217,7 +209,7 @@ pub(super) async fn with_gated_parent<T>(
 
 #[tokio::test]
 async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     let mut rx = h.manager.subscribe();
 
     // 即使写入旧版 enabled_models，缺省未授权时仍必须全拒绝，且会话不再带旧编组/worktree 字段。
@@ -378,7 +370,7 @@ async fn delegation_is_isolated_from_enabled_models_and_legacy_roster() -> Resul
 
 #[tokio::test]
 async fn spawn_cwd_single_layer_busy_reject_and_stop_without_archive() -> Result<(), String> {
-    let h = make_harness(Duration::from_secs(5)).await?;
+    let h = make_harness().await?;
     h.grant_mock_fast().await?;
     let mut rx = h.manager.subscribe();
     let parent = h

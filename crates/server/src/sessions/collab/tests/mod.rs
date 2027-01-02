@@ -319,7 +319,7 @@ fn clean_model_ids_trims_drops_empty_and_dedups_in_order() {
 }
 
 #[tokio::test]
-async fn cold_child_deferred_awaiting_parent_question_wakes_and_escalates() -> TestResult {
+async fn cold_child_deferred_awaiting_parent_question_wakes_parent() -> TestResult {
     let h = setup().await?;
     set_delegated(&h, mock_delegation_map(&["mock-a"])).await?;
     let (parent_id, child_id) = create_parent_and_child(&h, "冷态异步提问子").await?;
@@ -348,35 +348,28 @@ async fn cold_child_deferred_awaiting_parent_question_wakes_and_escalates() -> T
     assert!(!h.manager.lives.lock().await.contains_key(&child_id));
 
     let mut rx = h.manager.subscribe();
-    let woke = h
+    let delivery = h
         .manager
-        .try_collab_wake_for_question(&parent_id, &child_id, "q-cold", 42, || {
-            Some("请处理冷态子会话提问".into())
-        })
+        .deliver_collab_question(
+            &parent_id,
+            &child_id,
+            "q-cold",
+            42,
+            "请处理冷态子会话提问",
+            true,
+        )
         .await?;
-    assert!(woke, "冷态子会话待父异步提问不得被唤醒路径静默吞掉");
+    assert_eq!(
+        delivery,
+        crate::sessions::QuestionDelivery::Woke,
+        "冷态子会话待父异步提问不得被唤醒路径静默吞掉"
+    );
     assert!(!h.manager.lives.lock().await.contains_key(&child_id));
     wait_event(&mut rx, |e| {
         e.session_id.as_deref() == Some(parent_id.as_str())
             && matches!(e.event, Event::TurnFinished { .. })
     })
     .await?;
-
-    assert!(
-        h.manager
-            .escalate_owned_child_request(&parent_id, &child_id, "q-cold")
-            .await?
-    );
-    assert!(
-        h.manager
-            .list_collab_pending_questions(Some(&parent_id))
-            .await
-            .is_empty()
-    );
-    let detail = h.manager.get_session_detail(&child_id, None).await?;
-    assert_eq!(detail.pending_questions.len(), 1);
-    assert!(detail.pending_questions[0].deferred);
-    assert!(!detail.pending_questions[0].awaiting_parent);
     Ok(())
 }
 

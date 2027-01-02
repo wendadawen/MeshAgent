@@ -117,12 +117,6 @@ function dedupeSyntheticPending(
           by: part.by,
           resolvedAt: part.resolvedAt,
         });
-      } else if (
-        part.kind === "question" &&
-        part.answer === null &&
-        part.awaitingParent === false
-      ) {
-        applyDecision(entries, key, { kind: "escalated" });
       }
     }
   }

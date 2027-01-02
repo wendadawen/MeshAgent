@@ -148,8 +148,6 @@ pub enum Event {
         #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         resolved_by: DecisionActor,
     },
-    /// 子会话提问由父会话上报给人（或超时自动升级），立即进入全局「待处理」。
-    RequestEscalated { request_id: String },
     /// 会话中途切换了执行 Agent（在时间线留下清晰切换注记）。
     AgentSwitched {
         to_provider: ProviderKind,

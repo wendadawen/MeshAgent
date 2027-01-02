@@ -53,8 +53,6 @@ pub(super) struct HubNotifyState {
     pub(super) catchup_pending: VecDeque<(RequestKey, PendingCatchup)>,
     /// `StreamResync` 期间暂存的旧补齐请求备份，仅在后续 `ListPending` 失败/超时时回退结算。
     pub(super) resync_backup_pending: VecDeque<(RequestKey, PendingCatchup)>,
-    /// 补齐窗口内见到过的异步提问键，用于子会话异步提问上报给人时保留异步属性。
-    pub(super) catchup_deferred: VecDeque<RequestKey>,
     /// 已处理或已提醒的轮次键 `(session_id, turn_id)`，防止同轮次重复弹出。
     pub(super) handled_turns: BoundedKeySet<RequestKey>,
     /// 已向用户提醒过的审批/提问键 `(session_id, request_id) -> 首次/最新观测序号`，
@@ -72,8 +70,6 @@ pub(super) struct HubNotifyState {
     pub(super) active_deferred_questions: BoundedKeyMap<RequestKey, u64>,
     /// 已经抑制过一次正常 `Done` 通知的异步提问键，避免单条未闭合异步提问永久静音后续回合。
     pub(super) done_suppressed_deferred: BoundedKeySet<RequestKey>,
-    /// 子会话尚未上报但标记 `deferred=true` 的隐藏异步提问键，供 `RequestEscalated` 恢复属性。
-    pub(super) hidden_deferred_questions: BoundedKeySet<RequestKey>,
     pub(super) connection: Option<u64>,
     pub(super) resuming: bool,
     pub(super) completions: VecDeque<(String, Option<NotificationPayload>)>,
@@ -92,7 +88,6 @@ impl HubNotifyState {
             self.catchup_until = Some(latest_seq);
         } else if self.catchup_pending.is_empty() {
             self.catchup_until = None;
-            self.catchup_deferred.clear();
         }
         if reset {
             ConnectedTransition::Reset
@@ -203,7 +198,6 @@ impl HubNotifyState {
         self.completions.clear();
         self.last_seen_seq = latest_seq;
         self.catchup_until = None;
-        self.catchup_deferred.clear();
         reset
     }
 
@@ -292,10 +286,8 @@ impl HubNotifyState {
         let keep = |k: &RequestKey| k != &target_key;
         self.catchup_pending.retain(|(k, _)| keep(k));
         self.resync_backup_pending.retain(|(k, _)| keep(k));
-        self.catchup_deferred.retain(keep);
         self.active_deferred_questions.retain(|k, _| keep(k));
         self.done_suppressed_deferred.retain(keep);
-        self.hidden_deferred_questions.retain(keep);
         self.verified_live_requests.retain(|k, _| keep(k));
         self.request_turns.retain(|k, _| keep(k));
     }
@@ -318,8 +310,6 @@ impl HubNotifyState {
     pub(super) fn drop_session_deferred(&mut self, target: &str, up_to_seq: u64) {
         self.active_deferred_questions
             .retain(|(sid, _), &seen_seq| sid.as_deref() != Some(target) || seen_seq > up_to_seq);
-        self.hidden_deferred_questions
-            .retain(|(sid, _)| sid.as_deref() != Some(target));
         self.done_suppressed_deferred.retain(|k| {
             k.0.as_deref() != Some(target) || self.active_deferred_questions.contains_key(k)
         });
@@ -340,16 +330,11 @@ impl HubNotifyState {
             .retain(|(existing_sid, _), &seen_seq| {
                 existing_sid.as_deref() != Some(sid) || seen_seq > seq
             });
-        for q in questions.iter().filter(|q| q.deferred) {
-            if q.awaiting_parent {
-                let clean = q.id.trim();
-                if !clean.is_empty() {
-                    self.hidden_deferred_questions
-                        .insert(request_key(Some(sid), clean), MAX_DEDUP_KEYS);
-                }
-            } else {
-                self.track_deferred_question(seq, Some(sid), &q.id);
-            }
+        for q in questions
+            .iter()
+            .filter(|q| q.deferred && !q.awaiting_parent)
+        {
+            self.track_deferred_question(seq, Some(sid), &q.id);
         }
     }
 
@@ -413,28 +398,11 @@ impl HubNotifyState {
             Event::ApprovalResolved { approval_id, .. } => {
                 self.mark_request_resolved(session_id, approval_id);
             }
-            Event::QuestionRequested { request } if request.deferred => {
+            Event::QuestionRequested { request }
+                if request.deferred && !request.awaiting_parent =>
+            {
                 if seq > self.reconciled_seq && !self.sessions.archived(session_id) {
-                    if request.awaiting_parent {
-                        let clean = request.id.trim();
-                        if !clean.is_empty() {
-                            self.hidden_deferred_questions
-                                .insert(request_key(session_id, clean), MAX_DEDUP_KEYS);
-                        }
-                    } else {
-                        self.track_deferred_question(seq, session_id, &request.id);
-                    }
-                }
-            }
-            Event::RequestEscalated { request_id } => {
-                let clean = request_id.trim();
-                let key = request_key(session_id, clean);
-                if seq > self.reconciled_seq
-                    && !self.sessions.archived(session_id)
-                    && self.hidden_deferred_questions.contains(&key)
-                {
-                    self.hidden_deferred_questions.retain(|k| k != &key);
-                    self.track_deferred_question(seq, session_id, clean);
+                    self.track_deferred_question(seq, session_id, &request.id);
                 }
             }
             Event::QuestionResolved { question_id, .. } => {
@@ -551,19 +519,6 @@ impl HubNotifyState {
                     "等待回答".to_owned(),
                     None,
                     Some(&request.id),
-                ))
-            }
-            Event::RequestEscalated { request_id } => {
-                if !self.claim_human_request(prefs, seq, session_id, request_id) {
-                    return None;
-                }
-                Some(self.payload(
-                    hub_id,
-                    session_id,
-                    NotifyTargetKind::Question,
-                    "子会话提问已上报，需人工回答".to_owned(),
-                    None,
-                    Some(request_id),
                 ))
             }
             _ => None,

@@ -130,7 +130,6 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
         Event::TurnRetried { .. } => "turn_retried",
         Event::AnswerPending { .. } => "answer_pending",
         Event::QuestionResolved { .. } => "question_resolved",
-        Event::RequestEscalated { .. } => "request_escalated",
         Event::AgentSwitched { .. } => "agent_switched",
         Event::ContextUpdated { .. } => "context_updated",
         Event::TurnFinished { .. } => "turn_finished",

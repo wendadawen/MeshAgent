@@ -160,7 +160,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
     assert_eq!(consumed[0].round, 3);
     wait_turn_finished(&mut rx, &parent_id, None).await?;
 
-    // 4. 提问上报给人后由人工回答：按问题续派并保留人工回答身份。
+    // 4. 用户直接回答：按问题续派并保留人工回答身份。
     let t4 = Uuid::new_v4();
     h.manager
         .dispatch_collab_turn(&parent_id, &child_id, t4, "[DEFERRED_Q]")
@@ -173,7 +173,7 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
         )
     })
     .await?;
-    // 权威只读查询在升级前可直接看到该待父处理提问；升级后不再出现在待父列表。
+    // 权威只读查询直接看到该待父处理提问；用户抢答照样生效。
     let before_esc = h
         .manager
         .list_collab_pending_questions(Some(&parent_id))
@@ -185,17 +185,6 @@ async fn parent_answering_deferred_question_starts_tracked_collab_turn() -> Test
     assert_eq!(
         h.manager.list_collab_pending_questions(None).await,
         before_esc
-    );
-    assert!(
-        h.manager
-            .escalate_owned_child_request(&parent_id, &child_id, "q-def")
-            .await?
-    );
-    assert!(
-        h.manager
-            .list_collab_pending_questions(Some(&parent_id))
-            .await
-            .is_empty()
     );
     h.manager
         .respond_question(&child_id, "q-def", "HUMAN_DIRECT_ANSWER")
@@ -244,9 +233,6 @@ async fn human_reply_keeps_deferred_question_when_launch_fails_and_resolves_on_s
         .dispatch_collab_turn(&parent_id, &child_id, Uuid::new_v4(), "[DEFERRED_Q]")
         .await?;
     wait_turn_finished(&mut rx, &child_id, None).await?;
-    h.manager
-        .escalate_owned_child_request(&parent_id, &child_id, "q-def")
-        .await?;
 
     // 回合启动失败：提问必须保留，且不广播 `QuestionResolved`。
     h.fail_send.store(true, Ordering::SeqCst);

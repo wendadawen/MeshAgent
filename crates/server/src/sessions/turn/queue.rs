@@ -29,6 +29,8 @@ pub(in crate::sessions) enum SteerOutcome {
 pub(in crate::sessions) enum DeferredSteer<'a> {
     /// 审批拒绝附言：不闭合任何异步提问。
     Ignore,
+    /// Hub 的系统提示：只送给驱动，时间线不记用户消息。
+    System,
     /// 显式回答某条异步提问：精准闭合目标提问，且不因文本以 `/` 开头而被误判为斜杠命令。
     AnswerQuestion(&'a str),
 }
@@ -73,7 +75,7 @@ pub(in crate::sessions) async fn try_steer(
                 DeferredSteer::AnswerQuestion(id) => {
                     super::delivery::question_context(&state, id, false)
                 }
-                DeferredSteer::Ignore => None,
+                DeferredSteer::Ignore | DeferredSteer::System => None,
             },
         )
     };
@@ -86,6 +88,7 @@ pub(in crate::sessions) async fn try_steer(
         images: images.to_vec(),
     };
     match driver.steer(&input).await {
+        Ok(()) if matches!(deferred, DeferredSteer::System) => Ok(SteerOutcome::Steered),
         Ok(()) => {
             if let Err(err) = engine::publish(
                 engine,
@@ -298,7 +301,7 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, err: &SessionEr
     }
 }
 
-/// 只结清本次投递绑定的题目，父会话不能代答已升级给人的问题。
+/// 只结清本次投递绑定的题目，父会话只能代答归它回答的问题。
 pub(super) async fn resolve_deferred_question(
     engine: &Engine,
     live: &LiveSession,

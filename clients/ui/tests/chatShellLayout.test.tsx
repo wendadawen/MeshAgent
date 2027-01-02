@@ -172,7 +172,7 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
       }),
     );
 
-    // 模拟子会话提问升级给人工（request_escalated 推进 pendingVersion）。
+    // 子会话直接向用户提问（question_requested 推进 pendingVersion）。
     stage = 3;
     act(() => {
       ingest([
@@ -180,7 +180,17 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
           seq: 12,
           ts: 3001,
           session_id: child.id,
-          event: { type: "request_escalated", request_id: "q-esc" },
+          event: {
+            type: "question_requested",
+            request: {
+              id: "q-esc",
+              session_id: child.id,
+              items: [],
+              deferred: false,
+              awaiting_parent: false,
+              created_at: 3001,
+            },
+          },
         },
       ]);
     });

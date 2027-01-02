@@ -242,9 +242,6 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
             answer: "yes".into(),
             resolved_by: DecisionActor::Human,
         },
-        Event::RequestEscalated {
-            request_id: "qu-1".into(),
-        },
         Event::AgentSwitched {
             to_provider: ProviderKind::Mock,
             to_model: "mock-2".into(),
