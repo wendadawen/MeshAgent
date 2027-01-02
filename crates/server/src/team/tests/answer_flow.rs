@@ -86,17 +86,6 @@ impl Rig {
         Ok(parent)
     }
 
-    fn finish_parent(&self) -> Result<(), String> {
-        let tx = lock_unpoisoned(&self.turn).take().ok_or("父回合未在执行")?;
-        tx.send(DriverEvent::TurnFinished {
-            ok: true,
-            interrupted: false,
-            error: None,
-            usage: None,
-        })
-        .map_err(err)
-    }
-
     async fn notices(&self) -> usize {
         let sent = self.log.lock().await;
         sent.iter().filter(|t| t.contains(NOTICE)).count()
@@ -332,32 +321,6 @@ async fn unanswered_question_is_answered_by_hub_exactly_once() -> Result<(), Str
     );
     assert!(answer(&rig.h, &parent.id, &asked).await.is_err());
     assert_user_untouched(&rig.h.manager, &asked.child).await
-}
-
-#[tokio::test]
-async fn parent_without_steer_sees_question_on_next_tool_return() -> Result<(), String> {
-    let rig = Rig::new(false, false).await?;
-    let mut rx = rig.h.manager.subscribe();
-    let parent = rig.working_parent(&mut rx).await?;
-    let asked = ask(&rig.h, &mut rx, &parent.id, "[ask_question]").await?;
-
-    let list = async || {
-        rig.h
-            .call_json(&parent.id, "mesh_team_list_children", &json!({}))
-            .await
-    };
-    let first = list().await?;
-    assert!(
-        first["notice"]
-            .as_str()
-            .is_some_and(|n| n.contains(&asked.request))
-    );
-    assert!(list().await?.get("notice").is_none());
-    rig.finish_parent()?;
-    wait_turn_done(&mut rx, &parent.id, false).await?;
-    sync_parent(&rig.h.coord, &parent.id).await;
-    assert_eq!(count_system_turns(&rig.h.manager, &parent.id).await?, 0);
-    Ok(())
 }
 
 #[tokio::test]

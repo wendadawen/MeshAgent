@@ -11,11 +11,9 @@ use uuid::Uuid;
 use crate::sessions::{
     CreateChildParams, SessionError, normalize_model_options, reject_system_dir,
 };
-use crate::team::events_wake::key;
 use crate::team::payload_cap::{
     MAX_TOOL_JSON_BYTES, bound_list_children_payload, bound_read_child_payload,
 };
-use crate::team::prompts::format_question_wake_prompt;
 use crate::team::validate::{
     ChildOrphanGuard, archive_failed_child, optional_strict_bool, optional_strict_str,
     required_strict_str, strip_forbidden_text_chars, truncate_json_escaped_tail,
@@ -54,7 +52,7 @@ pub(super) async fn prepare_tool(
         return Err("子会话不能再调用协作 MCP 拉起孙会话".into());
     }
     let mut delivered = None;
-    let mut result = match tool {
+    let result = match tool {
         "mesh_team_list_models" => handle_list_models(coord).await?,
         "mesh_team_list_children" => handle_list_children(coord, &parent).await?,
         "mesh_team_spawn_child" => handle_spawn_child(coord, &parent, args).await?,
@@ -76,44 +74,6 @@ pub(super) async fn prepare_tool(
         "mesh_team_decide_request" => handle_decide_request(coord, &parent, args).await?,
         other => return Err(format!("未知协作工具: {other}")),
     };
-    // 不能插话的父会话，在下一次工具返回时看到还没交给它的提问；持锁到确认送达，避免同时插话。
-    let wake = if coord.snapshot_question_keys().is_empty() {
-        None
-    } else {
-        let lock = coord.parent_wake_locks.get_or_create(parent_id);
-        Some(lock.lock_owned().await)
-    };
-    let mut notices = Vec::new();
-    let mut keys = Vec::new();
-    if wake.is_some() {
-        for item in coord
-            .sessions
-            .list_collab_pending_questions(Some(parent_id))
-            .await
-        {
-            let key = key(&item);
-            if item.answerable && coord.question(&key).is_some_and(|q| q.awaiting_delivery()) {
-                notices.push(format_question_wake_prompt(&item));
-                keys.push(key);
-            }
-        }
-    }
-    if !keys.is_empty()
-        && let Some(body) = result.as_object_mut()
-    {
-        body.insert("notice".into(), notices.join("\n\n").into());
-        let coord = Arc::clone(coord);
-        let receipt = delivered.take();
-        delivered = Some(Box::pin(async move {
-            let _wake = wake;
-            if let Some(receipt) = receipt {
-                receipt.await;
-            }
-            for key in keys {
-                coord.mark_delivered(&key).await;
-            }
-        }) as futures_util::future::BoxFuture<'static, ()>);
-    }
     let text = serde_json::to_string_pretty(&result).map_err(|err| err.to_string())?;
     Ok(BridgeReply {
         response: BridgeResponse { ok: true, text },

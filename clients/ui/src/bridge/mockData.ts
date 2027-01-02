@@ -102,7 +102,7 @@ export const PROVIDERS: ProviderInfo[] = [
   },
   {
     kind: "claude",
-    native_steer: false,
+    native_steer: true,
     native_compact: true,
     label: "Claude Code",
     protocol: "Stream",
