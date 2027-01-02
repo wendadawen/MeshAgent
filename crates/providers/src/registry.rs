@@ -21,7 +21,7 @@ use crate::traits::{ProviderQuotaSnapshot, SessionDriver};
 /// 单厂商成功探测（可用且模型非空）的新鲜缓存时长，避免短时间内重复拉起外部 CLI。
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const QUOTA_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 struct Singleflight<T> {
     inflight: InflightMap<T>,

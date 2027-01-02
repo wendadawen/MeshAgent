@@ -270,3 +270,36 @@ async fn probe_gateway_usage_parses_200_and_classifies_404_302_503_safely() {
         GatewayUsageOutcome::TransientError
     );
 }
+
+#[tokio::test]
+async fn slow_gateway_still_returns_fresh_quota() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (got, release) = (oneshot::channel::<()>(), oneshot::channel::<()>());
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let _ = got.0.send(());
+        let _ = release.1.await;
+        let body = json!({"unit":"percent","five_hour":{"utilization":35.0}}).to_string();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        let _ = sock.write_all((head + &body).as_bytes()).await;
+    });
+    let cfg = CustomGatewayConfig {
+        usage_url: Url::parse(&format!("http://{addr}/v1/usage")).expect("url"),
+        auth_token: Some("t".into()),
+        api_key: None,
+    };
+    let probe = tokio::spawn(async move { probe_gateway_usage(&cfg, GATEWAY_USAGE_TIMEOUT).await });
+    got.1.await.expect("收到请求");
+    // 网关过了旧的 3 秒时限才答复。
+    let mut ticks = tokio::time::interval(Duration::from_millis(3_200)); // allow-sleep: 真实网络时限只能按墙钟验证
+    ticks.tick().await;
+    ticks.tick().await;
+    let _ = release.0.send(());
+    let GatewayUsageOutcome::Buckets(buckets) = probe.await.expect("探测任务") else {
+        panic!("慢网关的额度应被采用");
+    };
+    assert_eq!(buckets[0].remaining_percent, Some(65));
+}
