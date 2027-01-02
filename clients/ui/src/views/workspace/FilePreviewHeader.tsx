@@ -58,7 +58,8 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onMenuDemand?: () => void;
   targetLine?: number;
   highlightEndLine?: number;
-  displayedSource: string;
+  canCopyAll: boolean;
+  onCopyAll: () => void;
   review?: ReviewSessionContext;
   onStepReview?: (delta: -1 | 1) => void;
   onBack: () => void;
@@ -388,13 +389,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     }}
                   />
                 ) : null}
-                {!props.deleted && !props.binary ? (
+                {!props.deleted && !props.binary && props.canCopyAll ? (
                   <MenuItem
                     icon="copy"
                     label="复制全文"
                     onClick={() => {
                       closeMore(true);
-                      copyText(props.displayedSource, "已复制文件内容");
+                      props.onCopyAll();
                     }}
                   />
                 ) : null}

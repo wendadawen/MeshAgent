@@ -219,7 +219,8 @@ describe("HTML 预览净化、大纲语义与文件树回归", () => {
         isFullscreen={false}
         outlineSymbols={makeSymbols(3)}
         onSelectOutline={vi.fn()}
-        displayedSource="const a = 1;"
+        canCopyAll
+        onCopyAll={() => undefined}
         onBack={vi.fn()}
         onExitFullscreen={vi.fn()}
         onEnterFullscreen={vi.fn()}

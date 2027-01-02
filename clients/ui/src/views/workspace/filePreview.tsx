@@ -39,7 +39,8 @@ import {
   SAFE_RASTER_IMAGE_MIMES,
 } from "./filePreviewHelpers";
 import { useResumeScroll, type FileView, type FileViewMode } from "./fileResume";
-import type { ReviewSessionContext } from "./fileReviewHelpers";
+import { LoadingSpin, PaneError, type ReviewSessionContext } from "./fileReviewHelpers";
+import { useMoreLines } from "./useMoreLines";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
 import { resolveSvgBase64ToDataUrl, sanitizeSvgToDataUrl } from "./svgPreviewSanitize";
@@ -49,6 +50,7 @@ import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
+const MAX_SEARCH_LOAD_BYTES = 32 * 1024 * 1024;
 const PdfPreview = lazy(() => import("./PdfPreview"));
 
 export function FilePreviewPane(props: {
@@ -180,10 +182,11 @@ export function FilePreviewPane(props: {
     isJson && prettyJson && prettyJsonResult !== null ? prettyJsonResult : file.content;
 
   // 统一剥离 CRLF 的行尾 `\r`，避免缩进参考线断裂与缩进宽度误判。
-  const lines = useMemo(
+  const headLines = useMemo(
     () => (isBinary ? [] : displayedSource.split(/\r?\n/)),
     [isBinary, displayedSource],
   );
+  const { lines, hasMore, failed: moreFailed, more } = useMoreLines(sessionId, file, headLines);
 
   const switchToSourceMode = useCallback(() => setViewMode("source"), []);
   const handleRecordLine = useCallback(
@@ -205,6 +208,12 @@ export function FilePreviewPane(props: {
     onRecordLine: handleRecordLine,
     onBack: props.onBack,
   });
+
+  // 查找时把没读到的部分也读完，特别大的文件只查已读部分，避免占满内存。
+  const searching = ctrl.searchOpen && ctrl.searchQuery !== "" && !isMdPreview;
+  useEffect(() => {
+    if (searching && file.size <= MAX_SEARCH_LOAD_BYTES) more();
+  }, [searching, file.size, more]);
 
   const fileScopeKey = `${file.path}:${Boolean(props.initialDiff)}:${Boolean(props.deleted)}`;
   const prevFileScopeRef = useRef(fileScopeKey);
@@ -417,7 +426,8 @@ export function FilePreviewPane(props: {
         active={active}
         filePath={file.path}
         binary={isBinary}
-        truncated={file.truncated}
+        truncated={file.truncated && !isBinary && effectiveViewMode === "preview"}
+        canCopyAll={!hasMore}
         isExternal={isExternal}
         deleted={props.deleted}
         gitStatus={gitStatus}
@@ -443,7 +453,9 @@ export function FilePreviewPane(props: {
         onMenuDemand={handleMenuDemand}
         targetLine={ctrl.activeSearchLine ?? activeTargetLine}
         highlightEndLine={outlineJump ? undefined : highlightEndLine}
-        displayedSource={displayedSource}
+        onCopyAll={() =>
+          copyText(lines === headLines ? displayedSource : lines.join("\n"), "已复制文件内容")
+        }
         review={props.review}
         onStepReview={props.onStepReview}
         onBack={props.onBack}
@@ -463,6 +475,7 @@ export function FilePreviewPane(props: {
           query={ctrl.searchQuery}
           total={ctrl.searchTotal}
           activeIndex={ctrl.searchActiveIndex}
+          truncated={hasMore && !isMdPreview}
           meta={!isMdPreview && ctrl.activeSearchLine ? `L${ctrl.activeSearchLine}` : undefined}
           placeholder="在文件内查找…"
           inputAriaLabel={isMdPreview ? "在渲染正文内查找" : "在文件内查找"}
@@ -606,6 +619,14 @@ export function FilePreviewPane(props: {
           matchedLineSet={ctrl.matchedLineSet}
           activeSearchLine={ctrl.activeSearchLine}
           searchJumpKey={ctrl.searchJumpKey}
+          onNeedMore={hasMore && !moreFailed ? more : undefined}
+          footer={
+            moreFailed ? (
+              <PaneError text="后面的内容读取失败" onRetry={handleRefresh} />
+            ) : hasMore ? (
+              <LoadingSpin />
+            ) : null
+          }
         />
       )}
     </div>

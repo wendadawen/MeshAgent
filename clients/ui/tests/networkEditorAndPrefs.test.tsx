@@ -187,7 +187,8 @@ describe("外部编辑器入口", () => {
         viewMode="source"
         searchOpen={false}
         isFullscreen={false}
-        displayedSource="# notes"
+        canCopyAll
+        onCopyAll={() => undefined}
         onBack={() => {}}
         onExitFullscreen={() => {}}
         onEnterFullscreen={() => {}}

@@ -20,6 +20,8 @@ import styles from "./FilesTab.module.css";
 
 const VIRTUAL_THRESHOLD = 200;
 const OVERSCAN_LINES = 40;
+/** 离已读末尾还有这么多行时就续读，正常滚动不会停在底部等。 */
+const PREFETCH_LINES = 300;
 const DEFAULT_ROW_HEIGHT = 19;
 const MAX_HIGHLIGHT_CACHE = 1500;
 /** 浏览器单容器 CSS 最大安全高度（px）；超过后启用比例压缩映射，保证百万行级文件仍可滚到末行。 */
@@ -172,6 +174,9 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   matchedLineSet: ReadonlySet<number>;
   activeSearchLine: number | null;
   searchJumpKey: number | string;
+  /** 后面还有内容时提供；快滚到底、目标行或上次位置还没读到时调用。 */
+  onNeedMore?: () => void;
+  footer?: ReactNode;
 }) {
   const {
     scopeKey,
@@ -186,6 +191,8 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     matchedLineSet,
     activeSearchLine,
     searchJumpKey,
+    onNeedMore,
+    footer,
   } = props;
   const fontScalePref = usePrefs((s) => s.fontScale);
   const hasSearchQuery = searchQuery.trim().length > 0;
@@ -198,7 +205,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
   const jumped = useRef({ target: "", search: "" });
   const jumpAttemptsRef = useRef({ mark: "", count: 0, roughFallbackUsed: false });
   const scrollTrackRef = useRef({ scopeKey: "", filePath: "", lastTop: 0, dirty: false });
-  const pendingRestoreRef = useRef<{ key: string; top: number } | null>(null);
+  const pendingRestoreRef = useRef<{ key: string; top: number; applied?: number } | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewHeight, setViewHeight] = useState(0);
   const [rowHeight, setRowHeight] = useState(DEFAULT_ROW_HEIGHT);
@@ -269,6 +276,9 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     let saveTimer: number | null = null;
     const onScroll = () => {
       const curTop = el.scrollTop;
+      const pending = pendingRestoreRef.current;
+      // 内容还没续读到上次位置，这次滚动是恢复过程自己触发的。
+      if (pending && pending.applied === curTop) return setScrollTop(curTop);
       scrollTrackRef.current.lastTop = curTop;
       scrollTrackRef.current.dirty = Boolean(scrollTrackRef.current.scopeKey);
       pendingRestoreRef.current = null;
@@ -306,9 +316,18 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
     const curKey = `${scopeKey ?? ""}\0${filePath}`;
     if (pending && pending.key === curKey && wrapRef.current && !targetLine && !activeSearchLine) {
       wrapRef.current.scrollTop = pending.top;
-      pendingRestoreRef.current = null;
+      pending.applied = wrapRef.current.scrollTop;
+      if (!onNeedMore || pending.top - pending.applied < 1) pendingRestoreRef.current = null;
     }
-  }, [win.topPx, win.bottomPx, scopeKey, filePath, targetLine, activeSearchLine]);
+  }, [win.topPx, win.bottomPx, scopeKey, filePath, targetLine, activeSearchLine, onNeedMore]);
+
+  useEffect(() => {
+    if (!onNeedMore || viewHeight <= 0) return;
+    const beyond = Boolean(targetLine && targetLine > lines.length);
+    if (beyond || pendingRestoreRef.current || win.end + PREFETCH_LINES >= lines.length) {
+      onNeedMore();
+    }
+  }, [onNeedMore, viewHeight, targetLine, lines.length, win.end]);
 
   // 跳转校准：先粗定位让目标行挂入虚拟窗口，挂载后按压缩比校准并重检视口，防极端压缩下振荡或提前锁死。
   useLayoutEffect(() => {
@@ -510,6 +529,7 @@ export const VirtualCodeLines = memo(function VirtualCodeLines(props: {
       {win.topPx > 0 ? <div ref={topSpacerRef} className={styles.virtualSpacer} /> : null}
       {rows}
       {win.bottomPx > 0 ? <div ref={bottomSpacerRef} className={styles.virtualSpacer} /> : null}
+      {footer}
     </div>
   );
 });

@@ -400,7 +400,8 @@ describe("FilesTab 跨文件阅读历史快捷键、鼠标侧键与 VS Code 精�
         searchOpen={false}
         isFullscreen={false}
         targetLine={42}
-        displayedSource="fn main() {}"
+        canCopyAll
+        onCopyAll={() => undefined}
         onBack={vi.fn()}
         onExitFullscreen={vi.fn()}
         onEnterFullscreen={vi.fn()}

@@ -169,6 +169,43 @@ async function resume(d) {
   assert.equal(await back.evaluate((e) => e.scrollTop), 1900);
   await p.getByTitle("收起工作区").click();
 }
+// 24000 行、超过 1 MiB：直接看能滑到最后一行，看提交差异停在改动处且上下都是全文。
+async function wholeFile(link, title, back) {
+  const p = link.page;
+  const aside = p.locator("aside[data-workspace-panel]");
+  await open(p, title);
+  await p.getByTitle("展开工作区").click();
+  if (!back) await aside.getByTitle("返回文件树").click();
+  await aside.getByText("big.txt", { exact: true }).first().click();
+  const code = await box(aside.locator('[data-code-line="1"]'));
+  const end = aside.locator('[data-code-line="24000"]');
+  for (let i = 0; i < 200 && !(await end.count()); i += 1) {
+    await code.evaluate((e) => (e.scrollTop = e.scrollHeight));
+    await paint(p);
+  }
+  assert.match(await end.innerText(), /第 24000 行/);
+  await aside.getByTitle("返回文件树").click();
+
+  await aside.getByRole("tab", { name: "Git", exact: true }).click();
+  await aside.getByRole("button", { name: /改中间一行/ }).click();
+  await aside.locator("[data-commit-files]").getByText("big.txt").click();
+  const change = aside.getByText("+改之后", { exact: true });
+  await change.waitFor();
+  const diff = await box(change);
+  await aside.getByText(/^ ?第 12020 行/).waitFor();
+  await paint(p);
+  // 停在改动处：改动在上半屏，下面接着就是后文。
+  const at = await change.evaluate((e) => e.getBoundingClientRect().top);
+  assert.ok(at > 0 && at < 410, `改动行位置 ${at}`);
+  await diff.evaluate((e) => (e.scrollTop = 0));
+  await aside.getByText(/^ ?第 1 行/).waitFor();
+  await diff.evaluate((e) => (e.scrollTop = e.scrollHeight));
+  await aside.getByText(/^ ?第 24000 行/).waitFor();
+  await aside.getByTitle("返回", { exact: true }).last().click();
+  await aside.getByRole("tab", { name: "文件", exact: true }).click();
+  if (back) await aside.getByRole("button", { name: "返回", exact: true }).click();
+  else await p.getByTitle("收起工作区").click();
+}
 async function decisions(d) {
   const p = d.page;
   await p.getByRole("button", { name: /^更多 \(/ }).click();
@@ -199,6 +236,9 @@ await run(async (d, m, gate) => {
   console.log("5 · 文件与返回");
   await navigate(m);
   await resume(d);
-  console.log("6 · 提问和审批");
+  console.log("6 · 大文件与整文件差异");
+  await wholeFile(d, "长对话", false);
+  await wholeFile(m, "文件导航", true);
+  console.log("7 · 提问和审批");
   await decisions(d);
 });

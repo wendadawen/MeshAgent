@@ -87,7 +87,8 @@ describe("路径面包屑拆分与点击跳转目录", () => {
         viewMode="source"
         searchOpen={false}
         isFullscreen={false}
-        displayedSource=""
+        canCopyAll
+        onCopyAll={() => undefined}
         inlineTabs={<div data-testid="tabs">loop.py</div>}
         onBack={() => {}}
         onExitFullscreen={() => {}}
@@ -122,7 +123,8 @@ describe("路径面包屑拆分与点击跳转目录", () => {
         viewMode="source"
         searchOpen={false}
         isFullscreen={true}
-        displayedSource=""
+        canCopyAll
+        onCopyAll={() => undefined}
         inlineTabs={<div data-testid="tabs">loop.py</div>}
         onBack={() => {}}
         onExitFullscreen={() => {}}

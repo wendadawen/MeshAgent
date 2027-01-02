@@ -410,6 +410,56 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
+  it("超过首段的大文件往下滚会自动接着读，读到末尾为止，切走再回来仍在原处", async () => {
+    const all = Array.from({ length: 3000 }, (_, i) => `row ${i + 1}`);
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    // 首段停在第 1000 行中间
+    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue({
+      ...makeFile("big.log", `${all.slice(0, 999).join("\n")}\nrow 1`),
+      size: 5_000_000,
+      truncated: true,
+    });
+    const readLines = vi
+      .spyOn(workspace, "readWorkspaceLines")
+      .mockImplementation(async (_sid, _version, start) => ({
+        start,
+        total: all.length,
+        lines: all.slice(start - 1, start + 999),
+      }));
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    try {
+      openWorkspaceFile(session.id, "big.log");
+      const view = render(<FilesTab session={session} />);
+      const wrap = () => view.container.querySelector<HTMLElement>('[class*="codeWrap"]')!;
+      const scrollTo = (line: number) => {
+        wrap().scrollTop = line * 19;
+        fireEvent.scroll(wrap());
+      };
+      const shows = (line: number) =>
+        waitFor(() =>
+          expect(view.container.querySelector(`[data-code-line="${line}"]`)?.textContent).toBe(
+            `${line}row ${line}`,
+          ),
+        );
+      await shows(1);
+      expect(readLines).not.toHaveBeenCalled();
+      for (const line of [999, 1000, 1990, 2999]) {
+        scrollTo(line);
+        await shows(line);
+      }
+      await shows(3000);
+      expect(readLines.mock.calls.map((c) => c[2])).toEqual([1000, 2000, 3000]);
+
+      const other: Session = { ...session, id: "s-other" };
+      view.rerender(<FilesTab session={other} />);
+      view.rerender(<FilesTab session={session} />);
+      await waitFor(() => expect(wrap().scrollTop).toBe(2999 * 19));
+      await shows(3000);
+    } finally {
+      height.mockRestore();
+    }
+  });
+
   it("窄栏从对话或目录树打开文件，内容没到之前不露出目录树，返回后目录树不留选中底", async () => {
     const restoreWidth = mockContainerWidth(390);
     try {
