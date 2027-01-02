@@ -85,11 +85,7 @@ export function ApprovalCard(props: {
     const trimmed = denyReason.trim();
     void run(() => props.onDecide?.("deny", trimmed || undefined));
   };
-  const cls = [
-    styles.card,
-    pending ? styles.warn : styles.settled,
-    props.docked ? styles.docked : "",
-  ]
+  const cls = [styles.card, pending ? "" : styles.settled, props.docked ? styles.docked : ""]
     .filter(Boolean)
     .join(" ");
 
@@ -287,9 +283,7 @@ export function QuestionCard(props: {
     );
   }
 
-  const cls = [styles.card, styles.ask, props.docked ? styles.docked : ""]
-    .filter(Boolean)
-    .join(" ");
+  const cls = props.docked ? `${styles.card} ${styles.docked}` : styles.card;
 
   return (
     <div className={cls} data-decision-card="question" data-docked={props.docked || undefined}>

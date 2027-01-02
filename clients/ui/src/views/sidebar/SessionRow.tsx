@@ -117,20 +117,20 @@ const TONE_TITLE: Partial<Record<DotTone, string>> = {
   error: "执行失败",
 };
 
-const ATTENTION_CLASS: Record<SessionAttention, string | undefined> = {
-  waiting: styles.attWaiting,
-  error: styles.attError,
-  unread: styles.attUnread,
-  running: styles.attRunning,
-  idle: styles.attIdle,
-};
-
-/** 侧栏可见性上下文：离屏或收起时冻结 RowTime 与 InboxPopover 定时器。 */
+/** 侧栏可见性上下文：离屏或收起时冻结行尾计时与 InboxPopover 定时器。 */
 export const SidebarActiveCtx = createContext(true);
 
-function RowTime(props: { running: boolean; runStartedAt: number | null; updatedAt: number }) {
+/** 行尾一格：需要处理时写「待审批 / 出错」，其余显示运行计时或相对时间。 */
+function RowTail(props: {
+  attention: SessionAttention;
+  running: boolean;
+  runStartedAt: number | null;
+  updatedAt: number;
+}) {
   const active = useContext(SidebarActiveCtx);
   const now = useNow(active ? (props.running ? 1000 : 30_000) : null);
+  if (props.attention === "waiting") return <span className={styles.timeWarn}>待审批</span>;
+  if (props.attention === "error") return <span className={styles.timeErr}>出错</span>;
   return props.running ? (
     <span className={`${styles.time} ${styles.timeRun}`}>
       {tick(now - (props.runStartedAt ?? now))}
@@ -307,7 +307,7 @@ export const SessionRow = memo(function SessionRow(props: {
   const hasSub = Boolean(props.project || props.note);
   const cls = [
     styles.row,
-    ATTENTION_CLASS[attention],
+    attention !== "idle" && attention !== "running" ? styles.rowStrong : "",
     props.twoLine || hasSub ? styles.rowSub : "",
     props.active ? styles.rowOn : "",
   ]
@@ -388,7 +388,8 @@ export const SessionRow = memo(function SessionRow(props: {
           <VendorMark kind={session.provider} />
         </span>
         <span className={styles.timeSlot}>
-          <RowTime
+          <RowTail
+            attention={attention}
             running={running}
             runStartedAt={props.runStartedAt}
             updatedAt={session.updated_at}

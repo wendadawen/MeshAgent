@@ -170,14 +170,7 @@ export const ChildSessionRow = memo(function ChildSessionRow(props: {
               ? "unread"
               : "idle";
   const safeTitle = safeBidiText(titleOf(session));
-  const rowCls = [
-    styles.childRow,
-    active ? styles.childRowOn : "",
-    tone === "waiting" ? styles.childRowWait : "",
-    tone === "error" ? styles.childRowErr : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const rowCls = active ? `${styles.childRow} ${styles.childRowOn}` : styles.childRow;
 
   return (
     <div
@@ -232,8 +225,6 @@ export const SidebarChildList = memo(function SidebarChildList(props: {
 }) {
   const { items, mode, narrow, activeId, runStartedAt, onSelect, onPrefetch, onModeChange } = props;
   const { shown, hiddenCount, hasToggle } = sliceSidebarChildren(items, mode, activeId);
-  const hasWaiting =
-    mode === "collapsed" && items.some((i) => i.session.status === "waiting_approval");
   return (
     <>
       {shown.map((item) => (
@@ -258,7 +249,6 @@ export const SidebarChildList = memo(function SidebarChildList(props: {
           >
             <Icon name="chevR" size={12} className={styles.childMoreIco} />
             <span>{items.length} 个子代理</span>
-            {hasWaiting ? <span className={styles.childMetaWarn}>· 待审批</span> : null}
           </button>
         ) : (
           <div className={styles.childMoreBar} data-child-more="">

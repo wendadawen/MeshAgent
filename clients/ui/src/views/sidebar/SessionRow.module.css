@@ -42,65 +42,13 @@
   height: 48px;
 }
 
-/* 视觉层级分级：空闲保持清晰可读（不再发灰），待审批/未读失败/未读完成清晰前推。 */
-.attIdle .title {
-  color: var(--color-text-2);
-  font-weight: 400;
-}
-
-.attIdle.rowOn .title {
-  color: var(--color-text);
+/* 底色只表示选中或悬停；需要关注的会话只加粗标题，状态由左侧圆点与行尾一个词表达。 */
+.rowOn .title {
   font-weight: 500;
 }
 
-.attRunning .title {
-  color: var(--color-text);
-  font-weight: 400;
-}
-
-.attRunning.rowOn .title {
-  color: var(--color-text);
-  font-weight: 500;
-}
-
-.attUnread .title {
-  color: var(--color-text);
+.rowStrong .title {
   font-weight: 600;
-}
-
-.attError {
-  background: var(--color-err-soft);
-}
-
-.attError .title {
-  color: var(--color-err-fg);
-  font-weight: 600;
-}
-
-.attWaiting {
-  background: var(--color-warn-soft);
-}
-
-.attWaiting .title {
-  color: var(--color-warn-fg);
-  font-weight: 600;
-}
-
-.attWaiting .note {
-  color: var(--color-warn-fg);
-  opacity: 0.85;
-}
-
-.rowOn.attWaiting {
-  box-shadow:
-    inset 2.5px 0 0 var(--color-warn),
-    inset 0 0 0 1px var(--color-warn-ring);
-}
-
-.rowOn.attError {
-  box-shadow:
-    inset 2.5px 0 0 var(--color-err),
-    inset 0 0 0 1px var(--color-err);
 }
 
 .titleBox {
@@ -116,6 +64,7 @@
   overflow: hidden;
   font-size: var(--fs-ui);
   line-height: 1.35;
+  color: var(--color-text);
   text-overflow: ellipsis;
   unicode-bidi: isolate;
   white-space: nowrap;
@@ -191,14 +140,6 @@
   color: var(--color-text-3);
 }
 
-.attWaiting .time {
-  color: var(--color-warn-fg);
-}
-
-.attError .time {
-  color: var(--color-err-fg);
-}
-
 .time {
   min-width: 30px;
   font-size: var(--fs-2xs);
@@ -211,6 +152,16 @@
 .timeRun {
   font-family: var(--font-mono);
   color: var(--color-accent);
+}
+
+.timeWarn,
+.timeErr {
+  font-size: var(--fs-sm);
+  color: var(--color-warn-fg);
+}
+
+.timeErr {
+  color: var(--color-err-fg);
 }
 
 .acts {
@@ -256,16 +207,6 @@
 .childRowOn .childTitle {
   font-weight: 500;
   color: var(--color-text);
-}
-
-.childRowWait .childTitle {
-  color: var(--color-warn-fg);
-  font-weight: 500;
-}
-
-.childRowErr .childTitle {
-  color: var(--color-err-fg);
-  font-weight: 500;
 }
 
 .childMain {
@@ -383,30 +324,8 @@
   .row:hover {
     background: var(--color-hover);
   }
-  .row:hover .title {
-    color: var(--color-text);
-  }
-  .attWaiting:hover {
-    background: var(--color-warn-soft);
-    box-shadow: inset 0 0 0 1px var(--color-warn-ring);
-  }
-  .attWaiting:hover .title {
-    color: var(--color-warn-fg);
-  }
-  .attError:hover {
-    background: var(--color-err-soft);
-  }
-  .attError:hover .title {
-    color: var(--color-err-fg);
-  }
   .rowOn:hover {
     background: var(--color-active);
-  }
-  .rowOn.attWaiting:hover {
-    background: var(--color-warn-soft);
-  }
-  .rowOn.attError:hover {
-    background: var(--color-err-soft);
   }
   .pinOn:hover {
     color: var(--color-accent);
@@ -468,25 +387,9 @@
     font-size: var(--fs-sm);
     line-height: 1.3;
   }
-  .attIdle .title {
-    color: var(--color-text-prose);
-    font-weight: 400;
-  }
-  .attRunning .title {
-    color: var(--color-text);
-    font-weight: 500;
-  }
-  .attUnread .title {
-    color: var(--color-text);
-    font-weight: 500;
-  }
   .time {
     min-width: 44px;
     font-size: var(--fs-sm);
-    color: var(--color-text-3);
-  }
-  .timeRun {
-    color: var(--color-accent);
   }
   .childRow {
     height: 38px;

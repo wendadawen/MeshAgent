@@ -1,20 +1,13 @@
 .card {
-  padding: var(--space-4) 14px var(--space-4) 17px;
-  border-radius: var(--radius-lg);
-}
-
-.warn {
-  background: var(--color-warn-soft);
-  box-shadow: inset 3px 0 0 var(--color-warn);
-}
-
-.ask {
-  background: var(--color-accent-soft);
-  box-shadow: inset 3px 0 0 var(--color-accent);
+  padding: var(--space-4) 14px;
+  border-radius: var(--radius-2xl);
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-line);
 }
 
 .settled {
   background: var(--color-surface-sub);
+  box-shadow: none;
 }
 
 .docked {
@@ -23,23 +16,9 @@
   max-height: min(46dvh, 360px);
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  box-shadow: var(--shadow-float);
-}
-
-.docked.warn {
   box-shadow:
-    inset 3px 0 0 var(--color-warn),
-    var(--shadow-float);
-}
-
-.docked.ask {
-  box-shadow:
-    inset 3px 0 0 var(--color-accent),
-    var(--shadow-float);
-}
-
-.docked.settled {
-  box-shadow: var(--shadow-float);
+    var(--shadow-float),
+    0 0 0 1px var(--color-line);
 }
 
 .head {
@@ -82,10 +61,8 @@
   max-width: 220px;
   padding: 1px var(--space-2);
   border-radius: var(--radius-xs);
-  background: var(--color-surface);
-  box-shadow: inset 0 0 0 1px var(--color-line-strong);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-2);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -273,16 +250,6 @@
     background: var(--color-surface);
   }
 
-  .docked.warn .actionsDocked {
-    background:
-      linear-gradient(var(--color-warn-soft), var(--color-warn-soft)), var(--color-surface);
-  }
-
-  .docked.ask .actionsDocked {
-    background:
-      linear-gradient(var(--color-accent-soft), var(--color-accent-soft)), var(--color-surface);
-  }
-
   .docked .actionsDocked > button {
     flex: 1 1 auto;
     width: auto;
@@ -357,8 +324,7 @@
   padding: 9px var(--space-4);
   overflow: auto;
   border-radius: var(--radius-md);
-  background: var(--color-surface);
-  box-shadow: 0 0 0 1px var(--color-line);
+  background: var(--color-surface-sub);
   font-family: var(--font-mono);
   font-size: var(--fs-ui);
   line-height: 1.5;

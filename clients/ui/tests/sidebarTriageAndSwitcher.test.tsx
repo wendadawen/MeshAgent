@@ -74,31 +74,39 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
   });
 
   it("SessionRow 正确标记视觉退让分级，不展示突兀的历史子会话计数角标，活跃协作仅用左侧状态点表达", () => {
-    const cases: { session: Session; waitingCollab?: boolean; busyChild?: number; exp: string }[] =
-      [
-        { session: makeSession({ id: "i", title: "空闲" }), exp: "idle" },
-        { session: makeSession({ id: "r", title: "运行中", status: "running" }), exp: "running" },
-        { session: makeSession({ id: "u", title: "未读完成", unread: true }), exp: "unread" },
-        {
-          session: makeSession({ id: "e", title: "未读失败", status: "error", unread: true }),
-          exp: "error",
-        },
-        {
-          session: makeSession({ id: "w", title: "待审批", status: "waiting_approval" }),
-          exp: "waiting",
-        },
-        {
-          session: makeSession({ id: "wc", title: "子审批冒泡" }),
-          waitingCollab: true,
-          busyChild: 1,
-          exp: "waiting",
-        },
-        {
-          session: makeSession({ id: "rc", title: "子运行中" }),
-          busyChild: 2,
-          exp: "running",
-        },
-      ];
+    const cases: {
+      session: Session;
+      waitingCollab?: boolean;
+      busyChild?: number;
+      exp: string;
+      word?: string;
+    }[] = [
+      { session: makeSession({ id: "i", title: "空闲" }), exp: "idle" },
+      { session: makeSession({ id: "r", title: "运行中", status: "running" }), exp: "running" },
+      { session: makeSession({ id: "u", title: "未读完成", unread: true }), exp: "unread" },
+      {
+        session: makeSession({ id: "e", title: "未读失败", status: "error", unread: true }),
+        exp: "error",
+        word: "出错",
+      },
+      {
+        session: makeSession({ id: "w", title: "等命令", status: "waiting_approval" }),
+        exp: "waiting",
+        word: "待审批",
+      },
+      {
+        session: makeSession({ id: "wc", title: "子命令冒泡" }),
+        waitingCollab: true,
+        busyChild: 1,
+        exp: "waiting",
+        word: "待审批",
+      },
+      {
+        session: makeSession({ id: "rc", title: "子运行中" }),
+        busyChild: 2,
+        exp: "running",
+      },
+    ];
     for (const c of cases) {
       const view = render(
         <SessionRow
@@ -114,6 +122,9 @@ describe("侧栏视觉退让、PREVIEW=3、shiftGuard 与悬停预加载", () =>
       );
       const row = view.container.querySelector(`[data-session-id="${c.session.id}"]`);
       expect(row?.getAttribute("data-attention")).toBe(c.exp);
+      for (const word of ["待审批", "出错"]) {
+        expect(view.queryAllByText(word)).toHaveLength(word === c.word ? 1 : 0);
+      }
       expect(row?.querySelector('button[title*="子会话"]')).toBeNull();
       expect(row?.querySelector('[aria-label*="个协作"]')).toBeNull();
       view.unmount();
