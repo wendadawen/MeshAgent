@@ -51,11 +51,11 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     useMesh.setState({
       connection: { state: "reconnecting", attempt: 1 },
       reconnectGrace: { via: "lan", meta: "局域网" },
-      newChat: { key: "nc-1", dir: "/repo/A", noDir: false },
+      newChat: { key: "new-chat", id: "nc-1", dir: "/repo/A", noDir: false },
     });
     render(
       <NewChat
-        draft={{ key: "nc-1", dir: "/repo/A", noDir: false }}
+        draft={{ key: "new-chat", id: "nc-1", dir: "/repo/A", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={vi.fn()}
@@ -91,12 +91,12 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     });
     useMesh.setState({
       sessions: [sA, sB],
-      newChat: { key: "nc-2", dir: "/repo/A", noDir: false },
+      newChat: { key: "new-chat", id: "nc-2", dir: "/repo/A", noDir: false },
     });
 
     render(
       <NewChat
-        draft={{ key: "nc-2", dir: "/repo/A", noDir: false }}
+        draft={{ key: "new-chat", id: "nc-2", dir: "/repo/A", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={vi.fn()}
@@ -128,11 +128,11 @@ describe("NewChat 目录校验与快捷切换保护", () => {
         parent: "/repo",
         entries: [],
       });
-    useMesh.setState({ newChat: { key: "nc-a", dir: "/repo/A", noDir: false } });
+    useMesh.setState({ newChat: { key: "new-chat", id: "nc-a", dir: "/repo/A", noDir: false } });
 
     render(
       <NewChat
-        draft={{ key: "nc-a", dir: "/repo/A", noDir: false }}
+        draft={{ key: "new-chat", id: "nc-a", dir: "/repo/A", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={vi.fn()}
@@ -167,12 +167,12 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     });
     useMesh.setState({
       sessions: [sB],
-      newChat: { key: "nc-b", dir: "/repo/A", noDir: false },
+      newChat: { key: "new-chat", id: "nc-b", dir: "/repo/A", noDir: false },
     });
 
     render(
       <NewChat
-        draft={{ key: "nc-b", dir: "/repo/A", noDir: false }}
+        draft={{ key: "new-chat", id: "nc-b", dir: "/repo/A", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={vi.fn()}
@@ -200,11 +200,11 @@ describe("NewChat 目录校验与快捷切换保护", () => {
         parent: "/repo",
         entries: [],
       });
-    useMesh.setState({ newChat: { key: "nc-c", dir: "/repo/A", noDir: false } });
+    useMesh.setState({ newChat: { key: "new-chat", id: "nc-c", dir: "/repo/A", noDir: false } });
 
     render(
       <NewChat
-        draft={{ key: "nc-c", dir: "/repo/A", noDir: false }}
+        draft={{ key: "new-chat", id: "nc-c", dir: "/repo/A", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={vi.fn()}

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Command, EventEnvelope, QueuedMessage, Reply, Session } from "../src/protocol";
 import { selectSession, send } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
-import { flushPersistedDrafts, loadPersistedHubDraft } from "../src/state/draftPersistence";
+import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { ensureLoaded } from "../src/state/sessionLoad";
 import { usePendingQueue, usePendingSends } from "../src/state/pendingSends";
 import { useMesh } from "../src/state/store";
@@ -18,6 +18,7 @@ import {
   testSession,
   type Deferred,
 } from "./fixtures/domain";
+import { savedDraftText } from "./fixtures/drafts";
 
 type Send = Extract<Command, { type: "send_message" }>;
 let stop: (() => void) | null = null;
@@ -106,7 +107,7 @@ describe("发送与核销", () => {
       expect(h.visible()).toEqual({ flow: ["你好", "你好"], tray: [], input: "再补一句" }),
     );
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("h", "s")).toBe("再补一句");
+    expect(savedDraftText("h", "s")).toBe("再补一句");
   });
 
   it("消息先推回、回包随后才超时：算发送成功，不回填也不报错", async () => {

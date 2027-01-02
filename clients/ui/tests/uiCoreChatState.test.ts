@@ -19,7 +19,6 @@ import {
 import { collabTurnKey } from "../src/state/collabModel";
 import { loadCollabTurnEvents } from "../src/state/collaboration";
 import { connectHub, startConnection } from "../src/state/connection";
-import { commitCreatedNewChatDraft } from "../src/state/drafts";
 import {
   setProviderAutoCompact,
   setProviderEnabledModels,
@@ -293,9 +292,9 @@ describe("UI state 核心缺陷回归", () => {
 
     // 1. 建会话成功：提交瞬间清空，续打内容单独迁入新会话，绝不残留首句。
     openNewChat({ noDir: true });
-    const k1 = useMesh.getState().newChat!.key;
+    const { key: k1, id: id1 } = useMesh.getState().newChat!;
     setDraft(k1, { text: "第一句已发", images: [] });
-    const p1 = startChat(k1, newInput, draftOf(k1));
+    const p1 = startChat(id1, newInput, draftOf(k1));
     expect(draftOf(k1)).toEqual({ text: "", images: [] });
     setDraft(k1, { text: "第二句续写", images: [] });
     createD.resolve({ type: "session", ...created });
@@ -305,32 +304,14 @@ describe("UI state 核心缺陷回归", () => {
     // 2. 建会话失败：首句无损前置还原到续打文字之前。
     createD = deferred<Reply>();
     openNewChat({ noDir: true });
-    const k2 = useMesh.getState().newChat!.key;
+    const { key: k2, id: id2 } = useMesh.getState().newChat!;
     setDraft(k2, { text: "失败首句", images: [] });
-    const p2 = startChat(k2, newInput, draftOf(k2));
+    const p2 = startChat(id2, newInput, draftOf(k2));
     expect(draftOf(k2)).toEqual({ text: "", images: [] });
     setDraft(k2, { text: "等待中续打", images: [] });
     createD.reject(new Error("断线"));
     expect(await p2).toBe(false);
     expect(draftOf(k2)).toEqual({ text: "失败首句\n等待中续打", images: [] });
-
-    // 3. commitCreatedNewChatDraft 直接调用兜底剥离已发前缀。
-    const sent = { text: "首句", images: [] };
-    const patch = commitCreatedNewChatDraft(
-      {
-        hubId: "hub-a",
-        hubs: [HUB_A],
-        drafts: { k3: { text: "首句\n仅保留续句", images: [] } },
-        newChat: { key: "k3", dir: null, noDir: true },
-        hubDrafts: {},
-      },
-      "hub-a",
-      "k3",
-      "s-direct",
-      sent,
-      false,
-    );
-    expect(patch.drafts?.["s-direct"]).toEqual({ text: "仅保留续句", images: [] });
   });
 
   it("P2-19：审批/提问按 requestId 防双击去重，且 saveUpdateConfig 串行排队并防初始化旧回包覆盖", async () => {

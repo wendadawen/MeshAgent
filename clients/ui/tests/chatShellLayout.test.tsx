@@ -352,7 +352,7 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
     });
     const { container } = render(
       <NewChat
-        draft={{ key: "new-1", dir: "/repo", noDir: false }}
+        draft={{ key: "new-chat", id: "new-1", dir: "/repo", noDir: false }}
         narrow
         collapsed={false}
         onExpand={() => {}}

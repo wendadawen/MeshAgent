@@ -444,7 +444,7 @@ describe("P1/P2: AppShell 全屏阻断、NewChat Dialog 与 HtmlDoubleBuffer 超
     });
     render(
       <NewChat
-        draft={{ key: "new-1", dir: "/repo", noDir: false }}
+        draft={{ key: "new-chat", id: "new-1", dir: "/repo", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={noop}

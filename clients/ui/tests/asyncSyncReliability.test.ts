@@ -7,7 +7,6 @@ import { makeSession } from "../src/bridge/mockData";
 import type { Command, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import { connectHub, startConnection } from "../src/state/connection";
-import { loadPersistedHubDraft, persistHubDraft } from "../src/state/draftPersistence";
 import { fail } from "../src/state/errors";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
@@ -26,6 +25,7 @@ import {
   testTurnFinished,
 } from "./fixtures/domain";
 import { createMultiHubHarness } from "./fixtures/harness";
+import { saveDraftText, savedDraftText } from "./fixtures/drafts";
 
 const HUB_A = testHub("hub-a", "Hub A");
 const HUB_B = testHub("hub-b", "Hub B");
@@ -152,9 +152,9 @@ describe("前端异步消息与重连追赶可靠性", () => {
     const genBeforeRollback = useMesh.getState().sessionLoadGen;
     useMesh.setState({
       drafts: { s1: { text: "没发出去的话", images: [] } },
-      hubDrafts: { "hub-a": { drafts: { s2: { text: "另一条", images: [] } }, newChat: null } },
+      hubDrafts: { "hub-a": { s2: { text: "另一条", images: [] } } },
     });
-    persistHubDraft("hub-a", "s1", "没发出去的话");
+    saveDraftText("hub-a", "s1", "没发出去的话");
     h.emit({
       kind: "state_changed",
       hubId: "hub-a",
@@ -165,8 +165,8 @@ describe("前端异步消息与重连追赶可靠性", () => {
     expect(useMesh.getState().sessionLoadGen).toBeGreaterThan(genBeforeRollback);
     // 未发送的草稿只存在本机，服务端状态失效时绝不能一起清掉
     expect(useMesh.getState().drafts.s1?.text).toBe("没发出去的话");
-    expect(useMesh.getState().hubDrafts["hub-a"]?.drafts.s2?.text).toBe("另一条");
-    expect(loadPersistedHubDraft("hub-a", "s1")).toBe("没发出去的话");
+    expect(useMesh.getState().hubDrafts["hub-a"]?.s2?.text).toBe("另一条");
+    expect(savedDraftText("hub-a", "s1")).toBe("没发出去的话");
 
     // 跨 Hub 切换前若有滞留在 Hub A 的批次，必须丢弃而不污染 Hub B
     h.emit({
@@ -243,12 +243,12 @@ describe("前端异步消息与重连追赶可靠性", () => {
     // 4. startChat 建会话成功但首条消息超时 -> 回填到新会话草稿重发复用首条消息的幂等键
     mode = "timeout";
     openNewChat({ noDir: true });
-    const newKey = useMesh.getState().newChat!.key;
+    const { key: newKey, id: newId } = useMesh.getState().newChat!;
     const firstDraft = { text: "新建首句", images: [] };
     setDraft(newKey, firstDraft);
     expect(
       await startChat(
-        newKey,
+        newId,
         {
           provider: "claude",
           model: "sonnet",

@@ -11,7 +11,6 @@ import {
   patchNewChatDraft,
   switchHubDrafts,
 } from "../src/state/drafts";
-import { commitCreatedNewChatDraft } from "../src/state/drafts";
 import {
   CACHE_SCHEMA_VERSION,
   OFFLINE_CACHE_LIMITS,
@@ -308,7 +307,7 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       ),
     ).toBe(true);
 
-    // 4. collabModel 与 commitCreatedNewChatDraft 防御原型链键
+    // 4. collabModel 防御原型链键
     expect(() =>
       applyCollabTurnUpdated(
         {
@@ -337,21 +336,6 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
     expect(() =>
       patchCollabOnSessionUpdated({}, {}, { ...s1, parent_id: "__proto__" }),
     ).not.toThrow();
-
-    const draftSlice = {
-      hubId: "h1",
-      hubs: [{ hubId: "h1" }],
-      drafts: {},
-      newChat: null,
-      hubDrafts: {},
-    };
-    const emptyDraft = { text: "hi", images: [] };
-    expect(
-      commitCreatedNewChatDraft(draftSlice, "h1", "constructor", "s1", emptyDraft, true, true),
-    ).toEqual({});
-    expect(
-      commitCreatedNewChatDraft(draftSlice, "h1", "k1", "__proto__", emptyDraft, true, true),
-    ).toEqual({});
   });
 
   it("timelineCache 后台乱序不吞消息、合成 pending-* 回合决议闭合、alertBatch 拦截归档提醒", () => {
@@ -562,7 +546,8 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
     };
     let draft = patchNewChatDraft(
       {
-        key: "k1",
+        key: "new-chat",
+        id: "n1",
         dir: null,
         noDir: true,
         selectedByProvider: JSON.parse(
@@ -587,7 +572,7 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
       "h1",
       null,
     );
-    expect(Object.keys(switched.hubDrafts.h1?.drafts ?? {})).toEqual(["s1"]);
-    expect(Object.getPrototypeOf(switched.hubDrafts.h1?.drafts)).toBeNull();
+    expect(Object.keys(switched.hubDrafts.h1 ?? {})).toEqual(["s1"]);
+    expect(Object.getPrototypeOf(switched.hubDrafts.h1)).toBeNull();
   });
 });

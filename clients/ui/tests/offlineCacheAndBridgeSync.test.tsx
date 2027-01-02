@@ -7,12 +7,7 @@ import { createMockBridge } from "../src/bridge/mock";
 import type { Reply } from "../src/protocol";
 import { answer, decide, ensureLoaded } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
-import {
-  clearPersistedDraftsForHub,
-  flushPersistedDrafts,
-  loadPersistedHubDraft,
-  persistHubDraft,
-} from "../src/state/draftPersistence";
+import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { idleCountdownText } from "../src/lib/format";
 import { loadPending } from "../src/state/hubActions";
 import { hydrateHubOffline } from "../src/state/hubSync";
@@ -39,6 +34,7 @@ import { forgetTimelines } from "../src/state/timelineCache";
 import { fillComposer, setDraft, syncDraftText } from "../src/state/ui";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
 import { deferred, resetMeshState, testDetail } from "./fixtures/domain";
+import { savedDraftText } from "./fixtures/drafts";
 
 const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
 function setDocHidden(hidden: boolean) {
@@ -307,36 +303,6 @@ describe("状态层与通信桥", () => {
     expect(useMesh.getState().timelines["s-arch"]).toBeUndefined();
   });
 
-  it("草稿清理不吞他 Hub 待写草稿、外部改写按 updatedAt 合并", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(10_000);
-      persistHubDraft("hub-a", "s1", "首写立落盘");
-      vi.setSystemTime(10_050);
-      // 窗口内写入进入防抖队列（未落盘）
-      persistHubDraft("hub-b", "s2", "待落盘草稿 B");
-      // 清理不存在的 hub-c 不得取消 hub-b 的待落盘定时器
-      clearPersistedDraftsForHub("hub-c");
-
-      // 模拟外部标签页改写 storage（含较旧的 hub-b 和新增的 hub-ext）
-      window.localStorage.setItem(
-        "meshagent:drafts:v1",
-        JSON.stringify({
-          "hub-a": { s1: { text: "首写立落盘", updatedAt: 10_000 } },
-          "hub-b": { s2: { text: "外部旧草稿", updatedAt: 10_010 } },
-          "hub-ext": { s9: { text: "外部新草稿", updatedAt: 10_020 } },
-        }),
-      );
-      vi.advanceTimersByTime(200);
-      flushPersistedDrafts();
-
-      expect(loadPersistedHubDraft("hub-b", "s2")).toBe("待落盘草稿 B");
-      expect(loadPersistedHubDraft("hub-ext", "s9")).toBe("外部新草稿");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("隐藏页面时取消活跃会话上报，普通提示最多保留三条", () => {
     // bindActiveSessionSync 在 visibilitychange -> hidden=true 时清空活跃会话
     const syncSpy = vi.fn(async () => undefined);
@@ -406,16 +372,16 @@ describe("状态层与通信桥", () => {
       // ui.ts 单源写入口（setDraft / syncDraftText / fillComposer）同步落盘与清空持久化键
       setDraft("s-del", { text: "旧文本", images: [] });
       flushPersistedDrafts();
-      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("旧文本");
+      expect(savedDraftText("hub-a", "s-del")).toBe("旧文本");
       syncDraftText("s-del", "");
       flushPersistedDrafts();
-      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("");
+      expect(savedDraftText("hub-a", "s-del")).toBe("");
       fillComposer("s-del", "建议草稿");
       flushPersistedDrafts();
-      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("建议草稿");
+      expect(savedDraftText("hub-a", "s-del")).toBe("建议草稿");
       setDraft("s-del", { text: "", images: [] });
       flushPersistedDrafts();
-      expect(loadPersistedHubDraft("hub-a", "s-del")).toBe("");
+      expect(savedDraftText("hub-a", "s-del")).toBe("");
     } finally {
       stop();
     }

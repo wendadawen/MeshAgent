@@ -76,7 +76,7 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
     await waitFor(() => expect(connection.invoke).toHaveBeenCalledTimes(2));
     expect(connection.invoke).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ type: "create_session", cwd: null, idempotency_key: start.key }),
+      expect.objectContaining({ type: "create_session", cwd: null, idempotency_key: start.id }),
     );
     expect(vi.mocked(connection.invoke).mock.calls[0]?.[0]).not.toHaveProperty("roster");
     expect(connection.invoke).toHaveBeenNthCalledWith(
@@ -91,7 +91,7 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
 
   it("首发等待期间切换会话不串台；发送失败把原文留在新会话", async () => {
     openNewChat({ noDir: true });
-    const key = useMesh.getState().newChat!.key;
+    const { id } = useMesh.getState().newChat!;
     let resolve: (value: Reply) => void = () => undefined;
     vi.mocked(connection.invoke)
       .mockImplementationOnce(
@@ -101,7 +101,7 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
           }),
       )
       .mockRejectedValueOnce(new Error("离线"));
-    const pending = startChat(key, input, draft);
+    const pending = startChat(id, input, draft);
     useMesh.setState({ activeId: previous.id, newChat: null });
     resolve({ type: "session", ...created });
     expect(await pending).toBe(false);
@@ -116,27 +116,27 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
 
   it("新建暂离切回沿用原幂等键；建会话失败留稿可重发，成功发出后不再复活", async () => {
     openNewChat({ noDir: true });
-    const key = useMesh.getState().newChat!.key;
+    const { key, id } = useMesh.getState().newChat!;
     useMesh.setState({ drafts: { [key]: draft } });
     selectSession(previous.id);
     expect(useMesh.getState().newChat).toBeNull();
 
     openNewChat();
-    expect(useMesh.getState().newChat?.key).toBe(key);
+    expect(useMesh.getState().newChat?.id).toBe(id);
 
     vi.mocked(connection.invoke).mockRejectedValueOnce(new Error("临时失败"));
-    expect(await startChat(key, input, draft)).toBe(false);
-    expect(useMesh.getState().newChat?.key).toBe(key);
+    expect(await startChat(id, input, draft)).toBe(false);
+    expect(useMesh.getState().newChat?.id).toBe(id);
     expect(useMesh.getState().drafts[key]).toEqual(draft);
 
     vi.mocked(connection.invoke).mockResolvedValueOnce({ type: "session", ...created });
-    expect(await startChat(key, input, draft)).toBe(true);
+    expect(await startChat(id, input, draft)).toBe(true);
     expect(connection.invoke).toHaveBeenNthCalledWith(
       2,
-      expect.objectContaining({ type: "create_session", idempotency_key: key }),
+      expect.objectContaining({ type: "create_session", idempotency_key: id }),
     );
     openNewChat();
-    expect(useMesh.getState().newChat?.key).not.toBe(key);
+    expect(useMesh.getState().newChat?.id).not.toBe(id);
     expect(useMesh.getState().drafts[key]).toBeUndefined();
   });
 
@@ -207,9 +207,9 @@ describe("新建空白会话幂等、草稿隔离与目录选择", () => {
   it("显式以无目录创建会话时清空 lastByHub.dir，不回写旧目录", async () => {
     usePrefs.getState().setLastForHub("hub", { permission: "auto", dir: "/repo/old" });
     openNewChat({ noDir: true });
-    const key = useMesh.getState().newChat!.key;
+    const { id } = useMesh.getState().newChat!;
     vi.mocked(connection.invoke).mockResolvedValueOnce({ type: "session", ...created, cwd: null });
-    expect(await startChat(key, { ...input, dir: null }, draft)).toBe(true);
+    expect(await startChat(id, { ...input, dir: null }, draft)).toBe(true);
     expect(usePrefs.getState().lastByHub["hub"]).toEqual({ permission: "auto", dir: null });
   });
 });

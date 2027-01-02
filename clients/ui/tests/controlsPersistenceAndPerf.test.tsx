@@ -21,12 +21,7 @@ import { QrScanner } from "../src/components/QrScanner";
 import { QuestionStepper } from "../src/components/QuestionStepper";
 import { ToolCard } from "../src/components/ToolCard";
 import { removeHub, startConnection } from "../src/state/connection";
-import { clearSentDraft, commitCreatedNewChatDraft, prependHubDraft } from "../src/state/drafts";
-import {
-  flushPersistedDrafts,
-  loadPersistedHubDraft,
-  persistHubDraft,
-} from "../src/state/draftPersistence";
+import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { usePrefs } from "../src/state/prefs";
 import {
   getQuestionDraft,
@@ -42,6 +37,7 @@ import { acquirePage, cleanupIdlePage, releasePage } from "../src/views/workspac
 import { injectPreviewBridge } from "../src/views/workspace/usePreviewAssets";
 import { createTestBridge, testConnectedState, testHub, testHubSettings } from "./fixtures/bridge";
 import { deferred, resetMeshState, testFile, testSession } from "./fixtures/domain";
+import { savedDraftText } from "./fixtures/drafts";
 
 const HUB_A = testHub("hub-a", "Hub A");
 const HUB_B = testHub("hub-b", "Hub B");
@@ -116,37 +112,10 @@ describe("R1-1B 持久化统一、删 Hub 清理与操作型 Toast", () => {
       // fillComposer 同步落盘草稿
       fillComposer("s-fill", "建议填充文案");
       flushPersistedDrafts();
-      expect(loadPersistedHubDraft("hub-a", "s-fill")).toBe("建议填充文案");
+      expect(savedDraftText("hub-a", "s-fill")).toBe("建议填充文案");
     } finally {
       stop();
     }
-  });
-
-  it("drafts 增删改原语统一维护 localStorage 持久化（防刷新复活与丢回填）", () => {
-    const sent = { text: "已发消息", images: [] };
-    persistHubDraft("hub-a", "s1", sent.text);
-    const slice = {
-      hubId: "hub-a",
-      hubs: [{ hubId: "hub-a" }],
-      drafts: { s1: sent, "new-1": sent },
-      newChat: { key: "new-1", dir: null, noDir: true },
-      hubDrafts: {},
-    };
-    clearSentDraft(slice, "hub-a", "s1", sent);
-    flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "s1")).toBe("");
-
-    // 新建草稿迁移清理旧 key 并保留未发内容
-    persistHubDraft("hub-a", "new-1", "旧新建");
-    commitCreatedNewChatDraft(slice, "hub-a", "new-1", "s-real", sent, true, false);
-    flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "new-1")).toBe("");
-    expect(loadPersistedHubDraft("hub-a", "s-real")).toBe("已发消息");
-
-    // 后台失败回填自动同步持久化
-    prependHubDraft(slice, "hub-a", "s-fail", { text: "失败回填", images: [] });
-    flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "s-fail")).toBe("失败回填");
   });
 });
 

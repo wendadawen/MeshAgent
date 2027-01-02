@@ -1,7 +1,6 @@
 // 通知点击定位：仅保留单条待定位目标，复用现有 Hub 代际号、会话列表就绪点与对话滚动。
 
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
-import { stashCurrentNewChat } from "./drafts";
 import { alertError, toError } from "./errors";
 import { cleanId } from "../lib/format";
 import { usePrefs } from "./prefs";
@@ -360,7 +359,6 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
   useMesh.setState((s) => {
     const switching = s.activeId !== session.id;
     return {
-      ...stashCurrentNewChat(s),
       activeId: session.id,
       newChat: null,
       mode: "chat",

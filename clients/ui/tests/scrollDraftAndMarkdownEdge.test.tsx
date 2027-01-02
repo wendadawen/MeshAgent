@@ -7,7 +7,7 @@ import { DiffLines } from "../src/components/DiffLines";
 import { Markdown } from "../src/components/Markdown";
 import { scanDetailsDepth } from "../src/components/markdownBlocks";
 import { useCopyFeedback } from "../src/components/asyncHooks";
-import { flushPersistedDrafts, persistHubDraft } from "../src/state/draftPersistence";
+import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { usePrefs } from "../src/state/prefs";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import {
@@ -23,6 +23,7 @@ import { needsWindowShift } from "../src/views/chat/chatScrollObserver";
 import { Harness, makeEntries } from "./fixtures/chatScroll";
 import { useComposerDraft } from "../src/views/composer/useComposerDraft";
 import { SidebarVirtualList } from "../src/views/sidebar/SidebarVirtualList";
+import { saveDraftText } from "./fixtures/drafts";
 
 afterEach(() => {
   cleanup();
@@ -265,11 +266,11 @@ describe("composer draft concurrent rollback and shrink fixes", () => {
       });
       flushPersistedDrafts();
       expect(useMesh.getState().drafts.s1?.text).toBe("Hub2 独立");
-      expect(useMesh.getState().hubDrafts.h1?.drafts.s1?.text).toBe("Hub1 末段");
+      expect(useMesh.getState().hubDrafts.h1?.s1?.text).toBe("Hub1 末段");
       unmount();
 
       // 2. 挂载与切换作用域时若 store hubId 与传入 hubId 不一致，不得把旧 Hub 持久化草稿写入当前 Hub。
-      persistHubDraft("h1", "s-stale", "旧 Hub 持久化草稿");
+      saveDraftText("h1", "s-stale", "旧 Hub 持久化草稿");
       useMesh.setState({ hubId: "h2", drafts: {}, hubDrafts: {} });
       const { rerender, unmount: unmountMismatch } = renderHook(
         ({ sid, hubId }) => useComposerDraft({ sid, hubId, storeDraft: undefined, inputRef }),

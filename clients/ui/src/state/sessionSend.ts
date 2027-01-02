@@ -11,12 +11,12 @@ import { currentHubEpoch, currentHubGen, invoke, isHubEpoch, isHubGen } from "./
 import {
   clearSentDraft,
   commitCreatedNewChatDraft,
+  hasDraft,
   markUnsent,
-  prepareNewChatState,
   prependHubDraft,
   resendKeyOf,
-  restoreFailedNewChatDraft,
 } from "./drafts";
+import { loadNewChat } from "./draftPersistence";
 import { reportActionError, toError, unexpected } from "./errors";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
 import { rememberModelPref, toModelPref } from "./modelPrefs";
@@ -33,12 +33,12 @@ import {
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isInteractive } from "./reconnectGrace";
 import { expectReply, invokeWithQuietWait, runEpoch, withLock } from "./rpc";
-import { isStatusBusy } from "./types";
+import { isStatusBusy, NEW_CHAT_KEY } from "./types";
 import { ensureLoaded } from "./sessionLoad";
 import { recordLocalSessionCreated, upsertFreshSession } from "./sessionIndex";
 import { useMesh } from "./store";
 import { resetComposerInserts } from "./ui";
-import type { Draft, QueuedMessage } from "./types";
+import type { Draft, NewChatDraft, QueuedMessage } from "./types";
 
 /** 仅在断线/超时/传输异常等不确定失败时保留幂等键，明确业务拒绝则下次重发生成新键。 */
 const UNCERTAIN_SEND_ERRORS: ReadonlySet<ErrorCode> = new Set([
@@ -77,10 +77,8 @@ interface NewSession {
   permission: PermissionMode;
 }
 
-/** 尚未发送的对话只是一份本地草稿，不占用 Hub 会话、进程或历史记录。 */
-export function openNewChat(
-  options: { dir?: string | null; noDir?: boolean; initialDraft?: string } = {},
-) {
+/** 打开新建会话页：写过内容的草稿连同所选项原样恢复，指定了目录时只换目录。 */
+export function openNewChat(options: { dir?: string | null; noDir?: boolean } = {}) {
   clearNotificationTarget();
   const state = useMesh.getState();
   const active = state.sessions.find((s) => s.id === state.activeId);
@@ -91,6 +89,10 @@ export function openNewChat(
     state.hubId ? prefs.lastByHub[state.hubId] : undefined,
     prefs.last,
   );
+  const saved =
+    state.newChat ??
+    (state.hubId && hasDraft(state.drafts[NEW_CHAT_KEY]) ? loadNewChat(state.hubId) : undefined);
+  const explicit = options.dir !== undefined || options.noDir !== undefined;
   const candidate =
     options.dir ??
     last.dir ??
@@ -99,8 +101,12 @@ export function openNewChat(
     null;
   const noDir = options.noDir ?? !candidate;
   const dir = noDir ? null : candidate;
+  const moved = explicit && saved && (saved.dir !== dir || saved.noDir !== noDir);
+  // 换目录等于重开一页：页面据 `id` 重新校验目录，文字和图片仍在同一份草稿里。
+  const newChat: NewChatDraft =
+    saved && !moved ? saved : { ...saved, key: NEW_CHAT_KEY, id: makeIdempotencyKey(), dir, noDir };
   resetComposerInserts();
-  useMesh.setState((s) => ({
+  useMesh.setState({
     activeId: null,
     mode: "chat",
     narrowView: "chat",
@@ -108,31 +114,30 @@ export function openNewChat(
     fileOpenRequest: null,
     gitCommitRequest: null,
     composerInsert: null,
-    ...prepareNewChatState(s, options, dir, noDir, makeIdempotencyKey),
-  }));
+    newChat,
+  });
 }
 
 const startingChats = new Set<string>();
 
 /** 先固定新会话归属，再发送首条消息，等待期间切换会话不会改变投递目标。 */
-export async function startChat(key: string, input: NewSession, draft: Draft): Promise<boolean> {
+export async function startChat(id: string, input: NewSession, draft: Draft): Promise<boolean> {
   clearNotificationTarget();
   const state = useMesh.getState();
   if (
-    state.newChat?.key !== key ||
+    state.newChat?.id !== id ||
     !isInteractive(state) ||
     (!draft.text.trim() && !draft.images.length)
   )
     return false;
   const targetHubId = state.hubId;
   const hubGen = currentHubGen(targetHubId);
-  const savedNewChat = state.newChat;
-  return withLock(startingChats, key, false, () => {
+  return withLock(startingChats, id, false, () => {
     let cleared = false;
     if (isHubGen(targetHubId, hubGen)) {
       // 与已有会话保持一致：提交瞬间乐观清空新建草稿，避免等待建会话期间续打文字与已发首句粘连。
       useMesh.setState((s) => {
-        const patch = clearSentDraft(s, targetHubId, key, draft);
+        const patch = clearSentDraft(s, targetHubId, NEW_CHAT_KEY, draft);
         if ("drafts" in patch || "hubDrafts" in patch) cleared = true;
         return patch;
       });
@@ -152,7 +157,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
               cwd: input.dir,
               title: null,
               permission: input.permission,
-              idempotency_key: key,
+              idempotency_key: id,
             },
             true,
             invoke,
@@ -163,21 +168,13 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
         const { type: _t, ...session } = reply;
         if (!isHubEpoch(epoch)) {
           useMesh.setState((s) => {
-            const next = commitCreatedNewChatDraft(
-              s,
-              targetHubId,
-              key,
-              session.id,
-              draft,
-              true,
-              cleared,
-            );
+            const next = commitCreatedNewChatDraft(s, targetHubId, id, session.id, draft);
             if (s.hubId !== targetHubId) return next;
             recordLocalSessionCreated(session.id);
             return {
               ...next,
               sessions: upsertFreshSession(s.sessions, session),
-              ...(s.newChat?.key === key ? { activeId: session.id, newChat: null } : {}),
+              ...(s.newChat?.id === id ? { activeId: session.id, newChat: null } : {}),
             };
           });
           const afterStale = useMesh.getState();
@@ -190,12 +187,12 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
         recordLocalSessionCreated(session.id);
         const prefs = usePrefs.getState();
         if (prefs.panelMaximized) prefs.set({ panelMaximized: false });
-        if (useMesh.getState().newChat?.key === key) resetComposerInserts();
+        if (useMesh.getState().newChat?.id === id) resetComposerInserts();
         useMesh.setState((s) => ({
-          ...commitCreatedNewChatDraft(s, targetHubId, key, session.id, draft, false, cleared),
+          ...commitCreatedNewChatDraft(s, targetHubId, id, session.id),
           sessions: upsertFreshSession(s.sessions, session),
           modelPrefs: rememberModelPref(s.modelPrefs, session.provider, toModelPref(session)),
-          ...(s.newChat?.key === key
+          ...(s.newChat?.id === id
             ? {
                 activeId: session.id,
                 newChat: null,
@@ -232,7 +229,7 @@ export async function startChat(key: string, input: NewSession, draft: Draft): P
       false,
       (err, epoch) => {
         if (cleared && isHubGen(targetHubId, hubGen)) {
-          useMesh.setState((s) => restoreFailedNewChatDraft(s, targetHubId, savedNewChat, draft));
+          useMesh.setState((s) => prependHubDraft(s, targetHubId, NEW_CHAT_KEY, draft));
         }
         if (isHubEpoch(epoch)) reportActionError(err);
       },

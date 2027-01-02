@@ -10,11 +10,7 @@ import { ApprovalCard } from "../src/components/DecisionCards";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
-import {
-  clearPersistedDraftsForHub,
-  loadPersistedHubDraft,
-  persistHubDraft,
-} from "../src/state/draftPersistence";
+import { clearPersistedDraftsForHub } from "../src/state/draftPersistence";
 import {
   getQuestionDraft,
   patchQuestionDraft,
@@ -42,6 +38,8 @@ import {
   testTimeline as makeTimeline,
   testTurn,
 } from "./fixtures/domain";
+import { switchHubDrafts } from "../src/state/drafts";
+import { saveDraftText, savedDraftText } from "./fixtures/drafts";
 
 const makeSession = (overrides: Partial<Session> = {}) =>
   testSession({ title: "主会话", model: "m1", ...overrides });
@@ -557,16 +555,19 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
   });
 
   it("按 Hub 分桶持久化草稿并在重新挂载时恢复，跨 Hub 互不串扰", () => {
-    persistHubDraft("hub-a", "same", "来自 Hub A 的草稿");
-    persistHubDraft("hub-b", "same", "来自 Hub B 的草稿");
-    expect(loadPersistedHubDraft("hub-a", "same")).toBe("来自 Hub A 的草稿");
-    expect(loadPersistedHubDraft("hub-b", "same")).toBe("来自 Hub B 的草稿");
+    saveDraftText("hub-a", "same", "来自 Hub A 的草稿");
+    saveDraftText("hub-b", "same", "来自 Hub B 的草稿");
+    expect(savedDraftText("hub-a", "same")).toBe("来自 Hub A 的草稿");
+    expect(savedDraftText("hub-b", "same")).toBe("来自 Hub B 的草稿");
 
     clearPersistedDraftsForHub("hub-a");
-    expect(loadPersistedHubDraft("hub-a", "same")).toBe("");
-    expect(loadPersistedHubDraft("hub-b", "same")).toBe("来自 Hub B 的草稿");
+    expect(savedDraftText("hub-a", "same")).toBe("");
+    expect(savedDraftText("hub-b", "same")).toBe("来自 Hub B 的草稿");
 
-    useMesh.setState({ hubId: "hub-b", drafts: {} });
+    useMesh.setState({
+      hubId: "hub-b",
+      ...switchHubDrafts({ drafts: {}, newChat: null, hubDrafts: {} }, null, "hub-b"),
+    });
     render(<Composer session={makeSession({ id: "same" })} />);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("来自 Hub B 的草稿");
   });

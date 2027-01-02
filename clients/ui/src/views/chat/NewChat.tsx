@@ -5,7 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
 import { startChat } from "../../state/actions";
-import { getNewChatProviderSelection, type NewChatDraft } from "../../state/drafts";
+import { getNewChatProviderSelection } from "../../state/drafts";
 import { baseName, homePath, VENDOR_NAME } from "../../lib/format";
 import type { ErrorCode } from "../../protocol";
 import { toError } from "../../state/errors";
@@ -19,7 +19,7 @@ import {
 import { resolveLastChoice, usePrefs } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
-import type { ProviderKind } from "../../state/types";
+import type { NewChatDraft, ProviderKind } from "../../state/types";
 import { setNarrowView, updateNewChat } from "../../state/ui";
 import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
@@ -54,7 +54,7 @@ export function NewChat(props: {
     const hub = useMesh.getState().hubId;
     return resolveLastChoice(hub ? prefs.lastByHub[hub] : undefined, prefs.last);
   });
-  const { key, noDir, selected, permission } = props.draft;
+  const { key, id, noDir, selected, permission } = props.draft;
   // 只把本次挂载后 Hub 确认过的路径交给发送逻辑，不能直接使用缓存路径。
   const [initial] = useState(props.draft.dir);
   const [pickerInitial, setPickerInitial] = useState<string | null>(props.draft.dir);
@@ -92,9 +92,9 @@ export function NewChat(props: {
       setValidatingDir(null);
       setPickerInitial(path);
       setDir(path);
-      updateNewChat(key, { noDir: false, dir: path });
+      updateNewChat(id, { noDir: false, dir: path });
     },
-    [clearRetryTimer, key],
+    [clearRetryTimer, id],
   );
 
   // 断线时清理挂起的退避重试并重置计数与错误态，重连后自动重新校验初始目录。
@@ -136,7 +136,7 @@ export function NewChat(props: {
         } else {
           setInitialResolved(true);
           setPickerInitial(null);
-          updateNewChat(key, { noDir: true, dir: null });
+          updateNewChat(id, { noDir: true, dir: null });
         }
       })
       .catch((err: unknown) => {
@@ -151,7 +151,7 @@ export function NewChat(props: {
           setDirCheckError(null);
           setValidatingDir(null);
           setPickerInitial(null);
-          updateNewChat(key, { noDir: true, dir: null });
+          updateNewChat(id, { noDir: true, dir: null });
           return;
         }
         const delay = INITIAL_DIR_RETRY_DELAYS_MS[retryCountRef.current];
@@ -187,7 +187,7 @@ export function NewChat(props: {
     dirCheckNonce,
     commitDir,
     clearRetryTimer,
-    key,
+    id,
   ]);
 
   useEffect(
@@ -246,9 +246,9 @@ export function NewChat(props: {
       const prior = draftPrior ?? (saved ? prefToSelection(saved) : undefined);
       const next = resolveProviderModel(target.provider, target.models, prior);
       if (!next.model) return;
-      updateNewChat(key, { selected: { provider: kind, ...next.selection } });
+      updateNewChat(id, { selected: { provider: kind, ...next.selection } });
     },
-    [availableProviders, modelPrefs, props.draft, key],
+    [availableProviders, modelPrefs, props.draft, id],
   );
 
   const handleQuickDir = useCallback(
@@ -312,11 +312,11 @@ export function NewChat(props: {
       start={{
         choice: { ...choice, id: key, permission: mode },
         ready: !validatingDir && (effectiveNoDir || Boolean(dir)),
-        onChoose: (next) => updateNewChat(key, { selected: next }),
-        onPermission: (next) => updateNewChat(key, { permission: next }),
+        onChoose: (next) => updateNewChat(id, { selected: next }),
+        onPermission: (next) => updateNewChat(id, { permission: next }),
         onSend: (draft) =>
           startChat(
-            key,
+            id,
             {
               provider: choice.provider,
               model: choice.model,
@@ -469,7 +469,7 @@ export function NewChat(props: {
                         setInitialResolved(true);
                         setDirCheckError(null);
                         setValidatingDir(null);
-                        updateNewChat(key, { noDir: true, dir: null });
+                        updateNewChat(id, { noDir: true, dir: null });
                         setDir(null);
                         setPickerInitial(null);
                         setPickerDir(null);

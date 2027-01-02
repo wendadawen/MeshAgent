@@ -8,7 +8,7 @@ import type { Command, ImageAttachment, Reply, Session } from "../src/protocol";
 import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import * as connection from "../src/state/connection";
 import { connectHub, pairHub, removeHub, startConnection } from "../src/state/connection";
-import { flushPersistedDrafts, loadPersistedHubDraft } from "../src/state/draftPersistence";
+import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { resetNotificationTarget } from "../src/state/notificationTarget";
 import { usePrefs } from "../src/state/prefs";
 import { useMesh } from "../src/state/store";
@@ -18,6 +18,7 @@ import { isLikelyPostSendGhost } from "../src/views/composer/useComposerDraft";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testDetail } from "./fixtures/domain";
 import { createMultiHubHarness } from "./fixtures/harness";
+import { savedDraftText } from "./fixtures/drafts";
 
 const BASE_TS = 1_700_000_000_000;
 const SESSION_BASE = { provider: "agy", model: "gemini-2.5-pro" } as const;
@@ -114,12 +115,10 @@ describe("draftReturn 草稿往返保护", () => {
     selectSession("s1");
     expect(draftOf("s1")).toEqual({ text: "原有草稿", images: [IMG_A] });
     openNewChat();
-    expect(useMesh.getState().newChat).toEqual({ key: firstKey, dir: "/repo-a", noDir: false });
+    expect(useMesh.getState().newChat).toMatchObject({ dir: "/repo-a", noDir: false });
     expect(draftOf(firstKey)).toEqual({ text: "新建草稿", images: [IMG_NEW_A] });
 
     selectSession("s2");
-    openNewChat();
-    expect(useMesh.getState().newChat?.key).toBe(firstKey);
 
     const pendingList = deferred<Reply>();
     h.map.get("hub-a")!.pendingList = pendingList;
@@ -129,7 +128,6 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("s2"));
 
     openNewChat();
-    expect(useMesh.getState().newChat?.key).toBe(firstKey);
     expect(draftOf(firstKey)).toEqual({ text: "新建草稿", images: [IMG_NEW_A] });
     expect(mutations(h.invoked)).toHaveLength(0);
   });
@@ -169,7 +167,7 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     expect(draftOf("same-id")).toEqual({ text: "A 草稿", images: [IMG_A] });
     openNewChat();
-    expect(useMesh.getState().newChat?.key).toBe(keyA);
+    expect(draftOf(keyA)).toEqual({ text: "A 新建", images: [IMG_NEW_A] });
 
     h.tap({ hubId: "hub-b", sessionId: "sb2", kind: "approval", requestId: "ap-b" });
     await waitFor(() => expect(useMesh.getState().activeId).toBe("sb2"));
@@ -200,7 +198,7 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     expect(draftOf("same-id")).toEqual({ text: "", images: [] });
     openNewChat();
-    expect(useMesh.getState().newChat?.key).not.toBe(keyA);
+    expect(draftOf(keyA)).toEqual({ text: "", images: [] });
   });
 
   it("跨主机在途发送成功不复活/失败保留，新建并发去重且切走不补发，排队撤回还原原 Hub 且移除不复活", async () => {
@@ -281,7 +279,7 @@ describe("draftReturn 草稿往返保护", () => {
 
     // 4. 新建并发去重，在途切到 B 后建会话成功不后台发消息，回 A 落入新会话不复活旧 key。
     openNewChat({ noDir: true });
-    const newKey = useMesh.getState().newChat!.key;
+    const { key: newKey, id: newId } = useMesh.getState().newChat!;
     setDraft(newKey, { text: "首发待发", images: [IMG_NEW_A] });
     const newDraft = draftOf(newKey);
     const input = {
@@ -293,8 +291,8 @@ describe("draftReturn 草稿往返保护", () => {
       dir: null,
       permission: "ask" as const,
     };
-    const c1 = startChat(newKey, input, newDraft);
-    const c2 = startChat(newKey, input, newDraft);
+    const c1 = startChat(newId, input, newDraft);
+    const c2 = startChat(newId, input, newDraft);
     expect(await c2).toBe(false);
     expect(h.invoked.filter(({ command }) => command.type === "create_session")).toHaveLength(1);
     await connectHub("hub-b");
@@ -309,7 +307,7 @@ describe("draftReturn 草稿往返保护", () => {
     await waitFor(() => expect(useMesh.getState().activeId).toBe("created-a"));
     expect(draftOf("created-a")).toEqual(newDraft);
     openNewChat();
-    expect(useMesh.getState().newChat?.key).not.toBe(newKey);
+    expect(draftOf(newKey)).toEqual({ text: "", images: [] });
 
     // 5. 删除在途移除原 Hub：回包成功绝不复活旧草稿。
     cancelD = deferred<Reply>();
@@ -407,10 +405,10 @@ describe("draftReturn 草稿往返保护", () => {
     await connectHub("hub-b");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("sB"));
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "sA")).toBe("Hub A 专属草稿");
-    expect(loadPersistedHubDraft("hub-a", "sB")).toBe("");
-    expect(loadPersistedHubDraft("hub-b", "sB")).toBe("Hub B 专属草稿");
-    expect(loadPersistedHubDraft("hub-b", "sA")).toBe("");
+    expect(savedDraftText("hub-a", "sA")).toBe("Hub A 专属草稿");
+    expect(savedDraftText("hub-a", "sB")).toBe("");
+    expect(savedDraftText("hub-b", "sB")).toBe("Hub B 专属草稿");
+    expect(savedDraftText("hub-b", "sA")).toBe("");
 
     // 切回 Hub A 并在 Composer 的 200ms 防抖窗口内连续输入后立即切 Hub B，末段输入必须落回 Hub A 内存与持久化分桶。
     await connectHub("hub-a");
@@ -425,10 +423,8 @@ describe("draftReturn 草稿往返保护", () => {
     });
     view.rerender(<Composer session={sB} />);
     flushPersistedDrafts();
-    expect(useMesh.getState().hubDrafts["hub-a"]?.drafts["sA"]?.text).toBe(
-      "Hub A 专属草稿+200ms末段",
-    );
-    expect(loadPersistedHubDraft("hub-a", "sA")).toBe("Hub A 专属草稿+200ms末段");
+    expect(useMesh.getState().hubDrafts["hub-a"]?.["sA"]?.text).toBe("Hub A 专属草稿+200ms末段");
+    expect(savedDraftText("hub-a", "sA")).toBe("Hub A 专属草稿+200ms末段");
     expect(input.value).toBe("Hub B 专属草稿");
 
     // 200ms 窗口内移除当前 Hub B 时，卸载/切换清理绝不得把草稿复活回 localStorage。
@@ -438,7 +434,7 @@ describe("draftReturn 草稿往返保护", () => {
     });
     view.unmount();
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-b", "sB")).toBe("");
+    expect(savedDraftText("hub-b", "sB")).toBe("");
     expect(useMesh.getState().hubDrafts["hub-b"]).toBeUndefined();
   });
 
@@ -504,7 +500,7 @@ describe("draftReturn 草稿往返保护", () => {
         fireEvent.compositionEnd(input, { data: polished, target: { value: polished } });
         expect(input.value).toBe("");
         flushPersistedDrafts();
-        expect(loadPersistedHubDraft("hub-a", "s1")).toBe("");
+        expect(savedDraftText("hub-a", "s1")).toBe("");
 
         // 用户真正输入新消息不被误杀。
         fireEvent.change(input, { target: { value: "换个问题继续问" } });

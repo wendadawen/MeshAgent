@@ -175,7 +175,8 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     vi.spyOn(hubActions, "listDirs").mockReturnValue(gate.promise);
     useMesh.setState({ sessions: [testSession({ id: "s1", cwd: "/repo/alpha" })], activeId: null });
     const draft = {
-      key: "nc-1",
+      key: "new-chat" as const,
+      id: "nc-1",
       dir: null,
       noDir: true,
       permission: "ask" as const,

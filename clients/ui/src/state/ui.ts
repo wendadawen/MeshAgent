@@ -6,9 +6,8 @@ import {
   patchNewChatDraft,
   reviseDraft,
   syncHubDraftText,
-  type NewChatDraft,
+  type NewChatPatch,
 } from "./drafts";
-import { persistHubDraft } from "./draftPersistence";
 import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
@@ -28,16 +27,15 @@ export function draftOf(sessionId: string): Draft {
 }
 
 /** 只更新同一份新建草稿，切换后迟到的目录回包不应覆盖新页面。 */
-export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "key">>) {
+export function updateNewChat(id: string, patch: NewChatPatch) {
   useMesh.setState((s) =>
-    s.newChat?.key === key ? { newChat: patchNewChatDraft(s.newChat, patch) } : s,
+    s.newChat?.id === id ? { newChat: patchNewChatDraft(s.newChat, patch) } : s,
   );
 }
 
 export function setDraft(sessionId: string, draft: Draft) {
   if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => {
-    persistHubDraft(s.hubId, sessionId, draft.text);
     const next = reviseDraft(ownGet(s.drafts, sessionId), draft.text, draft.images);
     return { drafts: { ...s.drafts, [sessionId]: next } };
   });
@@ -68,7 +66,6 @@ export function syncDraftText(sessionId: string, text: string) {
   useMesh.setState((s) => {
     const cur = ownGet(s.drafts, sessionId);
     if ((cur?.text ?? "") === text) return s;
-    persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,
@@ -189,7 +186,6 @@ export function openLightbox(src: string | null) {
 export function fillComposer(sessionId: string, text: string) {
   if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => {
-    persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,

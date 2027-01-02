@@ -159,7 +159,7 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
 
     // 3. startChat 与 switchSessionAgent 更新会话列表壳缓存
     openNewChat({ dir: "/repo" });
-    const key = useMesh.getState().newChat!.key;
+    const key = useMesh.getState().newChat!.id;
     expect(
       await startChat(
         key,

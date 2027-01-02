@@ -9,7 +9,6 @@ import type {
 } from "../protocol";
 import { refreshCollabIfDirty } from "./collabRefresh";
 import { currentHubEpoch, invoke, isHubEpoch } from "./connection";
-import { stashCurrentNewChat } from "./drafts";
 import { fail, reportActionError, toError, unexpected } from "./errors";
 import { isNarrowViewport } from "../lib/format";
 import { claimSyncSeq, nextSyncSeq } from "./hubSync";
@@ -84,7 +83,6 @@ export function selectSession(sessionId: string) {
   useMesh.setState((s) => {
     const switching = s.activeId !== sessionId;
     return {
-      ...stashCurrentNewChat(s),
       activeId: sessionId,
       newChat: null,
       mode: "chat",
