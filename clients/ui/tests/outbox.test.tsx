@@ -178,7 +178,7 @@ describe("发送与核销", () => {
     await act(() => first.done);
     expect(h.visible().input).toBe("排队的");
     queue = [{ id: "q1", text: "排队的", images: [], send_key: first.cmd.idempotency_key }];
-    history.push(testEnvelope(12, "s", { type: "text_delta", turn_id: "t1", text: "流式输出" }));
+    history.push(testEnvelope(12, "s", { type: "text_delta", text: "流式输出" }));
     act(() =>
       useMesh.setState((s) => ({ timelines: { s: { ...s.timelines.s!, loaded: false } } })),
     );
