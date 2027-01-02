@@ -9,7 +9,7 @@ import {
   subscribeHubEpoch,
   withLock,
 } from "./rpc";
-import { useMesh } from "./store";
+import { isViewingSession, useMesh } from "./store";
 import type { Session } from "./types";
 
 const markingRead = new Set<string>();
@@ -87,4 +87,15 @@ export function markSessionRead(sessionId: string, options?: { allowHidden?: boo
         sessions: cur.sessions.map((x) => (x === optimistic ? target : x)),
       }));
   });
+}
+
+/**
+ * 用户主动离开正在看的会话（点别的会话、新建、回列表、进设置）即视为看过。
+ * 点系统通知跳转不算：通知只在用户没看着窗口时弹出。
+ */
+export function markLeftSessionRead(nextId?: string) {
+  const s = useMesh.getState();
+  if (s.activeId && s.activeId !== nextId && isViewingSession(s, s.activeId)) {
+    void markSessionRead(s.activeId);
+  }
 }

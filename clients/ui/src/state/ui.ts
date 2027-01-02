@@ -11,6 +11,7 @@ import {
 import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
+import { markLeftSessionRead } from "./sessionRead";
 import { toast, useMesh, type Dialog } from "./store";
 import type {
   Draft,
@@ -159,10 +160,12 @@ export function openWorkspaceTab(sessionId: string, tab: PanelTab) {
 }
 
 export function setNarrowView(view: NarrowView) {
+  if (view === "list") markLeftSessionRead();
   useMesh.setState({ narrowView: view });
 }
 
 export function openSettings(page?: string) {
+  markLeftSessionRead();
   useMesh.setState((s) => ({
     mode: "settings",
     narrowView: "chat",

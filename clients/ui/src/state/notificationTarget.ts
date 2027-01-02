@@ -7,7 +7,6 @@ import { usePrefs } from "./prefs";
 import { ensureLoaded } from "./sessionLoad";
 import { markSessionRead } from "./sessionRead";
 import { toast, useMesh } from "./store";
-import { touchTimeline } from "./timelineCache";
 import { takePendingComposerInsert } from "./ui";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
@@ -346,7 +345,6 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     return null;
   }
   pending = null;
-  touchTimeline(session.id);
   // 点击通知主动进入目标会话时与侧栏点选一致：退出最大化工作区并标已读，绝不自动审批、提问或发言。
   if (usePrefs.getState().panelMaximized) {
     usePrefs.getState().set({ panelMaximized: false });

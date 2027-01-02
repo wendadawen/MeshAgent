@@ -29,6 +29,7 @@ import { isInteractive } from "./reconnectGrace";
 import { expectReply, invokeWithQuietWait, newIdempotencyKey, runEpoch, withLock } from "./rpc";
 import { isStatusBusy, NEW_CHAT_KEY } from "./types";
 import { ensureLoaded } from "./sessionLoad";
+import { markLeftSessionRead } from "./sessionRead";
 import { recordLocalSessionCreated, upsertFreshSession } from "./sessionIndex";
 import { useMesh } from "./store";
 import { resetComposerInserts } from "./ui";
@@ -59,6 +60,7 @@ interface NewSession {
 
 /** 打开新建会话页：写过内容的草稿连同所选项原样恢复，指定了目录时只换目录。 */
 export function openNewChat(options: { dir?: string | null; noDir?: boolean } = {}) {
+  markLeftSessionRead();
   clearNotificationTarget();
   const state = useMesh.getState();
   const active = state.sessions.find((s) => s.id === state.activeId);

@@ -98,11 +98,7 @@ const ContextButton = memo(function ContextButton(props: {
   );
 });
 
-const TriagePill = memo(function TriagePill(props: {
-  sessionId: string;
-  narrow: boolean;
-  onBeforeSelect: () => void;
-}) {
+const TriagePill = memo(function TriagePill(props: { sessionId: string; narrow: boolean }) {
   const triage = useTriageSummary(props.sessionId);
   if (triage.count === 0 || !triage.next) return null;
   const triageChipCls =
@@ -119,7 +115,6 @@ const TriagePill = memo(function TriagePill(props: {
       title={`跳到下一待处理：${titleOf(triage.next.session)}`}
       aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
       onClick={() => {
-        props.onBeforeSelect();
         selectSession(triage.next!.session.id);
       }}
     >
@@ -231,7 +226,6 @@ export const TopBar = memo(
     const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
     const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
     const navigateBack = () => {
-      markVisibleRead();
       const s = useMesh.getState();
       if (session.parent_id && sessionById(s.sessions, session.parent_id)) {
         selectSession(session.parent_id);
@@ -257,11 +251,7 @@ export const TopBar = memo(
         ) : null}
 
         {props.narrow || props.collapsed ? (
-          <TriagePill
-            sessionId={session.id}
-            narrow={props.narrow}
-            onBeforeSelect={markVisibleRead}
-          />
+          <TriagePill sessionId={session.id} narrow={props.narrow} />
         ) : null}
 
         <div className={styles.titleWrap}>

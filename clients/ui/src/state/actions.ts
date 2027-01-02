@@ -20,7 +20,7 @@ import { usePrefs } from "./prefs";
 import { expectReply, invokeWithQuietWait, newIdempotencyKey, runEpoch, withLock } from "./rpc";
 import { ensureLoaded, loadEarlier, retryLoadSession } from "./sessionLoad";
 import { reorderPinned } from "./sessionOps";
-import { markSessionRead } from "./sessionRead";
+import { markLeftSessionRead, markSessionRead } from "./sessionRead";
 import {
   isBusy,
   observedTurnId,
@@ -32,7 +32,6 @@ import {
 } from "./sessionSend";
 import { toast, useMesh } from "./store";
 import { upsertFreshSession } from "./sessionIndex";
-import { touchTimeline } from "./timelineCache";
 import { takePendingComposerInsert } from "./ui";
 
 export {
@@ -59,7 +58,7 @@ async function mutate(command: Command): Promise<void> {
 }
 
 export function selectSession(sessionId: string) {
-  touchTimeline(sessionId);
+  markLeftSessionRead(sessionId);
   clearNotificationTarget();
   const prev = useMesh.getState();
   if (prev.activeId !== sessionId && !isNarrowViewport() && usePrefs.getState().panelMaximized) {
