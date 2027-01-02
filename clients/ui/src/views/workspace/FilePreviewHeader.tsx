@@ -73,7 +73,10 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onToggleSearch: () => void;
   onRefresh: () => void;
   onDownload: () => void;
+  /** 宽屏工作台的文件标签。 */
   inlineTabs?: ReactNode;
+  /** 窄面板打开多个文件时的切换入口，占文件名的位置。 */
+  switcher?: ReactNode;
 }) {
   const { active = true } = props;
   const narrow = useNarrow();
@@ -213,6 +216,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
           <PathBreadcrumbs
             path={props.filePath}
             alignEnd
+            nameSlot={props.isFullscreen ? undefined : props.switcher}
             onSelectDir={props.isExternal ? undefined : props.onSelectDir}
           />
           {props.gitStatus && !props.isExternal && !props.deleted ? (

@@ -79,6 +79,11 @@
   white-space: nowrap;
 }
 
+/* 窄面板的两行文件名与目录正好放进顶栏高度。 */
+.pathStack > * {
+  line-height: 18px;
+}
+
 .pathStack .monoScroll {
   flex: none;
   padding-inline: 0;

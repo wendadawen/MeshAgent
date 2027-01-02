@@ -1,8 +1,10 @@
-// 多文件标签栏：展示当前会话已打开的文件标签（同名父目录消歧、Git 状态指示与单标签/中键关闭）。
+// 已打开的文件：宽屏是一排标签（同名父目录消歧、Git 状态指示、中键关闭），窄屏是点文件名弹出的列表。
 
-import { useEffect, useMemo, useRef, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
+import { Popover } from "../../components/overlays";
 import type { OpenFileTab } from "../../state/codeReader";
+import { useDismiss } from "../hooks";
 import { gitStatusLabel, sanitizeBidiDisplay, useSymbolIcons } from "./filesTreeHelpers";
 import styles from "./OpenFileTabs.module.css";
 
@@ -54,17 +56,16 @@ export function computeTabParents(tabs: readonly OpenFileTab[]): Map<string, str
   return hints;
 }
 
-export interface OpenFileTabsProps {
+interface OpenFileTabsProps {
   tabs: readonly OpenFileTab[];
   activePath: string | null;
-  compact?: boolean;
   inline?: boolean;
   onSelect: (path: string) => void;
   onClose: (path: string) => void;
 }
 
 export function OpenFileTabs(props: OpenFileTabsProps) {
-  const { tabs, activePath, compact = false, inline = false, onSelect, onClose } = props;
+  const { tabs, activePath, inline = false, onSelect, onClose } = props;
   const icons = useSymbolIcons();
   const activeRef = useRef<HTMLDivElement | null>(null);
   const parents = useMemo(() => computeTabParents(tabs), [tabs]);
@@ -86,13 +87,7 @@ export function OpenFileTabs(props: OpenFileTabsProps) {
 
   return (
     <div
-      className={
-        inline
-          ? `${styles.bar} ${styles.barInline}`
-          : compact
-            ? `${styles.bar} ${styles.barCompact}`
-            : styles.bar
-      }
+      className={inline ? `${styles.bar} ${styles.barInline}` : styles.bar}
       data-open-file-tabs=""
     >
       <div className={styles.scroller} role="tablist" aria-label="已打开的文件">
@@ -109,7 +104,7 @@ export function OpenFileTabs(props: OpenFileTabsProps) {
             <div
               key={tab.path}
               ref={isActive ? activeRef : undefined}
-              className={compact ? `${styles.tab} ${styles.tabCompact}` : styles.tab}
+              className={styles.tab}
               data-active={isActive ? "true" : undefined}
               data-git={tab.gitStatus || undefined}
               onMouseDown={handleMiddleDown}
@@ -163,6 +158,81 @@ export function OpenFileTabs(props: OpenFileTabsProps) {
           );
         })}
       </div>
+    </div>
+  );
+}
+
+/** 窄屏的当前文件名；打开了多个文件时点它列出全部，可切换或关闭。 */
+export function OpenFileSwitcher(props: Omit<OpenFileTabsProps, "inline">) {
+  const { tabs, activePath, onSelect, onClose } = props;
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useDismiss(anchorRef, open, close);
+  const current = tabs.find((tab) => tab.path === activePath);
+  const name = current ? sanitizeBidiDisplay(tabBaseName(current)) : "";
+
+  return (
+    <div ref={anchorRef} className={styles.switcher}>
+      <button
+        type="button"
+        className={styles.switcherBtn}
+        title={`已打开 ${tabs.length} 个文件`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <bdi className={styles.switcherName}>{name}</bdi>
+        <span className={styles.switcherCount}>{tabs.length}</span>
+        <Icon name="chevD" size={12} />
+      </button>
+      {open ? (
+        <Popover
+          placement="below-start"
+          mobileSheet
+          sheetTitle={`已打开 ${tabs.length} 个文件`}
+          onDismiss={close}
+        >
+          <div role="menu" aria-label="已打开的文件" className={styles.openList}>
+            {tabs.map((tab) => {
+              const safeName = sanitizeBidiDisplay(tabBaseName(tab));
+              const dir = sanitizeBidiDisplay(parentSegments(tab.path).join("/"));
+              return (
+                <div
+                  key={tab.path}
+                  className={styles.openRow}
+                  data-active={tab.path === activePath ? "true" : undefined}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={styles.openMain}
+                    onClick={() => {
+                      close();
+                      onSelect(tab.path);
+                    }}
+                  >
+                    <bdi className={styles.openName}>{safeName}</bdi>
+                    {dir ? <bdi className={styles.openDir}>{dir}</bdi> : null}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.openClose}
+                    title={`关闭 ${safeName}`}
+                    aria-label={`关闭 ${safeName}`}
+                    onClick={() => {
+                      if (tabs.length <= 2) close();
+                      onClose(tab.path);
+                    }}
+                  >
+                    <Icon name="x" size={13} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </Popover>
+      ) : null}
     </div>
   );
 }

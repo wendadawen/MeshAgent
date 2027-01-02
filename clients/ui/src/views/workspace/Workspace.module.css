@@ -89,8 +89,8 @@
   }
 }
 
+/* 选中只靠字色和字重，不套底框。 */
 .tabOn {
-  background: var(--color-surface-sub);
   font-weight: 500;
   color: var(--color-text);
 }

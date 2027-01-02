@@ -41,7 +41,7 @@ import {
 import { formatFileMention } from "../../lib/format";
 import { FileTree } from "./FileTree";
 import { FilterInput } from "../../components/FilterInput";
-import { OpenFileTabs } from "./OpenFileTabs";
+import { OpenFileSwitcher, OpenFileTabs } from "./OpenFileTabs";
 import { useFilesTree } from "./useFilesTree";
 import { useNavHistory, type NavLocation } from "./useNavHistory";
 import styles from "./FilesTab.module.css";
@@ -443,9 +443,13 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
     [openFile, originNav.setReturnTo],
   );
 
-  const showTabBar = splitWorkbench
-    ? openTabs.length > 0
-    : !narrow && Boolean(preview) && openTabs.length >= 2;
+  const showTabBar = splitWorkbench && openTabs.length > 0;
+  const tabProps = {
+    tabs: openTabs,
+    activePath: activeTabPath,
+    onSelect: handleSelectTab,
+    onClose: handleCloseTab,
+  };
   const editorClass = splitWorkbench ? workbenchStyles.editorArea : chrome.paneCol;
   const treeClass = splitWorkbench
     ? `${workbenchStyles.treeSidebar} ${styles.treeRoot}`
@@ -539,15 +543,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
         ) : null}
 
         <div hidden={!splitWorkbench && showTree} className={editorClass}>
-          {showTabBar && !preview ? (
-            <OpenFileTabs
-              tabs={openTabs}
-              activePath={activeTabPath}
-              compact={!splitWorkbench}
-              onSelect={handleSelectTab}
-              onClose={handleCloseTab}
-            />
-          ) : null}
+          {showTabBar && !preview ? <OpenFileTabs {...tabProps} /> : null}
           {loadingFile && preview ? <LoadingSpin floating /> : null}
           {preview ? (
             <FilePreviewPane
@@ -556,16 +552,10 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               embeddedInSplit={splitWorkbench}
               treePinned={filesTreePinned}
               onToggleTree={splitWorkbench ? toggleTreePinned : undefined}
-              inlineTabs={
-                showTabBar ? (
-                  <OpenFileTabs
-                    tabs={openTabs}
-                    activePath={activeTabPath}
-                    compact={!splitWorkbench}
-                    inline
-                    onSelect={handleSelectTab}
-                    onClose={handleCloseTab}
-                  />
+              inlineTabs={showTabBar ? <OpenFileTabs {...tabProps} inline /> : undefined}
+              switcher={
+                !splitWorkbench && openTabs.length >= 2 ? (
+                  <OpenFileSwitcher {...tabProps} />
                 ) : undefined
               }
               resumeView={

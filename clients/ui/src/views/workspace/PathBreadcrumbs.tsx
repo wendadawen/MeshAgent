@@ -1,6 +1,6 @@
 // 文件预览与差异顶栏的可横滑面包屑路径：工作区相对路径的每个中间目录均可点击跳转，外部绝对路径保持完整展示并默认对齐末尾。
 
-import { Fragment, useLayoutEffect, useMemo, useRef } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { useNarrow } from "../hooks";
@@ -53,22 +53,26 @@ interface PathBreadcrumbsProps {
   dirOnly?: boolean;
   className?: string;
   onSelectDir?: (dirPath: string) => void;
+  /** 代替文件名的一行（打开多个文件时的切换入口），给了就分两行显示。 */
+  nameSlot?: ReactNode;
 }
 
 /** 手机上文件名单独一行，目录以小字放在下面左右滑动；其他宽度保持单行路径。 */
 export function PathBreadcrumbs(props: PathBreadcrumbsProps) {
   const narrow = useNarrow();
-  if (!narrow || props.dirOnly) return <PathLine {...props} />;
+  if (props.dirOnly || !(narrow || props.nameSlot)) return <PathLine {...props} />;
   const dir = extractParentDir(props.path);
   return (
     <div className={chrome.pathStack}>
-      <span className={chrome.pathName}>
-        <bdi>
-          {sanitizeBidiDisplay(
-            dir ? props.path.slice(dir.length).replace(/^[/\\]/, "") : props.path,
-          )}
-        </bdi>
-      </span>
+      {props.nameSlot ?? (
+        <span className={chrome.pathName}>
+          <bdi>
+            {sanitizeBidiDisplay(
+              dir ? props.path.slice(dir.length).replace(/^[/\\]/, "") : props.path,
+            )}
+          </bdi>
+        </span>
+      )}
       {dir ? <PathLine {...props} dirOnly /> : null}
     </div>
   );

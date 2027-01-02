@@ -121,11 +121,6 @@
   --git-fg: var(--color-err-fg);
 }
 
-.barCompact {
-  height: 32px;
-  background: transparent;
-}
-
 .barInline {
   flex: 0 1 auto;
   min-width: 0;
@@ -138,11 +133,6 @@
   height: 28px;
   margin-block: auto;
   margin-right: 2px;
-}
-
-.barInline .tab[data-active="true"] {
-  background: var(--color-surface-sub);
-  box-shadow: none;
 }
 
 .scroller {
@@ -175,12 +165,8 @@
     color 0.12s var(--ease);
 }
 
-.tabCompact {
-  max-width: 176px;
-}
-
+/* 选中只靠字色和字重，不套底框。 */
 .tab[data-active="true"] {
-  background: var(--color-surface-sub);
   color: var(--color-text);
 }
 
@@ -272,11 +258,93 @@
   outline: 2px solid var(--color-accent-ring);
 }
 
-@media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .barCompact {
-    height: 36px;
-  }
+.switcher {
+  display: flex;
+  min-width: 0;
+}
 
+.switcherBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding-inline: 2px;
+  color: var(--color-text-3);
+}
+
+.switcherName {
+  overflow: hidden;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.switcherCount {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+}
+
+.openList {
+  display: flex;
+  flex-direction: column;
+  min-width: min(320px, 80vw);
+}
+
+.openRow {
+  display: flex;
+  align-items: center;
+}
+
+.openMain {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: 7px 4px 7px 10px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+
+.openName,
+.openDir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.openName {
+  font-size: var(--fs-ui);
+  color: var(--color-text-2);
+}
+
+.openRow[data-active="true"] .openName {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+/* 目录长时省略开头，离文件最近的一段必须看得到。 */
+.openDir {
+  direction: rtl;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
+.openClose {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--touch-target);
+  height: var(--touch-target);
+  color: var(--color-text-3);
+}
+
+@media (max-width: 959px), (hover: none), (pointer: coarse) {
   .closeBtn {
     position: relative;
     width: 26px;
@@ -308,6 +376,14 @@
   .closeBtn:hover {
     opacity: 1;
     background: var(--color-active);
+    color: var(--color-text);
+  }
+
+  .openMain:hover {
+    background: var(--color-hover);
+  }
+
+  .openClose:hover {
     color: var(--color-text);
   }
 

@@ -232,7 +232,8 @@
 }
 
 [data-detail-head] [data-path-breadcrumbs].inlinePath {
-  flex: 1 1 120px;
+  /* 标签再多也留出路径的位置，标签自己横滑。 */
+  flex: 1 0 min(240px, 40%);
   min-width: 0;
   margin-left: 8px;
   padding-inline: 4px;

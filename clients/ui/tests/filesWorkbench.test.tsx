@@ -187,13 +187,13 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
-  it("窄屏单栏打开第 2 个文件时顶部出现紧凑可切换标签条，关闭当前标签自动切回相邻文件并在全关后回到目录树", async () => {
+  it("窄面板打开第 2 个文件后点文件名可切换和关闭，当前目录始终显示", async () => {
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
       path: "",
-      entries: [makeEntry("one.ts"), makeEntry("two.ts")],
+      entries: [makeEntry("src/one.ts"), makeEntry("src/two.ts")],
     });
     vi.spyOn(workspace, "readWorkspaceFile").mockImplementation(async (_sid, path) =>
-      path === "one.ts" ? makeFile(path, "const one = 1;") : makeFile(path, "const two = 2;"),
+      path === "src/one.ts" ? makeFile(path, "const one = 1;") : makeFile(path, "const two = 2;"),
     );
 
     const view = render(<FilesTab session={session} />);
@@ -206,9 +206,8 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
         "const one = 1;",
       ),
     );
-    expect(view.queryByRole("tablist")).toBeNull();
+    expect(view.queryByTitle("已打开 2 个文件")).toBeNull();
 
-    // 返回树并打开第 2 个文件后出现紧凑版标签栏
     fireEvent.click(view.getByTitle("返回文件树"));
     fireEvent.click(await view.findByText("two.ts"));
     await waitFor(() =>
@@ -216,29 +215,26 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
         "const two = 2;",
       ),
     );
-    const tabList = view.getByRole("tablist", { name: "已打开的文件" });
-    expect(within(tabList).getAllByRole("tab")).toHaveLength(2);
+    const head = view.container.querySelector("[data-detail-head]")!;
+    expect(head.textContent).toContain("two.ts2src");
 
-    // 无需退回目录树即可通过标签栏直接切回 one.ts
-    fireEvent.click(within(tabList).getByRole("tab", { name: /one\.ts/ }));
-    await waitFor(() =>
-      expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-        "const one = 1;",
-      ),
-    );
+    const openList = () => {
+      fireEvent.click(view.getByTitle("已打开 2 个文件"));
+      return within(view.getByRole("menu", { name: "已打开的文件" }));
+    };
+    fireEvent.click(openList().getByRole("menuitem", { name: /one\.ts/ }));
+    await waitFor(() => expect(head.textContent).toContain("one.ts2src"));
+    expect(view.queryByRole("menu")).toBeNull();
 
-    // 关闭 one.ts 自动切换到 two.ts（此时仅剩 1 个标签，标签栏自动收起）
-    fireEvent.click(within(tabList).getByRole("button", { name: "关闭 one.ts" }));
+    // 关掉当前文件后切到剩下的那个，只剩一个时不再给切换入口。
+    fireEvent.click(openList().getByRole("button", { name: "关闭 one.ts" }));
     await waitFor(() =>
       expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
         "const two = 2;",
       ),
     );
-    expect(view.queryByRole("tablist")).toBeNull();
-
-    // 通过 store 关闭最后一个标签（模拟全部关闭）回到文件树
-    const scopeKey = makeCodeReaderScopeKey(useMesh.getState().hubId, session.id);
-    expect(useCodeReader.getState().scopes[scopeKey]?.tabs).toHaveLength(1);
+    expect(view.queryByTitle(/^已打开/)).toBeNull();
+    expect(head.textContent).toContain("src");
   });
 
   it.each([520, 960])("面板宽 %i 时切走会话再切回，仍在看刚才的文件", async (width) => {

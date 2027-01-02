@@ -82,6 +82,7 @@ export function FilePreviewPane(props: {
   onSelectDir?: (dirPath: string) => void;
   onRefresh: () => void;
   inlineTabs?: ReactNode;
+  switcher?: ReactNode;
   resumeView?: FileView | null;
   onViewChange?: (view: FileView) => void;
 }) {
@@ -478,6 +479,7 @@ export function FilePreviewPane(props: {
         onRefresh={handleRefresh}
         onDownload={handleDownload}
         inlineTabs={props.inlineTabs}
+        switcher={props.switcher}
       />
 
       {ctrl.searchOpen && !isBinary && !props.deleted && effectiveViewMode !== "diff" ? (

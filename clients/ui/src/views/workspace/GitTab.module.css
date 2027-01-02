@@ -141,7 +141,7 @@
 }
 
 .subTabOn {
-  background: var(--color-surface-sub);
+  font-weight: 600;
   color: var(--color-text);
 }
 
@@ -401,7 +401,6 @@
   }
 
   .subTabOn:hover {
-    background: var(--color-surface-sub);
     color: var(--color-text);
   }
 
