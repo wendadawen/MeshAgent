@@ -395,6 +395,42 @@ fn complete_cold_turn(
         }
     })
 }
+/// 驱动自己开跑了一段：登记成系统轮次，正文、审批和停止都走正常流程。
+/// 已有轮次占着时只记下来，等驱动报告并入或结束。
+pub(super) async fn adopt_self_turn(
+    engine: &Engine,
+    live: &LiveSession,
+) -> Result<(), SessionError> {
+    {
+        let mut state = live.inner.lock().await;
+        let generation = state.driver_gen;
+        if let Some(turn) = state.current_turn.as_mut() {
+            turn.self_segment = Some(generation);
+            return Ok(());
+        }
+    }
+    let spec = ReserveSpec {
+        retry_of: None,
+        queued_id: None,
+        kind: TurnKind::System,
+        user_payload: None,
+        collab: None,
+        clear_auto_continue_paused: false,
+        require_driver: true,
+        background: false,
+        answering_question_id: None,
+        quiet: false,
+        record_user_message_at: false,
+        bumped_pinned_at: None,
+    };
+    match reserve_turn(engine, live, spec).await {
+        Ok(_) => Ok(()),
+        // 已归档或正在停机，驱动随后会被停掉。
+        Err(LaunchError::BeforeCommit(SessionError::Archived | SessionError::Busy)) => Ok(()),
+        Err(LaunchError::BeforeCommit(err) | LaunchError::Committed(err)) => Err(err),
+    }
+}
+
 /// 启动一轮上下文压缩，与普通轮次共享状态流转和失败回滚机制。
 pub(super) async fn begin_compact(
     engine: &Engine,

@@ -46,8 +46,10 @@ struct PendingSteer {
 #[derive(Default)]
 pub(super) struct SteerLedger {
     turn_gen: u64,
-    /// 开轮消息的 uuid。它有回执才说明 CLI 支持插话回执。
+    /// 开轮消息的 uuid，CLI 自己开跑的轮次为空。它有回执才说明 CLI 支持插话回执。
     opening: String,
+    /// 模型已经看到开轮消息。
+    opening_seen: bool,
     supported: bool,
     closed: bool,
     /// 已写给 CLI、模型还没看到的插话。
@@ -66,6 +68,25 @@ impl SteerLedger {
             holds: self.holds,
             ..Self::default()
         };
+    }
+
+    /// CLI 自己开跑的一段当作一轮。没有开轮消息，沿用同一进程上一轮确认过的回执能力。
+    pub(super) fn begin_self(&mut self, turn_gen: u64) {
+        *self = Self {
+            turn_gen,
+            supported: self.supported,
+            holds: self.holds,
+            ..Self::default()
+        };
+    }
+
+    /// 开轮消息并进还在跑的自启段。
+    fn join(&mut self, turn_gen: u64, opening: &str) -> bool {
+        let joined = self.turn_gen == turn_gen && self.opening.is_empty() && !self.closed;
+        if joined {
+            self.opening = opening.to_owned();
+        }
+        joined
     }
 
     fn register(
@@ -98,6 +119,10 @@ impl SteerLedger {
     ) -> Option<HeldResult> {
         if uuid == self.opening {
             self.supported = true;
+            if matches!(state, "started" | "completed") {
+                self.opening_seen = true;
+                self.held = None;
+            }
             return None;
         }
         let steer = self.pending.get_mut(uuid)?;
@@ -123,9 +148,16 @@ impl SteerLedger {
         None
     }
 
-    /// `result` 到达：还有插话就暂缓收尾并返回本次暂缓编号，否则从此不再接收插话。
-    pub(super) fn hold(&mut self, turn_gen: u64, result: &HeldResult) -> Option<u64> {
-        if self.turn_gen != turn_gen || self.pending.is_empty() {
+    /// `result` 到达：还有插话，或这是开轮消息之前那段自启的结果，就暂缓收尾并返回本次暂缓编号；
+    /// 否则从此不再接收插话。
+    pub(super) fn hold(
+        &mut self,
+        turn_gen: u64,
+        result: &HeldResult,
+        self_started: bool,
+    ) -> Option<u64> {
+        let before_opening = self_started && !self.opening.is_empty() && !self.opening_seen;
+        if self.turn_gen != turn_gen || (self.pending.is_empty() && !before_opening) {
             self.closed = true;
             return None;
         }
@@ -163,6 +195,34 @@ impl SteerLedger {
 }
 
 impl ClaudeState {
+    /// 开轮时 CLI 正在自己跑一段：把输入写进去，由它接着处理。返回假表示那段已在收尾。
+    pub(super) async fn join_self_turn(&self, turn_gen: u64, input: &TurnInput) -> bool {
+        let opening = Uuid::new_v4().to_string();
+        {
+            let _sent = self.sent_turn.lock().await;
+            if !self.flags.running(turn_gen) || !self.steer_ledger().join(turn_gen, &opening) {
+                return false;
+            }
+            let _ = self.events.send(DriverEvent::SelfTurnJoined);
+        }
+        let mut frame = build_user_frame(input);
+        frame["uuid"] = opening.into();
+        let sent = match self.channel.get_alive_for_turn(&self.flags, turn_gen).await {
+            Some(channel) => channel.send(&frame).await,
+            None => Err(ProviderError::Process("Claude 连接在发送前已断开".into())),
+        };
+        match sent {
+            Ok(()) => input.accepted(&self.events),
+            Err(err) => {
+                let error =
+                    redacted_error(ErrorCode::AgentExited, &err.to_string(), &self.mcp_servers);
+                self.finish_turn(turn_gen, false, false, Some(error), None)
+                    .await;
+            }
+        }
+        true
+    }
+
     pub(super) fn steer_ledger(&self) -> MutexGuard<'_, SteerLedger> {
         self.steers.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -239,7 +299,7 @@ impl ClaudeState {
             let error = held.error.unwrap_or_else(|| {
                 redacted_error(
                     ErrorCode::TurnFailed,
-                    "Claude 没有处理插话，请重新发送",
+                    "Claude 没有处理这条消息，请重新发送",
                     &state.mcp_servers,
                 )
             });

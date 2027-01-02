@@ -280,6 +280,10 @@ impl DriverSession for FakeSession {
         }
     }
 
+    async fn has_background_tasks(&self) -> bool {
+        self.cfg.background_tasks.load(Ordering::SeqCst)
+    }
+
     async fn warm_up(&self) -> Result<(), ProviderError> {
         if let Some(inner) = &self.inner {
             return inner.warm_up().await;

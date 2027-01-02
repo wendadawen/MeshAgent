@@ -155,6 +155,10 @@ pub enum DriverEvent {
     ContextWindow { limit: u64 },
     /// 底层确认完成一次上下文压缩。
     ContextCompacted,
+    /// CLI 没等输入就自己开跑了一段（如它自带的后台任务完成），以 `TurnFinished` 结束。
+    SelfTurnStarted,
+    /// `send_turn` 的输入并进了正在跑的自启段，两者共用一个 `TurnFinished`。
+    SelfTurnJoined,
     /// 已接收的插话（`delivery_id`）是否还在等模型看到；不报告的驱动视为接收即看到。
     SteerWaiting { id: String, waiting: bool },
     /// 当前轮次结束。
@@ -213,6 +217,10 @@ pub trait DriverSession: Send + Sync {
             alive: false,
             pid: None,
         }
+    }
+    /// CLI 自带的后台任务是否还在跑；此时休眠进程会连任务一起杀掉。
+    async fn has_background_tasks(&self) -> bool {
+        false
     }
     /// 当前连接可否直接接收下一轮，不需要重新握手或替换进程。
     async fn ready_for_turn(&self) -> bool {

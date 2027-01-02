@@ -1,18 +1,19 @@
 //! Claude Code 入站消息泵与双向控制请求/响应调度。
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 
 use mesh_protocol::{ApprovalDecision, PermissionMode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::claude::conn::{ClaudeState, ControlWaiter, PendingApproval, PendingQuestion};
 use crate::claude::control::{
     CONTROL_ERROR_PREFIX, RESULT_ERROR_PREFIX, build_control_error, build_control_request,
-    build_permission_response, exit_reason, is_question_tool, parse_can_use_tool_raw,
-    parse_control_approval, parse_control_question, result_error_with_code,
+    build_permission_response, build_unhandled_response, exit_reason, is_question_tool,
+    parse_can_use_tool_raw, parse_control_approval, parse_control_question, result_error_with_code,
 };
 use crate::claude::result_class::classify_result;
 use crate::claude::steer::HeldResult;
@@ -281,7 +282,7 @@ pub(super) async fn pump_claude(
                         break;
                     }
                 }
-                Some("control_request") => reject_control_request(&channel, &msg, true).await,
+                Some("control_request") => reject_control_request(&state, &channel, &msg).await,
                 _ => {}
             }
             continue;
@@ -386,15 +387,86 @@ async fn resolve_control_response(state: &ClaudeState, channel: &Arc<NdjsonChann
     }
 }
 
-async fn reject_control_request(channel: &Arc<NdjsonChannel>, msg: &Value, interrupt: bool) {
-    if let Some((request_id, _, input)) = parse_can_use_tool_raw(msg) {
-        let reply =
-            build_permission_response(&request_id, ApprovalDecision::Deny, &input, interrupt);
-        let _ = channel.send(&reply).await;
+async fn reject_control_request(state: &ClaudeState, channel: &Arc<NdjsonChannel>, msg: &Value) {
+    let reply = if let Some((request_id, _, input)) = parse_can_use_tool_raw(msg) {
+        if state.flags.is_cancelled() {
+            build_permission_response(&request_id, ApprovalDecision::Deny, &input, true)
+        } else {
+            build_unhandled_response(&request_id)
+        }
     } else if let Some(rid) = msg.get("request_id").and_then(Value::as_str) {
-        let _ = channel
-            .send(&build_control_error(rid, "客户端未实现该控制请求"))
-            .await;
+        build_control_error(rid, "客户端未实现该控制请求")
+    } else {
+        return;
+    };
+    let _ = channel.send(&reply).await;
+}
+
+/// 两轮之间后台子代理的工具请求：全自动时照常放行，其余情况没有轮次能展示审批。
+async fn allow_background_agent(
+    state: &ClaudeState,
+    channel: &Arc<NdjsonChannel>,
+    msg: &Value,
+) -> bool {
+    if state.flags.is_active()
+        || state.flags.is_cancelled()
+        || msg.pointer("/request/agent_id").is_none_or(Value::is_null)
+        || *state.permission.lock().await != PermissionMode::Auto
+    {
+        return false;
+    }
+    let Some((request_id, tool, input)) = parse_can_use_tool_raw(msg) else {
+        return false;
+    };
+    if is_question_tool(tool) {
+        return false;
+    }
+    let reply = build_permission_response(&request_id, ApprovalDecision::Allow, &input, false);
+    let _ = channel.send(&reply).await;
+    true
+}
+
+/// CLI 在两轮之间自己开跑（如它自带的后台任务完成）：当作新的一轮接住。
+/// 用户停止后不再自动开跑，直接打断，等用户下一条消息。
+async fn adopt_self_turn(state: &ClaudeState, channel: &Arc<NdjsonChannel>) {
+    let adopted = {
+        let mut sent = state.sent_turn.lock().await;
+        if state.flags.is_active() || state.flags.is_stopped() {
+            return;
+        }
+        if state.flags.is_cancelled() {
+            false
+        } else {
+            let Ok(turn_gen) = state.flags.try_begin_turn() else {
+                return;
+            };
+            if state
+                .channel
+                .bind_turn(channel, &state.flags, turn_gen)
+                .await
+                .is_none()
+            {
+                state.flags.finish_turn(turn_gen);
+                return;
+            }
+            let applied = state.model_state.lock().await.applied_model.clone();
+            {
+                let mut parser = state.parser.lock().await;
+                parser.reset_turn();
+                parser.applied_model = applied;
+            }
+            state.steer_ledger().begin_self(turn_gen);
+            *sent = turn_gen;
+            let _ = state.events.send(DriverEvent::SelfTurnStarted);
+            true
+        }
+    };
+    if adopted {
+        channel.begin_turn().await;
+    } else {
+        let id = Uuid::new_v4().to_string();
+        let stop = build_control_request(&id, json!({ "subtype": "interrupt" }));
+        let _ = channel.send(&stop).await;
     }
 }
 
@@ -422,7 +494,10 @@ async fn handle_control_request(
     msg: &Value,
 ) {
     let Some(turn_gen) = active_control_turn(state, conn_gen).await else {
-        reject_control_request(channel, msg, true).await;
+        if allow_background_agent(state, channel, msg).await {
+            return;
+        }
+        reject_control_request(state, channel, msg).await;
         return;
     };
     struct IdGuard<'a>(&'a ClaudeState, &'a Arc<NdjsonChannel>, Option<String>);
@@ -462,7 +537,7 @@ async fn handle_control_request(
             )
             .await
         else {
-            reject_control_request(channel, msg, true).await;
+            reject_control_request(state, channel, msg).await;
             return;
         };
         id_guard.2 = None;
@@ -483,12 +558,12 @@ async fn handle_control_request(
         return;
     }
     let Some(parsed) = parse_control_approval(msg) else {
-        reject_control_request(channel, msg, true).await;
+        reject_control_request(state, channel, msg).await;
         return;
     };
     if *state.permission.lock().await == PermissionMode::Auto {
         if !is_turn_active_for_conn(state, conn_gen, turn_gen) {
-            reject_control_request(channel, msg, true).await;
+            reject_control_request(state, channel, msg).await;
             return;
         }
         let reply = build_permission_response(
@@ -514,7 +589,7 @@ async fn handle_control_request(
         )
         .await
     else {
-        reject_control_request(channel, msg, true).await;
+        reject_control_request(state, channel, msg).await;
         return;
     };
     id_guard.2 = None;
@@ -538,7 +613,7 @@ pub(super) async fn handle_inbound_message(
     }
     let Some(conn_gen) = state.channel.generation_of(channel).await else {
         if msg_type == Some("control_request") {
-            reject_control_request(channel, msg, true).await;
+            reject_control_request(state, channel, msg).await;
         }
         return true;
     };
@@ -549,6 +624,21 @@ pub(super) async fn handle_inbound_message(
     if msg_type == Some("command_lifecycle") {
         state.on_command_lifecycle(conn_gen, msg).await;
         return true;
+    }
+    if msg_type == Some("system") {
+        match str_field(msg, "subtype") {
+            Some("background_tasks_changed") => {
+                let running = msg
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tasks| !tasks.is_empty());
+                state.background_tasks.store(running, Ordering::SeqCst);
+            }
+            Some("status") if str_field(msg, "status") == Some("requesting") => {
+                adopt_self_turn(state, channel).await;
+            }
+            _ => {}
+        }
     }
     let turn_state = state.flags.current_and_cancelled_for_conn(conn_gen);
     let turn_gen = turn_state.map(|(g, _)| g);
@@ -603,7 +693,9 @@ pub(super) async fn handle_inbound_message(
                 error: error.clone(),
                 usage: usage.clone(),
             };
-            let hold = state.steer_ledger().hold(turn_gen, &held);
+            let self_started =
+                msg.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification");
+            let hold = state.steer_ledger().hold(turn_gen, &held, self_started);
             if let Some(hold) = hold {
                 state.parser.lock().await.continue_segment();
                 state.watch_followup(channel, turn_gen, hold);

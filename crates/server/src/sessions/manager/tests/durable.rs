@@ -539,3 +539,71 @@ async fn answering_clears_home_summary_and_moves_session_up() -> TestResult {
     }
     Ok(())
 }
+
+/// 驱动自己开跑的一段有完整的一轮；撞上用户消息时，它的收尾不会把用户那一轮提前结束。
+#[tokio::test]
+async fn self_started_segment_gets_its_own_turn() -> TestResult {
+    let (h, sid, ch) = manual_events().await?;
+    let mut rx = h.manager.subscribe();
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    ch.send(DriverEvent::SelfTurnStarted)?;
+    ch.send(DriverEvent::TextDelta {
+        text: "已收尾".into(),
+    })?;
+    wait_event(&mut rx, |e| {
+        matches!(
+            e,
+            Event::TurnStarted {
+                kind: mesh_protocol::TurnKind::System,
+                ..
+            }
+        )
+    })
+    .await?;
+    wait_event(
+        &mut rx,
+        |e| matches!(e, Event::TextDelta { text } if text == "已收尾"),
+    )
+    .await?;
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+
+    // 用户轮次已占位，驱动才报告自启段：先到的收尾属于自启段。
+    h.manager.send_message(&sid, "你好", vec![], false).await?;
+    ch.send(DriverEvent::SelfTurnStarted)?;
+    ch.send(terminal(None))?;
+    ch.send(DriverEvent::TextDelta {
+        text: "你好呀".into(),
+    })?;
+    let mut early = false;
+    wait_event(&mut rx, |e| {
+        early |= matches!(e, Event::TurnFinished { .. });
+        matches!(e, Event::TextDelta { text } if text == "你好呀")
+    })
+    .await?;
+    assert!(!early, "用户那一轮被提前收尾");
+    ch.send(terminal(None))?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    h.manager.shutdown_all().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn idle_sweep_keeps_process_while_its_background_tasks_run() -> TestResult {
+    let cfg = FakeDriverConfig::new(ProviderKind::Mock);
+    let running = Arc::clone(&cfg.background_tasks);
+    let h = TestHub::with_drivers("bg", vec![Arc::new(FakeDriver::from_config(cfg))]).await?;
+    let sid = h
+        .create_session(ProviderKind::Mock, None, None, None)
+        .await?
+        .id;
+    let mut rx = h.manager.subscribe();
+    h.manager.send_message(&sid, "运行", vec![], false).await?;
+    wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
+    running.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.manager.reap_idle_drivers(Duration::ZERO).await, 0);
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.manager.reap_idle_drivers(Duration::ZERO).await, 1);
+    Ok(())
+}

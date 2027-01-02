@@ -285,6 +285,7 @@ async fn stop_emits_turn_finished_while_waiting_and_set_model_reject_rolls_back(
         steer_gate: Default::default(),
         sent_turn: tokio::sync::Mutex::new(0),
         sent_turn_notify: tokio::sync::Notify::new(),
+        background_tasks: Default::default(),
         stopped_tx,
         cancel_grace_ms: std::sync::atomic::AtomicU64::new(5000),
     });

@@ -269,13 +269,22 @@ pub(super) async fn sweep_idle(
             }
             continue;
         }
-        let should_detach = {
+        let idle_driver = {
             let state = live.inner.lock().await;
-            state.driver.is_some()
-                && state.can_detach_driver()
-                && state.idle_elapsed(now_ms()) >= min_idle
+            state
+                .driver
+                .clone()
+                .filter(|_| state.can_detach_driver() && state.idle_elapsed(now_ms()) >= min_idle)
         };
-        if should_detach && let Ok(_action) = live.action.try_lock() {
+        if let Some(driver) = &idle_driver
+            && driver.has_background_tasks().await
+        {
+            live.inner.lock().await.mark_active(now_ms());
+            continue;
+        }
+        if idle_driver.is_some()
+            && let Ok(_action) = live.action.try_lock()
+        {
             if is_session_idle_exempt(&id, lives, engine, dispatch_slots).await {
                 let mut state = live.inner.lock().await;
                 if state.driver.is_some() && !state.session.archived {

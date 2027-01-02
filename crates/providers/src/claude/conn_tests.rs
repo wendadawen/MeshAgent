@@ -48,6 +48,7 @@ impl ClaudeState {
             steer_gate: Mutex::new(()),
             sent_turn: Mutex::new(0),
             sent_turn_notify: Notify::new(),
+            background_tasks: Default::default(),
             stopped_tx,
             cancel_grace_ms: AtomicU64::new(5_000),
         });

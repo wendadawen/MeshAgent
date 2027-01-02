@@ -328,3 +328,102 @@ async fn unstarted_followup_does_not_hang_the_turn() {
     ));
     assert!(rig.channel.is_closed());
 }
+
+fn requesting() -> Value {
+    json!({ "type": "system", "subtype": "status", "status": "requesting" })
+}
+
+fn tool_request(id: &str) -> Value {
+    json!({ "type": "control_request", "request_id": id, "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "ls" } } })
+}
+
+/// 后台任务完成后 CLI 自己开跑一段，它的 `result` 带来源。
+fn self_result(id: &str) -> Value {
+    let mut msg = result(id, 10, 5);
+    msg["origin"] = json!({ "kind": "task-notification" });
+    msg
+}
+
+#[tokio::test]
+async fn self_started_segment_runs_as_its_own_turn() {
+    let mut rig = Rig::start(true).await;
+    rig.peer.send(&result("r1", 10, 5)).await;
+    rig.finished().await;
+    rig.peer.send(&requesting()).await;
+    rig.peer.send(&tool_request("woke")).await;
+    let reply = rig.peer.recv().await;
+    assert_eq!(
+        reply["response"]["response"]["behavior"], "allow",
+        "{reply}"
+    );
+    rig.say("m2", "已收尾").await;
+    rig.peer.send(&self_result("r2")).await;
+    let (_, done) = rig.finished().await;
+    assert!(matches!(done, DriverEvent::TurnFinished { ok: true, .. }));
+}
+
+#[tokio::test]
+async fn stopped_session_does_not_restart_by_itself() {
+    let mut rig = Rig::start(true).await;
+    rig.session.interrupt().await.expect("停止");
+    rig.peer.recv().await;
+    rig.peer
+        .send(&json!({ "type": "result", "uuid": "r1", "terminal_reason": "aborted_tools" }))
+        .await;
+    rig.finished().await;
+    rig.peer.send(&requesting()).await;
+    let frame = rig.peer.recv().await;
+    assert_eq!(frame["request"]["subtype"], "interrupt", "{frame}");
+    assert!(!rig.state.flags.is_active());
+}
+
+/// 开轮消息撞上正在跑的自启段：CLI 可能并进同一段，也可能先结束那一段再处理，都只收尾一次。
+#[tokio::test]
+async fn message_joins_running_self_started_segment() {
+    for merged in [true, false] {
+        let mut rig = Rig::start(true).await;
+        rig.peer.send(&result("r1", 10, 5)).await;
+        rig.finished().await;
+        rig.peer.send(&requesting()).await;
+        rig.say("m2", "自己在跑").await;
+        rig.session
+            .send_turn(TurnInput::text("你好"))
+            .await
+            .expect("并入");
+        let opening = uuid_of(&rig.peer.recv().await);
+        rig.peer.send(&lifecycle(&opening, "queued")).await;
+        if !merged {
+            rig.peer.send(&self_result("r2")).await;
+        }
+        rig.peer.send(&lifecycle(&opening, "started")).await;
+        rig.say("m3", "你好呀").await;
+        assert!(rig.state.flags.is_active(), "消息没处理完不收尾");
+        let last = if merged {
+            self_result("r3")
+        } else {
+            result("r3", 10, 5)
+        };
+        rig.peer.send(&last).await;
+        let (_, done) = rig.finished().await;
+        assert!(matches!(done, DriverEvent::TurnFinished { ok: true, .. }));
+    }
+}
+
+#[tokio::test]
+async fn requests_between_turns_allow_only_background_agents() {
+    let mut rig = Rig::start(true).await;
+    rig.peer.send(&result("r1", 10, 5)).await;
+    rig.finished().await;
+    let mut agent = tool_request("agent");
+    agent["request"]["agent_id"] = "a1".into();
+    rig.peer.send(&agent).await;
+    let reply = rig.peer.recv().await;
+    assert_eq!(reply["response"]["response"]["behavior"], "allow");
+    rig.peer.send(&tool_request("orphan")).await;
+    let reply = rig.peer.recv().await;
+    let body = &reply["response"]["response"];
+    assert_eq!(body["behavior"], "deny");
+    let message = body["message"].as_str().expect("原因");
+    assert!(message.contains("不是用户拒绝的"), "{message}");
+}

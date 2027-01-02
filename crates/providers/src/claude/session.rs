@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -122,6 +122,7 @@ impl ClaudeSession {
             steer_gate: Mutex::new(()),
             sent_turn: Mutex::new(0),
             sent_turn_notify: Notify::new(),
+            background_tasks: AtomicBool::new(false),
             stopped_tx,
             cancel_grace_ms: AtomicU64::new(DEFAULT_CANCEL_GRACE_MS),
         });
@@ -176,11 +177,24 @@ impl Drop for ClaudeSession {
 #[async_trait]
 impl DriverSession for ClaudeSession {
     async fn send_turn(&self, input: TurnInput) -> Result<(), ProviderError> {
-        let turn_gen = {
-            let _gate = self.state.sent_turn.lock().await;
-            let turn_gen = self.state.flags.try_begin_turn()?;
-            self.state.parser.lock().await.reset_turn();
-            turn_gen
+        let turn_gen = loop {
+            let active = {
+                let _gate = self.state.sent_turn.lock().await;
+                match self.state.flags.try_begin_turn() {
+                    Ok(turn_gen) => {
+                        self.state.parser.lock().await.reset_turn();
+                        break turn_gen;
+                    }
+                    Err(err) => self.state.flags.current().ok_or(err)?,
+                }
+            };
+            if self.state.join_self_turn(active, &input).await {
+                return Ok(());
+            }
+            // 那一段正在收尾，等它结束再开新轮。
+            tokio::time::timeout(STOP_DRAIN_TIMEOUT, self.state.flags.wait_finished(active))
+                .await
+                .map_err(|_| ProviderError::Process("当前已有轮次在执行".into()))?;
         };
 
         let state = Arc::clone(&self.state);
@@ -511,6 +525,11 @@ impl DriverSession for ClaudeSession {
     }
     async fn process_status(&self) -> DriverProcessStatus {
         self.state.channel.process_status().await
+    }
+
+    async fn has_background_tasks(&self) -> bool {
+        self.state.background_tasks.load(Ordering::SeqCst)
+            && self.state.channel.get_alive().await.is_some()
     }
 
     async fn warm_up(&self) -> Result<(), ProviderError> {

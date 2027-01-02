@@ -39,6 +39,8 @@ pub(super) struct ActiveTurn {
     pub receipts: Vec<String>,
     /// 模型还没看到的插话（发送键），随本轮结束事件退回。
     pub unseen_steers: Vec<String>,
+    /// 本轮投递前 CLI 自己开跑的一段还没结束，值为驱动代次。它的收尾不算本轮的。
+    pub self_segment: Option<u64>,
     /// 处理子会话提问的唤醒轮，期间没有用户插话。
     pub quiet: bool,
     /// 上游临时故障后等待自动继续。
@@ -78,6 +80,7 @@ impl ActiveTurn {
             }),
             receipts: Vec::new(),
             unseen_steers: Vec::new(),
+            self_segment: None,
             quiet: false,
             waiting: false,
             produced: false,

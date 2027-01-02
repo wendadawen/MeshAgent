@@ -186,6 +186,22 @@ pub(crate) fn build_permission_response(
     })
 }
 
+/// 没有轮次能承接这条请求时的答复，不能说成是用户拒绝的。
+pub(super) fn build_unhandled_response(request_id: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "deny",
+                "message": "MeshAgent 当前没有进行中的对话来处理这条请求，操作没有执行。这不是用户拒绝的。",
+                "interrupt": false,
+            },
+        }
+    })
+}
+
 pub(crate) fn build_control_request(request_id: &str, request: Value) -> Value {
     json!({
         "type": "control_request",

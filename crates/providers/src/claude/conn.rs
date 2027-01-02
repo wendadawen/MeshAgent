@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 
 use mesh_protocol::{
@@ -95,6 +95,8 @@ pub(super) struct ClaudeState {
     /// 最近已发送输入的轮号；开轮、写入与收尾串行，采集基线期间不接收旧轮结果。
     pub sent_turn: Mutex<u64>,
     pub sent_turn_notify: Notify,
+    /// CLI 自带的后台任务是否还在跑。
+    pub background_tasks: AtomicBool,
     /// 会话停机通知通道，确保 `spawn_and_init` 握手期间立即可响应 `stop()`。
     pub stopped_tx: watch::Sender<bool>,
     /// 原生打断发送后的兜底强停宽限期（毫秒）。
@@ -352,6 +354,7 @@ impl ClaudeState {
             .await?;
         // 进程重启安装新通道后清空已消费 result 去重集合，防止新进程复用 uuid/request_id 吞掉 TurnFinished（V50-628）。
         self.parser.lock().await.clear_consumed_results();
+        self.background_tasks.store(false, Ordering::SeqCst);
         *self
             .active_channel
             .lock()

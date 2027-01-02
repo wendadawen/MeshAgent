@@ -199,17 +199,33 @@ async fn handle_event(
     live: &Arc<LiveSession>,
     event: DriverEvent,
 ) -> Result<(), SessionError> {
-    if matches!(
-        &event,
-        DriverEvent::QuestionRequested { .. }
-            | DriverEvent::ApprovalRequested { .. }
-            | DriverEvent::ToolStarted { .. }
-            | DriverEvent::TurnFinished {
-                ok: true,
-                interrupted: false,
-                ..
+    let before_delivery = {
+        let mut state = live.inner.lock().await;
+        let generation = state.driver_gen;
+        state.current_turn.as_mut().is_some_and(|turn| {
+            let before = turn.self_segment == Some(generation);
+            if before && matches!(event, DriverEvent::TurnFinished { .. }) {
+                turn.self_segment = None;
             }
-    ) {
+            before
+        })
+    };
+    if before_delivery && matches!(event, DriverEvent::TurnFinished { .. }) {
+        return Ok(());
+    }
+    if !before_delivery
+        && matches!(
+            &event,
+            DriverEvent::QuestionRequested { .. }
+                | DriverEvent::ApprovalRequested { .. }
+                | DriverEvent::ToolStarted { .. }
+                | DriverEvent::TurnFinished {
+                    ok: true,
+                    interrupted: false,
+                    ..
+                }
+        )
+    {
         crate::sessions::turn::confirm_delivery(engine, live, None).await;
     }
     // 审批和提问也算本轮已有进展，自动继续时不能重投原消息。
@@ -224,6 +240,13 @@ async fn handle_event(
     match event {
         DriverEvent::InputAccepted { turn_id } => {
             crate::sessions::turn::confirm_delivery(engine, live, Some(&turn_id)).await;
+            Ok(())
+        }
+        DriverEvent::SelfTurnStarted => crate::sessions::turn::adopt_self_turn(engine, live).await,
+        DriverEvent::SelfTurnJoined => {
+            if let Some(turn) = live.inner.lock().await.current_turn.as_mut() {
+                turn.self_segment = None;
+            }
             Ok(())
         }
         DriverEvent::SteerWaiting { id, waiting } => {
