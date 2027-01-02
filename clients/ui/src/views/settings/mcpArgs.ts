@@ -3,17 +3,6 @@
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MAX_ENV_KEY_LEN = 128;
 
-/** 与服务端 FORBIDDEN_ENV_KEYS 一致，提交前拦截动态链接器注入。 */
-const FORBIDDEN_MCP_ENV = new Set([
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-  "LD_AUDIT",
-  "DYLD_INSERT_LIBRARIES",
-  "DYLD_LIBRARY_PATH",
-  "DYLD_FRAMEWORK_PATH",
-  "DYLD_FORCE_FLAT_NAMESPACE",
-]);
-
 /** 支持单双引号与反斜杠转义的参数解析；引号外仅转义空白/引号/反斜杠、双引号内仅转义 `\"` 与 `\\`，保留 Windows 路径与正则并拦截末尾孤立反斜杠与空字节。 */
 export function parseShellArgs(raw: string): { args: string[]; error: string | null } {
   if (raw.includes("\0")) return { args: [], error: "参数不能包含空字节" };
@@ -99,12 +88,6 @@ export function parseEnvLines(
     }
     if (!ENV_KEY_RE.test(k)) {
       return { entries: [], error: `第 ${idx + 1} 行环境变量名「${k}」无效` };
-    }
-    if (FORBIDDEN_MCP_ENV.has(k.toUpperCase())) {
-      return {
-        entries: [],
-        error: `第 ${idx + 1} 行不允许配置受限环境变量「${k}」`,
-      };
     }
     if (v.includes("\0")) {
       return {

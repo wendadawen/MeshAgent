@@ -3,12 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mesh_protocol::{ErrorCode, ExternalMcpServer, ImageAttachment, PermissionMode};
+use mesh_protocol::{ErrorCode, ImageAttachment, PermissionMode};
 use serde_json::json;
 
 use super::conn::{CodexState, open_or_resume_thread};
 use super::error_map::{classify_codex_error, parse_turn_completed_classified};
-use super::launch::build_codex_launch;
 use super::map::{build_turn_input, parse_model_list};
 use super::quota::{CodexQuotaCache, finalize_codex_rpc_quota};
 use super::session::CodexSession;
@@ -96,25 +95,6 @@ fn usage_launch_tools_models_images_and_stream_regressions() {
     assert_eq!(u.input_tokens, 180);
     assert_eq!(u.output_tokens, 30);
     assert_eq!(u.total_tokens, 210);
-
-    // BUG-308 / BUG-848: 拦截 XDG_*/TMPDIR/CLAUDECODE 与含 NUL 值。
-    let launch = build_codex_launch(
-        &[ExternalMcpServer {
-            name: "s1".into(),
-            command: "/bin/true".into(),
-            args: vec![],
-            env: vec![
-                ("XDG_CONFIG_HOME".into(), "/tmp/x".into()),
-                ("TMPDIR".into(), "/tmp/t".into()),
-                ("CLAUDECODE".into(), "1".into()),
-                ("BAD_NUL".into(), "a\0b".into()),
-                ("SAFE_VAR".into(), "ok".into()),
-            ],
-        }],
-        None,
-    )
-    .expect("launch");
-    assert_eq!(launch.extra_env, vec![("SAFE_VAR".into(), "ok".into())]);
 
     // BUG-313 / BUG-427: 非 MCP 工具带 error 判败；aggregatedOutput=null 不短路 error.message。
     let cmd_ev = map_tool_completed_with_output(

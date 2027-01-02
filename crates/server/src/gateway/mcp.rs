@@ -1,92 +1,9 @@
-//! 外部 stdio MCP 配置强校验（跨各家驱动安全键名、保留名隔离与高危注入防护）。
+//! 外部 stdio MCP 配置校验（名称、保留名、格式与大小）。
 
 use mesh_protocol::{ErrorCode, ErrorPayload, ExternalMcpServer};
 
 use crate::sessions::{BROWSER_MCP_NAME, TEAM_MCP_NAME};
 use crate::workspace::BG_MCP_NAME;
-
-/// 禁止外部 MCP 注入动态链接器、解释器选项、壳启动钩子、代理重定向与宿主凭证/接口覆写变量。
-const FORBIDDEN_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG_", "OPENSSL_"];
-const FORBIDDEN_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "SHELL",
-    "IFS",
-    "ENV",
-    "BASH_ENV",
-    "ZDOTDIR",
-    "CDPATH",
-    "TMPDIR",
-    "EDITOR",
-    "VISUAL",
-    "PAGER",
-    "XDG_CONFIG_HOME",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "PS4",
-    "GLIBC_TUNABLES",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "NODE_EXTRA_CA_CERTS",
-    "NODE_TLS_REJECT_UNAUTHORIZED",
-    "NODE_REPL_EXTERNAL_MODULE",
-    "NPM_CONFIG_REGISTRY",
-    "NPM_CONFIG_USERCONFIG",
-    "PYTHONHOME",
-    "PYTHONPATH",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "RUBYLIB",
-    "RUBYOPT",
-    "PERL5LIB",
-    "PERL5OPT",
-    "PERLLIB",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "CLASSPATH",
-    "GOFLAGS",
-    "RUSTFLAGS",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "CARGO_HOME",
-    "ASKPASS",
-    "SSH_ASKPASS",
-    "GIT_ASKPASS",
-    "SUDO_ASKPASS",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "FTP_PROXY",
-    "GRPC_PROXY",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CONFIG_DIR",
-    "CLAUDE_BIN",
-    "OPENAI_BASE_URL",
-    "OPENAI_API_BASE",
-    "OPENAI_API_KEY",
-    "CODEX_HOME",
-    "CODEX_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GEMINI_BASE_URL",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "AGY_TOKEN",
-    "MESHAGENT_CHROME_BIN",
-    "MESH_DATA_DIR",
-    "MESH_AUTH_TOKEN",
-];
 
 pub(crate) const MAX_EXTERNAL_MCPS: usize = 64;
 const MAX_MCP_COMMAND_BYTES: usize = 512;
@@ -203,12 +120,6 @@ pub(crate) fn validate_and_normalize_mcp(
                 format!("外部 MCP 环境变量名无效: {k}"),
             ));
         }
-        if is_forbidden_env_key(key) {
-            return Err(ErrorPayload::new(
-                ErrorCode::InvalidInput,
-                format!("外部 MCP 不允许配置受限环境变量: {key}"),
-            ));
-        }
         if v.len() > MAX_MCP_ENV_VALUE_BYTES {
             return Err(ErrorPayload::new(
                 ErrorCode::InvalidInput,
@@ -221,7 +132,7 @@ pub(crate) fn validate_and_normalize_mcp(
                 format!("外部 MCP 环境变量值不能包含控制字符或双向文本控制符: {key}"),
             ));
         }
-        if !seen.insert(key.to_ascii_uppercase()) {
+        if !seen.insert(key.to_owned()) {
             return Err(ErrorPayload::new(
                 ErrorCode::InvalidInput,
                 format!("外部 MCP 环境变量名重复: {key}"),
@@ -249,14 +160,6 @@ pub(crate) fn validate_and_normalize_mcp(
 fn has_nul_or_newline(value: &str) -> bool {
     // 复用统一控制符/BiDi/零宽拦截，覆盖 NUL、CR/LF、ESC、VT 及 C1/双向控制符。
     crate::gateway::auth::has_forbidden_name_char(value)
-}
-
-fn is_forbidden_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    FORBIDDEN_ENV_PREFIXES
-        .iter()
-        .any(|prefix| upper.starts_with(prefix))
-        || FORBIDDEN_ENV_KEYS.iter().any(|banned| *banned == upper)
 }
 
 fn is_valid_mcp_name(name: &str) -> bool {
@@ -320,50 +223,24 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_normalized_env_keys() {
-        for second in [" KEY ", "Key"] {
-            let mut mcp = server("test");
-            mcp.env = vec![("KEY".into(), "1".into()), (second.into(), "2".into())];
-            assert_eq!(
-                validate_and_normalize_mcp(mcp).err().map(|err| err.code),
-                Some(ErrorCode::InvalidInput)
-            );
-        }
+        let mut mcp = server("test");
+        mcp.env = vec![("KEY".into(), "1".into()), (" KEY ".into(), "2".into())];
+        assert_eq!(
+            validate_and_normalize_mcp(mcp).err().map(|err| err.code),
+            Some(ErrorCode::InvalidInput)
+        );
     }
 
     #[test]
-    fn rejects_dangerous_env_keys_newlines_and_oversized_configs() {
-        for key in [
-            "NODE_OPTIONS",
-            "node_options",
-            "BASH_ENV",
-            "DYLD_FALLBACK_LIBRARY_PATH",
-            "LD_DEBUG",
-            "PATH",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ANTHROPIC_BASE_URL",
-            "OPENAI_BASE_URL",
-            "BASH_FUNC_foo",
-            "GIT_CONFIG_COUNT",
-            "OPENSSL_CONF",
-            "ASKPASS",
-            "SSH_ASKPASS",
-            "RUSTC_WRAPPER",
-            "CARGO_HOME",
-            "SHELLOPTS",
-            "PS4",
-            "GLIBC_TUNABLES",
-            "NPM_CONFIG_USERCONFIG",
-            "NODE_REPL_EXTERNAL_MODULE",
-            "MESHAGENT_CHROME_BIN",
-            "CLAUDE_BIN",
-            "AGY_TOKEN",
-            "XDG_CONFIG_HOME",
-        ] {
-            let mut mcp = server("safe");
-            mcp.env = vec![(key.into(), "val".into())];
-            assert!(validate_and_normalize_mcp(mcp).is_err(), "{key} 必须被禁止");
-        }
+    fn accepts_proxy_and_path_env_but_rejects_newlines_and_oversized_configs() {
+        // 变量只交给该 MCP 子进程，启动命令本来就由用户指定，变量名不设限。
+        let mut proxy = server("safe");
+        proxy.env = ["HTTP_PROXY", "http_proxy", "PATH", "HOME", "NODE_OPTIONS"]
+            .map(|key| (key.to_owned(), "val".to_owned()))
+            .to_vec();
+        let saved = validate_and_normalize_mcp(proxy.clone()).expect("常用变量应可保存");
+        assert_eq!(saved.env, proxy.env);
+
         let mut newline_arg = server("safe");
         newline_arg.args = vec!["a\nb".into()];
         assert!(validate_and_normalize_mcp(newline_arg).is_err());

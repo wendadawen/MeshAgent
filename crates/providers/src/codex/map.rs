@@ -1,7 +1,7 @@
 //! Codex `app-server` 协议消息到标准 `DriverEvent` 的纯映射函数（零 I/O，可单测）。
 
 use crate::json_util::{join_content_text, str_field};
-use mesh_protocol::{ModelInfo, PermissionMode};
+use mesh_protocol::{ExternalMcpServer, ModelInfo, PermissionMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -45,15 +45,6 @@ pub(crate) fn is_valid_codex_server_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub(crate) fn is_valid_env_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 /// 构造 Codex `thread/start` 或 `thread/resume` 请求参数（携带可选 `developerInstructions` 与 `serviceTier`）。
 pub(crate) fn build_thread_params(
     resume_id: Option<&str>,
@@ -62,6 +53,7 @@ pub(crate) fn build_thread_params(
     policy: &str,
     developer_instructions: Option<&str>,
     fast: bool,
+    mcp_servers: &[ExternalMcpServer],
 ) -> Value {
     let mut params = match resume_id {
         Some(existing_id) => json!({
@@ -90,6 +82,25 @@ pub(crate) fn build_thread_params(
         .filter(|s| !s.is_empty())
     {
         params["developerInstructions"] = Value::String(instructions.to_string());
+    }
+    // 只交给对应的 MCP 子进程，不进 Codex 自身环境，因此变量名无需设限。
+    let mcp_env: serde_json::Map<String, Value> =
+        crate::codex::launch::launchable_servers(mcp_servers)
+            .filter(|server| !server.env.is_empty())
+            .map(|server| {
+                let env: serde_json::Map<String, Value> = server
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                (
+                    format!("mcp_servers.{}.env", server.name.trim()),
+                    env.into(),
+                )
+            })
+            .collect();
+    if !mcp_env.is_empty() {
+        params["config"] = Value::Object(mcp_env);
     }
     params
 }
@@ -482,7 +493,15 @@ mod tests {
 
     #[test]
     fn builds_codex_thread_params_with_developer_instructions() {
-        let start = build_thread_params(None, "/repo", "gpt-5", "never", Some("mesh rule"), true);
+        let start = build_thread_params(
+            None,
+            "/repo",
+            "gpt-5",
+            "never",
+            Some("mesh rule"),
+            true,
+            &[],
+        );
         assert_eq!(start["cwd"], "/repo");
         assert_eq!(start["model"], "gpt-5");
         assert_eq!(start["serviceTier"], "fast");
@@ -496,11 +515,43 @@ mod tests {
             "untrusted",
             Some("  "),
             false,
+            &[],
         );
         assert_eq!(resume["threadId"], "thr-1");
         assert_eq!(resume["excludeTurns"], true);
         assert!(resume.get("model").is_none());
         assert!(resume.get("serviceTier").is_none());
         assert!(resume.get("developerInstructions").is_none());
+    }
+
+    #[test]
+    fn thread_params_scope_mcp_env_to_each_server() {
+        let server = |name: &str, env: &[(&str, &str)]| ExternalMcpServer {
+            name: name.into(),
+            command: "/bin/true".into(),
+            args: vec![],
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        };
+        let servers = [
+            server("a", &[("HTTP_PROXY", "http://127.0.0.1:1"), ("PATH", "/a")]),
+            server("b", &[("HTTP_PROXY", "http://127.0.0.1:2")]),
+            server("plain", &[]),
+        ];
+        for resume_id in [None, Some("thr-1")] {
+            let params =
+                build_thread_params(resume_id, "/repo", "gpt-5", "never", None, false, &servers);
+            assert_eq!(
+                params["config"],
+                json!({
+                    "mcp_servers.a.env": { "HTTP_PROXY": "http://127.0.0.1:1", "PATH": "/a" },
+                    "mcp_servers.b.env": { "HTTP_PROXY": "http://127.0.0.1:2" },
+                })
+            );
+        }
+        let none = build_thread_params(None, "/repo", "gpt-5", "never", None, false, &[]);
+        assert!(none.get("config").is_none());
     }
 }

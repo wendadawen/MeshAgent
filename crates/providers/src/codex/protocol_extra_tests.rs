@@ -257,7 +257,7 @@ async fn fast_mode_propagates_to_models_thread_settings_and_turn_start() {
     assert!(models[0].supports_fast);
     assert!(!models[1].supports_fast);
     assert_eq!(
-        build_thread_params(None, "/repo", "m-fast", "never", None, true)["serviceTier"],
+        build_thread_params(None, "/repo", "m-fast", "never", None, true, &[])["serviceTier"],
         "fast"
     );
 
@@ -493,6 +493,6 @@ async fn fair_file_change_budget_elicitation_guard_null_native_id_and_early_requ
     .expect("approval");
     assert_eq!(approval.summary, "ls -la");
     assert!(approval.detail.is_none());
-    let params = build_thread_params(None, "/repo", " default ", "never", None, false);
+    let params = build_thread_params(None, "/repo", " default ", "never", None, false, &[]);
     assert!(params.get("model").is_none());
 }

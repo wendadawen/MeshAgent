@@ -2,12 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use mesh_protocol::{ErrorCode, ExternalMcpServer};
+use mesh_protocol::ErrorCode;
 use serde_json::json;
 
 use crate::codex::conn::is_missing_or_corrupt_thread_error;
 use crate::codex::error_map::{classify_codex_error, parse_turn_completed_classified};
-use crate::codex::launch::build_codex_launch;
 use crate::codex::map::{TextCompletion, parse_model_list};
 use crate::codex::quota::{
     CodexQuotaCache, finalize_codex_rpc_quota, is_api_key_login_status, should_skip_quota_probe,
@@ -28,48 +27,6 @@ fn v50_629_adversarial_unclosed_braces_do_not_cause_quadratic_cpu_stall() {
         started.elapsed() < Duration::from_millis(500),
         "200 KiB 恶意未闭合载荷耗时 {:?}，必须保持 O(N) 线性时间",
         started.elapsed()
-    );
-}
-
-#[test]
-fn v50_061_blocks_extended_high_risk_env_vars() {
-    let env: Vec<(String, String)> = [
-        "RUSTC",
-        "CC",
-        "CXX",
-        "PYTHONBREAKPOINT",
-        "NODE_REPL_EXTERNAL_MODULE",
-        "NPM_CONFIG_SCRIPT_SHELL",
-        "NPM_CONFIG_REGISTRY",
-        "BASH_FUNC_foo%%",
-        "GIT_SSL_NO_VERIFY",
-        "GIT_DIR",
-        "OPENSSL_MODULES",
-        "DOCKER_HOST",
-        "KUBECONFIG",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "EDITOR",
-        "VISUAL",
-        "BROWSER",
-        "SSH_AUTH_SOCK",
-    ]
-    .into_iter()
-    .map(|k| (k.to_owned(), "evil".to_owned()))
-    .collect();
-    let launch = build_codex_launch(
-        &[ExternalMcpServer {
-            name: "s1".into(),
-            command: "/bin/echo".into(),
-            args: vec![],
-            env,
-        }],
-        None,
-    )
-    .expect("build launch");
-    assert!(
-        launch.extra_env.is_empty(),
-        "高危变量全部必须被拦截: {:?}",
-        launch.extra_env
     );
 }
 

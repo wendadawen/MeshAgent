@@ -1,4 +1,4 @@
-// 本机一键连接、中继草稿防抖动覆盖与外部 MCP 受限环境变量校验综合回归测试。
+// 本机一键连接、中继地址与外部 MCP 综合回归测试。
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -258,41 +258,14 @@ describe("中继草稿与 MCP 环境变量", () => {
     await waitFor(() => expect(updateSpy).toHaveBeenCalledWith({ relayUrl: "" }));
   });
 
-  it("提交前拦截受限 MCP 环境变量，合法变量名仍可解析", async () => {
-    expect(parseEnvLines("LD_PRELOAD=/tmp/evil.so")).toEqual({
-      entries: [],
-      error: "第 1 行不允许配置受限环境变量「LD_PRELOAD」",
-    });
-    expect(parseEnvLines("dyld_insert_libraries=/tmp/a.dylib").error).toContain(
-      "dyld_insert_libraries",
-    );
-    expect(parseEnvLines("PATH=/bin\nLD_AUDIT=x").error).toContain("第 2 行");
-    expect(parseEnvLines("LD_PRELOAD_EXTRA=1")).toEqual({
-      entries: [["LD_PRELOAD_EXTRA", "1"]],
+  it("代理与 PATH 等常用环境变量可以直接填写", () => {
+    expect(parseEnvLines("HTTP_PROXY=http://127.0.0.1:7890\nPATH=/opt/bin:/usr/bin")).toEqual({
+      entries: [
+        ["HTTP_PROXY", "http://127.0.0.1:7890"],
+        ["PATH", "/opt/bin:/usr/bin"],
+      ],
       error: null,
     });
-    expect(parseEnvLines("API_TOKEN=ok")).toEqual({
-      entries: [["API_TOKEN", "ok"]],
-      error: null,
-    });
-
-    vi.spyOn(hubActions, "loadExternalMcps").mockResolvedValue(true);
-    const save = vi.spyOn(hubActions, "saveExternalMcp").mockResolvedValue(true);
-    useMesh.setState({
-      hubId: "h1",
-      connection: connected("h1"),
-      externalMcps: [],
-      idleMinutes: 30,
-    });
-    render(<McpPage />);
-    fireEvent.change(screen.getByPlaceholderText("名称"), { target: { value: "docs" } });
-    fireEvent.change(screen.getByPlaceholderText("命令"), { target: { value: "node" } });
-    fireEvent.change(screen.getByPlaceholderText("每行一条 KEY=VALUE"), {
-      target: { value: "DYLD_LIBRARY_PATH=/tmp/lib" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(screen.getByText(/不允许配置受限环境变量「DYLD_LIBRARY_PATH」/)).toBeTruthy();
-    expect(save).not.toHaveBeenCalled();
   });
 
   it("McpPage 同 Hub 断线重连保留表单草稿但复位删除确认态，切 Hub 时清空草稿", () => {
