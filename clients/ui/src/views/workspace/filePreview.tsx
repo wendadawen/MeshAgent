@@ -140,7 +140,6 @@ export function FilePreviewPane(props: {
         : "source";
 
   const [resumeView] = useState(props.resumeView);
-  const resumePathRef = useRef(file.path);
   const [viewMode, setViewMode] = useState<FileViewMode>(
     () => resumeView?.mode ?? resolveInitialMode(),
   );
@@ -153,11 +152,15 @@ export function FilePreviewPane(props: {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canSplitDiff = useMinWidth(rootRef, 620);
   useResumeScroll(rootRef, resumeView && resumeView.mode !== "source" ? resumeView.top : undefined);
-  const { onViewChange } = props;
+  const onViewChangeRef = useRef(props.onViewChange);
+  onViewChangeRef.current = props.onViewChange;
+  // 只在换文件或换视图时重置记下的位置，平时以滚动事件为准。
+  const restingRef = useRef(`${resumeView?.mode}\0${file.path}`);
   useEffect(() => {
-    const resting = resumeView?.mode === viewMode && resumePathRef.current === file.path;
-    onViewChange?.({ mode: viewMode, top: resting ? resumeView.top : 0 });
-  }, [onViewChange, viewMode, resumeView, file.path]);
+    const resting = restingRef.current === `${viewMode}\0${file.path}`;
+    if (!resting) restingRef.current = "";
+    onViewChangeRef.current?.({ mode: viewMode, top: resting ? (resumeView?.top ?? 0) : 0 });
+  }, [viewMode, resumeView, file.path]);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
@@ -413,7 +416,7 @@ export function FilePreviewPane(props: {
       data-pane-detail={props.embeddedInSplit ? undefined : ""}
       onScrollCapture={(e) => {
         const el = e.target as HTMLElement;
-        if ("viewScroll" in el.dataset) onViewChange?.({ mode: viewMode, top: el.scrollTop });
+        if ("viewScroll" in el.dataset) props.onViewChange?.({ mode: viewMode, top: el.scrollTop });
       }}
       className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={ctrl.isFullscreen || undefined}
@@ -558,7 +561,7 @@ export function FilePreviewPane(props: {
             active={active}
             refreshTick={refreshTick}
             initialTop={resumeView?.mode === "preview" ? resumeView.top : 0}
-            onScrollTop={(top) => onViewChange?.({ mode: viewMode, top })}
+            onScrollTop={(top) => props.onViewChange?.({ mode: viewMode, top })}
             onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
             onOpenLocal={handleOpenPreviewLocal}
