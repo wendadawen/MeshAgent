@@ -379,6 +379,13 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
             offset: 0,
             revision: None,
         },
+        Command::WorkspaceReadLines {
+            session_id: archived.id.clone(),
+            path: "a.txt".into(),
+            path_in_repo: false,
+            rev: None,
+            start: 1,
+        },
         Command::WorkspaceSearchFiles {
             session_id: archived.id.clone(),
             query: "a".into(),

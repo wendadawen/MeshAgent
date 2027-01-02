@@ -7,9 +7,10 @@ import {
   collectUnifiedSearchMatches,
   MAX_DIFF_SEARCH_MATCHES,
   type DiffDisplayItem,
-  type ExpandedSideBySideRow,
+  type SourceText,
 } from "./diffContext";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
+import type { SideBySideRow } from "./diffWord";
 import { hasBlockingOverlay, isEditableTarget, isNativeImeEvent } from "./keys";
 
 function isElementVisible(el: HTMLElement): boolean {
@@ -33,7 +34,7 @@ function scrollVerticalSmooth(scroller: HTMLElement, targetTop: number) {
 }
 
 export interface SearchableFlatLine {
-  kind: "header" | "gap" | "line";
+  kind: "header" | "line";
   key: string;
   line?: ParsedDiffLine;
 }
@@ -46,8 +47,9 @@ export function useDiffPaneSearch(opts: {
   useUnifiedLayout: boolean;
   blocks: readonly DiffFileBlock[];
   blockItems: readonly (readonly DiffDisplayItem[])[];
-  sideBySideBlocks: readonly (readonly ExpandedSideBySideRow[])[];
+  sideBySideBlocks: readonly (readonly SideBySideRow[])[];
   flatRows: readonly SearchableFlatLine[];
+  source: SourceText;
   collapsedMap: Readonly<Record<string, boolean>>;
   offsets: readonly number[] | undefined;
   rowHeight: number;
@@ -68,6 +70,7 @@ export function useDiffPaneSearch(opts: {
     blockItems,
     sideBySideBlocks,
     flatRows,
+    source,
     collapsedMap,
     offsets,
     rowHeight,
@@ -163,7 +166,7 @@ export function useDiffPaneSearch(opts: {
       const visibleBlocks = blocks
         .map((b, bi) => (collapsedMap[b.key] ? [] : (sideBySideBlocks[bi] ?? [])))
         .filter((rows) => rows.length > 0);
-      raw = collectSplitSearchMatches(visibleBlocks, query, cap);
+      raw = collectSplitSearchMatches(visibleBlocks, query, cap, source);
     } else if (useUnifiedLayout) {
       const entries: Array<{ rowKey: string; line: ParsedDiffLine; flatIndex: number }> = [];
       for (let i = 0; i < flatRows.length; i += 1) {
@@ -172,7 +175,7 @@ export function useDiffPaneSearch(opts: {
           entries.push({ rowKey: row.key, line: row.line, flatIndex: i });
         }
       }
-      raw = collectUnifiedSearchMatches(entries, query, cap);
+      raw = collectUnifiedSearchMatches(entries, query, cap, source);
     } else {
       const entries: Array<{ rowKey: string; line: ParsedDiffLine }> = [];
       for (let bi = 0; bi < blocks.length; bi += 1) {
@@ -181,10 +184,10 @@ export function useDiffPaneSearch(opts: {
         const items = blockItems[bi]!;
         for (let i = 0; i < items.length; i += 1) {
           const item = items[i]!;
-          if (item.kind === "line") entries.push({ rowKey: `${block.key}:${i}`, line: item.line });
+          entries.push({ rowKey: `${block.key}:${i}`, line: item.line });
         }
       }
-      raw = collectUnifiedSearchMatches(entries, query, cap);
+      raw = collectUnifiedSearchMatches(entries, query, cap, source);
     }
     const isTruncated = raw.length > MAX_DIFF_SEARCH_MATCHES;
     return {
@@ -201,6 +204,7 @@ export function useDiffPaneSearch(opts: {
     useUnifiedLayout,
     flatRows,
     blockItems,
+    source,
   ]);
 
   const safeHitIdx =

@@ -37,8 +37,11 @@ const MIN_SIMILARITY_RATIO = 0.25;
 const WORD_TOKEN_RE = /[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu;
 
 /** 剥离 unified diff 行首 `+` / `-` / ` ` 前缀，保持 `prefix + content === line.text` 无损。 */
-export function splitDiffLinePrefix(line: ParsedDiffLine): { prefix: string; content: string } {
-  const { kind, text } = line;
+export function splitDiffLinePrefix(
+  line: ParsedDiffLine,
+  text = line.text,
+): { prefix: string; content: string } {
+  const { kind } = line;
   if (kind === "add" && text.startsWith("+")) {
     return { prefix: "+", content: text.slice(1) };
   }

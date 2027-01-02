@@ -2,12 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use mesh_protocol::{GitDiffCommitRef, GitDiffScope, GitDiffSource};
+use mesh_protocol::{FileLines, GitDiffCommitRef, GitDiffScope, GitDiffSource};
 
 use crate::workspace::files::{ensure_safe_rel_path, to_slash_path};
 use crate::workspace::git::{
-    GitOut, MAX_SINGLE_FILE_FULL_DIFF_BYTES, read_head_sha, repo_relative_prefix_async,
-    resolve_repo_root, run_git, run_git_stdout, run_single_file_full_diff,
+    GitOut, MAX_SINGLE_FILE_FULL_DIFF_BYTES, read_blob_lines, read_head_sha,
+    repo_relative_prefix_async, resolve_repo_root, run_git, run_git_stdout,
+    run_single_file_full_diff,
 };
 use crate::workspace::git_diff_filter::{
     SingleFilePathspec, parse_porcelain_z, resolve_single_file_pathspec, with_repo_paths,
@@ -316,6 +317,30 @@ async fn run_worktree_diff(
 mod history;
 pub(super) use history::{collect_tainted_staged_targets, strip_tainted_diff_sections};
 use history::{load_last_commit_diff, load_turn_commit_diff};
+
+/// 读取差异右侧那个版本的文件内容；路径解析与敏感检查和差异查询一致。
+pub(super) async fn load_version_lines(
+    dir: &Path,
+    data_dir: &Path,
+    path: &str,
+    path_in_repo: bool,
+    rev: &str,
+    start: u64,
+) -> Result<FileLines, WorkspaceError> {
+    let rev = if rev.is_empty() {
+        rev
+    } else {
+        validate_sha(rev)?
+    };
+    let clean = ensure_safe_rel_path(path)?;
+    let (Some(repo_root), Some(rel)) =
+        resolve_diff_repo_and_path(dir, Some(clean), path_in_repo).await?
+    else {
+        return Err(WorkspaceError::Git("当前目录不是 Git 仓库".into()));
+    };
+    check_diff_path(&repo_root, data_dir, &rel).await?;
+    read_blob_lines(&repo_root, &format!("{rev}:{rel}"), start).await
+}
 
 /// 统一读取工作区或提交区间的有界 diff，严格拦截敏感凭据并返回差异来源与暂存/未暂存双侧标记。
 pub(super) async fn load_git_diff(

@@ -92,6 +92,19 @@ pub struct FileChunk {
     pub data_base64: String,
 }
 
+/// 文件某一版本从 `start` 起的连续若干行；`total` 是整个文件的行数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS))]
+pub struct FileLines {
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub start: u64,
+    #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub total: u64,
+    pub lines: Vec<String>,
+}
+
 /// 工作区文件名或内容搜索命中项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]

@@ -506,7 +506,6 @@ export function FilePreviewPane(props: {
           fallbackDiff={props.fallbackDiff}
           autoOpened={diffAutoOpened}
           layout={canSplitDiff ? diffLayout : "unified"}
-          sourceContent={!props.deleted && !isBinary && !file.truncated ? file.content : null}
           searchOpen={ctrl.searchOpen}
           onSearchOpenChange={ctrl.setSearchOpen}
           searchFocusTick={ctrl.searchFocusTick}

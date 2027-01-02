@@ -1,13 +1,13 @@
-// Diff 内浮层搜索（⌘F/Ctrl+F、unified/split/虚拟化滚动居中）与 Hunk 上下文按需展开（±20 行、懒加载源码）测试。
+// Diff 内浮层搜索（⌘F/Ctrl+F、unified/split/虚拟化滚动居中）与整文件差异测试。
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffLines } from "../src/components/DiffLines";
-import { expandBlockDisplayItems, splitSourceLines } from "../src/components/diffContext";
+import { fillWholeFile, needsSource } from "../src/components/diffContext";
 import { parseUnifiedDiff } from "../src/components/diffParser";
-import { usePrefs } from "../src/state/prefs";
 import * as workspace from "../src/state/workspace";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
+import { FileDiffView } from "../src/views/workspace/FileDiffView";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
 import { testFile } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
@@ -21,18 +21,28 @@ const SAMPLE_DIFF = [
   "diff --git a/src/demo.ts b/src/demo.ts",
   "--- a/src/demo.ts",
   "+++ b/src/demo.ts",
-  "@@ -25,3 +25,4 @@",
+  "@@ -25,2 +25,3 @@",
   " const alpha = 1;",
   "-const targetValue = alpha + 1;",
   "+const targetValue = alpha + 2;",
   "+const secondTarget = targetValue * 2;",
-  "@@ -55,2 +56,3 @@",
+  "@@ -55 +56,2 @@",
   " const middle = true;",
   "+const finalTarget = middle;",
 ].join("\n");
 
 function makeSourceLines(total: number): string[] {
   return Array.from({ length: total }, (_, idx) => `const line_${idx + 1} = ${idx + 1};`);
+}
+
+function demoSource(): string[] {
+  const src = makeSourceLines(80);
+  src[24] = "const alpha = 1;";
+  src[25] = "const targetValue = alpha + 2;";
+  src[26] = "const secondTarget = targetValue * 2;";
+  src[55] = "const middle = true;";
+  src[56] = "const finalTarget = middle;";
+  return src;
 }
 
 describe("DiffLines 内置 ⌘F/Ctrl+F 浮层搜索（unified / split / 虚拟列表）", () => {
@@ -179,239 +189,187 @@ describe("DiffLines 内置 ⌘F/Ctrl+F 浮层搜索（unified / split / 虚拟�
   });
 });
 
-describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）", () => {
-  it("首 hunk 上方、hunk 之间与末 hunk 下方支持按 20 行分步展开，首次点击才懒加载源码", async () => {
-    const allLines = makeSourceLines(85);
-    const loadSourceLines = vi.fn(async () => allLines);
+describe("差异展示整个文件", () => {
+  /** 按服务端规则分段返回 `src`。 */
+  const pages = (src: string[], size = 1000) =>
+    vi.fn(async (start: number) => ({
+      start,
+      total: src.length,
+      lines: src.slice(start - 1, start - 1 + size),
+    }));
+  const rowsOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll<HTMLElement>("[data-diff-kind]")).map((row) => {
+      const nos = Array.from(row.querySelectorAll('[class*="lineNo"]')).map((n) => n.textContent);
+      return `${nos.join(",")}|${row.querySelector('[class*="code"]')?.textContent ?? ""}`;
+    });
 
-    render(
-      <DiffLines
-        diff={SAMPLE_DIFF}
-        variant="pane"
-        filePath="src/demo.ts"
-        collapsibleFiles={false}
-        loadSourceLines={loadSourceLines}
-      />,
-    );
-
-    // 首次点击前不主动加载完整源码
-    expect(loadSourceLines).not.toHaveBeenCalled();
-
-    // 首 hunk 从第 25 行开始（上方 24 行隐藏），两 hunk 间有 27 行隐藏（new 29..55）
-    const topBtn = screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!;
-    expect(screen.getByText("隐藏 27 行")).toBeTruthy();
-    // 源码总行数未知时暂不显示末 hunk 下方分隔行
-    expect(screen.queryByRole("button", { name: /展开下方 27 行/ })).toBeNull();
-
-    // 点击展开首 hunk 上方 20 行（第 5..24 行）
-    fireEvent.click(topBtn);
-    await waitFor(() => expect(loadSourceLines).toHaveBeenCalledTimes(1));
-    await screen.findByText(/line_5/);
-    const expandedRow5 = screen.getByText(/line_5/).closest("[data-expanded-context]");
-    expect(expandedRow5?.textContent).toContain("const line_5 = 5;");
-    expect(expandedRow5?.querySelector(".hljs-keyword")).not.toBeNull();
-    expect(screen.getByText(/line_24/)).toBeTruthy();
-    // 剩余 4 行 -> 按钮更新为「↑ 展开上方 4 行」
-    const topRestBtn = screen.getByRole("button", { name: "↑ 展开上方 4 行" });
-    fireEvent.click(topRestBtn);
-    expect(screen.getByText(/line_1\b/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /展开上方 4 行/ })).toBeNull();
-
-    // 源码总行数（85）已加载，末 hunk（56..58）下方应出现「↓ 展开下方 20 行」
-    const downBtns = screen.getAllByRole("button", { name: "↓ 展开下方 20 行" });
-    expect(downBtns.length).toBe(2);
-
-    // 点击两 hunk 之间的「↓ 展开下方 20 行」-> 剩余 7 行合并为单个「展开隐藏的 7 行」
-    fireEvent.click(downBtns[0]!);
-    expect(screen.getByText(/line_29/)).toBeTruthy();
-    expect(screen.getByText(/line_48/)).toBeTruthy();
-    const restBetweenBtn = screen.getByRole("button", { name: "展开隐藏的 7 行" });
-    fireEvent.click(restBetweenBtn);
-    expect(screen.getByText(/line_55/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "展开隐藏的 7 行" })).toBeNull();
-
-    // 点击末 hunk 下方两次（20 行 + 剩余 7 行）直到文末
-    fireEvent.click(screen.getByRole("button", { name: "↓ 展开下方 20 行" }));
-    expect(screen.getByText(/line_59/)).toBeTruthy();
-    expect(screen.getByText(/line_78/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "↓ 展开下方 7 行" }));
-    expect(screen.getByText(/line_85/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /展开下方/ })).toBeNull();
-
-    // 全程仅懒加载一次源码
-    expect(loadSourceLines).toHaveBeenCalledTimes(1);
-  });
-
-  it("split 左右对照模式同样支持展开上下文并保持双栏行号准确", async () => {
-    const allLines = makeSourceLines(40);
-    const diff = [
-      "diff --git a/src/s.ts b/src/s.ts",
-      "--- a/src/s.ts",
-      "+++ b/src/s.ts",
-      "@@ -10,2 +10,3 @@",
-      " const a = 10;",
-      "+const added = 11;",
-      " const b = 12;",
-    ].join("\n");
-
-    const view = render(
-      <DiffLines
-        diff={diff}
-        variant="pane"
-        layout="split"
-        filePath="src/s.ts"
-        collapsibleFiles={false}
-        sourceLines={allLines}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "↑ 展开上方 9 行" }));
-    const leftAndRight = view.container.querySelectorAll('[class*="splitScrollPane"]');
-    expect(leftAndRight).toHaveLength(2);
-    expect(leftAndRight[0]!.textContent).toContain("line_1 = 1;");
-    expect(leftAndRight[1]!.textContent).toContain("line_1 = 1;");
-  });
-
-  it("GitDirtyDiffPane 遇到 -U3 回退补丁自动复用 readWorkspaceFile 补拉全文，全文补丁零多余请求，并支持顶部搜索按钮", async () => {
-    const boot = await bootMockBridge();
-    try {
-      usePrefs.setState({ diffLayout: "unified" });
-      const fullSrc = makeSourceLines(80);
-      fullSrc[24] = "const alpha = 1;";
-      fullSrc[25] = "const targetValue = alpha + 2;";
-      fullSrc[26] = "const secondTarget = targetValue * 2;";
-      fullSrc[55] = "const middle = true;";
-      fullSrc[56] = "const finalTarget = middle;";
-      const src = fullSrc.join("\n") + "\n";
-      expect(splitSourceLines(src)).toHaveLength(80);
-      const readSpy = vi
-        .spyOn(workspace, "readWorkspaceFile")
-        .mockResolvedValue(testFile("src/demo.ts", src));
-
-      render(
-        <GitDirtyDiffPane
-          sessionId={boot.sessions[0]!.id}
-          title="src/demo.ts"
-          path="src/demo.ts"
+  it.each(["unified", "split"] as const)(
+    "补丁只带改动附近时，%s 视图仍是整个文件",
+    async (layout) => {
+      const readSource = pages(demoSource());
+      const { container } = render(
+        <DiffLines
           diff={SAMPLE_DIFF}
-          truncated={false}
-          onClose={vi.fn()}
+          variant="pane"
+          layout={layout}
+          filePath="src/demo.ts"
+          collapsibleFiles={false}
+          readSource={readSource}
         />,
       );
+      await waitFor(() => expect(container.textContent).toContain("line_80 = 80;"));
+      expect(container.textContent).not.toContain("@@");
+      expect(readSource).toHaveBeenCalledTimes(1);
+      if (layout === "split") return;
+      const rows = rowsOf(container);
+      // 80 行新文件加上 1 行被删的旧行，旧、新行号各自连续。
+      expect(rows).toHaveLength(81);
+      expect(rows[0]).toBe("1,1| const line_1 = 1;");
+      expect(rows[24]).toBe("25,25| const alpha = 1;");
+      expect(rows[28]).toBe("27,28| const line_28 = 28;");
+      expect(rows[80]).toBe("78,80| const line_80 = 80;");
+    },
+  );
 
-      await waitFor(() =>
-        expect(readSpy).toHaveBeenCalledWith(boot.sessions[0]!.id, "src/demo.ts"),
+  it("文件很长时只读露出来的那一段，往下滚再读后面的，行数从一开始就是全的", async () => {
+    const src = makeSourceLines(6000);
+    src[3000] = "const changed = true;";
+    const readSource = pages(src);
+    const { container } = render(
+      <DiffLines
+        diff={
+          "--- a/big.ts\n+++ b/big.ts\n@@ -3001 +3001 @@\n-const old = 1;\n+const changed = true;"
+        }
+        variant="pane"
+        filePath="big.ts"
+        collapsibleFiles={false}
+        readSource={readSource}
+      />,
+    );
+    const pre = container.querySelector("pre")!;
+    Object.defineProperty(pre, "clientHeight", { value: 600, configurable: true });
+    const goTo = (line: number) => {
+      pre.scrollTop = line * 19;
+      fireEvent.scroll(pre);
+    };
+    goTo(3000);
+    await waitFor(() => expect(container.textContent).toContain("line_3010 = 3010;"));
+    const first = readSource.mock.calls.length;
+    expect(first).toBeLessThanOrEqual(3);
+    goTo(5000);
+    await waitFor(() => expect(container.textContent).toContain("line_5000 = 5000;"));
+    expect(readSource.mock.calls.length).toBeLessThanOrEqual(first + 2);
+  });
+
+  it("读不到文件或内容与补丁对不上时只显示补丁，不拼错行", async () => {
+    for (const readSource of [
+      vi.fn(async () => Promise.reject(new Error("断线"))),
+      pages(makeSourceLines(80)),
+    ]) {
+      const { container } = render(
+        <DiffLines
+          diff={SAMPLE_DIFF}
+          variant="pane"
+          filePath="src/demo.ts"
+          collapsibleFiles={false}
+          readSource={readSource}
+        />,
       );
-      await screen.findByText(/line_1\b/);
-      expect(screen.getByText(/line_80\b/)).toBeTruthy();
-      expect(screen.queryByRole("button", { name: /展开上方|展开下方|展开隐藏/ })).toBeNull();
-
-      // 顶栏搜索按钮同样可打开 Diff 浮层搜索
-      fireEvent.click(screen.getByTitle("在 Diff 内查找"));
-      expect(screen.getByRole("search", { name: "Diff 内搜索" })).toBeTruthy();
-    } finally {
-      boot.stop();
+      await waitFor(() => expect(container.textContent).toContain("@@ -55 +56,2 @@"));
+      expect(container.textContent).not.toContain("line_1 ");
+      cleanup();
     }
   });
 
-  it("零长度 hunk 消除 off-by-1 行号错位，暂存/历史提交不误读磁盘，且临时报错后允许重试", async () => {
-    const src = makeSourceLines(10);
-    // 纯插入：在 old 第 5 行后插入 2 行（new 第 6..7 行），上方应完整露出 1..5 且旧新行号相等。
-    const insertBlock = parseUnifiedDiff(
-      "--- a/z.ts\n+++ b/z.ts\n@@ -5,0 +6,2 @@\n+const ins1 = 1;\n+const ins2 = 2;",
-      "z.ts",
-    )[0]!;
-    const insertItems = expandBlockDisplayItems(
-      insertBlock,
-      src,
-      { [`${insertBlock.key}:gap:top`]: { fromTop: 0, fromBottom: 5 } },
-      true,
-    );
-    const expandedInsert = insertItems.filter((it) => it.kind === "line" && it.expanded);
-    expect(expandedInsert).toHaveLength(5);
-    expect(
-      expandedInsert.map((it) => (it.kind === "line" ? [it.line.oldLine, it.line.newLine] : [])),
-    ).toEqual([
+  it("补丁边界：纯插入、纯删除行号不错位，整文件补丁不再多读，截断处不补未变行", () => {
+    const fill = (patch: string, total: number) =>
+      fillWholeFile(parseUnifiedDiff(`--- a/z\n+++ b/z\n${patch}`, "z")[0]!, total).map(
+        ({ line }) => [line.oldLine, line.newLine],
+      );
+    expect(fill("@@ -2,0 +3 @@\n+x", 4)).toEqual([
       [1, 1],
       [2, 2],
-      [3, 3],
-      [4, 4],
-      [5, 5],
+      [null, 3],
+      [3, 4],
     ]);
-
-    // 纯删除：删除 old 第 6..7 行（new 锚点为 5），上方应同样露出 1..5 且旧新行号相等。
-    const delBlock = parseUnifiedDiff(
-      "--- a/z.ts\n+++ b/z.ts\n@@ -6,2 +5,0 @@\n-const d1 = 1;\n-const d2 = 2;",
-      "z.ts",
-    )[0]!;
-    const delItems = expandBlockDisplayItems(
-      delBlock,
-      src,
-      { [`${delBlock.key}:gap:top`]: { fromTop: 0, fromBottom: 5 } },
-      true,
-    );
-    const expandedDel = delItems.filter((it) => it.kind === "line" && it.expanded);
-    expect(
-      expandedDel.map((it) => (it.kind === "line" ? [it.line.oldLine, it.line.newLine] : [])),
-    ).toEqual([
+    expect(fill("@@ -3 +2,0 @@\n-x", 3)).toEqual([
       [1, 1],
       [2, 2],
-      [3, 3],
-      [4, 4],
-      [5, 5],
+      [3, null],
+      [4, 3],
     ]);
+    // 声明 9 行只给了 2 行：后面还有没显示的改动，到此为止。
+    expect(fill("@@ -1,9 +1,9 @@\n a\n-b", 20)).toEqual([
+      [1, 1],
+      [2, null],
+    ]);
+    const block = (patch: string) => parseUnifiedDiff(`--- a/z\n+++ b/z\n${patch}`, "z")[0]!;
+    expect(needsSource(block("@@ -1,2 +1,3 @@\n a\n+b\n c"))).toBe(false);
+    expect(needsSource(block("@@ -1,3 +0,0 @@\n-a\n-b\n-c"))).toBe(false);
+    expect(needsSource(block("@@ -1,4 +1,5 @@\n+x\n a\n b\n c\n d"))).toBe(false);
+    expect(needsSource(block("@@ -1,3 +1,4 @@\n+x\n a\n b\n c"))).toBe(true);
+  });
 
-    // 临时失败后允许再次点击重试成功
-    const flakeyLoad = vi
-      .fn<() => Promise<string[] | null>>()
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce(makeSourceLines(40));
-    render(
-      <DiffLines
-        diff={SAMPLE_DIFF}
-        variant="pane"
-        filePath="src/demo.ts"
-        collapsibleFiles={false}
-        loadSourceLines={flakeyLoad}
-      />,
+  it.each([
+    ["改动", { path: "sub/src/demo.ts", rev: undefined }],
+    ["暂存", { path: "sub/src/demo.ts", rev: "" }],
+    ["提交", { path: "sub/src/demo.ts", rev: "deadbeef" }],
+  ])("Git「%s」的整文件各读各的版本", async (_name, { path, rev }) => {
+    const read = pages(demoSource());
+    const spy = vi
+      .spyOn(workspace, "readWorkspaceLines")
+      .mockImplementation(async (_sid, _version, start) => read(start));
+    const shared = {
+      sessionId: "s1",
+      repoPrefix: "sub",
+      diff: SAMPLE_DIFF,
+      truncated: false,
+      onClose: vi.fn(),
+    };
+    const { container } = render(
+      rev ? (
+        <GitCommitDetailPane {...shared} sha={rev} filePath={path} loading={false} error={null} />
+      ) : (
+        <GitDirtyDiffPane {...shared} title={path} path={path} staged={rev === ""} />
+      ),
     );
-    const btn = screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!;
-    fireEvent.click(btn);
-    await waitFor(() => expect(flakeyLoad).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getAllByRole("button", { name: "↑ 展开上方 20 行" })[0]!);
-    await waitFor(() => expect(flakeyLoad).toHaveBeenCalledTimes(2));
-    await screen.findByText(/line_5/);
+    await waitFor(() => expect(container.textContent).toContain("line_80 = 80;"));
+    expect(spy.mock.calls[0]![1]).toEqual(
+      rev === undefined ? { path: "src/demo.ts" } : { path, rev, pathInRepo: true },
+    );
+    fireEvent.click(screen.getByTitle("在 Diff 内查找"));
+    expect(screen.getByRole("search", { name: "Diff 内搜索" })).toBeTruthy();
+  });
 
-    // 暂存区 Diff 与历史提交 Diff 禁用从磁盘读当前文件展开上下文
-    cleanup();
-    const readSpy = vi.spyOn(workspace, "readWorkspaceFile");
-    render(
-      <GitDirtyDiffPane
+  it("已提交的回合从那次提交里读整个文件", async () => {
+    const read = pages(demoSource());
+    const spy = vi
+      .spyOn(workspace, "readWorkspaceLines")
+      .mockImplementation(async (_sid, _version, start) => read(start));
+    vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
+      diff: SAMPLE_DIFF,
+      truncated: false,
+      source: "turn_commit",
+      has_unstaged: false,
+      has_staged: false,
+      commit: { sha: "c0ffee1", short_sha: "c0ffee1", message: "改", commit_count: 1 },
+    });
+    const { container } = render(
+      <FileDiffView
         sessionId="s1"
-        title="src/demo.ts"
         path="src/demo.ts"
-        staged
-        diff={SAMPLE_DIFF}
-        truncated={false}
-        onClose={vi.fn()}
+        turnReview
+        gitBaseSha="aaaaaaa"
+        gitHeadSha="c0ffee1"
+        refreshTick={0}
       />,
     );
-    expect(screen.queryByRole("button", { name: /展开上方/ })).toBeNull();
-    cleanup();
-    render(
-      <GitCommitDetailPane
-        sessionId="s1"
-        sha="deadbeef"
-        filePath="src/demo.ts"
-        diff={SAMPLE_DIFF}
-        truncated={false}
-        loading={false}
-        error={null}
-        onClose={vi.fn()}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: /展开上方/ })).toBeNull();
-    expect(readSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(container.textContent).toContain("line_80 = 80;"));
+    expect(spy.mock.calls[0]![1]).toEqual({
+      path: "src/demo.ts",
+      rev: "c0ffee1",
+      pathInRepo: false,
+    });
   });
 
   it("自动剥离 index 哈希与首行全文件 @@ 噪声、定位到首处改动行，且提交详情顶栏将 SHA 收敛进更多菜单", async () => {
@@ -476,87 +434,5 @@ describe("DiffLines Hunk 按需展开上下文（±20 行与源码懒加载）",
     expect(modeView.container.textContent).toContain("new mode 100755");
     expect(modeView.container.textContent).not.toContain("1111111..2222222");
     cleanup();
-
-    // 3) FilePreviewPane 切到 Diff 遇到 -U3 回退补丁时，利用已有全文源码自动无缝展开整文件（零手动展开按钮）
-    const boot = await bootMockBridge();
-    try {
-      const fullSrc = makeSourceLines(80);
-      fullSrc[24] = "const alpha = 1;";
-      fullSrc[25] = "const targetValue = alpha + 2;";
-      fullSrc[26] = "const secondTarget = targetValue * 2;";
-      fullSrc[55] = "const middle = true;";
-      fullSrc[56] = "const finalTarget = middle;";
-      vi.spyOn(workspace, "loadGitDiff").mockResolvedValue({
-        diff: SAMPLE_DIFF,
-        truncated: false,
-        source: "unstaged",
-        has_unstaged: true,
-        has_staged: false,
-      });
-      render(
-        <FilePreviewPane
-          sessionId={boot.sessions[0]!.id}
-          file={testFile("src/demo.ts", fullSrc.join("\n") + "\n")}
-          gitStatus="M"
-          initialDiff
-          onBack={vi.fn()}
-          onRefresh={vi.fn()}
-        />,
-      );
-      await screen.findByText(/secondTarget/);
-      expect(screen.getByText(/line_1\b/)).toBeTruthy();
-      expect(screen.getByText(/line_80\b/)).toBeTruthy();
-      expect(screen.queryByRole("button", { name: /展开上方|展开下方|展开隐藏/ })).toBeNull();
-    } finally {
-      boot.stop();
-    }
-  });
-
-  it("autoExpandAll + loadSourceLines 在遇到 -U3 折叠补丁时自动补拉全文，全文补丁则跳过多余 RPC", async () => {
-    const matchingSrc = makeSourceLines(80);
-    matchingSrc[24] = "const alpha = 1;";
-    matchingSrc[25] = "const targetValue = alpha + 2;";
-    matchingSrc[26] = "const secondTarget = targetValue * 2;";
-    matchingSrc[55] = "const middle = true;";
-    matchingSrc[56] = "const finalTarget = middle;";
-    const loadForU3 = vi.fn(async () => matchingSrc);
-    render(
-      <DiffLines
-        diff={SAMPLE_DIFF}
-        variant="pane"
-        filePath="src/demo.ts"
-        collapsibleFiles={false}
-        autoExpandAll
-        loadSourceLines={loadForU3}
-      />,
-    );
-    await waitFor(() => expect(loadForU3).toHaveBeenCalledTimes(1));
-    await screen.findByText(/line_1\b/);
-    expect(screen.getByText(/line_80\b/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /展开上方|展开下方|展开隐藏/ })).toBeNull();
-    cleanup();
-
-    const fullDiff = [
-      "diff --git a/src/full.ts b/src/full.ts",
-      "--- a/src/full.ts",
-      "+++ b/src/full.ts",
-      "@@ -1,2 +1,3 @@",
-      " const a = 1;",
-      "+const b = 2;",
-      " const c = 3;",
-    ].join("\n");
-    const loadForFull = vi.fn(async () => ["const a = 1;", "const b = 2;", "const c = 3;"]);
-    render(
-      <DiffLines
-        diff={fullDiff}
-        variant="pane"
-        filePath="src/full.ts"
-        collapsibleFiles={false}
-        autoExpandAll
-        loadSourceLines={loadForFull}
-      />,
-    );
-    await Promise.resolve();
-    expect(loadForFull).not.toHaveBeenCalled();
   });
 });

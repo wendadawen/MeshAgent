@@ -169,7 +169,7 @@ describe("Git 提交图布局与按需单文件 Diff", () => {
     fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
     await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
     expect(loadCommit).toHaveBeenCalledWith("git-trunc", "big1", "docs/dev/工作日志.md");
-    expect(screen.queryByText("Diff（前 256 KB）")).toBeNull();
+    expect(screen.queryByText("改动太多，只显示了前面一部分")).toBeNull();
 
     fireEvent.click(screen.getByTitle("返回"));
     expect(screen.getByText("修改了 2 个文件")).toBeTruthy();

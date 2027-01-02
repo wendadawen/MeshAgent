@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use mesh_protocol::{GitBranchDiff, GitCommitDetail};
+use mesh_protocol::{FileLines, GitBranchDiff, GitCommitDetail};
 
+use crate::workspace::git_diff_filter::{filter_sensitive_diff, with_repo_paths};
 use crate::workspace::traits::{GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};
 use crate::workspace::{git_branch_diff, git_file_diff, git_graph};
 
@@ -22,7 +23,7 @@ use exec::{
     ISOLATED_GIT_PREFIX, STDERR_LIMIT, STDOUT_LIMIT, STRIPPED_GIT_ENV, configure_isolated_git_env,
     is_git_config_kv_env, read_pipes,
 };
-use exec::{collect_repo_driver_disables, exec_isolated_git, inject_submodule_guard};
+use exec::{collect_repo_driver_disables, exec_isolated_git, inject_submodule_guard, stream_git};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -53,6 +54,18 @@ impl LocalGitOps {
         query: GitDiffQuery<'_>,
     ) -> Result<GitDiffResult, WorkspaceError> {
         git_file_diff::load_git_diff(dir, &self.data_dir, query).await
+    }
+
+    /// 读取暂存区（`rev` 为空串）或某次提交里的文件，从 `start` 行起返回一段。
+    pub async fn git_file_lines(
+        &self,
+        dir: &Path,
+        path: &str,
+        path_in_repo: bool,
+        rev: &str,
+        start: u64,
+    ) -> Result<FileLines, WorkspaceError> {
+        git_file_diff::load_version_lines(dir, &self.data_dir, path, path_in_repo, rev, start).await
     }
 
     pub async fn git_commit_detail(
@@ -424,11 +437,26 @@ pub(super) async fn run_git(dir: &Path, args: &[&str]) -> Result<GitOut, Workspa
     run_git_io(dir, args, None, GIT_TIMEOUT).await
 }
 
+/// 流式读取 `<rev>:<path>` 的文件内容。
+pub(super) async fn read_blob_lines(
+    repo_root: &Path,
+    spec: &str,
+    start: u64,
+) -> Result<FileLines, WorkspaceError> {
+    stream_git(
+        repo_root,
+        &["cat-file", "blob", spec],
+        GIT_TIMEOUT,
+        |stdout| crate::workspace::file_lines::read_lines(stdout, start),
+    )
+    .await
+}
+
 /// 单文件全上下文 Diff 最大体积（1 MiB，与代码文件预览上限对齐）；超限时自动回退标准上下文有界 Diff。
 pub(super) const MAX_SINGLE_FILE_FULL_DIFF_BYTES: usize = 1024 * 1024;
 
 /// 单文件全上下文 Diff：优先注入 `-U999999` 拉取整文件上下文（上限 1 MiB）；
-/// 若文件过大超限，自动回退标准上下文有界 Diff（256 KiB），确保大文件末尾改动永不因前文截断而丢失。
+/// 若文件过大超限，自动回退标准上下文 Diff，其余行由前端按行分段读取补齐。
 pub(super) async fn run_single_file_full_diff(
     repo_root: &Path,
     data_dir: &Path,
@@ -451,20 +479,29 @@ pub(super) async fn run_single_file_full_diff(
     }
     if !full_out.truncated && full_out.stdout.len() <= MAX_SINGLE_FILE_FULL_DIFF_BYTES {
         let raw = full_out.stdout;
-        let diff =
-            crate::workspace::git_diff_filter::with_repo_paths(repo_root, data_dir, move |paths| {
-                crate::workspace::git_diff_filter::filter_sensitive_diff(paths, raw)
-            })
-            .await?;
+        let diff = with_repo_paths(repo_root, data_dir, move |paths| {
+            filter_sensitive_diff(paths, raw)
+        })
+        .await?;
         return Ok((diff, false));
     }
     let fallback_out = run_git(repo_root, base_args).await?;
     if !fallback_out.ok {
         return Err(WorkspaceError::Git(fallback_out.message()));
     }
-    let (diff, truncated) =
-        git_graph::filtered_diff(repo_root, data_dir, fallback_out.stdout).await?;
-    Ok((diff, fallback_out.truncated || truncated))
+    let raw = fallback_out.stdout;
+    let mut diff = with_repo_paths(repo_root, data_dir, move |paths| {
+        filter_sensitive_diff(paths, raw)
+    })
+    .await?;
+    let (kept, cut) = crate::util::truncate_utf8_prefix(&diff, MAX_SINGLE_FILE_FULL_DIFF_BYTES);
+    let kept = if cut {
+        kept.rfind('\n').map_or(0, |i| i + 1)
+    } else {
+        kept.len()
+    };
+    diff.truncate(kept);
+    Ok((diff, fallback_out.truncated || cut))
 }
 
 #[cfg(test)]

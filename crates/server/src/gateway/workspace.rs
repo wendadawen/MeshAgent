@@ -9,6 +9,7 @@ use crate::workspace::{GitDiffQuery, proc_tree};
 
 #[path = "workspace_files.rs"]
 mod files;
+pub(super) use files::read_lines;
 use files::{read_workspace_file_chunk, read_workspace_file_scoped};
 
 /// 解析指定会话的工作区根目录（无项目会话与子会话共享主会话沙箱目录，复用会话层唯一真源）。

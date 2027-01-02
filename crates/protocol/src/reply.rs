@@ -14,8 +14,8 @@ use crate::model::{
     Session, SessionProcessInfo, SessionSearchHit, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, FileChunk, FileContent, FileEntry, FileSearchMatch, GitBranchDiff, GitBranchInfo,
-    GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
+    BgTaskInfo, FileChunk, FileContent, FileEntry, FileLines, FileSearchMatch, GitBranchDiff,
+    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
     RemoteBrowserSnapshot, SessionProcessEntry,
 };
 
@@ -133,6 +133,7 @@ pub enum Reply {
     },
     WorkspaceFile(FileContent),
     FileChunk(FileChunk),
+    FileLines(FileLines),
     WorkspaceSearch {
         matches: Vec<FileSearchMatch>,
         truncated: bool,
@@ -287,6 +288,11 @@ impl fmt::Debug for Reply {
             Self::WorkspaceFiles { entries, .. } => fmt_reply_struct!(f, "WorkspaceFiles", entries),
             Self::WorkspaceFile(v) => f.debug_tuple("WorkspaceFile").field(v).finish(),
             Self::FileChunk(v) => f.debug_tuple("FileChunk").field(v).finish(),
+            Self::FileLines(v) => f
+                .debug_struct("FileLines")
+                .field("start", &v.start)
+                .field("total", &v.total)
+                .finish_non_exhaustive(),
             Self::WorkspaceSearch { matches, truncated } => {
                 fmt_reply_struct!(f, "WorkspaceSearch", matches, truncated)
             }

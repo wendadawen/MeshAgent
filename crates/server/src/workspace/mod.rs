@@ -6,6 +6,7 @@ mod bg_util;
 pub mod browser_mcp;
 pub mod external_files;
 mod file_content;
+mod file_lines;
 mod file_search;
 pub mod files;
 mod files_git;

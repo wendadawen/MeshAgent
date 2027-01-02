@@ -141,6 +141,30 @@ pub(super) async fn read_workspace_file_scoped(
     Ok(Reply::WorkspaceFile(file))
 }
 
+pub(in crate::gateway) async fn read_lines(
+    state: &AppState,
+    session_id: &str,
+    path: &str,
+    path_in_repo: bool,
+    rev: Option<&str>,
+    start: u64,
+) -> Result<Reply, ErrorPayload> {
+    let lines = match rev {
+        Some(rev) => {
+            let root = session_root_dir(state, session_id).await?;
+            state
+                .git
+                .git_file_lines(&root, path, path_in_repo, rev, start)
+                .await?
+        }
+        None => {
+            let scoped = resolve_file(state, session_id, path).await?;
+            state.fs.read_file_lines(&scoped.path, start).await?
+        }
+    };
+    Ok(Reply::FileLines(lines))
+}
+
 pub(super) async fn read_workspace_file_chunk(
     state: &AppState,
     session_id: &str,

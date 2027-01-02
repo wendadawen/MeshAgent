@@ -338,6 +338,46 @@ pub(super) async fn exec_isolated_git(
         .map_err(|err| WorkspaceError::Git(format!("执行 {label} 失败: {err}")))
 }
 
+/// 边读边处理标准输出，不把整个输出放进内存；出错时回收子进程。
+pub(super) async fn stream_git<T, F>(
+    dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    consume: impl FnOnce(tokio::process::ChildStdout) -> F,
+) -> Result<T, WorkspaceError>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    let driver_disables = collect_repo_driver_disables(dir, timeout).await?;
+    let mut child = isolated_command(dir, &driver_disables, args, false)
+        .spawn()
+        .map_err(|err| WorkspaceError::Git(format!("启动 git 失败: {err}")))?;
+    let result = tokio::time::timeout(timeout, async {
+        let missing = || std::io::Error::other("缺少输出管道");
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let stderr = child.stderr.take().ok_or_else(missing)?;
+        let mut err = Vec::new();
+        let mut limited = stderr.take(STDERR_LIMIT as u64);
+        let (value, _) = tokio::try_join!(consume(stdout), limited.read_to_end(&mut err))?;
+        Ok::<_, std::io::Error>((value, err, child.wait().await?))
+    })
+    .await;
+    match result {
+        Ok(Ok((value, _, status))) if status.success() => Ok(value),
+        Ok(Ok((_, err, _))) => Err(WorkspaceError::Git(
+            String::from_utf8_lossy(&err).trim().to_owned(),
+        )),
+        Ok(Err(err)) => {
+            mesh_execution::terminate(&mut child).await;
+            Err(WorkspaceError::Git(format!("读取 git 输出失败: {err}")))
+        }
+        Err(_) => {
+            mesh_execution::terminate(&mut child).await;
+            Err(WorkspaceError::Git("读取 git 输出超时".into()))
+        }
+    }
+}
+
 const DRIVER_CACHE_TTL: Duration = Duration::from_secs(2);
 const DRIVER_CACHE_CAP: usize = 64;
 

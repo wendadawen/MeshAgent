@@ -1,15 +1,14 @@
 // Git 单文件提交差异视图与未提交差异视图：共享单行顶栏、`···` 菜单与虚拟化 DiffLines 主体。
 
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMinWidth } from "../../components/asyncHooks";
 import { DiffLines } from "../../components/DiffLines";
-import { splitSourceLines } from "../../components/diffContext";
 import { Icon } from "../../components/Icon";
 import { IconButton, InlineStepper, Tag } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { usePrefs } from "../../state/prefs";
 import { copyText, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
-import { readWorkspaceFile } from "../../state/workspace";
+import { readWorkspaceLines, type FileVersion } from "../../state/workspace";
 import { useDismiss } from "../hooks";
 import {
   isSafeRepoRelativePath,
@@ -119,13 +118,12 @@ interface GitDiffPaneBaseProps {
   resetSearchKey: string;
   diff: string | null;
   truncated: boolean;
-  truncatedLabel: string;
   loading: boolean;
   error: string | null;
   nullDiffLabel?: string;
   collapsibleFiles: boolean;
-  autoExpandAll?: boolean;
-  loadSourceLines?: () => Promise<string[] | null>;
+  /** 差异右侧的版本：磁盘为 undefined，暂存区为空串，提交为其哈希。 */
+  rev?: string;
   fileIndex?: number;
   fileCount?: number;
   embeddedInSplit?: boolean;
@@ -149,13 +147,11 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
     resetSearchKey,
     diff,
     truncated,
-    truncatedLabel,
     loading,
     error,
     nullDiffLabel,
     collapsibleFiles,
-    autoExpandAll,
-    loadSourceLines,
+    rev,
     fileIndex,
     fileCount,
     embeddedInSplit,
@@ -193,6 +189,14 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
     },
     [sessionId, repoPrefix],
   );
+  const readSource = useMemo(() => {
+    if (!filePath || !isSafeRepoRelativePath(filePath)) return undefined;
+    const version: FileVersion =
+      rev === undefined
+        ? { path: repoPathToWorkspacePath(filePath, repoPrefix) }
+        : { path: filePath, rev, pathInRepo: true };
+    return (start: number) => readWorkspaceLines(sessionId, version, start);
+  }, [sessionId, filePath, repoPrefix, rev]);
   const showStepper =
     onStepFile !== undefined &&
     fileIndex !== undefined &&
@@ -260,7 +264,9 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
       </div>
       <div ref={bodyRef} className={styles.detailBody}>
         {truncated ? (
-          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>{truncatedLabel}</div>
+          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>
+            改动太多，只显示了前面一部分
+          </div>
         ) : null}
         {loading && !diff ? (
           <LoadingSpin />
@@ -276,8 +282,8 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
             filePath={filePath ?? ""}
             collapsibleFiles={collapsibleFiles}
             layout={layout}
-            autoExpandAll={autoExpandAll}
-            loadSourceLines={loadSourceLines}
+            readSource={readSource}
+            truncated={truncated}
             searchOpen={searchOpen}
             onSearchOpenChange={setSearchOpen}
             searchFocusTick={searchFocusTick}
@@ -311,17 +317,6 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
   onClose: () => void;
 }) {
   const { sessionId, path, staged, repoPrefix } = props;
-  const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
-    if (!path || staged || !isSafeRepoRelativePath(path)) return null;
-    try {
-      const file = await readWorkspaceFile(sessionId, repoPathToWorkspacePath(path, repoPrefix));
-      if (file.binary || file.truncated) return null;
-      return splitSourceLines(file.content);
-    } catch {
-      return null;
-    }
-  }, [sessionId, path, staged, repoPrefix]);
-
   return (
     <GitDiffPaneBase
       sessionId={sessionId}
@@ -334,12 +329,10 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
       resetSearchKey={`${path ?? ""}\0${staged ? "1" : "0"}`}
       diff={props.diff}
       truncated={props.truncated}
-      truncatedLabel="前 256 KB"
       loading={Boolean(props.loading)}
       error={props.error ?? null}
       collapsibleFiles={path === null}
-      autoExpandAll={Boolean(path && !staged)}
-      loadSourceLines={path && !staged ? loadSourceLines : undefined}
+      rev={staged ? "" : undefined}
       fileIndex={props.fileIndex}
       fileCount={props.fileCount}
       embeddedInSplit={props.embeddedInSplit}
@@ -378,12 +371,12 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
       filePath={props.filePath}
       repoPrefix={props.repoPrefix}
       commitSha={props.sha}
+      rev={props.sha}
       allowDirSelect={!props.repoPrefix}
       diffKey={`${props.sha}\0${props.filePath}`}
       resetSearchKey={`${props.sha}\0${props.filePath}`}
       diff={props.diff}
       truncated={props.truncated}
-      truncatedLabel="Diff（前 256 KB）"
       loading={props.loading}
       error={props.error}
       nullDiffLabel="未找到该文件的文本差异"

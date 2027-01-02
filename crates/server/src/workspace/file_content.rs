@@ -271,6 +271,17 @@ pub(super) async fn read_file_chunk(
     })
 }
 
+pub(super) async fn read_file_lines(
+    path: &Path,
+    start: u64,
+    policy: Arc<PathPolicy>,
+) -> Result<mesh_protocol::FileLines, WorkspaceError> {
+    let (file, _) = open_regular_file(path, policy).await?;
+    super::file_lines::read_lines(file, start)
+        .await
+        .map_err(io_error)
+}
+
 pub(super) async fn read_file_content(
     target: &Path,
     display_path_str: String,

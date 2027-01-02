@@ -3,11 +3,10 @@
 import { memo, type MouseEvent } from "react";
 import {
   applySearchHighlight,
-  EXPAND_CHUNK_SIZE,
+  displayText,
   type DiffDisplayItem,
-  type DiffGapDescriptor,
-  type ExpandDirection,
   type LineSearchRange,
+  type SourceText,
 } from "./diffContext";
 import { highlightDiffLine } from "./diffHighlight";
 import { splitDiffLinePrefix, type WordDiffSegment } from "./diffWord";
@@ -65,58 +64,14 @@ export function isLineSelected(
   return line.kind !== "del" && line.newLine !== null && line.newLine >= s && line.newLine <= e;
 }
 
-export const DiffGapRow = memo(function DiffGapRow(props: {
-  gap: DiffGapDescriptor;
-  loading?: boolean;
-  sticky?: boolean;
-  onExpand?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
-}) {
-  const { gap, loading = false, sticky = false, onExpand } = props;
-  if (!onExpand || gap.hiddenCount <= 0) return null;
-  const chunk = Math.min(EXPAND_CHUNK_SIZE, gap.hiddenCount);
-  const canSplitBoth = gap.position === "between" && gap.hiddenCount > EXPAND_CHUNK_SIZE;
-  const cls = sticky ? `${styles.gapInner} ${styles.gapSticky}` : styles.gapInner;
-
-  return (
-    <div className={styles.gapRow} data-diff-gap={gap.position} data-hidden-count={gap.hiddenCount}>
-      <div className={cls}>
-        {loading ? (
-          <span className={styles.gapMeta}>正在加载上下文…</span>
-        ) : gap.position === "top" ? (
-          <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "up")}>
-            ↑ 展开上方 {chunk} 行
-          </button>
-        ) : gap.position === "bottom" ? (
-          <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "down")}>
-            ↓ 展开下方 {chunk} 行
-          </button>
-        ) : canSplitBoth ? (
-          <>
-            <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "down")}>
-              ↓ 展开下方 {EXPAND_CHUNK_SIZE} 行
-            </button>
-            <span className={styles.gapMeta}>隐藏 {gap.hiddenCount} 行</span>
-            <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "up")}>
-              ↑ 展开上方 {EXPAND_CHUNK_SIZE} 行
-            </button>
-          </>
-        ) : (
-          <button type="button" className={styles.gapBtn} onClick={() => onExpand(gap, "all")}>
-            展开隐藏的 {gap.hiddenCount} 行
-          </button>
-        )}
-      </div>
-    </div>
-  );
-});
-
 export const DiffRow = memo(function DiffRow(props: {
   filePath: string;
   line: ParsedDiffLine;
   wordSegments?: readonly WordDiffSegment[] | null;
   searchRanges?: readonly LineSearchRange[];
   activeMatchIndex?: number;
-  expanded?: boolean;
+  /** 占位行读到的正文。 */
+  text?: string;
   selectable: boolean;
   selected: boolean;
   keyPrefix?: string;
@@ -129,7 +84,7 @@ export const DiffRow = memo(function DiffRow(props: {
     wordSegments,
     searchRanges,
     activeMatchIndex,
-    expanded = false,
+    text = line.text,
     selectable,
     selected,
     keyPrefix = "dr",
@@ -146,14 +101,14 @@ export const DiffRow = memo(function DiffRow(props: {
       line: targetNo,
       oldLine: line.oldLine,
       newLine: line.newLine,
-      text: line.text,
+      text,
       shiftKey: e.shiftKey,
     });
   };
 
   const isCodeLine = line.kind === "add" || line.kind === "del" || line.kind === "ctx";
   const { prefix, content } = isCodeLine
-    ? splitDiffLinePrefix(line)
+    ? splitDiffLinePrefix(line, text)
     : { prefix: "", content: line.text };
   const markCls =
     line.kind === "add" ? styles.wordAdd : line.kind === "del" ? styles.wordDel : undefined;
@@ -180,14 +135,9 @@ export const DiffRow = memo(function DiffRow(props: {
 
   return (
     <div
-      className={
-        expanded
-          ? `${rowClass(line, selected, clickable)} ${styles.expandedCtx}`
-          : rowClass(line, selected, clickable)
-      }
+      className={rowClass(line, selected, clickable)}
       data-diff-kind={line.kind}
       data-diff-row-key={rowKey}
-      data-expanded-context={expanded ? "true" : undefined}
       data-selected={selected ? "true" : undefined}
     >
       {clickable ? (
@@ -264,13 +214,12 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
   searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
   activeRowKey?: string | null;
   activeMatchIndex?: number;
-  loadingGapId?: string | null;
+  source?: SourceText;
   collapsed: boolean;
   showHeader: boolean;
   selectable: boolean;
   selectedRange?: DiffSelectedRange | null;
   onToggle: (key: string) => void;
-  onExpandGap?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
   onLineClick?: (info: DiffLineClickInfo) => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -281,19 +230,18 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
     searchRangeMap,
     activeRowKey,
     activeMatchIndex,
-    loadingGapId,
+    source,
     collapsed,
     showHeader,
     selectable,
     selectedRange,
     onToggle,
-    onExpandGap,
     onLineClick,
     onOpenFile,
   } = props;
 
   const sourceItems: readonly DiffDisplayItem[] =
-    items ?? block.lines.map((line, origIndex) => ({ kind: "line" as const, line, origIndex }));
+    items ?? block.lines.map((line, origIndex) => ({ line, origIndex }));
 
   return (
     <section className={styles.fileSection} data-diff-file={block.path}>
@@ -308,17 +256,6 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
       {!collapsed ? (
         <div className={styles.fileBody}>
           {sourceItems.map((item, idx) => {
-            if (item.kind === "gap") {
-              return (
-                <DiffGapRow
-                  key={item.gap.id}
-                  gap={item.gap}
-                  sticky
-                  loading={loadingGapId === item.gap.id}
-                  onExpand={onExpandGap}
-                />
-              );
-            }
             const rowKey = `${block.key}:${idx}`;
             return (
               <DiffRow
@@ -331,7 +268,7 @@ export const DiffFileSection = memo(function DiffFileSection(props: {
                 }
                 searchRanges={searchRangeMap?.get(rowKey)}
                 activeMatchIndex={activeRowKey === rowKey ? activeMatchIndex : -1}
-                expanded={item.expanded}
+                text={displayText(item.line, source)}
                 selectable={selectable}
                 selected={isLineSelected(block.path, item.line, selectedRange)}
                 keyPrefix={rowKey}

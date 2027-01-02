@@ -259,6 +259,21 @@ impl fmt::Debug for Command {
                 offset,
                 revision
             ),
+            Self::WorkspaceReadLines {
+                session_id,
+                path,
+                path_in_repo,
+                rev,
+                start,
+            } => fmt_cmd_struct!(
+                f,
+                "WorkspaceReadLines",
+                session_id,
+                path,
+                path_in_repo,
+                rev,
+                start
+            ),
             Self::WorkspaceSearchFiles { session_id, query } => {
                 fmt_cmd_struct!(f, "WorkspaceSearchFiles", session_id, query)
             }
