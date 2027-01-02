@@ -5,7 +5,7 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import bucketStyles from "../src/views/sidebar/QuotaPopover.module.css";
-import { quotaText, summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
+import { quotaMeta, quotaTitle, summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
@@ -208,14 +208,56 @@ describe("额度补拉与告警阈值", () => {
     ];
     const items = summarizeQuotaStrip(quotas);
     expect(items).toHaveLength(3);
-    expect(items[0]).toMatchObject({ provider: "codex", quota: { remaining: 12 } });
-    expect(items[1]).toMatchObject({ provider: "agy", quota: { remaining: 99 } });
-    expect(items[2]).toMatchObject({ provider: "claude", quota: { remaining: 8 } });
+    expect(items[0]).toMatchObject({
+      provider: "codex",
+      quota: { remaining: 12, period: "5小时" },
+    });
+    expect(items[1]).toMatchObject({ provider: "agy", quota: { remaining: 99, period: "7天" } });
+    expect(items[2]).toMatchObject({
+      provider: "claude",
+      quota: { remaining: 8, period: "5小时" },
+    });
 
-    // 只有低于 20% 才写还有多久重置。
-    const tight = (remaining: number) => ({ remaining, label: "5 小时", resetsAt: 7_260_000 });
-    expect(quotaText(tight(4), 0)).toBe("4% · 2h");
-    expect(quotaText(tight(20), 0)).toBe("20%");
+    // 周期与刷新倒计时格式化，缺哪项就不写哪项；悬停写全称和具体刷新时刻。
+    const baseNow = new Date(2027, 0, 2, 10, 0, 0).getTime();
+    expect(
+      quotaMeta(
+        { remaining: 41, label: "5 小时", period: "5小时", resetsAt: baseNow + 7_260_000 },
+        baseNow,
+      ),
+    ).toBe("5小时 · 2h后");
+    expect(
+      quotaMeta(
+        { remaining: 70, label: "7 天", period: "7天", resetsAt: baseNow + 3 * 86_400_000 },
+        baseNow,
+      ),
+    ).toBe("7天 · 3d后");
+    expect(
+      quotaMeta({ remaining: 70, label: "7 天", period: "7天", resetsAt: null }, baseNow),
+    ).toBe("7天");
+    expect(
+      quotaMeta(
+        { remaining: 70, label: "自定义", period: null, resetsAt: baseNow + 7_260_000 },
+        baseNow,
+      ),
+    ).toBe("2h后刷新");
+    expect(
+      quotaMeta({ remaining: 70, label: "自定义", period: null, resetsAt: null }, baseNow),
+    ).toBe("");
+    expect(
+      quotaTitle(
+        "Codex",
+        { remaining: 41, label: "5 小时", period: "5小时", resetsAt: baseNow + 7_200_000 },
+        baseNow,
+      ),
+    ).toBe("Codex 5 小时剩余 41% · 今天 12:00 刷新");
+    expect(
+      quotaTitle(
+        "Codex",
+        { remaining: 41, label: "5 小时", period: "5小时", resetsAt: null },
+        baseNow,
+      ),
+    ).toBe("Codex 5 小时剩余 41%");
 
     // 一个独立模型池用光不代表整家没额度；有总额度时以总额度为准。
     const week = (scope: string, remaining_percent: number) => ({
@@ -249,7 +291,10 @@ describe("额度补拉与告警阈值", () => {
         ],
       },
     ]);
-    expect(monthlyOnly[0]).toMatchObject({ provider: "codex", quota: { remaining: 72 } });
+    expect(monthlyOnly[0]).toMatchObject({
+      provider: "codex",
+      quota: { remaining: 72, period: "本月" },
+    });
   });
 
   it("桌面端与移动端侧栏均将额度条统一置顶于会话列表上方，并在搜索会话时自动收起", () => {

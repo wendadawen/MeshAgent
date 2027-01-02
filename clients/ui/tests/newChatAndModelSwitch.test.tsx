@@ -459,7 +459,7 @@ describe("新建会话的目录行", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "项目目录：~/code/mesh" })).toBeTruthy();
-    expect(screen.getByText("4% · 2h")).toBeTruthy();
+    expect(screen.getByText("4% · 5小时 · 2h后")).toBeTruthy();
     act(() => useMesh.setState({ quotas: quota(41) }));
     expect(screen.queryByText(/41%/)).toBeNull();
   });

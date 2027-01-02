@@ -15,6 +15,7 @@ import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover, useNarrowSheet } from "../../components/overlays";
 import {
   clock,
+  dayLabel,
   formatResetIn,
   normalizeQuotaPercent,
   relCompact,
@@ -138,12 +139,13 @@ export function LowQuota(props: { provider: ProviderKind }) {
   const now = useNow(low ? 30_000 : null);
   if (!low) return null;
   const tone = quota.remaining <= ZERO_AT ? styles.pctErr : styles.pctWarn;
+  const meta = quotaMeta(quota, now);
   return (
     <span
       className={`${styles.lowQuota} ${tone}`}
-      title={`${VENDOR_NAME[props.provider]} ${quota.label}剩余 ${quota.remaining}%`}
+      title={quotaTitle(VENDOR_NAME[props.provider], quota, now)}
     >
-      {quotaText(quota, now)}
+      {meta ? `${quota.remaining}% · ${meta}` : `${quota.remaining}%`}
     </span>
   );
 }
@@ -243,10 +245,14 @@ export function QuotaPopover() {
 const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
 const WEEK_DURATION_MINS = 10_080;
 const FIVE_HOUR_DURATION_MINS = 300;
+const MONTH_MIN_MINS = 28 * 1_440;
+const MONTH_MAX_MINS = 31 * 1_440;
 const WEEKLY_ID_RE = /(?:^|[_-])(?:7d|seven_day|weekly)(?:$|[_-])/i;
 const WEEKLY_LABEL_RE = /(?:7\s*天|周额度|每周|weekly|\b7d\b)/i;
 const FIVE_HOUR_ID_RE = /(?:^|[_-])(?:5h|five_hour)(?:$|[_-])/i;
 const FIVE_HOUR_LABEL_RE = /(?:5\s*小时|five\s*hour|\b5h\b)/i;
+const MONTHLY_ID_RE = /(?:^|[_-])monthly(?:$|[_-])/i;
+const MONTHLY_LABEL_RE = /(?:本月|每月|月度|30\s*天|monthly)/i;
 
 function isWeeklyBucket(b: QuotaBucket): boolean {
   if (b.window_duration_mins != null) return b.window_duration_mins === WEEK_DURATION_MINS;
@@ -260,6 +266,22 @@ function isFiveHourBucket(b: QuotaBucket): boolean {
   return FIVE_HOUR_LABEL_RE.test(b.label);
 }
 
+function quotaPeriod(b: QuotaBucket): string | null {
+  const mins = b.window_duration_mins;
+  if (typeof mins === "number" && Number.isFinite(mins) && mins > 0) {
+    if (mins >= MONTH_MIN_MINS && mins <= MONTH_MAX_MINS) return "本月";
+    if (mins >= 1_440 && mins % 1_440 === 0) return `${mins / 1_440}天`;
+    if (mins >= 60 && mins % 60 === 0) return `${mins / 60}小时`;
+    if (mins > 1_440) return `${Math.round(mins / 1_440)}天`;
+    if (mins > 60) return `${Math.round(mins / 60)}小时`;
+    return `${Math.round(mins)}分`;
+  }
+  if (isFiveHourBucket(b)) return "5小时";
+  if (isWeeklyBucket(b)) return "7天";
+  if ((b.id && MONTHLY_ID_RE.test(b.id)) || MONTHLY_LABEL_RE.test(b.label)) return "本月";
+  return null;
+}
+
 /** 总览看 5 小时窗与 7 天窗；两者都没有的套餐（如纯月度）看其余窗口。 */
 function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket[] {
   const known = buckets.filter((b) => b.remaining_percent !== null);
@@ -271,6 +293,7 @@ function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket
 export interface TightQuota {
   remaining: number;
   label: string;
+  period: string | null;
   resetsAt: number | null;
 }
 
@@ -283,7 +306,12 @@ function tightestQuota(buckets: readonly QuotaBucket[]): TightQuota | null {
     const scope = b.scope ?? "global";
     const prev = byScope.get(scope);
     if (!prev || remaining < prev.remaining) {
-      byScope.set(scope, { remaining, label: b.label, resetsAt: b.resets_at });
+      byScope.set(scope, {
+        remaining,
+        label: b.label,
+        period: quotaPeriod(b),
+        resetsAt: b.resets_at,
+      });
     }
   }
   const pools = [...byScope.values()].sort((a, b) => b.remaining - a.remaining);
@@ -294,11 +322,25 @@ export function providerQuota(q: ProviderQuota | undefined): TightQuota | null {
   return q && (q.logged_in || q.stale) ? tightestQuota(q.buckets) : null;
 }
 
-/** 「41%」；剩余低于 20% 时带上还有多久重置，如「4% · 2h」。 */
-export function quotaText(quota: TightQuota, now: number): string {
-  const { remaining, resetsAt } = quota;
-  const soon = remaining < LOW_AT && resetsAt !== null && resetsAt > now;
-  return soon ? `${remaining}% · ${relCompact(now, resetsAt)}` : `${remaining}%`;
+/** 额度周期与刷新倒计时，如「7天 · 3d后」「5小时 · 2h后」；缺哪项就不写哪项。 */
+export function quotaMeta(quota: TightQuota, now: number): string {
+  const rel =
+    quota.resetsAt !== null && quota.resetsAt > now ? relCompact(now, quota.resetsAt) : null;
+  const reset = rel && rel !== "—" ? rel : null;
+  if (quota.period && reset) return `${quota.period} · ${reset}后`;
+  if (quota.period) return quota.period;
+  if (reset) return `${reset}后刷新`;
+  return "";
+}
+
+/** 悬停提示：厂商全称、额度项全称、剩余百分比与具体刷新时刻。 */
+export function quotaTitle(vendor: string, quota: TightQuota, now: number): string {
+  const base = `${vendor} ${quota.label}剩余 ${quota.remaining}%`;
+  if (quota.resetsAt !== null && quota.resetsAt > now) {
+    const at = dayLabel(quota.resetsAt, now);
+    if (at !== "—") return `${base} · ${at} 刷新`;
+  }
+  return base;
 }
 
 /** 提炼三家主厂商（Codex / Antigravity / Claude）的额度。 */
@@ -333,7 +375,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
   }, [visible]);
 
   const entries = useMemo(() => summarizeQuotaStrip(quotas), [quotas]);
-  const now = useNow(entries.some((e) => e.quota && e.quota.remaining < LOW_AT) ? 30_000 : null);
+  const now = useNow(entries.some((e) => e.quota?.resetsAt != null) ? 30_000 : null);
   if (!visible) return null;
 
   return (
@@ -351,6 +393,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
           <span className={styles.grid}>
             {entries.map((entry) => {
               const quota = entry.quota;
+              const meta = quota ? quotaMeta(quota, now) : "";
               const toneCls = !quota
                 ? styles.pctMuted
                 : quota.remaining <= ZERO_AT
@@ -362,16 +405,12 @@ export const QuotaStrip = memo(function QuotaStrip() {
                 <span
                   key={entry.provider}
                   className={styles.cell}
-                  title={
-                    quota
-                      ? `${entry.label} ${quota.label}剩余 ${quota.remaining}%`
-                      : `${entry.label} 暂无额度`
-                  }
+                  title={quota ? quotaTitle(entry.label, quota, now) : `${entry.label} 暂无额度`}
                 >
                   <span className={styles.cellTop}>
                     <VendorMark kind={entry.provider} />
                     <span className={`${styles.stripPct} ${toneCls}`}>
-                      {quota ? quotaText(quota, now) : "—"}
+                      {quota ? `${quota.remaining}%` : "—"}
                     </span>
                   </span>
                   <span className={styles.meterWrap}>
@@ -382,6 +421,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
                       tone="remaining"
                     />
                   </span>
+                  {meta ? <span className={styles.cellMeta}>{meta}</span> : null}
                 </span>
               );
             })}
