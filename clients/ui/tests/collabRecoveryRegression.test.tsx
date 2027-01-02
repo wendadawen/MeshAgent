@@ -292,7 +292,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
     );
     expect(
       invokeSpy.mock.calls.map(([, cmd]) => cmd).filter((cmd) => cmd.type === "interrupt_session"),
-    ).toEqual([{ type: "interrupt_session", session_id: "a-run" }]);
+    ).toEqual([{ type: "interrupt_session", session_id: "a-run", turn_id: "t-a-run" }]);
 
     fireEvent.click(within(collab).getByRole("button", { name: /历史协作（6）/ }));
     const histList = within(collab).getByRole("list", { name: "历史协作列表" });

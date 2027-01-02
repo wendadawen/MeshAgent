@@ -92,7 +92,9 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        if expected.is_none() || live.inner.lock().await.turn_id() != expected {
+        // 带了轮次就只停那一轮。界面还没拿到编号时按用户意图停当前轮。
+        let current = live.inner.lock().await.turn_id().map(str::to_owned);
+        if current.is_none() || expected.is_some_and(|id| current.as_deref() != Some(id)) {
             return Err(SessionError::Idle);
         }
         let is_top_level = live.inner.lock().await.session.parent_id.is_none();
