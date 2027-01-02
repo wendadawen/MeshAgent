@@ -17,6 +17,7 @@ const INTERNAL_PROC_PATTERNS = [
 ] as const;
 
 const LAUNCHERS = new Set(["node", "nodejs", "npx", "pnpm", "yarn", "bun", "meshagent"]);
+const BROWSER_CLI = "/@playwright/mcp/cli.js";
 const LOG_POLL_INTERVAL_MS = 2000;
 
 function tokenHitsInfra(token: string, pat: string): boolean {
@@ -36,6 +37,8 @@ export function isInternalInfraProcess(command: string): boolean {
     const script = tokens.slice(1).find((tok) => !tok.startsWith("-"));
     if (script) candidates.push(script);
   }
+  // 内置浏览器实际以 `node [-e 适配脚本] …/@playwright/mcp/cli.js` 启动，入口不一定紧跟在 node 后面。
+  if (LAUNCHERS.has(base) && tokens.some((tok) => tok.endsWith(BROWSER_CLI))) return true;
   return candidates.some((token) =>
     INTERNAL_PROC_PATTERNS.some((pat) => tokenHitsInfra(token, pat)),
   );

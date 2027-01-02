@@ -432,7 +432,10 @@ describe("TasksTab 会话归属、断线与同名/同 ID 隔离", () => {
       makeProc(101, "/Applications/MeshAgent.app/Contents/MacOS/meshagent mcp-bridge --port 1"),
       makeProc(102, "/Applications/MeshAgent.app/Contents/MacOS/meshagent browser-mcp"),
       makeProc(103, "node /opt/bg-mcp/index.js"),
-      makeProc(104, "npx @playwright/mcp --cdp-endpoint http://127.0.0.1:9222"),
+      makeProc(
+        104,
+        "node /Users/me/.npm/_npx/abc/node_modules/@playwright/mcp/cli.js --config ***",
+      ),
       makeProc(
         105,
         "node /Users/me/.npm/_npx/abc/node_modules/.bin/playwright-mcp --cdp-endpoint http://127.0.0.1:9222",

@@ -200,6 +200,21 @@ describe("第 4 轮前端守卫", () => {
     expect(isInternalInfraProcess("echo mcp-bridge")).toBe(false);
     expect(isInternalInfraProcess("node /opt/bg-mcp/index.js")).toBe(true);
     expect(isInternalInfraProcess("npx @playwright/mcp")).toBe(true);
+    // `ps` 里看到的内置浏览器进程：直接启动，以及带内联适配脚本启动（换行显示为 \012）。
+    const cli = "/home/u/.npm/_npx/9833/node_modules/@playwright/mcp/cli.js";
+    expect(isInternalInfraProcess(`node ${cli} --config ***`)).toBe(true);
+    expect(
+      isInternalInfraProcess(
+        `/usr/local/bin/node -e const fs = require("node:fs");\\012local(entry);\\012}\\012 ${cli} 0.0.41 --config ***`,
+      ),
+    ).toBe(true);
+    const app = "/Applications/MeshAgent.app/Contents";
+    expect(
+      isInternalInfraProcess(
+        `${app}/MacOS/MeshAgent ${app}/Resources/app/node_modules/@playwright/mcp/cli.js --config ***`,
+      ),
+    ).toBe(true);
+    expect(isInternalInfraProcess(`grep -n version ${cli}`)).toBe(false);
     expect(isInternalInfraProcess("meshagent mcp-bridge")).toBe(true);
     expect(isInternalInfraProcess("vite")).toBe(false);
   });
