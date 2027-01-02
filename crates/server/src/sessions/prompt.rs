@@ -13,7 +13,7 @@ pub const TEAM_MCP_NAME: &str = "mesh_team";
 pub const BROWSER_MCP_NAME: &str = "browser";
 
 const HEADER_MAIN: &str = "You are running inside MeshAgent (synced across desktop and mobile).";
-const HEADER_CHILD: &str = "You are a MeshAgent child session delegated by a parent session. Focus on the assigned task and return a clear, concise summary.";
+const HEADER_CHILD: &str = "You are a MeshAgent child session. Do the task and summarize. Decide what you can; else ask once, with a recommendation.";
 const RULE_TEAM: &str = "- Subtasks: prefer mesh_team (mesh_team_list_models -> mesh_team_spawn_child) for parallel, independent, or multi-model work so the user can monitor, approve, and stop child sessions in the UI; use built-in subagents only for quick local lookups or when no delegated models are available.";
 const RULE_BG: &str = "- Background work: use mesh_bg_run for long builds, tests, or dev servers, and mesh_bg_timer for delayed checks instead of shell sleep.";
 const RULE_BROWSER: &str = "- Web debugging: use browser MCP (shown in Web panel; http(s) only, no file://; omit screenshot path or keep in cwd).";
