@@ -24,7 +24,6 @@ import { appendStream, reconcilePending, rollbackTurn } from "../src/state/timel
 import {
   EMPTY_TIMING,
   calcFinishedTokRate,
-  calcLiveTokRate,
   calcTurnTiming,
   recordStreamTiming,
 } from "../src/state/timing";
@@ -332,20 +331,6 @@ describe("timelineCache、timeline 与 timing 回归", () => {
     const firstEst = tm.genEstTokens;
     tm = { ...tm, ...recordStreamTiming(tm, 1500, "more burst tokens here", true) };
     expect(tm.genEstTokens).toBeGreaterThan(firstEst);
-
-    let back = baseTurn({
-      ts: 1000,
-      lastStreamAt: 10_000,
-      streamSamples: [
-        { ts: 9_500, tokens: 10 },
-        { ts: 10_000, tokens: 10 },
-      ],
-    });
-    for (const ts of [5_000, 5_500, 6_000])
-      back = { ...back, ...recordStreamTiming(back, ts, "abcdefgh", true) };
-    const rate = calcLiveTokRate(back, 6_000);
-    expect(rate).not.toBeNull();
-    expect(Number.isFinite(rate)).toBe(true);
 
     const ttftTurn = baseTurn({
       ts: 10_000,

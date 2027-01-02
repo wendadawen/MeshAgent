@@ -586,7 +586,6 @@ describe("offlineCacheCodec 压缩截断与深校验", () => {
         model: 123 as unknown as string,
       }),
       doneTurn({ parts: "broken" as unknown as [] }),
-      doneTurn({ streamSamples: [{ ts: Number.NaN, tokens: 1 }] }),
     ];
     for (const tl of badTimelines) {
       expect(isValidTl(tl)).toBe(false);

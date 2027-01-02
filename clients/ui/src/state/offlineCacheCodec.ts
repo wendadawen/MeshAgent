@@ -124,7 +124,6 @@ function compactEntry(entry: Entry): Entry {
       ? { text: truncateText(entry.retry.text), images: compactImages(entry.retry.images) }
       : null,
     lastStreamAt: null,
-    streamSamples: [],
   };
   return turn;
 }
@@ -157,14 +156,13 @@ export function normalizeOfflineTimeline(timeline: Timeline): Timeline {
       }
       return part;
     });
-    if (wasLive || partsChanged || entry.lastStreamAt !== null || entry.streamSamples.length > 0) {
+    if (wasLive || partsChanged || entry.lastStreamAt !== null) {
       entriesChanged = true;
       return {
         ...entry,
         state: wasLive ? "done" : entry.state,
         parts: partsChanged ? parts : entry.parts,
         lastStreamAt: null,
-        streamSamples: [],
       };
     }
     return entry;
@@ -434,10 +432,6 @@ function isValidPart(v: unknown): boolean {
   }
 }
 
-function isValidStreamSample(v: unknown): boolean {
-  return isRecord(v) && isFiniteNum(v.ts) && isFiniteNum(v.tokens);
-}
-
 const isValidRollbackStep = (v: unknown) =>
   isRecord(v) &&
   isStr(v.kind) &&
@@ -497,8 +491,6 @@ function isValidEntry(v: unknown): boolean {
         (v.pendingRollback === undefined || isValidPendingRollback(v.pendingRollback)) &&
         Array.isArray(v.parts) &&
         v.parts.every(isValidPart) &&
-        Array.isArray(v.streamSamples) &&
-        v.streamSamples.every(isValidStreamSample) &&
         (v.lastStreamAt === null || isFiniteNum(v.lastStreamAt)) &&
         isFiniteNum(v.durationMs) &&
         isFiniteNum(v.waitMs) &&

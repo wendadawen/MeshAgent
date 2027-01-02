@@ -81,7 +81,6 @@ export function emptyTurn(key: string, ts: number): TurnEntry {
     genMs: 0,
     genEstTokens: 0,
     lastStreamAt: null,
-    streamSamples: [],
     timing: EMPTY_TIMING,
   };
 }

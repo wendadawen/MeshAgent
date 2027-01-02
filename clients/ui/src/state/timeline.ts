@@ -82,7 +82,6 @@ interface StreamDraft {
   turnKey?: string;
   parts?: Part[];
   cardSlots?: Map<string, number>;
-  samples?: TurnEntry["streamSamples"];
   seenTurnIds?: Set<string>;
 }
 function ensureTurnSlots(turn: TurnEntry, stream: StreamDraft): Map<string, number> {
@@ -448,9 +447,7 @@ function withOpenStream(
       draft.parts,
     );
     draft.parts = parts;
-    const stream = recordStreamTiming(turn, env.ts, visibleDelta, hasNonWhitespace, draft.samples);
-    // 空白块可以原样返回旧样本；仅新分配的数组可认领为私有。
-    if (turn.streamSamples !== stream.streamSamples) draft.samples = stream.streamSamples;
+    const stream = recordStreamTiming(turn, env.ts, visibleDelta, hasNonWhitespace);
     return { ...turn, parts, ...stream };
   });
 }
