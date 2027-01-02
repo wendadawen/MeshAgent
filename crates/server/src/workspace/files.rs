@@ -9,7 +9,7 @@ use crate::workspace::external_files::{self, PathPolicy};
 use crate::workspace::files_git;
 use crate::workspace::traits::{DirListing, WorkspaceError};
 
-use super::file_content::{read_file_chunk, read_file_content};
+use super::file_content::{read_file_chunk, read_file_content, read_file_lines};
 use super::file_search;
 
 #[cfg(test)]
@@ -304,6 +304,16 @@ impl LocalFileSystem {
     ) -> Result<FileChunk, WorkspaceError> {
         let policy = self.load_path_policy().await?;
         read_file_chunk(path, offset, revision, policy).await
+    }
+
+    /// 按行分段读取已鉴权的规范化文件。
+    pub async fn read_file_lines(
+        &self,
+        path: &Path,
+        start: u64,
+    ) -> Result<mesh_protocol::FileLines, WorkspaceError> {
+        let policy = self.load_path_policy().await?;
+        read_file_lines(path, start, policy).await
     }
 
     /// 在项目根目录内统一搜索（文件名优先并兼顾文本内容，自动跳过 `.git`/`node_modules`/`target`）。

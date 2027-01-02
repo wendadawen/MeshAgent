@@ -57,6 +57,7 @@ export type { TurnUsage } from "./generated/TurnUsage";
 export type { FileChunk } from "./generated/FileChunk";
 export type { FileContent } from "./generated/FileContent";
 export type { FileEntry } from "./generated/FileEntry";
+export type { FileLines } from "./generated/FileLines";
 export type { FileSearchMatch } from "./generated/FileSearchMatch";
 export type { GitBranchDiff } from "./generated/GitBranchDiff";
 export type { GitBranchInfo } from "./generated/GitBranchInfo";

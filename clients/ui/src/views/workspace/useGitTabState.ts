@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { errorLine, reportError } from "../../state/errors";
+import { toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type {
   GitCommitDetail,
@@ -18,12 +18,14 @@ import {
   type GitGraphResult,
 } from "../../state/workspace";
 import { useHubSlotGuard, useNarrow } from "../hooks";
-import { repoPathToWorkspacePath } from "./fileReviewHelpers";
+import { paneErrorText, repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { buildBranchGroups, CURRENT_BRANCH_VALUE, layoutGitGraph } from "./gitGraph";
 
 export const fileDiffKey = (sha: string, path: string) => `${sha}\0${path}`;
 
 const MAX_GIT_CACHE_ENTRIES = 24;
+/** Hub 对非 Git 目录的固定说明（见 server 的 git_graph.rs）。 */
+const NOT_GIT_DETAIL = "当前目录不是 Git 仓库";
 
 function touchLruMap<T>(prev: ReadonlyMap<string, T>, key: string): Map<string, T> | null {
   if (!prev.has(key)) return null;
@@ -65,11 +67,19 @@ export function useGitTabState(
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [graphTick, setGraphTick] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<{ text: string; retry: boolean } | null>(null);
+  const [commitError, setCommitError] = useState<{
+    sha: string;
+    file?: string;
+    text: string;
+  } | null>(null);
   const [selectedBranch, setSelectedBranch] = useState(CURRENT_BRANCH_VALUE);
   const [searchText, setSearchText] = useState("");
   const [limit, setLimit] = useState(80);
-  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [dirtyDiff, setDirtyDiff] = useState<{
+    /** 打开时点的那一项，重试照它重读；`null` 为全部改动。 */
+    file: GitStatusFile | null;
     title: string;
     path: string | null;
     staged: boolean;
@@ -89,13 +99,13 @@ export function useGitTabState(
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
   const [fileDiffErr, setFileDiffErr] = useState<string | null>(null);
   const [loadingDirty, setLoadingDirty] = useState(false);
+  const [dirtyErr, setDirtyErr] = useState<string | null>(null);
   const narrow = useNarrow();
   const commitReturnToRef = useRef<WorkspaceReturnTarget | null>(null);
 
   const guard = useHubSlotGuard<"graph" | "commit" | "dirty" | "fileDiff">();
   const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
   const prevConnectedRef = useRef(connected);
-  const prevSessionIdRef = useRef(session.id);
   const graphRef = useRef(graph);
   graphRef.current = graph;
   const commitDetailsRef = useRef(commitDetails);
@@ -109,6 +119,9 @@ export function useGitTabState(
   const prevLimitRef = useRef<{ from: number; to: number; query: string; branch: string } | null>(
     null,
   );
+  // 翻页由 loadMore 自己发请求；下面的 effect 不跟着 limit 变，失败回退时才不会多读一次。
+  const limitRef = useRef(limit);
+  limitRef.current = limit;
 
   const clearSearchTimer = useCallback(() => {
     if (searchTimerRef.current !== null) {
@@ -131,7 +144,7 @@ export function useGitTabState(
         );
         if (!alive()) return;
         prevLimitRef.current = null;
-        setLoadMoreFailed(false);
+        setLoadError(null);
         // 若用户显式选中的命名分支已被外部删除，自动回退至当前默认分支避免持续携带无效参数。
         if (
           branchVal &&
@@ -156,9 +169,14 @@ export function useGitTabState(
             rollback.branch === branchVal
           ) {
             setLimit(rollback.from);
-            setLoadMoreFailed(true);
+            setLoadMoreError(paneErrorText(err));
+          } else {
+            const notGit = toError(err).detail === NOT_GIT_DETAIL;
+            setLoadError({
+              text: notGit ? "这个目录没有用 Git" : paneErrorText(err),
+              retry: !notGit,
+            });
           }
-          reportError(err);
         }
       } finally {
         if (alive()) setLoading(false);
@@ -190,7 +208,7 @@ export function useGitTabState(
     }
     if (!searchText) {
       clearSearchTimer();
-      void reload(selectedBranch, "", limit);
+      void reload(selectedBranch, "", limitRef.current);
       return () => {
         guard.invalidate("graph");
         setLoading(false);
@@ -199,26 +217,29 @@ export function useGitTabState(
     clearSearchTimer();
     searchTimerRef.current = window.setTimeout(() => {
       searchTimerRef.current = null;
-      void reload(selectedBranch, searchText, limit);
+      void reload(selectedBranch, searchText, limitRef.current);
     }, 220);
     return () => {
       clearSearchTimer();
       guard.invalidate("graph");
       setLoading(false);
     };
-  }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard, clearSearchTimer]);
+  }, [reload, selectedBranch, searchText, connected, session.cwd, guard, clearSearchTimer]);
+
+  const changeSearch = useCallback((text: string) => {
+    setLoadMoreError(null);
+    setSearchText(text);
+  }, []);
 
   const loadMore = useCallback(() => {
     if (!connected || loading) return;
-    setLoadMoreFailed(false);
-    setLimit((n) => {
-      const next = Math.min(200, n + 60);
-      if (next !== n) {
-        prevLimitRef.current = { from: n, to: next, query: searchText, branch: selectedBranch };
-      }
-      return next;
-    });
-  }, [connected, loading, searchText, selectedBranch]);
+    setLoadMoreError(null);
+    const next = Math.min(200, limit + 60);
+    if (next === limit) return;
+    prevLimitRef.current = { from: limit, to: next, query: searchText, branch: selectedBranch };
+    setLimit(next);
+    void reload(selectedBranch, searchText, next);
+  }, [connected, loading, limit, searchText, selectedBranch, reload]);
 
   const closeDirtyDiff = useCallback(() => {
     guard.invalidate("dirty");
@@ -269,7 +290,7 @@ export function useGitTabState(
           }
         } catch (err) {
           if (fileAlive()) {
-            setFileDiffErr(errorLine(err) || "加载该文件 Diff 失败，可点击重试");
+            setFileDiffErr(paneErrorText(err));
           }
         } finally {
           if (fileAlive()) setLoadingFileDiff(false);
@@ -325,6 +346,7 @@ export function useGitTabState(
 
       const alive = guard.begin("commit");
       setLoadingCommitSha(sha);
+      setCommitError(null);
       try {
         const detail = await loadGitCommit(session.id, sha);
         if (!alive()) return;
@@ -362,8 +384,7 @@ export function useGitTabState(
       } catch (err) {
         if (alive()) {
           pendingFocusRef.current = null;
-          setExpandedSha((cur) => (cur === sha ? null : cur));
-          reportError(err);
+          setCommitError({ sha, file: focusFile, text: paneErrorText(err) });
         }
       } finally {
         if (alive()) setLoadingCommitSha((cur) => (cur === sha ? null : cur));
@@ -408,6 +429,15 @@ export function useGitTabState(
     async (file: GitStatusFile | null) => {
       commitReturnToRef.current = null;
       const alive = guard.begin("dirty");
+      // 先进详情页再等内容，列表不插入加载行，返回时位置不动。
+      const view = {
+        file,
+        title: file ? file.path : "全部未提交改动",
+        path: file?.path ?? null,
+        staged: Boolean(file?.staged),
+      };
+      setDirtyDiff({ ...view, diff: "", truncated: false });
+      setDirtyErr(null);
       setLoadingDirty(true);
       try {
         const res = await loadGitDiff(session.id, file?.path ?? null, {
@@ -415,16 +445,10 @@ export function useGitTabState(
           pathInRepo: true,
         });
         if (alive()) {
-          setDirtyDiff({
-            title: file ? file.path : "全部未提交改动",
-            path: file?.path ?? null,
-            staged: Boolean(file?.staged),
-            diff: res.diff,
-            truncated: res.truncated,
-          });
+          setDirtyDiff({ ...view, diff: res.diff, truncated: res.truncated });
         }
       } catch (err) {
-        if (alive()) reportError(err);
+        if (alive()) setDirtyErr(paneErrorText(err));
       } finally {
         if (alive()) setLoadingDirty(false);
       }
@@ -446,16 +470,6 @@ export function useGitTabState(
       return false;
     }, BACK_PRIORITY.view);
   }, [active, dirtyDiff, activeFileDiff, closeDirtyDiff, closeActiveFileDiff]);
-
-  useEffect(() => {
-    if (prevSessionIdRef.current !== session.id) {
-      prevSessionIdRef.current = session.id;
-      setSelectedBranch(CURRENT_BRANCH_VALUE);
-      setLimit(80);
-      setLoadMoreFailed(false);
-      setGraph(null);
-    }
-  }, [session.id]);
 
   const dirtyFiles = useMemo(() => graph?.dirty_files ?? [], [graph?.dirty_files]);
 
@@ -496,17 +510,19 @@ export function useGitTabState(
       fileDiffCacheRef.current = new Map();
       setCommitDetails(new Map());
       setFileDiffCache(new Map());
-      setGraph((prev) => (prev ? { ...prev, commits: [], dirty_files: [] } : null));
+      setGraph((prev) => (prev ? { ...prev, commits: [] } : null));
+      setLoadError(null);
       setSelectedBranch(nextBranch);
       setLimit(80);
-      setLoadMoreFailed(false);
+      setLoadMoreError(null);
     },
     [clearSearchTimer, guard],
   );
 
   const refreshGraph = useCallback(() => {
     clearSearchTimer();
-    setLoadMoreFailed(false);
+    setLoadMoreError(null);
+    setLoadError(null);
     guard.invalidate("commit");
     guard.invalidate("dirty");
     guard.invalidate("fileDiff");
@@ -551,17 +567,19 @@ export function useGitTabState(
     graph,
     graphTick,
     loading,
+    loadError,
+    commitError,
     selectedBranch,
     activeBranchValue,
     selectBranch,
     searchText,
-    setSearchText,
+    setSearchText: changeSearch,
     limit,
-    setLimit,
     loadMore,
-    loadMoreFailed,
+    loadMoreError,
     dirtyDiff,
     loadingDirty,
+    dirtyErr,
     expandedSha,
     setExpandedSha,
     commitDetails,

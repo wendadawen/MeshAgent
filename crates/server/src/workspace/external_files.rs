@@ -17,14 +17,12 @@ mod path_norm;
 #[cfg(unix)]
 use inode_scan::scan_sensitive_inodes;
 use inode_scan::{collect_electron_user_data_roots, push_root_variants};
-pub(in crate::workspace) use path_norm::{
-    apply_no_follow_nonblock, is_windows_parent_dir_segment, path_starts_with_safe,
-};
 pub use path_norm::{is_absolute_path_str, normalize_display_path, strip_verbatim_prefix};
 #[cfg(test)]
 use path_norm::{
     is_absolute_path_str_for_platform, lexical_normalize_for_policy, path_starts_with_mode,
 };
+pub(in crate::workspace) use path_norm::{is_windows_parent_dir_segment, path_starts_with_safe};
 
 /// 桌面端 Electron `userData` 目录环境变量覆盖键（与 Electron 主进程及 `storage_hygiene` 保持单一真源）。
 pub const ELECTRON_USER_DATA_ENV: &str = "MESHAGENT_APP_DATA_DIR";
@@ -240,7 +238,7 @@ impl PathPolicy {
         }
         let mut options = OpenOptions::new();
         options.read(true);
-        apply_no_follow_nonblock(&mut options);
+        crate::fs_util::apply_no_follow_nonblock(&mut options);
         let file = options.open(&plan.abs)?;
         let after = file.metadata()?;
         if !after.is_file() || !same_file_identity(&plan.before, &after) {

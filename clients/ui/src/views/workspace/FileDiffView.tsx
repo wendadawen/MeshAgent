@@ -2,15 +2,15 @@
 
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { DiffLines } from "../../components/DiffLines";
-import { splitSourceLines } from "../../components/diffContext";
 import { Button } from "../../components/controls";
 import { errorText, toError } from "../../state/errors";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import type { GitDiffCommitRef, GitDiffScope, GitDiffSource } from "../../state/types";
 import { openWorkspaceCommit } from "../../state/ui";
-import { loadGitDiff, readWorkspaceFile } from "../../state/workspace";
+import { loadGitDiff, readWorkspaceLines, type FileVersion } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
+import { LoadingSpin } from "./fileReviewHelpers";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -67,7 +67,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
   fallbackDiff?: string;
   autoOpened?: boolean;
   layout?: "unified" | "split";
-  sourceContent?: string | null;
   searchOpen?: boolean;
   onSearchOpenChange?: (open: boolean) => void;
   searchFocusTick?: number;
@@ -87,7 +86,6 @@ export const FileDiffView = memo(function FileDiffView(props: {
     fallbackDiff,
     autoOpened = false,
     layout,
-    sourceContent = null,
     searchOpen,
     onSearchOpenChange,
     searchFocusTick,
@@ -259,32 +257,18 @@ export const FileDiffView = memo(function FileDiffView(props: {
     retryTick,
   ]);
 
-  // 仅当差异右侧即当前工作区磁盘文件（unstaged / head）时允许读取磁盘展开上下文，防止暂存区或历史提交错读。
-  const canExpandFromWorkingTree =
-    !deleted &&
-    !state.commit &&
-    !state.fromTurnFallback &&
-    (state.source === "unstaged" || state.source === "head");
-
-  const loadSourceLines = useCallback(async (): Promise<string[] | null> => {
-    if (!canExpandFromWorkingTree) return null;
-    try {
-      const file = await readWorkspaceFile(sessionId, workspacePath);
-      if (file.binary || file.truncated) return null;
-      return splitSourceLines(file.content);
-    } catch {
-      return null;
-    }
-  }, [canExpandFromWorkingTree, sessionId, workspacePath]);
-
-  const inlineSourceLines = useMemo(
-    () =>
-      canExpandFromWorkingTree && sourceContent !== null ? splitSourceLines(sourceContent) : null,
-    [canExpandFromWorkingTree, sourceContent],
-  );
+  const readSource = useMemo(() => {
+    if (deleted) return undefined;
+    const version: FileVersion = state.commit
+      ? { path: gitQueryPath, rev: state.commit.sha, pathInRepo: queryInRepo }
+      : state.source === "staged"
+        ? { path: gitQueryPath, rev: "", pathInRepo: queryInRepo }
+        : { path: workspacePath };
+    return (start: number) => readWorkspaceLines(sessionId, version, start);
+  }, [deleted, sessionId, state.commit, state.source, gitQueryPath, queryInRepo, workspacePath]);
 
   if (state.loading && (!state.loaded || !state.diff.trim())) {
-    return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
+    return <LoadingSpin />;
   }
 
   const showDualScope = state.hasUnstaged && state.hasStaged && !state.fromTurnFallback;
@@ -395,9 +379,8 @@ export const FileDiffView = memo(function FileDiffView(props: {
           filePath={workspacePath}
           collapsibleFiles={false}
           layout={layout}
-          sourceLines={inlineSourceLines}
-          autoExpandAll={canExpandFromWorkingTree}
-          loadSourceLines={canExpandFromWorkingTree ? loadSourceLines : undefined}
+          readSource={readSource}
+          truncated={state.truncated}
           searchOpen={searchOpen}
           onSearchOpenChange={onSearchOpenChange}
           searchFocusTick={searchFocusTick}

@@ -42,96 +42,25 @@ function safeDecode(raw: string, maxRounds = 1): string | null {
   return decoded;
 }
 
-function isPrivateV4(first: number, second: number): boolean {
-  return (
-    first === 0 ||
-    first === 10 ||
-    first === 127 ||
-    first >= 224 ||
-    (first === 100 && second >= 64 && second <= 127) ||
-    (first === 169 && second === 254) ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168)
-  );
-}
-
-/** 解析方括号包裹的 IPv6 地址为 8 组 16 位整数（支持 :: 压缩与末段点分 IPv4）。 */
-function parseIpv6Groups(host: string): number[] | null {
-  if (!host.startsWith("[") || !host.endsWith("]")) return null;
-  let inner = host.slice(1, -1).split("%")[0] ?? "";
-  const v4Match = /:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(inner);
-  let v4Tail: number[] = [];
-  if (v4Match) {
-    const octets = [1, 2, 3, 4].map((i) => Number(v4Match[i]));
-    if (octets.some((n) => n > 255)) return null;
-    v4Tail = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
-    inner = inner.slice(0, v4Match.index);
-  }
-  const parts = inner.split("::");
-  if (parts.length > 2) return null;
-  const parseSide = (side: string): number[] | null => {
-    if (!side) return [];
-    const nums: number[] = [];
-    for (const seg of side.split(":")) {
-      if (!/^[0-9a-f]{1,4}$/i.test(seg)) return null;
-      nums.push(Number.parseInt(seg, 16));
-    }
-    return nums;
-  };
-  const left = parseSide(parts[0] ?? "");
-  const right = parts.length === 2 ? parseSide(parts[1] ?? "") : [];
-  if (!left || !right) return null;
-  const total = left.length + right.length + v4Tail.length;
-  if (parts.length === 1) return total === 8 ? [...left, ...v4Tail] : null;
-  if (total >= 8) return null;
-  return [...left, ...Array<number>(8 - total).fill(0), ...right, ...v4Tail];
-}
-
-/** 检测本地、内网及各类 IPv6 过渡地址（mapped / compatible / SIIT / NAT64 / 6to4 / Teredo）。 */
-function isLocalIpv6(g: number[]): boolean {
-  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = g;
-  const zeroHead5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-  if (zeroHead5 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
-  if (zeroHead5 && (g5 === 0xffff || g5 === 0)) return isPrivateV4(g6 >> 8, g6 & 0xff);
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
-    return isPrivateV4(g6 >> 8, g6 & 0xff);
-  }
-  if (g0 === 0x0064 && g1 === 0xff9b) {
-    if (g2 === 0x0001) return true;
-    if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return isPrivateV4(g6 >> 8, g6 & 0xff);
-  }
-  if (g0 === 0x2002) return isPrivateV4(g1 >> 8, g1 & 0xff);
-  if (g0 === 0x2001 && g1 === 0) {
-    const clientHi = g6 ^ 0xffff;
-    return isPrivateV4(clientHi >> 8, clientHi & 0xff);
-  }
-  return (
-    (g0 & 0xfe00) === 0xfc00 ||
-    (g0 & 0xffc0) === 0xfe80 ||
-    (g0 & 0xffc0) === 0xfec0 ||
-    (g0 & 0xff00) === 0xff00
-  );
-}
-
-function hubLocalHost(hostname: string): boolean {
+/** 指向本机自身的地址（`URL` 已把各种 IPv4 / IPv6 写法归一）。 */
+function isLoopbackHost(hostname: string): boolean {
   const host = hostname.replace(/\.$/, "").toLowerCase();
-  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local"))
-    return true;
-  if (host.startsWith("[")) {
-    const groups = parseIpv6Groups(host);
-    return groups ? isLocalIpv6(groups) : true;
-  }
-  if (!host.includes(".")) return true;
-  const ip = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
-  if (!ip) return false;
-  return isPrivateV4(Number(ip[1]), Number(ip[2]));
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "0.0.0.0" ||
+    /^127(\.\d+){3}$/.test(host) ||
+    host === "[::]" ||
+    host === "[::1]" ||
+    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host)
+  );
 }
 
-/** 回环和内网地址仅归属 Hub 宿主机，非同机客户端不可直接外部打开。 */
+/** 回环地址指的是 Hub 宿主机，非同机客户端打开只会访问到自己；局域网与内网地址照常交给本机。 */
 export function canOpenDownloadOnClient(raw: string): boolean {
   const url = parseSafeHttpUrl(raw);
   if (!url) return false;
-  if (!hubLocalHost(url.hostname)) return true;
+  if (!isLoopbackHost(url.hostname)) return true;
   const state = useMesh.getState();
   return isOnThisMachine(state.hubs.find((hub) => hub.hubId === state.hubId));
 }

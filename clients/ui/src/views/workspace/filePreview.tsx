@@ -1,5 +1,6 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
+import { MAX_SEARCH_LOAD_BYTES } from "../../lib/utils";
 import {
   lazy,
   Suspense,
@@ -38,7 +39,9 @@ import {
   parseDelimitedWithMeta,
   SAFE_RASTER_IMAGE_MIMES,
 } from "./filePreviewHelpers";
-import type { ReviewSessionContext } from "./fileReviewHelpers";
+import { useResumeScroll, type FileView, type FileViewMode } from "./fileResume";
+import { LoadingSpin, PaneError, type ReviewSessionContext } from "./fileReviewHelpers";
+import { useMoreLines } from "./useMoreLines";
 import { HtmlDoubleBuffer } from "./HtmlDoubleBuffer";
 import { ImageZoomView } from "./ImageZoomView";
 import { resolveSvgBase64ToDataUrl, sanitizeSvgToDataUrl } from "./svgPreviewSanitize";
@@ -79,6 +82,8 @@ export function FilePreviewPane(props: {
   onSelectDir?: (dirPath: string) => void;
   onRefresh: () => void;
   inlineTabs?: ReactNode;
+  resumeView?: FileView | null;
+  onViewChange?: (view: FileView) => void;
 }) {
   const {
     file,
@@ -134,7 +139,10 @@ export function FilePreviewPane(props: {
         ? "preview"
         : "source";
 
-  const [viewMode, setViewMode] = useState<"preview" | "source" | "diff">(resolveInitialMode);
+  const [resumeView] = useState(props.resumeView);
+  const [viewMode, setViewMode] = useState<FileViewMode>(
+    () => resumeView?.mode ?? resolveInitialMode(),
+  );
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -143,6 +151,16 @@ export function FilePreviewPane(props: {
   const [outlineJump, setOutlineJump] = useState<{ line: number; tick: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canSplitDiff = useMinWidth(rootRef, 620);
+  useResumeScroll(rootRef, resumeView && resumeView.mode !== "source" ? resumeView.top : undefined);
+  const onViewChangeRef = useRef(props.onViewChange);
+  onViewChangeRef.current = props.onViewChange;
+  // 只在换文件或换视图时重置记下的位置，平时以滚动事件为准。
+  const restingRef = useRef(`${resumeView?.mode}\0${file.path}`);
+  useEffect(() => {
+    const resting = restingRef.current === `${viewMode}\0${file.path}`;
+    if (!resting) restingRef.current = "";
+    onViewChangeRef.current?.({ mode: viewMode, top: resting ? (resumeView?.top ?? 0) : 0 });
+  }, [viewMode, resumeView, file.path]);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
@@ -167,10 +185,17 @@ export function FilePreviewPane(props: {
     isJson && prettyJson && prettyJsonResult !== null ? prettyJsonResult : file.content;
 
   // 统一剥离 CRLF 的行尾 `\r`，避免缩进参考线断裂与缩进宽度误判。
-  const lines = useMemo(
+  const headLines = useMemo(
     () => (isBinary ? [] : displayedSource.split(/\r?\n/)),
     [isBinary, displayedSource],
   );
+  const {
+    lines,
+    hasMore,
+    clipped,
+    failed: moreFailed,
+    more,
+  } = useMoreLines(sessionId, file, headLines);
 
   const switchToSourceMode = useCallback(() => setViewMode("source"), []);
   const handleRecordLine = useCallback(
@@ -192,6 +217,12 @@ export function FilePreviewPane(props: {
     onRecordLine: handleRecordLine,
     onBack: props.onBack,
   });
+
+  // 查找时把没读到的部分也读完，特别大的文件只查已读部分，避免占满内存。
+  const searching = ctrl.searchOpen && ctrl.searchQuery !== "" && !isMdPreview;
+  useEffect(() => {
+    if (searching && file.size <= MAX_SEARCH_LOAD_BYTES) more();
+  }, [searching, file.size, more]);
 
   const fileScopeKey = `${file.path}:${Boolean(props.initialDiff)}:${Boolean(props.deleted)}`;
   const prevFileScopeRef = useRef(fileScopeKey);
@@ -388,6 +419,11 @@ export function FilePreviewPane(props: {
       ref={rootRef}
       tabIndex={-1}
       data-diff-search-scope=""
+      data-pane-detail={props.embeddedInSplit ? undefined : ""}
+      onScrollCapture={(e) => {
+        const el = e.target as HTMLElement;
+        if ("viewScroll" in el.dataset) props.onViewChange?.({ mode: viewMode, top: el.scrollTop });
+      }}
       className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={ctrl.isFullscreen || undefined}
       role={ctrl.isFullscreen ? "dialog" : undefined}
@@ -399,7 +435,9 @@ export function FilePreviewPane(props: {
         active={active}
         filePath={file.path}
         binary={isBinary}
-        truncated={file.truncated}
+        truncated={file.truncated && !isBinary && effectiveViewMode === "preview"}
+        canCopyAll={!hasMore && !clipped}
+        size={file.size}
         isExternal={isExternal}
         deleted={props.deleted}
         gitStatus={gitStatus}
@@ -425,7 +463,9 @@ export function FilePreviewPane(props: {
         onMenuDemand={handleMenuDemand}
         targetLine={ctrl.activeSearchLine ?? activeTargetLine}
         highlightEndLine={outlineJump ? undefined : highlightEndLine}
-        displayedSource={displayedSource}
+        onCopyAll={() =>
+          copyText(lines === headLines ? displayedSource : lines.join("\n"), "已复制文件内容")
+        }
         review={props.review}
         onStepReview={props.onStepReview}
         onBack={props.onBack}
@@ -445,6 +485,7 @@ export function FilePreviewPane(props: {
           query={ctrl.searchQuery}
           total={ctrl.searchTotal}
           activeIndex={ctrl.searchActiveIndex}
+          truncated={hasMore && !isMdPreview}
           meta={!isMdPreview && ctrl.activeSearchLine ? `L${ctrl.activeSearchLine}` : undefined}
           placeholder="在文件内查找…"
           inputAriaLabel={isMdPreview ? "在渲染正文内查找" : "在文件内查找"}
@@ -488,7 +529,6 @@ export function FilePreviewPane(props: {
           fallbackDiff={props.fallbackDiff}
           autoOpened={diffAutoOpened}
           layout={canSplitDiff ? diffLayout : "unified"}
-          sourceContent={!props.deleted && !isBinary && !file.truncated ? file.content : null}
           searchOpen={ctrl.searchOpen}
           onSearchOpenChange={ctrl.setSearchOpen}
           searchFocusTick={ctrl.searchFocusTick}
@@ -527,13 +567,15 @@ export function FilePreviewPane(props: {
             html={file.content}
             active={active}
             refreshTick={refreshTick}
+            initialTop={resumeView?.mode === "preview" ? resumeView.top : 0}
+            onScrollTop={(top) => props.onViewChange?.({ mode: viewMode, top })}
             onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
             onOpenLocal={handleOpenPreviewLocal}
           />
         )
       ) : isMarkdown && effectiveViewMode === "preview" ? (
-        <div className={styles.mdWrap}>
+        <div className={styles.mdWrap} data-view-scroll="">
           <Markdown
             containerRef={mdRootRef}
             text={file.content}
@@ -552,7 +594,7 @@ export function FilePreviewPane(props: {
               <span>仅展示前 200 行</span>
             </div>
           ) : null}
-          <div className={styles.tableWrap}>
+          <div className={styles.tableWrap} data-view-scroll="">
             <table className={styles.csvTable}>
               <thead>
                 <tr>
@@ -587,6 +629,14 @@ export function FilePreviewPane(props: {
           matchedLineSet={ctrl.matchedLineSet}
           activeSearchLine={ctrl.activeSearchLine}
           searchJumpKey={ctrl.searchJumpKey}
+          onNeedMore={hasMore && !moreFailed ? more : undefined}
+          footer={
+            moreFailed ? (
+              <PaneError text="后面的内容读取失败" onRetry={handleRefresh} />
+            ) : hasMore ? (
+              <LoadingSpin />
+            ) : null
+          }
         />
       )}
     </div>

@@ -110,7 +110,7 @@ describe("核心交互与工作区能力回归", () => {
     expect(screen.getByText("config.py")).toBeTruthy();
     expect(screen.getByText("README.md")).toBeTruthy();
 
-    // 点击文件行直达 Diff 审阅视图（附带本轮 fallbackDiff），点右侧源文件图标打开源码视图。
+    // 点击文件行直达 Diff 审阅视图（附带本轮 fallbackDiff）。列表不再提供单独的源文件入口。
     fireEvent.click(screen.getByTitle("审阅 src/app.ts 的代码变更"));
     expect(useMesh.getState().fileOpenRequest).toMatchObject({
       sessionId: "s1",
@@ -119,12 +119,7 @@ describe("核心交互与工作区能力回归", () => {
     });
     expect(useMesh.getState().fileOpenRequest?.fallbackDiff).toContain("+const c = 3;");
 
-    fireEvent.click(screen.getByTitle("查看源文件 src/config.py"));
-    expect(useMesh.getState().fileOpenRequest).toMatchObject({
-      sessionId: "s1",
-      path: "src/config.py",
-    });
-    expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
+    expect(screen.queryByTitle("查看源文件 src/config.py")).toBeNull();
     view.unmount();
   });
 
@@ -347,7 +342,7 @@ describe("核心交互与工作区能力回归", () => {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
 
     render(<TasksTab session={s1} active={true} />);
-    fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
+    fireEvent.click(screen.getByRole("button", { name: /进程/ }));
     await waitFor(() => expect(screen.getByText(":5173")).toBeTruthy());
 
     fireEvent.click(screen.getByTitle("在网页面板打开 http://127.0.0.1:5173"));
@@ -513,9 +508,9 @@ describe("核心交互与工作区能力回归", () => {
     ]);
 
     render(<TurnChangesBar sessionId="s-ext" parts={parts} />);
+    // 只改了 1 个文件：点卡片直接打开，不展开列表。
     fireEvent.click(screen.getByRole("button", { name: /修改了 1 个文件/ }));
-    expect(screen.queryByRole("button", { name: /查看源文件/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /helper\.py.*查看/ }));
+    expect(screen.queryByTitle(/helper\.py/)).toBeNull();
     expect(useMesh.getState().fileOpenRequest?.path).toBe("/Users/me/notes/scripts/helper.py");
     expect(useMesh.getState().fileOpenRequest?.initialDiff).toBeUndefined();
   });

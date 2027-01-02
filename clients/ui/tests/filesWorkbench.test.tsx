@@ -1,6 +1,16 @@
 // 工作区「文件」宽屏双栏工作台、多文件标签栏与符号引用搜索联动测试。
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeCodeReaderScopeKey, useCodeReader } from "../src/state/codeReader";
 import { usePrefs } from "../src/state/prefs";
@@ -10,6 +20,7 @@ import { openWorkspaceFile, openWorkspaceSearch } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { computeTabParents } from "../src/views/workspace/OpenFileTabs";
+import { useMoreLines } from "../src/views/workspace/useMoreLines";
 import { testFile as makeFile } from "./fixtures/domain";
 import { bootMockBridge } from "./fixtures/stubs";
 
@@ -292,38 +303,40 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
-  it("切走会话再切回时宽屏工作台按已保存激活标签自动恢复文件正文，不残留空白引导页", async () => {
-    const restoreWidth = mockContainerWidth(960);
+  it.each([520, 960])("面板宽 %i 时切走会话再切回，仍在看刚才的文件", async (width) => {
+    const restoreWidth = mockContainerWidth(width);
     try {
       const otherSession: Session = { ...session, id: "s-other", title: "另一个会话" };
       vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
         path: "",
         entries: [makeEntry("hw/tree_hub.sv")],
       });
-      const readSpy = vi
-        .spyOn(workspace, "readWorkspaceFile")
-        .mockResolvedValue(makeFile("hw/tree_hub.sv", "module tree_hub; endmodule\n"));
+      vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(
+        makeFile("hw/tree_hub.sv", "module tree_hub; endmodule\n"),
+      );
+      const line = () => view.container.querySelector('[data-code-line="1"]');
 
       const view = render(<FilesTab session={session} />);
       fireEvent.click(await view.findByText("tree_hub.sv"));
-      await waitFor(() =>
-        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-          "module tree_hub",
-        ),
-      );
-      expect(readSpy).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(line()?.textContent).toContain("module tree_hub"));
+      view.rerender(<FilesTab session={otherSession} />);
+      expect(line()).toBeNull();
 
-      // 切换到其他会话再切回原会话：FilesPane 卸载重挂，仍应自动重读 tree_hub.sv 而非落回空白引导态
+      // 回来的第一帧就是原文件，随后按磁盘内容更新。
+      vi.mocked(workspace.readWorkspaceFile).mockResolvedValue(
+        makeFile("hw/tree_hub.sv", "module tree_hub_v2; endmodule\n"),
+      );
+      view.rerender(<FilesTab session={session} />);
+      expect(line()?.textContent).toContain("module tree_hub;");
+      await waitFor(() => expect(line()?.textContent).toContain("module tree_hub_v2"));
+
+      if (width >= 720) return;
+      // 主动回到目录树后，切走再回来停在目录树。
+      fireEvent.click(view.getByTitle("返回文件树"));
       view.rerender(<FilesTab session={otherSession} />);
       view.rerender(<FilesTab session={session} />);
-
-      await waitFor(() =>
-        expect(view.container.querySelector('[data-code-line="1"]')?.textContent).toContain(
-          "module tree_hub",
-        ),
-      );
-      expect(view.container.querySelector("[data-files-empty]")).toBeNull();
-      expect(readSpy).toHaveBeenCalledTimes(2);
+      await view.findByRole("treeitem", { name: /tree_hub\.sv/ });
+      expect(line()).toBeNull();
     } finally {
       restoreWidth();
     }
@@ -408,7 +421,101 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
-  it("窄屏单栏点击文件时不插入顶部跳动提示，返回目录后也不保留常态深色选中底", async () => {
+  it("超过首段的大文件往下滚会自动接着读，读到末尾为止，切走再回来仍在原处", async () => {
+    const all = Array.from({ length: 3000 }, (_, i) => `row ${i + 1}`);
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    // 首段停在第 1000 行中间
+    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue({
+      ...makeFile("big.log", `${all.slice(0, 999).join("\n")}\nrow 1`),
+      size: 5_000_000,
+      truncated: true,
+    });
+    const readLines = vi
+      .spyOn(workspace, "readWorkspaceLines")
+      .mockImplementation(async (_sid, _version, start) => ({
+        start,
+        total: all.length,
+        size: 5_000_000,
+        lines: all.slice(start - 1, start + 999),
+        clipped: false,
+      }));
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    try {
+      openWorkspaceFile(session.id, "big.log");
+      const view = render(<FilesTab session={session} />);
+      const wrap = () => view.container.querySelector<HTMLElement>('[class*="codeWrap"]')!;
+      const scrollTo = (line: number) => {
+        wrap().scrollTop = line * 19;
+        fireEvent.scroll(wrap());
+      };
+      const shows = (line: number) =>
+        waitFor(() =>
+          expect(view.container.querySelector(`[data-code-line="${line}"]`)?.textContent).toBe(
+            `${line}row ${line}`,
+          ),
+        );
+      await shows(1);
+      expect(readLines).not.toHaveBeenCalled();
+      for (const line of [999, 1000, 1990, 2999]) {
+        scrollTo(line);
+        await shows(line);
+      }
+      await shows(3000);
+      expect(readLines.mock.calls.map((c) => c[2])).toEqual([1000, 2000, 3000]);
+
+      const other: Session = { ...session, id: "s-other" };
+      view.rerender(<FilesTab session={other} />);
+      view.rerender(<FilesTab session={session} />);
+      await waitFor(() => expect(wrap().scrollTop).toBe(2999 * 19));
+      await shows(3000);
+    } finally {
+      height.mockRestore();
+    }
+  });
+
+  it("向下滚动后面板重绘，切会话再切回仍停在原处", async () => {
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(makeFile("notes.md", "# hello"));
+
+    openWorkspaceFile(session.id, "notes.md");
+    const view = render(<FilesTab session={session} />);
+    await view.findByText("hello");
+    const wrap = () => view.container.querySelector<HTMLElement>("[data-view-scroll]")!;
+    wrap().scrollTop = 120;
+    fireEvent.scroll(wrap());
+    // 切到别的工作区标签页只是重绘，不能把记下的位置清掉。
+    view.rerender(<FilesTab session={session} active={false} />);
+    view.rerender(<FilesTab session={{ ...session, id: "s-other" }} />);
+    view.rerender(<FilesTab session={session} />);
+    await waitFor(() => expect(wrap().scrollTop).toBe(120));
+  });
+
+  it("一行就有几兆的文件：已读到的部分不变少，行尾标明没读完，后面的行照常接上", async () => {
+    const head = "x".repeat(4000);
+    const file = { ...makeFile("min.js", head), size: 5_000_000, truncated: true };
+    vi.spyOn(workspace, "readWorkspaceLines").mockResolvedValue({
+      start: 1,
+      total: 2,
+      size: 5_000_000,
+      lines: [`${"x".repeat(1000)}…`, "end"],
+      clipped: true,
+    });
+    const { result } = renderHook(() =>
+      useMoreLines(
+        session.id,
+        file,
+        useMemo(() => [head], []),
+      ),
+    );
+    act(() => result.current.more());
+    await waitFor(() => expect(result.current.hasMore).toBe(false));
+    expect(result.current.failed).toBe(false);
+    expect(result.current.lines).toEqual([`${head}…`, "end"]);
+    // 界面上的内容不完整，顶栏据此不提供「复制全文」。
+    expect(result.current.clipped).toBe(true);
+  });
+
+  it("窄栏从对话或目录树打开文件，内容没到之前不露出目录树，返回后目录树不留选中底", async () => {
     const restoreWidth = mockContainerWidth(390);
     try {
       vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
@@ -423,25 +530,21 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
           }),
       );
 
+      openWorkspaceFile(session.id, "README.md");
       const view = render(<FilesTab session={session} />);
-      const tree = await view.findByRole("tree", { name: "工作区文件树" });
-      const rowBtn = await within(tree).findByRole("treeitem", { name: /README\.md/ });
-      fireEvent.click(rowBtn);
-
-      // 加载期间仅在行内显示省略号，不得在目录树上方插入「正在读取文件…」导致整页下跳。
-      expect(view.queryByText("正在读取文件…")).toBeNull();
-      expect(rowBtn.textContent).toContain("…");
-
-      await act(async () => {
-        resolveFile(makeFile("README.md", "# hello\n"));
-        await Promise.resolve();
-      });
-      const backBtn = await view.findByRole("button", { name: "返回文件树" });
-      fireEvent.click(backBtn);
-
-      const rowAfterBack = await within(tree).findByRole("treeitem", { name: /README\.md/ });
-      expect(rowAfterBack.getAttribute("aria-selected")).toBeNull();
-      expect(rowAfterBack.closest('[data-active="true"]')).toBeNull();
+      const shownTree = () => view.queryByRole("tree", { name: "工作区文件树" });
+      const head = () => view.container.querySelector("[data-detail-head]");
+      expect(head()?.textContent).toContain("README.md");
+      for (let i = 0; i < 2; i += 1) {
+        await act(async () => undefined);
+        expect(shownTree()).toBeNull();
+        await act(async () => resolveFile(makeFile("README.md", "# hello\n")));
+        await view.findByText("hello");
+        fireEvent.click(view.getByTitle(/^返回/));
+        const row = await view.findByRole("treeitem", { name: /README\.md/ });
+        expect(row.getAttribute("aria-selected")).toBeNull();
+        if (i === 0) fireEvent.click(row);
+      }
     } finally {
       restoreWidth();
     }

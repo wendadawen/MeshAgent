@@ -50,42 +50,43 @@
 }
 
 .gitRoot {
-  container-type: inline-size;
   background: transparent;
 }
 
 .gitHeader {
-  flex-wrap: nowrap;
+  display: flex;
+  flex: none;
   align-items: center;
   gap: 4px;
-  min-width: 0;
-  overflow: hidden;
-  padding: 5px 8px;
+  height: 38px;
+  padding: 0 8px;
 }
 
-.branchSelect {
-  flex: 1 1 0;
+/* 当前分支是列表的第一行灰字，跟着提交一起滑走。 */
+.branchRow {
+  flex: none;
   min-width: 0;
-  overflow: hidden;
+  padding: 0 8px;
 }
 
-.branchSelect button[aria-haspopup="listbox"] {
+.branchRow button[aria-haspopup="listbox"] {
   width: auto;
   max-width: 100%;
-  height: 28px;
-  padding: 0 6px;
+  height: 26px;
+  padding: 0 4px;
   border-radius: var(--radius-sm);
   background: transparent;
   box-shadow: none;
-  font-weight: 500;
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
 }
 
 .subTabs {
   display: flex;
-  flex: none;
+  flex: 1;
   align-items: center;
   gap: 2px;
-  padding: 0 8px 6px;
+  min-width: 0;
 }
 
 .subTab {
@@ -109,23 +110,10 @@
   color: var(--color-text);
 }
 
-.subTabDot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--color-warn);
-}
-
 .subTabCount {
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-4);
-}
-
-.subTabOn .subTabCount {
   color: var(--color-text-3);
 }
 
@@ -199,27 +187,19 @@
   min-height: 20px;
 }
 
-.commitChev {
+.commitAge {
   flex: none;
-  color: var(--color-text-4);
-  opacity: 0.7;
-}
-
-.commitRowOpen .commitChev {
-  color: var(--color-accent);
-  opacity: 1;
-}
-
-.commitText,
-.commitMeta {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
 }
 
 .commitText {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .commitRowOpen .commitText {
@@ -274,14 +254,6 @@
 }
 
 /* 宽屏分栏左侧提交图谱：沿用单行顶栏与 28px 单行提交。 */
-[data-split-git="true"] .gitHeader {
-  padding: 5px 8px;
-}
-
-[data-split-git="true"] .branchSelect button[aria-haspopup="listbox"] {
-  height: 26px;
-}
-
 [data-split-git="true"] .commitCard {
   padding: 4px;
 }
@@ -307,20 +279,6 @@
 [data-split-git="true"] .expandedWrap {
   gap: 5px;
   padding-inline: 4px 4px;
-}
-
-.commitMeta {
-  display: none;
-  flex: none;
-  max-inline-size: 28%;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-@container (min-width: 40rem) {
-  .commitMeta {
-    display: block;
-  }
 }
 
 .expandedWrap {
@@ -355,8 +313,7 @@
   color: var(--color-text-4);
 }
 
-.moreLink,
-.moreRetry {
+.moreLink {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
@@ -367,12 +324,7 @@
   transition: color 0.14s var(--ease);
 }
 
-.moreRetry {
-  color: var(--color-err-fg);
-}
-
-.moreLink:disabled,
-.moreRetry:disabled {
+.moreLink:disabled {
   opacity: 0.45;
   pointer-events: none;
 }
@@ -399,8 +351,7 @@
 
 @media (max-width: 959px), (pointer: coarse) {
   .gitHeader {
-    gap: 4px;
-    padding: 5px 8px;
+    height: 40px;
   }
 
   .commitRow {
@@ -413,17 +364,7 @@
     font-size: var(--fs-ui);
   }
 
-  .branchSelect button[aria-haspopup="listbox"] {
-    position: relative;
+  .branchRow button[aria-haspopup="listbox"] {
     height: 32px;
-    min-height: 32px;
-    border-radius: var(--radius-sm);
-    font-size: var(--fs-ui);
-  }
-
-  .branchSelect button[aria-haspopup="listbox"]::before {
-    content: "";
-    position: absolute;
-    inset: -6px 0;
   }
 }

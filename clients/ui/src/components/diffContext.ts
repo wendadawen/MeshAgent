@@ -1,34 +1,26 @@
-// 纯函数 Diff 上下文按需展开（±20 行）与 Diff 内搜索匹配/高亮叠加引擎。
+// 纯函数：把补丁拼成整个文件，以及 Diff 内搜索匹配/高亮叠加引擎。
 
 import { cloneElement, createElement, isValidElement, type ReactNode } from "react";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
 import { splitDiffLinePrefix, type SideBySideRow, type WordDiffSegment } from "./diffWord";
 
-export const EXPAND_CHUNK_SIZE = 20;
-
-export type ExpandDirection = "up" | "down" | "all";
-
-export interface DiffGapDescriptor {
-  id: string;
-  position: "top" | "between" | "bottom";
-  oldStart: number;
-  newStart: number;
-  hiddenCount: number;
+/** 文件某一版本的一段连续行；total 是整个文件的行数。 */
+export interface SourcePage {
+  start: number;
+  total: number;
+  /** 整个文件的字节数。 */
+  size: number;
+  lines: string[];
 }
 
-export interface GapExpansion {
-  fromTop: number;
-  fromBottom: number;
+export type ReadSource = (start: number) => Promise<SourcePage>;
+/** 已读到的补行正文，按新文件行号取。 */
+export type SourceText = ReadonlyMap<number, string>;
+
+export interface DiffDisplayItem {
+  line: ParsedDiffLine;
+  origIndex?: number;
 }
-
-export type GapExpansionMap = Readonly<Record<string, GapExpansion>>;
-
-export type DiffDisplayItem =
-  | { kind: "line"; line: ParsedDiffLine; origIndex?: number; expanded?: boolean }
-  | { kind: "gap"; gap: DiffGapDescriptor };
-
-export type ExpandedSideBySideRow =
-  SideBySideRow | { kind: "gap"; key: string; gap: DiffGapDescriptor };
 
 export interface DiffSearchMatch {
   index: number;
@@ -49,258 +41,144 @@ export interface LineSearchRange {
   matchIndex?: number;
 }
 
-interface StandardHunkSpan {
-  hunkLineIdx: number;
+interface HunkSpan {
+  lineIdx: number;
+  bodyEnd: number;
   oldStart: number;
-  oldCount: number;
   newStart: number;
-  newCount: number;
-  /** Hunk 起始处对应的首个未变行 1-based 锚点（count===0 时 Git start 指向前一行，故 +1 消除 off-by-1）。 */
-  oldAnchor: number;
-  newAnchor: number;
-  oldEndExcl: number;
-  newEndExcl: number;
-  bodyEndIdx: number;
+  /** 本段正文实际走到的下一行，截断的补丁以实际为准。 */
+  oldEnd: number;
+  newEnd: number;
+  complete: boolean;
 }
 
 const STD_HUNK_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
 
-/** 将文件源码文本按行拆分（剥离末尾单个换行符，使数组长度与 Git 行号严格一致）。 */
-export function splitSourceLines(content: string): string[] {
-  if (!content) return [];
-  const normalized = content.replace(/\r\n/g, "\n");
-  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
-  return trimmed.split("\n");
-}
-
-function parseStandardHunk(
-  text: string,
-): Omit<StandardHunkSpan, "hunkLineIdx" | "bodyEndIdx"> | null {
-  const m = STD_HUNK_RE.exec(text);
-  if (!m) return null;
-  const oldStart = Number.parseInt(m[1] ?? "0", 10);
-  const oldCount = m[2] !== undefined ? Number.parseInt(m[2], 10) : 1;
-  const newStart = Number.parseInt(m[3] ?? "0", 10);
-  const newCount = m[4] !== undefined ? Number.parseInt(m[4], 10) : 1;
-  const oldAnchor = oldCount === 0 ? oldStart + 1 : oldStart;
-  const newAnchor = newCount === 0 ? newStart + 1 : newStart;
-  return {
-    oldStart,
-    oldCount,
-    newStart,
-    newCount,
-    oldAnchor,
-    newAnchor,
-    oldEndExcl: oldAnchor + oldCount,
-    newEndExcl: newAnchor + newCount,
-  };
-}
-
-function emitExpandedSlice(
-  out: DiffDisplayItem[],
-  sourceLines: readonly string[],
-  oldStart: number,
-  newStart: number,
-  count: number,
-) {
-  for (let i = 0; i < count; i += 1) {
-    const newNo = newStart + i;
-    const oldNo = oldStart + i;
-    if (newNo < 1 || newNo > sourceLines.length) break;
-    out.push({
-      kind: "line",
-      expanded: true,
-      line: {
-        kind: "ctx",
-        oldLine: oldNo,
-        newLine: newNo,
-        text: ` ${sourceLines[newNo - 1] ?? ""}`,
-        targetLine: newNo,
-      },
-    });
-  }
-}
-
-function passthroughItems(lines: readonly ParsedDiffLine[]): DiffDisplayItem[] {
-  return lines.map((line, origIndex) => ({ kind: "line", line, origIndex }));
-}
-
-/** 计算单个 Diff 文件块注入上下文分隔行与已展开上下文行后的完整展示序列。 */
-export function expandBlockDisplayItems(
-  block: DiffFileBlock,
-  sourceLines: readonly string[] | null,
-  expansions: GapExpansionMap,
-  allowExpand: boolean,
-): DiffDisplayItem[] {
-  if (!allowExpand || block.lines.length === 0) return passthroughItems(block.lines);
-  const hunks: StandardHunkSpan[] = [];
-  for (let i = 0; i < block.lines.length; i += 1) {
-    const line = block.lines[i]!;
-    if (
-      line.kind === "meta" &&
-      (line.text.startsWith("Binary files ") || line.text.startsWith("GIT binary patch"))
-    ) {
-      return passthroughItems(block.lines);
-    }
+/** 解析标准补丁段；含二进制、合并补丁或行号倒退时返回 null，表示不能拼成整个文件。 */
+function parseHunks(block: DiffFileBlock): HunkSpan[] | null {
+  const hunks: HunkSpan[] = [];
+  const { lines } = block;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const cur = hunks.at(-1);
     if (line.kind === "hunk") {
-      const parsed = parseStandardHunk(line.text);
-      if (!parsed) return passthroughItems(block.lines);
-      hunks.push({ ...parsed, hunkLineIdx: i, bodyEndIdx: block.lines.length });
-    }
-  }
-  if (hunks.length === 0 || hunks.every((h) => h.newStart === 0 && h.newCount === 0)) {
-    return passthroughItems(block.lines);
-  }
-  for (let i = 0; i < hunks.length - 1; i += 1) {
-    hunks[i]!.bodyEndIdx = hunks[i + 1]!.hunkLineIdx;
-  }
-
-  const out: DiffDisplayItem[] = [];
-  const firstHunk = hunks[0]!;
-  for (let i = 0; i < firstHunk.hunkLineIdx; i += 1) {
-    out.push({ kind: "line", line: block.lines[i]!, origIndex: i });
-  }
-
-  // 首 hunk 上方隐藏区间（oldAnchor > 1 && newAnchor > 1）
-  let skipFirstHunkHeader = false;
-  if (firstHunk.oldAnchor > 1 && firstHunk.newAnchor > 1) {
-    const totalGap = Math.min(firstHunk.oldAnchor - 1, firstHunk.newAnchor - 1);
-    const gapId = `${block.key}:gap:top`;
-    const shown = sourceLines ? Math.min(expansions[gapId]?.fromBottom ?? 0, totalGap) : 0;
-    const remaining = totalGap - shown;
-    if (remaining > 0) {
-      out.push({
-        kind: "gap",
-        gap: {
-          id: gapId,
-          position: "top",
-          oldStart: firstHunk.oldAnchor - totalGap,
-          newStart: firstHunk.newAnchor - totalGap,
-          hiddenCount: remaining,
-        },
-      });
-    }
-    if (shown > 0 && sourceLines) {
-      emitExpandedSlice(
-        out,
-        sourceLines,
-        firstHunk.oldAnchor - shown,
-        firstHunk.newAnchor - shown,
-        shown,
-      );
-      skipFirstHunkHeader = true;
-    }
-  }
-
-  for (let hi = 0; hi < hunks.length; hi += 1) {
-    const cur = hunks[hi]!;
-    let skipHunkHeader = hi === 0 && skipFirstHunkHeader;
-
-    if (hi > 0) {
-      const prev = hunks[hi - 1]!;
-      const totalGap = Math.min(cur.oldAnchor - prev.oldEndExcl, cur.newAnchor - prev.newEndExcl);
-      if (totalGap > 0) {
-        const gapId = `${block.key}:gap:between:${hi}`;
-        const exp = expansions[gapId];
-        const fromTop = sourceLines ? Math.min(exp?.fromTop ?? 0, totalGap) : 0;
-        const fromBottom = sourceLines ? Math.min(exp?.fromBottom ?? 0, totalGap - fromTop) : 0;
-        const remaining = totalGap - fromTop - fromBottom;
-        if (fromTop > 0 && sourceLines) {
-          emitExpandedSlice(out, sourceLines, prev.oldEndExcl, prev.newEndExcl, fromTop);
-        }
-        if (remaining > 0) {
-          out.push({
-            kind: "gap",
-            gap: {
-              id: gapId,
-              position: "between",
-              oldStart: prev.oldEndExcl + fromTop,
-              newStart: prev.newEndExcl + fromTop,
-              hiddenCount: remaining,
-            },
-          });
-        }
-        if (fromBottom > 0 && sourceLines) {
-          emitExpandedSlice(
-            out,
-            sourceLines,
-            cur.oldAnchor - fromBottom,
-            cur.newAnchor - fromBottom,
-            fromBottom,
-          );
-        }
-        if (remaining === 0 || fromBottom > 0) skipHunkHeader = true;
+      const m = STD_HUNK_RE.exec(line.text);
+      if (!m) return null;
+      const oldCount = m[2] === undefined ? 1 : Number(m[2]);
+      const newCount = m[4] === undefined ? 1 : Number(m[4]);
+      // 行数为 0 时 Git 给的是前一行的行号，加 1 才是首个未变行。
+      const oldStart = Number(m[1]) + (oldCount === 0 ? 1 : 0);
+      const newStart = Number(m[3]) + (newCount === 0 ? 1 : 0);
+      if (oldCount + newCount === 0 || cur?.complete === false) return null;
+      if (oldStart < (cur?.oldEnd ?? 1) || newStart < (cur?.newEnd ?? 1)) return null;
+      if (oldStart - (cur?.oldEnd ?? 1) !== newStart - (cur?.newEnd ?? 1)) return null;
+      let oldEnd = oldStart;
+      let newEnd = newStart;
+      let bodyEnd = i + 1;
+      for (; bodyEnd < lines.length && lines[bodyEnd]!.kind !== "hunk"; bodyEnd += 1) {
+        const { kind } = lines[bodyEnd]!;
+        if (kind === "ctx" || kind === "del") oldEnd += 1;
+        if (kind === "ctx" || kind === "add") newEnd += 1;
       }
-    }
-
-    const startIdx = skipHunkHeader ? cur.hunkLineIdx + 1 : cur.hunkLineIdx;
-    for (let i = startIdx; i < cur.bodyEndIdx; i += 1) {
-      out.push({ kind: "line", line: block.lines[i]!, origIndex: i });
+      hunks.push({
+        lineIdx: i,
+        bodyEnd,
+        oldStart,
+        newStart,
+        oldEnd,
+        newEnd,
+        complete: oldEnd - oldStart === oldCount && newEnd - newStart === newCount,
+      });
+    } else if (
+      !cur &&
+      line.kind === "meta" &&
+      /^(Binary files |GIT binary patch)/.test(line.text)
+    ) {
+      return null;
     }
   }
+  return hunks.length > 0 ? hunks : null;
+}
 
-  // 末 hunk 下方隐藏区间（仅当源码总行数已知且存在后续行时展示）
-  const lastHunk = hunks[hunks.length - 1]!;
-  if (sourceLines && lastHunk.newEndExcl <= sourceLines.length) {
-    const totalGap = sourceLines.length - lastHunk.newEndExcl + 1;
-    const gapId = `${block.key}:gap:bottom`;
-    const shown = Math.min(expansions[gapId]?.fromTop ?? 0, totalGap);
-    const remaining = totalGap - shown;
-    if (shown > 0)
-      emitExpandedSlice(out, sourceLines, lastHunk.oldEndExcl, lastHunk.newEndExcl, shown);
-    if (remaining > 0) {
+const CONTEXT_LINES = 3;
+
+/** 补丁本身是否可能没带全文件；整文件补丁不必再读一次。 */
+export function needsSource(block: DiffFileBlock, truncated = false): boolean {
+  const hunks = parseHunks(block);
+  if (!hunks) return false;
+  const last = hunks.at(-1)!;
+  // 整个文件被删除时没有新版本可读。
+  if (last.newEnd <= 1) return false;
+  if (truncated || hunks.length > 1 || hunks[0]!.newStart > 1 || !last.complete) return true;
+  let trailing = 0;
+  while (block.lines[last.bodyEnd - 1 - trailing]?.kind === "ctx") trailing += 1;
+  return trailing === CONTEXT_LINES;
+}
+
+/** 把补丁拼成整个文件：缺的行按行号占位，正文读到后再填，行数和位置从一开始就不变。 */
+export function fillWholeFile(block: DiffFileBlock, total: number | null): DiffDisplayItem[] {
+  const hunks = parseHunks(block);
+  if (!hunks) return block.lines.map((line, origIndex) => ({ line, origIndex }));
+  const out: DiffDisplayItem[] = [];
+  const fill = (oldNo: number | null, newNo: number, count: number) => {
+    for (let i = 0; i < count; i += 1) {
+      const newLine = newNo + i;
       out.push({
-        kind: "gap",
-        gap: {
-          id: gapId,
-          position: "bottom",
-          oldStart: lastHunk.oldEndExcl + shown,
-          newStart: lastHunk.newEndExcl + shown,
-          hiddenCount: remaining,
+        line: {
+          kind: oldNo === null ? "add" : "ctx",
+          oldLine: oldNo === null ? null : oldNo + i,
+          newLine,
+          text: oldNo === null ? "+" : " ",
+          targetLine: newLine,
+          fill: true,
         },
       });
     }
+  };
+  let oldNo = 1;
+  let newNo = 1;
+  for (let i = 0; i < hunks[0]!.lineIdx; i += 1) out.push({ line: block.lines[i]!, origIndex: i });
+  for (const hunk of hunks) {
+    fill(oldNo, newNo, hunk.newStart - newNo);
+    for (let i = hunk.lineIdx + 1; i < hunk.bodyEnd; i += 1) {
+      out.push({ line: block.lines[i]!, origIndex: i });
+    }
+    oldNo = hunk.oldEnd;
+    newNo = hunk.newEnd;
   }
-
+  const last = hunks.at(-1)!;
+  const allNew = last.oldEnd === 1;
+  // 补丁在中途被截断时，后面还有没显示的改动，不能当作未变行补上。
+  if (total !== null && (last.complete || allNew))
+    fill(allNew ? null : oldNo, newNo, total - newNo + 1);
   return out;
 }
 
-/** 根据用户点击的展开方向更新区间展开状态（若剩余 ≤ 20 行则一次全部展开）。 */
-export function applyGapExpansion(
-  prev: GapExpansionMap,
-  gap: DiffGapDescriptor,
-  direction: ExpandDirection,
-): GapExpansionMap {
-  const cur = prev[gap.id] ?? { fromTop: 0, fromBottom: 0 };
-  const step =
-    direction === "all" || gap.hiddenCount <= EXPAND_CHUNK_SIZE
-      ? gap.hiddenCount
-      : EXPAND_CHUNK_SIZE;
-  const expandUp = direction === "up" || (direction === "all" && gap.position === "top");
-  return {
-    ...prev,
-    [gap.id]: expandUp
-      ? { fromTop: cur.fromTop, fromBottom: cur.fromBottom + step }
-      : { fromTop: cur.fromTop + step, fromBottom: cur.fromBottom },
-  };
+/** 读到的正文与补丁里的行对不上，说明文件在此期间又变了。 */
+export function sourceMatches(block: DiffFileBlock, page: SourcePage): boolean {
+  return block.lines.every((line) => {
+    if (line.newLine === null || (line.kind !== "ctx" && line.kind !== "add")) return true;
+    const text = page.lines[line.newLine - page.start];
+    return text === undefined || text.length > 10_000 || text === line.text.slice(1);
+  });
 }
 
-/** 由包含上下文分隔行与已展开行的展示序列构建 Side-by-Side 行模型（复用预计算的词级差异）。 */
-export function buildExpandedSideBySideRows(
+/** 取一行的展示文本；占位行返回读到的正文，还没读到为空。 */
+export function displayText(line: ParsedDiffLine, source?: SourceText): string {
+  return line.fill ? line.text + (source?.get(line.newLine ?? 0) ?? "") : line.text;
+}
+
+/** 由补全后的展示序列构建左右对照行模型（复用预计算的词级差异）。 */
+export function buildFilledSideBySideRows(
   items: readonly DiffDisplayItem[],
   wordDiffByIndex: ReadonlyMap<number, WordDiffSegment[]>,
   blockKey: string,
-): ExpandedSideBySideRow[] {
-  const rows: ExpandedSideBySideRow[] = [];
+): SideBySideRow[] {
+  const rows: SideBySideRow[] = [];
   let i = 0;
 
   while (i < items.length) {
     const item = items[i]!;
-    if (item.kind === "gap") {
-      rows.push({ kind: "gap", key: item.gap.id, gap: item.gap });
-      i += 1;
-      continue;
-    }
     const { line } = item;
     if (line.kind === "hunk" || line.kind === "meta") {
       rows.push({ kind: "span", key: `${blockKey}:s:${i}`, line });
@@ -324,14 +202,14 @@ export function buildExpandedSideBySideRows(
       const delStart = i;
       while (i < items.length) {
         const cur = items[i]!;
-        if (cur.kind !== "line" || cur.line.kind !== "del") break;
+        if (cur.line.kind !== "del") break;
         i += 1;
       }
       const delEnd = i;
       const addStart = i;
       while (i < items.length) {
         const cur = items[i]!;
-        if (cur.kind !== "line" || cur.line.kind !== "add") break;
+        if (cur.line.kind !== "add") break;
         i += 1;
       }
       const delCount = delEnd - delStart;
@@ -341,10 +219,10 @@ export function buildExpandedSideBySideRows(
       for (let k = 0; k < pairCount; k += 1) {
         const leftItem = k < delCount ? items[delStart + k] : undefined;
         const rightItem = k < addCount ? items[addStart + k] : undefined;
-        const left = leftItem?.kind === "line" ? leftItem.line : null;
-        const right = rightItem?.kind === "line" ? rightItem.line : null;
-        const leftIdx = leftItem?.kind === "line" ? (leftItem.origIndex ?? null) : null;
-        const rightIdx = rightItem?.kind === "line" ? (rightItem.origIndex ?? null) : null;
+        const left = leftItem?.line ?? null;
+        const right = rightItem?.line ?? null;
+        const leftIdx = leftItem?.origIndex ?? null;
+        const rightIdx = rightItem?.origIndex ?? null;
         const oldSegments = leftIdx !== null ? wordDiffByIndex.get(leftIdx) : undefined;
         const newSegments = rightIdx !== null ? wordDiffByIndex.get(rightIdx) : undefined;
         rows.push({
@@ -395,11 +273,15 @@ function findLineOccurrences(
   return hits;
 }
 
+const contentOf = (line: ParsedDiffLine, source?: SourceText): string =>
+  splitDiffLinePrefix(line, displayText(line, source)).content;
+
 /** 扫描 unified 模式可见代码行，返回最多 `maxMatches` 处命中位置。 */
 export function collectUnifiedSearchMatches(
   entries: ReadonlyArray<{ rowKey: string; line: ParsedDiffLine; flatIndex?: number }>,
   query: string,
   maxMatches = MAX_DIFF_SEARCH_MATCHES,
+  source?: SourceText,
 ): DiffSearchMatch[] {
   const lowerQuery = query.toLowerCase();
   if (!lowerQuery || maxMatches <= 0) return [];
@@ -408,7 +290,7 @@ export function collectUnifiedSearchMatches(
     if (matches.length >= maxMatches) break;
     const { kind } = entry.line;
     if (kind !== "add" && kind !== "del" && kind !== "ctx") continue;
-    const { content } = splitDiffLinePrefix(entry.line);
+    const content = contentOf(entry.line, source);
     for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
       matches.push({
         index: matches.length,
@@ -423,9 +305,10 @@ export function collectUnifiedSearchMatches(
 
 /** 扫描 split 模式可见配对行（ctx 仅计数一次并同步双侧高亮），返回最多 `maxMatches` 处命中。 */
 export function collectSplitSearchMatches(
-  blocksRows: ReadonlyArray<readonly ExpandedSideBySideRow[]>,
+  blocksRows: ReadonlyArray<readonly SideBySideRow[]>,
   query: string,
   maxMatches = MAX_DIFF_SEARCH_MATCHES,
+  source?: SourceText,
 ): DiffSearchMatch[] {
   const lowerQuery = query.toLowerCase();
   if (!lowerQuery || maxMatches <= 0) return [];
@@ -436,7 +319,7 @@ export function collectSplitSearchMatches(
       if (matches.length >= maxMatches) break;
       if (row.kind !== "pair") continue;
       if (row.left && row.right && row.left.kind === "ctx" && row.right.kind === "ctx") {
-        const { content } = splitDiffLinePrefix(row.right);
+        const content = contentOf(row.right, source);
         for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
           matches.push({
             index: matches.length,
@@ -448,13 +331,13 @@ export function collectSplitSearchMatches(
         continue;
       }
       if (row.left) {
-        const { content } = splitDiffLinePrefix(row.left);
+        const content = contentOf(row.left, source);
         for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
           matches.push({ index: matches.length, rowKey: `${row.key}:l`, ...hit });
         }
       }
       if (row.right && matches.length < maxMatches) {
-        const { content } = splitDiffLinePrefix(row.right);
+        const content = contentOf(row.right, source);
         for (const hit of findLineOccurrences(content, lowerQuery, maxMatches - matches.length)) {
           matches.push({ index: matches.length, rowKey: `${row.key}:r`, ...hit });
         }

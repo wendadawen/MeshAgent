@@ -275,6 +275,31 @@ async fn single_file_diffs_return_full_context_and_fallback_when_oversized() -> 
         !huge_detail.diff.contains("00000:"),
         "超 1 MiB 文件应自动回退标准上下文，不截断末尾改动"
     );
+
+    // 3) 回退后其余行按版本分段读取：提交、暂存区各读各的内容，行号与差异一致。
+    git(root, &["add", "huge.txt"]);
+    std::fs::write(root.join("huge.txt"), "磁盘上又改过\n")?;
+    let parent = format!("{}^", huge_sha.trim());
+    let parent = run_git_stdout(root, &["rev-parse", &parent]).await?;
+    for (rev, tail) in [
+        (parent.trim(), "TAIL_OLD_MARKER"),
+        (huge_sha.trim(), "TAIL_NEW_MARKER"),
+        ("", "TAIL_NEW_MARKER"),
+    ] {
+        let head = ops.git_file_lines(root, "huge.txt", true, rev, 1).await?;
+        assert_eq!(head.total, 11_501);
+        assert!(head.lines[0].starts_with("00000:"));
+        let last = ops
+            .git_file_lines(root, "huge.txt", true, rev, 11_500)
+            .await?;
+        assert_eq!(last.lines.len(), 2);
+        assert_eq!(last.lines[1], tail);
+    }
+    assert!(
+        ops.git_file_lines(root, "missing.txt", true, "", 1)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 

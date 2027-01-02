@@ -116,6 +116,7 @@ pub(super) fn is_heavy_read_command(command: &mesh_protocol::Command) -> bool {
             | C::GetCollabTurnEvents { .. }
             | C::WorkspaceReadFile { .. }
             | C::WorkspaceReadFileChunk { .. }
+            | C::WorkspaceReadLines { .. }
             | C::WorkspaceSearchFiles { .. }
             | C::WorkspaceGitGraph { .. }
             | C::WorkspaceGitDiff { .. }

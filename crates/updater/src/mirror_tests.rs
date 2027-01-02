@@ -148,11 +148,7 @@ fn release_asset_url_must_match_repository() {
 }
 
 #[test]
-fn endpoint_download_url_must_match_configured_release_repo() {
-    let endpoints = vec![
-        Url::parse("https://github.com/wendadawen/MeshAgent/releases/latest/download/latest.json")
-            .unwrap(),
-    ];
+fn release_asset_url_must_match_configured_release_repo() {
     let tagged = Url::parse(
         "https://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
     )
@@ -161,8 +157,7 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         "https://github.com/wendadawen/MeshAgent/releases/latest/download/MeshAgent.app.tar.gz",
     )
     .unwrap();
-    assert!(is_allowed_endpoint_download(&endpoints, &tagged));
-    assert!(is_allowed_endpoint_download(&endpoints, &latest));
+    assert!(is_allowed_release_asset("wendadawen/MeshAgent", &tagged));
 
     for rejected in [
         "http://github.com/wendadawen/MeshAgent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
@@ -200,10 +195,6 @@ fn endpoint_download_url_must_match_configured_release_repo() {
     ] {
         let url = Url::parse(rejected).unwrap();
         assert!(
-            !is_allowed_endpoint_download(&endpoints, &url),
-            "应拒绝非法更新下载地址: {rejected}"
-        );
-        assert!(
             !is_allowed_release_asset("wendadawen/MeshAgent", &url),
             "发布资产校验应拒绝非法地址: {rejected}"
         );
@@ -220,7 +211,6 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         "wendadawen/MeshAgent",
         &upper_host
     ));
-    assert!(is_allowed_endpoint_download(&endpoints, &upper_host));
     // GitHub owner/repo 大小写不敏感，必须放行合法资产。
     let mixed_repo = Url::parse(
         "https://github.com/Wendadawen/meshagent/releases/download/v0.5.32/MeshAgent.app.tar.gz",
@@ -230,24 +220,6 @@ fn endpoint_download_url_must_match_configured_release_repo() {
         "wendadawen/MeshAgent",
         &mixed_repo
     ));
-    assert!(is_allowed_endpoint_download(&endpoints, &mixed_repo));
-    // 空端点、无效端点或非 /releases/download/ 路径形状必须显式拒绝。
-    assert!(!is_allowed_endpoint_download(&[], &tagged));
-    let non_gh = vec![Url::parse("https://example.com/latest.json").unwrap()];
-    assert!(!is_allowed_endpoint_download(&non_gh, &tagged));
-    for bad_ep in [
-        "https://github.com/wendadawen/MeshAgent/releases",
-        "https://github.com/wendadawen/MeshAgent/releases/edit/v1.0.0",
-        "https://github.com/wendadawen/MeshAgent/releases/download/v1.0.0",
-        "https://github.com/wendadawen/MeshAgent/releases/latest/download/a/extra",
-    ] {
-        let ep = Url::parse(bad_ep).unwrap();
-        assert_eq!(
-            github_repo_from_endpoint(&ep),
-            None,
-            "必须拒绝非法端点路径形状: {bad_ep}"
-        );
-    }
 }
 
 #[test]
@@ -269,14 +241,6 @@ fn custom_mode_never_falls_back_to_builtin_mirrors_and_probe_policy_matches() {
         "https://my-mirror.example.com/"
     )));
     assert!(!should_probe_next_after_non_newer(None));
-    #[cfg(feature = "desktop")]
-    {
-        let ep = crate::desktop_default_endpoint().expect("默认端点有效");
-        assert_eq!(
-            github_repo_from_endpoint(&ep).as_deref(),
-            Some(crate::github_repo())
-        );
-    }
 }
 
 #[tokio::test]

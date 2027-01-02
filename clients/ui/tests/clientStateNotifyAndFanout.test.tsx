@@ -109,7 +109,7 @@ describe("多子会话并发扇出限流与增量刷新回归", () => {
     expect(spy).toHaveBeenCalledWith("child-5");
   });
 
-  it("批量失败去重不刷屏，且 rate_limited 不再误报为会话正在生成", async () => {
+  it("批量失败只在原处报一条，且 rate_limited 不再误报为会话正在生成", async () => {
     expect(errorText(fail("rate_limited", "在途并发请求过多，请稍后重试"))).toBe(
       "请求过于频繁，请稍后重试",
     );
@@ -117,11 +117,11 @@ describe("多子会话并发扇出限流与增量刷新回归", () => {
       fail("rate_limited", "在途并发请求过多，请稍后重试"),
     );
 
-    render(<TasksTab session={parent} />);
-    await waitFor(() => {
-      expect(useMesh.getState().toasts.length).toBe(1);
-    });
-    expect(useMesh.getState().toasts[0]?.text).toBe("请求过于频繁，请稍后重试");
+    const view = render(<TasksTab session={parent} />);
+    const alert = await view.findByRole("alert");
+    expect(alert.textContent).toContain("请求过于频繁，请稍后重试");
+    expect(view.getAllByRole("alert")).toHaveLength(1);
+    expect(useMesh.getState().toasts).toHaveLength(0);
   });
 
   it("buildArchivePlan 核查 40 个子会话后台任务时同样受有界并发约束", async () => {

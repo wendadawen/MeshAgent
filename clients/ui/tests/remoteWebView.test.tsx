@@ -1,9 +1,10 @@
 // 移动端/远端只读网页画面（RemoteWebView 与 Workspace 入口）测试：
-// 覆盖移动端网页入口、离线/无标签空态、单/多标签防闪烁切换、自适应轮询、暂停/手动刷新、后台停轮询与跨会话防串帧。
+// 覆盖移动端网页入口、离线/无标签空态、单/多标签防闪烁切换、点开放大、自适应轮询、手动刷新、后台停轮询与跨会话防串帧。
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Command, RemoteBrowserSnapshot, Reply } from "../src/protocol";
+import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { useMesh } from "../src/state/store";
 import * as workspace from "../src/state/workspace";
@@ -109,7 +110,8 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     });
     expect(snapshotCalls).toHaveLength(1);
     expect(snapshotCalls[0]?.session_id).toBe("s1");
-    // 单标签不展示多余切换行。
+    // 单标签只显示标题，不展示切换行。
+    expect(screen.getByText("文档中心")).toBeTruthy();
     expect(screen.queryByRole("tablist", { name: "远程网页标签" })).toBeNull();
 
     // 切到「文件」标签后不再继续拉取。
@@ -200,6 +202,8 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
       expect(img.src).toBe("data:image/jpeg;base64,RkFNRTE=");
     });
     expect(screen.getByRole("tablist", { name: "远程网页标签" })).toBeTruthy();
+    // 多标签只显示标签行，不再重复一行标题。
+    expect(screen.getAllByText("标签一")).toHaveLength(1);
 
     fireEvent.click(screen.getByRole("tab", { name: "标签二" }));
     await waitFor(() => expect(snapshotCalls.at(-1)?.tab_id).toBe("tab-2"));
@@ -254,7 +258,7 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     expect(snapshotCalls).toHaveLength(1);
   });
 
-  it("按运行态/空闲态自适应轮询（1.2s / 4s），支持暂停、手动刷新与退后台停轮询", async () => {
+  it("按运行态/空闲态自适应轮询（1.2s / 4s），支持点开放大与退后台停轮询", async () => {
     vi.useFakeTimers();
     const s1 = testSession({ id: "s1", status: "running" });
     const { snapshotCalls } = bootMobileBridge(() => ({
@@ -298,26 +302,20 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     });
     expect(snapshotCalls).toHaveLength(3);
 
-    // 暂停自动刷新后不再轮询，但手动刷新仍可触发一次。
-    fireEvent.click(screen.getByRole("button", { name: "暂停自动刷新" }));
+    // 点画面放大查看：定格这一帧并停止轮询，系统返回键退回后立即续拉。
+    fireEvent.click(screen.getByRole("button", { name: "放大查看" }));
+    expect(screen.getByRole("toolbar", { name: "图片缩放工具栏" })).toBeTruthy();
     await act(async () => {
       vi.advanceTimersByTime(10_000);
       await flushMicrotasks();
     });
     expect(snapshotCalls).toHaveLength(3);
-
-    fireEvent.click(screen.getByRole("button", { name: "刷新画面" }));
     await act(async () => {
+      expect(dispatchBack()).toBe(true);
       await flushMicrotasks();
     });
+    expect(screen.queryByRole("toolbar", { name: "图片缩放工具栏" })).toBeNull();
     expect(snapshotCalls).toHaveLength(4);
-
-    // 继续自动刷新立即拉取一次。
-    fireEvent.click(screen.getByRole("button", { name: "继续自动刷新" }));
-    await act(async () => {
-      await flushMicrotasks();
-    });
-    expect(snapshotCalls).toHaveLength(5);
 
     // 应用退后台立即停轮询，回前台恢复拉取。
     await act(async () => {
@@ -327,7 +325,7 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
       vi.advanceTimersByTime(10_000);
       await flushMicrotasks();
     });
-    expect(snapshotCalls).toHaveLength(5);
+    expect(snapshotCalls).toHaveLength(4);
 
     await act(async () => {
       setDocumentHidden(false);
@@ -335,7 +333,7 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     await act(async () => {
       await flushMicrotasks();
     });
-    expect(snapshotCalls).toHaveLength(6);
+    expect(snapshotCalls).toHaveLength(5);
   });
 
   it("切换会话时丢弃旧会话在途快照回包，防止跨会话串帧", async () => {

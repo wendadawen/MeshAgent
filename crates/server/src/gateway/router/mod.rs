@@ -383,6 +383,24 @@ async fn dispatch_inner(
             let active = require_active_session(state, &session_id).await?;
             workspace::read_file_chunk(state, &active.id, &path, offset, revision.as_deref()).await
         }
+        C::WorkspaceReadLines {
+            session_id,
+            path,
+            path_in_repo,
+            rev,
+            start,
+        } => {
+            let active = require_active_session(state, &session_id).await?;
+            workspace::read_lines(
+                state,
+                &active.id,
+                &path,
+                path_in_repo,
+                rev.as_deref(),
+                start,
+            )
+            .await
+        }
         C::WorkspaceSearchFiles { session_id, query } => {
             let active = require_active_session(state, &session_id).await?;
             workspace::search_files(state, &active.id, &query, conn_id).await

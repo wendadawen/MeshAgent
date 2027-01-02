@@ -193,7 +193,7 @@ fn open_regular_file_sync(
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    super::external_files::apply_no_follow_nonblock(&mut options);
+    crate::fs_util::apply_no_follow_nonblock(&mut options);
     let file = options.open(path).map_err(io_error)?;
     let after = file.metadata().map_err(io_error)?;
     if !after.is_file() {
@@ -269,6 +269,17 @@ pub(super) async fn read_file_chunk(
         offset,
         data_base64: BASE64.encode(bytes),
     })
+}
+
+pub(super) async fn read_file_lines(
+    path: &Path,
+    start: u64,
+    policy: Arc<PathPolicy>,
+) -> Result<mesh_protocol::FileLines, WorkspaceError> {
+    let (file, _) = open_regular_file(path, policy).await?;
+    super::file_lines::read_lines(file, start)
+        .await
+        .map_err(io_error)
 }
 
 pub(super) async fn read_file_content(

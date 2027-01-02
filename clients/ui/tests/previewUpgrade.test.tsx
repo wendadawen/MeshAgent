@@ -112,6 +112,34 @@ describe("HtmlDoubleBuffer 双缓冲切屏、滚动保留、主题同步与外�
     delete document.documentElement.dataset.theme;
   });
 
+  it("带着上次位置重新打开时，首帧加载后就恢复滚动", async () => {
+    const view = render(
+      <HtmlDoubleBuffer
+        title="report.html"
+        html="<!doctype html><h1>V1</h1>"
+        initialTop={240}
+        onOpenExternal={() => {}}
+        onCopyLink={() => {}}
+      />,
+    );
+    const frame = view.container.querySelector("iframe")!;
+    let port: MessagePort | null = null;
+    Object.defineProperty(frame, "contentWindow", {
+      value: {
+        postMessage: (_msg: unknown, _origin?: string, transfer?: Transferable[]) => {
+          if (transfer?.[0]) port = transfer[0] as MessagePort;
+        },
+      },
+      configurable: true,
+    });
+    fireEvent.load(frame);
+    await expect(waitForPortMessage(port!, () => true)).resolves.toEqual({
+      type: "mesh-preview-restore-scroll",
+      x: 0,
+      y: 240,
+    });
+  });
+
   it("更新 HTML 时后台 frame 标记 inert，恢复滚动并等待 2 帧 rAF 后原子切屏且释放旧 URL", async () => {
     const view = render(
       <HtmlDoubleBuffer

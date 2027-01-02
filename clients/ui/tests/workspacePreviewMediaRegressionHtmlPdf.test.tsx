@@ -78,7 +78,7 @@ function attachFrameWindow(frame: HTMLIFrameElement, onPort?: (port: MessagePort
 }
 
 describe("HTML 预览安全校验与桥接注入状态机", () => {
-  it("拒绝零宽/BiDi、编码穿越、凭据钓鱼与本机/元数据地址，并安全钳制畸形链接与滚动值", () => {
+  it("拒绝零宽/BiDi、编码穿越与凭据钓鱼，本机与内网地址原样放行，并安全钳制畸形链接与滚动值", () => {
     expect(sanitizeLocalPreviewHref("docs/a\u200b.md")).toBeNull();
     expect(sanitizeLocalPreviewHref("docs/a\u202e.md")).toBeNull();
     expect(sanitizeLocalPreviewHref("%2fetc%2fpasswd")).toBeNull();
@@ -96,26 +96,54 @@ describe("HTML 预览安全校验与桥接注入状态机", () => {
     expect(sanitizeExternalPreviewUrl("https://user:pass@evil.com/x")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://@example.com/")).toBeNull();
     expect(sanitizeExternalPreviewUrl("http://:@example.com/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://localhost../")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://127.0.0.1../")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://10.0.0.1/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://172.16.0.1/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://192.168.1.1/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://100.64.0.1/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://169.254.169.254/latest/meta-data/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://127.0.0.1:9222/json")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://localhost:3000/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[::1]:8080/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[::127.0.0.1]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[::ffff:127.0.0.1]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[::ffff:0:127.0.0.1]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[64:ff9b::127.0.0.1]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[2002:7f00:1::]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[febf::1]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[fc00::1]/")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://[fd12::1]/")).toBeNull();
+    expect(sanitizeExternalPreviewUrl("http://localhost../")).toBe(
+      new URL("http://localhost../").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://127.0.0.1../")).toBe(
+      new URL("http://127.0.0.1../").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://10.0.0.1/")).toBe(new URL("http://10.0.0.1/").href);
+    expect(sanitizeExternalPreviewUrl("http://172.16.0.1/")).toBe(
+      new URL("http://172.16.0.1/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://192.168.1.1/")).toBe(
+      new URL("http://192.168.1.1/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://100.64.0.1/")).toBe(
+      new URL("http://100.64.0.1/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://169.254.169.254/latest/meta-data/")).toBe(
+      new URL("http://169.254.169.254/latest/meta-data/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://127.0.0.1:9222/json")).toBe(
+      new URL("http://127.0.0.1:9222/json").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://localhost:3000/")).toBe(
+      new URL("http://localhost:3000/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[::1]:8080/")).toBe(
+      new URL("http://[::1]:8080/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[::127.0.0.1]/")).toBe(
+      new URL("http://[::127.0.0.1]/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[::ffff:127.0.0.1]/")).toBe(
+      new URL("http://[::ffff:127.0.0.1]/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[::ffff:0:127.0.0.1]/")).toBe(
+      new URL("http://[::ffff:0:127.0.0.1]/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[64:ff9b::127.0.0.1]/")).toBe(
+      new URL("http://[64:ff9b::127.0.0.1]/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[2002:7f00:1::]/")).toBe(
+      new URL("http://[2002:7f00:1::]/").href,
+    );
+    expect(sanitizeExternalPreviewUrl("http://[febf::1]/")).toBe(new URL("http://[febf::1]/").href);
+    expect(sanitizeExternalPreviewUrl("http://[fc00::1]/")).toBe(new URL("http://[fc00::1]/").href);
+    expect(sanitizeExternalPreviewUrl("http://[fd12::1]/")).toBe(new URL("http://[fd12::1]/").href);
     expect(sanitizeExternalPreviewUrl("https://docs.example.com/guide")).toBe(
-      "https://docs.example.com/guide",
+      new URL("https://docs.example.com/guide").href,
     );
 
     expect(clampBlockedHref({ toString: 123, valueOf: 123 })).toBe("[无效链接]");

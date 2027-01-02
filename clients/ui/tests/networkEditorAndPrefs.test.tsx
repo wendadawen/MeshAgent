@@ -183,6 +183,7 @@ describe("外部编辑器入口", () => {
         filePath="/tmp/external-notes.md"
         binary={false}
         truncated={false}
+        size={0}
         isExternal
         canDiff={false}
         hasRichPreview={false}
@@ -191,7 +192,8 @@ describe("外部编辑器入口", () => {
         viewMode="source"
         searchOpen={false}
         isFullscreen={false}
-        displayedSource="# notes"
+        canCopyAll
+        onCopyAll={() => undefined}
         onBack={() => {}}
         onExitFullscreen={() => {}}
         onEnterFullscreen={() => {}}

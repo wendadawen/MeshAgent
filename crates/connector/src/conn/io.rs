@@ -97,6 +97,7 @@ pub(super) fn can_retry(command: &mesh_protocol::Command) -> bool {
             | WorkspaceListFiles { .. }
             | WorkspaceReadFile { .. }
             | WorkspaceReadFileChunk { .. }
+            | WorkspaceReadLines { .. }
             | WorkspaceSearchFiles { .. }
             | WorkspaceGitGraph { .. }
             | WorkspaceGitDiff { .. }

@@ -9,6 +9,8 @@ export interface ParsedDiffLine {
   text: string;
   /** 可选行的规范引用行号（仅新文件存在行取新侧行号；删除行无新侧对应，为 null）。 */
   targetLine: number | null;
+  /** 补丁没带、按行号占位的行，正文另外读取。 */
+  fill?: true;
 }
 
 export interface DiffFileBlock {

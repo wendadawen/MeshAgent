@@ -350,6 +350,17 @@ pub enum Command {
         offset: u64,
         revision: Option<String>,
     },
+    /// 从 `start` 行起读取一段文本。`rev` 为空读磁盘，空串读暂存区，提交哈希读该次提交。
+    WorkspaceReadLines {
+        session_id: String,
+        path: String,
+        #[serde(default)]
+        path_in_repo: bool,
+        rev: Option<String>,
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
+        #[cfg_attr(test, ts(type = "number"))]
+        start: u64,
+    },
     /// 统一搜索工作区（文件名优先并兼顾文本内容）。
     WorkspaceSearchFiles { session_id: String, query: String },
     /// 查询工作区 Git 分支列表（含本地与远程）、未提交文件列表与拓扑提交图（支持按分支与关键词筛选）。

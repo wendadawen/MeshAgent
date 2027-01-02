@@ -117,16 +117,12 @@ describe("useNavHistory 纯栈状态机与快捷键匹配", () => {
     const capsSpy = vi.spyOn(connection, "capabilities");
     try {
       capsSpy.mockReturnValue({ ...baseCaps, platform: "macos" });
-      const macView = render(
-        <FilesEmptyEditor loading={false} treePinned onToggleTree={vi.fn()} />,
-      );
+      const macView = render(<FilesEmptyEditor treePinned onToggleTree={vi.fn()} />);
       expect(macView.getByText("⌘P")).toBeTruthy();
       macView.unmount();
 
       capsSpy.mockReturnValue({ ...baseCaps, platform: "windows" });
-      const winView = render(
-        <FilesEmptyEditor loading={false} treePinned onToggleTree={vi.fn()} />,
-      );
+      const winView = render(<FilesEmptyEditor treePinned onToggleTree={vi.fn()} />);
       expect(winView.getByText("Ctrl+P")).toBeTruthy();
       expect(winView.queryByText("⌘P")).toBeNull();
       winView.unmount();
@@ -395,6 +391,7 @@ describe("FilesTab 跨文件阅读历史快捷键、鼠标侧键与 VS Code 精�
         filePath="src/main.rs"
         binary={false}
         truncated={false}
+        size={0}
         isExternal={false}
         canDiff={false}
         hasRichPreview={false}
@@ -404,7 +401,8 @@ describe("FilesTab 跨文件阅读历史快捷键、鼠标侧键与 VS Code 精�
         searchOpen={false}
         isFullscreen={false}
         targetLine={42}
-        displayedSource="fn main() {}"
+        canCopyAll
+        onCopyAll={() => undefined}
         onBack={vi.fn()}
         onExitFullscreen={vi.fn()}
         onEnterFullscreen={vi.fn()}

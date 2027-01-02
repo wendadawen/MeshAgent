@@ -1,25 +1,21 @@
-// Git 提交拓扑轨道、未提交/分支改动文件树盒子与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
+// Git 提交拓扑轨道、「分支」页改动清单与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
 
-import { memo, useMemo, type ReactNode } from "react";
+import { memo, useMemo } from "react";
 import { Icon } from "../../components/Icon";
 import { SearchableSelect, type SelectGroup } from "../../components/SearchableSelect";
 import { IconButton } from "../../components/controls";
 import { relAgo } from "../../lib/format";
-import type {
-  GitCommitDetail as GitCommitDetailData,
-  GitFileChange,
-  GitStatusFile,
-} from "../../state/types";
+import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
 import { copyText } from "../../state/ui";
+import { PaneError } from "./fileReviewHelpers";
 import {
   GitChangedFileTree,
-  useGitTreeCollapse,
+  useGitFileList,
   type GitChangedFileItem,
+  type GitFileList,
 } from "./GitChangedFileTree";
-import { buildGitFileTree } from "./gitFileTree";
 import type { GraphRow } from "./gitGraph";
 import styles from "./GitCommitDetail.module.css";
-import chrome from "./workspaceChrome.module.css";
 
 const LANE_W = 12;
 const RAIL_BASE_H = 34;
@@ -112,240 +108,69 @@ export const CommitContinuationRail = memo(function CommitContinuationRail({
   );
 });
 
-/** 共享 Git 目录树卡片壳（未提交改动与分支改动共用）：统一目录树构建、大列表自动折叠与顶栏按钮。 */
-function GitFileTreeBox(props: {
-  sessionId: string;
-  collapseKey: string;
-  items: readonly GitChangedFileItem[];
-  totalCount: number;
-  repoPrefix?: string;
-  dataAttr: "dirty" | "branch";
-  headLeft: ReactNode;
-  allDiffTitle: string;
-  allDiffLabel: string;
-  allDiffDisabled?: boolean;
-  onOpenAllDiff: () => void;
-  fallbackBody?: ReactNode;
-}) {
-  const { sessionId, collapseKey, items, totalCount, repoPrefix } = props;
-  const tree = useMemo(
-    () =>
-      buildGitFileTree(
-        items,
-        (item) => item.path,
-        (item) => item.key,
-      ),
-    [items],
-  );
-  const { collapsed, toggleDir, hasDirs, allCollapsed, toggleAll } = useGitTreeCollapse(
-    tree,
-    totalCount,
-    collapseKey,
-  );
-
-  return (
-    <div
-      className={styles.dirtyBox}
-      data-dirty-files-box={props.dataAttr === "dirty" ? "" : undefined}
-      data-branch-diff-box={props.dataAttr === "branch" ? "" : undefined}
-    >
-      <div className={styles.dirtyHead}>
-        {props.headLeft}
-        <div className={chrome.inlineActs}>
-          {hasDirs ? (
-            <IconButton
-              size="sm"
-              title={allCollapsed ? "展开全部目录" : "折叠全部目录"}
-              aria-label={allCollapsed ? "展开全部目录" : "折叠全部目录"}
-              onClick={toggleAll}
-            >
-              <Icon name="collapseAll" size={14} />
-            </IconButton>
-          ) : null}
-          <IconButton
-            size="sm"
-            title={props.allDiffTitle}
-            aria-label={props.allDiffLabel}
-            disabled={props.allDiffDisabled}
-            onClick={props.onOpenAllDiff}
-          >
-            <Icon name="diff" size={14} />
-          </IconButton>
-        </div>
-      </div>
-      {props.fallbackBody ?? (
-        <GitChangedFileTree
-          sessionId={sessionId}
-          items={items}
-          tree={tree}
-          collapsed={collapsed}
-          onToggleDir={toggleDir}
-          repoPrefix={repoPrefix}
-        />
-      )}
-    </div>
-  );
-}
-
-/** 未提交改动文件列表视图：独享「改动」切页，按目录树分层展示并支持大列表自动收起与一键折叠/展开。 */
-export const GitDirtyFilesBox = memo(function GitDirtyFilesBox(props: {
-  sessionId: string;
-  files: readonly GitStatusFile[];
-  totalCount: number;
-  repoPrefix?: string;
-  selectedPath?: string | null;
-  selectedStaged?: boolean;
-  onOpenDiff: (file: GitStatusFile | null) => void;
-}) {
-  const { sessionId, files, totalCount, repoPrefix, selectedPath, selectedStaged, onOpenDiff } =
-    props;
-
-  const treeItems = useMemo<GitChangedFileItem[]>(
-    () =>
-      files.map((f, i) => ({
-        key: `${f.path}-${f.staged ? "s" : "u"}-${i}`,
-        path: f.path,
-        status: f.status,
-        staged: f.staged,
-        selected:
-          selectedPath !== null &&
-          selectedPath !== undefined &&
-          selectedPath === f.path &&
-          Boolean(selectedStaged) === Boolean(f.staged),
-        onSelect: () => onOpenDiff(f),
-      })),
-    [files, selectedPath, selectedStaged, onOpenDiff],
-  );
-
-  return (
-    <GitFileTreeBox
-      sessionId={sessionId}
-      collapseKey={sessionId}
-      items={treeItems}
-      totalCount={totalCount}
-      repoPrefix={repoPrefix}
-      dataAttr="dirty"
-      headLeft={
-        <div className={styles.dirtyTitle}>
-          <span>未提交改动</span>
-          <span className={styles.dirtyCount}>{totalCount}</span>
-        </div>
-      }
-      allDiffTitle="全部 Diff"
-      allDiffLabel="全部 Diff"
-      onOpenAllDiff={() => onOpenDiff(null)}
-    />
-  );
-});
-
-/** Git 分支总改动面板（切出点至当前工作区全量净改动）：独享「分支」切页。 */
+/** 「分支」页：首行是对比基准与增删总数，跟着列表滑走。 */
 export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
   sessionId: string;
   baseRef: string | null;
   baseGroups: SelectGroup[];
   onSelectBase: (base: string) => void;
-  files: readonly GitFileChange[];
+  list: GitFileList;
   totalCount: number;
   truncated?: boolean;
   totals: { additions: number; deletions: number };
   repoPrefix?: string;
-  selectedPath?: string | null;
   loading: boolean;
   error: string | null;
-  onOpenDiff: (path: string | null) => void;
   onRetry: () => void;
 }) {
-  const {
-    sessionId,
-    baseRef,
-    baseGroups,
-    onSelectBase,
-    files,
-    totalCount,
-    totals,
-    repoPrefix,
-    selectedPath,
-    loading,
-    error,
-    onOpenDiff,
-  } = props;
-
-  const treeItems = useMemo<GitChangedFileItem[]>(
-    () =>
-      files.map((f, i) => ({
-        key: `${f.path}-${i}`,
-        path: f.path,
-        status: f.status,
-        additions: f.additions,
-        deletions: f.deletions,
-        selected: selectedPath === f.path,
-        canOpenFile: f.status !== "D",
-        onSelect: () => onOpenDiff(f.path),
-      })),
-    [files, selectedPath, onOpenDiff],
-  );
-
-  const fallbackBody =
-    loading && totalCount === 0 ? (
-      <div className={styles.emptyFiles}>正在计算…</div>
-    ) : error ? (
-      <div className={styles.errRow}>
-        <span>{error}</span>
-        <button type="button" className={styles.retryBtn} onClick={props.onRetry}>
-          重试
-        </button>
-      </div>
-    ) : totalCount === 0 ? (
-      <div className={styles.emptyFiles}>暂无改动</div>
-    ) : undefined;
-
+  const { baseRef, baseGroups, totalCount, totals, loading, error } = props;
   return (
-    <GitFileTreeBox
-      sessionId={sessionId}
-      collapseKey={`${sessionId}:${baseRef ?? ""}`}
-      items={treeItems}
-      totalCount={totalCount}
-      repoPrefix={repoPrefix}
-      dataAttr="branch"
-      headLeft={
-        <div className={styles.headLeft}>
-          <span className={styles.baseArrow} aria-hidden="true">
-            ←
+    <div className={styles.changeList} data-branch-diff-box="">
+      <div className={styles.baseRow}>
+        <span className={styles.baseArrow} aria-hidden="true">
+          ←
+        </span>
+        {baseRef && baseGroups.length > 0 ? (
+          <div className={styles.baseSelect}>
+            <SearchableSelect
+              value={baseRef}
+              groups={baseGroups}
+              title={`基准分支：${baseRef}`}
+              sheetTitle="选择基准分支"
+              wide
+              wrapOptions
+              searchPlaceholder="搜索分支…"
+              emptyText="没有匹配的分支"
+              onChange={props.onSelectBase}
+            />
+          </div>
+        ) : null}
+        {props.truncated ? <span className={styles.baseNote}>部分统计</span> : null}
+        {!loading && !props.truncated && (totals.additions > 0 || totals.deletions > 0) ? (
+          <span className={styles.stats}>
+            {totals.additions > 0 ? (
+              <span className={styles.statAdd}>+{totals.additions}</span>
+            ) : null}
+            {totals.deletions > 0 ? (
+              <span className={styles.statDel}>-{totals.deletions}</span>
+            ) : null}
           </span>
-          {baseRef && baseGroups.length > 0 ? (
-            <div className={styles.baseSelect}>
-              <SearchableSelect
-                value={baseRef}
-                groups={baseGroups}
-                title={baseRef ? `基准分支：${baseRef}` : "选择基准分支"}
-                sheetTitle="选择基准分支"
-                wide
-                wrapOptions
-                searchPlaceholder="搜索分支…"
-                emptyText="没有匹配的分支"
-                onChange={onSelectBase}
-              />
-            </div>
-          ) : null}
-          {props.truncated ? <span>部分统计</span> : null}
-          {!loading && !props.truncated && (totals.additions > 0 || totals.deletions > 0) ? (
-            <span className={styles.stats}>
-              {totals.additions > 0 ? (
-                <span className={styles.statAdd}>+{totals.additions}</span>
-              ) : null}
-              {totals.deletions > 0 ? (
-                <span className={styles.statDel}>-{totals.deletions}</span>
-              ) : null}
-            </span>
-          ) : null}
-        </div>
-      }
-      allDiffTitle={baseRef ? `相对 ${baseRef} 全部 Diff` : "全部 Diff"}
-      allDiffLabel="查看分支全部 Diff"
-      allDiffDisabled={!baseRef || totalCount === 0}
-      onOpenAllDiff={() => onOpenDiff(null)}
-      fallbackBody={fallbackBody}
-    />
+        ) : null}
+      </div>
+      {loading && totalCount === 0 ? (
+        <div className={styles.emptyFiles}>正在计算…</div>
+      ) : error ? (
+        <PaneError text={error} onRetry={props.onRetry} />
+      ) : totalCount === 0 ? (
+        <div className={styles.emptyFiles}>暂无改动</div>
+      ) : (
+        <GitChangedFileTree
+          sessionId={props.sessionId}
+          list={props.list}
+          repoPrefix={props.repoPrefix}
+        />
+      )}
+    </div>
   );
 });
 
@@ -407,6 +232,8 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
     [detail.files, selectedFile, onSelectFile],
   );
 
+  const list = useGitFileList(commitTreeItems, detail.sha, Number.POSITIVE_INFINITY);
+
   return (
     <div
       className={
@@ -466,7 +293,7 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
       {detail.files.length === 0 ? (
         <div className={styles.emptyFiles}>本次提交无文件变更</div>
       ) : (
-        <GitChangedFileTree sessionId={sessionId} items={commitTreeItems} repoPrefix={repoPrefix} />
+        <GitChangedFileTree sessionId={sessionId} list={list} repoPrefix={repoPrefix} />
       )}
     </div>
   );

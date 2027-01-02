@@ -112,6 +112,19 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           data_base64: command.offset === 0 ? toBase64(content) : "",
         };
       }
+      case "workspace_read_lines": {
+        const content = SAMPLE_FILES[command.path];
+        if (content === undefined) throw mockError("path_not_found", command.path);
+        const lines = content.replace(/\n$/, "").split("\n");
+        return {
+          type: "file_lines",
+          start: command.start,
+          total: lines.length,
+          size: new TextEncoder().encode(content).length,
+          lines: lines.slice(command.start - 1),
+          clipped: false,
+        };
+      }
       case "workspace_search_files": {
         const q = command.query.trim().toLowerCase();
         const names: FileSearchMatch[] = [];

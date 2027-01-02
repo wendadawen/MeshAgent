@@ -168,7 +168,7 @@ describe("Git 提交图布局与按需单文件 Diff", () => {
     fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
     await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
     expect(loadCommit).toHaveBeenCalledWith("git-trunc", "big1", "docs/dev/工作日志.md");
-    expect(screen.queryByText("Diff（前 256 KB）")).toBeNull();
+    expect(screen.queryByText("改动太多，只显示了前面一部分")).toBeNull();
 
     fireEvent.click(screen.getByTitle("返回"));
     expect(screen.getByText("修改了 2 个文件")).toBeTruthy();
@@ -275,11 +275,11 @@ describe("工作区套件、提问卡片与服务日志", () => {
     expect(useMesh.getState().fileOpenRequest?.path).toBe("crates/server/src/lib.rs");
   });
 
-  it("TasksTab 展示会话进程树单行摘要，点击展开完整命令并可两步确认终止派生子进程", async () => {
+  it("TasksTab 展示进程单行摘要，点击展开完整命令并可两步确认终止派生子进程", async () => {
     const session = useMesh.getState().sessions[0]!;
     const { findByText, queryByText } = render(<TasksTab session={session} />);
     expect(queryByText("cargo test")).toBeNull();
-    fireEvent.click(await findByText("会话进程树"));
+    fireEvent.click(await findByText("进程"));
     await findByText("cargo test");
     expect(queryByText("cargo test -p mesh-server --lib")).toBeNull();
     fireEvent.click(await findByText("cargo test"));
@@ -293,13 +293,12 @@ describe("工作区套件、提问卡片与服务日志", () => {
 
   it("TasksTab 展示托管后台任务、展开日志并支持两步确认停止", async () => {
     const session = useMesh.getState().sessions[0]!;
-    const { findByText } = render(<TasksTab session={session} />);
-    await findByText("监控发布流水线");
-    fireEvent.click(await findByText("日志"));
+    const { findByText, findByRole } = render(<TasksTab session={session} />);
+    fireEvent.click(await findByText("监控发布流水线"));
     await findByText(/正在监听 GitHub Actions 流水线/);
-    fireEvent.click(await findByText("停止"));
-    fireEvent.click(await findByText("确认停止"));
-    await findByText("已停止");
+    fireEvent.click(await findByRole("button", { name: "停止" }));
+    fireEvent.click(await findByRole("button", { name: "确认停止" }));
+    await findByRole("img", { name: "已停止" });
   });
 
   it("主会话汇总子任务，重名任务的停止与日志精确路由；进程树未展开时不扫描", async () => {
@@ -312,16 +311,16 @@ describe("工作区套件、提问卡片与服务日志", () => {
     try {
       const view = render(<TasksTab session={session} />);
       const owner = (await view.findAllByText("独立子会话"))[0];
-      const row = owner?.parentElement?.parentElement;
+      const row = owner?.parentElement?.parentElement?.parentElement;
       if (!row) throw new Error("任务缺少来源");
       expect(tree).not.toHaveBeenCalled();
-      fireEvent.click(within(row).getByText("日志"));
+      fireEvent.click(within(row).getByText("监控发布流水线"));
       await waitFor(() => expect(logs).toHaveBeenCalledWith("child", "bg-demo01"));
-      fireEvent.click(within(row).getByText("停止"));
-      fireEvent.click(within(row).getByText("确认停止"));
+      fireEvent.click(within(row).getByRole("button", { name: "停止" }));
+      fireEvent.click(within(row).getByRole("button", { name: "确认停止" }));
       await waitFor(() => expect(stop).toHaveBeenCalledExactlyOnceWith("child", "bg-demo01"));
-      await view.findByText("已停止");
-      expect(view.getByText("运行中")).toBeTruthy();
+      await view.findByRole("img", { name: "已停止" });
+      expect(view.getByRole("img", { name: "运行中" })).toBeTruthy();
     } finally {
       tree.mockRestore();
       logs.mockRestore();

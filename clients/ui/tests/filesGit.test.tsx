@@ -50,6 +50,9 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     expect(srcRow?.getAttribute("data-git")).toBe("M");
     expect(srcRow?.querySelector('[class*="gitDot"]')).toBeTruthy();
     expect(targetRow?.getAttribute("data-ignored")).toBe("true");
+    // 文件树行不再显示大小，大小只在文件「⋯」菜单里。
+    expect(screen.getByText("README.md")).toBeTruthy();
+    expect(screen.queryByText("120 B")).toBeNull();
 
     // 开启「仅看 Git 改动」：隐藏干净与忽略项，自动展开含改动目录并渲染缩进引导线与角标。
     fireEvent.click(screen.getByTitle("目录操作"));
@@ -210,8 +213,9 @@ describe("FilesTab Git 状态、筛选与单文件 Diff 预览", () => {
     await waitFor(() => expect(screen.getByText("crates / server / src")).toBeTruthy());
     expect(screen.getByText("lib.rs")).toBeTruthy();
 
-    // 点击文件行快捷引用按钮，自动插入 @路径 到输入框。
-    fireEvent.click(screen.getByRole("button", { name: "插入路径 crates/server/src/lib.rs" }));
+    // 右键文件行，从菜单引用文件，自动插入 @路径 到输入框。
+    fireEvent.contextMenu(screen.getByText("lib.rs"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "引用文件到输入框" }));
     expect(useMesh.getState().composerInsert?.text).toBe("@crates/server/src/lib.rs");
 
     // 点击合并目录行一次折叠整条链。

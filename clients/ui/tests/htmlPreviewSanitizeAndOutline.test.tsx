@@ -209,6 +209,7 @@ describe("HTML 预览净化、大纲语义与文件树回归", () => {
         filePath="src/a.ts"
         binary={false}
         truncated={false}
+        size={0}
         isExternal={false}
         canDiff={false}
         hasRichPreview={false}
@@ -219,7 +220,8 @@ describe("HTML 预览净化、大纲语义与文件树回归", () => {
         isFullscreen={false}
         outlineSymbols={makeSymbols(3)}
         onSelectOutline={vi.fn()}
-        displayedSource="const a = 1;"
+        canCopyAll
+        onCopyAll={() => undefined}
         onBack={vi.fn()}
         onExitFullscreen={vi.fn()}
         onEnterFullscreen={vi.fn()}
@@ -285,7 +287,6 @@ describe("HTML 预览净化、大纲语义与文件树回归", () => {
         filter={{ dirtyOnly: false, showHidden: true }}
         onToggle={vi.fn()}
         onOpen={vi.fn()}
-        onInsert={vi.fn()}
       />,
     );
     const leaf = screen.getByRole("treeitem", { name: /leaf\.ts/ });

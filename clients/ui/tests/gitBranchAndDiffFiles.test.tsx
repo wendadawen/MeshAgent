@@ -80,11 +80,12 @@ describe("GitTab 分支总改动独立切页", () => {
 
     const { container } = render(<GitTab session={session} />);
 
-    const branchTab = await screen.findByRole("tab", { name: /分支\s*2/ });
+    const branchTab = await screen.findByRole("tab", { name: "分支" });
     expect(screen.queryByRole("button", { name: "分支改动" })).toBeNull();
     expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "搜索提交" }));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "搜索提交" }));
     fireEvent.change(screen.getByPlaceholderText("搜索提交或 SHA"), {
       target: { value: "feature" },
     });
@@ -112,7 +113,8 @@ describe("GitTab 分支总改动独立切页", () => {
       includeDiff: false,
     });
 
-    fireEvent.click(within(box).getByRole("button", { name: "查看分支全部 Diff" }));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "查看全部差异" }));
     await waitFor(() => expect(container.textContent).toContain("+full diff vs release/v2"));
   });
 
@@ -143,19 +145,21 @@ describe("GitTab 分支总改动独立切页", () => {
     });
 
     render(<GitTab session={session} />);
-    fireEvent.click(await screen.findByRole("tab", { name: /分支\s*26/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: "分支" }));
     expect(screen.getByTitle("alpha")).toBeTruthy();
     expect(screen.getByTitle("beta")).toBeTruthy();
     expect(screen.queryByTitle("alpha/file-0.ts")).toBeNull();
     expect(screen.queryByPlaceholderText("筛选文件")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "展开全部目录" }));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "展开全部目录" }));
     expect(screen.getByTitle("alpha/file-0.ts")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "折叠全部目录" }));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "折叠全部目录" }));
     expect(screen.queryByTitle("alpha/file-0.ts")).toBeNull();
   });
 
-  it("仅有一个分支且无未提交改动时不渲染切页条与分支页", async () => {
+  it("仅有一个分支且无未提交改动时只有「提交」页", async () => {
     const session = testSession({ id: "s-single", cwd: "/repo" });
     vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
       branch: "main",
@@ -167,7 +171,7 @@ describe("GitTab 分支总改动独立切页", () => {
 
     const { container } = render(<GitTab session={session} />);
     await screen.findByText("暂无提交记录");
-    expect(screen.queryByRole("tablist", { name: "Git 视图切换" })).toBeNull();
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["提交"]);
     expect(container.querySelector("[data-branch-diff-box]")).toBeNull();
     expect(branchSpy).not.toHaveBeenCalled();
   });
@@ -337,7 +341,8 @@ describe("DiffLines、FileDiffView 与 FilesTab 交互", () => {
     render(<FilesTab session={s1} />);
     const dirBtn = await screen.findByText("src");
 
-    fireEvent.click(screen.getByRole("button", { name: "引用目录 src" }));
+    fireEvent.contextMenu(dirBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "引用目录到输入框" }));
     expect(useMesh.getState().composerInsert?.text).toBe("@src");
 
     fireEvent.contextMenu(screen.getByText("app.ts"));

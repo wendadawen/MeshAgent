@@ -298,7 +298,7 @@ describe("R2-Perf-HotPath 与 R3-F 工作区回归", () => {
     bigReloadGate = deferred();
     fireEvent.click(screen.getByTitle("返回上一文件"));
     const statusBar = await screen.findByRole("status");
-    expect(statusBar.textContent).toContain("正在读取文件");
+    expect(statusBar.getAttribute("aria-label")).toBe("正在读取文件");
     expect(statusBar.closest("[hidden]")).toBeNull();
 
     // 失败时回填 big.txt，按钮保持「返回上一文件」而非退化为「返回文件树」

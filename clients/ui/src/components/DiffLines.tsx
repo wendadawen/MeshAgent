@@ -1,5 +1,6 @@
-// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、横滑贴左、左右对照虚拟滚动、Diff 内搜索与上下文展开。
+// 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、横滑贴左、左右对照虚拟滚动、Diff 内搜索与整文件展示。
 
+import { MAX_SEARCH_LOAD_BYTES } from "../lib/utils";
 import {
   memo,
   useCallback,
@@ -14,18 +15,14 @@ import {
 import { useFontScale } from "./asyncHooks";
 import { notifyChatToggle } from "./chatToggle";
 import {
-  applyGapExpansion,
-  buildExpandedSideBySideRows,
-  expandBlockDisplayItems,
+  buildFilledSideBySideRows,
+  displayText,
+  fillWholeFile,
   type DiffDisplayItem,
-  type DiffGapDescriptor,
-  type ExpandDirection,
-  type ExpandedSideBySideRow,
-  type GapExpansionMap,
+  type ReadSource,
 } from "./diffContext";
 import {
   buildFlatDiffRows,
-  buildFullGapExpansions,
   cleanDiffDisplayItems,
   findDiffScrollContainer,
   useDiffAutoScrollFirstChange,
@@ -34,7 +31,6 @@ import {
 import {
   DiffFileHeader,
   DiffFileSection,
-  DiffGapRow,
   DiffRow,
   isLineSelected,
   type DiffLineClickInfo,
@@ -43,9 +39,10 @@ import {
 import { hasStructuredHeaders, parseUnifiedDiff, type DiffFileBlock } from "./diffParser";
 import { useDiffPaneSearch } from "./DiffSearchBar";
 import { DiffSideBySide } from "./DiffSideBySide";
-import { buildBlockDiffModel, type BlockDiffModel } from "./diffWord";
+import { buildBlockDiffModel, type BlockDiffModel, type SideBySideRow } from "./diffWord";
 import { InlineSearchBar } from "./InlineSearchBar";
 import { detectCodeLanguage, useSyntaxLanguages } from "./syntax";
+import { useDiffSource } from "./useDiffSource";
 import { useVirtualWindow } from "./useVirtualWindow";
 import syntaxStyles from "./syntax.module.css";
 import searchStyles from "./SearchControls.module.css";
@@ -70,12 +67,10 @@ export const DiffLines = memo(function DiffLines(props: {
   selectable?: boolean;
   selectedRange?: DiffSelectedRange | null;
   layout?: "unified" | "split";
-  /** 可选完整源码行（用于 Diff Hunk 按需或全量展开上下文）。 */
-  sourceLines?: readonly string[] | null;
-  /** 已知源码行时是否默认一次性展开全部上下文为完整文件视图。 */
-  autoExpandAll?: boolean;
-  /** 可选懒加载源码行回调（超大文件回退标准上下文时首次点击展开才触发）。 */
-  loadSourceLines?: () => Promise<string[] | null>;
+  /** 读取差异右侧那个版本的文件；给了就展示整个文件，补丁没带的行滚到哪读到哪。 */
+  readSource?: ReadSource;
+  /** 补丁超过上限被截断。 */
+  truncated?: boolean;
   /** 可选受控 Diff 内搜索条开关（仅 variant="pane" 生效）。 */
   searchOpen?: boolean;
   onSearchOpenChange?: (open: boolean) => void;
@@ -92,9 +87,8 @@ export const DiffLines = memo(function DiffLines(props: {
     selectable = false,
     selectedRange = null,
     layout = "unified",
-    sourceLines = null,
-    autoExpandAll = false,
-    loadSourceLines,
+    readSource,
+    truncated = false,
     searchOpen: controlledSearchOpen,
     onSearchOpenChange,
     searchFocusTick = 0,
@@ -144,129 +138,43 @@ export const DiffLines = memo(function DiffLines(props: {
     });
   }, [blocks, collapsedMap, isSplit]);
 
-  // 上下文按需展开状态（按 blocks 切换重置，首次点击才懒加载源码）
-  const [expansions, setExpansions] = useState<GapExpansionMap>({});
-  const [loadedSource, setLoadedSource] = useState<string[] | null>(null);
-  const [loadingGapId, setLoadingGapId] = useState<string | null>(null);
-  const sourceGenRef = useRef(0);
-  const sourcePromiseRef = useRef<Promise<string[] | null> | null>(null);
   const paneHostRef = useRef<HTMLDivElement | null>(null);
   const rootRef = useRef<HTMLPreElement | null>(null);
 
-  useEffect(() => {
-    setCollapsedMap({});
-    sourceGenRef.current += 1;
-    sourcePromiseRef.current = null;
-    setExpansions({});
-    setLoadedSource(null);
-    setLoadingGapId(null);
-  }, [blocks]);
+  useEffect(() => setCollapsedMap({}), [blocks]);
 
-  const effectiveSourceLines = sourceLines ?? loadedSource;
-  const allowContextExpand =
-    isPane && blocks.length === 1 && (effectiveSourceLines !== null || Boolean(loadSourceLines));
-  const fullExpansions = useMemo(
-    () =>
-      autoExpandAll && allowContextExpand && effectiveSourceLines && blocks[0]
-        ? buildFullGapExpansions(blocks[0], effectiveSourceLines)
-        : null,
-    [autoExpandAll, allowContextExpand, effectiveSourceLines, blocks],
-  );
-  const effectiveExpansions = fullExpansions ?? expansions;
-
-  useEffect(() => {
-    if (
-      !autoExpandAll ||
-      !allowContextExpand ||
-      effectiveSourceLines !== null ||
-      !loadSourceLines
-    ) {
-      return;
-    }
-    const block = blocks[0];
-    if (!block) return;
-    if (!expandBlockDisplayItems(block, null, {}, true).some((it) => it.kind === "gap")) return;
-    const gen = sourceGenRef.current;
-    const pending =
-      sourcePromiseRef.current ??
-      (sourcePromiseRef.current = Promise.resolve()
-        .then(() => loadSourceLines())
-        .catch(() => null));
-    void pending.then((lines) => {
-      if (sourceGenRef.current !== gen) return;
-      if (!Array.isArray(lines)) {
-        sourcePromiseRef.current = null;
-        return;
-      }
-      setLoadedSource(lines);
-    });
-  }, [autoExpandAll, allowContextExpand, effectiveSourceLines, loadSourceLines, blocks]);
-
-  const handleExpandGap = useCallback(
-    (gap: DiffGapDescriptor, direction: ExpandDirection) => {
-      if (effectiveSourceLines !== null) {
-        setExpansions((prev) => applyGapExpansion(prev, gap, direction));
-        return;
-      }
-      if (!loadSourceLines) return;
-      const gen = sourceGenRef.current;
-      setLoadingGapId(gap.id);
-      const pending =
-        sourcePromiseRef.current ??
-        (sourcePromiseRef.current = Promise.resolve()
-          .then(() => loadSourceLines())
-          .catch(() => null));
-      void pending.then((lines) => {
-        if (sourceGenRef.current !== gen) return;
-        setLoadingGapId((cur) => (cur === gap.id ? null : cur));
-        if (!Array.isArray(lines)) {
-          // 临时读取失败时仅清空在途缓存，保持展开按钮可点击重试而非永久禁用。
-          sourcePromiseRef.current = null;
-          return;
-        }
-        setLoadedSource(lines);
-        setExpansions((prev) => applyGapExpansion(prev, gap, direction));
-      });
-    },
-    [effectiveSourceLines, loadSourceLines],
-  );
+  const {
+    filling,
+    total,
+    size,
+    text: source,
+    showLines,
+  } = useDiffSource(isPane && blocks.length === 1 ? blocks[0]! : null, readSource, truncated);
 
   const hideLeadingTopHunk = isPane && blocks.length === 1;
   const blockItems = useMemo<DiffDisplayItem[][]>(
     () =>
       blocks.map((block, bi) => {
         if (collapsedMap[block.key]) return [];
-        const expanded = expandBlockDisplayItems(
-          block,
-          effectiveSourceLines,
-          effectiveExpansions,
-          allowContextExpand && bi === 0,
-        );
-        return cleanDiffDisplayItems(expanded, hideLeadingTopHunk && bi === 0);
+        const items = filling
+          ? fillWholeFile(block, total)
+          : block.lines.map((line, origIndex) => ({ line, origIndex }));
+        return cleanDiffDisplayItems(items, hideLeadingTopHunk && bi === 0);
       }),
-    [
-      blocks,
-      collapsedMap,
-      effectiveSourceLines,
-      effectiveExpansions,
-      allowContextExpand,
-      hideLeadingTopHunk,
-    ],
+    [blocks, collapsedMap, filling, total, hideLeadingTopHunk],
   );
 
-  const sideBySideBlocks = useMemo<ExpandedSideBySideRow[][]>(() => {
+  const sideBySideBlocks = useMemo<SideBySideRow[][]>(() => {
     if (!isSplit) return [];
     return blocks.map((block, bi) => {
       const model = blockModels[bi];
       if (!model) return [];
       const items = blockItems[bi]!;
-      const changed =
-        items.length !== block.lines.length || items.some((it) => it.kind === "gap" || it.expanded);
-      return changed
-        ? buildExpandedSideBySideRows(items, model.wordDiffByIndex, block.key)
+      return filling || items.length !== block.lines.length
+        ? buildFilledSideBySideRows(items, model.wordDiffByIndex, block.key)
         : model.sideBySideRows;
     });
-  }, [isSplit, blocks, blockItems, blockModels]);
+  }, [isSplit, blocks, blockItems, blockModels, filling]);
 
   const toggleFile = useCallback(
     (key: string) => {
@@ -375,6 +283,7 @@ export const DiffLines = memo(function DiffLines(props: {
     blockItems,
     sideBySideBlocks,
     flatRows,
+    source,
     collapsedMap,
     offsets,
     rowHeight,
@@ -387,9 +296,31 @@ export const DiffLines = memo(function DiffLines(props: {
     scrollerRef: rootRef,
   });
 
+  // 露出来的行优先读；正在查找时把其余的也陆续读完，命中数才准，特别大的文件只查已读部分。
+  const searching = search.searchOpen && search.query !== "";
+  const searchAll = searching && (size ?? 0) <= MAX_SEARCH_LOAD_BYTES;
+  const unread = useMemo(
+    () =>
+      searching &&
+      filling &&
+      (total === null ||
+        Boolean(blockItems[0]?.some((it) => it.line.fill && !source.has(it.line.newLine!)))),
+    [searching, filling, total, blockItems, source],
+  );
+  useEffect(() => {
+    if (!filling) return;
+    if (searchAll || (!isSplit && !useUnifiedLayout)) {
+      showLines(blockItems[0]!.map((it) => it.line));
+    } else if (!isSplit) {
+      const rows = flatRows.slice(start, end + 1);
+      showLines(rows.map((row) => (row.kind === "line" ? row.line : null)));
+    }
+  });
+
   useDiffAutoScrollFirstChange({
     enabled: isPane && blocks.length === 1,
-    diffKey: `${diff}\0${isSplit ? "s" : "u"}\0${fullExpansions ? "f" : "n"}`,
+    diffKey: `${diff}\0${isSplit ? "s" : "u"}\0${filling ? "f" : "n"}`,
+    settled: !filling || total !== null,
     isSplit,
     useUnifiedLayout,
     searchOpen: search.searchOpen,
@@ -442,16 +373,6 @@ export const DiffLines = memo(function DiffLines(props: {
             />
           </div>,
         );
-      } else if (item.kind === "gap") {
-        rows.push(
-          <DiffGapRow
-            key={item.key}
-            gap={item.gap}
-            sticky
-            loading={loadingGapId === item.gap.id}
-            onExpand={handleExpandGap}
-          />,
-        );
       } else {
         rows.push(
           <DiffRow
@@ -462,7 +383,7 @@ export const DiffLines = memo(function DiffLines(props: {
             wordSegments={item.wordSegments}
             searchRanges={search.matchesByRow?.get(item.key)}
             activeMatchIndex={search.activeRowKey === item.key ? search.activeMatchIndex : -1}
-            expanded={item.expanded}
+            text={displayText(item.line, source)}
             selectable={selectable}
             selected={isLineSelected(item.filePath, item.line, selectedRange)}
             keyPrefix={item.key}
@@ -472,7 +393,7 @@ export const DiffLines = memo(function DiffLines(props: {
       }
     }
     content = (
-      <pre ref={rootRef} className={cls}>
+      <pre ref={rootRef} className={cls} data-view-scroll={isPane ? "" : undefined}>
         {toolbar}
         <section
           className={styles.fileSection}
@@ -488,7 +409,7 @@ export const DiffLines = memo(function DiffLines(props: {
     );
   } else {
     content = (
-      <pre ref={rootRef} className={cls}>
+      <pre ref={rootRef} className={cls} data-view-scroll={isPane ? "" : undefined}>
         {toolbar}
         {blocks.map((block, bi) => {
           const collapsed = Boolean(collapsedMap[block.key]);
@@ -516,10 +437,10 @@ export const DiffLines = memo(function DiffLines(props: {
                     activeRowKey={search.activeRowKey}
                     activeMirrorRowKey={search.activeMirrorRowKey}
                     activeMatchIndex={search.activeMatchIndex}
-                    loadingGapId={loadingGapId}
+                    source={source}
+                    onShowLines={showLines}
                     selectable={selectable}
                     selectedRange={selectedRange}
-                    onExpandGap={allowContextExpand && bi === 0 ? handleExpandGap : undefined}
                     onLineClick={onLineClick}
                   />
                 ) : null}
@@ -536,13 +457,12 @@ export const DiffLines = memo(function DiffLines(props: {
               searchRangeMap={search.matchesByRow}
               activeRowKey={search.activeRowKey}
               activeMatchIndex={search.activeMatchIndex}
-              loadingGapId={loadingGapId}
+              source={source}
               collapsed={collapsed}
               showHeader={showFileHeaders}
               selectable={selectable}
               selectedRange={selectedRange}
               onToggle={toggleFile}
-              onExpandGap={allowContextExpand && bi === 0 ? handleExpandGap : undefined}
               onLineClick={onLineClick}
               onOpenFile={onOpenFile}
             />
@@ -564,7 +484,7 @@ export const DiffLines = memo(function DiffLines(props: {
           clearable
           query={search.query}
           total={search.total}
-          truncated={search.truncated}
+          truncated={search.truncated || unread}
           activeIndex={search.activeIndex}
           focusTick={search.focusTick}
           placeholder="查找 Diff…"

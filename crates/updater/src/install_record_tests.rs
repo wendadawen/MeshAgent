@@ -252,16 +252,6 @@ fn clock_rollback_does_not_freeze_grace_suppression() {
     assert!(!is_record_suppressed(&rec, "0.7.0", t_future - 1_000));
 }
 
-#[tokio::test]
-async fn restore_install_record_surfaces_error_on_directory_collision() {
-    let dir = temp_dir("restore-err");
-    let path = dir.join(INSTALL_RECORD_FILE_NAME);
-    // 用目录占据目标路径稳定触发删档失败（不依赖非 root 权限）。
-    tokio::fs::create_dir_all(&path).await.unwrap();
-    assert!(restore_install_record(&path, None).await.is_err());
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn evaluate_does_not_report_cleared_or_repeat_resume_on_readonly_dir() {

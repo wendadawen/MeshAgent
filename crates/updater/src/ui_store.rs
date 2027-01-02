@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{STALE_TMP_MAX_AGE, compare_semver, is_metadata_stale, parse_semver};
+use crate::util::{STALE_TMP_MAX_AGE, compare_semver, hex_nibble, is_metadata_stale, parse_semver};
 
 /// 跨端共享前端热更包持久化根目录（位于应用私有 `app_data_dir` 内）。
 pub const UI_BUNDLES_DIR: &str = "ui-bundles";
@@ -361,15 +361,6 @@ pub fn serve_ui_bundle_file_in_canon_root(
     Some((bytes, mime, is_html))
 }
 
-/// 从已激活前端热更目录安全读取单个静态资源（防目录逃逸与软链），返回 `(bytes, mime, is_html)`。
-pub fn serve_ui_bundle_file(
-    bundle_dir: &Path,
-    request_path: &str,
-) -> Option<(Vec<u8>, &'static str, bool)> {
-    let canon_root = fs::canonicalize(bundle_dir).ok()?;
-    serve_ui_bundle_file_in_canon_root(&canon_root, request_path)
-}
-
 fn percent_decode_utf8(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -389,15 +380,6 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {

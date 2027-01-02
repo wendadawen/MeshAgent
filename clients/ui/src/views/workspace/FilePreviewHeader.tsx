@@ -11,13 +11,14 @@ import {
 import type { ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, InlineStepper } from "../../components/controls";
-import { MenuItem, Popover } from "../../components/overlays";
+import { MenuItem, MenuTitle, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
 import { useIsLocalHub } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import type { OutlineSymbol } from "../../lib/codeOutline";
+import { formatBytes } from "../../lib/format";
 import { useDismiss, useNarrow } from "../hooks";
 import { CodeOutlinePopover } from "./CodeOutlinePopover";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
@@ -33,6 +34,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   filePath: string;
   binary: boolean;
   truncated: boolean;
+  size: number;
   isExternal: boolean;
   deleted?: boolean;
   gitStatus?: string;
@@ -58,7 +60,8 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   onMenuDemand?: () => void;
   targetLine?: number;
   highlightEndLine?: number;
-  displayedSource: string;
+  canCopyAll: boolean;
+  onCopyAll: () => void;
   review?: ReviewSessionContext;
   onStepReview?: (delta: -1 | 1) => void;
   onBack: () => void;
@@ -158,14 +161,14 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
       : (props.backTitle ?? "返回文件树");
 
   return (
-    <div className={styles.previewHead}>
+    <div className={chrome.detailHead} data-detail-head="">
       {!showTreeToggle || props.showSplitBack ? (
         <IconButton
-          size="row"
+          size={narrow ? "md" : "row"}
           title={resolvedBackTitle}
           onClick={props.isFullscreen ? props.onExitFullscreen : props.onBack}
         >
-          <Icon name={props.isFullscreen ? "x" : "back"} size={14} />
+          <Icon name={props.isFullscreen ? "x" : "back"} size={narrow ? 15 : 14} />
         </IconButton>
       ) : null}
       {showTreeToggle ? (
@@ -247,11 +250,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             <Icon name="search" size={14} />
           </IconButton>
         ) : null}
-        {!props.isFullscreen && narrow ? (
-          <IconButton size="row" title="全屏阅读" onClick={props.onEnterFullscreen}>
-            <Icon name="maximize" size={14} />
-          </IconButton>
-        ) : null}
         <div className={styles.moreAnchor} ref={moreRef}>
           <IconButton
             size="row"
@@ -278,6 +276,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               onDismiss={dismissMore}
             >
               <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
+                {props.deleted ? null : <MenuTitle>{formatBytes(props.size)}</MenuTitle>}
                 {props.canDiff && props.viewMode !== "diff" ? (
                   <MenuItem
                     icon="branch"
@@ -393,13 +392,13 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
                     }}
                   />
                 ) : null}
-                {!props.deleted && !props.binary ? (
+                {!props.deleted && !props.binary && props.canCopyAll ? (
                   <MenuItem
                     icon="copy"
                     label="复制全文"
                     onClick={() => {
                       closeMore(true);
-                      copyText(props.displayedSource, "已复制文件内容");
+                      props.onCopyAll();
                     }}
                   />
                 ) : null}

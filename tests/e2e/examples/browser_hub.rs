@@ -1,4 +1,6 @@
 //! 真实回环 Hub。启动前写历史，启动后只通过正常配对与命令访问。
+#[path = "../../git_test_support.rs"]
+mod fixture;
 #[path = "../tests/common/history.rs"]
 mod history;
 
@@ -14,10 +16,31 @@ use std::{error::Error, fs, io, path::Path, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+/// 一个超过 1 MiB 的文件：中间改过一行并提交，查看时要能看到整个文件。
+fn seed_repo(project: &Path) -> Result<()> {
+    let git = |args: &[&str]| fixture::run_git(project, args);
+    let body = |mid: &str| {
+        (1..=24_000)
+            .map(|i| match i {
+                12_000 => format!("{mid}\n"),
+                _ => format!("第 {i} 行，用来核对大文件续读和整文件差异\n"),
+            })
+            .collect::<String>()
+    };
+    git(&["init", "-b", "main"])?;
+    fs::write(project.join("big.txt"), body("改之前"))?;
+    git(&["add", "-A"])?;
+    git(&["commit", "-m", "第一次提交"])?;
+    fs::write(project.join("big.txt"), body("改之后"))?;
+    git(&["commit", "-am", "改中间一行"])?;
+    Ok(())
+}
+
 async fn seed(root: &Path) -> Result<()> {
     let project = root.join("project");
     fs::create_dir(&project)?;
     fs::write(project.join("sample.txt"), "打开了真实文件\n".repeat(240))?;
+    seed_repo(&project)?;
     let store = SqliteStore::open(&root.join("hub")).await?;
     let parent = seed_session(&store, None, "协作主会话", PermissionMode::Ask).await?;
     let child = seed_session(&store, Some(&parent), "协作子会话", PermissionMode::Ask).await?;

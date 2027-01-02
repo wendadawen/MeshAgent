@@ -69,7 +69,7 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     fireEvent.click(await view.findByText("下载原文件"));
     expect(dlSpy).toHaveBeenCalledWith(baseSession.id, "crates/server/src/lib.rs", "lib.rs");
 
-    // 敏感文件保护由服务端拒绝时，界面仅提示错误且停留在文件树不泄露内容
+    // 服务端拒绝读取时在文件位置写明原因，返回仍到文件树
     fireEvent.click(view.getByTitle("返回文件树"));
     vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({
       path: "",
@@ -83,13 +83,9 @@ describe("FilesTab 只读查看、搜索下载保护与切换不串预览", () =
     fireEvent.click(view.getByTitle("目录操作"));
     fireEvent.click(view.getByRole("menuitem", { name: "刷新目录" }));
     fireEvent.click(await view.findByText(".env"));
-    await waitFor(() =>
-      expect(
-        useMesh
-          .getState()
-          .toasts.some((t) => t.text === "文件预览受限" && t.detail === "受保护的敏感凭据路径"),
-      ).toBe(true),
-    );
+    await view.findByText("文件预览受限：受保护的敏感凭据路径");
+    expect(useMesh.getState().toasts).toHaveLength(0);
+    fireEvent.click(view.getByTitle("返回文件树"));
     expect(view.queryByTitle("返回文件树")).toBeNull();
     expect(useMesh.getState().composerInsert).toBeNull();
   });

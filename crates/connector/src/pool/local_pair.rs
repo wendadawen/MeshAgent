@@ -104,21 +104,6 @@ impl HubPool {
         ))
     }
 
-    /// 凭同机私有目录密钥向本机回环 Hub 发起公钥钉扎握手并换取平等的 Link 凭证。
-    pub async fn pair_local(
-        &self,
-        name: &str,
-        node_id: &str,
-        hub_pub_key: &str,
-        lan_url: &str,
-        secret: &str,
-        link_name: &str,
-    ) -> Result<HubConfig, ConnectorError> {
-        self.pair_local_guarded(name, node_id, hub_pub_key, lan_url, secret, link_name)
-            .await
-            .map(|(hub, _, _)| hub)
-    }
-
     /// 同一节点的两种配对共用槽位锁，直到凭证保存完毕。兑换后不再按旧连接状态丢弃结果。
     pub(crate) async fn lock_pair(
         &self,

@@ -1,6 +1,6 @@
 // 壳层导航与工作区保活回归：全局返回栈优先级、断点切换防跃升、隐藏 PDF 防幽灵拦截、窄屏工作区保活与桌面端最大化快捷键隔离。
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { BACK_PRIORITY, dispatchBack, registerBackHandler } from "../src/state/back";
@@ -330,7 +330,7 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
     });
     fireEvent.click(await screen.findByText("src"));
     fireEvent.click(await screen.findByText("index.ts"));
-    await screen.findByTitle("src/index.ts");
+    await waitFor(() => expect(container.querySelector("[data-code-line]")).not.toBeNull());
     expect(useMesh.getState().narrowView).toBe("panel");
     expect(panelAside.hasAttribute("inert")).toBe(false);
 
@@ -338,7 +338,7 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole("tab", { name: "任务" }));
     await act(() => flushMicrotasks(3));
-    fireEvent.click(screen.getByText("日志"));
+    fireEvent.click(screen.getByText("后台编译"));
     await act(() => flushMicrotasks(3));
     expect(readLogSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
 

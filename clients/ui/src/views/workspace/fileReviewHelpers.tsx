@@ -2,9 +2,11 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
+import { errorLine, toError } from "../../state/errors";
 import { restoreWorkspaceReturnTarget, workspaceReturnLabel } from "../../state/ui";
 import type { WorkspaceReturnTarget } from "../../state/types";
 import { Icon } from "../../components/Icon";
+import { Button, IconButton } from "../../components/controls";
 import type {
   FileContent,
   FileEntry,
@@ -14,6 +16,7 @@ import type {
 } from "../../state/types";
 import { findTreeEntry, useSymbolIcons } from "./filesTreeHelpers";
 import layout from "../../components/layout.module.css";
+import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import { isMacPlatform } from "./useNavHistory";
 import tabStyles from "./FilesTab.module.css";
 import workbenchStyles from "./OpenFileTabs.module.css";
@@ -155,15 +158,76 @@ export function reviewContextFromRequest(req: FileOpenRequest): ReviewSessionCon
   };
 }
 
-/** 宽屏双栏空编辑器占位：极简快捷键提示，未固定目录树时提供展开入口。 */
-export function FilesEmptyEditor(props: {
-  loading: boolean;
-  treePinned: boolean;
-  onToggleTree: () => void;
+/** 面板里的失败原因：笼统的「工作区操作失败」只写具体说明。 */
+export function paneErrorText(err: unknown): string {
+  const { code, detail } = toError(err);
+  return code === "workspace" && detail ? detail : errorLine(err);
+}
+
+/** 读取失败时在内容原处说明原因；给了重试才显示按钮。 */
+export function PaneError(props: { text: string; onRetry?: () => void }) {
+  return (
+    <div className={chrome.paneEmpty} role="alert">
+      <span>{props.text}</span>
+      {props.onRetry ? (
+        <Button size="xs" onClick={props.onRetry}>
+          重试
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/** 读取超过 300ms 才露面的小转圈；已有内容时浮在角上，不顶动正文。 */
+export function LoadingSpin(props: { floating?: boolean }) {
+  return (
+    <div
+      className={props.floating ? `${tabStyles.spin} ${tabStyles.spinFloating}` : tabStyles.spin}
+      role="status"
+      aria-label="正在读取文件"
+    >
+      <Icon name="spin" size={14} spin />
+    </div>
+  );
+}
+
+/** 文件内容还没到时先占住详情页：表头就位、正文留空，读不到就在原处说明。 */
+export function OpeningFile(props: {
+  path: string;
+  active: boolean;
+  error?: string;
+  backTitle?: string;
+  onBack?: () => void;
+  onRetry: () => void;
 }) {
-  if (props.loading) {
-    return <div className={chrome.paneEmpty}>正在读取文件…</div>;
-  }
+  const { path, active, error, backTitle = "返回文件树", onBack, onRetry } = props;
+  const backRef = useRef(onBack);
+  backRef.current = onBack;
+  const hasBack = Boolean(onBack);
+  useEffect(() => {
+    if (!active || !hasBack) return;
+    return registerBackHandler(() => {
+      backRef.current?.();
+      return true;
+    }, BACK_PRIORITY.view);
+  }, [active, hasBack]);
+  return (
+    <div className={chrome.root} data-pane-detail={hasBack ? "" : undefined}>
+      {onBack ? (
+        <div className={chrome.detailHead} data-detail-head="">
+          <IconButton title={backTitle} onClick={onBack}>
+            <Icon name="back" size={15} />
+          </IconButton>
+          <PathBreadcrumbs path={path} alignEnd />
+        </div>
+      ) : null}
+      {error ? <PaneError text={error} onRetry={onRetry} /> : <LoadingSpin />}
+    </div>
+  );
+}
+
+/** 宽屏双栏空编辑器占位：极简快捷键提示，未固定目录树时提供展开入口。 */
+export function FilesEmptyEditor(props: { treePinned: boolean; onToggleTree: () => void }) {
   return (
     <div className={workbenchStyles.emptyEditor} data-files-empty="">
       <Icon name="file" size={20} className={workbenchStyles.emptyIcon} />

@@ -1,4 +1,4 @@
-// 会话进程树可折叠卡片：从 TasksTab.tsx 拆出保持单文件精简，展示层级、资源占用、监听端口与二次确认终止。
+// 会话进程可折叠卡片：展示层级、资源占用、监听端口与二次确认终止。
 
 import { memo } from "react";
 import { Icon } from "../../components/Icon";
@@ -13,7 +13,8 @@ export const procKeyOf = (pid: number) => `proc:${pid}`;
 
 export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
   treeOpen: boolean;
-  treeLoading: boolean;
+  loaded: boolean;
+  error: string | null;
   connected: boolean;
   readOnly?: boolean;
   totalCount: number;
@@ -33,7 +34,8 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
 }) {
   const {
     treeOpen,
-    treeLoading,
+    loaded,
+    error,
     connected,
     readOnly = false,
     totalCount,
@@ -61,13 +63,19 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
         className={styles.treeToggle}
       >
         <Icon name={treeOpen ? "chevD" : "chevR"} size={13} />
-        <span>会话进程树</span>
-        {treeOpen && !treeLoading && visibleProcs.length > 0 ? (
+        <span>进程</span>
+        {treeOpen && visibleProcs.length > 0 ? (
           <span className={styles.sectionCount}>{visibleProcs.length}</span>
         ) : null}
       </button>
 
-      {!treeOpen ? null : treeLoading && totalCount === 0 ? (
+      {treeOpen && error ? (
+        <div className={styles.treeError} role="alert">
+          进程读取失败：{error}
+        </div>
+      ) : null}
+
+      {!treeOpen || (error && totalCount === 0) ? null : !loaded ? (
         <div className={styles.treeEmpty}>正在扫描…</div>
       ) : totalCount === 0 ? (
         <div className={styles.treeEmpty}>暂无活跃进程</div>

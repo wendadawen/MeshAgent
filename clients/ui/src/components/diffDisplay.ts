@@ -1,25 +1,18 @@
-// Diff 展示净化、自动全文件展开与首次打开自动定位到首处改动行辅助模块。
+// Diff 展示净化与首次打开自动定位到首处改动行辅助模块。
 
 import { useLayoutEffect, useRef, type RefObject } from "react";
 import { observeElementResize } from "./asyncHooks";
-import type {
-  DiffDisplayItem,
-  DiffGapDescriptor,
-  ExpandedSideBySideRow,
-  GapExpansionMap,
-} from "./diffContext";
+import type { DiffDisplayItem } from "./diffContext";
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
-import type { BlockDiffModel, WordDiffSegment } from "./diffWord";
+import type { BlockDiffModel, SideBySideRow, WordDiffSegment } from "./diffWord";
 
 export type FlatDiffRow =
   | { kind: "header"; key: string; block: DiffFileBlock }
-  | { kind: "gap"; key: string; gap: DiffGapDescriptor }
   | {
       kind: "line";
       key: string;
       filePath: string;
       line: ParsedDiffLine;
-      expanded?: boolean;
       wordSegments?: readonly WordDiffSegment[];
     };
 
@@ -50,27 +43,20 @@ export function buildFlatDiffRows(
     if (collapsedMap[block.key]) continue;
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
-      if (item.kind === "gap") {
-        out.push({ kind: "gap", key: item.gap.id, gap: item.gap });
-      } else {
-        out.push({
-          kind: "line",
-          key: `l:${block.key}:${i}`,
-          filePath: block.path,
-          line: item.line,
-          expanded: item.expanded,
-          wordSegments:
-            item.origIndex !== undefined ? model?.wordDiffByIndex.get(item.origIndex) : undefined,
-        });
-      }
+      out.push({
+        kind: "line",
+        key: `l:${block.key}:${i}`,
+        filePath: block.path,
+        line: item.line,
+        wordSegments:
+          item.origIndex !== undefined ? model?.wordDiffByIndex.get(item.origIndex) : undefined,
+      });
     }
   }
   return out;
 }
 
 const TOP_FULL_HUNK_RE = /^@@\s+-(0|1)(?:,\d+)?\s+\+(0|1)(?:,\d+)?\s+@@/;
-const STD_HUNK_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
-
 /** 识别应从阅读界面隐藏的 Git 内部管道元信息行（如 `index 7038add..e667bbb 100644`、`new file mode` 等）。 */
 export function isPlumbingMetaLine(line: ParsedDiffLine, hasHunks: boolean): boolean {
   if (line.kind !== "meta") return false;
@@ -96,31 +82,17 @@ export function cleanDiffDisplayItems(
   items: readonly DiffDisplayItem[],
   hideLeadingTopHunk: boolean,
 ): DiffDisplayItem[] {
-  let hasHunks = false;
-  let sawGapBeforeFirstHunk = false;
-  let firstHunkIdx = -1;
-  for (let i = 0; i < items.length; i += 1) {
-    const it = items[i]!;
-    if (it.kind === "gap") {
-      if (firstHunkIdx === -1) sawGapBeforeFirstHunk = true;
-      continue;
-    }
-    if (it.line.kind === "hunk") {
-      hasHunks = true;
-      if (firstHunkIdx === -1) firstHunkIdx = i;
-    }
-  }
-  const firstHunkItem = firstHunkIdx >= 0 ? items[firstHunkIdx] : undefined;
-  const dropFirstHunk =
-    hideLeadingTopHunk &&
-    !sawGapBeforeFirstHunk &&
-    firstHunkItem?.kind === "line" &&
-    TOP_FULL_HUNK_RE.test(firstHunkItem.line.text);
+  const firstHunkIdx = items.findIndex((it) => it.line.kind === "hunk");
+  const firstHunk = items[firstHunkIdx]?.line;
+  const hasHunks = Boolean(firstHunk) || items.some((it) => it.line.newLine !== null);
+  const dropFirstHunk = Boolean(
+    hideLeadingTopHunk && firstHunk && TOP_FULL_HUNK_RE.test(firstHunk.text),
+  );
 
   let changed = dropFirstHunk;
   if (!changed) {
     for (const it of items) {
-      if (it.kind === "line" && isPlumbingMetaLine(it.line, hasHunks)) {
+      if (isPlumbingMetaLine(it.line, hasHunks)) {
         changed = true;
         break;
       }
@@ -132,98 +104,24 @@ export function cleanDiffDisplayItems(
   for (let i = 0; i < items.length; i += 1) {
     if (dropFirstHunk && i === firstHunkIdx) continue;
     const it = items[i]!;
-    if (it.kind === "line" && isPlumbingMetaLine(it.line, hasHunks)) continue;
+    if (isPlumbingMetaLine(it.line, hasHunks)) continue;
     out.push(it);
   }
   return out;
-}
-
-/** 校验完整源码行与 Diff 块中的上下文/新增行是否一致，避免磁盘已改写时自动拼入错位上下文。 */
-function sourceMatchesBlock(block: DiffFileBlock, sourceLines: readonly string[]): boolean {
-  let checked = 0;
-  for (const line of block.lines) {
-    if ((line.kind === "ctx" || line.kind === "add") && line.newLine !== null) {
-      const idx = line.newLine - 1;
-      if (idx < 0 || idx >= sourceLines.length) return false;
-      const expected = line.text.length > 0 ? line.text.slice(1) : "";
-      if (sourceLines[idx] !== expected) return false;
-      checked += 1;
-      if (checked >= 12) break;
-    }
-  }
-  return checked > 0;
-}
-
-/** 构造一次性全量展开映射，将单个 `-U3` Diff 块与已知源码行无缝拼接为完整可滚动文件。 */
-export function buildFullGapExpansions(
-  block: DiffFileBlock,
-  sourceLines: readonly string[],
-): GapExpansionMap | null {
-  if (sourceLines.length === 0 || !sourceMatchesBlock(block, sourceLines)) return null;
-  const hunks: Array<{
-    oldAnchor: number;
-    newAnchor: number;
-    oldEndExcl: number;
-    newEndExcl: number;
-  }> = [];
-  for (const line of block.lines) {
-    if (
-      line.kind === "meta" &&
-      (line.text.startsWith("Binary files ") || line.text.startsWith("GIT binary patch"))
-    ) {
-      return null;
-    }
-    if (line.kind === "hunk") {
-      const m = STD_HUNK_RE.exec(line.text);
-      if (!m) return null;
-      const oldStart = Number.parseInt(m[1] ?? "0", 10);
-      const oldCount = m[2] !== undefined ? Number.parseInt(m[2], 10) : 1;
-      const newStart = Number.parseInt(m[3] ?? "0", 10);
-      const newCount = m[4] !== undefined ? Number.parseInt(m[4], 10) : 1;
-      const oldAnchor = oldCount === 0 ? oldStart + 1 : oldStart;
-      const newAnchor = newCount === 0 ? newStart + 1 : newStart;
-      hunks.push({
-        oldAnchor,
-        newAnchor,
-        oldEndExcl: oldAnchor + oldCount,
-        newEndExcl: newAnchor + newCount,
-      });
-    }
-  }
-  if (hunks.length === 0) return null;
-
-  const map: Record<string, { fromTop: number; fromBottom: number }> = {};
-  const first = hunks[0]!;
-  if (first.oldAnchor > 1 && first.newAnchor > 1) {
-    const gap = Math.min(first.oldAnchor - 1, first.newAnchor - 1);
-    map[`${block.key}:gap:top`] = { fromTop: 0, fromBottom: gap };
-  }
-  for (let i = 1; i < hunks.length; i += 1) {
-    const prev = hunks[i - 1]!;
-    const cur = hunks[i]!;
-    const gap = Math.min(cur.oldAnchor - prev.oldEndExcl, cur.newAnchor - prev.newEndExcl);
-    if (gap > 0) map[`${block.key}:gap:between:${i}`] = { fromTop: gap, fromBottom: 0 };
-  }
-  const last = hunks[hunks.length - 1]!;
-  if (last.newEndExcl <= sourceLines.length) {
-    map[`${block.key}:gap:bottom`] = {
-      fromTop: sourceLines.length - last.newEndExcl + 1,
-      fromBottom: 0,
-    };
-  }
-  return map;
 }
 
 /** 单文件全上下文 Diff 打开时自动定位到首处改动行（保留上方少量上下文，不干扰用户后续手动滚动）。 */
 export function useDiffAutoScrollFirstChange(opts: {
   enabled: boolean;
   diffKey: string;
+  /** 总行数是否已知；未知时列表还不够长，可能滚不到目标位置。 */
+  settled: boolean;
   isSplit: boolean;
   useUnifiedLayout: boolean;
   searchOpen: boolean;
   flatRows: ReadonlyArray<{ kind: string; line?: ParsedDiffLine }>;
   singleItems: readonly DiffDisplayItem[] | undefined;
-  singleSplitRows: readonly ExpandedSideBySideRow[] | undefined;
+  singleSplitRows: readonly SideBySideRow[] | undefined;
   offsets: readonly number[] | undefined;
   rowHeight: number;
   scrollerRef: RefObject<HTMLPreElement | null>;
@@ -231,6 +129,7 @@ export function useDiffAutoScrollFirstChange(opts: {
   const {
     enabled,
     diffKey,
+    settled,
     isSplit,
     useUnifiedLayout,
     searchOpen,
@@ -254,12 +153,13 @@ export function useDiffAutoScrollFirstChange(opts: {
       );
     } else if (singleItems) {
       firstChangeIdx = singleItems.findIndex(
-        (it) => it.kind === "line" && (it.line.kind === "add" || it.line.kind === "del"),
+        (it) => it.line.kind === "add" || it.line.kind === "del",
       );
     }
   }
 
   const scrolledKeyRef = useRef<string | null>(null);
+  const tentativeRef = useRef<{ key: string; top: number } | null>(null);
 
   useLayoutEffect(() => {
     if (!enabled) return;
@@ -270,6 +170,12 @@ export function useDiffAutoScrollFirstChange(opts: {
     }
     const scroller = scrollerRef.current;
     if (!scroller) return;
+    const tentative = tentativeRef.current;
+    if (tentative?.key === diffKey && Math.abs(scroller.scrollTop - tentative.top) >= 1) {
+      // 用户已经自己滚走，不再拉回。
+      scrolledKeyRef.current = diffKey;
+      return;
+    }
 
     const applyScroll = () => {
       if (firstChangeIdx <= 3) {
@@ -288,7 +194,8 @@ export function useDiffAutoScrollFirstChange(opts: {
       scroller.scrollTop = targetTop;
       scroller.dispatchEvent(new Event("scroll"));
       if (viewH > 0) {
-        scrolledKeyRef.current = diffKey;
+        if (settled) scrolledKeyRef.current = diffKey;
+        else tentativeRef.current = { key: diffKey, top: scroller.scrollTop };
         return true;
       }
       return false;
@@ -302,6 +209,7 @@ export function useDiffAutoScrollFirstChange(opts: {
   }, [
     enabled,
     diffKey,
+    settled,
     searchOpen,
     isSplit,
     useUnifiedLayout,

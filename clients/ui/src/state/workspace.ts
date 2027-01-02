@@ -5,6 +5,7 @@ import type {
   Command,
   FileContent,
   FileEntry,
+  FileLines,
   FileSearchMatch,
   GitBranchDiff,
   GitBranchInfo,
@@ -77,6 +78,29 @@ export async function readWorkspaceFile(sessionId: string, path: string): Promis
     "workspace_file",
   );
   return file;
+}
+
+/** 差异右侧是哪个版本：磁盘、暂存区或某次提交。 */
+export type FileVersion = { path: string; rev?: string; pathInRepo?: boolean };
+
+/** 读取文件某个版本从 `start` 行起的一段。 */
+export async function readWorkspaceLines(
+  sessionId: string,
+  version: FileVersion,
+  start: number,
+): Promise<FileLines> {
+  const { type: _, ...page } = await call(
+    {
+      type: "workspace_read_lines",
+      session_id: sessionId,
+      path: version.path,
+      path_in_repo: version.pathInRepo ?? false,
+      rev: version.rev ?? null,
+      start,
+    },
+    "file_lines",
+  );
+  return page;
 }
 
 export async function searchWorkspaceFiles(

@@ -3,20 +3,14 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, type MouseEvent } from "react";
 import {
   applySearchHighlight,
-  type DiffGapDescriptor,
-  type ExpandDirection,
-  type ExpandedSideBySideRow,
+  displayText,
   type LineSearchRange,
+  type SourceText,
 } from "./diffContext";
 import { highlightDiffLine } from "./diffHighlight";
-import { splitDiffLinePrefix, type WordDiffSegment } from "./diffWord";
+import { splitDiffLinePrefix, type SideBySideRow, type WordDiffSegment } from "./diffWord";
 import type { ParsedDiffLine } from "./diffParser";
-import {
-  DiffGapRow,
-  isLineSelected,
-  type DiffLineClickInfo,
-  type DiffSelectedRange,
-} from "./DiffFileSection";
+import { isLineSelected, type DiffLineClickInfo, type DiffSelectedRange } from "./DiffFileSection";
 import { useVirtualWindow } from "./useVirtualWindow";
 import searchStyles from "./SearchControls.module.css";
 import styles from "./DiffLines.module.css";
@@ -57,6 +51,7 @@ function isSplitSideSelected(
 const SplitCell = memo(function SplitCell(props: {
   filePath: string;
   line: ParsedDiffLine | null;
+  text?: string;
   wordSegments?: readonly WordDiffSegment[] | null;
   searchRanges?: readonly LineSearchRange[];
   activeMatchIndex?: number;
@@ -69,6 +64,7 @@ const SplitCell = memo(function SplitCell(props: {
   const {
     filePath,
     line,
+    text = line?.text ?? "",
     wordSegments,
     searchRanges,
     activeMatchIndex,
@@ -95,12 +91,12 @@ const SplitCell = memo(function SplitCell(props: {
       line: targetNo,
       oldLine: line.oldLine,
       newLine: line.newLine,
-      text: line.text,
+      text,
       shiftKey: e.shiftKey,
     });
   };
 
-  const { prefix, content } = splitDiffLinePrefix(line);
+  const { prefix, content } = splitDiffLinePrefix(line, text);
   const markCls =
     line.kind === "add" ? styles.wordAdd : line.kind === "del" ? styles.wordDel : undefined;
   const markerCls =
@@ -153,17 +149,17 @@ const SplitCell = memo(function SplitCell(props: {
 
 export const DiffSideBySide = memo(function DiffSideBySide(props: {
   filePath: string;
-  rows: readonly ExpandedSideBySideRow[];
+  rows: readonly SideBySideRow[];
   rowHeight?: number;
   resolveScroller?: () => HTMLElement | null;
   searchRangeMap?: ReadonlyMap<string, LineSearchRange[]>;
   activeRowKey?: string | null;
   activeMirrorRowKey?: string | null;
   activeMatchIndex?: number;
-  loadingGapId?: string | null;
+  source: SourceText;
+  onShowLines: (lines: Iterable<ParsedDiffLine | null>) => void;
   selectable: boolean;
   selectedRange?: DiffSelectedRange | null;
-  onExpandGap?: (gap: DiffGapDescriptor, direction: ExpandDirection) => void;
   onLineClick?: (info: DiffLineClickInfo) => void;
 }) {
   const {
@@ -175,10 +171,10 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
     activeRowKey,
     activeMirrorRowKey,
     activeMatchIndex,
-    loadingGapId,
+    source,
+    onShowLines,
     selectable,
     selectedRange,
-    onExpandGap,
     onLineClick,
   } = props;
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -241,6 +237,9 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
   }, []);
 
   const visibleRows = virtualized ? (end >= start ? rows.slice(start, end + 1) : []) : rows;
+  useEffect(() => {
+    onShowLines(visibleRows.map((row) => (row.kind === "pair" ? row.right : null)));
+  });
   const activeIdxFor = (key: string) =>
     activeRowKey === key || activeMirrorRowKey === key ? activeMatchIndex : -1;
 
@@ -254,21 +253,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
         <div className={styles.splitScrollInner}>
           {virtualized && topPx > 0 ? <div ref={topSpacerRef} aria-hidden="true" /> : null}
           {visibleRows.map((row) => {
-            if (row.kind === "gap") {
-              return (
-                <div
-                  key={`${row.key}:l`}
-                  className={`${styles.splitSpanCell} ${styles.gapSplitCell}`}
-                >
-                  <DiffGapRow
-                    gap={row.gap}
-                    sticky
-                    loading={loadingGapId === row.gap.id}
-                    onExpand={onExpandGap}
-                  />
-                </div>
-              );
-            }
             if (row.kind === "span") {
               const spanCls =
                 row.line.kind === "hunk"
@@ -286,6 +270,7 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 key={leftKey}
                 filePath={filePath}
                 line={row.left}
+                text={row.left ? displayText(row.left, source) : undefined}
                 wordSegments={row.wordDiff?.oldSegments}
                 searchRanges={searchRangeMap?.get(leftKey)}
                 activeMatchIndex={activeIdxFor(leftKey)}
@@ -309,17 +294,6 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
         <div className={styles.splitScrollInner}>
           {virtualized && topPx > 0 ? <div ref={rightTopSpacerRef} aria-hidden="true" /> : null}
           {visibleRows.map((row) => {
-            if (row.kind === "gap") {
-              return (
-                <div
-                  key={`${row.key}:r`}
-                  className={`${styles.splitSpanCell} ${styles.gapSpacer}`}
-                  aria-hidden="true"
-                >
-                  <span className={styles.code}> </span>
-                </div>
-              );
-            }
             if (row.kind === "span") {
               const spanCls =
                 row.line.kind === "hunk"
@@ -337,6 +311,7 @@ export const DiffSideBySide = memo(function DiffSideBySide(props: {
                 key={rightKey}
                 filePath={filePath}
                 line={row.right}
+                text={row.right ? displayText(row.right, source) : undefined}
                 wordSegments={row.wordDiff?.newSegments}
                 searchRanges={searchRangeMap?.get(rightKey)}
                 activeMatchIndex={activeIdxFor(rightKey)}

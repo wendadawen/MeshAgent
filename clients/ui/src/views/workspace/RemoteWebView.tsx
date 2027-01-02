@@ -4,11 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import type { RemoteBrowserSnapshot } from "../../protocol";
+import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { errorLine, toError } from "../../state/errors";
 import { fetchRemoteBrowserSnapshot } from "../../state/workspace";
 import { useMesh } from "../../state/store";
 import { isStatusBusy } from "../../state/types";
 import { useHubSlotGuard } from "../hooks";
+import { ImageZoomView } from "./ImageZoomView";
 import styles from "./WebTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -44,14 +46,6 @@ function formatTabLabel(title: string, url: string): string {
   return "新标签页";
 }
 
-function PausePlayGlyph(props: { paused: boolean }) {
-  return (
-    <svg className={styles.glyph} viewBox="0 0 24 24" width={13} height={13} aria-hidden="true">
-      {props.paused ? <path d="M8 5.5l10 6.5-10 6.5z" /> : <path d="M8.5 5.5v13M15.5 5.5v13" />}
-    </svg>
-  );
-}
-
 export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   const { sessionId, active } = props;
   const hubId = useMesh((s) => s.hubId);
@@ -68,7 +62,8 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   const [snapshot, setSnapshot] = useState<RemoteBrowserSnapshot | null>(null);
   const [lastFrame, setLastFrame] = useState<CachedFrame | null>(null);
   const [selectedTabId, setSelectedTabId] = useState<string | null>(null);
-  const [paused, setPaused] = useState(false);
+  // 放大查看时定格点开的那一帧并停止轮询，否则每来一帧缩放就被重置。
+  const [zoomed, setZoomed] = useState<CachedFrame | null>(null);
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [unsupported, setUnsupported] = useState(false);
@@ -87,7 +82,7 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
   selectedTabIdRef.current = selectedTabId;
 
   const shouldAutoPoll =
-    active && connected && !sessionArchived && !paused && !docHidden && !unsupported;
+    active && connected && !sessionArchived && !zoomed && !docHidden && !unsupported;
   const shouldAutoPollRef = useRef(shouldAutoPoll);
   shouldAutoPollRef.current = shouldAutoPoll;
 
@@ -122,6 +117,7 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
     setUnsupported(false);
     setImgBrokenSrc(null);
     setLoading(false);
+    setZoomed(null);
   }, [hubId, sessionId, clearTimer, guard]);
 
   const fetchOnce = useCallback(
@@ -213,7 +209,7 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
     [connected, sessionArchived, sessionId, clearTimer, guard],
   );
 
-  // 自动轮询启停：仅在标签可见、已连接、未暂停且页面在前台时拉取；切走或退后台立即停止。
+  // 自动轮询启停：仅在标签可见、已连接、未放大且页面在前台时拉取；切走或退后台立即停止。
   useEffect(() => {
     if (!shouldAutoPoll) {
       clearTimer();
@@ -240,6 +236,14 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
     }, pollMs);
   }, [pollMs, shouldAutoPoll, clearTimer, fetchOnce]);
 
+  useEffect(() => {
+    if (!active || !zoomed) return;
+    return registerBackHandler(() => {
+      setZoomed(null);
+      return true;
+    }, BACK_PRIORITY.view);
+  }, [active, zoomed]);
+
   // 卸载兜底清理定时器和在途槽位。
   useEffect(
     () => () => {
@@ -260,7 +264,7 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
       ? formatTabLabel(snapshot.title || activeTab.title, snapshot.url || activeTab.url)
       : "网页";
   const headerTooltip = (snapshot?.url || activeTab?.url || headerTitle).trim();
-  const statusHint = unsupported ? "不支持" : paused ? "已暂停" : fetchError ? "同步受阻" : null;
+  const statusHint = unsupported ? "不支持" : fetchError ? "同步受阻" : null;
 
   const handleSelectTab = (tabId: string) => {
     if (tabId === selectedTabId && tabId === snapshot?.active_tab_id) return;
@@ -270,70 +274,77 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
     void fetchOnce(tabId);
   };
 
-  return (
-    <div className={chrome.root}>
-      <div className={styles.bar}>
-        <div className={styles.meta}>
-          <Icon name="globe" size={13} className={styles.metaIcon} />
+  if (zoomed) {
+    return (
+      <div className={chrome.root} data-pane-detail="">
+        <div className={chrome.detailHead}>
+          <IconButton title="返回网页" onClick={() => setZoomed(null)}>
+            <Icon name="back" size={15} />
+          </IconButton>
           <span className={styles.title} title={headerTooltip}>
             {headerTitle}
           </span>
-          {statusHint ? <span className={styles.statusTag}>{statusHint}</span> : null}
         </div>
-        <div className={styles.actions}>
-          <IconButton
-            size="sm"
-            title="刷新画面"
-            aria-label="刷新画面"
-            disabled={!connected || sessionArchived || loading}
-            onClick={() => {
-              const wasUnsupported = unsupportedRef.current;
-              unsupportedRef.current = false;
-              if (wasUnsupported) {
-                setUnsupported(false);
-                // 自动轮询开启时由 effect 触发单次抓帧，避免 setUnsupported + fetchOnce 双发。
-                if (active && connected && !sessionArchived && !paused && !docHidden) return;
-              }
-              void fetchOnce(selectedTabIdRef.current);
-            }}
-          >
-            <Icon name="refresh" size={13} className={loading ? styles.spin : undefined} />
-          </IconButton>
-          <IconButton
-            size="sm"
-            title={paused ? "继续自动刷新" : "暂停自动刷新"}
-            aria-label={paused ? "继续自动刷新" : "暂停自动刷新"}
-            active={paused}
-            aria-pressed={paused}
-            disabled={!connected || sessionArchived}
-            onClick={() => setPaused((v) => !v)}
-          >
-            <PausePlayGlyph paused={paused} />
-          </IconButton>
-        </div>
+        <ImageZoomView
+          src={zoomed.src}
+          alt={headerTitle}
+          meta={`${zoomed.width} × ${zoomed.height}`}
+        />
       </div>
+    );
+  }
 
-      {tabs.length > 1 ? (
-        <div className={styles.tabStrip} role="tablist" aria-label="远程网页标签">
-          {tabs.map((t) => {
-            const selected = t.id === currentTabId;
-            const label = formatTabLabel(t.title, t.url);
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                title={t.url || label}
-                className={selected ? `${styles.tabItem} ${styles.tabItemOn}` : styles.tabItem}
-                onClick={() => handleSelectTab(t.id)}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      ) : null}
+  return (
+    <div className={chrome.root}>
+      <div className={styles.bar}>
+        {tabs.length > 1 ? (
+          <div className={styles.tabStrip} role="tablist" aria-label="远程网页标签">
+            {tabs.map((t) => {
+              const selected = t.id === currentTabId;
+              const label = formatTabLabel(t.title, t.url);
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  title={t.url || label}
+                  className={selected ? `${styles.tabItem} ${styles.tabItemOn}` : styles.tabItem}
+                  onClick={() => handleSelectTab(t.id)}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className={styles.meta}>
+            <Icon name="globe" size={13} className={styles.metaIcon} />
+            <span className={styles.title} title={headerTooltip}>
+              {headerTitle}
+            </span>
+          </div>
+        )}
+        {statusHint ? <span className={styles.statusTag}>{statusHint}</span> : null}
+        <IconButton
+          size="sm"
+          title="刷新画面"
+          aria-label="刷新画面"
+          disabled={!connected || sessionArchived || loading}
+          onClick={() => {
+            const wasUnsupported = unsupportedRef.current;
+            unsupportedRef.current = false;
+            if (wasUnsupported) {
+              setUnsupported(false);
+              // 自动轮询开启时由 effect 触发单次抓帧，避免 setUnsupported + fetchOnce 双发。
+              if (active && connected && !sessionArchived && !docHidden) return;
+            }
+            void fetchOnce(selectedTabIdRef.current);
+          }}
+        >
+          <Icon name="refresh" size={13} className={loading ? styles.spin : undefined} />
+        </IconButton>
+      </div>
 
       <div className={styles.stage}>
         {!connected ? (
@@ -361,15 +372,22 @@ export function RemoteWebView(props: { sessionId: string; active: boolean }) {
             <div className={styles.emptyTitle}>网页已崩溃，请在桌面端刷新</div>
           </div>
         ) : visibleFrame && imgBrokenSrc !== visibleFrame.src ? (
-          <img
-            className={styles.frameImg}
-            src={visibleFrame.src}
-            alt={headerTitle}
-            width={visibleFrame.width || undefined}
-            height={visibleFrame.height || undefined}
-            draggable={false}
-            onError={() => setImgBrokenSrc(visibleFrame.src)}
-          />
+          <button
+            type="button"
+            className={styles.frameBtn}
+            aria-label="放大查看"
+            onClick={() => setZoomed(visibleFrame)}
+          >
+            <img
+              className={styles.frameImg}
+              src={visibleFrame.src}
+              alt={headerTitle}
+              width={visibleFrame.width || undefined}
+              height={visibleFrame.height || undefined}
+              draggable={false}
+              onError={() => setImgBrokenSrc(visibleFrame.src)}
+            />
+          </button>
         ) : visibleFrame ? (
           <div className={styles.empty}>
             <Icon name="globe" size={20} className={styles.emptyIcon} />

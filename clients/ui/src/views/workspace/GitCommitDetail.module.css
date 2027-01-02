@@ -1,4 +1,4 @@
-/* Git 提交拓扑轨道、变更文件列表、未提交清单与差异详情视图样式（从 GitTab.module.css 拆出）。 */
+/* Git 提交拓扑轨道、变更文件列表、改动清单与差异详情视图样式（从 GitTab.module.css 拆出）。 */
 
 .railSlot {
   position: relative;
@@ -59,35 +59,22 @@
   stroke-width: 1.45;
 }
 
-.dirtyBox {
+.changeList {
   flex: none;
   padding: 2px 8px 8px;
 }
 
-.dirtyHead {
+.baseRow {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  min-height: 26px;
-  margin-bottom: 4px;
-}
-
-.dirtyTitle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding-left: 4px;
+  gap: 2px;
+  min-height: 28px;
   font-size: var(--fs-sm);
-  font-weight: 500;
   color: var(--color-text-3);
 }
 
-.dirtyCount {
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--color-text-4);
+.baseNote {
+  flex: none;
 }
 
 .expandedPanel {
@@ -158,14 +145,6 @@
   flex: none;
 }
 
-.headLeft {
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
 .baseArrow {
   flex: none;
   padding: 0 2px;
@@ -203,25 +182,6 @@
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.errRow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 4px;
-  font-size: var(--fs-sm);
-  color: var(--color-err-fg);
-}
-
-.retryBtn {
-  flex: none;
-  padding: 2px 6px;
-  border-radius: var(--radius-xs);
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text-2);
 }
 
 .dirNode {
@@ -307,6 +267,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
 }
 
@@ -415,23 +376,13 @@
   min-width: 0;
 }
 
+/* 鼠标悬停才出现；手机从差异页的「⋯」打开文件。 */
 .rowActions {
-  display: inline-flex;
+  display: none;
   flex: none;
-  align-items: center;
-  gap: 2px;
 }
 
-/* 宽屏分栏模式下进一步收紧行距，桌面端悬停时展开右侧快捷图标。 */
-[data-split-git="true"] .dirtyBox {
-  padding: 6px 6px 8px;
-}
-
-[data-split-git="true"] .dirtyHead {
-  margin-bottom: 4px;
-  padding: 0 4px;
-}
-
+/* 宽屏分栏模式下进一步收紧行距。 */
 [data-split-git="true"] .expandedPanel {
   gap: 4px;
   margin: 0 0 4px;
@@ -456,33 +407,14 @@
     background: var(--color-hover);
   }
 
-  .retryBtn:hover,
   .dirRow:hover {
     background: var(--color-hover);
     color: var(--color-text);
   }
 
-  .rowActions {
-    opacity: 0;
-    transition: opacity 0.12s var(--ease);
-  }
-
   .fileRowWrap:hover .rowActions,
   .fileRowWrap:focus-within .rowActions {
-    opacity: 1;
-  }
-
-  [data-split-git="true"] .rowActions {
-    width: 0;
-    overflow: hidden;
-    pointer-events: none;
-  }
-
-  [data-split-git="true"] .fileRowWrap:hover .rowActions,
-  [data-split-git="true"] .fileRowWrap:focus-within .rowActions {
-    width: auto;
-    overflow: visible;
-    pointer-events: auto;
+    display: inline-flex;
   }
 }
 
@@ -502,9 +434,5 @@
 
   .fileRow {
     min-block-size: 36px;
-  }
-
-  .dirtyHead {
-    font-size: var(--fs-sm);
   }
 }

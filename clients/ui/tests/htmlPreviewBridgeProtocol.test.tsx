@@ -401,12 +401,10 @@ describe("HTML 预览跨通道协议对齐与 SVG 净化回归", () => {
     expect(escapedDecoded).not.toContain("evil");
     expect(escapedDecoded).not.toContain("fill=");
 
-    // 拦截云元数据主机名 metadata.google.internal
-    expect(
-      sanitizeExternalPreviewUrl("http://metadata.google.internal/computeMetadata/v1/"),
-    ).toBeNull();
-    expect(sanitizeExternalPreviewUrl("https://METADATA.GOOGLE.INTERNAL./")).toBeNull();
-    expect(sanitizeExternalPreviewUrl("http://sub.metadata.google.internal/")).toBeNull();
+    // 内网与元数据地址不再在预览层拦截，外链交给用户确认后再打开。
+    expect(sanitizeExternalPreviewUrl("http://metadata.google.internal/computeMetadata/v1/")).toBe(
+      "http://metadata.google.internal/computeMetadata/v1/",
+    );
 
     // 预算计入清洗后存活节点总数：19000 普通节点 + 500 节点 <g> + 3×<use> 展开总计超 20000 须拒绝
     const survivingBudgetSvg =

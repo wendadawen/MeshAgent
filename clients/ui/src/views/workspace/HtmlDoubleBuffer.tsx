@@ -41,6 +41,8 @@ export function HtmlDoubleBuffer(props: {
   html: string;
   active?: boolean;
   refreshTick?: number;
+  initialTop?: number;
+  onScrollTop?: (top: number) => void;
   onOpenExternal: (url: string) => void;
   onCopyLink: (url: string) => void;
   onOpenLocal?: (href: string) => boolean;
@@ -69,7 +71,9 @@ export function HtmlDoubleBuffer(props: {
   const activeIdxRef = useRef<0 | 1>(0);
   const seqRef = useRef(0);
   const revisionRef = useRef(0);
-  const scrollRef = useRef({ x: 0, y: 0 });
+  const scrollRef = useRef({ x: 0, y: props.initialTop ?? 0 });
+  const onScrollTopRef = useRef(props.onScrollTop);
+  onScrollTopRef.current = props.onScrollTop;
   const pendingSwapRef = useRef<PendingSwap | null>(null);
   const postSwapRafRef = useRef<number | null>(null);
   const lastShortcutAtRef = useRef(0);
@@ -211,6 +215,7 @@ export function HtmlDoubleBuffer(props: {
         if (clamped) {
           cancelPostSwapRaf();
           scrollRef.current = clamped;
+          onScrollTopRef.current?.(clamped.y);
         }
         return;
       }
@@ -442,13 +447,16 @@ export function HtmlDoubleBuffer(props: {
       postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
     }
 
+    // 首帧和待切换的帧走同一条恢复通道。
+    const { x, y } = scrollRef.current;
+    const restore = x > 0 || y > 0;
+    if (restore) sendToSlot(slotIdx, { type: "mesh-preview-restore-scroll", x, y });
+
     const pending = matchPending(slotIdx, key);
     if (!pending) return;
     pending.loaded = true;
 
-    const { x, y } = scrollRef.current;
-    if (x > 0 || y > 0) {
-      sendToSlot(slotIdx, { type: "mesh-preview-restore-scroll", x, y });
+    if (restore) {
       pending.scrollTimer = setTimeout(() => {
         scheduleTwoRafSwap(slotIdx, key);
       }, SCROLL_RESTORE_WAIT_MS);

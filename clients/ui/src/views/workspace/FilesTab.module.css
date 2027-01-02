@@ -11,7 +11,7 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
-:global([data-platform="macos"]:not([data-fullscreen])) .fullscreen .previewHead {
+:global([data-platform="macos"]:not([data-fullscreen])) .fullscreen [data-detail-head] {
   padding-left: calc(var(--macos-traffic-w) + 12px);
 }
 
@@ -59,16 +59,6 @@
   padding: 4px 6px 14px;
 }
 
-:global([data-split-workbench="true"]) .size {
-  display: none;
-}
-
-:global([data-split-workbench="true"]) .previewHead {
-  height: 36px;
-  min-height: 36px;
-  padding: 0 8px;
-}
-
 .rowWrap {
   display: flex;
   align-items: center;
@@ -104,6 +94,19 @@
   color: var(--color-text);
 }
 
+.rowError {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-err-fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowRetry {
+  flex: none;
+  color: var(--color-accent);
+}
+
 .row[data-depth="1"] {
   --tree-d: 1;
 }
@@ -129,53 +132,10 @@
   --tree-d: 8;
 }
 
-.refBtn {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 0;
-  height: 24px;
-  margin-right: 0;
-  overflow: hidden;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-3);
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity 0.12s var(--ease),
-    background 0.12s var(--ease),
-    color 0.12s var(--ease);
-}
-
-:global([data-kb-focus="1"]) .refBtn:focus-visible {
-  width: 24px;
-  margin-right: 2px;
-  opacity: 1;
-  pointer-events: auto;
-  outline: 2px solid var(--color-accent-ring);
-}
-
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .row {
     height: calc(36px * var(--fz));
     font-size: var(--fs-ui);
-  }
-
-  .refBtn {
-    position: relative;
-    width: 28px;
-    height: 28px;
-    margin-right: 2px;
-    overflow: visible;
-    opacity: 0.72;
-    pointer-events: auto;
-  }
-
-  .refBtn::before {
-    content: "";
-    position: absolute;
-    inset: -6px;
   }
 }
 
@@ -211,7 +171,7 @@
   white-space: nowrap;
 }
 
-.size {
+.loading {
   flex: none;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
@@ -266,24 +226,12 @@
   white-space: nowrap;
 }
 
-.previewHead {
-  display: flex;
-  flex: none;
-  flex-wrap: nowrap;
-  gap: 4px;
-  align-items: center;
-  height: 38px;
-  min-height: 38px;
-  padding: 0 8px;
-  background: var(--color-bg);
-}
-
-.previewHead [data-path-breadcrumbs] {
+[data-detail-head] [data-path-breadcrumbs] {
   flex: 1 1 0;
   min-width: 0;
 }
 
-.previewHead [data-path-breadcrumbs].inlinePath {
+[data-detail-head] [data-path-breadcrumbs].inlinePath {
   flex: 1 1 120px;
   min-width: 0;
   margin-left: 8px;
@@ -320,6 +268,29 @@
   font-size: var(--fs-2xs);
   font-weight: 700;
   color: var(--git-fg, var(--color-text-3));
+}
+
+.spin {
+  display: flex;
+  justify-content: center;
+  padding: 20px;
+  color: var(--color-text-4);
+  animation: spin-late 0.15s var(--ease) 0.3s backwards;
+}
+
+.spinFloating {
+  position: absolute;
+  top: var(--top-h);
+  right: 0;
+  z-index: 1;
+  padding: 8px 12px;
+  pointer-events: none;
+}
+
+@keyframes spin-late {
+  from {
+    opacity: 0;
+  }
 }
 
 .diffEmptyActs {
@@ -521,25 +492,6 @@
   pointer-events: none;
 }
 
-@media (max-width: 639px) {
-  .previewHead [data-path-breadcrumbs].inlinePath {
-    display: none;
-  }
-}
-
-@media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .previewHead {
-    flex-wrap: nowrap;
-    gap: 2px;
-    min-height: 44px;
-    padding: 4px 6px;
-  }
-
-  .previewActions {
-    gap: 2px;
-  }
-}
-
 @media (hover: hover) and (pointer: fine) {
   .rowWrap:hover,
   .matchRow:hover {
@@ -548,18 +500,6 @@
 
   .rowWrap[data-active="true"]:hover {
     background: var(--color-active);
-  }
-
-  .rowWrap:hover .refBtn {
-    width: 24px;
-    margin-right: 2px;
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .refBtn:hover {
-    background: var(--color-active);
-    color: var(--color-accent);
   }
 
   .row[data-ignored="true"]:hover {

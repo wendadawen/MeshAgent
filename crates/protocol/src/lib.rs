@@ -50,10 +50,10 @@ pub use reply::Reply;
 pub use serde_util::MAX_SAFE_JS_INT;
 pub use wire::{ClientFrame, PROTOCOL_VERSION, ServerFrame};
 pub use workspace::{
-    BgTaskInfo, BgTaskKind, BgTaskStatus, FileChunk, FileContent, FileEntry, FileSearchMatch,
-    GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffScope,
-    GitDiffSource, GitFileChange, GitStatusFile, RemoteBrowserSnapshot, RemoteBrowserTab,
-    SessionProcessEntry,
+    BgTaskInfo, BgTaskKind, BgTaskStatus, FileChunk, FileContent, FileEntry, FileLines,
+    FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo,
+    GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile,
+    RemoteBrowserSnapshot, RemoteBrowserTab, SessionProcessEntry,
 };
 
 #[cfg(test)]
@@ -65,7 +65,7 @@ mod ts_export {
         ApprovalDecision, ApprovalRequest, AutoCompactSpec, BgTaskInfo, BgTaskKind, BgTaskStatus,
         ClaudeCacheTtl, ClaudeCacheTtlConfig, CollabChild, CollabTurn, CollabTurnStatus, Command,
         ContextResetKind, ContextSample, DecisionActor, DirEntryInfo, ErrorCode, ErrorPayload,
-        Event, EventEnvelope, ExternalMcpServer, FileChunk, FileContent, FileEntry,
+        Event, EventEnvelope, ExternalMcpServer, FileChunk, FileContent, FileEntry, FileLines,
         FileSearchMatch, GitBranchDiff, GitBranchInfo, GitCommitDetail, GitCommitInfo,
         GitDiffCommitRef, GitDiffScope, GitDiffSource, GitFileChange, GitStatusFile, HubScope,
         HubSettings, HubStorageCleanupResult, HubStorageStats, ImageAttachment, InferenceTotals,
@@ -156,6 +156,7 @@ mod ts_export {
             StreamFilter,
             Event,
             FileEntry,
+            FileLines,
             FileChunk,
             FileContent,
             FileSearchMatch,
