@@ -305,8 +305,8 @@ export interface Toast {
   /** 原始说明（错误提示可展开查看），没有时为空。 */
   detail: string;
   action?: { label: string; onClick: () => void };
-  /** 活跃下载等不可被 TOAST_MAX 自动驱逐的进度提示。 */
-  pinned?: boolean;
+  /** 下载进度：不自动消失，也不被新提示替换。 */
+  pinned: boolean;
 }
 
 export type PanelTab = "files" | "git" | "tasks" | "collab" | "web";

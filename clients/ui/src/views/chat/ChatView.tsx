@@ -492,7 +492,7 @@ function ChatScroll(props: {
           </div>
         </div>
       </div>
-      <div className={styles.dock} ref={dock}>
+      <div className={styles.dock} ref={dock} data-toast-anchor="">
         <div className={styles.dockIn}>
           {away ? (
             <button

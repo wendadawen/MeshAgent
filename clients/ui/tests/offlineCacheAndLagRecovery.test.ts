@@ -21,7 +21,6 @@ import { resumeQueue, updateQueued } from "../src/state/sessionOps";
 import { cancelQueued } from "../src/state/sessionSend";
 import { syncLagSeqWatermark } from "../src/state/connectionRecovery";
 import { alertBatch } from "../src/state/alertBatch";
-import { toast } from "../src/state/store";
 import { testConnectedState } from "./fixtures/bridge";
 import { loadingBuffers, useMesh } from "../src/state/store";
 import { applyTimelineBatch, forgetTimelines, resumeTimeline } from "../src/state/timelineCache";
@@ -351,23 +350,10 @@ describe("漏帧恢复、重连与通知分流", () => {
     await waitFor(() => expect(alertBatch.getLastSeenSeq("hub-a")).toBe(150));
     expect(flushPending).toHaveBeenCalledTimes(1);
 
-    // 5. 相同 Toast 去重时续期 2.8s 定时器，且不同 detail 不互相隐藏
     stopConn();
     stopConn = null;
-    vi.useFakeTimers();
-    useMesh.setState({ toasts: [] });
-    const id1 = toast("操作失败", "alert", "详情 A", "error");
-    toast("操作失败", "alert", "详情 B", "error");
-    expect(useMesh.getState().toasts).toHaveLength(2);
-    vi.advanceTimersByTime(2000);
-    toast("操作失败", "alert", "详情 A", "error");
-    vi.advanceTimersByTime(1000);
-    expect(useMesh.getState().toasts.some((t) => t.id === id1)).toBe(true);
-    vi.advanceTimersByTime(1900);
-    expect(useMesh.getState().toasts.some((t) => t.id === id1)).toBe(false);
-    vi.useRealTimers();
 
-    // 6. 显式用户操作在线态遇 timeout 如实弹错提示
+    // 5. 显式用户操作在线态遇 timeout 如实弹错提示
     const hTimeout = makeHarness({
       hubs: [HUB_A],
       onInvoke: () => Promise.reject({ code: "timeout", detail: "rpc timeout" }),

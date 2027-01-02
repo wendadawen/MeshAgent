@@ -12,7 +12,6 @@ import { ensureLoaded } from "../src/state/sessionLoad";
 import { loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { assistantReplyText } from "../src/state/timelineHelpers";
-import * as ui from "../src/state/ui";
 import { entrySearchText } from "../src/views/chat/ChatSearchBar";
 import { ChatView } from "../src/views/chat/ChatView";
 import { Flow } from "../src/views/chat/Flow";
@@ -49,7 +48,7 @@ describe("浏览收尾标记", () => {
     vi.restoreAllMocks();
   });
 
-  it("流式和重读历史时都只显示正文，复制与搜索采用同一内容", () => {
+  it("流式和重读历史时都只显示正文，复制与搜索采用同一内容", async () => {
     const chunks: Event[] = [
       { type: "text_delta", text: "::browser-com" },
       { type: "text_delta", text: 'plete{title="Found no visible' },
@@ -70,9 +69,13 @@ describe("浏览收尾标记", () => {
     expect(view.getByText("可以。正文从这里开始。")).toBeTruthy();
     expect(view.container.textContent).not.toContain("browser-complete");
     expect(entrySearchText(turn)).toBe("可以。正文从这里开始。");
-    const copy = vi.spyOn(ui, "copyText").mockResolvedValue(true);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
     fireEvent.click(view.getByTitle("复制回答"));
-    expect(copy).toHaveBeenCalledWith("可以。正文从这里开始。");
+    expect(await view.findByTitle("已复制")).toBeTruthy();
+    expect(writeText).toHaveBeenCalledWith("可以。正文从这里开始。");
+    expect(useMesh.getState().toasts).toHaveLength(0);
+    vi.unstubAllGlobals();
   });
 
   it("保留引用中的标记和原本就以冒号开头的正文", () => {

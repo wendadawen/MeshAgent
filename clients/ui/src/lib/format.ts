@@ -366,7 +366,8 @@ export function formatBytes(bytes: number | null): string {
   let value = Math.max(0, bytes);
   let unit = 0;
   const units = ["B", "KB", "MB", "GB"] as const;
-  const shown = () => (unit === 0 || value >= 100 ? Math.round(value) : Math.round(value * 10) / 10);
+  const shown = () =>
+    unit === 0 || value >= 100 ? Math.round(value) : Math.round(value * 10) / 10;
   // 按舍入后的值判进位，避免出现「1024 KB」。
   while (shown() >= 1024 && unit < units.length - 1) {
     value /= 1024;

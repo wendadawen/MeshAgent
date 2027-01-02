@@ -102,6 +102,23 @@
   }
 }
 
+.link,
+.dangerLink {
+  padding: 0 4px;
+  color: var(--color-accent);
+}
+
+.dangerLink {
+  color: var(--color-err-fg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover:not(:disabled),
+  .dangerLink:hover:not(:disabled) {
+    background: var(--color-hover);
+  }
+}
+
 .ib {
   display: grid;
   place-items: center;
@@ -142,6 +159,10 @@
 /* 只压暗图标本身：按钮的透明度留给「悬停才显示」使用，两者不抢同一属性。 */
 .ib:disabled > svg {
   opacity: 0.35;
+}
+
+.copied {
+  color: var(--color-ok-fg);
 }
 
 .ib-md {

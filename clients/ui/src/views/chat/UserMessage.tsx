@@ -2,7 +2,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
 import { Icon } from "../../components/Icon";
-import { IconButton, ImageAttachments } from "../../components/controls";
+import { CopyButton, ImageAttachments } from "../../components/controls";
 import { clock, fullTime } from "../../lib/format";
 import {
   parseSystemWakeMessage,
@@ -10,7 +10,7 @@ import {
   type SystemWakeTone,
 } from "../../lib/systemMessage";
 import type { Draft } from "../../state/types";
-import { copyText, openLightbox } from "../../state/ui";
+import { copyQuietly, openLightbox } from "../../state/ui";
 import styles from "./ChatView.module.css";
 import wakeStyles from "./SystemWake.module.css";
 
@@ -142,9 +142,7 @@ export const UserMessage = memo(function UserMessage({
         <div className={styles.umeta}>
           <span title={fullTime(entry.ts)}>{clock(entry.ts)}</span>
           {entry.text ? (
-            <IconButton size="sm" title="复制" onClick={() => copyText(entry.text)}>
-              <Icon name="copy" size={12} />
-            </IconButton>
+            <CopyButton title="复制" text={entry.text} onCopy={copyQuietly} iconSize={12} />
           ) : null}
         </div>
       )}
@@ -212,9 +210,7 @@ function SystemWakeCard(props: {
             <span className={wakeStyles.metaInfo} title={`${wake.detailLabel} · ${wake.taskId}`}>
               {wake.detailLabel} · {wake.taskId}
             </span>
-            <IconButton size="sm" title="复制完整内容" onClick={() => copyText(rawText)}>
-              <Icon name="copy" size={12} />
-            </IconButton>
+            <CopyButton title="复制完整内容" text={rawText} onCopy={copyQuietly} iconSize={12} />
           </div>
           {wake.detail ? (
             wake.kind === "bg_task" ? (

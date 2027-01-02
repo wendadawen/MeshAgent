@@ -516,7 +516,9 @@ export function NewChat(props: {
         </div>
 
         {/* 单一挂载槽位通过 CSS 在宽窄屏间切换位置，避免断点翻转卸载重挂 Composer 丢失草稿与焦点。 */}
-        <div className={styles.composeDock}>{composerNode}</div>
+        <div className={styles.composeDock} data-toast-anchor="">
+          {composerNode}
+        </div>
       </div>
 
       {pickerOpen ? (

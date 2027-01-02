@@ -33,7 +33,7 @@ import {
 import * as cache from "../src/state/offlineCache";
 import { currentHubEpoch, setBridge } from "../src/state/rpc";
 import { env, sess, createMemoryOfflineCacheBackend } from "./fixtures/offlineCacheHarness";
-import { loadingBuffers, restoreSessionList, toast, useMesh } from "../src/state/store";
+import { loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
 import { forgetTimelines } from "../src/state/timelineCache";
 import { fillComposer, setDraft, syncDraftText } from "../src/state/ui";
@@ -337,7 +337,7 @@ describe("状态层与通信桥", () => {
     }
   });
 
-  it("隐藏页面时取消活跃会话上报，普通提示最多保留三条", () => {
+  it("隐藏页面时取消活跃会话上报", () => {
     // bindActiveSessionSync 在 visibilitychange -> hidden=true 时清空活跃会话
     const syncSpy = vi.fn(async () => undefined);
     const { bridge } = createTestBridge({
@@ -352,12 +352,6 @@ describe("状态层与通信桥", () => {
     expect(syncSpy).toHaveBeenLastCalledWith(null);
     offSync();
 
-    // 全局 Toast 封顶 3 条
-    toast("普通提示 1");
-    toast("普通提示 2");
-    toast("普通提示 3");
-    toast("普通提示 4");
-    expect(useMesh.getState().toasts.length).toBeLessThanOrEqual(3);
     expect(idleCountdownText("idle", 0, 5000, 1, "compact")).toContain("5s");
   });
 

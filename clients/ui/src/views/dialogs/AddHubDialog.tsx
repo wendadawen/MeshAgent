@@ -6,7 +6,7 @@ import { useMountedRef } from "../../components/asyncHooks";
 import { Button, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { Dialog, useRegisterOverlayMask } from "../../components/overlays";
-import { toast, useMesh } from "../../state/store";
+import { dismissToast, toast, useMesh } from "../../state/store";
 import { capabilities, refreshLocalHub, requestCamera } from "../../state/connection";
 import { addHub, connectLocalHub } from "../../state/hubActions";
 import { closeDialog } from "../../state/ui";
@@ -85,6 +85,7 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
         const errToast = [...nextState.toasts]
           .reverse()
           .find((t) => t.tone === "error" && !prevToastIds.has(t.id));
+        if (errToast) dismissToast(errToast.id);
         const message = errToast
           ? errToast.detail
             ? `${errToast.text}：${errToast.detail}`

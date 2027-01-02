@@ -12,29 +12,7 @@ import {
   type Session,
   type SessionStatus,
   type Timeline,
-  type Toast,
 } from "./types";
-
-const TOAST_MAX = 3;
-
-export function appendCappedToast(list: Toast[], item: Toast): Toast[] {
-  const next = [...list, item];
-  while (next.length > TOAST_MAX) {
-    const candidates = next.slice(0, -1);
-    let dropIdx = candidates.findIndex(
-      (entry) => !entry.pinned && !entry.action && !entry.detail && entry.tone !== "error",
-    );
-    if (dropIdx < 0) {
-      dropIdx = candidates.findIndex((entry) => !entry.pinned && !entry.action && !entry.detail);
-    }
-    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.pinned && !entry.action);
-    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.pinned && !entry.detail);
-    if (dropIdx < 0) dropIdx = candidates.findIndex((entry) => !entry.pinned);
-    if (dropIdx < 0) break;
-    next.splice(dropIdx, 1);
-  }
-  return next;
-}
 
 export function buildAlertTarget(
   hubId: string | null,

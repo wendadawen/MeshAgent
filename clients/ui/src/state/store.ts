@@ -17,7 +17,6 @@ import {
   onPendingSendRemoved,
 } from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
-import { appendCappedToast } from "./sessionIndex";
 import { isSessionStreamWatched } from "./streamWatch";
 import {
   forgetTimelines,
@@ -222,30 +221,12 @@ export const useMesh = create<MeshState>()(() => ({
 
 const TOAST_MS = 2000;
 const ERROR_TOAST_MS = 2800;
+/** 带按钮的提示要留出点按时间。 */
+const ACTION_TOAST_MS = 4000;
 let toastSeq = 0;
-const toastTimers = new Map<number, number>();
+let toastTimer = 0;
 
-function clearToastTimer(id: number) {
-  const timer = toastTimers.get(id);
-  if (timer !== undefined) {
-    window.clearTimeout(timer);
-    toastTimers.delete(id);
-  }
-}
-
-function scheduleToastDismiss(id: number, tone: ToastTone) {
-  clearToastTimer(id);
-  const timer = window.setTimeout(
-    () => {
-      toastTimers.delete(id);
-      dismissToast(id);
-    },
-    tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
-  );
-  toastTimers.set(id, timer);
-}
-
-/** 弹出轻提示；全局最多同屏显示 3 条，相同提示再次触发时续期定时器，不隐藏不同错误详情。 */
+/** 弹出轻提示：新的替换旧的，到时自动消失；只有 `pinned`（下载进度）会一直保留到主动关闭。 */
 export function toast(
   text: string,
   icon: ToastIcon = "check",
@@ -254,53 +235,23 @@ export function toast(
   action?: Toast["action"],
   pinned = false,
 ) {
-  const cleanDetail = detail.trim() ? detail : "";
-  if (!action) {
-    const existing = useMesh
-      .getState()
-      .toasts.find(
-        (t) =>
-          !t.action &&
-          t.text === text &&
-          t.detail === cleanDetail &&
-          t.tone === tone &&
-          t.icon === icon,
-      );
-    if (existing) {
-      scheduleToastDismiss(existing.id, tone);
-      return existing.id;
-    }
-  }
   const id = (toastSeq += 1);
-  const item: Toast = {
-    id,
-    text,
-    icon,
-    tone,
-    detail: cleanDetail,
-    action,
-    ...(pinned ? { pinned: true } : {}),
-  };
-  useMesh.setState((s) => {
-    const next = appendCappedToast(s.toasts, item);
-    if (toastTimers.size > 0) {
-      const alive = new Set(next.map((t) => t.id));
-      for (const tid of [...toastTimers.keys()]) {
-        if (!alive.has(tid)) clearToastTimer(tid);
-      }
-    }
-    return { toasts: next };
-  });
-  if (!action) scheduleToastDismiss(id, tone);
+  const item: Toast = { id, text, icon, tone, detail: detail.trim() && detail, action, pinned };
+  useMesh.setState((s) => ({ toasts: [...s.toasts.filter((t) => t.pinned), item] }));
+  if (!pinned) {
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(
+      () => dismissToast(id),
+      action ? ACTION_TOAST_MS : tone === "error" ? ERROR_TOAST_MS : TOAST_MS,
+    );
+  }
   return id;
 }
 
 export function dismissToast(id: number) {
-  clearToastTimer(id);
-  useMesh.setState((s) => {
-    if (!s.toasts.some((t) => t.id === id)) return s;
-    return { toasts: s.toasts.filter((t) => t.id !== id) };
-  });
+  useMesh.setState((s) =>
+    s.toasts.some((t) => t.id === id) ? { toasts: s.toasts.filter((t) => t.id !== id) } : s,
+  );
 }
 
 export interface LoadingBuffer {

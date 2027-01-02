@@ -2,7 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { Button, CopyButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
 import { compactDuration, fullTime, tick } from "../../lib/format";
@@ -12,7 +12,7 @@ import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { calcTurnInferences } from "../../state/timing";
 import type { ProviderKind, TurnEntry } from "../../state/types";
-import { copyText } from "../../state/ui";
+import { copyQuietly } from "../../state/ui";
 import { useNow } from "../hooks";
 import layout from "../../components/layout.module.css";
 import styles from "./TurnFooter.module.css";
@@ -150,13 +150,11 @@ export const TurnFooter = memo(function TurnFooter(props: {
       turn.parts.some((p) => p.kind === "text" && Boolean(assistantReplyText(p.text, false))),
     [live, turn.parts],
   );
-  const onCopyReply = useCallback(() => {
-    const text = turn.parts
+  const replyText = () =>
+    turn.parts
       .map((p) => (p.kind === "text" ? assistantReplyText(p.text, false) : ""))
       .filter(Boolean)
       .join("\n\n");
-    if (text) copyText(text);
-  }, [turn.parts]);
 
   if (live) {
     return <LiveTurnFooter turn={turn} active={props.active} />;
@@ -171,9 +169,12 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const quiet = !props.isLast && turn.state === "done";
   const inferences = stepsOpen ? calcTurnInferences(turn) : null;
   const copy = hasCopyText ? (
-    <IconButton size="sm" className={styles.footCopy} title="复制回答" onClick={onCopyReply}>
-      <Icon name="copy" size={13} />
-    </IconButton>
+    <CopyButton
+      className={styles.footCopy}
+      title="复制回答"
+      text={replyText}
+      onCopy={copyQuietly}
+    />
   ) : null;
 
   const renderSummaryFooter = (statusText?: string) => (
