@@ -11,6 +11,7 @@ import { initUpdater } from "../src/state/updater";
 import { AboutPage } from "../src/views/settings/AboutPage";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { NetworkPage } from "../src/views/settings/HubPages";
+import { HubServicePage } from "../src/views/settings/HubServicePage";
 import { McpPage } from "../src/views/settings/McpPage";
 import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";
@@ -254,4 +255,17 @@ describe("改设置时断线", () => {
     await drop(() => useMesh.setState({ hubId: "h2" }));
     expect(errors()).toEqual([]);
   });
+});
+
+it("Hub 名称改到一半断线：输入框还在，回车后提示没保存上", async () => {
+  const invoke = stubInvoke().mockResolvedValue({ type: "ok" });
+  render(<HubServicePage />);
+  fireEvent.click(screen.getByRole("button", { name: "办公机" }));
+  act(() => useMesh.setState({ connection: { state: "disconnected", reason: null } }));
+  const input = screen.getByDisplayValue("办公机");
+  fireEvent.change(input, { target: { value: "新名字" } });
+  invoke.mockClear();
+  await act(async () => void fireEvent.keyDown(input, { key: "Enter" }));
+  expect(useMesh.getState().toasts.map((t) => t.text)).toContain("Hub 未连接");
+  expect(invoke).not.toHaveBeenCalled();
 });

@@ -62,7 +62,8 @@ export function GeneralPage() {
               <EditableText
                 key={`${commitHubId ?? "none"}:${commitLinkId ?? "none"}`}
                 value={currentLink.name}
-                disabled={!connected}
+                // 改到一半断线时保留输入框，提交时由写入出口提示。
+                disabled={!connected && !editingName}
                 onCommit={(name) => {
                   const s = useMesh.getState();
                   if (s.hubId !== commitHubId || s.currentLink?.id !== commitLinkId) return;

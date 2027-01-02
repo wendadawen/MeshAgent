@@ -216,7 +216,8 @@ export function HubServicePage() {
                   if (useMesh.getState().hubId !== hubId) return;
                   void hubActions.updateHubSettings({ name });
                 }}
-                disabled={!online}
+                // 改到一半断线时保留输入框，提交时由写入出口提示。
+                disabled={!online && !editingName}
                 onEditingChange={setEditingName}
                 title={online ? "重命名" : undefined}
                 className={online ? `${hubStyles.hubName} ${styles.editable}` : hubStyles.hubName}
