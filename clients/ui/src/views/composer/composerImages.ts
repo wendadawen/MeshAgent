@@ -7,7 +7,6 @@ import {
   useState,
   type ChangeEvent,
   type ClipboardEvent,
-  type DragEvent,
   type RefObject,
 } from "react";
 import { create } from "zustand";
@@ -541,25 +540,28 @@ export function useComposerAttachments(opts: {
     });
   };
 
-  const onDragOver = (e: DragEvent) => {
+  /** 拖到对话区任意位置都算，不用瞄准输入框。 */
+  const zoneOf = () => inputRef.current?.closest("[data-drop-zone]") ?? null;
+
+  const onDragOver = (e: globalThis.DragEvent) => {
     if (archived) return;
-    if (
-      e.dataTransfer.types.includes("Files") ||
-      e.dataTransfer.types.includes(FILE_MENTION_DRAG_MIME)
-    ) {
+    const types = e.dataTransfer?.types;
+    if (types?.includes("Files") || types?.includes(FILE_MENTION_DRAG_MIME)) {
       e.preventDefault();
       setDropping(true);
     }
   };
 
-  const onDragLeave = (e: DragEvent) => {
-    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+  const onDragLeave = (e: globalThis.DragEvent) => {
+    if (!(e.relatedTarget instanceof Node && zoneOf()?.contains(e.relatedTarget))) {
+      setDropping(false);
+    }
   };
 
-  const onDrop = (e: DragEvent) => {
+  const onDrop = (e: globalThis.DragEvent) => {
     e.preventDefault();
     setDropping(false);
-    if (archived) return;
+    if (archived || !e.dataTransfer) return;
     const draggedMention = e.dataTransfer.getData(FILE_MENTION_DRAG_MIME);
     if (draggedMention) {
       insertToComposer(sid, draggedMention);
@@ -580,6 +582,24 @@ export function useComposerAttachments(opts: {
     if (files.length > 0) addImages(files);
   };
 
+  const dropRef = useRef({ onDragOver, onDragLeave, onDrop });
+  dropRef.current = { onDragOver, onDragLeave, onDrop };
+  useEffect(() => {
+    const zone = zoneOf();
+    if (!(zone instanceof HTMLElement)) return;
+    const over = (e: globalThis.DragEvent) => dropRef.current.onDragOver(e);
+    const leave = (e: globalThis.DragEvent) => dropRef.current.onDragLeave(e);
+    const drop = (e: globalThis.DragEvent) => dropRef.current.onDrop(e);
+    zone.addEventListener("dragover", over);
+    zone.addEventListener("dragleave", leave);
+    zone.addEventListener("drop", drop);
+    return () => {
+      zone.removeEventListener("dragover", over);
+      zone.removeEventListener("dragleave", leave);
+      zone.removeEventListener("drop", drop);
+    };
+  }, [inputRef]);
+
   const removeImage = useCallback(
     (index: number) => {
       if (archived) return;
@@ -594,9 +614,6 @@ export function useComposerAttachments(opts: {
     openPicker,
     onInputChange,
     onPaste,
-    onDragOver,
-    onDragLeave,
-    onDrop,
     removeImage,
   };
 }

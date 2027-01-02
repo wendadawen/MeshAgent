@@ -371,29 +371,20 @@ export const Composer = memo(
         onSent: props.onSent,
       });
 
-    const {
-      dropping,
-      picking,
-      openPicker,
-      onInputChange,
-      onPaste,
-      onDragOver,
-      onDragLeave,
-      onDrop,
-      removeImage,
-    } = useComposerAttachments({
-      sid,
-      hubId,
-      archived,
-      imagesOk,
-      modelName: model?.label ?? activeModel,
-      inputRef: input,
-      fileRef: file,
-      textRef,
-      flushText,
-      commitLocalText,
-      onTextReplaced: closeMention,
-    });
+    const { dropping, picking, openPicker, onInputChange, onPaste, removeImage } =
+      useComposerAttachments({
+        sid,
+        hubId,
+        archived,
+        imagesOk,
+        modelName: model?.label ?? activeModel,
+        inputRef: input,
+        fileRef: file,
+        textRef,
+        flushText,
+        commitLocalText,
+        onTextReplaced: closeMention,
+      });
     const dragHeight = useComposerHeightDrag(input, boxRef, (inputMin) => setPrefs({ inputMin }));
 
     const boxClass = [
@@ -421,14 +412,7 @@ export const Composer = memo(
           onResume={resumeHeldQueue}
           onReturnFocus={returnFocusFromQueue}
         />
-        <div
-          ref={boxRef}
-          className={boxClass}
-          data-empty={!hasInput}
-          onDragOver={onDragOver}
-          onDragLeave={onDragLeave}
-          onDrop={onDrop}
-        >
+        <div ref={boxRef} className={boxClass} data-empty={!hasInput}>
           {showMention && mention ? (
             <FileMentionPopover
               listboxId={mentionListId}

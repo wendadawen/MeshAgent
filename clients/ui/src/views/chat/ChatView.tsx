@@ -278,7 +278,12 @@ function ActiveChatView(props: {
   const collabRail = useChatCollabRail(session, props.narrow);
 
   return (
-    <section ref={sectionRef} className={styles.chat} onKeyDownCapture={onSearchEscCapture}>
+    <section
+      ref={sectionRef}
+      className={styles.chat}
+      onKeyDownCapture={onSearchEscCapture}
+      data-drop-zone=""
+    >
       <TopBar
         session={session}
         narrow={props.narrow}
