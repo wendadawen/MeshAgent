@@ -38,7 +38,11 @@ afterEach(() => {
   stop = null;
 });
 
-async function boot(session: Session, history: () => EventEnvelope[] = () => []) {
+async function boot(
+  session: Session,
+  history: () => EventEnvelope[] = () => [],
+  queue: () => QueuedMessage[] = () => [],
+) {
   const sends: Array<{ cmd: Send; reply: Deferred<Reply> }> = [];
   const t = createTestBridge({
     listHubs: async () => [testHub("h", "H")],
@@ -49,7 +53,7 @@ async function boot(session: Session, history: () => EventEnvelope[] = () => [])
         sends.push({ cmd: c, reply });
         return reply.promise;
       }
-      if (c.type === "get_session") return testDetail(session, history());
+      if (c.type === "get_session") return testDetail(session, history(), { queue: queue() });
       return defaultHubReply(c, { sessions: [session], name: "H" });
     },
   });
@@ -159,6 +163,27 @@ describe("发送与核销", () => {
     expect(edited.cmd.idempotency_key).not.toBe(first.cmd.idempotency_key);
     edited.reply.resolve({ type: "message_accepted", queued: false });
     await act(() => edited.done);
+  });
+
+  it("排队的消息超时后只能从重拉结果里得知已收到：原文同样从输入框收回", async () => {
+    let queue: QueuedMessage[] = [];
+    const history = [testEnvelope(1, "s", { type: "turn_started", turn_id: "t1", kind: "chat" })];
+    const h = await boot(
+      testSession({ id: "s", status: "running" }),
+      () => history,
+      () => queue,
+    );
+    const first = await h.submit("排队的");
+    first.reply.reject(timeout);
+    await act(() => first.done);
+    expect(h.visible().input).toBe("排队的");
+    queue = [{ id: "q1", text: "排队的", images: [], send_key: first.cmd.idempotency_key }];
+    history.push(testEnvelope(12, "s", { type: "text_delta", turn_id: "t1", text: "流式输出" }));
+    act(() =>
+      useMesh.setState((s) => ({ timelines: { s: { ...s.timelines.s!, loaded: false } } })),
+    );
+    await act(() => ensureLoaded("s"));
+    expect(h.visible()).toEqual({ flow: [], tray: ["排队的"], input: "" });
   });
 
   it("忙时排队与插话点下即见，Hub 确认后各由真实条目接替且不重复", async () => {
