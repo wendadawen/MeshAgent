@@ -205,6 +205,11 @@ impl BackgroundTaskManager {
             if !task.is_running() {
                 return;
             }
+            if status == BgTaskStatus::Stopped {
+                lock_unpoisoned(&task.state)
+                    .log
+                    .append_line("[Hub 重启中断] Hub 停止时结束了该命令，未自动重新执行。");
+            }
             build_updated_snapshot(
                 session_id,
                 bucket,
