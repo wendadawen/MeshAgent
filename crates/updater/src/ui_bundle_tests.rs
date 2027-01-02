@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::ui_store::{
     ActiveUiRecord, MAX_UNCONFIRMED_UI_BOOTS, active_record_path, cleanup_stale_ui_bundles,
-    confirm_active_ui_bundle, load_active_ui_bundle, serve_ui_bundle_file,
-    serve_ui_bundle_file_in_canon_root, ui_bundles_root, write_json_atomic_sync,
+    confirm_active_ui_bundle, load_active_ui_bundle, serve_ui_bundle_file_in_canon_root,
+    ui_bundles_root, write_json_atomic_sync,
 };
 
 struct TempDirGuard(PathBuf);
@@ -321,9 +321,7 @@ fn ui_bundle_install_boot_rollback_confirm_and_native_upgrade_lifecycle() {
 
     // 静态资源读取与 serve_ui_bundle_file_in_canon_root 行为完全一致。
     let canon_root = std::fs::canonicalize(&installed.dir).expect("canon");
-    let root_a = serve_ui_bundle_file(&installed.dir, "/").expect("root");
-    let root_b = serve_ui_bundle_file_in_canon_root(&canon_root, "/").expect("root canon");
-    assert_eq!(root_a, root_b);
+    let root_a = serve_ui_bundle_file_in_canon_root(&canon_root, "/").expect("root");
     assert_eq!(root_a.0, b"<!doctype html><html>ok</html>");
     assert_eq!(root_a.1, "text/html; charset=utf-8");
     assert!(root_a.2);
@@ -332,9 +330,9 @@ fn ui_bundle_install_boot_rollback_confirm_and_native_upgrade_lifecycle() {
     assert_eq!(js, b"export const ok = 1;");
     assert_eq!(js_mime, "text/javascript; charset=utf-8");
     assert!(!js_html);
-    assert!(serve_ui_bundle_file(&installed.dir, "/../active.json").is_none());
-    assert!(serve_ui_bundle_file(&installed.dir, "/assets/missing.js").is_none());
-    assert!(serve_ui_bundle_file(&installed.dir, "/settings/about").is_some());
+    assert!(serve_ui_bundle_file_in_canon_root(&canon_root, "/../active.json").is_none());
+    assert!(serve_ui_bundle_file_in_canon_root(&canon_root, "/assets/missing.js").is_none());
+    assert!(serve_ui_bundle_file_in_canon_root(&canon_root, "/settings/about").is_some());
 
     // 连续未确认启动达到阈值后自动回滚并清除 active.json。
     for _ in 0..MAX_UNCONFIRMED_UI_BOOTS {

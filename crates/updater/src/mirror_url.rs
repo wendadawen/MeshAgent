@@ -4,6 +4,8 @@ use std::net::Ipv4Addr;
 
 use url::{Host, Url};
 
+use crate::util::hex_nibble;
+
 /// 允许重写加速与重定向的 GitHub 官方主机白名单。
 const GITHUB_HOSTS: &[&str] = &[
     "github.com",
@@ -159,6 +161,7 @@ pub(crate) fn is_mirrorable_github_url(url: &Url) -> bool {
 }
 
 /// 严格校验 GitHub 官方 `https://github.com` 链接：禁非默认端口、内嵌凭据、查询串、片段与降级协议。
+#[cfg(any(feature = "http", test))]
 pub(crate) fn is_clean_github_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
@@ -171,15 +174,6 @@ pub(crate) fn is_clean_github_url(url: &Url) -> bool {
             .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// 单层百分号解码：无有效 `%XX` 序列时返回 `Ok(None)`；解码结果含非法/超长 UTF-8 时返回 `Err(())`。
 fn decode_percent_once(input: &str) -> Result<Option<String>, ()> {
     let bytes = input.as_bytes();
@@ -189,7 +183,7 @@ fn decode_percent_once(input: &str) -> Result<Option<String>, ()> {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
             out.push((hi << 4) | lo);
             i += 3;
@@ -332,6 +326,7 @@ fn has_unsafe_release_segment(seg: &str) -> bool {
     !matches!(decode_percent_once(&cur), Ok(None))
 }
 
+#[cfg(any(feature = "http", test))]
 pub(crate) fn has_unsafe_release_path(url: &Url) -> bool {
     has_unsafe_path_str(url.as_str())
         || url
@@ -340,14 +335,16 @@ pub(crate) fn has_unsafe_release_path(url: &Url) -> bool {
 }
 
 /// 按 ASCII 大小写不敏感匹配前缀（用于 GitHub `owner/repo` 路径段），返回原始切片剩余部分。
+#[cfg(any(feature = "http", test))]
 fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let head = input.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then_some(&input[prefix.len()..])
 }
 
-/// 统一校验 `https://github.com/{repo}/releases/...` 下载路径（`owner/repo` 按 GitHub 规则大小写不敏感，可选放行 `latest/download/`）。
-pub(crate) fn is_allowed_repo_release_url(repo: &str, url: &Url, allow_latest: bool) -> bool {
+/// 统一校验 `https://github.com/{repo}/releases/download/<tag>/<asset>` 下载路径（`owner/repo` 按 GitHub 规则大小写不敏感）。
+#[cfg(any(feature = "http", test))]
+pub(crate) fn is_allowed_repo_release_url(repo: &str, url: &Url) -> bool {
     if repo.is_empty() || !is_clean_github_url(url) || has_unsafe_release_path(url) {
         return false;
     }
@@ -355,35 +352,11 @@ pub(crate) fn is_allowed_repo_release_url(repo: &str, url: &Url, allow_latest: b
     let Some(after_repo) = strip_prefix_ignore_ascii_case(url.path(), &repo_prefix) else {
         return false;
     };
-    if let Some(rest) = after_repo.strip_prefix("releases/download/") {
-        // 严格限定 `<tag>/<asset>` 两段，拦截 `v1/%2e%2e/a` 被 Url::parse 折叠后的单段残留。
-        return rest.split('/').count() == 2 && !rest.ends_with('/');
-    }
-    if allow_latest && let Some(rest) = after_repo.strip_prefix("releases/latest/download/") {
-        return rest.split('/').count() == 1 && !rest.is_empty();
-    }
-    false
-}
-
-/// 从 GitHub Releases 更新端点提取 `owner/repo` 仓库名，严格限定 `/releases/download/<tag>/<asset>` 或 `/releases/latest/download/<asset>` 路径形状。
-pub(crate) fn github_repo_from_endpoint(endpoint: &Url) -> Option<String> {
-    if !is_clean_github_url(endpoint) || has_unsafe_release_path(endpoint) {
-        return None;
-    }
-    let parts: Vec<&str> = endpoint.path_segments()?.collect();
-    match parts.as_slice() {
-        [owner, repo, "releases", "latest", "download", asset]
-            if !owner.is_empty() && !repo.is_empty() && !asset.is_empty() =>
-        {
-            Some(format!("{owner}/{repo}"))
-        }
-        [owner, repo, "releases", "download", tag, asset]
-            if !owner.is_empty() && !repo.is_empty() && !tag.is_empty() && !asset.is_empty() =>
-        {
-            Some(format!("{owner}/{repo}"))
-        }
-        _ => None,
-    }
+    let Some(rest) = after_repo.strip_prefix("releases/download/") else {
+        return false;
+    };
+    // 严格限定 `<tag>/<asset>` 两段，拦截 `v1/%2e%2e/a` 被 Url::parse 折叠后的单段残留。
+    rest.split('/').count() == 2 && !rest.ends_with('/')
 }
 
 /// 按优先级解析系统代理候选（仅接受非 `:0` 端口的 `http` / `https` 代理；首个非空候选协议不受支持或非法时直接返回 `None`，避免静默降级至 `HTTP_PROXY`）。

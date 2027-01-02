@@ -8,12 +8,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub(crate) use self::url_guard::{github_repo_from_endpoint, normalize_mirror_prefix};
+#[cfg(any(feature = "http", test))]
+use self::url_guard::is_allowed_repo_release_url;
+pub(crate) use self::url_guard::normalize_mirror_prefix;
 #[cfg(feature = "http")]
 pub(crate) use self::url_guard::{has_unsafe_path_str, is_github_host};
-use self::url_guard::{
-    is_allowed_repo_release_url, is_mirrorable_github_url, resolve_system_proxy,
-};
+use self::url_guard::{is_mirrorable_github_url, resolve_system_proxy};
 use crate::util::{
     RegularFileError, cleanup_stale_tmps, read_regular_file_bounded, save_json_atomic,
 };
@@ -75,23 +75,7 @@ pub enum ProbeOutcome<T> {
 /// 严格锁定发布资产地址必须位于本仓库的 GitHub Releases 下载路径（禁明文凭据、非默认端口与降级协议）。
 #[cfg(any(feature = "http", test))]
 pub(crate) fn is_allowed_release_asset(repo: &str, url: &Url) -> bool {
-    is_allowed_repo_release_url(repo, url, false)
-}
-
-/// 校验更新清单返回的下载地址是否严格归属已配置端点的官方 GitHub 发布仓库（含 `latest/download`）。
-///
-/// 若 `endpoints` 为空或不包含合法 GitHub Releases 仓库地址，直接返回 `false` 拒绝放行。
-pub fn is_allowed_endpoint_download(endpoints: &[Url], download_url: &Url) -> bool {
-    let repos: Vec<String> = endpoints
-        .iter()
-        .filter_map(github_repo_from_endpoint)
-        .collect();
-    if repos.is_empty() {
-        return false;
-    }
-    repos
-        .iter()
-        .any(|repo| is_allowed_repo_release_url(repo, download_url, true))
+    is_allowed_repo_release_url(repo, url)
 }
 
 /// 第三方镜像可能缓存旧版有效签名清单：返回非更新版本（`<= current`）时必须继续探测后续源或直连，
