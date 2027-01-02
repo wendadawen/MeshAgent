@@ -270,6 +270,9 @@ export function ComposerToolbar(props: {
               busy={props.busy}
               onChoose={props.onChooseModel}
               onClose={props.onCloseModel}
+              ask={session.permission === "ask"}
+              askDisabled={props.permDisabled}
+              onAskChange={(ask) => props.onTogglePermission(ask ? "ask" : "auto")}
             />
           ) : null}
         </div>
@@ -279,7 +282,7 @@ export function ComposerToolbar(props: {
           className={
             session.permission === "ask"
               ? `${styles.chip} ${styles.perm} ${styles.chipAsk}`
-              : `${styles.chip} ${styles.perm}`
+              : `${styles.chip} ${styles.perm} ${styles.permAuto}`
           }
           aria-label={
             session.permission === "ask"

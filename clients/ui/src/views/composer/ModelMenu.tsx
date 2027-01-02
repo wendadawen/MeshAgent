@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, IconButton, Segmented, Switch } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { MenuSep, Popover } from "../../components/overlays";
+import { MenuSep, Popover, useNarrowSheet } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
 import { refreshProviders } from "../../state/hubActions";
 import { formatContextTier, modelParams, VENDOR_NAME } from "../../lib/format";
@@ -37,11 +37,17 @@ export function ModelMenu({
   busy,
   onChoose,
   onClose,
+  ask,
+  askDisabled,
+  onAskChange,
 }: {
   session: AgentSelection & Pick<Session, "id"> & { agent_models?: AgentModelMemory };
   busy: boolean;
   onChoose?: (next: AgentSelection) => void;
   onClose?: () => void;
+  ask?: boolean;
+  askDisabled?: boolean;
+  onAskChange?: (ask: boolean) => void;
 }) {
   const providers = useMesh((s) => s.providers);
   const modelPrefs = useMesh((s) => s.modelPrefs);
@@ -50,6 +56,7 @@ export function ModelMenu({
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
   const { busy: refreshing, run: runRefresh } = useSubmitLock();
+  const asSheet = useNarrowSheet(true);
   const [query, setQuery] = useState("");
   const ime = useCompositionGuard();
   const pending = usePendingModel(onChoose ? null : session.id);
@@ -390,6 +397,17 @@ export function ModelMenu({
           </div>
         ) : null}
       </div>
+      {asSheet && onAskChange ? (
+        <div className={styles.mopt}>
+          需审批
+          <Switch
+            on={Boolean(ask)}
+            label="需审批"
+            disabled={askDisabled}
+            onChange={(next) => onAskChange(next)}
+          />
+        </div>
+      ) : null}
       <div
         className={
           draft

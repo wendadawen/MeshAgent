@@ -19,6 +19,7 @@ import * as ComposerParts from "../src/views/composer/ComposerParts";
 import type { ImageAttachment, Reply } from "../src/protocol";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";
+import { stubMatchMedia } from "./fixtures/stubs";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
@@ -40,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it("斜杠不弹菜单、不接管导航键，回车按原文发送", async () => {
@@ -595,4 +597,22 @@ it("桌面端存在 [data-decision-dock] 或搜索框聚焦时不抢焦点；移
   expect(document.activeElement).toBe(mobileInput);
   expect(fireEvent.mouseDown(screen.getByRole("button", { name: /当前权限/ }))).toBe(false);
   expect(document.activeElement).toBe(mobileInput);
+});
+
+it("手机在模型菜单里切换需审批；Mac 菜单里没有这一项，仍用输入框里的按钮", () => {
+  const open = () => fireEvent.click(screen.getByRole("button", { expanded: false }));
+  const view = render(<Composer session={session} />);
+  open();
+  expect(screen.queryByRole("switch", { name: "需审批" })).toBeNull();
+  view.unmount();
+
+  stubMatchMedia(true);
+  render(<Composer session={session} />);
+  open();
+  fireEvent.click(screen.getByRole("switch", { name: "需审批" }));
+  expect(connection.invoke).toHaveBeenCalledWith({
+    type: "set_session_permission",
+    session_id: session.id,
+    permission: "ask",
+  });
 });
