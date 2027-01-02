@@ -138,3 +138,18 @@ it("超时未确认的草稿重启后仍认得原来的发送键，原样重发�
   await restart();
   expect(draftOf("s1")).toMatchObject({ text: "你好", unsent: { key } });
 });
+
+it("只发图片超时后重启：图片和发送键都还在，原样重发由 Hub 去重", async () => {
+  onSend = async () => Promise.reject({ code: "timeout", detail: "" });
+  setDraft("s1", { text: "", images: [IMG] });
+  const first = draftOf("s1");
+  await send("s1", first.text, first.images, false, first);
+  const key = draftOf("s1").unsent?.key;
+  expect(key).toBeTruthy();
+  await restart();
+  expect(draftOf("s1")).toEqual({
+    text: "",
+    images: [IMG],
+    unsent: { key, chars: 0, images: 1 },
+  });
+});
