@@ -5,6 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
+import { resumeQueue } from "../../state/sessionOps";
 import { compactDuration, fullTime, tick } from "../../lib/format";
 import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById } from "../../state/sessionIndex";
@@ -93,6 +94,36 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
   );
 });
 
+const ResumeFooter = memo(function ResumeFooter(props: {
+  sessionId: string;
+  resumeAt: number;
+  active?: boolean;
+}) {
+  const now = useNow(props.active === false ? null : 1000);
+  const online = useMesh(isInteractive);
+  const seconds = Math.max(0, Math.ceil((props.resumeAt - now) / 1000));
+  const wait =
+    seconds >= 60 ? `${Math.ceil(seconds / 60)} 分钟后` : seconds > 0 ? `${seconds} 秒后` : "即将";
+  return (
+    <div className={styles.footWrap}>
+      <div className={`${styles.foot} ${styles.footLive}`}>
+        <span className={styles.footLiveText}>
+          <Icon name="clock" size={12} />
+          <span className={layout.truncate}>上游繁忙，{wait}自动继续</span>
+        </span>
+        <Button
+          size="xs"
+          className={styles.footAct}
+          disabled={!online}
+          onClick={() => void resumeQueue(props.sessionId)}
+        >
+          立即继续
+        </Button>
+      </div>
+    </div>
+  );
+});
+
 export const TurnFooter = memo(function TurnFooter(props: {
   sessionId: string;
   sessionProvider?: ProviderKind;
@@ -159,6 +190,11 @@ export const TurnFooter = memo(function TurnFooter(props: {
   }, [turn.parts]);
 
   if (live) {
+    if (turn.resumeAt) {
+      return (
+        <ResumeFooter sessionId={props.sessionId} resumeAt={turn.resumeAt} active={props.active} />
+      );
+    }
     return <LiveTurnFooter turn={turn} active={props.active} />;
   }
   if (turn.finishedAt === null) return null;

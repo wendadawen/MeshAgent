@@ -352,6 +352,14 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
     }
     case "turn_finished":
       return finishTurn(t, env, ev, stream);
+    case "auto_continue":
+      // 回合不结束，只记下到点时间。
+      return withOpenTurn(t, env, (turn) => ({
+        ...turn,
+        turnId: turn.turnId ?? ev.turn_id,
+        resumeAt: ev.resume_at,
+        lastStreamAt: null,
+      }));
     case "agent_switched": {
       const c = closeOpen(t);
       const vendorLabel = VENDOR_NAME[ev.to_provider] ?? ev.to_provider ?? "未知";
@@ -526,6 +534,7 @@ function finishTurn(
     ...(turn ?? newTurn(t, env, false)),
     turnId: resolvedTurnId,
     state,
+    resumeAt: null,
     endSeq: env.seq,
     error: state === "error" ? (ev.error ?? { code: "turn_failed", detail: "" }) : null,
     finishedAt: env.ts,

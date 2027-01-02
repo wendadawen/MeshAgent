@@ -158,6 +158,8 @@ export const TurnView = memo(function TurnView(props: {
   );
   const isChild = props.isChild ?? storeIsChild;
   const live = turn.state === "live";
+  // 等待自动继续时回合未结束，但没有正在生成的内容。
+  const streaming = live && !turn.resumeAt;
   const prevKeyRef = useRef(scopedKey);
   const [localExpanded, setLocalExpanded] = useState(false);
   const [openThinks, setOpenThinks] = useState<ReadonlySet<string>>(() => new Set());
@@ -218,7 +220,7 @@ export const TurnView = memo(function TurnView(props: {
       data-turn-card=""
       data-turn-id={turn.turnId || undefined}
     >
-      {turn.parts.length === 0 && live ? (
+      {turn.parts.length === 0 && streaming ? (
         <div className={styles.waiting}>
           <Icon name="spark" size={14} className={styles.thinkSpin} />
           <span className={styles.shimmer}>等待回复…</span>
@@ -241,7 +243,7 @@ export const TurnView = memo(function TurnView(props: {
           <ToolGroupBlock
             key={`${props.sessionId}\0${block.key}`}
             parts={block.items}
-            live={live && block.isTail}
+            live={streaming && block.isTail}
             activeSearchPartId={activeSearchPartId}
           />
         ) : (
@@ -268,7 +270,7 @@ export const TurnView = memo(function TurnView(props: {
               sessionId={props.sessionId}
               isChild={isChild}
               part={block.part}
-              live={live && block.isTail}
+              live={streaming && block.isTail}
               diffPreview={live}
               active={props.active}
               searchHit={activeSearchPartId === block.part.id}
