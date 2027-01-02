@@ -1,4 +1,4 @@
-/* 回合内联性能条与逐次推理明细表：克制单色等宽排版，仅报错态保留语义红，永不折两行。 */
+/* 回合内联性能条与逐次推理明细表：克制等宽排版，指标按令牌分色，仅报错态保留语义红，永不折两行。 */
 
 .strip {
   display: flex;
@@ -57,24 +57,6 @@
   color: var(--color-err-fg);
 }
 
-.item {
-  display: inline-flex;
-  flex: none;
-  align-items: baseline;
-  white-space: nowrap;
-}
-
-.tokenPair {
-  display: inline-flex;
-  flex: none;
-  align-items: baseline;
-  white-space: nowrap;
-}
-
-.tokenPair .val + .val {
-  margin-left: 5px;
-}
-
 .arrow {
   font-family: var(--font-sans);
   color: var(--color-text-4);
@@ -85,6 +67,24 @@
   font-family: var(--font-mono);
   color: var(--color-text-3);
   white-space: nowrap;
+}
+
+/* 各指标分色，均取自 tokens.css 既有变量；速度与首字同为耗时类，共用蓝色。 */
+.speed,
+.ttft {
+  color: var(--color-accent);
+}
+
+.inp {
+  color: var(--git-violet);
+}
+
+.outp {
+  color: var(--color-warn-fg);
+}
+
+.cache {
+  color: var(--color-ok-fg);
 }
 
 .stepsBtn {
@@ -237,10 +237,6 @@
 
   .time {
     gap: 3px;
-  }
-
-  .tokenPair .val + .val {
-    margin-left: 4px;
   }
 
   .stepsCard {

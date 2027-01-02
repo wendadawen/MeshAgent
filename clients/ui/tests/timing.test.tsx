@@ -1,7 +1,7 @@
 // 对话性能 TTFT / TPS 核心口径与极简单行 TurnFooter / 展开详情交互测试。
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Event, EventEnvelope, TurnInference, TurnUsage } from "../src/protocol";
 import { compactDuration } from "../src/lib/format";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
@@ -89,7 +89,7 @@ describe("turn timing", () => {
     const timeEl = container.querySelector("[data-turn-time]");
     expect(timeEl?.getAttribute("aria-label")).toMatch(/(刚刚|\d+\s*(分钟|小时|天)前|昨天)/);
     expect(strip.textContent).not.toContain("claude-4");
-    expect(strip.textContent).not.toContain("TTFT");
+    expect(strip.textContent).toContain("首字 600ms");
     expect(strip.textContent).not.toContain("写 500");
     expect(strip.textContent).toContain("↑12.0k");
     expect(strip.textContent).toContain("↓40");
@@ -163,6 +163,82 @@ describe("turn timing", () => {
       value: 350,
       estimated: false,
     });
+  });
+
+  it("首字时间有数据时紧凑显示，无首字输出时整项不渲染", () => {
+    const chunk = "abcdefghij".repeat(4);
+    const withFirst = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1600, { type: "text_delta", text: chunk }),
+      env(3, 2100, { type: "text_delta", text: chunk }),
+      env(4, 2600, finish({ duration_ms: 2000, usage: usage(100, 40) })),
+    ]);
+    expect(calcTurnTiming(withFirst).ttft.value).toBe(600);
+
+    const shown = render(<TurnFooter sessionId="s1" turn={withFirst} isLast />);
+    const strip = screen.getByRole("group", { name: "本轮性能摘要" });
+    expect(strip.textContent).toContain("首字 600ms");
+    expect(shown.container.querySelector('[title="首字时间 600ms"]')).not.toBeNull();
+    cleanup();
+
+    const noOutput = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t2", kind: "chat" }),
+      env(2, 3000, finish({ turn_id: "t2", duration_ms: 2000, usage: usage(100, 40) })),
+    ]);
+    expect(calcTurnTiming(noOutput).ttft.value).toBeNull();
+    const hidden = render(<TurnFooter sessionId="s1" turn={noOutput} isLast />);
+    const bare = screen.getByRole("group", { name: "本轮性能摘要" });
+    expect(bare.textContent).not.toContain("首字");
+    expect(hidden.container.querySelector("[data-fit='ttft']")).toBeNull();
+  });
+
+  it("单行放不下时按优先级隐藏指标，时间与步数按钮始终保留", () => {
+    const chunk = "abcdefghij".repeat(4);
+    const turn = foldTurn([
+      env(1, 1000, { type: "turn_started", turn_id: "t1", kind: "chat" }),
+      env(2, 1600, { type: "text_delta", text: chunk }),
+      env(3, 2100, { type: "text_delta", text: chunk }),
+      env(4, 2600, finish({ duration_ms: 2000, usage: usage(100, 40, { cache_read_tokens: 50 }) })),
+    ]);
+    // 模拟布局：条带宽 W，子项按 DOM 顺序从左到右排列，每个可见项宽 40px，越过 W 即溢出。
+    const widthOf = (el: HTMLElement) => (el.hidden ? 0 : 40);
+    let stripWidth = 10_000;
+    const spy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        const parent = this.parentElement;
+        if (this.getAttribute("role") === "group") return { right: stripWidth } as DOMRect;
+        const siblings = Array.from(parent?.children ?? []) as HTMLElement[];
+        const before = siblings
+          .slice(0, siblings.indexOf(this))
+          .reduce((sum, el) => sum + widthOf(el), 0);
+        return { right: before + widthOf(this) } as DOMRect;
+      });
+    try {
+      // 条带只够放时间与速度（各 40px，共 80px）：输入、输出、缓存、首字依次隐藏，速度保留。
+      stripWidth = 90;
+      const { container } = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
+      const hiddenOf = (key: string) =>
+        container.querySelector<HTMLElement>(`[data-fit="${key}"]`)?.hidden;
+      expect(hiddenOf("speed")).toBe(false);
+      expect(hiddenOf("ttft")).toBe(true);
+      expect(hiddenOf("input")).toBe(true);
+      expect(hiddenOf("output")).toBe(true);
+      expect(hiddenOf("cache")).toBe(true);
+      expect(container.querySelector("[data-turn-time]")).not.toBeNull();
+      cleanup();
+
+      // 宽度充足：全部显示。
+      stripWidth = 10_000;
+      const wide = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
+      for (const key of ["cache", "input", "output", "ttft", "speed"]) {
+        expect(wide.container.querySelector<HTMLElement>(`[data-fit="${key}"]`)?.hidden).toBe(
+          false,
+        );
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("首步先调工具时 TTFT 不跨推理轮次强算，单步整轮 TPS 正确扣除首步 TTFT", () => {
