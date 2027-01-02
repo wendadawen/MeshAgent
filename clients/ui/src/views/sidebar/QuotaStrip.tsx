@@ -131,6 +131,23 @@ function fallbackSummary(q: ProviderQuota): string {
 const ZERO_AT = 5;
 const LOW_AT = 20;
 
+/** 只在所选 Agent 额度低于 20% 时露出的一行小字；数据由常驻的侧栏额度条拉取。 */
+export function LowQuota(props: { provider: ProviderKind }) {
+  const quota = providerQuota(useMesh((s) => s.quotas.find((q) => q.provider === props.provider)));
+  const low = quota !== null && quota.remaining < LOW_AT;
+  const now = useNow(low ? 30_000 : null);
+  if (!low) return null;
+  const tone = quota.remaining <= ZERO_AT ? styles.pctErr : styles.pctWarn;
+  return (
+    <span
+      className={`${styles.lowQuota} ${tone}`}
+      title={`${VENDOR_NAME[props.provider]} ${quota.label}剩余 ${quota.remaining}%`}
+    >
+      {quotaText(quota, now)}
+    </span>
+  );
+}
+
 /** 一个额度一行：名称 | 剩余条 | 百分比 | 重置倒计时，各家同列对齐。 */
 function QuotaRow(props: { bucket: QuotaBucket; now: number }) {
   const { bucket: b, now } = props;
@@ -277,10 +294,11 @@ export function providerQuota(q: ProviderQuota | undefined): TightQuota | null {
   return q && (q.logged_in || q.stale) ? tightestQuota(q.buckets) : null;
 }
 
-/** 剩余低于 20% 时的「还有多久重置」（如 `2h`），否则不显示。 */
-export function quotaResetHint(quota: TightQuota, now: number): string | null {
-  if (quota.remaining >= LOW_AT || quota.resetsAt === null || !(quota.resetsAt > now)) return null;
-  return relCompact(now, quota.resetsAt);
+/** 「41%」；剩余低于 20% 时带上还有多久重置，如「4% · 2h」。 */
+export function quotaText(quota: TightQuota, now: number): string {
+  const { remaining, resetsAt } = quota;
+  const soon = remaining < LOW_AT && resetsAt !== null && resetsAt > now;
+  return soon ? `${remaining}% · ${relCompact(now, resetsAt)}` : `${remaining}%`;
 }
 
 /** 提炼三家主厂商（Codex / Antigravity / Claude）的额度。 */
@@ -340,7 +358,6 @@ export const QuotaStrip = memo(function QuotaStrip() {
                   : quota.remaining <= LOW_AT
                     ? styles.pctWarn
                     : "";
-              const reset = quota ? quotaResetHint(quota, now) : null;
               return (
                 <span
                   key={entry.provider}
@@ -354,8 +371,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
                   <span className={styles.cellTop}>
                     <VendorMark kind={entry.provider} />
                     <span className={`${styles.stripPct} ${toneCls}`}>
-                      {quota ? `${quota.remaining}%` : "—"}
-                      {reset ? ` · ${reset}` : null}
+                      {quota ? quotaText(quota, now) : "—"}
                     </span>
                   </span>
                   <span className={styles.meterWrap}>

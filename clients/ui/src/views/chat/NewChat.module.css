@@ -101,12 +101,35 @@
 }
 
 .dirName {
-  overflow: hidden;
+  display: flex;
+  min-width: 0;
   font-size: var(--fs-ui);
   font-weight: 500;
   color: var(--color-text);
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dirParents,
+.dirLeaf {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dirParents {
+  flex: 0 1 auto;
+  min-width: 2em;
+  font-weight: 400;
+  color: var(--color-text-3);
+}
+
+/* 末段不参与收缩，只有它自己超过整行时才省略。 */
+.dirLeaf {
+  flex: none;
+  max-width: calc(100% - 2em);
+}
+
+.dirLeaf:only-child {
+  max-width: 100%;
 }
 
 .dirError {

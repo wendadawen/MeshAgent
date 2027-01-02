@@ -5,7 +5,7 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import bucketStyles from "../src/views/sidebar/QuotaPopover.module.css";
-import { quotaResetHint, summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
+import { quotaText, summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
@@ -214,8 +214,8 @@ describe("额度补拉与告警阈值", () => {
 
     // 只有低于 20% 才写还有多久重置。
     const tight = (remaining: number) => ({ remaining, label: "5 小时", resetsAt: 7_260_000 });
-    expect(quotaResetHint(tight(4), 0)).toBe("2h");
-    expect(quotaResetHint(tight(20), 0)).toBeNull();
+    expect(quotaText(tight(4), 0)).toBe("4% · 2h");
+    expect(quotaText(tight(20), 0)).toBe("20%");
 
     // 一个独立模型池用光不代表整家没额度；有总额度时以总额度为准。
     const week = (scope: string, remaining_percent: number) => ({

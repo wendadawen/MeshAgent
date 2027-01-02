@@ -205,6 +205,14 @@
   color: var(--color-text-4);
 }
 
+.lowQuota {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .pop {
   width: 360px;
 }

@@ -1,6 +1,6 @@
 // 新建空白会话幂等/草稿隔离与模型切换乐观响应/连点合并/跨 Agent 作废综合回归测试。
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { Command, ProviderInfo, Reply, Session } from "../src/protocol";
@@ -17,6 +17,7 @@ import { usePrefs } from "../src/state/prefs";
 import { ingest, restoreSessionList, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { ChatView } from "../src/views/chat/ChatView";
+import { NewChat } from "../src/views/chat/NewChat";
 import { Composer } from "../src/views/composer/Composer";
 import { defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testEnvelope } from "./fixtures/domain";
@@ -418,5 +419,48 @@ describe("模型切换乐观响应与连点合并", () => {
     });
     await pModel;
     expect(useMesh.getState().sessions[0]).toMatchObject({ provider: "claude", model: "sonnet" });
+  });
+});
+
+describe("新建会话的目录行", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("目录写短路径，所选 Agent 额度低于 20% 时才显示剩余与重置时间", () => {
+    const quota = (remaining_percent: number) => [
+      {
+        provider: "codex" as const,
+        logged_in: true,
+        plan_label: null,
+        buckets: [
+          {
+            window_duration_mins: 300,
+            label: "5 小时",
+            remaining_percent,
+            resets_at: Date.now() + 7_300_000,
+          },
+        ],
+      },
+    ];
+    stubInvoke().mockReturnValue(new Promise(() => undefined));
+    useMesh.setState({
+      connection: testConnectedState("h1", "Hub 1"),
+      providers: PROVIDERS.filter((p) => p.kind === "codex"),
+      quotas: quota(4),
+    });
+    render(
+      <NewChat
+        draft={{ key: "new-chat", id: "nc-1", dir: "/home/u/code/mesh", noDir: false }}
+        narrow={false}
+        collapsed={false}
+        onExpand={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "项目目录：~/code/mesh" })).toBeTruthy();
+    expect(screen.getByText("4% · 2h")).toBeTruthy();
+    act(() => useMesh.setState({ quotas: quota(41) }));
+    expect(screen.queryByText(/41%/)).toBeNull();
   });
 });
