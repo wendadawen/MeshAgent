@@ -5,13 +5,18 @@ import { useMinWidth } from "../../components/asyncHooks";
 import { DiffLines } from "../../components/DiffLines";
 import { splitSourceLines } from "../../components/diffContext";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton, InlineStepper, Tag } from "../../components/controls";
+import { IconButton, InlineStepper, Tag } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { usePrefs } from "../../state/prefs";
 import { copyText, openWorkspaceDir, openWorkspaceFile } from "../../state/ui";
 import { readWorkspaceFile } from "../../state/workspace";
 import { useDismiss } from "../hooks";
-import { isSafeRepoRelativePath, repoPathToWorkspacePath } from "./fileReviewHelpers";
+import {
+  isSafeRepoRelativePath,
+  LoadingSpin,
+  PaneError,
+  repoPathToWorkspacePath,
+} from "./fileReviewHelpers";
 import { PathBreadcrumbs } from "./PathBreadcrumbs";
 import styles from "./GitCommitDetail.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -116,7 +121,6 @@ interface GitDiffPaneBaseProps {
   truncated: boolean;
   truncatedLabel: string;
   loading: boolean;
-  loadingLabel: string;
   error: string | null;
   nullDiffLabel?: string;
   collapsibleFiles: boolean;
@@ -147,7 +151,6 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
     truncated,
     truncatedLabel,
     loading,
-    loadingLabel,
     error,
     nullDiffLabel,
     collapsibleFiles,
@@ -260,16 +263,9 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
           <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>{truncatedLabel}</div>
         ) : null}
         {loading && !diff ? (
-          <div className={chrome.paneEmpty}>{loadingLabel}</div>
+          <LoadingSpin />
         ) : error && !diff ? (
-          <div className={chrome.paneEmpty}>
-            <span>{error}</span>
-            {onRetry ? (
-              <Button size="xs" onClick={onRetry}>
-                重试
-              </Button>
-            ) : null}
-          </div>
+          <PaneError text={error} onRetry={onRetry} />
         ) : diff === null ? (
           <div className={chrome.paneEmpty}>{nullDiffLabel ?? "无文本差异"}</div>
         ) : diff ? (
@@ -340,7 +336,6 @@ export const GitDirtyDiffPane = memo(function GitDirtyDiffPane(props: {
       truncated={props.truncated}
       truncatedLabel="前 256 KB"
       loading={Boolean(props.loading)}
-      loadingLabel="正在加载 Diff…"
       error={props.error ?? null}
       collapsibleFiles={path === null}
       autoExpandAll={Boolean(path && !staged)}
@@ -390,7 +385,6 @@ export const GitCommitDetailPane = memo(function GitCommitDetailPane(props: {
       truncated={props.truncated}
       truncatedLabel="Diff（前 256 KB）"
       loading={props.loading}
-      loadingLabel="正在加载文件 Diff…"
       error={props.error}
       nullDiffLabel="未找到该文件的文本差异"
       collapsibleFiles={false}

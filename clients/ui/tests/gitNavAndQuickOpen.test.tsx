@@ -47,55 +47,41 @@ afterEach(() => {
 });
 
 describe("GitTab 三切页与连续翻阅", () => {
-  it("默认在「提交」切页，切入「改动」页刷新保持不回弹，切会话后重置回「提交」页", async () => {
-    const s1 = testSession({ id: "s1", cwd: "/repo" });
-    const s2 = testSession({ id: "s2", cwd: "/repo-2" });
-    const dirtyFiles: GitStatusFile[] = [{ path: "src/auto.ts", status: "M", staged: false }];
-    const graphSpy = vi.spyOn(workspace, "loadGitGraph").mockImplementation(async (sid) => {
-      if (sid === "s2") {
-        return {
-          branch: "dev",
-          dirty_files: [{ path: "src/other.ts", status: "A", staged: false }],
-          branches: [],
-          commits: [],
-        };
-      }
-      return {
-        branch: "main",
-        dirty_files: dirtyFiles,
-        branches: [
-          { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
-          { name: "feat/x", current: false, remote: false, ahead: 0, behind: 0 },
-        ],
-        commits: [],
-      };
-    });
+  it("有未提交改动时先看改动，刷新停在原页；没有改动时先看提交", async () => {
+    const branches = [
+      { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
+      { name: "feat/x", current: false, remote: false, ahead: 0, behind: 0 },
+    ];
+    const dirty: GitStatusFile[] = [{ path: "src/auto.ts", status: "M", staged: false }];
+    const graphSpy = vi.spyOn(workspace, "loadGitGraph").mockImplementation(async (sid) => ({
+      branch: "main",
+      dirty_files: sid === "s1" ? dirty : [],
+      branches,
+      commits: [],
+    }));
+    const selected = () => screen.getByRole("tab", { selected: true }).textContent;
 
-    const { rerender } = render(<GitTab session={s1} />);
-    // 首次加载默认在「提交」页（不把未提交列表硬塞在提交上方），切页条展示「改动 1」
-    const dirtyTab = await screen.findByRole("tab", { name: /改动\s*1/ });
-    expect(screen.queryByTitle("src/auto.ts")).toBeNull();
-    expect(graphSpy).toHaveBeenCalledWith("s1", 80, "HEAD", null);
-
-    // 切到「改动」页查看未提交文件，刷新后停留在「改动」页
-    fireEvent.click(dirtyTab);
+    const view = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
-    fireEvent.click(screen.getByTitle("刷新"));
+    expect(selected()).toBe("改动1");
+    expect(graphSpy).toHaveBeenCalledWith("s1", 80, "HEAD", null);
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "刷新" }));
     await waitFor(() => expect(graphSpy).toHaveBeenCalledTimes(2));
     expect(screen.getByTitle("src/auto.ts")).toBeTruthy();
 
-    // 默认显示干净的当前分支名「main」（不带误导星号），下拉里标注「当前」并保留「全部分支」
+    // 分支名在「提交」页列表顶部，切换分支后仍在提交页
+    fireEvent.click(screen.getByRole("tab", { name: "提交" }));
     fireEvent.click(screen.getByTitle("main"));
     expect(await screen.findByRole("option", { name: "全部分支" })).toBeTruthy();
     fireEvent.click(await screen.findByRole("option", { name: /feat\/x/ }));
-    expect(await screen.findByTitle("src/auto.ts")).toBeTruthy();
+    await waitFor(() => expect(graphSpy).toHaveBeenLastCalledWith("s1", 80, "feat/x", null));
+    expect(selected()).toBe("提交");
+    view.unmount();
 
-    // 换会话后切页重置回「提交」页，点「改动」可见新会话改动文件
-    rerender(<GitTab session={s2} />);
-    const nextDirtyTab = await screen.findByRole("tab", { name: /改动\s*1/ });
-    expect(screen.queryByTitle("src/other.ts")).toBeNull();
-    fireEvent.click(nextDirtyTab);
-    expect(await screen.findByTitle("src/other.ts")).toBeTruthy();
+    render(<GitTab session={testSession({ id: "s2", cwd: "/repo-2" })} />);
+    await screen.findByText("暂无提交记录");
+    expect(selected()).toBe("提交");
   });
 
   it("未提交改动单文件 Diff 顶栏支持上一个/下一个连续翻阅与新 Diff 引擎换行开关", async () => {

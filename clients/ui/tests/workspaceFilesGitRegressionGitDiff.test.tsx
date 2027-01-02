@@ -7,7 +7,7 @@ import type { GitCommitDetail, GitStatusFile } from "../src/state/types";
 import * as uiState from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FileDiffView } from "../src/views/workspace/FileDiffView";
-import { GitCommitFilesPanel, GitDirtyFilesBox } from "../src/views/workspace/GitCommitDetail";
+import { GitCommitFilesPanel } from "../src/views/workspace/GitCommitDetail";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { repoPathToWorkspacePath } from "../src/views/workspace/fileReviewHelpers";
 import { resolveGitTargetPath, sanitizeBidiDisplay } from "../src/views/workspace/filesTreeHelpers";
@@ -69,21 +69,14 @@ afterEach(() => {
 });
 
 describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () => {
-  it("BiDi 与零宽字符在 GitDirtyFilesBox 与 GitCommitFilesPanel 转义并包裹 <bdi>", () => {
+  it("变更文件名里的 BiDi 与零宽字符转义显示", () => {
     const bidiName = "dir/invoice\u202egpj.exe";
     const zwName = "src/index\u200b.ts";
     expect(sanitizeBidiDisplay(bidiName)).toBe("dir/invoice[U+202E]gpj.exe");
     expect(sanitizeBidiDisplay(zwName)).toBe("src/index[U+200B].ts");
 
-    const dirty: GitStatusFile[] = [{ path: bidiName, status: "M", staged: false }];
-    const { unmount } = render(
-      <GitDirtyFilesBox sessionId="s1" files={dirty} totalCount={1} onOpenDiff={() => {}} />,
-    );
-    expect(screen.getByText("invoice[U+202E]gpj.exe").tagName.toLowerCase()).toBe("bdi");
-    expect(screen.getByTitle("dir/invoice[U+202E]gpj.exe")).toBeTruthy();
-    unmount();
-
     const detail = makeDetail("aaaa1111", [
+      { path: bidiName, status: "M", additions: 1, deletions: 0 },
       { path: zwName, status: "M", additions: 1, deletions: 0 },
     ]);
     render(
@@ -94,6 +87,8 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
         onSelectFile={() => {}}
       />,
     );
+    expect(screen.getByText("invoice[U+202E]gpj.exe").tagName.toLowerCase()).toBe("bdi");
+    expect(screen.getByTitle("dir/invoice[U+202E]gpj.exe")).toBeTruthy();
     expect(screen.getByText("index[U+200B].ts").tagName.toLowerCase()).toBe("bdi");
   });
 
@@ -152,6 +147,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     fireEvent.click(await screen.findByRole("tab", { name: /改动\s*1/ }));
     fireEvent.click(await screen.findByTitle("dirty.ts"));
 
+    fireEvent.click(await screen.findByTitle("返回"));
     fireEvent.click(screen.getByRole("tab", { name: "提交" }));
     fireEvent.click(screen.getByRole("button", { name: /feat: first/ }));
     fireEvent.click(await screen.findByTitle("src/a.ts"));
@@ -185,7 +181,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     fireEvent.click(await screen.findByRole("button", { name: /feat: first/ }));
     fireEvent.click(await screen.findByTitle("src/a.ts"));
-    await screen.findByText("正在加载文件 Diff…");
+    await screen.findByRole("status", { name: "正在读取文件" });
 
     act(() => useMesh.setState({ connection: { state: "disconnected", reason: null } }));
     expect(await screen.findByText(/连接已断开/)).toBeTruthy();
@@ -225,7 +221,8 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
 
     loadSpy.mockResolvedValueOnce(makeGraph({ branches: [] }));
     loadSpy.mockResolvedValueOnce(makeGraph({ branches: [] }));
-    fireEvent.click(screen.getByTitle("刷新"));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "刷新" }));
     await waitFor(() => expect(loadSpy).toHaveBeenLastCalledWith("s1", 80, "HEAD", null));
     first.unmount();
 
@@ -257,14 +254,16 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
     fireEvent.scroll(listScroller);
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", null));
 
-    fireEvent.click(screen.getByRole("button", { name: "搜索提交" }));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "搜索提交" }));
     fireEvent.change(screen.getByPlaceholderText("搜索提交或 SHA"), {
       target: { value: "needle" },
     });
     await waitFor(() => expect(loadSpy).toHaveBeenCalledWith("s1", 140, "HEAD", "needle"));
 
     loadSpy.mockResolvedValueOnce(makeGraph({ commits: commits80 }));
-    fireEvent.click(screen.getByTitle("刷新"));
+    fireEvent.click(screen.getByTitle("Git 操作"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "刷新" }));
     await waitFor(() => expect(loadSpy).toHaveBeenLastCalledWith("s1", 140, "HEAD", "needle"));
   });
 });
@@ -302,7 +301,7 @@ describe("FileDiffView 与 repoPathToWorkspacePath 回归", () => {
     await screen.findByText(diffLine("+staged"));
 
     rerender(<FileDiffView sessionId="s1" path="src/a.ts" gitHeadSha="sha2" refreshTick={0} />);
-    await waitFor(() => expect(screen.getByText("正在加载 Diff…")).toBeTruthy());
+    await screen.findByRole("status", { name: "正在读取文件" });
     expect(screen.queryByText(diffLine("+staged"))).toBeNull();
     expect(diffSpy).toHaveBeenLastCalledWith("s1", "src/a.ts", {
       scope: "auto",

@@ -1,6 +1,6 @@
 // Git 变更文件目录树渲染组件：未提交改动、分支总改动与提交详情共用，支持按目录折叠、大列表默认收起与一键全部折叠/展开。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, Tag } from "../../components/controls";
 import { openWorkspaceFile } from "../../state/ui";
@@ -23,83 +23,64 @@ export interface GitChangedFileItem {
   onSelect: () => void;
 }
 
-/** 管理目录树折叠态：文件数达到阈值时按 resetKey 首次就绪自动收起所有目录，同时保留用户后续手动展开/折叠操作。 */
-export function useGitTreeCollapse<T>(
-  tree: readonly GitFileTreeNode<T>[],
-  totalCount: number,
-  resetKey: string,
-  autoCollapseThreshold = AUTO_COLLAPSE_FILE_THRESHOLD,
-) {
-  const dirKeys = useMemo(() => collectGitTreeDirKeys(tree), [tree]);
-  const ready = dirKeys.length > 0;
-  const initTag = `${resetKey}:${ready ? "1" : "0"}`;
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() =>
-    ready && totalCount >= autoCollapseThreshold ? new Set(dirKeys) : new Set(),
-  );
-  const appliedTagRef = useRef(initTag);
-
-  useEffect(() => {
-    if (appliedTagRef.current === initTag) return;
-    appliedTagRef.current = initTag;
-    setCollapsed(ready && totalCount >= autoCollapseThreshold ? new Set(dirKeys) : new Set());
-  }, [initTag, ready, totalCount, autoCollapseThreshold, dirKeys]);
-
-  const toggleDir = useCallback((dirKey: string) => {
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(dirKey)) next.delete(dirKey);
-      else next.add(dirKey);
-      return next;
-    });
-  }, []);
-
-  const hasDirs = dirKeys.length > 0;
-  const allCollapsed = hasDirs && dirKeys.every((k) => collapsed.has(k));
-
-  const toggleAll = useCallback(() => {
-    setCollapsed(allCollapsed ? new Set() : new Set(dirKeys));
-  }, [allCollapsed, dirKeys]);
-
-  return { collapsed, toggleDir, hasDirs, allCollapsed, toggleAll };
+export interface GitFileList {
+  tree: readonly GitFileTreeNode<GitChangedFileItem>[];
+  collapsed: ReadonlySet<string>;
+  toggleDir: (dirKey: string) => void;
+  /** 没有目录时为 null，菜单据此不显示折叠项。 */
+  toggleAll: (() => void) | null;
+  allCollapsed: boolean;
 }
 
-export function GitChangedFileTree(props: {
-  sessionId: string;
-  items: readonly GitChangedFileItem[];
-  tree?: readonly GitFileTreeNode<GitChangedFileItem>[];
-  collapsed?: ReadonlySet<string>;
-  onToggleDir?: (dirKey: string) => void;
-  repoPrefix?: string;
-}) {
-  const { sessionId, items, repoPrefix } = props;
-  const [localCollapsed, setLocalCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  const builtTree = useMemo(
+/** 变更文件目录树与折叠态：文件多时首次默认收起全部目录，之后只听用户的。 */
+export function useGitFileList(
+  items: readonly GitChangedFileItem[],
+  resetKey: string,
+  autoCollapseThreshold = AUTO_COLLAPSE_FILE_THRESHOLD,
+): GitFileList {
+  const tree = useMemo(
     () =>
-      props.tree ??
       buildGitFileTree(
         items,
         (item) => item.path,
         (item) => item.key,
       ),
-    [props.tree, items],
+    [items],
   );
-  const collapsed = props.collapsed ?? localCollapsed;
+  const dirKeys = useMemo(() => collectGitTreeDirKeys(tree), [tree]);
+  const ready = dirKeys.length > 0;
+  const initTag = `${resetKey}:${ready ? "1" : "0"}`;
+  const initial = () =>
+    ready && items.length >= autoCollapseThreshold ? new Set(dirKeys) : new Set<string>();
+  const [state, setState] = useState<{ tag: string; collapsed: ReadonlySet<string> }>(() => ({
+    tag: initTag,
+    collapsed: initial(),
+  }));
+  const collapsed = state.tag === initTag ? state.collapsed : initial();
+  if (state.tag !== initTag) setState({ tag: initTag, collapsed });
 
-  const toggleDir = useCallback(
-    (dirKey: string) => {
-      if (props.onToggleDir) {
-        props.onToggleDir(dirKey);
-        return;
-      }
-      setLocalCollapsed((prev) => {
-        const next = new Set(prev);
-        if (next.has(dirKey)) next.delete(dirKey);
-        else next.add(dirKey);
-        return next;
-      });
-    },
-    [props.onToggleDir],
-  );
+  const toggleDir = useCallback((dirKey: string) => {
+    setState((prev) => {
+      const next = new Set(prev.collapsed);
+      if (!next.delete(dirKey)) next.add(dirKey);
+      return { ...prev, collapsed: next };
+    });
+  }, []);
+  const allCollapsed = ready && dirKeys.every((k) => collapsed.has(k));
+  const toggleAll = useCallback(() => {
+    setState((prev) => ({ ...prev, collapsed: allCollapsed ? new Set() : new Set(dirKeys) }));
+  }, [allCollapsed, dirKeys]);
+
+  return { tree, collapsed, toggleDir, toggleAll: ready ? toggleAll : null, allCollapsed };
+}
+
+export function GitChangedFileTree(props: {
+  sessionId: string;
+  list: GitFileList;
+  repoPrefix?: string;
+}) {
+  const { sessionId, list, repoPrefix } = props;
+  const { collapsed, toggleDir } = list;
 
   const renderNodes = (nodes: readonly GitFileTreeNode<GitChangedFileItem>[]) =>
     nodes.map((node) => {
@@ -184,5 +165,5 @@ export function GitChangedFileTree(props: {
       );
     });
 
-  return <div className={styles.fileList}>{renderNodes(builtTree)}</div>;
+  return <div className={styles.fileList}>{renderNodes(list.tree)}</div>;
 }

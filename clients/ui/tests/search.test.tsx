@@ -86,6 +86,7 @@ describe("搜索与筛选能力", () => {
     const { findByTitle, getByPlaceholderText, findByRole, queryByText } = render(
       <GitTab session={session} />,
     );
+    fireEvent.click(await findByRole("tab", { name: "提交" }));
     const trigger = await findByTitle("main");
     fireEvent.click(trigger);
     const input = getByPlaceholderText("搜索分支…");

@@ -11,6 +11,7 @@ import type { GitDiffCommitRef, GitDiffScope, GitDiffSource } from "../../state/
 import { openWorkspaceCommit } from "../../state/ui";
 import { loadGitDiff, readWorkspaceFile } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
+import { LoadingSpin } from "./fileReviewHelpers";
 import diffStyles from "./FileDiffView.module.css";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
@@ -284,7 +285,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
   );
 
   if (state.loading && (!state.loaded || !state.diff.trim())) {
-    return <div className={chrome.paneEmpty}>正在加载 Diff…</div>;
+    return <LoadingSpin />;
   }
 
   const showDualScope = state.hasUnstaged && state.hasStaged && !state.fromTurnFallback;

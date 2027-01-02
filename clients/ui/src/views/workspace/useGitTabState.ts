@@ -18,7 +18,7 @@ import {
   type GitGraphResult,
 } from "../../state/workspace";
 import { useHubSlotGuard, useNarrow } from "../hooks";
-import { repoPathToWorkspacePath } from "./fileReviewHelpers";
+import { paneErrorText, repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { buildBranchGroups, CURRENT_BRANCH_VALUE, layoutGitGraph } from "./gitGraph";
 
 export const fileDiffKey = (sha: string, path: string) => `${sha}\0${path}`;
@@ -89,13 +89,13 @@ export function useGitTabState(
   const [loadingFileDiff, setLoadingFileDiff] = useState(false);
   const [fileDiffErr, setFileDiffErr] = useState<string | null>(null);
   const [loadingDirty, setLoadingDirty] = useState(false);
+  const [dirtyErr, setDirtyErr] = useState<string | null>(null);
   const narrow = useNarrow();
   const commitReturnToRef = useRef<WorkspaceReturnTarget | null>(null);
 
   const guard = useHubSlotGuard<"graph" | "commit" | "dirty" | "fileDiff">();
   const gitCommitRequest = useMesh((s) => s.gitCommitRequest);
   const prevConnectedRef = useRef(connected);
-  const prevSessionIdRef = useRef(session.id);
   const graphRef = useRef(graph);
   graphRef.current = graph;
   const commitDetailsRef = useRef(commitDetails);
@@ -408,6 +408,14 @@ export function useGitTabState(
     async (file: GitStatusFile | null) => {
       commitReturnToRef.current = null;
       const alive = guard.begin("dirty");
+      // 先进详情页再等内容，列表不插入加载行，返回时位置不动。
+      const view = {
+        title: file ? file.path : "全部未提交改动",
+        path: file?.path ?? null,
+        staged: Boolean(file?.staged),
+      };
+      setDirtyDiff({ ...view, diff: "", truncated: false });
+      setDirtyErr(null);
       setLoadingDirty(true);
       try {
         const res = await loadGitDiff(session.id, file?.path ?? null, {
@@ -415,16 +423,10 @@ export function useGitTabState(
           pathInRepo: true,
         });
         if (alive()) {
-          setDirtyDiff({
-            title: file ? file.path : "全部未提交改动",
-            path: file?.path ?? null,
-            staged: Boolean(file?.staged),
-            diff: res.diff,
-            truncated: res.truncated,
-          });
+          setDirtyDiff({ ...view, diff: res.diff, truncated: res.truncated });
         }
       } catch (err) {
-        if (alive()) reportError(err);
+        if (alive()) setDirtyErr(paneErrorText(err));
       } finally {
         if (alive()) setLoadingDirty(false);
       }
@@ -446,16 +448,6 @@ export function useGitTabState(
       return false;
     }, BACK_PRIORITY.view);
   }, [active, dirtyDiff, activeFileDiff, closeDirtyDiff, closeActiveFileDiff]);
-
-  useEffect(() => {
-    if (prevSessionIdRef.current !== session.id) {
-      prevSessionIdRef.current = session.id;
-      setSelectedBranch(CURRENT_BRANCH_VALUE);
-      setLimit(80);
-      setLoadMoreFailed(false);
-      setGraph(null);
-    }
-  }, [session.id]);
 
   const dirtyFiles = useMemo(() => graph?.dirty_files ?? [], [graph?.dirty_files]);
 
@@ -496,7 +488,7 @@ export function useGitTabState(
       fileDiffCacheRef.current = new Map();
       setCommitDetails(new Map());
       setFileDiffCache(new Map());
-      setGraph((prev) => (prev ? { ...prev, commits: [], dirty_files: [] } : null));
+      setGraph((prev) => (prev ? { ...prev, commits: [] } : null));
       setSelectedBranch(nextBranch);
       setLimit(80);
       setLoadMoreFailed(false);
@@ -562,6 +554,7 @@ export function useGitTabState(
     loadMoreFailed,
     dirtyDiff,
     loadingDirty,
+    dirtyErr,
     expandedSha,
     setExpandedSha,
     commitDetails,
