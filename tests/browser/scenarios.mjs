@@ -74,6 +74,8 @@ async function child(d, gate) {
     .getByText(/model=mock-fast/)
     .waitFor();
   assert.equal(await composer(p).inputValue(), draft);
+  // 忙碌时有字只显示发送，清空后才是停止。
+  await composer(p).fill("");
   await button(p, "停止当前执行").click();
   await button(p, "发送").waitFor();
 }
