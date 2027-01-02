@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientBridge } from "../src/bridge/interface";
+import { CHAT_TOGGLE_EVENT } from "../src/components/chatToggle";
 import { MOCK_HUB_ID } from "../src/bridge/mockHub";
 import type { CollabChild, CollabTurn, Session } from "../src/protocol";
 import { ensureLoaded } from "../src/state/actions";
@@ -434,7 +435,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
         e as CustomEvent<{ trigger: HTMLElement | null; container: HTMLElement | null }>,
       );
     };
-    window.addEventListener("mesh:release-stick", onRelease);
+    window.addEventListener(CHAT_TOGGLE_EVENT, onRelease);
     try {
       const view = renderChat();
       const collabRegion = screen.getByRole("region", { name: "协作会话" });
@@ -470,7 +471,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
         128,
       );
     } finally {
-      window.removeEventListener("mesh:release-stick", onRelease);
+      window.removeEventListener(CHAT_TOGGLE_EVENT, onRelease);
     }
   });
 
@@ -535,7 +536,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       error: { code: "agent_connection", detail: "socket closed" },
     });
     const releaseSpy = vi.fn();
-    window.addEventListener("mesh:release-stick", releaseSpy);
+    window.addEventListener(CHAT_TOGGLE_EVENT, releaseSpy);
     try {
       const foot = render(<TurnFooter sessionId="s1" turn={errTurn} isLast />);
       expect(foot.container.querySelector("[data-turn-error]")).toBeTruthy();
@@ -548,7 +549,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       expect(releaseSpy).toHaveBeenCalledTimes(1);
       foot.unmount();
     } finally {
-      window.removeEventListener("mesh:release-stick", releaseSpy);
+      window.removeEventListener(CHAT_TOGGLE_EVENT, releaseSpy);
     }
 
     const session = testSession({

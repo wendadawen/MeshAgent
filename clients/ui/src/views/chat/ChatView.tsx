@@ -356,7 +356,7 @@ function ChatScroll(props: {
   matchedKeys: ReadonlySet<string>;
   activeMatchKey: string | null;
   activeMatchPartId: string | null;
-  activeMatchQuery?: string;
+  activeMatchQuery: string;
   searchNavTick: number;
 }) {
   const hubId = useMesh((s) => s.hubId);
@@ -423,16 +423,14 @@ function ChatScroll(props: {
   const {
     scroll,
     flow,
-    dock,
     topSpacerRef,
     bottomSpacerRef,
     range,
     away,
     fresh,
     onScroll,
-    loadEarlier: triggerLoadEarlier,
     jump,
-    followOnSend,
+    onSent,
   } = useChatScroll({
     entries: timeline.entries,
     firstSeq: timeline.firstSeq,
@@ -442,8 +440,6 @@ function ChatScroll(props: {
     loadingMore: timeline.loadingMore,
     loadEarlierFailed: timeline.loadEarlierFailed,
     connected,
-    visible: pageActive,
-    narrow: props.narrow,
     memoryKey: `${hubId ?? ""}:${props.session.id}`,
     activeMatchKey: props.activeMatchKey,
     activeMatchPartId: props.activeMatchPartId,
@@ -452,13 +448,13 @@ function ChatScroll(props: {
     notificationTarget,
     onLoadEarlier,
     onNotificationTargetApplied: consumeNotificationTarget,
-    onUserInteract: read,
   });
 
   return (
     <div
       className={styles.chatBody}
       onPointerDownCapture={read}
+      onWheelCapture={read}
       onKeyDownCapture={onReadKey}
       onInputCapture={read}
     >
@@ -474,7 +470,7 @@ function ChatScroll(props: {
                 onRetryLoad={onRetryLoad}
                 connected={connected}
                 hasMore={timeline.hasMore}
-                onLoadEarlier={triggerLoadEarlier}
+                onLoadEarlier={onLoadEarlier}
                 loadingMore={timeline.loadingMore}
                 loadEarlierFailed={timeline.loadEarlierFailed}
                 range={range}
@@ -492,7 +488,7 @@ function ChatScroll(props: {
           </div>
         </div>
       </div>
-      <div className={styles.dock} ref={dock}>
+      <div className={styles.dock}>
         <div className={styles.dockIn}>
           {away ? (
             <button
@@ -507,7 +503,7 @@ function ChatScroll(props: {
           ) : null}
           <div className={styles.dockScroll}>
             <DecisionDock session={props.session} />
-            <Composer session={props.session} onSent={followOnSend} />
+            <Composer session={props.session} onSent={onSent} />
           </div>
         </div>
       </div>

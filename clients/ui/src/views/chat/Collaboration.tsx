@@ -17,7 +17,7 @@ import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { ChildRow, ParentFamilyRow, resolveChildState } from "./CollabRows";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import styles from "./Collaboration.module.css";
 
 const EMPTY_OPEN_TURNS: Readonly<Record<string, boolean>> = {};
@@ -308,12 +308,10 @@ function CollaborationPanel(props: {
           className={styles.summary}
           aria-expanded={open}
           onClick={(e) => {
+            notifyChatToggle(e.currentTarget, panelRef.current);
             if (open) {
-              anchorChatCollapse(e.currentTarget, panelRef.current);
               scrollTopRef.current = 0;
               restoredScrollRef.current = false;
-            } else {
-              releaseChatStick(e.currentTarget, panelRef.current);
             }
             setOpen((v) => !v);
           }}
@@ -386,8 +384,7 @@ function CollabListBody(props: {
           className={styles.historyToggle}
           aria-expanded={ctrl.showHistory}
           onClick={(e) => {
-            if (ctrl.showHistory) anchorChatCollapse(e.currentTarget, historyRef.current);
-            else releaseChatStick(e.currentTarget, historyRef.current);
+            notifyChatToggle(e.currentTarget, historyRef.current);
             ctrl.setShowHistory((v) => !v);
           }}
         >

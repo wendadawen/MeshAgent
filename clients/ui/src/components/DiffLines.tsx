@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { useFontScale } from "./asyncHooks";
+import { notifyChatToggle } from "./chatToggle";
 import {
   applyGapExpansion,
   buildExpandedSideBySideRows,
@@ -23,13 +24,10 @@ import {
   type GapExpansionMap,
 } from "./diffContext";
 import {
-  ANCHOR_COLLAPSE_EVENT,
   buildFlatDiffRows,
   buildFullGapExpansions,
   cleanDiffDisplayItems,
-  dispatchScrollHint,
   findDiffScrollContainer,
-  RELEASE_STICK_EVENT,
   useDiffAutoScrollFirstChange,
   type FlatDiffRow,
 } from "./diffDisplay";
@@ -272,7 +270,6 @@ export const DiffLines = memo(function DiffLines(props: {
 
   const toggleFile = useCallback(
     (key: string) => {
-      const wasCollapsed = Boolean(collapsedRef.current[key]);
       const root = rootRef.current;
       const block = blocks.find((b) => b.key === key);
       const section =
@@ -288,11 +285,7 @@ export const DiffLines = memo(function DiffLines(props: {
         section ??
         root;
       if (trigger) {
-        dispatchScrollHint(
-          wasCollapsed ? RELEASE_STICK_EVENT : ANCHOR_COLLAPSE_EVENT,
-          trigger,
-          section,
-        );
+        notifyChatToggle(trigger, section);
       }
       setCollapsedMap((prev) => ({ ...prev, [key]: !prev[key] }));
     },
@@ -306,11 +299,7 @@ export const DiffLines = memo(function DiffLines(props: {
 
   const toggleAll = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      dispatchScrollHint(
-        allCollapsed ? RELEASE_STICK_EVENT : ANCHOR_COLLAPSE_EVENT,
-        e.currentTarget,
-        rootRef.current,
-      );
+      notifyChatToggle(e.currentTarget, rootRef.current);
       if (allCollapsed) {
         setCollapsedMap({});
         return;

@@ -32,7 +32,6 @@ import {
   type ChildDigestEntry,
   type DockedDecisionItem,
 } from "./decisionDockModel";
-import { forgetScrollPosition } from "./scrollMemory";
 import styles from "./DecisionDock.module.css";
 
 let sourceTargetSeq = 1_000_000;
@@ -459,10 +458,9 @@ export const DecisionDock = memo(function DecisionDock({ session }: { session: S
     return () => window.removeEventListener("mesh:focus-decision", onFocusDecision);
   }, []);
 
-  // 点击子会话卡「去源会话」时清除旧滚动记忆并携带 requestId，直达该待决项而非落到历史滚位。
+  // 点击子会话卡「去源会话」时携带 requestId，直达该待决项而非落到历史滚位。
   const openSource = useCallback((item: DockedDecisionItem) => {
     const curHubId = scopeRef.current.hubId;
-    forgetScrollPosition(`${curHubId ?? ""}:${item.sessionId}`);
     selectSession(item.sessionId);
     if (curHubId) {
       sourceTargetSeq = Math.max(Date.now(), sourceTargetSeq + 1);

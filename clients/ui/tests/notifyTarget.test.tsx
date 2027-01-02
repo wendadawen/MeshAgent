@@ -284,6 +284,8 @@ describe("通知点击定位与跨主机导航", () => {
     ]);
     await waitFor(() => expect(useMesh.getState().sessions).toHaveLength(2));
 
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(5_000);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
     const rectSpy = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function (this: HTMLElement) {

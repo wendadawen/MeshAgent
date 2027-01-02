@@ -16,7 +16,7 @@ import { copyText } from "../../state/ui";
 import { useNow } from "../hooks";
 import layout from "../../components/layout.module.css";
 import styles from "./TurnFooter.module.css";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import { TurnInferenceTable, TurnMetricsInline, TurnTimeLabel } from "./TurnTiming";
 
 function sumMergedWaitMs(turn: TurnEntry, now: number): number {
@@ -112,8 +112,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
   const onToggleStepsProp = props.onToggleSteps;
   const toggleSteps = useCallback(
     (e: MouseEvent<HTMLButtonElement>) => {
-      if (stepsOpen) anchorChatCollapse(e.currentTarget, wrapRef.current);
-      else releaseChatStick(e.currentTarget, wrapRef.current);
+      notifyChatToggle(e.currentTarget, wrapRef.current);
       if (onToggleStepsProp) onToggleStepsProp();
       else setLocalStepsOpen((v) => !v);
     },
@@ -251,8 +250,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
               aria-expanded={errOpen}
               title={errMsg}
               onClick={(e) => {
-                if (errOpen) anchorChatCollapse(e.currentTarget, wrapRef.current);
-                else releaseChatStick(e.currentTarget, wrapRef.current);
+                notifyChatToggle(e.currentTarget, wrapRef.current);
                 setErrOpen((v) => !v);
               }}
             >
@@ -292,7 +290,7 @@ export const TurnFooter = memo(function TurnFooter(props: {
             key={`${props.sessionId}\0${turn.key}`}
             className={styles.errorDetail}
             onToggle={(e) => {
-              if (e.currentTarget.open) releaseChatStick(e.currentTarget, e.currentTarget);
+              if (e.currentTarget.open) notifyChatToggle(e.currentTarget, e.currentTarget);
             }}
           >
             <summary>连接详情</summary>

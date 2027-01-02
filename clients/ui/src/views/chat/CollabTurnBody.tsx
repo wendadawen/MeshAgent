@@ -10,7 +10,7 @@ import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import type { Entry, Part } from "../../state/types";
 import { openLightbox, writeClipboard } from "../../state/ui";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import styles from "./Collaboration.module.css";
 
 export const ReadOnlyEntry = memo(function ReadOnlyEntry({
@@ -65,8 +65,7 @@ const ReadOnlyPart = memo(function ReadOnlyPart({
       <details
         className={styles.note}
         onToggle={(e) => {
-          if (e.currentTarget.open) releaseChatStick(e.currentTarget, e.currentTarget);
-          else anchorChatCollapse(e.currentTarget, e.currentTarget);
+          notifyChatToggle(e.currentTarget, e.currentTarget);
         }}
       >
         <summary>思考过程</summary>

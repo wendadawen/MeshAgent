@@ -10,7 +10,7 @@ import type { Command, Event, Reply } from "../src/protocol";
 import { startConnection } from "../src/state/connection";
 import { ensureLoaded } from "../src/state/sessionLoad";
 import { loadingBuffers, restoreSessionList, useMesh } from "../src/state/store";
-import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import { foldEvents } from "../src/state/timeline";
 import { assistantReplyText } from "../src/state/timelineHelpers";
 import * as ui from "../src/state/ui";
 import { entrySearchText } from "../src/views/chat/ChatSearchBar";
@@ -18,7 +18,6 @@ import { ChatView } from "../src/views/chat/ChatView";
 import { Flow } from "../src/views/chat/Flow";
 import { TurnView } from "../src/views/chat/TurnView";
 import { UserMessage } from "../src/views/chat/UserMessage";
-import { computeChatWindow } from "../src/views/chat/chatWindow";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 import {
   deferred,
@@ -248,20 +247,6 @@ describe("切后台恢复防白屏回归", () => {
     loadingBuffers.clear();
     resetMeshState();
     vi.restoreAllMocks();
-  });
-
-  it("computeChatWindow 在时间线缩短导致旧 scrollTop 越界时自动夹紧，不留整屏空白垫片", () => {
-    const events = Array.from({ length: 30 }, (_, i) =>
-      env(i + 1, "s1", { type: "user_message", text: `消息 ${i + 1}`, images: [] }),
-    );
-    const tl = foldEvents(events, EMPTY_TIMELINE);
-    const heights = new Map(tl.entries.map((e) => [e.key, 120]));
-    const range = computeChatWindow(tl.entries, heights, 18_000, 700, false, null, {
-      narrow: true,
-    });
-    expect(range.end).toBe(tl.entries.length - 1);
-    expect(range.end - range.start).toBeGreaterThanOrEqual(8);
-    expect(range.topPx).toBeLessThan(3600 - 700);
   });
 
   it("restoreSessionList 对已渲染的 waiting_approval 会话保留旧画面仅标未加载，Flow 未就绪时展示加载提示而非纯白屏", () => {

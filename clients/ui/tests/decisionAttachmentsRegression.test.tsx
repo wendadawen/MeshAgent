@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CHAT_TOGGLE_EVENT } from "../src/components/chatToggle";
 import { ContextChart } from "../src/components/ContextChart";
 import { ApprovalCard, QuestionCard } from "../src/components/DecisionCards";
 import { DecisionCommandPreview, hasDangerToken } from "../src/components/DecisionCommandPreview";
@@ -275,7 +276,7 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
     expect(screen.getByPlaceholderText<HTMLInputElement>("其他回答").value).toBe("");
   });
 
-  it("DecisionCommandPreview 词边界/高危/ReDoS/BiDi/Emoji ZWJ 与停靠区冒泡隔离", () => {
+  it("DecisionCommandPreview 词边界/高危/ReDoS/BiDi/Emoji ZWJ 与展开通知", () => {
     expect(hasDangerToken("terraform plan -refresh=false")).toBe(false);
     expect(hasDangerToken("mychmod -R 777 foo")).toBe(false);
     for (const cmd of [
@@ -321,13 +322,10 @@ describe("QuestionStepper / DecisionCards / DecisionCommandPreview 回归", () =
         </div>
       </div>,
     );
-    docked.container.firstElementChild?.addEventListener("mesh:release-stick", onRelease);
-    fireEvent.click(screen.getByRole("button", { name: /展开省略/ }));
-    expect(onRelease).not.toHaveBeenCalled();
     docked.unmount();
 
     const outside = render(<DecisionCommandPreview command={longCmd} />);
-    outside.container.addEventListener("mesh:release-stick", onRelease);
+    outside.container.addEventListener(CHAT_TOGGLE_EVENT, onRelease);
     fireEvent.click(outside.getByRole("button", { name: /展开省略/ }));
     expect(onRelease).toHaveBeenCalledTimes(1);
   });

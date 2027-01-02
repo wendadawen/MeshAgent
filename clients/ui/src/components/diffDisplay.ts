@@ -11,25 +11,6 @@ import type {
 import type { DiffFileBlock, ParsedDiffLine } from "./diffParser";
 import type { BlockDiffModel, WordDiffSegment } from "./diffWord";
 
-/** 纯展示层通过 DOM 冒泡通知上层对话滚动容器，避免引入 views/state 反向依赖。 */
-export const RELEASE_STICK_EVENT = "mesh:release-stick";
-export const ANCHOR_COLLAPSE_EVENT = "mesh:anchor-collapse";
-
-export function dispatchScrollHint(
-  type: typeof RELEASE_STICK_EVENT | typeof ANCHOR_COLLAPSE_EVENT,
-  trigger: EventTarget | null,
-  container?: HTMLElement | null,
-) {
-  if (trigger instanceof HTMLElement) {
-    trigger.dispatchEvent(
-      new CustomEvent(type, {
-        bubbles: true,
-        detail: { trigger, container: container ?? null },
-      }),
-    );
-  }
-}
-
 export type FlatDiffRow =
   | { kind: "header"; key: string; block: DiffFileBlock }
   | { kind: "gap"; key: string; gap: DiffGapDescriptor }

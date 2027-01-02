@@ -1,524 +1,470 @@
-// 对话滚动与虚拟窗口：贴底、翻页补偿、视口锚点防跳动、搜索与通知定位共用一套控制器。
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+// 对话滚动：唯一状态是「是否跟随底部」。
+// 跟随时由这里贴底；阅读时不碰 scrollTop，上方高度变化全部交给浏览器自带的滚动锚定。
+
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { CHAT_TOGGLE_EVENT, type ChatToggleDetail } from "../../components/chatToggle";
 import type { Entry } from "../../state/types";
 import {
-  captureViewportAnchor,
-  CHAT_VIRTUAL_THRESHOLD,
-  computeChatWindow,
-  createChatScrollState,
-  distBottom,
-  findFocusIndex,
-  getCachedOffsets,
-  measureEntryHeights,
-  resolveAnchor,
-  resolveChatWindow,
-  sameWindowIndices,
-  type ChatScrollOptions,
-  type ChatScrollState,
+  findNotificationEntry,
+  scrollToMatch,
+  scrollToNotification,
+  type ScrollNotificationTarget,
+} from "./chatTarget";
+import {
+  applyPosition,
+  capturePosition,
+  entryNodes,
+  locateEntry,
+  MOUNT_ALL,
+  pickRange,
+  sumHeights,
+  type ReadingPosition,
 } from "./chatWindow";
-import {
-  captureSavedScrollPosition,
-  forgetScrollPosition,
-  readScrollPosition,
-  rememberScrollPosition,
-  type SavedScrollPosition,
-} from "./scrollMemory";
-import {
-  BOTTOM_EPSILON,
-  canAutoFillTimeline,
-  cancelScrollRafs,
-  createChatScrollActions,
-  getPillThresholds,
-  type ChatScrollWindowState,
-  type ScrollPillState,
-} from "./chatScrollActions";
-import {
-  bindChatScrollRuntime,
-  createSpacerWriter,
-  hasUnmeasuredEntries,
-  type EntryObserverController,
-} from "./chatScrollObserver";
 
-/** 计算尾部可见内容签名，仅在新增可见消息或末条正文/部件真实变化时递增，过滤 context_updated 等元事件。 */
-function getTailContentSignature(entries: readonly Entry[]): string {
-  const len = entries.length;
-  if (len === 0) return "";
-  const tail = entries[len - 1]!;
-  switch (tail.kind) {
-    case "user":
-      return `u:${tail.key}:${tail.text.length}:${tail.images.length}`;
-    case "note":
-      return `n:${tail.key}:${tail.text.length}`;
-    case "error":
-      return `e:${tail.key}:${tail.error.code}:${tail.error.detail.length}`;
-    case "turn": {
-      let partChars = 0;
-      let partStates = 0;
-      for (const p of tail.parts) {
-        if (p.kind === "text" || p.kind === "think" || p.kind === "steer") {
-          partChars += p.text.length;
-        } else if (p.kind === "tool") {
-          partChars += p.output?.length ?? 0;
-          if (p.ok !== null) partStates += 1;
-        } else if (p.kind === "approval") {
-          if (p.decision !== null || p.cancelled) partStates += 1;
-        } else if (p.kind === "question") {
-          if (p.answer !== null || p.cancelled) partStates += 1;
-        }
-      }
-      return `t:${tail.key}:${tail.state}:${tail.parts.length}:${partChars}:${partStates}:${tail.error ? `${tail.error.code}:${tail.error.detail.length}` : ""}`;
-    }
+interface ChatScrollOptions {
+  entries: readonly Entry[];
+  firstSeq: number | null;
+  lastSeq: number;
+  loaded: boolean;
+  hasMore: boolean;
+  loadingMore: boolean;
+  loadEarlierFailed: boolean;
+  connected: boolean;
+  /** 离开会话时按此键记住阅读位置。 */
+  memoryKey: string;
+  activeMatchKey: string | null;
+  activeMatchPartId: string | null;
+  activeMatchQuery: string;
+  searchNavTick: number;
+  notificationTarget: ScrollNotificationTarget | null;
+  onLoadEarlier: () => void;
+  onNotificationTargetApplied: (id: number) => void;
+}
+
+type Pill = "none" | "jump" | "fresh";
+/** 按消息记录挂载区间，前插旧页时已挂载的节点不动；end 为 null 表示一直挂到末尾。 */
+type MountedWindow = { start: string; end: string | null };
+
+const AT_BOTTOM = 2;
+/** 离底部只差这么多时，展开小块内容和发送消息都当作仍在底部。 */
+const NEAR_BOTTOM = 90;
+/** 展开后内容与可视区边缘保留的距离。 */
+const REVEAL_GAP = 24;
+/** 可视区上下各挂载的屏数，以及剩余不足多少屏时重新取窗。 */
+const OVERSCAN = 2;
+const REFILL = 1;
+/** 距顶不足多少屏时提前加载更早的消息。 */
+const LOAD_AHEAD = 1.5;
+/** 首次渲染还量不到容器时的视口高度。 */
+const DEFAULT_VIEW = 900;
+
+const positions = new Map<string, ReadingPosition>();
+
+const maxTop = (el: HTMLElement) => el.scrollHeight - el.clientHeight;
+const scrolls = (el: HTMLElement) =>
+  el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY);
+
+/** 起点到滚动容器之间，能纵向滚动的内层容器（由内到外）。 */
+function innerScrollers(from: EventTarget | null, box: HTMLElement): HTMLElement[] {
+  const found: HTMLElement[] = [];
+  let node = from instanceof Element ? from : null;
+  for (; node && node !== box; node = node.parentElement) {
+    if (node instanceof HTMLElement && scrolls(node)) found.push(node);
+  }
+  return found;
+}
+
+/** 内层容器自己还能往上滚，或不把滚动传给外层。 */
+const keepsWheelUp = (el: HTMLElement) =>
+  el.scrollTop > 0 || getComputedStyle(el).overscrollBehaviorY !== "auto";
+
+/** 展开后露出内容，但不把按钮顶出去；收起后按钮落在可视区上方时拉回来。 */
+function reveal(box: HTMLElement, { trigger, container }: ChatToggleDetail, oldHeight: number) {
+  const anchor = trigger.isConnected ? trigger : container;
+  const expanded =
+    (trigger instanceof HTMLDetailsElement && trigger.open) ||
+    trigger.getAttribute("aria-expanded") === "true" ||
+    container.getBoundingClientRect().height > oldHeight + 1;
+  let bottom = Infinity;
+  for (const scroller of [...innerScrollers(anchor.parentElement, box), box]) {
+    const view = scroller.getBoundingClientRect();
+    const above = anchor.getBoundingClientRect().top - view.top - REVEAL_GAP;
+    const hidden =
+      Math.min(bottom, container.getBoundingClientRect().bottom) - view.bottom + REVEAL_GAP;
+    if (above < 0) scroller.scrollTop += above;
+    else if (expanded && hidden > 0) scroller.scrollTop += Math.min(above, hidden);
+    bottom = scroller.getBoundingClientRect().bottom;
   }
 }
 
+/** 尾部是否有用户看得见的新内容；只更新用量等元数据时 parts 引用不变。 */
+const tailContent = (entries: readonly Entry[]) => {
+  const tail = entries.at(-1);
+  return tail?.kind === "turn" ? tail.parts : tail;
+};
+
 export function useChatScroll(options: ChatScrollOptions) {
-  const { entries, firstSeq, lastSeq, loaded, loadingMore } = options;
-  const visible = options.visible ?? true;
-  const narrow = options.narrow ?? false;
-  const activeMatchKey = options.activeMatchKey ?? null;
-  const notificationTarget = options.notificationTarget ?? null;
-  const canAutoFill = canAutoFillTimeline(options);
+  const { entries, firstSeq, lastSeq, memoryKey } = options;
   const scroll = useRef<HTMLDivElement>(null);
   const flow = useRef<HTMLDivElement>(null);
-  const dock = useRef<HTMLDivElement>(null);
-  const topSpacerRef = useRef<HTMLDivElement | null>(null);
-  const bottomSpacerRef = useRef<HTMLDivElement | null>(null);
-  const spacerWriterRef = useRef<ReturnType<typeof createSpacerWriter> | null>(null);
-  const spacerWriter = (spacerWriterRef.current ??= createSpacerWriter());
-  const entryObserverRef = useRef<EntryObserverController | null>(null);
-  const optsRef = useRef(options);
-  optsRef.current = options;
-  const ctrl = useRef<ChatScrollState | null>(null);
-  const savedInitRef = useRef<SavedScrollPosition | null | undefined>(undefined);
-  if (savedInitRef.current === undefined) {
-    savedInitRef.current =
-      !notificationTarget && !activeMatchKey ? readScrollPosition(options.memoryKey) : null;
+  const topSpacerRef = useRef<HTMLDivElement>(null);
+  const bottomSpacerRef = useRef<HTMLDivElement>(null);
+  const opts = useRef(options);
+  opts.current = options;
+
+  const follow = useRef(true);
+  const heights = useRef(new Map<string, number>()).current;
+  const lastTop = useRef(0);
+  const lastMax = useRef(0);
+  /** 待恢复的位置：切回会话时取记忆，时间线被清空重来时取清空前的位置。 */
+  const pending = useRef<ReadingPosition | null | undefined>(undefined);
+  if (pending.current === undefined) {
+    pending.current = options.notificationTarget ? null : (positions.get(memoryKey) ?? null);
   }
-  const s = (ctrl.current ??= (() => {
-    const init = createChatScrollState(firstSeq, lastSeq, entries.length);
-    if (savedInitRef.current) init.stick = false;
-    return init;
-  })());
-  const [pill, setPill] = useState<ScrollPillState>("none");
-  const [win, setWin] = useState<ChatScrollWindowState>(() => ({
-    vh: 0,
-    top: savedInitRef.current?.top ?? 0,
-    epoch: 0,
-    released: null,
-  }));
-  const actionsRef = useRef<ReturnType<typeof createChatScrollActions> | null>(null);
-  const act = (actionsRef.current ??= createChatScrollActions({
-    state: s,
-    optsRef,
-    scrollRef: scroll,
-    flowRef: flow,
-    setPill,
-    setWin,
-  }));
+  const reading = useRef<ReturnType<typeof capturePosition>>(null);
+  const opened = useRef(false);
+  const [win, setWin] = useState<MountedWindow | null>(null);
+  const [, remount] = useReducer((n: number) => n + 1, 0);
+  const [pill, setPill] = useState<Pill>("none");
 
-  const activeMatchPartId = options.activeMatchPartId ?? null;
-  const searchNavTick = options.searchNavTick ?? 0;
-  const matchFocusKey = activeMatchKey
-    ? `m:${activeMatchKey}:${activeMatchPartId ?? ""}:${searchNavTick}`
-    : null;
-  const focusKey = notificationTarget ? `n:${notificationTarget.id}` : matchFocusKey;
-  s.focusKey = focusKey;
-  const rawFocusIdx = useMemo(
-    () => findFocusIndex(entries, notificationTarget ? null : activeMatchKey, notificationTarget),
-    [entries, activeMatchKey, notificationTarget],
-  );
-  const focusIndex = focusKey && win.released !== focusKey ? rawFocusIdx : null;
-  s.focusIndex = focusIndex;
-  s.vh = win.vh;
-  const prepending = s.prevFirstSeq !== null && firstSeq !== null && firstSeq < s.prevFirstSeq;
-  const resolveAnchorIndex = () => {
-    if (!s.opened) {
-      const key = savedInitRef.current?.anchorKey;
-      return key ? entries.findIndex((e) => e.key === key) : -1;
-    }
-    if (prepending && s.pendingAnchor) {
-      for (const cand of s.pendingAnchor.candidates) {
-        const idx = entries.findIndex((e) => e.key === cand.key);
-        if (idx >= 0) return idx;
-      }
-    }
-    const key = s.viewAnchor?.key;
-    return key ? entries.findIndex((e) => e.key === key) : -1;
+  const view = scroll.current?.clientHeight || DEFAULT_VIEW;
+  const last = entries.length - 1;
+  const around = (index: number) => {
+    const y = sumHeights(entries, heights, 0, index);
+    return pickRange(entries, heights, y - view * OVERSCAN, y + view * (1 + OVERSCAN));
   };
-  const anchorIndex = resolveAnchorIndex();
-  const hasValidSaved = Boolean(
-    savedInitRef.current &&
-    (!savedInitRef.current.anchorKey || entries.length === 0 || anchorIndex >= 0),
-  );
-  // 用户在离线缓存水合期间已主动上滚脱离贴底（!s.stick）时立即退出尾锚，避免切窗回拽；失效记忆直接回落尾锚。
-  const anchorTail =
-    !s.jumping && (s.opened ? s.stick : !hasValidSaved || (s.stick && !savedInitRef.current));
-  const windowFocus =
-    focusIndex ??
-    ((!s.opened || (prepending && !anchorTail)) && anchorIndex >= 0 ? anchorIndex : null);
-  const freeReading = s.opened && !anchorTail && !prepending && !s.jumping && windowFocus === null;
-  const winChanged =
-    win.top !== s.appliedWinTop || win.vh !== s.appliedWinVh || win.epoch !== s.appliedWinEpoch;
-  if (loaded && !s.prevLoaded) s.offsetCache.length = -1;
-  s.prevLoaded = loaded;
-  const liveScrollTop = Math.round(s.lastScrollTop);
-  const headKey = entries.length > 0 ? (entries[0]?.key ?? null) : null;
-  const tailKey = entries.length > 0 ? (entries[entries.length - 1]?.key ?? null) : null;
-  const offsetsTable = useMemo(
-    () =>
-      entries.length > CHAT_VIRTUAL_THRESHOLD
-        ? getCachedOffsets(
-            s.offsetCache,
-            entries,
-            s.heights,
-            s.heightsVersion,
-            firstSeq,
-            s.lastChangedHeightKey,
-          )
-        : undefined,
-    [firstSeq, entries.length, headKey, tailKey, s.heightsVersion, win.epoch, loaded],
-  );
-  const range = useMemo(
-    () =>
-      resolveChatWindow({
-        entries,
-        heights: s.heights,
-        offsets: offsetsTable,
-        viewHeight: win.vh,
-        narrow,
-        anchorTail,
-        windowFocus,
-        freeReading,
-        winTop: win.top,
-        winChanged,
-        liveScrollTop,
-        anchorIndex,
-        prevRange: s.range,
-        prevVirtualized: s.appliedVirtualized,
-        prevLen: s.appliedLen,
-      }),
-    [
-      entries,
-      s.heights,
-      offsetsTable,
-      win.vh,
-      narrow,
-      anchorTail,
-      windowFocus,
-      freeReading,
-      win.top,
-      winChanged,
-      liveScrollTop,
-      anchorIndex,
-    ],
-  );
+  const resolveRange = () => {
+    if (entries.length <= MOUNT_ALL) return { start: 0, end: last };
+    if (!opened.current && pending.current) {
+      const at = locateEntry(entries, pending.current.key);
+      if (at >= 0) return around(at);
+    }
+    if (win) {
+      const start = locateEntry(entries, win.start);
+      const end = win.end === null ? last : locateEntry(entries, win.end);
+      if (start >= 0 && end >= start) return { start, end };
+    }
+    const total = sumHeights(entries, heights, 0, entries.length);
+    return pickRange(entries, heights, total - view * (1 + OVERSCAN), Infinity);
+  };
+  const { start, end } = resolveRange();
+  const range = {
+    start,
+    end,
+    topPx: sumHeights(entries, heights, 0, start),
+    bottomPx: sumHeights(entries, heights, end + 1, entries.length),
+  };
+  const rangeRef = useRef(range);
+  rangeRef.current = range;
 
-  useLayoutEffect(() => {
-    const box = scroll.current;
-    const area = flow.current;
-    const virtualized = Boolean(
-      box && area && entries.length > CHAT_VIRTUAL_THRESHOLD && win.vh > 0,
+  const mountRange = useCallback((next: { start: number; end: number }) => {
+    const list = opts.current.entries;
+    const startKey = list[next.start]?.key;
+    if (!startKey) return;
+    const endKey = next.end >= list.length - 1 ? null : list[next.end]!.key;
+    setWin((w) =>
+      w?.start === startKey && w.end === endKey ? w : { start: startKey, end: endKey },
     );
-    s.range = range;
-    s.appliedWinTop = win.top;
-    s.appliedWinVh = win.vh;
-    s.appliedWinEpoch = win.epoch;
-    s.appliedVirtualized = virtualized;
-    s.appliedLen = entries.length;
-    if (
-      virtualized &&
-      area &&
-      hasUnmeasuredEntries(area, s.heights) &&
-      measureEntryHeights(area, s.heights)
-    ) {
-      s.lastChangedHeightKey = null;
-      s.heightsVersion += 1;
-    }
-    const spacerChanged = spacerWriter.apply(
-      topSpacerRef.current,
-      range.topPx,
-      bottomSpacerRef.current,
-      range.bottomPx,
-    );
-    if (
-      virtualized &&
-      box &&
-      area &&
-      !prepending &&
-      s.opened &&
-      !s.jumping &&
-      focusIndex === null &&
-      !(s.stick && !spacerChanged)
-    ) {
-      act.reconcileVirtualLayout(box, area, range, win.top, win.vh, narrow, spacerChanged);
-    }
-  }, [
-    entries.length,
-    range.start,
-    range.end,
-    range.topPx,
-    range.bottomPx,
-    win.vh,
-    win.top,
-    win.epoch,
-    prepending,
-    focusIndex,
-    narrow,
-  ]);
+  }, []);
 
-  useLayoutEffect(() => {
-    if (!visible) {
-      s.prevVisible = false;
-      return;
-    }
-    if (!s.prevVisible) s.resumedVisible = true;
-    s.prevVisible = true;
-    const box = scroll.current;
-    const area = flow.current;
-    const ready = loaded || entries.length > 0;
-    if (!ready || !box || !area) return;
-    const ch = box.clientHeight;
-    if (entries.length > CHAT_VIRTUAL_THRESHOLD && ch > 0 && win.vh !== ch) {
-      s.vh = ch;
-      const liveTop = Math.round(box.scrollTop);
-      const exactRange = computeChatWindow(
-        entries,
-        s.heights,
-        liveTop,
-        ch,
-        anchorTail,
-        windowFocus,
-        { narrow, offsets: act.getOffsets() },
-      );
-      setWin((w) => (w.vh === ch && w.top === liveTop ? w : { ...w, vh: ch, top: liveTop }));
-      // 首帧 win.vh === 0 时先同步视口高度使虚拟化就绪，再消费 s.opened = true。
-      if (win.vh === 0 || !sameWindowIndices(exactRange, range)) return;
-    }
-    const resumedVisible = s.resumedVisible;
-    s.resumedVisible = false;
-    if (
-      notificationTarget &&
-      s.appliedTargetId !== notificationTarget.id &&
-      (loaded || rawFocusIdx !== null)
-    ) {
-      if (rawFocusIdx !== null && (rawFocusIdx < range.start || rawFocusIdx > range.end)) return;
-      s.lastMatchKey = matchFocusKey;
-      if (matchFocusKey) setWin((w) => ({ ...w, released: matchFocusKey }));
-      s.opened = true;
-      s.appliedTargetId = notificationTarget.id;
-      if (measureEntryHeights(area, s.heights)) s.heightsVersion += 1;
-      act.alignToAnchor(box, resolveAnchor(area, notificationTarget), notificationTarget.kind);
-      optsRef.current.onNotificationTargetApplied?.(notificationTarget.id);
-      return;
-    }
-    if (s.opened) {
-      if (focusIndex !== null && activeMatchKey) {
-        s.jumping = s.stick = false;
-        return;
-      }
-      // 仅在从隐藏视图切回时收敛中断残留的 smooth jump，防止正常切窗掐断正在进行的 jump()。
-      if (s.jumping && s.stick) {
-        if (resumedVisible) act.settleJump(box);
-      } else if (s.stick) {
-        act.followBottom(box);
-      }
-      return;
-    }
-    s.opened = true;
-    if (activeMatchKey && rawFocusIdx !== null) {
-      s.stick = false;
-      return;
-    }
-    if (measureEntryHeights(area, s.heights)) s.heightsVersion += 1;
-    const saved = savedInitRef.current;
-    savedInitRef.current = null;
-    if (saved) {
-      act.restoreSavedPosition(box, area, saved);
-      return;
-    }
-    // 离线缓存水合期间用户已主动上滚脱离底部时，绝不因后续 loaded: true 强行拽回底部。
-    if (!s.stick) {
-      const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
-      s.viewAnchor = captureViewportAnchor(box, area);
-      const { showAt } = getPillThresholds(box.clientHeight);
-      setPill(distance > showAt ? "jump" : "none");
-      act.syncWindowTop(box);
-      return;
-    }
-    act.alignToAnchor(box, resolveAnchor(area, null));
-  }, [
-    loaded,
-    visible,
-    notificationTarget,
-    win.vh,
-    entries.length,
-    rawFocusIdx,
-    focusIndex,
-    range.start,
-    range.end,
-    activeMatchKey,
-    matchFocusKey,
-    narrow,
-  ]);
+  const setFollow = useCallback(
+    (next: boolean) => {
+      scroll.current?.toggleAttribute("data-follow", next);
+      if (follow.current === next) return;
+      follow.current = next;
+      if (next) {
+        setWin(null);
+        setPill("none");
+      } else mountRange(rangeRef.current);
+    },
+    [mountRange],
+  );
 
-  // 搜索定位改用 useLayoutEffect，在 paint 前一次性落位，彻底消除首帧闪烁。
-  useLayoutEffect(() => {
-    if (notificationTarget) return;
-    if (!activeMatchKey || !matchFocusKey) {
-      if (s.lastMatchKey) {
-        s.reconcileStreak = 0;
-        s.reconcileLastSig = null;
-        setWin((w) => (w.released ? { ...w, released: null } : w));
-      }
-      s.lastMatchKey = null;
-      return;
-    }
-    if (rawFocusIdx === null || s.lastMatchKey === matchFocusKey) return;
-    act.scrollToSearchMatch(activeMatchKey, matchFocusKey);
-  }, [
-    activeMatchKey,
-    matchFocusKey,
-    rawFocusIdx,
-    entries,
-    range.start,
-    range.end,
-    notificationTarget,
-  ]);
+  const pin = useCallback((el: HTMLElement) => {
+    el.scrollTop = maxTop(el);
+    lastTop.current = el.scrollTop;
+    lastMax.current = maxTop(el);
+  }, []);
 
-  // 向上翻页补齐更早消息时的位置补偿。
-  useLayoutEffect(() => {
-    const el = scroll.current;
-    const addedCount = Math.max(0, entries.length - s.prevEntryCount);
-    s.prevFirstSeq = firstSeq;
-    s.prevEntryCount = entries.length;
-    if (!el) return;
-    if (prepending) act.compensatePrepend(el, addedCount, win.vh);
-    s.lastScrollH = el.scrollHeight;
-  }, [firstSeq, entries.length, win.vh, prepending]);
-
-  useEffect(() => {
-    if (!loadingMore) s.pendingAnchor = null;
-    if (!loaded || options.connected === false || options.loadEarlierFailed) {
-      s.lastAutoFillKey = null;
-      s.autoFillPages = 0;
-    }
-    const el = scroll.current;
-    if (el && canAutoFill) act.maybeAutoFill(el);
-  }, [
-    canAutoFill,
-    loaded,
-    options.connected,
-    options.loadEarlierFailed,
-    firstSeq,
-    entries.length,
-    loadingMore,
-    options.onLoadEarlier,
-  ]);
-
-  const tailSig = getTailContentSignature(entries);
-  useLayoutEffect(() => {
-    const prevLast = s.prevLastSeq;
-    const prevSig = s.prevTailSig;
-    s.prevLastSeq = lastSeq;
-    s.prevTailSig = tailSig;
-    if (lastSeq === 0) {
-      s.stick = true;
-      s.jumping = false;
-      s.pendingAnchor = null;
-      s.viewAnchor = null;
-      s.lastScrollTop = 0;
-      s.programmaticTop = null;
-      s.lastAutoFillKey = null;
-      s.autoFillPages = 0;
-      s.reconcileStreak = 0;
-      s.reconcileLastSig = null;
-      s.offsetCache.length = -1;
-      setPill("none");
-      return;
-    }
-    const box = scroll.current;
-    const tailGrew = prevSig !== "" && tailSig !== "" && tailSig !== prevSig && !prepending;
-    if (tailGrew && prevLast > 0 && lastSeq >= prevLast && !s.stick && box) {
-      const { hideAt } = getPillThresholds(box.clientHeight);
-      if (distBottom(box) > hideAt) setPill("fresh");
-    }
-    if (box) {
-      if (s.stick) {
-        act.followBottom(box);
-      } else if (
-        s.opened &&
-        !s.jumping &&
-        s.touch === "idle" &&
-        s.viewAnchor &&
-        s.focusIndex === null
-      ) {
-        // 回合完成自动折叠执行过程或正文变化时，在浏览器 paint 前同步按语义子锚点回补 scrollTop，彻底消除闪跳。
-        act.alignViewport(box);
-      }
-      act.maybeAutoFill(box);
-    }
-  }, [lastSeq, tailSig, prepending]);
-
-  // 单例增量条目 ResizeObserver：短对话也提前沉淀实测高度，平滑跨过虚拟化阈值且拦截上方异变跳动。
-  useEffect(() => {
-    entryObserverRef.current?.sync(flow.current, entries.length > 0);
-  }, [entries.length, range.start, range.end, win.vh]);
-
-  useEffect(
-    () =>
-      bindChatScrollRuntime({
-        state: s,
-        optsRef,
-        scrollRef: scroll,
-        flowRef: flow,
-        dockRef: dock,
-        entryObserverRef,
-        bottomEpsilon: BOTTOM_EPSILON,
-        getPillThresholds,
-        setPill,
-        setWin,
-        syncMetrics: act.syncMetrics,
-        setProgrammaticScroll: act.setProgrammaticScroll,
-        alignViewport: act.alignViewport,
-        followBottom: act.followBottom,
-        settleJump: act.settleJump,
-        syncWindowTop: act.syncWindowTop,
-        maybeAutoFill: act.maybeAutoFill,
-        onPullTopLoadEarlier: act.triggerLoadEarlier,
-        cancelRafs: () => cancelScrollRafs(s),
-      }),
+  /** 到没到底以用户上一帧看到的为准，这一刻刚长出来的内容不算。 */
+  const atBottom = useCallback(
+    (el: HTMLElement) => el.scrollTop >= Math.min(maxTop(el), lastMax.current) - AT_BOTTOM,
     [],
   );
 
-  // 卸载前在 DOM 仍可测量的 layout 阶段记录非贴底会话的阅读位置（贴底会话清除记录以始终跟底）。
-  useLayoutEffect(
-    () => () => {
-      const key = optsRef.current.memoryKey;
-      if (!key || !s.opened) return;
-      const box = scroll.current;
-      if (s.stick || !box) {
-        forgetScrollPosition(key);
+  const loadAhead = useCallback((el: HTMLElement) => {
+    const o = opts.current;
+    if (!o.loaded || !o.hasMore || o.loadingMore || o.loadEarlierFailed || !o.connected) return;
+    const near = follow.current ? AT_BOTTOM : el.clientHeight * LOAD_AHEAD;
+    if (el.clientHeight > 0 && el.scrollTop <= near) o.onLoadEarlier();
+  }, []);
+
+  /** 挂载区间快露边时以可视区为中心重新取窗，并记下当前读到哪里。 */
+  const updateWindow = useCallback(
+    (el: HTMLElement) => {
+      const list = opts.current.entries;
+      if (!opened.current || el.clientHeight === 0) return;
+      if (!follow.current) reading.current = capturePosition(el, flow.current);
+      if (list.length <= MOUNT_ALL) return;
+      const nodes = entryNodes(flow.current);
+      const box = el.getBoundingClientRect();
+      const slack = el.clientHeight * REFILL;
+      const { start: from, end: to } = rangeRef.current;
+      const top = nodes[0]?.getBoundingClientRect().top ?? Infinity;
+      const bottom = nodes.at(-1)?.getBoundingClientRect().bottom ?? -Infinity;
+      const short =
+        (from > 0 && top > box.top - slack) ||
+        (to < list.length - 1 && bottom < box.bottom + slack);
+      const long = bottom - top > el.clientHeight * (3 + 2 * OVERSCAN) && nodes.length > MOUNT_ALL;
+      if (!short && !long) return;
+      if (follow.current) {
+        if (short) remount();
         return;
       }
-      // 容器已被隐藏折成 0 高度时保留已有阅读记录，避免把历史定位覆盖成 0。
-      if (box.clientHeight <= 0 && box.scrollTop === 0) return;
-      rememberScrollPosition(key, captureSavedScrollPosition(box, flow.current));
+      const at = el.scrollTop;
+      const ch = el.clientHeight;
+      mountRange(pickRange(list, heights, at - ch * OVERSCAN, at + ch * (1 + OVERSCAN)));
+    },
+    [heights, mountRange],
+  );
+
+  const showPill = useCallback((el: HTMLElement) => {
+    if (follow.current || maxTop(el) - el.scrollTop <= el.clientHeight * 0.3) return;
+    setPill((p) => (p === "none" ? "jump" : p));
+  }, []);
+
+  /** 位置变了之后统一更新：回底按钮、挂载区间、提前加载。 */
+  const refresh = useCallback(
+    (el: HTMLElement) => {
+      lastTop.current = el.scrollTop;
+      lastMax.current = maxTop(el);
+      showPill(el);
+      updateWindow(el);
+      loadAhead(el);
+    },
+    [loadAhead, showPill, updateWindow],
+  );
+
+  /** 内容或视口尺寸变化，在绘制之前回调。 */
+  const settle = useCallback(() => {
+    const el = scroll.current;
+    if (!el || el.clientHeight === 0) return;
+    for (const node of entryNodes(flow.current)) {
+      heights.set(node.dataset.entryKey!, node.getBoundingClientRect().height);
+    }
+    if (follow.current) pin(el);
+    refresh(el);
+  }, [heights, pin, refresh]);
+
+  const onScroll = useCallback(() => {
+    const el = scroll.current;
+    if (!el) return;
+    const top = el.scrollTop;
+    if (follow.current) {
+      // 内容变矮被夹回来时仍然在底部；往上移了又不在底部，只能是人滚的。
+      if (top >= lastTop.current - 1 || atBottom(el)) return;
+      setFollow(false);
+    } else if (top > lastTop.current && atBottom(el)) setFollow(true);
+    refresh(el);
+  }, [atBottom, refresh, setFollow]);
+
+  useLayoutEffect(() => {
+    topSpacerRef.current?.style.setProperty("--v-h", `${range.topPx}px`);
+    bottomSpacerRef.current?.style.setProperty("--v-h", `${range.bottomPx}px`);
+  }, [range.topPx, range.bottomPx]);
+
+  // 每次提交后立刻贴底，绘制前不会露出离底的一帧，也不会把内容变矮误认成人在上滚。
+  useLayoutEffect(() => {
+    if (follow.current && opened.current && scroll.current) pin(scroll.current);
+  });
+
+  // 首次有内容时恢复阅读位置，没有记录就落底；时间线被清空重来时同样处理。
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    if (!el) return;
+    if (entries.length === 0) {
+      if (opened.current) {
+        pending.current = follow.current ? null : (reading.current?.at ?? null);
+      }
+      opened.current = false;
+      return;
+    }
+    if (opened.current) return;
+    opened.current = true;
+    const saved = pending.current;
+    const key = saved ? entries[locateEntry(entries, saved.key)]?.key : undefined;
+    pending.current = null;
+    const restored = Boolean(saved && key && applyPosition(el, flow.current, key, saved, "top"));
+    setFollow(!restored);
+    if (restored) mountRange(rangeRef.current);
+    settle();
+  }, [entries, mountRange, setFollow, settle]);
+
+  // 浏览器锚定管不到的情况：停在最顶端时前插、正在读的消息换了节点，按消息放回原处；
+  // 正在读的执行步骤随回合结束收起，则停到这条回答的开头。
+  const prevFirst = useRef(firstSeq);
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    const prepended =
+      firstSeq !== null && prevFirst.current !== null && firstSeq < prevFirst.current;
+    prevFirst.current = firstSeq;
+    const now = reading.current;
+    if (!el || !now || follow.current || !opened.current) return;
+    if (now.node.isConnected && now.block && !now.block.isConnected) {
+      el.scrollTop +=
+        now.node.getBoundingClientRect().top - el.getBoundingClientRect().top - REVEAL_GAP;
+      refresh(el);
+      return;
+    }
+    if (now.node.isConnected && !(prepended && el.scrollTop === 0)) return;
+    const key = entries[locateEntry(entries, now.at.key)]?.key;
+    const edge = prepended ? "bottom" : "top";
+    if (key && applyPosition(el, flow.current, key, now.at, edge)) refresh(el);
+  }, [entries, firstSeq, refresh]);
+
+  // 搜索与通知定位：先把目标挂载出来，再滚过去，随后进入阅读。
+  const { notificationTarget, activeMatchKey } = options;
+  const search = activeMatchKey
+    ? `${activeMatchKey}:${options.activeMatchPartId ?? ""}:${options.searchNavTick}`
+    : null;
+  const appliedSearch = useRef<string | null>(null);
+  const appliedNotice = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    const area = flow.current;
+    if (!search) appliedSearch.current = null;
+    if (!el || !area || !opened.current) return;
+    const notice =
+      notificationTarget && appliedNotice.current !== notificationTarget.id
+        ? notificationTarget
+        : null;
+    if (!notice && (!search || appliedSearch.current === search)) return;
+    const index = notice
+      ? findNotificationEntry(entries, notice)
+      : entries.findIndex((e) => e.key === activeMatchKey);
+    if (index < 0 && !(notice && options.loaded)) return;
+    if (index >= 0 && (index < start || index > end)) {
+      setFollow(false);
+      mountRange(around(index));
+      return;
+    }
+    appliedSearch.current = search;
+    if (!notice) {
+      setFollow(false);
+      scrollToMatch(el, area, activeMatchKey!, options.activeMatchQuery);
+    } else {
+      appliedNotice.current = notice.id;
+      const found = scrollToNotification(el, area, notice);
+      setFollow(!found || maxTop(el) - el.scrollTop <= AT_BOTTOM);
+      if (follow.current) pin(el);
+      options.onNotificationTargetApplied(notice.id);
+    }
+    refresh(el);
+  }, [search, notificationTarget, entries, start, end, options.loaded]);
+
+  const prevTail = useRef({ lastSeq, content: tailContent(entries) });
+  useEffect(() => {
+    const content = tailContent(entries);
+    const prev = prevTail.current;
+    prevTail.current = { lastSeq, content };
+    if (!follow.current && prev.lastSeq > 0 && lastSeq > prev.lastSeq && content !== prev.content)
+      setPill("fresh");
+  }, [entries, lastSeq]);
+
+  // 上一页到达、连上 Hub 后内容仍不够时继续加载。
+  useEffect(() => {
+    if (scroll.current && opened.current) loadAhead(scroll.current);
+  }, [
+    firstSeq,
+    entries.length,
+    options.loaded,
+    options.hasMore,
+    options.loadingMore,
+    options.loadEarlierFailed,
+    options.connected,
+    loadAhead,
+  ]);
+
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el || !flow.current) return;
+    const observer = new ResizeObserver(settle);
+    observer.observe(el);
+    observer.observe(flow.current);
+    // 滚轮有平滑动画，要在它开始移动之前就停止贴底，否则第一格会被吃掉。
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      if (e.deltaY > 0) {
+        if (atBottom(el)) setFollow(true);
+      } else if (
+        e.deltaY <= -4 &&
+        el.scrollTop > 0 &&
+        !innerScrollers(e.target, el).some(keepsWheelUp)
+      ) {
+        setFollow(false);
+      }
+    };
+    let frame = 0;
+    const onToggle = (e: Event) => {
+      const { detail } = e as CustomEvent<ChatToggleDetail>;
+      const height = detail.container.getBoundingClientRect().height;
+      const wasFollowing = follow.current;
+      setFollow(false);
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        reveal(el, detail, height);
+        // 原本在底部、展开的内容又差不多到底时继续跟随，前提是不把按钮顶出去。
+        const rest = maxTop(el) - el.scrollTop;
+        const room = detail.trigger.getBoundingClientRect().top - el.getBoundingClientRect().top;
+        if (rest <= AT_BOTTOM || (wasFollowing && rest <= NEAR_BOTTOM && rest <= room)) {
+          setFollow(true);
+          pin(el);
+        }
+        refresh(el);
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener(CHAT_TOGGLE_EVENT, onToggle);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener(CHAT_TOGGLE_EVENT, onToggle);
+    };
+  }, [atBottom, pin, refresh, setFollow, settle]);
+
+  useLayoutEffect(
+    () => () => {
+      const at = opened.current ? !follow.current && reading.current?.at : pending.current;
+      if (at) positions.set(opts.current.memoryKey, at);
+      else positions.delete(opts.current.memoryKey);
     },
     [],
   );
 
+  const jump = useCallback(() => {
+    setFollow(true);
+    if (scroll.current) pin(scroll.current);
+  }, [pin, setFollow]);
+
+  /** 发出消息：本来就在底部就继续跟随；在上面看时原地不动，只给回到底部的提示。 */
+  const onSent = useCallback(() => {
+    const el = scroll.current;
+    if (!el || follow.current) return;
+    if (maxTop(el) - el.scrollTop <= NEAR_BOTTOM) jump();
+    else setPill((p) => (p === "none" ? "jump" : p));
+  }, [jump]);
+
   return {
     scroll,
     flow,
-    dock,
     topSpacerRef,
     bottomSpacerRef,
     range,
     away: pill !== "none",
     fresh: pill === "fresh",
-    onScroll: act.handleScroll,
-    loadEarlier: act.triggerLoadEarlier,
-    jump: act.jump,
-    followOnSend: act.followOnSend,
+    onScroll,
+    jump,
+    onSent,
   };
 }

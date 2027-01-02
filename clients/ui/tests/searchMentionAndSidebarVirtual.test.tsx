@@ -6,8 +6,7 @@ import { PROVIDERS } from "../src/bridge/mockData";
 import { dispatchBack } from "../src/state/back";
 import * as connection from "../src/state/connection";
 import { useMesh } from "../src/state/store";
-import type { Entry, FileContent, Session } from "../src/state/types";
-import { useChatScroll } from "../src/views/chat/useChatScroll";
+import type { FileContent, Session } from "../src/state/types";
 import { Composer } from "../src/views/composer/Composer";
 import { FileMentionPopover, handleMentionKeyDown } from "../src/views/composer/FileMentionPopover";
 import { SessionList } from "../src/views/sidebar/SessionList";
@@ -23,58 +22,6 @@ import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
-
-function makeEntries(count: number): Entry[] {
-  return Array.from({ length: count }, (_, i) => ({
-    kind: "user" as const,
-    key: `e-${i}`,
-    ts: 1_700_000_000_000 + i * 1_000,
-    text: i === 5 ? "unique-hit-needle" : `普通消息 ${i}`,
-    images: [],
-  }));
-}
-
-function ScrollHarness(props: {
-  entries: Entry[];
-  lastSeq: number;
-  activeMatchKey: string | null;
-  searchNavTick: number;
-}) {
-  const ctrl = useChatScroll({
-    entries: props.entries,
-    firstSeq: 1,
-    lastSeq: props.lastSeq,
-    loaded: true,
-    hasMore: false,
-    loadingMore: false,
-    visible: true,
-    activeMatchKey: props.activeMatchKey,
-    searchNavTick: props.searchNavTick,
-    onLoadEarlier: () => undefined,
-  });
-  const slice = props.entries.slice(ctrl.range.start, ctrl.range.end + 1);
-  return (
-    <div
-      data-testid="chat-scroll"
-      tabIndex={0}
-      data-start={ctrl.range.start}
-      data-end={ctrl.range.end}
-      ref={ctrl.scroll}
-      onScroll={ctrl.onScroll}
-    >
-      <div ref={ctrl.flow}>
-        {ctrl.range.topPx > 0 ? <div ref={ctrl.topSpacerRef} /> : null}
-        {slice.map((entry) => (
-          <div key={entry.key} data-entry-key={entry.key}>
-            {entry.kind === "user" ? entry.text : entry.key}
-          </div>
-        ))}
-        {ctrl.range.bottomPx > 0 ? <div ref={ctrl.bottomSpacerRef} /> : null}
-      </div>
-      <div ref={ctrl.dock} />
-    </div>
-  );
-}
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -95,98 +42,6 @@ afterEach(() => {
 });
 
 describe("对话与文件源码单命中重跳、贴底首搜防拉底与键盘滚页解锁", () => {
-  it("贴底首搜不先拉底，单条命中滚走后按回车/下一条重跳，且键盘翻页键立即释放锁定窗口", () => {
-    const frames = new Map<number, FrameRequestCallback>();
-    let seq = 0;
-    vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => {
-      frames.set(++seq, fn);
-      return seq;
-    });
-    vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
-    );
-
-    const heightOf = (node: Element) => {
-      if (node.getAttribute("data-entry-key")) return 200;
-      return node instanceof HTMLElement
-        ? parseFloat(node.style.getPropertyValue("--v-h")) || 0
-        : 0;
-    };
-    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
-      return this.getAttribute("data-testid") === "chat-scroll" ? 600 : heightOf(this);
-    });
-    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
-      const flow = this.firstElementChild;
-      return flow ? Array.from(flow.children).reduce((n, el) => n + heightOf(el), 0) : 0;
-    });
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      const box = this.closest<HTMLElement>('[data-testid="chat-scroll"]');
-      if (!box || this === box) return new DOMRect(0, 0, 400, 600);
-      let top = -box.scrollTop;
-      for (let prev = this.previousElementSibling; prev; prev = prev.previousElementSibling) {
-        top += heightOf(prev);
-      }
-      return new DOMRect(0, top, 400, heightOf(this));
-    });
-    const flush = () =>
-      act(() => {
-        const list = [...frames.values()];
-        frames.clear();
-        for (const fn of list) fn(0);
-      });
-
-    const entries = makeEntries(60);
-    const scrollWrites: number[] = [];
-    const view = render(
-      <ScrollHarness entries={entries} lastSeq={60} activeMatchKey={null} searchNavTick={0} />,
-    );
-    const box = view.getByTestId("chat-scroll") as HTMLDivElement;
-    flush();
-
-    let internalTop = box.scrollTop;
-    Object.defineProperty(box, "scrollTop", {
-      configurable: true,
-      get: () => internalTop,
-      set: (v: number) => {
-        internalTop = v;
-        scrollWrites.push(v);
-      },
-    });
-
-    scrollWrites.length = 0;
-    view.rerender(
-      <ScrollHarness entries={entries} lastSeq={60} activeMatchKey="e-5" searchNavTick={0} />,
-    );
-    flush();
-
-    const centeredTop = box.scrollTop;
-    expect(centeredTop).toBe(5 * 200 - (600 - 200) / 2);
-    expect(scrollWrites.every((v) => v <= 1200)).toBe(true);
-
-    // 键盘按下 PageDown / Space 立即释放 focus 锁，使滚到末尾后虚拟窗口能够正常切到尾部而不露白。
-    fireEvent.keyDown(box, { key: "PageDown" });
-    box.scrollTop = 9_600;
-    fireEvent.scroll(box);
-    flush();
-    expect(Number(box.dataset.start)).toBeGreaterThan(20);
-
-    // 单条命中（1 / 1）滚走后，递增 searchNavTick 立即重新挂载并居中跳回 e-5
-    view.rerender(
-      <ScrollHarness entries={entries} lastSeq={60} activeMatchKey="e-5" searchNavTick={1} />,
-    );
-    flush();
-    expect(Number(box.dataset.start)).toBe(0);
-    expect(box.scrollTop).toBe(centeredTop);
-  });
-
   it("FilePreviewPane 单条源码搜索命中滚走后按 Enter / 下一处可重复精准跳回", () => {
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(400);
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (

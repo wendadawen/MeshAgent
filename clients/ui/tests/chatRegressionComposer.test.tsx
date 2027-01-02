@@ -13,7 +13,6 @@ import { addPendingSend, clearAllPendingSends, usePendingSends } from "../src/st
 import { usePrefs } from "../src/state/prefs";
 import { ingest, loadingBuffers, useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
-import type { Entry } from "../src/state/types";
 import {
   ChatSearchBar,
   entrySearchText,
@@ -22,10 +21,8 @@ import {
 import { ChatView } from "../src/views/chat/ChatView";
 import { Flow } from "../src/views/chat/Flow";
 import { NewChat } from "../src/views/chat/NewChat";
-import { clearScrollMemory, rememberScrollPosition } from "../src/views/chat/scrollMemory";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { contextPercent, contextText, TopBar } from "../src/views/chat/TopBar";
-import { useChatScroll } from "../src/views/chat/useChatScroll";
 import { Composer } from "../src/views/composer/Composer";
 import { ACTION_GUARD_MS } from "../src/views/composer/ComposerActions";
 import { useSingleImagePicker } from "../src/views/composer/composerImages";
@@ -59,7 +56,6 @@ const topEl = (session: Session) => (
 );
 const btn = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
 const clearAux = () => {
-  clearScrollMemory();
   clearAllPendingSends();
   loadingBuffers.clear();
 };
@@ -361,7 +357,7 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
   });
 });
 
-describe("焦点同步、长对话滚动恢复与新会话首条乐观消息回归", () => {
+describe("焦点同步与新会话首条乐观消息回归", () => {
   it("focusSync 随 connGen 重报 set_focus，移动端退回列表上报省流 StreamFilter 并失效旧时间线", () => {
     const invoke = vi.fn().mockResolvedValue({ type: "ok" as const });
     const { bridge } = createTestBridge({ invoke });
@@ -432,71 +428,7 @@ describe("焦点同步、长对话滚动恢复与新会话首条乐观消息回�
     }
   });
 
-  it("长对话切回恢复记忆锚点 scrollTop；未 loaded 期间乐观气泡不闪加载圈", () => {
-    const entries: Entry[] = Array.from({ length: 40 }, (_, i) => ({
-      kind: "user",
-      key: `e-${i}`,
-      ts: 1_700_000_000_000 + i * 1_000,
-      text: `消息 ${i}`,
-      images: [],
-    }));
-    rememberScrollPosition("hub-a:long-1", { top: 8_000, anchorKey: "e-4", anchorOffset: 24 });
-
-    let scrollTop = 0;
-    function LongChatProbe() {
-      const c = useChatScroll({
-        entries,
-        firstSeq: 1,
-        lastSeq: 40,
-        loaded: true,
-        hasMore: false,
-        loadingMore: false,
-        visible: true,
-        memoryKey: "hub-a:long-1",
-        onLoadEarlier: noop,
-      });
-      return (
-        <div ref={c.scroll} onScroll={c.onScroll}>
-          <div ref={c.flow}>
-            {entries.slice(c.range.start, c.range.end + 1).map((e) => (
-              <div key={e.key} data-entry-key={e.key}>
-                {e.kind === "user" ? e.text : null}
-              </div>
-            ))}
-          </div>
-        </div>
-      );
-    }
-
-    const rectSpy = vi
-      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
-      .mockImplementation(function (this: HTMLElement) {
-        const key = this.dataset.entryKey;
-        return key
-          ? new DOMRect(0, Number(key.slice(2)) * 400 - scrollTop, 600, 400)
-          : new DOMRect(0, 0, 600, 600);
-      });
-    const proto = HTMLElement.prototype;
-    const saved = (["scrollHeight", "clientHeight", "scrollTop"] as const).map(
-      (k) => [k, Object.getOwnPropertyDescriptor(proto, k)] as const,
-    );
-    Object.defineProperties(proto, {
-      scrollHeight: { configurable: true, get: () => 16_000 },
-      clientHeight: { configurable: true, get: () => 600 },
-      scrollTop: { configurable: true, get: () => scrollTop, set: (v: number) => (scrollTop = v) },
-    });
-    try {
-      const longView = render(<LongChatProbe />);
-      expect(longView.container.querySelector('[data-entry-key="e-4"]')).not.toBeNull();
-      expect(scrollTop).toBe(1576);
-      longView.unmount();
-    } finally {
-      saved.forEach(([k, d]) =>
-        d ? Object.defineProperty(proto, k, d) : Reflect.deleteProperty(proto, k),
-      );
-      rectSpy.mockRestore();
-    }
-
+  it("未 loaded 期间乐观气泡不闪加载圈", () => {
     addPendingSend({ key: "p1", sessionId: "s1", text: "首条提问", images: [], ts: 100 });
     loadingBuffers.set("s1", { events: [], stale: false });
     function FlowHarness() {

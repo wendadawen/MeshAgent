@@ -22,7 +22,7 @@ import { foldEvents } from "../../state/timeline";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
 import { ReadOnlyEntry } from "./CollabTurnBody";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import styles from "./Collaboration.module.css";
 
 type BadgeTone = "active" | "muted" | "ok" | "error" | "warn";
@@ -236,8 +236,7 @@ export const ChildRow = memo(function ChildRow(props: {
               props.onOpenChild(child.child_id);
               return;
             }
-            if (props.open) anchorChatCollapse(e.currentTarget, itemRef.current);
-            else releaseChatStick(e.currentTarget, itemRef.current);
+            notifyChatToggle(e.currentTarget, itemRef.current);
             props.onToggleChild(child.child_id);
           }}
         >
@@ -284,8 +283,7 @@ export const ChildRow = memo(function ChildRow(props: {
                 aria-expanded={props.open}
                 title={props.open ? "收起分轮记录" : "展开分轮记录"}
                 onClick={(e) => {
-                  if (props.open) anchorChatCollapse(e.currentTarget, itemRef.current);
-                  else releaseChatStick(e.currentTarget, itemRef.current);
+                  notifyChatToggle(e.currentTarget, itemRef.current);
                   props.onToggleChild(child.child_id);
                 }}
               >
@@ -470,7 +468,7 @@ const TurnRow = memo(function TurnRow(props: {
     if (!props.open || !awaitRevealRef.current || state?.loading) return;
     if (!state?.loaded && events.length === 0) return;
     awaitRevealRef.current = false;
-    releaseChatStick(toggleRef.current ?? rowRef.current, rowRef.current);
+    notifyChatToggle(toggleRef.current ?? rowRef.current, rowRef.current);
   }, [props.open, state?.loading, state?.loaded, events.length]);
 
   const folded = useMemo(() => (props.open ? foldEvents(events) : null), [props.open, events]);
@@ -499,13 +497,8 @@ const TurnRow = memo(function TurnRow(props: {
         className={styles.turnToggle}
         aria-expanded={props.open}
         onClick={(e) => {
-          if (props.open) {
-            awaitRevealRef.current = false;
-            anchorChatCollapse(e.currentTarget, rowRef.current);
-          } else {
-            awaitRevealRef.current = !state?.loaded;
-            releaseChatStick(e.currentTarget, rowRef.current);
-          }
+          notifyChatToggle(e.currentTarget, rowRef.current);
+          awaitRevealRef.current = !props.open && !state?.loaded;
           props.onToggleTurn(child.child_id, turn.turn_id);
         }}
       >
@@ -546,7 +539,7 @@ const TurnRow = memo(function TurnRow(props: {
                     setAutoRetryExhausted(false);
                   }
                   awaitRevealRef.current = true;
-                  releaseChatStick(e.currentTarget, rowRef.current);
+                  notifyChatToggle(e.currentTarget, rowRef.current);
                   void loadCollabTurnEvents(
                     parentId,
                     child.child_id,
@@ -567,7 +560,7 @@ const TurnRow = memo(function TurnRow(props: {
               disabled={!props.connected || state.loading}
               onClick={(e) => {
                 awaitRevealRef.current = true;
-                releaseChatStick(e.currentTarget, rowRef.current);
+                notifyChatToggle(e.currentTarget, rowRef.current);
                 triggerMore();
               }}
             >

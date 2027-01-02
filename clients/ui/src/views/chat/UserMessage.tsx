@@ -1,6 +1,6 @@
 // 正式输入、轮内插话与系统唤醒通知：普通输入保持气泡，后台任务与定时唤醒默认折叠为紧凑系统条。
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import { Icon } from "../../components/Icon";
 import { IconButton, ImageAttachments } from "../../components/controls";
 import { clock, fullTime } from "../../lib/format";
@@ -90,8 +90,7 @@ export const UserMessage = memo(function UserMessage({
     );
   }
   const toggleExpand = (event: MouseEvent<HTMLButtonElement>) => {
-    if (collapsed) releaseChatStick(event.currentTarget, bubbleWrapRef.current);
-    else anchorChatCollapse(event.currentTarget, bubbleWrapRef.current);
+    notifyChatToggle(event.currentTarget, bubbleWrapRef.current);
     if (searching) {
       setSearchCollapsed((v) => !v);
       return;
@@ -175,8 +174,7 @@ function SystemWakeCard(props: {
   const expanded = onToggleWake ? Boolean(wakeOpen) : localOpen;
   const open = forceOpen ? !searchCollapsed : expanded;
   const toggle = (event: MouseEvent<HTMLButtonElement>) => {
-    if (open) anchorChatCollapse(event.currentTarget, cardRef.current);
-    else releaseChatStick(event.currentTarget, cardRef.current);
+    notifyChatToggle(event.currentTarget, cardRef.current);
     if (forceOpen) {
       setSearchCollapsed((v) => !v);
       return;

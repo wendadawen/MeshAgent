@@ -20,7 +20,7 @@ import type { Part, ProviderKind, ToolPart, TurnEntry } from "../../state/types"
 import { openLightbox, writeClipboard } from "../../state/ui";
 import { useSmoothText } from "../hooks";
 import { UserMessage } from "./UserMessage";
-import { anchorChatCollapse, releaseChatStick } from "./chatScrollInput";
+import { notifyChatToggle } from "../../components/chatToggle";
 import { TurnChangesBar } from "./TurnChangesBar";
 import { TurnFooter } from "./TurnFooter";
 import { Thinking } from "./TurnThinking";
@@ -252,11 +252,7 @@ export const TurnView = memo(function TurnView(props: {
                 .filter(Boolean)
                 .join(" · ")}
               onClick={(e) => {
-                if (effectiveExpanded) {
-                  anchorChatCollapse(e.currentTarget, stepsSectionRef.current);
-                } else {
-                  releaseChatStick(e.currentTarget, stepsSectionRef.current);
-                }
+                notifyChatToggle(e.currentTarget, stepsSectionRef.current);
                 if (props.onToggleSteps) props.onToggleSteps(turn.key);
                 else setLocalExpanded(!effectiveExpanded);
               }}
