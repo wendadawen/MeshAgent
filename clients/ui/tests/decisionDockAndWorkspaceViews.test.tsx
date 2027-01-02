@@ -451,7 +451,8 @@ describe("P1/P2: AppShell 全屏阻断、NewChat Dialog 与 HtmlDoubleBuffer 超
       />,
     );
     await waitFor(() => expect(screen.getByTitle("/repo")).toBeTruthy());
-    fireEvent.click(screen.getByTitle("/repo"));
+    fireEvent.click(screen.getByRole("button", { name: /^项目目录/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "其他目录…" }));
     expect(screen.getByRole("dialog", { name: "选择项目目录" })).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "选择项目目录" })).toBeNull();

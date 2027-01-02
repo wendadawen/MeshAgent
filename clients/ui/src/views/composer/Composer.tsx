@@ -25,14 +25,18 @@ import {
   mentionOptionId,
   useFileMentionResults,
 } from "./FileMentionPopover";
-import { type AgentSelection } from "./ModelMenu";
+import type { AgentModelMemory, AgentSelection } from "./ModelMenu";
 import { QueueTray, useComposerQueue } from "./QueueTray";
 import { useComposerDraft, useComposerHeightDrag } from "./useComposerDraft";
 import { useComposerSubmit } from "./useComposerSubmit";
 import styles from "./Composer.module.css";
 
 type FirstMessage = {
-  choice: AgentSelection & { id: string; permission: PermissionMode };
+  choice: AgentSelection & {
+    id: string;
+    permission: PermissionMode;
+    agent_models?: AgentModelMemory;
+  };
   ready: boolean;
   onChoose: (choice: AgentSelection) => void;
   onPermission: (permission: PermissionMode) => void;

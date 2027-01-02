@@ -358,7 +358,8 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
         onExpand={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /选择项目|repo/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^项目目录/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "其他目录…" }));
     const dialog = screen.getByRole("dialog", { name: "选择项目目录" });
     expect(container.contains(dialog)).toBe(false);
     expect(document.body.contains(dialog)).toBe(true);

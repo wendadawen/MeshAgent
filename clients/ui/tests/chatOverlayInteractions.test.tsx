@@ -28,7 +28,6 @@ import { DecisionDock } from "../src/views/chat/DecisionDock";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Composer } from "../src/views/composer/Composer";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
-import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { McpPage } from "../src/views/settings/McpPage";
@@ -370,29 +369,6 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(btn.textContent).toBe("休眠"));
-  });
-
-  it("DirPicker 离线点击不清空已选目录并禁用导航按钮", () => {
-    const onChange = vi.fn();
-    useMesh.setState({
-      connection: { state: "disconnected", reason: null },
-      sessions: [
-        makeSession({
-          id: "s1",
-          title: "目录会话",
-          provider: "codex",
-          model: "gpt-5",
-          cwd: "/tmp/proj",
-        }),
-      ],
-    });
-    render(<DirPicker initial={null} selected="/tmp/proj" onChange={onChange} />);
-    // 挂载时未校验的新作用域会先清空一次缓存选择，随后离线点击导航不应再次清空或触发请求。
-    onChange.mockClear();
-    const chip = screen.getByRole("button", { name: "proj" }) as HTMLButtonElement;
-    expect(chip.disabled).toBe(true);
-    fireEvent.click(chip);
-    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("McpPage 删除正在编辑的项后清空表单；AutoCompactSection 不被远端回写冲掉草稿", async () => {

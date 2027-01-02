@@ -15,12 +15,12 @@ import { modelLabel } from "../../lib/format";
 import { capabilities } from "../../state/connection";
 import type { SendKey } from "../../state/prefs";
 import type { ModelInfo, PermissionMode, Session } from "../../state/types";
-import { type AgentSelection, ModelMenu } from "./ModelMenu";
+import { type AgentModelMemory, type AgentSelection, ModelMenu } from "./ModelMenu";
 import styles from "./Composer.module.css";
 
 export const ACTION_GUARD_MS = 500;
 
-function sameAgentModels(a: Session["agent_models"], b: Session["agent_models"]): boolean {
+function sameAgentModels(a?: AgentModelMemory, b?: AgentModelMemory): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   const aKeys = Object.keys(a) as Array<keyof typeof a>;
@@ -182,7 +182,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
 
 export function ComposerToolbar(props: {
   session: AgentSelection &
-    Pick<Session, "id" | "permission"> & { agent_models?: Session["agent_models"] };
+    Pick<Session, "id" | "permission"> & { agent_models?: AgentModelMemory };
   models: ModelInfo[];
   activeModel: string;
   activeEffort: string | null;

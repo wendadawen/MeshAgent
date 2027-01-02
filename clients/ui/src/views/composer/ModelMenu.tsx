@@ -19,6 +19,7 @@ import {
 import { usePendingModel } from "../../state/modelSwitch";
 import { useVisibleModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
+import type { ModelPref } from "../../protocol";
 import type { ProviderKind, Session } from "../../state/types";
 import layout from "../../components/layout.module.css";
 import styles from "./ModelMenu.module.css";
@@ -27,6 +28,8 @@ const MODEL_SEARCH_THRESHOLD = 8;
 
 type Selection = ModelSelection;
 export type AgentSelection = AgentModelSelection;
+/** 各 Agent 上次用的模型；新建草稿与已有会话共用。 */
+export type AgentModelMemory = Partial<Record<ProviderKind, ModelPref | ModelSelection>>;
 
 export function ModelMenu({
   session,
@@ -34,7 +37,7 @@ export function ModelMenu({
   onChoose,
   onClose,
 }: {
-  session: AgentSelection & Pick<Session, "id"> & { agent_models?: Session["agent_models"] };
+  session: AgentSelection & Pick<Session, "id"> & { agent_models?: AgentModelMemory };
   busy: boolean;
   onChoose?: (next: AgentSelection) => void;
   onClose?: () => void;
@@ -56,12 +59,11 @@ export function ModelMenu({
   const models = useVisibleModels(choice.provider, choice.model);
   const current = models.find((model) => model.id === choice.model);
   const tiers = current?.context_tiers ?? [];
-  const resetProvider = onChoose ? null : session.provider;
 
   useEffect(() => {
     setDraft(null);
     setQuery("");
-  }, [session.id, resetProvider]);
+  }, [session.id, session.provider]);
 
   const showSearch = models.length >= MODEL_SEARCH_THRESHOLD;
   const filteredModels = useMemo(() => {
@@ -144,7 +146,9 @@ export function ModelMenu({
     const pref = saved ?? modelPrefs.by_provider[provider];
     const prior = pref ? prefToSelection(pref) : undefined;
     const { selection } = resolveProviderModel(info, available, prior);
-    setDraft({ provider, ...selection });
+    // 新建会话还没有上下文，点标签直接生效；已有会话要确认后才切换。
+    if (onChoose) onChoose({ provider, ...selection });
+    else setDraft({ provider, ...selection });
   };
 
   const onTabKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -177,11 +181,6 @@ export function ModelMenu({
       offlineLock
     )
       return;
-    if (onChoose) {
-      onChoose(draft);
-      onClose?.();
-      return;
-    }
     const target = draft;
     runSubmit(async () => {
       const ok = await switchSessionAgent({
@@ -412,9 +411,7 @@ export function ModelMenu({
                     ? "空闲后可切换"
                     : submitting
                       ? "切换中…"
-                      : onChoose
-                        ? "使用此模型"
-                        : "确认切换"}
+                      : "确认切换"}
           </Button>
         ) : busy ? (
           <span>下一轮生效</span>

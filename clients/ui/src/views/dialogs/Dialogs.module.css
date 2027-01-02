@@ -41,47 +41,6 @@
   overflow-wrap: anywhere;
 }
 
-.recentWrap {
-  margin-bottom: 8px;
-}
-
-.recent {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 2px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  touch-action: pan-x;
-  overscroll-behavior-x: contain;
-}
-
-.recentChip {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-  white-space: nowrap;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .recentChip:hover {
-    background: var(--color-hover);
-    color: var(--color-text);
-  }
-}
-
-.recentChipOn {
-  background: var(--color-accent-soft);
-  color: var(--color-accent);
-  font-weight: 500;
-}
-
 .fs {
   overflow: hidden;
   border-radius: var(--radius-xl);
@@ -193,29 +152,8 @@
   color: var(--color-text-3);
 }
 
-.ok {
-  color: var(--color-ok-fg);
-}
-
-.fsFoot .mono {
-  flex: 1;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  touch-action: pan-x;
-  overscroll-behavior-x: contain;
-  white-space: nowrap;
-}
-
-.mono {
-  font-family: var(--font-mono);
-  color: var(--color-text);
-}
-
 @media (hover: hover) {
-  .recent::-webkit-scrollbar,
-  .crumb::-webkit-scrollbar,
-  .fsFoot .mono::-webkit-scrollbar {
+  .crumb::-webkit-scrollbar {
     display: none;
   }
 }
@@ -227,10 +165,6 @@
 
   .fsRow {
     min-height: 40px;
-  }
-
-  .recentChip {
-    height: 30px;
   }
 
   .fsBar > button {

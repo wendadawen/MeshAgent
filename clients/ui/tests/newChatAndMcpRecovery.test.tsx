@@ -1,7 +1,7 @@
 // 新建对话目录校验与 MCP 重连同步回归测试：覆盖瞬时错误重试、快捷目录切换保护、
 // McpPage mcpsSyncedRev 同步解锁与退避恢复，以及日志弹窗/通知页/顶栏标题边界保护。
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PROVIDERS } from "../src/bridge/mockData";
 import * as actions from "../src/state/actions";
@@ -17,6 +17,13 @@ import { McpPage } from "../src/views/settings/McpPage";
 import { ServerLogModal } from "../src/views/settings/ServerLogModal";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
+
+/** 点开输入框上方的目录，选菜单里的一项。 */
+const pickDir = (label: string) => {
+  fireEvent.click(screen.getByRole("button", { name: /^项目目录/ }));
+  fireEvent.click(within(screen.getByRole("menu")).getByText(label));
+};
+const dirLabel = () => screen.getByRole("button", { name: /^项目目录/ }).getAttribute("aria-label");
 
 beforeEach(() => {
   vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ platform: "macos" }));
@@ -61,8 +68,7 @@ describe("NewChat 目录校验与快捷切换保护", () => {
         onExpand={vi.fn()}
       />,
     );
-    expect(screen.queryByText("未挂载项目")).toBeNull();
-    expect(screen.getByText("A")).toBeTruthy();
+    expect(dirLabel()).toBe("项目目录：A");
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(true);
 
     act(() => {
@@ -79,10 +85,10 @@ describe("NewChat 目录校验与快捷切换保护", () => {
       useMesh.setState({ connection: testConnectedState("h1", "Hub 1") });
     });
     await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.getByText("/repo/A")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle("/repo/A")).toBeTruthy());
   });
 
-  it("快捷目录切换失败保留原项目 A，点击「无项目」同步清空 pickerInitial", async () => {
+  it("快捷目录切换失败保留原项目 A，选「无项目」后目录弹窗从主目录开始", async () => {
     const sA = testSession({ id: "sa", title: "项目A", cwd: "/repo/A" });
     const sB = testSession({ id: "sb", title: "项目B", cwd: "/repo/B" });
     const listSpy = vi.spyOn(hubActions, "listDirs").mockImplementation(async (p) => {
@@ -102,18 +108,18 @@ describe("NewChat 目录校验与快捷切换保护", () => {
         onExpand={vi.fn()}
       />,
     );
-    await waitFor(() => expect(screen.getByText("/repo/A")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle("/repo/A")).toBeTruthy());
 
-    fireEvent.click(screen.getByRole("button", { name: "B" }));
+    pickDir("B");
     await screen.findByRole("dialog", { name: "选择项目目录" });
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(useMesh.getState().newChat?.dir).toBe("/repo/A");
     expect(useMesh.getState().newChat?.noDir).toBe(false);
 
     listSpy.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: "无项目" }));
+    pickDir("无项目");
     expect(useMesh.getState().newChat).toMatchObject({ dir: null, noDir: true });
-    fireEvent.click(screen.getByTitle("选择项目目录"));
+    pickDir("其他目录…");
     await waitFor(() => expect(listSpy).toHaveBeenCalledWith(null));
   });
 
@@ -140,11 +146,11 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     );
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(true);
 
-    fireEvent.click(screen.getByRole("button", { name: /A/ }));
+    pickDir("其他目录…");
     await screen.findByRole("dialog", { name: "选择项目目录" });
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
 
-    await waitFor(() => expect(screen.getByText("/repo/A")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle("/repo/A")).toBeTruthy());
     expect(listSpy.mock.calls.filter(([p]) => p === "/repo/A").length).toBeGreaterThanOrEqual(2);
     expect(useMesh.getState().newChat?.dir).toBe("/repo/A");
     expect(useMesh.getState().newChat?.noDir).toBe(false);
@@ -152,7 +158,7 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("初始校验完成前点最近项目芯片失败或关闭弹窗，自动恢复校验初始目录", async () => {
+  it("初始校验完成前选最近项目失败或关闭弹窗，自动恢复校验初始目录", async () => {
     const first = deferred<{ type: "dirs"; current: string; parent: string | null; entries: [] }>();
     const sB = testSession({ id: "sb", title: "项目B", cwd: "/repo/B" });
     const listSpy = vi.spyOn(hubActions, "listDirs").mockImplementation((p) => {
@@ -178,16 +184,16 @@ describe("NewChat 目录校验与快捷切换保护", () => {
         onExpand={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "B" }));
+    pickDir("B");
     await screen.findByRole("dialog", { name: "选择项目目录" });
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
 
-    await waitFor(() => expect(screen.getByText("/repo/A")).toBeTruthy());
+    await waitFor(() => expect(screen.getByTitle("/repo/A")).toBeTruthy());
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("连接正常时遇瞬时 timeout 最多退避重试 2 次，耗尽后展示重试校验按钮且不误建无项目会话", async () => {
+  it("连接正常时遇瞬时 timeout 最多退避重试 2 次，耗尽后展示重试且不误建无项目会话", async () => {
     vi.useFakeTimers();
     const listSpy = vi
       .spyOn(hubActions, "listDirs")
@@ -226,19 +232,18 @@ describe("NewChat 目录校验与快捷切换保护", () => {
     expect(listSpy).toHaveBeenCalledTimes(3);
     expect(useMesh.getState().newChat?.noDir).toBe(false);
     expect(useMesh.getState().newChat?.dir).toBe("/repo/A");
-    expect(screen.queryByText("正在校验项目目录…")).toBeNull();
-    expect(screen.getByText(/无法校验「A」/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "重试校验" })).toBeTruthy();
+    expect(screen.queryByTitle("正在校验项目目录…")).toBeNull();
+    expect(screen.getByText("无法校验目录")).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "hi" } });
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(true);
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "重试校验" }));
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
       await Promise.resolve();
     });
     expect(listSpy).toHaveBeenCalledTimes(4);
-    expect(screen.getByText("/repo/A")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "重试校验" })).toBeNull();
+    expect(dirLabel()).toBe("项目目录：A");
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(false);
   });
 });

@@ -33,18 +33,6 @@ type NewChatOpts = { dir?: string | null; noDir?: boolean; initialDraft?: string
 
 export const EMPTY_DRAFT: Draft = { text: "", images: [] };
 
-/** 读取新建草稿在指定 provider 下缓存的模型选择。 */
-export function getNewChatProviderSelection(
-  draft: NewChatDraft,
-  provider: ProviderKind,
-): AgentModelSelection | undefined {
-  if (draft.selected?.provider === provider) return draft.selected;
-  return ownGet(
-    draft.selectedByProvider as Record<string, AgentModelSelection> | undefined,
-    provider,
-  );
-}
-
 /** 更新新建草稿并同步写入按 provider 维度的模型选择缓存，切回原 provider 不丢选项。 */
 export function patchNewChatDraft(
   cur: NewChatDraft,
