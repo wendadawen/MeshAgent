@@ -30,6 +30,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 args: Vec::new(),
                 env: Vec::new(),
             },
+            previous_name: None,
         },
         ErrorCode::InvalidInput,
     )
@@ -45,6 +46,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 args: vec!["-y".into(), "@playwright/mcp@latest".into()],
                 env: vec![("HEADLESS".into(), "1".into())],
             },
+            previous_name: None,
         },
         Reply::ExternalMcps { servers } => servers
     );
@@ -111,6 +113,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                     args: Vec::new(),
                     env: Vec::new(),
                 },
+                previous_name: None,
             },
             Command::DeleteExternalMcp {
                 name: "playwright".into(),
@@ -157,6 +160,7 @@ async fn delegated_models_and_external_mcp_end_to_end() -> Result<(), String> {
                 args: Vec::new(),
                 env: Vec::new(),
             },
+            previous_name: None,
         },
         ErrorCode::InvalidInput,
     )
