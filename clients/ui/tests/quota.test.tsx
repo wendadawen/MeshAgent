@@ -231,8 +231,23 @@ describe("额度补拉与告警阈值", () => {
     const items = summarizeQuotaStrip(quotas);
     expect(items).toHaveLength(3);
     expect(items[0]).toMatchObject({ provider: "codex", remaining: 68 });
-    expect(items[1]).toMatchObject({ provider: "agy", remaining: 93 });
+    expect(items[1]).toMatchObject({ provider: "agy", remaining: 99 });
     expect(items[2]).toMatchObject({ provider: "claude", remaining: null });
+
+    // 一个独立模型池用光不代表整家没额度；有总额度时以总额度为准。
+    const week = (scope: string, remaining_percent: number) => ({
+      scope,
+      window_duration_mins: 10_080,
+      label: scope,
+      remaining_percent,
+      resets_at: null,
+    });
+    const pools = summarizeQuotaStrip([
+      { ...quotas[1]!, buckets: [week("claude_gpt", 0), week("gemini", 73)] },
+      { ...quotas[0]!, buckets: [week("opus", 0), week("global", 60)] },
+    ]);
+    expect(pools[1]).toMatchObject({ provider: "agy", remaining: 73 });
+    expect(pools[2]).toMatchObject({ provider: "claude", remaining: 60 });
 
     const monthlyOnly = summarizeQuotaStrip([
       {

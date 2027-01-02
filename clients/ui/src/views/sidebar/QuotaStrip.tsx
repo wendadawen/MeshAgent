@@ -323,24 +323,30 @@ interface StripEntry {
   label: string;
 }
 
-/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度最小剩余百分比（排除 5 小时窗口）。 */
+/** 一家厂商在总览里显示的剩余百分比：有总额度看总额度，只有互相独立的模型池时看剩余最多的一池。 */
+function stripRemaining(buckets: readonly QuotaBucket[]): number | null {
+  const byScope = new Map<string, number>();
+  for (const b of pickStripBuckets(buckets)) {
+    const pct = normalizeQuotaPercent(b.remaining_percent);
+    if (pct === null) continue;
+    const scope = b.scope ?? "global";
+    byScope.set(scope, Math.min(pct, byScope.get(scope) ?? 100));
+  }
+  if (byScope.size === 0) return null;
+  return byScope.get("global") ?? Math.max(...byScope.values());
+}
+
+/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度剩余（排除 5 小时窗口）。 */
 export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntry[] {
   const onlyMock = quotas.length === 1 && quotas[0]?.provider === "mock";
   const targets: readonly ProviderKind[] = onlyMock ? ["mock"] : MAIN_PROVIDERS;
-  const byProvider = new Map<ProviderKind, ProviderQuota>();
-  for (const q of quotas) byProvider.set(q.provider, q);
-
   return targets.map((provider) => {
-    const q = byProvider.get(provider);
-    let minPct: number | null = null;
-    if (q && (q.logged_in || q.stale)) {
-      for (const b of pickStripBuckets(q.buckets)) {
-        const pct = normalizeQuotaPercent(b.remaining_percent);
-        if (pct === null) continue;
-        if (minPct === null || pct < minPct) minPct = pct;
-      }
-    }
-    return { provider, remaining: minPct, label: VENDOR_NAME[provider] };
+    const q = quotas.find((x) => x.provider === provider);
+    return {
+      provider,
+      remaining: q && (q.logged_in || q.stale) ? stripRemaining(q.buckets) : null,
+      label: VENDOR_NAME[provider],
+    };
   });
 }
 
