@@ -72,6 +72,36 @@ async fn late_compact_failure_cannot_finish_new_turn() {
     assert!(events.try_recv().is_err());
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_turn_start_on_busy_machine_still_runs() {
+    let (session, _events, mut peer) = CodexSession::setup_duplex_for_test("t").await;
+    let live = session.state.conn.get().await.expect("连接");
+    session
+        .send_turn(TurnInput::text("你好"))
+        .await
+        .expect("发起轮次");
+    let request = peer.recv().await;
+    assert_eq!(request["method"], "turn/start");
+    // 让开轮协程先进入等待，再把虚拟时钟推过旧的 20 秒限制。
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(session.state.flags.is_active() && !live.rpc.is_closed());
+    peer.send(&json!({"id": request["id"], "result": {"turn": {"id": "turn-1"}}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while session.state.active_turn_id.lock().await.as_deref() != Some("turn-1") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("迟到的开轮回执应被接受");
+}
+
 #[tokio::test]
 async fn interrupt_during_turn_start_roundtrip_finishes_immediately_and_closes_orphan() {
     let (session, mut events, mut peer) = CodexSession::setup_duplex_for_test("t").await;

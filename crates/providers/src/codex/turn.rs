@@ -16,7 +16,8 @@ use crate::session_kit::{
 use crate::stdio::jsonrpc::RpcFailure;
 use crate::traits::{ProviderError, TurnInput};
 
-const TURN_START_TIMEOUT: Duration = Duration::from_secs(20);
+/// 长对话在电脑繁忙时开轮可能超过半分钟。进程退出和用户停止另有即时信号，这里只兜底真正卡死。
+const TURN_START_TIMEOUT: Duration = Duration::from_secs(120);
 /// 严格小于服务端 3s `INTERRUPT_TIMEOUT`，为子进程回收与失败强停预留余量。
 const TURN_INTERRUPT_TIMEOUT: Duration = Duration::from_millis(1500);
 

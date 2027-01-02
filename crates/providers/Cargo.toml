@@ -8,6 +8,9 @@ edition.workspace = true
 license-file.workspace = true
 rust-version.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] } # 确定性虚拟时钟单测
+
 [lints]
 workspace = true
 
