@@ -1,6 +1,7 @@
 //! 仅在独占打开旧库时整理一次。备份验证失败、读库失败或事务中断均不得放行写入。
 
 use std::path::Path;
+use std::time::Duration;
 
 use mesh_protocol::{Event, ProviderKind};
 use rusqlite::{Connection, DatabaseName, OpenFlags};
@@ -11,10 +12,26 @@ use super::{fs_err, search};
 use crate::fs_util::{precreate_private_file, verify_single_link_regular_or_missing};
 use crate::storage::{AgentProfile, StoreError};
 
+const BACKUP_FILE: &str = "mesh.before-cleanup.db";
 pub(super) const MARK: &str = "INSERT INTO meta(key,value) VALUES ('event_contract','1')";
 
+/// 整理前备份与库一样大，确认新库正常用过一段时间后清掉。
+const BACKUP_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+
+fn drop_old_backup(dir: &Path) {
+    let path = dir.join(BACKUP_FILE);
+    let old = std::fs::symlink_metadata(&path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age > BACKUP_KEEP);
+    if old && let Err(err) = std::fs::remove_file(&path) {
+        tracing::warn!("清理过期的数据库备份失败: {err}");
+    }
+}
+
 fn backup(dir: &Path) -> Result<(), StoreError> {
-    let dest = dir.join("mesh.before-cleanup.db");
+    let dest = dir.join(BACKUP_FILE);
     let tmp = dir.join(".mesh.before-cleanup.tmp");
     verify_single_link_regular_or_missing(&dest).map_err(fs_err)?;
     for suffix in ["", "-journal", "-wal", "-shm"] {
@@ -200,7 +217,10 @@ pub(super) async fn run(pool: &SqlitePool, dir: &Path) -> Result<(), StoreError>
             .await
             .map_err(query_err)?;
     match version.as_deref() {
-        Some("1") => return Ok(()),
+        Some("1") => {
+            drop_old_backup(dir);
+            return Ok(());
+        }
         Some(other) => return Err(StoreError::Init(format!("不支持的事件版本 {other}"))),
         None => {}
     }

@@ -76,10 +76,13 @@ async fn cleanup_preserves_every_decodable_event_and_backs_up_once()
         );
     }
     let store = SqliteStore::open(dir.path()).await?;
+    // 转换前就打开的池内连接会先报旧值，以新连接读到的文件为准。
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
-            .fetch_one(&store.pool)
-            .await?,
+        rusqlite::Connection::open(dir.path().join("mesh.db"))?.query_row(
+            "PRAGMA auto_vacuum",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
         2
     );
     assert_eq!(rows(&store.pool).await?, valid);
@@ -119,6 +122,16 @@ async fn cleanup_preserves_every_decodable_event_and_backs_up_once()
     assert_eq!(rows(&backup).await?, before);
     backup.close().await;
     store.close().await;
+
+    // 备份留 7 天，之后启动时清掉。
+    let path = dir.path().join("mesh.before-cleanup.db");
+    let week = std::time::Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(std::time::SystemTime::now() - week)?;
+    SqliteStore::open(dir.path()).await?.close().await;
+    assert!(!path.exists());
     Ok(())
 }
 
