@@ -18,7 +18,6 @@ import { Composer } from "../src/views/composer/Composer";
 import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage } from "../src/views/settings/LinkPages";
-import { AboutPage } from "../src/views/settings/AboutPage";
 import { McpPage } from "../src/views/settings/McpPage";
 import { SettingsView } from "../src/views/settings/SettingsView";
 import { testCaps, testConnectedState, testHub, testLink } from "./fixtures/bridge";
@@ -405,32 +404,6 @@ describe("设备配对、平等管理与身份安全边界", () => {
     fireEvent.click(view.getByRole("button", { name: "连接" }));
     await waitFor(() => expect(addHubSpy).toHaveBeenCalledWith("ma1-test-code"));
     expect(useMesh.getState().dialog).toBeNull();
-  });
-
-  it("关于页说明收进提示气泡", async () => {
-    const self = makeLink({ id: "l-self", name: "MacBook Pro" });
-    const env = await setupMockBridge({
-      hub: LOCAL_HUB,
-      currentLink: self,
-      links: [self],
-    });
-    try {
-      useUpdater.setState({
-        supported: true,
-        config: {
-          mode: "auto",
-          customUrl: "",
-          autoCheck: true,
-        },
-      });
-      render(<AboutPage />);
-      expect(screen.queryByText(/不可用时回落直连/)).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "查看说明" }));
-      expect(screen.getByText(/不可用时回落直连/)).toBeTruthy();
-      expect(screen.getByRole("combobox", { name: "更新源" })).toBeTruthy();
-    } finally {
-      env.stop();
-    }
   });
 
   it("窄屏设置首页展示实时摘要；通用页保留「本 Link」且点击编辑提示可改名；空闲休眠带选择器标题", async () => {

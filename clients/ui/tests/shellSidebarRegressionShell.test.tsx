@@ -443,7 +443,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
       }),
     );
     expect(useUpdater.getState().actionPhase).toBe("download");
-    expect(screen.getByRole("combobox", { name: "更新源" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("combobox", { name: "下载线路" })).toHaveProperty("disabled", false);
 
     failMode = "installing";
     fireEvent.click(screen.getAllByRole("button", { name: "重试" })[0]!);

@@ -1,44 +1,30 @@
-// 「关于」设置页：应用版本、分阶段更新检查/重试与镜像下载加速配置。
+// 「关于」设置页：应用版本、更新与更新说明、下载线路。
 
-import { useEffect, useState } from "react";
 import { useSubmitLock } from "../../components/asyncHooks";
-import { Button, Select, Switch, TextInput } from "../../components/controls";
+import { Button, Switch } from "../../components/controls";
 import { Markdown } from "../../components/Markdown";
 import { openExternalUrl } from "../../state/connection";
 import { useMesh } from "../../state/store";
 import { checkForUpdates, saveUpdateConfig, useUpdater } from "../../state/updater";
-import type { UpdateMirrorMode } from "../../bridge/interface";
 import { InterruptDialog } from "../InterruptDialog";
 import { useUpdateAction } from "../useUpdateAction";
-import { Card, formatAppVersion, Group, Row } from "./parts";
+import { Card, CustomSelect, formatAppVersion, Row } from "./parts";
 import aboutStyles from "./SettingsPages.module.css";
-import styles from "./Settings.module.css";
 
-const MIRROR_MODES: { value: UpdateMirrorMode; label: string }[] = [
+/** 一项设置对应两个字段：线路为「自动 / 直连」，或直接是自定义镜像地址。 */
+const ROUTES = [
   { value: "auto", label: "自动" },
   { value: "direct", label: "直连 GitHub" },
-  { value: "custom", label: "自定义镜像" },
-];
+] as const;
 
 export function AboutPage() {
   const connection = useMesh((s) => s.connection);
   const supported = useUpdater((s) => s.supported);
   const config = useUpdater((s) => s.config);
   const checking = useUpdater((s) => s.checking);
-  const [customDraft, setCustomDraft] = useState<string | null>(null);
-  const [editingCustom, setEditingCustom] = useState(false);
-  const customUrl = customDraft ?? config.customUrl;
-  const displayMode: UpdateMirrorMode = editingCustom ? "custom" : config.mode;
-  const mirrorLock = useSubmitLock();
+  const autoCheckLock = useSubmitLock();
   const action = useUpdateAction();
   const { update, busy: acting, confirm } = action;
-
-  useEffect(() => {
-    // 异步 getUpdateConfig 回包时保留用户正在输入的自定义镜像草稿，仅在无草稿时随模式同步。
-    if (customDraft === null && config.mode !== "custom") {
-      setEditingCustom(false);
-    }
-  }, [config.mode, customDraft]);
 
   const appVer = formatAppVersion(update.current, connection) ?? "";
 
@@ -70,22 +56,6 @@ export function AboutPage() {
     update.status === "downloading" ||
     update.status === "installing" ||
     update.status === "waiting_idle";
-  const trimmedCustomUrl = customUrl.trim();
-  const canSaveCustom =
-    trimmedCustomUrl.length > 0 &&
-    (config.mode !== "custom" || trimmedCustomUrl !== config.customUrl);
-  const mirrorHint = "校验官方签名，不可用时回落直连";
-
-  const saveMirror = (patch: Parameters<typeof saveUpdateConfig>[0]) => {
-    mirrorLock.run(async () => {
-      const ok = await saveUpdateConfig(patch);
-      if (ok && mirrorLock.mountedRef.current && patch.customUrl !== undefined) {
-        setCustomDraft(null);
-        setEditingCustom(false);
-      }
-    });
-  };
-
   return (
     <>
       <Card>
@@ -118,57 +88,35 @@ export function AboutPage() {
           <Row label="自动检查更新">
             <Switch
               on={config.autoCheck}
-              disabled={mirrorLock.busy}
+              disabled={autoCheckLock.busy}
               label="自动检查更新"
-              onChange={(autoCheck) => saveMirror({ autoCheck })}
+              onChange={(autoCheck) => autoCheckLock.run(() => saveUpdateConfig({ autoCheck }))}
+            />
+          </Row>
+        ) : null}
+        {supported ? (
+          <Row label="下载线路">
+            <CustomSelect
+              title="下载线路"
+              value={config.mode === "custom" ? config.customUrl : config.mode}
+              options={
+                config.customUrl
+                  ? [...ROUTES, { value: config.customUrl, label: config.customUrl }]
+                  : ROUTES
+              }
+              placeholder="https://镜像地址/"
+              disabled={busy}
+              onChange={(value) =>
+                saveUpdateConfig(
+                  value === "auto" || value === "direct"
+                    ? { mode: value }
+                    : { mode: "custom", customUrl: value },
+                )
+              }
             />
           </Row>
         ) : null}
       </Card>
-      {supported ? (
-        <>
-          <Group title="下载加速" />
-          <Card>
-            <Row label="更新源" hint={mirrorHint}>
-              <Select
-                title="更新源"
-                value={displayMode}
-                disabled={busy || mirrorLock.busy}
-                groups={[{ options: MIRROR_MODES }]}
-                onChange={(v) => {
-                  const nextMode = v as UpdateMirrorMode;
-                  if (nextMode === "custom" && !config.customUrl.trim()) {
-                    setEditingCustom(true);
-                    return;
-                  }
-                  setEditingCustom(false);
-                  setCustomDraft(null);
-                  if (nextMode !== config.mode) saveMirror({ mode: nextMode });
-                }}
-              />
-            </Row>
-            {displayMode === "custom" ? (
-              <div className={styles.row}>
-                <TextInput
-                  grow
-                  disabled={busy || mirrorLock.busy}
-                  value={customUrl}
-                  onChange={(e) => setCustomDraft(e.target.value)}
-                  placeholder="https://你的加速镜像域名/"
-                />
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={busy || mirrorLock.busy || !canSaveCustom}
-                  onClick={() => saveMirror({ mode: "custom", customUrl: trimmedCustomUrl })}
-                >
-                  {mirrorLock.busy ? "保存中…" : "保存"}
-                </Button>
-              </div>
-            ) : null}
-          </Card>
-        </>
-      ) : null}
       {confirm ? <InterruptDialog {...confirm} /> : null}
     </>
   );

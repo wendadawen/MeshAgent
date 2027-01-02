@@ -23,7 +23,6 @@ import { bindChatScrollRuntime } from "../src/views/chat/chatScrollObserver";
 import { createChatScrollState } from "../src/views/chat/chatWindow";
 import { useComposerDraft } from "../src/views/composer/useComposerDraft";
 import { HubServicePage } from "../src/views/settings/HubPages";
-import { SettingsView } from "../src/views/settings/SettingsView";
 import { SessionGroupCard } from "../src/views/sidebar/SessionGroupCard";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { DESKTOP_ROW_HEIGHT, DESKTOP_SUB_ROW_HEIGHT } from "../src/views/sidebar/SessionRow";
@@ -63,28 +62,6 @@ afterEach(() => {
 });
 
 describe("设置页、MCP、本机重启与更新文案", () => {
-  it("SettingsView 未保存二次确认弹窗接入 useModalBack，系统返回键可关闭弹窗解除死锁", () => {
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [testHub("h1", "Hub 1")],
-      connection: connected("h1"),
-      currentLink: testLink("l-h1", "Self"),
-      settingsPage: "network",
-    });
-    render(<SettingsView narrow={false} />);
-    fireEvent.change(screen.getByPlaceholderText("wss://relay.example.com"), {
-      target: { value: "wss://dirty.example" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "关于" }));
-    expect(screen.getByRole("dialog", { name: "放弃未保存的更改？" })).toBeTruthy();
-
-    act(() => {
-      expect(dispatchBack()).toBe(true);
-    });
-    expect(screen.queryByRole("dialog", { name: "放弃未保存的更改？" })).toBeNull();
-    expect(screen.getByRole("heading", { name: "网络" })).toBeTruthy();
-  });
-
   it("HubServicePage 重启换新在存在后台任务时弹二次确认框，且返回键可取消", async () => {
     const upgradeSpy = vi.spyOn(hubActions, "upgradeLocalHub").mockResolvedValue();
     vi.spyOn(hubActions, "refreshProcesses").mockResolvedValue();

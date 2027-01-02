@@ -14,7 +14,7 @@ import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { AboutPage } from "../src/views/settings/AboutPage";
 import { AgentDetail, AgentsPage } from "../src/views/settings/AgentPages";
-import { HubServicePage, LinksPage, NetworkPage } from "../src/views/settings/HubPages";
+import { HubServicePage, LinksPage } from "../src/views/settings/HubPages";
 import { GeneralPage, HubsPage, NotifyPage } from "../src/views/settings/LinkPages";
 import { ProcessCard } from "../src/views/settings/ProcessCard";
 import { ServerLogModal } from "../src/views/settings/ServerLogModal";
@@ -306,7 +306,7 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
 });
 
 describe("MCP、Links、Network、SettingsView 与细节边界", () => {
-  it("LinksPage 闪断保留配对码与过期提示；NetworkPage validateRelayUrl 校验与离线保存清草稿", async () => {
+  it("LinksPage 闪断保留配对码与过期提示；validateRelayUrl 校验", async () => {
     const createSpy = vi
       .spyOn(hubActions, "createPairingCode")
       .mockResolvedValueOnce({ code: "ma1-expired", expiresAt: Date.now() - 5000 })
@@ -338,30 +338,9 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     expect(validateRelayUrl("wss://user:pass@relay.example")).toBeTruthy();
     expect(validateRelayUrl("wss://relay.example/ws#frag")).toBeTruthy();
     expect(validateRelayUrl("wss://relay.example/ws?token=abc")).toBeNull();
-
-    vi.spyOn(hubActions, "setHubNetwork").mockImplementation(async () => {
-      useMesh.setState({
-        hubs: [{ ...testHub("h1", "Hub 1"), relayUrl: "wss://relay.example/ws" }],
-      });
-      return false;
-    });
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [testHub("h1", "Hub 1")],
-      connection: { state: "disconnected", reason: null },
-    });
-    render(<NetworkPage />);
-    const input = screen.getByPlaceholderText("wss://relay.example.com") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "http://not-wss:99999" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(screen.getByRole("alert")).toBeTruthy();
-
-    fireEvent.change(input, { target: { value: "wss://relay.example/ws?token=secret" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await waitFor(() => expect(input.value).toBe("wss://relay.example/ws"));
   });
 
-  it("SettingsView 导航 ARIA、未保存提示、同步 settingsPage 与窄屏焦点迁移", () => {
+  it("SettingsView 导航 ARIA、同步 settingsPage 与窄屏焦点迁移", () => {
     useMesh.setState({
       hubId: "h1",
       hubs: [testHub("h1", "Hub 1")],
@@ -373,15 +352,7 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     const nav = screen.getByRole("navigation", { name: "设置导航" });
     expect(nav.querySelector('[aria-current="page"]')?.textContent).toContain("网络");
 
-    fireEvent.change(screen.getByPlaceholderText("wss://relay.example.com"), {
-      target: { value: "wss://dirty.example" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "关于" }));
-    expect(screen.getByRole("dialog", { name: "放弃未保存的更改？" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
-    expect(screen.getByRole("heading", { name: "网络" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "关于" }));
-    fireEvent.click(screen.getByRole("button", { name: "放弃并切换" }));
     expect(screen.getByRole("heading", { name: "关于" })).toBeTruthy();
     expect(useMesh.getState().settingsPage).toBe("about");
     view.unmount();
@@ -437,7 +408,6 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
     const setEnabledSpy = vi
       .spyOn(hubActions, "setProviderEnabledModels")
       .mockResolvedValue(undefined);
-    const compactSpy = vi.spyOn(hubActions, "setProviderAutoCompact").mockResolvedValue(true);
     const baseModel = PROVIDERS[0]!.models[0]!;
     const multi = {
       ...PROVIDERS[0]!,
@@ -470,11 +440,6 @@ describe("MCP、Links、Network、SettingsView 与细节边界", () => {
       ["m-1", "m-2", "m-3", "m-4", "m-5", "m-6"],
       ["m-0", "m-1", "m-2", "m-3", "m-4", "m-5", "m-6"],
     );
-    const compactInput = screen.getByPlaceholderText(/85%/) as HTMLInputElement;
-    fireEvent.change(compactInput, { target: { value: "72%" } });
-    fireEvent.click(screen.getByRole("button", { name: "80%" }));
-    expect(compactSpy).not.toHaveBeenCalled();
-    expect(compactInput.value).toBe("72%");
     detail.unmount();
 
     // NotifyPage 电池优化防连点与查询失败提示

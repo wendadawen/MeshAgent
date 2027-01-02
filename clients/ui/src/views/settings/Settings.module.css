@@ -35,7 +35,7 @@
 }
 
 .card + .card {
-  margin-top: 8px;
+  margin-top: 16px;
 }
 
 .row {
@@ -67,6 +67,10 @@
 
 .add:disabled {
   opacity: 0.45;
+}
+
+.inlineInput {
+  width: min(240px, 60%);
 }
 
 .field {

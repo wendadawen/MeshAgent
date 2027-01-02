@@ -1,7 +1,11 @@
 // 设置页通用排版与设置项标签单一真源：分组标题、卡片、行、空状态行与选项字典。
 
 import { useState, type ReactNode } from "react";
+import { useSubmitLock } from "../../components/asyncHooks";
+import { Select, TextInput } from "../../components/controls";
 import { Icon } from "../../components/Icon";
+import { useCompositionGuard } from "../../components/keys";
+import { reportError } from "../../state/errors";
 import type { NotifyPrefs, ThemePref } from "../../state/prefs";
 import type { MeshState } from "../../state/store";
 import styles from "./Settings.module.css";
@@ -146,11 +150,78 @@ export function AddRow(props: { disabled?: boolean; onClick: () => void }) {
   );
 }
 
+const CUSTOM = "\0custom";
+
+/** 下拉选择加「自定义…」：选中后原位变成输入框，回车或失焦保存，Esc 或留空放弃。 */
+export function CustomSelect(props: {
+  title: string;
+  value: string;
+  options: readonly { value: string; label: string }[];
+  /** 不在选项里的自定义值如何显示。 */
+  format?: (value: string) => string;
+  placeholder: string;
+  disabled?: boolean;
+  onChange: (value: string) => Promise<boolean>;
+}) {
+  const { value, options } = props;
+  const [draft, setDraft] = useState<string | null>(null);
+  const lock = useSubmitLock(reportError);
+  const ime = useCompositionGuard();
+  const known = options.some((o) => o.value === value);
+  const disabled = props.disabled || lock.busy;
+  const save = (next: string) =>
+    lock.run(async () => {
+      if (next === value || (await props.onChange(next))) setDraft(null);
+    });
+  if (draft === null) {
+    return (
+      <Select
+        title={props.title}
+        value={value}
+        disabled={disabled}
+        groups={[
+          {
+            options: [
+              ...options,
+              ...(known ? [] : [{ value, label: props.format?.(value) ?? value }]),
+              { value: CUSTOM, label: "自定义…" },
+            ],
+          },
+        ]}
+        onChange={(next) => (next === CUSTOM ? setDraft(known ? "" : value) : save(next))}
+      />
+    );
+  }
+  const finish = () => (draft.trim() ? save(draft.trim()) : setDraft(null));
+  return (
+    <TextInput
+      autoFocus
+      aria-label={props.title}
+      className={styles.inlineInput}
+      value={draft}
+      disabled={disabled}
+      placeholder={props.placeholder}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={finish}
+      onCompositionStart={ime.onCompositionStart}
+      onCompositionEnd={ime.onCompositionEnd}
+      onKeyDown={(e) => {
+        if (ime.shouldIgnoreKeyDown(e)) return;
+        if (e.key === "Enter") finish();
+        else if (e.key === "Escape") {
+          e.stopPropagation();
+          setDraft(null);
+        }
+      }}
+    />
+  );
+}
+
 /** 弹窗表单里的一项：字段名在上，出错原因在下。 */
-export function Field(props: { label: string; error?: string | null; children: ReactNode }) {
+export function Field(props: { label?: string; error?: string | null; children: ReactNode }) {
   return (
     <label className={styles.field}>
-      <span>{props.label}</span>
+      {props.label ? <span>{props.label}</span> : null}
       {props.children}
       {props.error ? (
         <span className={styles.fieldErr} role="alert">

@@ -40,11 +40,6 @@
   color: var(--color-warn-fg);
 }
 
-.relayErr {
-  font-size: var(--fs-sm);
-  color: var(--color-err-fg);
-}
-
 .diagList {
   display: flex;
   flex-direction: column;

@@ -30,7 +30,6 @@ import { Composer } from "../src/views/composer/Composer";
 import { ModelMenu } from "../src/views/composer/ModelMenu";
 import { DirPicker } from "../src/views/dialogs/DirPicker";
 import { useDismiss, useSmoothText } from "../src/views/hooks";
-import { AgentDetail } from "../src/views/settings/AgentPages";
 import { SessionList } from "../src/views/sidebar/SessionList";
 import { InboxMenu } from "../src/views/sidebar/SidebarMenus";
 import { testConnectedState } from "./fixtures/bridge";
@@ -428,17 +427,6 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
       });
     });
     expect(screen.queryByRole("button", { name: "归档 1" })).toBeNull();
-  });
-
-  it("AutoCompactSection 不被远端回写冲掉草稿", async () => {
-    useMesh.setState({ autoCompact: { codex: "900K" } });
-    render(<AgentDetail kind="codex" onBack={() => {}} />);
-    const input = screen.getByPlaceholderText(/900K/) as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "80%" } });
-    act(() => {
-      useMesh.setState({ autoCompact: { codex: "700K" } });
-    });
-    expect(input.value).toBe("80%");
   });
 
   it("Composer.recallQueued 连点仅撤回并回填一次；ModelMenu 离线禁用写入按钮", async () => {

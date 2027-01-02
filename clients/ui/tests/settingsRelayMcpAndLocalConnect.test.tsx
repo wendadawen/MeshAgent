@@ -1,17 +1,14 @@
 // 本机一键连接、中继地址与外部 MCP 综合回归测试。
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientBridge, HubEntry } from "../src/bridge/interface";
-import * as hubActions from "../src/state/hubActions";
 import { adoptLocalHubWith, EMPTY_LOCAL_HUB } from "../src/state/localHub";
 import { setBridge } from "../src/state/rpc";
 import { useMesh } from "../src/state/store";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
-import { NetworkPage } from "../src/views/settings/HubPages";
 import { parseEnvLines } from "../src/views/settings/mcpArgs";
-import { createTestBridge, testConnectedState, testHub, testServerInfo } from "./fixtures/bridge";
-import { deferred } from "./fixtures/domain";
+import { createTestBridge, testHub } from "./fixtures/bridge";
 
 describe("local quick connect", () => {
   const LOCAL_ENTRY: HubEntry = testHub("local-node-1", "本机 Hub", {
@@ -149,121 +146,12 @@ describe("local quick connect", () => {
   });
 });
 
-describe("中继草稿与 MCP 环境变量", () => {
-  const connected = (hubId: string) =>
-    testConnectedState(hubId, `Hub ${hubId}`, {
-      server: testServerInfo(hubId, `Hub ${hubId}`, {
-        version: "0.7.2",
-        data_dir: "/tmp",
-        log_path: "/tmp/hub.log",
-      }),
-      latencyMs: 5,
-    });
-
-  const hub = (hubId: string, relayUrl: string | null) =>
-    testHub(hubId, hubId, { lanUrls: ["ws://127.0.0.1:39771/ws"], relayUrl });
-
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-  });
-
-  it("连接抖动和远端回写不冲掉未保存草稿，保存成功回填本次规范化地址", async () => {
-    const saveGate = deferred<boolean>();
-    const updateSpy = vi
-      .spyOn(hubActions, "updateHubSettings")
-      .mockImplementation(() => saveGate.promise);
-
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [hub("h1", "wss://relay.example.com"), hub("h2", "")],
-      connection: connected("h1"),
-      relayUrl: "wss://relay.example.com",
-    });
-    render(<NetworkPage />);
-    const input = screen.getByPlaceholderText("wss://relay.example.com") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "wss://draft.example.com/path/" } });
-
-    act(() => {
-      useMesh.setState({
-        connection: { state: "disconnected", reason: null },
-        relayUrl: "wss://hijack.example.com",
-        hubs: [hub("h1", "wss://hijack.example.com"), hub("h2", "")],
-      });
-    });
-    expect(input.value).toBe("wss://draft.example.com/path/");
-
-    act(() => {
-      useMesh.setState({ connection: connected("h1"), relayUrl: "wss://relay.example.com" });
-    });
-    expect(input.value).toBe("wss://draft.example.com/path/");
-
-    fireEvent.change(input, { target: { value: "wss://typed.example.com/extra/?token=secret" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(updateSpy).toHaveBeenCalledWith({
-      relayUrl: "wss://typed.example.com/extra/?token=secret",
-    });
-
-    act(() => {
-      useMesh.setState({
-        connection: { state: "disconnected", reason: null },
-        relayUrl: "wss://late.example.com",
-        hubs: [hub("h1", "wss://late.example.com"), hub("h2", "")],
-      });
-    });
-    expect(input.value).toBe("wss://typed.example.com/extra/?token=secret");
-
-    await act(async () => {
-      saveGate.resolve(true);
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(input.value).toBe("wss://typed.example.com/extra"));
-    expect(input.value).not.toBe("wss://late.example.com");
-
-    act(() => {
-      useMesh.setState({ hubId: "h2", connection: connected("h2"), relayUrl: null });
-    });
-    expect(input.value).toBe("");
-  });
-
-  it("未编辑时实时跟随异步同步到达的 relayUrl，不误亮保存按钮；主动清空才进入脏态", async () => {
-    const updateSpy = vi.spyOn(hubActions, "updateHubSettings").mockResolvedValue(true);
-
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [hub("h1", null)],
-      connection: connected("h1"),
-      relayUrl: null,
-    });
-    render(<NetworkPage />);
-    const input = screen.getByPlaceholderText("wss://relay.example.com") as HTMLInputElement;
-    const saveBtn = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
-    expect(input.value).toBe("");
-    expect(saveBtn.disabled).toBe(true);
-
-    act(() => {
-      useMesh.setState({
-        relayUrl: "wss://synced.example.com",
-        hubs: [hub("h1", "wss://synced.example.com")],
-      });
-    });
-    expect(input.value).toBe("wss://synced.example.com");
-    expect(saveBtn.disabled).toBe(true);
-    expect(updateSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(input, { target: { value: "" } });
-    expect(saveBtn.disabled).toBe(false);
-    fireEvent.click(saveBtn);
-    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith({ relayUrl: "" }));
-  });
-
-  it("代理与 PATH 等常用环境变量可以直接填写", () => {
-    expect(parseEnvLines("HTTP_PROXY=http://127.0.0.1:7890\nPATH=/opt/bin:/usr/bin")).toEqual({
-      entries: [
-        ["HTTP_PROXY", "http://127.0.0.1:7890"],
-        ["PATH", "/opt/bin:/usr/bin"],
-      ],
-      error: null,
-    });
+it("代理与 PATH 等常用环境变量可以直接填写", () => {
+  expect(parseEnvLines("HTTP_PROXY=http://127.0.0.1:7890\nPATH=/opt/bin:/usr/bin")).toEqual({
+    entries: [
+      ["HTTP_PROXY", "http://127.0.0.1:7890"],
+      ["PATH", "/opt/bin:/usr/bin"],
+    ],
+    error: null,
   });
 });

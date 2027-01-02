@@ -206,12 +206,8 @@ describe("v0.10.46 专项回归", () => {
     });
 
     render(<AgentDetail kind="claude" onBack={() => undefined} />);
-    expect(screen.getByText("Prompt 缓存 TTL")).toBeTruthy();
-
-    // 点击「主会话」行的 5m 按钮，提交主会话 5m、子代理保持 5m。
-    const fiveMinBtns = screen.getAllByRole("button", { name: "5m" });
-    expect(fiveMinBtns).toHaveLength(2);
-    fireEvent.click(fiveMinBtns[0]!);
+    fireEvent.click(screen.getByRole("combobox", { name: "主会话缓存时长" }));
+    fireEvent.click(screen.getByRole("option", { name: "5 分钟" }));
     await waitFor(() => {
       expect(updates).toHaveLength(1);
     });

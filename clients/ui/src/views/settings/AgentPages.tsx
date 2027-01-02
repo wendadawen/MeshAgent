@@ -2,9 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
-import { Button, IconButton, Tag, TextInput } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
-import { clock, tokens, version, VENDOR_NAME } from "../../lib/format";
+import { Button, IconButton, Select, Tag, TextInput } from "../../components/controls";
+import { clock, limit, version, VENDOR_NAME } from "../../lib/format";
 import {
   clearDelegatedModels,
   refreshProviders,
@@ -21,7 +20,7 @@ import { useMesh } from "../../state/store";
 import type { AutoCompactSpec, ClaudeCacheTtl, ProviderKind } from "../../state/types";
 import { useHubActionLock } from "../hooks";
 import { Delegation } from "./Delegation";
-import { Card, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
+import { Card, CustomSelect, EmptyRow, Group, ModelCheckRow, Row, Value } from "./parts";
 import agentStyles from "./SettingsPages.module.css";
 import styles from "./Settings.module.css";
 
@@ -117,12 +116,7 @@ function useAgentAction(enabled: boolean) {
   return [lock.busy, run] as const;
 }
 
-export function AgentDetail(props: {
-  kind: string;
-  narrow?: boolean;
-  onBack: () => void;
-  onDirtyChange?: (dirty: boolean) => void;
-}) {
+export function AgentDetail(props: { kind: string; narrow?: boolean; onBack: () => void }) {
   const provider = useMesh((s) => s.providers.find((p) => p.kind === props.kind) ?? null);
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const idleMinutes = useMesh((s) => s.idleMinutes);
@@ -301,17 +295,11 @@ export function AgentDetail(props: {
           </>
         )}
       </Card>
-      <AutoCompactSection
-        kind={provider.kind}
-        spec={provider.auto_compact}
-        canEdit={canEdit}
-        onDirtyChange={props.onDirtyChange}
-      />
-      {provider.kind === "claude" ? <ClaudeCacheTtlSection canEdit={canEdit} /> : null}
-      <Group title="CLI" />
       <Card>
-        <Row label="版本" sub={provider.available ? provider.label : "未检测到 CLI"}>
-          <Value>{provider.available ? version(provider.version) : "—"}</Value>
+        <AutoCompactRow kind={provider.kind} spec={provider.auto_compact} canEdit={canEdit} />
+        {provider.kind === "claude" ? <CacheTtlRows canEdit={canEdit} /> : null}
+        <Row label="版本">
+          <Value>{provider.available ? version(provider.version) : "未检测到"}</Value>
         </Row>
       </Card>
     </>
@@ -322,211 +310,58 @@ function presetLabel(value: string): string {
   if (value === "off") return "关闭";
   if (value.endsWith("%")) return value;
   const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? tokens(n).toUpperCase() : value;
+  return Number.isFinite(n) && n > 0 ? limit(n).toUpperCase() : value;
 }
 
-function AutoCompactSection(props: {
-  kind: ProviderKind;
-  spec: AutoCompactSpec;
-  canEdit: boolean;
-  onDirtyChange?: (dirty: boolean) => void;
-}) {
-  const { onDirtyChange } = props;
-  const hubId = useMesh((s) => s.hubId);
-  const saved = useMesh((s) => s.autoCompact[props.kind] ?? "");
-  const [edit, setDraft] = useState<string | null>(null);
-  const draft = edit ?? saved;
-  const saveLock = useHubActionLock<"save">();
-  const ime = useCompositionGuard();
-
-  // 仅在切换 Hub 或厂商时重置草稿，避免远端同步/重连回写覆盖正在编辑的自定义阈值。
-  useEffect(() => {
-    saveLock.reset();
-    ime.reset();
-    setDraft(null);
-  }, [hubId, props.kind, saveLock.reset, ime.reset]);
-
-  const dirty = props.spec.mode !== "fixed_default" && draft.trim() !== saved;
-
-  useEffect(() => {
-    onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
-
-  useEffect(
-    () => () => {
-      onDirtyChange?.(false);
-    },
-    [onDirtyChange],
-  );
-
-  if (props.spec.mode === "fixed_default") {
-    return (
-      <>
-        <Group title="上下文自动压缩" />
-        <Card>
-          <Row label="触发阈值">
-            <Value tone="off">默认 · {props.spec.default_label}</Value>
-          </Row>
-        </Card>
-      </>
-    );
-  }
-
-  const { supports_off, supports_percent, presets } = props.spec;
-  const chips = [
-    { label: "默认", value: "" },
-    ...presets.map((value) => ({ label: presetLabel(value), value })),
-  ];
-  const placeholder = supports_percent
-    ? `如 ${supports_off ? "off / " : ""}85% / ${props.kind === "codex" ? "900K" : "800K"}`
-    : `如 ${supports_off ? "off / " : ""}900K / 900000`;
-
-  const saving = saveLock.busy;
-
-  const commit = async (value: string) => {
-    if (!props.canEdit) return;
-    const trimmed = value.trim();
-    await saveLock.run(
-      "save",
-      () => setProviderAutoCompact(props.kind, trimmed),
-      (ok) => {
-        if (ok) setDraft(null);
-      },
-    );
-  };
-
-  const codexHint =
-    props.kind === "codex" && supports_percent
-      ? "按当前模型上下文窗口换算为 token 阈值；也支持 off 或绝对值。"
-      : undefined;
-
+function AutoCompactRow(props: { kind: ProviderKind; spec: AutoCompactSpec; canEdit: boolean }) {
+  const { kind, spec } = props;
+  const saved = useMesh((s) => s.autoCompact[kind] ?? "");
   return (
-    <>
-      <Group title="上下文自动压缩" />
-      <Card>
-        <Row label="触发阈值" hint={codexHint}>
-          <Value tone={saved ? undefined : "off"}>{saved ? presetLabel(saved) : "默认"}</Value>
-        </Row>
-        <div className={agentStyles.compactBody}>
-          <div className={agentStyles.compactChips}>
-            {chips.map((preset) => {
-              const active = saved === preset.value;
-              return (
-                <button
-                  key={preset.label}
-                  type="button"
-                  disabled={!props.canEdit || saving}
-                  className={
-                    active
-                      ? `${agentStyles.compactChip} ${agentStyles.compactChipOn}`
-                      : agentStyles.compactChip
-                  }
-                  onClick={() => {
-                    if (active) return;
-                    void commit(preset.value);
-                  }}
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className={agentStyles.compactForm}>
-            <TextInput
-              grow
-              value={draft}
-              disabled={!props.canEdit || saving}
-              placeholder={placeholder}
-              onChange={(e) => setDraft(e.target.value === saved ? null : e.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
-              onKeyDown={(e) => {
-                if (ime.shouldIgnoreKeyDown(e)) return;
-                if (e.key === "Enter" && dirty) {
-                  e.preventDefault();
-                  void commit(draft);
-                }
-              }}
-            />
-            <Button
-              size="xs"
-              variant={dirty ? "primary" : undefined}
-              disabled={!props.canEdit || saving || !dirty}
-              onClick={() => void commit(draft)}
-            >
-              保存
-            </Button>
-          </div>
-        </div>
-      </Card>
-    </>
+    <Row label="自动压缩">
+      {spec.mode === "fixed_default" ? (
+        <Value>{spec.default_label}</Value>
+      ) : (
+        <CustomSelect
+          title="自动压缩"
+          value={saved}
+          options={[
+            { value: "", label: "默认" },
+            ...spec.presets.map((value) => ({ value, label: presetLabel(value) })),
+          ]}
+          format={presetLabel}
+          placeholder={spec.supports_percent ? "如 80% 或 800K" : "如 800K"}
+          disabled={!props.canEdit}
+          onChange={(value) => setProviderAutoCompact(kind, value)}
+        />
+      )}
+    </Row>
   );
 }
 
-const CLAUDE_TTL_OPTIONS: Array<{ value: ClaudeCacheTtl; label: string }> = [
+const CACHE_TTL_OPTIONS: { value: ClaudeCacheTtl; label: string }[] = [
   { value: "auto", label: "自动" },
-  { value: "5m", label: "5m" },
-  { value: "1h", label: "1h" },
+  { value: "5m", label: "5 分钟" },
+  { value: "1h", label: "1 小时" },
 ];
 
-function ttlLabel(value: ClaudeCacheTtl): string {
-  return value === "auto" ? "自动" : value;
-}
-
-function ClaudeCacheTtlSection(props: { canEdit: boolean }) {
+function CacheTtlRows(props: { canEdit: boolean }) {
   const ttl = useMesh((s) => s.claudeCacheTtl);
   const [busy, runEdit] = useAgentAction(props.canEdit);
-
-  const renderRow = (
-    label: string,
-    hint: string,
-    field: "main" | "subagent",
-    current: ClaudeCacheTtl,
-  ) => (
-    <>
-      <Row label={label} hint={hint}>
-        <Value tone={current === "auto" ? "off" : undefined}>{ttlLabel(current)}</Value>
-      </Row>
-      <div className={agentStyles.compactBody}>
-        <div className={agentStyles.compactChips}>
-          {CLAUDE_TTL_OPTIONS.map((opt) => {
-            const active = current === opt.value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                disabled={!props.canEdit || busy}
-                aria-pressed={active}
-                className={
-                  active
-                    ? `${agentStyles.compactChip} ${agentStyles.compactChipOn}`
-                    : agentStyles.compactChip
-                }
-                onClick={() => {
-                  if (!active) void runEdit(() => setClaudeCacheTtl({ [field]: opt.value }));
-                }}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </>
+  const row = (label: string, field: "main" | "subagent") => (
+    <Row label={label}>
+      <Select
+        title={label}
+        value={ttl[field]}
+        disabled={!props.canEdit || busy}
+        groups={[{ options: CACHE_TTL_OPTIONS }]}
+        onChange={(value) => void runEdit(() => setClaudeCacheTtl({ [field]: value }))}
+      />
+    </Row>
   );
-
   return (
     <>
-      <Group title="Prompt 缓存 TTL" />
-      <Card>
-        {renderRow("主会话", "仅进程级生效，不改写 ~/.claude/settings.json", "main", ttl.main)}
-        {renderRow(
-          "子代理",
-          "作用于 MeshAgent 协作子会话与 Claude 内置子代理",
-          "subagent",
-          ttl.subagent,
-        )}
-      </Card>
+      {row("主会话缓存时长", "main")}
+      {row("子代理缓存时长", "subagent")}
     </>
   );
 }

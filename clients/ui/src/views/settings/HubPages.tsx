@@ -6,15 +6,16 @@ import type { HubNetworkDiagnostics } from "../../bridge/interface";
 import { Icon } from "../../components/Icon";
 import { Button, IconButton, Segmented, Tag, TextInput } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
-import { normalizeRelayUrl, relAgo } from "../../lib/format";
+import { Dialog } from "../../components/overlays";
+import { relAgo } from "../../lib/format";
 import * as hubActions from "../../state/hubActions";
 import { isInteractive } from "../../state/reconnectGrace";
 import { canDiagnoseHubNetwork, diagnoseHubNetwork } from "../../state/rpc";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
-import { useConfirmAction, useHubActionLock, useNow } from "../hooks";
-import { Card, EmptyRow, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
+import { useConfirmAction, useHubActionLock, useModalBack, useNow } from "../hooks";
+import { Card, EmptyRow, Field, Group, NETWORK_MODE_OPTIONS, Row, Value } from "./parts";
 /** 中继地址提交前校验（与服务端 crates/transport validate_relay_url 规则一致；空串允许清空）。 */
 export function validateRelayUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -239,140 +240,23 @@ export function LinksPage() {
   );
 }
 
-function hasRelayToken(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  try {
-    for (const key of new URL(trimmed).searchParams.keys()) {
-      if (key.toLowerCase() === "token") return true;
-    }
-    return false;
-  } catch {
-    const withoutHash = trimmed.split("#", 1)[0] ?? "";
-    return /[?&]token(?:=|&|$)/i.test(withoutHash);
-  }
-}
-
-export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void }) {
-  const { onDirtyChange } = props;
+export function NetworkPage() {
   const { current, online, meta } = useHubStatus();
   const hubId = current?.hubId ?? null;
   const relayUrl = useMesh((s) => s.relayUrl);
-  const savedRelay = online ? (relayUrl ?? "") : (current?.relayUrl ?? "");
-  // null 表示用户尚未编辑，输入框实时跟随服务端/本机最新保存值，避免异步同步后误进入脏态。
-  const [draftRelay, setDraftRelay] = useState<string | null>(null);
-  const draftRelayRef = useRef<string | null>(null);
-  draftRelayRef.current = draftRelay;
-  const [relayError, setRelayError] = useState<string | null>(null);
-  const [offlineTokenNotice, setOfflineTokenNotice] = useState(false);
+  const savedRelay = (online ? relayUrl : current?.relayUrl) ?? "";
+  const [editingRelay, setEditingRelay] = useState(false);
   const [diag, setDiag] = useState<HubNetworkDiagnostics | null>(null);
-  const [diagBusy, setDiagBusy] = useState(false);
-  const diagSeqRef = useRef(0);
-  const saveLock = useHubActionLock<"save" | "mode">();
-  const ime = useCompositionGuard();
-  const canDiagnose = canDiagnoseHubNetwork();
+  const modeLock = useHubActionLock<"mode">();
+  const diagLock = useHubActionLock<"diagnose">();
 
-  // 只在切换 Hub 时重置草稿与提示。连接抖动与远端回写不覆盖未保存内容，重连也不自动抹掉离线 ?token= 警示。
+  // 诊断结果只属于当时那台 Hub。
   useEffect(() => {
-    saveLock.reset();
-    ime.reset();
-    diagSeqRef.current += 1;
-    setDraftRelay(null);
-    setRelayError(null);
-    setOfflineTokenNotice(false);
+    diagLock.reset();
+    modeLock.reset();
     setDiag(null);
-    setDiagBusy(false);
-  }, [hubId, saveLock.reset, ime.reset]);
-
-  const runDiagnose = async () => {
-    if (!hubId || diagBusy) return;
-    const targetHubId = hubId;
-    const seq = (diagSeqRef.current += 1);
-    setDiagBusy(true);
-    try {
-      const report = await diagnoseHubNetwork(targetHubId);
-      if (seq === diagSeqRef.current && useMesh.getState().hubId === targetHubId && report) {
-        setDiag(report);
-      }
-    } finally {
-      if (seq === diagSeqRef.current) setDiagBusy(false);
-    }
-  };
-
-  const saving = saveLock.busy;
-  const inputValue = draftRelay ?? savedRelay;
-  const dirty = draftRelay !== null && draftRelay.trim() !== savedRelay;
-  const draftHasToken = !online && draftRelay !== null && hasRelayToken(draftRelay);
-
-  useEffect(() => {
-    onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
-
-  useEffect(
-    () => () => {
-      onDirtyChange?.(false);
-    },
-    [onDirtyChange],
-  );
-
-  const saveRelay = async () => {
-    if (!dirty || draftRelay === null) return;
-    const submittedDraft = draftRelay;
-    const next = submittedDraft.trim();
-    const invalid = validateRelayUrl(next);
-    if (invalid) {
-      setRelayError(invalid);
-      return;
-    }
-    setRelayError(null);
-    const hadToken = hasRelayToken(next);
-    const normalized = normalizeRelayUrl(next);
-    const targetHubId = hubId;
-    const settleSavedDraft = (offlineSave: boolean) => {
-      if (offlineSave && hadToken) setOfflineTokenNotice(true);
-      else if (!offlineSave) setOfflineTokenNotice(false);
-      // 等待保存期间若用户继续修改了草稿，绝不用旧保存结果覆盖新输入。
-      if (draftRelayRef.current !== submittedDraft) return;
-      const s = useMesh.getState();
-      const hub = s.hubs.find((h) => h.hubId === s.hubId);
-      const latestSaved =
-        s.connection.state === "connected" ? (s.relayUrl ?? "") : (hub?.relayUrl ?? "");
-      setDraftRelay(
-        latestSaved === normalized || normalizeRelayUrl(latestSaved) === normalized
-          ? null
-          : normalized,
-      );
-    };
-    if (online) {
-      await saveLock.run(
-        "save",
-        () => hubActions.updateHubSettings({ relayUrl: next }),
-        (ok) => {
-          if (ok) settleSavedDraft(false);
-        },
-      );
-    } else {
-      await saveLock.run(
-        "save",
-        async () => {
-          const ok = Boolean(await hubActions.setHubNetwork({ relayUrl: next }));
-          if (ok) return true;
-          // 离线保存时 setHubNetwork 内部重连必然失败返 false；若本机列表已落盘则仍应清掉明文草稿。
-          const hub = useMesh.getState().hubs.find((h) => h.hubId === targetHubId);
-          const storedNormalized = normalizeRelayUrl(hub?.relayUrl);
-          return (
-            hub !== undefined &&
-            storedNormalized === normalized &&
-            (hadToken || storedNormalized !== normalizeRelayUrl(savedRelay))
-          );
-        },
-        (ok) => {
-          if (ok && useMesh.getState().hubId === targetHubId) settleSavedDraft(true);
-        },
-        { guardEpoch: false },
-      );
-    }
-  };
+    setEditingRelay(false);
+  }, [hubId, diagLock.reset, modeLock.reset]);
 
   return (
     <>
@@ -383,10 +267,10 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
             <Segmented
               value={current.networkMode}
               options={NETWORK_MODE_OPTIONS}
-              disabled={saveLock.busy}
+              disabled={modeLock.busy}
               onChange={(networkMode) => {
-                if (networkMode !== current.networkMode && saveLock.busyKeyRef.current === null) {
-                  void saveLock.run(
+                if (networkMode !== current.networkMode) {
+                  void modeLock.run(
                     "mode",
                     () => hubActions.setHubNetwork({ networkMode }),
                     undefined,
@@ -399,68 +283,31 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
             <Value>未添加 Hub</Value>
           )}
         </Row>
-        {current?.networkMode === "relay_only" && !current.relayUrl ? (
-          <Row label="未配置中继地址" sub="切回自动或填写中继地址后保存。" />
-        ) : null}
         {current ? (
           <>
-            <Row label="中继地址" hint={online ? "支持 ?token=，留空关闭" : "离线仅更新本机地址"}>
-              <Value tone={savedRelay ? undefined : "off"}>
-                {savedRelay ? (online ? "已启用" : "仅本机") : "未配置"}
-              </Value>
+            <Row label="中继地址" onClick={() => setEditingRelay(true)}>
+              <Value tone={savedRelay ? undefined : "off"}>{savedRelay || "未配置"}</Value>
             </Row>
-            <div className={styles.row}>
-              <TextInput
-                grow
-                disabled={saving}
-                value={inputValue}
-                onChange={(e) => {
-                  setDraftRelay(e.target.value);
-                  if (relayError) setRelayError(null);
-                  if (offlineTokenNotice) setOfflineTokenNotice(false);
-                }}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
-                onKeyDown={(e) => {
-                  if (ime.shouldIgnoreKeyDown(e)) return;
-                  if (e.key === "Enter" && dirty && !saving) {
-                    e.preventDefault();
-                    void saveRelay();
-                  }
-                }}
-                placeholder="wss://relay.example.com"
-              />
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!dirty || saving}
-                onClick={() => void saveRelay()}
-              >
-                {saving ? "保存中…" : "保存"}
-              </Button>
-            </div>
-            {draftHasToken || offlineTokenNotice ? (
-              <div className={styles.row}>
-                <span role="note" className={hubStyles.warnText}>
-                  离线仅存本机，?token= 需连线后保存
-                </span>
-              </div>
-            ) : null}
-            {relayError ? (
-              <div className={styles.row}>
-                <span role="alert" className={hubStyles.relayErr}>
-                  {relayError}
-                </span>
-              </div>
-            ) : null}
-            {canDiagnose ? (
+            {canDiagnoseHubNetwork() ? (
               <>
                 <Row
                   label="连接诊断"
                   sub={diag ? diag.summary : "检测同网段发现、局域网直连与中继连通性"}
                 >
-                  <Button size="sm" disabled={diagBusy} onClick={() => void runDiagnose()}>
-                    {diagBusy ? "诊断中…" : diag ? "重新诊断" : "开始诊断"}
+                  <Button
+                    size="sm"
+                    disabled={diagLock.busy}
+                    onClick={() =>
+                      void diagLock.run(
+                        "diagnose",
+                        () => diagnoseHubNetwork(current.hubId),
+                        (report) => {
+                          if (report) setDiag(report);
+                        },
+                      )
+                    }
+                  >
+                    {diagLock.busy ? "诊断中…" : diag ? "重新诊断" : "开始诊断"}
                   </Button>
                 </Row>
                 {diag ? (
@@ -497,12 +344,79 @@ export function NetworkPage(props: { onDirtyChange?: (dirty: boolean) => void })
               </>
             ) : null}
           </>
-        ) : (
-          <Row label="中继地址">
-            <Value tone="off">未配置</Value>
-          </Row>
-        )}
+        ) : null}
       </Card>
+      {editingRelay ? (
+        <RelayDialog saved={savedRelay} online={online} onClose={() => setEditingRelay(false)} />
+      ) : null}
     </>
+  );
+}
+
+/** 在线时改的是 Hub 的中继；离线时只能改本 Link 用来连接的地址。 */
+function RelayDialog(props: { saved: string; online: boolean; onClose: () => void }) {
+  const { saved, online, onClose } = props;
+  const [url, setUrl] = useState(saved);
+  const [error, setError] = useState<string | null>(null);
+  const lock = useHubActionLock<"save">();
+  const ime = useCompositionGuard();
+  useModalBack(() => !lock.busy && onClose());
+  const submit = () => {
+    const next = url.trim();
+    if (next === saved) return onClose();
+    // 口令由 Hub 保存，离线时存不进去，不能悄悄丢掉。
+    const invalid =
+      validateRelayUrl(next) ??
+      (!online && /[?&]token=/i.test(next) ? "连上 Hub 后才能保存 token" : null);
+    setError(invalid);
+    if (invalid) return;
+    void lock.run(
+      "save",
+      () =>
+        online
+          ? hubActions.updateHubSettings({ relayUrl: next })
+          : hubActions.setHubNetwork({ relayUrl: next }),
+      (ok) => {
+        if (ok) onClose();
+      },
+      { guardEpoch: false },
+    );
+  };
+  return (
+    <Dialog
+      title={online ? "中继地址" : "中继地址（仅本 Link）"}
+      narrow
+      closeDisabled={lock.busy}
+      onClose={onClose}
+      footer={
+        <>
+          <Button disabled={lock.busy} onClick={onClose}>
+            取消
+          </Button>
+          <Button variant="primary" disabled={lock.busy} onClick={submit}>
+            {lock.busy ? "保存中…" : "保存"}
+          </Button>
+        </>
+      }
+    >
+      <Field error={error}>
+        <TextInput
+          autoFocus
+          aria-label="中继地址"
+          value={url}
+          disabled={lock.busy}
+          placeholder="wss://relay.example.com?token=…"
+          onChange={(e) => {
+            setUrl(e.target.value);
+            setError(null);
+          }}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+          onKeyDown={(e) => {
+            if (!ime.shouldIgnoreKeyDown(e) && e.key === "Enter") submit();
+          }}
+        />
+      </Field>
+    </Dialog>
   );
 }
