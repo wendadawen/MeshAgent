@@ -284,7 +284,7 @@ describe("窄屏工作区保活与桌面端最大化快捷键隔离", () => {
     vi.useFakeTimers();
     fireEvent.click(screen.getByRole("tab", { name: "任务" }));
     await act(() => flushMicrotasks(3));
-    fireEvent.click(screen.getByText("日志"));
+    fireEvent.click(screen.getByText("后台编译"));
     await act(() => flushMicrotasks(3));
     expect(readLogSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
 

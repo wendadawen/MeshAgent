@@ -484,7 +484,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     // 手机端：不展示「在网页面板打开」按钮，仅保留端口文本与复制按钮。
     vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: false }));
     const mobileView = render(<TasksTab session={s1} active />);
-    fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
+    fireEvent.click(screen.getByRole("button", { name: /进程/ }));
     await waitFor(() => expect(screen.getByText(":3000")).toBeTruthy());
     expect(screen.queryByTitle("在网页面板打开 http://127.0.0.1:3000")).toBeNull();
     expect(screen.getByTitle("复制 http://127.0.0.1:3000")).toBeTruthy();
@@ -493,7 +493,7 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     // 桌面端：展示「在网页面板打开」按钮。
     vi.spyOn(connection, "capabilities").mockReturnValue(testCaps({ canNativeBrowser: true }));
     render(<TasksTab session={s1} active />);
-    fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
+    fireEvent.click(screen.getByRole("button", { name: /进程/ }));
     await waitFor(() =>
       expect(screen.getByTitle("在网页面板打开 http://127.0.0.1:3000")).toBeTruthy(),
     );

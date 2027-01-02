@@ -364,7 +364,7 @@ describe("核心交互与工作区能力回归", () => {
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
 
     render(<TasksTab session={s1} active={true} />);
-    fireEvent.click(screen.getByRole("button", { name: /会话进程树/ }));
+    fireEvent.click(screen.getByRole("button", { name: /进程/ }));
     await waitFor(() => expect(screen.getByText(":5173")).toBeTruthy());
 
     fireEvent.click(screen.getByTitle("在网页面板打开 http://127.0.0.1:5173"));
