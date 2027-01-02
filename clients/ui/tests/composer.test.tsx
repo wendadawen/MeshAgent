@@ -645,3 +645,25 @@ it("焦点在右侧工作区时打字和缩放键不被抢回输入框", () => {
   fireEvent.keyDown(viewport, { key: "+" });
   expect(document.activeElement).toBe(viewport);
 });
+
+it("只有一张处理中的图片时按回车就发出它，不会去发排队的队首", async () => {
+  const running = { ...session, status: "running" as const };
+  useMesh.setState({
+    sessions: [running],
+    queues: { s1: [{ id: "q1", text: "排队的", images: [] }] },
+  });
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  render(<Composer session={running} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  await waitFor(() =>
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "send_message", images: [expect.anything()] }),
+    ),
+  );
+});

@@ -255,12 +255,11 @@ export function useComposerSubmit(opts: {
     e.preventDefault();
     flushText(sid, e.currentTarget.value, hubId);
     const current = draftOf(sid);
-    if (current.text.trim().length > 0 || current.images.length > 0) {
+    if (current.text.trim() || current.images.length > 0 || imagesSettled(sid)) {
       // Enter 始终保持一致行为（支持插话则插话）；副快捷键仅让本条消息进排队，绝不偷偷反转下一次 Enter。
       void submit(wantsAltMode ? false : canSteer);
     } else if (
       current.text.length === 0 &&
-      current.images.length === 0 &&
       !wantsAltMode &&
       !onStartSend &&
       !archived &&
