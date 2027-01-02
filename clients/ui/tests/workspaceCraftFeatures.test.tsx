@@ -127,9 +127,9 @@ describe("核心交互与工作区能力回归", () => {
     view.unmount();
   });
 
-  it("QueueTray 支持原地编辑、搁置态继续队列与静默删除", async () => {
+  it("QueueTray 支持原地编辑、搁置态继续队列与撤回", async () => {
     const onEdit = vi.fn(async () => true);
-    const onDelete = vi.fn();
+    const onReturn = vi.fn();
     const onResume = vi.fn(async () => true);
     const onSendNow = vi.fn();
 
@@ -142,7 +142,7 @@ describe("核心交互与工作区能力回归", () => {
         archived={false}
         onSendNow={onSendNow}
         onEdit={onEdit}
-        onDelete={onDelete}
+        onReturn={onReturn}
         onResume={onResume}
       />,
     );
@@ -157,8 +157,8 @@ describe("核心交互与工作区能力回归", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(onEdit).toHaveBeenCalledWith("q1", "修改后内容"));
 
-    fireEvent.click(screen.getByTitle("删除排队消息"));
-    expect(onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "q1" }));
+    fireEvent.click(screen.getByTitle("撤回到输入框"));
+    expect(onReturn).toHaveBeenCalledWith(expect.objectContaining({ id: "q1" }));
   });
 
   it("ApprovalCard 默认折叠拒绝说明，展开输入后提交 deny + reason", async () => {

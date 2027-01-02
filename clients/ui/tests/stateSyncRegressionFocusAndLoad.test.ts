@@ -438,7 +438,14 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
       queues: { s1: [{ id: "q-live", text: "最新排队", images: [] }] },
     });
     recordQueueSeq("s1", 20);
-    addPendingSend({ key: "k1", sessionId: "s1", text: "你好", images: [], ts: 2000 });
+    addPendingSend({
+      key: "k1",
+      sessionId: "s1",
+      text: "你好",
+      images: [],
+      ts: 2000,
+      mode: "send",
+    });
 
     const gate = deferred<Reply>();
     setBridge({ ...createMockBridge(), invoke: vi.fn().mockImplementation(() => gate.promise) });
@@ -563,7 +570,14 @@ describe("sessionLoad、sameSession 与 seqRolledBack 恢复", () => {
     openWorkspaceFile("s-old", "src/app.ts");
     openWorkspaceCommit("s-old", "abc123");
     insertToComposer("s-old", "@src/app.ts");
-    addPendingSend({ key: "ps-1", sessionId: "s-old", text: "旧库在途消息", images: [], ts: 1 });
+    addPendingSend({
+      key: "ps-1",
+      sessionId: "s-old",
+      text: "旧库在途消息",
+      images: [],
+      ts: 1,
+      mode: "send",
+    });
     const pendingModel = setModel("s-old", "gpt-5-mini", null, false, false);
     const epochBefore = currentHubEpoch();
     sessions = [];

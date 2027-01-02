@@ -8,6 +8,7 @@ import { capabilities } from "../../state/connection";
 import { VENDOR_NAME } from "../../lib/format";
 import { usePendingModel } from "../../state/modelSwitch";
 import { usePrefs } from "../../state/prefs";
+import { usePendingQueue } from "../../state/pendingSends";
 import { useQueueHeld } from "../../state/queueMeta";
 import { isInteractive } from "../../state/reconnectGrace";
 import { isBusy, useModels, useQueue } from "../../state/selectors";
@@ -91,6 +92,7 @@ export const Composer = memo(
     const interactive = useMesh(isInteractive);
     const queue = useQueue(sid);
     const queueHeld = useQueueHeld(sid);
+    const hasQueue = usePendingQueue(sid).length > 0 || queue.length > 0;
     const models = useModels(session.provider);
     const sendKey = usePrefs((s) => s.sendKey);
     const setPrefs = usePrefs((s) => s.set);
@@ -308,8 +310,8 @@ export const Composer = memo(
       [mention, commitLocalText, closeMention],
     );
 
-    const { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue, isQueueItemBusy } =
-      useComposerQueue(sid);
+    const { sendQueuedItem, editQueuedItem, returnQueuedItem, resumeHeldQueue, isQueueItemBusy } =
+      useComposerQueue(sid, returnFocusFromQueue);
 
     const canSend = !archived && interactive && ready && hasInput && (imagesOk || imageCount === 0);
 
@@ -379,7 +381,7 @@ export const Composer = memo(
 
     const boxClass = [
       styles.box,
-      queue.length > 0 ? styles.boxWithQueue : "",
+      hasQueue ? styles.boxWithQueue : "",
       focused ? styles.focus : "",
       dropping ? styles.drop : "",
     ]
@@ -398,7 +400,7 @@ export const Composer = memo(
           isBusy={isQueueItemBusy}
           onSendNow={!archived && interactive ? sendQueuedItem : undefined}
           onEdit={editQueuedItem}
-          onDelete={deleteQueuedItem}
+          onReturn={returnQueuedItem}
           onResume={resumeHeldQueue}
           onReturnFocus={returnFocusFromQueue}
         />

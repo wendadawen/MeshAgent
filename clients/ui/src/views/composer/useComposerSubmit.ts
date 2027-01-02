@@ -1,4 +1,4 @@
-// 输入舱提交、停止中断、空框回车提权冷却与键盘事件编排 Hook（从 Composer.tsx 拆出保持主组件精简）。
+// 输入舱提交、停止中断、空框回车立即发送队首与键盘事件编排 Hook（从 Composer.tsx 拆出保持主组件精简）。
 
 import {
   useCallback,
@@ -10,6 +10,7 @@ import {
 } from "react";
 import { interrupt, send } from "../../state/actions";
 import type { SendKey } from "../../state/prefs";
+import { usePendingQueue } from "../../state/pendingSends";
 import type { Draft, QueuedMessage } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
 import { useActionCooldown } from "./ComposerActions";
@@ -97,12 +98,21 @@ export function useComposerSubmit(opts: {
   const cooldownKey = `${sid}:${provider}`;
   const stopCooldown = useActionCooldown(cooldownKey);
   const sendCooldown = useActionCooldown(cooldownKey);
-  const promoteCooldown = useActionCooldown(cooldownKey);
   const lastSubmittedDraftRef = useRef<Draft | null>(null);
 
   useEffect(() => {
     lastSubmittedDraftRef.current = null;
   }, [sid]);
+
+  // 第二次回车比 Hub 的排队确认来得早：记下来，队首一到就立即发送。
+  const confirming = usePendingQueue(sid).length > 0;
+  const [sendHeadFor, setSendHeadFor] = useState<string | null>(null);
+  const head = queue[0];
+  useEffect(() => {
+    if (sendHeadFor === null || (sendHeadFor === sid && !head && confirming)) return;
+    setSendHeadFor(null);
+    if (sendHeadFor === sid && head) sendQueuedItem(head);
+  }, [sendHeadFor, sid, head, confirming, sendQueuedItem]);
 
   const submit = async (inline = canSteer, fromClick = false) => {
     if (fromClick && sendCooldown.isCooling()) return;
@@ -146,8 +156,6 @@ export function useComposerSubmit(opts: {
     const images = takeProcessingImages(sid) ?? current.images;
     lastSubmittedDraftRef.current = current;
     if (fromClick) sendCooldown.trigger();
-    // 刚发出消息后触发空框提权冷却，避免连按两次 Enter 紧接着把队首消息误提权打断当前轮次。
-    promoteCooldown.trigger();
     const pending = send(sid, current.text, images, inline, current);
     if (draftOf(sid).text === "") clearAfterSend(current.text, clearOpts);
     onSent?.();
@@ -264,13 +272,10 @@ export function useComposerSubmit(opts: {
       !archived &&
       interactive &&
       !queueHeld &&
-      queue.length > 0 &&
-      !promoteCooldown.isCooling() &&
-      !sendCooldown.isCooling()
+      (head || confirming)
     ) {
-      // 仅严格空框（不含空白字符）且非冷却期才允许 Enter 提权队首消息，防误连击打断当前轮次。
-      promoteCooldown.trigger();
-      sendQueuedItem(queue[0]!);
+      // 空框回车：立即发送队首消息，可以打断当前轮次；长按重复已在上面拦住。
+      setSendHeadFor(sid);
     }
   };
 

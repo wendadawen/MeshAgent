@@ -225,7 +225,14 @@ describe("前端 P0 自愈对账、陈旧事件拦截与静默黑洞防线", () 
   });
 
   it("consumePendingSend 内容不匹配时绝不误删在途发送气泡", () => {
-    addPendingSend({ key: "k1", sessionId: "s1", text: "我的带图消息", images: [], ts: 1 });
+    addPendingSend({
+      key: "k1",
+      sessionId: "s1",
+      text: "我的带图消息",
+      images: [],
+      ts: 1,
+      mode: "send",
+    });
     const { getByTestId } = render(<PendingProbe sid="s1" />);
     expect(getByTestId("pending").textContent).toBe("我的带图消息");
 

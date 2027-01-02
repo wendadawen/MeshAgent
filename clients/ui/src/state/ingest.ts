@@ -265,7 +265,7 @@ export function runIngest(
     sid: string;
     text: string;
     imageCount: number;
-    imageDigest: string;
+    imageDigest?: string;
   }> = [];
   const heldUpdates: Array<{ sid: string; held: boolean }> = [];
   const heldBySid = new Map<string, boolean>();
@@ -406,7 +406,7 @@ export function runIngest(
         if (pending) pending.push(env);
         else bySession.set(sid, [env]);
       }
-      if (ev.type === "user_message") {
+      if (ev.type === "user_message" || ev.type === "user_steered") {
         const images = ev.images ?? [];
         const imageDigest = computePendingImageDigest(images);
         if (tl?.loaded) {
@@ -419,6 +419,9 @@ export function runIngest(
         if (isFreshQueueSeq(sid, env.seq)) {
           recordQueueSeq(sid, env.seq);
           const qItems = ev.queue ?? [];
+          for (const q of qItems) {
+            consumedPending.push({ sid, text: q.text, imageCount: q.images.length });
+          }
           const isHeld = Boolean(ev.held && qItems.length > 0);
           if (isHeld) heldQueues.add(qItems);
           else heldQueues.delete(qItems);

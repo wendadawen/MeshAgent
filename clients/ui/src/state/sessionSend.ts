@@ -29,7 +29,7 @@ import {
   removePendingSend,
   runWithPreDispatchGate,
   schedulePendingSendCleanup,
-  setPendingSendImages,
+  updatePendingSend,
 } from "./pendingSends";
 import { resolveLastChoice, usePrefs } from "./prefs";
 import { isInteractive } from "./reconnectGrace";
@@ -282,9 +282,10 @@ async function sendMessageWithKey(
       return patch;
     });
   }
-  const showOptimistic = !steer && !isBusy(sessionId) && isHubGen(targetHubId, hubGen);
+  const showOptimistic = isHubGen(targetHubId, hubGen);
   if (showOptimistic) {
-    addPendingSend({ key: idempotencyKey, sessionId, text: body, images, ts: Date.now() });
+    const mode = steer ? "steer" : isBusy(sessionId) ? "queue" : "send";
+    addPendingSend({ key: idempotencyKey, sessionId, text: body, images, ts: Date.now(), mode });
   }
   const st0 = useMesh.getState();
   if (!st0.timelines[sessionId]?.loaded && st0.sessionLoadErrors[sessionId]) {
@@ -300,7 +301,7 @@ async function sendMessageWithKey(
   const prepare = !Array.isArray(source)
     ? async () => {
         images = await source.catch(() => []);
-        if (showOptimistic) setPendingSendImages(sessionId, idempotencyKey, images);
+        if (showOptimistic) updatePendingSend(sessionId, idempotencyKey, { images });
       }
     : imageChars >= HEAVY_IMAGE_BASE64_CHARS
       ? afterNextPaint
@@ -329,8 +330,10 @@ async function sendMessageWithKey(
         },
         true,
       );
-      keepUntilEvent =
-        showOptimistic && !(reply && reply.type === "message_accepted" && reply.queued);
+      keepUntilEvent = true;
+      if (reply.type === "message_accepted" && reply.queued) {
+        updatePendingSend(sessionId, idempotencyKey, { mode: "queue" });
+      }
       return { ok: true, uncertain: false };
     } catch (err) {
       const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);

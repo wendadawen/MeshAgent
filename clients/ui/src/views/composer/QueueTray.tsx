@@ -7,13 +7,16 @@ import { IconButton } from "../../components/controls";
 import { useCompositionGuard } from "../../components/keys";
 import { cancelQueued, sendQueuedNow } from "../../state/actions";
 import { capabilities } from "../../state/connection";
+import { prependHubDraft } from "../../state/drafts";
 import { reportError } from "../../state/errors";
+import { usePendingQueue } from "../../state/pendingSends";
 import { resumeQueue, updateQueued } from "../../state/sessionOps";
+import { useMesh } from "../../state/store";
 import type { QueuedMessage } from "../../state/types";
 import styles from "./QueueTray.module.css";
 
-/** 输入舱排队消息操作 Hook：按 item.id 互斥锁住编辑、提权与删除，并支持搁置态续队。 */
-export function useComposerQueue(sid: string) {
+/** 输入舱排队消息操作 Hook：按 item.id 互斥锁住编辑、提权与撤回，并支持搁置态续队。 */
+export function useComposerQueue(sid: string, onReturned: () => void) {
   const { busyKeys, run } = useKeyedLock(reportError);
   const lockKey = (queueId: string) => `${sid}:${queueId}`;
   const isQueueItemBusy = useCallback(
@@ -44,14 +47,22 @@ export function useComposerQueue(sid: string) {
       }),
     [sid, run],
   );
-  const deleteQueuedItem = useCallback(
+  /** 撤回后文字和图片回到输入框，接在已经写的内容前面。 */
+  const returnQueuedItem = useCallback(
     (item: QueuedMessage) => {
-      run(lockKey(item.id), () => cancelQueued(sid, item.id));
+      run(lockKey(item.id), async () => {
+        const { hubId } = useMesh.getState();
+        const message = await cancelQueued(sid, item.id);
+        if (!message) return;
+        const { text, images } = message;
+        useMesh.setState((s) => prependHubDraft(s, hubId, sid, { text, images }));
+        onReturned();
+      });
     },
-    [sid, run],
+    [sid, run, onReturned],
   );
   const resumeHeldQueue = useCallback(() => resumeQueue(sid), [sid]);
-  return { sendQueuedItem, editQueuedItem, deleteQueuedItem, resumeHeldQueue, isQueueItemBusy };
+  return { sendQueuedItem, editQueuedItem, returnQueuedItem, resumeHeldQueue, isQueueItemBusy };
 }
 
 export const QueueTray = memo(function QueueTray(props: {
@@ -63,7 +74,7 @@ export const QueueTray = memo(function QueueTray(props: {
   isBusy?: (queueId: string) => boolean;
   onSendNow?: (item: QueuedMessage) => void;
   onEdit: (queueId: string, text: string) => Promise<boolean>;
-  onDelete: (item: QueuedMessage) => void;
+  onReturn: (item: QueuedMessage) => void;
   onResume: () => Promise<boolean>;
   onReturnFocus?: () => void;
 }) {
@@ -76,10 +87,11 @@ export const QueueTray = memo(function QueueTray(props: {
     isBusy,
     onSendNow,
     onEdit,
-    onDelete,
+    onReturn,
     onResume,
     onReturnFocus,
   } = props;
+  const sending = usePendingQueue(sessionId);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -202,11 +214,12 @@ export const QueueTray = memo(function QueueTray(props: {
     }
   }, [editingId, draftText]);
 
-  if (queue.length === 0) return null;
+  const count = queue.length + sending.length;
+  if (count === 0) return null;
 
   const canMutate = interactive && !archived;
-  const showHeader = held || queue.length > 1;
-  const collapseMobile = queue.length > 1 && !mobileExpanded && editingId === null;
+  const showHeader = held || count > 1;
+  const collapseMobile = count > 1 && !mobileExpanded && editingId === null;
 
   const saving = savingId !== null && savingId === editingId;
 
@@ -284,7 +297,7 @@ export const QueueTray = memo(function QueueTray(props: {
           <span className={styles.headLeft}>
             <Icon name="queue" size={13} className={held ? styles.heldIco : styles.ico} />
             <span className={styles.headTitle}>
-              {held ? `队列已暂停 · ${queue.length} 条` : `排队中 · ${queue.length} 条`}
+              {held ? `队列已暂停 · ${count} 条` : `排队中 · ${count} 条`}
             </span>
           </span>
           <span className={styles.headRight}>
@@ -298,7 +311,7 @@ export const QueueTray = memo(function QueueTray(props: {
                 {resuming ? "恢复中…" : "继续队列"}
               </button>
             ) : null}
-            {queue.length > 1 ? (
+            {count > 1 ? (
               <button
                 type="button"
                 className={styles.mobileToggle}
@@ -326,7 +339,6 @@ export const QueueTray = memo(function QueueTray(props: {
           const isEditing = editingId === item.id;
           const itemBusy = Boolean(isBusy?.(item.id));
           const hasImages = item.images.length > 0;
-          const label = item.text || item.images[0]?.name || "图片消息";
           if (isEditing) {
             return (
               <div key={item.id} className={`${styles.row} ${styles.rowEdit}`}>
@@ -384,21 +396,7 @@ export const QueueTray = memo(function QueueTray(props: {
 
           return (
             <div key={item.id} className={styles.row}>
-              {!showHeader ? (
-                <>
-                  <Icon name="queue" size={13} className={styles.ico} />
-                  <span className={styles.queueTag}>排队中</span>
-                </>
-              ) : null}
-              <span className={styles.text} title={label}>
-                {label}
-              </span>
-              {hasImages ? (
-                <span className={styles.imgBadge} title={`附带 ${item.images.length} 张图片`}>
-                  <Icon name="image" size={11} />
-                  {item.images.length}
-                </span>
-              ) : null}
+              <QueueItemLabel item={item} tagged={!showHeader} />
               <span className={styles.acts}>
                 {onSendNow ? (
                   <IconButton
@@ -422,18 +420,50 @@ export const QueueTray = memo(function QueueTray(props: {
                 </IconButton>
                 <IconButton
                   size="row"
-                  title="删除排队消息"
-                  aria-label="删除排队消息"
+                  title="撤回到输入框"
+                  aria-label="撤回到输入框"
                   disabled={!canMutate || itemBusy}
-                  onClick={() => onDelete(item)}
+                  onClick={() => onReturn(item)}
                 >
-                  <Icon name="trash" size={13} />
+                  <Icon name="restore" size={13} />
                 </IconButton>
               </span>
             </div>
           );
         })}
+        {sending.map((item) => (
+          <div key={item.key} className={styles.row}>
+            <QueueItemLabel item={item} tagged={!showHeader} />
+            <span className={styles.sending} role="status" aria-label="发送中">
+              <Icon name="spin" size={12} spin />
+            </span>
+          </div>
+        ))}
       </div>
     </div>
   );
 });
+
+function QueueItemLabel(props: { item: Pick<QueuedMessage, "text" | "images">; tagged: boolean }) {
+  const { text, images } = props.item;
+  const label = text || images[0]?.name || "图片消息";
+  return (
+    <>
+      {props.tagged ? (
+        <>
+          <Icon name="queue" size={13} className={styles.ico} />
+          <span className={styles.queueTag}>排队中</span>
+        </>
+      ) : null}
+      <span className={styles.text} title={label}>
+        {label}
+      </span>
+      {images.length > 0 ? (
+        <span className={styles.imgBadge} title={`附带 ${images.length} 张图片`}>
+          <Icon name="image" size={11} />
+          {images.length}
+        </span>
+      ) : null}
+    </>
+  );
+}

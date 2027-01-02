@@ -2,36 +2,40 @@
 // 点下发送立刻在消息流底部显出气泡，严格按内容匹配真实 UserMessage 移除并加有界兜底超时。
 
 import { create } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import { isSafeKey, nullRecord, ownGet } from "../lib/utils";
 import type { ImageAttachment } from "./types";
 
-interface PendingSendItem {
+/** `send` 进消息流开新一轮；`steer` 插进当前轮；`queue` 进排队栏。 */
+export type PendingSendMode = "send" | "steer" | "queue";
+
+export interface PendingSend {
   key: string;
   sessionId: string;
   text: string;
   images: ImageAttachment[];
   ts: number;
+  mode: PendingSendMode;
 }
 
-const EMPTY_PENDING: readonly PendingSendItem[] = [];
 const CLEANUP_FALLBACK_MS = 3000;
 const CLOCK_SKEW_TOLERANCE_MS = 5000;
 
 interface PendingSendsState {
-  bySession: Record<string, PendingSendItem[]>;
+  bySession: Record<string, PendingSend[]>;
 }
 
 const usePendingSendsStore = create<PendingSendsState>()(() => ({
-  bySession: nullRecord<PendingSendItem[]>(),
+  bySession: nullRecord<PendingSend[]>(),
 }));
 
 const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const preDispatchChains = new Map<string, Promise<void>>();
-const removalListeners = new Set<(sessionId: string, item: PendingSendItem) => void>();
+const removalListeners = new Set<(sessionId: string, item: PendingSend) => void>();
 
 /** 订阅乐观发送因失败、取消或超时被移除（不含正常 consume），供仓库清理滞留的延迟消费项。 */
 export function onPendingSendRemoved(
-  listener: (sessionId: string, item: PendingSendItem) => void,
+  listener: (sessionId: string, item: PendingSend) => void,
 ): () => void {
   removalListeners.add(listener);
   return () => {
@@ -62,16 +66,25 @@ function clearTimer(sessionId: string, key: string) {
   }
 }
 
-export function usePendingSends(sessionId: string): readonly PendingSendItem[] {
-  return usePendingSendsStore((s) => ownGet(s.bySession, sessionId) ?? EMPTY_PENDING);
-}
+const usePendingOf = (sessionId: string, queued: boolean): readonly PendingSend[] =>
+  usePendingSendsStore(
+    useShallow((s) =>
+      (ownGet(s.bySession, sessionId) ?? []).filter((x) => (x.mode === "queue") === queued),
+    ),
+  );
+
+/** 消息流末尾要立即显示的待发消息（新一轮与插话）。 */
+export const usePendingSends = (sessionId: string) => usePendingOf(sessionId, false);
+
+/** 排队栏末尾要立即显示的待发消息，Hub 确认后由真实排队条目接替。 */
+export const usePendingQueue = (sessionId: string) => usePendingOf(sessionId, true);
 
 /** 判断指定会话当前是否存在尚未消除的乐观发送气泡。 */
 export function hasPendingSends(sessionId: string): boolean {
   return Boolean(ownGet(usePendingSendsStore.getState().bySession, sessionId)?.length);
 }
 
-export function addPendingSend(item: PendingSendItem) {
+export function addPendingSend(item: PendingSend) {
   if (!isSafeKey(item.sessionId)) return;
   clearTimer(item.sessionId, item.key);
   usePendingSendsStore.setState((s) => {
@@ -85,14 +98,18 @@ export function addPendingSend(item: PendingSendItem) {
   });
 }
 
-/** 图片处理好后补进同一条待发消息。 */
-export function setPendingSendImages(sessionId: string, key: string, images: ImageAttachment[]) {
+/** 更新一条待发消息：图片处理好后补进来，或 Hub 改为排队后换到排队栏。 */
+export function updatePendingSend(
+  sessionId: string,
+  key: string,
+  patch: Partial<Pick<PendingSend, "images" | "mode">>,
+) {
   usePendingSendsStore.setState((s) => {
     const prev = ownGet(s.bySession, sessionId);
     if (!prev) return s;
     return {
       bySession: Object.assign(nullRecord(), s.bySession, {
-        [sessionId]: prev.map((x) => (x.key === key ? { ...x, images } : x)),
+        [sessionId]: prev.map((x) => (x.key === key ? { ...x, ...patch } : x)),
       }),
     };
   });
@@ -100,7 +117,7 @@ export function setPendingSendImages(sessionId: string, key: string, images: Ima
 
 export function removePendingSend(sessionId: string, key: string) {
   clearTimer(sessionId, key);
-  let removed: PendingSendItem | null = null;
+  let removed: PendingSend | null = null;
   usePendingSendsStore.setState((s) => {
     const prev = ownGet(s.bySession, sessionId);
     if (!prev?.length) return s;
@@ -154,7 +171,7 @@ export function consumePendingSend(
   usePendingSendsStore.setState((s) => {
     const prev = ownGet(s.bySession, sessionId);
     if (!prev?.length) return s;
-    const withinSkew = (x: PendingSendItem) =>
+    const withinSkew = (x: PendingSend) =>
       eventTs === undefined || eventTs >= x.ts - CLOCK_SKEW_TOLERANCE_MS;
     let matchIdx = -1;
     if (matchKey) {
@@ -178,12 +195,12 @@ export function consumePendingSend(
     droppedKey = prev[matchIdx]?.key ?? null;
     const next = prev.filter((_, idx) => idx !== matchIdx);
     if (next.length === 0) {
-      const rest = Object.assign(nullRecord<PendingSendItem[]>(), s.bySession);
+      const rest = Object.assign(nullRecord<PendingSend[]>(), s.bySession);
       delete rest[sessionId];
       return { bySession: rest };
     }
     return {
-      bySession: Object.assign(nullRecord<PendingSendItem[]>(), s.bySession, { [sessionId]: next }),
+      bySession: Object.assign(nullRecord<PendingSend[]>(), s.bySession, { [sessionId]: next }),
     };
   });
   if (droppedKey) clearTimer(sessionId, droppedKey);

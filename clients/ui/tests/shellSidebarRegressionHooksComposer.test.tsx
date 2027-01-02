@@ -396,7 +396,7 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
         interactive
         archived={false}
         onEdit={onEdit}
-        onDelete={vi.fn()}
+        onReturn={vi.fn()}
         onResume={async () => true}
       />,
     );
@@ -415,7 +415,7 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
         interactive={false}
         archived={false}
         onEdit={onEdit}
-        onDelete={vi.fn()}
+        onReturn={vi.fn()}
         onResume={async () => true}
       />,
     );
@@ -432,7 +432,7 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
         interactive
         archived={false}
         onEdit={onEdit}
-        onDelete={vi.fn()}
+        onReturn={vi.fn()}
         onResume={async () => true}
       />,
     );
@@ -498,7 +498,7 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
         interactive
         archived={false}
         onEdit={onEdit}
-        onDelete={vi.fn()}
+        onReturn={vi.fn()}
         onResume={async () => true}
       />
     );
@@ -548,7 +548,7 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
     });
   });
 
-  it("ComposerActions 非 macOS 显示 Ctrl+Shift+Enter，macOS 显示 ⇧⌘Enter", () => {
+  it("按键说明只在按钮悬停提示里，按平台显示 Ctrl+Shift+Enter 或 ⇧⌘Enter", () => {
     const baseCaps = connectionMod.capabilities();
     const capSpy = vi.spyOn(connectionMod, "capabilities");
     const base = {
@@ -568,11 +568,11 @@ describe("输入舱 Composer、FileMentionPopover、QueueTray 与 ModelMenu 回�
     };
     capSpy.mockReturnValue({ ...baseCaps, platform: "windows" });
     const view = render(<ComposerActions {...base} />);
-    expect(screen.getByText("Ctrl+Enter 插话 · Ctrl+Shift+Enter 排队")).toBeTruthy();
+    expect(screen.getByTitle("插话（Ctrl+Shift+Enter 排队）").textContent).toBe("");
     view.unmount();
 
     capSpy.mockReturnValue({ ...baseCaps, platform: "macos" });
     render(<ComposerActions {...base} />);
-    expect(screen.getByText("⌘Enter 插话 · ⇧⌘Enter 排队")).toBeTruthy();
+    expect(screen.getByTitle("插话（⇧⌘Enter 排队）").textContent).toBe("");
   });
 });

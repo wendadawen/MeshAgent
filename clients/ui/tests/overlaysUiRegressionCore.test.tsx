@@ -491,8 +491,8 @@ describe("asyncHooks / views/hooks / App 启动与 State 跨模块清理回归",
     expect(getQuestionDraft("hub-1", "s2", "q2").singleDraft).toBe("draft-s2");
     expect(getQuestionDraft("hub-2", "s1", "q1").singleDraft).toBe("draft-h2-s1");
 
-    addPendingSend({ key: "k1", sessionId: "s1", text: "hi", images: [], ts: 1 });
-    addPendingSend({ key: "k2", sessionId: "s2", text: "yo", images: [], ts: 2 });
+    addPendingSend({ key: "k1", sessionId: "s1", text: "hi", images: [], ts: 1, mode: "send" });
+    addPendingSend({ key: "k2", sessionId: "s2", text: "yo", images: [], ts: 2, mode: "send" });
     clearPendingSendsForSession("s1");
     expect(hasPendingSends("s1")).toBe(false);
     expect(hasPendingSends("s2")).toBe(true);
@@ -502,7 +502,14 @@ describe("asyncHooks / views/hooks / App 启动与 State 跨模块清理回归",
     setQueueHeld("keep-s", true, 5);
     setQueueHeld("drop-s", true, 8);
     patchQuestionDraft("hub-1", "drop-s", "q1", { singleDraft: "stale" });
-    addPendingSend({ key: "pk1", sessionId: "drop-s", text: "pending", images: [], ts: 3 });
+    addPendingSend({
+      key: "pk1",
+      sessionId: "drop-s",
+      text: "pending",
+      images: [],
+      ts: 3,
+      mode: "send",
+    });
     runRestoreSessionList(useMesh, loadingBuffers, [keep]);
     expect([
       isQueueHeld("keep-s"),

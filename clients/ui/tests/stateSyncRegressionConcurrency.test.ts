@@ -546,14 +546,21 @@ describe("连接生命周期、主机切换防串台、back 与辅助模块", ()
       [{ mime_type: "image/png", name: "a.png", data_base64: "AAAA1111" }],
       [{ mime_type: "image/png", name: "b.png", data_base64: "BBBB2222" }],
     ];
-    addPendingSend({ key: "k1", sessionId: "s1", text: "", images: imgA, ts: 1 });
-    addPendingSend({ key: "k2", sessionId: "s1", text: "", images: imgB, ts: 2 });
+    addPendingSend({ key: "k1", sessionId: "s1", text: "", images: imgA, ts: 1, mode: "send" });
+    addPendingSend({ key: "k2", sessionId: "s1", text: "", images: imgB, ts: 2, mode: "send" });
     consumePendingSend("s1", "", 1, undefined, computePendingImageDigest(imgB));
     expect(hasPendingSends("s1")).toBe(true);
     removePendingSend("s1", "k1");
     schedulePendingSendCleanup("s1", "k1", 3000);
     expect([hasPendingSends("s1"), hasPendingSends("constructor")]).toEqual([false, false]);
-    const protoSend = { key: "k3", sessionId: "constructor", text: "hi", images: [], ts: 1 };
+    const protoSend = {
+      key: "k3",
+      sessionId: "constructor",
+      text: "hi",
+      images: [],
+      ts: 1,
+      mode: "send" as const,
+    };
     expect(() => addPendingSend(protoSend)).not.toThrow();
 
     vi.useFakeTimers();

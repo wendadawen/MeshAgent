@@ -160,6 +160,15 @@
   gap: 1px;
 }
 
+.sending {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--color-text-4);
+}
+
 .editInput {
   display: block;
   flex: 1;

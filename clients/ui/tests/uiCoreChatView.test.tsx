@@ -59,7 +59,7 @@ describe("对话与输入核心交互回归", () => {
     vi.restoreAllMocks();
   });
 
-  it("P0-1：排队删除不覆盖输入草稿、原地编辑发 update_queued_message，mock 撤回仍返回完整原图", async () => {
+  it("P0-1：排队撤回把原文和完整原图放回输入框、原地编辑发 update_queued_message，mock 撤回仍返回完整原图", async () => {
     const s1 = sess("s1", "图片队列");
     const fullQueued: QueuedMessage = {
       id: "q1",
@@ -111,8 +111,8 @@ describe("对话与输入核心交互回归", () => {
     );
     expect(draftOf("s1")).toEqual({ text: "写到一半的草稿", images: [] });
 
-    // 2. 删除排队消息仅发 cancel_queued_message，不覆盖已有草稿。
-    fireEvent.click(screen.getByTitle("删除排队消息"));
+    // 2. 撤回后原文和完整原图回到输入框，接在已写内容前面。
+    fireEvent.click(screen.getByTitle("撤回到输入框"));
     await waitFor(() =>
       expect(cmds).toContainEqual({
         type: "cancel_queued_message",
@@ -120,7 +120,9 @@ describe("对话与输入核心交互回归", () => {
         queue_id: "q1",
       }),
     );
-    expect(draftOf("s1")).toEqual({ text: "写到一半的草稿", images: [] });
+    await waitFor(() =>
+      expect(draftOf("s1")).toEqual({ text: "带图消息\n写到一半的草稿", images: [FULL_IMG] }),
+    );
     view.unmount();
 
     // 3. mock 桥 cancel_queued_message 仍返回 queued_message（含完整原图）。

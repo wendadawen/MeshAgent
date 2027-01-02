@@ -11,14 +11,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
 import { usePrefs } from "../src/state/prefs";
-import { useMesh } from "../src/state/store";
+import { ingest, useMesh } from "../src/state/store";
 import { insertToComposer } from "../src/state/ui";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
-import type { ImageAttachment, Reply } from "../src/protocol";
+import type { Command, ImageAttachment, Reply } from "../src/protocol";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
-import { deferred, resetMeshState } from "./fixtures/domain";
+import { deferred, resetMeshState, testEnvelope } from "./fixtures/domain";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
@@ -89,7 +89,7 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
   expect(button.hasAttribute("disabled")).toBe(true);
 });
 
-it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输入后切为主提交钮；停止针对原会话", async () => {
+it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输入后换成发送；停止针对原会话", async () => {
   const running = { ...session, status: "running" as const };
   useMesh.setState({ sessions: [running], activeId: running.id });
   render(<Composer session={running} />);
@@ -109,9 +109,9 @@ it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输�
     session_id: session.id,
   });
 
-  // 输入内容后保留停止键以便随时中断，同时展示单一发送/插话按钮，不堆出插话/排队切换胶囊。
+  // 输入内容后同一位置换成插话，不堆出插话/排队切换胶囊。
   fireEvent.change(input, { target: { value: "还在写，先别发" } });
-  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
   expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /当前模式：/ })).toBeNull();
   expect(screen.queryByRole("button", { name: "加入排队" })).toBeNull();
@@ -145,6 +145,35 @@ it("忙时已有排队消息且输入为空：再按一次 Enter 或点击立即
       queue_id: "q1",
     }),
   );
+});
+
+it("连按两次回车：第一次排队立即可见，第二次立即发送队首，不必等 Hub 确认；长按重复不算", async () => {
+  const running = { ...session, provider: "mock" as const, status: "running" as const };
+  useMesh.setState({ sessions: [running] });
+  const reply = deferred<Reply>();
+  const calls: Command[] = [];
+  vi.mocked(connection.invoke).mockImplementation((c) => {
+    calls.push(c);
+    return c.type === "send_message" ? reply.promise : Promise.resolve({ type: "ok" });
+  });
+  render(<Composer session={running} />);
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "改一下方向" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.getByText("改一下方向")).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Enter", repeat: true });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(calls.map((c) => c.type)).toEqual(["send_message"]);
+
+  await act(async () => {
+    reply.resolve({ type: "message_accepted", queued: true });
+    const key = calls[0]?.type === "send_message" ? calls[0].idempotency_key : undefined;
+    const item = { id: "q1", text: "改一下方向", images: [], send_key: key };
+    ingest([testEnvelope(1, session.id, { type: "queue_updated", queue: [item] })]);
+  });
+  await waitFor(() => expect(calls.at(-1)).toMatchObject({ type: "promote_queued_message" }));
+  expect(calls).toHaveLength(2);
+  expect(screen.getAllByText("改一下方向")).toHaveLength(1);
 });
 
 it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持原生插话的 Agent 单钮走加入排队", async () => {
@@ -181,12 +210,12 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
       <SessionInfo session={runningNoSteer} />
     </>,
   );
-  // 空输入显示单停止按钮；输入后保留停止键并切为排队按钮，且不展示伪造的插话或压缩能力。
+  // 空输入显示单停止按钮；输入后换成排队按钮，且不展示伪造的插话或压缩能力。
   expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "插话" })).toBeNull();
   expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条任务" } });
-  expect(screen.getByRole("button", { name: "停止当前执行" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
   vi.mocked(connection.invoke).mockClear();
   fireEvent.click(screen.getByRole("button", { name: "加入排队" }));
   await waitFor(() =>

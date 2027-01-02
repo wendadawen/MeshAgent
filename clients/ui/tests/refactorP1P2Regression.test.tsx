@@ -348,10 +348,24 @@ describe("P2 边界 Bug 与核心性能不变量回归", () => {
     clearComposerInsert(first!.tick);
     expect(useMesh.getState().composerInsert).toBeNull();
 
-    addPendingSend({ key: "p1", sessionId: "s1", text: "hello", images: [], ts: 100_000 });
+    addPendingSend({
+      key: "p1",
+      sessionId: "s1",
+      text: "hello",
+      images: [],
+      ts: 100_000,
+      mode: "send",
+    });
     consumePendingSend("s1", "hello", 0, undefined, undefined, 96_000);
     expect(hasPendingSends("s1")).toBe(false);
-    addPendingSend({ key: "p2", sessionId: "s1", text: "hello", images: [], ts: 100_000 });
+    addPendingSend({
+      key: "p2",
+      sessionId: "s1",
+      text: "hello",
+      images: [],
+      ts: 100_000,
+      mode: "send",
+    });
     consumePendingSend("s1", "hello", 0, undefined, undefined, 90_000);
     expect(hasPendingSends("s1")).toBe(true);
 

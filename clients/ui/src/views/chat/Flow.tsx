@@ -221,7 +221,7 @@ function FlowBody(props: FlowProps) {
       {pendingSends.length > 0 && (entries.length === 0 || range.end >= last)
         ? pendingSends.map((item) => (
             <div key={`pending:${item.key}`} className={styles.entry}>
-              <UserMessage entry={item} sending />
+              <UserMessage entry={item} steer={item.mode === "steer"} sending />
             </div>
           ))
         : null}

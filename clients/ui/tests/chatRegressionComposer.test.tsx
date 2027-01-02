@@ -307,7 +307,7 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
           interactive
           archived={false}
           onEdit={onEdit}
-          onDelete={noop}
+          onReturn={noop}
           onResume={async () => true}
         />
       </div>,
@@ -429,7 +429,14 @@ describe("焦点同步与新会话首条乐观消息回归", () => {
   });
 
   it("未 loaded 期间乐观气泡不闪加载圈", () => {
-    addPendingSend({ key: "p1", sessionId: "s1", text: "首条提问", images: [], ts: 100 });
+    addPendingSend({
+      key: "p1",
+      sessionId: "s1",
+      text: "首条提问",
+      images: [],
+      ts: 100,
+      mode: "send",
+    });
     loadingBuffers.set("s1", { events: [], stale: false });
     function FlowHarness() {
       const tl = useMesh((s) => s.timelines.s1 ?? EMPTY_TIMELINE);
