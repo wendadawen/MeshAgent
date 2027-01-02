@@ -168,6 +168,14 @@ pub struct GitCommitInfo {
     pub timestamp: i64,
     pub message: String,
     pub refs: Vec<String>,
+    /// 任何远端分支都到不了它，即还没有推送。
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "crate::serde_util::null_as_default"
+    )]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub unpushed: bool,
 }
 
 /// 单次提交改动的文件统计项。
@@ -251,9 +259,12 @@ pub struct GitCompare {
     pub current_branch: Option<String>,
     /// 实际对比的基线分支名（手动指定或自动探测切出分支）。
     pub base_ref: Option<String>,
-    /// 当前分支领先切出点的已提交笔数。
+    /// 当前分支比基线多出的提交数。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub commit_count: u32,
+    /// 基线上有而当前分支没有的提交数。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub behind_count: u32,
     /// 按文件聚合的净改动清单（含已提交、暂存、未暂存与未跟踪新文件）。
     pub files: Vec<GitFileChange>,
     /// 有界 unified diff（按需返回单文件或全量净改动）。

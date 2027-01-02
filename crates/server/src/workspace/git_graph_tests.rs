@@ -61,7 +61,7 @@ async fn detached_head_does_not_emit_pseudo_branch_entry() -> Result<(), Workspa
     let root = dir.path();
     git(root, &["checkout", "--detach", "HEAD"]);
 
-    let graph = load_git_graph(root, Path::new(""), 20, None, None).await?;
+    let graph = load_git_graph(root, Path::new(""), 20, None, None, None).await?;
     assert_eq!(graph.current_branch, None);
     assert_eq!(graph.branches.len(), 1);
     assert_eq!(graph.branches[0].name, "main");
@@ -155,7 +155,7 @@ async fn git_graph_excludes_stash_commits_and_tolerates_deleted_branch_bad_revis
         ],
     );
 
-    let all_graph = load_git_graph(root, Path::new(""), 50, None, None).await?;
+    let all_graph = load_git_graph(root, Path::new(""), 50, None, None, None).await?;
     assert!(!all_graph.commits.is_empty(), "正常分支提交仍应正常返回");
     assert!(
         all_graph
@@ -172,6 +172,7 @@ async fn git_graph_excludes_stash_commits_and_tolerates_deleted_branch_bad_revis
         Path::new(""),
         50,
         Some("deleted-feature-branch"),
+        None,
         None,
     )
     .await?;
@@ -284,7 +285,7 @@ async fn git_graph_hardens_refs_stash_search_unborn_comma_and_conflicts()
     // 1) 空仓库（unborn HEAD）回退 symbolic-ref 返回当前分支名。
     let empty = crate::workspace::test_support::TestDir::new("git-unborn");
     git(empty.path(), &["init", "-b", "main"]);
-    let empty_graph = load_git_graph(empty.path(), Path::new(""), 10, None, None).await?;
+    let empty_graph = load_git_graph(empty.path(), Path::new(""), 10, None, None, None).await?;
     assert_eq!(empty_graph.current_branch.as_deref(), Some("main"));
 
     // 2) 非法 ref/revspec 与 refs/stash 必须被 validate_ref_name 拒绝。
@@ -305,7 +306,7 @@ async fn git_graph_hardens_refs_stash_search_unborn_comma_and_conflicts()
     let dir = init_git_repo("git-graph-hardening", Some("main"));
     let root = dir.path();
     assert!(matches!(
-        load_git_graph(root, Path::new(""), 10, None, Some("foo\0bar")).await,
+        load_git_graph(root, Path::new(""), 10, None, Some("foo\0bar"), None).await,
         Err(WorkspaceError::InvalidPath(_))
     ));
 
@@ -315,7 +316,7 @@ async fn git_graph_hardens_refs_stash_search_unborn_comma_and_conflicts()
     std::fs::write(root.join("comma.txt"), "ok\n")
         .map_err(|e| WorkspaceError::Io(e.to_string()))?;
     git_commit(root, "comma ref commit");
-    let graph = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let graph = load_git_graph(root, Path::new(""), 10, None, None, None).await?;
     let head = graph.commits.first().expect("应存在提交");
     assert!(
         head.refs.iter().any(|r| r == "feat,v1"),
@@ -341,7 +342,7 @@ async fn git_graph_hardens_refs_stash_search_unborn_comma_and_conflicts()
     );
     let stash_sha = run_git(root, &["rev-parse", "refs/stash"]).await?;
     let stash_prefix = &stash_sha.trim()[..8];
-    let searched = load_git_graph(root, Path::new(""), 10, None, Some(stash_prefix)).await?;
+    let searched = load_git_graph(root, Path::new(""), 10, None, Some(stash_prefix), None).await?;
     assert!(
         searched.commits.is_empty(),
         "SHA 前缀搜索不得泄露私有 stash 提交: {:?}",
@@ -406,7 +407,7 @@ async fn load_git_graph_rejects_overlong_search_query() {
     let dir = init_git_repo("git-search-cap", Some("main"));
     let over = "x".repeat(513);
     assert!(matches!(
-        load_git_graph(dir.path(), Path::new(""), 10, None, Some(&over)).await,
+        load_git_graph(dir.path(), Path::new(""), 10, None, Some(&over), None).await,
         Err(WorkspaceError::InvalidPath(_))
     ));
 }
@@ -475,7 +476,7 @@ async fn dirty_line_counts_upstream_and_detached_head() -> Result<(), Box<dyn st
     // 还没有提交：暂存的新文件照样有行数，分支列表为空。
     std::fs::write(root.join("both.txt"), "1\n2\n")?;
     git(root, &["add", "both.txt"]);
-    let unborn = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let unborn = load_git_graph(root, Path::new(""), 10, None, None, None).await?;
     assert_eq!(
         (unborn.dirty_files[0].additions, unborn.detached_sha),
         (2, None)
@@ -489,7 +490,7 @@ async fn dirty_line_counts_upstream_and_detached_head() -> Result<(), Box<dyn st
     std::fs::write(root.join("both.txt"), "1\n")?;
     std::fs::write(root.join("new.txt"), "a\nb\nc\nd\n")?;
     std::fs::write(root.join("bin.dat"), b"\0\x01")?;
-    let graph = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let graph = load_git_graph(root, Path::new(""), 10, None, None, None).await?;
     let counts: Vec<_> = graph
         .dirty_files
         .iter()
@@ -514,9 +515,48 @@ async fn dirty_line_counts_upstream_and_detached_head() -> Result<(), Box<dyn st
     );
 
     git(root, &["checkout", "-q", "--detach"]);
-    let detached = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let detached = load_git_graph(root, Path::new(""), 10, None, None, None).await?;
     let head = run_git(root, &["rev-parse", "--short", "HEAD"]).await?;
     assert_eq!(detached.detached_sha.as_deref(), Some(head.trim()));
     assert!(detached.branches.iter().all(|b| !b.current));
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_totals_unpushed_marks_and_base_range() -> Result<(), WorkspaceError> {
+    let dir = init_git_repo("git-totals", Some("main"));
+    let root = dir.path();
+    // 远端停在初始提交之后的 main 上，随后两边各走各的。
+    git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(root, &["checkout", "-q", "-b", "feat"]);
+    for name in ["a", "b", "c"] {
+        std::fs::write(root.join(name), name).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        git_commit(root, name);
+    }
+    git(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("m"), "m").map_err(|e| WorkspaceError::Io(e.to_string()))?;
+    git_commit(root, "m");
+    git(root, &["checkout", "-q", "feat"]);
+
+    let data = Path::new("");
+    let graph = load_git_graph(root, data, 2, Some("HEAD"), None, None).await?;
+    assert_eq!((graph.commits.len(), graph.total_commits), (2, 4));
+    assert!(graph.commits.iter().all(|c| c.unpushed));
+    let all = load_git_graph(root, data, 20, None, None, None).await?;
+    let pushed: Vec<_> = all.commits.iter().filter(|c| !c.unpushed).collect();
+    assert_eq!((all.total_commits, pushed.len()), (5, 1));
+    // 范围参数只看比基线多出来的提交。
+    let ahead = load_git_graph(root, data, 20, None, None, Some("main")).await?;
+    let messages: Vec<_> = ahead.commits.iter().map(|c| c.message.as_str()).collect();
+    assert_eq!((messages, ahead.total_commits), (vec!["c", "b", "a"], 3));
+    assert!(matches!(
+        load_git_graph(root, data, 20, None, None, Some("--all")).await,
+        Err(WorkspaceError::InvalidPath(_))
+    ));
+
+    let compare = crate::workspace::git::LocalGitOps::with_data_dir(data.into())
+        .git_compare(root, Some("main"), None, false)
+        .await?;
+    assert_eq!((compare.commit_count, compare.behind_count), (3, 1));
     Ok(())
 }

@@ -282,7 +282,16 @@ impl fmt::Debug for Command {
                 limit,
                 branch,
                 search,
-            } => fmt_cmd_struct!(f, "WorkspaceGitGraph", session_id, limit, branch, search),
+                base_ref,
+            } => fmt_cmd_struct!(
+                f,
+                "WorkspaceGitGraph",
+                session_id,
+                limit,
+                branch,
+                search,
+                base_ref
+            ),
             Self::WorkspaceGitDiff {
                 session_id,
                 path,

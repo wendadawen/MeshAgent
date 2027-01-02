@@ -12,6 +12,17 @@ import { buildCompareBaseGroups } from "./gitGraph";
 const MAX_COMPARE_CACHE = 24;
 const FULL_DIFF_CACHE_KEY = "\0__ALL__";
 
+/** 当前分支和基线差多少个提交；没差别返回 null。 */
+export function compareText(summary: GitCompare | null): string | null {
+  if (!summary?.base_ref) return null;
+  const { base_ref: base, commit_count: ahead, behind_count: behind = 0 } = summary;
+  if (ahead > 0) {
+    const less = behind > 0 ? ` · 少 ${behind} 个` : "";
+    return `比 ${base} 多 ${ahead} 个提交${less}`;
+  }
+  return behind > 0 ? `比 ${base} 少 ${behind} 个提交` : null;
+}
+
 export interface CompareDiffView {
   baseRef: string;
   title: string;

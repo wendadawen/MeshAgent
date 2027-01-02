@@ -257,7 +257,7 @@ async fn submodule_malicious_filter_rce_is_blocked_even_with_gitmodules_ignore_n
         .set_modified(std::time::SystemTime::now() + Duration::from_secs(10))?;
 
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let _ = ops.git_graph(&parent, 10, None, None).await?;
+    let _ = ops.git_graph(&parent, 10, None, None, None).await?;
     let _ = ops.git_diff(&parent, GitDiffQuery::default()).await?;
     assert!(
         !marker.exists(),
@@ -265,7 +265,7 @@ async fn submodule_malicious_filter_rce_is_blocked_even_with_gitmodules_ignore_n
     );
 
     std::fs::write(&a_file, "changed inside")?;
-    let graph = ops.git_graph(&parent, 10, None, None).await?;
+    let graph = ops.git_graph(&parent, 10, None, None, None).await?;
     assert!(graph.dirty_files.iter().any(|f| f.path == "sub/a.txt"));
     assert!(!marker.exists());
 
@@ -315,7 +315,7 @@ async fn partial_clone_promisor_lazy_fetch_rce_is_blocked() -> TestRes {
     std::fs::write(repo.join("a.txt"), "modified worktree\n")?;
 
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let _ = ops.git_graph(&repo, 10, None, None).await;
+    let _ = ops.git_graph(&repo, 10, None, None, None).await;
     let _ = ops.git_diff(&repo, GitDiffQuery::default()).await;
     let _ = run_git(&repo, &["show", "-m", "--first-parent", "--patch", "HEAD"]).await;
     assert!(

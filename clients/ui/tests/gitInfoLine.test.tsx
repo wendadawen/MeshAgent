@@ -77,3 +77,58 @@ describe("GitTab 分支信息行", () => {
     expect(line(second.container)).toBe("a1b2c3d已暂存+1");
   });
 });
+
+const commit = (sha: string, author: string, unpushed?: boolean) => ({
+  sha: sha.repeat(40),
+  short_sha: sha.repeat(8),
+  parents: [],
+  author,
+  timestamp: Date.now() - 60_000,
+  message: `提交 ${sha}`,
+  refs: [],
+  unpushed,
+});
+const branches = [
+  { ...current, ahead: 1, behind: 0, upstream: `origin/${BRANCH}` },
+  { name: "main", current: false, remote: false, ahead: 0, behind: 0 },
+];
+const compared = {
+  current_branch: BRANCH,
+  base_ref: "main",
+  commit_count: 42,
+  behind_count: 3,
+  files: [{ path: "src/a.ts", status: "M", additions: 24726, deletions: 15990 }],
+  diff: "",
+  truncated: false,
+};
+
+describe("GitTab 提交页信息行", () => {
+  beforeEach(() => {
+    resetMeshState({ hubId: "hub-1", connection: testConnectedState("hub-1", "Hub 1") });
+    vi.spyOn(workspace, "loadGitGraph").mockResolvedValue({
+      branch: BRANCH,
+      dirty_files: [],
+      branches,
+      commits: [commit("a", "甲", true), commit("b", "乙")],
+      total_commits: 1642,
+    });
+    vi.spyOn(workspace, "loadGitCompare").mockResolvedValue(compared);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("分支、未推送数与比基线多出的提交同一行，点最后一句进入对比", async () => {
+    const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
+    const ahead = await screen.findByRole("button", { name: "比 main 多 42 个提交 · 少 3 个" });
+    expect(line(container)).toBe(`${BRANCH}↑1比 main 多 42 个提交 · 少 3 个`);
+    // 未推送写进悬停说明，不加文字标签；有两位作者时行内带作者。
+    expect(screen.getByRole("button", { name: /提交 a/ }).title).toContain("未推送");
+    expect(screen.getByRole("button", { name: /提交 b/ }).title).not.toContain("未推送");
+    expect(screen.getByRole("button", { name: /提交 a/ }).textContent).toContain("甲");
+    expect(container.querySelectorAll('[class*="hollow"]')).toHaveLength(1);
+    fireEvent.click(ahead);
+    expect(screen.getByRole("tab", { selected: true }).textContent).toContain("对比");
+  });
+});

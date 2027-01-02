@@ -14,17 +14,12 @@ import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { SearchableSelect } from "../../components/SearchableSelect";
-import { relAgo, relCompact } from "../../lib/format";
 import { SIZE, usePrefs } from "../../state/prefs";
 import type { GitBranchInfo, Session } from "../../state/types";
 import { useDismiss, useNow, useSplitPaneDrag } from "../hooks";
 import { FilterInput } from "../../components/FilterInput";
-import {
-  CommitContinuationRail,
-  CommitRail,
-  GitCompareList,
-  GitCommitFilesPanel,
-} from "./GitCommitDetail";
+import { GitCompareList, GitCommitFilesPanel } from "./GitCommitDetail";
+import { GitCommitError, GitCommitList } from "./GitCommitList";
 import { LoadingSpin, PaneError } from "./fileReviewHelpers";
 import { GitBranchName, GitInfoLine, GitSyncState, LineStats } from "./GitInfoLine";
 import {
@@ -34,8 +29,8 @@ import {
   type GitFileList,
 } from "./GitChangedFileTree";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitDiffPanes";
-import { compactCommitRefs } from "./gitGraph";
-import { useGitCompare } from "./useGitCompare";
+import { CURRENT_BRANCH_VALUE } from "./gitGraph";
+import { compareText, useGitCompare } from "./useGitCompare";
 import { fileDiffKey, useGitTabState } from "./useGitTabState";
 import detailStyles from "./GitCommitDetail.module.css";
 import styles from "./GitTab.module.css";
@@ -194,8 +189,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   // 外部（对话或文件预览）点提交 SHA 跳入 Git 时，自动切回「提交」页展示展开详情。
   useEffect(() => {
-    if (git.expandedSha) setSubView("commits");
-  }, [git.expandedSha]);
+    if (git.commitRequestTick > 0) setSubView("commits");
+  }, [git.commitRequestTick]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -259,13 +254,6 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   const toggleSidebar = () => setSidebarOpen((v) => !v);
 
-  const commitErrorFor = (sha: string) => {
-    const failed = git.commitError;
-    return failed?.sha === sha ? (
-      <PaneError text={failed.text} onRetry={() => void git.openCommit(sha, failed.file)} />
-    ) : null;
-  };
-
   const openDirty = git.openDirtyDiff;
   const openCompare = compare.openDiff;
   const closeCompare = compare.closeDiff;
@@ -306,6 +294,10 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   /** 切页时右侧只留属于新页的差异：新列表里有同一个文件就接着看，没有就清空。 */
   const switchView = (next: GitSubView) => {
     setSubView(next);
+    // 在「对比」里点开的提交不在当前提交图里时，不带到「提交」页顶部。
+    if (next === "commits" && effectiveView === "compare" && !expandedInGraph) {
+      git.setExpandedSha(null);
+    }
     const path = dirtyPath ?? git.activeFileDiff?.path ?? comparePath;
     if (!showingSub || next === effectiveView) return;
     const commit = git.expandedSha ? git.commitDetails.get(git.expandedSha) : undefined;
@@ -346,7 +338,22 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   );
   const currentBranch = git.graph?.branches.find((b) => b.current && !b.remote);
   const headName = git.graph?.branch ?? git.graph?.detached_sha;
+  const viewedBranch = git.graph?.branches.find(
+    (b) => !b.remote && b.name === git.activeBranchValue,
+  );
+  // 只在看当前分支时和基线比；基线就是自己的上游时，↑↓ 已经说清楚了。
+  const viewingCurrent =
+    git.selectedBranch === CURRENT_BRANCH_VALUE || git.selectedBranch === currentBranch?.name;
+  const aheadText =
+    viewingCurrent && compare.visible && compare.summary?.base_ref !== currentBranch?.upstream
+      ? compareText(compare.summary)
+      : null;
   const compareList = useGitFileList(compareItems, compare.baseRef ?? "");
+
+  const selectCommitFile = (sha: string, path: string) => {
+    compare.closeDiff();
+    git.fetchSingleFileDiff(sha, path);
+  };
 
   const diffPane = git.dirtyDiff ? (
     <GitDirtyDiffPane
@@ -602,19 +609,29 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             ) : (
               <>
                 {graphReady ? (
-                  <div className={styles.branchRow}>
-                    <SearchableSelect
-                      value={git.activeBranchValue}
-                      groups={git.branchGroups}
-                      icon="branch"
-                      sheetTitle="切换分支"
-                      wide
-                      wrapOptions
-                      searchPlaceholder="搜索分支…"
-                      emptyText="没有匹配的分支"
-                      onChange={git.selectBranch}
-                    />
-                  </div>
+                  <GitInfoLine>
+                    <div className={styles.branchPick}>
+                      <SearchableSelect
+                        value={git.activeBranchValue}
+                        groups={git.branchGroups}
+                        sheetTitle="切换分支"
+                        wrapOptions
+                        searchPlaceholder="搜索分支…"
+                        emptyText="没有匹配的分支"
+                        onChange={git.selectBranch}
+                      />
+                    </div>
+                    <GitSyncState branch={viewedBranch} />
+                    {aheadText ? (
+                      <button
+                        type="button"
+                        className={styles.compareLink}
+                        onClick={() => switchView("compare")}
+                      >
+                        {aheadText}
+                      </button>
+                    ) : null}
+                  </GitInfoLine>
                 ) : null}
                 {standaloneDetail ? (
                   <GitCommitFilesPanel
@@ -628,17 +645,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         : null
                     }
                     standalone
-                    onSelectFile={(path) => {
-                      compare.closeDiff();
-                      git.fetchSingleFileDiff(standaloneDetail.sha, path);
-                    }}
+                    onSelectFile={(path) => selectCommitFile(standaloneDetail.sha, path)}
                     onClose={() => git.setExpandedSha(null)}
                   />
                 ) : git.expandedSha && !expandedInGraph ? (
                   git.loadingCommitSha === git.expandedSha ? (
                     <div className={chrome.paneEmpty}>正在加载提交文件…</div>
                   ) : (
-                    commitErrorFor(git.expandedSha)
+                    <GitCommitError git={git} sha={git.expandedSha} />
                   )
                 ) : null}
 
@@ -649,101 +663,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     <div className={chrome.paneEmpty}>暂无提交记录</div>
                   )
                 ) : (
-                  <div className={styles.commitCard}>
-                    {git.rows.map((row) => {
-                      const { commit } = row;
-                      const age = relAgo(commit.timestamp, now);
-                      const summary = [commit.short_sha, commit.author, age].join(" · ");
-                      const isExpanded = git.expandedSha === commit.sha;
-                      const expandedDetail = isExpanded
-                        ? git.commitDetails.get(commit.sha)
-                        : undefined;
-                      const compactRefs = compactCommitRefs(commit.refs);
-                      // 宽屏左栏已由顶栏标明当前分支，行内仅在存在其他分支或标签时展示，避免长分支名挤碎提交标题。
-                      const inlineRef =
-                        splitGit && compactRefs.length > 0
-                          ? (compactRefs.find(
-                              (r) =>
-                                r.label !== git.activeBranchValue &&
-                                r.label !== `HEAD -> ${git.activeBranchValue}`,
-                            ) ?? null)
-                          : null;
-                      return (
-                        <div key={commit.sha} className={styles.commitItem}>
-                          <button
-                            type="button"
-                            className={
-                              isExpanded
-                                ? `${styles.commitRow} ${styles.commitRowOpen}`
-                                : styles.commitRow
-                            }
-                            aria-expanded={isExpanded}
-                            title={[commit.message, summary, ...commit.refs].join("\n")}
-                            onClick={() => void git.openCommit(commit.sha, undefined, true)}
-                          >
-                            <CommitRail row={row} compact={splitGit} />
-                            <div className={styles.commitContent}>
-                              <div className={styles.commitMain}>
-                                <span className={styles.commitText}>{commit.message}</span>
-                                {inlineRef ? (
-                                  <span className={styles.refInline} title={inlineRef.title}>
-                                    {inlineRef.label}
-                                  </span>
-                                ) : null}
-                                <span className={styles.commitAge}>
-                                  {relCompact(commit.timestamp, now)}
-                                </span>
-                              </div>
-                              {!splitGit && compactRefs.length > 0 ? (
-                                <div className={styles.refRow}>
-                                  {compactRefs.map((ref) => (
-                                    <span
-                                      key={ref.key}
-                                      className={styles.refPill}
-                                      title={ref.title}
-                                    >
-                                      <span className={styles.refPillText}>{ref.label}</span>
-                                      {ref.remote ? (
-                                        <span className={styles.refPillRemote}>{ref.remote}</span>
-                                      ) : null}
-                                    </span>
-                                  ))}
-                                </div>
-                              ) : null}
-                            </div>
-                          </button>
-
-                          {isExpanded ? (
-                            <div className={styles.expandedWrap}>
-                              <CommitContinuationRail row={row} />
-                              {expandedDetail ? (
-                                <GitCommitFilesPanel
-                                  sessionId={session.id}
-                                  detail={expandedDetail}
-                                  repoPrefix={git.graph?.repo_prefix}
-                                  now={now}
-                                  compact={splitGit}
-                                  rowSubject={commit.message}
-                                  selectedFile={
-                                    git.activeFileDiff?.sha === expandedDetail.sha
-                                      ? git.activeFileDiff.path
-                                      : null
-                                  }
-                                  onSelectFile={(path) => {
-                                    compare.closeDiff();
-                                    git.fetchSingleFileDiff(expandedDetail.sha, path);
-                                  }}
-                                />
-                              ) : git.loadingCommitSha === commit.sha ? (
-                                <div className={styles.expandedLoading}>正在读取变更文件…</div>
-                              ) : (
-                                commitErrorFor(commit.sha)
-                              )}
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                  <GitCommitList
+                    sessionId={session.id}
+                    git={git}
+                    rows={git.rows}
+                    split={splitGit}
+                    now={now}
+                    onSelectFile={selectCommitFile}
+                  >
                     {hasMoreCommits ? (
                       <div ref={moreSentinelRef} className={styles.moreBar}>
                         {git.loading ? (
@@ -768,7 +695,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         )}
                       </div>
                     ) : null}
-                  </div>
+                  </GitCommitList>
                 )}
               </>
             )}

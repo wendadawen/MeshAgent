@@ -154,6 +154,7 @@ fn heavy_read_commands_include_workspace_search_and_git_graph() {
         limit: Some(100),
         branch: None,
         search: None,
+        base_ref: None,
     }));
     assert!(!super::is_heavy_read_command(&Command::ListSessions {
         include_archived: false,

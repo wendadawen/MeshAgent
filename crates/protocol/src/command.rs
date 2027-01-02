@@ -350,6 +350,10 @@ pub enum Command {
         branch: Option<String>,
         #[serde(default)]
         search: Option<String>,
+        /// 只看比这个分支多出来的提交（`base_ref..branch`，`branch` 缺省为 `HEAD`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        base_ref: Option<String>,
     },
     /// 查询工作区或提交区间的有界 diff（`path` 为空时返回工作区全部改动）。
     WorkspaceGitDiff {

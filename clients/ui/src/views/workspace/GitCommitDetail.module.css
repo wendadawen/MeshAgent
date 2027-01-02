@@ -53,10 +53,18 @@
   paint-order: stroke;
 }
 
-.merge {
+.hollow {
   fill: var(--color-bg);
   stroke: currentColor;
-  stroke-width: 1.45;
+  stroke-width: 1.5;
+}
+
+.core {
+  fill: currentColor;
+}
+
+.coreHole {
+  fill: var(--color-bg);
 }
 
 .changeList {
@@ -109,6 +117,12 @@
   white-space: nowrap;
 }
 
+.expandedCount {
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
 .emptyFiles {
   padding: 6px 2px;
   font-size: var(--fs-sm);
@@ -137,7 +151,11 @@
 
 .detailTruncated {
   flex: none;
+  margin: 2px 0;
   padding: 6px 12px 0;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--color-text-3);
 }
 
 .moreAnchor {
@@ -249,26 +267,6 @@
   color: var(--color-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.sectionLabel {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 2px 0;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text-3);
-}
-
-.totalStats {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
 }
 
 .fileList {

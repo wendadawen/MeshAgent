@@ -174,6 +174,7 @@ pub(super) fn parse_commits(log_out: &str) -> Vec<GitCommitInfo> {
             timestamp,
             message,
             refs,
+            unpushed: false,
         });
     }
     commits

@@ -63,7 +63,7 @@ async fn git_graph_and_detail_handle_ctrl_chars_and_large_timestamps() -> TestRe
     let sha = run_git(repo, &["rev-parse", "HEAD"])?;
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
 
-    let graph = ops.git_graph(repo, 20, None, None).await?;
+    let graph = ops.git_graph(repo, 20, None, None, None).await?;
     assert_eq!(graph.commits.len(), 1, "控制字符不得伪造额外提交节点");
     assert_eq!(graph.commits[0].sha, sha);
     assert!(graph.commits[0].message.contains("fake"));
@@ -151,7 +151,7 @@ async fn git_rejects_blob_sha_peels_annotated_tag_and_resolves_subdir_same_name(
         ops.git_commit_detail(repo, &blob_sha, None).await.is_err(),
         "不得把敏感 Blob SHA 当作提交返回内容"
     );
-    let search_blob = ops.git_graph(repo, 10, None, Some(&blob_sha)).await?;
+    let search_blob = ops.git_graph(repo, 10, None, Some(&blob_sha), None).await?;
     assert!(search_blob.commits.is_empty());
 
     std::fs::write(repo.join("same.txt"), "root-v2\n")?;
@@ -186,7 +186,7 @@ async fn git_tolerates_head_filename_sha256_unborn_binary_tail_and_diff_header_i
     std::fs::write(repo.join("HEAD"), "not a ref\n")?;
     std::fs::write(repo.join(short), "not a sha\n")?;
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let graph = ops.git_graph(repo, 10, None, Some(short)).await?;
+    let graph = ops.git_graph(repo, 10, None, Some(short), None).await?;
     assert_eq!(graph.commits.len(), 1);
     assert_eq!(graph.commits[0].sha, sha);
     let detail = ops.git_commit_detail(repo, short, None).await?;
@@ -257,7 +257,7 @@ async fn git_tolerates_head_filename_sha256_unborn_binary_tail_and_diff_header_i
         run_git(r256, &["commit", "-m", "first256"])?;
         let full64 = run_git(r256, &["rev-parse", "HEAD"])?;
         assert_eq!(full64.len(), 64);
-        let found = ops.git_graph(r256, 10, None, Some(&full64)).await?;
+        let found = ops.git_graph(r256, 10, None, Some(&full64), None).await?;
         assert_eq!(found.commits.len(), 1);
         assert_eq!(found.commits[0].sha, full64);
     }
@@ -296,7 +296,7 @@ async fn git_survives_unrelated_non_utf8_filename() -> TestRes {
 
     std::fs::write(repo.join("good.txt"), "ok\n")?;
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let graph = ops.git_graph(repo, 10, None, None).await?;
+    let graph = ops.git_graph(repo, 10, None, None, None).await?;
     assert!(graph.dirty_files.iter().any(|f| f.path == "good.txt"));
     let diff = ops
         .git_diff(

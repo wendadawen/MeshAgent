@@ -89,7 +89,7 @@ describe("Git 提交图布局与按需单文件 Diff", () => {
     const panel = detailMsg.closest('[data-commit-files="topic"]');
     expect(panel).toBeTruthy();
     expect(within(panel as HTMLElement).getByText(/测试作者/)).toBeTruthy();
-    expect(within(panel as HTMLElement).getByText("修改了 0 个文件")).toBeTruthy();
+    expect(within(panel as HTMLElement).getByText("0 个文件")).toBeTruthy();
     fireEvent.click(topic);
     expect(screen.queryByText("主题分支完整说明")).toBeNull();
   });
@@ -161,7 +161,7 @@ describe("Git 提交图布局与按需单文件 Diff", () => {
     });
     const { container } = render(<GitTab session={session} />);
     fireEvent.click(await screen.findByRole("button", { name: /提交 big1/ }));
-    expect(await screen.findByText("修改了 2 个文件")).toBeTruthy();
+    expect(await screen.findByText("2 个文件")).toBeTruthy();
     expect(screen.getByText("report.html")).toBeTruthy();
     expect(screen.getByText("工作日志.md")).toBeTruthy();
     expect(container.textContent).not.toContain("+新增日志行");
@@ -172,7 +172,7 @@ describe("Git 提交图布局与按需单文件 Diff", () => {
     expect(screen.queryByText("改动太多，只显示了前面一部分")).toBeNull();
 
     fireEvent.click(screen.getByTitle("返回"));
-    expect(screen.getByText("修改了 2 个文件")).toBeTruthy();
+    expect(screen.getByText("2 个文件")).toBeTruthy();
     fireEvent.click(screen.getByTitle("docs/dev/工作日志.md"));
     await waitFor(() => expect(container.textContent).toContain("+新增日志行"));
     expect(loadCommit).toHaveBeenCalledTimes(2);

@@ -196,11 +196,12 @@ pub(super) async fn git_graph(
     limit: Option<u32>,
     branch: Option<&str>,
     search: Option<&str>,
+    base_ref: Option<&str>,
 ) -> Result<Reply, ErrorPayload> {
     let root = session_root_dir(state, session_id).await?;
     let data = state
         .git
-        .git_graph(&root, limit.unwrap_or(80), branch, search)
+        .git_graph(&root, limit.unwrap_or(80), branch, search, base_ref)
         .await?;
     Ok(Reply::WorkspaceGitGraph {
         current_branch: data.current_branch,
@@ -210,6 +211,7 @@ pub(super) async fn git_graph(
         detached_sha: data.detached_sha,
         branches: data.branches,
         commits: data.commits,
+        total_commits: data.total_commits,
     })
 }
 

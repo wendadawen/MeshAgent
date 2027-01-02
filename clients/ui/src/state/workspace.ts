@@ -32,6 +32,7 @@ export interface GitGraphResult {
   detached_sha?: string;
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
+  total_commits?: number;
 }
 
 interface GitDiffResult {
@@ -116,9 +117,17 @@ export async function loadGitGraph(
   limit = 80,
   branch: string | null = null,
   search: string | null = null,
+  baseRef?: string,
 ): Promise<GitGraphResult> {
   const reply = await call(
-    { type: "workspace_git_graph", session_id: sessionId, limit, branch, search },
+    {
+      type: "workspace_git_graph",
+      session_id: sessionId,
+      limit,
+      branch,
+      search,
+      ...(baseRef ? { base_ref: baseRef } : {}),
+    },
     "workspace_git_graph",
   );
   return {
@@ -129,6 +138,7 @@ export async function loadGitGraph(
     detached_sha: reply.detached_sha,
     branches: reply.branches,
     commits: reply.commits,
+    total_commits: reply.total_commits,
   };
 }
 

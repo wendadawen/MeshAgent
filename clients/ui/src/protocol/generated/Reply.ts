@@ -67,4 +67,8 @@ repo_prefix?: string, dirty_files: Array<GitStatusFile>, dirty_dirs?: Array<stri
 /**
  * 分离 HEAD 时当前提交的短哈希。
  */
-detached_sha?: string, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, source: GitDiffSource, has_unstaged?: boolean, has_staged?: boolean, commit?: GitDiffCommitRef, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "workspace_git_compare" } & GitCompare | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "hub_storage" } & HubStorageStats | { "type": "hub_storage_cleanup" } & HubStorageCleanupResult | { "type": "web_remote_snapshot" } & RemoteBrowserSnapshot;
+detached_sha?: string, branches: Array<GitBranchInfo>, commits: Array<GitCommitInfo>, 
+/**
+ * 所看范围的提交总数，不受条数上限与搜索影响。
+ */
+total_commits: number, } | { "type": "workspace_git_diff", diff: string, truncated: boolean, source: GitDiffSource, has_unstaged?: boolean, has_staged?: boolean, commit?: GitDiffCommitRef, } | { "type": "workspace_git_commit" } & GitCommitDetail | { "type": "workspace_git_compare" } & GitCompare | { "type": "session_process_tree", processes: Array<SessionProcessEntry>, } | { "type": "bg_tasks", tasks: Array<BgTaskInfo>, } | { "type": "bg_task_log", task_id: string, log: string, truncated: boolean, } | { "type": "server_log", path: string, content: string, truncated: boolean, size_bytes: number, } | { "type": "hub_storage" } & HubStorageStats | { "type": "hub_storage_cleanup" } & HubStorageCleanupResult | { "type": "web_remote_snapshot" } & RemoteBrowserSnapshot;

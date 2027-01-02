@@ -44,6 +44,7 @@ pub struct GitGraphData {
     pub detached_sha: Option<String>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,
+    pub total_commits: u32,
 }
 
 /// 工作区或提交区间 Diff 查询参数。

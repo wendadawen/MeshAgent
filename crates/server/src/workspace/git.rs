@@ -44,8 +44,9 @@ impl LocalGitOps {
         limit: u32,
         branch: Option<&str>,
         search: Option<&str>,
+        base_ref: Option<&str>,
     ) -> Result<GitGraphData, WorkspaceError> {
-        git_graph::load_git_graph(dir, &self.data_dir, limit, branch, search).await
+        git_graph::load_git_graph(dir, &self.data_dir, limit, branch, search, base_ref).await
     }
 
     pub async fn git_diff(

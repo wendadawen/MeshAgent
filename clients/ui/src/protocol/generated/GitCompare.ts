@@ -10,9 +10,13 @@ export type GitCompare = { current_branch: string | null,
  */
 base_ref: string | null, 
 /**
- * 当前分支领先切出点的已提交笔数。
+ * 当前分支比基线多出的提交数。
  */
 commit_count: number, 
+/**
+ * 基线上有而当前分支没有的提交数。
+ */
+behind_count: number, 
 /**
  * 按文件聚合的净改动清单（含已提交、暂存、未暂存与未跟踪新文件）。
  */

@@ -102,6 +102,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             limit: Some(20),
             branch: None,
             search: None,
+            base_ref: None,
         },
         Reply::WorkspaceGitGraph { dirty_files, commits, .. } => (dirty_files, commits)
     );
@@ -397,6 +398,7 @@ async fn subdir_project_git_status_and_diff_match_exact_files() -> Result<(), St
             limit: Some(20),
             branch: None,
             search: None,
+            base_ref: None,
         },
         ErrorCode::Workspace,
     )

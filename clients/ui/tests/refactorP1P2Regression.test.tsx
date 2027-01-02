@@ -238,6 +238,7 @@ describe("P1 Bug 修复回归", () => {
       current_branch: "feat/a",
       merge_base: "abc1234",
       commit_count: 1,
+      behind_count: 0,
       files: [{ path: "a.ts", status: "M", additions: 1, deletions: 0 }],
       diff: opts?.includeDiff ? "@@ -1 +1 @@\n-a\n+b\n" : "",
       truncated: false,

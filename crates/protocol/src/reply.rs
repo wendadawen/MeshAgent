@@ -159,6 +159,9 @@ pub enum Reply {
         detached_sha: Option<String>,
         branches: Vec<GitBranchInfo>,
         commits: Vec<GitCommitInfo>,
+        /// 所看范围的提交总数，不受条数上限与搜索影响。
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+        total_commits: u32,
     },
     WorkspaceGitDiff {
         diff: String,
@@ -308,6 +311,7 @@ impl fmt::Debug for Reply {
                 detached_sha,
                 branches,
                 commits,
+                total_commits,
             } => fmt_reply_struct!(
                 f,
                 "WorkspaceGitGraph",
@@ -317,7 +321,8 @@ impl fmt::Debug for Reply {
                 dirty_dirs,
                 detached_sha,
                 branches,
-                commits
+                commits,
+                total_commits
             ),
             Self::WorkspaceGitDiff {
                 diff,

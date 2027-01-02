@@ -405,6 +405,7 @@ async fn dispatch_inner(
             limit,
             branch,
             search,
+            base_ref,
         } => {
             let active = require_active_session(state, &session_id).await?;
             workspace::git_graph(
@@ -413,6 +414,7 @@ async fn dispatch_inner(
                 limit,
                 branch.as_deref(),
                 search.as_deref(),
+                base_ref.as_deref(),
             )
             .await
         }

@@ -125,7 +125,7 @@ describe("GitTab 与提交详情竞态、安全显示与分支切换回归", () 
 
     const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
     fireEvent.click(await screen.findByRole("button", { name: /feat: first/ }));
-    await screen.findByText("修改了 1 个文件");
+    await screen.findByText("1 个文件");
     expect(container.querySelector('line[y1="0"][y2="100%"]')).toBeTruthy();
   });
 

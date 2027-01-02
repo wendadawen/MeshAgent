@@ -47,6 +47,7 @@ describe("GitTab 对比改动独立切页", () => {
             current_branch: "feat/login",
             base_ref: base,
             commit_count: 2,
+            behind_count: 0,
             files: [],
             diff: `--- a/${opts.path}\n+++ b/${opts.path}\n@@ -1 +1,2 @@\n line\n+from ${base} -> ${opts.path}\n`,
             truncated: false,
@@ -57,6 +58,7 @@ describe("GitTab 对比改动独立切页", () => {
             current_branch: "feat/login",
             base_ref: base,
             commit_count: 2,
+            behind_count: 0,
             files: [],
             diff: `--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n line\n+full diff vs ${base}\n`,
             truncated: false,
@@ -66,6 +68,7 @@ describe("GitTab 对比改动独立切页", () => {
           current_branch: "feat/login",
           base_ref: base,
           commit_count: 2,
+          behind_count: 0,
           files:
             base === "release/v2"
               ? [{ path: "src/release.ts", status: "A", additions: 10, deletions: 0 }]
@@ -139,6 +142,7 @@ describe("GitTab 对比改动独立切页", () => {
       current_branch: "feat/big",
       base_ref: "main",
       commit_count: 1,
+      behind_count: 0,
       files: manyFiles,
       diff: "",
       truncated: false,

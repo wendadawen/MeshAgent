@@ -162,6 +162,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
           ],
           commits,
+          total_commits: commits.length,
         };
       }
       case "workspace_git_diff": {
@@ -200,6 +201,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
             current_branch: "main",
             base_ref: base,
             commit_count: 1,
+            behind_count: 0,
             files: [],
             diff: `--- a/${command.path}\n+++ b/${command.path}\n@@ -1 +1,2 @@\n //! Hub\n+println!("branch net change");\n`,
             truncated: false,
@@ -210,6 +212,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           current_branch: "main",
           base_ref: base,
           commit_count: 1,
+          behind_count: 0,
           files: command.include_diff ? [] : files,
           diff: command.include_diff
             ? `--- a/${DIRTY_PATH}\n+++ b/${DIRTY_PATH}\n@@ -1 +1,2 @@\n //! Hub\n+println!("branch net change");\n`

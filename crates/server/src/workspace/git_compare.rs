@@ -137,6 +137,16 @@ fn is_default_name(name: &str, local_default: Option<&str>, remote_default: Opti
         || STANDARD_DEFAULT_NAMES.contains(&name)
 }
 
+/// `base...HEAD` 两边各自独有的提交数：`(落后, 领先)`。
+async fn left_right_count(repo_root: &Path, base: &str) -> Option<(u32, u32)> {
+    let range = format!("{base}...HEAD");
+    let out = run_git_stdout(repo_root, &["rev-list", "--left-right", "--count", &range])
+        .await
+        .ok()?;
+    let mut parts = out.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 /// 智能探测「切出来的分支」：
 /// 1) 当前分支 reflog 的 `branch: Created from <src>` 真实切出记录；
 /// 2) 若当前即默认主分支，优先对比上游追踪分支（如 `origin/main`）；
@@ -236,19 +246,7 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
             break;
         }
         checked += 1;
-        let range = format!("{cand}...HEAD");
-        let Ok(out) = run_git(repo_root, &["rev-list", "--left-right", "--count", &range]).await
-        else {
-            continue;
-        };
-        if !out.ok {
-            continue;
-        }
-        let mut parts = out.stdout.split_whitespace();
-        let (Some(b_str), Some(a_str)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let (Ok(behind), Ok(ahead)) = (b_str.parse::<u32>(), a_str.parse::<u32>()) else {
+        let Some((behind, ahead)) = left_right_count(repo_root, &cand).await else {
             continue;
         };
         // 严格过滤由当前分支切出的下游子分支（HEAD 是其真祖先）。
@@ -268,13 +266,13 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
 fn empty_compare(
     current_branch: Option<String>,
     base_ref: Option<String>,
-    commit_count: u32,
     note: impl Into<String>,
 ) -> GitCompare {
     GitCompare {
         current_branch,
         base_ref,
-        commit_count,
+        commit_count: 0,
+        behind_count: 0,
         files: Vec::new(),
         diff: String::new(),
         truncated: false,
@@ -377,7 +375,7 @@ pub(super) async fn load_git_compare(
         })
         .transpose()?;
     let Some(repo_root) = resolve_repo_root(dir).await? else {
-        return Ok(empty_compare(None, None, 0, "当前目录不是 Git 仓库"));
+        return Ok(empty_compare(None, None, "当前目录不是 Git 仓库"));
     };
 
     let current_branch = read_current_branch(&repo_root).await;
@@ -389,29 +387,26 @@ pub(super) async fn load_git_compare(
         return Ok(empty_compare(
             current_branch,
             None,
-            0,
             "未找到可对比的基线分支",
         ));
     };
 
-    let merge_base = match run_git_stdout(&repo_root, &["merge-base", &base, "HEAD"]).await {
+    let merge_base_args = ["merge-base", &base, "HEAD"];
+    let (merge_base_res, counts) = tokio::join!(
+        run_git_stdout(&repo_root, &merge_base_args),
+        left_right_count(&repo_root, &base),
+    );
+    let merge_base = match merge_base_res {
         Ok(out) if !out.trim().is_empty() => out.trim().to_owned(),
         _ => {
             return Ok(empty_compare(
                 current_branch,
                 Some(base.clone()),
-                0,
                 format!("无法定位与 {base} 的共同基线"),
             ));
         }
     };
-
-    let count_range = format!("{merge_base}..HEAD");
-    let commit_count = run_git_stdout(&repo_root, &["rev-list", "--count", &count_range])
-        .await
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let (behind_count, commit_count) = counts.unwrap_or_default();
 
     if let Some(p) = clean_path.as_deref() {
         let (diff, truncated) =
@@ -420,6 +415,7 @@ pub(super) async fn load_git_compare(
             current_branch,
             base_ref: Some(base),
             commit_count,
+            behind_count,
             files: Vec::new(),
             diff,
             truncated,
@@ -439,6 +435,7 @@ pub(super) async fn load_git_compare(
             current_branch,
             base_ref: Some(base),
             commit_count,
+            behind_count,
             files: Vec::new(),
             diff,
             truncated: diff_capped,
@@ -502,6 +499,7 @@ pub(super) async fn load_git_compare(
         current_branch,
         base_ref: Some(base),
         commit_count,
+        behind_count,
         files,
         diff: String::new(),
         truncated: partial || status_capped || numstat_capped,

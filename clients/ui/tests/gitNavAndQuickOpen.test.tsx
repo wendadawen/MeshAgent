@@ -109,6 +109,7 @@ describe("GitTab 三切页与连续翻阅", () => {
       current_branch: "dev",
       base_ref: "main",
       commit_count: 1,
+      behind_count: 0,
       files: [{ path: "both.ts", status: "M", additions: 1, deletions: 0 }],
       diff: opts?.path ? `@@ -1 +1 @@\n+分支 ${opts.path}` : "",
       truncated: false,
