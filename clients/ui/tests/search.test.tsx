@@ -280,14 +280,12 @@ describe("搜索与筛选能力", () => {
         },
       ],
     });
-    const { getAllByText, getByText } = render(
-      <QuotaPopover currentProvider="agy" currentModel="gemini-3" />,
-    );
+    const { getAllByText, getByText } = render(<QuotaPopover />);
     // 厂商标题与重复 plan_label 去重后只出现一次 "Antigravity"
     expect(getAllByText("Antigravity").length).toBe(1);
     expect(getByText("Gemini · 7 天")).toBeTruthy();
-    expect(getByText("剩余 100%")).toBeTruthy();
-    expect(getByText(/6 天 23 小时后重置/)).toBeTruthy();
+    expect(getByText("100%")).toBeTruthy();
+    expect(getByText("6 天 23 小时")).toBeTruthy();
   });
 
   it("ToolCard 截断超长单行命令顶栏摘要与展开预览，防止 WebKit ellipsis 溢出空白", () => {

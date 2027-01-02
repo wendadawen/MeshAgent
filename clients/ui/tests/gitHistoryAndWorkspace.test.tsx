@@ -349,11 +349,9 @@ describe("工作区套件、提问卡片与服务日志", () => {
       return rawInvoke(hubId, cmd);
     });
     try {
-      const view = render(<QuotaPopover currentProvider="codex" currentModel="gpt-5" />);
+      const view = render(<QuotaPopover />);
       await view.findByText("正在读取各 Agent 官方额度…");
-      expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(
-        true,
-      );
+      expect((view.getByTitle("刷新中…") as HTMLButtonElement).disabled).toBe(true);
 
       await waitFor(() => expect(release).not.toBeNull());
       await act(async () => {
@@ -362,16 +360,14 @@ describe("工作区套件、提问卡片与服务日志", () => {
       });
       await view.findByText("Claude Code");
       await view.findByText("首轮对话后同步");
-      const refreshBtn = (await view.findByRole("button", { name: "刷新" })) as HTMLButtonElement;
+      const refreshBtn = (await view.findByTitle("刷新")) as HTMLButtonElement;
       expect(refreshBtn.disabled).toBe(false);
       expect(view.queryByText("会话用量排行（近 7 天）")).toBeNull();
       expect(view.queryByText(useMesh.getState().sessions[0]!.title)).toBeNull();
 
       fireEvent.click(refreshBtn);
       await waitFor(() => {
-        expect((view.getByRole("button", { name: "刷新中…" }) as HTMLButtonElement).disabled).toBe(
-          true,
-        );
+        expect((view.getByTitle("刷新中…") as HTMLButtonElement).disabled).toBe(true);
         expect(release).not.toBeNull();
       });
       await act(async () => {
@@ -379,9 +375,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
         release = null;
       });
       await waitFor(() =>
-        expect((view.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(
-          false,
-        ),
+        expect((view.getByTitle("刷新") as HTMLButtonElement).disabled).toBe(false),
       );
 
       const commandTypes = invokeSpy.mock.calls.map((c) => c[1].type);

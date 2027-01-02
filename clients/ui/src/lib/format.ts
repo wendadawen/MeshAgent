@@ -196,7 +196,7 @@ export function tokens(n: number): string {
   return `${(v / 1e6).toFixed(2).replace(/\.0+$|(\.\d*[1-9])0+$/, "$1")}M`;
 }
 
-/** 距额度重置的友好倒计时（如「2 小时 20 分后重置」「5 天 18 小时后重置」）。 */
+/** 距额度重置还有多久（如「2 小时 20 分」「5 天 18 小时」）。 */
 export function formatResetIn(resetsAt: number | null, now: number): string | null {
   if (resetsAt === null || !toValidDate(resetsAt) || !toValidDate(now)) return null;
   const diffMs = resetsAt - now;
@@ -206,9 +206,9 @@ export function formatResetIn(resetsAt: number | null, now: number): string | nu
   const days = Math.floor(totalMins / (60 * 24));
   const hours = Math.floor((totalMins % (60 * 24)) / 60);
   const mins = totalMins % 60;
-  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
-  if (hours > 0) return mins > 0 ? `${hours} 小时 ${mins} 分后重置` : `${hours} 小时后重置`;
-  return `${mins} 分钟后重置`;
+  if (days > 0) return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+  if (hours > 0) return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+  return `${mins} 分钟`;
 }
 
 /** 上下文上限「256k / 1M」 */

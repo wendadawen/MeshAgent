@@ -1,176 +1,113 @@
-/* 官方额度明细区块样式：随弹层或移动端抽屉自然排版。 */
+/* 官方额度明细：各家一段、每个额度一行，四列对齐。 */
 
 .wrap {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
   min-width: 0;
-  padding-top: 2px;
+  padding: 2px 8px 6px;
 }
 
 .head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 28px;
-  padding: 2px 2px 0;
+  height: 24px;
 }
 
 .headTitle {
   font-size: var(--fs-2xs);
   font-weight: 500;
-  color: var(--color-text-4);
+  color: var(--color-text-3);
 }
 
 .empty {
-  padding: 10px 2px;
+  padding: 10px 0;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
   text-align: center;
 }
 
-.list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 240px;
-  overflow-x: hidden;
-  overflow-y: auto;
-}
-
-.item {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-  padding: 7px 9px;
-  border-radius: var(--radius-md);
-  background: var(--color-surface-sub);
-}
-
-.itemCur {
-  box-shadow: inset 0 0 0 1px var(--color-accent-ring);
-}
-
 .itemHead {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  gap: 8px;
+  height: 26px;
 }
 
 .vendor {
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text);
+  font-size: var(--fs-ui);
+  font-weight: 600;
 }
 
-.fallback {
-  font-size: var(--fs-sm);
+.plan,
+.staleHint {
+  font-size: var(--fs-2xs);
   color: var(--color-text-3);
+  white-space: nowrap;
 }
 
 .staleHint {
   margin-left: auto;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
-  white-space: nowrap;
 }
 
-.compact {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.compactItem {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.compactRow {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
+.row {
+  display: grid;
+  grid-template-columns: 124px minmax(0, 1fr) 62px 76px;
+  column-gap: 8px;
+  align-items: center;
+  min-height: 24px;
   font-size: var(--fs-sm);
 }
 
-.compactLabel {
-  flex: 1;
-  min-width: 0;
+.label {
   overflow: hidden;
   color: var(--color-text-2);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.compactMeta {
-  display: inline-flex;
-  flex: none;
-  align-items: baseline;
-  gap: 6px;
-  font-family: var(--font-mono);
-  white-space: nowrap;
-}
-
 .pct {
-  font-weight: 600;
-  color: var(--color-text);
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
 }
 
-.pctLow {
-  font-weight: 600;
+.paceWarn {
+  font-size: var(--fs-2xs);
   color: var(--color-warn-fg);
 }
 
-.pctZero {
-  font-weight: 600;
-  color: var(--color-err-fg);
-}
-
-.na {
-  color: var(--color-text-3);
-}
-
 .reset {
-  font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  line-height: 1.3;
+  color: var(--color-text-3);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.detail {
+  grid-column: 2 / -1;
+  font-size: var(--fs-2xs);
   color: var(--color-text-3);
   text-align: right;
 }
 
-.detail {
-  font-size: var(--fs-2xs);
-  line-height: 1.35;
+.fallback {
+  font-size: var(--fs-sm);
+  line-height: 24px;
   color: var(--color-text-3);
 }
 
-.paceWarn {
-  font-family: var(--font-sans);
-  font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-warn-fg);
-  white-space: nowrap;
-}
-
+/* 手机抽屉自带标题，且打开即刷新，不再占一行放刷新按钮。 */
 @media (max-width: 959px) {
-  .headHideMobileTitle {
-    justify-content: flex-end;
+  .wrap {
+    padding: 0 8px 8px;
   }
 
-  .headHideMobileTitle .headTitle {
+  .head {
     display: none;
-  }
-
-  .list {
-    max-height: none;
   }
 }
 
@@ -244,10 +181,7 @@
   border-radius: var(--radius-full);
 }
 
-.stripPct,
-.pctWarn,
-.pctErr,
-.pctMuted {
+.stripPct {
   min-width: 0;
   overflow: hidden;
   font-family: var(--font-mono);
@@ -257,10 +191,6 @@
   line-height: 1;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.stripPct {
-  color: var(--color-text);
 }
 
 .pctWarn {
@@ -276,8 +206,7 @@
 }
 
 .pop {
-  min-width: 296px;
-  max-width: 348px;
+  width: 360px;
 }
 
 @media (max-width: 959px) {
@@ -298,17 +227,12 @@
     height: 4px;
   }
 
-  .stripPct,
-  .pctWarn,
-  .pctErr,
-  .pctMuted {
+  .stripPct {
     font-size: var(--fs-sm);
   }
 
   .pop {
     width: 100%;
-    min-width: 0;
-    max-width: 100%;
   }
 }
 

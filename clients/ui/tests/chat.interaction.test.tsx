@@ -168,15 +168,14 @@ describe("ChatView & Sidebar core interactions", () => {
       ],
     });
     try {
-      const view = render(<QuotaPopover currentProvider="agy" currentModel="gemini-2.5-pro" />);
+      const view = render(<QuotaPopover />);
       const text = view.container.textContent ?? "";
       for (const expected of [
-        "剩余 84%",
-        "剩余 24%",
+        "84%",
+        "24%",
         "剩余 $4.84 / $20.00",
         "已用 $2.50",
-        "后重置",
-        "暂不适用",
+        "小时",
         "受周额度限制，暂不适用",
         "暂无官方额度",
         "未登录",
