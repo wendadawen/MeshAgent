@@ -33,6 +33,7 @@ import {
   useUpdater,
 } from "../src/state/updater";
 import { AppShell } from "../src/views/AppShell";
+import { ChatView } from "../src/views/chat/ChatView";
 import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 import { ConnBanner, UpdateBanner } from "../src/views/UpdateBanner";
 import { AboutPage } from "../src/views/settings/AboutPage";
@@ -41,6 +42,7 @@ import { Workspace } from "../src/views/workspace/Workspace";
 import viteConfigFn from "../vite.config";
 import { createTestBridge, testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
+import { createMultiHubHarness } from "./fixtures/harness";
 import { stubMatchMedia } from "./fixtures/stubs";
 
 function getPdfAssetsPlugin(): Plugin {
@@ -524,6 +526,43 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     fireEvent.click(screen.getByRole("button", { name: "重新配对" }));
     expect(screen.getByRole("dialog", { name: "添加 Hub" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "一键连接" })).toBeTruthy();
+  });
+
+  it("已连上且没有会话时，宽屏直接显示新建会话输入框", async () => {
+    const h = createMultiHubHarness({ hubs: [testHub("h1", "办公机")], providers: PROVIDERS });
+    stopConn = connectionMod.startConnection(h.bridge);
+    render(<ChatView narrow={false} collapsed={false} onExpand={() => undefined} />);
+    expect(await screen.findByRole("heading", { name: "新建会话" })).toBeTruthy();
+    expect(await screen.findByPlaceholderText(/^发消息给/)).toBeTruthy();
+  });
+
+  it("没有 Hub 时中央给出唯一入口；读出保存的 Hub 之前不闪现", () => {
+    const show = (localHubRunning: boolean) =>
+      act(() =>
+        useMesh.setState({
+          hubId: null,
+          hubs: [],
+          hubsLoaded: true,
+          sessions: [],
+          activeId: null,
+          newChat: null,
+          connection: { state: "disconnected", reason: null },
+          localHub: { supported: true, running: localHubRunning, pairingCode: null },
+        }),
+      );
+    show(false);
+    act(() => useMesh.setState({ hubsLoaded: false }));
+    const view = render(
+      <>
+        <ConnBanner />
+        <ChatView narrow={false} collapsed={false} onExpand={() => undefined} />
+      </>,
+    );
+    expect(view.container.textContent).toBe("");
+    show(false);
+    expect(view.container.textContent).toBe("启动 Hub");
+    show(true);
+    expect(view.container.textContent).toBe("添加 Hub");
   });
 
   it("ConnBanner 显式断连提供重连按钮，且正式版高于同号预发布版检出 localOutdated", async () => {

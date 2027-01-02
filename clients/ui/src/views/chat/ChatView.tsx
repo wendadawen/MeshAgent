@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 import { Icon } from "../../components/Icon";
-import { Button, IconButton } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { isNativeImeEvent } from "../../components/keys";
 import { registerEscapeHandler } from "../../components/overlays";
 import {
@@ -20,7 +20,8 @@ import {
   retryLoadSession,
 } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { subscribeHostResume } from "../../state/connection";
+import { currentHubEpoch, subscribeHostResume } from "../../state/connection";
+import { isSessionsScopeSynced } from "../../state/hubSync";
 import { clearNotificationTarget, consumeNotificationTarget } from "../../state/notificationTarget";
 import { usePrefs } from "../../state/prefs";
 import { sessionById } from "../../state/sessionIndex";
@@ -29,6 +30,7 @@ import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { setNarrowView } from "../../state/ui";
 import { Composer } from "../composer/Composer";
+import { NoHubPrompt } from "../NoHubPrompt";
 import { ChatCollabRail, useChatCollabRail } from "./ChatCollabRail";
 import {
   ChatSearchController,
@@ -87,6 +89,12 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     if (sessionId && connected && docVisible && !loaded && !loadError) void ensureLoaded(sessionId);
   }, [sessionId, connected, docVisible, loaded, loadError, loadGen]);
 
+  // 宽屏没有可看的会话时直接进入新建会话；要等会话列表到齐，否则会抢在恢复上次会话之前。
+  const idle = !props.narrow && connected && !sessionId && !start;
+  useEffect(() => {
+    if (idle && isSessionsScopeSynced(currentHubEpoch())) openNewChat();
+  }, [idle, loadGen]);
+
   if (start) return <NewChat key={start.key} draft={start} {...props} />;
   if (!session) {
     return (
@@ -104,13 +112,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
             )}
           </div>
         ) : null}
-        <div className={styles.welcome}>
-          <p>选择或新建会话</p>
-          <Button variant="primary" disabled={!hubId || !connected} onClick={() => openNewChat()}>
-            <Icon name="compose" size={15} />
-            新建会话
-          </Button>
-        </div>
+        <div className={styles.welcome}>{props.narrow ? null : <NoHubPrompt />}</div>
       </section>
     );
   }

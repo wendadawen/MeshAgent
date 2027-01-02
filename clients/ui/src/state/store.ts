@@ -111,6 +111,8 @@ export interface ReconnectGrace {
 export interface MeshState extends HubScopedState {
   /** 本 Link 保存的 Hub（按添加顺序）。 */
   hubs: HubEntry[];
+  /** 启动时已读过本 Link 保存的 Hub；为 false 时 `hubs` 为空不代表没有 Hub。 */
+  hubsLoaded: boolean;
   /** 当前所选 Hub；还没有任何 Hub 时为 null。 */
   hubId: string | null;
   connection: HubConnectionState;
@@ -199,6 +201,7 @@ export function createEmptyHubState(): HubScopedState {
 export const useMesh = create<MeshState>()(() => ({
   ...createEmptyHubState(),
   hubs: [],
+  hubsLoaded: false,
   hubId: null,
   connection: { state: "disconnected", reason: null },
   reconnectGrace: null,

@@ -19,7 +19,6 @@ import {
   entrySearchText,
   findMatchingEntries,
 } from "../src/views/chat/ChatSearchBar";
-import { ChatView } from "../src/views/chat/ChatView";
 import { Flow } from "../src/views/chat/Flow";
 import { NewChat } from "../src/views/chat/NewChat";
 import { clearScrollMemory, rememberScrollPosition } from "../src/views/chat/scrollMemory";
@@ -101,12 +100,7 @@ afterEach(() => {
 });
 
 describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () => {
-  it("零 Hub 空态禁用新建会话；ChatSearchBar 计数文本与错误命中；TopBar 边界与 BiDi 隔离", () => {
-    useMesh.setState({ hubId: null, sessions: [], activeId: null, newChat: null });
-    const emptyView = render(<ChatView narrow={false} collapsed={false} onExpand={noop} />);
-    expect(btn("新建会话").disabled).toBe(true);
-    emptyView.unmount();
-
+  it("ChatSearchBar 计数文本与错误命中；TopBar 边界与 BiDi 隔离", () => {
     const errTurn = testTurn({
       key: "et1",
       state: "error",
