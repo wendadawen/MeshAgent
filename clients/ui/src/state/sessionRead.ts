@@ -1,10 +1,9 @@
 // 会话已读状态同步：单独作为叶子模块供 actions 与 notificationTarget 共用，避免循环依赖。
 
-import type { Command, Reply } from "../protocol";
+import type { Command } from "../protocol";
 import { toError } from "./errors";
 import {
   currentHubEpoch,
-  invoke as rpcInvoke,
   invokeWithQuietWait,
   isHubEpoch,
   subscribeHubEpoch,
@@ -35,10 +34,8 @@ function waitForConnection(epoch: number) {
   });
 }
 
-export function markSessionRead(
-  sessionId: string,
-  options?: { allowHidden?: boolean; invokeFn?: (command: Command) => Promise<Reply> },
-) {
+/** 标记会话已读并同步到 Hub。 */
+export function markSessionRead(sessionId: string, options?: { allowHidden?: boolean }) {
   const s = useMesh.getState();
   const target = s.sessions.find((x) => x.id === sessionId);
   if (
@@ -51,7 +48,6 @@ export function markSessionRead(
     return Promise.resolve();
   }
   const epoch = currentHubEpoch();
-  const runInvoke = options?.invokeFn ?? rpcInvoke;
   const updated_at = target.updated_at;
   return withLock(markingRead, `${epoch}:${sessionId}:${updated_at}`, undefined, async () => {
     const optimistic: Session = { ...target, unread: false };
@@ -73,7 +69,7 @@ export function markSessionRead(
         return;
       if (cur.connection.state !== "connected") break;
       try {
-        const reply = await invokeWithQuietWait(command, true, runInvoke);
+        const reply = await invokeWithQuietWait(command);
         if (reply.type === "session" && reply.unread && reply.updated_at !== updated_at) break;
         return;
       } catch (err) {

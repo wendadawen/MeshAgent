@@ -45,6 +45,8 @@ const push = (...events: Event[]) =>
   });
 const conn = (connGen: number) => testConnectedState("h", "H", { latestSeq: seq, connGen });
 
+const toasts = () => useMesh.getState().toasts.map((t) => t.text);
+
 function Dock() {
   const active = useMesh((s) => s.sessions.find((x) => x.id === s.activeId));
   return active ? <DecisionDock session={active} /> : null;
@@ -97,4 +99,55 @@ it("回答进了排队：切走再回来、另一端都不再要求重答；排�
   pending = [question];
   act(() => push({ type: "answer_pending", question_id: "q1", pending: false }));
   expect(await screen.findByText("选哪个方案")).toBeTruthy();
+});
+
+it("点提交的瞬间闪断、Hub 其实已受理：恢复后补发沿用同一个键，不弹「内容不存在」", async () => {
+  const keys: unknown[] = [];
+  const done = new Map<unknown, Reply>();
+  onRespond = async (c) => {
+    keys.push(c.idempotency_key);
+    const known = done.get(c.idempotency_key);
+    if (known) return known;
+    done.set(c.idempotency_key, { type: "ok" });
+    pending = [];
+    queueMicrotask(() => {
+      emit({
+        kind: "state_changed",
+        hubId: "h",
+        connection: { state: "reconnecting", attempt: 1 },
+      });
+      queueMicrotask(() => {
+        emit({ kind: "state_changed", hubId: "h", connection: conn(2) });
+        push({
+          type: "question_resolved",
+          question_id: "q1",
+          answer: "方案A",
+          resolved_by: "human",
+        });
+      });
+    });
+    return Promise.reject({ code: "disconnected", detail: "" });
+  };
+  fireEvent.click(screen.getByText("方案A"));
+  await waitFor(() => expect(keys).toHaveLength(2));
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBe(keys[0]);
+  await waitFor(() => expect(screen.queryByText("选哪个方案")).toBeNull());
+  expect(toasts()).toEqual([]);
+});
+
+it("在线却一直没回包：给出提示，卡片恢复可点，再点是一次新的提交", async () => {
+  const keys: unknown[] = [];
+  onRespond = async (c) => {
+    keys.push(c.idempotency_key);
+    return Promise.reject({ code: "timeout", detail: "" });
+  };
+  for (const n of [1, 2]) {
+    const choice = screen.getByText("方案A").closest("button")!;
+    await waitFor(() => expect(choice.disabled).toBe(false));
+    fireEvent.click(choice);
+    await waitFor(() => expect(keys).toHaveLength(n));
+    await waitFor(() => expect(toasts()).toEqual(["请求超时"]));
+  }
+  expect(keys[1]).not.toBe(keys[0]);
 });

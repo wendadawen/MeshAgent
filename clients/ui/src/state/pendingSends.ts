@@ -69,14 +69,16 @@ export function addPendingSend(item: PendingSend) {
   );
 }
 
-/** 请求受理：保留待发消息直到事件到达；Hub 改为排队时随之换到排队栏。 */
-export function acceptPendingSend(sessionId: string, key: string, queued: boolean) {
-  inFlight.delete(key);
+/** 更新仍在显示的待发消息：图片就绪、请求受理、Hub 改为排队。 */
+export function patchPendingSend(
+  sessionId: string,
+  key: string,
+  patch: Partial<Pick<PendingSend, "images" | "accepted" | "mode">>,
+) {
+  if (patch.accepted) inFlight.delete(key);
   editSession(sessionId, (list) =>
     list.some((x) => x.key === key)
-      ? list.map((x) =>
-          x.key === key ? { ...x, accepted: true, mode: queued ? "queue" : x.mode } : x,
-        )
+      ? list.map((x) => (x.key === key ? { ...x, ...patch } : x))
       : list,
   );
 }

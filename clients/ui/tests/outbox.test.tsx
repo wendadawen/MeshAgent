@@ -1,7 +1,14 @@
 // 发送的本地即时反馈与按发送键核销：断言用户看得见的对话、排队栏与输入框内容。
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { Command, EventEnvelope, QueuedMessage, Reply, Session } from "../src/protocol";
+import type {
+  Command,
+  EventEnvelope,
+  ImageAttachment,
+  QueuedMessage,
+  Reply,
+  Session,
+} from "../src/protocol";
 import { selectSession, send } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import { flushPersistedDrafts } from "../src/state/draftPersistence";
@@ -191,5 +198,45 @@ describe("发送与核销", () => {
       tray: ["排队的", "待发:插不进去"],
       input: "",
     });
+  });
+
+  it("图片还在压缩就点发送：文字立即可见，图片就绪后才发出，后发的文字不抢先", async () => {
+    const h = await boot(testSession({ id: "s" }));
+    const img = { name: "a.png", mime_type: "image/png", data_base64: "AAAA" };
+    const images = deferred<ImageAttachment[]>();
+    setDraft("s", { text: "看图", images: [] });
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    act(() => {
+      first = send("s", "看图", images.promise, false, draftOf("s"));
+      second = send("s", "接着说", []);
+    });
+    expect(h.visible()).toEqual({ flow: ["待发:看图", "待发:接着说"], tray: [], input: "" });
+    await new Promise((r) => setTimeout(r));
+    expect(h.sends).toEqual([]);
+    images.resolve([img]);
+    await waitFor(() => expect(h.sends.map((x) => x.cmd.text)).toEqual(["看图", "接着说"]));
+    expect(h.sends[0]?.cmd.images).toEqual([img]);
+
+    h.sends[0]!.reply.reject(timeout);
+    h.sends[1]!.reply.resolve({ type: "message_accepted", queued: false });
+    await act(() => Promise.all([first, second]));
+    expect(draftOf("s")).toMatchObject({ text: "看图", images: [img] });
+  });
+
+  it("只有图片且全部处理失败：不发空消息，待发消息撤下；有文字则照发", async () => {
+    const h = await boot(testSession({ id: "s" }));
+    let sent!: Promise<boolean>;
+    act(() => {
+      sent = send("s", "", Promise.resolve([]));
+    });
+    await act(async () => expect(await sent).toBe(false));
+    expect([h.sends, h.visible().flow]).toEqual([[], []]);
+    act(() => {
+      sent = send("s", "文字", Promise.reject(new Error("压缩失败")));
+    });
+    await waitFor(() => expect(h.sends[0]?.cmd).toMatchObject({ text: "文字", images: [] }));
+    h.sends[0]!.reply.resolve({ type: "message_accepted", queued: false });
+    await act(async () => expect(await sent).toBe(true));
   });
 });

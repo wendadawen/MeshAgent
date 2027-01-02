@@ -235,7 +235,7 @@ describe("draftReturn 草稿往返保护", () => {
     await connectHub("hub-b");
     await waitFor(() => expect(useMesh.getState().activeId).toBe("same-id"));
     setDraft("same-id", { text: "相同文案", images: [] });
-    sendD.resolve({ type: "ok" });
+    sendD.resolve({ type: "message_accepted", queued: false });
     expect(await pOk).toBe(true);
     expect(draftOf("same-id").text).toBe("相同文案");
     await connectHub("hub-a");
@@ -350,7 +350,7 @@ describe("draftReturn 草稿往返保护", () => {
     const p1 = send("s1", snap1.text, snap1.images, false, snap1);
     expect(draftOf("s1")).toEqual({ text: "", images: [] });
     setDraft("s1", { text: "等待期间新输入", images: [IMG_B] });
-    sendD.resolve({ type: "ok" });
+    sendD.resolve({ type: "message_accepted", queued: false });
     expect(await p1).toBe(true);
     expect(draftOf("s1")).toEqual({ text: "等待期间新输入", images: [IMG_B] });
 

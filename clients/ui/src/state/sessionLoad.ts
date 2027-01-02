@@ -122,15 +122,11 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
   // 请求发出前已受理的消息必然在这次返回的历史或排队里。
   const acceptedBefore = pendingSendsOf(sessionId).flatMap((x) => (x.accepted ? [x.key] : []));
   try {
-    const reply = await invokeWithQuietWait(
-      {
-        type: "get_session",
-        session_id: sessionId,
-        limit: null,
-      },
-      true,
-      invoke,
-    );
+    const reply = await invokeWithQuietWait({
+      type: "get_session",
+      session_id: sessionId,
+      limit: null,
+    });
     if (!isHubEpoch(epoch) || loadingBuffers.get(sessionId) !== buffer) return;
     if (buffer.stale) {
       if (staleAttempt < MAX_STALE_RETRIES) {

@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { ImageAttachment, Session } from "../src/protocol";
 import * as actions from "../src/state/actions";
-import * as connection from "../src/state/connection";
 import { bindHubFocusSync } from "../src/state/focusSync";
 import * as hubActions from "../src/state/hubActions";
 import { addPendingSend, clearAllPendingSends } from "../src/state/pendingSends";
@@ -46,6 +45,7 @@ import {
   testTurnFinished,
 } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { invokeMock, stubInvoke } from "./fixtures/invoke";
 
 const mkMock = (
   id: string,
@@ -90,7 +90,7 @@ beforeEach(() => {
     narrowView: "chat",
     connection: testConnectedState("hub-a", "Hub A", { latestSeq: 1, latencyMs: 1 }),
   });
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
 });
 
 afterEach(() => {
@@ -234,7 +234,7 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
     });
     expect(input.value).toBe("初始，我又继续打了好多字");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(connection.invoke).toHaveBeenCalledWith(
+    expect(invokeMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: "send_message",
         text: "初始，我又继续打了好多字",
@@ -253,13 +253,12 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
     const stopBtn = btn("停止当前执行");
     expect(stopBtn.disabled).toBe(true);
     fireEvent.click(stopBtn);
-    const interrupts = () =>
-      vi.mocked(connection.invoke).mock.calls.filter(([c]) => c.type === "interrupt_session");
+    const interrupts = () => invokeMock.mock.calls.filter(([c]) => c.type === "interrupt_session");
     expect(interrupts()).toHaveLength(0);
     act(() => vi.advanceTimersByTime(ACTION_GUARD_MS + 10));
     expect(stopBtn.disabled).toBe(false);
     fireEvent.click(stopBtn);
-    expect(connection.invoke).toHaveBeenCalledWith({
+    expect(invokeMock).toHaveBeenCalledWith({
       type: "interrupt_session",
       session_id: running.id,
     });

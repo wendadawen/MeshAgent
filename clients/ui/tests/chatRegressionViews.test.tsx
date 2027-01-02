@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { CollabChild } from "../src/protocol";
 import * as actions from "../src/state/actions";
-import * as connection from "../src/state/connection";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
@@ -34,6 +33,7 @@ import { UserMessage } from "../src/views/chat/UserMessage";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession, testTurn } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 vi.mock("../src/state/ui", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../src/state/ui")>();
@@ -92,7 +92,7 @@ beforeEach(() => {
     providers: PROVIDERS,
     idleMinutes: 30,
   });
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
 });
 
 afterEach(() => {
@@ -389,7 +389,7 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
       error: { code: "unknown", detail: "另一条错误" },
     });
 
-    const rej = vi.spyOn(connection, "invoke").mockRejectedValue(new Error("boom"));
+    const rej = stubInvoke().mockRejectedValue(new Error("boom"));
     const unhandled: unknown[] = [];
     const onUnhandled = (e: PromiseRejectionEvent) => unhandled.push(e.reason);
     window.addEventListener("unhandledrejection", onUnhandled);

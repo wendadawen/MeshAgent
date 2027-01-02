@@ -121,6 +121,9 @@ export function defaultHubReply(command: Command, ctx: DefaultReplyContext = {})
   switch (command.type) {
     case "set_focus":
       return { type: "focused", seq: 0 };
+    case "send_message":
+    case "promote_queued_message":
+      return { type: "message_accepted", queued: false };
     case "list_sessions":
       return { type: "sessions", sessions: ctx.sessions ?? [] };
     case "list_providers":
@@ -166,8 +169,7 @@ export function createTestBridge(overrides: TestBridgeOverrides = {}) {
     connect: noop,
     disconnect: noop,
     getHubState: async () => ({ state: "disconnected", reason: null }),
-    invoke: async (_hubId, command) =>
-      command.type === "set_focus" ? { type: "focused", seq: 0 } : { type: "ok" },
+    invoke: async (_hubId, command) => defaultHubReply(command),
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {

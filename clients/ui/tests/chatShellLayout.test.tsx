@@ -30,6 +30,7 @@ import {
   testTurn,
 } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 const makeSession = (overrides: Partial<Session> = {}) =>
   testSession({ title: "主会话", model: "m1", ...overrides });
@@ -68,7 +69,7 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
       status: "waiting_approval",
     });
     let stage: 1 | 2 | 3 = 1;
-    const invokeSpy = vi.spyOn(connection, "invoke").mockImplementation(async (req) => {
+    const invokeSpy = stubInvoke().mockImplementation(async (req) => {
       if (req.type === "list_pending") {
         if (stage === 1) {
           return {
@@ -169,6 +170,7 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
         session_id: child.id,
         approval_id: "ap-2",
         decision: "allow",
+        idempotency_key: expect.any(String),
       }),
     );
 
@@ -194,9 +196,11 @@ describe("P0-2: DecisionDock 子会话待决冒泡单一真源与订阅收缩", 
   it("无关会话的时间线流式更新不会触发 DecisionDock 重复拉取 list_pending", async () => {
     const parent = makeSession({ id: "parent" });
     const other = makeSession({ id: "other", title: "其他会话", status: "running" });
-    const invokeSpy = vi
-      .spyOn(connection, "invoke")
-      .mockResolvedValue({ type: "pending", approvals: [], questions: [] });
+    const invokeSpy = stubInvoke().mockResolvedValue({
+      type: "pending",
+      approvals: [],
+      questions: [],
+    });
 
     useMesh.setState({
       sessions: [parent, other],
@@ -309,7 +313,7 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
 
   it("无项目会话（cwd=null）输 @ 不打空 RPC；有项目会话点击候选项支持 onClick 插入路径", async () => {
     vi.useFakeTimers();
-    const invokeSpy = vi.spyOn(connection, "invoke").mockResolvedValue({
+    const invokeSpy = stubInvoke().mockResolvedValue({
       type: "workspace_search",
       truncated: false,
       matches: [{ path: "src/app.ts", line: null, preview: null }],
@@ -344,7 +348,7 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
   });
 
   it("NewChat 目录选择器经 Portal 挂到 body 且响应 Android 返回键关闭", () => {
-    vi.spyOn(connection, "invoke").mockResolvedValue({
+    stubInvoke().mockResolvedValue({
       type: "dirs",
       current: "/repo",
       parent: "/",
@@ -374,7 +378,7 @@ describe("P1-2: 窄屏单新建入口、@提及门控与点击、NewChat Portal 
 
 describe("P1-3 & P2-1/P2-2: SessionInfo 实时同步、原生剪贴板、非 Mac 快捷键与 ProcessCard 档位", () => {
   it("打开 TopBar 的 SessionInfo 后，store 中会话进入运行态立即同步禁用压缩按钮", () => {
-    vi.spyOn(connection, "invoke").mockResolvedValue({ type: "processes", processes: [] });
+    stubInvoke().mockResolvedValue({ type: "processes", processes: [] });
     const s1 = makeSession({
       id: "s-live",
       status: "idle",

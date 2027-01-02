@@ -37,13 +37,7 @@ import {
   pruneQueueMeta,
   setQueueHeld,
 } from "../src/state/queueMeta";
-import {
-  bumpHubEpoch,
-  expectReply,
-  invokeWithQuietWait,
-  setBridge,
-  updateHubNetwork,
-} from "../src/state/rpc";
+import { bumpHubEpoch, expectReply, setBridge, updateHubNetwork } from "../src/state/rpc";
 import { reorderPinned, updateQueued } from "../src/state/sessionOps";
 import { markSessionRead } from "../src/state/sessionRead";
 import { useMesh } from "../src/state/store";
@@ -147,7 +141,7 @@ describe("downloads、collabRefresh、rpc、hubSync 与会话操作并发守卫"
     expect(useMesh.getState().toasts.some((t) => t.action)).toBe(false);
   });
 
-  it("collabRefresh 闪断恢复脏位；rpc/hubSync 丢弃乱序旧回包、保护协议错误并快重试 connGen", async () => {
+  it("collabRefresh 闪断恢复脏位；rpc/hubSync 丢弃乱序旧回包并保护协议错误", async () => {
     const collabGate = deferred<Reply>();
     setBridge({
       ...createMockBridge(),
@@ -197,23 +191,6 @@ describe("downloads、collabRefresh、rpc、hubSync 与会话操作并发守卫"
     expect(caught).toMatchObject({ code: "unknown" });
 
     useMesh.setState({ connection: { ...testConnectedState("hub-a", "Hub A"), connGen: 1 } });
-    const invokeFn = vi
-      .fn<(cmd: Command) => Promise<Reply>>()
-      .mockImplementationOnce(async () => {
-        useMesh.setState({ connection: { ...testConnectedState("hub-a", "Hub A"), connGen: 2 } });
-        throw { code: "disconnected", detail: "瞬断" };
-      })
-      .mockResolvedValueOnce({ type: "ok" });
-    const start = Date.now();
-    const quietReply = await invokeWithQuietWait(
-      { type: "mark_session_read", session_id: "s1", updated_at: 1 },
-      true,
-      invokeFn,
-    );
-    expect(quietReply).toEqual({ type: "ok" });
-    expect(invokeFn).toHaveBeenCalledTimes(2);
-    expect(Date.now() - start).toBeLessThan(1_000);
-
     const writeSeq = nextSyncSeq();
     const readSeq = nextSyncSeq();
     const mkSettings = (name: string) => ({
@@ -287,7 +264,8 @@ describe("downloads、collabRefresh、rpc、hubSync 与会话操作并发守卫"
     const unreadSess = testSession({ id: "s1", unread: true, archived: false, updated_at: 100 });
     useMesh.setState({ sessions: [unreadSess] });
     const readFail = deferred<Reply>();
-    const pRead = markSessionRead("s1", { allowHidden: true, invokeFn: () => readFail.promise });
+    invoke.mockReset().mockImplementation(() => readFail.promise);
+    const pRead = markSessionRead("s1", { allowHidden: true });
     useMesh.setState({
       sessions: [{ ...unreadSess, unread: false, archived: true, updated_at: 120 }],
     });

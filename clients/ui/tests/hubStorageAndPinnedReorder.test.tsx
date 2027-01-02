@@ -3,7 +3,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HubStorageCleanupResult, HubStorageStats } from "../src/protocol";
-import * as connection from "../src/state/connection";
 import * as rpc from "../src/state/rpc";
 import { clearPinnedTop } from "../src/state/sessionIndex";
 import { reorderPinned } from "../src/state/sessionOps";
@@ -16,6 +15,7 @@ import { moveItem, resolveDropIndex } from "../src/views/sidebar/PinnedList";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
+import { stubInvoke } from "./fixtures/invoke";
 
 describe("Hub 存储空间状态与 StorageCard", () => {
   const sampleStats: HubStorageStats = {
@@ -44,8 +44,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
   });
 
   it("loadHubStorage 与 cleanupHubStorage 正确调用对应 RPC 并解包", async () => {
-    const invokeSpy = vi
-      .spyOn(rpc, "invoke")
+    const invokeSpy = stubInvoke()
       .mockResolvedValueOnce({ type: "hub_storage", ...sampleStats })
       .mockResolvedValueOnce({
         type: "hub_storage_cleanup",
@@ -184,7 +183,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
   it("HubServicePage 正常挂载存储空间卡片", async () => {
     vi.spyOn(hubStorage, "loadHubStorage").mockResolvedValueOnce(sampleStats);
-    vi.spyOn(rpc, "invoke").mockResolvedValue({ type: "processes", processes: [] });
+    stubInvoke().mockResolvedValue({ type: "processes", processes: [] });
     useMesh.setState({
       hubId: "h1",
       hubName: "My Hub",
@@ -248,9 +247,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
   });
 
   it("移除「项目 / 活跃 / 最近」筛选栏，并通过抓手拖拽与上下键重排置顶顺序", async () => {
-    const invokeSpy = vi
-      .spyOn(connection, "invoke")
-      .mockResolvedValue({ type: "sessions", sessions: [] });
+    const invokeSpy = stubInvoke().mockResolvedValue({ type: "sessions", sessions: [] });
 
     const view = render(<Sidebar narrow onCollapse={() => {}} />);
 
@@ -305,7 +302,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
   });
 
   it("重排 RPC 失败时自动回滚至原置顶顺序", async () => {
-    vi.spyOn(connection, "invoke").mockRejectedValueOnce(new Error("网络异常"));
+    stubInvoke().mockRejectedValueOnce(new Error("网络异常"));
     const view = render(<Sidebar narrow={false} onCollapse={() => {}} />);
 
     const handle1 = view.container.querySelector('[data-pin-handle="p1"]') as HTMLElement;
@@ -353,7 +350,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
   });
 
   it("reorderPinned 的单调水位按 hubId 隔离，超前时钟 Hub 不污染其他 Hub", async () => {
-    vi.spyOn(connection, "invoke").mockResolvedValue({ type: "sessions", sessions: [] });
+    stubInvoke().mockResolvedValue({ type: "sessions", sessions: [] });
     const farFuture = Date.now() + 86_400_000;
     useMesh.setState({
       hubId: "hub-fast",
@@ -382,9 +379,7 @@ describe("侧栏精简与置顶会话拖拽重排", () => {
   });
 
   it("后台断线与重连切换期间保持置顶左侧缩进与抓手槽位稳定，不发生左右跳动", () => {
-    const invokeSpy = vi
-      .spyOn(connection, "invoke")
-      .mockResolvedValue({ type: "sessions", sessions: [] });
+    const invokeSpy = stubInvoke().mockResolvedValue({ type: "sessions", sessions: [] });
 
     const view = render(<Sidebar narrow onCollapse={() => {}} />);
     const item = () => view.container.querySelector('[data-pin-id="p1"]') as HTMLElement;

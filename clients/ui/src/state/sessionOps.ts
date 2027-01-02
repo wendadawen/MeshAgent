@@ -16,27 +16,17 @@ export function updateQueued(sessionId: string, queueId: string, text: string): 
   const trimmed = text.trim();
   const epoch = currentHubEpoch();
   return withLock(inFlightQueueOps, `${epoch}:${sessionId}:${queueId}`, false, () =>
-    runEpoch(
-      async (runId) => {
-        const reply = await invokeWithQuietWait(
-          {
-            type: "update_queued_message",
-            session_id: sessionId,
-            queue_id: queueId,
-            text: trimmed,
-          },
-          true,
-          invoke,
-        );
-        if (!isHubEpoch(runId)) return false;
-        expectReply(reply, "ok");
-        return true;
-      },
-      false,
-      (err, runId) => {
-        if (isHubEpoch(runId)) reportActionError(err);
-      },
-    ),
+    runEpoch(async (runId) => {
+      const reply = await invokeWithQuietWait({
+        type: "update_queued_message",
+        session_id: sessionId,
+        queue_id: queueId,
+        text: trimmed,
+      });
+      if (!isHubEpoch(runId)) return false;
+      expectReply(reply, "ok");
+      return true;
+    }, false),
   );
 }
 
@@ -44,26 +34,20 @@ export function updateQueued(sessionId: string, queueId: string, text: string): 
 export function resumeQueue(sessionId: string): Promise<boolean> {
   const epoch = currentHubEpoch();
   return withLock(inFlightResumeQueue, `${epoch}:${sessionId}`, false, () =>
-    runEpoch(
-      async (runId) => {
-        const beforeSeq = getQueueSeq(sessionId);
-        const beforeQueue = useMesh.getState().queues[sessionId];
-        const reply = await invoke({ type: "resume_queue", session_id: sessionId });
-        if (!isHubEpoch(runId)) return false;
-        expectReply(reply, "ok");
-        if (
-          getQueueSeq(sessionId) === beforeSeq &&
-          useMesh.getState().queues[sessionId] === beforeQueue
-        ) {
-          setQueueHeld(sessionId, false);
-        }
-        return true;
-      },
-      false,
-      (err, runId) => {
-        if (isHubEpoch(runId)) reportActionError(err);
-      },
-    ),
+    runEpoch(async (runId) => {
+      const beforeSeq = getQueueSeq(sessionId);
+      const beforeQueue = useMesh.getState().queues[sessionId];
+      const reply = await invoke({ type: "resume_queue", session_id: sessionId });
+      if (!isHubEpoch(runId)) return false;
+      expectReply(reply, "ok");
+      if (
+        getQueueSeq(sessionId) === beforeSeq &&
+        useMesh.getState().queues[sessionId] === beforeQueue
+      ) {
+        setQueueHeld(sessionId, false);
+      }
+      return true;
+    }, false),
   );
 }
 

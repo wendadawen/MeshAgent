@@ -274,7 +274,7 @@ describe("UI state 核心缺陷回归", () => {
     let createD = deferred<Reply>();
     const h = makeHarness({ "hub-a": [] }, (_id, cmd) => {
       if (cmd.type === "create_session") return createD.promise;
-      if (cmd.type === "send_message") return { type: "ok" };
+      if (cmd.type === "send_message") return { type: "message_accepted", queued: false };
       return undefined;
     });
     stopConn = startConnection(h.bridge);

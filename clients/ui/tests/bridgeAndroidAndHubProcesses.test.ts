@@ -29,6 +29,7 @@ import {
 import { currentHubEpoch } from "../src/state/rpc";
 import { useMesh } from "../src/state/store";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
+import { stubInvoke } from "./fixtures/invoke";
 
 interface BridgeCall {
   id: number;
@@ -257,7 +258,7 @@ describe("refreshProcesses", () => {
     });
     const fresh: Reply = { type: "processes", processes: [proc("new")] };
     const stale: Reply = { type: "processes", processes: [proc("old")] };
-    vi.spyOn(connection, "invoke")
+    stubInvoke()
       .mockImplementationOnce(() => slow)
       .mockImplementationOnce(async () => fresh);
 
@@ -278,7 +279,7 @@ describe("refreshProcesses", () => {
       releaseGet = resolve;
     });
     let submitted: Extract<Command, { type: "update_hub_settings" }> | null = null;
-    vi.spyOn(connection, "invoke").mockImplementation(async (cmd) => {
+    stubInvoke().mockImplementation(async (cmd) => {
       if (cmd.type === "get_hub_settings") return getGate;
       if (cmd.type === "update_hub_settings") {
         submitted = cmd;
@@ -332,7 +333,7 @@ describe("refreshProcesses", () => {
 
     // 若并发读请求已推进 settings 读序号，editSettings 中止提交旧快照
     let releaseStaleGet: ((reply: Reply) => void) | undefined;
-    const invokeSpy = vi.spyOn(connection, "invoke").mockImplementation(async (cmd) => {
+    const invokeSpy = stubInvoke().mockImplementation(async (cmd) => {
       if (cmd.type === "get_hub_settings") {
         return new Promise<Reply>((resolve) => {
           releaseStaleGet = resolve;
@@ -471,7 +472,7 @@ describe("refreshProcesses", () => {
       connection: testConnectedState("hub-a", "Hub"),
       mcpsSyncedRev: 0,
     });
-    vi.spyOn(connection, "invoke").mockResolvedValueOnce({
+    stubInvoke().mockResolvedValueOnce({
       type: "external_mcps",
       servers: [{ name: "demo", command: "npx", args: [], env: [] }],
     });
@@ -481,7 +482,7 @@ describe("refreshProcesses", () => {
 
     // 模拟并发 refreshHub 抢占更高读序号且已完成同步：loadExternalMcps 返回 false，不再重复虚增 mcpsSyncedRev
     let releaseSlow!: (reply: Reply) => void;
-    vi.spyOn(connection, "invoke").mockImplementationOnce(
+    stubInvoke().mockImplementationOnce(
       () =>
         new Promise<Reply>((resolve) => {
           releaseSlow = resolve;
@@ -500,7 +501,7 @@ describe("refreshProcesses", () => {
     expect(useMesh.getState().mcpsSyncedRev).toBe(revBeforeReset + 1);
 
     useMesh.setState({ hubId: "hub-a", connection: testConnectedState("hub-a", "Hub") });
-    vi.spyOn(connection, "invoke").mockRejectedValueOnce({ code: "timeout", detail: "超时" });
+    stubInvoke().mockRejectedValueOnce({ code: "timeout", detail: "超时" });
     expect(await loadExternalMcps()).toBe(false);
   });
 });
