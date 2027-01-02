@@ -513,5 +513,10 @@ describe("P1/P2 离线保护、防重入、表单与键盘边界", () => {
         { item_id: "i-1", option_ids: ["o-1"], text: "" },
       ]),
     );
+
+    // 卡片其余位置点一下就进会话，不再单独放「查看」。
+    expect(useMesh.getState().activeId).toBeNull();
+    fireEvent.click(screen.getByText("示例模型部署模板"));
+    expect(useMesh.getState().activeId).toBe("s-q-long");
   });
 });

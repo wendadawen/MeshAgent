@@ -327,14 +327,18 @@ function InboxPopover(props: {
           const disabled = !props.online || busyIds.has(itemKey) || resolved;
           return (
             <div key={itemKey} className={styles.ibxItem}>
-              <div className={styles.ibxHead}>
+              <button
+                type="button"
+                className={styles.ibxHead}
+                onClick={() => props.onOpen(item.sessionId)}
+              >
                 <StatusDot tone="waiting" />
                 {s ? <VendorMark kind={s.provider} /> : null}
                 <span className={layout.truncateFlex}>
                   <bdi>{safeBidiText(titleOf(s))}</bdi>
                 </span>
                 <span className={styles.ibxWhen}>{relAgo(item.ts, now)}</span>
-              </div>
+              </button>
               {parent ? (
                 <div className={styles.ibxSub}>
                   子会话 · <bdi>{safeBidiText(titleOf(parent))}</bdi>
@@ -352,16 +356,6 @@ function InboxPopover(props: {
                   ) : null}
                   <div className={styles.ibxActs}>
                     <Button
-                      variant="primary"
-                      size="xs"
-                      disabled={disabled}
-                      onClick={() =>
-                        submitItem(itemKey, () => decide(item.sessionId, item.id, "allow"))
-                      }
-                    >
-                      允许
-                    </Button>
-                    <Button
                       size="xs"
                       disabled={disabled}
                       onClick={() =>
@@ -370,9 +364,15 @@ function InboxPopover(props: {
                     >
                       拒绝
                     </Button>
-                    <span className={styles.spacer} />
-                    <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                      查看
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      disabled={disabled}
+                      onClick={() =>
+                        submitItem(itemKey, () => decide(item.sessionId, item.id, "allow"))
+                      }
+                    >
+                      允许
                     </Button>
                   </div>
                 </>
@@ -404,12 +404,6 @@ function InboxPopover(props: {
                       ))}
                     </div>
                   ) : null}
-                  <div className={styles.ibxActs}>
-                    <span className={styles.spacer} />
-                    <Button size="xs" onClick={() => props.onOpen(item.sessionId)}>
-                      查看
-                    </Button>
-                  </div>
                 </>
               )}
             </div>
