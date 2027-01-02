@@ -427,14 +427,30 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
   if (summary.files.length === 0) return null;
   const hasStats = summary.totalAdded > 0 || summary.totalRemoved > 0;
   const commitShort = gitHeadSha ? gitHeadSha.slice(0, 7) : null;
+  const singleFile = summary.files.length === 1 ? summary.files[0] : undefined;
+  const openChange = (file: TurnFileChange, idx: number) => {
+    const openDiffFirst = !isAbsoluteFilePath(file.path) || Boolean(file.diff);
+    openWorkspaceFile(sessionId, file.path, undefined, undefined, {
+      fallbackDiff: file.diff,
+      gitBaseSha,
+      gitHeadSha,
+      reviewFiles: summary.files,
+      reviewIndex: idx,
+      ...(openDiffFirst ? { initialDiff: true } : {}),
+    });
+  };
 
   return (
     <div ref={wrapRef} className={styles.wrap} data-turn-changes>
       <button
         type="button"
         className={styles.head}
-        aria-expanded={open}
+        aria-expanded={singleFile ? undefined : open}
         onClick={(e) => {
+          if (singleFile) {
+            openChange(singleFile, 0);
+            return;
+          }
           if (open) anchorChatCollapse(e.currentTarget, wrapRef.current);
           else releaseChatStick(e.currentTarget, wrapRef.current);
           if (props.onToggle) props.onToggle();
@@ -456,24 +472,18 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
         {!open ? (
           <span className={styles.hint}>{commitShort ? `已提交 ${commitShort}` : "查看变更"}</span>
         ) : null}
-        <Icon name={open ? "chevD" : "chevR"} size={13} className={styles.chev} />
+        {singleFile ? null : (
+          <Icon name={open ? "chevD" : "chevR"} size={13} className={styles.chev} />
+        )}
       </button>
-      {open ? (
+      {open && !singleFile ? (
         <div className={styles.list}>
           {summary.files.map((file, idx) => {
             const { dir, name } = splitFileLabel(file.path);
             const displayPath = safeDisplayText(file.path);
             const displayName = safeDisplayText(name);
             const displayDir = safeDisplayText(dir);
-            const external = isAbsoluteFilePath(file.path);
-            const openDiffFirst = !external || Boolean(file.diff);
-            const sharedOpts = {
-              fallbackDiff: file.diff,
-              gitBaseSha,
-              gitHeadSha,
-              reviewFiles: summary.files,
-              reviewIndex: idx,
-            };
+            const openDiffFirst = !isAbsoluteFilePath(file.path) || Boolean(file.diff);
             return (
               <div key={file.path} className={styles.rowWrap}>
                 <button
@@ -482,12 +492,7 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                   title={
                     openDiffFirst ? `审阅 ${displayPath} 的代码变更` : `打开文件 ${displayPath}`
                   }
-                  onClick={() =>
-                    openWorkspaceFile(sessionId, file.path, undefined, undefined, {
-                      ...sharedOpts,
-                      ...(openDiffFirst ? { initialDiff: true } : {}),
-                    })
-                  }
+                  onClick={() => openChange(file, idx)}
                 >
                   <span className={styles.fileText}>
                     <bdi className={styles.name}>{displayName}</bdi>
@@ -504,22 +509,8 @@ export const TurnChangesBar = memo(function TurnChangesBar(props: {
                         ) : null}
                       </span>
                     ) : null}
-                    <span className={styles.diffTag}>{openDiffFirst ? "Diff" : "查看"}</span>
                   </span>
                 </button>
-                {openDiffFirst ? (
-                  <button
-                    type="button"
-                    className={styles.srcBtn}
-                    title={`查看源文件 ${displayPath}`}
-                    aria-label={`查看源文件 ${displayPath}`}
-                    onClick={() =>
-                      openWorkspaceFile(sessionId, file.path, undefined, undefined, sharedOpts)
-                    }
-                  >
-                    <Icon name="file" size={13} />
-                  </button>
-                ) : null}
               </div>
             );
           })}
