@@ -25,6 +25,7 @@ import {
   useSymbolIcons,
   type FileTreeFilter,
 } from "./filesTreeHelpers";
+import { PaneError } from "./fileReviewHelpers";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -55,7 +56,7 @@ function useTreeRowHeight(): number {
 }
 
 type FlatTreeNode =
-  | { kind: "more"; key: string; rel: string; depth: number; visualDepth: number }
+  | { kind: "more"; key: string; rel: string; depth: number; visualDepth: number; error?: string }
   | {
       kind: "dir";
       key: string;
@@ -82,17 +83,30 @@ function flattenTree(
   loadingDir: Record<string, boolean>,
   filter: FileTreeFilter,
   pages?: Record<string, string | undefined>,
+  errors?: Record<string, { text: string; after?: string }>,
 ): FlatTreeNode[] {
   const out: FlatTreeNode[] = [];
   const walk = (rel: string, depth: number, ancestors: Set<string>) => {
     if (ancestors.has(rel)) return;
     const rawEntries = tree[rel];
-    if (!rawEntries) return;
-    const entries = filterVisibleEntries(rawEntries, filter);
+    const failed = errors?.[rel];
+    if (!rawEntries && !failed) return;
+    const entries = filterVisibleEntries(rawEntries ?? [], filter);
     const nextAncestors = new Set(ancestors);
     nextAncestors.add(rel);
     // 结构 depth 保持真实层级（供 aria-level 与方向键导航），视觉缩进上限仅作用于 data-depth。
     const visualDepth = Math.min(depth, 8);
+    const tail: FlatTreeNode = {
+      kind: "more",
+      key: "/" + rel,
+      rel,
+      depth,
+      visualDepth,
+      error: failed?.text,
+    };
+    // 整层读取失败写在这层最上面；翻页失败留在原来「加载更多」的位置。
+    const onTop = Boolean(failed && !failed.after);
+    if (onTop) out.push(tail);
     for (const entry of entries) {
       if (entry.is_dir) {
         if (nextAncestors.has(entry.path)) continue;
@@ -131,7 +145,7 @@ function flattenTree(
         });
       }
     }
-    if (pages?.[rel]) out.push({ kind: "more", key: "/" + rel, rel, depth, visualDepth });
+    if (!onTop && (failed || pages?.[rel])) out.push(tail);
   };
   walk("", 0, new Set());
   return out;
@@ -149,6 +163,7 @@ const handleCtxPos = (e: MouseEvent<HTMLElement>): { x: number; y: number } => {
 export const FileTree = memo(function FileTree(props: {
   tree: Record<string, FileEntry[]>;
   pages?: Record<string, string | undefined>;
+  errors?: Record<string, { text: string; after?: string }>;
   onMore?: (rel: string) => void;
   expanded: Record<string, boolean>;
   loadingDir: Record<string, boolean>;
@@ -196,8 +211,9 @@ export const FileTree = memo(function FileTree(props: {
   const icons = useSymbolIcons();
   const rootEntries = tree[""];
   const nodes = useMemo(
-    () => (rootEntries ? flattenTree(tree, expanded, loadingDir, filter, props.pages) : []),
-    [rootEntries, tree, expanded, loadingDir, filter, props.pages],
+    () =>
+      rootEntries ? flattenTree(tree, expanded, loadingDir, filter, props.pages, props.errors) : [],
+    [rootEntries, tree, expanded, loadingDir, filter, props.pages, props.errors],
   );
   const focusIdx = useMemo(() => {
     if (!focusDir) return -1;
@@ -411,6 +427,8 @@ export const FileTree = memo(function FileTree(props: {
   }, [isVisible, focusDir, activeRevealKey, activeIdx, start, end, scrollRef]);
 
   if (!rootEntries) {
+    const failed = props.errors?.[""];
+    if (failed) return <PaneError text={failed.text} onRetry={() => props.onMore?.("")} />;
     return loadingDir[""] ? <div className={chrome.paneEmpty}>正在加载目录…</div> : null;
   }
   if (nodes.length === 0) {
@@ -438,9 +456,19 @@ export const FileTree = memo(function FileTree(props: {
               data-tree-key={node.key}
               disabled={loadingDir[node.rel]}
               onKeyDown={(e) => handleRowKeyDown(e, node, nodeIdx)}
+              title={node.error}
               onClick={() => props.onMore?.(node.rel)}
             >
-              加载更多
+              {node.error ? (
+                <>
+                  <span className={styles.rowError} role="alert">
+                    {node.error}
+                  </span>
+                  <span className={styles.rowRetry}>重试</span>
+                </>
+              ) : (
+                "加载更多"
+              )}
             </button>
           );
         if (node.kind === "dir") {

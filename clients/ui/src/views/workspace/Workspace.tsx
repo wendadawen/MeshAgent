@@ -1,6 +1,6 @@
 // 右侧工作区（每个会话独立）：文件、Git、任务、协作，以及直接融进顶栏的桌面端原生 Chromium 网页标签。
 
-import { memo, useEffect, useMemo, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { capabilities } from "../../state/connection";
@@ -127,6 +127,13 @@ const Panel = memo(
     visitedRef.current.add(tab);
     const visited = visitedRef.current;
 
+    // 加号固定在滚动区外，新开或切到的网页标签要自己滚进视野。
+    const webOnRef = useRef<HTMLDivElement>(null);
+    const selectedWebId = tab === "web" ? activeWebTab?.id : undefined;
+    useLayoutEffect(() => {
+      webOnRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }, [selectedWebId]);
+
     const handleOpenNewWebTab = () => {
       setDesktopBrowserSession(browserOwnerId);
       selectTab(session.id, "web");
@@ -170,6 +177,7 @@ const Panel = memo(
                     return (
                       <div
                         key={t.id}
+                        ref={isSelected ? webOnRef : undefined}
                         className={
                           isSelected ? `${styles.webTab} ${styles.webTabOn}` : styles.webTab
                         }
@@ -193,29 +201,33 @@ const Panel = memo(
                           />
                           <span className={styles.webTabTitle}>{title}</span>
                         </button>
-                        <button
-                          type="button"
-                          className={styles.webTabClose}
-                          aria-label={`关闭 ${title}`}
-                          onClick={() => void closeDesktopBrowserTab(t.id)}
-                        >
-                          <Icon name="x" size={11} />
-                        </button>
+                        {isSelected ? (
+                          <button
+                            type="button"
+                            className={styles.webTabClose}
+                            aria-label={`关闭 ${title}`}
+                            onClick={() => void closeDesktopBrowserTab(t.id)}
+                          >
+                            <Icon name="x" size={11} />
+                          </button>
+                        ) : null}
                       </div>
                     );
                   })}
-                  <IconButton
-                    size="sm"
-                    title="新建网页标签"
-                    aria-label="新建网页标签"
-                    onClick={handleOpenNewWebTab}
-                  >
-                    <Icon name="plus" size={13} />
-                  </IconButton>
                 </div>
               </>
             ) : null}
           </div>
+          {canNativeBrowser && webTabs.length > 0 ? (
+            <IconButton
+              size="sm"
+              title="新建网页标签"
+              aria-label="新建网页标签"
+              onClick={handleOpenNewWebTab}
+            >
+              <Icon name="plus" size={13} />
+            </IconButton>
+          ) : null}
           {props.narrow ? null : (
             <div className={styles.panelActions}>
               <IconButton

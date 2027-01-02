@@ -17,7 +17,7 @@ import {
   GitBranchDiffBox,
   GitCommitFilesPanel,
 } from "./GitCommitDetail";
-import { LoadingSpin } from "./fileReviewHelpers";
+import { LoadingSpin, PaneError } from "./fileReviewHelpers";
 import {
   GitChangedFileTree,
   useGitFileList,
@@ -146,7 +146,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       hasMoreCommits &&
       git.connected &&
       !git.loading &&
-      !git.loadMoreFailed,
+      !git.loadMoreError,
     sentinelRef: moreSentinelRef,
     scrollerRef: listRef,
     thresholdPx: 200,
@@ -220,6 +220,13 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     commitFileIdx >= 0;
 
   const toggleSidebar = () => setSidebarOpen((v) => !v);
+
+  const commitErrorFor = (sha: string) => {
+    const failed = git.commitError;
+    return failed?.sha === sha ? (
+      <PaneError text={failed.text} onRetry={() => void git.openCommit(sha, failed.file)} />
+    ) : null;
+  };
 
   const openDirty = git.openDirtyDiff;
   const openBranch = branchDiff.openDiff;
@@ -462,6 +469,12 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               viewTopRef.current[effectiveView] = e.currentTarget.scrollTop;
             }}
           >
+            {git.loadError ? (
+              <PaneError
+                text={git.loadError.text}
+                onRetry={git.loadError.retry && git.connected ? git.refreshGraph : undefined}
+              />
+            ) : null}
             {effectiveView === "dirty" ? (
               <div className={detailStyles.changeList} data-dirty-files-box="">
                 <GitChangedFileTree
@@ -520,16 +533,18 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     }}
                     onClose={() => git.setExpandedSha(null)}
                   />
-                ) : git.expandedSha &&
-                  !expandedInGraph &&
+                ) : git.expandedSha && !expandedInGraph ? (
                   git.loadingCommitSha === git.expandedSha ? (
-                  <div className={chrome.paneEmpty}>正在加载提交文件…</div>
+                    <div className={chrome.paneEmpty}>正在加载提交文件…</div>
+                  ) : (
+                    commitErrorFor(git.expandedSha)
+                  )
                 ) : null}
 
                 {git.loading && git.rows.length === 0 ? (
                   <LoadingSpin />
                 ) : git.rows.length === 0 ? (
-                  standaloneDetail ? null : (
+                  standaloneDetail || !graphReady || git.loadError ? null : (
                     <div className={chrome.paneEmpty}>暂无提交记录</div>
                   )
                 ) : (
@@ -620,7 +635,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                                 />
                               ) : git.loadingCommitSha === commit.sha ? (
                                 <div className={styles.expandedLoading}>正在读取变更文件…</div>
-                              ) : null}
+                              ) : (
+                                commitErrorFor(commit.sha)
+                              )}
                             </div>
                           ) : null}
                         </div>
@@ -633,15 +650,11 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                             <Icon name="spin" size={12} spin />
                             加载中…
                           </span>
-                        ) : git.loadMoreFailed ? (
-                          <button
-                            type="button"
-                            className={styles.moreRetry}
-                            disabled={!git.connected}
-                            onClick={git.loadMore}
-                          >
-                            加载失败，点击重试
-                          </button>
+                        ) : git.loadMoreError ? (
+                          <PaneError
+                            text={git.loadMoreError}
+                            onRetry={git.connected ? git.loadMore : undefined}
+                          />
                         ) : (
                           <button
                             type="button"

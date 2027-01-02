@@ -313,8 +313,7 @@
   color: var(--color-text-4);
 }
 
-.moreLink,
-.moreRetry {
+.moreLink {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
@@ -325,12 +324,7 @@
   transition: color 0.14s var(--ease);
 }
 
-.moreRetry {
-  color: var(--color-err-fg);
-}
-
-.moreLink:disabled,
-.moreRetry:disabled {
+.moreLink:disabled {
   opacity: 0.45;
   pointer-events: none;
 }

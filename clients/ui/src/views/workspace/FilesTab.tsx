@@ -508,6 +508,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               ) : (
                 <FileTree
                   pages={fs.pages}
+                  errors={fs.errors}
                   onMore={fs.loadMore}
                   tree={fs.tree}
                   expanded={fs.expanded}

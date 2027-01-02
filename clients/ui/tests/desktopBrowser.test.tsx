@@ -442,11 +442,15 @@ describe("WebTab 视口同步、遮罩隐藏与双端显隐契约", () => {
     });
     await waitFor(() => expect(screen.queryByRole("tab", { name: "网页" })).toBeNull());
     expect(screen.getByRole("tab", { name: "已打开页面" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "新建网页标签" })).toBeTruthy();
+    // 加号固定在滚动区外，始终看得到。
+    const newTab = screen.getByRole("button", { name: "新建网页标签" });
+    expect(screen.getByRole("tablist", { name: "网页标签页" }).contains(newTab)).toBe(false);
 
     // 顶栏直接新建第二个网页标签并支持关闭
     fireEvent.click(screen.getByRole("button", { name: "新建网页标签" }));
     await waitFor(() => expect(screen.getByRole("tab", { name: "新标签页" })).toBeTruthy());
+    // 只有当前标签带关闭按钮。
+    expect(screen.getAllByRole("button", { name: /^关闭 / })).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "关闭 新标签页" }));
     await waitFor(() => expect(screen.queryByRole("tab", { name: "新标签页" })).toBeNull());
     desktopView.unmount();

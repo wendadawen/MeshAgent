@@ -8,6 +8,7 @@ import { isAbsoluteFilePath } from "../../state/linkRouter";
 import { useMesh } from "../../state/store";
 import type { FileEntry, FileSearchMatch, Session } from "../../state/types";
 import { listWorkspaceFiles, loadGitGraph, searchWorkspaceFiles } from "../../state/workspace";
+import { paneErrorText } from "./fileReviewHelpers";
 import {
   ancestorDirPaths,
   expandToTargetDir,
@@ -41,6 +42,7 @@ export function useFilesTree(opts: {
   const visible = active && treeVisible;
   const [pages, setPages] = useState<Record<string, string | undefined>>({});
   const [tree, setTree] = useState<Record<string, FileEntry[]>>({});
+  const [errors, setErrors] = useState<Record<string, { text: string; after?: string }>>({});
   const treeRef = useRef(tree);
   treeRef.current = tree;
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -78,6 +80,12 @@ export function useFilesTree(opts: {
     ): Promise<FileEntry[] | null> => {
       const alive = guard.begin(`dir:${rel}`);
       setLoadingDir((prev) => ({ ...prev, [rel]: true }));
+      setErrors((prev) => {
+        if (!prev[rel]) return prev;
+        const next = { ...prev };
+        delete next[rel];
+        return next;
+      });
       try {
         const res = loadOpts?.after
           ? await listWorkspaceFiles(session.id, rel || null, loadOpts.after)
@@ -95,11 +103,8 @@ export function useFilesTree(opts: {
             setExpanded((prev) => pruneRecordByPrefix(prev, rel));
             setTree((prev) => pruneRecordByPrefix(prev, rel));
           } else {
-            // 目录加载失败且无旧缓存时回滚展开态，避免假空目录且支持再次点击重试。
-            if (rel !== "" && !treeRef.current[rel]) {
-              setExpanded((prev) => (prev[rel] ? { ...prev, [rel]: false } : prev));
-            }
-            reportError(err);
+            const failed = { text: paneErrorText(err), after: loadOpts?.after };
+            setErrors((prev) => ({ ...prev, [rel]: failed }));
           }
         }
         return null;
@@ -442,7 +447,10 @@ export function useFilesTree(opts: {
     tree,
     treeRef,
     pages,
-    loadMore: (rel: string) => void loadDir(rel, { after: pages[rel] }),
+    errors,
+    // 「加载更多」和失败后的「重试」是同一个动作：失败时按失败那次的位置重读。
+    loadMore: (rel: string) =>
+      void loadDir(rel, { after: errors[rel] ? errors[rel].after : pages[rel] }),
     expanded,
     loadingDir,
     dirtyOnly,
