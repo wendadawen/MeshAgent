@@ -226,13 +226,6 @@
   color: var(--color-text-4);
 }
 
-.inlineActs {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-}
-
 .paneCol {
   display: flex;
   flex: 1;
