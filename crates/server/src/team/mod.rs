@@ -373,11 +373,17 @@ impl TeamCoordinator {
 
     /// 停机或析构时回收全部由本实例签发的私有令牌文件，并在停机态永久封锁签发。
     pub fn cleanup_all_tokens(&self) {
-        let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
-        if self.is_stopping() {
-            tokens.closed = true;
+        let writing = {
+            let mut tokens = crate::util::lock_unpoisoned(&self.tokens);
+            if self.is_stopping() {
+                tokens.closed = true;
+            }
+            tokens.book.revoke_all_returning_meta()
+        };
+        // 正在落盘的签发写完后会自行删掉文件，等它收尾再返回，停机后不留凭据。
+        for gate in writing {
+            drop(crate::util::lock_unpoisoned(&gate));
         }
-        tokens.book.revoke_all();
     }
 
     /// 进程内同步领取工具结果，环回工具在响应写回后单独提交回执。
