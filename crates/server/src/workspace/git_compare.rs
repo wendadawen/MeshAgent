@@ -1,20 +1,19 @@
 //! 对比 Diff（`merge-base` 至当前工作区）：包含已提交、暂存、未暂存与未跟踪新文件的全量净改动。
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
 use std::path::Path;
 
 use mesh_protocol::{GitCompare, GitFileChange};
 
-use super::file_content::decode_text_preview;
 use super::files::{ensure_safe_rel_path, to_slash_path};
 use super::git::{
     resolve_repo_root, run_git, run_git_bounded, run_git_stdout, run_single_file_full_diff,
 };
 use super::git_diff_filter::{parse_commit_files, with_repo_paths};
 use super::git_file_diff::{
-    append_untracked, build_untracked_preview, collect_tainted_staged_targets,
-    collect_untracked_paths, resolve_worktree_pathspec_from_status, strip_tainted_diff_sections,
+    UNTRACKED_COUNT_BUDGET, append_untracked, build_untracked_preview,
+    collect_tainted_staged_targets, collect_untracked_paths, count_untracked_lines,
+    resolve_worktree_pathspec_from_status, strip_tainted_diff_sections,
     verify_staged_rename_safety,
 };
 use super::git_graph::{check_diff_path, filtered_diff, push_single_file_args, validate_ref_name};
@@ -283,26 +282,6 @@ fn empty_compare(
     }
 }
 
-fn count_untracked_lines(
-    paths: &super::git_diff_filter::RepoPaths,
-    rel: &str,
-    budget: &mut usize,
-) -> Option<u32> {
-    if *budget == 0 {
-        return None;
-    }
-    let file = paths.worktree_file(rel)?;
-    let limit = (*budget).min(16 * 1024 * 1024);
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-    *budget = budget.saturating_sub(bytes.len().max(1));
-    if bytes.len() > limit {
-        return None;
-    }
-    let (text, _, _) = decode_text_preview(bytes, limit, 0);
-    u32::try_from(text.lines().count()).ok()
-}
-
 async fn load_single_file_compare_diff(
     repo_root: &Path,
     data_dir: &Path,
@@ -497,7 +476,7 @@ pub(super) async fn load_git_compare(
     let (files, partial) = with_repo_paths(&repo_root, data_dir, move |paths| {
         let mut list = parse_commit_files(paths, &status_out, &numstat_out);
         let existing: HashSet<String> = list.iter().map(|f| f.path.clone()).collect();
-        let mut budget = 32 * 1024 * 1024;
+        let mut budget = UNTRACKED_COUNT_BUDGET;
         let mut partial = false;
         for rel in untracked {
             if existing.contains(&rel) {

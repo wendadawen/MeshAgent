@@ -153,6 +153,10 @@ pub enum Reply {
         )]
         #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
         dirty_dirs: Vec<String>,
+        /// 分离 HEAD 时当前提交的短哈希。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        detached_sha: Option<String>,
         branches: Vec<GitBranchInfo>,
         commits: Vec<GitCommitInfo>,
     },
@@ -301,6 +305,7 @@ impl fmt::Debug for Reply {
                 repo_prefix,
                 dirty_files,
                 dirty_dirs,
+                detached_sha,
                 branches,
                 commits,
             } => fmt_reply_struct!(
@@ -310,6 +315,7 @@ impl fmt::Debug for Reply {
                 repo_prefix,
                 dirty_files,
                 dirty_dirs,
+                detached_sha,
                 branches,
                 commits
             ),

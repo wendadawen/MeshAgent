@@ -185,7 +185,10 @@ async fn probe_file_dirty_flags(
 mod untracked;
 #[cfg(test)]
 use untracked::format_untracked_synthetic_diff;
-pub(super) use untracked::{append_untracked, build_untracked_preview, collect_untracked_paths};
+pub(super) use untracked::{
+    UNTRACKED_COUNT_BUDGET, append_untracked, build_untracked_preview, collect_untracked_paths,
+    count_untracked_lines,
+};
 
 pub(super) async fn resolve_worktree_pathspec_from_status(
     repo_root: &Path,

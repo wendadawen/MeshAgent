@@ -81,6 +81,27 @@
   color: var(--color-text-3);
 }
 
+/* 列表里的分组行：组名加条数，可折叠。 */
+.group {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: var(--fs-2xs);
+  text-align: left;
+  color: var(--color-text-3);
+}
+
+.groupCount {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .subTabs {
   display: flex;
   flex: 1;
@@ -330,7 +351,8 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .commitRow:hover {
+  .commitRow:hover,
+  .group:hover {
     background: var(--color-hover);
   }
 
@@ -356,6 +378,10 @@
 
   .commitRow {
     min-block-size: 36px;
+  }
+
+  .group {
+    min-height: 32px;
   }
 
   .subTab {

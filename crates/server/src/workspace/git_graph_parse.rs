@@ -2,7 +2,7 @@
 
 use mesh_protocol::{GitCommitInfo, GitStatusFile};
 
-use crate::workspace::git_diff_filter::{RepoPaths, parse_porcelain_z};
+use crate::workspace::git_diff_filter::{RepoPaths, parse_numstat_z, parse_porcelain_z};
 use crate::workspace::traits::WorkspaceError;
 
 pub(in crate::workspace::git_graph) const MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -79,6 +79,8 @@ pub(in crate::workspace) fn parse_status_files_z(
                 path,
                 status: "?".into(),
                 staged: false,
+                additions: 0,
+                deletions: 0,
             });
             continue;
         }
@@ -91,6 +93,8 @@ pub(in crate::workspace) fn parse_status_files_z(
                 path,
                 status: "C".into(),
                 staged: false,
+                additions: 0,
+                deletions: 0,
             });
             continue;
         }
@@ -99,6 +103,8 @@ pub(in crate::workspace) fn parse_status_files_z(
                 path: path.clone(),
                 status: entry.x.to_string(),
                 staged: true,
+                additions: 0,
+                deletions: 0,
             });
         }
         if entry.y != ' ' {
@@ -106,10 +112,28 @@ pub(in crate::workspace) fn parse_status_files_z(
                 path,
                 status: entry.y.to_string(),
                 staged: false,
+                additions: 0,
+                deletions: 0,
             });
         }
     }
     files
+}
+
+/// 把某一侧（暂存或未暂存）的 `--numstat` 填进对应条目；冲突文件的多条记录累加。
+pub(super) fn apply_numstat(files: &mut [GitStatusFile], staged: bool, numstat: &str) {
+    let mut by_path = std::collections::HashMap::new();
+    for entry in parse_numstat_z(numstat) {
+        let sum: &mut (u32, u32) = by_path.entry(entry.path).or_default();
+        sum.0 = sum.0.saturating_add(entry.additions);
+        sum.1 = sum.1.saturating_add(entry.deletions);
+    }
+    for file in files.iter_mut().filter(|f| f.staged == staged) {
+        if let Some(&(additions, deletions)) = by_path.get(file.path.as_str()) {
+            file.additions = additions;
+            file.deletions = deletions;
+        }
+    }
 }
 
 /// 按 `%(decorate:prefix=,suffix=,separator=%x1f)` 的 `\x1f` 分隔符拆分引用名，避免含逗号分支/标签名（如 `feat,v1`）被截断。

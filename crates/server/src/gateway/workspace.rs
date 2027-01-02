@@ -207,6 +207,7 @@ pub(super) async fn git_graph(
         repo_prefix: data.repo_prefix,
         dirty_files: data.dirty_files,
         dirty_dirs: data.dirty_dirs,
+        detached_sha: data.detached_sha,
         branches: data.branches,
         commits: data.commits,
     })

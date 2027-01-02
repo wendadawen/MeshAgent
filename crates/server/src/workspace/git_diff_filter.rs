@@ -394,7 +394,6 @@ pub(in crate::workspace) fn parse_commit_files(
     status: &str,
     numstat: &str,
 ) -> Vec<mesh_protocol::GitFileChange> {
-    let complete = |s: &str| s.rfind('\0').map_or(0, |n| n + 1);
     let mut by_path = std::collections::HashMap::new();
     for entry in parse_name_status_z(status) {
         if entry.old_path.is_some_and(|old| paths.sensitive(old)) {
@@ -402,24 +401,12 @@ pub(in crate::workspace) fn parse_commit_files(
         }
         by_path.insert(entry.path, entry.kind);
     }
-    let mut fields = numstat[..complete(numstat)].split_terminator('\0');
     let mut files = Vec::new();
-    while let Some(record) = fields.next() {
-        let mut parts = record.splitn(3, '\t');
-        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+    for entry in parse_numstat_z(numstat) {
+        if entry.old_path.is_some_and(|old| paths.sensitive(old)) {
             continue;
-        };
-        let path = if path.is_empty() {
-            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
-                break;
-            };
-            if paths.sensitive(old) {
-                continue;
-            }
-            new
-        } else {
-            path
-        };
+        }
+        let path = entry.path;
         let Some(kind) = by_path.get(path) else {
             continue;
         };
@@ -427,12 +414,47 @@ pub(in crate::workspace) fn parse_commit_files(
             files.push(mesh_protocol::GitFileChange {
                 path: path.to_owned(),
                 status: kind.to_string(),
-                additions: add.parse().unwrap_or(0),
-                deletions: del.parse().unwrap_or(0),
+                additions: entry.additions,
+                deletions: entry.deletions,
             });
         }
     }
     files
+}
+
+pub(super) struct NumstatEntry<'a> {
+    pub(super) old_path: Option<&'a str>,
+    pub(super) path: &'a str,
+    pub(super) additions: u32,
+    pub(super) deletions: u32,
+}
+
+/// `--numstat -z` 的完整记录（截断的尾部丢弃）；二进制文件的增删数记 0。
+pub(super) fn parse_numstat_z(numstat: &str) -> impl Iterator<Item = NumstatEntry<'_>> {
+    let complete = numstat.rfind('\0').map_or(0, |n| n + 1);
+    let mut fields = numstat[..complete].split_terminator('\0');
+    std::iter::from_fn(move || {
+        while let Some(record) = fields.next() {
+            let mut parts = record.splitn(3, '\t');
+            let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let (old_path, path) = if path.is_empty() {
+                let (old, new) = (fields.next()?, fields.next()?);
+                (Some(old), new)
+            } else {
+                (None, path)
+            };
+            return Some(NumstatEntry {
+                old_path,
+                path,
+                additions: add.parse().unwrap_or(0),
+                deletions: del.parse().unwrap_or(0),
+            });
+        }
+        None
+    })
 }
 
 /// 从脏文件清单聚合祖先目录集合（升序去重）；会话根目录位于仓库子目录时自动映射为相对路径。

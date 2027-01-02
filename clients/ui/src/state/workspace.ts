@@ -29,6 +29,7 @@ export interface GitGraphResult {
   repo_prefix?: string;
   dirty_files: GitStatusFile[];
   dirty_dirs?: string[];
+  detached_sha?: string;
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
 }
@@ -125,6 +126,7 @@ export async function loadGitGraph(
     repo_prefix: reply.repo_prefix,
     dirty_files: reply.dirty_files ?? [],
     dirty_dirs: reply.dirty_dirs ?? [],
+    detached_sha: reply.detached_sha,
     branches: reply.branches,
     commits: reply.commits,
   };

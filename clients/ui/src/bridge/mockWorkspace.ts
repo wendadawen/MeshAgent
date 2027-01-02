@@ -146,10 +146,19 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return {
           type: "workspace_git_graph",
           current_branch: "main",
-          dirty_files: [{ path: DIRTY_PATH, status: "M", staged: false }],
+          dirty_files: [
+            { path: DIRTY_PATH, status: "M", staged: false, additions: 1, deletions: 0 },
+          ],
           dirty_dirs: ["crates", "crates/server", "crates/server/src"],
           branches: [
-            { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
+            {
+              name: "main",
+              current: true,
+              remote: false,
+              ahead: 0,
+              behind: 0,
+              upstream: "origin/main",
+            },
             { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
           ],
           commits,

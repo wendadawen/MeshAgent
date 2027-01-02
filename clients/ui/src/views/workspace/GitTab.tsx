@@ -1,6 +1,14 @@
 // 工作区「Git」标签页：窄屏单栏下钻，宽屏（≥760px）自动切为仿 VS Code「左紧凑提交图谱 + 右实时对照 Diff」双栏工作台。
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useAutoLoadOnScroll, useMinWidth } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
@@ -18,6 +26,7 @@ import {
   GitCommitFilesPanel,
 } from "./GitCommitDetail";
 import { LoadingSpin, PaneError } from "./fileReviewHelpers";
+import { GitBranchName, GitInfoLine, GitSyncState, LineStats } from "./GitInfoLine";
 import {
   GitChangedFileTree,
   useGitFileList,
@@ -38,10 +47,34 @@ const EMPTY_BRANCHES: readonly GitBranchInfo[] = [];
 
 type GitSubView = "commits" | "dirty" | "compare";
 
+function GitGroup(props: {
+  label: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <button
+        type="button"
+        className={styles.group}
+        aria-expanded={props.open}
+        onClick={props.onToggle}
+      >
+        <Icon name={props.open ? "chevD" : "chevR"} size={11} />
+        <span>{props.label}</span>
+        <span className={styles.groupCount}>{props.count}</span>
+      </button>
+      {props.open ? props.children : null}
+    </>
+  );
+}
+
 /** Git 页唯一的「⋯」：当前切页用得到的低频操作都收在这里。 */
 function GitMoreMenu(props: {
   active: boolean;
-  list: GitFileList | null;
+  lists: readonly GitFileList[];
   onOpenAll?: () => void;
   onSearch?: () => void;
   refreshDisabled: boolean;
@@ -58,7 +91,12 @@ function GitMoreMenu(props: {
     close();
     run();
   };
-  const { list, onOpenAll, onSearch } = props;
+  const { onOpenAll, onSearch } = props;
+  const lists = props.lists.filter((l) => l.toggleAll);
+  const allCollapsed = lists.every((l) => l.allCollapsed);
+  const toggleAll = () => {
+    for (const list of lists) if (list.allCollapsed === allCollapsed) list.toggleAll?.();
+  };
   return (
     <div className={detailStyles.moreAnchor} ref={anchorRef}>
       <IconButton
@@ -77,11 +115,11 @@ function GitMoreMenu(props: {
             {onOpenAll ? (
               <MenuItem icon="diff" label="查看全部差异" onClick={pick(onOpenAll)} />
             ) : null}
-            {list?.toggleAll ? (
+            {lists.length > 0 ? (
               <MenuItem
                 icon="collapseAll"
-                label={list.allCollapsed ? "展开全部目录" : "折叠全部目录"}
-                onClick={pick(list.toggleAll)}
+                label={allCollapsed ? "展开全部目录" : "折叠全部目录"}
+                onClick={pick(toggleAll)}
               />
             ) : null}
             {onSearch ? <MenuItem icon="search" label="搜索提交" onClick={pick(onSearch)} /> : null}
@@ -240,6 +278,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         path: f.path,
         status: f.status,
         staged: f.staged,
+        additions: f.additions,
+        deletions: f.deletions,
         selected: dirtyPath === f.path && dirtyStaged === Boolean(f.staged),
         onSelect: () => {
           closeCompare();
@@ -278,7 +318,34 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     else if (next === "commits" && path && commit?.files.some((f) => f.path === path))
       git.fetchSingleFileDiff(commit.sha, path);
   };
-  const dirtyList = useGitFileList(dirtyItems, session.id);
+  const stagedItems = useMemo(() => dirtyItems.filter((f) => f.staged), [dirtyItems]);
+  const unstagedItems = useMemo(() => dirtyItems.filter((f) => !f.staged), [dirtyItems]);
+  const stagedList = useGitFileList(stagedItems, session.id);
+  const unstagedList = useGitFileList(unstagedItems, session.id);
+  const dirtyGroups = [
+    { label: "已暂存", items: stagedItems, list: stagedList },
+    { label: "未暂存", items: unstagedItems, list: unstagedList },
+  ].filter((g) => g.items.length > 0);
+  const [closedGroups, setClosedGroups] = useState<ReadonlySet<string>>(new Set());
+  const toggleGroup = (label: string) =>
+    setClosedGroups((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(label)) next.add(label);
+      return next;
+    });
+  const dirtyTotals = useMemo(
+    () =>
+      git.dirtyFiles.reduce(
+        (sum, f) => ({
+          additions: sum.additions + (f.additions ?? 0),
+          deletions: sum.deletions + (f.deletions ?? 0),
+        }),
+        { additions: 0, deletions: 0 },
+      ),
+    [git.dirtyFiles],
+  );
+  const currentBranch = git.graph?.branches.find((b) => b.current && !b.remote);
+  const headName = git.graph?.branch ?? git.graph?.detached_sha;
   const compareList = useGitFileList(compareItems, compare.baseRef ?? "");
 
   const diffPane = git.dirtyDiff ? (
@@ -413,12 +480,12 @@ export function GitTab(props: { session: Session; active?: boolean }) {
             </div>
             <GitMoreMenu
               active={active && !hideSidebar}
-              list={
+              lists={
                 effectiveView === "dirty"
-                  ? dirtyList
+                  ? dirtyGroups.map((g) => g.list)
                   : effectiveView === "compare"
-                    ? compareList
-                    : null
+                    ? [compareList]
+                    : []
               }
               onOpenAll={
                 effectiveView === "dirty"
@@ -476,13 +543,47 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               />
             ) : null}
             {effectiveView === "dirty" ? (
-              <div className={detailStyles.changeList} data-dirty-files-box="">
-                <GitChangedFileTree
-                  sessionId={session.id}
-                  list={dirtyList}
-                  repoPrefix={git.graph?.repo_prefix}
-                />
-              </div>
+              <>
+                <GitInfoLine
+                  end={
+                    <LineStats
+                      additions={dirtyTotals.additions}
+                      deletions={dirtyTotals.deletions}
+                    />
+                  }
+                >
+                  {headName ? <GitBranchName name={headName} /> : null}
+                  <GitSyncState branch={currentBranch} />
+                  {stagedItems.length > 0 && unstagedItems.length === 0 ? (
+                    <span>已暂存</span>
+                  ) : null}
+                </GitInfoLine>
+                <div className={detailStyles.changeList} data-dirty-files-box="">
+                  {dirtyGroups.map((g) => {
+                    const tree = (
+                      <GitChangedFileTree
+                        key={g.label}
+                        sessionId={session.id}
+                        list={g.list}
+                        repoPrefix={git.graph?.repo_prefix}
+                      />
+                    );
+                    return dirtyGroups.length < 2 ? (
+                      tree
+                    ) : (
+                      <GitGroup
+                        key={g.label}
+                        label={g.label}
+                        count={g.items.length}
+                        open={!closedGroups.has(g.label)}
+                        onToggle={() => toggleGroup(g.label)}
+                      >
+                        {tree}
+                      </GitGroup>
+                    );
+                  })}
+                </div>
+              </>
             ) : effectiveView === "compare" ? (
               <GitCompareList
                 sessionId={session.id}

@@ -344,16 +344,6 @@
   white-space: nowrap;
 }
 
-.fileStat {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-}
-
 .statAdd {
   color: var(--color-ok-fg);
 }

@@ -41,6 +41,7 @@ pub struct GitGraphData {
     pub repo_prefix: Option<String>,
     pub dirty_files: Vec<GitStatusFile>,
     pub dirty_dirs: Vec<String>,
+    pub detached_sha: Option<String>,
     pub branches: Vec<GitBranchInfo>,
     pub commits: Vec<GitCommitInfo>,
 }

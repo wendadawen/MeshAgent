@@ -463,3 +463,60 @@ async fn truncated_commit_reads_only_requested_repo_path() -> Result<(), Workspa
     assert!(fallback_ok.0.contains("+pub fn root() { 2 }"));
     Ok(())
 }
+
+#[tokio::test]
+async fn dirty_line_counts_upstream_and_detached_head() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = init_git_repo("git-stats", Some("main"));
+    let root = dir.path();
+    // 换到一个还没有提交的分支。
+    git(root, &["checkout", "-q", "--orphan", "fresh"]);
+    git(root, &["rm", "-rqf", "."]);
+    git(root, &["branch", "-D", "main"]);
+    // 还没有提交：暂存的新文件照样有行数，分支列表为空。
+    std::fs::write(root.join("both.txt"), "1\n2\n")?;
+    git(root, &["add", "both.txt"]);
+    let unborn = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    assert_eq!(
+        (unborn.dirty_files[0].additions, unborn.detached_sha),
+        (2, None)
+    );
+    assert!(unborn.branches.is_empty() && unborn.commits.is_empty());
+
+    git(root, &["commit", "-m", "初始"]);
+    git(root, &["branch", "--track", "tracked", "fresh"]);
+    std::fs::write(root.join("both.txt"), "1\n2\n3\n")?;
+    git(root, &["add", "both.txt"]);
+    std::fs::write(root.join("both.txt"), "1\n")?;
+    std::fs::write(root.join("new.txt"), "a\nb\nc\nd\n")?;
+    std::fs::write(root.join("bin.dat"), b"\0\x01")?;
+    let graph = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let counts: Vec<_> = graph
+        .dirty_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.staged, f.additions, f.deletions))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            ("both.txt", true, 1, 0),
+            ("both.txt", false, 0, 2),
+            ("bin.dat", false, 0, 0),
+            ("new.txt", false, 4, 0),
+        ]
+    );
+    let upstream = |name: &str| {
+        let branch = graph.branches.iter().find(|b| b.name == name);
+        branch.and_then(|b| b.upstream.as_deref())
+    };
+    assert_eq!(
+        (upstream("tracked"), upstream("fresh")),
+        (Some("fresh"), None)
+    );
+
+    git(root, &["checkout", "-q", "--detach"]);
+    let detached = load_git_graph(root, Path::new(""), 10, None, None).await?;
+    let head = run_git(root, &["rev-parse", "--short", "HEAD"]).await?;
+    assert_eq!(detached.detached_sha.as_deref(), Some(head.trim()));
+    assert!(detached.branches.iter().all(|b| !b.current));
+    Ok(())
+}

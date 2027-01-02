@@ -13,11 +13,14 @@ use crate::workspace::git_diff_filter::{
     SingleFilePathspec, filter_sensitive_diff, parse_commit_files, resolve_single_file_pathspec,
     with_repo_paths,
 };
+use crate::workspace::git_file_diff::{UNTRACKED_COUNT_BUDGET, count_untracked_lines};
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 #[path = "git_graph_parse.rs"]
 mod parse;
-use parse::{MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, parse_commits, parse_track_counts};
+use parse::{
+    MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, apply_numstat, parse_commits, parse_track_counts,
+};
 pub(super) use parse::{parse_status_files_z, truncate_diff, validate_ref_name, validate_sha};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
@@ -124,19 +127,40 @@ pub(super) async fn load_git_graph(
     args.push("--".into());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
-    let (status_res, branch_res, log_res) = tokio::join!(
+    let unstaged_args = ["diff", "--no-ext-diff", "-M", "--numstat", "-z", "--"];
+    let staged_args = [
+        "diff",
+        "--no-ext-diff",
+        "--cached",
+        "-M",
+        "--numstat",
+        "-z",
+        "--",
+    ];
+
+    // 各项查询并发执行，降低大仓库打开与刷新延迟。
+    let (status_res, branch_res, log_res, unstaged_res, staged_res) = tokio::join!(
         super::git::status(&repo_root),
         run_git(
             &repo_root,
             &[
                 "branch",
                 "-a",
-                "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)",
+                "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)\t%(upstream:short)",
             ],
         ),
         run_git(&repo_root, &arg_refs),
+        run_git(&repo_root, &unstaged_args),
+        run_git(&repo_root, &staged_args),
     );
+    // 增删数读不到时只缺数字，不影响改动清单。
+    let numstat = |res: Result<String, WorkspaceError>| {
+        res.unwrap_or_else(|err| {
+            tracing::warn!("读取 Git 改动行数失败: {err}");
+            String::new()
+        })
+    };
+    let (unstaged_numstat, staged_numstat) = (numstat(unstaged_res), numstat(staged_res));
     let status_out = status_res?;
     let modules = super::git::module_changes(&repo_root, data_dir, "").await?;
     let repo_prefix = repo_relative_prefix_async(&repo_root, dir)
@@ -146,6 +170,12 @@ pub(super) async fn load_git_graph(
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
         let mut files = parse_status_files_z(&status_out, paths);
         files.extend(parse_status_files_z(&modules, paths));
+        apply_numstat(&mut files, false, &unstaged_numstat);
+        apply_numstat(&mut files, true, &staged_numstat);
+        let mut budget = UNTRACKED_COUNT_BUDGET;
+        for file in files.iter_mut().filter(|f| f.status == "?") {
+            file.additions = count_untracked_lines(paths, &file.path, &mut budget).unwrap_or(0);
+        }
         files
     })
     .await?;
@@ -160,6 +190,7 @@ pub(super) async fn load_git_graph(
     };
 
     let mut current_branch = None;
+    let mut detached_sha = None;
     let mut branches = Vec::new();
     for line in branch_out.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -170,6 +201,10 @@ pub(super) async fn load_git_graph(
         let name = parts[1].trim();
         let full_ref = parts[3].trim();
         let track = parts.get(4).copied().unwrap_or("");
+        // 分离 HEAD 时这一行的引用名是一段说明文字而不是 `refs/…`。
+        if head == "*" && !full_ref.starts_with("refs/") {
+            detached_sha = Some(parts[2].trim().to_owned());
+        }
         if name.is_empty()
             || !full_ref.starts_with("refs/")
             || name.ends_with("/HEAD")
@@ -183,12 +218,18 @@ pub(super) async fn load_git_graph(
             current_branch = Some(name.to_owned());
         }
         let (ahead, behind) = parse_track_counts(track);
+        let upstream = parts
+            .get(5)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && track.trim() != "[gone]")
+            .map(ToOwned::to_owned);
         branches.push(GitBranchInfo {
             name: name.to_owned(),
             current,
             remote,
             ahead,
             behind,
+            upstream,
         });
     }
 
@@ -213,6 +254,7 @@ pub(super) async fn load_git_graph(
                 repo_prefix,
                 dirty_files,
                 dirty_dirs,
+                detached_sha,
                 branches,
                 commits: Vec::new(),
             });
@@ -264,6 +306,7 @@ pub(super) async fn load_git_graph(
         repo_prefix,
         dirty_files,
         dirty_dirs,
+        detached_sha,
         branches,
         commits,
     })

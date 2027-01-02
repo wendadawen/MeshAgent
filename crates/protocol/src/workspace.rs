@@ -133,6 +133,10 @@ pub struct GitBranchInfo {
     pub ahead: u32,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub behind: u32,
+    /// 上游分支名；没有上游或上游已删除时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub upstream: Option<String>,
 }
 
 /// 工作区未提交改动条目（供 Git 标签只读列表与点击查看 diff）。
@@ -143,6 +147,13 @@ pub struct GitStatusFile {
     /// 变更状态标识（如 `M` / `A` / `D` / `R` / `?`）。
     pub status: String,
     pub staged: bool,
+    /// 这一侧的增删行数；二进制文件两项都为 0。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub additions: u32,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub deletions: u32,
 }
 
 /// Git 提交图单个节点（按拓扑顺序返回，含父提交列表与分支/标签引用）。
