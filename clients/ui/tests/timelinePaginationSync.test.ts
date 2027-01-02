@@ -7,7 +7,7 @@ import type { BridgeEvent, HubConnectionState } from "../src/bridge/interface";
 import { createTauriBridge } from "../src/bridge/tauri";
 import type { CollabChild, Command, Event, ProviderKind, Reply } from "../src/protocol";
 import { createAlertBatcher } from "../src/state/alertBatch";
-import { childState, collabTurnKey, commitCollabSnapshot } from "../src/state/collabModel";
+import { childState, mergeCollabSnapshot } from "../src/state/collabModel";
 import {
   loadPending,
   refreshQuotas,
@@ -183,7 +183,7 @@ describe("分页与整段折叠等价", () => {
   });
 });
 
-it("协作终态快照作废完成页及在途页，迟到待审批状态不能复活已结束轮次", () => {
+it("迟到待审批状态不能复活已结束轮次", () => {
   const child: CollabChild = {
     child_id: "c",
     title: "子",
@@ -213,16 +213,8 @@ it("协作终态快照作废完成页及在途页，迟到待审批状态不能�
     status: "idle",
     turns: [{ ...child.turns[0]!, status: "done", end_seq: 11 }],
   };
-  const key = collabTurnKey("h", "p", "c", "t");
-  for (const loading of [false, true]) {
-    const { collabTurnEvents } = commitCollabSnapshot("h", [child], [done], {
-      [key]: { events: [start], hasMore: false, loading, loaded: !loading, error: null },
-    });
-    expect(collabTurnEvents[key]?.loaded).toBe(false);
-    expect(Boolean(collabTurnEvents[key]?.stale)).toBe(loading);
-  }
-  const stale = commitCollabSnapshot("h", [done], [{ ...child, status: "waiting_approval" }], {});
-  expect(childState(stale.collab[0]!)).toBe("done");
+  const stale = mergeCollabSnapshot([done], [{ ...child, status: "waiting_approval" }]);
+  expect(childState(stale[0]!)).toBe("done");
 });
 
 it("离开再回来只提醒一次补齐中的未决请求，归档仍能抵消", () => {

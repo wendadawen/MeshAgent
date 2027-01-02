@@ -177,33 +177,6 @@ export function createMockCollab(
 
   function answer(cmd: Command): Reply | null {
     switch (cmd.type) {
-      case "get_collab_turn_events": {
-        if (need(cmd.parent_id).parent_id !== null)
-          throw mockError("invalid_input", "目标会话不是顶层主会话");
-        if (need(cmd.child_id).parent_id !== cmd.parent_id) throw mockError("not_found");
-        const turn = turns.find(
-          (t) =>
-            t.parent_id === cmd.parent_id &&
-            t.child_id === cmd.child_id &&
-            t.turn_id === cmd.turn_id,
-        );
-        if (!turn) throw mockError("not_found");
-        const min = Math.max(turn.start_seq ?? 0, cmd.after_seq != null ? cmd.after_seq + 1 : 0);
-        if (turn.end_seq !== null && min > turn.end_seq)
-          return { type: "collab_turn_events", events: [], has_more: false };
-        const evs = ctx.history.filter(
-          (e) =>
-            e.session_id === cmd.child_id &&
-            e.seq >= min &&
-            (turn.end_seq === null || e.seq <= turn.end_seq),
-        );
-        const limit = Math.min(499, Math.max(1, cmd.limit ?? 200));
-        return {
-          type: "collab_turn_events",
-          events: evs.slice(0, limit),
-          has_more: evs.length > limit,
-        };
-      }
       case "interrupt_session": {
         const s = need(cmd.session_id);
         if (s.archived) throw mockError("session_archived");

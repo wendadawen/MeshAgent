@@ -16,8 +16,6 @@ import {
   startChat,
   switchSessionAgent,
 } from "../src/state/actions";
-import { collabTurnKey } from "../src/state/collabModel";
-import { loadCollabTurnEvents } from "../src/state/collaboration";
 import { connectHub, startConnection } from "../src/state/connection";
 import {
   setProviderAutoCompact,
@@ -148,16 +146,14 @@ describe("UI state 核心缺陷回归", () => {
     expect(useMesh.getState().delegatedModels).toEqual({ codex: ["gpt-5"] });
   });
 
-  it("P2-11：同 Hub 递增 epoch 立即复位 loadingMore 与协作轮次 loading，旧请求收尾不再卡死", async () => {
+  it("P2-11：同 Hub 递增 epoch 立即复位 loadingMore，旧请求收尾不再卡死", async () => {
     const s1 = sess("s1", "主会话");
     const earlierD = deferred<Reply>();
     const nextPage = deferred<Reply>();
     let reads = 0;
-    const collabD = deferred<Reply>();
     const h = makeHarness({ "hub-a": [s1] }, (_id, cmd) => {
       if (cmd.type === "get_session_history" && cmd.before_seq === 10)
         return ++reads === 1 ? earlierD.promise : nextPage.promise;
-      if (cmd.type === "get_collab_turn_events") return collabD.promise;
       return undefined;
     });
     stopConn = startConnection(h.bridge);
@@ -169,21 +165,16 @@ describe("UI state 核心缺陷回归", () => {
       },
     });
     const pEarlier = loadEarlier("s1");
-    const pCollab = loadCollabTurnEvents("s1", "c1", "t1");
-    const turnKey = collabTurnKey("hub-a", "s1", "c1", "t1");
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(true);
-    expect(useMesh.getState().collabTurnEvents[turnKey]?.loading).toBe(true);
 
     // 同 Hub 重连递增 epoch：立即复位加载态。
     await connectHub("hub-a");
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(false);
-    expect(useMesh.getState().collabTurnEvents[turnKey]?.loading).toBe(false);
 
     // 相同游标的新请求先到达，旧代际的 finally 不能误清新请求。
     const nextRead = loadEarlier("s1");
     earlierD.resolve({ type: "session_history_page", events: [], has_more: false });
-    collabD.resolve({ type: "collab_turn_events", events: [], has_more: false });
-    await Promise.all([pEarlier, pCollab]);
+    await pEarlier;
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(true);
     nextPage.resolve({
       type: "session_history_page",
@@ -194,7 +185,6 @@ describe("UI state 核心缺陷回归", () => {
     expect(useMesh.getState().timelines.s1?.firstSeq).toBe(5);
     expect(useMesh.getState().timelines.s1?.loadingMore).toBe(false);
     expect(useMesh.getState().timelines.s1?.loadEarlierFailed).toBe(false);
-    expect(useMesh.getState().collabTurnEvents[turnKey]?.loading).toBe(false);
   });
 
   it("P2-12：restoreSessionList 保留较新会话与在途新建、ensureLoaded 折叠 context_updated、setModel/switch 拒旧快照", async () => {

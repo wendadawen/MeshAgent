@@ -1,7 +1,7 @@
 // 会话历史加载与向前翻页：按单次请求缓冲身份与 Hub 代际号隔离过期回包，按序回放加载期事件。
 
 import type { EventEnvelope } from "../protocol";
-import { applyCollabTurnUpdated, commitCollabSnapshot } from "./collabModel";
+import { applyCollabTurnUpdated, mergeCollabSnapshot } from "./collabModel";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
 import { confirmSends, sendKeysOf } from "./ingest";
@@ -260,16 +260,10 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
             };
           }
           const { [sessionId]: _dirty, ...restDirty } = s.collabDirty;
-          const snap = commitCollabSnapshot(
-            s.hubId,
-            s.collabs[sessionId],
-            detail.collab ?? [],
-            s.collabTurnEvents,
-          );
+          const collab = mergeCollabSnapshot(s.collabs[sessionId], detail.collab ?? []);
           let next = {
-            collabs: { ...s.collabs, [sessionId]: snap.collab },
+            collabs: { ...s.collabs, [sessionId]: collab },
             collabDirty: restDirty,
-            collabTurnEvents: snap.collabTurnEvents,
           };
           for (const env of buffer.events) {
             if (env.event.type === "collab_turn_updated") {

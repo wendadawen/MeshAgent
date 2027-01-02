@@ -49,7 +49,6 @@ beforeEach(() => {
     sessions: [],
     collabs: {},
     collabDirty: {},
-    collabTurnEvents: {},
     externalMcps: [],
     dialog: null,
     lightbox: null,

@@ -2,12 +2,7 @@
 
 import type { StoreApi } from "zustand";
 import type { CollabChild, EventEnvelope } from "../protocol";
-import {
-  applyCollabTurnUpdated,
-  dropRunningCollabDetails,
-  isCollabChild,
-  patchCollabOnSessionUpdated,
-} from "./collabModel";
+import { applyCollabTurnUpdated, isCollabChild, patchCollabOnSessionUpdated } from "./collabModel";
 import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
@@ -141,24 +136,16 @@ export function runRestoreSessionList(
     droppedList = droppedIds;
     const droppedSet = new Set(droppedIds);
     const keepActive = Boolean(s.activeId && sessions.some((x) => x.id === s.activeId));
-    const {
-      timelines,
-      collabDirty,
-      collabs,
-      collabTurnEvents,
-      queues,
-      runStartedAt,
-      contradictedIds,
-    } = reconcileRestoredTimelines(
-      sessions,
-      droppedIds,
-      s.timelines,
-      s.collabDirty,
-      s.collabs,
-      s.collabTurnEvents,
-      s.queues,
-      s.runStartedAt,
-    );
+    const { timelines, collabDirty, collabs, queues, runStartedAt, contradictedIds } =
+      reconcileRestoredTimelines(
+        sessions,
+        droppedIds,
+        s.timelines,
+        s.collabDirty,
+        s.collabs,
+        s.queues,
+        s.runStartedAt,
+      );
     let drafts = s.drafts;
     let panels = s.panels;
     for (const id of droppedIds) {
@@ -185,7 +172,6 @@ export function runRestoreSessionList(
       timelines,
       collabDirty,
       collabs,
-      collabTurnEvents,
       queues,
       runStartedAt,
       drafts,
@@ -261,7 +247,6 @@ export function runIngest(
       timelines,
       collabs,
       collabDirty,
-      collabTurnEvents,
       lastSeq,
       pendingVersion,
       sessionLoadGen,
@@ -297,12 +282,9 @@ export function runIngest(
           collabs,
           timelines,
           ev.session,
-          s.hubId,
-          collabTurnEvents,
           prevSess?.updated_at,
         );
         collabs = patched.collabs;
-        collabTurnEvents = patched.collabTurnEvents;
         if (patched.markDirty) {
           collabDirty = { ...collabDirty, [patched.markDirty]: true };
         }
@@ -339,7 +321,6 @@ export function runIngest(
             sessions: batchSessions.sessions,
             collabs,
             collabDirty,
-            collabTurnEvents,
             findSession: batchSessions.get,
           },
           sid,
@@ -347,7 +328,6 @@ export function runIngest(
         );
         collabs = updated.collabs;
         collabDirty = updated.collabDirty;
-        collabTurnEvents = updated.collabTurnEvents;
         const { parent_id: parentId, child_id: childId, turn_id: turnId, status } = ev.turn;
         if (parentId && childId) {
           const mergedChild = collabs[parentId]?.find((c) => c.child_id === childId);
@@ -423,7 +403,6 @@ export function runIngest(
         }
       } else if (ev.type === "approval_requested") {
         if (!ev.request) continue;
-        collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
         pendingVersion += 1;
         pushAlert(sid, "approval", null, { requestId: ev.request.id });
       } else if (ev.type === "question_requested") {
@@ -437,9 +416,6 @@ export function runIngest(
         ev.type === "approval_resolved" ||
         ev.type === "question_resolved"
       ) {
-        if (ev.type === "approval_resolved") {
-          collabTurnEvents = dropRunningCollabDetails(collabs, collabTurnEvents, s.hubId, sid);
-        }
         pendingVersion += 1;
       } else if (ev.type === "request_escalated") {
         pendingVersion += 1;
@@ -468,7 +444,6 @@ export function runIngest(
       timelines,
       collabs,
       collabDirty,
-      collabTurnEvents,
       lastSeq,
       pendingVersion,
       sessionLoadGen,

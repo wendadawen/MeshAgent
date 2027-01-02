@@ -311,7 +311,6 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
           sessions: [],
           collabs: {},
           collabDirty: {},
-          collabTurnEvents: {},
         },
         null,
         {
@@ -468,7 +467,6 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
           ],
         },
         collabDirty: {},
-        collabTurnEvents: {},
       },
       null,
       { ...waitingTurn, status: "done", end_seq: 10, finished_at: 10 },

@@ -181,13 +181,6 @@ export function createMockBridge(
       case "get_collab_snapshot":
         if (need(command.parent_id).parent_id) throw mockError("invalid_input");
         return { type: "collab_snapshot", collab: ext?.listCollab?.(command.parent_id) ?? [] };
-      case "get_collab_turn_events":
-        need(command.child_id);
-        return {
-          type: "collab_turn_events",
-          events: history.filter((e) => e.session_id === command.child_id),
-          has_more: false,
-        };
       case "get_session_history":
         need(command.session_id);
         return {

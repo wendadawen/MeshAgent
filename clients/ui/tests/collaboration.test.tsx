@@ -36,7 +36,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
   let stopBoot: (() => void) | null = null;
 
   async function bootCollab(beforeLoad?: (bridge: ClientBridge) => Promise<void> | void) {
-    useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
+    useMesh.setState({ collabs: {}, collabDirty: {}, timelines: {} });
     const bridge = createCollabMockBridge("collaboration");
     let emitEvent: ((e: BridgeEvent) => void) | null = null;
     const rawSubscribe = bridge.subscribe.bind(bridge);

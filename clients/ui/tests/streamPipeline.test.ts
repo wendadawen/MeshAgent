@@ -3,8 +3,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import type { Event, Reply } from "../src/protocol";
 import { clearCollabRefreshes } from "../src/state/collabRefresh";
-import { loadCollabTurnEvents } from "../src/state/collaboration";
-import { collabTurnKey } from "../src/state/collabModel";
 import { refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { startConnection } from "../src/state/connection";
 import { ensureLoaded, selectSession } from "../src/state/actions";
@@ -15,7 +13,7 @@ import type { Timeline } from "../src/state/types";
 import { bumpHubEpoch, currentHubEpoch, getBridge, setBridge } from "../src/state/rpc";
 import { sessionById, sessionGroups } from "../src/state/sessionIndex";
 import { ingest, useMesh } from "../src/state/store";
-import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { onWorkspaceEvent } from "../src/state/workspaceEvents";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
 import { testDetail, testQuestionEvent, testTurnFinished } from "./fixtures/domain";
@@ -225,39 +223,6 @@ it("总体积超限时淘汰最久没打开的会话，正在看的会话不因�
   const timelines = { p: big("u1"), s: { ...EMPTY_TIMELINE, loaded: true } };
   expect(Object.keys(pruneTimelines(timelines, "p"))).toEqual(["p"]);
   expect(pruneTimelines({ s: timelines.s }, "p")).toEqual({ s: timelines.s });
-});
-
-it("协作页只合并游标后的事件，跨页回滚等价于全量折叠且缓存快照不可变", async () => {
-  liveSetup();
-  const first = [text(1, "甲🚀"), text(2, "乙")];
-  const rollback = env(3, { type: "stream_rollback", channel: "text", chars: 2 });
-  const extra = [text(4, "丙"), rollback, rollback, first[1]!];
-  const commands: number[] = [];
-  setBridge(
-    createTestBridge({
-      invoke: async (_, cmd) => {
-        if (cmd.type !== "get_collab_turn_events") throw Error("命令错误");
-        commands.push(cmd.after_seq ?? 0);
-        return {
-          type: "collab_turn_events",
-          events: cmd.after_seq ? extra : first,
-          has_more: !cmd.after_seq,
-        };
-      },
-    }).bridge,
-  );
-  const key = collabTurnKey("h", "root", "p", "turn");
-  await loadCollabTurnEvents("root", "p", "turn");
-  const firstPage = useMesh.getState().collabTurnEvents[key]!.events;
-  const old = foldEvents(firstPage);
-  await loadCollabTurnEvents("root", "p", "turn", { more: true });
-  const events = useMesh.getState().collabTurnEvents[key]!.events;
-  expect(commands).toEqual([0, 2]);
-  expect(events.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
-  expect(foldEvents(events)).toBe(foldEvents(events));
-  expect(foldEvents(events)).toEqual(foldEvents([...events]));
-  expect(foldEvents(events).entries[0]).toMatchObject({ parts: [{ text: "甲丙" }] });
-  expect(old.entries[0]).toMatchObject({ parts: [{ text: "甲🚀乙" }] });
 });
 
 it("links 与 mcps 同批只拉一次，反复失效合并成一次尾刷且旧代际不提交", async () => {

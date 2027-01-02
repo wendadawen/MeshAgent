@@ -3,7 +3,6 @@
 import { create } from "zustand";
 import type { HubConnectionState, HubEntry, LocalHubStatus } from "../bridge/interface";
 import type { CollabChild, EventEnvelope } from "../protocol";
-import type { CollabTurnEventsState } from "./collabModel";
 import { loadDraftImages } from "./draftImages";
 import { saveNewChat } from "./draftPersistence";
 import { persistDraftChanges, restoreDraftImages } from "./drafts";
@@ -80,8 +79,6 @@ interface HubScopedState {
   collabs: Record<string, CollabChild[]>;
   /** 重连或未知子会话到达时需有限补取一次协作快照的 parentId 集合。 */
   collabDirty: Record<string, true>;
-  /** 按 Hub + 父子 + 轮次归属缓存的只读协作过程事件。 */
-  collabTurnEvents: Record<string, CollabTurnEventsState>;
   panels: Record<string, PanelState>;
   /** 手机会话间跳转的来路，末尾是上一处；空表示返回首页。 */
   returnStack: ReturnPoint[];
@@ -135,13 +132,7 @@ export interface MeshState extends HubScopedState {
 export type Dialog = { kind: "addHub"; scan?: boolean };
 
 type LiveStateKey =
-  | "timelines"
-  | "sessionLoadErrors"
-  | "collabs"
-  | "collabDirty"
-  | "collabTurnEvents"
-  | "queues"
-  | "runStartedAt";
+  "timelines" | "sessionLoadErrors" | "collabs" | "collabDirty" | "queues" | "runStartedAt";
 
 /** 断线重建或漏帧时需清空的实时流与时间线瞬态切片。 */
 export const EMPTY_LIVE_STATE: Pick<HubScopedState, LiveStateKey> = {
@@ -149,7 +140,6 @@ export const EMPTY_LIVE_STATE: Pick<HubScopedState, LiveStateKey> = {
   sessionLoadErrors: {},
   collabs: {},
   collabDirty: {},
-  collabTurnEvents: {},
   queues: {},
   runStartedAt: {},
 };

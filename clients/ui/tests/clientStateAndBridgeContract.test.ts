@@ -15,8 +15,6 @@ import type {
   Session,
 } from "../src/protocol";
 import { decide, ensureLoaded, interrupt, send, setModel } from "../src/state/actions";
-import { collabTurnKey } from "../src/state/collabModel";
-import { loadCollabTurnEvents } from "../src/state/collaboration";
 import { refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { connectHub, removeHub, startConnection } from "../src/state/connection";
 import {
@@ -404,19 +402,17 @@ describe("client 状态与桥接终审回归", () => {
       created_at: 100,
       finished_at: null,
     };
-    const [evReq, snap1, snap2] = [deferred<Reply>(), deferred<Reply>(), deferred<Reply>()];
+    const [snap1, snap2] = [deferred<Reply>(), deferred<Reply>()];
     let snapN = 0;
     const h = makeHarness({
       hubs: [HUB_A],
       sessionsByHub: { "hub-a": [parent, c1] },
       onInvoke: (_id, cmd) =>
-        cmd.type === "get_collab_turn_events"
-          ? evReq.promise
-          : cmd.type === "get_collab_snapshot" && cmd.parent_id === "p1"
-            ? (snapN += 1) === 1
-              ? snap1.promise
-              : snap2.promise
-            : undefined,
+        cmd.type === "get_collab_snapshot" && cmd.parent_id === "p1"
+          ? (snapN += 1) === 1
+            ? snap1.promise
+            : snap2.promise
+          : undefined,
     });
     stopConn = startConnection(h.bridge);
     await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
@@ -433,22 +429,12 @@ describe("client 状态与桥接终审回归", () => {
     };
     useMesh.setState({ collabs: { p1: [child1] } });
 
-    const pLoad = loadCollabTurnEvents("p1", "c1", "ct-1");
     ingest([
       env(20, "p1", {
         type: "collab_turn_updated",
         turn: { ...t1, status: "done", end_seq: 20, finished_at: 200 },
       }),
     ]);
-    evReq.resolve({
-      type: "collab_turn_events",
-      has_more: false,
-      events: [env(1, "c1", { type: "text_delta", text: "前半段" })],
-    });
-    await pLoad;
-    expect(
-      useMesh.getState().collabTurnEvents[collabTurnKey("hub-a", "p1", "c1", "ct-1")]?.loaded,
-    ).toBe(false);
 
     useMesh.setState({ collabDirty: { p1: true } });
     const pSnap1 = refreshCollabIfDirty("p1");

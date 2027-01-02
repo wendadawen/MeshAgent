@@ -2,7 +2,6 @@
 
 import type { ClientBridge, HubConnectionState } from "../bridge/interface";
 import { alertBatch } from "./alertBatch";
-import { nextCollabTurnReqId, type CollabTurnEventsState } from "./collabModel";
 import { clearCollabRefreshes } from "./collabRefresh";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { clearHubFlights } from "./hubSync";
@@ -108,24 +107,10 @@ function clearInFlightLoadingPatch(s: MeshState): Partial<MeshState> {
       ? { ...tl, loadingMore: false, loadEarlierFailed: false }
       : null,
   );
-  let collabChanged = false;
-  const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
-  for (const [key, item] of Object.entries(s.collabTurnEvents)) {
-    if (item.loading) {
-      collabChanged = true;
-      // 递增 reqId 使断连/切代际前的慢回包无法覆写协作过程事件并错误标记 loaded: true。
-      collabTurnEvents[key] = { ...item, loading: false, reqId: nextCollabTurnReqId() };
-    } else {
-      collabTurnEvents[key] = item;
-    }
-  }
-  return {
-    ...(timelines ? { timelines } : {}),
-    ...(collabChanged ? { collabTurnEvents } : {}),
-  };
+  return timelines ? { timelines } : {};
 }
 
-/** 同 Hub 递增 epoch 时复位所有在途分页与协作事件加载态，避免旧请求因代际过期永久卡死。 */
+/** 同 Hub 递增 epoch 时复位所有在途分页加载态，避免旧请求因代际过期永久卡死。 */
 export function resetInFlightLoadingStates() {
   loadingBuffers.clear();
   useMesh.setState((s) => {
@@ -209,25 +194,8 @@ export function markLiveStateStaleForRecovery(discardPendingBatch: () => void) {
     for (const parentId of Object.keys(s.collabs)) {
       if (s.timelines[parentId]) collabDirty[parentId] = true;
     }
-    let collabEventsChanged = false;
-    const collabTurnEvents: Record<string, CollabTurnEventsState> = {};
-    for (const [key, item] of Object.entries(s.collabTurnEvents)) {
-      if (item.loading || item.loaded || !item.stale) {
-        collabEventsChanged = true;
-        collabTurnEvents[key] = {
-          ...item,
-          loading: false,
-          loaded: false,
-          stale: item.events.length > 0,
-          reqId: nextCollabTurnReqId(),
-        };
-      } else {
-        collabTurnEvents[key] = item;
-      }
-    }
     return {
       ...(timelines ? { timelines } : {}),
-      ...(collabEventsChanged ? { collabTurnEvents } : {}),
       queues: {},
       runStartedAt: {},
       collabDirty,

@@ -68,16 +68,6 @@ export function seedSessionStats(tl: Timeline, stats: SessionStats | undefined):
   };
 }
 
-// 只有协作回放页登记缓存。普通折叠和跨页拼接的可变草稿绝不跨调用复用。
-const collabPages = new WeakMap<EventEnvelope[], Timeline>();
-export function cacheCollabPage(
-  events: EventEnvelope[],
-  previous: EventEnvelope[],
-  extra: EventEnvelope[],
-) {
-  const base = previous.length ? foldEvents(previous) : EMPTY_TIMELINE;
-  collabPages.set(events, foldEvents(extra, base));
-}
 interface StreamDraft {
   turnKey?: string;
   parts?: Part[];
@@ -110,8 +100,6 @@ function hasSeenTurnId(entries: readonly Entry[], turnId: string, stream: Stream
   return stream.seenTurnIds.has(turnId);
 }
 export function foldEvents(events: EventEnvelope[], base: Timeline = EMPTY_TIMELINE): Timeline {
-  const hit = base === EMPTY_TIMELINE ? collabPages.get(events) : undefined;
-  if (hit) return hit;
   // 先校验有效序号并检测批内乱序；仅乱序时复制排序，避免提前抬高 lastSeq 吞掉同批较小序号事件。
   let prevSeq = -Infinity;
   let needsSort = false;

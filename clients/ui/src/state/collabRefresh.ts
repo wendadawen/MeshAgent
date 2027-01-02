@@ -1,5 +1,5 @@
 // 同代际、同父会话共享一个请求。请求期间的新脏标记只追加一轮补取，失败时保留脏位并退避。
-import { commitCollabSnapshot } from "./collabModel";
+import { mergeCollabSnapshot } from "./collabModel";
 import { currentHubEpoch, expectReply, invoke, isHubEpoch } from "./rpc";
 import { useMesh } from "./store";
 
@@ -85,18 +85,12 @@ export function refreshCollabIfDirty(parentId: string, expectedEpoch?: number): 
           version = slot.version;
           continue;
         }
-        useMesh.setState((s) => {
-          const next = commitCollabSnapshot(
-            hubId,
-            s.collabs[parentId],
-            reply.collab,
-            s.collabTurnEvents,
-          );
-          return {
-            collabs: { ...s.collabs, [parentId]: next.collab },
-            collabTurnEvents: next.collabTurnEvents,
-          };
-        });
+        useMesh.setState((s) => ({
+          collabs: {
+            ...s.collabs,
+            [parentId]: mergeCollabSnapshot(s.collabs[parentId], reply.collab),
+          },
+        }));
         committedVersion = version;
         claimDirty();
         if (version === slot.version) break;

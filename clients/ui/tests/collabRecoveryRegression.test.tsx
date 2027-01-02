@@ -9,19 +9,14 @@ import type { CollabChild, CollabTurn } from "../src/protocol";
 import { ensureLoaded } from "../src/state/actions";
 import {
   childState,
-  collabTurnKey,
-  commitCollabSnapshot,
   isChildSettledAndHandled,
   mergeCollabSnapshot,
   canInterruptChild,
   patchCollabOnSessionUpdated,
   partitionCollabChildren,
-  summarizeCollab,
 } from "../src/state/collabModel";
-import { loadCollabTurnEvents, touchCollabTurnKey } from "../src/state/collaboration";
 import * as connection from "../src/state/connection";
 import { setBridge } from "../src/state/rpc";
-import { reconcileRestoredTimelines } from "../src/state/sessionIndex";
 import { restoreSessionList, useMesh } from "../src/state/store";
 import { findMatchingEntries } from "../src/views/chat/ChatSearchBar";
 import { ChatView } from "../src/views/chat/ChatView";
@@ -30,7 +25,6 @@ import { Flow } from "../src/views/chat/Flow";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { TurnView } from "../src/views/chat/TurnView";
 import { Workspace } from "../src/views/workspace/Workspace";
-import { createTestBridge, testConnectedState } from "./fixtures/bridge";
 import { testSession, testTimeline, testTurn } from "./fixtures/domain";
 import { COLLAB_PARENT_ID, createCollabMockBridge } from "./fixtures/mockCollab";
 import { stubMatchMedia } from "./fixtures/stubs";
@@ -79,7 +73,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
   let stopBoot: (() => void) | null = null;
 
   async function bootCollab(beforeLoad?: (bridge: ClientBridge) => void) {
-    useMesh.setState({ collabs: {}, collabDirty: {}, collabTurnEvents: {}, timelines: {} });
+    useMesh.setState({ collabs: {}, collabDirty: {}, timelines: {} });
     const bridge = createCollabMockBridge("collaboration");
     beforeLoad?.(bridge);
     stopBoot = connection.startConnection(bridge);
@@ -164,7 +158,7 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       "running",
     );
 
-    // 权威空快照与 restoreSessionList 彻底裁剪已删 waiting_approval 子会话及其过程缓存
+    // 权威空快照与 restoreSessionList 彻底裁剪已删 waiting_approval 子会话
     const parent = testSession({ id: "p1", title: "父会话", status: "idle", updated_at: 100 });
     const childSess = testSession({
       id: "c1",
@@ -175,7 +169,6 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
     const waitChild = makeChild("c1", "waiting_approval", [
       makeTurn("c1", "running", 100, null, "p1"),
     ]);
-    const tKey = collabTurnKey("hub-a", "p1", "c1", "t-c1");
     const [updated] = mergeCollabSnapshot(
       [waitChild],
       [
@@ -191,59 +184,14 @@ describe("协作树模型、裁剪、LRU 与界面交互回归", () => {
       "p1",
     );
     expect(mergeCollabSnapshot([waitChild], [])).toEqual([]);
-    const committed = commitCollabSnapshot("hub-a", [waitChild], [], {
-      [tKey]: { events: [], hasMore: false, loading: false, loaded: true, error: null },
-    });
-    expect(committed.collab).toEqual([]);
-    expect(committed.collabTurnEvents[tKey]).toBeUndefined();
-    expect(summarizeCollab(committed.collab).waiting).toBe(0);
 
     useMesh.setState({
       hubId: "hub-a",
       sessions: [parent, childSess],
       collabs: { p1: [waitChild] },
-      collabTurnEvents: {
-        [tKey]: { events: [], hasMore: false, loading: false, loaded: true, error: null },
-      },
     });
     restoreSessionList([parent]);
     expect(useMesh.getState().collabs.p1).toBeUndefined();
-    expect(useMesh.getState().collabTurnEvents[tKey]).toBeUndefined();
-
-    // collabTurnEvents 32 键真 LRU（touch 保活 c1、淘汰 c2）与 droppedIds 清理
-    const { bridge } = createTestBridge({
-      invoke: async (_h, cmd) =>
-        cmd.type === "get_collab_turn_events"
-          ? { type: "collab_turn_events", events: [], has_more: false }
-          : { type: "ok" },
-    });
-    setBridge(bridge);
-    useMesh.setState({
-      hubId: "hub-a",
-      connection: testConnectedState("hub-a", "Hub A"),
-      collabTurnEvents: {},
-    });
-    for (let i = 1; i <= 32; i += 1) {
-      await loadCollabTurnEvents("p1", `c${i}`, `t${i}`);
-    }
-    touchCollabTurnKey(collabTurnKey("hub-a", "p1", "c1", "t1"));
-    await loadCollabTurnEvents("p1", "c33", "t33");
-    const keys = Object.keys(useMesh.getState().collabTurnEvents);
-    expect(keys).toHaveLength(32);
-    expect(keys).toContain(collabTurnKey("hub-a", "p1", "c1", "t1"));
-    expect(keys).not.toContain(collabTurnKey("hub-a", "p1", "c2", "t2"));
-
-    const reconciled = reconcileRestoredTimelines(
-      [],
-      ["c33"],
-      {},
-      {},
-      {},
-      useMesh.getState().collabTurnEvents,
-      {},
-      {},
-    );
-    expect(reconciled.collabTurnEvents[collabTurnKey("hub-a", "p1", "c33", "t33")]).toBeUndefined();
   });
 
   it("长会话折叠头部聚焦当前批次，展开支持单项停止并倒序收纳历史协作（历史项无停止按钮）", async () => {

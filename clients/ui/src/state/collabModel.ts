@@ -1,35 +1,13 @@
 // 协作状态的纯域模型、单调合并归约与分区排序（零仓库与 RPC 依赖，供 store / collabRefresh / collaboration 共用）。
 
-import { hasOwn, isSafeKey, ownGet } from "../lib/utils";
-import type { CollabChild, CollabTurn, EventEnvelope, Session } from "../protocol";
+import { isSafeKey, ownGet } from "../lib/utils";
+import type { CollabChild, CollabTurn, Session } from "../protocol";
 import { isStatusBusy } from "./types";
-
-export interface CollabTurnEventsState {
-  events: EventEnvelope[];
-  hasMore: boolean;
-  loading: boolean;
-  loaded: boolean;
-  error: string | null;
-  reqId?: number;
-  stale?: boolean;
-}
 
 export type ChildState =
   "waiting" | "running" | "preparing" | "watching" | "error" | "interrupted" | "done";
 
 export const EMPTY_COLLAB: CollabChild[] = [];
-export const EMPTY_TURN_EVENTS: EventEnvelope[] = [];
-
-let collabTurnReqSeq = 0;
-/** 分配全局单调递增的协作轮次事件请求号，确保断连/漏帧复位后旧在途回包一律被丢弃。 */
-export function nextCollabTurnReqId(): number {
-  return (collabTurnReqSeq += 1);
-}
-
-/** 唯一协作轮次归属键：严格绑定 Hub、父会话、子会话与轮次号。 */
-export function collabTurnKey(hubId: string, parentId: string, childId: string, turnId: string) {
-  return JSON.stringify([hubId, parentId, childId, turnId]);
-}
 
 function sortTurns(turns: readonly CollabTurn[]): CollabTurn[] {
   return [...turns].sort((a, b) => a.round - b.round || a.created_at - b.created_at);
@@ -141,7 +119,6 @@ export function applyCollabTurnUpdated(
     findSession?: (id: string) => Session | undefined;
     collabs: Record<string, CollabChild[]>;
     collabDirty: Record<string, true>;
-    collabTurnEvents: Record<string, CollabTurnEventsState>;
   },
   envSessionId: string | null,
   turn: CollabTurn,
@@ -193,12 +170,6 @@ export function applyCollabTurnUpdated(
     nextList[idx] = nextChild;
   }
 
-  const collabTurnEvents = invalidateTurnChanges(
-    state.collabTurnEvents,
-    state.hubId,
-    child,
-    nextChild,
-  );
   // 终态协作事件落到 waiting_approval 时保留当前状态但标脏，等待快照权威对账待审批是否已解除。
   const needsWaitingSync =
     !child.archived &&
@@ -212,101 +183,17 @@ export function applyCollabTurnUpdated(
   return {
     collabs: { ...state.collabs, [parentId]: nextList },
     collabDirty,
-    collabTurnEvents,
   };
 }
 
-function staleTurnCache(cached: CollabTurnEventsState): CollabTurnEventsState {
-  return { ...cached, loaded: false, ...(cached.loading ? { stale: true } : {}) };
-}
-
-export function dropRunningCollabDetails(
-  collabs: Record<string, CollabChild[]>,
-  events: Record<string, CollabTurnEventsState>,
-  hubId: string | null,
-  childId: string,
-): Record<string, CollabTurnEventsState> {
-  let next = events;
-  for (const list of Object.values(collabs)) {
-    const child = list.find((c) => c.child_id === childId);
-    if (child) next = invalidateTurnChanges(next, hubId, undefined, child);
-  }
-  return next;
-}
-
-/** 轮次终态、结束游标和待审批边界改变时，已加载和在途的过程页都要失效。 */
-function invalidateTurnChanges(
-  events: Record<string, CollabTurnEventsState>,
-  hubId: string | null,
-  prev: CollabChild | undefined,
-  child: CollabChild,
-) {
-  if (!hubId) return events;
-  const before = new Map(prev?.turns.map((t) => [t.turn_id, t]));
-  const shifted = (prev?.status === "waiting_approval") !== (child.status === "waiting_approval");
-  let next = events;
-  for (const turn of child.turns) {
-    if (!prev && turn.status !== "running") continue;
-    const old = before.get(turn.turn_id);
-    if (
-      old?.status === turn.status &&
-      old.end_seq === turn.end_seq &&
-      !(shifted && turn.status === "running")
-    )
-      continue;
-    const key = collabTurnKey(hubId, turn.parent_id, child.child_id, turn.turn_id);
-    const cached = ownGet(events, key);
-    if (!cached || (!cached.loaded && !cached.loading)) continue;
-    if (next === events) next = { ...events };
-    next[key] = staleTurnCache(cached);
-  }
-  return next;
-}
-
-export function commitCollabSnapshot(
-  hubId: string | null,
-  prevList: readonly CollabChild[] | undefined,
-  incoming: readonly CollabChild[],
-  events: Record<string, CollabTurnEventsState>,
-): { collab: CollabChild[]; collabTurnEvents: Record<string, CollabTurnEventsState> } {
-  const collab = mergeCollabSnapshot(prevList, incoming);
-  if (!hubId || !prevList) return { collab, collabTurnEvents: events };
-  const previous = new Map(prevList.map((c) => [c.child_id, c]));
-  const kept = new Set(collab.map((c) => c.child_id));
-  let collabTurnEvents = events;
-  for (const prev of prevList) {
-    if (kept.has(prev.child_id)) continue;
-    for (const turn of prev.turns) {
-      const key = collabTurnKey(hubId, turn.parent_id, prev.child_id, turn.turn_id);
-      if (!hasOwn(collabTurnEvents, key)) continue;
-      if (collabTurnEvents === events) collabTurnEvents = { ...events };
-      delete collabTurnEvents[key];
-    }
-  }
-  for (const child of collab)
-    collabTurnEvents = invalidateTurnChanges(
-      collabTurnEvents,
-      hubId,
-      previous.get(child.child_id),
-      child,
-    );
-  return { collab, collabTurnEvents };
-}
-
-/** 收到 `session_updated` 时增量同步子会话元数据；拦截旧 updated_at 倒灌复活已终态子会话，进出待审批时作废运行中轮次明细。 */
+/** 收到 `session_updated` 时增量同步子会话元数据；拦截旧 updated_at 倒灌复活已终态子会话。 */
 export function patchCollabOnSessionUpdated(
   collabs: Record<string, CollabChild[]>,
   timelines: Record<string, { loaded: boolean }>,
   session: Session,
-  hubId: string | null = null,
-  collabTurnEvents: Record<string, CollabTurnEventsState> = {},
   prevUpdatedAt?: number,
-): {
-  collabs: Record<string, CollabChild[]>;
-  collabTurnEvents: Record<string, CollabTurnEventsState>;
-  markDirty?: string;
-} {
-  const same = { collabs, collabTurnEvents };
+): { collabs: Record<string, CollabChild[]>; markDirty?: string } {
+  const same = { collabs };
   const pid = session.parent_id;
   if (!pid || !isSafeKey(pid)) return same;
   if (prevUpdatedAt !== undefined && session.updated_at < prevUpdatedAt) return same;
@@ -320,7 +207,6 @@ export function patchCollabOnSessionUpdated(
         ...collabs,
         [pid]: [...base, sessionChild(session)],
       },
-      collabTurnEvents,
       // 快照到达前由单条 session_updated 初始化时标脏，确保补拉全部直属子会话。
       ...(!list ? { markDirty: pid } : {}),
     };
@@ -355,13 +241,7 @@ export function patchCollabOnSessionUpdated(
   const nextChild = sessionChild(nextSession, curTurns);
   const nextList = base.slice();
   nextList[idx] = nextChild;
-  const crossed = (cur.status === "waiting_approval") !== (nextChild.status === "waiting_approval");
-  return {
-    collabs: { ...collabs, [pid]: nextList },
-    collabTurnEvents: crossed
-      ? invalidateTurnChanges(collabTurnEvents, hubId, undefined, nextChild)
-      : collabTurnEvents,
-  };
+  return { collabs: { ...collabs, [pid]: nextList } };
 }
 
 export function isCollabChild(

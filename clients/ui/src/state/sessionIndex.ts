@@ -2,7 +2,6 @@
 import { shallow } from "zustand/vanilla/shallow";
 import type { NotifyTarget } from "../bridge/interface";
 import type { CollabChild } from "../protocol";
-import type { CollabTurnEventsState } from "./collabModel";
 import { cleanId } from "../lib/format";
 import {
   isStatusBusy,
@@ -359,61 +358,25 @@ function omitMissingIds<T>(
   return next;
 }
 
-function omitCollabTurnEvents(
-  record: Record<string, CollabTurnEventsState>,
-  ids: readonly string[],
-): Record<string, CollabTurnEventsState> {
-  if (ids.length === 0) return record;
-  const dropped = new Set(ids);
-  let next = record;
-  for (const key of Object.keys(record)) {
-    try {
-      const parsed: unknown = JSON.parse(key);
-      if (
-        Array.isArray(parsed) &&
-        ((typeof parsed[1] === "string" && dropped.has(parsed[1])) ||
-          (typeof parsed[2] === "string" && dropped.has(parsed[2])))
-      ) {
-        if (next === record) next = { ...record };
-        delete next[key];
-      }
-    } catch {
-      // 忽略异常键
-    }
-  }
-  return next;
-}
-
 function pruneRestoredCollabs(
   prevCollabs: Record<string, CollabChild[]>,
   droppedIds: readonly string[],
   nextSessions: readonly Session[],
-): { collabs: Record<string, CollabChild[]>; prunedChildIds: string[] } {
+): Record<string, CollabChild[]> {
   const dropped = new Set(droppedIds);
   const liveIds = new Set(nextSessions.map((s) => s.id));
   let collabs = prevCollabs;
-  const prunedChildIds: string[] = [];
   for (const [parentId, list] of Object.entries(prevCollabs)) {
-    if (dropped.has(parentId) || !liveIds.has(parentId)) {
-      if (collabs === prevCollabs) collabs = { ...prevCollabs };
-      delete collabs[parentId];
-      for (const child of list) prunedChildIds.push(child.child_id);
-      continue;
-    }
-    const kept = list.filter(
-      (child) => !dropped.has(child.child_id) && liveIds.has(child.child_id),
-    );
-    if (kept.length === list.length) continue;
+    const kept =
+      dropped.has(parentId) || !liveIds.has(parentId)
+        ? []
+        : list.filter((child) => !dropped.has(child.child_id) && liveIds.has(child.child_id));
+    if (kept.length === list.length && kept.length > 0) continue;
     if (collabs === prevCollabs) collabs = { ...prevCollabs };
-    for (const child of list) {
-      if (dropped.has(child.child_id) || !liveIds.has(child.child_id)) {
-        prunedChildIds.push(child.child_id);
-      }
-    }
     if (kept.length > 0) collabs[parentId] = kept;
     else delete collabs[parentId];
   }
-  return { collabs, prunedChildIds };
+  return collabs;
 }
 
 /** 对账重连后的权威会话列表与本地缓存时间线：仅按 nextSessions 判矛盾，清理已消失会话的关联切片并标记脏协作父会话。 */
@@ -423,14 +386,12 @@ export function reconcileRestoredTimelines(
   prevTimelines: Record<string, Timeline>,
   prevCollabDirty: Record<string, true>,
   prevCollabs: Record<string, CollabChild[]>,
-  prevCollabTurnEvents: Record<string, CollabTurnEventsState>,
   prevQueues: Record<string, QueuedMessage[]>,
   prevRunStartedAt: Record<string, number>,
 ): {
   timelines: Record<string, Timeline>;
   collabDirty: Record<string, true>;
   collabs: Record<string, CollabChild[]>;
-  collabTurnEvents: Record<string, CollabTurnEventsState>;
   queues: Record<string, QueuedMessage[]>;
   runStartedAt: Record<string, number>;
   contradictedIds: string[];
@@ -438,10 +399,7 @@ export function reconcileRestoredTimelines(
   const liveIds = new Set(nextSessions.map((s) => s.id));
   const timelines = { ...omitIds(prevTimelines, droppedIds) };
   const collabDirty = { ...omitIds(prevCollabDirty, droppedIds) };
-  const { collabs, prunedChildIds } = pruneRestoredCollabs(prevCollabs, droppedIds, nextSessions);
-  const droppedForTurns =
-    prunedChildIds.length > 0 ? [...droppedIds, ...prunedChildIds] : droppedIds;
-  const collabTurnEvents = omitCollabTurnEvents(prevCollabTurnEvents, droppedForTurns);
+  const collabs = pruneRestoredCollabs(prevCollabs, droppedIds, nextSessions);
   const queues = omitMissingIds(prevQueues, liveIds, droppedIds);
   const runStartedAt = omitMissingIds(prevRunStartedAt, liveIds, droppedIds);
   const contradictedIds: string[] = [];
@@ -476,7 +434,6 @@ export function reconcileRestoredTimelines(
     timelines,
     collabDirty,
     collabs,
-    collabTurnEvents,
     queues,
     runStartedAt,
     contradictedIds,
