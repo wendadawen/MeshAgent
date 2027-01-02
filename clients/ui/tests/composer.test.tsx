@@ -1,4 +1,12 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
@@ -10,18 +18,11 @@ import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
 import type { ImageAttachment, Reply } from "../src/protocol";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
-import { resetMeshState } from "./fixtures/domain";
+import { deferred, resetMeshState } from "./fixtures/domain";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
   Object.defineProperty(new File(["x"], name, { type: "image/png" }), "size", { value: size });
-const deferred = <T,>() => {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-};
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -376,10 +377,15 @@ it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与�
   vi.mocked(connection.invoke).mockClear();
   fireEvent.compositionStart(input);
   input.value = "同帧上屏";
-  fireEvent.compositionEnd(input);
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  const end = createEvent.compositionEnd(input);
+  const pressEnter = (timeStamp: number) => {
+    const event = createEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+    fireEvent(input, Object.defineProperty(event, "timeStamp", { value: timeStamp }));
+  };
+  fireEvent(input, Object.defineProperty(end, "timeStamp", { value: 1000 }));
+  pressEnter(1001);
   expect(connection.invoke).not.toHaveBeenCalled();
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
+  pressEnter(1002);
   expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ type: "send_message", text: "同帧上屏" }),
   );

@@ -83,6 +83,7 @@ const makeAsyncReq = (result: unknown) => {
 function createFakeIdbDb(opts: {
   hasStore?: (name: string) => boolean;
   hasIndex?: (name: string) => boolean;
+  getResult?: unknown;
   getAllResult?: unknown[];
   onPut?: (val: { hubId?: string }) => void;
 }): FakeDbHandle {
@@ -96,7 +97,7 @@ function createFakeIdbDb(opts: {
         abort: vi.fn(),
         objectStore: () => ({
           indexNames: { contains: (name: string) => opts.hasIndex?.(name) ?? true },
-          get: () => makeAsyncReq(undefined),
+          get: () => makeAsyncReq(opts.getResult),
           getAll: () => makeAsyncReq(opts.getAllResult ?? []),
           put: (val: { hubId?: string }) => {
             opts.onPut?.(val);
@@ -116,6 +117,35 @@ afterEach(() => {
 });
 
 describe("offlineCacheIdb 降级、重建与串行锁回归", () => {
+  it("打开时临时阻塞不删库，下一次读取会重试", async () => {
+    const stored = {
+      hubId: "hub-a",
+      sessions: [],
+      lastActiveId: null,
+      schemaVersion: CACHE_SCHEMA_VERSION,
+      updatedAt: 1,
+    };
+    const db = createFakeIdbDb({ getResult: stored });
+    const open = vi.fn(() => {
+      const req: Record<string, unknown> = { result: db };
+      const event = open.mock.calls.length === 1 ? "onblocked" : "onsuccess";
+      queueMicrotask(() => (req[event] as (() => void) | undefined)?.());
+      return req;
+    });
+    const deleteDatabase = vi.fn();
+    const backend = createIndexedDbBackend(
+      { open, deleteDatabase } as unknown as IDBFactory,
+      "blocked",
+      2,
+    );
+    expect(await backend.readShell("hub-a")).toBeNull();
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(db.transaction).not.toHaveBeenCalled();
+    expect(await backend.readShell("hub-a")).toEqual(stored);
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(deleteDatabase).not.toHaveBeenCalled();
+  });
+
   it("indexedDB getter 抛 SecurityError 静默降级，open() 超时与 onupgradeneeded 同步抛错不挂起", async () => {
     const original = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
     Object.defineProperty(globalThis, "indexedDB", {

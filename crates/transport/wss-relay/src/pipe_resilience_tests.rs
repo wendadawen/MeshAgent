@@ -62,7 +62,7 @@ impl AsyncWrite for NotifyOnFirstWrite {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
     let src_seen = AtomicBool::new(false);
     let dst_seen = AtomicBool::new(false);
@@ -102,6 +102,7 @@ async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
         Ok(Message::Close(None)),
     ]);
     let mut tick = interval(Duration::from_millis(400));
+    tick.reset();
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut written_frames = 0usize;
     let mut writer = Box::pin(sink::unfold(
@@ -120,7 +121,7 @@ async fn graceful_close_drains_tail_frame_beyond_2s_without_silent_drop() {
     drop(writer);
     assert!(
         started.elapsed() >= Duration::from_millis(2000),
-        "测试应真实跨越旧的 2s 截断窗口，实际耗时: {:?}",
+        "虚拟时钟应跨越旧的 2s 截断窗口，实际耗时: {:?}",
         started.elapsed()
     );
     assert_eq!(reason, "link_close");
@@ -273,7 +274,7 @@ async fn mutual_pause_resumes_ping_and_reaps_dead_bridge() {
     assert_eq!(pings, 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn quota_wait_propagates_link_close_immediately_without_hanging() {
     let quota = InflightQuota::new(64 * 1024, 32 * 1024);
     let held = quota.try_acquire(64 * 1024).expect("占满全局配额");

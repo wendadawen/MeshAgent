@@ -234,11 +234,16 @@ describe("alertBatch 纯状态机收敛、水位与回退", () => {
     disc.onConnected("hub-a", 30, true);
     run(disc, [apEv(20, "s1", "ap-1")], [ap1]);
     disc.discardCatchup("hub-a");
+    expect(disc.flushCatchup("hub-a")).toEqual([]);
     expect(run(disc, [apEv(20, "s1", "ap-1")], [ap1])).toHaveLength(1);
     disc.onConnected("hub-a", 50, true);
     run(disc, [apEv(35, "s1", "ap-2")], []);
     disc.discardCatchup("hub-a", false);
     expect(run(disc, [apEv(35, "s1", "ap-2")], [al("s1", "approval", "ap-2")])).toEqual([]);
+    expect(run(disc, [finEv(42, "s1", "old")], [al("s1", "done", "old")])).toEqual([]);
+    expect(run(disc, [finEv(51, "s1", "live")], [al("s1", "done", "live")])).toEqual([
+      tgt("s1", "done", "live"),
+    ]);
   });
 });
 

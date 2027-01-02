@@ -16,7 +16,10 @@ import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/stat
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { contextPercent, TopBar } from "../src/views/chat/TopBar";
-import { testEnvelope, testSession, testTurnFinished } from "./fixtures/domain";
+import { mergeSplitTurn } from "../src/state/timelineHelpers";
+import { finalizeEntry } from "../src/state/timelinePrepend";
+import { applyContextWatermark } from "../src/state/sessionIndex";
+import { testEnvelope, testSession, testTurn, testTurnFinished } from "./fixtures/domain";
 import { sampleQuotas } from "./fixtures/stubs";
 
 const env = (seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000) =>
@@ -25,6 +28,78 @@ const env = (seq: number, event: Event, ts = 1_700_000_000_000 + seq * 60_000) =
 afterEach(cleanup);
 
 describe("timeline contextHistory & cross-page stitching", () => {
+  it("翻页合并保留较早页面已完成的工具和审批结果", () => {
+    const open = testTurn({
+      key: "t1",
+      parts: [
+        {
+          kind: "tool",
+          id: "c1",
+          name: "Bash",
+          input: "ls",
+          output: null,
+          ok: null,
+          startedAt: 10,
+          durationMs: null,
+        },
+        {
+          kind: "approval",
+          id: "a1",
+          ts: 10,
+          tool: "Bash",
+          command: "ls",
+          reason: null,
+          decision: null,
+          by: "human",
+          resolvedAt: null,
+          cancelled: false,
+        },
+      ],
+    });
+    const done = testTurn({
+      key: "t1",
+      state: "done",
+      parts: open.parts.map((part) => {
+        if (part.kind === "tool") return { ...part, output: "ok", ok: true, durationMs: 5 };
+        if (part.kind === "approval") return { ...part, decision: "allow", resolvedAt: 15 };
+        return part;
+      }),
+    });
+    expect(mergeSplitTurn(done, open).parts).toEqual(done.parts);
+  });
+
+  it("压缩回合只有空白正文时折叠，跨页后重复结束事件不增加回合数", () => {
+    const blank = testTurn({
+      key: "tc",
+      turnId: "tc",
+      state: "done",
+      compactFrom: 1000,
+      measuredContext: 500,
+      parts: [{ kind: "text", id: "x", text: "  \n " }],
+    });
+    expect(finalizeEntry(blank).kind).toBe("note");
+    const page = foldEvents([
+      env(10, { type: "turn_started", turn_id: "tc", kind: "compact" }),
+      env(11, testTurnFinished("tc", true)),
+    ]);
+    const joined = prependOlderEvents(
+      [env(1, { type: "context_updated", used: 1000, limit: 2000 })],
+      false,
+      page,
+    );
+    expect(foldEvents([env(12, testTurnFinished("tc", true))], joined).turnCount).toBe(
+      joined.turnCount,
+    );
+  });
+
+  it("上下文更新未携带上限时沿用已有上限", () => {
+    const session = testSession({ id: "s1", context_limit: 200_000 });
+    expect(applyContextWatermark(session, { used: 100 })).toMatchObject({
+      context_used: 100,
+      context_limit: 200_000,
+    });
+  });
+
   it("记录上下文变化、去重连续平稳点并保留明确的压缩标记", () => {
     const events: EventEnvelope[] = [
       env(1, { type: "context_updated", used: 40_000, limit: 1_000_000 }),
@@ -306,6 +381,9 @@ describe("timeline contextHistory & cross-page stitching", () => {
       streamSamples: [],
     };
     // 工具总区间 [1010s, 1050s]=40s，减与审批重叠的 30s => 纯工具执行 10s => 模型耗时 100s => 70 tok/s
+    expect(
+      calcTurnLlmMs(testTurn({ key: "bad", parts: [], state: "done", durationMs: Number.NaN })),
+    ).toBe(0);
     expect(calcTurnLlmMs(baseTurn)).toBe(100_000);
     const finished = calcFinishedTokRate(baseTurn);
     expect(finished?.estimated).toBe(false);

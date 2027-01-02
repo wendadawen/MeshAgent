@@ -4,7 +4,6 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CollabChild, QuestionRequest, Reply } from "../src/protocol";
 import { openNewChat, selectSession, startChat, switchSessionAgent } from "../src/state/actions";
-import { createAlertBatcher } from "../src/state/alertBatch";
 import { BACK_PRIORITY, dispatchBack, registerBackHandler } from "../src/state/back";
 import { startConnection } from "../src/state/connection";
 import { CACHE_SCHEMA_VERSION, compactTimelineForCache } from "../src/state/offlineCacheCodec";
@@ -29,7 +28,6 @@ import { togglePanel } from "../src/state/ui";
 import { createTestBridge, testConnectedState } from "./fixtures/bridge";
 import {
   resetMeshState,
-  testApprovalEvent,
   testQuestionEvent,
   testQuestionResolvedEvent,
   testTurnFinished,
@@ -60,6 +58,7 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
 
   afterEach(() => {
     stopConn?.();
+    setBridge(null);
     stopConn = null;
     cancelAllCacheWrites();
     setOfflineCacheBackend(null);
@@ -308,67 +307,6 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
         : [],
     );
     expect(matchedAnswers).toEqual(["全部同步", "全部同步"]);
-  });
-
-  it("P1-4: stream_lagged 调用 discardCatchup 丢弃半截补齐审批，杜绝弹出僵尸审批 Toast", async () => {
-    const batcher = createAlertBatcher();
-    batcher.onConnected("hub-a", 50, true);
-    const rawAlert = {
-      title: "后台会话",
-      kind: "approval" as const,
-      error: null,
-      away: true,
-      target: {
-        hubId: "hub-a",
-        sessionId: "s2",
-        kind: "approval" as const,
-        requestId: "ap-half",
-      },
-    };
-    expect(
-      batcher.processBatch(
-        "hub-a",
-        [env(20, "s2", testApprovalEvent("ap-half", "s2", { created_at: 20 }))],
-        [rawAlert],
-      ),
-    ).toEqual([]);
-    batcher.discardCatchup("hub-a");
-    expect(batcher.flushCatchup("hub-a")).toEqual([]);
-
-    // 集成验证 connection.ts::onStreamLagged 不刷出半截 catchupPending
-    const s1 = sess("s1", "当前会话");
-    const s2 = sess("s2", "后台会话");
-    const h = makeHarness({ hubs: [HUB_A], sessionsByHub: { "hub-a": [s1, s2] } });
-    stopConn = startConnection(h.bridge);
-    await waitFor(() => {
-      const st = useMesh.getState();
-      expect(st.connection.state).toBe("connected");
-      expect(st.sessions).toHaveLength(2);
-    });
-    useMesh.setState({ activeId: "s1", mode: "chat" });
-    const notifySpy = vi.spyOn(h.bridge, "notify");
-
-    // 模拟断线重连进入 catchup 窗口（latestSeq = 100），仅收到 seq=40 的半截审批后触发 stream_lagged
-    h.emit({
-      kind: "state_changed",
-      hubId: "hub-a",
-      connection: { state: "reconnecting", attempt: 1 },
-    });
-    h.emit({
-      kind: "state_changed",
-      hubId: "hub-a",
-      connection: testConnectedState("hub-a", "Hub A", { latestSeq: 100 }),
-    });
-    h.emit({
-      kind: "envelope_batch",
-      hubId: "hub-a",
-      envelopes: [env(40, "s2", testApprovalEvent("ap-zombie", "s2", { created_at: 40 }))],
-    });
-    expect(useMesh.getState().toasts).toHaveLength(0);
-
-    h.emit({ kind: "stream_lagged", hubId: "hub-a" });
-    expect(useMesh.getState().toasts).toHaveLength(0);
-    expect(notifySpy).not.toHaveBeenCalled();
   });
 
   it("P1-5: 首次产生子协作跨断线窗口时，重连与恢复会话列表后自动补拉活跃会话的 collabDirty", async () => {

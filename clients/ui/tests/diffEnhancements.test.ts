@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getCachedSyntaxNodes, highlightDiffLine } from "../src/components/diffHighlight";
 import { DiffLines } from "../src/components/DiffLines";
-import { parseDiffGitHeader, parseUnifiedDiff } from "../src/components/diffParser";
+import { unquoteGitPath, parseDiffGitHeader, parseUnifiedDiff } from "../src/components/diffParser";
 import {
   buildBlockDiffModel,
   computeWordDiff,
@@ -415,4 +415,166 @@ describe("DiffLines 视图增强（语法高亮、整列横滚左右对照与大
     fireEvent.scroll(scroller);
     await waitFor(() => expect(container.textContent).toContain("const line449 = 449;"));
   });
+});
+
+it("parseUnifiedDiff 处理 CRLF/尾换行/hunk 精确退出、Git C 八进制与空格路径、重命名修改防裂变", () => {
+  // 1. CRLF 与末尾换行不产生幽灵 ctx 行与越界 EOF+1 行号，同时保留紧随的 `\ No newline at end of file`
+  const crlfDiff = [
+    "diff --git a/src/eof.ts b/src/eof.ts",
+    "--- a/src/eof.ts\t2026-12-24 08:00:00 +0800",
+    "+++ b/src/eof.ts\t2026-12-24 08:00:01 +0800",
+    "@@ -1,2 +1,2 @@",
+    " const a = 1;",
+    "-const b = 2;",
+    "+const b = 3;",
+    "\\ No newline at end of file",
+    "",
+  ].join("\r\n");
+  const eofBlocks = parseUnifiedDiff(crlfDiff);
+  expect(eofBlocks).toHaveLength(1);
+  expect(eofBlocks[0]?.path).toBe("src/eof.ts");
+  const codeLines = eofBlocks[0]!.lines.filter((l) => l.kind !== "hunk" && l.kind !== "meta");
+  expect(codeLines).toHaveLength(3);
+  expect(codeLines.map((l) => [l.kind, l.oldLine, l.newLine])).toEqual([
+    ["ctx", 1, 1],
+    ["del", 2, null],
+    ["add", null, 2],
+  ]);
+  expect(eofBlocks[0]!.lines.at(-1)).toMatchObject({
+    kind: "meta",
+    text: "\\ No newline at end of file",
+  });
+
+  // 2. unquoteGitPath 解码 UTF-8 八进制、转义字符与剥离行尾时间戳；parseDiffGitHeader 支持空格路径与 --cc/--combined
+  expect(unquoteGitPath('"a/src/\\344\\270\\255\\346\\226\\207\\t\\"v1\\"\\\\end.ts"\t2026')).toBe(
+    'a/src/中文\t"v1"\\end.ts',
+  );
+  expect(parseDiffGitHeader("diff --git a/dir b/my file.ts b/dir b/my file.ts")).toEqual({
+    oldPath: "dir b/my file.ts",
+    newPath: "dir b/my file.ts",
+  });
+  expect(parseDiffGitHeader('diff --cc "src/\\344\\270\\255\\346\\226\\207.ts"')).toEqual({
+    oldPath: "src/中文.ts",
+    newPath: "src/中文.ts",
+  });
+  expect(parseDiffGitHeader("diff --combined crates/app/main.rs")).toEqual({
+    oldPath: "crates/app/main.rs",
+    newPath: "crates/app/main.rs",
+  });
+
+  const huge = `diff --git ${"a/x b/".repeat(400)}end`;
+  const parsedHuge = parseDiffGitHeader(huge);
+  expect(parsedHuge).not.toBeNull();
+  expect(parsedHuge!.newPath.endsWith("end")).toBe(true);
+
+  expect(parseDiffGitHeader("diff --git a/dir b/old.ts b/dir b/new.ts")).toEqual({
+    oldPath: "dir b/old.ts",
+    newPath: "dir b/new.ts",
+  });
+
+  // 3. 重命名伴随修改（diff --git a/old b/new + --- a/old + +++ b/new）不裂变为两张重复卡片
+  const renameDiff = [
+    "diff --git a/src/old_name.ts b/src/new_name.ts",
+    "similarity index 86%",
+    "rename from src/old_name.ts",
+    "rename to src/new_name.ts",
+    "index 1111111..2222222 100644",
+    "--- a/src/old_name.ts",
+    "+++ b/src/new_name.ts",
+    "@@ -1,1 +1,1 @@",
+    "-export const oldVal = 1;",
+    "+export const newVal = 2;",
+    "",
+  ].join("\n");
+  const renameBlocks = parseUnifiedDiff(renameDiff);
+  expect(renameBlocks).toHaveLength(1);
+  expect(renameBlocks[0]).toMatchObject({
+    path: "src/new_name.ts",
+    added: 1,
+    removed: 1,
+    hasFileHeader: true,
+  });
+
+  // 无 diff --git 头的拼接多文件 patch 仍正确切分为独立文件块
+  const concatNoGit = [
+    "--- a/one.ts",
+    "+++ b/one.ts",
+    "@@ -1 +1 @@",
+    "-a",
+    "+b",
+    "--- a/two.ts",
+    "+++ b/two.ts",
+    "@@ -1 +1 @@",
+    "-c",
+    "+d",
+    "",
+  ].join("\n");
+  expect(parseUnifiedDiff(concatNoGit).map((b) => b.path)).toEqual(["one.ts", "two.ts"]);
+});
+
+it("parseUnifiedDiff 正确处理裸/孤立 \\r、截断 hunk、活跃 hunk 内 ---/+++、二进制块、combined diff 与 targetLine", () => {
+  const bareCr = "diff --git a/a.ts b/a.ts\r--- a/a.ts\r+++ b/a.ts\r@@ -1,1 +1,1 @@\r-old\r+new1\r";
+  const bareBlocks = parseUnifiedDiff(bareCr);
+  expect(bareBlocks).toHaveLength(1);
+  expect(bareBlocks[0]!.added).toBe(1);
+  expect(bareBlocks[0]!.removed).toBe(1);
+
+  const inlineCr =
+    "--- a/f.ts\r\n+++ b/f.ts\r\n@@ -1,3 +1,3 @@\r\n a\rb\r\n-old\r\r\n+new\r\n end\r\n";
+  const inlineBlocks = parseUnifiedDiff(inlineCr);
+  expect(inlineBlocks[0]?.lines.filter((l) => l.kind === "ctx")).toHaveLength(2);
+  expect(inlineBlocks[0]?.lines.find((l) => l.text.startsWith(" end"))?.newLine).toBe(3);
+
+  const shortHunk = [
+    "--- a/f.ts",
+    "+++ b/f.ts",
+    "@@ -1,5 +1,5 @@",
+    " line1",
+    "@@ -20,1 +20,1 @@",
+    "-old20",
+    "+new20",
+  ].join("\n");
+  const shortBlocks = parseUnifiedDiff(shortHunk);
+  expect(shortBlocks[0]?.lines.filter((l) => l.kind === "hunk")).toHaveLength(2);
+  expect(shortBlocks[0]?.lines.find((l) => l.kind === "add")?.newLine).toBe(20);
+
+  const sepInHunk = [
+    "--- a/docs/guide.md",
+    "+++ b/docs/guide.md",
+    "@@ -1,3 +1,3 @@",
+    " title",
+    "--- old separator",
+    "+++ new separator",
+    " footer",
+  ].join("\n");
+  const sepBlocks = parseUnifiedDiff(sepInHunk);
+  expect(sepBlocks).toHaveLength(1);
+  expect(sepBlocks[0]?.added).toBe(1);
+  expect(sepBlocks[0]?.removed).toBe(1);
+
+  const binPatch = [
+    "diff --git a/img.png b/img.png",
+    "GIT binary patch",
+    "--- a/fake",
+    "+++ b/fake",
+    "literal 0",
+  ].join("\n");
+  expect(parseUnifiedDiff(binPatch)).toHaveLength(1);
+
+  const binThenPatch = [
+    "diff --git a/logo.png b/logo.png",
+    "Binary files a/logo.png and b/logo.png differ",
+    "--- a/app.ts",
+    "+++ b/app.ts",
+    "@@ -1,1 +1,1 @@",
+    "-a",
+    "+b",
+  ].join("\n");
+  const bpBlocks = parseUnifiedDiff(binThenPatch);
+  expect(bpBlocks.map((b) => b.path)).toEqual(["logo.png", "app.ts"]);
+  expect(bpBlocks[1]?.lines.find((l) => l.kind === "del")?.targetLine).toBeNull();
+  expect(bpBlocks[1]?.lines.find((l) => l.kind === "add")?.targetLine).toBe(1);
+
+  const combined = ["diff --cc file.ts", "@@@ -1,2 -1,2 +1,2 @@@", " ctx", "+-mixed"].join("\n");
+  expect(parseUnifiedDiff(combined)[0]!.lines.find((l) => l.text === "+-mixed")?.newLine).toBe(2);
 });

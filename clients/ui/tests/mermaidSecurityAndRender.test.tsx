@@ -1,14 +1,23 @@
 // Mermaid 安全与渲染回归测试：覆盖 BUG-299 CSS 清洗变异绕过、BUG-514 离屏沙箱坍缩、BUG-029 暗色 subgraph 对比度穿透。
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanCssDeclarations,
   MermaidBlock,
   sanitizeSvgStyle,
 } from "../src/components/MermaidBlock";
-import { fixMermaidDarkContrast } from "../src/components/mermaidContrast";
-import { MAX_SVG_SANITIZE_NODES, sanitizeSvgTree } from "../src/components/mermaidSanitize";
+import {
+  fixMermaidContrast,
+  fixMermaidDarkContrast,
+  parseCssColor,
+  svgElementToDataUrl,
+} from "../src/components/mermaidContrast";
+import {
+  isSafeSvgHref,
+  MAX_SVG_SANITIZE_NODES,
+  sanitizeSvgTree,
+} from "../src/components/mermaidSanitize";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -28,6 +37,7 @@ afterEach(() => {
   mermaidMock.render.mockImplementation(async () => ({
     svg: `<svg xmlns="${SVG_NS}"><text>ok</text></svg>`,
   }));
+  delete document.documentElement.dataset.theme;
   vi.restoreAllMocks();
 });
 
@@ -306,4 +316,254 @@ describe("sanitizeSvgTree 节点数上限防护", () => {
     expect(svg.firstElementChild?.getAttribute("onclick")).toBeNull();
     expect(svg.firstElementChild?.getAttribute("fill")).toBe("#10b981");
   });
+});
+
+describe("Mermaid 安全清洗、命名空间与渲染队列回归", () => {
+  it("阻断 UI 覆盖属性、:has()、-moz-element()、SMIL discard、非 SVG 节点、@keyframes、超深 @media 与 xlink:show", async () => {
+    const cleaned = cleanCssDeclarations(
+      "fill:#10b981;position:fixed;inset:0;z-index:9999;top:0;left:0;all:unset;background:-moz-element(#x)",
+    );
+    expect(cleaned).toBe("fill:#10b981");
+
+    const css = sanitizeSvgStyle(
+      "svg:has(+ div){display:none}.ok{fill:#22c55e;position:fixed;inset:0}",
+      "mmd-safe",
+    );
+    expect(css).not.toContain(":has");
+    expect(css).not.toContain("display:none");
+    expect(css).not.toContain("position");
+    expect(css).toContain("#mmd-safe .ok{fill:#22c55e}");
+
+    const deepMedia =
+      "@media all{@media all{@media all{@media all{@media all{.too-deep{fill:red}}}}}}";
+    const complexCss = [
+      `@keyframes spin { from { opacity: 0 } to { opacity: 1 } }`,
+      `.unclosed-url { background: url(https://evil.example/unclosed }`,
+      `svg { display: none; }`,
+      deepMedia,
+      `@media screen { .ok-rule { fill: blue } }`,
+    ].join("\n");
+    const svgMarkup = [
+      `<svg id="app" xmlns="${SVG_NS}" xmlns:xlink="http://www.w3.org/1999/xlink">`,
+      `<style><![CDATA[${complexCss}]]></style>`,
+      `<discard begin="1s"/>`,
+      `<link xmlns="http://www.w3.org/1999/xhtml" rel="stylesheet" href="https://evil.example/x.css" />`,
+      `<img xmlns="http://www.w3.org/1999/xhtml" src="https://evil.example/p.png" />`,
+      `<rect id="r1" fill="url(https://evil.example/no-close" style="background:image-/*x*/set('https://evil.example/a.png' 1x)" />`,
+      `<rect id="r2" style="color:green;background:url(/* */https://evil.example/b.png)" />`,
+      `<a xlink:href="https://docs.example.com" xlink:show="new"><text>安全节点</text></a>`,
+      `</svg>`,
+    ].join("");
+    mermaidMock.render.mockResolvedValue({ svg: svgMarkup });
+
+    const { container } = render(<MermaidBlock code="graph TD; A-->B;" />);
+    await screen.findByText("安全节点");
+
+    const svg = container.querySelector('[class*="canvas"] svg');
+    expect(svg?.getAttribute("id")).toMatch(/^mmd-/);
+    expect(svg?.getAttribute("id")).not.toBe("app");
+    expect(container.querySelector("discard")).toBeNull();
+    expect(container.querySelector("link")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("#r1")?.getAttribute("fill")).toBeNull();
+    expect(container.querySelector("#r1")?.getAttribute("style")).toBeNull();
+    expect(container.querySelector("#r2")?.getAttribute("style")).not.toContain("evil.example");
+    const anchor = container.querySelector("a")!;
+    expect(anchor.getAttribute("xlink:show")).toBeNull();
+    expect(anchor.getAttributeNS("http://www.w3.org/1999/xlink", "show")).toBeNull();
+
+    const styleText = container.querySelector("style")?.textContent ?? "";
+    expect(styleText).not.toContain("#app");
+    expect(styleText).not.toContain("@keyframes");
+    expect(styleText).not.toContain("evil.example");
+    expect(styleText).not.toContain(".too-deep");
+    expect(styleText).toContain(".ok-rule");
+  });
+
+  it("非 SVG 根节点回落源码展示；isSafeSvgHref 阻断凭证 URL 与 BiDi 控制字符", async () => {
+    expect(isSafeSvgHref("https://example.com/docs")).toBe(true);
+    expect(isSafeSvgHref("#node-1")).toBe(true);
+    expect(isSafeSvgHref("https://user:pass@evil.example/phish")).toBe(false);
+    expect(isSafeSvgHref("https://evil.example/\u202Egpj.exe")).toBe(false);
+    expect(isSafeSvgHref("https://evil.example/\u061Ctest")).toBe(false);
+    expect(isSafeSvgHref("javascript:alert(1)")).toBe(false);
+
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/1999/xhtml"><text>bad</text></svg>',
+    });
+    render(<MermaidBlock code="graph TD; X-->Y;" />);
+    await screen.findByText("语法待完善 · 已显示源码");
+  });
+
+  it("挂起渲染卸载后清理 sandbox 并于 4s 宽限期满后释放串行队列；宽幅 viewBox 保留固有宽度并钳制导出尺寸", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      mermaidMock.render.mockImplementation(async (_id, text) => {
+        calls += 1;
+        if (text.includes("HANG")) return new Promise<{ svg: string }>(() => {});
+        return {
+          svg: `<svg xmlns="${SVG_NS}" width="100%" style="max-width: 1200px;" viewBox="0 0 1200 400"><text>SECOND_OK</text></svg>`,
+        };
+      });
+      const flush = async (ticks = 12) => {
+        for (let i = 0; i < ticks; i += 1) await Promise.resolve();
+      };
+
+      const first = render(<MermaidBlock code="graph TD; HANG-->B;" />);
+      await act(flush);
+      expect(calls).toBe(1);
+      expect(document.body.querySelectorAll(':scope > [aria-hidden="true"]')).toHaveLength(1);
+
+      first.unmount();
+      await act(flush);
+      expect(document.body.querySelectorAll(':scope > [aria-hidden="true"]')).toHaveLength(0);
+
+      const { container } = render(<MermaidBlock code="graph LR; OK-->B;" />);
+      await act(flush);
+      // 4s 宽限期内队列保持锁定，不被卸载后的挂起 render 并发抢跑。
+      expect(calls).toBe(1);
+      expect(screen.queryByText("SECOND_OK")).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3_999);
+        await flush();
+      });
+      expect(calls).toBe(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1);
+        await flush();
+      });
+      expect(calls).toBe(2);
+      expect(screen.getByText("SECOND_OK")).toBeTruthy();
+      const svg = container.querySelector('[class*="canvas"] svg')!;
+      expect(svg.getAttribute("width")).toBe("1200");
+      expect(svg.getAttribute("style")).toBeNull();
+
+      const huge = new DOMParser().parseFromString(
+        `<svg xmlns="${SVG_NS}" viewBox="0 0 100000000 50000000"><rect width="10" height="10"/></svg>`,
+        "image/svg+xml",
+      ).documentElement;
+      const decodedHuge = atob(
+        svgElementToDataUrl(huge).replace(/^data:image\/svg\+xml;base64,/, ""),
+      );
+      expect(decodedHuge).toContain('width="8192"');
+      expect(decodedHuge).toContain('height="4096"');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("Mermaid 对比度修正回归", () => {
+  it("支持具名色/hsl、尊重 !important 与祖先 opacity、亮暗双模式救援并覆写 height=100% 导出", () => {
+    expect(parseCssColor("white")).toEqual([255, 255, 255]);
+    expect(parseCssColor("black")).toEqual([0, 0, 0]);
+    const hslRed = parseCssColor("hsl(0, 100%, 50%)");
+    expect(hslRed?.map((n) => Math.round(n))).toEqual([255, 0, 0]);
+    expect(parseCssColor("hsla(120, 100%, 50%, 0)")).toBeNull();
+
+    const svg = new DOMParser().parseFromString(
+      `<svg xmlns="${SVG_NS}" viewBox="0 0 240 120" width="100%" height="100%">
+        <g class="node">
+          <rect style="fill:white !important;fill:black" />
+          <text id="imp" fill="white">重要白底</text>
+        </g>
+        <g opacity="0.1">
+          <g class="node">
+            <rect fill="white" />
+            <text id="dim" fill="#ececee">透明浅层</text>
+          </g>
+        </g>
+        <g class="node">
+          <rect fill="#1e293b" />
+          <text id="light-dark" fill="#0f172a">深底黑字</text>
+        </g>
+        <g><rect style="fill:#111111; fill: #fef08a !important"/><text id="last-imp">无内联文字</text></g>
+      </svg>`,
+      "image/svg+xml",
+    ).documentElement;
+
+    fixMermaidDarkContrast(svg);
+    expect(svg.querySelector("#imp")?.getAttribute("fill")).toBe("rgb(24, 24, 27)");
+    expect(svg.querySelector("#dim")?.getAttribute("fill")).toBe("#ececee");
+    const lastImp = svg.querySelector("#last-imp")!;
+    expect(lastImp.getAttribute("fill")).toBe("rgb(24, 24, 27)");
+    expect(lastImp.getAttribute("style")).toContain("fill:rgb(24, 24, 27) !important");
+
+    fixMermaidContrast(svg, false);
+    expect(svg.querySelector("#light-dark")?.getAttribute("fill")).toBe("rgb(236, 236, 238)");
+
+    const xml = atob(svgElementToDataUrl(svg).replace("data:image/svg+xml;base64,", ""));
+    expect(xml).toContain('width="240"');
+    expect(xml).toContain('height="120"');
+  });
+
+  it("真实挂载 DOM 后按 getComputedStyle 读取暗色 sequenceDiagram actor 填充", async () => {
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el: Element) => {
+      if (el.tagName.toLowerCase() === "rect" && el.classList.contains("actor")) {
+        return {
+          ...origGetComputedStyle(el),
+          fill: "rgb(31, 32, 32)",
+          fillOpacity: "1",
+          opacity: "1",
+        } as CSSStyleDeclaration;
+      }
+      return origGetComputedStyle(el);
+    });
+
+    mermaidMock.render.mockResolvedValue({
+      svg: `<svg id="mmd-seq" xmlns="${SVG_NS}">
+        <style>.actor{fill:#1f2020;}</style>
+        <g>
+          <rect class="actor" fill="#eaeaea" width="100" height="40"/>
+          <text class="actor" fill="#d3d3d3"><tspan>Hub</tspan></text>
+        </g>
+      </svg>`,
+    });
+
+    document.documentElement.dataset.theme = "dark";
+    const { container } = render(<MermaidBlock code="sequenceDiagram\nHub->>Link: ping" />);
+    await screen.findByText("Hub");
+    expect(container.querySelector("tspan")?.getAttribute("style") ?? "").not.toContain(
+      "rgb(24, 24, 27)",
+    );
+  });
+});
+
+it("MermaidBlock 对超出 MAX_SVG_SANITIZE_NODES 的 SVG 降级显示源码而非空 svg 壳", async () => {
+  const bombSvg = `<svg xmlns="${SVG_NS}">${"<rect/>".repeat(MAX_SVG_SANITIZE_NODES + 1)}</svg>`;
+  mermaidMock.render.mockResolvedValue({ svg: bombSvg });
+
+  const { container } = render(<MermaidBlock code="graph TD; A-->B;" />);
+  await screen.findByText("语法待完善 · 已显示源码");
+  expect(container.querySelector('[class*="canvas"]')).toBeNull();
+});
+
+it("sanitizeSvgTree 仅允许 <a> 使用外部 https href，其余 SVG 元素仅允许 #fragment", () => {
+  const markup = [
+    `<svg id="mmd-href" xmlns="${SVG_NS}" xmlns:xlink="http://www.w3.org/1999/xlink">`,
+    `<a id="ok-a" href="https://example.com/doc"><text>ok</text></a>`,
+    `<filter id="f1" href="https://evil.test/f.svg" xlink:href="https://evil.test/f2.svg"/>`,
+    `<pattern id="p1" href="https://evil.test/p.svg"/>`,
+    `<linearGradient id="g1" href="#baseGrad" xlink:href="https://evil.test/g.svg"/>`,
+    `<textPath id="tp1" href="#path1" xlink:href="https://evil.test/t.svg">t</textPath>`,
+    `<mpath id="mp1" href="https://evil.test/m.svg"/>`,
+    `<cursor id="c1" href="https://evil.test/c.svg"/>`,
+    `</svg>`,
+  ].join("");
+  const svg = new DOMParser().parseFromString(markup, "image/svg+xml").documentElement;
+  expect(sanitizeSvgTree(svg, "mmd-href")).toBe(true);
+  expect(svg.querySelector("#ok-a")?.getAttribute("href")).toBe("https://example.com/doc");
+  expect(svg.querySelector("#f1")?.getAttribute("href")).toBeNull();
+  expect(svg.querySelector("#f1")?.getAttribute("xlink:href")).toBeNull();
+  expect(svg.querySelector("#p1")?.getAttribute("href")).toBeNull();
+  expect(svg.querySelector("#g1")?.getAttribute("href")).toBe("#baseGrad");
+  expect(svg.querySelector("#g1")?.getAttribute("xlink:href")).toBeNull();
+  expect(svg.querySelector("#tp1")?.getAttribute("href")).toBe("#path1");
+  expect(svg.querySelector("#tp1")?.getAttribute("xlink:href")).toBeNull();
+  expect(svg.querySelector("#mp1")?.getAttribute("href")).toBeNull();
+  expect(svg.querySelector("#c1")?.getAttribute("href")).toBeNull();
 });

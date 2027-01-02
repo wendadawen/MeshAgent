@@ -273,19 +273,7 @@ async fn submodule_malicious_filter_rce_is_blocked_even_with_gitmodules_ignore_n
     std::fs::write(&a_file, "hello v2\n")?;
     let sub = parent.join("sub");
     git(&sub, &["-c", "filter.evil.clean=", "add", "a.txt"]);
-    let commit_args = [
-        "-c",
-        "user.name=T",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "filter.evil.clean=",
-        "commit",
-        "-m",
-        "v2",
-    ];
+    let commit_args = ["-c", "filter.evil.clean=", "commit", "-m", "v2"];
     git(&sub, &commit_args);
     let diff = ops.git_diff(&parent, GitDiffQuery::default()).await?;
     assert!(diff.diff.contains("Subproject commit") && !marker.exists());

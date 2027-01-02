@@ -154,7 +154,7 @@ async fn non_git_subdir_anchored_gitignore_and_git_bracket_dir() -> TestRes {
 #[tokio::test]
 async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> TestRes {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let repo = TestDir::new("fuzzy-large-6500");
     let root = repo.path();
@@ -180,9 +180,7 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
             "100644 {empty_blob} 0\taaa_generated/{component}/{component}/item_{i:04}.txt\n"
         ));
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let mut child = crate::workspace::test_support::git_command(root)
         .args(["update-index", "--index-info"])
         .stdin(Stdio::piped())
         .spawn()?;
@@ -215,7 +213,7 @@ async fn large_git_repo_over_6000_files_still_finds_src_tests_and_views() -> Tes
 }
 
 #[test]
-fn glob_match_supports_char_classes_and_fast_rule_matching() {
+fn glob_match_supports_char_classes_and_large_rule_sets() {
     use super::{IgnoreRule, SimpleIgnore, glob};
     assert!(glob::glob_match("file_[0-9].txt", "file_5.txt"));
     assert!(!glob::glob_match("file_[0-9].txt", "file_a.txt"));
@@ -239,12 +237,14 @@ fn glob_match_supports_char_classes_and_fast_rule_matching() {
             pattern: format!("rule_{i}_*.tmp"),
         });
     }
-    let start = std::time::Instant::now();
     for i in 0..400 {
         let name = format!("file_{i}.rs");
         assert!(!ignore.is_ignored(&name, &name, false));
     }
-    assert!(start.elapsed() < std::time::Duration::from_millis(200));
+    for name in ["rule_0_a.tmp", "rule_399_.tmp", "rule_399_中文.tmp"] {
+        assert!(ignore.is_ignored(name, name, false));
+    }
+    assert!(!ignore.is_ignored("rule_400_a.tmp", "rule_400_a.tmp", false));
 }
 
 #[tokio::test]

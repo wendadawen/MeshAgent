@@ -80,7 +80,7 @@ impl AsyncWrite for ThrottledWriteStream {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bidirectional_concurrent_slow_write_over_2s_drains_tail_without_truncation() {
     const TAIL_BYTES: usize = 384 * 1024;
     let first_hub_write = Arc::new(Notify::new());
@@ -185,7 +185,7 @@ async fn bidirectional_concurrent_slow_write_over_2s_drains_tail_without_truncat
         .expect("等待 to_hub 开始慢写超时");
     timeout(Duration::from_secs(2), async {
         while !link_defer.is_peer_closing() {
-            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -222,7 +222,7 @@ async fn bidirectional_concurrent_slow_write_over_2s_drains_tail_without_truncat
 
     assert!(
         started.elapsed() >= Duration::from_millis(2100),
-        "测试必须真实跨越旧的 2s peer_closed 截断窗口，实际耗时: {:?}",
+        "虚拟时钟必须跨越旧的 2s peer_closed 截断窗口，实际耗时: {:?}",
         started.elapsed()
     );
     assert_eq!(hub_data, Some(expected), "反向尾帧不得在 2s 后被截断");

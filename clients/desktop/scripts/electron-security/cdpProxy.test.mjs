@@ -62,7 +62,7 @@ function httpRequest(port, reqPath, { method = "GET", headers = {} } = {}) {
   });
 }
 
-test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id 重写、二进制拒收与即时关闭", async () => {
+test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id 重写、二进制拒收与即时关闭", { timeout: 10000 }, async (t) => {
   assert.equal(timingSafeBearerMatch("Bearer secret123", "secret123"), true);
   assert.equal(timingSafeBearerMatch("Bearer secret124", "secret123"), false);
   assert.equal(timingSafeBearerMatch("Basic secret123", "secret123"), false);
@@ -352,17 +352,15 @@ test("cdpHelpers & cdpProxy: 鉴权、Host/Origin 拒收、白名单、重复 id
       "mesh-ctx-1",
     );
     // 未启用 Target.setAutoAttach 时 Target.createTarget 必须即时返回，不得空等 1500ms。
-    const createStart = Date.now();
+    const timers = t.mock.method(globalThis, "setTimeout");
     const created = await sendJsonRpc(browserWs, {
       id: 41,
       method: "Target.createTarget",
       params: { url: "https://example.com/" },
     });
     assert.equal(created.result?.targetId, "owned-target");
-    assert.ok(
-      Date.now() - createStart < 800,
-      `未启用 autoAttach 不应等待 1500ms（实际 ${Date.now() - createStart}ms）`,
-    );
+    timers.mock.restore();
+    assert.equal(timers.mock.callCount(), 0, "未启用 autoAttach 不应启动等待计时器");
     assert.deepEqual(
       (
         await sendJsonRpc(browserWs, {

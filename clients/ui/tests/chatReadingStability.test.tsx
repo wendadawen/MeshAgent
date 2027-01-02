@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { ingest, useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
-import type { Entry } from "../src/state/types";
 import { Flow } from "../src/views/chat/Flow";
 import { releaseChatStick } from "../src/views/chat/chatScrollInput";
 import {
@@ -14,7 +13,7 @@ import {
   captureViewportAnchor,
   resolveAnchor,
 } from "../src/views/chat/chatWindow";
-import { useChatScroll } from "../src/views/chat/useChatScroll";
+import { createGeometry, Harness, makeEntries } from "./fixtures/chatScroll";
 import { resetMeshState, testTurnFinished } from "./fixtures/domain";
 
 afterEach(() => {
@@ -22,142 +21,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-
-function makeEntries(count: number): Entry[] {
-  return Array.from({ length: count }, (_, i) => ({
-    kind: "user" as const,
-    key: `e-${i}`,
-    ts: 1_700_000_000_000 + i * 1_000,
-    text: `第 ${i} 条消息`,
-    images: [],
-  }));
-}
-
-function Harness(props: {
-  entries: Entry[];
-  lastSeq: number;
-  firstSeq?: number | null;
-  hasMore?: boolean;
-  loadingMore?: boolean;
-  connected?: boolean;
-  loadEarlierFailed?: boolean;
-  onLoadEarlier?: () => void;
-  activeMatchKey?: string | null;
-}) {
-  const ctrl = useChatScroll({
-    entries: props.entries,
-    firstSeq: props.firstSeq !== undefined ? props.firstSeq : props.entries.length > 0 ? 1 : null,
-    lastSeq: props.lastSeq,
-    loaded: true,
-    hasMore: props.hasMore ?? false,
-    loadingMore: props.loadingMore ?? false,
-    connected: props.connected ?? true,
-    loadEarlierFailed: props.loadEarlierFailed ?? false,
-    visible: true,
-    activeMatchKey: props.activeMatchKey ?? null,
-    onLoadEarlier: props.onLoadEarlier ?? (() => undefined),
-  });
-  const visible = props.entries.slice(ctrl.range.start, ctrl.range.end + 1);
-  return (
-    <div
-      data-testid="scroll"
-      data-start={ctrl.range.start}
-      data-end={ctrl.range.end}
-      data-top-px={ctrl.range.topPx}
-      data-away={ctrl.away ? "1" : "0"}
-      ref={ctrl.scroll}
-      onScroll={ctrl.onScroll}
-    >
-      <div ref={ctrl.flow}>
-        {ctrl.range.topPx > 0 ? <div ref={ctrl.topSpacerRef} /> : null}
-        {visible.map((entry) => (
-          <div key={entry.key} data-entry-key={entry.key}>
-            {entry.kind === "user" ? entry.text : entry.key}
-          </div>
-        ))}
-        {ctrl.range.bottomPx > 0 ? <div ref={ctrl.bottomSpacerRef} /> : null}
-      </div>
-      <div ref={ctrl.dock} />
-      <button type="button" data-testid="send" onClick={ctrl.followOnSend}>
-        send
-      </button>
-    </div>
-  );
-}
-
-function createGeometry(clientHeight = 600) {
-  const heights = new Map<string, number>();
-  const observers = new Set<() => void>();
-  const frames = new Map<number, FrameRequestCallback>();
-  let id = 0;
-  vi.stubGlobal("requestAnimationFrame", (fn: FrameRequestCallback) => {
-    frames.set(++id, fn);
-    return id;
-  });
-  vi.stubGlobal("cancelAnimationFrame", (n: number) => frames.delete(n));
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      constructor(private readonly notify: () => void) {
-        observers.add(notify);
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {
-        observers.delete(this.notify);
-      }
-    },
-  );
-  const heightOf = (node: Element) => {
-    const key = node.getAttribute("data-entry-key");
-    if (key) return heights.get(key) ?? 160;
-    return node instanceof HTMLElement ? parseFloat(node.style.getPropertyValue("--v-h")) || 0 : 0;
-  };
-  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
-    return this.getAttribute("data-testid") === "scroll" ? clientHeight : heightOf(this);
-  });
-  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
-    const flow = this.firstElementChild;
-    return flow ? Array.from(flow.children).reduce((n, el) => n + heightOf(el), 0) : 0;
-  });
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
-    this: HTMLElement,
-  ) {
-    const box = this.closest<HTMLElement>('[data-testid="scroll"]');
-    if (!box || this === box) return new DOMRect(0, 0, 400, clientHeight);
-    let top = -box.scrollTop;
-    for (let prev = this.previousElementSibling; prev; prev = prev.previousElementSibling) {
-      top += heightOf(prev);
-    }
-    return new DOMRect(0, top, 400, heightOf(this));
-  });
-  const flush = () =>
-    act(() => {
-      const pending = [...frames.values()];
-      frames.clear();
-      for (const fn of pending) fn(0);
-    });
-  const scrollTo = (box: HTMLElement, top: number) => {
-    box.scrollTop = top;
-    fireEvent.scroll(box);
-    flush();
-  };
-  const setHeight = (key: string, h: number, notify = true) => {
-    heights.set(key, h);
-    if (notify) {
-      act(() => {
-        for (const fn of [...observers]) fn();
-      });
-    }
-  };
-  const topVisible = (box: HTMLElement) => {
-    const hit = Array.from(box.querySelectorAll<HTMLElement>("[data-entry-key]")).find(
-      (el) => el.getBoundingClientRect().bottom > 1,
-    );
-    return hit ? { key: hit.dataset.entryKey, top: hit.getBoundingClientRect().top } : null;
-  };
-  return { flush, scrollTo, setHeight, topVisible };
-}
 
 describe("阅读上文时下方跑任务与新消息防跳动", () => {
   it("长会话上翻看上文停在滞回区内，下方任务流式增高、折叠与追加新消息时画面零跳动", () => {
@@ -267,7 +130,10 @@ describe("阅读上文时下方跑任务与新消息防跳动", () => {
     expect(captureViewportAnchor(scrollEl, flowEl)).toBeNull();
   });
 
-  it("移动端轻甩上移未达 12px 阈值但 scrollTop 已上移时，松手绝不反手钉底", () => {
+  it.each([
+    { move: 8, delta: 8, growth: 180, scrollEvent: false },
+    { move: 30, delta: 80, growth: 150, scrollEvent: true },
+  ])("触摸上翻 $move 像素期间流式增高，松手不拽回底部", ({ move, delta, growth, scrollEvent }) => {
     const entries = makeEntries(8);
     let scrollH = 1600;
     const view = render(<Harness entries={entries} lastSeq={8} />);
@@ -278,13 +144,13 @@ describe("阅读上文时下方跑任务与新消息防跳动", () => {
     fireEvent.scroll(box);
 
     fireEvent.touchStart(box, { touches: [{ clientY: 300 }] });
-    // 触摸期间下面流式增高，且手指微动 8px（< 12px 阈值）已把 scrollTop 上拉 8px。
-    scrollH = 1780;
-    act(() => view.rerender(<Harness entries={entries} lastSeq={9} />));
-    fireEvent.touchMove(box, { touches: [{ clientY: 308 }] });
-    box.scrollTop = 1092;
+    scrollH += growth;
+    view.rerender(<Harness entries={entries} lastSeq={9} />);
+    fireEvent.touchMove(box, { touches: [{ clientY: 300 + move }] });
+    box.scrollTop = 1100 - delta;
+    if (scrollEvent) fireEvent.scroll(box);
     fireEvent.touchEnd(window);
-    expect(box.scrollTop).toBe(1092);
+    expect(box.scrollTop).toBe(1100 - delta);
   });
 
   it("实时流里 session_updated(idle) 与 turn_finished 跨帧到达时，绝不误把时间线标成未加载重拉丢历史", () => {

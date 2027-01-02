@@ -83,6 +83,8 @@ describe("P0-4: Markdown 本地链接保护防绕过与协议白名单", () => {
 
 describe("P1-D4: MermaidBlock 配置键、串行队列与离屏错误容器清理", () => {
   it("使用 suppressErrorRendering、串行执行多图渲染并生成唯一递增 ID", async () => {
+    vi.resetModules();
+    const { MermaidBlock } = await import("../src/components/MermaidBlock");
     vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
     const firstGate = deferred<{ svg: string }>();
     const secondGate = deferred<{ svg: string }>();

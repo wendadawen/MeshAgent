@@ -8,7 +8,7 @@ import {
   runWithConcurrency,
   writeClipboardText,
 } from "../src/lib/utils";
-import { errorText, toError } from "../src/state/errors";
+import { errorText, toError, unexpected } from "../src/state/errors";
 import {
   handleMarkdownLink,
   openHtmlPreviewLocalLink,
@@ -456,6 +456,12 @@ describe("linkRouter 与 errors 归一化回归", () => {
   it("toError 保留未知错误码 detail 且不因无原型对象抛错", () => {
     const nullProto = Object.create(null) as Record<string, unknown>;
     nullProto.detail = "null proto boom";
+    expect(toError({ code: "invalid_input", detail: null })).toEqual({
+      code: "invalid_input",
+      detail: "",
+    });
+    expect(toError({})).toEqual({ code: "unknown", detail: "" });
+    expect(unexpected(null).code).toBe("unknown");
     expect(toError(nullProto)).toEqual({ code: "unknown", detail: "null proto boom" });
     expect(toError({ code: "future_code", detail: "新错误详情" })).toEqual({
       code: "unknown",

@@ -7,6 +7,7 @@ import { markSessionRead } from "../src/state/sessionRead";
 import { useMesh } from "../src/state/store";
 import { foldEvents } from "../src/state/timeline";
 import type { Event as MeshEvent } from "../src/protocol";
+import { clearScrollMemory } from "../src/views/chat/scrollMemory";
 import { ChatView } from "../src/views/chat/ChatView";
 import { AppShell } from "../src/views/AppShell";
 import { testConnectedState } from "./fixtures/bridge";
@@ -51,6 +52,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  clearScrollMemory();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -589,6 +591,7 @@ it("mergeRestoredSessions 在同 updated_at 下保护本地已读不回弹，新
   expect(mergedSameTs.sessions[0]?.unread).toBe(false);
 
   const newerUnread = { ...localRead, updated_at: 3000, unread: true };
+  expect(mergeRestoredSessions([], [staleUnread, newerUnread]).sessions).toEqual([newerUnread]);
   const mergedNewer = mergeRestoredSessions([localRead], [newerUnread]);
   expect(mergedNewer.sessions[0]?.unread).toBe(true);
 });

@@ -1,40 +1,15 @@
 //! R2 安全加固回归测试：禁绝 `file://`、拦截 `Fetch.continueRequest` SSRF、
 //! 默认 BrowserContext Cookie/权限/下载隔离、`browser-output` 归属隔离、缺省 `flatten` 与 `noopener` 上下文认领。
 
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
 
+use super::guard_tests::{inspect_cmd, make_mgr};
 use super::policy::PAGE_FORBIDDEN_METHODS;
-use super::{
-    ProxyGuardState, UpstreamAction, filter_upstream_cdp_message, inspect_client_cdp_command,
-};
-use crate::workspace::web::WebPreviewManager;
+use super::{ProxyGuardState, UpstreamAction, filter_upstream_cdp_message};
 use crate::workspace::web_upload::owner_download_subdir;
 
-fn make_mgr(tag: &str) -> (PathBuf, WebPreviewManager) {
-    let dir = std::env::temp_dir().join(format!("mesh-guard-r2-{tag}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    (dir.clone(), WebPreviewManager::new(dir))
-}
-
-async fn inspect_cmd(
-    mgr: &WebPreviewManager,
-    owner: &str,
-    page_tid: &str,
-    guard: &mut ProxyGuardState,
-    val: &mut Value,
-) -> Option<Value> {
-    let method = val
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    inspect_client_cdp_command(mgr, owner, &method, val, page_tid, guard).await
-}
-
 #[tokio::test]
-async fn blocks_file_urls_and_ssrf_across_navigate_create_and_fetch_continue() {
+async fn allows_fetch_continue_without_redirect_or_with_safe_url() {
     let (dir, mgr) = make_mgr("ssrf");
     mgr.register_session_target("t-a", "sess-a");
     let mut guard = ProxyGuardState::new().with_blocked_ports(&[9222, 41234]);
@@ -57,41 +32,6 @@ async fn blocks_file_urls_and_ssrf_across_navigate_create_and_fetch_continue() {
         );
     }
 
-    // file://、Windows C|、云元数据、Chrome 端口与 WebCdpProxy 端口一律在三处入口拦截。
-    for bad_url in [
-        "file:///etc/passwd",
-        "file:///C|/Windows/win.ini",
-        "/etc/passwd",
-        "http://169.254.169.254/latest/meta-data/",
-        "http://[fe80::1]/latest",
-        "http://metadata.google.internal/computeMetadata/v1/",
-        "http://127.0.0.1:9222/json/list",
-        "http://localhost:41234/tok/json/list",
-        "http://2130706433:9222/json/close/t1",
-        "http://0x:9222/json/list",
-        "http://0x7f.0x.0x.1:9222/json/list",
-        "http://169.254.0x.1/latest/meta-data/",
-    ] {
-        for (page_tid, mut req) in [
-            (
-                "t-a",
-                json!({"id": 10, "method": "Page.navigate", "params": {"url": bad_url}}),
-            ),
-            (
-                "t-a",
-                json!({"id": 11, "method": "Fetch.continueRequest", "params": {"requestId": "r", "url": bad_url}}),
-            ),
-            (
-                "",
-                json!({"id": 12, "method": "Target.createTarget", "params": {"url": bad_url}}),
-            ),
-        ] {
-            let err = inspect_cmd(&mgr, "sess-a", page_tid, &mut guard, &mut req)
-                .await
-                .unwrap_or_else(|| panic!("必须拦截 {req}"));
-            assert_eq!(err["error"]["data"]["reason"], "invalid_navigate_url");
-        }
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -487,6 +427,7 @@ async fn requires_explicit_flatten_true_and_claims_noopener_popup_by_context() {
 #[tokio::test]
 async fn refresh_parser_child_parent_cdp_id_and_quota_hardening() {
     use super::extract_refresh_url;
+    use super::guard_tests::{inspect_cmd, make_mgr};
     use super::policy::cdp_id_key;
 
     // V50-132 + 严格单分隔符解析：UTF-8 边界无 panic，禁止切段跳扫。

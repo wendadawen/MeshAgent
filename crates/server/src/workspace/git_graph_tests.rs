@@ -19,22 +19,7 @@ async fn merge_commit_detail_returns_files_and_diff_including_single_file_query(
         .map_err(|e| WorkspaceError::Io(e.to_string()))?;
     git_commit(root, "main commit");
 
-    git(
-        root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@local",
-            "-c",
-            "commit.gpgsign=false",
-            "merge",
-            "--no-ff",
-            "feat",
-            "-m",
-            "merge feat",
-        ],
-    );
+    git(root, &["merge", "--no-ff", "feat", "-m", "merge feat"]);
     let merge_sha = run_git(root, &["rev-parse", "HEAD"]).await?;
     let merge_sha = merge_sha.trim();
 

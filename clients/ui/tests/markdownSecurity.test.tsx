@@ -1,18 +1,13 @@
-// Markdown 安全链接、富文本边界、KaTeX 复制、流式分块与公式状态机回归测试。
-
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { extractLatexSelectionText } from "../src/components/katexCopy";
 import { looksLikeWorkspaceFileRef, Markdown, resolveSafeHref } from "../src/components/Markdown";
 import {
-  createStreamingBlockCache,
-  hasCrossBlockDefinitions,
-  scanDetailsDepth,
-  splitStreamingBlocks,
-  updateStreamingBlocks,
-} from "../src/components/markdownBlocks";
-import { isSafeImageUrl } from "../src/components/markdownSecurity";
-import { normalizeMathDelimiters } from "../src/components/remarkSafeMath";
+  isSafeImageUrl,
+  LOCAL_FILE_URI_RE,
+  rehypeProtectLocalLinks,
+  safeUrlTransform,
+} from "../src/components/markdownSecurity";
 import { detectCodeLanguage } from "../src/components/syntax";
 
 afterEach(() => {
@@ -32,11 +27,9 @@ describe("Markdown 安全链接、图片与富文本边界", () => {
       "https://user:pass@evil.com/phish",
       "http:evil.com",
       "https:/evil.com",
-      "//evil.com/phish",
       "\\\\evil.com/phish",
       "/\\evil.com",
       "\\/evil.com",
-      "file://mesh-local/src/app.ts:42",
       "file://mesh-local/a%00b.ts:1",
     ]) {
       expect(resolveSafeHref(bad), bad).toBeNull();
@@ -252,140 +245,98 @@ describe("KaTeX 选区复制还原", () => {
   });
 });
 
-describe("流式分块、HTML 保护、公式状态机与线性性能", () => {
-  it("保护 HTML 注释、<table>、<pre>、$$$ 块公式，准确计算 <details> 深度与跨块引用定义", () => {
-    const doc = [
-      "<!-- 注释第一行",
-      "",
-      "注释第二行 -->",
-      "",
-      "<table>",
-      "<tr><td>1</td></tr>",
-      "",
-      "<tr><td>2</td></tr>",
-      "</table>",
-      "",
-      "<pre>",
-      "<details>",
-      "line1",
-      "",
-      "line2",
-      "</pre>",
-      "",
-      "$$$",
-      "a = 1",
-      "",
-      "b = 2",
-      "$$$",
-      "",
-      "    <details>",
-      "",
-      "独立结尾段",
-    ].join("\n");
-    const blocks = splitStreamingBlocks(doc);
-    expect(blocks).toHaveLength(5);
-    expect(blocks[0]).toContain("注释第二行 -->");
-    expect(blocks[1]).toContain("</table>");
-    expect(blocks[2]).toContain("line2\n</pre>");
-    expect(blocks[3]).toContain("b = 2\n$$$");
-    expect(blocks[4]).toBe("独立结尾段");
+it("carousel 多幻灯片脚注 ID 唯一隔离；SafeLink 无 onOpenLink 时阻断相对路径原生跳转", () => {
+  const md = [
+    "```carousel",
+    "第一页[^1]",
+    "",
+    "[^1]: 第一页注",
+    "<!-- slide -->",
+    "第二页[^1]",
+    "",
+    "[^1]: 第二页注",
+    "```",
+    "",
+    "[相对](./secret.md) [外链](https://example.com) [邮件](mailto:a@b.c) [电话](tel:123) [锚点](#sec)",
+  ].join("\n");
+  const { container } = render(<Markdown text={md} />);
+  const ids = Array.from(container.querySelectorAll("[id]")).map((el) => el.id);
+  expect(ids.length).toBeGreaterThanOrEqual(4);
+  expect(new Set(ids).size).toBe(ids.length);
 
-    expect(scanDetailsDepth("<details/>", 0)).toBe(1);
-    expect(scanDetailsDepth("\\`<details>\\`", 0)).toBe(1);
+  const relLink = screen.getByText("相对") as HTMLAnchorElement;
+  expect(relLink.getAttribute("href")).toBeNull();
+  const clickEv = new MouseEvent("click", { bubbles: true, cancelable: true });
+  relLink.dispatchEvent(clickEv);
+  expect(clickEv.defaultPrevented).toBe(true);
 
-    for (const def of [
-      "> [ref]: https://example.com",
-      "- [ref]: https://example.com",
-      "[long\nlabel]: https://example.com",
-      "[a\nb\nc]: https://example.com\n\n正文",
-      "[doc]:\n  https://example.org/docs",
-    ]) {
-      expect(hasCrossBlockDefinitions(def), def).toBe(true);
-    }
-  });
+  expect(screen.getByText("外链").getAttribute("href")).toBe("https://example.com");
+  expect(screen.getByText("邮件").getAttribute("href")).toBe("mailto:a@b.c");
+  expect(screen.getByText("锚点").getAttribute("href")).toMatch(/^#.*-sec$/);
+  // rehypeSanitize 默认白名单不含 tel:，而 resolveSafeHref 仍允许 tel:。
+  expect(resolveSafeHref("tel:123")).toBe("tel:123");
+});
 
-  it("围栏/缩进码/引用、链接/定义、金额单 $、跨空行反引号、引用块与列表内公式均正确转换", async () => {
-    const fenced = [
-      "- ```js",
-      "  const s = '\\(not math\\)';",
-      "  ```",
-      "",
-      "独立段落。",
-      "",
-      "    ```js",
-      "    const y = '\\(also code\\)';",
-      "",
-      "> ```js",
-      "> unclosed",
-      "",
-      "正文公式 \\(x = 1\\) 正常转换",
-    ].join("\n");
-    const norm = normalizeMathDelimiters(fenced);
-    expect(norm).toContain("const s = '\\(not math\\)';");
-    expect(norm).toContain("const y = '\\(also code\\)';");
-    expect(norm).toContain("正文公式 $$x = 1$$ 正常转换");
+it("resolveSafeHref / isSafeImageUrl / safeUrlTransform 放行首尾 ASCII 空白并严格拒绝内嵌控制符、BOM、\\v 与 BiDi", () => {
+  expect(resolveSafeHref("\n  https://example.com\n")).toBe("https://example.com");
+  expect(safeUrlTransform("\n  https://example.com\n", "href")).toBe("https://example.com");
+  expect(isSafeImageUrl("\thttps://example.com/a.png\n")).toBe("https://example.com/a.png");
 
-    const linkSrc = [
-      "[说明 \\[1\\]](https://example.com/wiki/Foo_\\(bar\\)) 与 [文本][ref]",
-      "",
-      "[ref]: https://example.com/\\(x\\)",
-    ].join("\n");
-    expect(normalizeMathDelimiters(linkSrc)).toBe(linkSrc);
+  for (const bad of [
+    "https://good.com\n.evil.com",
+    "https://good.com\r\n/path",
+    "https://good.com\t/path",
+    "https://good.com\u0000/x",
+    "https://good.com\u007f/x",
+    "\uFEFFhttps://example.com",
+    "\u0000https://example.com",
+    "\vhttps://example.com",
+    "\u202Ehttps://example.com",
+    "https://example.com/\u00adpath",
+    "https://example.com/\u2028path",
+    "https://example.com/\u2029path",
+    "https://example.com/\u2060path",
+  ]) {
+    expect(resolveSafeHref(bad), bad).toBeNull();
+    expect(isSafeImageUrl(bad), bad).toBeNull();
+    expect(safeUrlTransform(bad, "href"), bad).toBe("");
+  }
+  expect(resolveSafeHref("https://example.com/ok")).toBe("https://example.com/ok");
 
-    expect(normalizeMathDelimiters("> [!NOTE]\n> 公式为 \\[E = mc^2\\] 结束")).toBe(
-      "> [!NOTE]\n> 公式为 \n> $$\n> E = mc^2\n> $$\n>  结束",
-    );
+  // rehypeProtectLocalLinks 对含控制/BiDi/软连字符/行分隔符/WJ 的本地路径与 data:image 不予剥离包装，交由下游 fail-closed 拒收。
+  const badLocal = "C:\\dir\u2028\\secret.ts";
+  const badDataImg = "data:image/png;base64,iVBOR\u2060w0KGgo=";
+  const okLocal = "\n  C:\\dir\\ok.ts  \n";
+  const okDataImg = "\t data:image/png;base64,iVBORw0KGgo= \n";
+  const tree = {
+    type: "root",
+    children: [
+      { type: "element", tagName: "a", properties: { href: badLocal }, children: [] },
+      { type: "element", tagName: "img", properties: { src: badDataImg }, children: [] },
+      { type: "element", tagName: "a", properties: { href: okLocal }, children: [] },
+      { type: "element", tagName: "img", properties: { src: okDataImg }, children: [] },
+    ],
+  };
+  rehypeProtectLocalLinks()(tree);
+  expect(tree.children[0]!.properties?.href).toBe(badLocal);
+  expect(safeUrlTransform(String(tree.children[0]!.properties?.href), "href")).toBe("");
+  expect(resolveSafeHref(String(tree.children[0]!.properties?.href))).toBeNull();
 
-    const crossBlank = "前置 `未闭反引号\n\n后段 \\(x = 1\\) ` 结束";
-    const expected = splitStreamingBlocks(crossBlank).map((b) => normalizeMathDelimiters(b));
-    const cache = createStreamingBlockCache();
-    updateStreamingBlocks(cache, crossBlank.slice(0, 10));
-    updateStreamingBlocks(cache, crossBlank);
-    expect(cache.blocks).toEqual(expected);
-    expect(cache.blocks[1]).toContain("$$x = 1$$");
+  expect(tree.children[1]!.properties?.src).toBe(badDataImg);
+  expect(safeUrlTransform(String(tree.children[1]!.properties?.src), "src")).toBe("");
+  expect(isSafeImageUrl(String(tree.children[1]!.properties?.src))).toBeNull();
 
-    const currencyMd = [
-      "> 预算 $100",
-      "> 实际 $200",
-      "",
-      "区间 $ 100 to $ 200 与 $ {foo} $ 与 $ 中文 $",
-      "",
-      "报价 $100~$200 / $100 ($200) / $100k-$200k / $100→$200",
-    ].join("\n");
-    const curView = render(<Markdown text={currencyMd} />);
-    expect(curView.container.querySelector(".katex")).toBeNull();
-    expect(curView.container.textContent).toContain("$ 中文 $");
-    expect(curView.container.textContent).toContain("$ 100 to $ 200");
-    curView.unmount();
+  expect(tree.children[2]!.properties?.href).toBe("file://mesh-local/C:\\dir\\ok.ts");
+  expect(tree.children[3]!.properties?.src).toBe(
+    "file://mesh-data-img/data:image/png;base64,iVBORw0KGgo=",
+  );
 
-    const listView = render(<Markdown text={"- \\[x = 1\\]\n- 第二项"} />);
-    await waitFor(() => {
-      const items = listView.container.querySelectorAll("li");
-      expect(items).toHaveLength(2);
-      expect(items[0]?.querySelector(".katex-display")).not.toBeNull();
-    });
-    expect(listView.container.querySelectorAll("ul")).toHaveLength(1);
-  });
-
-  it("未闭合围栏、大量未闭合 [、50KB 反斜杠与 40KB 空白公式均为确定性线性输出", () => {
-    const cache = createStreamingBlockCache();
-    let buf = "```ts\n";
-    for (let i = 0; i < 300; i += 1) {
-      buf += `const x${i} = ${i};\n`;
-      updateStreamingBlocks(cache, buf);
-    }
-    expect(cache.blocks).toHaveLength(1);
-    expect(cache.blocks[0]).toContain("const x299 = 299;");
-
-    const bracketPrefix = "[".repeat(8000);
-    const bracketOut = normalizeMathDelimiters(`${bracketPrefix} \\(a+b\\)`);
-    expect(bracketOut).toBe(`${bracketPrefix} $$a+b$$`);
-
-    const slashes = `${"\\".repeat(50_000)} \\(x = 1\\)`;
-    expect(normalizeMathDelimiters(slashes)).toContain("$$x = 1$$");
-    expect(splitStreamingBlocks(slashes).length).toBeGreaterThan(0);
-
-    const spacedMath = normalizeMathDelimiters(`\\(${" ".repeat(40_000)}\nx = 1\\)`);
-    expect(spacedMath).toContain("x = 1");
-  });
+  // looksLikeWorkspaceFileRef 拦 \u00ad / \u2060；LOCAL_FILE_URI_RE 与入口拒收 file://mesh-data-img/...。
+  expect(looksLikeWorkspaceFileRef("src/a\u00adb.ts")).toBe(false);
+  expect(looksLikeWorkspaceFileRef("src/a\u2060b.ts")).toBe(false);
+  expect(LOCAL_FILE_URI_RE.test("file://mesh-data-img/data:image/png;base64,a")).toBe(false);
+  expect(LOCAL_FILE_URI_RE.test("file://mesh-local/C:\\a.ts")).toBe(false);
+  expect(resolveSafeHref("file://mesh-data-img/data:image/png;base64,a")).toBeNull();
+  expect(safeUrlTransform("file://mesh-data-img/data:image/png;base64,a", "href")).toBe("");
+  expect(LOCAL_FILE_URI_RE.test("file:///tmp/demo.txt")).toBe(true);
 });

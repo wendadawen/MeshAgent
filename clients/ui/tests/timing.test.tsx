@@ -545,6 +545,8 @@ describe("turn timing", () => {
     };
     expect(calcFinishedTokRate(longTurn)?.rate).toBeCloseTo(1650 / 42);
     expect(calcTurnInferences(longTurn)).toMatchObject({ total: 65, capped: true });
+    const exact = usage(9000, 640, { inferences: many.slice(0, MAX_TURN_INFERENCES) });
+    expect(calcTurnInferences({ ...cappedTurn, usage: exact }).capped).toBe(false);
     render(<TurnFooter sessionId="s1" turn={cappedTurn} isLast />);
     fireEvent.click(screen.getByRole("button", { name: /逐次推理明细/ }));
     expect(

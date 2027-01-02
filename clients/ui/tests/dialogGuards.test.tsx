@@ -1,4 +1,3 @@
-// CollabRows stale 自动补拉、AddHubDialog busy 守卫、NetworkPage hash 截断与交互细节回归测试。
 // ChatView 24ms 组词 Escape 防护、TurnFooter 归档禁重试、StorageCard online 抖动不解锁、McpPage env 属性、
 // useConfirmAction 同步防双击、useShellShortcuts 非 macOS metaKey 与 Mod+B 守卫。
 
@@ -12,54 +11,24 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CollabChild, HubStorageStats } from "../src/protocol";
+import type { HubStorageStats } from "../src/protocol";
 import * as actions from "../src/state/actions";
 import { dispatchBack } from "../src/state/back";
-import { collabTurnKey } from "../src/state/collabModel";
-import * as collaboration from "../src/state/collaboration";
+
 import * as connection from "../src/state/connection";
 import * as hubActions from "../src/state/hubActions";
 import * as hubStorage from "../src/state/workspace";
 import { useMesh } from "../src/state/store";
 import * as ui from "../src/state/ui";
 import { ChatView } from "../src/views/chat/ChatView";
-import { ChildRow } from "../src/views/chat/CollabRows";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { useConfirmAction } from "../src/views/hooks";
-import { NetworkPage } from "../src/views/settings/HubPages";
 import { McpPage } from "../src/views/settings/McpPage";
 import { StorageCard } from "../src/views/settings/HubServicePage";
 import { useShellShortcuts } from "../src/views/useShellShortcuts";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";
-
-function makeChild(): CollabChild {
-  return {
-    child_id: "c-1",
-    title: "子任务",
-    provider: "codex",
-    model: "gpt-5",
-    status: "running",
-    archived: false,
-    active_bg_tasks: 0,
-    turns: [
-      {
-        turn_id: "t-1",
-        parent_id: "p1",
-        child_id: "c-1",
-        round: 1,
-        status: "running",
-        start_seq: 1,
-        end_seq: null,
-        error: null,
-        handled_at: null,
-        created_at: Date.now() - 1000,
-        finished_at: null,
-      },
-    ],
-  };
-}
 
 function makeStats(): HubStorageStats {
   return {
@@ -93,265 +62,6 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
-});
-
-describe("CollabRows loading 期间标 stale 后自动补拉，真正 error 不死循环", () => {
-  it("未 loaded 且 stale 无 error 时 loading 结束自动补拉；已 loaded 亦强刷；真正 error 截停", async () => {
-    const loadTurnSpy = vi
-      .spyOn(collaboration, "loadCollabTurnEvents")
-      .mockResolvedValue(undefined);
-    const parent = testSession({ id: "p1" });
-    const turnKey = collabTurnKey("h1", "p1", "c-1", "t-1");
-    useMesh.setState({
-      collabTurnEvents: {
-        [turnKey]: {
-          events: [],
-          hasMore: false,
-          loading: true,
-          loaded: false,
-          error: null,
-          reqId: 1,
-          stale: true,
-        },
-      },
-    });
-    const view = render(
-      <ul>
-        <ChildRow
-          hubId="h1"
-          parent={parent}
-          child={makeChild()}
-          open
-          openTurns={{ "t-1": true }}
-          connected
-          stopping={false}
-          canOpen
-          pageActive
-          onToggleChild={vi.fn()}
-          onToggleTurn={vi.fn()}
-          onStopChild={vi.fn()}
-          onOpenChild={vi.fn()}
-        />
-      </ul>,
-    );
-    expect(loadTurnSpy).not.toHaveBeenCalled();
-
-    // loading 结束且仍 stale（无 error）：必须自动补拉，不永久卡死。
-    act(() => {
-      useMesh.setState({
-        collabTurnEvents: {
-          [turnKey]: {
-            events: [],
-            hasMore: false,
-            loading: false,
-            loaded: false,
-            error: null,
-            reqId: 1,
-            stale: true,
-          },
-        },
-      });
-    });
-    await waitFor(() => expect(loadTurnSpy).toHaveBeenCalledWith("p1", "c-1", "t-1"));
-
-    // 已 loaded 且 stale 无 error：loading 结束后强刷。
-    loadTurnSpy.mockClear();
-    act(() => {
-      useMesh.setState({
-        collabTurnEvents: {
-          [turnKey]: {
-            events: [],
-            hasMore: false,
-            loading: true,
-            loaded: true,
-            error: null,
-            reqId: 2,
-            stale: true,
-          },
-        },
-      });
-    });
-    act(() => {
-      useMesh.setState({
-        collabTurnEvents: {
-          [turnKey]: {
-            events: [],
-            hasMore: false,
-            loading: false,
-            loaded: true,
-            error: null,
-            reqId: 2,
-            stale: true,
-          },
-        },
-      });
-    });
-    await waitFor(() =>
-      expect(loadTurnSpy).toHaveBeenCalledWith("p1", "c-1", "t-1", { force: true }),
-    );
-
-    // 真正 error 即使带 stale 也绝不自动死循环重试。
-    loadTurnSpy.mockClear();
-    act(() => {
-      useMesh.setState({
-        collabTurnEvents: {
-          [turnKey]: {
-            events: [],
-            hasMore: false,
-            loading: true,
-            loaded: false,
-            error: null,
-            reqId: 3,
-            stale: true,
-          },
-        },
-      });
-    });
-    act(() => {
-      useMesh.setState({
-        collabTurnEvents: {
-          [turnKey]: {
-            events: [],
-            hasMore: false,
-            loading: false,
-            loaded: false,
-            error: "network failed",
-            reqId: 3,
-            stale: true,
-          },
-        },
-      });
-    });
-    expect(loadTurnSpy).not.toHaveBeenCalled();
-    view.unmount();
-  });
-
-  it("stream_lagged 恢复（stale:false/error:null）自动补拉并限次 3 次；key 切换重置 prevLoading 与计数", async () => {
-    const loadTurnSpy = vi
-      .spyOn(collaboration, "loadCollabTurnEvents")
-      .mockResolvedValue(undefined);
-    const parent = testSession({ id: "p1" });
-    const turnKey1 = collabTurnKey("h1", "p1", "c-1", "t-1");
-    const turnKey2 = collabTurnKey("h2", "p1", "c-1", "t-1");
-    useMesh.setState({
-      collabTurnEvents: {
-        [turnKey1]: {
-          events: [],
-          hasMore: false,
-          loading: true,
-          loaded: false,
-          error: null,
-          reqId: 1,
-          stale: false,
-        },
-      },
-    });
-    const view = render(
-      <ul>
-        <ChildRow
-          hubId="h1"
-          parent={parent}
-          child={makeChild()}
-          open
-          openTurns={{ "t-1": true }}
-          connected
-          stopping={false}
-          canOpen
-          pageActive
-          onToggleChild={vi.fn()}
-          onToggleTurn={vi.fn()}
-          onStopChild={vi.fn()}
-          onOpenChild={vi.fn()}
-        />
-      </ul>,
-    );
-    expect(loadTurnSpy).not.toHaveBeenCalled();
-
-    // 连续 4 次 stream_lagged 复位（loading: true -> { loading: false, loaded: false, stale: false, error: null }）：
-    // 最多连续自动补拉 3 次，第 4 次截停不无限打 RPC。
-    for (let i = 1; i <= 4; i += 1) {
-      act(() => {
-        useMesh.setState({
-          collabTurnEvents: {
-            [turnKey1]: {
-              events: [],
-              hasMore: false,
-              loading: false,
-              loaded: false,
-              error: null,
-              reqId: i,
-              stale: false,
-            },
-          },
-        });
-      });
-      if (i < 4) {
-        act(() => {
-          useMesh.setState({
-            collabTurnEvents: {
-              [turnKey1]: {
-                events: [],
-                hasMore: false,
-                loading: true,
-                loaded: false,
-                error: null,
-                reqId: i + 1,
-                stale: false,
-              },
-            },
-          });
-        });
-      }
-    }
-    expect(loadTurnSpy).toHaveBeenCalledTimes(3);
-
-    // 切换 hubId 产生新 key：重置 prevLoadingRef 与重试计数，新轮次立即正常发起拉取。
-    loadTurnSpy.mockClear();
-    useMesh.setState({
-      collabTurnEvents: {
-        [turnKey1]: {
-          events: [],
-          hasMore: false,
-          loading: true,
-          loaded: false,
-          error: null,
-          reqId: 9,
-          stale: false,
-        },
-        [turnKey2]: {
-          events: [],
-          hasMore: false,
-          loading: false,
-          loaded: false,
-          error: null,
-          reqId: 1,
-          stale: false,
-        },
-      },
-    });
-    view.rerender(
-      <ul>
-        <ChildRow
-          hubId="h2"
-          parent={parent}
-          child={makeChild()}
-          open
-          openTurns={{ "t-1": true }}
-          connected
-          stopping={false}
-          canOpen
-          pageActive
-          onToggleChild={vi.fn()}
-          onToggleTurn={vi.fn()}
-          onStopChild={vi.fn()}
-          onOpenChild={vi.fn()}
-        />
-      </ul>,
-    );
-    await waitFor(() => expect(loadTurnSpy).toHaveBeenCalledWith("p1", "c-1", "t-1"));
-    expect(loadTurnSpy).toHaveBeenCalledTimes(1);
-    view.unmount();
-  });
 });
 
 describe("AddHubDialog busy 关闭守卫与重试", () => {
@@ -396,24 +106,6 @@ describe("AddHubDialog busy 关闭守卫与重试", () => {
       await Promise.resolve();
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("HubPages hasRelayToken 非法 URL 截断 # 片段", () => {
-  it("忽略 # 后的伪 token 参数，仍识别 ?TOKEN= 等真实参数", () => {
-    useMesh.setState({
-      hubId: "h1",
-      hubs: [testHub("h1", "Hub 1")],
-      connection: { state: "disconnected", reason: null },
-    });
-    render(<NetworkPage />);
-    const input = screen.getByPlaceholderText("wss://relay.example.com");
-
-    fireEvent.change(input, { target: { value: "bad-url#?token=secret" } });
-    expect(screen.queryByRole("note")).toBeNull();
-
-    fireEvent.change(input, { target: { value: "ws://[::1?TOKEN=secret#frag" } });
-    expect(screen.getByRole("note").textContent).toContain("?token=");
   });
 });
 

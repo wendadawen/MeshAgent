@@ -9,6 +9,7 @@ import {
   handleMarkdownLink,
   isAbsoluteFilePath,
   normalizeRelativePath,
+  openHtmlPreviewLocalLink,
   resolveRelativeFromDir,
   resolveWorkspaceImageRef,
 } from "../src/state/linkRouter";
@@ -17,6 +18,15 @@ import * as ui from "../src/state/ui";
 import { resetMeshState } from "./fixtures/domain";
 
 describe("linkRouter", () => {
+  it("拦截双重编码穿越、方向控制符、反斜杠和编码后的脚本协议", () => {
+    for (const href of ["%252e%252e/secret.md", "a\u202eb.md"]) {
+      expect(openHtmlPreviewLocalLink("s1", href, "/work/doc/a.html")).toBe(false);
+    }
+    expect(normalizeRelativePath(["..\\secret"])).toBeNull();
+    handleMarkdownLink("s1", "javascript%3aalert(1)");
+    expect(useMesh.getState().fileOpenRequest).toBeNull();
+  });
+
   beforeEach(() => {
     resetMeshState({
       sessions: [

@@ -3,6 +3,7 @@
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -526,6 +527,18 @@ function checkKatexAbiConsistency() {
 
 // 5. 检查 E2E 模块注册完整，且全仓 Rust 测试代码（含 *_support / 任意 #[cfg(...test...)] 块）禁止裸 sleep 同步
 function checkTestHygiene() {
+  const ui = path.join(ROOT, "clients/ui");
+  const require = createRequire(path.join(ui, "package.json"));
+  const manifest = require.resolve("vitest/package.json");
+  const cli = path.resolve(path.dirname(manifest), require(manifest).bin.vitest);
+  const files = JSON.parse(
+    execFileSync(process.execPath, [cli, "list", "--filesOnly", "--json"], { cwd: ui, encoding: "utf8" }),
+  );
+  const collected = new Set(files.map(({ file }) => path.resolve(ui, file)));
+  for (const file of walkFiles(ui, (f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f))) {
+    if (!collected.has(file)) fail("vitest-discovery", rel(file) + " 未被 Vitest 收集");
+  }
+
   const e2eFiles = walkFiles(path.join(ROOT, "tests/e2e"), (f) => f.endsWith(".rs"));
   for (const file of e2eFiles) {
     if (path.basename(file) !== "main.rs") continue;
@@ -548,8 +561,8 @@ function checkTestHygiene() {
   ]);
 
   const scanSlice = (r, slice, startLine) => {
-    for (const lineNo of findTestSleepLines(slice, startLine)) {
-      fail("test-no-sleep", `${r}:${lineNo} 禁止在 Rust 测试中使用固定 sleep`);
+    for (const lineNo of findTestSleepLines(slice, startLine, r.includes("/src/"))) {
+      fail("test-no-sleep", `${r}:${lineNo} 禁止固定等待，单测 interval 须使用虚拟时钟`);
     }
   };
 

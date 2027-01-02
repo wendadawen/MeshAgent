@@ -16,6 +16,32 @@ vi.mock("../src/state/connection", () => ({
   isHubEpoch: () => true,
 }));
 
+it("提示满额时先淘汰普通消息，保留错误和操作入口", () => {
+  const nextToasts = appendCappedToast(
+    [
+      { id: 1, text: "错误", icon: "alert", tone: "error", detail: "详情" },
+      { id: 2, text: "普通", icon: "check", tone: "info", detail: "" },
+      {
+        id: 3,
+        text: "动作",
+        icon: "alert",
+        tone: "info",
+        detail: "",
+        action: { label: "看", onClick: () => {} },
+      },
+    ],
+    {
+      id: 4,
+      text: "新动作",
+      icon: "alert",
+      tone: "info",
+      detail: "",
+      action: { label: "看", onClick: () => {} },
+    },
+  );
+  expect(nextToasts.map((t) => t.id)).toEqual([1, 3, 4]);
+});
+
 function chunk(offset: number, data_base64: string): Reply {
   return {
     type: "file_chunk",

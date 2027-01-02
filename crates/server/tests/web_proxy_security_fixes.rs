@@ -9,7 +9,7 @@ use mesh_server::workspace::web_proxy::{CdpGuardSession, UpstreamAction};
 use mesh_server::workspace::{WebCdpProxy, WebPreviewManager};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::http::Uri;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -84,7 +84,7 @@ async fn create_and_attach_tab(
 }
 
 #[tokio::test]
-async fn bug_077_load_network_resource_blocks_ssrf_and_lfi() -> TestResult {
+async fn blocks_unsafe_urls_across_page_and_browser_commands() -> TestResult {
     let (dir, mgr) = make_temp_mgr("bug077")?;
     let mut browser = CdpGuardSession::new("", &[9222, 41234]);
     create_and_attach_tab(&mgr, &mut browser, "sess-a", 100, "t-a", "sid-a").await;
@@ -93,21 +93,44 @@ async fn bug_077_load_network_resource_blocks_ssrf_and_lfi() -> TestResult {
     for bad in [
         "file:///etc/passwd",
         "file:///C|/Windows/win.ini",
+        "file:///Users/alice/demo.html#sec",
+        "file://evil.example/a.html",
         "/etc/passwd",
         "http://169.254.169.254/latest/meta-data/",
         "http://[fe80::1]/latest",
         "http://metadata.google.internal/computeMetadata/v1/",
         "http://127.0.0.1:9222/json/list",
         "http://localhost:41234/tok/json/list",
+        "http://2130706433:9222/json/close/t1",
+        "http://0x:9222/json/list",
+        "http://0x7f.0x.0x.1:9222/json/list",
+        "http://169.254.0x.1/latest/meta-data/",
     ] {
-        let mut req_page =
-            json!({"id": 1, "method": "Network.loadNetworkResource", "params": {"url": bad}});
-        let err_page = page
-            .inspect_client_command(&mgr, "sess-a", &mut req_page)
-            .await
-            .ok_or_else(|| format!("页面 WS 必须拦截 {bad}"))?;
-        assert_eq!(err_page["error"]["data"]["reason"], "invalid_navigate_url");
-
+        for (is_page, mut req) in [
+            (
+                true,
+                json!({"id": 1, "method": "Network.loadNetworkResource", "params": {"url": bad}}),
+            ),
+            (
+                true,
+                json!({"id": 10, "method": "Page.navigate", "params": {"url": bad}}),
+            ),
+            (
+                true,
+                json!({"id": 11, "method": "Fetch.continueRequest", "params": {"requestId": "r", "url": bad}}),
+            ),
+            (
+                false,
+                json!({"id": 12, "method": "Target.createTarget", "params": {"url": bad}}),
+            ),
+        ] {
+            let guard = if is_page { &mut page } else { &mut browser };
+            let err = guard
+                .inspect_client_command(&mgr, "sess-a", &mut req)
+                .await
+                .ok_or_else(|| format!("必须拦截 {req}"))?;
+            assert_eq!(err["error"]["data"]["reason"], "invalid_navigate_url");
+        }
         let mut req_flat = json!({"id": 2, "sessionId": "sid-a", "method": "Network.loadNetworkResource", "params": {"url": bad}});
         let err_flat = browser
             .inspect_client_command(&mgr, "sess-a", &mut req_flat)
@@ -510,7 +533,7 @@ async fn bug_916_concurrent_toctou_disable_leaves_no_usable_token_or_file() -> T
 }
 
 #[tokio::test]
-async fn bug_946_dropping_proxy_without_explicit_shutdown_releases_port_and_tokens() -> TestResult {
+async fn dropping_proxy_stops_listener_and_revokes_tokens() -> TestResult {
     let (dir, mgr) = make_temp_mgr("bug946-drop")?;
     let proxy = WebCdpProxy::start(mgr.clone()).await?;
     let mcp = proxy.mcp_for_owner("sess-drop", &dir).ok_or("签发令牌")?;
@@ -523,24 +546,25 @@ async fn bug_946_dropping_proxy_without_explicit_shutdown_releases_port_and_toke
     assert!(token_file.is_file());
 
     let (port, _) = parse_endpoint(&proxy.endpoint_for_owner("sess-drop"))?;
-    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+    let mut client = TcpStream::connect(("127.0.0.1", port)).await?;
+    // 监听任务持有预注册的停机通知，随任务退出释放。避免重绑已归还系统的端口。
+    let listener = Arc::downgrade(&proxy.shutdown_handle());
 
     drop(proxy);
     assert!(!token_file.exists(), "Drop 必须立即清理令牌文件");
     assert_eq!(count_token_files(&dir), 0);
 
-    let released = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Ok(rebound) = TcpListener::bind(("127.0.0.1", port)).await {
-                drop(rebound);
-                return true;
-            }
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while listener.upgrade().is_some() {
             tokio::task::yield_now().await;
         }
+        client.read(&mut [0]).await
     })
-    .await
-    .unwrap_or(false);
-    assert!(released, "Drop 后回环端口 127.0.0.1:{port} 必须及时释放");
+    .await?;
+    match closed {
+        Ok(size) => assert_eq!(size, 0),
+        Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+    }
 
     mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
