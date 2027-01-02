@@ -217,7 +217,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
         args: vec!["mcp".into()],
         env: vec![("K".into(), "V".into())],
     };
-    store.save_external_mcp(&mcp).await?;
+    store.save_external_mcp(&mcp, None).await?;
     assert_eq!(store.list_external_mcps().await?, vec![mcp]);
     assert!(store.delete_external_mcp("browser").await?);
     assert!(store.list_external_mcps().await?.is_empty());

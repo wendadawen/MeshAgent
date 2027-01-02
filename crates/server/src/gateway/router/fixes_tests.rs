@@ -315,6 +315,7 @@ async fn invalid_ids_and_case_insensitive_mcp_conflicts_return_invalid_input() -
             args: Vec::new(),
             env: Vec::new(),
         },
+        previous_name: None,
     };
     assert!(matches!(
         dispatch(

@@ -157,12 +157,15 @@ async fn fresh_db_initializes_v4_atomically_and_reopens_same_generation() -> Res
         })
         .await?;
     store
-        .save_external_mcp(&ExternalMcpServer {
-            name: "docs".into(),
-            command: "npx".into(),
-            args: vec!["docs-mcp".into()],
-            env: Vec::new(),
-        })
+        .save_external_mcp(
+            &ExternalMcpServer {
+                name: "docs".into(),
+                command: "npx".into(),
+                args: vec!["docs-mcp".into()],
+                env: Vec::new(),
+            },
+            None,
+        )
         .await?;
     drop(store);
 

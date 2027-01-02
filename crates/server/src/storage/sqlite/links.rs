@@ -151,13 +151,25 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn save_external_mcp(&self, mcp: &ExternalMcpServer) -> Result<(), StoreError> {
+    /// 写入一项外部 MCP；`replacing` 为改名前的名称，和新项在同一事务里删除。
+    pub async fn save_external_mcp(
+        &self,
+        mcp: &ExternalMcpServer,
+        replacing: Option<&str>,
+    ) -> Result<(), StoreError> {
         let payload = serde_json::to_string(mcp).map_err(codec_err)?;
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
+        if let Some(old) = replacing {
+            sqlx::query("DELETE FROM external_mcps WHERE name = ?")
+                .bind(old)
+                .execute(&mut *tx)
+                .await
+                .map_err(query_err)?;
+        }
         // 驱动与提示词匹配均大小写不敏感，使用 Rust Unicode 小写折叠禁止仅大小写不同的非 ASCII 重名 MCP（V50-060）。
         let target_lower = mcp.name.to_lowercase();
         let existing_names: Vec<String> =

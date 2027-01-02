@@ -155,7 +155,10 @@ async fn dispatch_inner(
         C::ListProviders { force_refresh } => hub::list_providers(state, force_refresh).await,
         C::ProbeProviderQuotas { provider } => hub::probe_provider_quotas(state, provider).await,
         C::ListExternalMcps => hub::list_external_mcps(state).await,
-        C::SaveExternalMcp { server } => hub::save_external_mcp(state, link_id, server).await,
+        C::SaveExternalMcp {
+            server,
+            previous_name,
+        } => hub::save_external_mcp(state, link_id, server, previous_name).await,
         C::DeleteExternalMcp { name } => hub::delete_external_mcp(state, link_id, name).await,
         C::ReadServerLog { tail_lines } => hub::read_server_log(state, tail_lines).await,
         C::GetHubStorage => hub_storage::get_hub_storage(state).await,

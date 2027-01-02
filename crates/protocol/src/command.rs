@@ -298,8 +298,13 @@ pub enum Command {
     /// 列出 Hub 通用外部 MCP 配置。
     #[serde(deserialize_with = "reject_extra_fields")]
     ListExternalMcps,
-    /// 新增或更新外部 MCP 配置。
-    SaveExternalMcp { server: ExternalMcpServer },
+    /// 新增或更新外部 MCP 配置；改名时带上原名称，旧项在同一事务里删除。
+    SaveExternalMcp {
+        server: ExternalMcpServer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        previous_name: Option<String>,
+    },
     /// 删除外部 MCP 配置。
     DeleteExternalMcp { name: String },
     /// 修改会话标题。

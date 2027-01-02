@@ -194,7 +194,7 @@ async fn list_external_mcps_rejects_corrupted_rows() -> Result<(), StoreError> {
         args: vec!["-y".into(), "demo".into()],
         env: Vec::new(),
     };
-    store.save_external_mcp(&good).await?;
+    store.save_external_mcp(&good, None).await?;
     sqlx::query("INSERT INTO external_mcps (name, payload_json) VALUES ('bad-mcp', '{corrupt')")
         .execute(&store.pool)
         .await

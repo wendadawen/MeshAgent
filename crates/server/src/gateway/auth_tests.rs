@@ -162,7 +162,10 @@ async fn unpaired_and_revoked_connections_cannot_dispatch_commands() -> TestResu
         Command::RevokeLink {
             link_id: b.link_id.clone(),
         },
-        Command::SaveExternalMcp { server: mcp },
+        Command::SaveExternalMcp {
+            server: mcp,
+            previous_name: None,
+        },
         Command::SetSessionPermission {
             session_id: "s1".into(),
             permission: PermissionMode::Auto,

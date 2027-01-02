@@ -36,9 +36,9 @@ async fn unicode_case_fold_in_search_sessions_and_external_mcps_and_link_errors(
         args: vec![],
         env: vec![],
     };
-    store.save_external_mcp(&mcp1).await?;
+    store.save_external_mcp(&mcp1, None).await?;
     assert!(matches!(
-        store.save_external_mcp(&mcp2).await,
+        store.save_external_mcp(&mcp2, None).await,
         Err(StoreError::Conflict(_))
     ));
 

@@ -214,6 +214,7 @@ fn debug_redacts_secrets_while_preserving_wire_serialization() -> Result<(), ser
     assert!(!mcp_dbg.contains("ghp_super_secret_999") && !mcp_dbg.contains("sk-top-secret-42"));
     let save_mcp = Command::SaveExternalMcp {
         server: mcp.clone(),
+        previous_name: None,
     };
     let save_dbg = format!("{save_mcp:?}");
     assert!(save_dbg.contains("GITHUB_TOKEN") && !save_dbg.contains("ghp_super_secret_999"));

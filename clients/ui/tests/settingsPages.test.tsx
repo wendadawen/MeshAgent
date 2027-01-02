@@ -153,15 +153,13 @@ describe("外部 MCP", () => {
     fill("环境变量", "PATH=/opt/bin");
     click("保存");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(save).toHaveBeenCalledWith({
-      name: "fs",
-      command: "npx",
-      args: ["-y", "a b"],
-      env: [["PATH", "/opt/bin"]],
-    });
+    expect(save).toHaveBeenCalledWith(
+      { name: "fs", command: "npx", args: ["-y", "a b"], env: [["PATH", "/opt/bin"]] },
+      undefined,
+    );
   });
 
-  it("点一行即编辑：改名先存新再删旧，不能与别的重名，删除需确认", async () => {
+  it("点一行即编辑：改名一次提交，不能与别的重名，删除需确认", async () => {
     const save = vi.spyOn(hubActions, "saveExternalMcp").mockResolvedValue(true);
     const remove = vi.spyOn(hubActions, "deleteExternalMcp").mockResolvedValue(true);
     useMesh.setState({ externalMcps: [docs, { ...docs, name: "other" }] });
@@ -177,11 +175,10 @@ describe("外部 MCP", () => {
     expect(screen.getByRole("alert").textContent).toContain("同名");
     fill("名称", "docs2");
     click("保存");
-    await waitFor(() => expect(remove).toHaveBeenCalledWith("docs"));
-    expect(save).toHaveBeenCalledWith({ ...docs, name: "docs2" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(save).toHaveBeenCalledWith({ ...docs, name: "docs2" }, "docs");
+    expect(remove).not.toHaveBeenCalled();
 
-    remove.mockClear();
     open();
     click("删除");
     expect(remove).not.toHaveBeenCalled();

@@ -60,7 +60,7 @@ idempotency_key?: string, } | { "type": "respond_question", session_id: string, 
 /**
  * 同一次操作在断线补发时沿用，Hub 据此只执行一次。
  */
-idempotency_key?: string, } | { "type": "set_session_model", session_id: string, model: string, effort: string | null, fast: boolean | null, thinking: boolean | null, context_tier?: string, } | { "type": "set_session_permission", session_id: string, permission: PermissionMode, } | { "type": "list_external_mcps" } | { "type": "save_external_mcp", server: ExternalMcpServer, } | { "type": "delete_external_mcp", name: string, } | { "type": "rename_session", session_id: string, title: string, } | { "type": "archive_session", session_id: string, archived: boolean, } | { "type": "pin_session", session_id: string, pinned: boolean, } | { "type": "reorder_pinned_sessions", session_ids: Array<string>, } | { "type": "mark_session_read", session_id: string, 
+idempotency_key?: string, } | { "type": "set_session_model", session_id: string, model: string, effort: string | null, fast: boolean | null, thinking: boolean | null, context_tier?: string, } | { "type": "set_session_permission", session_id: string, permission: PermissionMode, } | { "type": "list_external_mcps" } | { "type": "save_external_mcp", server: ExternalMcpServer, previous_name?: string, } | { "type": "delete_external_mcp", name: string, } | { "type": "rename_session", session_id: string, title: string, } | { "type": "archive_session", session_id: string, archived: boolean, } | { "type": "pin_session", session_id: string, pinned: boolean, } | { "type": "reorder_pinned_sessions", session_ids: Array<string>, } | { "type": "mark_session_read", session_id: string, 
 /**
  * 仅确认用户实际看到的会话版本。
  */

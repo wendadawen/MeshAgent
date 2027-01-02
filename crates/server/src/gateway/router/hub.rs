@@ -189,16 +189,19 @@ pub(super) async fn save_external_mcp(
     state: &Arc<AppState>,
     link_id: &str,
     server: ExternalMcpServer,
+    previous_name: Option<String>,
 ) -> Result<Reply, ErrorPayload> {
     let normalized = validate_and_normalize_mcp(server)?;
+    let replacing = previous_name.filter(|name| *name != normalized.name);
     let link_id = link_id.to_owned();
     run_detached(state, |s| async move {
         let _guard = MCP_SAVE_LOCK.lock().await;
         // 写锁内复核调用方 Link 未被撤销，杜绝 `RevokeLink` 返回后在途写仍落盘。
         s.auth.link(&link_id).await?;
         let existing = s.store.list_external_mcps().await?;
-        check_mcp_store_constraints(&existing, &normalized)?;
-        s.store.save_external_mcp(&normalized).await?;
+        let replacing = replacing.as_deref();
+        check_mcp_store_constraints(&existing, &normalized, replacing)?;
+        s.store.save_external_mcp(&normalized, replacing).await?;
         drop(_guard);
         after_mcp_change(&s).await
     })

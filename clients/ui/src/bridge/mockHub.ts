@@ -248,7 +248,7 @@ export function createMockHub(
         const clean = command.server.name.trim();
         if (!clean) throw mockError("invalid_input");
         externalMcps = [
-          ...externalMcps.filter((m) => m.name !== clean),
+          ...externalMcps.filter((m) => m.name !== clean && m.name !== command.previous_name),
           { ...command.server, name: clean },
         ];
         onInvalidate?.("mcps");

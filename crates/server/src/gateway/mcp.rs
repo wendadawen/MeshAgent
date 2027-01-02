@@ -16,13 +16,23 @@ const MAX_MCP_TOTAL_BYTES: usize = 16 * 1024;
 const RESERVED_MCP_PREFIXES: &[&str] = &[TEAM_MCP_NAME, BG_MCP_NAME, BROWSER_MCP_NAME];
 
 /// 校验外部 MCP 名称与现有配置无大小写不敏感冲突，且新增时不超过总数上限。
+/// `replacing` 是改名前的名称：它必须存在，且新名称不能落在另一项上。
 pub(crate) fn check_mcp_store_constraints(
     existing: &[ExternalMcpServer],
     candidate: &ExternalMcpServer,
+    replacing: Option<&str>,
 ) -> Result<(), ErrorPayload> {
+    if let Some(old) = replacing.filter(|old| !existing.iter().any(|item| item.name == *old)) {
+        return Err(ErrorPayload::new(
+            ErrorCode::NotFound,
+            format!("外部 MCP 不存在: {old}"),
+        ));
+    }
     let mut exists_exact = false;
     for item in existing {
-        if item.name == candidate.name {
+        if replacing == Some(item.name.as_str())
+            || (replacing.is_none() && item.name == candidate.name)
+        {
             exists_exact = true;
         } else if item.name.eq_ignore_ascii_case(&candidate.name) {
             return Err(ErrorPayload::new(
@@ -277,15 +287,29 @@ mod tests {
     #[test]
     fn rejects_case_insensitive_name_conflicts_and_count_cap() {
         let existing = vec![server("MyMcp")];
-        assert!(check_mcp_store_constraints(&existing, &server("MyMcp")).is_ok());
-        assert!(check_mcp_store_constraints(&existing, &server("mymcp")).is_err());
-        assert!(check_mcp_store_constraints(&existing, &server("MYMCP")).is_err());
-        assert!(check_mcp_store_constraints(&existing, &server("other")).is_ok());
+        assert!(check_mcp_store_constraints(&existing, &server("MyMcp"), None).is_ok());
+        assert!(check_mcp_store_constraints(&existing, &server("mymcp"), None).is_err());
+        assert!(check_mcp_store_constraints(&existing, &server("MYMCP"), None).is_err());
+        assert!(check_mcp_store_constraints(&existing, &server("other"), None).is_ok());
 
         let full: Vec<_> = (0..MAX_EXTERNAL_MCPS)
             .map(|i| server(&format!("mcp_{i}")))
             .collect();
-        assert!(check_mcp_store_constraints(&full, &server("mcp_0")).is_ok());
-        assert!(check_mcp_store_constraints(&full, &server("overflow")).is_err());
+        assert!(check_mcp_store_constraints(&full, &server("mcp_0"), None).is_ok());
+        assert!(check_mcp_store_constraints(&full, &server("overflow"), None).is_err());
+    }
+    #[test]
+    fn rename_replaces_only_the_named_entry() {
+        let existing = vec![server("docs"), server("other")];
+        let rename =
+            |to: &str, from: &str| check_mcp_store_constraints(&existing, &server(to), Some(from));
+        assert!(rename("docs2", "docs").is_ok());
+        assert!(rename("Docs", "docs").is_ok());
+        assert!(rename("other", "docs").is_err());
+        assert!(rename("OTHER", "docs").is_err());
+        assert_eq!(
+            rename("docs2", "gone").err().map(|err| err.code),
+            Some(ErrorCode::NotFound)
+        );
     }
 }

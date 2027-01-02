@@ -235,7 +235,10 @@ impl fmt::Debug for Command {
                 permission,
             } => fmt_cmd_struct!(f, "SetSessionPermission", session_id, permission),
             Self::ListExternalMcps => f.write_str("ListExternalMcps"),
-            Self::SaveExternalMcp { server } => fmt_cmd_struct!(f, "SaveExternalMcp", server),
+            Self::SaveExternalMcp {
+                server,
+                previous_name,
+            } => fmt_cmd_struct!(f, "SaveExternalMcp", server, previous_name),
             Self::DeleteExternalMcp { name } => fmt_cmd_struct!(f, "DeleteExternalMcp", name),
             Self::RenameSession { session_id, title } => {
                 fmt_cmd_struct!(f, "RenameSession", session_id, title)

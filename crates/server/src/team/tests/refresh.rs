@@ -205,7 +205,7 @@ async fn settings_sync_partial_model_change_and_external_mcp_reload() -> Result<
         args: vec!["ok".into()],
         env: Vec::new(),
     };
-    h.store.save_external_mcp(&ext).await.map_err(err)?;
+    h.store.save_external_mcp(&ext, None).await.map_err(err)?;
     h.manager.mark_all_mcp_dirty().await;
     publish(&h.manager, HubScope::Mcps).await?;
     wait_detached(&mut rx, &parent.id).await?;

@@ -220,11 +220,11 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
         args: Vec::new(),
         env: Vec::new(),
     };
-    store.save_external_mcp(&mcp).await?;
+    store.save_external_mcp(&mcp, None).await?;
     let mut dup = mcp;
     dup.name = "mymcp".into();
     assert!(
-        store.save_external_mcp(&dup).await.is_err(),
+        store.save_external_mcp(&dup, None).await.is_err(),
         "仅大小写不同的重名 MCP 必须被拒绝"
     );
 

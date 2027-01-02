@@ -96,21 +96,15 @@ function McpDialog(props: {
           : (parsedArgs.error ?? parsedEnv.error);
     setError(problem);
     if (problem) return;
-    void lock.run(
-      "save",
-      async () => {
-        const saved = await saveExternalMcp({
-          name: nextName,
-          command: command.trim(),
-          args: parsedArgs.args,
-          env: parsedEnv.entries,
-        });
-        // 名称就是标识，改名等于新建后删旧；删旧失败会提示，旧项仍留在列表里可再删。
-        if (saved && server && server.name !== nextName) await deleteExternalMcp(server.name);
-        return saved;
-      },
-      closeIf,
-    );
+    const next = {
+      name: nextName,
+      command: command.trim(),
+      args: parsedArgs.args,
+      env: parsedEnv.entries,
+    };
+    // 名称就是标识，改名要带上原名称。
+    const renamed = server && server.name !== nextName ? server.name : undefined;
+    void lock.run("save", () => saveExternalMcp(next, renamed), closeIf);
   };
   const field = (value: string, set: (value: string) => void) => ({
     value,

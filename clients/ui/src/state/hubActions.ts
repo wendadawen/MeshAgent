@@ -486,7 +486,7 @@ export async function loadPending(): Promise<PendingItem[]> {
 
 async function mutateExternalMcps(
   cmd:
-    | { type: "save_external_mcp"; server: ExternalMcpServer }
+    | { type: "save_external_mcp"; server: ExternalMcpServer; previous_name?: string }
     | { type: "delete_external_mcp"; name: string },
 ): Promise<boolean> {
   const seq = nextSyncSeq();
@@ -498,9 +498,13 @@ async function mutateExternalMcps(
   }, false);
 }
 
-/** 新增或更新一条 Hub 通用外部 MCP 配置。 */
-export const saveExternalMcp = (server: ExternalMcpServer) =>
-  mutateExternalMcps({ type: "save_external_mcp", server });
+/** 新增或更新一条 Hub 通用外部 MCP 配置；改名时传原名称，Hub 一次完成替换。 */
+export const saveExternalMcp = (server: ExternalMcpServer, previousName?: string) =>
+  mutateExternalMcps({
+    type: "save_external_mcp",
+    server,
+    ...(previousName !== undefined ? { previous_name: previousName } : {}),
+  });
 
 /** 删除一条 Hub 通用外部 MCP 配置。 */
 export const deleteExternalMcp = (name: string) =>
