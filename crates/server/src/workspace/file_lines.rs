@@ -11,6 +11,7 @@ const MAX_BYTES: usize = 256 * 1024;
 struct LineWindow {
     start: u64,
     line: u64,
+    size: u64,
     open: bool,
     out: Vec<Vec<u8>>,
     bytes: usize,
@@ -23,6 +24,7 @@ impl LineWindow {
         Self {
             start: start.max(1),
             line: 1,
+            size: 0,
             open: false,
             out: Vec::new(),
             bytes: 0,
@@ -32,6 +34,7 @@ impl LineWindow {
     }
 
     fn feed(&mut self, chunk: &[u8]) {
+        self.size += chunk.len() as u64;
         for piece in chunk.split_inclusive(|&b| b == b'\n') {
             let text = piece.strip_suffix(b"\n").unwrap_or(piece);
             if self.line >= self.start && !self.full {
@@ -74,6 +77,8 @@ impl LineWindow {
         FileLines {
             start: self.start,
             total: self.line - 1 + u64::from(self.open),
+            size: self.size,
+            clipped: self.clipped,
             lines: self
                 .out
                 .iter()
@@ -120,6 +125,8 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(page.total, total as u64);
+                assert_eq!(page.size, text.len() as u64);
+                assert_eq!(page.clipped, got.len() == 1200);
                 assert!(!page.lines.is_empty() && page.lines.len() <= MAX_LINES);
                 assert!(page.lines.iter().map(String::len).sum::<usize>() <= MAX_BYTES + 3);
                 got.extend(page.lines);

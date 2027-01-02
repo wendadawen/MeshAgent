@@ -10,15 +10,29 @@ interface Tail {
   lines: string[];
   done: boolean;
   failed: boolean;
+  /** 有超长行只拿到开头，界面上这份内容不完整。 */
+  clipped: boolean;
 }
 
 export function useMoreLines(sessionId: string, file: FileContent, head: readonly string[]) {
-  const [stored, setTail] = useState<Tail>({ file, lines: [], done: false, failed: false });
+  const [stored, setTail] = useState<Tail>({
+    file,
+    lines: [],
+    done: false,
+    failed: false,
+    clipped: false,
+  });
   let tail = stored;
   if (stored.file !== file) {
     // 重读后开头没变就保留已续读的部分，末行可能刚写到一半，重新读它。
     const same = stored.file.path === file.path && stored.file.content === file.content;
-    tail = { file, lines: same ? stored.lines.slice(0, -1) : [], done: false, failed: false };
+    tail = {
+      file,
+      lines: same ? stored.lines.slice(0, -1) : [],
+      done: false,
+      failed: false,
+      clipped: same && stored.clipped,
+    };
     setTail(tail);
   }
   const guard = useHubSlotGuard<"more">();
@@ -42,15 +56,15 @@ export function useMoreLines(sessionId: string, file: FileContent, head: readonl
         if (!alive()) return;
         const [first = "", ...rest] = page.lines;
         // 单行就超过一段上限时 Hub 只回开头并以「…」收尾，已读得更长就留着已读的，同样标明没读完。
-        const clipped =
-          cut !== null && cut !== first && cut.length >= first.length && first.endsWith("…");
-        if (cut !== null && !(clipped ? cut.startsWith(first.slice(0, -1)) : first.startsWith(cut)))
+        const keepCut = page.clipped && cut !== null && cut.length >= first.length;
+        if (cut !== null && !(keepCut ? cut.startsWith(first.slice(0, -1)) : first.startsWith(cut)))
           throw new Error();
-        const fresh = clipped ? [`${cut}…`, ...rest] : page.lines;
+        const fresh = keepCut ? [`${cut}…`, ...rest] : page.lines;
         setTail({
           ...tail,
           lines: [...tail.lines, ...fresh],
           done: page.lines.length === 0 || start + page.lines.length > page.total,
+          clipped: tail.clipped || page.clipped,
         });
       })
       .catch(() => {
@@ -58,5 +72,5 @@ export function useMoreLines(sessionId: string, file: FileContent, head: readonl
       });
   }, [hasMore, tail, guard, head, sessionId, file.path]);
 
-  return { lines, hasMore, failed: tail.failed, more };
+  return { lines, hasMore, clipped: tail.clipped, failed: tail.failed, more };
 }

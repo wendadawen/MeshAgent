@@ -61,6 +61,9 @@ export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
 /** 批量只读/归档扇出 RPC 的默认最大并发数，远低于服务端单连接并发限额。 */
 export const RPC_FANOUT_CONCURRENCY = 6;
 
+/** 超过这么大的文件，查找时不再把没读到的部分读完，避免占满内存。 */
+export const MAX_SEARCH_LOAD_BYTES = 32 * 1024 * 1024;
+
 /** 按最大并发度依次消费任务，单任务失败不打断其余任务，整体承诺始终结束。 */
 export function runWithConcurrency<T>(
   items: readonly T[],

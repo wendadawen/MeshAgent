@@ -1,6 +1,6 @@
 // Diff 内浮层搜索（⌘F/Ctrl+F、unified/split/虚拟化滚动居中）与整文件差异测试。
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiffLines } from "../src/components/DiffLines";
 import { fillWholeFile, needsSource } from "../src/components/diffContext";
@@ -195,7 +195,9 @@ describe("差异展示整个文件", () => {
     vi.fn(async (start: number) => ({
       start,
       total: src.length,
+      size: src.join("\n").length,
       lines: src.slice(start - 1, start - 1 + size),
+      clipped: false,
     }));
   const rowsOf = (root: HTMLElement) =>
     Array.from(root.querySelectorAll<HTMLElement>("[data-diff-kind]")).map((row) => {
@@ -308,6 +310,36 @@ describe("差异展示整个文件", () => {
     expect(needsSource(block("@@ -1,3 +0,0 @@\n-a\n-b\n-c"))).toBe(false);
     expect(needsSource(block("@@ -1,4 +1,5 @@\n+x\n a\n b\n c\n d"))).toBe(false);
     expect(needsSource(block("@@ -1,3 +1,4 @@\n+x\n a\n b\n c"))).toBe(true);
+  });
+
+  it("特别大的文件查找时不读完整个文件，命中数带「+」", async () => {
+    const src = demoSource();
+    const readSource = vi.fn(async (start: number) => ({
+      start,
+      total: 100_000,
+      size: 64 * 1024 * 1024,
+      lines: src.slice(start - 1),
+      clipped: false,
+    }));
+    render(
+      <DiffLines
+        diff={SAMPLE_DIFF}
+        variant="pane"
+        filePath="src/demo.ts"
+        collapsibleFiles={false}
+        readSource={readSource}
+        searchOpen
+      />,
+    );
+    await waitFor(() => expect(readSource).toHaveBeenCalled());
+    await act(async () => undefined);
+    const reads = readSource.mock.calls.length;
+    fireEvent.change(screen.getByRole("textbox", { name: "在 Diff 内查找" }), {
+      target: { value: "alpha" },
+    });
+    await act(async () => undefined);
+    expect(screen.getByRole("search").textContent).toMatch(/\/ \d+\+/);
+    expect(readSource.mock.calls.length).toBe(reads);
   });
 
   it.each([

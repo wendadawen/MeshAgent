@@ -8,6 +8,8 @@ import { splitDiffLinePrefix, type SideBySideRow, type WordDiffSegment } from ".
 export interface SourcePage {
   start: number;
   total: number;
+  /** 整个文件的字节数。 */
+  size: number;
   lines: string[];
 }
 

@@ -435,7 +435,9 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       .mockImplementation(async (_sid, _version, start) => ({
         start,
         total: all.length,
+        size: 5_000_000,
         lines: all.slice(start - 1, start + 999),
+        clipped: false,
       }));
     const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
     try {
@@ -494,7 +496,9 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     vi.spyOn(workspace, "readWorkspaceLines").mockResolvedValue({
       start: 1,
       total: 2,
+      size: 5_000_000,
       lines: [`${"x".repeat(1000)}…`, "end"],
+      clipped: true,
     });
     const { result } = renderHook(() =>
       useMoreLines(
@@ -507,6 +511,8 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     await waitFor(() => expect(result.current.hasMore).toBe(false));
     expect(result.current.failed).toBe(false);
     expect(result.current.lines).toEqual([`${head}…`, "end"]);
+    // 界面上的内容不完整，顶栏据此不提供「复制全文」。
+    expect(result.current.clipped).toBe(true);
   });
 
   it("窄栏从对话或目录树打开文件，内容没到之前不露出目录树，返回后目录树不留选中底", async () => {

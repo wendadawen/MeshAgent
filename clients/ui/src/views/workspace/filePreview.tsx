@@ -1,5 +1,6 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
+import { MAX_SEARCH_LOAD_BYTES } from "../../lib/utils";
 import {
   lazy,
   Suspense,
@@ -50,7 +51,6 @@ import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-const MAX_SEARCH_LOAD_BYTES = 32 * 1024 * 1024;
 const PdfPreview = lazy(() => import("./PdfPreview"));
 
 export function FilePreviewPane(props: {
@@ -189,7 +189,13 @@ export function FilePreviewPane(props: {
     () => (isBinary ? [] : displayedSource.split(/\r?\n/)),
     [isBinary, displayedSource],
   );
-  const { lines, hasMore, failed: moreFailed, more } = useMoreLines(sessionId, file, headLines);
+  const {
+    lines,
+    hasMore,
+    clipped,
+    failed: moreFailed,
+    more,
+  } = useMoreLines(sessionId, file, headLines);
 
   const switchToSourceMode = useCallback(() => setViewMode("source"), []);
   const handleRecordLine = useCallback(
@@ -430,7 +436,7 @@ export function FilePreviewPane(props: {
         filePath={file.path}
         binary={isBinary}
         truncated={file.truncated && !isBinary && effectiveViewMode === "preview"}
-        canCopyAll={!hasMore}
+        canCopyAll={!hasMore && !clipped}
         isExternal={isExternal}
         deleted={props.deleted}
         gitStatus={gitStatus}
