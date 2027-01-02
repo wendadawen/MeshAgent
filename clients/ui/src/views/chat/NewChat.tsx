@@ -314,7 +314,7 @@ export function NewChat(props: {
         ready: !validatingDir && (effectiveNoDir || Boolean(dir)),
         onChoose: (next) => updateNewChat(id, { selected: next }),
         onPermission: (next) => updateNewChat(id, { permission: next }),
-        onSend: (draft) =>
+        onSend: (draft, takeImages) =>
           startChat(
             id,
             {
@@ -328,6 +328,7 @@ export function NewChat(props: {
               permission: mode,
             },
             draft,
+            takeImages,
           ),
       }}
     />

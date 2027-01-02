@@ -103,18 +103,28 @@ export function openNewChat(options: { dir?: string | null; noDir?: boolean } = 
 const startingChats = new Set<string>();
 
 /** 先固定新会话归属，再发送首条消息，等待期间切换会话不会改变投递目标。 */
-export async function startChat(id: string, input: NewSession, draft: Draft): Promise<boolean> {
+export async function startChat(
+  id: string,
+  input: NewSession,
+  draft: Draft,
+  takeImages?: () => Promise<ImageAttachment[]> | null,
+): Promise<boolean> {
   clearNotificationTarget();
   const state = useMesh.getState();
   if (
     state.newChat?.id !== id ||
     !isInteractive(state) ||
-    (!draft.text.trim() && !draft.images.length)
+    (!draft.text.trim() && !draft.images.length && !takeImages)
   )
     return false;
   const targetHubId = state.hubId;
   const hubGen = currentHubGen(targetHubId);
   return withLock(startingChats, id, false, () => {
+    // 点发送时还没处理完的图片跟着首条消息走，失败时连同它们一起放回。
+    const processing = takeImages?.() ?? null;
+    const whole = processing
+      ? processing.then((images): Draft => ({ ...draft, images }))
+      : Promise.resolve(draft);
     let cleared = false;
     if (isHubGen(targetHubId, hubGen)) {
       // 与已有会话保持一致：提交瞬间乐观清空新建草稿，避免等待建会话期间续打文字与已发首句粘连。
@@ -145,8 +155,10 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
         if (!isHubGen(targetHubId, hubGen)) return false;
         const { type: _t, ...session } = reply;
         if (!isHubEpoch(epoch)) {
+          const unsent = await whole;
+          if (!isHubGen(targetHubId, hubGen)) return false;
           useMesh.setState((s) => {
-            const next = commitCreatedNewChatDraft(s, targetHubId, id, session.id, draft);
+            const next = commitCreatedNewChatDraft(s, targetHubId, id, session.id, unsent);
             if (s.hubId !== targetHubId) return next;
             recordLocalSessionCreated(session.id);
             return {
@@ -188,17 +200,18 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
           permission: input.permission,
           dir: input.dir,
         });
-        const firstKey = resendKeyOf(draft) ?? newIdempotencyKey();
+        const firstKey = (!processing && resendKeyOf(draft)) || newIdempotencyKey();
         const res = await sendMessageWithKey(
           session.id,
           draft.text,
-          draft.images,
+          processing ?? draft.images,
           false,
           undefined,
           firstKey,
         );
         if (!res.ok && isHubGen(targetHubId, hubGen)) {
-          const restored = res.uncertain ? markUnsent(draft, firstKey) : draft;
+          const sent = await whole;
+          const restored = res.uncertain ? markUnsent(sent, firstKey) : sent;
           // 创建成功后发送失败时，在对应 Hub 真实会话里恢复草稿，重试不再创建空会话。
           useMesh.setState((s) => prependHubDraft(s, targetHubId, session.id, restored));
         }
@@ -206,8 +219,11 @@ export async function startChat(id: string, input: NewSession, draft: Draft): Pr
       },
       false,
       (err, epoch) => {
-        if (cleared && isHubGen(targetHubId, hubGen)) {
-          useMesh.setState((s) => prependHubDraft(s, targetHubId, NEW_CHAT_KEY, draft));
+        if (cleared) {
+          void whole.then((unsent) => {
+            if (!isHubGen(targetHubId, hubGen)) return;
+            useMesh.setState((s) => prependHubDraft(s, targetHubId, NEW_CHAT_KEY, unsent));
+          });
         }
         if (isHubEpoch(epoch)) reportActionError(err);
       },

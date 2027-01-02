@@ -91,8 +91,7 @@ function enqueueImages(key: string, count: number, task: (intake: ImageIntake) =
 export const useProcessingImages = (hubId: string | null, sessionId: string): number =>
   useProcessing((s) => s[`${hubId ?? ""}:${sessionId}`] ?? 0);
 
-/** 等正在处理的图片都放进草稿。 */
-export const imagesSettled = (sessionId: string) => intakes.get(intakeKey(sessionId))?.done;
+export const hasProcessingImages = (sessionId: string) => intakes.has(intakeKey(sessionId));
 
 /** 点发送时图片还没处理完：连同草稿里已有的一起交给这条消息，之后新选的图不再混进来。 */
 export function takeProcessingImages(sessionId: string): Promise<ImageAttachment[]> | null {

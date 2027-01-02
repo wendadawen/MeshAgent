@@ -12,10 +12,10 @@ import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { interrupt, send } from "../../state/actions";
 import type { SendKey } from "../../state/prefs";
 import { usePendingQueue } from "../../state/pendingSends";
-import type { Draft, QueuedMessage } from "../../state/types";
+import type { Draft, ImageAttachment, QueuedMessage } from "../../state/types";
 import { draftOf, setDraft } from "../../state/ui";
 import { useActionCooldown } from "./ComposerActions";
-import { imagesSettled, takeProcessingImages } from "./composerImages";
+import { hasProcessingImages, takeProcessingImages } from "./composerImages";
 import { handleMentionKeyDown, type MentionMatch } from "./FileMentionPopover";
 import type { FileSearchMatch } from "../../state/types";
 
@@ -51,7 +51,10 @@ export function useComposerSubmit(opts: {
   modelOpen: boolean;
   closeModel: () => void;
   sendQueuedItem: (item: QueuedMessage) => void;
-  onStartSend?: (draft: Draft) => Promise<boolean>;
+  onStartSend?: (
+    draft: Draft,
+    takeImages?: () => Promise<ImageAttachment[]> | null,
+  ) => Promise<boolean>;
   onSent?: () => void;
 }) {
   const {
@@ -114,9 +117,9 @@ export function useComposerSubmit(opts: {
   const submit = async (inline = canSteer, fromClick = false) => {
     if (fromClick && sendCooldown.isCooling()) return;
     flushText(sid, inputRef.current?.value ?? textRef.current, hubId);
-    const settled = imagesSettled(sid);
+    const processing = hasProcessingImages(sid);
     let current = draftOf(sid);
-    const hasImages = current.images.length > 0 || settled !== undefined;
+    const hasImages = current.images.length > 0 || processing;
     const liveInput = current.text.trim().length > 0 || hasImages;
     if (archived || !interactive || !ready || !liveInput || (!imagesOk && hasImages)) return;
     closeMention();
@@ -124,17 +127,21 @@ export function useComposerSubmit(opts: {
     const wasComposing = composingRef.current;
     composingRef.current = false;
     const clearOpts = { blurInput: !hasKeyboard, resetIme: wasComposing };
+    // 仅拦同条草稿的重复连击；点击发送额外加 500ms 防双击保护，新输入的 Enter 提交不受阻。
+    if (onStartSend ? sendingRef.current : lastSubmittedDraftRef.current === current) return;
+    // 只有图片、没写过字时还没有草稿条目；先建好，发送失败才有地方放回。
+    if (processing && current.images.length === 0 && !current.text) {
+      setDraft(sid, current);
+      current = draftOf(sid);
+    }
     if (onStartSend) {
-      if (sendingRef.current) return;
       sendingRef.current = true;
       setSending(true);
       try {
-        // 首条消息要先建会话，图片放进草稿后自动接着发。
-        if (settled) {
-          await settled;
-          current = draftOf(sid);
-        }
-        const pending = onStartSend(current);
+        const pending = onStartSend(
+          current,
+          processing ? () => takeProcessingImages(sid) : undefined,
+        );
         if (draftOf(sid).text === "") clearAfterSend(current.text, clearOpts);
         await pending;
       } finally {
@@ -142,13 +149,6 @@ export function useComposerSubmit(opts: {
         setSending(false);
       }
       return;
-    }
-    // 仅拦同条草稿的重复连击；点击发送额外加 500ms 防双击保护，新输入的 Enter 提交不受阻。
-    if (lastSubmittedDraftRef.current === current) return;
-    // 只有图片、没写过字时还没有草稿条目；先建好，发送失败才有地方放回。
-    if (settled && current.images.length === 0 && !current.text) {
-      setDraft(sid, current);
-      current = draftOf(sid);
     }
     const images = takeProcessingImages(sid) ?? current.images;
     lastSubmittedDraftRef.current = current;
@@ -255,7 +255,7 @@ export function useComposerSubmit(opts: {
     e.preventDefault();
     flushText(sid, e.currentTarget.value, hubId);
     const current = draftOf(sid);
-    if (current.text.trim() || current.images.length > 0 || imagesSettled(sid)) {
+    if (current.text.trim() || current.images.length > 0 || hasProcessingImages(sid)) {
       // Enter 始终保持一致行为（支持插话则插话）；副快捷键仅让本条消息进排队，绝不偷偷反转下一次 Enter。
       void submit(wantsAltMode ? false : canSteer);
     } else if (
