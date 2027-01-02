@@ -1,4 +1,4 @@
-// 离线缓存原生 IndexedDB 存储后端：含 WKWebView onclose 自愈、精细错误分级与 clearAll 串行防 onblocked。
+// 离线缓存原生 IndexedDB 存储后端：含连接意外关闭后自愈、精细错误分级与 clearAll 串行防 onblocked。
 
 import {
   CACHE_DB_NAME,
@@ -262,7 +262,7 @@ export function createIndexedDbBackend(
       resetIfCurrent(db, ownedPromise);
     };
     db.onclose = () => {
-      // WKWebView 后台挂起回收连接时触发 onclose，仅清对应代际句柄防击穿新一轮开库锁。
+      // 连接被宿主回收时触发 onclose，仅清对应代际句柄防击穿新一轮开库锁。
       resetIfCurrent(db, ownedPromise);
     };
     return db;

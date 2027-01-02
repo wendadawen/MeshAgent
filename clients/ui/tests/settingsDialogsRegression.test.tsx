@@ -211,11 +211,9 @@ describe("AddHubDialog 与 DirPicker 校验、超时与错误边界", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("配对失败");
     addSpy.mockClear();
 
-    // IME 上屏伴随 Enter 不误提交
+    // 组词中的 Enter 不提交
     fireEvent.change(input, { target: { value: "ma1-ime" } });
-    fireEvent.compositionStart(input);
-    fireEvent.compositionEnd(input);
-    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
     expect(addSpy).not.toHaveBeenCalled();
 
     fireEvent.change(input, { target: { value: "\u200bma1-ab c\u200d123\ufeff " } });

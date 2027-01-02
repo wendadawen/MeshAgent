@@ -56,9 +56,6 @@ function isTextEditable(el: Element | null): boolean {
 
 export { useNarrowSheet } from "./overlayCore";
 
-/** WKWebView 中 compositionend 后同帧伴随 Escape 的拦截窗口（毫秒，与 keys.ts / overlayCore.ts 一致）。 */
-const POST_COMP_ESCAPE_MS = 24;
-
 function hasHiddenDisplayAncestor(el: HTMLElement): boolean {
   let cur: HTMLElement | null = el;
   while (cur) {
@@ -171,33 +168,16 @@ export function Popover(props: {
           ? null
           : document.activeElement;
     let restoreOnEscape = false;
-    let lastCompositionEndAt: number | null = null;
     if (!pop.contains(document.activeElement)) {
       pop.focus({ preventScroll: true });
     }
-    const onCompositionStart = () => {
-      lastCompositionEndAt = null;
-    };
-    const onCompositionEnd = (e: CompositionEvent) => {
-      lastCompositionEndAt = e.timeStamp;
-    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isNativeImeEvent(e)) {
-        lastCompositionEndAt = null;
-        return;
-      }
+      if (isNativeImeEvent(e)) return;
       if (e.key === "Escape") {
-        // 输入法刚结束 24ms 内伴随的 Escape 不闩锁 restoreOnEscape，防误关后抢焦。
-        if (lastCompositionEndAt !== null) {
-          const delta = e.timeStamp - lastCompositionEndAt;
-          lastCompositionEndAt = null;
-          if (delta >= 0 && delta <= POST_COMP_ESCAPE_MS) return;
-        }
         const cur = document.activeElement;
         if (cur === prevFocus || pop.contains(cur)) restoreOnEscape = true;
         return;
       }
-      lastCompositionEndAt = null;
       // 若此前 Escape 被内部控件消费未关弹层，后续非 Escape 按键解除 restoreOnEscape，防日后误拉回 prevFocus。
       restoreOnEscape = false;
       // 含 [data-ss-pop] 的下拉选择器在弹层层面自管 Tab/Shift+Tab（含空态或粗指针焦点在 popRef 时）；
@@ -231,13 +211,9 @@ export function Popover(props: {
         restoreOnEscape = false;
       }
     };
-    window.addEventListener("compositionstart", onCompositionStart, true);
-    window.addEventListener("compositionend", onCompositionEnd, true);
     window.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
-      window.removeEventListener("compositionstart", onCompositionStart, true);
-      window.removeEventListener("compositionend", onCompositionEnd, true);
       window.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
       if (pop.isConnected) return;

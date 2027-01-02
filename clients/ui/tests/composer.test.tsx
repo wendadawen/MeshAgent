@@ -1,12 +1,4 @@
-import {
-  act,
-  cleanup,
-  createEvent,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
@@ -276,7 +268,7 @@ it("图片没处理完就发送却失败：文字和处理好的图片都回到�
   );
 });
 
-it("Mac 中文输入法组词与上屏补发 keyCode 229 不误发，随后真实回车立即发送", async () => {
+it("中文输入法组词中与 keyCode 229 的回车不发送，上屏后回车发送一次", async () => {
   render(<Composer session={session} />);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
@@ -330,7 +322,7 @@ it("Mac 发送快捷键仅响应设定组合，忽略 Alt/多余修饰键", asyn
 it("手机无硬件键盘时回车换行不误发，组词提交后点击发送准确发出且停止不强弹键盘", async () => {
   vi.spyOn(connection, "capabilities").mockReturnValue(
     testCaps({
-      platform: "ios",
+      platform: "android",
       canNativeNotify: true,
       nativeBackgroundNotify: true,
       canScanQr: true,
@@ -430,48 +422,10 @@ it("在途发送期间重输相同文案不被旧回包误清；异步读图切 
   expect(useMesh.getState().drafts[session.id]).toBeUndefined();
 });
 
-it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与同帧伴随 Enter 不误发且在途可连发", async () => {
+it("上一条发送仍在途时，继续输入按回车立即发出第二条", async () => {
   render(<Composer session={session} />);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
-  // 1. compositionstart 后未触发 compositionend，直接按普通 Enter（isComposing: false, keyCode: 13）必须发送。
-  fireEvent.compositionStart(input);
-  fireEvent.change(input, { target: { value: "漏发结束也能发" } });
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-  expect(useMesh.getState().drafts[session.id]?.text).toBe("");
-  expect(connection.invoke).toHaveBeenCalledWith(
-    expect.objectContaining({ type: "send_message", text: "漏发结束也能发" }),
-  );
-
-  // 2. 组合态 Enter 不发送，紧接着下一次普通 Enter 立即发送。
-  vi.mocked(connection.invoke).mockClear();
-  fireEvent.change(input, { target: { value: "组合态测试" } });
-  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-  expect(connection.invoke).not.toHaveBeenCalled();
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ type: "send_message", text: "组合态测试" }),
-  );
-
-  // 3. compositionend 同帧伴随 Enter 不误发，下一按普通 Enter 立即发送。
-  vi.mocked(connection.invoke).mockClear();
-  fireEvent.compositionStart(input);
-  input.value = "同帧上屏";
-  const end = createEvent.compositionEnd(input);
-  const pressEnter = (timeStamp: number) => {
-    const event = createEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-    fireEvent(input, Object.defineProperty(event, "timeStamp", { value: timeStamp }));
-  };
-  fireEvent(input, Object.defineProperty(end, "timeStamp", { value: 1000 }));
-  pressEnter(1001);
-  expect(connection.invoke).not.toHaveBeenCalled();
-  pressEnter(1002);
-  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ type: "send_message", text: "同帧上屏" }),
-  );
-
-  // 4. 上一条 send_message RPC 仍在途时，乐观清空后继续输入并按 Enter 立即发出第二条。
-  vi.mocked(connection.invoke).mockClear();
   const first = deferred<Reply>();
   vi.mocked(connection.invoke).mockReturnValueOnce(first.promise);
   fireEvent.change(input, { target: { value: "第一句在途" } });
@@ -666,7 +620,7 @@ it("桌面端存在 [data-decision-dock] 或搜索框聚焦时不抢焦点；移
   }
 
   vi.spyOn(connection, "capabilities").mockReturnValue(
-    testCaps({ platform: "ios", hasHardwareKeyboard: false }),
+    testCaps({ platform: "android", hasHardwareKeyboard: false }),
   );
   render(<Composer session={session} />);
   const mobileInput = screen.getByRole<HTMLTextAreaElement>("textbox");

@@ -12,7 +12,7 @@ import { useSubmitLock } from "./asyncHooks";
 import { Button } from "./controls";
 import { DecisionCommandPreview } from "./DecisionCommandPreview";
 import { Icon } from "./Icon";
-import { useCompositionGuard } from "./keys";
+import { shouldIgnoreImeKeyDown } from "./keys";
 import { QuestionStepper, type QuestionDraftState } from "./QuestionStepper";
 import styles from "./DecisionCards.module.css";
 
@@ -61,7 +61,6 @@ export function ApprovalCard(props: {
   const [denyReason, setDenyReason] = useState("");
   const denyInputRef = useRef<HTMLInputElement>(null);
   const denyToggleRef = useRef<HTMLButtonElement>(null);
-  const ime = useCompositionGuard();
   const pending = props.decision === null && !props.cancelled;
   const by = props.by === "parent_session" ? "父会话" : props.isChild ? "人工" : "";
   const reqKey = `${props.tool}\0${props.command}\0${props.reason ?? ""}\0${props.sourceTitle ?? ""}`;
@@ -141,16 +140,8 @@ export function ApprovalCard(props: {
             aria-label="拒绝原因"
             placeholder="拒绝原因（回车发送）"
             onChange={(e) => setDenyReason(e.target.value)}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (ime.shouldIgnoreKeyDown(e)) {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }
-                return;
-              }
+              if (shouldIgnoreImeKeyDown(e)) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 submitDeny();

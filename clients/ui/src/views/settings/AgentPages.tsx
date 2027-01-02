@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { Button, IconButton, Tag, TextInput } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { clock, tokens, version, VENDOR_NAME } from "../../lib/format";
 import {
   clearDelegatedModels,
@@ -338,14 +338,12 @@ function AutoCompactSection(props: {
   const [edit, setDraft] = useState<string | null>(null);
   const draft = edit ?? saved;
   const saveLock = useHubActionLock<"save">();
-  const ime = useCompositionGuard();
 
   // 仅在切换 Hub 或厂商时重置草稿，避免远端同步/重连回写覆盖正在编辑的自定义阈值。
   useEffect(() => {
     saveLock.reset();
-    ime.reset();
     setDraft(null);
-  }, [hubId, props.kind, saveLock.reset, ime.reset]);
+  }, [hubId, props.kind, saveLock.reset]);
 
   const dirty = props.spec.mode !== "fixed_default" && draft.trim() !== saved;
 
@@ -439,10 +437,8 @@ function AutoCompactSection(props: {
               disabled={!props.canEdit || saving}
               placeholder={placeholder}
               onChange={(e) => setDraft(e.target.value === saved ? null : e.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
-                if (ime.shouldIgnoreKeyDown(e)) return;
+                if (shouldIgnoreImeKeyDown(e)) return;
                 if (e.key === "Enter" && dirty) {
                   e.preventDefault();
                   void commit(draft);

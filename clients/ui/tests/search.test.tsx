@@ -290,7 +290,7 @@ describe("搜索与筛选能力", () => {
     expect(getByText(/6 天 23 小时后重置/)).toBeTruthy();
   });
 
-  it("ToolCard 截断超长单行命令顶栏摘要与展开预览，防止 WebKit ellipsis 溢出空白", () => {
+  it("ToolCard 截断超长单行命令顶栏摘要与展开预览，防止省略号后溢出空白", () => {
     const hugeCmd = `DEMO_FLAG=1 uv run ${"A".repeat(40_000)}`;
     const { getByRole, getByText } = render(
       <ToolCard name="bash" input={hugeCmd} output="ok" ok={true} duration="1.4s" />,

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { escapeCssIdent } from "../../lib/utils";
 import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
@@ -24,7 +24,6 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
   const [archOpen, setArchOpen] = useState(false);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const prevQueryRef = useRef("");
-  const ime = useCompositionGuard();
   const hubId = useMesh((s) => s.hubId);
   const sessions = useMesh((s) => s.sessions);
 
@@ -180,16 +179,8 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
               placeholder="搜索会话"
               autoComplete="off"
               onChange={(e) => setQuery(e.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(e) => {
-                if (ime.shouldIgnoreKeyDown(e)) {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  }
-                  return;
-                }
+                if (shouldIgnoreImeKeyDown(e)) return;
                 if (e.key === "Escape" && query) {
                   e.preventDefault();
                   e.stopPropagation();

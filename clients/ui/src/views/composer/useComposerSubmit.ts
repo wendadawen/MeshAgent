@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { interrupt, send } from "../../state/actions";
 import type { SendKey } from "../../state/prefs";
 import { usePendingQueue } from "../../state/pendingSends";
@@ -35,11 +36,9 @@ export function useComposerSubmit(opts: {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   textRef: RefObject<string>;
   composingRef: RefObject<boolean>;
-  shouldIgnoreImeKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => boolean;
   flushText: (sid?: string, nextText?: string, expectedHub?: string | null) => void;
   clearAfterSend: (sentText: string, opts: { blurInput: boolean; resetIme: boolean }) => void;
   disarmPostSendGuard: () => void;
-  syncDraftFromDom: (value: string, forceFlush?: boolean) => void;
   focusInput: () => void;
   showMention: boolean;
   mention: MentionMatch | null;
@@ -72,11 +71,9 @@ export function useComposerSubmit(opts: {
     inputRef,
     textRef,
     composingRef,
-    shouldIgnoreImeKeyDown,
     flushText,
     clearAfterSend,
     disarmPostSendGuard,
-    syncDraftFromDom,
     focusInput,
     showMention,
     mention,
@@ -196,7 +193,6 @@ export function useComposerSubmit(opts: {
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.defaultPrevented) return;
     if (shouldIgnoreImeKeyDown(e)) return;
-    composingRef.current = false;
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
       disarmPostSendGuard();
     }
@@ -248,8 +244,6 @@ export function useComposerSubmit(opts: {
         return;
       }
     }
-    // macOS WKWebView 取消中文组词时可能漏发 compositionend，收到非组词键事件立即自愈。
-    syncDraftFromDom(e.currentTarget.value);
     if (e.key !== "Enter" || !hasKeyboard || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
     const wantsAltMode =

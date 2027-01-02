@@ -1,7 +1,7 @@
 // 点击即改的单行文字：回车或失焦提交，Esc 取消；外观由调用方的样式类决定。
 
 import { useEffect, useRef, useState } from "react";
-import { isComposing, isPlainEnter, useCompositionGuard } from "./keys";
+import { isPlainEnter, shouldIgnoreImeKeyDown } from "./keys";
 
 export function EditableText(props: {
   value: string;
@@ -22,7 +22,6 @@ export function EditableText(props: {
   const editingRef = useRef(false);
   const restoreFocusRef = useRef(false);
   const prevCancelTickRef = useRef(props.cancelTick);
-  const ime = useCompositionGuard();
   const editing = draft !== null && !props.disabled;
 
   useEffect(() => {
@@ -47,10 +46,9 @@ export function EditableText(props: {
     if (props.disabled && (draft !== null || editingRef.current)) {
       editingRef.current = false;
       restoreFocusRef.current = false;
-      ime.reset();
       setDraft(null);
     }
-  }, [props.disabled, draft, ime]);
+  }, [props.disabled, draft]);
 
   useEffect(() => {
     if (props.cancelTick === undefined || props.cancelTick === prevCancelTickRef.current) return;
@@ -58,24 +56,21 @@ export function EditableText(props: {
     if (editingRef.current || draft !== null) {
       editingRef.current = false;
       restoreFocusRef.current = false;
-      ime.reset();
       setDraft(null);
     }
-  }, [props.cancelTick, draft, ime]);
+  }, [props.cancelTick, draft]);
 
   const startEdit = () => {
     if (props.disabled) return;
     initialRef.current = props.value;
     editingRef.current = true;
     restoreFocusRef.current = false;
-    ime.reset();
     setDraft(props.value);
   };
 
   const cancelEdit = (restoreFocus = false) => {
     editingRef.current = false;
     restoreFocusRef.current = restoreFocus;
-    ime.reset();
     setDraft(null);
   };
 
@@ -83,7 +78,6 @@ export function EditableText(props: {
     if (!editingRef.current) return;
     editingRef.current = false;
     restoreFocusRef.current = restoreFocus;
-    ime.reset();
     const next = draft?.trim() ?? "";
     setDraft(null);
     if (next && next !== initialRef.current && next !== props.value && !props.disabled) {
@@ -99,23 +93,15 @@ export function EditableText(props: {
         value={draft}
         onFocus={(e) => e.target.select()}
         onChange={(e) => setDraft(e.target.value)}
-        onCompositionStart={ime.onCompositionStart}
-        onCompositionEnd={ime.onCompositionEnd}
         onBlur={() => commit(false)}
         onKeyDown={(e) => {
-          if (ime.shouldIgnoreKeyDown(e)) {
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-            }
-            return;
-          }
+          if (shouldIgnoreImeKeyDown(e)) return;
           if (isPlainEnter(e)) {
             e.preventDefault();
             commit(true);
             return;
           }
-          if (e.key === "Escape" && !isComposing(e)) {
+          if (e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
             cancelEdit(true);

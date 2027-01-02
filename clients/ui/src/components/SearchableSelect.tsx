@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
-import { isNativeImeEvent, useCompositionGuard } from "./keys";
+import { isNativeImeEvent, shouldIgnoreImeKeyDown } from "./keys";
 import {
   MenuTitle,
   Popover,
@@ -65,7 +65,6 @@ export function SearchableSelect(props: {
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const injectedTabIndexRef = useRef<{ el: HTMLElement; onBlur: () => void } | null>(null);
-  const ime = useCompositionGuard();
 
   const restoreInjectedTabIndex = () => {
     const entry = injectedTabIndexRef.current;
@@ -203,13 +202,7 @@ export function SearchableSelect(props: {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (ime.shouldIgnoreKeyDown(e)) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-      return;
-    }
+    if (shouldIgnoreImeKeyDown(e)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -372,8 +365,6 @@ export function SearchableSelect(props: {
                   setQuery(e.target.value);
                   setActiveIdx(0);
                 }}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
               />
               {query ? (
                 <>

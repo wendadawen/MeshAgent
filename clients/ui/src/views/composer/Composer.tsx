@@ -2,7 +2,7 @@
 
 import { memo, useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
 import { ImageAttachments } from "../../components/controls";
-import { hasBlockingOverlay, useCompositionGuard } from "../../components/keys";
+import { hasBlockingOverlay } from "../../components/keys";
 import { setPermission } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { VENDOR_NAME } from "../../lib/format";
@@ -140,39 +140,15 @@ export const Composer = memo(
     const [mention, setMention] = useState<MentionMatch | null>(null);
     const composingRef = useRef(false);
     const preComposeValueRef = useRef<string | null>(null);
-    const mentionPointerRef = useRef(false);
-    const mentionPointerTimerRef = useRef<number | null>(null);
     const boxRef = useRef<HTMLDivElement>(null);
-    const ime = useCompositionGuard();
     const input = useRef<HTMLTextAreaElement>(null);
     const file = useRef<HTMLInputElement>(null);
     const modelRef = useRef<HTMLDivElement>(null);
     const modelBtnRef = useRef<HTMLButtonElement>(null);
     const mentionListId = useId();
     const prevModelOpenRef = useRef(false);
-    const clearMentionPointer = useCallback(() => {
-      mentionPointerRef.current = false;
-      if (mentionPointerTimerRef.current !== null) {
-        window.clearTimeout(mentionPointerTimerRef.current);
-        mentionPointerTimerRef.current = null;
-      }
-    }, []);
-    const markMentionPointer = useCallback(() => {
-      mentionPointerRef.current = true;
-      if (mentionPointerTimerRef.current !== null) {
-        window.clearTimeout(mentionPointerTimerRef.current);
-      }
-      // 兜底覆盖 iOS Safari touchstart -> touchend -> blur(relatedTarget=null) -> click 链路，防止提前卸载弹层。
-      mentionPointerTimerRef.current = window.setTimeout(() => {
-        mentionPointerTimerRef.current = null;
-        mentionPointerRef.current = false;
-      }, 350);
-    }, []);
     const closeModel = useCallback(() => setModelOpen(false), []);
-    const closeMention = useCallback(() => {
-      clearMentionPointer();
-      setMention(null);
-    }, [clearMentionPointer]);
+    const closeMention = useCallback(() => setMention(null), []);
     useDismiss(modelRef, modelOpen, closeModel);
     const {
       hasText,
@@ -224,13 +200,10 @@ export const Composer = memo(
       setModelOpen(false);
       closeMention();
       composingRef.current = false;
-      ime.reset();
       return () => {
-        clearMentionPointer();
         composingRef.current = false;
-        ime.reset();
       };
-    }, [sid, ime.reset, closeMention, clearMentionPointer]);
+    }, [sid, closeMention]);
 
     useEffect(() => {
       const wasOpen = prevModelOpenRef.current;
@@ -371,11 +344,9 @@ export const Composer = memo(
         inputRef: input,
         textRef,
         composingRef,
-        shouldIgnoreImeKeyDown: ime.shouldIgnoreKeyDown,
         flushText,
         clearAfterSend,
         disarmPostSendGuard,
-        syncDraftFromDom,
         focusInput,
         showMention,
         mention,
@@ -461,7 +432,6 @@ export const Composer = memo(
               onHoverIndex={mentionState.setActiveIndex}
               onSelect={pickMention}
               onDismiss={closeMention}
-              onInteractStart={markMentionPointer}
             />
           ) : null}
           <div
@@ -512,14 +482,12 @@ export const Composer = memo(
               onCompositionStart={(e) => {
                 composingRef.current = true;
                 preComposeValueRef.current = e.currentTarget.value;
-                ime.onCompositionStart();
                 setMention(null);
               }}
               onCompositionEnd={(e) => {
                 composingRef.current = false;
                 const prevValue = preComposeValueRef.current;
                 preComposeValueRef.current = null;
-                ime.onCompositionEnd(e);
                 const nextValue = e.currentTarget.value;
                 if (suppressPostSendGhost(nextValue, "composition", !hasKeyboard)) return;
                 syncDraftFromDom(nextValue, true);
@@ -538,8 +506,7 @@ export const Composer = memo(
                 setFocused(false);
                 const next = e.relatedTarget;
                 const intoMention =
-                  mentionPointerRef.current ||
-                  (next instanceof Element && Boolean(next.closest("[data-file-mention]")));
+                  next instanceof Element && Boolean(next.closest("[data-file-mention]"));
                 if (!intoMention) closeMention();
                 if (suppressPostSendGhost(e.currentTarget.value, "blur", false)) return;
                 syncDraftFromDom(e.currentTarget.value, true);

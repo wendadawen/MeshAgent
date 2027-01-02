@@ -4,7 +4,7 @@ import { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { observeElementResize } from "../../components/asyncHooks";
 import { Button, IconButton } from "../../components/controls";
 import { Icon } from "../../components/Icon";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { useOverlayMaskCount } from "../../components/overlays";
 import { capabilities } from "../../state/connection";
 import {
@@ -50,7 +50,6 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
   const [urlInput, setUrlInput] = useState(activeUrl);
   const [editingUrl, setEditingUrl] = useState(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const ime = useCompositionGuard();
 
   useEffect(() => {
     if (!active) return;
@@ -182,10 +181,8 @@ function NativeWebTab(props: { sessionId: string; active: boolean }) {
             onFocus={() => setEditingUrl(true)}
             onBlur={() => setEditingUrl(false)}
             onChange={(e) => setUrlInput(e.target.value)}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && ime.shouldIgnoreKeyDown(e)) e.preventDefault();
+              if (e.key === "Enter" && shouldIgnoreImeKeyDown(e)) e.preventDefault();
             }}
           />
         </form>

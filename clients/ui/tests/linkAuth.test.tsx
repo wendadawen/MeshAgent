@@ -190,13 +190,13 @@ describe("设备配对、平等管理与身份安全边界", () => {
   });
 
   it("已配对端平等管理：二次确认踢下线、禁止自撤销、可访问 Hub 设置并切换全自动", async () => {
-    const self = makeLink({ id: "l-phone", name: "iPhone" });
+    const self = makeLink({ id: "l-phone", name: "我的手机" });
     const peer = makeLink({ id: "l-mac", name: "工作室 Mac" });
     const env = await setupMockBridge({
       hub: REMOTE_HUB,
       currentLink: self,
       links: [self, peer],
-      caps: { platform: "ios", hasHardwareKeyboard: false, canStartLocalHub: false },
+      caps: { platform: "android", hasHardwareKeyboard: false, canStartLocalHub: false },
     });
     try {
       const { unmount } = render(<LinksPage />);
@@ -214,7 +214,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       );
       await waitFor(() => expect(screen.queryByText("工作室 Mac")).toBeNull());
 
-      const selfRow = screen.getByText("iPhone").closest("div")?.parentElement;
+      const selfRow = screen.getByText("我的手机").closest("div")?.parentElement;
       expect(within(selfRow!).queryByRole("button", { name: "踢下线" })).toBeNull();
       expect(await hubActions.revokeLink(self.id)).toBe(false);
       expect(env.sent.filter((c) => c.type === "revoke_link")).toEqual([
@@ -259,7 +259,7 @@ describe("设备配对、平等管理与身份安全边界", () => {
       currentLink: self,
       links: [peer, self],
       holdCurrentLink: true,
-      caps: { platform: "ios", hasHardwareKeyboard: false, canStartLocalHub: false },
+      caps: { platform: "android", hasHardwareKeyboard: false, canStartLocalHub: false },
     });
     try {
       expect(useMesh.getState().currentLink).toBeNull();

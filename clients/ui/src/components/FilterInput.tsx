@@ -2,7 +2,7 @@
 
 import type { KeyboardEvent, ReactNode, RefObject } from "react";
 import { Icon } from "./Icon";
-import { useCompositionGuard } from "./keys";
+import { shouldIgnoreImeKeyDown } from "./keys";
 import layout from "./layout.module.css";
 import styles from "./SearchControls.module.css";
 
@@ -40,7 +40,6 @@ export function FilterInput(props: {
   trailing?: ReactNode;
   onKeyDown?: (e: KeyboardEvent<HTMLInputElement>) => void;
 }) {
-  const ime = useCompositionGuard();
   const variant = props.variant ?? "box";
   const iconSize = variant === "compact" ? 12 : 13;
   const cls = [
@@ -66,16 +65,8 @@ export function FilterInput(props: {
         placeholder={props.placeholder}
         aria-label={props.ariaLabel}
         onChange={(e) => props.onChange(e.target.value)}
-        onCompositionStart={ime.onCompositionStart}
-        onCompositionEnd={ime.onCompositionEnd}
         onKeyDown={(e) => {
-          if (ime.shouldIgnoreKeyDown(e)) {
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-            }
-            return;
-          }
+          if (shouldIgnoreImeKeyDown(e)) return;
           props.onKeyDown?.(e);
           if (e.defaultPrevented) return;
           if (e.key === "Escape" && props.value) {

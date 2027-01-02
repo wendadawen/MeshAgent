@@ -169,7 +169,7 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
     );
   });
 
-  it("Popover 忽略 compositionend 后 24ms 内的 Escape 不闩锁抢焦，且祖先 display:none 时自动收起", () => {
+  it("Popover 忽略组词中的 Escape 不闩锁抢焦，且祖先 display:none 时自动收起", () => {
     const trigger = document.createElement("button");
     trigger.textContent = "触发";
     document.body.appendChild(trigger);
@@ -187,12 +187,11 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
     const popBtn = screen.getByRole("button", { name: "弹层按钮" });
     popBtn.focus();
 
-    const compEnd = new Event("compositionend", { bubbles: true });
-    Object.defineProperty(compEnd, "timeStamp", { value: 100 });
-    window.dispatchEvent(compEnd);
-
-    const imeEsc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true });
-    Object.defineProperty(imeEsc, "timeStamp", { value: 112 });
+    const imeEsc = new KeyboardEvent("keydown", {
+      key: "Escape",
+      isComposing: true,
+      bubbles: true,
+    });
     window.dispatchEvent(imeEsc);
 
     rerender(<TestPop open={false} />);
@@ -203,7 +202,6 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
     const popBtn2 = screen.getByRole("button", { name: "弹层按钮" });
     popBtn2.focus();
     const realEsc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true });
-    Object.defineProperty(realEsc, "timeStamp", { value: 200 });
     window.dispatchEvent(realEsc);
     rerender(<TestPop open={false} />);
     expect(document.activeElement).toBe(trigger);
