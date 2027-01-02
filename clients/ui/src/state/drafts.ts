@@ -4,6 +4,7 @@ import { isSafeKey, nullRecord, ownGet } from "../lib/utils";
 import { loadDraftImages, saveDraftImages } from "./draftImages";
 import {
   clearPersistedDraftsForHub,
+  loadNewChat,
   loadPersistedDrafts,
   persistDraftText,
 } from "./draftPersistence";
@@ -249,8 +250,11 @@ export function commitCreatedNewChatDraft(
   unsent?: Draft,
 ): DraftPatch {
   if (!isSafeKey(sessionId)) return {};
-  // 等待期间离开又重新点了新建，草稿已属于新的一页。
-  const reopened = s.hubId === targetHubId && s.newChat !== null && s.newChat.id !== newChatId;
+  // 等待期间又点过新建，草稿已属于新的一页；切走或切了 Hub 后看落盘的那一页。
+  const page =
+    (s.hubId === targetHubId ? s.newChat : null) ??
+    (targetHubId ? loadNewChat(targetHubId) : undefined);
+  const reopened = page !== undefined && page !== null && page.id !== newChatId;
   return patchTargetHub(s, targetHubId, (drafts) => {
     const next = { ...drafts };
     const typed = reopened ? undefined : ownGet(drafts, NEW_CHAT_KEY);

@@ -2,7 +2,7 @@
 import { waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ImageAttachment, Reply } from "../src/protocol";
-import { openNewChat, send, startChat } from "../src/state/actions";
+import { openNewChat, selectSession, send, startChat } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import { flushPersistedDrafts, resetPersistedDraftsForTest } from "../src/state/draftPersistence";
 import { useMesh } from "../src/state/store";
@@ -36,6 +36,7 @@ const IMG = { name: "a.png", mime_type: "image/png", data_base64: "AAAA" };
 const s1 = testSession({ id: "s1", cwd: "/default" });
 let stop: (() => void) | null = null;
 let onSend: () => Promise<Reply>;
+let onCreate: () => Promise<Reply>;
 
 async function launch() {
   const t = createTestBridge({
@@ -43,7 +44,7 @@ async function launch() {
     getHubState: async () => testConnectedState("h", "H"),
     invoke: async (_h, c): Promise<Reply> => {
       if (c.type === "send_message") return onSend();
-      if (c.type === "create_session") return { type: "session", ...s1, id: "created" };
+      if (c.type === "create_session") return onCreate();
       return defaultHubReply(c, { sessions: [s1], name: "H" });
     },
   });
@@ -66,6 +67,7 @@ beforeEach(async () => {
   disk.rows.clear();
   disk.gate = Promise.resolve();
   onSend = async () => ({ type: "message_accepted", queued: false });
+  onCreate = async () => ({ type: "session", ...s1, id: "created" });
   resetMeshState();
   await launch();
 });
@@ -152,4 +154,60 @@ it("只发图片超时后重启：图片和发送键都还在，原样重发由 
     images: [IMG],
     unsent: { key, chars: 0, images: 1 },
   });
+});
+
+it("首条消息还在建会话时另开一页新建又切走：第二份草稿不被第一个会话吞掉", async () => {
+  const created = deferred<Reply>();
+  onCreate = () => created.promise;
+  openNewChat({ noDir: true });
+  const { key, id } = useMesh.getState().newChat!;
+  setDraft(key, { text: "第一条", images: [] });
+  const first = startChat(
+    id,
+    {
+      provider: "codex",
+      model: "mock",
+      effort: null,
+      fast: false,
+      thinking: false,
+      dir: null,
+      permission: "ask",
+    },
+    draftOf(key),
+  );
+  selectSession("s1");
+  openNewChat({ noDir: true });
+  setDraft(key, { text: "第二份", images: [] });
+  selectSession("s1");
+  created.resolve({ type: "session", ...s1, id: "created" });
+  expect(await first).toBe(true);
+  expect(draftOf(key).text).toBe("第二份");
+  expect(draftOf("created").text).toBe("");
+});
+
+it("首条消息还在建会话时切走又回到新建页续写：续写的内容跟着新会话", async () => {
+  const created = deferred<Reply>();
+  onCreate = () => created.promise;
+  openNewChat({ noDir: true });
+  const { key, id } = useMesh.getState().newChat!;
+  setDraft(key, { text: "第一条", images: [] });
+  const first = startChat(
+    id,
+    {
+      provider: "codex",
+      model: "mock",
+      effort: null,
+      fast: false,
+      thinking: false,
+      dir: null,
+      permission: "ask",
+    },
+    draftOf(key),
+  );
+  setDraft(key, { text: "续写", images: [] });
+  selectSession("s1");
+  created.resolve({ type: "session", ...s1, id: "created" });
+  expect(await first).toBe(true);
+  expect(draftOf("created").text).toBe("续写");
+  expect(draftOf(key).text).toBe("");
 });
