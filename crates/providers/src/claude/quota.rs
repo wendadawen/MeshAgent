@@ -26,7 +26,7 @@ use crate::traits::ProviderQuotaSnapshot;
 
 /// 登录检查与轻量探针共用的时限。加上随后的网关查询仍小于 `QUOTA_PROBE_TIMEOUT`。
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
-const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 流式限额缓存新鲜窗：与注册表探测周期一致（60s），超时回退保留 `stale: Some(true)` 不覆写磁盘新快照。
 const STREAM_FRESH_WINDOW_MS: i64 = 60_000;
 
