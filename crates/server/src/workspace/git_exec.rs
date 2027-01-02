@@ -358,7 +358,12 @@ where
         let stderr = child.stderr.take().ok_or_else(missing)?;
         let mut err = Vec::new();
         let mut limited = stderr.take(STDERR_LIMIT as u64);
-        let (value, _) = tokio::try_join!(consume(stdout), limited.read_to_end(&mut err))?;
+        let drain = async {
+            limited.read_to_end(&mut err).await?;
+            // 超出上限的部分丢弃，不让 git 堵在写错误输出上。
+            tokio::io::copy(limited.get_mut(), &mut tokio::io::sink()).await
+        };
+        let (value, _) = tokio::try_join!(consume(stdout), drain)?;
         Ok::<_, std::io::Error>((value, err, child.wait().await?))
     })
     .await;
