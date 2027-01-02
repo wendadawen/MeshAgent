@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 use crate::acp::AcpAdapter;
-use crate::acp::conn::{AcpState, DesiredModel, SteerSubmission, SyncOutcome};
+use crate::acp::conn::{AcpState, DesiredModel, SteerPrompt, SteerSubmission, SyncOutcome};
 use crate::acp::map::build_prompt_blocks;
 use crate::acp::models::AcpModel;
 use crate::acp::permission::{cancelled_outcome, permission_outcome};
@@ -23,6 +23,7 @@ use crate::session_kit::{
 };
 use crate::traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, SessionLaunchSpec, TurnInput,
+    report_steer,
 };
 
 /// 对外暴露的 ACP 常驻会话句柄。
@@ -145,7 +146,10 @@ impl DriverSession for AcpSession {
             ));
         }
         let seq_before = self.state.permission_reply_seq.load(Ordering::Acquire);
-        let blocks = build_prompt_blocks(input);
+        let prompt = SteerPrompt {
+            blocks: build_prompt_blocks(input),
+            delivery_id: input.delivery_id.clone(),
+        };
         let (turn_gen, rpc, session_id, done_tx) = {
             let mut guard = self.state.active_steer.lock().await;
             let Some(handle) = guard.as_mut() else {
@@ -158,7 +162,8 @@ impl DriverSession for AcpSession {
                 return Err(ProviderError::Unsupported("当前 ACP 连接已变更".into()));
             }
             if let Some(queue) = handle.following.as_mut() {
-                queue.push_back(blocks);
+                report_steer(&self.state.events, prompt.delivery_id.as_ref(), true);
+                queue.push_back(prompt);
                 return Ok(());
             }
             let (done_tx, done_rx) = oneshot::channel();
@@ -181,7 +186,7 @@ impl DriverSession for AcpSession {
         let waiter = match rpc
             .start_call(
                 "session/prompt",
-                json!({ "sessionId": session_id, "prompt": blocks }),
+                json!({ "sessionId": session_id, "prompt": prompt.blocks }),
             )
             .await
         {
@@ -205,7 +210,7 @@ impl DriverSession for AcpSession {
         }
         if done_tx
             .send(Some(SteerSubmission {
-                blocks,
+                prompt,
                 seq_before,
                 waiter,
             }))

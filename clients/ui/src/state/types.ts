@@ -96,7 +96,16 @@ export interface QuestionPart {
 }
 
 export type Part =
-  | { kind: "steer"; id: string; text: string; images: ImageAttachment[]; ts: number }
+  | {
+      kind: "steer";
+      id: string;
+      text: string;
+      images: ImageAttachment[];
+      ts: number;
+      sendKey?: string;
+      /** 本轮结束时模型还没看到它。 */
+      unseen?: boolean;
+    }
   | { kind: "think"; id: string; text: string; ts: number }
   | { kind: "text"; id: string; text: string }
   | ToolPart

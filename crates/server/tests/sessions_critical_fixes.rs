@@ -470,6 +470,7 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
             suppress_notify: false,
             git_base_sha: None,
             git_head_sha: None,
+            unseen_steers: Vec::new(),
         },
     ] {
         store.append_event(Some("manual-stop"), ev).await?;

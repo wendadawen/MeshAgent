@@ -100,6 +100,7 @@ fn apply_suppress_notify_marks_only_successful_non_interrupted_turns_with_other_
             suppress_notify: false,
             git_base_sha: None,
             git_head_sha: None,
+            unseen_steers: Vec::new(),
         },
     };
 

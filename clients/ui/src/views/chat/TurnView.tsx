@@ -453,7 +453,7 @@ const PartView = memo(function PartView(props: {
   const { part, sessionId, isChild } = props;
   switch (part.kind) {
     case "steer":
-      return <UserMessage steer entry={part} searching={props.searchHit} />;
+      return <UserMessage steer unseen={part.unseen} entry={part} searching={props.searchHit} />;
     case "think":
       return (
         <Thinking

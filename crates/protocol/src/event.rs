@@ -226,6 +226,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         git_head_sha: Option<String>,
+        /// 本轮结束时模型还没看到的插话（发送键），由发出它的一端退回输入框。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+        unseen_steers: Vec<String>,
     },
     /// 当前会话的 Hub 托管后台任务 / 定时器状态发生变化（`seq = 0` 瞬态帧，驱动「进程」页即时刷新）。
     BgTasksChanged,

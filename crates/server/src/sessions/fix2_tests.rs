@@ -424,6 +424,7 @@ async fn telemetry_guards_auto_compact_manual_spike_clamp_and_contradictory_usag
             suppress_notify: false,
             git_base_sha: None,
             git_head_sha: None,
+            unseen_steers: Vec::new(),
         },
     }];
     for seq in 2..=260u64 {

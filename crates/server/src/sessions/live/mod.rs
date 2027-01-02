@@ -35,6 +35,7 @@ pub(in crate::sessions) struct FinishedTurn {
     pub emit_compact_boundary: bool,
     pub git_base_sha: Option<String>,
     pub receipts: Vec<String>,
+    pub unseen_steers: Vec<String>,
     pub quiet: bool,
 }
 
@@ -253,6 +254,7 @@ impl LiveState {
         Some(FinishedTurn {
             released_answer,
             receipts: turn.receipts,
+            unseen_steers: turn.unseen_steers,
             quiet,
             session,
             turn_id,

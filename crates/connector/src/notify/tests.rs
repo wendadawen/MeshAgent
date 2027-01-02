@@ -88,6 +88,7 @@ pub(super) fn finish(turn_id: &str, ok: bool, interrupted: bool, detail: Option<
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     }
 }
 

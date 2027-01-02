@@ -20,8 +20,10 @@ import {
   addPendingSend,
   afterNextPaint,
   failPendingSend,
+  forgetSteer,
   HEAVY_IMAGE_BASE64_CHARS,
   patchPendingSend,
+  rememberSteer,
   runWithPreDispatchGate,
 } from "./pendingSends";
 import { resolveLastChoice, usePrefs } from "./prefs";
@@ -315,6 +317,7 @@ async function sendMessageWithKey(
       failPendingSend(sessionId, sendKey);
       return { ok: false, uncertain: false };
     }
+    if (steer) rememberSteer(sendKey, sessionId, body, ready);
     try {
       const reply = expectReply(
         await invokeWithQuietWait({
@@ -332,11 +335,13 @@ async function sendMessageWithKey(
         accepted: true,
         ...(reply.queued ? { mode: "queue" } : {}),
       });
+      if (reply.queued) forgetSteer(sendKey);
       return { ok: true, uncertain: false };
     } catch (err) {
       // 回包丢了，但 Hub 已经把这条消息推回来：就是发送成功。
       if (failPendingSend(sessionId, sendKey)) return { ok: true, uncertain: false };
       const uncertain = UNCERTAIN_SEND_ERRORS.has(toError(err).code);
+      if (!uncertain) forgetSteer(sendKey);
       restoreDraft(uncertain);
       if (isHubEpoch(epoch)) reportActionError(err);
       return { ok: false, uncertain };

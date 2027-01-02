@@ -225,6 +225,46 @@ describe("发送与核销", () => {
     });
   });
 
+  it("停止时模型还没看到的插话退回输入框，已看到的不退；别的设备发的不动", async () => {
+    const h = await boot(testSession({ id: "s", status: "running" }), () => [
+      testEnvelope(1, "s", { type: "turn_started", turn_id: "t1", kind: "chat" }),
+    ]);
+    const steered = async (seq: number, text: string) => {
+      const sent = await h.submit(text, true);
+      const send_key = sent.cmd.idempotency_key ?? "";
+      h.push(
+        testEnvelope(seq, "s", { type: "user_steered", turn_id: "t1", text, images: [], send_key }),
+      );
+      sent.reply.resolve({ type: "message_accepted", queued: false });
+      await act(() => sent.done);
+      return send_key;
+    };
+    await steered(11, "看到了");
+    const unseen = [await steered(12, "没看到一"), await steered(13, "没看到二")];
+    syncDraftText("s", "正在写");
+    h.push(
+      testEnvelope(14, "s", {
+        type: "turn_finished",
+        turn_id: "t1",
+        ok: false,
+        interrupted: true,
+        error: null,
+        duration_ms: 1,
+        wait_ms: 0,
+        model: null,
+        provider: null,
+        usage: null,
+        unseen_steers: ["other-device", ...unseen],
+      }),
+    );
+    await waitFor(() => expect(h.visible().input).toBe("没看到一\n没看到二\n正在写"));
+    const turn = useMesh.getState().timelines.s!.entries.find((e) => e.kind === "turn");
+    expect(
+      turn?.kind === "turn" &&
+        turn.parts.flatMap((p) => (p.kind === "steer" && p.unseen ? [p.text] : [])),
+    ).toEqual(["没看到一", "没看到二"]);
+  });
+
   it("图片还在压缩就点发送：文字立即可见，图片就绪后才发出，后发的文字不抢先", async () => {
     const h = await boot(testSession({ id: "s" }));
     const img = { name: "a.png", mime_type: "image/png", data_base64: "AAAA" };

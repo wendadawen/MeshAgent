@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::acp::conn::{AcpState, SteerSubmission};
+use crate::acp::conn::{AcpState, SteerPrompt, SteerSubmission};
 use crate::acp::map::parse_prompt_usage;
 use crate::acp::turn_runner::CANCEL_NOTIFY_TIMEOUT;
 use crate::session_kit::merge_turn_usage;
 use crate::stdio::jsonrpc::{JsonRpcClient, RpcFailure, RpcResponseWaiter};
-use crate::traits::ProviderError;
+use crate::traits::{ProviderError, report_steer};
 
 /// 轮内因审批/提问毫秒级竞态被拒收的插话，在主轮仍在运行时最多尝试即时重发次数；
 /// 超出上限后暂存至主轮 `end_turn` 完成后再补发，确保不丢失也不误杀主轮。
@@ -25,14 +25,14 @@ pub(super) type SteerRx = mpsc::UnboundedReceiver<oneshot::Receiver<Option<Steer
 
 pub(super) struct PromptOutcome {
     pub is_steer: bool,
-    pub blocks: Value,
+    pub prompt: SteerPrompt,
     pub seq_before: u64,
     pub retries: u8,
     pub res: Result<Value, RpcFailure>,
 }
 
 pub(super) struct RetrySteer {
-    pub blocks: Value,
+    pub prompt: SteerPrompt,
     pub seq_before: u64,
     pub retries: u8,
     pub wait_for_main_end: bool,
@@ -51,7 +51,7 @@ pub(super) fn is_steer_blocked_by_interaction(err: &ProviderError) -> bool {
 pub(super) fn spawn_prompt_waiter(
     inflight: &mut JoinSet<PromptOutcome>,
     is_steer: bool,
-    blocks: Value,
+    prompt: SteerPrompt,
     seq_before: u64,
     retries: u8,
     waiter: RpcResponseWaiter,
@@ -60,7 +60,7 @@ pub(super) fn spawn_prompt_waiter(
         let res = waiter.wait().await;
         PromptOutcome {
             is_steer,
-            blocks,
+            prompt,
             seq_before,
             retries,
             res,
@@ -100,12 +100,12 @@ pub(super) async fn wait_midturn_retry_trigger(state: &AcpState, queue: &Option<
 pub(super) async fn following_steer(state: &AcpState) -> Option<RetrySteer> {
     let mut guard = state.active_steer.lock().await;
     let handle = guard.as_mut()?;
-    let Some(blocks) = handle.following.as_mut()?.pop_front() else {
+    let Some(prompt) = handle.following.as_mut()?.pop_front() else {
         handle.following = None;
         return None;
     };
     Some(RetrySteer {
-        blocks,
+        prompt,
         seq_before: state.permission_reply_seq.load(Ordering::Acquire),
         retries: 0,
         wait_for_main_end: false,
@@ -146,9 +146,11 @@ pub(super) async fn send_pending_steer(
         let waiter = rpc
             .start_call(
                 "session/prompt",
-                json!({ "sessionId": session_id, "prompt": item.blocks }),
+                json!({ "sessionId": session_id, "prompt": item.prompt.blocks }),
             )
             .await?;
+        // 发出去就进了 agy 的上下文，之后再停止它也记得。
+        report_steer(&state.events, item.prompt.delivery_id.as_ref(), false);
         if !state.flags.running(turn_gen) {
             if state.flags.is_stopped() {
                 rpc.shutdown().await;
@@ -165,7 +167,7 @@ pub(super) async fn send_pending_steer(
         } else {
             item.retries
         };
-        spawn_prompt_waiter(inflight, true, item.blocks, seq_before, retries, waiter);
+        spawn_prompt_waiter(inflight, true, item.prompt, seq_before, retries, waiter);
     }
     Ok(())
 }
@@ -191,7 +193,7 @@ pub(super) async fn cancel_and_drain(
             return;
         };
         if let Some(Ok(Some(sub))) = joined {
-            spawn_prompt_waiter(inflight, true, sub.blocks, sub.seq_before, 0, sub.waiter);
+            spawn_prompt_waiter(inflight, true, sub.prompt, sub.seq_before, 0, sub.waiter);
         }
     }
     while !inflight.is_empty() {
@@ -199,8 +201,16 @@ pub(super) async fn cancel_and_drain(
             rpc.shutdown().await;
             return;
         };
-        if let Some(Ok(PromptOutcome { res: Ok(val), .. })) = joined {
-            merge_turn_usage(total_usage, parse_prompt_usage(&val));
+        let Some(Ok(outcome)) = joined else {
+            continue;
+        };
+        match outcome.res {
+            Ok(val) => merge_turn_usage(total_usage, parse_prompt_usage(&val)),
+            // 停止的同时被拒收：不再重发，模型没看到。
+            Err(RpcFailure::Remote(err)) if is_steer_blocked_by_interaction(&err) => {
+                report_steer(&state.events, outcome.prompt.delivery_id.as_ref(), true);
+            }
+            Err(_) => {}
         }
     }
     let _ = rpc.drain_inbound_on_turn_end().await;

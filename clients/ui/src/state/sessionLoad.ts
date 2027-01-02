@@ -4,7 +4,7 @@ import type { EventEnvelope } from "../protocol";
 import { applyCollabTurnUpdated, mergeCollabSnapshot } from "./collabModel";
 import { errorText, reportError, toError, unexpected } from "./errors";
 import { readTimelineCache, scheduleTimelineCacheWrite } from "./offlineCache";
-import { confirmSends, sendKeysOf } from "./ingest";
+import { confirmSends, returnUnseenSteers, sendKeysOf } from "./ingest";
 import { pendingSendsOf } from "./pendingSends";
 import { getQueueSeq, isFreshQueueSeq, setQueueHeld } from "./queueMeta";
 import { currentHubEpoch, expectReply, invoke, invokeWithQuietWait, isHubEpoch } from "./rpc";
@@ -293,6 +293,7 @@ export async function ensureLoaded(sessionId: string, staleAttempt = 0): Promise
           ]),
           true,
         );
+        returnUnseenSteers(useMesh, sessionId, [...pageEvents, ...buffer.events]);
         scheduleTimelineCacheWrite(targetHubId, sessionId, timeline);
       }
     }

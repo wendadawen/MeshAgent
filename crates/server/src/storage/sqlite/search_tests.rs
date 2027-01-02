@@ -96,6 +96,7 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         )
         .await?;
@@ -206,6 +207,7 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         )
         .await?;

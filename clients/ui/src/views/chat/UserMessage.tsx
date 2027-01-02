@@ -39,6 +39,7 @@ const WAKE_TONE_CLASS: Record<SystemWakeTone, string | undefined> = {
 export const UserMessage = memo(function UserMessage({
   entry,
   steer,
+  unseen,
   sending,
   searching,
   wakeKey,
@@ -50,6 +51,8 @@ export const UserMessage = memo(function UserMessage({
 }: {
   entry: Draft & { ts: number };
   steer?: boolean;
+  /** 插话没被模型看到，这一轮就结束了。 */
+  unseen?: boolean;
   sending?: boolean;
   searching?: boolean;
   wakeKey?: string;
@@ -100,7 +103,7 @@ export const UserMessage = memo(function UserMessage({
   };
   return (
     <div className={styles.user}>
-      {steer ? <span className={styles.steer}>插话</span> : null}
+      {steer ? <span className={styles.steer}>{unseen ? "插话未送达" : "插话"}</span> : null}
       <ImageAttachments
         images={entry.images}
         // 待发消息没文字也没图，只可能是图片还在处理。

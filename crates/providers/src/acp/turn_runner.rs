@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::debug;
 
-use super::conn::{AcpState, DesiredModel, LiveConn, SteerHandle, SteerSubmission, SyncOutcome};
+use super::conn::{
+    AcpState, DesiredModel, LiveConn, SteerHandle, SteerPrompt, SteerSubmission, SyncOutcome,
+};
 use super::map::{build_prompt_blocks, parse_prompt_usage, stop_reason_error};
 use super::prompt::ActivePrompt;
 use super::question_flow::cancel_pending_questions_for_turn;
@@ -24,7 +26,7 @@ use crate::session_kit::{
     redacted_error,
 };
 use crate::stdio::jsonrpc::RpcFailure;
-use crate::traits::{ProviderError, TurnInput};
+use crate::traits::{ProviderError, TurnInput, report_steer};
 
 pub(super) const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -243,7 +245,14 @@ async fn execute_turn(
     let mut incoming: JoinSet<Option<SteerSubmission>> = JoinSet::new();
     let mut inflight: JoinSet<PromptOutcome> = JoinSet::new();
     let mut retry: Option<RetrySteer> = None;
-    spawn_prompt_waiter(&mut inflight, false, Value::Null, 0, 0, first_waiter);
+    spawn_prompt_waiter(
+        &mut inflight,
+        false,
+        SteerPrompt::default(),
+        0,
+        0,
+        first_waiter,
+    );
 
     let mut first_abnormal_reason: Option<String> = None;
     let mut missing_reason = false;
@@ -325,8 +334,9 @@ async fn execute_turn(
                             wait_for_main_end,
                             "ACP 原生插话命中审批/提问竞态，待交互解除后自动补发"
                         );
+                        report_steer(&state.events, outcome.prompt.delivery_id.as_ref(), true);
                         retry = Some(RetrySteer {
-                            blocks: outcome.blocks,
+                            prompt: outcome.prompt,
                             seq_before: outcome.seq_before,
                             retries: outcome.retries.saturating_add(1),
                             wait_for_main_end,
@@ -379,7 +389,7 @@ async fn execute_turn(
                     spawn_prompt_waiter(
                         &mut inflight,
                         true,
-                        sub.blocks,
+                        sub.prompt,
                         sub.seq_before,
                         0,
                         sub.waiter,

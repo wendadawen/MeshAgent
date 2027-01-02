@@ -302,6 +302,7 @@ async fn initial_history_respects_two_mib_guard_and_keeps_latest_complete_turn()
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     };
     let msg = |text: &str| Event::UserMessage {
         text: text.into(),

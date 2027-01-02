@@ -255,7 +255,10 @@ async fn cancel_while_rejected_steer_waiting_for_retry_drops_retry_and_exits_int
     let first_req = peer.recv().await;
 
     session
-        .steer(&TurnInput::text("被取消的插话"))
+        .steer(&TurnInput {
+            delivery_id: Some("k".into()),
+            ..TurnInput::text("被取消的插话")
+        })
         .await
         .expect("steer sent");
     let steer_req = peer.recv().await;
@@ -294,8 +297,17 @@ async fn cancel_while_rejected_steer_waiting_for_retry_drops_retry_and_exits_int
         "result": { "stopReason": "cancelled" }
     }))
     .await;
+    let mut waiting = None;
+    let done = loop {
+        match recv_event(&mut rx).await {
+            DriverEvent::SteerWaiting { id, waiting: w } => waiting = Some((id, w)),
+            done @ DriverEvent::TurnFinished { .. } => break done,
+            _ => {}
+        }
+    };
+    assert_eq!(waiting, Some(("k".into(), true)), "没发成的插话要退回");
     assert!(matches!(
-        recv_event(&mut rx).await,
+        done,
         DriverEvent::TurnFinished {
             ok: false,
             interrupted: true,

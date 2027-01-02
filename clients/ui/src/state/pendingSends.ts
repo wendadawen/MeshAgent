@@ -4,6 +4,7 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { isSafeKey, nullRecord, ownGet } from "../lib/utils";
+import type { EventEnvelope } from "../protocol";
 import type { ImageAttachment } from "./types";
 
 /** `send` 进消息流开新一轮；`steer` 插进当前轮；`queue` 进排队栏。 */
@@ -24,6 +25,45 @@ export interface PendingSend {
 const usePendingSendsStore = create<{ bySession: Record<string, PendingSend[]> }>()(() => ({
   bySession: nullRecord<PendingSend[]>(),
 }));
+
+interface SentSteer {
+  sessionId: string;
+  draft: { text: string; images: ImageAttachment[] };
+  turnId?: string;
+}
+
+/** 本机发出的插话原文，所在轮次结束前留着：模型没看到就退回输入框。 */
+const sentSteers = new Map<string, SentSteer>();
+
+export function rememberSteer(
+  key: string,
+  sessionId: string,
+  text: string,
+  images: ImageAttachment[],
+) {
+  sentSteers.set(key, { sessionId, draft: { text, images } });
+}
+
+export const forgetSteer = (key: string) => sentSteers.delete(key);
+
+/** 按事件顺序核对本机插话，返回模型没看到、要退回输入框的原文。 */
+export function takeUnseenSteers(events: readonly EventEnvelope[]): SentSteer["draft"][] {
+  const unseen: SentSteer["draft"][] = [];
+  if (sentSteers.size === 0) return unseen;
+  for (const { event } of events) {
+    if (event.type === "user_steered") {
+      const sent = event.send_key ? sentSteers.get(event.send_key) : undefined;
+      if (sent) sent.turnId = event.turn_id;
+    } else if (event.type === "turn_finished") {
+      for (const [key, sent] of sentSteers) {
+        if (sent.turnId !== event.turn_id) continue;
+        if (event.unseen_steers?.includes(key)) unseen.push(sent.draft);
+        sentSteers.delete(key);
+      }
+    }
+  }
+  return unseen;
+}
 
 /** 请求在途的发送键，值为 Hub 事件是否已先于回包证实收到。 */
 const inFlight = new Map<string, boolean>();
@@ -111,6 +151,7 @@ export function dropPendingSends(sessionId: string, keys: ReadonlySet<string>) {
 /** 清理单个会话的待发消息（供会话删除时调用）。 */
 export function clearPendingSendsForSession(sessionId: string) {
   preDispatchChains.delete(sessionId);
+  for (const [key, sent] of sentSteers) if (sent.sessionId === sessionId) sentSteers.delete(key);
   editSession(
     sessionId,
     without(() => true),
@@ -119,6 +160,7 @@ export function clearPendingSendsForSession(sessionId: string) {
 
 export function clearAllPendingSends() {
   inFlight.clear();
+  sentSteers.clear();
   preDispatchChains.clear();
   usePendingSendsStore.setState((s) =>
     Object.keys(s.bySession).length > 0 ? { bySession: nullRecord() } : s,

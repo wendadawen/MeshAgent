@@ -38,4 +38,8 @@ git_base_sha?: string,
 /**
  * 本轮产生新提交时的结束 `HEAD` 哈希（仅本轮有提交时下发，供变更卡精准回看提交 Diff）。
  */
-git_head_sha?: string, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, send_key?: string, };
+git_head_sha?: string, 
+/**
+ * 本轮结束时模型还没看到的插话（发送键），由发出它的一端退回输入框。
+ */
+unseen_steers?: Array<string>, } | { "type": "bg_tasks_changed" } | { "type": "user_steered", turn_id: string, text: string, images: Array<ImageAttachment>, send_key?: string, };

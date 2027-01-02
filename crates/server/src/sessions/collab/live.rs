@@ -46,6 +46,7 @@ pub(in crate::sessions) async fn settle_turn_atomic(
         suppress_notify,
         git_base_sha,
         git_head_sha,
+        unseen_steers: finished.unseen_steers.clone(),
     };
     let status = if interrupted {
         CollabTurnStatus::Interrupted

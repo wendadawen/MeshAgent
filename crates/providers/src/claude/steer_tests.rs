@@ -81,7 +81,10 @@ impl Rig {
 
     /// 发起插话并回 `queued`，返回它的 uuid。
     async fn steer(&mut self, text: &str) -> String {
-        let input = TurnInput::text(text);
+        let input = TurnInput {
+            delivery_id: Some(text.to_owned()),
+            ..TurnInput::text(text)
+        };
         let (sent, uuid) = tokio::join!(self.session.steer(&input), async {
             let uuid = uuid_of(&self.peer.recv().await);
             self.peer.send(&lifecycle(&uuid, "queued")).await;
@@ -205,6 +208,29 @@ async fn stop_cancels_queued_steer() {
         ));
         assert!(!rig.channel.is_closed(), "撤掉后常驻进程保留");
     }
+}
+
+#[tokio::test]
+async fn stop_leaves_only_the_unseen_steer_waiting() {
+    let mut rig = Rig::start(true).await;
+    let seen = rig.steer("甲").await;
+    rig.peer.send(&lifecycle(&seen, "started")).await;
+    let dropped = rig.steer("乙").await;
+    rig.session.interrupt().await.expect("停止");
+    rig.peer.send(&lifecycle(&dropped, "cancelled")).await;
+    rig.peer
+        .send(&json!({ "type": "result", "uuid": "r1", "terminal_reason": "aborted_tools" }))
+        .await;
+    let mut reports = Vec::new();
+    loop {
+        match recv_event(&mut rig.events).await {
+            DriverEvent::SteerWaiting { id, waiting } => reports.push((id, waiting)),
+            DriverEvent::TurnFinished { .. } => break,
+            _ => {}
+        }
+    }
+    let reports: Vec<_> = reports.iter().map(|(id, w)| (id.as_str(), *w)).collect();
+    assert_eq!(reports, [("甲", true), ("甲", false), ("乙", true)]);
 }
 
 #[tokio::test]

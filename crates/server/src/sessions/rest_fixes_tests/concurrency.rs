@@ -478,6 +478,7 @@ async fn history_page_preserves_latest_user_message_with_large_image() -> TestRe
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         )
         .await?;

@@ -82,7 +82,7 @@ pub(in crate::sessions) async fn try_steer(
         )
     };
     let input = TurnInput {
-        delivery_id: None,
+        delivery_id: send_key.map(str::to_owned),
         text: context.map_or_else(
             || text.to_owned(),
             |q| format!("{q}\n\n[用户最新消息]\n{text}"),
@@ -305,6 +305,7 @@ async fn park_failed_launch(engine: &Engine, live: &LiveSession, err: &SessionEr
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     };
     if let Err(err) = live
         .persist_snapshot(engine, rev, &session, Some(finished_event))

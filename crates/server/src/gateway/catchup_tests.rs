@@ -364,6 +364,7 @@ async fn catchup_queries_focus_live_preserves_budget_on_full_and_applies_suppres
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     };
     let e4 = state.store.append_event(Some(&s2.id), done_ev).await?.seq;
 

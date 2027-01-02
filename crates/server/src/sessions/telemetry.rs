@@ -37,6 +37,8 @@ pub(super) struct ActiveTurn {
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
     pub receipts: Vec<String>,
+    /// 模型还没看到的插话（发送键），随本轮结束事件退回。
+    pub unseen_steers: Vec<String>,
     /// 处理子会话提问的唤醒轮，期间没有用户插话。
     pub quiet: bool,
     /// 上游临时故障后等待自动继续。
@@ -75,6 +77,7 @@ impl ActiveTurn {
                 ..CompactTurnState::default()
             }),
             receipts: Vec::new(),
+            unseen_steers: Vec::new(),
             quiet: false,
             waiting: false,
             produced: false,
@@ -312,6 +315,7 @@ mod tests {
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         )
     }

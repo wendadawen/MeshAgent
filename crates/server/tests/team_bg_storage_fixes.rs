@@ -353,6 +353,7 @@ async fn offline_cleanup_removes_retired_tail_and_keeps_newest_turn_user_message
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         )
         .await?;

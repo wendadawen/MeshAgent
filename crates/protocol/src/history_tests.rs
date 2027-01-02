@@ -270,6 +270,7 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
             suppress_notify: true,
             git_base_sha: Some("aaa".into()),
             git_head_sha: Some("bbb".into()),
+            unseen_steers: vec!["k1".into()],
         },
         Event::BgTasksChanged,
         Event::UserSteered {

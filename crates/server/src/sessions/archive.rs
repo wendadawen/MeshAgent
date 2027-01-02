@@ -520,6 +520,7 @@ impl SessionManager {
                     suppress_notify: false,
                     git_base_sha: None,
                     git_head_sha: None,
+                    unseen_steers: Vec::new(),
                 });
             }
             if !state.queue.is_empty() {

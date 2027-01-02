@@ -117,6 +117,7 @@ fn dismiss_informational_keeps_click_grace_and_events_dismiss_resolved_requests(
             suppress_notify: false,
             git_base_sha: None,
             git_head_sha: None,
+            unseen_steers: Vec::new(),
         },
     )];
     assert_eq!(slots.dismiss_for_events("h1", &fin_evs), vec![q2_id]);
@@ -136,6 +137,7 @@ pub(super) fn turn_finished(ok: bool, interrupted: bool) -> Event {
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     }
 }
 

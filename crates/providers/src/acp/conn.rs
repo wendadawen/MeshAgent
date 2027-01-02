@@ -45,15 +45,22 @@ pub(super) struct PendingApproval {
     pub turn_gen: Option<u64>,
 }
 
-pub(super) struct SteerSubmission {
+/// 一次 `session/prompt` 的内容；插话另带发送键。
+#[derive(Default)]
+pub(super) struct SteerPrompt {
     pub blocks: Value,
+    pub delivery_id: Option<String>,
+}
+
+pub(super) struct SteerSubmission {
+    pub prompt: SteerPrompt,
     pub seq_before: u64,
     pub waiter: RpcResponseWaiter,
 }
 
 pub(super) struct SteerHandle {
     /// 有在途插话时保留后续输入的提交顺序。收到明确拒收时仍由队首重试。
-    pub following: Option<std::collections::VecDeque<Value>>,
+    pub following: Option<std::collections::VecDeque<SteerPrompt>>,
     pub turn_gen: u64,
     pub rpc: Arc<JsonRpcClient>,
     pub session_id: String,

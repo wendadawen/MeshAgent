@@ -425,6 +425,7 @@ async fn stats_cache_uses_only_missing_ranges_and_never_counts_overlap_twice()
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     };
     let user = || Event::UserMessage {
         text: "开始".into(),

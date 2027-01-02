@@ -410,6 +410,7 @@ async fn read_collab_turn_filters_rollback_in_desc_and_guards_running_next_turn(
                     suppress_notify: false,
                     git_base_sha: None,
                     git_head_sha: None,
+                    unseen_steers: Vec::new(),
                 },
             ],
         )
@@ -458,6 +459,7 @@ async fn read_collab_turn_filters_rollback_in_desc_and_guards_running_next_turn(
             suppress_notify: false,
             git_base_sha: None,
             git_head_sha: None,
+            unseen_steers: Vec::new(),
         },
         Event::TurnStarted {
             turn_id: "t-next".into(),
@@ -528,6 +530,7 @@ async fn finalize_and_archive_preserve_terminal_done_and_error_turns() -> TestRe
         let fin = crate::sessions::live::FinishedTurn {
             released_answer: None,
             receipts: Vec::new(),
+            unseen_steers: Vec::new(),
             quiet: false,
             session: child_session.clone(),
             turn_id: tid.clone(),

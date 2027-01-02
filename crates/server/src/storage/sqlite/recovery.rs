@@ -293,6 +293,7 @@ impl SqliteStore {
                     suppress_notify: false,
                     git_base_sha: None,
                     git_head_sha: None,
+                    unseen_steers: Vec::new(),
                 };
                 let prepared_finish =
                     encode_for_storage(&self.pool, &self.blob_tracker, None, finish_event).await?;

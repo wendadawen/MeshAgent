@@ -177,6 +177,7 @@ function reduceEvent(t: Timeline, env: EventEnvelope, stream: StreamDraft): Time
           text: ev.text,
           images,
           ts: env.ts,
+          ...(ev.send_key ? { sendKey: ev.send_key } : {}),
         });
         stream.parts = nextParts;
         return {
@@ -512,8 +513,17 @@ function finishTurn(
   const state = ev.interrupted ? "stopped" : ev.ok ? "done" : "error";
   const resolvedTurnId = turn?.turnId ?? ev.turn_id;
   if (resolvedTurnId) stream.seenTurnIds?.add(resolvedTurnId);
+  const base = turn ?? newTurn(t, env, false);
+  const unseen = ev.unseen_steers;
   const finished: TurnEntry = {
-    ...(turn ?? newTurn(t, env, false)),
+    ...base,
+    parts: unseen?.length
+      ? base.parts.map((p) =>
+          p.kind === "steer" && p.sendKey && unseen.includes(p.sendKey)
+            ? { ...p, unseen: true }
+            : p,
+        )
+      : base.parts,
     turnId: resolvedTurnId,
     state,
     resumeAt: null,

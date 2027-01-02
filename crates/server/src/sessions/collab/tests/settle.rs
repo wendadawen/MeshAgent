@@ -329,6 +329,7 @@ async fn read_collab_turn_survives_over_8192_non_text_events_without_losing_tail
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         )
         .await?;
@@ -453,6 +454,7 @@ async fn failed_collab_commit_rolls_back_session_and_finish_event() -> TestResul
     let finished = crate::sessions::live::FinishedTurn {
         released_answer: None,
         receipts: Vec::new(),
+        unseen_steers: Vec::new(),
         quiet: false,
         rev: 1,
         session: child_session,

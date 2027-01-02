@@ -227,6 +227,7 @@ async fn recover_disconnected_tail_recovers_user_message_beyond_256_events() -> 
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     });
     let saved = hub.store.save_session_events(&s, events).await?;
     let origin_seq = saved[0].seq;

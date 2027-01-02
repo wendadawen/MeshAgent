@@ -6,8 +6,13 @@ import { applyCollabTurnUpdated, isCollabChild, patchCollabOnSessionUpdated } fr
 import { titleOf } from "../lib/format";
 import { hasSettledTimelineCacheEvent } from "./offlineCacheCodec";
 import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
-import { dropReceivedDraft } from "./drafts";
-import { clearPendingSendsForSession, dropPendingSends, markSendReceived } from "./pendingSends";
+import { dropReceivedDraft, prependHubDraft } from "./drafts";
+import {
+  clearPendingSendsForSession,
+  dropPendingSends,
+  markSendReceived,
+  takeUnseenSteers,
+} from "./pendingSends";
 import { clearQuestionDraftsForSession } from "./questionDrafts";
 import {
   applyQueueHeldUpdates,
@@ -114,6 +119,17 @@ export function confirmSends(
     store.setState((s) => dropReceivedDraft(s, s.hubId, sid, unsent));
   }
   if (visible) dropPendingSends(sid, keys);
+}
+
+/** 模型没看到的本机插话退回输入框，接在已输入内容前面。 */
+export function returnUnseenSteers(
+  store: StoreApi<MeshState>,
+  sid: string,
+  events: readonly EventEnvelope[],
+) {
+  for (const draft of takeUnseenSteers(events).reverse()) {
+    store.setState((s) => prependHubDraft(s, s.hubId, sid, draft));
+  }
 }
 
 type ViewingCheck = (
@@ -350,7 +366,12 @@ export function runIngest(
         if (pending) pending.push(env);
         else bySession.set(sid, [env]);
       }
-      if (ev.type === "user_message" || ev.type === "user_steered" || ev.type === "queue_updated") {
+      if (
+        ev.type === "user_message" ||
+        ev.type === "user_steered" ||
+        ev.type === "queue_updated" ||
+        ev.type === "turn_finished"
+      ) {
         const list = arrived.get(sid);
         if (list) list.push(env);
         else arrived.set(sid, [env]);
@@ -455,6 +476,7 @@ export function runIngest(
     const queued = events.filter((env) => env.event.type === "queue_updated");
     confirmSends(store, sid, sendKeysOf(queued), true);
     confirmSends(store, sid, sendKeysOf(events), Boolean(store.getState().timelines[sid]?.loaded));
+    returnUnseenSteers(store, sid, events);
   }
   const after = store.getState();
   if (after.hubId && after.hubId === activeHubId) {

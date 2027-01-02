@@ -226,6 +226,15 @@ async fn handle_event(
             crate::sessions::turn::confirm_delivery(engine, live, Some(&turn_id)).await;
             Ok(())
         }
+        DriverEvent::SteerWaiting { id, waiting } => {
+            if let Some(turn) = live.inner.lock().await.current_turn.as_mut() {
+                turn.unseen_steers.retain(|x| *x != id);
+                if waiting {
+                    turn.unseen_steers.push(id);
+                }
+            }
+            Ok(())
+        }
         DriverEvent::ProcessStateChanged { alive } => on_process_state(engine, live, alive).await,
         DriverEvent::ExternalId { external_id } => {
             apply_external_id(engine, live, external_id).await

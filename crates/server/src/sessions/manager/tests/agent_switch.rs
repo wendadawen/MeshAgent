@@ -553,6 +553,7 @@ async fn has_successful_non_compact_turn_after_scans_past_32_compacts() -> Resul
                 suppress_notify: false,
                 git_base_sha: None,
                 git_head_sha: None,
+                unseen_steers: Vec::new(),
             },
         ]
     };

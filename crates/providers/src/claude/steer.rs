@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use mesh_protocol::{ErrorCode, ErrorPayload, TurnUsage};
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::claude::conn::ClaudeState;
@@ -17,7 +17,7 @@ use crate::claude::control::build_user_frame;
 use crate::json_util::str_field;
 use crate::session_kit::redacted_error;
 use crate::stdio::ndjson::NdjsonChannel;
-use crate::traits::{ProviderError, TurnInput};
+use crate::traits::{DriverEvent, ProviderError, TurnInput, report_steer};
 
 #[cfg(not(test))]
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,6 +37,12 @@ pub(super) struct HeldResult {
     pub usage: Option<TurnUsage>,
 }
 
+struct PendingSteer {
+    /// 等首个回执的一端。
+    receipt: Option<oneshot::Sender<()>>,
+    delivery_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct SteerLedger {
     turn_gen: u64,
@@ -44,8 +50,8 @@ pub(super) struct SteerLedger {
     opening: String,
     supported: bool,
     closed: bool,
-    /// 已写给 CLI、模型还没看到的插话；值是等首个回执的一端。
-    pending: HashMap<String, Option<oneshot::Sender<()>>>,
+    /// 已写给 CLI、模型还没看到的插话。
+    pending: HashMap<String, PendingSteer>,
     held: Option<HeldResult>,
     holds: u64,
     /// 前几段的累计用量，异常收尾时不丢。
@@ -62,24 +68,45 @@ impl SteerLedger {
         };
     }
 
-    fn register(&mut self, turn_gen: u64, uuid: String) -> Option<oneshot::Receiver<()>> {
+    fn register(
+        &mut self,
+        turn_gen: u64,
+        uuid: String,
+        delivery_id: Option<String>,
+    ) -> Option<oneshot::Receiver<()>> {
         if self.turn_gen != turn_gen || !self.supported || self.closed {
             return None;
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.insert(uuid, Some(tx));
+        let receipt = Some(tx);
+        self.pending.insert(
+            uuid,
+            PendingSteer {
+                receipt,
+                delivery_id,
+            },
+        );
         Some(rx)
     }
 
     /// CLI 撤掉了最后一条插话时，交还暂缓的结论。
-    fn lifecycle(&mut self, uuid: &str, state: &str) -> Option<HeldResult> {
+    fn lifecycle(
+        &mut self,
+        uuid: &str,
+        state: &str,
+        events: &mpsc::UnboundedSender<DriverEvent>,
+    ) -> Option<HeldResult> {
         if uuid == self.opening {
             self.supported = true;
             return None;
         }
-        let receipt = self.pending.get_mut(uuid)?;
+        let steer = self.pending.get_mut(uuid)?;
         let seen = matches!(state, "started" | "completed");
-        if let Some(tx) = receipt.take()
+        // 被 CLI 撤掉的不再上报，保持“还没看到”。
+        if seen || state == "queued" {
+            report_steer(events, steer.delivery_id.as_ref(), !seen);
+        }
+        if let Some(tx) = steer.receipt.take()
             && (seen || state == "queued")
         {
             let _ = tx.send(());
@@ -155,7 +182,10 @@ impl ClaudeState {
             return Err(unsupported("当前轮次尚未连上 Claude"));
         };
         let uuid = Uuid::new_v4().to_string();
-        let Some(receipt) = self.steer_ledger().register(turn_gen, uuid.clone()) else {
+        let Some(receipt) =
+            self.steer_ledger()
+                .register(turn_gen, uuid.clone(), input.delivery_id.clone())
+        else {
             return Err(unsupported("当前轮次不接收插话"));
         };
         let mut frame = build_user_frame(input);
@@ -182,7 +212,7 @@ impl ClaudeState {
         ) else {
             return;
         };
-        let dropped = self.steer_ledger().lifecycle(uuid, state);
+        let dropped = self.steer_ledger().lifecycle(uuid, state, &self.events);
         if let Some(held) = dropped {
             self.finish_held(turn_gen, held).await;
         }

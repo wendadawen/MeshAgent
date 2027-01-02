@@ -555,6 +555,15 @@ async fn send_key_follows_message_through_every_path() -> TestResult {
     let hold = Arc::clone(&held);
     let mut cfg = FakeDriverConfig::new(ProviderKind::Mock);
     cfg.native_steer = true;
+    cfg.steer_hook = Some(Arc::new(|ctx| {
+        for (id, waiting) in [("k-seen", true), ("k-seen", false), ("k-steer", true)] {
+            ctx.emit(DriverEvent::SteerWaiting {
+                id: id.into(),
+                waiting,
+            });
+        }
+        Ok(true)
+    }));
     cfg.turn_hook = Some(Arc::new(move |ctx| {
         ctx.emit(DriverEvent::TextDelta { text: "答".into() });
         if ctx.text == "直发" {
@@ -604,12 +613,19 @@ async fn send_key_follows_message_through_every_path() -> TestResult {
             usage: None,
         });
     }
-    let mut finished = 0;
+    let mut unseen = Vec::new();
     wait_event(&mut rx, |e| {
-        finished += usize::from(matches!(e, Event::TurnFinished { .. }));
-        finished == 2
+        if let Event::TurnFinished { unseen_steers, .. } = e {
+            unseen.push(unseen_steers.clone());
+        }
+        unseen.len() == 2
     })
     .await?;
+    assert_eq!(
+        unseen,
+        [vec!["k-steer".to_owned()], Vec::new()],
+        "只退回模型没看到的插话，且不带到下一轮"
+    );
     let keys: Vec<_> = m
         .get_session_detail(&sid, None)
         .await?

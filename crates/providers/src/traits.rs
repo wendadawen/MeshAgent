@@ -29,10 +29,24 @@ pub enum ProviderError {
 /// 单轮用户输入（正文 + 可选图片附件）。
 #[derive(Debug, Clone, Default)]
 pub struct TurnInput {
-    /// 需要原生投递回执时携带 Hub 轮次，插话使用同步回执。
+    /// 需要原生投递回执时携带 Hub 轮次；插话携带发送键，没被模型看到时凭它退回。
     pub delivery_id: Option<String>,
     pub text: String,
     pub images: Vec<ImageAttachment>,
+}
+
+/// 上报带发送键的插话是否还在等模型看到。
+pub(crate) fn report_steer(
+    events: &mpsc::UnboundedSender<DriverEvent>,
+    delivery_id: Option<&String>,
+    waiting: bool,
+) {
+    if let Some(id) = delivery_id {
+        let _ = events.send(DriverEvent::SteerWaiting {
+            id: id.clone(),
+            waiting,
+        });
+    }
 }
 
 impl TurnInput {
@@ -141,6 +155,8 @@ pub enum DriverEvent {
     ContextWindow { limit: u64 },
     /// 底层确认完成一次上下文压缩。
     ContextCompacted,
+    /// 已接收的插话（`delivery_id`）是否还在等模型看到；不报告的驱动视为接收即看到。
+    SteerWaiting { id: String, waiting: bool },
     /// 当前轮次结束。
     TurnFinished {
         ok: bool,

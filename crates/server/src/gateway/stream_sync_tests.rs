@@ -100,6 +100,7 @@ async fn child_session_heavy_body_events_are_skipped_while_control_and_top_level
         suppress_notify: false,
         git_base_sha: None,
         git_head_sha: None,
+        unseen_steers: Vec::new(),
     };
     let c_hi = mk_env(1, Some(&child.id), delta("hi"));
     let c_tool = mk_env(1, Some(&child.id), tool);
