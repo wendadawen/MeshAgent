@@ -1,11 +1,12 @@
 //! 按 Hub 隔离的内部事件总线：单 Hub 突发洪泛仅裁剪自身队列，绝不冲掉其他健康 Hub 的可靠事件。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use tokio::sync::{Notify, broadcast};
 
 use crate::traits::HubEvent;
+use crate::util::lock_unpoisoned;
 
 /// 单 Hub 内部事件队列上限（隔离洪泛与慢消费者）。
 pub(crate) const EVENTS_BROADCAST_CAP: usize = 4096;
@@ -128,10 +129,6 @@ impl SubscriberInner {
 struct SubscriberState {
     inner: StdMutex<SubscriberInner>,
     notify: Notify,
-}
-
-fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 内部订阅者接收端：支持公平轮询多 Hub 队列并在单 Hub 溢出时隔离保护健康 Hub。

@@ -14,7 +14,7 @@ mod state;
 pub(crate) mod target;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use mesh_protocol::{ApprovalRequest, EventEnvelope, QuestionRequest, Reply};
 use serde::Deserialize;
@@ -22,6 +22,7 @@ use serde::Deserialize;
 use self::dismiss::process_envelope_in_state;
 use self::ring::SentTargetRing;
 use self::state::{ConnectedTransition, HubNotifyState, RequestKey};
+use crate::util::lock_unpoisoned;
 
 pub use self::consumer::run_notify_consumer;
 #[cfg(test)]
@@ -77,10 +78,6 @@ impl Drop for SummaryScope<'_> {
     fn drop(&mut self) {
         *lock_unpoisoned(&self.engine.inflight_summary) = None;
     }
-}
-
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type InflightSummary = Option<(String, NotifyTargetKind, HashMap<RequestKey, bool>)>;

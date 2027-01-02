@@ -141,7 +141,7 @@ async fn pair_local_pins_pub_key_and_returns_hub_config() {
     });
 
     let cfg = pool
-        .pair_local(
+        .pair_local_guarded(
             "演示 Hub",
             "node-1",
             "pub-key-b64",
@@ -150,6 +150,7 @@ async fn pair_local_pins_pub_key_and_returns_hub_config() {
             "MacBook",
         )
         .await
+        .map(|(hub, _, _)| hub)
         .expect("本机配对应成功");
     server.await.unwrap();
 
@@ -246,7 +247,7 @@ async fn pair_local_dedups_concurrent_calls_and_rejects_connecting_slot() {
     let pool_first = Arc::clone(&pool);
     let first = tokio::spawn(async move {
         pool_first
-            .pair_local(
+            .pair_local_guarded(
                 "本机",
                 "node-dup",
                 "pk",
@@ -255,11 +256,12 @@ async fn pair_local_dedups_concurrent_calls_and_rejects_connecting_slot() {
                 "Mac",
             )
             .await
+            .map(|(hub, _, _)| hub)
     });
     dialer.entered.notified().await;
 
     let second_err = pool
-        .pair_local(
+        .pair_local_guarded(
             "本机",
             "node-dup",
             "pk",
@@ -268,6 +270,7 @@ async fn pair_local_dedups_concurrent_calls_and_rejects_connecting_slot() {
             "Mac",
         )
         .await
+        .map(|(hub, _, _)| hub)
         .expect_err("并发同 Hub pair_local 必须拒绝重入");
     assert!(matches!(
         second_err,
@@ -283,7 +286,7 @@ async fn pair_local_dedups_concurrent_calls_and_rejects_connecting_slot() {
     // 若槽位已进入 Connecting，pair_local 必须拒绝且不得签发重复 Link。
     let _rx = pool.insert_test_slot("node-dup", ConnectionState::Connecting);
     let connecting_err = pool
-        .pair_local(
+        .pair_local_guarded(
             "本机",
             "node-dup",
             "pk",
@@ -292,6 +295,7 @@ async fn pair_local_dedups_concurrent_calls_and_rejects_connecting_slot() {
             "Mac",
         )
         .await
+        .map(|(hub, _, _)| hub)
         .expect_err("Connecting 槽位存在时应拒绝 pair_local");
     assert!(matches!(
         connecting_err,

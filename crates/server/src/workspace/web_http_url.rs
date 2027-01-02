@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::http::Uri;
 
 use crate::workspace::traits::WorkspaceError;
 
-fn has_forbidden_ctrl_or_ws(s: &str) -> bool {
+pub(super) fn has_forbidden_ctrl_or_ws(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 

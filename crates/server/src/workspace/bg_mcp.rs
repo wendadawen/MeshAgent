@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use crate::fs_util::ensure_runtime_subdir;
+use crate::util::optional_positive_usize;
 use crate::workspace::bg_tasks::BackgroundTaskManager;
 use crate::workspace::bg_tasks::guard::{
     DEFAULT_MCP_OUTPUT_MAX_BYTES, IdempotencyCache, ReserveOutcome, validate_request_id,
@@ -433,19 +434,6 @@ fn optional_req_id(args: &Value) -> Result<Option<&str>, String> {
         return Err("client_request_id 必须是字符串".to_owned());
     };
     validate_request_id(Some(raw))
-}
-
-fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
-    let Some(val) = args.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let Some(n) = val.as_u64().filter(|&n| n >= 1) else {
-        return Err(format!("参数 {key} 必须为 >= 1 的正整数"));
-    };
-    Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
 }
 
 /// 零堆分配计算单个 Unicode 字符在 JSON 字符串字面量中转义后的字节长度。

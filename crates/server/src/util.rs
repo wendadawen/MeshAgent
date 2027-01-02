@@ -152,6 +152,23 @@ impl KeyedLocks {
     }
 }
 
+/// 读取可选的正整数参数（缺省或 `null` 返回 `None`，非正整数报错）。
+pub(crate) fn optional_positive_usize(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64().filter(|&n| n >= 1) else {
+        return Err(format!("参数 {key} 必须为 >= 1 的正整数"));
+    };
+    Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

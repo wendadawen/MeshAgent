@@ -8,16 +8,19 @@ use mesh_protocol::{CollabTurnStatus, ModelInfo, PermissionMode, ProviderKind, S
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::sessions::{CreateChildParams, SessionError, normalize_model_options};
+use crate::sessions::{
+    CreateChildParams, SessionError, normalize_model_options, reject_system_dir,
+};
 use crate::team::payload_cap::{
     MAX_TOOL_JSON_BYTES, bound_list_children_payload, bound_read_child_payload,
 };
 use crate::team::validate::{
     ChildOrphanGuard, archive_failed_child, optional_strict_bool, optional_strict_str,
-    reject_system_dir, required_strict_str, strip_forbidden_text_chars, truncate_json_escaped_tail,
+    required_strict_str, strip_forbidden_text_chars, truncate_json_escaped_tail,
     validate_explicit_title, validate_model_option_choices, validate_text_len,
 };
 use crate::team::{TeamCoordinator, compact_inline};
+use crate::util::optional_positive_usize;
 use crate::workspace::bg_tasks::guard::{
     DEFAULT_MCP_OUTPUT_MAX_BYTES, validate_request_id, with_next_hint,
 };
@@ -590,17 +593,4 @@ fn default_child_title(task: &str) -> String {
     } else {
         out
     }
-}
-
-fn optional_positive_usize(args: &Value, key: &str) -> Result<Option<usize>, String> {
-    let Some(val) = args.get(key) else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
-    }
-    let Some(n) = val.as_u64().filter(|&n| n >= 1) else {
-        return Err(format!("参数 {key} 必须为 >= 1 的正整数"));
-    };
-    Ok(Some(usize::try_from(n).unwrap_or(usize::MAX)))
 }
