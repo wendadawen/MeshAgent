@@ -400,6 +400,8 @@ impl SessionManager {
                 .await
                 .map(|_| ());
         }
+        // 父会话代答不是用户动作，不改变排序。
+        let by_user = expected_parent.is_none();
         if is_deferred {
             if is_busy(live.inner.lock().await.session.status) {
                 {
@@ -419,7 +421,12 @@ impl SessionManager {
                 )
                 .await?
                 {
-                    SteerOutcome::Steered => return Ok(()),
+                    SteerOutcome::Steered => {
+                        if by_user {
+                            self.bump_after_user_input(&live).await;
+                        }
+                        return Ok(());
+                    }
                     SteerOutcome::SteeredPersistFailed(err) => return Err(err),
                     SteerOutcome::NotSteered => {}
                 }
@@ -434,9 +441,14 @@ impl SessionManager {
                     Some(question_id),
                 )
                 .await?;
+                if by_user {
+                    self.bump_after_user_input(&live).await;
+                }
             } else {
+                let bump = self.begin_user_bump(&live).await;
                 let spec = TurnSpec::chat(answer, Vec::new(), is_top_level)
-                    .with_answering_question(question_id);
+                    .with_answering_question(question_id)
+                    .with_user_message_bump(bump.pinned_at);
                 launch_turn(&self.engine, &live, spec).await?;
             }
             return Ok(());
@@ -494,6 +506,9 @@ impl SessionManager {
             },
         )
         .await?;
+        if by_user {
+            self.bump_after_user_input(&live).await;
+        }
         Ok(())
     }
 }

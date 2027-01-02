@@ -42,6 +42,13 @@ pub struct CreateParams {
     pub permission: Option<PermissionMode>,
 }
 
+/// 一次用户输入的排序推进。
+pub(in crate::sessions) struct UserBump<'a> {
+    _guard: Option<tokio::sync::MutexGuard<'a, ()>>,
+    pub(in crate::sessions) pinned_at: Option<i64>,
+    now: i64,
+}
+
 impl SessionManager {
     /// 浏览目录不等于能用它启动 Agent。预选和实际创建都按真实路径校验，并返回规范化绝对路径。
     pub(crate) async fn validate_project_dir(&self, dir: &str) -> Result<String, SessionError> {
@@ -133,8 +140,41 @@ impl SessionManager {
         Ok(self.engine.enrich(session).await)
     }
 
+    /// 用户主动发来内容（消息或回答）时把会话顶到最前；置顶会话同时顶到置顶区首位。
+    /// 返回值须持有到写入完成，防止与手动重排交错。
+    pub(in crate::sessions) async fn begin_user_bump(
+        &self,
+        live: &crate::sessions::live::LiveSession,
+    ) -> UserBump<'_> {
+        let (id, is_top_level, pinned_at) = {
+            let session = &live.inner.lock().await.session;
+            (
+                session.id.clone(),
+                session.parent_id.is_none(),
+                session.pinned_at,
+            )
+        };
+        let guard = if pinned_at.is_some() {
+            Some(self.reorder_pin_lock.lock().await)
+        } else {
+            None
+        };
+        let now = crate::util::now_ms();
+        let pinned_at = if is_top_level {
+            self.resolve_user_message_pinned_at(&id, pinned_at, now)
+                .await
+        } else {
+            None
+        };
+        UserBump {
+            _guard: guard,
+            pinned_at,
+            now,
+        }
+    }
+
     /// 计算顶层已置顶会话在用户主动发消息后的新 `pinned_at`（已在首位则保持不变，否则上浮到首位）。
-    pub(in crate::sessions) async fn resolve_user_message_pinned_at(
+    async fn resolve_user_message_pinned_at(
         &self,
         session_id: &str,
         current_pinned_at: Option<i64>,
@@ -154,20 +194,21 @@ impl SessionManager {
         }
     }
 
-    /// 忙态用户发消息（插话或排队）后立即推进 `last_user_message_at` 与已置顶排序，不等待本轮结束。
-    pub(in crate::sessions) async fn record_busy_user_message_ts(
+    /// 忙时收下用户输入（插话、排队或答复）后立即顶到最前，不等本轮结束。
+    /// 收下之后才取锁，等待驱动期间不占用全局排序锁。
+    pub(in crate::sessions) async fn bump_after_user_input(
         &self,
         live: &crate::sessions::live::LiveSession,
-        bumped_pinned_at: Option<i64>,
-        now: i64,
     ) {
+        let bump = self.begin_user_bump(live).await;
+        let now = bump.now;
         if let Err(err) = live
             .commit_session_update(
                 &self.engine,
                 |state| {
                     let mut next = state.session.clone();
                     next.last_user_message_at = next.last_user_message_at.max(now);
-                    if let Some(pin) = bumped_pinned_at
+                    if let Some(pin) = bump.pinned_at
                         && next.pinned_at.is_some()
                     {
                         next.pinned_at = Some(pin);
