@@ -1,8 +1,8 @@
 // 输入舱：排队胶囊、待发图片、自动增高的输入框、@ 文件提及与底部工具栏。
 
-import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState, type RefObject } from "react";
 import { ImageAttachments } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { hasBlockingOverlay, useCompositionGuard } from "../../components/keys";
 import { setPermission } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { VENDOR_NAME } from "../../lib/format";
@@ -73,6 +73,42 @@ function shouldKeepCurrentFocus(inputEl: HTMLTextAreaElement | null): boolean {
       'aside, [role="search"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-mesh-popover]',
     ),
   );
+}
+
+/** 桌面端看消息时不用再点回输入框：点过消息区就把光标还回去；选中文字时不动，开始打字再聚焦。 */
+function useTypingFocus(inputRef: RefObject<HTMLTextAreaElement | null>, enabled: boolean) {
+  useEffect(() => {
+    if (!enabled) return;
+    const focusHere = () => {
+      if (isBlockingOverlayOpen() || hasBlockingOverlay()) return;
+      if (shouldKeepCurrentFocus(inputRef.current)) return;
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    let frame = 0;
+    const onClick = (e: MouseEvent) => {
+      // 键盘触发的点击 detail 为 0，焦点留在原按钮上。
+      if (e.detail === 0 || !(e.target instanceof Element)) return;
+      if (!e.target.closest("[data-chat-flow]")) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        // 有待答的提问时数字键要留给选项，等真正打字再聚焦。
+        if (window.getSelection()?.isCollapsed !== false && !hasVisibleDecisionDock()) focusHere();
+      });
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.key.length !== 1 || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === " " && document.activeElement?.matches("button, a, summary, [role]")) return;
+      if (/^[1-9]$/.test(e.key) && hasVisibleDecisionDock()) return;
+      focusHere();
+    };
+    document.addEventListener("click", onClick);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("click", onClick);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [inputRef, enabled]);
 }
 
 export const Composer = memo(
@@ -225,6 +261,8 @@ export const Composer = memo(
       setDraft(sid, next);
       clearComposerInsert(composerInsert.tick);
     }, [composerInsert, sid, hubId, archived, flushText, closeMention]);
+
+    useTypingFocus(input, hasKeyboard && !archived);
 
     const prevFocusTickRef = useRef(focusTick);
     const pendingFocusRafRef = useRef<number | null>(null);

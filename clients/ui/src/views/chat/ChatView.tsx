@@ -459,7 +459,7 @@ function ChatScroll(props: {
       onInputCapture={read}
     >
       <div className={styles.scrollArea}>
-        <div className={styles.scroll} ref={scroll} onScroll={onScroll}>
+        <div className={styles.scroll} ref={scroll} onScroll={onScroll} data-chat-flow="">
           <div className={styles.column}>
             <div className={styles.flow} ref={flow}>
               <Flow
