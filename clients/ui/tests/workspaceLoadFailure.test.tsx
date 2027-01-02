@@ -51,7 +51,7 @@ describe("工作区读取失败", () => {
     expect(useMesh.getState().toasts).toHaveLength(0);
   });
 
-  it("翻页失败在列表底部写原因，回滚重读成功后提示仍在", async () => {
+  it("翻页失败只在列表底部提示一次，不另发重读", async () => {
     const commits = Array.from({ length: 80 }, (_, i) => ({
       sha: String(i).padStart(40, "0"),
       short_sha: String(i).padStart(7, "0"),
@@ -70,9 +70,14 @@ describe("工作区读取失败", () => {
 
     render(<GitTab session={session} />);
     fireEvent.click(await screen.findByRole("button", { name: "加载更多" }));
-    await waitFor(() => expect(load).toHaveBeenCalledTimes(3));
-    expect(screen.getByRole("alert").textContent).toContain("读取超时");
-    expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toContain("读取超时");
+    await act(async () => undefined);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(load).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(load.mock.calls.map((call) => call[1])).toEqual([80, 140, 140]);
     expect(useMesh.getState().toasts).toHaveLength(0);
   });
 
