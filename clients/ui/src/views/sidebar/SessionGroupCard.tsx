@@ -4,6 +4,7 @@ import { useMemo, type ReactNode, type RefObject } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem } from "../../components/overlays";
+import { homePath } from "../../lib/format";
 import { openNewChat } from "../../state/actions";
 import { attentionOf } from "../../state/triage";
 import { needsUser, type Session } from "../../state/types";
@@ -158,7 +159,7 @@ export function SessionGroupCard(props: {
           ) : null}
         </button>
         {menu.open ? (
-          <PressMenu title={g.name} label="项目操作" onClose={closeMenu}>
+          <PressMenu title={g.dir ? homePath(g.dir) : g.name} label="项目操作" onClose={closeMenu}>
             <MenuItem
               icon="archive"
               disabled={!props.online || props.checkingArchive}

@@ -295,6 +295,21 @@ describe("Sidebar、SessionList、SessionGroupCard、搜索与 PinnedList", () =
     expect(bigBtn.getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("不同位置的同名项目补上级目录区分，不重名的仍只显示目录名", () => {
+    const at = (id: string, cwd: string) => testSession({ id, title: id, cwd });
+    useMesh.setState({
+      sessions: [
+        at("a", "/Users/me/work/repo"),
+        at("b", "/Users/me/tmp/repo"),
+        at("c", "/Users/me/code/solo"),
+      ],
+    });
+    render(<SessionList query="" narrow={false} />);
+    for (const name of ["work/repo", "tmp/repo", "solo"]) {
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    }
+  });
+
   it("归档确认框打开期锁住旁路归档，剔除远端已归档会话，epoch 变更提示用户", async () => {
     const s1 = testSession({ id: "a1", title: "活跃一", cwd: "/repo/a", status: "running" });
     const s2 = testSession({ id: "a2", title: "活跃二", cwd: "/repo/a", status: "running" });

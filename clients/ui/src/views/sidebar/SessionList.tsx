@@ -5,7 +5,7 @@ import { useMountedRef } from "../../components/asyncHooks";
 import { archive, ensureLoaded, pin, reorderPinned, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { escapeCssIdent } from "../../lib/utils";
-import { baseName, titleOf } from "../../lib/format";
+import { baseName, homePath, titleOf } from "../../lib/format";
 import { sessionById, sessionGroups } from "../../state/sessionIndex";
 import { toast, useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
@@ -53,6 +53,14 @@ function groupByDir(list: Session[]): SessionGroup[] {
     map.set(key, g);
   }
   const groups = [...map.values()];
+  // 不同目录重名时补上级目录，直到能区分开。
+  for (let depth = 2; depth <= 8; depth += 1) {
+    const clashes = groups.filter((g) => groups.some((x) => x !== g && x.name === g.name));
+    if (clashes.length === 0) break;
+    for (const g of clashes) {
+      if (g.dir) g.name = homePath(g.dir).split("/").slice(-depth).join("/");
+    }
+  }
   return [...groups.filter((g) => g.dir !== null), ...groups.filter((g) => g.dir === null)];
 }
 
