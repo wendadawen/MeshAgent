@@ -306,7 +306,7 @@ pub(super) fn render_event_summary<'a>(
                     }
                 }
             }
-            Event::UserMessage { text, images } | Event::UserSteered { text, images, .. } => {
+            Event::UserMessage { text, images, .. } | Event::UserSteered { text, images, .. } => {
                 flush_reply(
                     &mut blocks,
                     &mut flushed_replies,

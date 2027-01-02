@@ -84,20 +84,20 @@ describe("useNavHistory 纯栈状态机与快捷键匹配", () => {
     ).toBeNull();
   });
 
-  it("isMacPlatform 严格以 capabilities().platform 为单一真源，不被死属性或 iPadOS 桌面 UA 误导", () => {
+  it("isMacPlatform 严格以 capabilities().platform 为单一真源，不被死属性误导", () => {
     const baseCaps = connection.capabilities();
     const capsSpy = vi.spyOn(connection, "capabilities");
     const origPlatform = document.documentElement.dataset.platform;
     const origNavPlatform = navigator.platform;
     try {
-      // 模拟 iPadOS 桌面模式（navigator.platform 为 MacIntel）且根元素挂着遗留 data-platform="macos"
+      // 模拟 navigator.platform 为 MacIntel 且根元素挂着遗留 data-platform="macos"
       document.documentElement.dataset.platform = "macos";
       Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
 
       capsSpy.mockReturnValue({ ...baseCaps, platform: "macos" });
       expect(isMacPlatform()).toBe(true);
 
-      for (const platform of ["windows", "linux", "ios", "android", "web"] as const) {
+      for (const platform of ["windows", "linux", "android", "web"] as const) {
         capsSpy.mockReturnValue({ ...baseCaps, platform });
         expect(isMacPlatform()).toBe(false);
       }

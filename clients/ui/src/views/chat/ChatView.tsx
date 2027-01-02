@@ -1,7 +1,6 @@
 // 对话页：顶栏 + 消息流 + 底部悬浮输入舱；不在底部时显示「回到底部 / 新消息」胶囊。
 
 import {
-  type CompositionEvent as ReactCompositionEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
@@ -87,7 +86,7 @@ export function ChatView(props: { narrow: boolean; collapsed: boolean; onExpand:
     if (sessionId && connected && docVisible && !loaded && !loadError) void ensureLoaded(sessionId);
   }, [sessionId, connected, docVisible, loaded, loadError, loadGen]);
 
-  if (start) return <NewChat key={start.key} draft={start} {...props} />;
+  if (start) return <NewChat key={start.id} draft={start} {...props} />;
   if (!session) {
     return (
       <section className={styles.chat}>
@@ -136,7 +135,6 @@ function ActiveChatView(props: {
   const narrowRef = useRef(props.narrow);
   narrowRef.current = props.narrow;
   const lastFocusRef = useRef<HTMLElement | null>(null);
-  const compEndAtRef = useRef<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusTick, setSearchFocusTick] = useState(0);
   const [searchSnap, setSearchSnap] = useState<ChatSearchSnapshot>(EMPTY_CHAT_SEARCH_SNAPSHOT);
@@ -245,29 +243,10 @@ function ActiveChatView(props: {
     };
   }, [searchOpen, closeSearch, canCloseSearchOnEsc]);
 
-  const onSearchCompositionStart = useCallback(() => {
-    compEndAtRef.current = null;
-  }, []);
-
-  const onSearchCompositionEnd = useCallback((e: ReactCompositionEvent<HTMLElement>) => {
-    compEndAtRef.current = e.timeStamp;
-  }, []);
-
   const onSearchEscCapture = useCallback(
     (e: ReactKeyboardEvent<HTMLElement>) => {
-      if (e.key !== "Escape") {
-        compEndAtRef.current = null;
-        return;
-      }
-      if (!searchOpen || e.defaultPrevented || isNativeImeEvent(e.nativeEvent)) {
-        compEndAtRef.current = null;
-        return;
-      }
-      if (compEndAtRef.current !== null) {
-        const delta = e.timeStamp - compEndAtRef.current;
-        compEndAtRef.current = null;
-        if (delta >= 0 && delta <= 24) return;
-      }
+      if (e.key !== "Escape" || !searchOpen) return;
+      if (e.defaultPrevented || isNativeImeEvent(e.nativeEvent)) return;
       const target = e.target;
       if (
         target instanceof Element &&
@@ -297,13 +276,7 @@ function ActiveChatView(props: {
   const collabRail = useChatCollabRail(session, props.narrow);
 
   return (
-    <section
-      ref={sectionRef}
-      className={styles.chat}
-      onCompositionStartCapture={onSearchCompositionStart}
-      onCompositionEndCapture={onSearchCompositionEnd}
-      onKeyDownCapture={onSearchEscCapture}
-    >
+    <section ref={sectionRef} className={styles.chat} onKeyDownCapture={onSearchEscCapture}>
       <TopBar
         session={session}
         narrow={props.narrow}
@@ -364,19 +337,8 @@ function ChatScroll(props: {
   const connected = useMesh((s) => s.connection.state === "connected");
   const loadError = useMesh((s) => s.sessionLoadErrors[props.session.id] ?? null);
   const narrowView = useMesh((s) => s.narrowView);
-  const prevNarrowViewRef = useRef(narrowView);
   const pageActive = !props.narrow || narrowView === "chat";
 
-  // 窄屏从当前可见对话返回会话列表（如系统返回手势）时主动消读，防止列表页残留未读绿点。
-  useEffect(() => {
-    const prev = prevNarrowViewRef.current;
-    prevNarrowViewRef.current = narrowView;
-    if (!props.narrow || prev !== "chat" || narrowView !== "list") return;
-    const s = useMesh.getState();
-    if (s.mode === "chat" && s.activeId === props.session.id && !s.dialog && !s.lightbox) {
-      void markSessionRead(props.session.id);
-    }
-  }, [props.narrow, narrowView, props.session.id]);
   const read = useCallback(() => {
     const s = useMesh.getState();
     const target = s.notificationTarget;

@@ -36,6 +36,8 @@ fn sample_session() -> Session {
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: true,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         last_user_message_at: 0,
     }
@@ -59,6 +61,7 @@ fn queued(id: &str) -> QueuedMessage {
         id: id.into(),
         text: id.into(),
         images: Vec::new(),
+        send_key: None,
     }
 }
 

@@ -9,7 +9,6 @@ import * as workspace from "../src/state/workspace";
 import { FileDiffView } from "../src/views/workspace/FileDiffView";
 import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { FilesTab } from "../src/views/workspace/FilesTab";
-import { FilterInput } from "../src/components/FilterInput";
 import { GitCommitFilesPanel } from "../src/views/workspace/GitCommitDetail";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "../src/views/workspace/GitDiffPanes";
 import { GitTab } from "../src/views/workspace/GitTab";
@@ -254,53 +253,5 @@ describe("文件预览 Diff 回切与输入法同帧拦截", () => {
 
     openWorkspaceFile(session.id, "README.md");
     expect(await screen.findByRole("heading", { name: "文档标题" })).toBeTruthy();
-  });
-
-  it("FilterInput 接入 useCompositionGuard 拦截中文输入法同帧伴随 Enter 与 Escape", () => {
-    // 1) FilterInput: compositionend 后 24ms 内的伴随 Escape 不清空输入、伴随 Enter 不误触发外部 onKeyDown
-    let filterVal = "已输入关键词";
-    const onFilterChange = vi.fn((next: string) => {
-      filterVal = next;
-    });
-    const onFilterKeyDown = vi.fn();
-    const filterView = render(
-      <FilterInput
-        value={filterVal}
-        placeholder="过滤…"
-        onChange={onFilterChange}
-        onKeyDown={onFilterKeyDown}
-      />,
-    );
-    const filterInput = screen.getByPlaceholderText("过滤…");
-
-    const fireTimed = (el: Element, ev: Event, timeStamp: number) => {
-      Object.defineProperty(ev, "timeStamp", { value: timeStamp });
-      act(() => {
-        el.dispatchEvent(ev);
-      });
-    };
-
-    fireEvent.compositionStart(filterInput);
-    const compEnd1 = new CompositionEvent("compositionend", { bubbles: true });
-    fireTimed(filterInput, compEnd1, 1000);
-    const postEsc = new KeyboardEvent("keydown", {
-      key: "Escape",
-      bubbles: true,
-      cancelable: true,
-    });
-    fireTimed(filterInput, postEsc, 1010);
-    expect(onFilterKeyDown).not.toHaveBeenCalled();
-    expect(onFilterChange).not.toHaveBeenCalled();
-
-    // 紧随其后的真实用户 Escape 正常清空过滤词
-    const realEsc = new KeyboardEvent("keydown", {
-      key: "Escape",
-      bubbles: true,
-      cancelable: true,
-    });
-    fireTimed(filterInput, realEsc, 1050);
-    expect(onFilterKeyDown).toHaveBeenCalledTimes(1);
-    expect(onFilterChange).toHaveBeenCalledWith("");
-    filterView.unmount();
   });
 });

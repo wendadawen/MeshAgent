@@ -183,6 +183,8 @@ impl SessionManager {
             context_limit: 0,
             auto_compact_threshold: None,
             process_alive: false,
+            active_bg_tasks: 0,
+            running_commands: 0,
             pending_summary: None,
             created_at: now,
             updated_at: now,

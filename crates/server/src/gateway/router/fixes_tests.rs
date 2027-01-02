@@ -212,12 +212,14 @@ async fn archived_sessions_reject_mutating_and_sandbox_creating_routes() -> Test
         Command::CancelQueuedMessage {
             session_id: archived.id.clone(),
             queue_id: "q1".into(),
+            idempotency_key: None,
         },
         Command::RespondApproval {
             session_id: archived.id.clone(),
             approval_id: "a1".into(),
             decision: ApprovalDecision::Allow,
             reason: None,
+            idempotency_key: None,
         },
         Command::BgTaskStop {
             session_id: archived.id.clone(),
@@ -467,6 +469,7 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
                     approval_id: "ap1".into(),
                     decision: ApprovalDecision::Deny,
                     reason: Some(huge.clone()),
+                    idempotency_key: None,
                 },
             )
             .await
@@ -488,6 +491,7 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
                         option_ids: vec![],
                         text: huge
                     }],
+                    idempotency_key: None,
                 },
             )
             .await
@@ -586,5 +590,123 @@ async fn reorder_pinned_caps_length_deduplicates_and_detached_writes_recheck_lin
     let stored = state.sessions.get_session(&s1.id).await?;
     assert_ne!(stored.title, "不应该生效");
     assert!(!stored.archived);
+    Ok(())
+}
+
+/// 回包在断线时丢失，客户端用同一个键补发：只执行一次，并拿到第一次的结果。
+#[tokio::test]
+async fn resent_decisions_and_queue_actions_return_the_first_result() -> TestResult {
+    use mesh_protocol::{Event, QuestionAnswer, Reply};
+
+    let (_dir, state) = test_app_state().await?;
+    let (link, _) = pair_link(&state, "测试端").await;
+    let principal = Principal { link_id: link.id };
+    let sid = new_test_session(&state).await.id;
+    let mut events = state.sessions.subscribe();
+    let call = |command: Command| {
+        dispatch(
+            &state,
+            uuid::Uuid::nil(),
+            Some(&principal),
+            "local",
+            command,
+        )
+    };
+    let twice = |command: Command| async {
+        let first = call(command.clone()).await;
+        let second = call(command).await;
+        assert_eq!(first, second);
+        match first {
+            RpcResult::Ok(reply) => Ok(*reply),
+            RpcResult::Err(err) => Err(err.detail),
+        }
+    };
+    let send = |text: &str, images: Vec<ImageAttachment>| Command::SendMessage {
+        session_id: sid.clone(),
+        text: text.into(),
+        images,
+        steer: false,
+        turn_id: None,
+        idempotency_key: None,
+    };
+    let key = |k: &str| Some(k.to_owned());
+
+    call(send("[steps][ask_question]|[need_approval]|[slow]", vec![])).await;
+    let (question, item) = crate::gateway::tests::within(async {
+        loop {
+            if let Ok(env) = events.recv().await
+                && let Event::QuestionRequested { request } = env.event
+            {
+                break (request.id, request.items[0].id.clone());
+            }
+        }
+    })
+    .await;
+    // 大于常规回包的图片：撤回结果也必须记得住。
+    let image = ImageAttachment {
+        name: "大图.png".into(),
+        mime_type: "image/png".into(),
+        data_base64: format!("iVBORw0KGgoA{}", "AAAA".repeat(300 * 1024)),
+    };
+    call(send("撤回我", vec![image.clone()])).await;
+    call(send("先发我", vec![])).await;
+    let queue = state.sessions.get_session_detail(&sid, None).await?.queue;
+    let Reply::QueuedMessage { message } = twice(Command::CancelQueuedMessage {
+        session_id: sid.clone(),
+        queue_id: queue[0].id.clone(),
+        idempotency_key: key("cancel"),
+    })
+    .await?
+    else {
+        return Err("撤回应带回原消息".into());
+    };
+    assert_eq!(
+        (message.text.as_str(), &message.images),
+        ("撤回我", &vec![image])
+    );
+
+    let answer = |text: &str| Command::RespondQuestion {
+        session_id: sid.clone(),
+        question_id: question.clone(),
+        answer: vec![QuestionAnswer {
+            item_id: item.clone(),
+            option_ids: vec![],
+            text: text.into(),
+        }],
+        idempotency_key: key("answer"),
+    };
+    assert_eq!(twice(answer("好")).await?, Reply::Ok);
+    assert_eq!(
+        err_code(call(answer("换个答案")).await),
+        Some(ErrorCode::InvalidInput)
+    );
+    let approval = crate::gateway::tests::within(async {
+        loop {
+            if let Ok(env) = events.recv().await
+                && let Event::ApprovalRequested { request } = env.event
+            {
+                break request.id;
+            }
+        }
+    })
+    .await;
+    let approve = Command::RespondApproval {
+        session_id: sid.clone(),
+        approval_id: approval,
+        decision: ApprovalDecision::Allow,
+        reason: None,
+        idempotency_key: key("approve"),
+    };
+    assert_eq!(twice(approve).await?, Reply::Ok);
+    let promote = Command::PromoteQueuedMessage {
+        session_id: sid.clone(),
+        queue_id: queue[1].id.clone(),
+        idempotency_key: key("promote"),
+    };
+    assert_eq!(
+        twice(promote).await?,
+        Reply::MessageAccepted { queued: false }
+    );
+    state.sessions.shutdown_all().await;
     Ok(())
 }

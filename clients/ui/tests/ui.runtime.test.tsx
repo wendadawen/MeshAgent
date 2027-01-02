@@ -161,7 +161,7 @@ describe("核心页面与状态机运行时防回归", () => {
 
       render(
         <NewChat
-          draft={{ key: "local", dir: null, noDir: true }}
+          draft={{ key: "new-chat", id: "local", dir: null, noDir: true }}
           narrow
           collapsed={false}
           onExpand={() => {}}

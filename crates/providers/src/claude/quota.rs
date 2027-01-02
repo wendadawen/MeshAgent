@@ -24,9 +24,9 @@ use crate::quota::{
 };
 use crate::traits::ProviderQuotaSnapshot;
 
-/// 严格小于 `ProviderRegistry::QUOTA_PROBE_TIMEOUT`（12s）：状态检查 3s + 轻量探针余量共 <= 10s。
+/// 登录检查与轻量探针共用的时限。加上随后的网关查询仍小于 `QUOTA_PROBE_TIMEOUT`。
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
-const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const QUOTA_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 流式限额缓存新鲜窗：与注册表探测周期一致（60s），超时回退保留 `stale: Some(true)` 不覆写磁盘新快照。
 const STREAM_FRESH_WINDOW_MS: i64 = 60_000;
 
@@ -228,7 +228,7 @@ pub(super) async fn probe_claude_quota(
         return snapshot;
     }
     if skip_usage_probe {
-        return try_probe_custom_gateway(snapshot, cache, config_dir.as_deref(), deadline).await;
+        return try_probe_custom_gateway(snapshot, cache, config_dir.as_deref()).await;
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let probe = if !remaining.is_zero() {
@@ -241,7 +241,7 @@ pub(super) async fn probe_claude_quota(
         .is_some_and(|snap| snap.usage_confirmed_unavailable);
     let snapshot = finalize_quota_after_probe(snapshot, cache, init_cache, probe);
     if confirmed_unavailable {
-        return try_probe_custom_gateway(snapshot, cache, config_dir.as_deref(), deadline).await;
+        return try_probe_custom_gateway(snapshot, cache, config_dir.as_deref()).await;
     }
     snapshot
 }
@@ -280,14 +280,11 @@ async fn try_probe_custom_gateway(
     snapshot: ProviderQuotaSnapshot,
     cache: &ClaudeQuotaCache,
     config_dir: Option<&Path>,
-    deadline: tokio::time::Instant,
 ) -> ProviderQuotaSnapshot {
     let Some(gw_cfg) = resolve_custom_gateway_config(config_dir) else {
         return snapshot;
     };
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let timeout = remaining.min(GATEWAY_USAGE_TIMEOUT);
-    let outcome = probe_gateway_usage(&gw_cfg, timeout).await;
+    let outcome = probe_gateway_usage(&gw_cfg, GATEWAY_USAGE_TIMEOUT).await;
     apply_gateway_usage_outcome(snapshot, cache, outcome)
 }
 

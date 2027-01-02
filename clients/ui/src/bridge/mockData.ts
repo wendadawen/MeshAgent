@@ -154,6 +154,8 @@ export function makeSession(
     context_used: 0,
     context_limit: 0,
     process_alive: false,
+    active_bg_tasks: 0,
+    running_commands: 0,
     created_at: now - 3_600_000,
     updated_at: now - 120_000,
     ...partial,

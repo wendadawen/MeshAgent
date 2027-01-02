@@ -441,3 +441,101 @@ async fn crash_releases_unconfirmed_answer_for_live_catchup() -> TestResult {
     ));
     Ok(())
 }
+
+/// 空闲开新一轮、插话、排队、直接答复四条路径：首页提示随第一次状态更新消失，会话顶到最前，
+/// 两个查询接口都不再要求回答。
+#[tokio::test]
+async fn answering_clears_home_summary_and_moves_session_up() -> TestResult {
+    use mesh_protocol::QuestionRequest;
+    for (running, native_steer, deferred) in [
+        (false, false, true),
+        (true, true, true),
+        (true, false, true),
+        (true, false, false),
+    ] {
+        let case = format!("运行中={running} 插话={native_steer} 异步={deferred}");
+        let mut cfg = FakeDriverConfig::new(ProviderKind::Mock);
+        cfg.native_steer = native_steer;
+        cfg.turn_hook = Some(Arc::new(|ctx| {
+            ctx.emit(DriverEvent::TextDelta { text: "答".into() });
+            Ok(true)
+        }));
+        let steered = Arc::clone(&cfg.steered);
+        let hub = crate::sessions::test_support::TestHub::with_drivers(
+            "answer-bump",
+            vec![Arc::new(FakeDriver::from_config(cfg)) as Arc<dyn SessionDriver>],
+        )
+        .await?;
+        let m = &hub.manager;
+        let sid = m
+            .create_session(super::extra::mock_params(hub.cwd(), None, None))
+            .await?
+            .id;
+        let other = m
+            .create_session(super::extra::mock_params(hub.cwd(), None, None))
+            .await?
+            .id;
+        m.pin_session(&sid, true).await?;
+        m.pin_session(&other, true).await?;
+        if running {
+            let mut rx = m.subscribe();
+            m.send_message(&sid, "开始", vec![], false).await?;
+            wait_event(&mut rx, |ev| matches!(ev, Event::TextDelta { .. })).await?;
+        }
+        let DriverEvent::QuestionRequested { items, .. } = ask() else {
+            return Err("夹具不是提问".into());
+        };
+        {
+            let live = m.live_for(&sid).await?;
+            let mut state = live.inner.lock().await;
+            state.pending_questions.push(QuestionRequest {
+                id: "q".into(),
+                session_id: sid.clone(),
+                items,
+                deferred,
+                awaiting_parent: false,
+                created_at: 1,
+            });
+            crate::sessions::pump::sync_pending_summary(&mut state);
+            assert!(state.session.pending_summary.is_some());
+            state.session.last_user_message_at = 1;
+        }
+        let mut rx = m.subscribe();
+        m.respond_question(&sid, "q", "乙").await?;
+        let mut first = None;
+        wait_event(&mut rx, |ev| {
+            if let Event::SessionUpdated { session } = ev
+                && session.id == sid
+            {
+                first.get_or_insert(session.pending_summary.clone());
+                return session.last_user_message_at > 1;
+            }
+            false
+        })
+        .await?;
+        assert_eq!(first, Some(None), "{case}：首页提示应立即消失");
+        let sessions = m.list_sessions(false).await?;
+        let pin = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.pinned_at)
+        };
+        assert!(pin(&sid) > pin(&other), "{case}：应顶到置顶区首位");
+        assert!(m.list_pending().await.1.is_empty(), "{case}");
+        let detail = m.get_session_detail(&sid, None).await?;
+        assert!(detail.pending_questions.is_empty(), "{case}");
+        assert_eq!(
+            steered.lock().await.len(),
+            usize::from(native_steer),
+            "{case}"
+        );
+        assert_eq!(
+            detail.queue.len(),
+            usize::from(running && deferred && !native_steer),
+            "{case}"
+        );
+        m.shutdown_all().await;
+    }
+    Ok(())
+}

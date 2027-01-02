@@ -5,17 +5,8 @@ import { parseLocalRecord, readLocalRawResult } from "../src/state/boundedStorag
 import {
   clearPersistedDraftsForHub,
   flushPersistedDrafts,
-  loadPersistedHubDraft,
-  persistHubDraft,
   resetPersistedDraftsForTest,
-  subscribePersistedDrafts,
 } from "../src/state/draftPersistence";
-import {
-  restoreFailedNewChatDraft,
-  stashCurrentNewChat,
-  switchHubDrafts,
-  syncHubDraftText,
-} from "../src/state/drafts";
 import { normalizeModelPrefs } from "../src/state/modelPrefs";
 import { SIZE, usePrefs } from "../src/state/prefs";
 import {
@@ -25,7 +16,7 @@ import {
   resetQuestionDraftsForTest,
 } from "../src/state/questionDrafts";
 import { useMesh } from "../src/state/store";
-import { draftOf, openWorkspaceTab } from "../src/state/ui";
+import { saveDraftText, savedDraftText } from "./fixtures/drafts";
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -46,7 +37,7 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
   it("瞬态 SecurityError 保留内存草稿、parseLocalRecord 拒数组、键编码隔离 \\0 与原型污染防护", () => {
     vi.useFakeTimers();
     vi.setSystemTime(10_000);
-    persistHubDraft("h1", "s1", "keep-draft");
+    saveDraftText("h1", "s1", "keep-draft");
     patchQuestionDraft("h1", "s1", "q1", { singleDraft: "keep-question" });
     flushQuestionDrafts();
 
@@ -61,11 +52,11 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
       return origGet.call(this, k);
     });
     expect(readLocalRawResult("meshagent:drafts:v1")).toEqual({ ok: false });
-    expect(loadPersistedHubDraft("h1", "s1")).toBe("keep-draft");
+    expect(savedDraftText("h1", "s1")).toBe("keep-draft");
     expect(getQuestionDraft("h1", "s1", "q1").singleDraft).toBe("keep-question");
     flushPersistedDrafts();
     flushQuestionDrafts();
-    expect(loadPersistedHubDraft("h1", "s1")).toBe("keep-draft");
+    expect(savedDraftText("h1", "s1")).toBe("keep-draft");
     expect(getQuestionDraft("h1", "s1", "q1").singleDraft).toBe("keep-question");
     getSpy.mockRestore();
 
@@ -81,18 +72,18 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
       '{"__proto__":{"polluted":true},"hub-a":{"s1":{"text":"old","updatedAt":1e309}}}',
     );
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-    expect(loadPersistedHubDraft("hub-a", "s1")).toBe("old");
+    expect(savedDraftText("hub-a", "s1")).toBe("old");
 
-    persistHubDraft("toString", "s1", "safe");
+    saveDraftText("toString", "s1", "safe");
     expect(Object.prototype.toString).toBe(origToString);
-    expect(loadPersistedHubDraft("toString", "s1")).toBe("safe");
+    expect(savedDraftText("toString", "s1")).toBe("safe");
 
-    persistHubDraft("a\0b", "c", "first");
+    saveDraftText("a\0b", "c", "first");
     vi.setSystemTime(10_010);
-    persistHubDraft("a", "b\0c", "second");
+    saveDraftText("a", "b\0c", "second");
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("a\0b", "c")).toBe("first");
-    expect(loadPersistedHubDraft("a", "b\0c")).toBe("second");
+    expect(savedDraftText("a\0b", "c")).toBe("first");
+    expect(savedDraftText("a", "b\0c")).toBe("second");
 
     // 限制远未来 updatedAt 不得永久置顶 LRU
     resetPersistedDraftsForTest();
@@ -104,10 +95,10 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
       seed.h1![`s${i}`] = { text: `t${i}`, updatedAt: 1_000_000 + i };
     }
     window.localStorage.setItem("meshagent:drafts:v1", JSON.stringify(seed));
-    persistHubDraft("h1", "new-one", "fresh");
+    saveDraftText("h1", "new-one", "fresh");
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("h1", "pinned-bad")).toBe("");
-    expect(loadPersistedHubDraft("h1", "new-one")).toBe("fresh");
+    expect(savedDraftText("h1", "pinned-bad")).toBe("");
+    expect(savedDraftText("h1", "new-one")).toBe("fresh");
   });
 
   it("多标签不复活已删草稿、跨窗 storage 同步、配额截断保活内存与切 Hub 孤儿清理", () => {
@@ -115,43 +106,31 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
     vi.setSystemTime(10_000);
 
     // 1. 干净态 flush 不写盘、不复活外部已删草稿；已落盘草稿在防抖期被外部删除后不复活，未落盘新建保留
-    persistHubDraft("hub-a", "s1", "已落盘 1");
+    saveDraftText("hub-a", "s1", "已落盘 1");
     window.localStorage.removeItem("meshagent:drafts:v1");
     flushPersistedDrafts();
     expect(window.localStorage.getItem("meshagent:drafts:v1")).toBeNull();
 
     vi.setSystemTime(10_300);
-    persistHubDraft("hub-a", "s1", "旧草稿 1");
+    saveDraftText("hub-a", "s1", "旧草稿 1");
     vi.setSystemTime(10_350);
-    persistHubDraft("hub-a", "s1", "已落盘的防抖改动");
+    saveDraftText("hub-a", "s1", "已落盘的防抖改动");
     vi.setSystemTime(10_400);
-    persistHubDraft("hub-a", "s2", "本地未落盘编辑 2");
+    saveDraftText("hub-a", "s2", "本地未落盘编辑 2");
     window.localStorage.setItem("meshagent:drafts:v1", JSON.stringify({}));
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "s1")).toBe("");
-    expect(loadPersistedHubDraft("hub-a", "s2")).toBe("本地未落盘编辑 2");
+    expect(savedDraftText("hub-a", "s1")).toBe("");
+    expect(savedDraftText("hub-a", "s2")).toBe("本地未落盘编辑 2");
 
     clearPersistedDraftsForHub("hub-a");
-    expect(loadPersistedHubDraft("hub-a", "s2")).toBe("");
-
-    // 2. 跨窗 storage 事件触发订阅通知
-    const listener = vi.fn();
-    const off = subscribePersistedDrafts(listener);
-    window.localStorage.setItem(
-      "meshagent:drafts:v1",
-      JSON.stringify({ "hub-a": { s1: { text: "from-other-tab", updatedAt: Date.now() + 100 } } }),
-    );
-    window.dispatchEvent(new StorageEvent("storage", { key: "meshagent:drafts:v1" }));
-    expect(listener).toHaveBeenCalled();
-    expect(loadPersistedHubDraft("hub-a", "s1")).toBe("from-other-tab");
-    off();
+    expect(savedDraftText("hub-a", "s2")).toBe("");
 
     // 3. 配额溢出截断落盘副本时保留完整内存活草稿，且同毫秒淘汰保护当前刚编辑草稿
     resetPersistedDraftsForTest();
     window.localStorage.clear();
     vi.setSystemTime(1_000_000);
-    persistHubDraft("hub-a", "old-1", "a".repeat(200));
-    persistHubDraft("hub-a", "old-2", "b".repeat(200));
+    saveDraftText("hub-a", "old-1", "a".repeat(200));
+    saveDraftText("hub-a", "old-2", "b".repeat(200));
     flushPersistedDrafts();
     const origSet = Storage.prototype.setItem;
     const setSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
@@ -164,9 +143,9 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
       }
       return origSet.call(this, k, v);
     });
-    persistHubDraft("hub-a", "new-active", "keep-me");
+    saveDraftText("hub-a", "new-active", "keep-me");
     flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "new-active")).toBe("keep-me");
+    expect(savedDraftText("hub-a", "new-active")).toBe("keep-me");
 
     resetPersistedDraftsForTest();
     window.localStorage.clear();
@@ -176,90 +155,15 @@ describe("boundedStorage 与 draftPersistence 回归", () => {
       }
       return origSet.call(this, k, v);
     });
-    persistHubDraft("h1", "s-big", "Z".repeat(500));
+    saveDraftText("h1", "s-big", "Z".repeat(500));
     flushPersistedDrafts();
     setSpy.mockRestore();
-    expect(loadPersistedHubDraft("h1", "s-big")).toHaveLength(500);
+    expect(savedDraftText("h1", "s-big")).toHaveLength(500);
     const stored = JSON.parse(window.localStorage.getItem("meshagent:drafts:v1") ?? "{}") as {
       h1?: { "s-big"?: { text: string } };
     };
     expect(stored.h1?.["s-big"]?.text.length ?? 0).toBeGreaterThan(0);
     expect(stored.h1?.["s-big"]?.text.length ?? 0).toBeLessThan(500);
-
-    // 4. switchHubDrafts 同步清除被覆盖的 prevNew.key 持久化条目
-    resetPersistedDraftsForTest();
-    window.localStorage.clear();
-    persistHubDraft("hub-a", "new-old", "orphan");
-    persistHubDraft("hub-a", "new-cur", "active");
-    flushPersistedDrafts();
-    switchHubDrafts(
-      {
-        drafts: { "new-cur": { text: "active", images: [] } },
-        newChat: { key: "new-cur", dir: null, noDir: false },
-        hubDrafts: {
-          "hub-a": { drafts: {}, newChat: { key: "new-old", dir: null, noDir: false } },
-        },
-      },
-      "hub-a",
-      null,
-    );
-    flushPersistedDrafts();
-    expect(loadPersistedHubDraft("hub-a", "new-old")).toBe("");
-    expect(loadPersistedHubDraft("hub-a", "new-cur")).toBe("active");
-  });
-});
-
-describe("drafts 内存生命周期与 ui 原型键防护", () => {
-  it("原型键安全、恢复失败 NewChat 不被其他激活草稿误删、同 Hub 切回保引用", () => {
-    const protoState = {
-      hubId: "toString",
-      hubs: [{ hubId: "toString" }],
-      drafts: {},
-      newChat: { key: "constructor", dir: null, noDir: true },
-      hubDrafts: {},
-    };
-    expect(() => stashCurrentNewChat(protoState)).not.toThrow();
-    expect(() => switchHubDrafts(protoState, "toString", "constructor")).not.toThrow();
-    expect(() => syncHubDraftText(protoState, "toString", "constructor", "hi")).not.toThrow();
-    expect(
-      restoreFailedNewChatDraft(
-        protoState,
-        "toString",
-        { key: "k1", dir: null, noDir: true },
-        { text: "saved", images: [] },
-      ),
-    ).toBeDefined();
-    expect(draftOf("constructor")).toEqual({ text: "", images: [] });
-    expect(() => openWorkspaceTab("toString", "git")).not.toThrow();
-
-    // 存在激活 k2 时恢复失败的 k1，切会话不误删 k1
-    const s = {
-      hubId: "h1",
-      hubs: [{ hubId: "h1" }],
-      drafts: { k2: { text: "typing k2", images: [] } },
-      newChat: { key: "k2", dir: null, noDir: true },
-      hubDrafts: {},
-    };
-    const nextState = {
-      ...s,
-      ...restoreFailedNewChatDraft(
-        s,
-        "h1",
-        { key: "k1", dir: null, noDir: true },
-        { text: "failed k1", images: [] },
-      ),
-    };
-    const finalDrafts: Record<string, { text: string; images: unknown[] }> =
-      stashCurrentNewChat(nextState).drafts ?? nextState.drafts;
-    expect(finalDrafts.k1?.text).toBe("failed k1");
-    expect(finalDrafts.k2?.text).toBe("typing k2");
-
-    // 同 Hub 早返回保留 newChat 与 drafts 引用
-    const newChat = { key: "k1", dir: "/a", noDir: false };
-    const sameHubState = { drafts: { k1: { text: "hello", images: [] } }, newChat, hubDrafts: {} };
-    const sameRes = switchHubDrafts(sameHubState, "h1", "h1");
-    expect(sameRes.newChat).toBe(newChat);
-    expect(sameRes.drafts).toBe(sameHubState.drafts);
   });
 });
 

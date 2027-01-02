@@ -1,5 +1,5 @@
-// 空闲态在途发送消息的乐观展示切片与单会话发送串行队列（零状态层依赖）：
-// 点下发送立刻在消息流底部显出气泡，严格按内容匹配真实 UserMessage 移除并加有界兜底超时。
+// 本地待发消息与单会话发送串行队列（零状态层依赖）：
+// 点下发送立刻可见，Hub 事件按发送键带回后精确核销。
 
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
@@ -10,60 +10,42 @@ import type { ImageAttachment } from "./types";
 export type PendingSendMode = "send" | "steer" | "queue";
 
 export interface PendingSend {
+  /** 发送键，与 Hub 事件及排队条目里的 `send_key` 相同。 */
   key: string;
   sessionId: string;
   text: string;
   images: ImageAttachment[];
   ts: number;
   mode: PendingSendMode;
+  /** Hub 已受理，只等对应事件到达。 */
+  accepted?: boolean;
 }
 
-const CLEANUP_FALLBACK_MS = 3000;
-const CLOCK_SKEW_TOLERANCE_MS = 5000;
-
-interface PendingSendsState {
-  bySession: Record<string, PendingSend[]>;
-}
-
-const usePendingSendsStore = create<PendingSendsState>()(() => ({
+const usePendingSendsStore = create<{ bySession: Record<string, PendingSend[]> }>()(() => ({
   bySession: nullRecord<PendingSend[]>(),
 }));
 
-const cleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 请求在途的发送键，值为 Hub 事件是否已先于回包证实收到。 */
+const inFlight = new Map<string, boolean>();
 const preDispatchChains = new Map<string, Promise<void>>();
-const removalListeners = new Set<(sessionId: string, item: PendingSend) => void>();
 
-/** 订阅乐观发送因失败、取消或超时被移除（不含正常 consume），供仓库清理滞留的延迟消费项。 */
-export function onPendingSendRemoved(
-  listener: (sessionId: string, item: PendingSend) => void,
-): () => void {
-  removalListeners.add(listener);
-  return () => {
-    removalListeners.delete(listener);
-  };
+function editSession(sessionId: string, edit: (list: PendingSend[]) => PendingSend[]) {
+  usePendingSendsStore.setState((s) => {
+    const prev = ownGet(s.bySession, sessionId) ?? [];
+    const next = edit(prev);
+    if (next === prev) return s;
+    const bySession = Object.assign(nullRecord<PendingSend[]>(), s.bySession);
+    if (next.length > 0) bySession[sessionId] = next;
+    else delete bySession[sessionId];
+    return { bySession };
+  });
 }
 
-/** 生成图片列表指纹，便于仅图消息乱序到达时精准匹配对应乐观气泡。 */
-export function computePendingImageDigest(images: readonly ImageAttachment[]): string {
-  return images
-    .map((img) => {
-      const b64 = img.data_base64 ?? "";
-      return `${img.mime_type}:${b64.length}:${b64.slice(0, 16)}:${b64.slice(-16)}`;
-    })
-    .join("|");
-}
+const without = (match: (item: PendingSend) => boolean) => (list: PendingSend[]) =>
+  list.some(match) ? list.filter((item) => !match(item)) : list;
 
-function timerKey(sessionId: string, key: string) {
-  return `${sessionId}\0${key}`;
-}
-
-function clearTimer(sessionId: string, key: string) {
-  const tk = timerKey(sessionId, key);
-  const handle = cleanupTimers.get(tk);
-  if (handle !== undefined) {
-    clearTimeout(handle);
-    cleanupTimers.delete(tk);
-  }
+export function pendingSendsOf(sessionId: string): readonly PendingSend[] {
+  return ownGet(usePendingSendsStore.getState().bySession, sessionId) ?? [];
 }
 
 const usePendingOf = (sessionId: string, queued: boolean): readonly PendingSend[] =>
@@ -79,155 +61,64 @@ export const usePendingSends = (sessionId: string) => usePendingOf(sessionId, fa
 /** 排队栏末尾要立即显示的待发消息，Hub 确认后由真实排队条目接替。 */
 export const usePendingQueue = (sessionId: string) => usePendingOf(sessionId, true);
 
-/** 判断指定会话当前是否存在尚未消除的乐观发送气泡。 */
-export function hasPendingSends(sessionId: string): boolean {
-  return Boolean(ownGet(usePendingSendsStore.getState().bySession, sessionId)?.length);
-}
-
 export function addPendingSend(item: PendingSend) {
   if (!isSafeKey(item.sessionId)) return;
-  clearTimer(item.sessionId, item.key);
-  usePendingSendsStore.setState((s) => {
-    const prev = ownGet(s.bySession, item.sessionId) ?? [];
-    if (prev.some((x) => x.key === item.key)) return s;
-    return {
-      bySession: Object.assign(nullRecord(), s.bySession, {
-        [item.sessionId]: [...prev, item],
-      }),
-    };
-  });
-}
-
-/** 更新一条待发消息：图片处理好后补进来，或 Hub 改为排队后换到排队栏。 */
-export function updatePendingSend(
-  sessionId: string,
-  key: string,
-  patch: Partial<Pick<PendingSend, "images" | "mode">>,
-) {
-  usePendingSendsStore.setState((s) => {
-    const prev = ownGet(s.bySession, sessionId);
-    if (!prev) return s;
-    return {
-      bySession: Object.assign(nullRecord(), s.bySession, {
-        [sessionId]: prev.map((x) => (x.key === key ? { ...x, ...patch } : x)),
-      }),
-    };
-  });
-}
-
-export function removePendingSend(sessionId: string, key: string) {
-  clearTimer(sessionId, key);
-  let removed: PendingSend | null = null;
-  usePendingSendsStore.setState((s) => {
-    const prev = ownGet(s.bySession, sessionId);
-    if (!prev?.length) return s;
-    const idx = prev.findIndex((x) => x.key === key);
-    if (idx < 0) return s;
-    removed = prev[idx] ?? null;
-    const next = prev.filter((_, i) => i !== idx);
-    if (next.length === 0) {
-      const rest = Object.assign(nullRecord(), s.bySession);
-      delete rest[sessionId];
-      return { bySession: rest };
-    }
-    return { bySession: Object.assign(nullRecord(), s.bySession, { [sessionId]: next }) };
-  });
-  if (removed) {
-    for (const listener of removalListeners) listener(sessionId, removed);
-  }
-}
-
-/** 服务端已接收非排队消息后保留乐观气泡直至真实 UserMessage 到达，并加有界兜底防永久残留。 */
-export function schedulePendingSendCleanup(
-  sessionId: string,
-  key: string,
-  ms = CLEANUP_FALLBACK_MS,
-) {
-  clearTimer(sessionId, key);
-  const exists = Boolean(
-    ownGet(usePendingSendsStore.getState().bySession, sessionId)?.some((x) => x.key === key),
-  );
-  if (!exists) return;
-  const tk = timerKey(sessionId, key);
-  cleanupTimers.set(
-    tk,
-    setTimeout(() => {
-      cleanupTimers.delete(tk);
-      removePendingSend(sessionId, key);
-    }, ms),
+  inFlight.set(item.key, false);
+  editSession(item.sessionId, (list) =>
+    list.some((x) => x.key === item.key) ? list : [...list, item],
   );
 }
 
-/** 优先按幂等键或图片指纹精确匹配移除对应乐观气泡；冷加载时校验事件时间戳不早于发送时刻减去时钟偏差容差。 */
-export function consumePendingSend(
+/** 更新仍在显示的待发消息：图片就绪、请求受理、Hub 改为排队。 */
+export function patchPendingSend(
   sessionId: string,
-  text: string,
-  imageCount: number,
-  matchKey?: string,
-  imageDigest?: string,
-  eventTs?: number,
+  key: string,
+  patch: Partial<Pick<PendingSend, "images" | "accepted" | "mode">>,
 ) {
-  let droppedKey: string | null = null;
-  usePendingSendsStore.setState((s) => {
-    const prev = ownGet(s.bySession, sessionId);
-    if (!prev?.length) return s;
-    const withinSkew = (x: PendingSend) =>
-      eventTs === undefined || eventTs >= x.ts - CLOCK_SKEW_TOLERANCE_MS;
-    let matchIdx = -1;
-    if (matchKey) {
-      matchIdx = prev.findIndex((x) => x.key === matchKey);
-    }
-    if (matchIdx < 0 && imageDigest !== undefined) {
-      matchIdx = prev.findIndex(
-        (x) =>
-          withinSkew(x) &&
-          x.text === text &&
-          x.images.length === imageCount &&
-          computePendingImageDigest(x.images) === imageDigest,
-      );
-    }
-    if (matchIdx < 0 && !matchKey && imageDigest === undefined) {
-      matchIdx = prev.findIndex(
-        (x) => withinSkew(x) && x.text === text && x.images.length === imageCount,
-      );
-    }
-    if (matchIdx < 0) return s;
-    droppedKey = prev[matchIdx]?.key ?? null;
-    const next = prev.filter((_, idx) => idx !== matchIdx);
-    if (next.length === 0) {
-      const rest = Object.assign(nullRecord<PendingSend[]>(), s.bySession);
-      delete rest[sessionId];
-      return { bySession: rest };
-    }
-    return {
-      bySession: Object.assign(nullRecord<PendingSend[]>(), s.bySession, { [sessionId]: next }),
-    };
-  });
-  if (droppedKey) clearTimer(sessionId, droppedKey);
+  if (patch.accepted) inFlight.delete(key);
+  editSession(sessionId, (list) =>
+    list.some((x) => x.key === key)
+      ? list.map((x) => (x.key === key ? { ...x, ...patch } : x))
+      : list,
+  );
 }
 
-/** 清理单个会话的乐观发送气泡与在途兜底定时器（供会话删除或移除时调用）。 */
+/** 请求失败：撤下待发消息；返回 Hub 是否其实已收到。 */
+export function failPendingSend(sessionId: string, key: string): boolean {
+  const received = inFlight.get(key) === true;
+  inFlight.delete(key);
+  if (!received)
+    editSession(
+      sessionId,
+      without((x) => x.key === key),
+    );
+  return received;
+}
+
+/** Hub 事件证实收到该发送键，在途请求随后即使超时也不算失败。 */
+export function markSendReceived(key: string) {
+  if (inFlight.has(key)) inFlight.set(key, true);
+}
+
+/** 对应的真实消息或排队条目已经可见，撤下待发消息。 */
+export function dropPendingSends(sessionId: string, keys: ReadonlySet<string>) {
+  editSession(
+    sessionId,
+    without((x) => keys.has(x.key)),
+  );
+}
+
+/** 清理单个会话的待发消息（供会话删除时调用）。 */
 export function clearPendingSendsForSession(sessionId: string) {
-  if (!isSafeKey(sessionId)) return;
-  const prefix = `${sessionId}\0`;
-  for (const [tk, handle] of Array.from(cleanupTimers.entries())) {
-    if (tk.startsWith(prefix)) {
-      clearTimeout(handle);
-      cleanupTimers.delete(tk);
-    }
-  }
   preDispatchChains.delete(sessionId);
-  usePendingSendsStore.setState((s) => {
-    if (!ownGet(s.bySession, sessionId)) return s;
-    const rest = Object.assign(nullRecord(), s.bySession);
-    delete rest[sessionId];
-    return { bySession: rest };
-  });
+  editSession(
+    sessionId,
+    without(() => true),
+  );
 }
 
 export function clearAllPendingSends() {
-  for (const handle of cleanupTimers.values()) clearTimeout(handle);
-  cleanupTimers.clear();
+  inFlight.clear();
   preDispatchChains.clear();
   usePendingSendsStore.setState((s) =>
     Object.keys(s.bySession).length > 0 ? { bySession: nullRecord() } : s,

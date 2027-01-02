@@ -66,7 +66,7 @@ export function stepNavHistory(
   };
 }
 
-/** 判断当前宿主是否 macOS（与 useShellShortcuts 保持单一真源，避免读取死属性或误判 iPadOS）。 */
+/** 判断当前宿主是否 macOS（与 useShellShortcuts 保持单一真源）。 */
 export function isMacPlatform(): boolean {
   return capabilities().platform === "macos";
 }

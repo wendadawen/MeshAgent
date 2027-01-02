@@ -10,7 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { Popover } from "../../components/overlays";
 import type { OutlineSymbol, OutlineSymbolKind } from "../../lib/codeOutline";
 import { useDismiss } from "../hooks";
@@ -56,7 +56,6 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
   const wasOpenRef = useRef(false);
   const pendingFocusRef = useRef<number | null>(null);
   const listboxId = useId();
-  const ime = useCompositionGuard();
 
   useDismiss(anchorRef, open, onClose);
 
@@ -129,7 +128,7 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
   };
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
-    if (ime.shouldIgnoreKeyDown(e) || filtered.length === 0) return;
+    if (shouldIgnoreImeKeyDown(e) || filtered.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setCursor((prev) => (prev + 1) % filtered.length);
@@ -173,8 +172,6 @@ export const CodeOutlinePopover = memo(function CodeOutlinePopover(props: {
               placeholder="筛选符号…"
               aria-label="筛选符号"
               value={query}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
               onChange={(e) => {
                 setQuery(e.target.value);
                 setCursor(0);

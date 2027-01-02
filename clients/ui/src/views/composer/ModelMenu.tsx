@@ -4,7 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 import { Icon } from "../../components/Icon";
 import { useSubmitLock } from "../../components/asyncHooks";
 import { Button, Segmented, Switch } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { MenuSep, Popover } from "../../components/overlays";
 import { setModel, switchSessionAgent } from "../../state/actions";
 import { formatContextTier, modelParams, VENDOR_NAME } from "../../lib/format";
@@ -46,7 +46,6 @@ export function ModelMenu({
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
   const [query, setQuery] = useState("");
-  const ime = useCompositionGuard();
   const pending = usePendingModel(onChoose ? null : session.id);
   const activeSession = useMemo(
     () => (pending ? { ...session, ...pending } : session),
@@ -258,16 +257,8 @@ export function ModelMenu({
               placeholder="搜索模型…"
               aria-label="搜索模型"
               onChange={(event) => setQuery(event.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
               onKeyDown={(event) => {
-                if (ime.shouldIgnoreKeyDown(event)) {
-                  if (event.key === "Escape") {
-                    event.preventDefault();
-                    event.stopPropagation();
-                  }
-                  return;
-                }
+                if (shouldIgnoreImeKeyDown(event)) return;
                 if (event.key === "Escape" && query) {
                   event.preventDefault();
                   event.stopPropagation();

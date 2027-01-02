@@ -205,7 +205,7 @@ describe("设置页、MCP、本机重启与更新文案", () => {
       hubs: [testHub("h1", "Remote")],
       sessions: [],
       localHub: {
-        supported: false,
+        supported: true,
         running: true,
         pairingCode: null,
         activeSessions: 0,
@@ -223,65 +223,34 @@ describe("设置页、MCP、本机重启与更新文案", () => {
 });
 
 describe("草稿离页刷盘、收件箱失败恢复、审批静默重连、侧栏虚表与收起防跳", () => {
-  it("useComposerDraft 在 NewChat 暂存离页卸载时刷盘最后 200ms 草稿，已提交销毁则跳过", () => {
+  it("离开新建页时写回最后 200ms 的输入；草稿已随会话建成而移走时不再写回", () => {
     vi.useFakeTimers();
     const textarea = document.createElement("textarea");
     document.body.appendChild(textarea);
-    const inputRef = { current: textarea };
+    const type = () => {
+      const view = renderHook(() =>
+        useComposerDraft({
+          sid: "new-chat",
+          hubId: "h1",
+          storeDraft: useMesh((s) => s.drafts["new-chat"]),
+          inputRef: { current: textarea },
+        }),
+      );
+      act(() => {
+        view.result.current.commitLocalText("H");
+        view.result.current.commitLocalText("Hello world");
+      });
+      return view;
+    };
     try {
-      // 1) 模拟 selectSession 暂存 newChat 到 hubDrafts 后卸载：末段防抖草稿必须刷盘。
-      useMesh.setState({
-        hubId: "h1",
-        hubs: [testHub("h1", "H1")],
-        newChat: { key: "nc-1", dir: null, noDir: true },
-        drafts: {},
-        hubDrafts: {},
-      });
-      const first = renderHook(() =>
-        useComposerDraft({
-          sid: "nc-1",
-          hubId: "h1",
-          storeDraft: undefined,
-          inputRef,
-          isNewChat: true,
-        }),
-      );
-      act(() => {
-        first.result.current.commitLocalText("H");
-        first.result.current.commitLocalText("Hello world");
-      });
-      useMesh.setState({
-        newChat: null,
-        hubDrafts: {
-          h1: { drafts: {}, newChat: { key: "nc-1", dir: null, noDir: true } },
-        },
-      });
-      first.unmount();
-      expect(useMesh.getState().drafts["nc-1"]?.text).toBe("Hello world");
+      useMesh.setState({ hubId: "h1", hubs: [testHub("h1", "H1")], drafts: {}, hubDrafts: {} });
+      type().unmount();
+      expect(useMesh.getState().drafts["new-chat"]?.text).toBe("Hello world");
 
-      // 2) 模拟 startChat commitCreatedNewChatDraft 删除草稿与暂存后卸载：不写回孤儿草稿。
-      useMesh.setState({
-        hubId: "h1",
-        newChat: { key: "nc-2", dir: null, noDir: true },
-        drafts: {},
-        hubDrafts: {},
-      });
-      const second = renderHook(() =>
-        useComposerDraft({
-          sid: "nc-2",
-          hubId: "h1",
-          storeDraft: undefined,
-          inputRef,
-          isNewChat: true,
-        }),
-      );
-      act(() => {
-        second.result.current.commitLocalText("A");
-        second.result.current.commitLocalText("After send");
-      });
-      useMesh.setState({ newChat: null, drafts: {}, hubDrafts: {} });
-      second.unmount();
-      expect(useMesh.getState().drafts["nc-2"]).toBeUndefined();
+      const sent = type();
+      act(() => useMesh.setState({ drafts: {} }));
+      sent.unmount();
+      expect(useMesh.getState().drafts["new-chat"]).toBeUndefined();
     } finally {
       textarea.remove();
     }

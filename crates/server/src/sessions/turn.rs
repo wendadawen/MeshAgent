@@ -60,6 +60,8 @@ async fn after_launch<T>(
 /// 启动一轮的参数：回合种类、送交驱动的文本与附件，以及落盘/协作/暂停标记等策略位。
 pub(super) struct TurnSpec {
     queued_id: Option<String>,
+    /// 客户端发送键，原样写进 `UserMessage` 供界面精确核销。
+    pub(super) send_key: Option<String>,
     pub(super) retry_of: Option<String>,
     kind: TurnKind,
     text: String,
@@ -80,6 +82,7 @@ impl TurnSpec {
         Self {
             kind,
             retry_of: None,
+            send_key: None,
             queued_id: None,
             text: text.to_owned(),
             images: Vec::new(),
@@ -205,6 +208,7 @@ async fn launch(
 ) -> Result<Launched, LaunchError> {
     let TurnSpec {
         retry_of,
+        send_key,
         queued_id,
         kind,
         text,
@@ -242,7 +246,7 @@ async fn launch(
     } else {
         false
     };
-    let user_payload = record_user_message.then(|| (text.as_str(), images.clone()));
+    let user_payload = record_user_message.then(|| (text.as_str(), images.clone(), send_key));
     let Reserved {
         driver,
         turn_id,

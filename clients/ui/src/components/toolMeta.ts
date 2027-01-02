@@ -156,14 +156,37 @@ function tidyToolToken(token: string): string {
   return token;
 }
 
+/** 还原 `zsh -lc` 后的整段参数。命令里同时有两种引号时，它会被拆成多段引号拼接。 */
+function unquoteShellArg(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i]!;
+    if (c === "'") {
+      const end = raw.indexOf("'", i + 1);
+      if (end < 0) return out + raw.slice(i + 1);
+      out += raw.slice(i + 1, end);
+      i = end;
+    } else if (c === '"') {
+      for (i += 1; i < raw.length && raw[i] !== '"'; i += 1) {
+        if (raw[i] === "\\" && /["\\$`]/.test(raw[i + 1] ?? "")) i += 1;
+        out += raw[i];
+      }
+    } else if (c === "\\") {
+      i += 1;
+      out += raw[i] ?? "";
+    } else out += c;
+  }
+  return out;
+}
+
 /** 去掉各家标题里与类别重复的英文动词、`MCP:`/`Tool:`/`Run mcp_*` 噪声、反引号与 `zsh -lc` 外壳，只留核心命令。 */
 export function commandOf(input: string, kindLabel?: string): string {
   let unwrapped = input.trim().replace(/^`([^`]*)`$/s, "$1");
   const shellMatch = /^\/bin\/(?:zsh|bash|sh) -l?c ([\s\S]+)$/.exec(unwrapped);
   if (shellMatch?.[1]) {
-    unwrapped = shellMatch[1].trim();
-  }
-  if (unwrapped.length >= 2 && unwrapped.startsWith("'") && unwrapped.endsWith("'")) {
+    const arg = shellMatch[1].trim();
+    unwrapped = /^['"]/.test(arg) ? unquoteShellArg(arg).trim() : arg;
+  } else if (unwrapped.length >= 2 && unwrapped.startsWith("'") && unwrapped.endsWith("'")) {
     unwrapped = unwrapped.slice(1, -1);
   } else if (unwrapped.length >= 2 && unwrapped.startsWith('"') && unwrapped.endsWith('"')) {
     unwrapped = unwrapped.slice(1, -1).replace(/\\"/g, '"');

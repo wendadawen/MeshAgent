@@ -40,6 +40,7 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
             Event::UserMessage {
                 text: "帮我优化切换模型的速度".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -104,6 +105,7 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
             Event::UserMessage {
                 text: "历史归档关键词 ARCHIVED_TOKEN".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -113,6 +115,7 @@ async fn searches_cjk_and_assistant_turns_while_skipping_tools_and_children()
             Event::UserMessage {
                 text: "子会话专属词 CHILD_ONLY_TOKEN".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -283,6 +286,7 @@ async fn sql_dedup_prevents_heavy_session_from_shadowing_others_and_clears_empty
                 Event::UserMessage {
                     text: format!("SHARED_RECALL_TOKEN SHARED_RECALL_TOKEN #{i}"),
                     images: Vec::new(),
+                    send_key: None,
                 },
             )
             .await?;
@@ -293,6 +297,7 @@ async fn sql_dedup_prevents_heavy_session_from_shadowing_others_and_clears_empty
             Event::UserMessage {
                 text: "SHARED_RECALL_TOKEN single hit".into(),
                 images: Vec::new(),
+                send_key: None,
             },
         )
         .await?;
@@ -456,6 +461,7 @@ async fn search_worker_bounds_flush_aborts_stuck_shutdown_and_resets_backfill_on
         &Event::UserMessage {
             text: "fill-slot".into(),
             images: Vec::new(),
+            send_key: None,
         },
     );
     // 队列已满，flush 不得卡死在 tx.send().await。
@@ -492,6 +498,7 @@ async fn search_worker_bounds_flush_aborts_stuck_shutdown_and_resets_backfill_on
             &Event::UserMessage {
                 text: format!("overflow-{seq}"),
                 images: Vec::new(),
+                send_key: None,
             },
         );
     }
@@ -557,6 +564,7 @@ async fn search_resumes_committed_work_and_finds_long_tail() -> Result<(), Store
             Event::UserMessage {
                 text: long.clone(),
                 images: vec![],
+                send_key: None,
             },
             Event::TurnStarted {
                 turn_id: "t".into(),

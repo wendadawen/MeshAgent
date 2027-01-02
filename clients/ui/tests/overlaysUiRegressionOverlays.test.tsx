@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditableText } from "../src/components/EditableText";
 import { FilterInput } from "../src/components/FilterInput";
 import { InlineSearchBar } from "../src/components/InlineSearchBar";
-import { hasBlockingOverlay, useCompositionGuard } from "../src/components/keys";
+import { hasBlockingOverlay } from "../src/components/keys";
 import {
   Dialog,
   Lightbox,
@@ -517,49 +517,22 @@ describe("Lightbox / Select / SearchableSelect / InlineSearchBar / EditableText 
     expect(document.activeElement?.getAttribute("role")).toBe("button");
   });
 
-  it("IME 组词 Escape 24ms 窗口、WKWebView keyCode 229 尾随 Escape 与裸 role=menu 防误清空", () => {
+  it("组词中的 Escape 只取消候选、不清过滤词不关浮层，裸 role=menu 防误清空", () => {
     const onGlobalClose = vi.fn(() => true);
     const off = registerEscapeHandler(onGlobalClose, 2);
+    const onImeChange = vi.fn();
     try {
-      const fView = render(<FilterInput value="" onChange={noop} placeholder="搜索" />);
+      const fView = render(<FilterInput value="zhong" onChange={onImeChange} placeholder="搜索" />);
       const input = screen.getByPlaceholderText("搜索");
-      const compEnd = new CompositionEvent("compositionend", { bubbles: true });
-      fireEvent(input, compEnd);
-      expect(dispatchKey(input, { key: "Escape" }, compEnd.timeStamp + 10).defaultPrevented).toBe(
-        true,
-      );
+      for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+        expect(fireEvent.keyDown(input, { key: "Escape", ...init })).toBe(false);
+      }
+      expect(onImeChange).not.toHaveBeenCalled();
       expect(onGlobalClose).not.toHaveBeenCalled();
-      dispatchKey(input, { key: "Escape" }, compEnd.timeStamp + 40);
-      expect(onGlobalClose).toHaveBeenCalledTimes(1);
       fView.unmount();
     } finally {
       off();
     }
-
-    const parentEscape = vi.fn();
-    function ImeHarness() {
-      const ime = useCompositionGuard();
-      return (
-        <div onKeyDown={parentEscape}>
-          <input
-            aria-label="ime-input"
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
-            onKeyDown={(e) => void ime.shouldIgnoreKeyDown(e)}
-          />
-        </div>
-      );
-    }
-    const imeView = render(<ImeHarness />);
-    const imeInput = screen.getByLabelText("ime-input");
-    fireEvent.compositionStart(imeInput);
-    fireEvent.keyDown(imeInput, { key: "Process", keyCode: 229 });
-    fireEvent.compositionEnd(imeInput, { data: "中文" });
-    fireEvent.keyDown(imeInput, { key: "Escape" });
-    expect(
-      parentEscape.mock.calls.filter(([e]) => (e as { key?: string }).key === "Escape"),
-    ).toHaveLength(0);
-    imeView.unmount();
 
     const onChange = vi.fn();
     const menu = document.createElement("div");

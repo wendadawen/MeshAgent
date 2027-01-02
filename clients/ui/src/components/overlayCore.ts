@@ -12,32 +12,8 @@ const escapeStack: Array<{ id: number; priority: number; handler: EscapeHandler 
 let escapeSeq = 0;
 let escapeListening = false;
 
-/** WKWebView 中 compositionend 后同帧伴随 Escape 的拦截窗口（毫秒，与 keys.ts 保持一致）。 */
-const POST_COMP_ESCAPE_MS = 24;
-let lastCompositionEndAt: number | null = null;
-
-function onGlobalCompositionStart() {
-  lastCompositionEndAt = null;
-}
-
-function onGlobalCompositionEnd(e: CompositionEvent) {
-  lastCompositionEndAt = e.timeStamp;
-}
-
 function onGlobalEscape(e: KeyboardEvent) {
-  if (e.key !== "Escape") {
-    lastCompositionEndAt = null;
-    return;
-  }
-  if (e.defaultPrevented || isNativeImeEvent(e)) {
-    lastCompositionEndAt = null;
-    return;
-  }
-  if (lastCompositionEndAt !== null) {
-    const delta = e.timeStamp - lastCompositionEndAt;
-    lastCompositionEndAt = null;
-    if (delta >= 0 && delta <= POST_COMP_ESCAPE_MS) return;
-  }
+  if (e.key !== "Escape" || e.defaultPrevented || isNativeImeEvent(e)) return;
   const ordered = [...escapeStack].sort((a, b) => b.priority - a.priority || b.id - a.id);
   for (const item of ordered) {
     if (item.handler(e)) {
@@ -55,8 +31,6 @@ export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () 
   escapeStack.push({ id, priority, handler });
   if (!escapeListening) {
     window.addEventListener("keydown", onGlobalEscape);
-    window.addEventListener("compositionstart", onGlobalCompositionStart, true);
-    window.addEventListener("compositionend", onGlobalCompositionEnd, true);
     escapeListening = true;
   }
   return () => {
@@ -64,9 +38,6 @@ export function registerEscapeHandler(handler: EscapeHandler, priority = 2): () 
     if (idx >= 0) escapeStack.splice(idx, 1);
     if (escapeStack.length === 0 && escapeListening) {
       window.removeEventListener("keydown", onGlobalEscape);
-      window.removeEventListener("compositionstart", onGlobalCompositionStart, true);
-      window.removeEventListener("compositionend", onGlobalCompositionEnd, true);
-      lastCompositionEndAt = null;
       escapeListening = false;
     }
   };

@@ -9,7 +9,9 @@ import { refreshCollabIfDirty } from "../src/state/collabRefresh";
 import { startConnection } from "../src/state/connection";
 import { ensureLoaded, selectSession } from "../src/state/actions";
 import { clearHubFlights, refreshHub, syncHubScopes } from "../src/state/hubSync";
-import { pruneTimelines, trackPage } from "../src/state/timelineCache";
+import { bindHubFocusSync } from "../src/state/focusSync";
+import { pruneTimelines } from "../src/state/timelineCache";
+import type { Timeline } from "../src/state/types";
 import { bumpHubEpoch, currentHubEpoch, getBridge, setBridge } from "../src/state/rpc";
 import { sessionById, sessionGroups } from "../src/state/sessionIndex";
 import { ingest, useMesh } from "../src/state/store";
@@ -175,76 +177,21 @@ function liveSetup() {
   });
 }
 
-it("后台只记增量和提醒，通知直接切换也能按序补折一次，不重报已处理提醒", () => {
+it("没订阅正文的会话开始新一轮：提醒照发，旧内容留着显示，只等打开时重拉", () => {
   liveSetup();
-  const tl = useMesh.getState().timelines.s;
+  const invoke = vi.fn(async (): Promise<Reply> => ({ type: "focused", seq: 0 }));
+  stop.push(bindHubFocusSync(createTestBridge({ invoke }).bridge));
+  const before = useMesh.getState().timelines;
   const version = useMesh.getState().pendingVersion;
-  const events = [
+  const alerts = ingest([
     env(1, { type: "turn_started", turn_id: "t", kind: "chat" }, "s"),
-    env(2, { type: "text_delta", text: "前🚀" }, "s"),
-    env(3, { type: "stream_rollback", channel: "text", chars: 1 }, "s"),
-    env(4, { type: "text_delta", text: "后" }, "s"),
-    env(5, testQuestionEvent("q", "s", { created_at: 50, items: [], deferred: true }), "s"),
-  ];
-  const alerts = ingest(events);
+    env(2, testQuestionEvent("q", "s", { created_at: 50, items: [], deferred: true }), "s"),
+  ]);
   expect(alerts.map((a) => a.kind)).toEqual(["question"]);
-  expect(useMesh.getState().timelines.s).toBe(tl);
+  expect(useMesh.getState().timelines.p).toBe(before.p);
+  expect(useMesh.getState().timelines.s).toMatchObject({ loaded: false, lastSeq: 0 });
   expect(useMesh.getState().runStartedAt.s).toBe(10);
   expect(useMesh.getState().pendingVersion).toBe(version + 1);
-  useMesh.setState({
-    activeId: "s",
-    notificationTarget: { id: 1, hubId: "h", sessionId: "s", kind: "question", requestId: "q" },
-  });
-  const restored = useMesh.getState().timelines.s;
-  expect(restored).toEqual(foldEvents(events, tl));
-  expect(restored?.entries[0]).toMatchObject({
-    parts: [{ text: "前后" }, { kind: "question", id: "q" }],
-  });
-  useMesh.setState({ mode: "settings" });
-  useMesh.setState({ mode: "chat" });
-  expect(useMesh.getState().timelines.s).toBe(restored);
-  expect(useMesh.getState().pendingVersion).toBe(version + 1);
-});
-
-it("窄屏列表与设置页不热折叠，首次返回一次补齐；切 Hub 不带回旧队列", () => {
-  vi.stubGlobal("matchMedia", () => ({ matches: true }));
-  liveSetup();
-  const tl = useMesh.getState().timelines.p;
-  useMesh.setState({ narrowView: "list" });
-  ingest([text(1, "列表")]);
-  useMesh.setState({ mode: "settings", narrowView: "chat" });
-  ingest([text(2, "设置")]);
-  expect(useMesh.getState().timelines.p).toBe(tl);
-  useMesh.setState({ mode: "chat" });
-  expect(useMesh.getState().timelines.p?.entries[0]).toMatchObject({
-    parts: [{ text: "列表设置" }],
-  });
-  ingest([env(3, { type: "text_delta", text: "旧 Hub" }, "s")]);
-  useMesh.setState({
-    hubId: "other",
-    activeId: "s",
-    timelines: { s: { ...EMPTY_TIMELINE, loaded: true } },
-  });
-  expect(useMesh.getState().timelines.s?.lastSeq).toBe(0);
-});
-
-it("超限时保留活跃快照，回到会话只重载一次，不能在缺口后继续折叠", async () => {
-  liveSetup();
-  const invoke = vi.fn(async (): Promise<Reply> => testDetail(parent, [text(300, "权威内容")]));
-  setBridge(createTestBridge({ invoke }).bridge);
-  const old = useMesh.getState().timelines.p;
-  useMesh.setState({ mode: "settings" });
-  ingest(Array.from({ length: 280 }, (_, i) => text(i + 1, "增量")));
-  // 溢出后立即标 loaded=false（保留原 entries 供界面展示），避免后台读取方把有缺口时间线误当已完整加载。
-  expect(useMesh.getState().timelines.p?.entries).toBe(old?.entries);
-  expect(useMesh.getState().timelines.p?.loaded).toBe(false);
-  useMesh.setState({ mode: "chat" });
-  expect(useMesh.getState().timelines.p?.loaded).toBe(false);
-  await Promise.all([ensureLoaded("p"), ensureLoaded("p")]);
-  expect(invoke).toHaveBeenCalledTimes(1);
-  expect(useMesh.getState().timelines.p?.entries[0]).toMatchObject({
-    parts: [{ text: "权威内容" }],
-  });
 });
 
 it("缓存命中也提升最近访问顺序，24 份满后淘汰最久未访问者", async () => {
@@ -269,15 +216,15 @@ it("缓存命中也提升最近访问顺序，24 份满后淘汰最久未访问�
   expect(timelines.s2?.loaded).toBe(true);
 });
 
-it("事件量与估算字节分别触发 LRU，活跃会话不因大图被淘汰", () => {
-  liveSetup();
-  const timelines = useMesh.getState().timelines;
-  trackPage("p", Array(24_001).fill(text(1, "a")), true);
-  trackPage("s", [text(1, "b")], true);
+it("总体积超限时淘汰最久没打开的会话，正在看的会话不因大图被淘汰", () => {
+  const big = (key: string): Timeline => ({
+    ...EMPTY_TIMELINE,
+    loaded: true,
+    entries: [{ kind: "user", key, ts: 1, text: "a".repeat(25 * 1024 * 1024), images: [] }],
+  });
+  const timelines = { p: big("u1"), s: { ...EMPTY_TIMELINE, loaded: true } };
   expect(Object.keys(pruneTimelines(timelines, "p"))).toEqual(["p"]);
-  trackPage("p", [text(1, "a".repeat(25 * 1024 * 1024))], true);
-  trackPage("s", [text(1, "b")], true);
-  expect(Object.keys(pruneTimelines(timelines, "p"))).toEqual(["p"]);
+  expect(pruneTimelines({ s: timelines.s }, "p")).toEqual({ s: timelines.s });
 });
 
 it("协作页只合并游标后的事件，跨页回滚等价于全量折叠且缓存快照不可变", async () => {

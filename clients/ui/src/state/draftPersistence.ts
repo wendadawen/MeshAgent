@@ -1,13 +1,17 @@
-// 按 Hub 分桶的草稿文本持久化：仅存文字、有容量/条目上限、多窗增量合并与配额降级。
+// 按 Hub 分桶的草稿文字与新建会话选项持久化：有容量与条目上限，配额不足时降级。
 
 import { sliceUtf16Safe } from "../lib/format";
-import { isSafeKey, nullRecord } from "../lib/utils";
+import { isSafeKey, nullRecord, ownGet } from "../lib/utils";
 import {
   createBoundedRecordStore,
   parseLocalRecord,
+  readLocalRawResult,
   sanitizeUpdatedAt,
+  writeLocalJson,
   type TimedEntry,
 } from "./boundedStorage";
+import { clearDraftImages } from "./draftImages";
+import type { Draft, NewChatDraft } from "./types";
 
 const DRAFTS_STORAGE_KEY = "meshagent:drafts:v1";
 const PERSIST_DEBOUNCE_MS = 150;
@@ -16,8 +20,8 @@ const MAX_PERSISTED_SESSIONS_PER_HUB = 30;
 const MAX_PERSISTED_TEXT_CHARS = 64_000;
 const MAX_PERSISTED_TOTAL_CHARS = 400_000;
 
-interface PersistedDraftEntry {
-  text: string;
+type PersistedDraft = Omit<Draft, "images">;
+interface PersistedDraftEntry extends PersistedDraft {
   updatedAt: number;
 }
 type PersistedHubBuckets = Record<string, Record<string, PersistedDraftEntry>>;
@@ -43,8 +47,8 @@ function parseKey(key: string): [string, string] | null {
   return null;
 }
 
-function parseRaw(raw: string | null): Map<string, TimedEntry<string>> {
-  const out = new Map<string, TimedEntry<string>>();
+function parseRaw(raw: string | null): Map<string, TimedEntry<PersistedDraft>> {
+  const out = new Map<string, TimedEntry<PersistedDraft>>();
   const parsed = parseLocalRecord(raw);
   if (!parsed) return out;
   for (const [hub, sessions] of Object.entries(parsed)) {
@@ -57,26 +61,28 @@ function parseRaw(raw: string | null): Map<string, TimedEntry<string>> {
       if (typeof e.text !== "string" || e.text.length === 0) continue;
       const text = sliceUtf16Safe(e.text, MAX_PERSISTED_TEXT_CHARS);
       if (!text) continue;
-      out.set(entryKey(hub, sid), { value: text, updatedAt: sanitizeUpdatedAt(e.updatedAt) });
+      const unsent = e.unsent as Draft["unsent"];
+      const value = { text, ...(unsent && text.length >= unsent.chars ? { unsent } : {}) };
+      out.set(entryKey(hub, sid), { value, updatedAt: sanitizeUpdatedAt(e.updatedAt) });
     }
   }
   return out;
 }
 
-function serialize(map: Map<string, TimedEntry<string>>): PersistedHubBuckets | null {
+function serialize(map: Map<string, TimedEntry<PersistedDraft>>): PersistedHubBuckets | null {
   const buckets = nullRecord<Record<string, PersistedDraftEntry>>();
   for (const [key, entry] of map) {
     const pair = parseKey(key);
     if (!pair) continue;
     const [hub, sid] = pair;
     const bucket = buckets[hub] ?? (buckets[hub] = nullRecord<PersistedDraftEntry>());
-    bucket[sid] = { text: entry.value, updatedAt: entry.updatedAt };
+    bucket[sid] = { ...entry.value, updatedAt: entry.updatedAt };
   }
   return Object.keys(buckets).length > 0 ? buckets : null;
 }
 
-function prune(map: Map<string, TimedEntry<string>>, priorityKey?: string): void {
-  const byHub = new Map<string, Array<{ key: string; entry: TimedEntry<string> }>>();
+function prune(map: Map<string, TimedEntry<PersistedDraft>>, priorityKey?: string): void {
+  const byHub = new Map<string, Array<{ key: string; entry: TimedEntry<PersistedDraft> }>>();
   for (const [key, entry] of map) {
     const pair = parseKey(key);
     if (!pair) {
@@ -112,11 +118,11 @@ function prune(map: Map<string, TimedEntry<string>>, priorityKey?: string): void
   let total = 0;
   const all: Array<{ key: string; updatedAt: number; len: number; protected: boolean }> = [];
   for (const [key, entry] of map) {
-    total += entry.value.length;
+    total += entry.value.text.length;
     all.push({
       key,
       updatedAt: entry.updatedAt,
-      len: entry.value.length,
+      len: entry.value.text.length,
       protected: key === priorityKey,
     });
   }
@@ -132,7 +138,7 @@ function prune(map: Map<string, TimedEntry<string>>, priorityKey?: string): void
   }
 }
 
-const store = createBoundedRecordStore<string>({
+const store = createBoundedRecordStore<PersistedDraft>({
   storageKey: DRAFTS_STORAGE_KEY,
   debounceMs: PERSIST_DEBOUNCE_MS,
   leadingFlush: true,
@@ -140,39 +146,54 @@ const store = createBoundedRecordStore<string>({
   serialize,
   prune,
   shrinkSingle(value, attempt) {
-    const limit = Math.floor(value.length / 2 ** attempt);
+    const limit = Math.floor(value.text.length / 2 ** attempt);
     if (limit < 1) return null;
-    const safe = sliceUtf16Safe(value, limit);
-    return safe.length > 0 ? safe : null;
+    const text = sliceUtf16Safe(value.text, limit);
+    return text ? { text } : null;
   },
 });
 
-/** 订阅跨标签页草稿变更（供已挂载输入框同步外部修改或清空）。 */
-export const subscribePersistedDrafts = (fn: () => void): (() => void) => store.subscribe(fn);
-
-/** 立即刷空防抖合并队列，将最新内存镜像写入 localStorage；无本窗脏变更时直接返回，绝不复活他窗已删草稿。 */
+/** 立即写出防抖中的草稿文字。 */
 export const flushPersistedDrafts = (): void => store.flush();
 
-export function persistHubDraft(hubId: string | null, sessionId: string, text: string): void {
-  if (!hubId || !sessionId || !isSafeKey(hubId) || !isSafeKey(sessionId)) return;
+export function persistDraftText(hubId: string, sessionId: string, draft: Draft | undefined): void {
+  if (!isSafeKey(hubId) || !isSafeKey(sessionId)) return;
   const key = entryKey(hubId, sessionId);
-  if (!text) {
-    store.delete(key, false);
-    return;
-  }
-  const safeText = sliceUtf16Safe(text, MAX_PERSISTED_TEXT_CHARS);
-  if (!safeText) return;
-  store.set(key, safeText);
+  const text = sliceUtf16Safe(draft?.text ?? "", MAX_PERSISTED_TEXT_CHARS);
+  if (!text) store.delete(key);
+  else store.set(key, { text, ...(draft?.unsent ? { unsent: draft.unsent } : {}) });
 }
 
-export function loadPersistedHubDraft(hubId: string | null, sessionId: string): string {
-  if (!hubId || !sessionId || !isSafeKey(hubId) || !isSafeKey(sessionId)) return "";
-  return store.get(entryKey(hubId, sessionId)) ?? "";
+/** 读出一台 Hub 的全部草稿文字，图片由 `loadDraftImages` 稍后补上。 */
+export function loadPersistedDrafts(hubId: string): Record<string, Draft> {
+  const drafts = nullRecord<Draft>();
+  for (const [key, value] of store.entries()) {
+    const pair = parseKey(key);
+    if (pair?.[0] === hubId) drafts[pair[1]] = { ...value, images: [] };
+  }
+  return drafts;
 }
+
+const NEW_CHAT_STORAGE_KEY = "meshagent:new_chat:v1";
+
+/** 各 Hub 新建会话页已选的目录、模型与权限。 */
+function readNewChats(): Record<string, unknown> {
+  const read = readLocalRawResult(NEW_CHAT_STORAGE_KEY);
+  return (read.ok && parseLocalRecord(read.value)) || {};
+}
+
+export function saveNewChat(hubId: string, draft: NewChatDraft): void {
+  writeLocalJson(NEW_CHAT_STORAGE_KEY, { ...readNewChats(), [hubId]: draft });
+}
+
+export const loadNewChat = (hubId: string) =>
+  ownGet(readNewChats() as Record<string, NewChatDraft>, hubId);
 
 export function clearPersistedDraftsForHub(hubId: string): void {
-  if (!hubId || !isSafeKey(hubId)) return;
   store.deleteWhere((key) => parseKey(key)?.[0] === hubId, true);
+  const { [hubId]: _removed, ...rest } = readNewChats();
+  writeLocalJson(NEW_CHAT_STORAGE_KEY, rest);
+  clearDraftImages(hubId);
 }
 
 /** 仅供测试清理内存脏态与持久化存储，避免用例间残留未刷盘草稿串扰。 */

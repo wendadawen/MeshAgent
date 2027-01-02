@@ -11,11 +11,7 @@ import { ApprovalCard } from "../src/components/DecisionCards";
 import { PROVIDERS } from "../src/bridge/mockData";
 import { useMesh } from "../src/state/store";
 import * as connection from "../src/state/connection";
-import {
-  clearPersistedDraftsForHub,
-  loadPersistedHubDraft,
-  persistHubDraft,
-} from "../src/state/draftPersistence";
+import { clearPersistedDraftsForHub } from "../src/state/draftPersistence";
 import {
   getQuestionDraft,
   patchQuestionDraft,
@@ -38,6 +34,9 @@ import {
   testTimeline as makeTimeline,
   testTurn,
 } from "./fixtures/domain";
+import { switchHubDrafts } from "../src/state/drafts";
+import { saveDraftText, savedDraftText } from "./fixtures/drafts";
+import { invokeMock, stubInvoke } from "./fixtures/invoke";
 
 const makeSession = (overrides: Partial<Session> = {}) =>
   testSession({ title: "主会话", model: "m1", ...overrides });
@@ -68,7 +67,7 @@ beforeEach(() => {
     connection: testConnectedState("hub-1", "测试", { latestSeq: 0, latencyMs: 1 }),
     providers: PROVIDERS,
   });
-  vi.spyOn(connection, "invoke").mockImplementation(async (req) => {
+  stubInvoke().mockImplementation(async (req) => {
     if (req.type === "workspace_search_files") {
       return {
         type: "workspace_search",
@@ -194,7 +193,7 @@ describe("停靠决策卡与子会话原地审批", () => {
       },
     });
 
-    vi.spyOn(connection, "invoke").mockImplementation(async (req) => {
+    stubInvoke().mockImplementation(async (req) => {
       if (req.type === "list_pending") {
         return {
           type: "pending",
@@ -224,11 +223,12 @@ describe("停靠决策卡与子会话原地审批", () => {
     expect(await screen.findByText(/子会话 · 修复单测/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "允许执行" }));
     await waitFor(() =>
-      expect(connection.invoke).toHaveBeenCalledWith({
+      expect(invokeMock).toHaveBeenCalledWith({
         type: "respond_approval",
         session_id: "child-1",
         approval_id: "cap-1",
         decision: "allow",
+        idempotency_key: expect.any(String),
       }),
     );
 
@@ -313,7 +313,7 @@ describe("停靠决策卡与子会话原地审批", () => {
     act(() => {
       vi.advanceTimersByTime(500);
     });
-    expect(connection.invoke).not.toHaveBeenCalledWith(
+    expect(invokeMock).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: "respond_question" }),
     );
     expect(getQuestionDraft("hub-1", "s1", "q-multi").picked.i1).toEqual(["o2"]);
@@ -386,7 +386,7 @@ describe("停靠决策卡与子会话原地审批", () => {
       activeId: parent.id,
       timelines: { [parent.id]: makeTimeline([turn]) },
     });
-    vi.spyOn(connection, "invoke").mockImplementation(async (req) =>
+    stubInvoke().mockImplementation(async (req) =>
       req.type === "list_pending"
         ? {
             type: "pending",
@@ -449,14 +449,14 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
 
     // 空白时展示唯一停止键，点击触发中断并进入 500ms 冷却。
     fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
-    expect(connection.invoke).toHaveBeenCalledTimes(1);
-    expect(connection.invoke).toHaveBeenCalledWith({
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith({
       type: "interrupt_session",
       session_id: "r1",
     });
     // 冷却期内再次点击停止被忽略。
     fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
-    expect(connection.invoke).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
     act(() => {
       vi.advanceTimersByTime(ACTION_GUARD_MS + 20);
     });
@@ -466,7 +466,7 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
     expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
     expect(screen.getByRole("button", { name: "插话" })).toBeTruthy();
     fireEvent.keyDown(input, { key: "Escape" });
-    expect(connection.invoke).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 
   it("运行中按 Mod+Enter 可切换并按排队模式提交", async () => {
@@ -478,7 +478,7 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
     fireEvent.change(input, { target: { value: "下一轮做" } });
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     await waitFor(() =>
-      expect(connection.invoke).toHaveBeenCalledWith(
+      expect(invokeMock).toHaveBeenCalledWith(
         expect.objectContaining({
           type: "send_message",
           session_id: "r2",
@@ -549,16 +549,19 @@ describe("输入舱心流、@提及、剪贴板与 Hub 草稿持久化", () => {
   });
 
   it("按 Hub 分桶持久化草稿并在重新挂载时恢复，跨 Hub 互不串扰", () => {
-    persistHubDraft("hub-a", "same", "来自 Hub A 的草稿");
-    persistHubDraft("hub-b", "same", "来自 Hub B 的草稿");
-    expect(loadPersistedHubDraft("hub-a", "same")).toBe("来自 Hub A 的草稿");
-    expect(loadPersistedHubDraft("hub-b", "same")).toBe("来自 Hub B 的草稿");
+    saveDraftText("hub-a", "same", "来自 Hub A 的草稿");
+    saveDraftText("hub-b", "same", "来自 Hub B 的草稿");
+    expect(savedDraftText("hub-a", "same")).toBe("来自 Hub A 的草稿");
+    expect(savedDraftText("hub-b", "same")).toBe("来自 Hub B 的草稿");
 
     clearPersistedDraftsForHub("hub-a");
-    expect(loadPersistedHubDraft("hub-a", "same")).toBe("");
-    expect(loadPersistedHubDraft("hub-b", "same")).toBe("来自 Hub B 的草稿");
+    expect(savedDraftText("hub-a", "same")).toBe("");
+    expect(savedDraftText("hub-b", "same")).toBe("来自 Hub B 的草稿");
 
-    useMesh.setState({ hubId: "hub-b", drafts: {} });
+    useMesh.setState({
+      hubId: "hub-b",
+      ...switchHubDrafts({ drafts: {}, newChat: null, hubDrafts: {} }, null, "hub-b"),
+    });
     render(<Composer session={makeSession({ id: "same" })} />);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("来自 Hub B 的草稿");
   });

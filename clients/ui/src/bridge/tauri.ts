@@ -1,8 +1,7 @@
-// Tauri 移动端原生通信桥（Android / iOS 共用，桌面端已统一迁移至 Electron 桥）。
+// Tauri 移动端原生通信桥（仅 Android，桌面端走 Electron 桥）。
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { parseSafeHttpUrl } from "../lib/format";
 import type { Command, Reply } from "../protocol";
 import {
   androidNotificationsEnabled,
@@ -26,7 +25,6 @@ import {
   registerHostResume,
   type BridgeEvent,
   type ClientBridge,
-  type HostPlatform,
   type HtmlPreviewHandle,
   type HubConnectionState,
   type HubEntry,
@@ -40,13 +38,6 @@ import {
   type UpdateState,
 } from "./interface";
 import { invokeLocal, wrapLocalHostError } from "./localHost";
-
-function detectMobilePlatform(): HostPlatform {
-  if (hasAndroidBridge()) return "android";
-  const ua = navigator.userAgent;
-  if (/android/i.test(ua)) return "android";
-  return "ios";
-}
 
 export function createTauriBridge(): ClientBridge {
   const listeners = new Set<(event: BridgeEvent) => void>();
@@ -115,7 +106,6 @@ export function createTauriBridge(): ClientBridge {
     }
   };
 
-  const platform = detectMobilePlatform();
   const keepAlive = createAndroidKeepAliveTracker();
   const hubOps = new Map<string, number>();
   const hubStateRevs = new Map<string, number>();
@@ -196,7 +186,7 @@ export function createTauriBridge(): ClientBridge {
 
   return {
     capabilities: {
-      platform,
+      platform: "android",
       canStartLocalHub: false,
       canNativeNotify: true,
       nativeBackgroundNotify: true,
@@ -289,25 +279,12 @@ export function createTauriBridge(): ClientBridge {
     },
     requestCamera: () => requestAndroidCamera(),
     async openExternal(url: string): Promise<void> {
-      if (hasAndroidBridge()) {
-        if (!(await openAndroidExternal(url))) {
-          throw localHostError(
-            "系统未能打开外部链接，请检查是否已安装可用浏览器",
-            "无法打开外部链接",
-          );
-        }
-        return;
-      }
-      const parsed = parseSafeHttpUrl(url);
-      if (!parsed) {
+      if (!(await openAndroidExternal(url))) {
         throw localHostError(
-          "仅支持打开安全的 HTTP(S) 外部链接",
+          "系统未能打开外部链接，请检查是否已安装可用浏览器",
           "无法打开外部链接",
-          "invalid_input",
         );
       }
-      // HTML 规范要求带 noopener,noreferrer 的 window.open 成功时同样返回 null，不可据此误报被拦截。
-      window.open(parsed.href, "_blank", "noopener,noreferrer");
     },
     ...(hasAndroidBridge()
       ? {

@@ -16,7 +16,6 @@ import type {
 import { ensureLoaded } from "../src/state/actions";
 import { collabTurnKey } from "../src/state/collabModel";
 import * as connection from "../src/state/connection";
-import * as rpc from "../src/state/rpc";
 import { ingest, useMesh } from "../src/state/store";
 import { ChatView } from "../src/views/chat/ChatView";
 import { clearCollabViewMemory } from "../src/views/chat/Collaboration";
@@ -28,6 +27,7 @@ import {
   testTurnFinished,
 } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 const env = (seq: number, session_id: string, event: MeshEvent) =>
   testEnvelope(seq, session_id, event, 1000 + seq);
@@ -271,7 +271,7 @@ describe("对话内协作界面与 collab_turn_updated 增量接线", () => {
     useMesh.setState((s) => ({ collabs: { ...s.collabs, "s-agy": [sameChild] } }));
 
     const slowA = deferred<Reply>();
-    vi.spyOn(rpc, "invoke").mockImplementation((cmd) => {
+    stubInvoke().mockImplementation((cmd) => {
       if (cmd.type === "get_collab_turn_events" && cmd.parent_id === COLLAB_PARENT_ID) {
         return slowA.promise;
       }

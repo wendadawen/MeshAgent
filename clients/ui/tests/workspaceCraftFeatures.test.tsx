@@ -16,6 +16,7 @@ import type { Command, Reply, SessionProcessEntry } from "../src/protocol";
 import { send } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import { setQueueHeld } from "../src/state/queueMeta";
+import { pendingSendsOf } from "../src/state/pendingSends";
 import { ingest, useMesh } from "../src/state/store";
 import type { Part } from "../src/state/types";
 import { Flow } from "../src/views/chat/Flow";
@@ -441,6 +442,7 @@ describe("核心交互与工作区能力回归", () => {
             type: "user_message",
             text: "看下这个截图",
             images: [img],
+            send_key: pendingSendsOf("s1")[0]?.key,
           },
         },
       ]);

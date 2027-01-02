@@ -1,7 +1,6 @@
-import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { createRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useCompositionGuard } from "../src/components/keys";
 import { Popover } from "../src/components/overlays";
 import { QuestionStepper, type QuestionDraftState } from "../src/components/QuestionStepper";
 import { SearchableSelect } from "../src/components/SearchableSelect";
@@ -144,7 +143,7 @@ describe("选择控件的定位、键盘与输入法交互", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
-  it("QuestionStepper 多题单选再次点击取消选中且不自动翻页，useCompositionGuard 拦截同帧 Escape", () => {
+  it("QuestionStepper 多题单选再次点击取消选中且不自动翻页", () => {
     vi.useFakeTimers();
     const items = [
       {
@@ -204,31 +203,5 @@ describe("选择控件的定位、键盘与输入法交互", () => {
       vi.advanceTimersByTime(300);
     });
     expect(latestDraft.step).toBe(0);
-
-    // useCompositionGuard 同时拦截 compositionend 后 24ms 内的伴随 Enter 与 Escape，超过窗口后正常放行
-    const { result } = renderHook(() => useCompositionGuard());
-    const makeCompEnd = (timeStamp: number) =>
-      ({ timeStamp }) as unknown as React.CompositionEvent<HTMLInputElement>;
-    const makeKey = (key: string, timeStamp: number) =>
-      ({
-        key,
-        keyCode: key === "Escape" ? 27 : 13,
-        timeStamp,
-        nativeEvent: { isComposing: false },
-      }) as unknown as React.KeyboardEvent<HTMLInputElement>;
-
-    act(() => {
-      result.current.onCompositionStart();
-      result.current.onCompositionEnd(makeCompEnd(1000));
-    });
-    expect(result.current.shouldIgnoreKeyDown(makeKey("Escape", 1012))).toBe(true);
-    // 伴随键消费一次后，后续真实 Escape 立即放行以关闭弹层
-    expect(result.current.shouldIgnoreKeyDown(makeKey("Escape", 1016))).toBe(false);
-
-    act(() => {
-      result.current.onCompositionStart();
-      result.current.onCompositionEnd(makeCompEnd(2000));
-    });
-    expect(result.current.shouldIgnoreKeyDown(makeKey("Escape", 2030))).toBe(false);
   });
 });

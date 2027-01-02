@@ -28,12 +28,13 @@ import { useQuotaLoader } from "../src/views/sidebar/QuotaStrip";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { flushMicrotasks, resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 beforeEach(() => {
   window.localStorage.clear();
   stubMatchMedia(false);
   vi.spyOn(connectionMod, "capabilities").mockReturnValue(testCaps({ platform: "macos" }));
-  vi.spyOn(connectionMod, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
   usePrefs.setState({ sendKey: "enter" });
   resetMeshState({
     hubId: "h1",

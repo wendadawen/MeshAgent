@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { CollabChild } from "../src/protocol";
 import * as actions from "../src/state/actions";
-import * as connection from "../src/state/connection";
 import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
@@ -28,6 +27,7 @@ import { UserMessage } from "../src/views/chat/UserMessage";
 import { testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession, testTurn } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 vi.mock("../src/state/ui", async (importOriginal) => {
   const mod = await importOriginal<typeof import("../src/state/ui")>();
@@ -72,7 +72,7 @@ beforeEach(() => {
     providers: PROVIDERS,
     idleMinutes: 30,
   });
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
 });
 
 afterEach(() => {
@@ -156,7 +156,13 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
       ],
     });
     const steerView = render(<TurnView sessionId="s1" turn={steerTurn} isLast isChild={false} />);
+    // 插话前后各收成一条，互不影响。
+    const folds = screen.getAllByRole("button", { name: /查看执行过程 · 1 项操作/ });
+    expect(folds).toHaveLength(2);
+    expect(steerView.container.textContent).not.toContain("POST_STEER_CMD");
+    fireEvent.click(folds[1]!);
     const text = steerView.container.textContent ?? "";
+    expect(screen.getAllByRole("button", { name: /查看执行过程/ })).toHaveLength(1);
     expect(text.indexOf("补充要求")).toBeGreaterThanOrEqual(0);
     expect(text.indexOf("POST_STEER_CMD")).toBeGreaterThan(text.indexOf("补充要求"));
     expect(text.indexOf("最终答复")).toBeGreaterThan(text.indexOf("POST_STEER_CMD"));
@@ -285,7 +291,7 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
       error: { code: "unknown", detail: "另一条错误" },
     });
 
-    const rej = vi.spyOn(connection, "invoke").mockRejectedValue(new Error("boom"));
+    const rej = stubInvoke().mockRejectedValue(new Error("boom"));
     const unhandled: unknown[] = [];
     const onUnhandled = (e: PromiseRejectionEvent) => unhandled.push(e.reason);
     window.addEventListener("unhandledrejection", onUnhandled);

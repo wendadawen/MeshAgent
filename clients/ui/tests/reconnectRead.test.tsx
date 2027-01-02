@@ -4,10 +4,10 @@ import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
 import { useMesh } from "../src/state/store";
-import * as connection from "../src/state/connection";
 import { selectSession } from "../src/state/actions";
 import { ChatView } from "../src/views/chat/ChatView";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
+import { stubInvoke } from "./fixtures/invoke";
 
 afterEach(() => {
   cleanup();
@@ -27,7 +27,7 @@ it("重连超宽限期打开后返回", async () => {
     connection: { state: "reconnecting", attempt: 2 },
     reconnectGrace: null,
   });
-  const invoke = vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  const invoke = stubInvoke().mockResolvedValue({ type: "ok" });
   selectSession("s1");
   expect(useMesh.getState().narrowView).toBe("chat");
   render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
@@ -48,8 +48,7 @@ it("旧请求超时与读状态", async () => {
     timelines: { s1: { ...EMPTY_TIMELINE, loaded: true } },
     connection: testConnectedState("h", "名称", { connGen: 1 }),
   });
-  const rpc = vi
-    .spyOn(connection, "invoke")
+  const rpc = stubInvoke()
     .mockRejectedValueOnce({ code: "timeout", detail: "超时" })
     .mockResolvedValue({ type: "ok" });
   selectSession("s1");

@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useRef } from "react";
 import { Icon } from "./Icon";
 import { IconButton } from "./controls";
-import { hasBlockingOverlay, useCompositionGuard } from "./keys";
+import { hasBlockingOverlay, shouldIgnoreImeKeyDown } from "./keys";
 import { registerEscapeHandler } from "./overlayCore";
 import styles from "./SearchControls.module.css";
 
@@ -50,7 +50,6 @@ export const InlineSearchBar = memo(function InlineSearchBar(props: {
   const restoreFocusRef = useRef(false);
   const onCloseRef = useRef(props.onClose);
   onCloseRef.current = props.onClose;
-  const ime = useCompositionGuard();
   const boxed = floating || props.variant === "boxed";
 
   const closeWithRestore = useCallback(() => {
@@ -127,7 +126,7 @@ export const InlineSearchBar = memo(function InlineSearchBar(props: {
       aria-label={props.barAriaLabel}
       onKeyDown={(e) => {
         if (e.key !== "Escape") return;
-        if (ime.shouldIgnoreKeyDown(e)) {
+        if (shouldIgnoreImeKeyDown(e)) {
           e.preventDefault();
           e.stopPropagation();
           return;
@@ -149,16 +148,8 @@ export const InlineSearchBar = memo(function InlineSearchBar(props: {
           placeholder={props.placeholder}
           aria-label={props.inputAriaLabel}
           onChange={(e) => props.onChange(e.target.value)}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
           onKeyDown={(e) => {
-            if (ime.shouldIgnoreKeyDown(e)) {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-              }
-              return;
-            }
+            if (shouldIgnoreImeKeyDown(e)) return;
             if (e.key === "Escape") {
               if (hasBlockingOverlay(barRef.current)) return;
               e.preventDefault();

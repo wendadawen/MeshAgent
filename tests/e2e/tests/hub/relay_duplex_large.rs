@@ -161,7 +161,7 @@ async fn send_image_turn(
 
 fn find_image_b64<'a>(events: &'a [mesh_protocol::EventEnvelope], label: &str) -> Option<&'a str> {
     events.iter().find_map(|env| match &env.event {
-        Event::UserMessage { text, images } if text == label => {
+        Event::UserMessage { text, images, .. } if text == label => {
             images.first().map(|img| img.data_base64.as_str())
         }
         _ => None,

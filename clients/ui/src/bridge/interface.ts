@@ -181,7 +181,7 @@ export interface LocalHubStatus {
 }
 
 /** 客户端运行的宿主平台类型。 */
-export type HostPlatform = "macos" | "windows" | "linux" | "android" | "ios" | "web";
+export type HostPlatform = "macos" | "windows" | "linux" | "android" | "web";
 
 /** 同步给原生宿主用于后台推送判定的通知开关。 */
 export interface NotifySyncPrefs {

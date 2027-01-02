@@ -54,7 +54,6 @@
   padding: 0 2px 0 8px;
   text-align: left;
   cursor: pointer;
-  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -251,7 +250,6 @@
     var(--shadow-pop),
     0 0 0 1px var(--color-accent-ring);
   user-select: none;
-  -webkit-user-select: none;
 }
 
 .handle {

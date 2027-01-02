@@ -448,6 +448,7 @@ async fn history_page_preserves_latest_user_message_with_large_image() -> TestRe
                     mime_type: "image/png".into(),
                     data_base64: "YWJj".repeat(700_000),
                 }],
+                send_key: None,
             },
         )
         .await?

@@ -1,10 +1,12 @@
 // 浏览器模拟桥的对话轮次执行器：处理流式回复、审批等待、插队与消息排队。
 
 import { sliceUtf16Safe } from "../lib/format";
-import type { Event, ImageAttachment, QueuedMessage, Reply, Session } from "../protocol";
+import type { Event, QueuedMessage, Reply, Session } from "../protocol";
 import { PROVIDERS, turnDoneEvent } from "./mockData";
 
 type PendingEvent = Extract<Event, { type: "approval_requested" | "question_requested" }>;
+
+type MockMessage = Omit<QueuedMessage, "id">;
 
 interface MockRun {
   pending?: PendingEvent;
@@ -135,24 +137,24 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
     const next = promotedNext ?? (run.stopped ? undefined : queues.get(sid)?.shift());
     if (!next) return;
     if (!promotedNext) push(sid, { type: "queue_updated", queue: [...(queues.get(sid) ?? [])] });
-    startTurn(sid, next.text, next.images);
+    startTurn(sid, next);
   }
 
-  function startTurn(sid: string, text: string, images: ImageAttachment[]) {
+  function startTurn(sid: string, { text, images, send_key }: MockMessage) {
     const s = find(sid);
     if (s && !s.title) {
       patch(sid, {
         title: sliceUtf16Safe((text || images[0]?.name || "").replace(/\s+/g, " "), 18),
       });
     }
-    push(sid, { type: "user_message", text, images });
+    push(sid, { type: "user_message", text, images, send_key });
     void turn(sid, text);
   }
 
-  function send(sid: string, text: string, images: ImageAttachment[], steer: boolean): Reply {
+  function send(sid: string, msg: MockMessage, steer: boolean): Reply {
     const run = runs.get(sid);
     if (!run) {
-      startTurn(sid, text, images);
+      startTurn(sid, msg);
       return { type: "message_accepted", queued: false };
     }
     const session = find(sid);
@@ -162,10 +164,10 @@ export function createMockRunner({ find, need, patch, push, queues, setQueue }: 
       !run.stopped &&
       PROVIDERS.find((p) => p.kind === session.provider)?.native_steer
     ) {
-      push(sid, { type: "user_steered", turn_id: run.turnId, text, images });
+      push(sid, { type: "user_steered", turn_id: run.turnId, ...msg });
       return { type: "message_accepted", queued: false };
     }
-    const item = { id: `q${Date.now()}-${++itemSeq}`, text, images };
+    const item = { id: `q${Date.now()}-${++itemSeq}`, ...msg };
     setQueue(sid, [...(queues.get(sid) ?? []), item]);
     return { type: "message_accepted", queued: true };
   }

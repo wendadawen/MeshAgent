@@ -25,6 +25,12 @@ use crate::workspace::{
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    /// 焦点与正文过滤已生效；不晚于 `seq` 的事件仍按旧过滤发出，可能缺少正文。
+    Focused {
+        #[serde(deserialize_with = "crate::serde_util::deserialize_safe_u64")]
+        #[cfg_attr(test, ts(type = "number"))]
+        seq: u64,
+    },
     HubSettings(HubSettings),
     PairingCode {
         code: String,
@@ -216,6 +222,7 @@ impl fmt::Debug for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ok => f.write_str("Ok"),
+            Self::Focused { seq } => fmt_reply_struct!(f, "Focused", seq),
             Self::HubSettings(v) => f.debug_tuple("HubSettings").field(v).finish(),
             Self::PairingCode {
                 code: _,

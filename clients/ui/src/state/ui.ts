@@ -1,11 +1,17 @@
 // 只存在本 Link 内存里的界面状态操作：输入草稿、右侧工作区、视图切换。
 
 import { isSafeKey, ownGet, writeClipboardText } from "../lib/utils";
-import { EMPTY_DRAFT, patchNewChatDraft, syncHubDraftText, type NewChatDraft } from "./drafts";
-import { persistHubDraft } from "./draftPersistence";
+import {
+  EMPTY_DRAFT,
+  patchNewChatDraft,
+  reviseDraft,
+  syncHubDraftText,
+  type NewChatPatch,
+} from "./drafts";
 import { isNarrowViewport } from "../lib/format";
 import { usePrefs } from "./prefs";
 import { writeNativeClipboard } from "./rpc";
+import { markLeftSessionRead } from "./sessionRead";
 import { toast, useMesh, type Dialog } from "./store";
 import type {
   Draft,
@@ -22,17 +28,16 @@ export function draftOf(sessionId: string): Draft {
 }
 
 /** 只更新同一份新建草稿，切换后迟到的目录回包不应覆盖新页面。 */
-export function updateNewChat(key: string, patch: Partial<Omit<NewChatDraft, "key">>) {
+export function updateNewChat(id: string, patch: NewChatPatch) {
   useMesh.setState((s) =>
-    s.newChat?.key === key ? { newChat: patchNewChatDraft(s.newChat, patch) } : s,
+    s.newChat?.id === id ? { newChat: patchNewChatDraft(s.newChat, patch) } : s,
   );
 }
 
 export function setDraft(sessionId: string, draft: Draft) {
   if (!isSafeKey(sessionId)) return;
-  const next: Draft = { text: draft.text, images: draft.images };
   useMesh.setState((s) => {
-    persistHubDraft(s.hubId, sessionId, next.text);
+    const next = reviseDraft(ownGet(s.drafts, sessionId), draft.text, draft.images);
     return { drafts: { ...s.drafts, [sessionId]: next } };
   });
 }
@@ -50,7 +55,7 @@ export function updateDraftImages(
     return {
       drafts: {
         ...s.drafts,
-        [sessionId]: { text: cur.text, images: nextImages },
+        [sessionId]: reviseDraft(cur, cur.text, nextImages),
       },
     };
   });
@@ -62,11 +67,10 @@ export function syncDraftText(sessionId: string, text: string) {
   useMesh.setState((s) => {
     const cur = ownGet(s.drafts, sessionId);
     if ((cur?.text ?? "") === text) return s;
-    persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,
-        [sessionId]: { text, images: cur?.images ?? EMPTY_DRAFT.images },
+        [sessionId]: reviseDraft(cur, text),
       },
     };
   });
@@ -156,10 +160,12 @@ export function openWorkspaceTab(sessionId: string, tab: PanelTab) {
 }
 
 export function setNarrowView(view: NarrowView) {
+  if (view === "list") markLeftSessionRead();
   useMesh.setState({ narrowView: view });
 }
 
 export function openSettings(page?: string) {
+  markLeftSessionRead();
   useMesh.setState((s) => ({
     mode: "settings",
     narrowView: "chat",
@@ -183,7 +189,6 @@ export function openLightbox(src: string | null) {
 export function fillComposer(sessionId: string, text: string) {
   if (!isSafeKey(sessionId)) return;
   useMesh.setState((s) => {
-    persistHubDraft(s.hubId, sessionId, text);
     return {
       drafts: {
         ...s.drafts,

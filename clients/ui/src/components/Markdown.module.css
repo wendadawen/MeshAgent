@@ -152,7 +152,7 @@
   background: color-mix(in srgb, var(--color-text) 6%, transparent);
   font-size: 0.88em;
   word-break: keep-all;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
@@ -175,7 +175,6 @@
   background: color-mix(in srgb, var(--color-text) 5%, transparent);
   color: var(--color-text);
   font-size: 0.88em;
-  overflow-wrap: anywhere;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
   transition:
@@ -321,7 +320,6 @@
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
-  -webkit-overflow-scrolling: touch;
 }
 
 .md hr {

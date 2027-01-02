@@ -41,6 +41,7 @@ function focusDecision(trigger: EventTarget | null, sessionId: string, requestId
 }
 
 type RenderBlock =
+  | { kind: "steps"; key: string; parts: Part[]; first: boolean }
   | { kind: "part"; part: Part; isTail: boolean }
   | { kind: "tool_group"; key: string; items: ToolPart[]; isTail: boolean };
 
@@ -73,6 +74,33 @@ function groupParts(parts: Part[]): RenderBlock[] {
     }
     i = j;
   }
+  return blocks;
+}
+
+/** 有答复后，执行过程收成一条。插话留在原位，前后各收一条。 */
+function foldParts(parts: Part[]): RenderBlock[] {
+  const blocks: RenderBlock[] = [];
+  const last = parts.length - 1;
+  let steps: Part[] = [];
+  const flush = () => {
+    const head = steps[0];
+    if (head)
+      blocks.push({
+        kind: "steps",
+        key: `st:${head.id}`,
+        parts: steps,
+        first: blocks.length === 0,
+      });
+    steps = [];
+  };
+  parts.forEach((part, i) => {
+    if (i !== last && part.kind !== "steer") {
+      steps.push(part);
+      return;
+    }
+    flush();
+    blocks.push({ kind: "part", part, isTail: i === last });
+  });
   return blocks;
 }
 
@@ -142,25 +170,14 @@ export const TurnView = memo(function TurnView(props: {
     });
   }, []);
   const expanded = props.onToggleSteps ? Boolean(props.stepsOpen) : localExpanded;
-  const stepsSectionRef = useRef<HTMLDivElement>(null);
-  const stepsScrollRef = useRef<HTMLDivElement>(null);
-  const [stepsFade, setStepsFade] = useState<FadeState>("none");
 
-  const keyChanged = prevKeyRef.current !== scopedKey;
-  const effectiveExpanded = keyChanged ? false : expanded;
-
-  // 只折叠已有正式答复的成功轮次，保留失败现场，且不把插话后的步骤抽提到插话上方。
+  // 只折叠已有正式答复的成功轮次，保留失败现场。
   const tail = turn.parts.at(-1);
   const answered =
     turn.state === "done" &&
     tail?.kind === "text" &&
     Boolean(assistantReplyText(tail.text, false).trim());
-  const firstSteerIdx = useMemo(
-    () => turn.parts.findIndex((p) => p !== tail && p.kind === "steer"),
-    [turn.parts, tail],
-  );
-  const foldEnd = firstSteerIdx >= 0 ? firstSteerIdx : turn.parts.length - 1;
-  const foldable = answered && foldEnd > 0 && !turn.parts.some(pending);
+  const foldable = answered && turn.parts.length > 1 && !turn.parts.some(pending);
 
   useLayoutEffect(() => {
     if (prevKeyRef.current !== scopedKey) {
@@ -170,52 +187,22 @@ export const TurnView = memo(function TurnView(props: {
     }
   }, [scopedKey]);
   const activeSearchPartId = props.activeSearchPartId ?? null;
-  const searchInSteps = Boolean(
-    foldable &&
-    activeSearchPartId &&
-    turn.parts.slice(0, foldEnd).some((part) => part.id === activeSearchPartId),
-  );
-  const showSteps = !foldable || effectiveExpanded || searchInSteps;
-  const tools = useMemo(
-    () =>
-      foldable ? turn.parts.slice(0, foldEnd).filter((p): p is ToolPart => p.kind === "tool") : [],
-    [foldable, turn.parts, foldEnd],
-  );
-  const summary = useMemo(() => (tools.length ? toolSummary(tools) : null), [tools]);
-  const stepTitle = useMemo(() => {
-    if (tools.length === 0) return null;
-    const failed = tools.filter((t) => t.ok === false).length;
-    return failed > 0 ? `${tools.length} 项操作 · ${failed} 失败` : `${tools.length} 项操作`;
-  }, [tools]);
-  const stepMeta = summary?.breakdown ?? "";
-
-  const stepParts = useMemo(
-    () => (foldable && showSteps ? turn.parts.slice(0, foldEnd) : []),
-    [foldable, showSteps, turn.parts, foldEnd],
-  );
-  const visibleParts = useMemo(
-    () => (foldable ? turn.parts.slice(foldEnd) : turn.parts),
-    [foldable, turn.parts, foldEnd],
-  );
-
   // 复用未变更工具组引用保住 ToolGroup memo。
   const prevBlocksRef = useRef<RenderBlock[]>([]);
   const blocks = useMemo<RenderBlock[]>(() => {
-    const stabilized = reuseUnchangedToolGroups(prevBlocksRef.current, groupParts(visibleParts));
+    const stabilized = reuseUnchangedToolGroups(
+      prevBlocksRef.current,
+      foldable ? foldParts(turn.parts) : groupParts(turn.parts),
+    );
     prevBlocksRef.current = stabilized;
     return stabilized;
-  }, [visibleParts]);
+  }, [foldable, turn.parts]);
 
-  useLayoutEffect(() => {
-    const el = stepsScrollRef.current;
-    if (!effectiveExpanded || searchInSteps || !el) {
-      setStepsFade("none");
-      return;
-    }
-    setStepsFade(computeFade(el));
-  }, [effectiveExpanded, searchInSteps, stepParts.length]);
-
-  const { onToggleChanges, onToggleFooterSteps } = props;
+  const { onToggleSteps, onToggleChanges, onToggleFooterSteps } = props;
+  const handleToggleSteps = useCallback(() => {
+    if (onToggleSteps) onToggleSteps(turn.key);
+    else setLocalExpanded((v) => !v);
+  }, [onToggleSteps, turn.key]);
   const handleToggleChanges = useCallback(
     () => onToggleChanges?.(turn.key),
     [onToggleChanges, turn.key],
@@ -224,10 +211,6 @@ export const TurnView = memo(function TurnView(props: {
     () => onToggleFooterSteps?.(turn.key),
     [onToggleFooterSteps, turn.key],
   );
-
-  const onStepsScroll = useCallback(() => {
-    if (stepsScrollRef.current) setStepsFade(computeFade(stepsScrollRef.current));
-  }, []);
 
   return (
     <article
@@ -241,65 +224,20 @@ export const TurnView = memo(function TurnView(props: {
           <span className={styles.shimmer}>等待回复…</span>
         </div>
       ) : null}
-      {foldable ? (
-        <div ref={stepsSectionRef}>
-          {!searchInSteps ? (
-            <button
-              type="button"
-              className={styles.steps}
-              aria-expanded={effectiveExpanded}
-              aria-label={[effectiveExpanded ? "收起执行过程" : "查看执行过程", stepTitle]
-                .filter(Boolean)
-                .join(" · ")}
-              onClick={(e) => {
-                notifyChatToggle(e.currentTarget, stepsSectionRef.current);
-                if (props.onToggleSteps) props.onToggleSteps(turn.key);
-                else setLocalExpanded(!effectiveExpanded);
-              }}
-            >
-              <Icon name={effectiveExpanded ? "chevD" : "chevR"} size={13} />
-              <span>{effectiveExpanded ? "收起执行过程" : (stepTitle ?? "查看执行过程")}</span>
-              {stepMeta && !effectiveExpanded ? (
-                <span className={styles.stepsMeta}>{stepMeta}</span>
-              ) : null}
-            </button>
-          ) : null}
-          {showSteps && stepParts.length > 0 ? (
-            <div
-              ref={stepsScrollRef}
-              className={searchInSteps ? styles.stepsBodySearch : styles.stepsBody}
-              data-fade={searchInSteps ? "none" : stepsFade}
-              onScroll={searchInSteps ? undefined : onStepsScroll}
-            >
-              {stepParts.map((part) => {
-                const isHit = activeSearchPartId === part.id;
-                return (
-                  <div
-                    key={part.id}
-                    data-part-id={part.id}
-                    className={styles.stepItem}
-                    data-search-part-hit={
-                      isHit && part.kind !== "tool" && part.kind !== "think" ? "" : undefined
-                    }
-                  >
-                    <PartView
-                      sessionId={props.sessionId}
-                      isChild={isChild}
-                      part={part}
-                      live={false}
-                      searchHit={isHit}
-                      thinkOpen={openThinks.has(part.id)}
-                      onToggleThink={toggleThink}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
       {blocks.map((block) =>
-        block.kind === "tool_group" ? (
+        block.kind === "steps" ? (
+          <StepsFold
+            key={`${scopedKey}\0${block.key}`}
+            sessionId={props.sessionId}
+            isChild={isChild}
+            parts={block.parts}
+            open={block.first ? expanded : undefined}
+            onToggle={block.first ? handleToggleSteps : undefined}
+            activeSearchPartId={activeSearchPartId}
+            openThinks={openThinks}
+            onToggleThink={toggleThink}
+          />
+        ) : block.kind === "tool_group" ? (
           <ToolGroupBlock
             key={`${props.sessionId}\0${block.key}`}
             parts={block.items}
@@ -361,6 +299,92 @@ export const TurnView = memo(function TurnView(props: {
         searchErrorHit={activeSearchPartId === TURN_ERROR_PART_ID}
       />
     </article>
+  );
+});
+
+const StepsFold = memo(function StepsFold(props: {
+  sessionId: string;
+  isChild: boolean;
+  parts: Part[];
+  open?: boolean;
+  onToggle?: () => void;
+  activeSearchPartId: string | null;
+  openThinks: ReadonlySet<string>;
+  onToggleThink: (id: string) => void;
+}) {
+  const { parts, activeSearchPartId, onToggle } = props;
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = onToggle ? Boolean(props.open) : localOpen;
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [fade, setFade] = useState<FadeState>("none");
+  const searching = Boolean(activeSearchPartId && parts.some((p) => p.id === activeSearchPartId));
+  const { title, meta } = useMemo(() => {
+    const tools = parts.filter((p): p is ToolPart => p.kind === "tool");
+    if (tools.length === 0) return { title: null, meta: "" };
+    const { failedCount, breakdown } = toolSummary(tools);
+    const count = `${tools.length} 项操作`;
+    return { title: failedCount > 0 ? `${count} · ${failedCount} 失败` : count, meta: breakdown };
+  }, [parts]);
+  const updateFade = useCallback(() => {
+    if (scrollRef.current) setFade(computeFade(scrollRef.current));
+  }, []);
+  useLayoutEffect(() => {
+    if (open && !searching) updateFade();
+  }, [open, searching, parts.length, updateFade]);
+
+  return (
+    <div ref={sectionRef}>
+      {!searching ? (
+        <button
+          type="button"
+          className={styles.steps}
+          aria-expanded={open}
+          aria-label={[open ? "收起执行过程" : "查看执行过程", title].filter(Boolean).join(" · ")}
+          onClick={(e) => {
+            notifyChatToggle(e.currentTarget, sectionRef.current);
+            if (onToggle) onToggle();
+            else setLocalOpen((v) => !v);
+          }}
+        >
+          <Icon name={open ? "chevD" : "chevR"} size={13} />
+          <span>{open ? "收起执行过程" : (title ?? "查看执行过程")}</span>
+          {meta && !open ? <span className={styles.stepsMeta}>{meta}</span> : null}
+        </button>
+      ) : null}
+      {open || searching ? (
+        <div
+          ref={scrollRef}
+          className={searching ? styles.stepsBodySearch : styles.stepsBody}
+          data-fade={searching ? "none" : fade}
+          onScroll={searching ? undefined : updateFade}
+        >
+          {parts.map((part) => {
+            const isHit = activeSearchPartId === part.id;
+            return (
+              <div
+                key={part.id}
+                data-part-id={part.id}
+                className={styles.stepItem}
+                data-search-part-hit={
+                  isHit && part.kind !== "tool" && part.kind !== "think" ? "" : undefined
+                }
+              >
+                <PartView
+                  sessionId={props.sessionId}
+                  isChild={props.isChild}
+                  part={part}
+                  live={false}
+                  searchHit={isHit}
+                  thinkOpen={props.openThinks.has(part.id)}
+                  onToggleThink={props.onToggleThink}
+                />
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
   );
 });
 

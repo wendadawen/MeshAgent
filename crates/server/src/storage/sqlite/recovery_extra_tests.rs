@@ -38,6 +38,7 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
                     id: "q1".into(),
                     text: "pending".into(),
                     images: vec![],
+                    send_key: None,
                 }],
                 held: true,
             },
@@ -256,6 +257,7 @@ async fn history_budget_returns_question_on_next_page_without_loss() -> Result<(
             Event::UserMessage {
                 text: "旧回合".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -265,6 +267,7 @@ async fn history_budget_returns_question_on_next_page_without_loss() -> Result<(
             Event::UserMessage {
                 text: "最新问题".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;

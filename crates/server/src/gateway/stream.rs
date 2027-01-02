@@ -273,7 +273,7 @@ async fn run_loop(conn: Connection<'_>, ctx: LoopContext) -> bool {
                         }
                     }
                     Ok(Some(frame)) => {
-                        if !handle_client_inner(&conn, &emergency_inflight, &heavy_inflight, frame)
+                        if !handle_client_inner(&conn, &emergency_inflight, &heavy_inflight, sync.last_sent, frame)
                             .await
                         {
                             break "writer_closed";
@@ -387,6 +387,7 @@ fn apply_focus(
     active: bool,
     desktop: bool,
     stream: StreamFilter,
+    sent_seq: u64,
 ) -> RpcResult {
     crate::gateway::stream_handshake::validate_focus_args(session_id.as_deref(), &stream)
         .map_or_else(router::fail, |()| {
@@ -398,7 +399,7 @@ fn apply_focus(
                 desktop,
                 stream,
             ) {
-                router::ok(Reply::Ok)
+                router::ok(Reply::Focused { seq: sent_seq })
             } else {
                 router::fail(ErrorPayload::new(
                     ErrorCode::Disconnected,
@@ -421,7 +422,7 @@ pub(super) async fn handle_client_with_emergency(
     frame: ClientFrame,
 ) -> bool {
     let heavy_inflight = Arc::new(Semaphore::new(LINK_MAX_HEAVY_INFLIGHT_RPCS));
-    handle_client_inner(conn, emergency_inflight, &heavy_inflight, frame).await
+    handle_client_inner(conn, emergency_inflight, &heavy_inflight, 0, frame).await
 }
 
 fn send_rate_limited(writer: &OutboundWriter, id: u64, detail: &'static str) -> bool {
@@ -436,6 +437,7 @@ pub(super) async fn handle_client_inner(
     conn: &Connection<'_>,
     emergency_inflight: &Arc<Semaphore>,
     heavy_inflight: &Arc<Semaphore>,
+    sent_seq: u64,
     frame: ClientFrame,
 ) -> bool {
     match frame {
@@ -471,7 +473,9 @@ pub(super) async fn handle_client_inner(
             {
                 let result = match conn.principal.as_ref() {
                     Some(principal) => match conn.state.auth.link(&principal.link_id).await {
-                        Ok(_) => apply_focus(conn, principal, session_id, active, desktop, stream),
+                        Ok(_) => apply_focus(
+                            conn, principal, session_id, active, desktop, stream, sent_seq,
+                        ),
                         Err(err) => router::fail(err),
                     },
                     None => router::fail(ErrorCode::Unauthorized),

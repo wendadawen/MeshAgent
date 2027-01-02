@@ -22,6 +22,7 @@ import { FilePreviewPane } from "../src/views/workspace/filePreview";
 import { testCaps, testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -95,7 +96,7 @@ describe("对话与文件源码单命中重跳、贴底首搜防拉底与键盘�
 describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () => {
   it("Composer 光标移离 @词 自动收起弹层、支持返回键关闭、放行 Shift+Enter，且高亮项自动滚入视口", async () => {
     vi.useFakeTimers();
-    vi.spyOn(connection, "invoke").mockResolvedValue({
+    stubInvoke().mockResolvedValue({
       type: "workspace_search",
       truncated: false,
       matches: [
@@ -208,7 +209,7 @@ describe("输入舱 @ 文件补全与侧栏虚拟列表固定行高契约", () =
       MOBILE_SUB_ROW_HEIGHT,
     ]).toEqual([32, 48, 48, 56]);
 
-    vi.spyOn(connection, "invoke").mockResolvedValue({ type: "search_sessions", hits: [] });
+    stubInvoke().mockResolvedValue({ type: "search_sessions", hits: [] });
     const sessions: Session[] = Array.from({ length: 50 }, (_, i) =>
       testSession({
         id: `s-${i}`,

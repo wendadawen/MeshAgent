@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
-import * as connection from "../src/state/connection";
 import { mergeRestoredSessions } from "../src/state/sessionIndex";
 import { markSessionRead } from "../src/state/sessionRead";
 import { useMesh } from "../src/state/store";
@@ -12,6 +11,7 @@ import { AppShell } from "../src/views/AppShell";
 import { testConnectedState } from "./fixtures/bridge";
 import { resetMeshState, testTurnFinished } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { invokeMock, stubInvoke } from "./fixtures/invoke";
 
 const session = makeSession({
   id: "s1",
@@ -47,7 +47,7 @@ beforeEach(() => {
     timelines: { s1: reply(true) },
     connection: testConnectedState("hub", "test", { latestSeq: 7, latencyMs: 1 }),
   });
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
 });
 afterEach(() => {
   cleanup();
@@ -60,13 +60,13 @@ it("页面可见、恢复前台或补齐历史不替用户已读；操作当前�
   fireEvent(document, new Event("visibilitychange"));
   act(() => useMesh.setState({ timelines: { s1: reply(true) } }));
   const mark = { type: "mark_session_read", session_id: "s1", updated_at: session.updated_at };
-  expect(connection.invoke).not.toHaveBeenCalledWith(mark);
+  expect(invokeMock).not.toHaveBeenCalledWith(mark);
   const text = screen.getByText("这是最终结论");
   fireEvent.pointerDown(text);
   fireEvent.wheel(text);
-  expect(
-    vi.mocked(connection.invoke).mock.calls.filter(([cmd]) => cmd.type === "mark_session_read"),
-  ).toEqual([[mark]]);
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd.type === "mark_session_read")).toEqual([
+    [mark],
+  ]);
 });
 
 it("执行中展示过程，完成后默认自动折叠仅留正式答复，手动展开能找回原文", () => {
@@ -265,8 +265,7 @@ it("窄屏非对话页、自动滚动与系统修饰键不代人已读；当前�
   const view = render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
   const box = view.container.querySelector<HTMLElement>('[class*="_scroll_"]');
   if (!box) throw new Error("缺少滚动区域");
-  const readCalls = () =>
-    vi.mocked(connection.invoke).mock.calls.filter(([cmd]) => cmd.type === "mark_session_read");
+  const readCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd.type === "mark_session_read");
 
   // 列表页/面板页及滚动事件均不触发已读。
   fireEvent.pointerDown(box);
@@ -297,21 +296,20 @@ it("切回前台时当前会话未读，点顶栏返回按钮立即消读不残�
   fireEvent.click(screen.getByTitle("返回"));
   expect(useMesh.getState().narrowView).toBe("list");
   expect(useMesh.getState().sessions[0]?.unread).toBe(false);
-  expect(
-    vi.mocked(connection.invoke).mock.calls.filter(([cmd]) => cmd.type === "mark_session_read"),
-  ).toEqual([[{ type: "mark_session_read", session_id: "s1", updated_at: session.updated_at }]]);
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd.type === "mark_session_read")).toEqual([
+    [{ type: "mark_session_read", session_id: "s1", updated_at: session.updated_at }],
+  ]);
 });
 
 it("静默重连宽限期内标记已读不静默丢弃，乐观消读并在重连恢复后补发远端同步", async () => {
-  const invokeFn = vi.fn().mockResolvedValue({ type: "ok" as const });
   useMesh.setState({
     connection: { state: "reconnecting", attempt: 1 },
     reconnectGrace: { via: "lan", meta: "局域网 · 5ms" },
   });
 
-  const pending = markSessionRead("s1", { invokeFn });
+  const pending = markSessionRead("s1");
   expect(useMesh.getState().sessions[0]?.unread).toBe(false);
-  expect(invokeFn).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
 
   act(() => {
     useMesh.setState({
@@ -320,7 +318,7 @@ it("静默重连宽限期内标记已读不静默丢弃，乐观消读并在重�
     });
   });
   await pending;
-  expect(invokeFn).toHaveBeenCalledExactlyOnceWith({
+  expect(invokeMock).toHaveBeenCalledExactlyOnceWith({
     type: "mark_session_read",
     session_id: "s1",
     updated_at: session.updated_at,

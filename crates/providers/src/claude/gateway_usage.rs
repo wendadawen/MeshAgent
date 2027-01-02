@@ -18,8 +18,8 @@ use crate::quota::{
     fraction_to_remaining_opt, parse_reset_timestamp, quota_bucket, used_to_remaining_opt,
 };
 
-/// 严格收口在 `QUOTA_TOTAL_TIMEOUT`（10s）内，避免慢网关拖垮整体额度刷新。
-pub(super) const GATEWAY_USAGE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 中转网关要再向上游查一次，实测常要 3～5 秒。单独计时，不与前面的登录检查和探针抢时间。
+pub(super) const GATEWAY_USAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SETTINGS_FILE_BYTES: u64 = 512 * 1024;
 const MAX_GATEWAY_USAGE_BYTES: usize = 64 * 1024;
 

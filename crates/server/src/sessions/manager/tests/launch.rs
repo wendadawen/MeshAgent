@@ -340,6 +340,7 @@ async fn send_during_wake_does_not_wait_and_gets_reset_context() -> TestResult {
             vec![Event::UserMessage {
                 text: "原始需求".into(),
                 images: vec![],
+                send_key: None,
             }],
         )
         .await?;

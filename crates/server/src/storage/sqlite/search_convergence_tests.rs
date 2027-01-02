@@ -30,6 +30,7 @@ async fn fts_flush_else_clean_rescan_drops_outer_wakes_waiters_and_keeps_done()
                 Event::UserMessage {
                     text: "CLEAN_ELSE_BODY".into(),
                     images: vec![],
+                    send_key: None,
                 },
             )
             .await?;
@@ -133,6 +134,7 @@ async fn fts_empty_converged_drops_outer_in_both_empty_and_orphan_event_paths()
             Event::UserMessage {
                 text: "ORPHAN_KEEP".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -259,6 +261,7 @@ async fn fts_meta_only_dirty_during_active_rescan_and_paused_skip_empty_clear()
             Event::UserMessage {
                 text: "META_R6_BODY".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;

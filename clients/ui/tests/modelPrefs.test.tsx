@@ -147,7 +147,7 @@ describe("跨端模型偏好与本机隔离", () => {
       await waitFor(() => expect(useMesh.getState().providers.length).toBeGreaterThan(0));
       openNewChat({ dir: "/Users/me/code/MeshAgent", noDir: false });
       await startChat(
-        useMesh.getState().newChat!.key,
+        useMesh.getState().newChat!.id,
         {
           provider: "claude",
           model: "sonnet",
@@ -191,7 +191,7 @@ describe("跨端模型偏好与本机隔离", () => {
       await waitFor(() => expect(useMesh.getState().modelPrefs.last_provider).toBe("codex"));
       const { unmount } = render(
         <NewChat
-          draft={{ key: "b-draft", dir: null, noDir: true }}
+          draft={{ key: "new-chat", id: "b-draft", dir: null, noDir: true }}
           narrow={false}
           collapsed={false}
           onExpand={() => {}}
@@ -274,12 +274,12 @@ describe("跨端模型偏好与本机隔离", () => {
       expect(screen.getAllByRole("button", { name: /GPT-5 Mini/ }).length).toBeGreaterThanOrEqual(
         1,
       );
-      const draftKey = useMesh.getState().newChat?.key;
+      const draftId = useMesh.getState().newChat?.id;
       view.unmount();
       const active = useMesh.getState().sessions[0]!;
       selectSession(active.id);
       openNewChat();
-      expect(useMesh.getState().newChat?.key).toBe(draftKey);
+      expect(useMesh.getState().newChat?.id).toBe(draftId);
       render(<ChatView narrow={false} collapsed={false} onExpand={() => {}} />);
       expect(screen.getAllByRole("button", { name: /GPT-5 Mini/ }).length).toBeGreaterThanOrEqual(
         1,

@@ -106,6 +106,7 @@ describe("编辑卡片", () => {
     expect(view.container.querySelectorAll("[data-edit-diff-preview]")).toHaveLength(1);
     view.rerender(<TurnView sessionId="s1" turn={turn("done")} isLast />);
     expect(view.container.querySelector("[data-edit-diff-preview]")).toBeNull();
-    expect(screen.getByRole("button", { name: /已执行 2 项操作/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /查看执行过程 · 1 项操作/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /查看执行过程 · 2 项操作/ })).toBeTruthy();
   });
 });

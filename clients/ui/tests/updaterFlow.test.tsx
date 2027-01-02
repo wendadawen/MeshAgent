@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeSession } from "../src/bridge/mockData";
 import { EMPTY_LOCAL_HUB } from "../src/state/localHub";
 import { useMesh } from "../src/state/store";
-import { countActiveSessions, initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
+import { initUpdater, onUpdateEvent, useUpdater } from "../src/state/updater";
 import { UpdateBanner } from "../src/views/UpdateBanner";
 import {
   classifyUpdateError,
@@ -34,18 +34,6 @@ afterEach(() => {
 });
 
 describe("updaterFlow", () => {
-  it("counts running and waiting_approval while excluding idle, error, and archived sessions", () => {
-    expect(
-      countActiveSessions([
-        { status: "idle" },
-        { status: "running" },
-        { status: "waiting_approval" },
-        { status: "running", archived: true },
-        { status: "error" },
-      ]),
-    ).toBe(2);
-  });
-
   it("renders ready banner with short notes and restarts immediately when no active sessions exist", async () => {
     const installUpdate = vi.fn(async () => undefined);
     const { bridge } = createTestBridge({

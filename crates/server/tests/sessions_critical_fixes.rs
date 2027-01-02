@@ -250,6 +250,8 @@ fn seed_session(id: &str, parent_id: Option<&str>, status: SessionStatus) -> Ses
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: true,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 10,
         updated_at: 10,
@@ -385,6 +387,7 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
         Event::UserMessage {
             text: "UNFINISHED-BEFORE-RESTART".into(),
             images: vec![],
+            send_key: None,
         },
         Event::TurnStarted {
             turn_id: "original".into(),
@@ -398,6 +401,7 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
                 id: "q1".into(),
                 text: "stale".into(),
                 images: vec![],
+                send_key: None,
             }],
             held: true,
         },
@@ -451,6 +455,7 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
         Event::UserMessage {
             text: "USER-CANCELLED-PROMPT".into(),
             images: vec![],
+            send_key: None,
         },
         Event::TurnFinished {
             turn_id: "user-stop-1".into(),

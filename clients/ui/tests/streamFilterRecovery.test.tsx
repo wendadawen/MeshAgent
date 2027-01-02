@@ -96,7 +96,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
             gateNextFocus = false;
             return focusGate.promise;
           }
-          return { type: "ok" };
+          return { type: "focused", seq: 0 };
         }
         if (cmd.type === "get_session" && cmd.session_id === "s1") {
           getSessionCalls += 1;
@@ -183,7 +183,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
 
     // 3. Hub 确认 SetFocus 后，立即放行 get_session 拉回完整正文并渲染复制按钮与完整回答。
     await act(async () => {
-      focusGate.resolve({ type: "ok" });
+      focusGate.resolve({ type: "focused", seq: 13 });
       await Promise.resolve();
     });
 
@@ -214,7 +214,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
       },
       invoke: async (_hubId, cmd: Command): Promise<Reply> => {
         if (cmd.type === "set_focus") focusCmds.push(cmd);
-        return { type: "ok" };
+        return { type: "focused", seq: 3 };
       },
     });
 
@@ -294,7 +294,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
     }
   });
 
-  it("ensureLoaded 在加载中途切离会话触发过滤事件时将 buffer 标旧，绝不提交残缺时间线", async () => {
+  it("ensureLoaded 在加载中途切离会话触发过滤事件时先显示已有内容，回到前台后补齐正文", async () => {
     setNarrow(true);
     setHidden(false);
     const s1 = makeSession({
@@ -364,11 +364,15 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
       await loadTask;
     });
 
-    // 初次带过滤残缺缓冲的结果被丢弃并自动重试，最终拿到完整正文。
-    expect(getCount).toBe(2);
-    const entries = useMesh.getState().timelines.s1?.entries ?? [];
-    const turn = entries.find((e) => e.kind === "turn");
-    expect(turn?.kind === "turn" && turn.parts.some((p) => p.kind === "text")).toBe(true);
+    // 后台拿到的那一份缺正文：不当作完整内容，也不反复重试；回到前台后补齐。
+    expect(getCount).toBe(1);
+    expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
+    render(<ChatView narrow collapsed={false} onExpand={() => {}} />);
+    await act(async () => {
+      setHidden(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(await screen.findByText("重试后拉回完整正文")).toBeTruthy();
   });
 
   it("子会话冷启动直入与热切链均等待 SetFocus 确认后再拉历史，确认后实时接收用户提问与正文流", async () => {
@@ -449,7 +453,7 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
     expect(getCount).toBe(0);
 
     await act(async () => {
-      focusGates[0]!.resolve({ type: "ok" });
+      focusGates[0]!.resolve({ type: "focused", seq: 4 });
       await Promise.resolve();
     });
     await screen.findByText("首轮委派结果");
@@ -485,11 +489,19 @@ describe("StreamFilter 防空壳回合与 SetFocus 确认屏障", () => {
     });
     await waitFor(() => expect(focusGates).toHaveLength(2));
     expect(isSessionStreamWatched("c1")).toBe(false);
+    // 切链空档里开始的一轮缺用户提问与正文，只能靠确认后重拉。
+    act(() => {
+      emit({
+        kind: "envelope_batch",
+        hubId: HUB_M.hubId,
+        envelopes: [env(16, "c1", { type: "turn_started", turn_id: "t3", kind: "chat" })],
+      });
+    });
     expect(useMesh.getState().timelines.c1?.loaded).toBe(false);
     expect(getCount).toBe(1);
 
     await act(async () => {
-      focusGates[1]!.resolve({ type: "ok" });
+      focusGates[1]!.resolve({ type: "focused", seq: 16 });
       await Promise.resolve();
     });
     await waitFor(() => expect(getCount).toBe(2));

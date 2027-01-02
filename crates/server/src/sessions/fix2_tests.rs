@@ -143,23 +143,27 @@ async fn queue_update_and_decisions_enforce_byte_quotas() -> TestResult {
             id: "q1".into(),
             text: big.clone(),
             images: vec![],
+            send_key: None,
         });
         st.queue.push_back(mesh_protocol::QueuedMessage {
             id: "q2".into(),
             text: big.clone(),
             images: vec![],
+            send_key: None,
         });
         for i in 4..=9 {
             st.queue.push_back(mesh_protocol::QueuedMessage {
                 id: format!("q{i}"),
                 text: big.clone(),
                 images: vec![],
+                send_key: None,
             });
         }
         st.queue.push_back(mesh_protocol::QueuedMessage {
             id: "q3".into(),
             text: "x".into(),
             images: vec![],
+            send_key: None,
         });
     }
     assert!(matches!(
@@ -466,6 +470,7 @@ async fn handoff_scans_past_16_context_updates_and_512_small_deltas() -> TestRes
             Event::UserMessage {
                 text: "KEY-EARLY-REQUIREMENT".into(),
                 images: vec![],
+                send_key: None,
             },
         )
         .await?;
@@ -538,6 +543,8 @@ fn mock_session_with_parent(id: &str, parent_id: Option<String>) -> mesh_protoco
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 1,
         updated_at: 1,

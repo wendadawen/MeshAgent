@@ -118,6 +118,7 @@ describe("对话与输入核心交互回归", () => {
         type: "cancel_queued_message",
         session_id: "s1",
         queue_id: "q1",
+        idempotency_key: expect.any(String),
       }),
     );
     await waitFor(() =>
@@ -157,6 +158,7 @@ describe("对话与输入核心交互回归", () => {
       type: "cancel_queued_message",
       session_id: "s-agy",
       queue_id: queueId,
+      idempotency_key: expect.any(String),
     });
     expect(cancelled).toEqual({
       type: "queued_message",

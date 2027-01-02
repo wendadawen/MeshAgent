@@ -119,47 +119,6 @@ describe("工作区浮层、大纲与右键菜单回归", () => {
     view.unmount();
   });
 
-  it("CodeOutlinePopover 经 useCompositionGuard 拦截 IME 尾帧 Enter 并在卸载/关闭时取消 rAF", () => {
-    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame");
-    let rafSeq = 100;
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => ++rafSeq);
-    const onSelect = vi.fn();
-    const onClose = vi.fn();
-    const anchorRef = { current: document.createElement("div") };
-
-    const view = render(
-      <CodeOutlinePopover
-        symbols={makeSymbols(10)}
-        open
-        onClose={onClose}
-        onSelect={onSelect}
-        anchorRef={anchorRef}
-      />,
-    );
-    const input = screen.getByLabelText("筛选符号");
-    // WKWebView 场景：Process/229 不置位 composingKeyAtRef，compositionend 尾帧 Enter 不应误提交
-    fireEvent.compositionStart(input);
-    fireEvent.keyDown(input, { key: "Process", keyCode: 229 });
-    fireEvent.compositionEnd(input);
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(onSelect).not.toHaveBeenCalled();
-
-    // 组词态直接补发的 keyCode 229 Enter 同样拦截
-    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-    expect(onSelect).not.toHaveBeenCalled();
-
-    view.rerender(
-      <CodeOutlinePopover
-        symbols={makeSymbols(10)}
-        open={false}
-        onClose={onClose}
-        onSelect={onSelect}
-        anchorRef={anchorRef}
-      />,
-    );
-    expect(cancelSpy).toHaveBeenCalledWith(101);
-  });
-
   it("CodeOutlinePopover 少于 8 个符号时聚焦首个选项按钮，上下键与 Enter 正常跳转", async () => {
     const onSelect = vi.fn();
     const onClose = vi.fn();

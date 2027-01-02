@@ -4,6 +4,8 @@ import type { Event, EventEnvelope } from "../protocol";
 
 let filterActive = false;
 let confirmedWatched: string | null = null;
+/** 不晚于此序号的事件仍按旧过滤发出，可能缺正文。 */
+let completeAfter = 0;
 let pendingTarget: string | null = null;
 let pendingPromise: Promise<void> | null = null;
 let switchSeq = 0;
@@ -13,6 +15,7 @@ export function confirmStreamWatchImmediate(sessionId: string) {
   switchSeq += 1;
   filterActive = true;
   confirmedWatched = sessionId;
+  completeAfter = 0;
   pendingTarget = null;
   pendingPromise = null;
 }
@@ -43,9 +46,10 @@ export function beginStreamSwitch(
 }
 
 /** Hub 确认 SetFocus 后提交生效（若期间已被更新的切换覆盖则静默丢弃）。 */
-export function confirmStreamWatch(seq: number, sessionId: string) {
+export function confirmStreamWatch(seq: number, sessionId: string, sentSeq: number) {
   if (seq !== switchSeq) return;
   confirmedWatched = sessionId;
+  completeAfter = sentSeq;
   pendingTarget = null;
   pendingPromise = null;
 }
@@ -81,54 +85,29 @@ export function pendingStreamWatchPromise(sessionId: string): Promise<void> | nu
   return pendingTarget === sessionId ? pendingPromise : null;
 }
 
-export function isStreamBodyEventType(type: Event["type"]): boolean {
-  return (
-    type === "text_delta" ||
-    type === "thinking_delta" ||
-    type === "stream_rollback" ||
-    type === "tool_started" ||
-    type === "tool_finished"
-  );
+const TURN_EVENTS: ReadonlySet<Event["type"]> = new Set<Event["type"]>([
+  "user_message",
+  "user_steered",
+  "turn_started",
+  "turn_finished",
+  "text_delta",
+  "thinking_delta",
+  "stream_rollback",
+  "tool_started",
+  "tool_finished",
+  "approval_requested",
+  "question_requested",
+]);
+
+/** 批次是否属于某个轮次。Hub 不向未订阅的会话推正文，这类事件出现就说明内容不全。 */
+export function hasTurnEvent(events: readonly EventEnvelope[]): boolean {
+  return events.some((env) => TURN_EVENTS.has(env.event.type));
 }
 
-/** 判断事件批次是否包含正文/工具流事件（服务端启用 StreamFilter 时非关注会话不会收到此类事件）。 */
-export function hasStreamBodyEvent(events: readonly EventEnvelope[]): boolean {
-  return events.some((env) => isStreamBodyEventType(env.event.type));
-}
-
-/**
- * 未获确认的会话收到回合结束且该回合未携带任何正文/工具流时，说明服务端按 StreamFilter 跳过了正文：
- * 按回合分段检查，避免同批混杂旧回合正文与新回合被过滤结束时早退漏标 stale。
- */
-export function shouldMarkUnwatchedStale(
-  sessionId: string,
-  events: readonly EventEnvelope[],
-): boolean {
-  if (isSessionStreamWatched(sessionId)) return false;
-  let needsSort = false;
-  let prevSeq = -Infinity;
-  for (let i = 0; i < events.length; i += 1) {
-    const seq = events[i]!.seq;
-    if (typeof seq === "number" && Number.isFinite(seq)) {
-      if (seq < prevSeq) {
-        needsSort = true;
-        break;
-      }
-      prevSeq = seq;
-    }
-  }
-  const ordered = needsSort ? [...events].sort((a, b) => a.seq - b.seq) : events;
-  let sawBodyInTurn = false;
-  for (const env of ordered) {
-    const type = env.event.type;
-    if (isStreamBodyEventType(type)) {
-      sawBodyInTurn = true;
-    } else if (type === "turn_started") {
-      sawBodyInTurn = false;
-    } else if (type === "turn_finished") {
-      if (!sawBodyInTurn) return true;
-      sawBodyInTurn = false;
-    }
-  }
-  return false;
+/** 这批事件之间是否可能缺了正文。 */
+export function mayMissBody(sessionId: string, open: boolean, events: readonly EventEnvelope[]) {
+  const suspect = isSessionStreamWatched(sessionId)
+    ? events.filter((env) => filterActive && env.seq <= completeAfter)
+    : events;
+  return (open && suspect === events) || hasTurnEvent(suspect);
 }

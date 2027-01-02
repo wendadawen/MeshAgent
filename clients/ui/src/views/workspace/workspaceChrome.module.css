@@ -85,7 +85,6 @@
   padding-inline: 2px;
   overflow-x: auto;
   overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
   touch-action: pan-x;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
@@ -153,7 +152,6 @@
 .pathSep {
   flex: none;
   color: var(--color-text-4);
-  -webkit-user-select: none;
   user-select: none;
 }
 

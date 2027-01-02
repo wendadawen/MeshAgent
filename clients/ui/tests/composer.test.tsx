@@ -1,12 +1,4 @@
-import {
-  act,
-  cleanup,
-  createEvent,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import * as connection from "../src/state/connection";
@@ -17,8 +9,9 @@ import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
 import type { Command, ImageAttachment, Reply } from "../src/protocol";
-import { testCaps, testConnectedState } from "./fixtures/bridge";
+import { defaultHubReply, testCaps, testConnectedState } from "./fixtures/bridge";
 import { deferred, resetMeshState, testEnvelope } from "./fixtures/domain";
+import { invokeMock, stubInvoke } from "./fixtures/invoke";
 
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
@@ -34,7 +27,7 @@ beforeEach(() => {
     activeId: session.id,
     connection: testConnectedState("hub", "测试", { latestSeq: 0, latencyMs: 1 }),
   });
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockImplementation(async (c) => defaultHubReply(c));
 });
 
 afterEach(() => {
@@ -50,10 +43,10 @@ it("斜杠不弹菜单、不接管导航键，回车按原文发送", async () =
   for (const key of ["ArrowDown", "ArrowUp", "Tab"]) {
     expect(fireEvent.keyDown(input, { key })).toBe(true);
   }
-  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(useMesh.getState().drafts[session.id]?.text).toBe(""));
-  expect(connection.invoke).toHaveBeenCalledWith(
+  expect(invokeMock).toHaveBeenCalledWith(
     expect.objectContaining({ type: "send_message", text: "/" }),
   );
 });
@@ -65,8 +58,8 @@ it.each(["/compact", "/clear", "/model", "/help", "/tmp/file.md"])(
     fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
     fireEvent.click(screen.getByTitle("发送"));
     await waitFor(() => expect(useMesh.getState().drafts[session.id]?.text).toBe(""));
-    expect(connection.invoke).toHaveBeenCalledTimes(1);
-    expect(connection.invoke).toHaveBeenCalledWith(
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith(
       expect.objectContaining({ type: "send_message", text }),
     );
     expect(useMesh.getState().timelines).toEqual({});
@@ -78,7 +71,7 @@ it("从会话信息手动压缩上下文，运行中或归档后禁用", async (
   const button = screen.getByRole("button", { name: "压缩上下文" });
   fireEvent.click(button);
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledWith({
+    expect(invokeMock).toHaveBeenCalledWith({
       type: "compact_session",
       session_id: session.id,
     }),
@@ -104,7 +97,7 @@ it("输入舱始终仅展示单个动作按钮：忙且空白显示停止，输�
   // 停止始终针对原会话，且保留其他状态。
   useMesh.setState({ activeId: "s2" });
   fireEvent.click(stop);
-  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
+  expect(invokeMock).toHaveBeenCalledExactlyOnceWith({
     type: "interrupt_session",
     session_id: session.id,
   });
@@ -128,21 +121,23 @@ it("忙时已有排队消息且输入为空：再按一次 Enter 或点击立即
 
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith({
       type: "promote_queued_message",
       session_id: "s1",
       queue_id: "q1",
+      idempotency_key: expect.any(String),
     }),
   );
 
   // 点击排队条上的立即发送按钮同样可用。
-  vi.mocked(connection.invoke).mockClear();
+  invokeMock.mockClear();
   fireEvent.click(screen.getByTitle("立即发送"));
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith({
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith({
       type: "promote_queued_message",
       session_id: "s1",
       queue_id: "q1",
+      idempotency_key: expect.any(String),
     }),
   );
 });
@@ -152,7 +147,7 @@ it("连按两次回车：第一次排队立即可见，第二次立即发送队�
   useMesh.setState({ sessions: [running] });
   const reply = deferred<Reply>();
   const calls: Command[] = [];
-  vi.mocked(connection.invoke).mockImplementation((c) => {
+  invokeMock.mockImplementation((c) => {
     calls.push(c);
     return c.type === "send_message" ? reply.promise : Promise.resolve({ type: "ok" });
   });
@@ -182,12 +177,12 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "追加要求" } });
   fireEvent.click(screen.getByRole("button", { name: "插话" }));
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ type: "send_message", session_id: session.id, steer: true }),
     ),
   );
 
-  vi.mocked(connection.invoke).mockClear();
+  invokeMock.mockClear();
   const runningNoSteer = { ...session, provider: "mock" as const, status: "running" as const };
   act(() =>
     useMesh.setState({
@@ -216,10 +211,10 @@ it("支持原生插话的 Agent 在忙时输入单钮提交走 steer，不支持
   expect(screen.queryByRole("button", { name: "压缩上下文" })).toBeNull();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "下一条任务" } });
   expect(screen.queryByRole("button", { name: "停止当前执行" })).toBeNull();
-  vi.mocked(connection.invoke).mockClear();
+  invokeMock.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "加入排队" }));
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ type: "send_message", session_id: session.id, steer: false }),
     ),
   );
@@ -234,10 +229,7 @@ it("图片还没处理完就发送：占位可见，文字和图片一起发出�
   const input = screen.getByRole("textbox");
   const paste = (name: string) =>
     fireEvent.paste(input, { clipboardData: { files: [imageFile(name)] } });
-  const sent = () =>
-    vi
-      .mocked(connection.invoke)
-      .mock.calls.flatMap(([c]) => (c.type === "send_message" ? [c] : []));
+  const sent = () => invokeMock.mock.calls.flatMap(([c]) => (c.type === "send_message" ? [c] : []));
 
   // 没写字、只有处理中的图也能发。
   paste("a.png");
@@ -263,7 +255,7 @@ it("图片还没处理完就发送：占位可见，文字和图片一起发出�
 it("图片没处理完就发送却失败：文字和处理好的图片都回到输入框", async () => {
   const gate = deferred<ImageAttachment | null>();
   vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
-  vi.mocked(connection.invoke).mockRejectedValue({ code: "invalid_input", detail: "不行" });
+  invokeMock.mockRejectedValue({ code: "invalid_input", detail: "不行" });
   render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
   fireEvent.paste(input, { clipboardData: { files: [imageFile("a.png")] } });
@@ -276,24 +268,24 @@ it("图片没处理完就发送却失败：文字和处理好的图片都回到�
   );
 });
 
-it("Mac 中文输入法组词与上屏补发 keyCode 229 不误发，随后真实回车立即发送", async () => {
+it("中文输入法组词中与 keyCode 229 的回车不发送，上屏后回车发送一次", async () => {
   render(<Composer session={session} />);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
   fireEvent.compositionStart(input);
   fireEvent.change(input, { target: { value: "nihao" } });
   fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
 
   input.value = "你好";
   fireEvent.compositionEnd(input);
   expect(useMesh.getState().drafts[session.id]?.text).toBe("你好");
   fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
 
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(useMesh.getState().drafts[session.id]?.text).toBe(""));
-  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+  expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ type: "send_message", text: "你好" }),
   );
 });
@@ -306,7 +298,7 @@ it("Mac 发送快捷键仅响应设定组合，忽略 Alt/多余修饰键", asyn
   for (const init of [{ shiftKey: true }, { altKey: true }, { metaKey: true }]) {
     fireEvent.keyDown(input, { key: "Enter", ...init });
   }
-  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
 
   act(() => usePrefs.setState({ sendKey: "mod" }));
   for (const init of [
@@ -317,11 +309,11 @@ it("Mac 发送快捷键仅响应设定组合，忽略 Alt/多余修饰键", asyn
   ]) {
     fireEvent.keyDown(input, { key: "Enter", ...init });
   }
-  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
 
   fireEvent.keyDown(input, { key: "Enter", metaKey: true });
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ type: "send_message", text: "内容" }),
     ),
   );
@@ -330,7 +322,7 @@ it("Mac 发送快捷键仅响应设定组合，忽略 Alt/多余修饰键", asyn
 it("手机无硬件键盘时回车换行不误发，组词提交后点击发送准确发出且停止不强弹键盘", async () => {
   vi.spyOn(connection, "capabilities").mockReturnValue(
     testCaps({
-      platform: "ios",
+      platform: "android",
       canNativeNotify: true,
       nativeBackgroundNotify: true,
       canScanQr: true,
@@ -346,21 +338,21 @@ it("手机无硬件键盘时回车换行不误发，组词提交后点击发送�
   input.blur();
   // 空输入时点击单停止按钮不强弹键盘；输入内容后点击单主按钮准确发出。
   fireEvent.click(screen.getByRole("button", { name: "停止当前执行" }));
-  expect(connection.invoke).toHaveBeenCalledWith({
+  expect(invokeMock).toHaveBeenCalledWith({
     type: "interrupt_session",
     session_id: running.id,
   });
   expect(document.activeElement).not.toBe(input);
 
-  vi.mocked(connection.invoke).mockClear();
+  invokeMock.mockClear();
   fireEvent.compositionStart(input);
   input.value = "手机中文";
   fireEvent.compositionEnd(input);
   expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(true);
-  expect(connection.invoke).not.toHaveBeenCalled();
+  expect(invokeMock).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "插话" }));
   await waitFor(() =>
-    expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ type: "send_message", text: "手机中文", steer: true }),
     ),
   );
@@ -407,7 +399,7 @@ it("Mac 停止不抢焦点且焦点回归输入框，切换不串草稿，弹窗
 
 it("在途发送期间重输相同文案不被旧回包误清；异步读图切 Hub 绝不写入另一主机同名会话", async () => {
   const send = deferred<Reply>();
-  vi.mocked(connection.invoke).mockReturnValueOnce(send.promise);
+  invokeMock.mockReturnValueOnce(send.promise);
   render(<Composer session={session} />);
   const input = screen.getByRole("textbox");
   fireEvent.change(input, { target: { value: "同样内容" } });
@@ -415,7 +407,7 @@ it("在途发送期间重输相同文案不被旧回包误清；异步读图切 
   fireEvent.change(input, { target: { value: "" } });
   fireEvent.change(input, { target: { value: "同样内容" } });
   const freshSnapshot = useMesh.getState().drafts[session.id];
-  send.resolve({ type: "ok" });
+  send.resolve({ type: "message_accepted", queued: false });
   await waitFor(() => expect(screen.getByTitle("发送").hasAttribute("disabled")).toBe(false));
   expect(useMesh.getState().drafts[session.id]).toBe(freshSnapshot);
   expect(useMesh.getState().drafts[session.id]?.text).toBe("同样内容");
@@ -430,61 +422,23 @@ it("在途发送期间重输相同文案不被旧回包误清；异步读图切 
   expect(useMesh.getState().drafts[session.id]).toBeUndefined();
 });
 
-it("WKWebView 漏发 compositionend 时普通 Enter 正常发送，组合态与同帧伴随 Enter 不误发且在途可连发", async () => {
+it("上一条发送仍在途时，继续输入按回车立即发出第二条", async () => {
   render(<Composer session={session} />);
   const input = screen.getByRole<HTMLTextAreaElement>("textbox");
 
-  // 1. compositionstart 后未触发 compositionend，直接按普通 Enter（isComposing: false, keyCode: 13）必须发送。
-  fireEvent.compositionStart(input);
-  fireEvent.change(input, { target: { value: "漏发结束也能发" } });
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-  expect(useMesh.getState().drafts[session.id]?.text).toBe("");
-  expect(connection.invoke).toHaveBeenCalledWith(
-    expect.objectContaining({ type: "send_message", text: "漏发结束也能发" }),
-  );
-
-  // 2. 组合态 Enter 不发送，紧接着下一次普通 Enter 立即发送。
-  vi.mocked(connection.invoke).mockClear();
-  fireEvent.change(input, { target: { value: "组合态测试" } });
-  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-  expect(connection.invoke).not.toHaveBeenCalled();
-  fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ type: "send_message", text: "组合态测试" }),
-  );
-
-  // 3. compositionend 同帧伴随 Enter 不误发，下一按普通 Enter 立即发送。
-  vi.mocked(connection.invoke).mockClear();
-  fireEvent.compositionStart(input);
-  input.value = "同帧上屏";
-  const end = createEvent.compositionEnd(input);
-  const pressEnter = (timeStamp: number) => {
-    const event = createEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-    fireEvent(input, Object.defineProperty(event, "timeStamp", { value: timeStamp }));
-  };
-  fireEvent(input, Object.defineProperty(end, "timeStamp", { value: 1000 }));
-  pressEnter(1001);
-  expect(connection.invoke).not.toHaveBeenCalled();
-  pressEnter(1002);
-  expect(connection.invoke).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ type: "send_message", text: "同帧上屏" }),
-  );
-
-  // 4. 上一条 send_message RPC 仍在途时，乐观清空后继续输入并按 Enter 立即发出第二条。
-  vi.mocked(connection.invoke).mockClear();
   const first = deferred<Reply>();
-  vi.mocked(connection.invoke).mockReturnValueOnce(first.promise);
+  invokeMock.mockReturnValueOnce(first.promise);
   fireEvent.change(input, { target: { value: "第一句在途" } });
   fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
   expect(useMesh.getState().drafts[session.id]?.text).toBe("");
   fireEvent.change(input, { target: { value: "紧接第二句" } });
   fireEvent.keyDown(input, { key: "Enter", isComposing: false, keyCode: 13 });
-  expect(connection.invoke).toHaveBeenCalledTimes(2);
-  expect(connection.invoke).toHaveBeenNthCalledWith(
+  expect(invokeMock).toHaveBeenCalledTimes(2);
+  expect(invokeMock).toHaveBeenNthCalledWith(
     2,
     expect.objectContaining({ type: "send_message", text: "紧接第二句" }),
   );
-  first.resolve({ type: "ok" });
+  first.resolve({ type: "message_accepted", queued: false });
 });
 
 it("图片附件上限对齐后端为 16 张且受 16 MB Base64 总大小保护，超限时弹出中文提示", async () => {
@@ -621,7 +575,7 @@ it("连续同行打字不反复写全局草稿也不先缩成 0px 强制回流�
 
     fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
     expect(input.value).toBe("");
-    expect(connection.invoke).toHaveBeenCalledWith(
+    expect(invokeMock).toHaveBeenCalledWith(
       expect.objectContaining({ type: "send_message", text: "你好世界测试" }),
     );
   } finally {
@@ -666,7 +620,7 @@ it("桌面端存在 [data-decision-dock] 或搜索框聚焦时不抢焦点；移
   }
 
   vi.spyOn(connection, "capabilities").mockReturnValue(
-    testCaps({ platform: "ios", hasHardwareKeyboard: false }),
+    testCaps({ platform: "android", hasHardwareKeyboard: false }),
   );
   render(<Composer session={session} />);
   const mobileInput = screen.getByRole<HTMLTextAreaElement>("textbox");

@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 
 import { Icon } from "../../components/Icon";
 import { useKeyedLock, useMountedRef } from "../../components/asyncHooks";
 import { IconButton } from "../../components/controls";
-import { useCompositionGuard } from "../../components/keys";
+import { shouldIgnoreImeKeyDown } from "../../components/keys";
 import { cancelQueued, sendQueuedNow } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { prependHubDraft } from "../../state/drafts";
@@ -113,7 +113,6 @@ export const QueueTray = memo(function QueueTray(props: {
   editingIdRef.current = editingId;
   const savingIdRef = useRef<string | null>(null);
   const saveSeqRef = useRef(0);
-  const ime = useCompositionGuard();
 
   useEffect(() => {
     saveSeqRef.current += 1;
@@ -351,10 +350,8 @@ export const QueueTray = memo(function QueueTray(props: {
                   aria-label="编辑排队消息"
                   placeholder={hasImages ? "补充文字说明…" : "输入消息内容…"}
                   onChange={(e) => setDraftText(e.target.value)}
-                  onCompositionStart={ime.onCompositionStart}
-                  onCompositionEnd={ime.onCompositionEnd}
                   onKeyDown={(e) => {
-                    if (ime.shouldIgnoreKeyDown(e)) return;
+                    if (shouldIgnoreImeKeyDown(e)) return;
                     if (
                       e.key === "Enter" &&
                       capabilities().hasHardwareKeyboard &&

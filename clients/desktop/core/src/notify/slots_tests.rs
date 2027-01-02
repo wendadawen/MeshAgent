@@ -310,6 +310,8 @@ fn allocate_blocks_archived_session_and_resolved_request_and_tracks_seq_and_defe
                         context_limit: 0,
                         auto_compact_threshold: None,
                         process_alive: false,
+                        active_bg_tasks: 0,
+                        running_commands: 0,
                         pending_summary: None,
                         created_at: 0,
                         updated_at: 0,

@@ -96,7 +96,6 @@
   flex: none;
   font-size: var(--fs-sm);
   color: var(--color-text-4);
-  -webkit-user-select: none;
   user-select: none;
 }
 

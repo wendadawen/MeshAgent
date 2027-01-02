@@ -71,7 +71,6 @@ export function SessionList(props: {
   const hubId = useMesh((s) => s.hubId);
   const connected = useMesh((s) => s.connection.state === "connected");
   const sessions = useMesh((s) => s.sessions);
-  const collabs = useMesh((s) => s.collabs);
   const activeId = useMesh((s) => (s.mode === "chat" ? s.activeId : null));
   const effectiveActiveId = useMemo(() => {
     if (!activeId) return null;
@@ -133,8 +132,8 @@ export function SessionList(props: {
   } = sessionGroups(sessions);
 
   const visibleChildrenByParent = useMemo(
-    () => selectVisibleSidebarChildren(sessions, collabs, activeId),
-    [sessions, collabs, activeId],
+    () => selectVisibleSidebarChildren(sessions, activeId),
+    [sessions, activeId],
   );
   const childCountsByParent = useMemo(() => {
     const map = new Map<string, number>();
@@ -197,7 +196,6 @@ export function SessionList(props: {
     shiftGuardRef.current.record(entries, userInitiated);
   }, [
     sessions,
-    collabs,
     closed,
     expanded,
     childModes,

@@ -20,7 +20,6 @@ import * as hubActions from "../src/state/hubActions";
 import * as hubStorage from "../src/state/workspace";
 import { useMesh } from "../src/state/store";
 import * as ui from "../src/state/ui";
-import { ChatView } from "../src/views/chat/ChatView";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
 import { AddHubDialog } from "../src/views/dialogs/AddHubDialog";
 import { useConfirmAction } from "../src/views/hooks";
@@ -28,7 +27,7 @@ import { McpPage } from "../src/views/settings/McpPage";
 import { StorageCard } from "../src/views/settings/HubServicePage";
 import { useShellShortcuts } from "../src/views/useShellShortcuts";
 import { testCaps, testConnectedState, testHub } from "./fixtures/bridge";
-import { deferred, resetMeshState, testSession, testTimeline, testTurn } from "./fixtures/domain";
+import { deferred, resetMeshState, testSession, testTurn } from "./fixtures/domain";
 
 function makeStats(): HubStorageStats {
   return {
@@ -106,46 +105,6 @@ describe("AddHubDialog busy 关闭守卫与重试", () => {
       await Promise.resolve();
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("ChatView onSearchEscCapture 24ms 组词 Escape 防护", () => {
-  it("compositionend 后 24ms 内伴随的 Escape 不关闭搜索栏，超过 24ms 正常关闭", () => {
-    const s1 = testSession({ id: "s1", title: "会话1" });
-    useMesh.setState({
-      activeId: "s1",
-      sessions: [s1],
-      timelines: { s1: testTimeline() },
-    });
-    render(<ChatView narrow={false} collapsed={false} onExpand={vi.fn()} />);
-    fireEvent.keyDown(window, { key: "f", metaKey: true });
-    const searchInput = screen.getByLabelText("搜索当前会话");
-
-    act(() => {
-      const compEnd = new Event("compositionend", { bubbles: true, cancelable: false });
-      Object.defineProperty(compEnd, "timeStamp", { value: 1000 });
-      searchInput.dispatchEvent(compEnd);
-
-      const earlyEsc = new KeyboardEvent("keydown", {
-        key: "Escape",
-        bubbles: true,
-        cancelable: true,
-      });
-      Object.defineProperty(earlyEsc, "timeStamp", { value: 1012 });
-      searchInput.dispatchEvent(earlyEsc);
-    });
-    expect(screen.getByLabelText("搜索当前会话")).toBeTruthy();
-
-    act(() => {
-      const lateEsc = new KeyboardEvent("keydown", {
-        key: "Escape",
-        bubbles: true,
-        cancelable: true,
-      });
-      Object.defineProperty(lateEsc, "timeStamp", { value: 1060 });
-      searchInput.dispatchEvent(lateEsc);
-    });
-    expect(screen.queryByLabelText("搜索当前会话")).toBeNull();
   });
 });
 

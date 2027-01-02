@@ -204,7 +204,8 @@ pub(super) async fn prepare_cross_agent_handoff(
         for env in page {
             match &env.event {
                 Event::TextDelta { text } => approx_bytes = approx_bytes.saturating_add(text.len()),
-                Event::UserMessage { text, images } | Event::UserSteered { text, images, .. } => {
+                Event::UserMessage { text, images, .. }
+                | Event::UserSteered { text, images, .. } => {
                     saw_user = true;
                     approx_bytes = approx_bytes.saturating_add(text.len() + images.len() * 24 + 16);
                 }

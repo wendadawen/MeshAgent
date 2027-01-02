@@ -38,6 +38,7 @@ import {
   testQuestionEvent,
   testSession,
 } from "./fixtures/domain";
+import { stubInvoke } from "./fixtures/invoke";
 
 const noop = () => undefined;
 
@@ -78,7 +79,7 @@ beforeEach(() => {
     providers: PROVIDERS,
   });
   vi.spyOn(connection, "capabilities").mockReturnValue(DEFAULT_TEST_CAPS);
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
 });
 
 afterEach(() => {
@@ -436,7 +437,7 @@ describe("P1/P2: AppShell 全屏阻断、NewChat Dialog 与 HtmlDoubleBuffer 超
   });
 
   it("NewChat 目录弹窗复用 Dialog，静默校验初始目录并支持 Esc 关闭", async () => {
-    vi.spyOn(connection, "invoke").mockResolvedValue({
+    stubInvoke().mockResolvedValue({
       type: "dirs",
       current: "/repo",
       parent: "/",
@@ -444,7 +445,7 @@ describe("P1/P2: AppShell 全屏阻断、NewChat Dialog 与 HtmlDoubleBuffer 超
     });
     render(
       <NewChat
-        draft={{ key: "new-1", dir: "/repo", noDir: false }}
+        draft={{ key: "new-chat", id: "new-1", dir: "/repo", noDir: false }}
         narrow={false}
         collapsed={false}
         onExpand={noop}

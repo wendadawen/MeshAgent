@@ -209,7 +209,7 @@ describe("NewChat 按 provider 恢复模型选择", () => {
       },
     ];
     let draft = patchNewChatDraft(
-      { key: "nc-1", dir: null, noDir: true },
+      { key: "new-chat", id: "nc-1", dir: null, noDir: true },
       {
         selected: {
           provider: "claude",

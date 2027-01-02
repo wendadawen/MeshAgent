@@ -47,6 +47,7 @@ async fn seed(root: &Path) -> Result<()> {
                 Event::UserMessage {
                     text: format!("历史问题 {n:03}"),
                     images: vec![],
+                    send_key: None,
                 },
                 Event::TurnStarted {
                     turn_id: turn_id.clone(),

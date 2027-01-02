@@ -3,8 +3,7 @@
 import type { ClientBridge } from "../bridge/interface";
 import type { StreamFilter } from "../protocol";
 import { NARROW_MEDIA_QUERY } from "../lib/format";
-import { isSessionsScopeSynced } from "./hubSync";
-import { currentHubEpoch } from "./rpc";
+import { expectReply } from "./rpc";
 import { isViewingSession, useMesh } from "./store";
 import {
   beginStreamSwitch,
@@ -13,20 +12,17 @@ import {
   confirmStreamWatchImmediate,
   finishStreamSwitch,
   isSessionExplicitlyConfirmed,
-  isSessionStreamWatched,
   setStreamUnwatched,
 } from "./streamWatch";
-import { clearPendingTimeline } from "./timelineCache";
-import { isStatusBusy } from "./types";
+import { markStale } from "./timelineCache";
 
-function markStaleIfLoaded(sessionId: string) {
-  clearPendingTimeline(sessionId);
+/** 切回时轮次还开着：离开期间的正文没有推过来，需重拉。 */
+function markStaleIfOpen(sessionId: string) {
   useMesh.setState((s) => {
     const tl = s.timelines[sessionId];
-    if (!tl?.loaded) return s;
-    return {
-      timelines: { ...s.timelines, [sessionId]: { ...tl, loaded: false, loadingMore: false } },
-    };
+    return tl?.loaded && tl.open !== null
+      ? { timelines: { ...s.timelines, [sessionId]: markStale(tl) } }
+      : s;
   });
 }
 
@@ -65,11 +61,11 @@ export function bindHubFocusSync(
   sharedDesktopBlurred = false;
   let sawDocUnfocusedWhileBlurred = false;
   let watched: string | null = null;
-  let hadRestrictionOnConn = false;
+  /** 断线前一直在看的会话，重连后由续传补齐，不算中断。 */
+  let resumable: string | null = null;
   let pushSeq = 0;
   let retryAttempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  const unwatchedBaseline = new Map<string, number>();
 
   const setWindowBlurred = (blurred: boolean) => {
     windowBlurred = blurred;
@@ -102,32 +98,20 @@ export function bindHubFocusSync(
     }, delay);
   };
 
-  const recordUnwatched = (sessionId: string, updatedAt: number) => {
-    if (!unwatchedBaseline.has(sessionId)) {
-      unwatchedBaseline.set(sessionId, updatedAt);
-    }
-  };
-
   const push = (forceInactive = false, fromRetry = false) => {
     clearRetryTimer();
     if (!fromRetry) retryAttempt = 0;
     const s = useMesh.getState();
     const hubSwitched = s.hubId !== lastHubId;
-    if (hubSwitched) {
-      lastHubId = s.hubId;
-      unwatchedBaseline.clear();
-    }
+    lastHubId = s.hubId;
+    if (hubSwitched) resumable = null;
     if (!s.hubId || s.connection.state !== "connected") {
-      if (watched) {
-        const cur = s.sessions.find((x) => x.id === watched);
-        recordUnwatched(watched, cur?.updated_at ?? 0);
-      }
+      if (lastConnKey !== null && !hubSwitched) resumable = watched;
       pushSeq += 1;
       retryAttempt = 0;
       lastKey = null;
       lastConnKey = null;
       watched = null;
-      hadRestrictionOnConn = false;
       // 同 Hub 断线保持 filterActive=true/confirmedWatched=null，仅切 Hub 时清零，防重连期误折叠漏正文。
       if (hubSwitched || !s.hubId) clearWatchedStreamSession();
       else setStreamUnwatched();
@@ -158,34 +142,16 @@ export function bindHubFocusSync(
 
     const mySeq = (pushSeq += 1);
     const isFreshConn = lastConnKey !== connKey;
-    const prevWatched = isFreshConn ? null : watched;
-    if (isFreshConn) {
-      lastConnKey = connKey;
-      hadRestrictionOnConn = false;
-    }
-
-    if (prevWatched && prevWatched !== nextWatched) {
-      hadRestrictionOnConn = true;
-      const prevSess = s.sessions.find((x) => x.id === prevWatched);
-      recordUnwatched(prevWatched, prevSess?.updated_at ?? 0);
-      const prevTl = s.timelines[prevWatched];
-      if (isStatusBusy(prevSess?.status) || prevTl?.open !== null) {
-        markStaleIfLoaded(prevWatched);
-      }
-    }
+    // 无感切链不经过断线状态，切换前正在看的会话同样由续传接上。
+    const continued = lastConnKey === null ? resumable : watched;
+    if (isFreshConn) resumable = null;
+    lastConnKey = connKey;
 
     watched = nextWatched;
     lastKey = key;
     const hubId = s.hubId;
 
     if (!nextWatched) {
-      hadRestrictionOnConn = true;
-      // 切后台/退列表时为所有已加载时间线记录离开基线，回前台后可精准感知离线/后台期变动。
-      for (const [sid, tl] of Object.entries(s.timelines)) {
-        if (!tl.loaded) continue;
-        const sess = s.sessions.find((x) => x.id === sid);
-        recordUnwatched(sid, sess?.updated_at ?? 0);
-      }
       setStreamUnwatched();
       void bridge
         .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
@@ -205,22 +171,14 @@ export function bindHubFocusSync(
     // 必须显式等待 SetFocus(Session) 确认后再放行 get_session 与实时折叠，防止冷启动/重连漏事件。
     const nextSess = s.sessions.find((x) => x.id === nextWatched);
     const requiresExplicitWatch = !nextSess || Boolean(nextSess.parent_id);
-    // 基于已确认订阅态判断确认屏障，杜绝失焦/切窄屏面板重入 push() 时借乐观 watched 绕过等待。
-    const needsConfirm = requiresExplicitWatch
-      ? isFreshConn || !isSessionExplicitlyConfirmed(nextWatched)
-      : hadRestrictionOnConn && !isSessionStreamWatched(nextWatched);
+    // 新连接默认推送全部顶层会话的正文，直接可信；其余情况要等 Hub 确认换好订阅。
+    const needsConfirm = isFreshConn
+      ? requiresExplicitWatch
+      : !isSessionExplicitlyConfirmed(nextWatched);
     if (!needsConfirm) {
-      confirmStreamWatchImmediate(nextWatched);
-      const baseline = unwatchedBaseline.get(nextWatched);
-      const sessionsSynced = isSessionsScopeSynced(currentHubEpoch());
-      if (sessionsSynced) unwatchedBaseline.delete(nextWatched);
-      const tl = s.timelines[nextWatched];
-      const updatedWhileAway =
-        baseline !== undefined && nextSess !== undefined && nextSess.updated_at > baseline;
-      if (tl?.loaded && updatedWhileAway) {
-        unwatchedBaseline.delete(nextWatched);
-        markStaleIfLoaded(nextWatched);
-        useMesh.setState((cur) => ({ sessionLoadGen: cur.sessionLoadGen + 1 }));
+      if (isFreshConn) {
+        if (continued !== nextWatched) markStaleIfOpen(nextWatched);
+        confirmStreamWatchImmediate(nextWatched);
       }
       void bridge
         .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
@@ -230,8 +188,6 @@ export function bindHubFocusSync(
         .catch(() => {
           if (pushSeq === mySeq) {
             lastKey = null;
-            watched = prevWatched;
-            hadRestrictionOnConn = true;
             setStreamUnwatched();
             scheduleRetry(mySeq);
           }
@@ -239,12 +195,7 @@ export function bindHubFocusSync(
       return;
     }
 
-    // 此前连接已开启过 StreamFilter 或目标为子会话：先原地标旧（保留旧画面零闪屏）并进入待确认态，
-    // 彻底杜绝 SetFocus 在途或跨通道 0.2ms 乱序把服务端已过滤正文的残缺回合折叠进时间线。
-    hadRestrictionOnConn = true;
-    if (s.timelines[nextWatched]?.loaded) {
-      markStaleIfLoaded(nextWatched);
-    }
+    markStaleIfOpen(nextWatched);
     let resolveConfirm!: () => void;
     const confirmPromise = new Promise<void>((resolve) => {
       resolveConfirm = resolve;
@@ -252,8 +203,9 @@ export function bindHubFocusSync(
     const seq = beginStreamSwitch(nextWatched, confirmPromise, isFreshConn);
     void bridge
       .invoke(hubId, { type: "set_focus", session_id: sessionId, active, desktop, stream })
-      .then(() => {
+      .then((reply) => {
         if (pushSeq !== mySeq) return;
+        const { seq: sentSeq } = expectReply(reply, "focused");
         retryAttempt = 0;
         // 先以未确认态刷空 SetFocus 之前已入队的过滤事件，确保任何残缺回合一律标旧而非误折叠。
         flushPendingBatch?.();
@@ -264,8 +216,7 @@ export function bindHubFocusSync(
             ? `${cur.hubId}\0${cur.connection.connGen ?? ""}`
             : null;
         if (curConnKey !== connKey || watched !== nextWatched) return;
-        confirmStreamWatch(seq, nextWatched);
-        if (isSessionsScopeSynced(currentHubEpoch())) unwatchedBaseline.delete(nextWatched);
+        confirmStreamWatch(seq, nextWatched, sentSeq);
         const tl = cur.timelines[nextWatched];
         if (!tl?.loaded) {
           useMesh.setState((state) => ({ sessionLoadGen: state.sessionLoadGen + 1 }));
@@ -337,18 +288,6 @@ export function bindHubFocusSync(
       state.narrowView !== prev.narrowView
     ) {
       push();
-    } else if (state.sessions !== prev.sessions && watched && unwatchedBaseline.has(watched)) {
-      const baseline = unwatchedBaseline.get(watched);
-      const nextSess = state.sessions.find((x) => x.id === watched);
-      if (baseline !== undefined && nextSess !== undefined && nextSess.updated_at > baseline) {
-        unwatchedBaseline.delete(watched);
-        if (state.timelines[watched]?.loaded) {
-          markStaleIfLoaded(watched);
-          useMesh.setState((cur) => ({ sessionLoadGen: cur.sessionLoadGen + 1 }));
-        }
-      } else if (isSessionsScopeSynced(currentHubEpoch())) {
-        unwatchedBaseline.delete(watched);
-      }
     }
   });
   const narrow =

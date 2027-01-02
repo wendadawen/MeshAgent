@@ -29,6 +29,7 @@ async fn agy_deferred_rejects_queued_image_and_empty_answer_never_resolves() -> 
             mime_type: "image/png".into(),
             data_base64: "YQ==".into(),
         }],
+        send_key: None,
     };
     assert!(matches!(
         launch_next(&hub.manager.engine, &live, next, true).await,
@@ -132,6 +133,7 @@ async fn steer_preserves_deferred_when_flagged_distinguishes_persist_err_and_kee
             &live,
             "纠偏说明",
             &[],
+            None,
             DeferredSteer::Ignore
         )
         .await?,
@@ -146,6 +148,7 @@ async fn steer_preserves_deferred_when_flagged_distinguishes_persist_err_and_kee
             &live,
             "二次插话",
             &[],
+            None,
             DeferredSteer::Ignore
         )
         .await?,

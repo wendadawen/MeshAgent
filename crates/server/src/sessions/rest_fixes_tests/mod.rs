@@ -349,6 +349,7 @@ async fn promote_idle_before_commit_failure_restores_original_fifo_order() -> Te
                 id: id.into(),
                 text: id.into(),
                 images: Vec::new(),
+                send_key: None,
             });
         }
     }

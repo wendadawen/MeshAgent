@@ -1,14 +1,12 @@
 // 通知点击定位：仅保留单条待定位目标，复用现有 Hub 代际号、会话列表就绪点与对话滚动。
 
 import type { NotifyKind, NotifyTarget } from "../bridge/interface";
-import { stashCurrentNewChat } from "./drafts";
 import { alertError, toError } from "./errors";
 import { cleanId } from "../lib/format";
 import { usePrefs } from "./prefs";
 import { ensureLoaded } from "./sessionLoad";
 import { markSessionRead } from "./sessionRead";
 import { toast, useMesh } from "./store";
-import { touchTimeline } from "./timelineCache";
 import { takePendingComposerInsert } from "./ui";
 
 const VALID_KINDS = new Set<NotifyKind>(["done", "failed", "approval", "question"]);
@@ -347,7 +345,6 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
     return null;
   }
   pending = null;
-  touchTimeline(session.id);
   // 点击通知主动进入目标会话时与侧栏点选一致：退出最大化工作区并标已读，绝不自动审批、提问或发言。
   if (usePrefs.getState().panelMaximized) {
     usePrefs.getState().set({ panelMaximized: false });
@@ -360,7 +357,6 @@ function resolvePendingOnCurrentHub(cur: PendingTarget, allowListFallback: boole
   useMesh.setState((s) => {
     const switching = s.activeId !== session.id;
     return {
-      ...stashCurrentNewChat(s),
       activeId: session.id,
       newChat: null,
       mode: "chat",

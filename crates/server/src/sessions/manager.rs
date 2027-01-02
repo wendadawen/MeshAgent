@@ -25,7 +25,6 @@ use crate::sessions::queue_state::{
 mod history;
 use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
 use crate::storage::SqliteStore;
-use crate::util::now_ms;
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
 pub use switch::SwitchAgentParams;
@@ -446,7 +445,7 @@ impl SessionManager {
         } else {
             None
         };
-        self.send_observed(session_id, text, images, steer, target.as_deref())
+        self.send_observed(session_id, text, images, steer, target.as_deref(), None)
             .await
     }
 
@@ -457,6 +456,7 @@ impl SessionManager {
         mut images: Vec<ImageAttachment>,
         steer: bool,
         expected: Option<&str>,
+        send_key: Option<&str>,
     ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
         check_message_text_bytes(text)?;
@@ -471,7 +471,7 @@ impl SessionManager {
         let lock_started = Instant::now();
         let _action = live.action.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
-        let (busy, is_top_level, current_pinned_at) = {
+        let (busy, is_top_level) = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
@@ -489,23 +489,7 @@ impl SessionManager {
             if busy {
                 check_queue_enqueue_budget(&state.queue, text.len(), images_bytes)?;
             }
-            (
-                busy,
-                state.session.parent_id.is_none(),
-                state.session.pinned_at,
-            )
-        };
-        let _pin_guard = if current_pinned_at.is_some() {
-            Some(self.reorder_pin_lock.lock().await)
-        } else {
-            None
-        };
-        let send_now = now_ms();
-        let bumped_pinned_at = if is_top_level {
-            self.resolve_user_message_pinned_at(session_id, current_pinned_at, send_now)
-                .await
-        } else {
-            None
+            (busy, state.session.parent_id.is_none())
         };
         let outcome = if busy {
             // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
@@ -517,6 +501,7 @@ impl SessionManager {
                     &live,
                     text,
                     &images,
+                    send_key,
                     crate::sessions::turn::DeferredSteer::Ignore,
                 )
                 .await?
@@ -533,14 +518,16 @@ impl SessionManager {
             let queue_id = if steered {
                 None
             } else {
-                Some(enqueue(&self.engine, &live, text.to_owned(), images).await?)
+                let key = send_key.map(str::to_owned);
+                Some(enqueue(&self.engine, &live, text.to_owned(), images, key).await?)
             };
-            self.record_busy_user_message_ts(&live, bumped_pinned_at, send_now)
-                .await;
+            self.bump_after_user_input(&live).await;
             (queue_id.is_some(), queue_id)
         } else {
+            let bump = self.begin_user_bump(&live).await;
             let mut spec =
-                TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bumped_pinned_at);
+                TurnSpec::chat(text, images, is_top_level).with_user_message_bump(bump.pinned_at);
+            spec.send_key = send_key.map(str::to_owned);
             if let Some(id) = expected {
                 self.validate_retry(session_id, id).await?;
                 spec.retry_of = Some(id.to_owned());

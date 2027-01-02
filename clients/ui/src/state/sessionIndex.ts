@@ -10,7 +10,6 @@ import {
   type ProviderKind,
   type QueuedMessage,
   type Session,
-  type SessionStatus,
   type Timeline,
   type Toast,
 } from "./types";
@@ -122,23 +121,28 @@ export function sessionGroups(sessions: readonly Session[]) {
   return index;
 }
 
-const activeSessionCounts = new WeakMap<
-  readonly { status: SessionStatus; archived?: boolean }[],
-  number
->();
-/** 按引用 WeakMap 缓存未归档活跃会话计数（running / waiting_approval），避免多处 selector 重复 O(N) 扫描。 */
-export function countActiveSessionsCached(
-  sessions: readonly { status: SessionStatus; archived?: boolean }[],
-): number {
-  let count = activeSessionCounts.get(sessions);
-  if (count === undefined) {
-    count = 0;
+/** 正在进行、Hub 重启会中断的工作。等待审批的会话仍占着一轮，同样计入。 */
+export interface RunningWork {
+  sessions: number;
+  commands: number;
+  total: number;
+}
+const runningWorks = new WeakMap<readonly Session[], RunningWork>();
+/** 全界面「运行中」数量的唯一算法，与 Hub 的 `activity.json` 同口径；按列表引用缓存。 */
+export function runningWorkOf(sessions: readonly Session[]): RunningWork {
+  let work = runningWorks.get(sessions);
+  if (!work) {
+    let busy = 0;
+    let commands = 0;
     for (const s of sessions) {
-      if (!s.archived && isStatusBusy(s.status)) count += 1;
+      if (s.archived) continue;
+      if (isStatusBusy(s.status)) busy += 1;
+      commands += s.running_commands;
     }
-    activeSessionCounts.set(sessions, count);
+    work = { sessions: busy, commands, total: busy + commands };
+    runningWorks.set(sessions, work);
   }
-  return count;
+  return work;
 }
 
 const childCountMaps = new WeakMap<readonly Session[], ReadonlyMap<string, number>>();

@@ -36,6 +36,8 @@ fn sample_session(id: &str, parent_id: Option<&str>) -> Session {
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: false,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 100,
         updated_at: 100,
@@ -67,6 +69,7 @@ async fn unarchive_parent_reopens_bg_tasks_for_parent_and_child() -> Result<(), 
                 Event::UserMessage {
                     text: "child history".into(),
                     images: Vec::new(),
+                    send_key: None,
                 },
             )
             .await
@@ -201,6 +204,7 @@ async fn concurrent_same_image_writes_preserve_blob_across_prune() -> Result<(),
                         mime_type: "image/png".into(),
                         data_base64: b64,
                     }],
+                    send_key: None,
                 },
             )
             .await
@@ -285,6 +289,7 @@ async fn failed_multi_image_write_rolls_back_orphan_blob_and_keeps_live_blob() -
                     mime_type: "image/png".into(),
                     data_base64: live_b64.clone(),
                 }],
+                send_key: None,
             },
         )
         .await
@@ -313,6 +318,7 @@ async fn failed_multi_image_write_rolls_back_orphan_blob_and_keeps_live_blob() -
                         data_base64: "!!!not-valid-base64!!!".into(),
                     },
                 ],
+                send_key: None,
             },
         )
         .await;

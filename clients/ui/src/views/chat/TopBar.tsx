@@ -12,7 +12,7 @@ import { limit, safeBidiText, tailPath, titleOf, tokens } from "../../lib/format
 import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
-import { useTriageSummary } from "../../state/triage";
+import { attentionOf, useTriageSummary } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
@@ -98,11 +98,7 @@ const ContextButton = memo(function ContextButton(props: {
   );
 });
 
-const TriagePill = memo(function TriagePill(props: {
-  sessionId: string;
-  narrow: boolean;
-  onBeforeSelect: () => void;
-}) {
+const TriagePill = memo(function TriagePill(props: { sessionId: string; narrow: boolean }) {
   const triage = useTriageSummary(props.sessionId);
   if (triage.count === 0 || !triage.next) return null;
   const triageChipCls =
@@ -119,7 +115,6 @@ const TriagePill = memo(function TriagePill(props: {
       title={`跳到下一待处理：${titleOf(triage.next.session)}`}
       aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
       onClick={() => {
-        props.onBeforeSelect();
         selectSession(triage.next!.session.id);
       }}
     >
@@ -214,24 +209,13 @@ export const TopBar = memo(
     const hasParent = Boolean(parent);
     const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
     const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
-    const parentTone: DotTone = !parent
-      ? "idle"
-      : parent.status === "waiting_approval"
-        ? "waiting"
-        : parent.status === "running"
-          ? "running"
-          : parent.status === "error" && !parent.archived
-            ? "error"
-            : parent.unread && !parent.archived
-              ? "unread"
-              : "idle";
+    const parentTone: DotTone = parent ? attentionOf(parent, false) : "idle";
     const commitHubId = hubId;
     const rawSessionTitle = titleOf(session);
     const safeSessionTitle = safeBidiText(rawSessionTitle);
     const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
     const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
     const navigateBack = () => {
-      markVisibleRead();
       const s = useMesh.getState();
       if (session.parent_id && sessionById(s.sessions, session.parent_id)) {
         selectSession(session.parent_id);
@@ -257,11 +241,7 @@ export const TopBar = memo(
         ) : null}
 
         {props.narrow || props.collapsed ? (
-          <TriagePill
-            sessionId={session.id}
-            narrow={props.narrow}
-            onBeforeSelect={markVisibleRead}
-          />
+          <TriagePill sessionId={session.id} narrow={props.narrow} />
         ) : null}
 
         <div className={styles.titleWrap}>

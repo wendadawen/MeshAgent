@@ -306,6 +306,7 @@ async fn initial_history_respects_two_mib_guard_and_keeps_latest_complete_turn()
     let msg = |text: &str| Event::UserMessage {
         text: text.into(),
         images: vec![],
+        send_key: None,
     };
     let big_tool = |id: &str| Event::ToolFinished {
         call_id: id.into(),

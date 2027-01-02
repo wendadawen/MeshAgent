@@ -93,6 +93,7 @@ async fn verify_queue_interrupt(
         Command::CancelQueuedMessage {
             session_id: session_id.to_owned(),
             queue_id: queue_id.clone(),
+            idempotency_key: None,
         },
     )
     .await?;
@@ -157,6 +158,7 @@ async fn verify_approval(
                         approval_id: id.clone(),
                         decision: ApprovalDecision::Allow,
                         reason: None,
+                        idempotency_key: None,
                     },
                 )
                 .await?;

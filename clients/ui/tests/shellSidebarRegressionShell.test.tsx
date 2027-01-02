@@ -41,6 +41,7 @@ import viteConfigFn from "../vite.config";
 import { createTestBridge, testCaps, testConnectedState, testHub } from "./fixtures/bridge";
 import { deferred, resetMeshState, testSession } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { stubInvoke } from "./fixtures/invoke";
 
 function getPdfAssetsPlugin(): Plugin {
   const cfg =
@@ -98,7 +99,7 @@ beforeEach(() => {
   resetMruSessions();
   resetUpdater();
   vi.spyOn(connectionMod, "capabilities").mockReturnValue(testCaps({ platform: "macos" }));
-  vi.spyOn(connectionMod, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
   usePrefs.setState({
     sideCollapsed: false,
     sideWidth: 268,

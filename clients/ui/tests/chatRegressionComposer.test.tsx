@@ -6,13 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeSession, PROVIDERS } from "../src/bridge/mockData";
 import type { ImageAttachment, Session } from "../src/protocol";
 import * as actions from "../src/state/actions";
-import * as connection from "../src/state/connection";
 import { bindHubFocusSync } from "../src/state/focusSync";
 import * as hubActions from "../src/state/hubActions";
-import { addPendingSend, clearAllPendingSends, usePendingSends } from "../src/state/pendingSends";
+import { addPendingSend, clearAllPendingSends } from "../src/state/pendingSends";
 import { usePrefs } from "../src/state/prefs";
 import { ingest, loadingBuffers, useMesh } from "../src/state/store";
-import { EMPTY_TIMELINE, foldEvents } from "../src/state/timeline";
+import { EMPTY_TIMELINE } from "../src/state/timeline";
 import {
   ChatSearchBar,
   entrySearchText,
@@ -43,6 +42,7 @@ import {
   testTurnFinished,
 } from "./fixtures/domain";
 import { stubMatchMedia } from "./fixtures/stubs";
+import { invokeMock, stubInvoke } from "./fixtures/invoke";
 
 const mkMock = (
   id: string,
@@ -86,7 +86,7 @@ beforeEach(() => {
     narrowView: "chat",
     connection: testConnectedState("hub-a", "Hub A", { latestSeq: 1, latencyMs: 1 }),
   });
-  vi.spyOn(connection, "invoke").mockResolvedValue({ type: "ok" });
+  stubInvoke().mockResolvedValue({ type: "ok" });
 });
 
 afterEach(() => {
@@ -171,7 +171,8 @@ describe("ChatView / ChatSearchBar / TopBar / NewChat / SessionInfo 回归", () 
     vi.spyOn(hubActions, "listDirs").mockReturnValue(gate.promise);
     useMesh.setState({ sessions: [testSession({ id: "s1", cwd: "/repo/alpha" })], activeId: null });
     const draft = {
-      key: "nc-1",
+      key: "new-chat" as const,
+      id: "nc-1",
       dir: null,
       noDir: true,
       permission: "ask" as const,
@@ -229,7 +230,7 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
     });
     expect(input.value).toBe("初始，我又继续打了好多字");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(connection.invoke).toHaveBeenCalledWith(
+    expect(invokeMock).toHaveBeenCalledWith(
       expect.objectContaining({
         type: "send_message",
         text: "初始，我又继续打了好多字",
@@ -248,13 +249,12 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
     const stopBtn = btn("停止当前执行");
     expect(stopBtn.disabled).toBe(true);
     fireEvent.click(stopBtn);
-    const interrupts = () =>
-      vi.mocked(connection.invoke).mock.calls.filter(([c]) => c.type === "interrupt_session");
+    const interrupts = () => invokeMock.mock.calls.filter(([c]) => c.type === "interrupt_session");
     expect(interrupts()).toHaveLength(0);
     act(() => vi.advanceTimersByTime(ACTION_GUARD_MS + 10));
     expect(stopBtn.disabled).toBe(false);
     fireEvent.click(stopBtn);
-    expect(connection.invoke).toHaveBeenCalledWith({
+    expect(invokeMock).toHaveBeenCalledWith({
       type: "interrupt_session",
       session_id: running.id,
     });
@@ -358,8 +358,8 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
 });
 
 describe("焦点同步与新会话首条乐观消息回归", () => {
-  it("focusSync 随 connGen 重报 set_focus，移动端退回列表上报省流 StreamFilter 并失效旧时间线", () => {
-    const invoke = vi.fn().mockResolvedValue({ type: "ok" as const });
+  it("focusSync 随 connGen 重报 set_focus，移动端退回列表上报省流 StreamFilter 并保留完整的旧时间线", () => {
+    const invoke = vi.fn().mockResolvedValue({ type: "focused" as const, seq: 0 });
     const { bridge } = createTestBridge({ invoke });
     const conn = (id: string, connGen: number, extra?: { via?: "relay"; latencyMs?: number }) => ({
       ...testConnectedState(id, id, extra),
@@ -422,6 +422,13 @@ describe("焦点同步与新会话首条乐观消息回归", () => {
         desktop: false,
         stream: { mode: "none" },
       });
+      // 退回列表时没有轮次在跑，内容仍完整，再点开不必重拉；之后有新一轮才需要。
+      expect(useMesh.getState().timelines.s1?.loaded).toBe(true);
+      act(() =>
+        ingest([
+          { seq: 10, ts: Date.now(), session_id: "s1", event: testTurnFinished("t-away", true) },
+        ]),
+      );
       expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
     } finally {
       unbindMobile();
@@ -443,7 +450,6 @@ describe("焦点同步与新会话首条乐观消息回归", () => {
       const end = Math.max(0, tl.entries.length - 1);
       return (
         <div>
-          <span data-testid="pending-count">{usePendingSends("s1").length}</span>
           <Flow
             session={baseSession}
             entries={tl.entries}
@@ -459,22 +465,5 @@ describe("焦点同步与新会话首条乐观消息回归", () => {
     render(<FlowHarness />);
     expect(screen.getByText("首条提问")).toBeTruthy();
     expect(screen.queryByText("正在加载会话…")).toBeNull();
-
-    const ev = {
-      seq: 1,
-      ts: 101,
-      session_id: "s1",
-      event: { type: "user_message" as const, text: "首条提问", images: [] },
-    };
-    act(() => ingest([ev]));
-    expect(screen.getByTestId("pending-count").textContent).toBe("1");
-    expect(screen.queryByText("正在加载会话…")).toBeNull();
-    act(() =>
-      useMesh.setState({
-        timelines: { s1: { ...foldEvents([ev], EMPTY_TIMELINE), loaded: true } },
-      }),
-    );
-    expect(screen.getByTestId("pending-count").textContent).toBe("0");
-    expect(screen.getAllByText("首条提问")).toHaveLength(1);
   });
 });

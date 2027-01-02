@@ -133,6 +133,8 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
         context_limit: 4096,
         auto_compact_threshold: None,
         process_alive: false,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 1,
         updated_at: 2,
@@ -163,12 +165,14 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
         Event::UserMessage {
             text: "hi".into(),
             images: vec![img.clone()],
+            send_key: None,
         },
         Event::QueueUpdated {
             queue: vec![QueuedMessage {
                 id: "q1".into(),
                 text: "later".into(),
                 images: vec![img.clone()],
+                send_key: None,
             }],
             held: true,
         },
@@ -275,6 +279,7 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
             turn_id: "turn-1".into(),
             text: "steer".into(),
             images: vec![img],
+            send_key: None,
         },
     ];
 
