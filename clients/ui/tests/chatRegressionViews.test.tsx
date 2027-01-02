@@ -487,3 +487,69 @@ describe("聊天里一眼看到的现状", () => {
     expect(screen.getByText("130.0k / 200k · 170k 时压缩")).toBeTruthy();
   });
 });
+
+describe("协作里一眼看到的现状", () => {
+  const turn = (child: string, status: "running" | "done" | "error", error: string | null) => ({
+    turn_id: `${child}-1`,
+    parent_id: "s1",
+    child_id: child,
+    round: 1,
+    status,
+    start_seq: 1,
+    end_seq: status === "running" ? null : 2,
+    summary: "",
+    error,
+    handled_at: null,
+    created_at: 1_000,
+    finished_at: status === "running" ? null : 61_000,
+  });
+  const kid = (
+    id: string,
+    status: "idle" | "running" | "waiting_approval" | "error",
+    turnStatus: "running" | "done" | "error",
+    error: string | null = null,
+  ): CollabChild => ({
+    child_id: id,
+    title: id,
+    provider: "codex",
+    model: "m1",
+    status,
+    archived: false,
+    active_bg_tasks: 0,
+    turns: [turn(id, turnStatus, error)],
+  });
+
+  it("主会话行写汇总；右侧栏只给出错与待处理的行留原因；完成行写耗时与多久前", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(61_000 + 8 * 60_000);
+    const parent = testSession({ id: "s1" });
+    useMesh.setState({
+      sessions: [
+        parent,
+        testSession({
+          id: "wait",
+          parent_id: "s1",
+          status: "waiting_approval",
+          pending_summary: "git push",
+        }),
+      ],
+      collabs: {
+        s1: [
+          kid("wait", "waiting_approval", "running"),
+          kid("run", "running", "running"),
+          kid("bad", "error", "error", "测试超时"),
+          kid("ok", "idle", "done"),
+        ],
+      },
+    });
+    const view = render(<CollaborationTab session={parent} minimal />);
+    const row = (id: string) => view.container.querySelector(`[data-collab-child="${id}"]`);
+    expect(view.container.querySelector('[data-collab-parent="s1"]')?.textContent).toContain(
+      "1 待处理 · 1 运行中 · 完成 1/4",
+    );
+    expect(row("wait")?.textContent).toContain("git push");
+    expect(row("bad")?.textContent).toContain("测试超时");
+    expect(row("ok")?.textContent).toBe("ok1m00s · 8m 前");
+    expect(row("run")?.textContent).not.toContain("m1");
+  });
+});

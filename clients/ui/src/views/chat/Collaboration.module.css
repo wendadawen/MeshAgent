@@ -113,11 +113,17 @@
   padding: 0 0 4px;
 }
 
-.parentTag {
+/* 放不下时省略会话标题（顶栏里看得到），汇总保持完整。 */
+.parentStats {
   flex: none;
   font-size: var(--fs-2xs);
-  color: var(--color-text-4);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
   white-space: nowrap;
+}
+
+.parentWrap .name {
+  min-width: 3em;
 }
 
 .childBtn {
@@ -356,8 +362,13 @@
 
   .childSub,
   .elapsed,
-  .badge {
+  .badge,
+  .parentStats {
     font-size: var(--fs-sm);
+  }
+
+  .took {
+    display: none;
   }
 }
 
