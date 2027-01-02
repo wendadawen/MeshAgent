@@ -204,8 +204,10 @@ async function wholeFile(link, title, back) {
   await aside.getByText(/^ ?第 24000 行/).waitFor();
   await aside.getByTitle("返回", { exact: true }).last().click();
   await aside.getByRole("tab", { name: "文件", exact: true }).click();
-  if (back) await aside.getByRole("button", { name: "返回", exact: true }).click();
-  else await p.getByTitle("收起工作区").click();
+  if (back) {
+    await aside.getByRole("button", { name: "返回", exact: true }).click();
+    await p.locator("header").getByRole("button", { name: "返回", exact: true }).click();
+  } else await p.getByTitle("收起工作区").click();
 }
 async function decisions(d) {
   const p = d.page;
@@ -270,6 +272,8 @@ async function history(link) {
   const p = link.page;
   await open(p, "长对话");
   const chat = await box(p.getByText(/^历史回答/).last());
+  // 先像真人一样用滚轮离开底部，否则刚打开时的贴底会把位置拉回去。
+  await readUp(p, chat);
   const older = link.wait("get_session_history");
   const at = await chat.evaluate((e) => (e.scrollTop = 0));
   await older;
@@ -334,12 +338,12 @@ await run(async (d, m, gate) => {
   await wholeFile(m, "文件导航", true);
   console.log("7 · 提问和审批");
   await decisions(d);
-  console.log("7 · 手机触摸上滑");
+  console.log("8 · 手机触摸上滑");
   const reading = await touchScroll(m);
-  console.log("8 · 上翻时发消息");
+  console.log("9 · 上翻时发消息");
   await sendWhileReading(m, reading);
-  console.log("9 · 翻出的旧消息");
+  console.log("10 · 翻出的旧消息");
   await history(d);
-  console.log("10 · 重启后草稿");
+  console.log("11 · 重启后草稿");
   for (const link of [d, m]) await restart(link);
 });
