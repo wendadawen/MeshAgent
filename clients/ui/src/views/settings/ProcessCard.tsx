@@ -112,9 +112,24 @@ export function ProcessCard(props: { online: boolean }) {
     </b>
   );
 
+  const totalMemoryBytes = processes.reduce(
+    (sum, p) =>
+      sum +
+      (p.memory_bytes !== null && Number.isFinite(p.memory_bytes) && p.memory_bytes > 0
+        ? p.memory_bytes
+        : 0),
+    0,
+  );
+  const groupTitle =
+    processes.length > 0
+      ? totalMemoryBytes > 0
+        ? `后台进程 · ${processes.length} · ${formatBytes(totalMemoryBytes)}`
+        : `后台进程 · ${processes.length}`
+      : "后台进程";
+
   return (
     <>
-      <Group title={processes.length > 0 ? `后台进程 · ${processes.length}` : "后台进程"} />
+      <Group title={groupTitle} />
       <Card>
         {processes.length === 0 && sleepingSessions.length === 0 ? <EmptyRow>无</EmptyRow> : null}
         {processes.map((proc) => {

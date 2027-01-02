@@ -102,6 +102,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
 
     render(<StorageCard online={true} />);
     await screen.findByText("17.5 MB");
+    expect(screen.getByText("15 MB")).toBeTruthy();
     expect(screen.queryByText("浏览器缓存")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /^总占用/ }));
     expect(screen.getByText("浏览器缓存").parentElement?.textContent).toBe("浏览器缓存12 MB");
@@ -109,6 +110,7 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "清理" }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledTimes(1));
     await screen.findByText("1.5 MB");
+    expect(screen.queryByText("15 MB")).toBeNull();
     expect(screen.getByText("浏览器缓存").parentElement?.textContent).toBe("浏览器缓存0 B");
     expect(useMesh.getState().toasts.some((t) => t.text === "已释放 16 MB")).toBe(true);
   });
@@ -174,22 +176,55 @@ describe("Hub 存储空间状态与 StorageCard", () => {
     expect(screen.getByText("4 KB")).toBeTruthy();
   });
 
-  it("HubServicePage 正常挂载存储空间卡片", async () => {
+  it("HubServicePage 正常挂载存储空间卡片、数据目录短路径与后台进程总内存", async () => {
     vi.spyOn(hubStorage, "loadHubStorage").mockResolvedValueOnce(sampleStats);
     stubInvoke().mockResolvedValue({ type: "processes", processes: [] });
     useMesh.setState({
       hubId: "h1",
       hubName: "My Hub",
       idleMinutes: 15,
-      connection: makeConnected("h1"),
+      connection: testConnectedState("h1", "Hub h1", {
+        server: testServerInfo("h1", "Hub h1", {
+          version: "0.7.2",
+          data_dir: "/Users/alice/.meshagent",
+          log_path: "/Users/alice/.meshagent/server.log",
+        }),
+        latencyMs: 5,
+      }),
       sessions: [],
-      processes: [],
+      processes: [
+        {
+          session_id: "s1",
+          session_title: "会话 1",
+          provider: "codex",
+          model: "gpt-5",
+          status: "idle",
+          pid: 1001,
+          memory_bytes: 128 * 1024 * 1024,
+          last_active_at: Date.now(),
+          started_at: Date.now(),
+        },
+        {
+          session_id: "s2",
+          session_title: "会话 2",
+          provider: "claude",
+          model: "sonnet",
+          status: "running",
+          pid: 1002,
+          memory_bytes: 128 * 1024 * 1024,
+          last_active_at: Date.now(),
+          started_at: Date.now(),
+        },
+      ],
     });
 
     render(<HubServicePage />);
+    expect(screen.getByText("~/.meshagent")).toBeTruthy();
+    expect(screen.getByText("后台进程 · 2 · 256 MB")).toBeTruthy();
     expect(screen.getByText("存储")).toBeTruthy();
     expect(screen.getByRole("button", { name: "清理" })).toBeTruthy();
     await screen.findByText("17.5 MB");
+    expect(screen.getByText("15 MB")).toBeTruthy();
   });
 });
 
