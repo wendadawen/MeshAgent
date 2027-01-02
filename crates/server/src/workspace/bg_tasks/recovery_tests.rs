@@ -181,6 +181,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         log: "step 1 done\n".into(),
         log_truncated: false,
         wake_pending: None,
+        resume: None,
     });
     snap.tasks.push(PersistedTask {
         dispatch_id: None,
@@ -198,6 +199,7 @@ async fn restart_reconciles_running_cmd_overdue_future_cancelled_and_archived() 
         log: String::new(),
         log_truncated: false,
         wake_pending: None,
+        resume: None,
     });
     write_snapshot(data.path(), "s1", snap.tasks);
 
@@ -372,6 +374,7 @@ async fn persist_failure_rejects_create_cancel_and_suppresses_unpersisted_wake()
                 log: String::new(),
                 log_truncated: false,
                 wake_pending: None,
+                resume: None,
             }],
         );
         let bg_dir = ro.path().join("runtime").join("bg-tasks");
@@ -464,6 +467,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
             log: String::new(),
             log_truncated: false,
             wake_pending: None,
+            resume: None,
         }],
     };
     assert!(
@@ -510,6 +514,7 @@ async fn symlink_dir_and_size_bounds_are_enforced_for_read_write_and_delete() ->
             },
             log_truncated: false,
             wake_pending: None,
+            resume: None,
         })
         .collect();
     write_snapshot(data.path(), "s1", tasks);

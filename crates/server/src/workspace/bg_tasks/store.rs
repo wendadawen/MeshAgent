@@ -26,6 +26,29 @@ pub(super) struct SessionSnapshot {
     pub(super) tasks: Vec<PersistedTask>,
 }
 
+/// 自动继续定时器携带的续跑信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeTicket {
+    /// 正在等待继续的轮次。
+    pub turn_id: String,
+    /// 本轮已连续失败次数。
+    pub attempt: u32,
+    // 以下仅供重启后重建该轮。
+    pub kind: mesh_protocol::TurnKind,
+    pub dispatched: bool,
+    pub produced: bool,
+    pub receipts: Vec<String>,
+    /// 原始输入对应的用户消息事件。
+    pub user_msg_seq: Option<u64>,
+    /// 原始输入未落盘为用户消息时在此保存。
+    pub hidden_input: Option<String>,
+    pub git_base_sha: Option<String>,
+    /// 尚未确认投递的提问回答：`(提问编号, 回答, 回答者)`。
+    pub answer: Option<(String, String, mesh_protocol::DecisionActor)>,
+    /// 排队队列是否处于搁置态。
+    pub held: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PersistedTask {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -49,6 +72,8 @@ pub(super) struct PersistedTask {
     pub(super) log_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) wake_pending: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) resume: Option<ResumeTicket>,
 }
 
 /// 严格校验会话 ID 为单级安全标识符，禁止路径穿越或分隔符。

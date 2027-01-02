@@ -262,7 +262,7 @@ async fn links_accounts_and_file_roundtrip() -> Result<(), StoreError> {
 
     let reopened = SqliteStore::open(dir.path()).await?;
     assert_eq!(reopened.get_meta("k").await?.as_deref(), Some("v"));
-    assert_eq!(reopened.reset_busy_sessions(99).await?, vec!["c-busy"]);
+    assert_eq!(reopened.reset_busy_sessions(99, &[]).await?, vec!["c-busy"]);
     let loaded = reopened
         .get_session("c-busy")
         .await?

@@ -413,7 +413,7 @@ async fn restart_keeps_clock_without_redelivery_or_second_auto_answer() -> Resul
     };
     let reboot = async || -> Result<Arc<SessionManager>, String> {
         hub.store
-            .reset_busy_sessions(crate::util::now_ms())
+            .reset_busy_sessions(crate::util::now_ms(), &[])
             .await
             .map_err(err)?;
         Ok(Arc::new(SessionManager::new(

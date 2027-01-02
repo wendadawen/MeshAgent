@@ -60,7 +60,9 @@ async fn startup_restores_pending_questions_and_undelivered_results() -> TestRes
     wait_turn_ok(&mut rx, &second, &tid).await?;
     coord.shutdown();
     hub.manager.shutdown_all().await;
-    hub.store.reset_busy_sessions(crate::util::now_ms()).await?;
+    hub.store
+        .reset_busy_sessions(crate::util::now_ms(), &[])
+        .await?;
     let manager = Arc::new(SessionManager::new(
         hub.store.clone(),
         hub.providers.clone(),

@@ -116,7 +116,7 @@ pub(in crate::sessions) async fn on_turn_finished(
     Ok(())
 }
 
-pub(super) async fn commit_turn(
+pub(in crate::sessions) async fn commit_turn(
     engine: &Engine,
     live: &LiveSession,
     ok: bool,
@@ -126,12 +126,31 @@ pub(super) async fn commit_turn(
 ) -> Result<bool, SessionError> {
     let error =
         (!ok && !interrupted).then(|| error.unwrap_or_else(|| ErrorCode::TurnFailed.into()));
+    // 等待自动继续时只接受停止：本次投递已经结束，迟到的失败或退出忽略。
+    let waiting = {
+        let state = live.inner.lock().await;
+        state
+            .waiting_resume()
+            .then(|| state.turn_id().map(str::to_owned))
+    };
+    if waiting.is_some() && !interrupted {
+        return Ok(false);
+    }
+    if let Some(error) = &error
+        && crate::sessions::resume::try_wait(engine, live, error).await?
+    {
+        return Ok(false);
+    }
     let (collab_parent, finished, broadcast_held) = {
         let mut state = live.inner.lock().await;
         let collab_parent = state
             .dispatched()
             .then(|| state.session.parent_id.clone())
             .flatten();
+        // 用户结束了等待：连续失败从头计数。
+        if waiting.is_some() {
+            state.consecutive_failures = 0;
+        }
         let Some((finished, broadcast_held)) =
             state.finish_with_queue(ok, interrupted, error.as_ref().map(|err| err.code))
         else {
@@ -139,6 +158,9 @@ pub(super) async fn commit_turn(
         };
         (collab_parent, finished, broadcast_held)
     };
+    if let (Some(Some(turn_id)), Some(background)) = (waiting, engine.background()) {
+        background.remove_resume(&live.id, &turn_id).await;
+    }
     if broadcast_held {
         live.broadcast_queue_state(engine, "回合收尾时").await;
     }
@@ -171,7 +193,7 @@ pub(super) async fn on_driver_closed(
         state.mcp_dirty = false;
         let was_alive = state.session.process_alive;
         state.session.process_alive = false;
-        if is_busy(state.session.status) && !state.cold_launching() {
+        if is_busy(state.session.status) && !state.cold_launching() && !state.waiting_resume() {
             if state.current_turn.is_none() {
                 // 兜底：异常进入忙态却无活跃回合时，清理残留待决并落 Error 快照，防止会话永久卡死。
                 state.pending.clear();

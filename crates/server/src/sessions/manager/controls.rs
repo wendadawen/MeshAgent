@@ -62,6 +62,8 @@ impl SessionManager {
             .find(|m| m.id == queue_id)
             .cloned()
             .ok_or_else(|| SessionError::NotFound(queue_id.to_owned()))?;
+        // 用户手动发送，连续失败从头计数。
+        live.inner.lock().await.consecutive_failures = 0;
         launch_promoted_message(&self.engine, &live, msg, is_top_level).await?;
         Ok((false, None))
     }
@@ -234,13 +236,14 @@ async fn control_locked(
             .as_ref()
             .is_some_and(|turn| turn.interrupting);
         let cold_launching = state.cold_launching();
-        if !already_interrupting && state.driver.is_none() && !cold_launching {
+        let waiting = state.waiting_resume();
+        if !already_interrupting && state.driver.is_none() && !cold_launching && !waiting {
             return Err(SessionError::Provider("没有活跃的驱动会话".into()));
         }
         (
             state.session.id.clone(),
             // 尚未投递的冷启动没有可打断的驱动，直接本地收尾，后台按 turn_id/driver_gen 放弃旧轮次。
-            state.driver.clone().filter(|_| !cold_launching),
+            state.driver.clone().filter(|_| !cold_launching && !waiting),
             state.turn_id().map(str::to_owned),
             state.gate,
             already_interrupting,

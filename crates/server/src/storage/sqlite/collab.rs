@@ -377,7 +377,7 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(query_err)?;
-        close_running_turns(&mut tx, Some(parent_id), now).await?;
+        close_running_turns(&mut tx, Some(parent_id), "[]", now).await?;
         sqlx::query(
             "UPDATE collab_turns
              SET handled_at = ?1
@@ -399,6 +399,7 @@ impl SqliteStore {
 pub(super) async fn close_running_turns(
     tx: &mut Transaction<'_, Sqlite>,
     parent_id: Option<&str>,
+    keep_turns_json: &str,
     now: i64,
 ) -> Result<(), StoreError> {
     // 上次运行已写入的真实结束事件优先，不能把直聊或其他轮的终态套到该轮。
@@ -456,11 +457,15 @@ pub(super) async fn close_running_turns(
             .map_err(query_err)?;
         }
         None => {
-            sqlx::query(&format!("{base} WHERE status = 'running'"))
-                .bind(now)
-                .execute(&mut **tx)
-                .await
-                .map_err(query_err)?;
+            sqlx::query(&format!(
+                "{base} WHERE status = 'running' \
+                 AND turn_id NOT IN (SELECT value FROM json_each(?2))"
+            ))
+            .bind(now)
+            .bind(keep_turns_json)
+            .execute(&mut **tx)
+            .await
+            .map_err(query_err)?;
         }
     }
     Ok(())

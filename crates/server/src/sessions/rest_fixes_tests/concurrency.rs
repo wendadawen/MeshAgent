@@ -62,7 +62,7 @@ async fn driver_eof_after_interrupt_finishes_as_interrupted_without_agent_exited
             ..
         }
     ));
-    assert_eq!(live.inner.lock().await.consecutive_agent_exits, 0);
+    assert_eq!(live.inner.lock().await.consecutive_failures, 0);
     m.shutdown_all().await;
     Ok(())
 }

@@ -60,12 +60,27 @@ impl SessionManager {
         // 预热目标厂商探测缓存，避免首次冷探测持有会话 `action` 锁阻塞其余交互。
         let probed = self.engine.providers.probe_one(params.provider).await;
         let _action = live.action.lock().await;
+        let mut ended = false;
+        let result = self.switch_locked(&live, params, probed, &mut ended).await;
+        self.settle_ended_wait(&live, ended).await?;
+        result
+    }
+
+    async fn switch_locked(
+        &self,
+        live: &Arc<LiveSession>,
+        params: SwitchAgentParams,
+        probed: Option<mesh_protocol::ProviderInfo>,
+        ended_wait: &mut bool,
+    ) -> Result<Session, SessionError> {
         let prev = {
             let state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
             }
-            if is_busy(state.session.status) || !state.queue.is_empty() {
+            // 等待自动继续时允许切换，排队消息随后按新 Agent 继续。
+            if !state.waiting_resume() && (is_busy(state.session.status) || !state.queue.is_empty())
+            {
                 return Err(SessionError::Busy);
             }
             state.session.clone()
@@ -146,10 +161,13 @@ impl SessionManager {
             return Ok(self.engine.enrich(prev).await);
         }
 
+        *ended_wait = crate::sessions::resume::end_wait(&self.engine, live).await?;
+        let prev = live.inner.lock().await.session.clone();
+
         if prev.provider == params.provider {
             return self
                 .apply_model_locked(
-                    &live,
+                    live,
                     ResolvedModel {
                         model,
                         effort,

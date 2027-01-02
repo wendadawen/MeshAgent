@@ -1,7 +1,7 @@
 //! 异步提问和后台完工沿原派工续轮。普通直聊及其定时器始终独立。
 
 use mesh_protocol::{CollabTurnStatus, Event};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::CollabDispatch;
@@ -55,7 +55,7 @@ impl Engine {
     }
 
     pub(super) async fn waiting_for_background(&self, sid: &str, turn: &str) -> bool {
-        match self.background.get().and_then(Weak::upgrade) {
+        match self.background() {
             Some(bg) => bg.waiting_for_dispatch(sid, turn).await,
             None => false,
         }
@@ -147,6 +147,9 @@ impl SessionManager {
         notice: BgWakeNotice,
     ) -> Result<(), SessionError> {
         let sid = &notice.session_id;
+        if let Some(ticket) = notice.resume {
+            return self.fire_resume(sid, &ticket).await;
+        }
         let Some(source) = notice.dispatch_id else {
             return self
                 .send_system_message(sid, notice.message)

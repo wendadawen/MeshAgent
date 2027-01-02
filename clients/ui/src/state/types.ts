@@ -151,6 +151,8 @@ export interface TurnEntry {
   parts: Part[];
   state: TurnState;
   error: ErrorPayload | null;
+  /** 上游临时故障后 Hub 自动继续的时间；空表示本轮没在等待。 */
+  resumeAt?: number | null;
   finishedAt: number | null;
   durationMs: number;
   waitMs: number;

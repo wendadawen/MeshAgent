@@ -101,7 +101,7 @@ async fn reset_busy_sessions_tolerates_corrupt_row_and_clears_idle_held_queue_an
         .await?;
 
     let since = store.latest_seq().await?;
-    let mut ids = store.reset_busy_sessions(888).await?;
+    let mut ids = store.reset_busy_sessions(888, &[]).await?;
     ids.sort();
     assert_eq!(ids, vec!["s-bad", "s-ok"]);
 
@@ -318,7 +318,7 @@ async fn reset_busy_sessions_archives_idle_zero_turn_orphan_children_only() -> R
         ))
         .await?;
 
-    let _ = store.reset_busy_sessions(999).await?;
+    let _ = store.reset_busy_sessions(999, &[]).await?;
 
     assert!(
         !store
@@ -406,7 +406,7 @@ async fn reset_busy_sessions_preserves_deferred_questions_only() -> Result<(), S
         .await?;
 
     let since = store.latest_seq().await?;
-    let _ = store.reset_busy_sessions(200).await?;
+    let _ = store.reset_busy_sessions(200, &[]).await?;
     let resolved = store.list_events_since(since, 50).await?;
     assert!(resolved.iter().any(|e| matches!(
         &e.event,

@@ -302,6 +302,8 @@ export function mergeSplitTurn(older: TurnEntry, newer: TurnEntry): TurnEntry {
     ts: older.ts,
     hasStart: older.hasStart,
     turnId: newer.turnId ?? older.turnId,
+    // 等待状态以较新的一页为准；那一页没提到时沿用旧页。
+    resumeAt: newer.resumeAt !== undefined ? newer.resumeAt : older.resumeAt,
     retry: older.retry ?? newer.retry,
     compactFrom: older.compactFrom,
     measuredContext: newer.measuredContext ?? older.measuredContext,

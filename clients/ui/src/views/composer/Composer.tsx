@@ -11,7 +11,7 @@ import { usePrefs } from "../../state/prefs";
 import { usePendingQueue } from "../../state/pendingSends";
 import { useQueueHeld } from "../../state/queueMeta";
 import { isInteractive } from "../../state/reconnectGrace";
-import { isBusy, useModels, useQueue } from "../../state/selectors";
+import { isBusy, useModels, useQueue, useWaitingResume } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { Draft, ImageAttachment, PermissionMode, Session } from "../../state/types";
 import { clearComposerInsert, draftOf, openLightbox, setDraft } from "../../state/ui";
@@ -171,6 +171,8 @@ export const Composer = memo(
       onExternalTextChange: closeMention,
     });
 
+    // 等待自动继续时发消息直接接管：不能插话，也不叫“加入排队”。
+    const waitingResume = useWaitingResume(sid);
     const busy = isBusy(props.session);
     const pendingModel = usePendingModel(props.start ? null : sid);
     const activeModel = pendingModel?.model ?? session.model;
@@ -181,7 +183,9 @@ export const Composer = memo(
     const nativeSteer = useMesh(
       (s) => s.providers.find((p) => p.kind === session.provider)?.native_steer,
     );
-    const canSteer = Boolean(!props.start && nativeSteer && props.session?.status === "running");
+    const canSteer = Boolean(
+      !props.start && !waitingResume && nativeSteer && props.session?.status === "running",
+    );
     const model = models.find((m) => m.id === activeModel);
     const shortModelName = model?.label ?? activeModel;
     const imagesOk = model?.supports_image ?? true;
@@ -538,6 +542,7 @@ export const Composer = memo(
             stopCooling={stopCooling}
             sendCooling={sendCooling}
             canSteer={canSteer}
+            waitingResume={waitingResume}
             sendKey={sendKey}
             hasKeyboard={hasKeyboard}
             permDisabled={permDisabled}

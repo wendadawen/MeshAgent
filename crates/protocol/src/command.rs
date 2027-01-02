@@ -228,7 +228,7 @@ pub enum Command {
         queue_id: String,
         text: String,
     },
-    /// 恢复因打断或续跑失败而处于搁置态的排队队列（空闲态立即出队启动）。
+    /// 继续：本轮正在等待自动继续时立即执行；排队队列处于搁置态时恢复（空闲态立即出队启动）。
     ResumeQueue { session_id: String },
     /// 打断当前正在执行的轮次。
     InterruptSession {

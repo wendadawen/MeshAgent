@@ -109,6 +109,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
   stopCooling: boolean;
   sendCooling: boolean;
   canSteer: boolean;
+  waitingResume?: boolean;
   sendKey: SendKey;
   hasKeyboard: boolean;
   onStop: () => void;
@@ -130,7 +131,7 @@ export const ComposerActions = memo(function ComposerActions(props: {
     onSend,
   } = props;
 
-  const primary = canSteer ? "插话" : busy ? "加入排队" : "发送";
+  const primary = canSteer ? "插话" : busy && !props.waitingResume ? "加入排队" : "发送";
   const showStop = busy && !archived && !hasInput;
   const isMac = capabilities().platform === "macos";
   const modLabel = isMac ? "⌘" : "Ctrl+";
@@ -195,6 +196,7 @@ export function ComposerToolbar(props: {
   stopCooling: boolean;
   sendCooling: boolean;
   canSteer: boolean;
+  waitingResume: boolean;
   sendKey: SendKey;
   hasKeyboard: boolean;
   permDisabled: boolean;
@@ -306,6 +308,7 @@ export function ComposerToolbar(props: {
         stopCooling={props.stopCooling}
         sendCooling={props.sendCooling}
         canSteer={props.canSteer}
+        waitingResume={props.waitingResume}
         sendKey={props.sendKey}
         hasKeyboard={props.hasKeyboard}
         onStop={props.onStop}

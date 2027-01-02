@@ -17,12 +17,14 @@ mod clock;
 mod delivery;
 pub mod guard;
 mod recovery;
+mod resume;
 mod retention;
 mod store;
 mod task;
 
 use self::delivery::{PendingDriver, TaskCtx, stop_detached, wait_commands};
 use self::retention::compact_timer_wakes_if_oversized;
+pub use self::store::ResumeTicket;
 use self::store::{
     PersistedTask, SNAPSHOT_VERSION, SessionSnapshot, SnapshotStore, is_valid_session_id,
 };
@@ -43,6 +45,8 @@ pub struct BgWakeNotice {
     pub session_id: String,
     pub message: String,
     pub dispatch_id: Option<String>,
+    /// 非空表示这是一次自动继续，`message` 不使用。
+    pub resume: Option<ResumeTicket>,
 }
 
 /// 唤醒回调（由 `lib.rs` 注入，调用 `sessions.send_system_message`，严禁 `workspace` 反向依赖 `sessions`）。
@@ -106,7 +110,8 @@ impl BackgroundTaskManager {
         self.tasks.lock().await.get(sid).is_some_and(|b| {
             b.items.iter().any(|t| {
                 let state = lock_unpoisoned(&t.state);
-                state.dispatch_id.as_deref() == Some(turn_id)
+                state.resume.is_none()
+                    && state.dispatch_id.as_deref() == Some(turn_id)
                     && (state.status == BgTaskStatus::Running || state.wake_pending.is_some())
             })
         })
@@ -182,6 +187,10 @@ impl BackgroundTaskManager {
                     commands: starting,
                 };
                 for task in guard.get(sid).iter().flat_map(|bucket| &bucket.items) {
+                    // 自动继续是会话自身的等待，不算后台任务。
+                    if lock_unpoisoned(&task.state).resume.is_some() {
+                        continue;
+                    }
                     let running = task.is_running();
                     load.active += usize::from(running || task.pending().is_some());
                     load.commands += usize::from(running && task.kind == BgTaskKind::Command);
@@ -294,7 +303,19 @@ impl BackgroundTaskManager {
         delay: Duration,
         prompt: String,
     ) -> Result<BgTaskInfo, WorkspaceError> {
-        check_text_limit(&prompt)?;
+        self.schedule_timer_task(session_id, name, delay, &prompt, None)
+            .await
+    }
+
+    async fn schedule_timer_task(
+        self: &Arc<Self>,
+        session_id: &str,
+        name: Option<String>,
+        delay: Duration,
+        prompt: &str,
+        resume: Option<ResumeTicket>,
+    ) -> Result<BgTaskInfo, WorkspaceError> {
+        check_text_limit(prompt)?;
         let text = prompt.trim().to_owned();
         if text.is_empty() {
             return Err(WorkspaceError::InvalidPath("定时唤醒内容不能为空".into()));
@@ -307,6 +328,7 @@ impl BackgroundTaskManager {
         let boot_deadline = clock::boot_deadline_for(delay);
         let (task, cancel_rx) =
             ManagedTask::new(BgTaskKind::Timer, name, text, None, None, Some(delay));
+        lock_unpoisoned(&task.state).resume = resume;
         let driver = PendingDriver::Timer {
             mgr: Arc::clone(self),
             boot_deadline,
@@ -409,7 +431,13 @@ impl BackgroundTaskManager {
         let Some(bucket) = guard.get(session_id) else {
             return Vec::new();
         };
-        let mut out: Vec<BgTaskInfo> = bucket.items.iter().map(|t| t.snapshot()).collect();
+        // 自动继续的定时器由会话管理，不进任务列表。
+        let mut out: Vec<BgTaskInfo> = bucket
+            .items
+            .iter()
+            .filter(|t| lock_unpoisoned(&t.state).resume.is_none())
+            .map(|t| t.snapshot())
+            .collect();
         out.sort_by_key(|t| {
             (
                 t.status != BgTaskStatus::Running,

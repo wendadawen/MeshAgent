@@ -18,7 +18,7 @@ import {
   selectModel,
 } from "../../state/modelPrefs";
 import { usePendingModel } from "../../state/modelSwitch";
-import { useVisibleModels } from "../../state/selectors";
+import { useVisibleModels, useWaitingResume } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import type { ModelPref } from "../../protocol";
 import type { ProviderKind, Session } from "../../state/types";
@@ -34,7 +34,7 @@ export type AgentModelMemory = Partial<Record<ProviderKind, ModelPref | ModelSel
 
 export function ModelMenu({
   session,
-  busy,
+  busy: sessionBusy,
   onChoose,
   onClose,
   ask,
@@ -53,6 +53,9 @@ export function ModelMenu({
   const modelPrefs = useMesh((s) => s.modelPrefs);
   const connected = useMesh((s) => s.connection.state === "connected");
   const offlineLock = !connected;
+  // 等待自动继续时允许切换，切换即取消自动继续。
+  const waitingResume = useWaitingResume(session.id);
+  const busy = sessionBusy && !waitingResume;
   const [draft, setDraft] = useState<AgentSelection | null>(null);
   const { busy: submitting, busyRef: submittingRef, mountedRef, run: runSubmit } = useSubmitLock();
   const { busy: refreshing, run: runRefresh } = useSubmitLock();

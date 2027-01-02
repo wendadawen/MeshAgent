@@ -60,6 +60,7 @@ pub(in crate::sessions) async fn try_steer(
         if state.session.status != SessionStatus::Running
             || state.gate != QueueGate::Open
             || state.cold_launching()
+            || state.waiting_resume()
             || state.interrupting()
             || !matches!(state.turn_kind(), Some(TurnKind::Chat | TurnKind::System))
         {
@@ -89,10 +90,16 @@ pub(in crate::sessions) async fn try_steer(
         images: images.to_vec(),
     };
     match driver.steer(&input).await {
-        Ok(()) if matches!(deferred, DeferredSteer::System) => Ok(SteerOutcome::Steered),
         Ok(()) => {
+            let system = matches!(deferred, DeferredSteer::System);
             if let Some(turn) = live.inner.lock().await.current_turn.as_mut() {
-                turn.quiet = false;
+                // 插过话后自动继续只发续跑提示，不重投原消息。
+                turn.produced = true;
+                turn.input = None;
+                turn.quiet &= system;
+            }
+            if system {
+                return Ok(SteerOutcome::Steered);
             }
             if let Err(err) = engine::publish(
                 engine,

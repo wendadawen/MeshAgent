@@ -26,14 +26,14 @@ async fn restart_holds_edited_queue_with_images_until_explicit_resume() -> TestR
         .send_message(&sid, "继续", Vec::new(), false)
         .await?;
     let m = h.restart_manager().await;
-    h.store.reset_busy_sessions(123).await?;
+    h.store.reset_busy_sessions(123, &[]).await?;
     let detail = m.get_session_detail(&sid, None).await?;
     assert!(detail.queue_held);
     assert_eq!(detail.queue[0].text, "保留");
     assert!(detail.queue[0].images[0].data_base64.is_empty());
     assert_eq!(m.cancel_queued_message(&sid, &id).await?.images, [image]);
     let m = h.restart_manager().await;
-    h.store.reset_busy_sessions(456).await?;
+    h.store.reset_busy_sessions(456, &[]).await?;
     assert_eq!(
         m.get_session_detail(&sid, None).await?.queue[0].text,
         "继续"
@@ -46,7 +46,7 @@ async fn restart_holds_edited_queue_with_images_until_explicit_resume() -> TestR
     })
     .await?;
     let m = h.restart_manager().await;
-    h.store.reset_busy_sessions(789).await?;
+    h.store.reset_busy_sessions(789, &[]).await?;
     assert!(m.get_session_detail(&sid, None).await?.queue.is_empty());
     assert_eq!(*h.log.lock().await, ["block", "继续"]);
     Ok(())
@@ -192,7 +192,7 @@ async fn queued_answer_restarts_and_reopens_on_cancel_or_failed_delivery() -> Te
             .is_empty()
     );
     let m = h.restart_manager().await;
-    h.store.reset_busy_sessions(222).await?;
+    h.store.reset_busy_sessions(222, &[]).await?;
     let d = m.get_session_detail(&sid, None).await?;
     assert!(d.pending_questions.is_empty());
     assert!(m.list_pending().await.1.is_empty());
@@ -434,7 +434,7 @@ async fn crash_releases_unconfirmed_answer_for_live_catchup() -> TestResult {
     wait_event(&mut rx, |e| matches!(e, Event::TurnFinished { .. })).await?;
     h.manager.respond_question(&sid, "q", "乙").await?;
     let before = h.store.latest_seq().await?;
-    h.store.reset_busy_sessions(123).await?;
+    h.store.reset_busy_sessions(123, &[]).await?;
     let recovered = h.store.list_events_since(before, 20).await?;
     assert!(recovered.iter().any(
         |e| matches!(&e.event,Event::AnswerPending{question_id,pending:false} if question_id=="q")

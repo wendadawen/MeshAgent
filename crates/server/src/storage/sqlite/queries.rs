@@ -524,7 +524,7 @@ mod tests {
             .await?;
 
         let since = store.latest_seq().await?;
-        let mut ids = store.reset_busy_sessions(600).await?;
+        let mut ids = store.reset_busy_sessions(600, &[]).await?;
         ids.sort();
         assert_eq!(ids, ["c1", "p1"]);
 

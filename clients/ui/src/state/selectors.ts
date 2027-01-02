@@ -153,6 +153,15 @@ export function isBusy(session: Session | null | undefined): boolean {
   return isStatusBusy(session?.status);
 }
 
+/** 会话当前回合是否停在等待自动继续。 */
+export function useWaitingResume(sessionId: string): boolean {
+  return useMesh((s) => {
+    const timeline = s.timelines[sessionId];
+    const turn = timeline && timeline.open !== null ? timeline.entries[timeline.open] : undefined;
+    return turn?.kind === "turn" && Boolean(turn.resumeAt);
+  });
+}
+
 /** 任务面板只汇总当前会话和直属子会话；标题或进度变化不应触发整组任务重拉。 */
 export function useTaskOwnerIds(sessionId: string): string[] {
   const select = useShallow((s: ReturnType<typeof useMesh.getState>) => [

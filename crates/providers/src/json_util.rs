@@ -195,7 +195,7 @@ pub(crate) fn parse_is_error_flag(val: Option<&Value>) -> bool {
     }
 }
 
-fn contains_http_status_token(lower: &str, code: &str) -> bool {
+pub(crate) fn contains_http_status_token(lower: &str, code: &str) -> bool {
     const CTX_WORDS: &[&str] = &[
         "http",
         "status",

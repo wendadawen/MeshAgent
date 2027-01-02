@@ -39,6 +39,13 @@ pub(super) struct ActiveTurn {
     pub receipts: Vec<String>,
     /// 处理子会话提问的唤醒轮，期间没有用户插话。
     pub quiet: bool,
+    /// 上游临时故障后等待自动继续。
+    pub waiting: bool,
+    /// 本轮是否已有正文、思考或工具输出。
+    pub produced: bool,
+    /// 已投递给驱动的输入，无输出时自动继续原样重投。
+    pub input: Option<mesh_providers::TurnInput>,
+    pub user_msg_seq: Option<u64>,
     started_at: Instant,
     wait_started_at: Option<Instant>,
     wait_accumulated_ms: u64,
@@ -69,6 +76,10 @@ impl ActiveTurn {
             }),
             receipts: Vec::new(),
             quiet: false,
+            waiting: false,
+            produced: false,
+            input: None,
+            user_msg_seq: None,
             answering_question_id: None,
             answer: None,
             handoff: None,

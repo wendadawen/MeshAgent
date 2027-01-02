@@ -19,11 +19,11 @@ use crate::sessions::collab::clean_delegated_models;
 use crate::sessions::engine::{self, Engine};
 use crate::sessions::live::{LiveSession, is_busy};
 use crate::sessions::queue_state::{
-    check_agy_deferred_images, check_message_text_bytes, check_queue_enqueue_budget,
+    QueueGate, check_agy_deferred_images, check_message_text_bytes, check_queue_enqueue_budget,
     validate_base64_non_empty,
 };
 mod history;
-use crate::sessions::turn::{TurnSpec, enqueue, launch_turn};
+use crate::sessions::turn::{TurnSpec, enqueue, launch_turn, settle_after_turn};
 use crate::storage::SqliteStore;
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
@@ -454,8 +454,8 @@ impl SessionManager {
         session_id: &str,
         text: &str,
         mut images: Vec<ImageAttachment>,
-        steer: bool,
-        expected: Option<&str>,
+        mut steer: bool,
+        mut expected: Option<&str>,
         send_key: Option<&str>,
     ) -> Result<(bool, Option<String>), SessionError> {
         let started_at = Instant::now();
@@ -471,6 +471,21 @@ impl SessionManager {
         let lock_started = Instant::now();
         let _action = live.action.lock().await;
         let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
+        // 等待自动继续时发消息以用户为准（带轮次的非插话请求是重试，仍按忙碌拒绝）。
+        if steer || expected.is_none() {
+            {
+                // 注定被拒的消息不取消自动继续。
+                let state = live.inner.lock().await;
+                if state.waiting_resume() {
+                    check_agy_deferred_images(&state, &images)?;
+                    check_queue_enqueue_budget(&state.queue, text.len(), images_bytes)?;
+                }
+            }
+            if crate::sessions::resume::end_wait(&self.engine, &live).await? {
+                steer = false;
+                expected = None;
+            }
+        }
         let (busy, is_top_level) = {
             let state = live.inner.lock().await;
             if state.session.archived {
@@ -489,7 +504,9 @@ impl SessionManager {
             if busy {
                 check_queue_enqueue_budget(&state.queue, text.len(), images_bytes)?;
             }
-            (busy, state.session.parent_id.is_none())
+            // 停掉等待后仍有排队消息时排到队尾，保持原顺序。
+            let behind_queue = !busy && state.gate == QueueGate::Open && !state.queue.is_empty();
+            (busy || behind_queue, state.session.parent_id.is_none())
         };
         let outcome = if busy {
             // 先解除暂停再插话/入队：消息一旦被接受就不能再因收尾失败返回伪失败，诱发前端重发。
@@ -522,6 +539,12 @@ impl SessionManager {
                 Some(enqueue(&self.engine, &live, text.to_owned(), images, key).await?)
             };
             self.bump_after_user_input(&live).await;
+            if !is_busy(live.inner.lock().await.session.status)
+                && let Err(err) = settle_after_turn(&self.engine, &live).await
+            {
+                // 消息已入队，启动失败由队列层搁置，不返回伪失败。
+                tracing::warn!("自动继续取消后处理队列失败: {err}");
+            }
             (queue_id.is_some(), queue_id)
         } else {
             let bump = self.begin_user_bump(&live).await;

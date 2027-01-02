@@ -304,6 +304,7 @@ impl BackgroundTaskManager {
         if !*acknowledged {
             let dispatch_id = lock_unpoisoned(&task.state).dispatch_id.clone();
             // 会话忙时攒下的提醒合成一条，避免逐条各跑一轮。不同派工的提醒分开送。
+            let resume = lock_unpoisoned(&task.state).resume.clone();
             let (batch, message) = {
                 let guard = self.tasks.lock().await;
                 let Some(bucket) = guard
@@ -319,7 +320,9 @@ impl BackgroundTaskManager {
                 let mut chars = message.chars().count();
                 for other in &bucket.items {
                     if Arc::ptr_eq(other, task)
+                        || resume.is_some()
                         || other.is_running()
+                        || lock_unpoisoned(&other.state).resume.is_some()
                         || lock_unpoisoned(&other.state).dispatch_id != dispatch_id
                     {
                         continue;
@@ -343,7 +346,7 @@ impl BackgroundTaskManager {
                 Some(cb) => tokio::select! {
                     biased;
                     _ = stopping.wait_for(|&stopped| stopped) => return true,
-                    result = async { cb(BgWakeNotice { session_id: sid.to_owned(), message, dispatch_id }).await } => result,
+                    result = async { cb(BgWakeNotice { session_id: sid.to_owned(), message, dispatch_id, resume }).await } => result,
                 },
                 None => Err("尚未装配会话唤醒回调".into()),
             };
