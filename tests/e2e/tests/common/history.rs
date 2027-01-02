@@ -91,7 +91,6 @@ pub async fn seed_collab_turn(
         status: CollabTurnStatus::Done,
         start_seq: Some(started.seq),
         end_seq: Some(finished.seq),
-        summary: None,
         error: None,
         handled_at: None,
         created_at: 1_700_000_010,
