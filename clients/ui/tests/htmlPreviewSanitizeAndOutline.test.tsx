@@ -209,6 +209,7 @@ describe("HTML 预览净化、大纲语义与文件树回归", () => {
         filePath="src/a.ts"
         binary={false}
         truncated={false}
+        size={0}
         isExternal={false}
         canDiff={false}
         hasRichPreview={false}

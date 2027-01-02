@@ -14,7 +14,7 @@ import {
 import { Icon } from "../../components/Icon";
 import { useFontScale } from "../../components/asyncHooks";
 import { useVirtualWindow } from "../../components/useVirtualWindow";
-import { formatBytes, formatFileMention, NARROW_MEDIA_QUERY } from "../../lib/format";
+import { formatFileMention, NARROW_MEDIA_QUERY } from "../../lib/format";
 import type { FileEntry } from "../../state/types";
 import { FILE_MENTION_DRAG_MIME } from "../../state/ui";
 import {
@@ -549,7 +549,6 @@ export const FileTree = memo(function FileTree(props: {
               <span className={styles.name}>
                 <bdi>{safeName}</bdi>
               </span>
-              <span className={styles.size}>{formatBytes(entry.size)}</span>
               {entry.git_status ? (
                 <span
                   className={styles.gitBadge}
