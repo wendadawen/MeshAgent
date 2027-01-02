@@ -4,11 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { Icon } from "../../components/Icon";
 import { useSlotGuard } from "../../components/asyncHooks";
-import { Button } from "../../components/controls";
 import { RPC_FANOUT_CONCURRENCY, runWithConcurrency } from "../../lib/utils";
 import { capabilities } from "../../state/connection";
 import { openDesktopBrowserUrl } from "../../state/desktopBrowser";
-import { errorLine, reportError } from "../../state/errors";
+import { reportError } from "../../state/errors";
 import { titleOf } from "../../lib/format";
 import { isOnThisMachine } from "../../state/localHub";
 import { useTaskOwnerIds } from "../../state/selectors";
@@ -30,6 +29,7 @@ import {
   TaskItemRow,
   type OwnedBgTask,
 } from "./TaskItemRow";
+import { paneErrorText, PaneError } from "./fileReviewHelpers";
 import styles from "./TasksTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
@@ -191,7 +191,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
               tasks.map((task) => ({ ...task, owner, key: taskKey(owner, task.id) })),
             );
           } catch (err) {
-            failed.set(owner, errorLine(err));
+            failed.set(owner, paneErrorText(err));
           }
         },
         alive,
@@ -248,7 +248,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
           return next;
         });
       } catch (err) {
-        if (alive()) setLoadErrors((cur) => ({ ...cur, [owner]: errorLine(err) }));
+        if (alive()) setLoadErrors((cur) => ({ ...cur, [owner]: paneErrorText(err) }));
       }
     },
     [connected, syncTaskUi, guard],
@@ -268,7 +268,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       );
     } catch (err) {
       // 定时读取失败写在列表位置，避免每轮都弹提示。
-      if (alive()) setProcError(errorLine(err));
+      if (alive()) setProcError(paneErrorText(err));
     }
   }, [session.id, connected, treeOpen, disarmMissing, guard]);
 
@@ -477,12 +477,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
     <div className={`${chrome.root} ${styles.tasksRoot}`}>
       <div className={`${chrome.paneList} ${styles.list}`}>
         {loadError ? (
-          <div className={styles.loadError} role="alert">
-            <span>{loadError}</span>
-            <Button size="xs" disabled={loading} onClick={() => void refresh()}>
-              重试
-            </Button>
-          </div>
+          <PaneError text={loadError} onRetry={loading ? undefined : () => void refresh()} />
         ) : null}
 
         {runningTasks.length > 0 ? (

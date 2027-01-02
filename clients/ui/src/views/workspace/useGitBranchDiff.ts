@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { errorLine } from "../../state/errors";
+import { paneErrorText } from "./fileReviewHelpers";
 import { useMesh } from "../../state/store";
 import type { GitBranchDiff, GitBranchInfo, GitFileChange } from "../../state/types";
 import { loadGitBranchDiff } from "../../state/workspace";
@@ -67,7 +67,7 @@ export function useGitBranchDiff(opts: {
         setSummaryErr(null);
       } catch (err) {
         if (!alive()) return;
-        setSummaryErr(errorLine(err));
+        setSummaryErr(paneErrorText(err));
       } finally {
         if (alive()) setLoadingSummary(false);
       }
@@ -188,7 +188,7 @@ export function useGitBranchDiff(opts: {
         });
       } catch (err) {
         if (!alive()) return;
-        setDiffErr(errorLine(err));
+        setDiffErr(paneErrorText(err));
       } finally {
         if (alive()) setLoadingDiff(false);
       }

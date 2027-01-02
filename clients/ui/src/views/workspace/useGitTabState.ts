@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { errorLine, toError } from "../../state/errors";
+import { toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type {
   GitCommitDetail,
@@ -290,7 +290,7 @@ export function useGitTabState(
           }
         } catch (err) {
           if (fileAlive()) {
-            setFileDiffErr(errorLine(err) || "加载该文件 Diff 失败，可点击重试");
+            setFileDiffErr(paneErrorText(err));
           }
         } finally {
           if (fileAlive()) setLoadingFileDiff(false);
