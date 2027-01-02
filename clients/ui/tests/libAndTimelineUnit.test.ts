@@ -1,6 +1,7 @@
 // 纯工具与时间线状态单元测试：压缩回合展示、工具元信息分类、CodeReader 标签/滚动 LRU 与流式草稿回滚跨页缝合。
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describeCommand, describeMeshTool } from "../src/components/commandTitle";
 import { commandOf, kindOf, toolSummary } from "../src/components/toolMeta";
 import type { Event, EventEnvelope } from "../src/protocol";
 import {
@@ -78,6 +79,33 @@ describe("toolMeta 工具分类与摘要", () => {
     expect(commandOf("Run mcp_forge_list_prs")).toBe("forge:list_prs");
     expect(commandOf("Run update_steps")).toBe("update_steps");
     expect(commandOf("cargo test --lib")).toBe("cargo test --lib");
+  });
+
+  it.each([
+    ["sed -n '150,223p' tests/sw/test_mat_bits.py", "读取 test_mat_bits.py 第 150–223 行"],
+    ["sed -i '' 's/a/b/' src/a.ts", "修改 a.ts"],
+    ["rg -n -g '*.ts' 'HAS_AVX|quant' src | head -5", "搜索 HAS_AVX|quant"],
+    [
+      "python3 - <<'PY'\nfrom pathlib import Path\np=Path('docs/todo.md')\np.write_text('x')\nPY\ngit status",
+      "用脚本改写 todo.md · 查看 Git 状态",
+    ],
+    ["python3 -B - <<'PY'\nprint(open('a.txt').read())\nPY", "运行一段 Python 脚本"],
+    ["set -eu\ncd /repo && cat > notes.md <<'EOF'\nrm -rf /\nEOF", "写入 notes.md"],
+    ["make check 2>&1 | tail -5", "make check"],
+    ["cat a.txt; echo ok; rm -f b.txt", "删除 b.txt · 读取 a.txt"],
+    ["ssh -o BatchMode=yes V80 'cd /srv && git log -3'", "在 V80 上查看提交记录"],
+    ["cd /repo", "cd /repo"],
+    ["cat 'unterminated", "读取 unterminated"],
+  ])("终端命令显示成看得懂的一句话：%s", (command, title) => {
+    expect(describeCommand(command)).toBe(title);
+  });
+
+  it("混合引号的外壳参数完整还原；内置工具显示中文动作与任务名", () => {
+    const raw = `/bin/zsh -lc 'set -e; python3 - <<'"'PY'\nimport os\nPY"`;
+    expect(commandOf(raw, "终端")).toBe("set -e; python3 - <<'PY'\nimport os\nPY");
+    expect(describeMeshTool("mcp", "mesh_bg_logs")).toBe("查看任务日志");
+    expect(describeMeshTool("mcp", "mesh_bg_run 跑全量测试")).toBe("启动后台任务 · 跑全量测试");
+    expect(describeMeshTool("shell", "git status")).toBeNull();
   });
 
   it("折叠摘要结合 input 聚合中文分类，不再出现 other", () => {

@@ -132,10 +132,18 @@ fn trimmed_str(obj: &Value, key: &str) -> Option<String> {
 fn mcp_tool_summary(item: &Value) -> String {
     let tool = trimmed_str(item, "tool").unwrap_or_else(|| "mcp".to_string());
     let server = trimmed_str(item, "server").unwrap_or_default();
-    if server.is_empty() {
+    let call = if server.is_empty() {
         tool
     } else {
         format!("{server}:{tool}")
+    };
+    // 带上调用方给的名称，列表里才分得清是哪个任务。
+    match item
+        .get("arguments")
+        .and_then(|args| trimmed_str(args, "name").or_else(|| trimmed_str(args, "title")))
+    {
+        Some(name) => format!("{call} {name}"),
+        None => call,
     }
 }
 
@@ -432,6 +440,16 @@ mod tests {
                 ok: true,
                 ..
             }] if output_summary == "2 tasks running"
+        ));
+
+        let named = map_tool_started(&json!({"item": {
+            "type": "mcpToolCall", "id": "mcp-n", "server": "mesh_bg", "tool": "mesh_bg_run",
+            "arguments": { "name": "跑全量测试", "command": "make test" }
+        }}));
+        assert!(matches!(
+            named.as_slice(),
+            [DriverEvent::ToolStarted { input_summary, .. }]
+                if input_summary == "mesh_bg:mesh_bg_run 跑全量测试"
         ));
 
         // mcpToolCall 的 result.isError=true 或非空 error 必须判失败。
