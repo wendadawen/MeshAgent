@@ -98,6 +98,19 @@
   color: var(--color-text);
 }
 
+.rowError {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-err-fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rowRetry {
+  flex: none;
+  color: var(--color-accent);
+}
+
 .row[data-depth="1"] {
   --tree-d: 1;
 }
