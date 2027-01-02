@@ -125,6 +125,7 @@ function RowTail(props: {
   running: boolean;
   runStartedAt: number | null;
   updatedAt: number;
+  bgTasks: number;
 }) {
   const active = useContext(SidebarActiveCtx);
   const now = useNow(active ? (props.running ? 1000 : 30_000) : null);
@@ -137,9 +138,12 @@ function RowTail(props: {
       {tick(now - (props.runStartedAt ?? now))}
     </span>
   ) : (
-    <span className={styles.time} title={fullTime(props.updatedAt)}>
-      {relCompact(props.updatedAt, now)}
-    </span>
+    <>
+      {props.bgTasks > 0 ? <span className={styles.bg}>后台 {props.bgTasks}</span> : null}
+      <span className={styles.time} title={fullTime(props.updatedAt)}>
+        {relCompact(props.updatedAt, now)}
+      </span>
+    </>
   );
 }
 
@@ -360,6 +364,7 @@ export const SessionRow = memo(function SessionRow(props: {
             running={running}
             runStartedAt={props.runStartedAt}
             updatedAt={session.updated_at}
+            bgTasks={session.status === "running" ? 0 : session.active_bg_tasks}
           />
         </span>
       </button>

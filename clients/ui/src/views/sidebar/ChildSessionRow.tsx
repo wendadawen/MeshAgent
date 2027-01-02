@@ -212,6 +212,10 @@ export const SidebarChildList = memo(function SidebarChildList(props: {
 }) {
   const { items, mode, narrow, activeId, runStartedAt, onSelect, onPrefetch, onModeChange } = props;
   const { shown, hiddenCount, hasToggle } = sliceSidebarChildren(items, mode, activeId);
+  const waiting = items.filter((i) => needsUser(i.session)).length;
+  const running = items.filter(
+    (i) => !needsUser(i.session) && i.session.status === "running",
+  ).length;
   return (
     <>
       {shown.map((item) => (
@@ -235,7 +239,16 @@ export const SidebarChildList = memo(function SidebarChildList(props: {
             onClick={() => onModeChange("preview")}
           >
             <Icon name="chevR" size={12} className={styles.childMoreIco} />
-            <span>{items.length} 个子代理</span>
+            <span className={styles.childMoreText}>
+              {items.length} 个子代理
+              {waiting > 0 ? (
+                <>
+                  {" · "}
+                  <span className={styles.childMetaWarn}>{waiting} 待处理</span>
+                </>
+              ) : null}
+              {running > 0 ? ` · ${running} 运行中` : null}
+            </span>
           </button>
         ) : (
           <div className={styles.childMoreBar} data-child-more="">

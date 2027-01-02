@@ -5,7 +5,7 @@ import * as hubActions from "../src/state/hubActions";
 import { useMesh } from "../src/state/store";
 import { isBurnPaceFast, QuotaPopover } from "../src/views/sidebar/QuotaStrip";
 import bucketStyles from "../src/views/sidebar/QuotaPopover.module.css";
-import { summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
+import { quotaResetHint, summarizeQuotaStrip } from "../src/views/sidebar/QuotaStrip";
 import { Sidebar } from "../src/views/sidebar/Sidebar";
 import { testConnectedState, testServerInfo } from "./fixtures/bridge";
 import { resetMeshState, testSession } from "./fixtures/domain";
@@ -140,7 +140,7 @@ describe("额度补拉与告警阈值", () => {
     expect(screen.queryByText("未登录")).toBeNull();
   });
 
-  it("侧栏额度总览仅统计周额度并忽略 5 小时窗口，纯月度套餐平滑兜底", () => {
+  it("侧栏额度总览取 5 小时与 7 天里更紧的窗口，纯月度套餐平滑兜底", () => {
     const quotas: ProviderQuota[] = [
       {
         provider: "claude",
@@ -208,9 +208,14 @@ describe("额度补拉与告警阈值", () => {
     ];
     const items = summarizeQuotaStrip(quotas);
     expect(items).toHaveLength(3);
-    expect(items[0]).toMatchObject({ provider: "codex", remaining: 68 });
-    expect(items[1]).toMatchObject({ provider: "agy", remaining: 99 });
-    expect(items[2]).toMatchObject({ provider: "claude", remaining: null });
+    expect(items[0]).toMatchObject({ provider: "codex", quota: { remaining: 12 } });
+    expect(items[1]).toMatchObject({ provider: "agy", quota: { remaining: 99 } });
+    expect(items[2]).toMatchObject({ provider: "claude", quota: { remaining: 8 } });
+
+    // 只有低于 20% 才写还有多久重置。
+    const tight = (remaining: number) => ({ remaining, label: "5 小时", resetsAt: 7_260_000 });
+    expect(quotaResetHint(tight(4), 0)).toBe("2h");
+    expect(quotaResetHint(tight(20), 0)).toBeNull();
 
     // 一个独立模型池用光不代表整家没额度；有总额度时以总额度为准。
     const week = (scope: string, remaining_percent: number) => ({
@@ -224,8 +229,8 @@ describe("额度补拉与告警阈值", () => {
       { ...quotas[1]!, buckets: [week("claude_gpt", 0), week("gemini", 73)] },
       { ...quotas[0]!, buckets: [week("opus", 0), week("global", 60)] },
     ]);
-    expect(pools[1]).toMatchObject({ provider: "agy", remaining: 73 });
-    expect(pools[2]).toMatchObject({ provider: "claude", remaining: 60 });
+    expect(pools[1]).toMatchObject({ provider: "agy", quota: { remaining: 73 } });
+    expect(pools[2]).toMatchObject({ provider: "claude", quota: { remaining: 60 } });
 
     const monthlyOnly = summarizeQuotaStrip([
       {
@@ -244,7 +249,7 @@ describe("额度补拉与告警阈值", () => {
         ],
       },
     ]);
-    expect(monthlyOnly[0]).toMatchObject({ provider: "codex", remaining: 72 });
+    expect(monthlyOnly[0]).toMatchObject({ provider: "codex", quota: { remaining: 72 } });
   });
 
   it("桌面端与移动端侧栏均将额度条统一置顶于会话列表上方，并在搜索会话时自动收起", () => {

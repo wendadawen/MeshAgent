@@ -75,7 +75,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     expect(view.container.querySelector('button[title*="子会话"]')).toBeNull();
 
     // 默认收起为单行汇总，点击展开后显示活跃子代理并支持一键直达
-    fireEvent.click(view.getByRole("button", { name: "1 个子代理" }));
+    fireEvent.click(view.getByRole("button", { name: "1 个子代理 · 1 运行中" }));
     expect(view.container.textContent).toContain("附着子任务");
     const childRow = view.container.querySelector('[data-child-row="true"][data-session-id="c1"]');
     expect(childRow).not.toBeNull();
@@ -502,9 +502,9 @@ describe("侧栏主会话视图与父归档整体确认", () => {
       view.container.querySelector('[data-session-id="p-solo"] [data-status-slot]'),
     ).not.toBeNull();
 
-    // 默认收起为单行汇总「8 个子代理」
+    // 默认收起为单行汇总
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
-    const summaryBtn = view.getByRole("button", { name: "8 个子代理" });
+    const summaryBtn = view.getByRole("button", { name: "8 个子代理 · 8 运行中" });
     expect(summaryBtn.getAttribute("aria-expanded")).toBe("false");
 
     // 点击展开为 3 个预览 + 「更多 (5)」与「收起」入口
@@ -531,7 +531,7 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     ).not.toBeNull();
   });
 
-  it("2~3 个子代理默认收起为单行汇总，可按需展开与再收起", () => {
+  it("子代理默认收起为单行汇总，写出待处理与运行中的数量，可展开与再收起", () => {
     const parent = makeSession({
       id: "p-3",
       title: "FluxLLM开发",
@@ -543,16 +543,30 @@ describe("侧栏主会话视图与父归档整体确认", () => {
         id: `k-${i}`,
         parent_id: "p-3",
         title: `子代理-${i}`,
-        status: "running",
+        status: i === 1 ? "waiting_approval" : "running",
         updated_at: 20_000 - i,
       }),
     );
     useMesh.setState({ sessions: [parent, ...kids], activeId: "p-3" });
     const view = render(<SessionList query="" narrow={false} />);
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
-    fireEvent.click(view.getByRole("button", { name: "3 个子代理" }));
+    fireEvent.click(view.getByRole("button", { name: "3 个子代理 · 1 待处理 · 2 运行中" }));
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(3);
     fireEvent.click(view.getByRole("button", { name: "收起" }));
     expect(view.container.querySelectorAll('[data-child-row="true"]')).toHaveLength(0);
+  });
+
+  it("空闲但有后台任务的会话在时间前写出数量，运行中不写", () => {
+    const idle = makeSession({ id: "p-bg", title: "值守会话", active_bg_tasks: 2 });
+    const busy = makeSession({
+      id: "p-run",
+      title: "忙碌会话",
+      status: "running",
+      active_bg_tasks: 3,
+    });
+    useMesh.setState({ sessions: [idle, busy] });
+    const view = render(<SessionList query="" narrow={false} />);
+    expect(view.getByText("后台 2")).toBeTruthy();
+    expect(view.queryByText("后台 3")).toBeNull();
   });
 });

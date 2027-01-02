@@ -13,7 +13,13 @@ import {
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover, useNarrowSheet } from "../../components/overlays";
-import { clock, formatResetIn, normalizeQuotaPercent, VENDOR_NAME } from "../../lib/format";
+import {
+  clock,
+  formatResetIn,
+  normalizeQuotaPercent,
+  relCompact,
+  VENDOR_NAME,
+} from "../../lib/format";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
@@ -237,49 +243,55 @@ function isFiveHourBucket(b: QuotaBucket): boolean {
   return FIVE_HOUR_LABEL_RE.test(b.label);
 }
 
+/** 总览看 5 小时窗与 7 天窗；两者都没有的套餐（如纯月度）看其余窗口。 */
 function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket[] {
-  const weekly = buckets.filter((b) => b.remaining_percent !== null && isWeeklyBucket(b));
-  if (weekly.length > 0) return weekly;
-  return buckets.filter(
-    (b) =>
-      b.remaining_percent !== null &&
-      !isFiveHourBucket(b) &&
-      b.id !== "monthly_spend" &&
-      (b.window_duration_mins == null || b.window_duration_mins > FIVE_HOUR_DURATION_MINS),
-  );
+  const known = buckets.filter((b) => b.remaining_percent !== null);
+  const windows = known.filter((b) => isWeeklyBucket(b) || isFiveHourBucket(b));
+  if (windows.length > 0) return windows;
+  return known.filter((b) => b.id !== "monthly_spend");
 }
 
-interface StripEntry {
-  provider: ProviderKind;
-  remaining: number | null;
+export interface TightQuota {
+  remaining: number;
   label: string;
+  resetsAt: number | null;
 }
 
-/** 一家厂商在总览里显示的剩余百分比：有总额度看总额度，只有互相独立的模型池时看剩余最多的一池。 */
-function stripRemaining(buckets: readonly QuotaBucket[]): number | null {
-  const byScope = new Map<string, number>();
+/** 一家厂商显示的额度：同一池内取最紧的窗口；有总额度看总额度，只有互相独立的模型池时看剩余最多的一池。 */
+function tightestQuota(buckets: readonly QuotaBucket[]): TightQuota | null {
+  const byScope = new Map<string, TightQuota>();
   for (const b of pickStripBuckets(buckets)) {
-    const pct = normalizeQuotaPercent(b.remaining_percent);
-    if (pct === null) continue;
+    const remaining = normalizeQuotaPercent(b.remaining_percent);
+    if (remaining === null) continue;
     const scope = b.scope ?? "global";
-    byScope.set(scope, Math.min(pct, byScope.get(scope) ?? 100));
+    const prev = byScope.get(scope);
+    if (!prev || remaining < prev.remaining) {
+      byScope.set(scope, { remaining, label: b.label, resetsAt: b.resets_at });
+    }
   }
-  if (byScope.size === 0) return null;
-  return byScope.get("global") ?? Math.max(...byScope.values());
+  const pools = [...byScope.values()].sort((a, b) => b.remaining - a.remaining);
+  return byScope.get("global") ?? pools[0] ?? null;
 }
 
-/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度剩余（排除 5 小时窗口）。 */
-export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntry[] {
+export function providerQuota(q: ProviderQuota | undefined): TightQuota | null {
+  return q && (q.logged_in || q.stale) ? tightestQuota(q.buckets) : null;
+}
+
+/** 剩余低于 20% 时的「还有多久重置」（如 `2h`），否则不显示。 */
+export function quotaResetHint(quota: TightQuota, now: number): string | null {
+  if (quota.remaining >= LOW_AT || quota.resetsAt === null || !(quota.resetsAt > now)) return null;
+  return relCompact(now, quota.resetsAt);
+}
+
+/** 提炼三家主厂商（Codex / Antigravity / Claude）的额度。 */
+export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]) {
   const onlyMock = quotas.length === 1 && quotas[0]?.provider === "mock";
   const targets: readonly ProviderKind[] = onlyMock ? ["mock"] : MAIN_PROVIDERS;
-  return targets.map((provider) => {
-    const q = quotas.find((x) => x.provider === provider);
-    return {
-      provider,
-      remaining: q && (q.logged_in || q.stale) ? stripRemaining(q.buckets) : null,
-      label: VENDOR_NAME[provider],
-    };
-  });
+  return targets.map((provider) => ({
+    provider,
+    quota: providerQuota(quotas.find((x) => x.provider === provider)),
+    label: VENDOR_NAME[provider],
+  }));
 }
 
 export const QuotaStrip = memo(function QuotaStrip() {
@@ -303,6 +315,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
   }, [visible]);
 
   const entries = useMemo(() => summarizeQuotaStrip(quotas), [quotas]);
+  const now = useNow(entries.some((e) => e.quota && e.quota.remaining < LOW_AT) ? 30_000 : null);
   if (!visible) return null;
 
   return (
@@ -319,33 +332,35 @@ export const QuotaStrip = memo(function QuotaStrip() {
         >
           <span className={styles.grid}>
             {entries.map((entry) => {
-              const toneCls =
-                entry.remaining === null
-                  ? styles.pctMuted
-                  : entry.remaining <= ZERO_AT
-                    ? styles.pctErr
-                    : entry.remaining <= LOW_AT
-                      ? styles.pctWarn
-                      : "";
+              const quota = entry.quota;
+              const toneCls = !quota
+                ? styles.pctMuted
+                : quota.remaining <= ZERO_AT
+                  ? styles.pctErr
+                  : quota.remaining <= LOW_AT
+                    ? styles.pctWarn
+                    : "";
+              const reset = quota ? quotaResetHint(quota, now) : null;
               return (
                 <span
                   key={entry.provider}
                   className={styles.cell}
                   title={
-                    entry.remaining !== null
-                      ? `${entry.label} 周额度剩余 ${entry.remaining}%`
-                      : `${entry.label} 暂无周额度`
+                    quota
+                      ? `${entry.label} ${quota.label}剩余 ${quota.remaining}%`
+                      : `${entry.label} 暂无额度`
                   }
                 >
                   <span className={styles.cellTop}>
                     <VendorMark kind={entry.provider} />
                     <span className={`${styles.stripPct} ${toneCls}`}>
-                      {entry.remaining !== null ? `${entry.remaining}%` : "—"}
+                      {quota ? `${quota.remaining}%` : "—"}
+                      {reset ? ` · ${reset}` : null}
                     </span>
                   </span>
                   <span className={styles.meterWrap}>
                     <ProgressBar
-                      percent={entry.remaining ?? 0}
+                      percent={quota?.remaining ?? 0}
                       variant="thin"
                       warnAt={LOW_AT}
                       tone="remaining"
