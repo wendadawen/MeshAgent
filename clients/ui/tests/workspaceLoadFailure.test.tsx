@@ -1,13 +1,14 @@
 // Git 与文件树读取失败：原因和「重试」写在列表位置，不弹提示。
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useMesh } from "../src/state/store";
+import { openWorkspaceFile } from "../src/state/ui";
 import * as workspace from "../src/state/workspace";
 import { FilesTab } from "../src/views/workspace/FilesTab";
 import { GitTab } from "../src/views/workspace/GitTab";
 import { testConnectedState } from "./fixtures/bridge";
-import { resetMeshState, testSession } from "./fixtures/domain";
+import { resetMeshState, testFile, testSession } from "./fixtures/domain";
 
 const session = testSession({ id: "s1", cwd: "/repo" });
 
@@ -129,5 +130,52 @@ describe("工作区读取失败", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(list).toHaveBeenCalledTimes(4);
     expect(useMesh.getState().toasts).toHaveLength(0);
+  });
+
+  it("打开文件失败后重试，仍按原来的行号打开", async () => {
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    vi.spyOn(workspace, "readWorkspaceFile")
+      .mockRejectedValueOnce({ code: "workspace", detail: "读取超时" })
+      .mockResolvedValue(testFile("a.ts", "one\ntwo\nthree"));
+
+    openWorkspaceFile("s1", "a.ts", 3);
+    const { container } = render(<FilesTab session={session} />);
+    fireEvent.click(await screen.findByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-code-line="3"]')?.className).toMatch(/codeLineHit/),
+    );
+  });
+
+  it("单文件差异重试仍读原来那个文件，它已经没有改动就如实显示", async () => {
+    useMesh.setState({ sessions: [session] });
+    const page = { branch: "main", branches: [], commits: [] };
+    const dirty = (path: string) => ({
+      ...page,
+      dirty_files: [{ path, status: "M", staged: false }],
+    });
+    vi.spyOn(workspace, "loadGitGraph")
+      .mockResolvedValueOnce(dirty("a.ts"))
+      .mockResolvedValue(dirty("b.ts"));
+    const diff = vi
+      .spyOn(workspace, "loadGitDiff")
+      .mockRejectedValueOnce({ code: "workspace", detail: "读取超时" })
+      .mockResolvedValue({
+        diff: "",
+        truncated: false,
+        source: "empty",
+        has_unstaged: false,
+        has_staged: false,
+      });
+
+    render(<GitTab session={session} />);
+    fireEvent.click(await screen.findByTitle("a.ts"));
+    await screen.findByRole("button", { name: "重试" });
+    // 回合结束的自动刷新把它移出改动列表，详情还开着。
+    act(() => useMesh.setState({ sessions: [{ ...session, status: "running" }] }));
+    act(() => useMesh.setState({ sessions: [session] }));
+    await waitFor(() => expect(workspace.loadGitGraph).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("无文本差异")).toBeTruthy();
+    expect(diff.mock.calls.map((call) => call[1])).toEqual(["a.ts", "a.ts"]);
   });
 });

@@ -473,10 +473,15 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
       .spyOn(workspace, "readBgTaskLog")
       .mockRejectedValueOnce(new Error("boom"))
       .mockResolvedValueOnce({ task_id: "t1", log: "line 1", truncated: false })
+      .mockResolvedValueOnce({ task_id: "t1", log: "line 1", truncated: false })
       .mockRejectedValueOnce({ code: "io_error", detail: "disk offline" });
 
     const first = render(<TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} active />);
     expect(await screen.findByText(/日志读取失败/)).toBeTruthy();
+    // 已结束的任务不轮询，原处给重试。
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("line 1")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
     first.unmount();
 
     const second = render(<TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} />);
@@ -485,7 +490,7 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     second.rerender(
       <TaskLog task={{ ...makeTask("t1", "completed"), owner: "s1" }} syncTick={1} />,
     );
-    await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(readSpy).toHaveBeenCalledTimes(4));
     expect(await screen.findByRole("alert")).toBeTruthy();
     expect(screen.getByText(/disk offline/)).toBeTruthy();
     expect(useMesh.getState().toasts.length).toBe(toastsBefore);

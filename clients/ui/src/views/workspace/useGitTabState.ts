@@ -78,6 +78,8 @@ export function useGitTabState(
   const [limit, setLimit] = useState(80);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [dirtyDiff, setDirtyDiff] = useState<{
+    /** 打开时点的那一项，重试照它重读；`null` 为全部改动。 */
+    file: GitStatusFile | null;
     title: string;
     path: string | null;
     staged: boolean;
@@ -428,6 +430,7 @@ export function useGitTabState(
       const alive = guard.begin("dirty");
       // 先进详情页再等内容，列表不插入加载行，返回时位置不动。
       const view = {
+        file,
         title: file ? file.path : "全部未提交改动",
         path: file?.path ?? null,
         staged: Boolean(file?.staged),

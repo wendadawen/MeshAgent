@@ -2,10 +2,10 @@
 
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { errorLine } from "../../state/errors";
 import type { BgTaskInfo, SessionProcessEntry } from "../../state/types";
 import { readBgTaskLog } from "../../state/workspace";
 import { BOTTOM_EPSILON } from "../chat/chatWindow";
+import { paneErrorText, PaneError } from "./fileReviewHelpers";
 import styles from "./TasksTab.module.css";
 
 const INTERNAL_PROC_PATTERNS = [
@@ -149,6 +149,7 @@ export function TaskLog({
   // null：尚未读到日志。
   const [log, setLog] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const inFlight = useRef<Promise<void> | null>(null);
   const preRef = useRef<HTMLPreElement>(null);
   const followRef = useRef(true);
@@ -170,7 +171,7 @@ export function TaskLog({
           );
         }
       } catch (err) {
-        if (!disposed) setError(`日志读取失败：${errorLine(err)}`);
+        if (!disposed) setError(`日志读取失败：${paneErrorText(err)}`);
       } finally {
         if (!disposed && status === "running") {
           timer = setTimeout(schedule, LOG_POLL_INTERVAL_MS);
@@ -190,7 +191,7 @@ export function TaskLog({
       disposed = true;
       clearTimeout(timer);
     };
-  }, [active, owner, id, status, finishedAt, exitCode, syncTick]);
+  }, [active, owner, id, status, finishedAt, exitCode, syncTick, retryTick]);
 
   useLayoutEffect(() => {
     const el = preRef.current;
@@ -204,16 +205,23 @@ export function TaskLog({
     if (followRef.current && log !== null) setLog(latestRef.current);
   };
 
+  // 运行中的任务会自己接着轮询，结束了的只能手动再读。
+  const retry =
+    status === "running"
+      ? undefined
+      : () => {
+          setError(null);
+          setRetryTick((t) => t + 1);
+        };
+
   return (
     <>
-      {error && log ? (
-        <div className={styles.statusErr} role="alert">
-          {error}
-        </div>
-      ) : null}
-      <pre ref={preRef} className={styles.logPre} onScroll={onScroll}>
-        {log ? log : (error ?? (log === null ? "读取中…" : "暂无输出"))}
-      </pre>
+      {error ? <PaneError text={error} onRetry={retry} /> : null}
+      {error && !log ? null : (
+        <pre ref={preRef} className={styles.logPre} onScroll={onScroll}>
+          {log ? log : log === null ? "读取中…" : "暂无输出"}
+        </pre>
+      )}
     </>
   );
 }

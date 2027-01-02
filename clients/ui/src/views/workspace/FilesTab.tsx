@@ -94,7 +94,11 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
   const originNav = useFileReturnTarget(session.id, active, Boolean(preview), narrow);
   const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
   const loadingFile = loadingFilePath !== null;
-  const [openError, setOpenError] = useState<{ path: string; text: string } | null>(null);
+  const [openError, setOpenError] = useState<{
+    path: string;
+    text: string;
+    opts?: OpenFileOptions;
+  } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const previewRef = useRef<PreviewEntry | null>(null);
   previewRef.current = preview;
@@ -208,7 +212,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
           return "ok";
         }
         if (previewRef.current) reportError(err);
-        else setOpenError({ path: rel, text: paneErrorText(err) });
+        else setOpenError({ path: rel, text: paneErrorText(err), opts });
         return code === "path_not_found" ? "missing" : "failed";
       } finally {
         if (alive()) setLoadingFilePath(null);
@@ -622,7 +626,7 @@ function FilesPane(props: { session: Session; hubId: string | null; active: bool
               error={openError?.text}
               backTitle={originNav.backTitle}
               onBack={splitWorkbench ? undefined : handlePreviewBack}
-              onRetry={() => void openFile(openPath, { keepHistory: true })}
+              onRetry={() => void openFile(openPath, { ...openError?.opts, keepHistory: true })}
             />
           ) : splitWorkbench ? (
             <FilesEmptyEditor treePinned={filesTreePinned} onToggleTree={toggleTreePinned} />
