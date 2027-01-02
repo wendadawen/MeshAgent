@@ -7,6 +7,7 @@ import { ingest, useMesh } from "../src/state/store";
 import { openNewChat } from "../src/state/actions";
 import { draftOf, insertToComposer } from "../src/state/ui";
 import { NewChat } from "../src/views/chat/NewChat";
+import { Flow } from "../src/views/chat/Flow";
 import { SessionInfo } from "../src/views/chat/SessionInfo";
 import { Composer } from "../src/views/composer/Composer";
 import * as ComposerParts from "../src/views/composer/ComposerParts";
@@ -15,6 +16,7 @@ import { defaultHubReply, testCaps, testConnectedState } from "./fixtures/bridge
 import { deferred, resetMeshState, testEnvelope } from "./fixtures/domain";
 import { invokeMock, stubInvoke } from "./fixtures/invoke";
 
+const EMPTY_RANGE = { start: 0, end: -1, topPx: 0, bottomPx: 0 };
 const session = makeSession({ id: "s1", title: "输入测试", provider: "codex", model: "mock" });
 const imageFile = (name: string, size = 32) =>
   Object.defineProperty(new File(["x"], name, { type: "image/png" }), "size", { value: size });
@@ -765,3 +767,29 @@ it("超时回填的原文又加了一张处理中的图再发送：内容变了�
 
 const sentKeys = () =>
   invokeMock.mock.calls.flatMap(([c]) => (c.type === "send_message" ? [c.idempotency_key] : []));
+
+it("只发一张还在处理的图：对话里立刻有图片占位", async () => {
+  const gate = deferred<ImageAttachment | null>();
+  vi.spyOn(ComposerParts, "readImage").mockReturnValue(gate.promise);
+  render(
+    <>
+      <Flow
+        session={session}
+        entries={[]}
+        loaded
+        loadingMore={false}
+        range={EMPTY_RANGE}
+        topSpacerRef={{ current: null }}
+        bottomSpacerRef={{ current: null }}
+      />
+      <Composer session={session} />
+    </>,
+  );
+  fireEvent.paste(screen.getByRole("textbox"), { clipboardData: { files: [imageFile("a.png")] } });
+  await act(async () => fireEvent.click(screen.getByTitle("发送")));
+  expect(screen.getByRole("status", { name: "正在处理图片" })).toBeTruthy();
+  await act(async () =>
+    gate.resolve({ name: "a.png", mime_type: "image/png", data_base64: "QUFB" }),
+  );
+  expect(screen.queryByRole("status", { name: "正在处理图片" })).toBeNull();
+});
