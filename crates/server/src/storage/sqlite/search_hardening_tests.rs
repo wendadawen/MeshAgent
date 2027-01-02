@@ -589,3 +589,16 @@ async fn fts_handles_seq_zero_delete_session_and_over_32_dedup_multidoc_kana()
     assert_eq!((hits.len(), hits[0].session_id.as_str()), (1, "s-multi"));
     Ok(())
 }
+
+/// 索引还没来得及处理时改标题，保存不能因为待索引登记重复而失败。
+#[tokio::test]
+async fn renaming_before_index_catches_up_still_saves() -> Result<(), StoreError> {
+    let store = SqliteStore::open_in_memory().await?;
+    store.shutdown_search().await;
+    let mut s = sample_session("s-rename", "旧标题", "/work", 10, false);
+    store.save_session(&s).await?;
+    s.title = "新标题".into();
+    store.save_session(&s).await?;
+    assert_eq!(store.list_sessions(true).await?[0].title, "新标题");
+    Ok(())
+}
