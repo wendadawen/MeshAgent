@@ -39,7 +39,7 @@ import type { PendingItem } from "./types";
 const isConnected = () => useMesh.getState().connection.state === "connected";
 
 /** 用户要改东西时没连上：提示一声并返回 false。 */
-function requireConnection(): boolean {
+export function requireConnection(): boolean {
   if (isConnected()) return true;
   alertError(fail("disconnected"));
   return false;

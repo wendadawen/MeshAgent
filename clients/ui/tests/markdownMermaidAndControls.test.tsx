@@ -474,7 +474,7 @@ describe("P1-D7b & P2-19: QrScanner、DecisionCards 与 EditableText", () => {
   });
 
   it("EditableText 在外部值变化后未修改失焦不误提交，disabled 变真自动退出编辑态", () => {
-    const onCommit = vi.fn();
+    const onCommit = vi.fn(() => true);
     const { rerender } = render(<EditableText value="Hub A" onCommit={onCommit} />);
 
     fireEvent.click(screen.getByText("Hub A"));

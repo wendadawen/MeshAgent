@@ -14,6 +14,7 @@ import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
 import { attentionOf, computeTriageQueue } from "../../state/triage";
 import { useMesh } from "../../state/store";
+import { requireConnection } from "../../state/hubActions";
 import type { Session } from "../../state/types";
 import { togglePanel } from "../../state/ui";
 import { useDismiss } from "../hooks";
@@ -254,12 +255,14 @@ export const TopBar = memo(
             key={`${commitHubId ?? "none"}:${session.id}`}
             value={rawSessionTitle}
             displayValue={safeSessionTitle}
-            disabled={!connected || session.archived}
+            disabled={(!connected && !editingTitle) || session.archived}
             onCommit={(next) => {
               const s = useMesh.getState();
-              if (s.hubId !== commitHubId || s.connection.state !== "connected") return;
-              if (sessionById(s.sessions, session.id)?.archived) return;
+              if (s.hubId !== commitHubId) return true;
+              if (sessionById(s.sessions, session.id)?.archived) return true;
+              if (!requireConnection()) return false;
               void rename(session.id, next);
+              return true;
             }}
             className={parent ? `${styles.title} ${styles.titleChild}` : styles.title}
             inputClassName={styles.titleInput}

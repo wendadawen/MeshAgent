@@ -12,8 +12,9 @@ import { AboutPage } from "../src/views/settings/AboutPage";
 import { AgentDetail } from "../src/views/settings/AgentPages";
 import { NetworkPage } from "../src/views/settings/HubPages";
 import { HubServicePage } from "../src/views/settings/HubServicePage";
+import { GeneralPage } from "../src/views/settings/LinkPages";
 import { McpPage } from "../src/views/settings/McpPage";
-import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
+import { createTestBridge, testConnectedState, testHub, testLink } from "./fixtures/bridge";
 import { deferred, resetMeshState } from "./fixtures/domain";
 import { stubInvoke } from "./fixtures/invoke";
 
@@ -261,15 +262,29 @@ describe("改设置时断线", () => {
   });
 });
 
-it("Hub 名称改到一半断线：输入框还在，回车后提示没保存上", async () => {
+it.each([
+  { page: "Hub", name: "办公机", view: <HubServicePage />, command: "update_hub_settings" },
+  { page: "本机", name: "我的电脑", view: <GeneralPage />, command: "rename_current_link" },
+])("$page 名称改到一半断线：提示没保存上，输入的内容留着，连上后回车即保存", async (c) => {
   const invoke = stubInvoke().mockResolvedValue({ type: "ok" });
-  render(<HubServicePage />);
-  fireEvent.click(screen.getByRole("button", { name: "办公机" }));
-  act(() => useMesh.setState({ connection: { state: "disconnected", reason: null } }));
-  const input = screen.getByDisplayValue("办公机");
+  const currentLink = testLink("me", "我的电脑");
+  useMesh.setState({ currentLink });
+  render(c.view);
+  fireEvent.click(screen.getByRole("button", { name: c.name }));
+  act(() =>
+    useMesh.setState({ connection: { state: "disconnected", reason: null }, currentLink: null }),
+  );
+  const input = screen.getByDisplayValue(c.name);
   fireEvent.change(input, { target: { value: "新名字" } });
   invoke.mockClear();
   await act(async () => void fireEvent.keyDown(input, { key: "Enter" }));
   expect(useMesh.getState().toasts.map((t) => t.text)).toContain("Hub 未连接");
   expect(invoke).not.toHaveBeenCalled();
+
+  act(() => useMesh.setState({ connection: testConnectedState("h1", "办公机"), currentLink }));
+  await act(
+    async () => void fireEvent.keyDown(screen.getByDisplayValue("新名字"), { key: "Enter" }),
+  );
+  expect(invoke).toHaveBeenCalledWith(expect.objectContaining({ type: c.command, name: "新名字" }));
+  expect(screen.queryByDisplayValue("新名字")).toBeNull();
 });

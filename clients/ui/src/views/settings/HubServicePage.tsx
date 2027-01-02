@@ -217,10 +217,12 @@ export function HubServicePage() {
                 key={hubId ?? "none"}
                 value={hubName}
                 onCommit={(name) => {
-                  if (useMesh.getState().hubId !== hubId) return;
+                  if (useMesh.getState().hubId !== hubId) return true;
+                  if (!hubActions.requireConnection()) return false;
                   void hubActions.updateHubSettings({ name });
+                  return true;
                 }}
-                // 改到一半断线时保留输入框，提交时由写入出口提示。
+                // 改到一半断线时保留输入框和内容。
                 disabled={!online && !editingName}
                 onEditingChange={setEditingName}
                 title={online ? "重命名" : undefined}

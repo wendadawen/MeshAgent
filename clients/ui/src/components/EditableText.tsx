@@ -6,7 +6,8 @@ import { isPlainEnter, shouldIgnoreImeKeyDown } from "./keys";
 export function EditableText(props: {
   value: string;
   displayValue?: string;
-  onCommit: (next: string) => void;
+  /** 返回假表示没能提交，输入框和内容留着。 */
+  onCommit: (next: string) => boolean;
   className?: string;
   inputClassName?: string;
   disabled?: boolean;
@@ -76,13 +77,13 @@ export function EditableText(props: {
 
   const commit = (restoreFocus = false) => {
     if (!editingRef.current) return;
+    const next = draft?.trim() ?? "";
+    if (next && next !== initialRef.current && next !== props.value && !props.disabled) {
+      if (!props.onCommit(next)) return;
+    }
     editingRef.current = false;
     restoreFocusRef.current = restoreFocus;
-    const next = draft?.trim() ?? "";
     setDraft(null);
-    if (next && next !== initialRef.current && next !== props.value && !props.disabled) {
-      props.onCommit(next);
-    }
   };
 
   if (editing) {

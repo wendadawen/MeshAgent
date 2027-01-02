@@ -504,7 +504,7 @@ describe("Lightbox / Select / SearchableSelect / InlineSearchBar / EditableText 
     expect(closeB).not.toHaveBeenCalled();
     multi.unmount();
 
-    const onCommit = vi.fn();
+    const onCommit = vi.fn(() => true);
     render(<EditableText value="原标题" onCommit={onCommit} />);
     fireEvent.click(screen.getByRole("button", { name: "原标题" }));
     const editInput = screen.getByRole("textbox");

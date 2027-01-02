@@ -14,7 +14,7 @@ import {
   subscribeHostResume,
 } from "../../state/connection";
 import { reportError } from "../../state/errors";
-import { forgetHub, renameCurrentLink, switchHub } from "../../state/hubActions";
+import { forgetHub, renameCurrentLink, requireConnection, switchHub } from "../../state/hubActions";
 import { usePrefs, type SendKey, type ThemePref } from "../../state/prefs";
 import { useHubStatus } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -39,19 +39,23 @@ export function GeneralPage() {
   const currentLink = useMesh((s) => s.currentLink);
   const connected = useMesh((s) => s.connection.state === "connected");
   const [editingName, setEditingName] = useState(false);
+  const knownLink = useRef(currentLink);
+  if (currentLink) knownLink.current = currentLink;
+  // 断线会清掉本机身份，改到一半时先沿用，不丢输入。
+  const shownLink = currentLink ?? (editingName ? knownLink.current : null);
   const caps = capabilities();
   const sendKeys: readonly (readonly [SendKey, string])[] = [
     ["enter", "Enter"],
     ["mod", caps.platform === "macos" ? "⌘ Enter" : "Ctrl Enter"],
   ];
   const commitHubId = hubId;
-  const commitLinkId = currentLink?.id ?? null;
+  const commitLinkId = shownLink?.id ?? null;
   return (
     <>
       <Group title="本 Link" />
       <Card>
         <Row label="名称">
-          {currentLink ? (
+          {shownLink ? (
             <span
               className={
                 editingName
@@ -61,13 +65,14 @@ export function GeneralPage() {
             >
               <EditableText
                 key={`${commitHubId ?? "none"}:${commitLinkId ?? "none"}`}
-                value={currentLink.name}
-                // 改到一半断线时保留输入框，提交时由写入出口提示。
+                value={shownLink.name}
                 disabled={!connected && !editingName}
                 onCommit={(name) => {
                   const s = useMesh.getState();
-                  if (s.hubId !== commitHubId || s.currentLink?.id !== commitLinkId) return;
-                  void renameCurrentLink(name);
+                  if (s.hubId !== commitHubId) return true;
+                  if (!requireConnection() || !s.currentLink) return false;
+                  if (s.currentLink.id === commitLinkId) void renameCurrentLink(name);
+                  return true;
                 }}
                 onEditingChange={setEditingName}
                 title={connected ? "重命名" : undefined}
