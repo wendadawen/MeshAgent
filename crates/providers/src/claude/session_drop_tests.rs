@@ -395,3 +395,49 @@ fn claude_cache_ttl_injects_process_env_and_settings_without_touching_global() {
         }
     }
 }
+
+#[tokio::test]
+async fn percent_auto_compact_also_passes_an_explicit_window() {
+    let dir = std::env::temp_dir().join(format!("mesh-claude-compact-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let bin = dir.join("fake-claude");
+    let log = dir.join("launch.log");
+    let script = format!(
+        r#"printf '%s %s' "$CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" "$*" > "{}"
+IFS= read -r line
+id=${{line#*\"request_id\":\"}}
+id=${{id%%\"*}}
+printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s"}}}}\n' "$id"
+while IFS= read -r _; do :; done
+"#,
+        log.display()
+    );
+    install_shell_script(&bin, &script);
+    let spec = SessionLaunchSpec {
+        cwd: dir.clone(),
+        model: "opus".into(),
+        effort: None,
+        fast: false,
+        thinking: false,
+        context_tier: None,
+        permission: PermissionMode::Auto,
+        external_id: None,
+        mcp_servers: Vec::new(),
+        auto_compact: Some("85%".into()),
+        claude_cache_ttl: None,
+        system_prompt: None,
+    };
+    let (session, _rx) = ClaudeSession::open(
+        bin,
+        spec,
+        Arc::new(ClaudeQuotaCache::default()),
+        Arc::new(ClaudeInitCache::default()),
+    )
+    .expect("open session");
+    session.warm_up().await.expect("warm up");
+    let launched = std::fs::read_to_string(&log).expect("读启动记录");
+    assert!(launched.starts_with("85 "), "{launched}");
+    assert!(launched.contains("--autocompact=100000000"), "{launched}");
+    session.stop().await.expect("stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}

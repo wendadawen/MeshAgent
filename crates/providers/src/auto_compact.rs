@@ -4,7 +4,7 @@ use mesh_protocol::{AutoCompactSpec, ProviderKind};
 
 const MIN_AUTO_COMPACT_TOKENS: u64 = 1_000;
 const MIN_CLAUDE_AUTO_COMPACT_TOKENS: u64 = 100_000;
-const MAX_AUTO_COMPACT_TOKENS: u64 = 100_000_000;
+pub(crate) const MAX_AUTO_COMPACT_TOKENS: u64 = 100_000_000;
 const AGY_DEFAULT_AUTO_COMPACT_TOKENS: u64 = 512_000;
 
 /// 返回各厂商的自动压缩能力规格（驱动探测、服务端校验与前端界面共享同一事实源）。
@@ -159,7 +159,7 @@ pub(crate) enum ClaudeAutoCompact {
     Tokens(String),
 }
 
-/// 将传给 Claude 驱动的启动策略解析为环境变量或 `--autocompact` 形态：
+/// 拆解传给 Claude 驱动的启动策略，环境变量与 `--autocompact` 的组合由驱动决定：
 /// - `"off"` -> `Some(ClaudeAutoCompact::Disable)`；
 /// - 合法整数百分比（`1%`–`100%`）-> `Some(ClaudeAutoCompact::Percent("85"))`；
 /// - 合法绝对 token（`>= 100K`，含 `K`/`M` 单位归一）-> `Some(ClaudeAutoCompact::Tokens("800000"))`；

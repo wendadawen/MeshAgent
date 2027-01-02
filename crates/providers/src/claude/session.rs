@@ -12,7 +12,9 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use uuid::Uuid;
 
-use crate::auto_compact::{ClaudeAutoCompact, parse_claude_launch_auto_compact};
+use crate::auto_compact::{
+    ClaudeAutoCompact, MAX_AUTO_COMPACT_TOKENS, parse_claude_launch_auto_compact,
+};
 use crate::claude::conn::{AppliedEffort, ClaudeModelState, ClaudeState, ReconcileOutcome};
 use crate::claude::control::{
     build_control_request, build_permission_response, build_question_response, build_user_frame,
@@ -71,6 +73,8 @@ impl ClaudeSession {
             }
             Some(ClaudeAutoCompact::Percent(pct)) => {
                 env.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), pct));
+                // 1M 窗口下只给百分比会被 CLI 忽略，必须同时显式给出窗口；超大值由 CLI 收到模型真实窗口，换模型也不用重算。
+                auto_compact_tokens = Some(MAX_AUTO_COMPACT_TOKENS.to_string());
             }
             Some(ClaudeAutoCompact::Tokens(tokens)) => auto_compact_tokens = Some(tokens),
             None => {}
