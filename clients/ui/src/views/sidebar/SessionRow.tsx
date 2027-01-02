@@ -6,19 +6,18 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
-  useState,
 } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
-import { MenuItem, Popover } from "../../components/overlays";
+import { MenuItem } from "../../components/overlays";
 import { fullTime, relCompact, safeBidiText, tick, titleOf, VENDOR_NAME } from "../../lib/format";
 import { escapeCssIdent } from "../../lib/utils";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import { needsUser, type Session } from "../../state/types";
-import { useDismiss, useNow } from "../hooks";
+import { useNow } from "../hooks";
+import { PressMenu, usePressMenu } from "./PressMenu";
 import styles from "./SessionRow.module.css";
 
 const HOVER_PREFETCH_MS = 150;
@@ -181,21 +180,17 @@ export const SessionRow = memo(function SessionRow(props: {
       : busyChildCount > 0 && baseTone === "idle"
         ? `协作进行中（${busyChildCount}）`
         : TONE_TITLE[tone];
-  const [menuOpen, setMenuOpen] = useState(false);
+  const { open: menuOpen, setOpen: setMenuOpen, bind: pressMenu } = usePressMenu();
   const rowRef = useRef<HTMLDivElement>(null);
-  const moreRef = useRef<HTMLSpanElement>(null);
-  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
-  const popRef = useRef<HTMLDivElement>(null);
+  const mainRef = useRef<HTMLButtonElement>(null);
   const prevMenuOpenRef = useRef(false);
   const actsDisabled = Boolean(props.actionsDisabled);
   const pendingFocusRef = useRef<PendingRowFocus | null>(null);
   const lastActionFocusRef = useRef<PendingRowFocus | null>(null);
   const lastActionTimerRef = useRef<number | null>(null);
   const prevActsDisabledRef = useRef(actsDisabled);
-  const menuId = useId();
   const prefetchTimerRef = useRef<number | null>(null);
-  const closeMenu = useCallback(() => setMenuOpen(false), []);
-  useDismiss(moreRef, menuOpen, closeMenu, popRef);
+  const closeMenu = useCallback(() => setMenuOpen(false), [setMenuOpen]);
 
   const clearLastActionFocus = useCallback(() => {
     lastActionFocusRef.current = null;
@@ -229,7 +224,7 @@ export const SessionRow = memo(function SessionRow(props: {
       }
       const active = document.activeElement;
       if (!active || active === document.body) {
-        moreBtnRef.current?.focus({ preventScroll: true });
+        mainRef.current?.focus({ preventScroll: true });
       }
     }
   }, [menuOpen, clearLastActionFocus]);
@@ -256,32 +251,6 @@ export const SessionRow = memo(function SessionRow(props: {
     },
     [],
   );
-
-  // Popover 初始聚焦外层容器，必须在容器本身监听方向键导航（V50-004 / S2-102）。
-  useEffect(() => {
-    if (!menuOpen) return;
-    const pop = popRef.current;
-    if (!pop) return;
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") {
-        return;
-      }
-      const items = Array.from(
-        pop.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
-      );
-      if (items.length === 0) return;
-      e.preventDefault();
-      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-      let nextIdx = 0;
-      if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
-      else if (e.key === "ArrowUp")
-        nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
-      else if (e.key === "End") nextIdx = items.length - 1;
-      items[nextIdx]?.focus({ preventScroll: true });
-    };
-    pop.addEventListener("keydown", onKeyDown);
-    return () => pop.removeEventListener("keydown", onKeyDown);
-  }, [menuOpen]);
 
   const clearPrefetch = useCallback(() => {
     if (prefetchTimerRef.current !== null) {
@@ -337,10 +306,12 @@ export const SessionRow = memo(function SessionRow(props: {
       }}
     >
       <button
+        ref={mainRef}
         type="button"
         className={styles.rowMain}
         data-row-main=""
         onClick={() => props.onSelect(session.id)}
+        {...(hasActions ? pressMenu : {})}
       >
         <span
           className={styles.statusSlot}
@@ -418,67 +389,34 @@ export const SessionRow = memo(function SessionRow(props: {
               </IconButton>
             ) : null}
           </span>
-          <span
-            ref={(el) => {
-              moreRef.current = el;
-              moreBtnRef.current = el?.querySelector<HTMLButtonElement>("button") ?? null;
-            }}
-            className={styles.moreWrap}
-          >
-            <IconButton
-              size="row"
-              active={menuOpen}
-              title="更多操作"
-              aria-expanded={menuOpen}
-              aria-haspopup="menu"
-              aria-controls={menuOpen ? menuId : undefined}
-              onClick={() => setMenuOpen((v) => !v)}
-            >
-              <Icon name="more" size={14} />
-            </IconButton>
-            {menuOpen ? (
-              <Popover
-                placement="below-end"
-                mobileSheet
-                sheetTitle={safeTitle}
-                contentRef={popRef}
-                onDismiss={closeMenu}
-              >
-                <div id={menuId} role="menu" aria-label="会话操作">
-                  {canPin ? (
-                    <MenuItem
-                      icon="pin"
-                      disabled={actsDisabled}
-                      label={props.pinned ? "取消置顶" : "置顶"}
-                      onClick={() => {
-                        pendingFocusRef.current = capturePendingRowFocus(
-                          session.id,
-                          moreRef.current,
-                        );
-                        setMenuOpen(false);
-                        props.onPin?.(session.id);
-                      }}
-                    />
-                  ) : null}
-                  {canArchive ? (
-                    <MenuItem
-                      icon={session.archived ? "restore" : "archive"}
-                      disabled={actsDisabled}
-                      label={session.archived ? "恢复" : "归档"}
-                      onClick={() => {
-                        pendingFocusRef.current = capturePendingRowFocus(
-                          session.id,
-                          moreRef.current,
-                        );
-                        setMenuOpen(false);
-                        props.onArchive?.(session.id);
-                      }}
-                    />
-                  ) : null}
-                </div>
-              </Popover>
-            ) : null}
-          </span>
+          {menuOpen ? (
+            <PressMenu title={safeTitle} label="会话操作" onClose={closeMenu}>
+              {canPin ? (
+                <MenuItem
+                  icon="pin"
+                  disabled={actsDisabled}
+                  label={props.pinned ? "取消置顶" : "置顶"}
+                  onClick={() => {
+                    pendingFocusRef.current = capturePendingRowFocus(session.id, rowRef.current);
+                    setMenuOpen(false);
+                    props.onPin?.(session.id);
+                  }}
+                />
+              ) : null}
+              {canArchive ? (
+                <MenuItem
+                  icon={session.archived ? "restore" : "archive"}
+                  disabled={actsDisabled}
+                  label={session.archived ? "恢复" : "归档"}
+                  onClick={() => {
+                    pendingFocusRef.current = capturePendingRowFocus(session.id, rowRef.current);
+                    setMenuOpen(false);
+                    props.onArchive?.(session.id);
+                  }}
+                />
+              ) : null}
+            </PressMenu>
+          ) : null}
         </>
       ) : null}
     </div>

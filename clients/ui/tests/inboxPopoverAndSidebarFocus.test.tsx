@@ -357,7 +357,7 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
     await waitFor(() => expect(scroller.scrollTop).toBe(expectedScrollTop));
   });
 
-  it("SessionRow 从更多操作归档或置顶后将焦点移至新行、相邻行或搜索框", async () => {
+  it("SessionRow 从菜单归档或置顶后将焦点移至新行、相邻行或搜索框", async () => {
     const s1 = testSession({ id: "r1", title: "会话一", updated_at: 2_000 });
     const s2 = testSession({ id: "r2", title: "会话二", updated_at: 1_000 });
 
@@ -395,8 +395,7 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
     }
 
     render(<Harness />);
-    const moreBtns = screen.getAllByTitle("更多操作");
-    fireEvent.click(moreBtns[0]!);
+    fireEvent.contextMenu(screen.getByText("会话一"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "置顶" }));
     await act(async () => {
       await flushRaf();
@@ -405,10 +404,7 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
       document.querySelector('[data-session-id="r1"] [data-row-main]'),
     );
 
-    const r1More = document
-      .querySelector('[data-session-id="r1"]')!
-      .querySelector<HTMLButtonElement>('[title="更多操作"]')!;
-    fireEvent.click(r1More);
+    fireEvent.contextMenu(screen.getByText("会话一"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "归档" }));
     await act(async () => {
       await flushRaf();
@@ -417,7 +413,7 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
       document.querySelector('[data-session-id="r2"] [data-row-main]'),
     );
 
-    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.contextMenu(screen.getByText("会话二"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "归档" }));
     await act(async () => {
       await flushRaf();
@@ -502,7 +498,7 @@ describe("收件箱异步提问、浮层交互与侧栏焦点回归", () => {
       );
     }
     const rowView = render(<CancelHarness disabled={false} drop={false} />);
-    fireEvent.click(screen.getByTitle("更多操作"));
+    fireEvent.contextMenu(screen.getByText("取消会话"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "归档" }));
     await act(async () => {
       await flushRaf();

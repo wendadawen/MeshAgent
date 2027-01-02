@@ -212,10 +212,9 @@ describe("侧栏主会话视图与父归档整体确认", () => {
     const archive = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
     useMesh.setState({ sessions: [makeSession({ id: "p", title: "主会话", status: "running" })] });
     const view = render(<SessionList query="" narrow />);
-    const more = view.getByTitle("更多操作");
-    fireEvent.click(more);
-    fireEvent.click(view.getByText("归档"));
-    fireEvent.click(more);
+    fireEvent.contextMenu(view.getByText("主会话"));
+    fireEvent.click(view.getByRole("menuitem", { name: "归档" }));
+    fireEvent.contextMenu(view.getByText("主会话"));
     await view.findByRole("dialog", { name: "确认归档会话" });
     expect(document.querySelector("[data-mesh-popover]")).toBeNull();
     act(() => expect(dispatchBack()).toBe(true));

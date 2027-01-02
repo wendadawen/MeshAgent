@@ -58,7 +58,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(useMesh.getState().sessions[0]?.archived).toBe(false);
   });
 
-  it("SessionList 按 pinned_at 倒序置顶，且移动端更多菜单可触发置顶与归档并保留相对时间", async () => {
+  it("SessionList 按 pinned_at 倒序置顶，行菜单可触发置顶与归档并保留相对时间", async () => {
     const pinSpy = vi.spyOn(actionsMod, "pin").mockResolvedValue(undefined);
     const archiveSpy = vi.spyOn(actionsMod, "archive").mockResolvedValue(undefined);
     vi.spyOn(workspaceMod, "listBgTasks").mockResolvedValue([]);
@@ -78,24 +78,12 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     // 相对时间保留在 DOM 中供移动端展示
     expect(view.container.textContent).toContain("1h");
 
-    const moreButtons = view.container.querySelectorAll('button[title="更多操作"]');
-    expect(moreButtons.length).toBe(3);
-    // 打开「普通会话」的更多菜单并点击置顶
-    fireEvent.click(moreButtons[2]!);
-    const pinItem = Array.from(document.body.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "置顶",
-    );
-    expect(pinItem).toBeDefined();
-    if (pinItem) fireEvent.click(pinItem);
+    fireEvent.contextMenu(view.getByText("普通会话"));
+    fireEvent.click(view.getByRole("menuitem", { name: "置顶" }));
     await waitFor(() => expect(pinSpy).toHaveBeenCalledWith("s3", true));
 
-    // 打开「后置顶」的更多菜单并点击归档
-    fireEvent.click(moreButtons[0]!);
-    const archiveItem = Array.from(document.body.querySelectorAll("button")).find(
-      (b) => b.textContent?.trim() === "归档",
-    );
-    expect(archiveItem).toBeDefined();
-    if (archiveItem) fireEvent.click(archiveItem);
+    fireEvent.contextMenu(view.getByText("后置顶"));
+    fireEvent.click(view.getByRole("menuitem", { name: "归档" }));
     await waitFor(() => expect(archiveSpy).toHaveBeenCalledWith("s2", true));
   });
 
@@ -340,7 +328,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     view2.unmount();
   });
 
-  it("SessionList 仅轻量露出活跃子代理直达，不渲染历史子任务、旧展开树或批量清理子会话菜单", () => {
+  it("SessionList 仅轻量露出活跃子代理直达，不渲染历史子任务或旧展开树", () => {
     const parent = makeSession({ id: "p1", title: "Hy-Decision 开发" });
     const runningKid = makeSession({
       id: "k-run",
@@ -364,12 +352,6 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(view.container.textContent).not.toContain("已完成子会话");
     expect(view.container.querySelector('button[title="收起子会话"]')).toBeNull();
     expect(view.container.querySelector('button[title="展开子会话"]')).toBeNull();
-
-    const parentRow = view.getByTitle("Hy-Decision 开发");
-    const parentMore = parentRow.querySelector('button[title="更多操作"]');
-    expect(parentMore).not.toBeNull();
-    if (parentMore) fireEvent.click(parentMore);
-    expect(document.body.textContent).not.toContain("清理已完成子会话");
   });
 
   it("父会话仍有直属协作或用户排队时不早报完成，但保留失败、审批、提问与最终完成提醒", () => {

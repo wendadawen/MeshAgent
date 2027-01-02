@@ -23,6 +23,8 @@
   min-width: 0;
   height: 100%;
   text-align: left;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .statusSlot {
@@ -167,12 +169,6 @@
   display: none;
   flex: none;
   gap: 1px;
-}
-
-.moreWrap {
-  position: relative;
-  display: none;
-  flex: none;
 }
 
 .pinOn {
@@ -345,28 +341,12 @@
   }
 }
 
-@media (max-width: 959px), (hover: none), (pointer: coarse) {
-  .row .moreWrap {
-    display: inline-flex;
-  }
-}
-
 @media (max-width: 959px) {
-  .moreWrap > button {
-    width: 36px;
-    height: 36px;
-    border-radius: var(--radius-md);
-    color: var(--color-text-3);
-  }
-  .moreWrap > button > svg {
-    width: 18px;
-    height: 18px;
-  }
   .row {
     height: 48px;
     margin: 0;
     gap: 6px;
-    padding: 0 4px 0 8px;
+    padding: 0 8px;
     border-radius: var(--radius-md);
   }
   .row:active {

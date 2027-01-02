@@ -17,29 +17,10 @@ import { needsUser, type PendingItem } from "../../state/types";
 import { openDialog } from "../../state/ui";
 import { useDismiss, useHubActionLock, useNow } from "../hooks";
 import { safeBidiText } from "../../lib/format";
+import { handleMenuKeyNav } from "./PressMenu";
 import { SidebarActiveCtx } from "./SessionRow";
 import layout from "../../components/layout.module.css";
 import styles from "./SidebarMenus.module.css";
-
-function handleMenuKeyNav(e: globalThis.KeyboardEvent) {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
-  const root = e.currentTarget;
-  if (!(root instanceof HTMLElement)) return;
-  const items = Array.from(
-    root.querySelectorAll<HTMLButtonElement>(
-      '[role="menuitem"]:not(:disabled), [role="menuitemcheckbox"]:not(:disabled)',
-    ),
-  );
-  if (items.length === 0) return;
-  e.preventDefault();
-  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-  let nextIdx = 0;
-  if (e.key === "ArrowDown") nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
-  else if (e.key === "ArrowUp")
-    nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
-  else if (e.key === "End") nextIdx = items.length - 1;
-  items[nextIdx]?.focus({ preventScroll: true });
-}
 
 export function HubMenu() {
   const [open, setOpen] = useState(false);
