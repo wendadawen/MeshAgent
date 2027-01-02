@@ -42,6 +42,13 @@ export function contextPercent(session: Session): number | null {
   return Number.isFinite(pct) ? Math.min(100, pct) : null;
 }
 
+/** 警戒线（占上限的百分比）：按自动压缩点算，没有压缩点时按上限。 */
+export function contextAlertAt(session: Session): { warn: number; err: number } {
+  const point = session.auto_compact_threshold;
+  const scale = point && session.context_limit > 0 ? point / session.context_limit : 1;
+  return { warn: 75 * scale, err: 90 * scale };
+}
+
 const CTX_RING_R = 5.2;
 const CTX_RING_C = 2 * Math.PI * CTX_RING_R;
 
@@ -56,10 +63,11 @@ const ContextButton = memo(function ContextButton(props: {
   const pct = contextPercent(session);
   const ctxTitle = `上下文 ${ctx}`;
   const clamped = pct === null ? 0 : Math.max(0, Math.min(100, pct));
+  const alertAt = contextAlertAt(session);
   const ringTone =
-    pct !== null && pct >= 90
+    pct !== null && pct >= alertAt.err
       ? styles.ctxRingErr
-      : pct !== null && pct >= 75
+      : pct !== null && pct >= alertAt.warn
         ? styles.ctxRingWarn
         : styles.ctxRingIdle;
 

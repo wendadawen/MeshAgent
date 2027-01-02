@@ -15,6 +15,8 @@ import {
   CollaborationTab,
 } from "../src/views/chat/Collaboration";
 import { DecisionDock } from "../src/views/chat/DecisionDock";
+import { SessionInfo } from "../src/views/chat/SessionInfo";
+import { contextAlertAt } from "../src/views/chat/TopBar";
 import { encodeChildDigest, parseChildDigest } from "../src/views/chat/decisionDockModel";
 import { collectTurnFileChanges, TurnChangesBar } from "../src/views/chat/TurnChangesBar";
 import { TurnFooter } from "../src/views/chat/TurnFooter";
@@ -259,7 +261,7 @@ describe("TurnView / UserMessage / TurnTiming / TurnFooter 回归", () => {
       ],
     });
     const liveView = render(<TurnFooter sessionId="s1" turn={live} isLast />);
-    expect(liveView.container.textContent).toContain("0:05");
+    expect(liveView.container.textContent).toContain("5s");
     expect(screen.queryByText(/等待回答/)).toBeNull();
     liveView.unmount();
     vi.useRealTimers();
@@ -419,5 +421,69 @@ describe("Collaboration / CollabRows / DecisionDock 回归", () => {
     expect(approveBtn.disabled).toBe(true);
     fireEvent.click(approveBtn);
     expect(decideSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("聊天里一眼看到的现状", () => {
+  it("执行中页脚写耗时、速度与步数，没有速度时不占位", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(73_000);
+    const tool = (id: string) => ({
+      kind: "tool" as const,
+      id,
+      name: "shell",
+      input: "ls",
+      output: "",
+      ok: true,
+      durationMs: 10,
+      startedAt: 2_000,
+    });
+    const turn = testTurn({
+      key: "live-foot",
+      ts: 1_000,
+      state: "live",
+      parts: [tool("t1"), tool("t2")],
+      streamSamples: [
+        { ts: 71_000, tokens: 1 },
+        { ts: 73_000, tokens: 84 },
+      ],
+    });
+    const view = render(<TurnFooter sessionId="s1" turn={turn} isLast />);
+    expect(view.container.textContent).toBe("1m12s · ~42t/s · 2 步");
+    view.rerender(
+      <TurnFooter sessionId="s2" turn={{ ...turn, key: "k2", streamSamples: [] }} isLast />,
+    );
+    act(() => void vi.advanceTimersByTime(1_000));
+    expect(view.container.textContent).toBe("1m13s · 2 步");
+  });
+
+  it("只有思考没有工具的折叠行写出字数", () => {
+    const turn = testTurn({
+      key: "think-only",
+      state: "done",
+      finishedAt: 2_000,
+      parts: [
+        { kind: "think", id: "th", text: "想".repeat(1_800), ts: 1_000 },
+        { kind: "text", id: "tx", text: "答复" },
+      ],
+    });
+    render(<TurnView sessionId="s1" turn={turn} isLast />);
+    expect(screen.getByRole("button", { name: "查看执行过程 · 思考 · 1.8k 字" })).toBeTruthy();
+    expect(screen.getByText("思考 · 1.8k 字")).toBeTruthy();
+  });
+
+  it("上下文写出自动压缩点，警戒色按压缩点算", () => {
+    const session = testSession({
+      context_used: 130_000,
+      context_limit: 200_000,
+      auto_compact_threshold: 170_000,
+    });
+    expect(contextAlertAt(session)).toEqual({ warn: 63.75, err: 76.5 });
+    expect(contextAlertAt({ ...session, auto_compact_threshold: undefined })).toEqual({
+      warn: 75,
+      err: 90,
+    });
+    render(<SessionInfo session={session} />);
+    expect(screen.getByText("130.0k / 200k · 170k 时压缩")).toBeTruthy();
   });
 });

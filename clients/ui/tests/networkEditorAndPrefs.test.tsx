@@ -374,6 +374,7 @@ describe("B0-2 ContextChart 自动压缩红线", () => {
   });
 
   it("仅在阈值已知且小于上限时绘制虚线压缩参考线", () => {
+    const line = (root: HTMLElement) => root.querySelector('line[class*="thresholdLine"]');
     const view = render(
       <ContextChart
         points={[sample(1, 200_000, 1_000_000), sample(2, 600_000, 1_000_000)]}
@@ -383,7 +384,7 @@ describe("B0-2 ContextChart 自动压缩红线", () => {
         autoCompactThreshold={850_000}
       />,
     );
-    expect(screen.getByText("压缩 850k")).toBeTruthy();
+    expect(line(view.container)).not.toBeNull();
     expect(view.container.querySelector("svg text")).toBeNull();
     expect(screen.getByText("900k")).toBeTruthy();
     view.unmount();
@@ -402,11 +403,11 @@ describe("B0-2 ContextChart 自动压缩红线", () => {
       />,
     );
     expect(nearPeak.container.querySelector("svg text")).toBeNull();
-    expect(screen.getByText("压缩 512k")).toBeTruthy();
+    expect(line(nearPeak.container)).not.toBeNull();
     expect(screen.getByText("560k")).toBeTruthy();
     nearPeak.unmount();
 
-    render(
+    const full = render(
       <ContextChart
         points={[sample(1, 200_000, 1_000_000)]}
         peak={200_000}
@@ -415,6 +416,6 @@ describe("B0-2 ContextChart 自动压缩红线", () => {
         autoCompactThreshold={1_000_000}
       />,
     );
-    expect(screen.queryByText(/压缩 /)).toBeNull();
+    expect(line(full.container)).toBeNull();
   });
 });

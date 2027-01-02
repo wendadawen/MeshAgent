@@ -14,6 +14,7 @@ import {
   fullTime,
   idleCountdownText,
   formatBytes,
+  limit,
   modelLabel,
   modelParams,
   relAgo,
@@ -29,7 +30,7 @@ import type { Session } from "../../state/types";
 import { openWorkspaceTab } from "../../state/ui";
 import { useNow } from "../hooks";
 import { SessionPath } from "./SessionPath";
-import { contextPercent, contextText } from "./TopBar";
+import { contextAlertAt, contextPercent, contextText } from "./TopBar";
 import styles from "./ChatView.module.css";
 
 function CreatedAgo({ ts }: { ts: number }) {
@@ -155,7 +156,12 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
         <div className={styles.ur}>
           <span>上下文</span>
           <span className={styles.procAct}>
-            <b>{contextText(session)}</b>
+            <b>
+              {contextText(session)}
+              {session.auto_compact_threshold
+                ? ` · ${limit(session.auto_compact_threshold)} 时压缩`
+                : null}
+            </b>
             {canCompact && !busy && !session.archived ? (
               <Button
                 size="xs"
@@ -169,7 +175,7 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
         </div>
         {pct === null ? null : (
           <div className={styles.meter}>
-            <ProgressBar percent={pct} variant="meter" warnAt={75} />
+            <ProgressBar percent={pct} variant="meter" warnAt={contextAlertAt(session).warn} />
           </div>
         )}
         {timelineStats.contextHistory.length > 1 ? (

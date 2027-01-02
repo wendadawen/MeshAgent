@@ -402,7 +402,7 @@ describe("turn timing", () => {
       />,
     );
     expect(container.textContent).not.toContain("TTFT");
-    expect(container.textContent).toMatch(/\d+:\d{2}/);
+    expect(container.textContent).toMatch(/\d+(s|m\d{2}s|h\d{2}m|y\+)/);
   });
 
   it("累计 TurnUsage 时只汇总令牌、不拼接逐次推理明细", () => {

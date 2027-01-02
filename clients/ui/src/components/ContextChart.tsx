@@ -167,24 +167,14 @@ export const ContextChart = memo(function ContextChart({
         </span>
       </div>
 
-      {validThreshold !== null || effectivePeak > 0 ? (
+      {effectivePeak > 0 ? (
         <div className={styles.meta}>
-          {validThreshold !== null ? (
-            <span className={thresholdY !== null ? styles.thresholdLegend : styles.thresholdHint}>
-              {thresholdY !== null ? (
-                <span className={styles.thresholdSwatch} aria-hidden="true" />
-              ) : null}
-              压缩 {formatCompactTokens(validThreshold)}
-            </span>
-          ) : null}
-          {effectivePeak > 0 ? (
-            <span
-              className={styles.yMaxLabel}
-              title={`纵轴刻度上限 ${formatCompactTokens(yMax)} tokens`}
-            >
-              {formatCompactTokens(yMax)}
-            </span>
-          ) : null}
+          <span
+            className={styles.yMaxLabel}
+            title={`纵轴刻度上限 ${formatCompactTokens(yMax)} tokens`}
+          >
+            {formatCompactTokens(yMax)}
+          </span>
         </div>
       ) : null}
 

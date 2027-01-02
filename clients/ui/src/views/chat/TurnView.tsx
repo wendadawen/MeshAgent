@@ -12,7 +12,7 @@ import {
   type ToolGroupItem,
 } from "../../components/ToolCard";
 import { toolSummary } from "../../components/toolMeta";
-import { toolDuration } from "../../lib/format";
+import { tokens, toolDuration } from "../../lib/format";
 import { handleMarkdownLink } from "../../state/linkRouter";
 import { assistantReplyText } from "../../state/timelineHelpers";
 import { useMesh } from "../../state/store";
@@ -321,7 +321,11 @@ const StepsFold = memo(function StepsFold(props: {
   const searching = Boolean(activeSearchPartId && parts.some((p) => p.id === activeSearchPartId));
   const { title, meta } = useMemo(() => {
     const tools = parts.filter((p): p is ToolPart => p.kind === "tool");
-    if (tools.length === 0) return { title: null, meta: "" };
+    if (tools.length === 0) {
+      const thinks = parts.flatMap((p) => (p.kind === "think" ? [p.text.trim().length] : []));
+      const chars = thinks.length === parts.length ? thinks.reduce((a, b) => a + b, 0) : 0;
+      return { title: chars > 0 ? `思考 · ${tokens(chars)} 字` : null, meta: "" };
+    }
     const { failedCount, breakdown } = toolSummary(tools);
     const count = `${tools.length} 项操作`;
     return { title: failedCount > 0 ? `${count} · ${failedCount} 失败` : count, meta: breakdown };

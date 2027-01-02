@@ -48,6 +48,12 @@
   white-space: nowrap;
 }
 
+/* 按常见的两位数速度占位，数值刷新时后面的步数不跟着挪。 */
+.rate {
+  display: inline-block;
+  min-width: 6ch;
+}
+
 .footCopy {
   flex: none;
   margin-left: -4px;
