@@ -106,6 +106,7 @@ export function installApplicationMenu(): void {
       label: "视图",
       submenu: [
         { role: "reload", label: "重新加载" },
+        { role: "toggleDevTools", label: "开发者工具" },
         { role: "togglefullscreen", label: "切换全屏" },
       ],
     },
