@@ -1,6 +1,9 @@
 .track {
-  /* 只占标题剩下的空间，标题不为路径让位；最少露出末尾目录名。 */
-  flex: 1 0 64px;
+  /* 只占标题剩下的空间，但末尾目录名（加左右内边距）始终完整露出；超长目录名最多占一半，可左右滑。 */
+  display: flex;
+  /* 反向排列让滚动起点落在末尾，变窄时不用脚本重新对齐。 */
+  flex-direction: row-reverse;
+  flex: 1 0 min(calc(var(--leaf-w, 64px) + 12px), 50%);
   max-width: max-content;
   overflow-x: auto;
   border-radius: var(--radius-sm);
@@ -10,12 +13,17 @@
 }
 
 .path {
+  flex: none;
   padding: 2px 6px;
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: var(--fs-sm);
   color: var(--color-text-3);
   white-space: nowrap;
+}
+
+.leaf {
+  display: inline-block;
 }
 
 @media (hover: hover) {
