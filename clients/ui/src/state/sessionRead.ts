@@ -1,6 +1,7 @@
 // 会话已读状态同步：单独作为叶子模块供 actions 与 notificationTarget 共用，避免循环依赖。
 
 import type { Command } from "../protocol";
+import { isNarrowViewport } from "../lib/format";
 import { toError } from "./errors";
 import {
   currentHubEpoch,
@@ -9,6 +10,7 @@ import {
   subscribeHubEpoch,
   withLock,
 } from "./rpc";
+import { usePrefs } from "./prefs";
 import { isViewingSession, useMesh } from "./store";
 import type { Session } from "./types";
 
@@ -95,7 +97,10 @@ export function markSessionRead(sessionId: string, options?: { allowHidden?: boo
  */
 export function markLeftSessionRead(nextId?: string) {
   const s = useMesh.getState();
-  if (s.activeId && s.activeId !== nextId && isViewingSession(s, s.activeId)) {
-    void markSessionRead(s.activeId);
-  }
+  const sid = s.activeId;
+  if (!sid || sid === nextId || !isViewingSession(s, sid)) return;
+  // 弹窗、图片预览或最大化的右侧面板挡着对话时，没看到的回复仍算未读。
+  const maximized =
+    !isNarrowViewport() && usePrefs.getState().panelMaximized && Boolean(s.panels[sid]?.open);
+  if (!s.dialog && !s.lightbox && !maximized) void markSessionRead(sid);
 }

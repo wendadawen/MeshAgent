@@ -5,7 +5,8 @@ import type { Command, Reply } from "../src/protocol";
 import { openNewChat, selectSession } from "../src/state/actions";
 import { startConnection } from "../src/state/connection";
 import { useMesh } from "../src/state/store";
-import { openSettings } from "../src/state/ui";
+import { usePrefs } from "../src/state/prefs";
+import { openLightbox, openSettings } from "../src/state/ui";
 import { createTestBridge, defaultHubReply, testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testDetail, testEnvelope, testSession } from "./fixtures/domain";
 
@@ -68,6 +69,22 @@ it.each([
 
 it("在设置页时完成的会话，切到别的会话不算看过", async () => {
   useMesh.setState({ mode: "settings" });
+  selectSession("b");
+  expect(unread()).toBe(true);
+  expect(read).toEqual([]);
+});
+
+it.each([
+  [
+    "右侧面板最大化挡住了对话",
+    () => {
+      usePrefs.getState().set({ panelMaximized: true });
+      useMesh.setState({ panels: { a: { open: true, tab: "files" } } });
+    },
+  ],
+  ["图片预览挡住了对话", () => openLightbox("data:image/png;base64,AAAA")],
+])("%s时切走：原会话仍是未读", (_name, cover) => {
+  cover();
   selectSession("b");
   expect(unread()).toBe(true);
   expect(read).toEqual([]);
