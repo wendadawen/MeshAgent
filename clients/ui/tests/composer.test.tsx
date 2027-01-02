@@ -630,3 +630,18 @@ it("桌面端存在 [data-decision-dock] 或搜索框聚焦时不抢焦点；移
   expect(fireEvent.mouseDown(screen.getByRole("button", { name: /当前权限/ }))).toBe(false);
   expect(document.activeElement).toBe(mobileInput);
 });
+
+it("焦点在右侧工作区时打字和缩放键不被抢回输入框", () => {
+  render(
+    <>
+      <div data-workspace-panel="true">
+        <div tabIndex={0} data-testid="viewport" />
+      </div>
+      <Composer session={session} />
+    </>,
+  );
+  const viewport = screen.getByTestId("viewport");
+  viewport.focus();
+  fireEvent.keyDown(viewport, { key: "+" });
+  expect(document.activeElement).toBe(viewport);
+});

@@ -70,7 +70,7 @@ function shouldKeepCurrentFocus(inputEl: HTMLTextAreaElement | null): boolean {
   }
   return Boolean(
     active.closest(
-      'aside, [role="search"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-mesh-popover]',
+      'aside, [data-workspace-panel], [role="search"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-mesh-popover]',
     ),
   );
 }
