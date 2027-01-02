@@ -6,7 +6,7 @@ import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { SearchableSelect } from "../../components/SearchableSelect";
-import { relAgo } from "../../lib/format";
+import { relAgo, relCompact } from "../../lib/format";
 import { SIZE, usePrefs } from "../../state/prefs";
 import type { GitBranchInfo, Session } from "../../state/types";
 import { useDismiss, useNow, useSplitPaneDrag } from "../hooks";
@@ -559,14 +559,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                                     {inlineRef.label}
                                   </span>
                                 ) : null}
-                                <span className={styles.commitMeta}>
-                                  {commit.author} · {age}
+                                <span className={styles.commitAge}>
+                                  {relCompact(commit.timestamp, now)}
                                 </span>
-                                <Icon
-                                  name={isExpanded ? "chevD" : "chevR"}
-                                  size={12}
-                                  className={styles.commitChev}
-                                />
                               </div>
                               {!splitGit && compactRefs.length > 0 ? (
                                 <div className={styles.refRow}>
