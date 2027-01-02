@@ -59,10 +59,6 @@
   padding: 4px 6px 14px;
 }
 
-:global([data-split-workbench="true"]) .size {
-  display: none;
-}
-
 .rowWrap {
   display: flex;
   align-items: center;
@@ -175,7 +171,7 @@
   white-space: nowrap;
 }
 
-.size {
+.loading {
   flex: none;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);

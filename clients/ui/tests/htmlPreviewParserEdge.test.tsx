@@ -220,6 +220,7 @@ describe("预览大纲、双缓冲竞态与超大行号收敛", () => {
       filePath: "src/a.ts",
       binary: false,
       truncated: false,
+      size: 0,
       isExternal: false,
       canDiff: false,
       hasRichPreview: false,

@@ -428,6 +428,7 @@ export function FilePreviewPane(props: {
         binary={isBinary}
         truncated={file.truncated && !isBinary && effectiveViewMode === "preview"}
         canCopyAll={!hasMore}
+        size={file.size}
         isExternal={isExternal}
         deleted={props.deleted}
         gitStatus={gitStatus}

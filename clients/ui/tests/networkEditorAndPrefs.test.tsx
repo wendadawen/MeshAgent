@@ -179,6 +179,7 @@ describe("外部编辑器入口", () => {
         filePath="/tmp/external-notes.md"
         binary={false}
         truncated={false}
+        size={0}
         isExternal
         canDiff={false}
         hasRichPreview={false}

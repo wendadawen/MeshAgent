@@ -11,13 +11,14 @@ import {
 import type { ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, InlineStepper } from "../../components/controls";
-import { MenuItem, Popover } from "../../components/overlays";
+import { MenuItem, MenuTitle, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
 import { useIsLocalHub } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
 import type { OutlineSymbol } from "../../lib/codeOutline";
+import { formatBytes } from "../../lib/format";
 import { useDismiss, useNarrow } from "../hooks";
 import { CodeOutlinePopover } from "./CodeOutlinePopover";
 import type { ReviewSessionContext } from "./fileReviewHelpers";
@@ -33,6 +34,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   filePath: string;
   binary: boolean;
   truncated: boolean;
+  size: number;
   isExternal: boolean;
   deleted?: boolean;
   gitStatus?: string;
@@ -274,6 +276,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               onDismiss={dismissMore}
             >
               <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
+                {props.deleted ? null : <MenuTitle>{formatBytes(props.size)}</MenuTitle>}
                 {props.canDiff && props.viewMode !== "diff" ? (
                   <MenuItem
                     icon="branch"

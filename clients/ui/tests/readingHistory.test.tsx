@@ -391,6 +391,7 @@ describe("FilesTab 跨文件阅读历史快捷键、鼠标侧键与 VS Code 精�
         filePath="src/main.rs"
         binary={false}
         truncated={false}
+        size={0}
         isExternal={false}
         canDiff={false}
         hasRichPreview={false}
