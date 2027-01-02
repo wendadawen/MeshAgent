@@ -48,7 +48,7 @@ import {
   resetMruSessions,
 } from "../src/state/triage";
 import { clearComposerInsert, insertToComposer } from "../src/state/ui";
-import { stopUpdater } from "../src/state/updater";
+import { stopUpdater, useUpdater } from "../src/state/updater";
 import {
   createTestBridge,
   defaultHubReply,
@@ -345,10 +345,6 @@ describe("连接生命周期、主机切换防串台、back 与辅助模块", ()
       };
     };
     const [updStateGate, updConfigGate] = [deferred<UpdateState>(), deferred<UpdateConfig>()];
-    const checkUpdate1 = vi.fn(async (): Promise<UpdateState> => ({
-      status: "up_to_date",
-      current: "1.0.0",
-    }));
     const h1 = createTestBridge({
       capabilities: { canAutoUpdate: true },
       subscribe: track(0),
@@ -356,7 +352,6 @@ describe("连接生命周期、主机切换防串台、back 与辅助模块", ()
       onHostResume: track(2),
       getUpdateState: () => updStateGate.promise,
       getUpdateConfig: () => updConfigGate.promise,
-      checkUpdate: checkUpdate1,
     });
     const h2 = createTestBridge({ subscribe: track(3) });
 
@@ -370,7 +365,7 @@ describe("连接生命周期、主机切换防串台、back 与辅助模块", ()
     updStateGate.resolve({ status: "idle", current: "1.0.0" });
     updConfigGate.resolve({ mode: "auto", customUrl: "", autoCheck: true });
     await flushMicrotasks();
-    expect(checkUpdate1).not.toHaveBeenCalled();
+    expect(useUpdater.getState().state.current).not.toBe("1.0.0");
 
     await vi.advanceTimersByTimeAsync(500);
     expect(writeShell).not.toHaveBeenCalled();

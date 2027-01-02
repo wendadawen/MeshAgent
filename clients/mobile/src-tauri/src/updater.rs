@@ -10,10 +10,10 @@ use mesh_connector::BRIDGE_EVENT_NAME;
 use mesh_protocol::{ErrorCode, ErrorPayload, PROTOCOL_VERSION};
 use mesh_updater::{
     EMBEDDED_PUBKEY, ProbeOutcome, SetUpdateConfigInput, UPDATES_CACHE_DIR, UiCheckRequest,
-    UiPlatform, UpdateKind, UpdateStateDto, UpdaterConfig, UpdaterCore, VerifiedAndroidRelease,
-    VerifiedUiRelease, apply_config_in_dir, check_android_update, check_native_then_ui,
-    cleanup_stale_apks, download_verified_apk, github_repo, is_same_version, load_config_in_dir,
-    verify_cached_apk, verify_cached_ui_bundle,
+    UiPlatform, UpdateErrorReason, UpdateKind, UpdateStateDto, UpdateTarget, UpdaterConfig,
+    UpdaterCore, VerifiedAndroidRelease, VerifiedUiRelease, apply_config_in_dir,
+    check_android_update, check_native_then_ui, cleanup_stale_apks, download_verified_apk,
+    github_repo, is_same_version, load_config_in_dir, verify_cached_apk, verify_cached_ui_bundle,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -52,9 +52,11 @@ pub(crate) fn publish_update_error<T>(
     state: &UpdaterCore<T>,
     current: String,
     code: ErrorCode,
+    reason: UpdateErrorReason,
+    target: UpdateTarget,
     message: String,
 ) -> ErrorPayload {
-    let message = state.publish_error(current, message, |event| {
+    let message = state.publish_error(current, reason, Some(target), message, |event| {
         let _ = app.emit(BRIDGE_EVENT_NAME, event);
     });
     ErrorPayload::new(code, message)
@@ -93,6 +95,15 @@ impl PendingMobileRelease {
         match self {
             Self::Native(_) => UpdateKind::Native,
             Self::Ui(_) => UpdateKind::Ui,
+        }
+    }
+
+    /// 移动端清单不向前端提供协议版本，与可更新状态一致。
+    pub(crate) fn target(&self) -> UpdateTarget {
+        UpdateTarget {
+            version: self.version().to_owned(),
+            protocol_version: None,
+            update_kind: self.update_kind(),
         }
     }
 }
@@ -172,12 +183,22 @@ async fn apply_check_outcome(
             if let Some(message) = official_error {
                 return state
                     .with_pending(|p| p.map(|item| pending_display_state(current.clone(), item)))
-                    .unwrap_or(UpdateStateDto::Error { current, message });
+                    .unwrap_or(UpdateStateDto::Error {
+                        current,
+                        message,
+                        reason: UpdateErrorReason::Check,
+                        target: None,
+                    });
             }
             state.set_pending(None);
             UpdateStateDto::UpToDate { current }
         }
-        Err(message) => UpdateStateDto::Error { current, message },
+        Err(message) => UpdateStateDto::Error {
+            current,
+            message,
+            reason: UpdateErrorReason::Check,
+            target: None,
+        },
     }
 }
 
@@ -247,6 +268,75 @@ pub fn spawn_startup_cleanup(app: AppHandle) {
     });
 }
 
+async fn probe_mobile_update(
+    native_ver: &str,
+    effective_ver: &str,
+    cfg: &UpdaterConfig,
+) -> Result<ProbeOutcome<PendingMobileRelease>, String> {
+    let ui_req = UiCheckRequest {
+        repo: github_repo(),
+        pubkey_base64: EMBEDDED_PUBKEY,
+        platform: UiPlatform::Android,
+        native_version: native_ver,
+        effective_version: effective_ver,
+        protocol_version: PROTOCOL_VERSION,
+    };
+    check_native_then_ui(
+        check_android_update(github_repo(), EMBEDDED_PUBKEY, native_ver, cfg),
+        ui_req,
+        cfg,
+        PendingMobileRelease::Native,
+        PendingMobileRelease::Ui,
+    )
+    .await
+}
+
+/// 启动检查是否该跳过：已经提示或正在处理某个版本时不重查。
+fn has_pending_update(state: &UpdateStateDto) -> bool {
+    matches!(
+        state,
+        UpdateStateDto::Available { .. }
+            | UpdateStateDto::Downloading { .. }
+            | UpdateStateDto::Ready { .. }
+            | UpdateStateDto::WaitingIdle { .. }
+            | UpdateStateDto::Installing { .. }
+    )
+}
+
+/// 启动检查（与桌面端一致）：受自动检查开关控制，只在发现新版本时提示，失败和已最新不打扰。
+pub fn spawn_startup_check(app: AppHandle) {
+    // 应用内更新只支持 Android。
+    if !cfg!(target_os = "android") {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<UpdaterState>();
+        let cfg = load_update_config(&app).await;
+        let native_ver = mobile_app_version(&app);
+        let ui_bundle = app.state::<ActiveMobileUiBundle>();
+        let current = mobile_effective_version(&app, &ui_bundle);
+        if !cfg.auto_check || has_pending_update(&state.snapshot(&current)) {
+            return;
+        }
+        // 联网检查不占操作锁，避免挡住用户手动检查；写结果前再确认没人抢先。
+        let outcome = probe_mobile_update(&native_ver, &current, &cfg).await;
+        if !matches!(outcome, Ok(ProbeOutcome::Found { .. })) {
+            return;
+        }
+        let Some(_guard) = state.try_lock_operation() else {
+            return;
+        };
+        if mobile_effective_version(&app, &ui_bundle) != current
+            || has_pending_update(&state.snapshot(&current))
+        {
+            return;
+        }
+        let dest_dir = update_cache_dir(&app);
+        let next = apply_check_outcome(&state, current, outcome, dest_dir.as_deref()).await;
+        publish_update_state(&app, &state, next);
+    });
+}
+
 #[tauri::command]
 pub async fn mesh_update_check(
     app: AppHandle,
@@ -270,22 +360,7 @@ pub async fn mesh_update_check(
     );
 
     let cfg = load_update_config(&app).await;
-    let ui_req = UiCheckRequest {
-        repo: github_repo(),
-        pubkey_base64: EMBEDDED_PUBKEY,
-        platform: UiPlatform::Android,
-        native_version: &native_ver,
-        effective_version: &effective_ver,
-        protocol_version: PROTOCOL_VERSION,
-    };
-    let outcome = check_native_then_ui(
-        check_android_update(github_repo(), EMBEDDED_PUBKEY, &native_ver, &cfg),
-        ui_req,
-        &cfg,
-        PendingMobileRelease::Native,
-        PendingMobileRelease::Ui,
-    )
-    .await;
+    let outcome = probe_mobile_update(&native_ver, &effective_ver, &cfg).await;
     let dest_dir = update_cache_dir(&app);
     let next = apply_check_outcome(&state, effective_ver, outcome, dest_dir.as_deref()).await;
     Ok(publish_update_state(&app, &state, next))
@@ -313,12 +388,15 @@ pub async fn mesh_update_install(
         ));
     };
     let Some(dest_dir) = update_cache_dir(&app) else {
+        let target = pending.release.target();
         state.set_pending(Some(pending));
         return Err(publish_update_error(
             &app,
             &state,
             current,
             ErrorCode::Storage,
+            UpdateErrorReason::Download,
+            target,
             "无法定位更新缓存目录".into(),
         ));
     };
@@ -395,6 +473,8 @@ async fn install_mobile_apk(
                 state,
                 current,
                 ErrorCode::Transport,
+                UpdateErrorReason::Download,
+                pending.release.target(),
                 message,
             ));
         }
@@ -407,6 +487,8 @@ async fn install_mobile_apk(
             state,
             current,
             ErrorCode::Storage,
+            UpdateErrorReason::Download,
+            pending.release.target(),
             "下载的安装包路径无效".into(),
         ));
     };

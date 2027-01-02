@@ -1,7 +1,6 @@
 // 纯工具函数（lib/format、systemMessage、bytes、clipboard、concurrency）与 linkRouter / errors 边界回归测试。
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { UpdateState } from "../src/bridge/interface";
 import {
   base64ToBytes,
   isCanonicalBase64,
@@ -468,22 +467,7 @@ describe("updater 状态机与桥接契约回归", () => {
     vi.restoreAllMocks();
   });
 
-  it("getUpdateConfig 失败不偷偷自动检查；迟到 check 不覆盖 downloading，ready 清除 dismissedVersion", async () => {
-    const autoCheckSpy = vi.fn(async (): Promise<UpdateState> => ({
-      status: "up_to_date",
-      current: "0.7.0",
-    }));
-    await initUpdater(
-      createTestBridge({
-        capabilities: { canAutoUpdate: true },
-        getUpdateState: async () => ({ status: "idle", current: "0.7.0" }),
-        getUpdateConfig: async () => Promise.reject(new Error("config read failed")),
-        checkUpdate: autoCheckSpy,
-      }).bridge,
-    );
-    expect(autoCheckSpy).not.toHaveBeenCalled();
-    expect(useUpdater.getState().state.status).toBe("idle");
-
+  it("迟到 check 不覆盖 downloading，ready 清除 dismissedVersion", async () => {
     const [checkGate, installGate] = [
       deferred<{ status: "up_to_date"; current: string }>(),
       deferred<void>(),

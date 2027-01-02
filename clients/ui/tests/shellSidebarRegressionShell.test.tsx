@@ -80,7 +80,6 @@ function resetUpdater(current = "0.8.50") {
     dismissedVersion: null,
     checking: false,
     installing: false,
-    actionPhase: null,
   });
 }
 
@@ -358,6 +357,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         status: "error",
         current: "0.8.46",
         message: "network timeout",
+        reason: "check",
       }),
       checkUpdate,
     });
@@ -380,14 +380,28 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     expect(useUpdater.getState().checking).toBe(false);
 
     // 忽略同文案错误后，新 checking 周期清理屏蔽并重新展示
-    act(() => onUpdateEvent({ status: "error", current: "0.8.46", message: "network timeout" }));
+    act(() =>
+      onUpdateEvent({
+        status: "error",
+        current: "0.8.46",
+        message: "network timeout",
+        reason: "check",
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "忽略" }));
     expect(screen.queryByText("检查更新失败：network timeout")).toBeNull();
     expect(useUpdater.getState().dismissedVersion).toBe("network timeout");
 
     act(() => onUpdateEvent({ status: "checking", current: "0.8.46" }));
     expect(useUpdater.getState().dismissedVersion).toBeNull();
-    act(() => onUpdateEvent({ status: "error", current: "0.8.46", message: "network timeout" }));
+    act(() =>
+      onUpdateEvent({
+        status: "error",
+        current: "0.8.46",
+        message: "network timeout",
+        reason: "check",
+      }),
+    );
     expect(screen.getByText("检查更新失败：network timeout")).toBeTruthy();
 
     // 重复推送已忽略的同版本 available 不重置 dismissedVersion
@@ -399,7 +413,7 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
     expect(useUpdater.getState().dismissedVersion).toBe("0.9.0");
   });
 
-  it("installUpdate/checkForUpdates/静默检查 reject 后复位状态并解锁 UI", async () => {
+  it("installUpdate/checkForUpdates reject 后复位状态并解锁 UI", async () => {
     let failMode: "downloading" | "installing" = "downloading";
     await setupUpdater({
       getUpdateState: async () => ({
@@ -439,11 +453,10 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         status: "error",
         current: "0.8.46",
         message: "socket closed",
+        reason: "download",
         version: "0.9.0",
-        protocolVersion: null,
       }),
     );
-    expect(useUpdater.getState().actionPhase).toBe("download");
     expect(screen.getByRole("combobox", { name: "下载线路" })).toHaveProperty("disabled", false);
 
     failMode = "installing";
@@ -453,11 +466,10 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         status: "error",
         current: "0.8.46",
         message: "write denied",
+        reason: "install",
         version: "0.9.0",
-        protocolVersion: null,
       }),
     );
-    expect(useUpdater.getState().actionPhase).toBe("install");
 
     await act(() => checkForUpdates());
     await waitFor(() =>
@@ -465,36 +477,27 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
         status: "error",
         current: "0.8.46",
         message: "dns failed",
+        reason: "check",
       }),
     );
-    expect(useUpdater.getState().actionPhase).toBe("check");
     expect(screen.getByRole("button", { name: "检查更新" })).toHaveProperty("disabled", false);
     view.unmount();
-
-    // 静默检查进入 checking 后 reject 复位为 idle
-    await setupUpdater({
-      getUpdateState: async () => ({ status: "idle", current: "0.8.46" }),
-      getUpdateConfig: async () => ({ mode: "auto", customUrl: "", autoCheck: true }),
-      checkUpdate: async () => {
-        onUpdateEvent({ status: "checking", current: "0.8.46" });
-        throw new Error("offline");
-      },
-    });
-    expect(useUpdater.getState().state).toEqual({ status: "idle", current: "0.8.46" });
-    expect(useUpdater.getState().actionPhase).toBeNull();
   });
 
   it("失败原因已带前缀时不重复拼接", () => {
     useUpdater.setState({
-      state: { status: "error", current: "0.8.50", message: "检查更新失败" },
-      actionPhase: "check",
+      state: { status: "error", current: "0.8.50", message: "检查更新失败", reason: "check" },
     });
     const hook = renderHook(() => useUpdateAction());
     expect(hook.result.current.errorMessage).toBe("检查更新失败");
     act(() =>
       useUpdater.setState({
-        state: { status: "error", current: "0.8.50", message: "下载安装更新失败：磁盘已满" },
-        actionPhase: "download",
+        state: {
+          status: "error",
+          current: "0.8.50",
+          message: "下载安装更新失败：磁盘已满",
+          reason: "download",
+        },
       }),
     );
     expect(hook.result.current.errorMessage).toBe("下载安装更新失败：磁盘已满");

@@ -22,7 +22,9 @@ use crate::commands::{
     should_reset_on_window_destroyed,
 };
 use crate::ui_bundle::ActiveMobileUiBundle;
-use crate::updater::{UpdaterState, mobile_app_version, spawn_startup_cleanup};
+use crate::updater::{
+    UpdaterState, mobile_app_version, spawn_startup_check, spawn_startup_cleanup,
+};
 
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -154,6 +156,8 @@ fn attach_main_window_to_activity(handle: &AppHandle, activity_id: i32) {
             {
                 ui_store.arm_confirm_watchdog(handle.clone(), dir);
             }
+            // 进程保活时重新打开应用只会重建页面，这里补一次启动检查。
+            spawn_startup_check(handle.clone());
         }
         Err(err) => {
             tracing::error!(
@@ -347,6 +351,7 @@ pub fn run() {
                 Arc::clone(&notifier),
             );
             spawn_startup_cleanup(app.handle().clone());
+            spawn_startup_check(app.handle().clone());
 
             let forward_app = app.handle().clone();
             tauri::async_runtime::spawn(run_event_forwarder(

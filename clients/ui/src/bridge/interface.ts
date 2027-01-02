@@ -124,6 +124,9 @@ export interface InstallUpdateOptions {
 /** 更新包类型：原生完整包（需重启/安装）或共享前端界面热更包（免重启原地生效）。 */
 export type UpdateKind = "native" | "ui";
 
+/** 更新失败原因（原生端给出）。 */
+export type UpdateErrorReason = "check" | "download" | "install" | "not_applied";
+
 /** 客户端应用内更新状态快照。 */
 export type UpdateState =
   | { status: "idle"; current: string }
@@ -158,6 +161,7 @@ export type UpdateState =
       status: "error";
       current: string;
       message: string;
+      reason: UpdateErrorReason;
       version?: string;
       protocolVersion?: number | null;
       updateKind?: UpdateKind;

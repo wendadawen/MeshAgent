@@ -1,36 +1,13 @@
-// 更新横幅与关于页共用：错误分阶段识别、安装与中断确认（actionPhase 单一真源由 state/updater.ts 维护）。
+// 更新横幅与关于页共用：错误提示、安装与中断确认（失败原因由原生端给出）。
 
 import { useEffect, useState } from "react";
 import type { InstallUpdateOptions, LocalHubStatus, UpdateState } from "../bridge/interface";
 import { isOnThisMachine } from "../state/localHub";
 import { runningWorkOf, type RunningWork } from "../state/sessionIndex";
 import { useMesh } from "../state/store";
-import {
-  cancelDeferredUpdate,
-  installUpdate,
-  isInstallNotAppliedError,
-  useUpdater,
-  type UpdateActionPhase,
-} from "../state/updater";
+import { cancelDeferredUpdate, installUpdate, useUpdater } from "../state/updater";
 
 type UpdateErrorPhase = "not_applied" | "check" | "download";
-
-const DOWNLOAD_ERR_RE = /下载|安装|写入|缓存目录|只读|写权限|SHA-256|安装包|更新包|APK/i;
-const CHECK_ERR_RE = /检查更新|更新清单|公钥|探测失败/i;
-
-/** 判定更新错误归属阶段：防循环未生效 / 检查阶段 / 下载安装阶段（默认读取 store 单一真源 actionPhase）。 */
-export function classifyUpdateError(
-  update: Extract<UpdateState, { status: "error" }>,
-  phaseHint: UpdateActionPhase | null = useUpdater.getState().actionPhase,
-): UpdateErrorPhase {
-  if (isInstallNotAppliedError(update)) return "not_applied";
-  if (phaseHint === "download" || phaseHint === "install") return "download";
-  if (phaseHint === "check") return "check";
-  if (DOWNLOAD_ERR_RE.test(update.message) && !CHECK_ERR_RE.test(update.message)) {
-    return "download";
-  }
-  return "check";
-}
 
 /** 按阶段格式化错误提示文案（防循环提示保留原生全文，避免重复拼接同类失败前缀）。 */
 function formatUpdateError(
@@ -49,18 +26,6 @@ function formatUpdateError(
     return msg;
   }
   return `${prefix}：${msg}`;
-}
-
-/** 从更新状态中安全读取可选协议版本号（兼容 error 态后续携带 protocolVersion 字段）。 */
-function readUpdateProtocolVersion(update: UpdateState): number | null {
-  if (update.status === "ready" || update.status === "available") {
-    return update.protocolVersion ?? null;
-  }
-  if (update.status === "error" && "protocolVersion" in update) {
-    const proto = (update as { protocolVersion?: unknown }).protocolVersion;
-    return typeof proto === "number" && Number.isFinite(proto) ? proto : null;
-  }
-  return null;
 }
 
 /** 重启本机 Hub 会中断的任务；`total` 为 null 表示本机没有给出任务数。 */
@@ -105,24 +70,20 @@ export function useUpdateAction() {
   const update = useUpdater((s) => s.state);
   const checking = useUpdater((s) => s.checking);
   const installing = useUpdater((s) => s.installing);
-  const actionPhase = useUpdater((s) => s.actionPhase);
   const localHub = useMesh((s) => s.localHub);
   const { work, live } = useLocalWork();
   const [confirmFor, setConfirmFor] = useState<string | null>(null);
 
+  // 安装失败与下载失败的提示和重试方式相同。
   const errorPhase: UpdateErrorPhase | null =
-    update.status === "error" ? classifyUpdateError(update, actionPhase) : null;
+    update.status !== "error" ? null : update.reason === "install" ? "download" : update.reason;
   const errorMessage =
     update.status === "error" && errorPhase ? formatUpdateError(update, errorPhase) : null;
-  const canRetryInstall =
-    update.status === "error" &&
-    errorPhase === "download" &&
-    !update.message.includes("请先检查更新") &&
-    !update.message.includes("官方发布仓库");
-  const canInstall = update.status === "ready" || update.status === "available" || canRetryInstall;
+  const canInstall =
+    update.status === "ready" || update.status === "available" || errorPhase === "download";
 
   // 只有原生包与运行中的本机 Hub 协议不同，才需要重启 Hub；其余更新都不影响任务。
-  const releaseProto = readUpdateProtocolVersion(update);
+  const releaseProto = "protocolVersion" in update ? (update.protocolVersion ?? null) : null;
   const hubProto = localHub.protocolVersion ?? null;
   const isUiHotUpdate = "updateKind" in update && update.updateKind === "ui";
   const restartsHub =

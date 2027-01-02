@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use mesh_protocol::ErrorCode;
 use mesh_updater::{
-    InstallRecordOutcome, UpdateStateDto, evaluate_install_record_in_dir, now_unix_ms,
+    InstallRecordOutcome, UpdateErrorReason, UpdateKind, UpdateStateDto, UpdateTarget,
+    evaluate_install_record_in_dir, now_unix_ms,
 };
 use tokio::sync::watch;
 
@@ -114,11 +115,16 @@ impl UpdaterManager {
             true
         };
         if matched {
+            let target = self
+                .core
+                .with_pending(|p| p.map(|item| item.release.target()));
             let _ = self.publish_if(
                 |cur| matches!(cur, Some(UpdateStateDto::WaitingIdle { .. })),
                 UpdateStateDto::Error {
                     current: self.effective_version(),
                     message,
+                    reason: UpdateErrorReason::Install,
+                    target,
                 },
             );
         }
@@ -229,10 +235,20 @@ pub(super) fn start_background_scheduler(mgr: Arc<UpdaterManager>) {
         )
         .await;
         let resume_hub = outcome.resume_local_hub();
-        if let InstallRecordOutcome::Suppressed { message, .. } = outcome {
+        if let InstallRecordOutcome::Suppressed {
+            record, message, ..
+        } = outcome
+        {
             mgr.publish(UpdateStateDto::Error {
                 current: mgr.config.app_version.clone(),
                 message,
+                reason: UpdateErrorReason::NotApplied,
+                // 安装记录只有整包更新会写。
+                target: Some(UpdateTarget {
+                    version: record.target_version,
+                    protocol_version: None,
+                    update_kind: UpdateKind::Native,
+                }),
             });
         }
         if resume_hub {

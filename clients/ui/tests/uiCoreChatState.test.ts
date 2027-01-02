@@ -330,10 +330,6 @@ describe("UI state 核心缺陷回归", () => {
     // saveUpdateConfig 串行排队且不会被迟到的 initUpdater getUpdateConfig 回包覆盖。
     const initCfgD = deferred<UpdateConfig>();
     const initStateD = deferred<UpdateState>();
-    const checkUpdate = vi.fn(async (): Promise<UpdateState> => ({
-      status: "idle",
-      current: "1.0.0",
-    }));
     const save1D = deferred<UpdateConfig>();
     const save2D = deferred<UpdateConfig>();
     const savedInputs: Array<{ mode: string; customUrl: string; autoCheck: boolean }> = [];
@@ -341,7 +337,6 @@ describe("UI state 核心缺陷回归", () => {
       capabilities: { canAutoUpdate: true },
       getUpdateConfig: () => initCfgD.promise,
       getUpdateState: () => initStateD.promise,
-      checkUpdate,
       setUpdateConfig: (input) => {
         savedInputs.push(input);
         return savedInputs.length === 1 ? save1D.promise : save2D.promise;
@@ -379,10 +374,9 @@ describe("UI state 核心缺陷回归", () => {
     });
     await Promise.all([pSave1, pSave2]);
 
-    // 迟到的初始化状态不得覆写已保存的配置，也不能按旧开关启动检查。
+    // 迟到的初始化状态不得覆写已保存的配置。
     initStateD.resolve({ status: "idle", current: "1.0.0" });
     await pInit;
-    expect(checkUpdate).not.toHaveBeenCalled();
     expect(useUpdater.getState().config).toMatchObject({
       mode: "custom",
       customUrl: "https://mirror.example",

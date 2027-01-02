@@ -3,7 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use mesh_protocol::{ErrorCode, PROTOCOL_VERSION};
-use mesh_updater::{ProbeOutcome, UpdateStateDto, VerifiedDesktopRelease};
+use mesh_updater::{
+    ProbeOutcome, UpdateErrorReason, UpdateKind, UpdateStateDto, VerifiedDesktopRelease,
+};
 use tokio::sync::mpsc;
 use url::Url;
 
@@ -188,6 +190,29 @@ fn install_strategy_defers_on_protocol_mismatch_and_stops_when_idle_or_forced() 
         decide_install_strategy(&idle, Some(PROTOCOL_VERSION + 1), InstallOptions::default()),
         InstallStrategy::StopAndRestartHub
     );
+}
+
+#[tokio::test]
+async fn failed_install_reports_target_and_retries_the_same_version() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let (mgr, _events) = test_manager(&dir);
+    mgr.core.set_pending(Some(PendingDesktopUpdate {
+        release: test_release("0.11.0")?,
+        cached_path: None,
+    }));
+    // 测试环境没有可覆盖的应用包，安装必然在下载前失败。
+    for _ in 0..2 {
+        assert!(mgr.install_manual(InstallOptions::default()).await.is_err());
+        assert!(matches!(
+            mgr.state_snapshot(),
+            UpdateStateDto::Error {
+                reason: UpdateErrorReason::Install,
+                target: Some(target),
+                ..
+            } if target.version == "0.11.0" && target.update_kind == UpdateKind::Native
+        ));
+    }
+    Ok(())
 }
 
 #[test]
