@@ -19,6 +19,7 @@ pub(super) async fn perform(shared: &Shared, ctrl: &TurnCtrl, text: &str) -> Out
             let outcome = match step {
                 "[ask_question]" => question_turn(shared, ctrl).await,
                 "[need_approval]" => approval_turn(shared, ctrl, step).await,
+                "[slow]" => slow_turn(shared, ctrl, step).await,
                 chunk => {
                     if !send(
                         shared,

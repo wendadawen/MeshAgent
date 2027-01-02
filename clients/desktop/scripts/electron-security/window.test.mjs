@@ -29,6 +29,8 @@ const stubs = {
 
 test("多屏窗口可达，首帧前关闭不再显示，退出等待页面保存",async t=>{
   t.mock.timers.enable({apis:["setTimeout"]});
+  // 桌面端只发 Mac：关窗只隐藏是 Mac 的行为，CI 在 Linux 上也按它验证。
+  t.mock.property(process,"platform","darwin");
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mesh-window-"));
   const events=[];
   const app=Object.assign(new EventEmitter(),{
