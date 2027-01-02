@@ -18,7 +18,7 @@ import { usePrefs } from "../src/state/prefs";
 import { clearQueueHeld, getQueueSeq, setQueueHeld, useQueueHeld } from "../src/state/queueMeta";
 import { bumpHubEpoch, setBridge } from "../src/state/rpc";
 import { resumeQueue } from "../src/state/sessionOps";
-import { ingest, loadingBuffers, resumeVisibleTimeline, useMesh } from "../src/state/store";
+import { ingest, loadingBuffers, useMesh } from "../src/state/store";
 import { isSessionStreamWatched } from "../src/state/streamWatch";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
 import { reconcilePending } from "../src/state/timelineHelpers";
@@ -68,7 +68,7 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
     vi.restoreAllMocks();
   });
 
-  it("P1-2: 离线缓存持续更新（ingest / resumeVisibleTimeline / startChat / switchSessionAgent）与静态收尾归一化", async () => {
+  it("P1-2: 离线缓存持续更新（ingest / startChat / switchSessionAgent）与静态收尾归一化", async () => {
     const s1 = sess("s1", "主会话");
     const s2 = sess("s2", "后台会话");
     const created = sess("s-new", "新建会话", { updated_at: 500 });
@@ -139,23 +139,6 @@ describe("状态同步、离线缓存与交互基础契约回归", () => {
       const toolPart = midTurn.parts.find((p) => p.kind === "tool");
       expect(toolPart?.kind === "tool" ? toolPart.ok : null).toBe(false);
     }
-
-    // 2. 后台会话 s2 在不可见时缓存增量，切回可见调用 resumeVisibleTimeline 后落盘时间线快照
-    ingest([
-      env(20, "s2", { type: "user_message", text: "后台提问", images: [] }),
-      env(21, "s2", { type: "turn_started", turn_id: "t2", kind: "chat" }),
-      env(22, "s2", { type: "text_delta", text: "后台回答" }),
-      env(23, "s2", testTurnFinished("t2", true)),
-    ]);
-    await flushOfflineCacheWrites();
-    expect(mem.timelines.has("hub-a\0s2")).toBe(false);
-
-    useMesh.setState({ activeId: "s2" });
-    resumeVisibleTimeline();
-    await flushOfflineCacheWrites();
-    const s2Snap = await readTimelineCache("hub-a", "s2");
-    expect(s2Snap?.timeline.entries).toHaveLength(2);
-    expect(s2Snap?.timeline.open).toBeNull();
 
     // 3. startChat 与 switchSessionAgent 更新会话列表壳缓存
     openNewChat({ dir: "/repo" });

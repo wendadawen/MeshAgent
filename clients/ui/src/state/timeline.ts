@@ -22,6 +22,7 @@ import {
   openTurn,
   prependOlderPage,
 } from "./timelinePrepend";
+export { keepEarlier, startsClean } from "./timelinePrepend";
 import { markPreBlocked, recordStreamTiming } from "./timing";
 import type { Entry, Part, Timeline, TurnEntry, OrphanDecision } from "./types";
 

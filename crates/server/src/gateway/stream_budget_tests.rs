@@ -210,6 +210,7 @@ async fn heavy_reads_fail_fast_without_starving_control_requests()
                 &conn,
                 &emergency,
                 &heavy,
+                0,
                 ClientFrame::Request { id, command: cmd },
             )
             .await
@@ -236,6 +237,7 @@ async fn heavy_reads_fail_fast_without_starving_control_requests()
             &conn,
             &emergency,
             &heavy,
+            0,
             ClientFrame::Request {
                 id: 200,
                 command: focus,
@@ -261,6 +263,7 @@ async fn heavy_reads_fail_fast_without_starving_control_requests()
             &conn,
             &emergency,
             &heavy,
+            0,
             ClientFrame::Request {
                 id: 201,
                 command: approve,
@@ -287,6 +290,7 @@ async fn heavy_reads_fail_fast_without_starving_control_requests()
             &conn,
             &emergency,
             &heavy,
+            0,
             ClientFrame::Request {
                 id: 202,
                 command: search.clone(),
@@ -313,6 +317,7 @@ async fn heavy_reads_fail_fast_without_starving_control_requests()
             &conn,
             &emergency,
             &heavy,
+            0,
             ClientFrame::Request {
                 id: 203,
                 command: search,

@@ -26,7 +26,6 @@ import { bindDesktopBrowser } from "./desktopBrowser";
 import { dropHubDrafts, switchHubDrafts } from "./drafts";
 import { fail, reportError } from "./errors";
 import { bindHubFocusSync } from "./focusSync";
-import { NARROW_MEDIA_QUERY } from "../lib/format";
 import {
   clearLinkIdentity,
   clearHubFlights,
@@ -48,7 +47,7 @@ import { clearQueueHeld } from "./queueMeta";
 import { clearReconnectGrace, transitionReconnectGrace } from "./reconnectGrace";
 import * as rpc from "./rpc";
 import { clearPinnedTop, clearSessionMergeState, onSessionsDropped } from "./sessionIndex";
-import { loadingBuffers, resumeVisibleTimeline, toast, useMesh } from "./store";
+import { loadingBuffers, toast, useMesh } from "./store";
 import { invalidateAllHydrations } from "./timelineCache";
 import { initUpdater, onUpdateEvent, stopUpdater } from "./updater";
 import { resetComposerInserts } from "./ui";
@@ -176,8 +175,6 @@ export function startConnection(b: ClientBridge): () => void {
   });
   const offBack = b.onBackRequest(dispatchBack);
   const offBrowser = bindDesktopBrowser(b);
-  const narrow = window.matchMedia?.(NARROW_MEDIA_QUERY);
-  narrow?.addEventListener?.("change", resumeVisibleTimeline);
   const offPrefs = bindNotifyPrefs(b);
   const offTheme = bindSystemThemeSync(b);
   const offActiveSession = bindActiveSessionSync(b);
@@ -215,7 +212,6 @@ export function startConnection(b: ClientBridge): () => void {
   const offResume = b.onHostResume((info) => {
     if (!rpc.isGeneration(gen)) return;
     offHubFocus.onHostResume();
-    resumeVisibleTimeline();
     const { hubId, connection } = useMesh.getState();
     if (!hubId) return;
     recoverActiveSessionOnResume();
@@ -260,7 +256,6 @@ export function startConnection(b: ClientBridge): () => void {
     offActiveSession();
     offTheme();
     offPrefs();
-    narrow?.removeEventListener?.("change", resumeVisibleTimeline);
     offBack();
     offBrowser();
     offResume();

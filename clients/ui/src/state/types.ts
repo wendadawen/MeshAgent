@@ -211,6 +211,8 @@ export interface Timeline {
   lastSeq: number;
   /** 是否已向 Hub 拉取过初始历史。 */
   loaded: boolean;
+  /** 来自离线快照，正文和图片可能被截短，只用于等待期间显示。 */
+  fromCache?: true;
   /** 服务端是否还有更早的历史事件可向前加载。 */
   hasMore: boolean;
   /** 是否正在向前翻页加载更早消息。 */

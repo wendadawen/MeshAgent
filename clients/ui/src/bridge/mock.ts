@@ -145,7 +145,7 @@ export function createMockBridge(
       case "list_providers":
         return { type: "providers", providers: PROVIDERS };
       case "set_focus":
-        return { type: "ok" };
+        return { type: "focused", seq: 0 };
       case "search_sessions": {
         const q = command.query.trim().toLowerCase();
         if (!q) return { type: "search_sessions", hits: [] };

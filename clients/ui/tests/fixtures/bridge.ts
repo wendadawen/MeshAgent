@@ -119,6 +119,8 @@ export interface DefaultReplyContext {
 /** 为测试桩提供最常见的初始化只读指令默认回包。 */
 export function defaultHubReply(command: Command, ctx: DefaultReplyContext = {}): Reply {
   switch (command.type) {
+    case "set_focus":
+      return { type: "focused", seq: 0 };
     case "list_sessions":
       return { type: "sessions", sessions: ctx.sessions ?? [] };
     case "list_providers":
@@ -164,7 +166,8 @@ export function createTestBridge(overrides: TestBridgeOverrides = {}) {
     connect: noop,
     disconnect: noop,
     getHubState: async () => ({ state: "disconnected", reason: null }),
-    invoke: async () => ({ type: "ok" }),
+    invoke: async (_hubId, command) =>
+      command.type === "set_focus" ? { type: "focused", seq: 0 } : { type: "ok" },
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {

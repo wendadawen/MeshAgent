@@ -9,14 +9,6 @@ import { scanDetailsDepth } from "../src/components/markdownBlocks";
 import { useCopyFeedback } from "../src/components/asyncHooks";
 import { flushPersistedDrafts } from "../src/state/draftPersistence";
 import { usePrefs } from "../src/state/prefs";
-import { EMPTY_TIMELINE } from "../src/state/timeline";
-import {
-  applyTimelineBatch,
-  forgetTimelines,
-  pruneTimelines,
-  resumeTimeline,
-  trackPage,
-} from "../src/state/timelineCache";
 import { useMesh } from "../src/state/store";
 import { insertToComposer } from "../src/state/ui";
 import { needsWindowShift } from "../src/views/chat/chatScrollObserver";
@@ -27,7 +19,6 @@ import { saveDraftText } from "./fixtures/drafts";
 
 afterEach(() => {
   cleanup();
-  forgetTimelines();
   useMesh.setState({ hubId: null, drafts: {}, activeId: null });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -372,35 +363,6 @@ describe("markdown, mermaid, virtual lists and timeline cache fixes", () => {
     });
     expect(side.container.querySelector("[data-row='item-50']")).not.toBeNull();
     expect(side.container.querySelector("[data-row='item-0']")).toBeNull();
-  });
-
-  it("pruneTimelines 清理幽灵计数条目且 resumeTimeline 不重复累加无变更计数", () => {
-    const base = { ...EMPTY_TIMELINE, loaded: true, lastSeq: 10 };
-    trackPage(
-      "ghost",
-      [
-        {
-          seq: 1,
-          ts: 1,
-          session_id: "ghost",
-          event: { type: "text_delta", text: "x".repeat(100) },
-        },
-      ],
-      true,
-    );
-    const timelines = { live: base };
-    expect(pruneTimelines(timelines, "live")).toBe(timelines);
-
-    const dupBatch = [
-      {
-        seq: 5,
-        ts: 1,
-        session_id: "live",
-        event: { type: "text_delta" as const, text: "old" },
-      },
-    ];
-    expect(applyTimelineBatch("live", base, dupBatch, false)).toBe(base);
-    expect(resumeTimeline("live", base)).toBe(base);
   });
 
   it("DiffLines 支持多文件虚拟化且空转非空时同步写入 --diff-row-h，Markdown 无跨块定义流式结稿原地定稿", () => {

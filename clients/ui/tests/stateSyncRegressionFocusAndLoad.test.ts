@@ -17,15 +17,9 @@ import {
   confirmStreamWatchImmediate,
   isSessionStreamWatched,
   setStreamUnwatched,
-  shouldMarkUnwatchedStale,
 } from "../src/state/streamWatch";
 import { EMPTY_TIMELINE, foldEvents, prependOlderEvents } from "../src/state/timeline";
-import {
-  applyTimelineBatch,
-  forgetTimelines,
-  pruneTimelines,
-  trackPage,
-} from "../src/state/timelineCache";
+import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache";
 import { appendStream, reconcilePending, rollbackTurn } from "../src/state/timelineHelpers";
 import {
   EMPTY_TIMING,
@@ -142,7 +136,7 @@ describe("focusSync 与 streamWatch 回归", () => {
       narrowView: "chat",
       sessions: [s1, s2],
       timelines: {
-        s1: { ...EMPTY_TIMELINE, loaded: true, loadingMore: true },
+        s1: { ...EMPTY_TIMELINE, loaded: true, loadingMore: true, entries: [baseTurn()], open: 0 },
         s2: { ...EMPTY_TIMELINE, loaded: true, loadingMore: true },
       },
     });
@@ -166,7 +160,7 @@ describe("focusSync 与 streamWatch 回归", () => {
 
       gates[2]!.reject(new Error("stale ABA fail"));
       await flushMicrotasks();
-      gates.at(-1)!.resolve({ type: "ok" });
+      gates.at(-1)!.resolve({ type: "focused", seq: 0 });
       await flushMicrotasks();
       expect(isSessionStreamWatched("s1")).toBe(true);
     } finally {
@@ -183,6 +177,7 @@ describe("focusSync 与 streamWatch 回归", () => {
         if (cmd.type === "set_focus") {
           sent.push(cmd);
           if (failCount-- > 0) throw new Error("transient focus fail");
+          return { type: "focused", seq: 0 };
         }
         return { type: "ok" };
       },
@@ -233,21 +228,8 @@ describe("focusSync 与 streamWatch 回归", () => {
 });
 
 describe("timelineCache、timeline 与 timing 回归", () => {
-  it("applyTimelineBatch 与 shouldMarkUnwatchedStale 识别漏正文、放行纯元事件、标旧清 loadingMore 与 24 键剪枝", () => {
+  it("没订阅正文时有轮次动静就标为需重拉，纯元信息事件照常合并", () => {
     setStreamUnwatched();
-    const staleEvs = [
-      env(1, { type: "text_delta", text: "old" }),
-      tFin(2, "t1"),
-      tStart(3, "t2"),
-      tFin(4, "t2"),
-    ];
-    const cleanEvs = [tStart(1, "t1"), env(2, { type: "text_delta", text: "body" }), tFin(3, "t1")];
-    expect(
-      shouldMarkUnwatchedStale("s1", [env(6, { type: "text_delta", text: "hi" }), tFin(5, "t1")]),
-    ).toBe(true);
-    expect(shouldMarkUnwatchedStale("s1", staleEvs)).toBe(true);
-    expect(shouldMarkUnwatchedStale("s1", cleanEvs)).toBe(false);
-
     const s1 = testSession({ id: "s1" });
     const base = {
       ...foldEvents(
@@ -262,16 +244,16 @@ describe("timelineCache、timeline 与 timing 回归", () => {
       loaded: true,
       loadingMore: true,
     };
-    const batch = (tl: Timeline, evs: ReturnType<typeof env>[], vis = true) =>
-      applyTimelineBatch("s1", tl, evs, vis);
+    const batch = (tl: Timeline, evs: ReturnType<typeof env>[]) =>
+      applyTimelineBatch("s1", tl, evs);
 
     expect(batch(base, [env(12, { type: "queue_updated", queue: [] })])).toBe(base);
-    expect(
-      batch(base, [env(50, testQuestionResolvedEvent("q1", { answer: "ok" }))], false),
-    ).toMatchObject({
-      loaded: true,
-      lastSeq: 50,
-    });
+    expect(batch(base, [env(50, testQuestionResolvedEvent("q1", { answer: "ok" }))])).toMatchObject(
+      {
+        loaded: true,
+        lastSeq: 50,
+      },
+    );
 
     const openBase = { ...foldEvents([tStart(60, "t2")], base), loaded: true, loadingMore: true };
     const metaEvs = [
@@ -279,7 +261,7 @@ describe("timelineCache、timeline 与 timing 回归", () => {
       env(62, { type: "queue_updated", queue: [] }),
       env(63, { type: "context_updated", used: 100, limit: 1000 }),
     ];
-    expect(batch(openBase, metaEvs).loaded).toBe(true);
+    expect(batch(base, metaEvs).loaded).toBe(true);
     expect(batch(openBase, [env(65, testApprovalEvent("ap-open", "s1"))])).toMatchObject({
       loaded: false,
       loadingMore: false,
@@ -298,13 +280,6 @@ describe("timelineCache、timeline 与 timing 回归", () => {
       loaded: false,
       loadingMore: false,
     });
-
-    const tls: Record<string, Timeline> = { "tracked-1": { ...EMPTY_TIMELINE, loaded: true } };
-    for (let i = 0; i < 30; i += 1) tls[`h-${i}`] = { ...EMPTY_TIMELINE, loaded: false };
-    trackPage("tracked-1", []);
-    const pruned = pruneTimelines(tls, "tracked-1");
-    expect(Object.keys(pruned).length).toBeLessThanOrEqual(24);
-    expect(pruned["tracked-1"]).toBeDefined();
   });
 
   it("timeline 折叠与 timing 边界：空页收口、空 delta 回滚、错配/NaN/compact、异步提问与突发/回拨/零输出推理", () => {

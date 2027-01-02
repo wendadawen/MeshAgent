@@ -32,17 +32,7 @@ import {
   SessionBatch,
 } from "./sessionIndex";
 import type { LoadingBuffer, MeshState } from "./store";
-import {
-  hasStreamBodyEvent,
-  isSessionStreamWatched,
-  shouldMarkUnwatchedStale,
-} from "./streamWatch";
-import {
-  applyTimelineBatch,
-  clearPendingTimeline,
-  invalidateSessionHydration,
-  pruneTimelines,
-} from "./timelineCache";
+import { applyTimelineBatch, invalidateSessionHydration } from "./timelineCache";
 import { isStatusBusy, type Alert, type QueuedMessage, type Session } from "./types";
 import { emitWorkspaceEvent, isEphemeralWorkspaceEvent } from "./workspaceEvents";
 
@@ -183,7 +173,6 @@ export function runRestoreSessionList(
       }
     }
     for (const id of [...droppedIds, ...contradictedIds]) {
-      clearPendingTimeline(id);
       invalidatedIds.add(id);
       const pending = loadingBuffers.get(id);
       if (pending) pending.stale = true;
@@ -309,7 +298,6 @@ export function runIngest(
       sessionLoadGen,
     } = s;
     const bySession = new Map<string, EventEnvelope[]>();
-    const loadingBySession = new Map<string, EventEnvelope[]>();
     const pushAlert = (
       sid: string,
       kind: Alert["kind"],
@@ -406,13 +394,7 @@ export function runIngest(
         continue;
       }
       if (!sid) continue;
-      const loadingBuf = loadingBuffers.get(sid);
-      if (loadingBuf) {
-        loadingBuf.events.push(env);
-        const list = loadingBySession.get(sid);
-        if (list) list.push(env);
-        else loadingBySession.set(sid, [env]);
-      }
+      loadingBuffers.get(sid)?.events.push(env);
       const tl = timelines[sid];
       if (tl?.loaded) {
         const pending = bySession.get(sid);
@@ -495,37 +477,18 @@ export function runIngest(
         pushAlert(sid, "question", null, { requestId: ev.request_id });
       }
     }
-    // 按单会话整批判断 loadingBuf 是否收到过滤残缺回合，避免把同批含正文与 turn_finished 拆成单条误标 stale。
-    for (const [id, events] of loadingBySession) {
-      const buf = loadingBuffers.get(id);
-      if (buf && shouldMarkUnwatchedStale(id, events)) buf.stale = true;
-    }
     let invalidatedAny = false;
     for (const [id, events] of bySession) {
       const tl = timelines[id];
       if (!tl) continue;
-      if (shouldMarkUnwatchedStale(id, events)) {
-        clearPendingTimeline(id);
-        if (timelines === s.timelines) timelines = { ...timelines };
-        timelines[id] = { ...tl, loaded: false, loadingMore: false };
-        invalidatedAny = true;
-        continue;
-      }
-      const next = applyTimelineBatch(id, tl, events, isViewing(s, id));
+      const next = applyTimelineBatch(id, tl, events);
       if (next === tl) continue;
       if (timelines === s.timelines) timelines = { ...timelines };
       timelines[id] = next;
-      if (tl.loaded && !next.loaded) invalidatedAny = true;
-      else if (
-        next.loaded &&
-        (isSessionStreamWatched(id) || hasStreamBodyEvent(events)) &&
-        hasSettledTimelineCacheEvent(events)
-      ) {
-        settledTimelines.push(id);
-      }
+      if (!next.loaded) invalidatedAny = true;
+      else if (hasSettledTimelineCacheEvent(events)) settledTimelines.push(id);
     }
     if (invalidatedAny) sessionLoadGen += 1;
-    if (bySession.size) timelines = pruneTimelines(timelines, s.activeId);
     trackedLastSeq = lastSeq;
     const sessions = batchSessions.finish();
     sessionsChanged = sessions !== s.sessions;

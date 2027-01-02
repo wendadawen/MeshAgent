@@ -175,6 +175,7 @@ export function normalizeOfflineTimeline(timeline: Timeline): Timeline {
     open: null,
     userPending: false,
     loaded: false,
+    fromCache: true,
     loadingMore: false,
     loadEarlierFailed: false,
   };

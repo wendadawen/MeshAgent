@@ -169,7 +169,7 @@ function dedupeSyntheticPending(
   return { entries: cleaned, open: nextOpen };
 }
 
-/** 先按游标去掉重叠区间，再折叠并缝合跨页回合；权威统计不受翻页影响。 */
+/** 折叠更早的一页并接到当前时间线前面。 */
 export function prependOlderPage(
   olderEvents: EventEnvelope[],
   hasMore: boolean,
@@ -187,8 +187,53 @@ export function prependOlderPage(
   if (old === emptyTimeline) {
     return { ...current, hasMore: false, loadingMore: false, loadEarlierFailed: false };
   }
+  return joinOlder(
+    old.entries === emptyTimeline.entries ? { ...old, entries: [] } : old,
+    hasMore,
+    current,
+  );
+}
+
+const entrySeq = (entry: Entry) => Number(/^(?:u|t|sw|e)(\d+)$/.exec(entry.key)?.[1] ?? NaN);
+
+/** 历史片段是否从一个完整条目开始，可以直接接在更早的内容后面。 */
+export const startsClean = (tl: Timeline) =>
+  !(tl.entries[0]?.kind === "turn" && !tl.entries[0].hasStart);
+
+/** 重拉得到最新一段后，把此前翻出的更早内容按序号接回去；两段不相连时只保留新的。 */
+export function keepEarlier(old: Timeline | undefined, fresh: Timeline): Timeline {
+  const cut = fresh.firstSeq;
+  if (
+    !old ||
+    old.fromCache ||
+    cut === null ||
+    old.firstSeq === null ||
+    old.firstSeq >= cut ||
+    old.lastSeq < cut ||
+    !startsClean(fresh)
+  ) {
+    return fresh;
+  }
+  const entries = old.entries.filter((entry) => entrySeq(entry) < cut);
+  const last = entries.at(-1);
+  const pendingUser = last?.kind === "user" ? { text: last.text, images: last.images } : null;
+  return joinOlder(
+    {
+      ...old,
+      entries,
+      open: null,
+      lastSeq: cut - 1,
+      userPending: pendingUser !== null,
+      lastUser: pendingUser ?? old.lastUser,
+    },
+    old.hasMore,
+    fresh,
+  );
+}
+
+/** 接上更早的一段并缝合跨段回合；`old` 的条目数组归本函数所有，权威统计不受影响。 */
+function joinOlder(old: Timeline, hasMore: boolean, current: Timeline): Timeline {
   const flags = { hasMore, loadingMore: false, loadEarlierFailed: false };
-  if (old.entries === emptyTimeline.entries) old.entries = [];
   const older = openTurn(old);
   const firstRealIdx = current.entries.findIndex((e) => !isSyntheticPendingTurn(e));
   const first = firstRealIdx >= 0 ? current.entries[firstRealIdx] : undefined;

@@ -357,14 +357,22 @@ async fn unfocused_or_blurred_client_still_receives_all_text_and_thinking_deltas
     in_tx
         .send(serde_json::to_vec(&filter_other).unwrap())
         .unwrap();
-    loop {
-        if matches!(
-            next_frame(&mut out_rx).await,
-            ServerFrame::Response { id: 43, .. }
-        ) {
-            break;
+    // 确认里带回已发出的最新序号，此后的事件才按新过滤发出。
+    let mut sent = 0;
+    let focused = loop {
+        match next_frame(&mut out_rx).await {
+            ServerFrame::Event { envelope } => sent = sent.max(envelope.seq),
+            ServerFrame::Response {
+                id: 43,
+                result: mesh_protocol::RpcResult::Ok(reply),
+            } => break *reply,
+            _ => {}
         }
-    }
+    };
+    let latest = state.store.latest_seq().await.unwrap();
+    assert!(
+        matches!(focused, mesh_protocol::Reply::Focused { seq } if seq >= sent && seq <= latest)
+    );
 
     state
         .sessions

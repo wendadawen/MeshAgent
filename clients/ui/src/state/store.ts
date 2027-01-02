@@ -10,18 +10,11 @@ import { persistDraftChanges, restoreDraftImages } from "./drafts";
 import { isNarrowViewport } from "../lib/format";
 import { runIngest, runRestoreSessionList } from "./ingest";
 import { EMPTY_MODEL_PREFS } from "./modelPrefs";
-import { scheduleShellCacheWrite, scheduleTimelineCacheWrite } from "./offlineCache";
+import { scheduleShellCacheWrite } from "./offlineCache";
 import { clearAllPendingSends } from "./pendingSends";
 import { clearQueueHeld } from "./queueMeta";
 import { appendCappedToast } from "./sessionIndex";
-import { isSessionStreamWatched } from "./streamWatch";
-import {
-  forgetTimelines,
-  hasPendingStreamBody,
-  pruneTimelines,
-  resumeTimeline,
-  touchTimeline,
-} from "./timelineCache";
+import { forgetTimelines, pruneTimelines, touchTimeline } from "./timelineCache";
 import type {
   ActiveNotificationTarget,
   Alert,
@@ -321,24 +314,6 @@ export function isViewingSession(
   return true;
 }
 
-/** 窄屏列表返回、通知跳转和宿主恢复都可能绕过 selectSession。 */
-export function resumeVisibleTimeline() {
-  const s = useMesh.getState();
-  const id = s.activeId;
-  if (!id || !isViewingSession(s, id)) return;
-  const tl = s.timelines[id];
-  if (!tl) return;
-  touchTimeline(id);
-  const canPersist = isSessionStreamWatched(id) || hasPendingStreamBody(id);
-  const next = resumeTimeline(id, tl);
-  const timelines = pruneTimelines(next === tl ? s.timelines : { ...s.timelines, [id]: next }, id);
-  if (timelines !== s.timelines) useMesh.setState({ timelines });
-  const kept = timelines[id];
-  if (s.hubId && canPersist && next !== tl && kept?.loaded) {
-    scheduleTimelineCacheWrite(s.hubId, id, kept);
-  }
-}
-
 useMesh.subscribe((s, prev) => {
   persistDraftChanges(s, prev);
   if (s.hubId && s.newChat && s.newChat !== prev.newChat) saveNewChat(s.hubId, s.newChat);
@@ -355,9 +330,6 @@ useMesh.subscribe((s, prev) => {
     clearQueueHeld();
     clearAllPendingSends();
   } else {
-    if (s.timelines !== prev.timelines) {
-      forgetTimelines(s.timelines);
-    }
     if (
       s.hubId &&
       s.connection.state === "connected" &&
@@ -367,13 +339,11 @@ useMesh.subscribe((s, prev) => {
       scheduleShellCacheWrite(s.hubId, s.sessions, s.activeId);
     }
   }
-  if (
-    s.activeId !== prev.activeId ||
-    s.narrowView !== prev.narrowView ||
-    s.mode !== prev.mode ||
-    s.notificationTarget !== prev.notificationTarget
-  )
-    resumeVisibleTimeline();
+  if (s.activeId && s.activeId !== prev.activeId) {
+    touchTimeline(s.activeId);
+    const timelines = pruneTimelines(s.timelines, s.activeId);
+    if (timelines !== s.timelines) useMesh.setState({ timelines });
+  }
 });
 
 /** 重连时合并会话列表：按 updated_at 保留较新元数据与在途新建会话，并让等待态或状态矛盾会话重拉详情。 */

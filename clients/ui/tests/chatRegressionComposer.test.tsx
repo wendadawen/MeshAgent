@@ -363,8 +363,8 @@ describe("Composer / QueueTray / FileMention / ModelMenu / 图片处理回归", 
 });
 
 describe("焦点同步、长对话滚动恢复与新会话首条乐观消息回归", () => {
-  it("focusSync 随 connGen 重报 set_focus，移动端退回列表上报省流 StreamFilter 并失效旧时间线", () => {
-    const invoke = vi.fn().mockResolvedValue({ type: "ok" as const });
+  it("focusSync 随 connGen 重报 set_focus，移动端退回列表上报省流 StreamFilter 并保留完整的旧时间线", () => {
+    const invoke = vi.fn().mockResolvedValue({ type: "focused" as const, seq: 0 });
     const { bridge } = createTestBridge({ invoke });
     const conn = (id: string, connGen: number, extra?: { via?: "relay"; latencyMs?: number }) => ({
       ...testConnectedState(id, id, extra),
@@ -427,6 +427,13 @@ describe("焦点同步、长对话滚动恢复与新会话首条乐观消息回�
         desktop: false,
         stream: { mode: "none" },
       });
+      // 退回列表时没有轮次在跑，内容仍完整，再点开不必重拉；之后有新一轮才需要。
+      expect(useMesh.getState().timelines.s1?.loaded).toBe(true);
+      act(() =>
+        ingest([
+          { seq: 10, ts: Date.now(), session_id: "s1", event: testTurnFinished("t-away", true) },
+        ]),
+      );
       expect(useMesh.getState().timelines.s1?.loaded).toBe(false);
     } finally {
       unbindMobile();
