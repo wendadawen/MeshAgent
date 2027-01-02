@@ -190,27 +190,17 @@
 }
 
 .triagePill {
-  position: relative;
   display: inline-flex;
   flex: none;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-}
-
-.triageChip {
-  display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 26px;
   padding: 0 6px;
   border-radius: var(--radius-md);
-  background: transparent;
   font-size: var(--fs-2xs);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  color: var(--color-warn-fg);
   white-space: nowrap;
   transition: background-color 0.14s var(--ease-spring);
 }
@@ -223,20 +213,8 @@
   background: currentColor;
 }
 
-.triageWait {
-  color: var(--color-warn-fg);
-}
-
-.triageErr {
-  color: var(--color-err-fg);
-}
-
-.triageUnread {
-  color: var(--color-accent);
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .triagePill:hover .triageChip {
+  .triagePill:hover {
     background: var(--color-hover);
   }
 }
@@ -257,8 +235,7 @@
 }
 
 @media (max-width: 959px), (pointer: coarse) {
-  .ctx::before,
-  .triagePill::before {
+  .ctx::before {
     content: "";
     position: absolute;
     inset: -8px -2px;
@@ -277,20 +254,6 @@
 
   .iconGroup {
     gap: 4px;
-  }
-
-  .triagePill {
-    margin-left: -4px;
-  }
-
-  .triageChip {
-    gap: 4px;
-    height: 28px;
-    padding: 0 4px 0 2px;
-    background: transparent;
-    font-family: var(--font-mono);
-    font-size: var(--fs-sm);
-    font-weight: 600;
   }
 
   .ctx {

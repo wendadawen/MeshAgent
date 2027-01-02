@@ -1,6 +1,5 @@
 // 统一待处理分诊优先级计算、视觉退让分级与最近双会话 MRU 乒乓切换。
 
-import { useMemo } from "react";
 import { useMesh } from "./store";
 import { needsUser, type Session } from "./types";
 
@@ -112,24 +111,6 @@ export function getNextTriageSession(
   currentId?: string | null,
 ): TriageItem | null {
   return computeTriageQueue(sessions, currentId)[0] ?? null;
-}
-
-/** 订阅当前 Hub 除本会话外的待处理总数、最高紧急等级与下一跳转目标。 */
-export function useTriageSummary(excludeId?: string | null): {
-  count: number;
-  next: TriageItem | null;
-  topLevel: TriageLevel | null;
-} {
-  const sessions = useMesh((s) => s.sessions);
-  return useMemo(() => {
-    const queue = computeTriageQueue(sessions, excludeId);
-    const next = queue[0] ?? null;
-    return {
-      count: queue.length,
-      next,
-      topLevel: next?.level ?? null,
-    };
-  }, [sessions, excludeId]);
 }
 
 const MAX_MRU = 12;

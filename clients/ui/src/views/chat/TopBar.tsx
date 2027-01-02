@@ -1,6 +1,6 @@
 // 对话顶栏：返回 / 展开侧栏、可改名标题、路径、单一上下文入口胶囊、搜索与工作区开关。
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { IconButton, StatusDot } from "../../components/controls";
@@ -12,7 +12,7 @@ import { limit, safeBidiText, titleOf, tokens } from "../../lib/format";
 import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
-import { useTriageSummary } from "../../state/triage";
+import { computeTriageQueue } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { togglePanel } from "../../state/ui";
@@ -100,35 +100,31 @@ const ContextButton = memo(function ContextButton(props: {
   );
 });
 
+/** 侧栏收起时的待处理入口，与侧栏「待处理」同口径：只算待审批与待回答。 */
 const TriagePill = memo(function TriagePill(props: {
   sessionId: string;
-  narrow: boolean;
   onBeforeSelect: () => void;
 }) {
-  const triage = useTriageSummary(props.sessionId);
-  if (triage.count === 0 || !triage.next) return null;
-  const triageChipCls =
-    triage.topLevel === "waiting"
-      ? `${styles.triageChip} ${styles.triageWait}`
-      : triage.topLevel === "error"
-        ? `${styles.triageChip} ${styles.triageErr}`
-        : `${styles.triageChip} ${styles.triageUnread}`;
-
+  const sessions = useMesh((s) => s.sessions);
+  const waiting = useMemo(
+    () => computeTriageQueue(sessions, props.sessionId).filter((x) => x.level === "waiting"),
+    [sessions, props.sessionId],
+  );
+  const next = waiting[0];
+  if (!next) return null;
   return (
     <button
       type="button"
       className={styles.triagePill}
-      title={`跳到下一待处理：${titleOf(triage.next.session)}`}
-      aria-label={`待处理 ${triage.count}，跳到下一待处理会话`}
+      title={`跳到下一待处理：${titleOf(next.session)}`}
+      aria-label={`待处理 ${waiting.length}，跳到下一待处理会话`}
       onClick={() => {
         props.onBeforeSelect();
-        selectSession(triage.next!.session.id);
+        selectSession(next.session.id);
       }}
     >
-      <span className={triageChipCls}>
-        <span className={styles.triageDot} aria-hidden="true" />
-        <span>{props.narrow ? triage.count : `待处理 ${triage.count}`}</span>
-      </span>
+      <span className={styles.triageDot} aria-hidden="true" />
+      待处理 {waiting.length}
     </button>
   );
 });
@@ -231,12 +227,8 @@ export const TopBar = memo(
           </IconButton>
         ) : null}
 
-        {props.narrow || props.collapsed ? (
-          <TriagePill
-            sessionId={session.id}
-            narrow={props.narrow}
-            onBeforeSelect={markVisibleRead}
-          />
+        {!props.narrow && props.collapsed ? (
+          <TriagePill sessionId={session.id} onBeforeSelect={markVisibleRead} />
         ) : null}
 
         <div className={parent ? `${styles.titleWrap} ${styles.titleWrapChild}` : styles.titleWrap}>

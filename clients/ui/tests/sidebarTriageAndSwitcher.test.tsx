@@ -295,9 +295,13 @@ describe("顶栏待处理分诊、Mod+K 快切、Ctrl+Tab 乒乓与工作区最�
       });
     });
 
-    const pill = view.getByRole("button", { name: "待处理 2，跳到下一待处理会话" });
+    const pill = view.getByRole("button", { name: "待处理 1，跳到下一待处理会话" });
     fireEvent.click(pill);
     expect(selectSpy).toHaveBeenCalledWith("w");
+
+    // 未读不算待处理；手机返回首页就能看到，不放在返回键旁边。
+    view.rerender(<TopBar session={cur} narrow collapsed={false} onExpand={() => {}} />);
+    expect(view.queryByLabelText(/待处理/)).toBeNull();
 
     // 桌面端侧栏已展开时隐藏顶栏待处理胶囊，避免与侧栏收件箱重复。
     view.rerender(<TopBar session={cur} narrow={false} collapsed={false} onExpand={() => {}} />);
