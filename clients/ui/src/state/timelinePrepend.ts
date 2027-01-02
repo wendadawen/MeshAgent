@@ -72,7 +72,6 @@ export function finalizeEntry(turn: TurnEntry): Entry {
     ...turn,
     parts: settlePending(turn.parts, turn.state === "done"),
     lastStreamAt: null,
-    streamSamples: [],
   };
 }
 

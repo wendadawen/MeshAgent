@@ -468,25 +468,3 @@ export function openWorkspaceDir(sessionId: string, dirPath: string) {
 export function clearFileOpenRequest(tick: number) {
   useMesh.setState((s) => (s.fileOpenRequest?.tick === tick ? { fileOpenRequest: null } : s));
 }
-
-/** 在工作区「文件」标签页直接发起全仓内容/符号搜索（供源码选中标识符一键搜引用使用）。 */
-export function openWorkspaceSearch(sessionId: string, query: string) {
-  if (!isSafeKey(sessionId)) return;
-  const clean = query.trim();
-  if (!clean) return;
-  const tick = (workspaceReqTick += 1);
-  const narrow = isNarrowViewport();
-  useMesh.setState((s) => {
-    const prev = ownGet(s.panels, sessionId) ?? DEFAULT_PANEL;
-    const returnTo = captureReturnTarget(s, sessionId, "files", narrow);
-    return {
-      panels: {
-        ...s.panels,
-        [sessionId]: { ...prev, open: true, tab: "files" },
-      },
-      narrowView: narrow ? "panel" : s.narrowView,
-      fileOpenRequest: { sessionId, path: clean, kind: "search", returnTo, tick },
-    };
-  });
-  if (!narrow) usePrefs.getState().set({ panelExpanded: true });
-}

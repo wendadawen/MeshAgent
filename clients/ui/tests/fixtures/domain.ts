@@ -254,7 +254,6 @@ export function testTurn(
     genMs: 0,
     genEstTokens: 0,
     lastStreamAt: null,
-    streamSamples: [],
     ...overrides,
   };
 }

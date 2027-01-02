@@ -12,7 +12,7 @@ import {
   prependOlderEvents,
   seedSessionStats,
 } from "../src/state/timeline";
-import { calcFinishedTokRate, calcLiveTokRate, calcTurnLlmMs } from "../src/state/timing";
+import { calcFinishedTokRate, calcTurnLlmMs } from "../src/state/timing";
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { contextPercent, TopBar } from "../src/views/chat/TopBar";
@@ -378,7 +378,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
       genMs: 500,
       genEstTokens: 50,
       lastStreamAt: null,
-      streamSamples: [],
     };
     // 工具总区间 [1010s, 1050s]=40s，减与审批重叠的 30s => 纯工具执行 10s => 模型耗时 100s => 70 tok/s
     expect(
@@ -388,25 +387,6 @@ describe("timeline contextHistory & cross-page stitching", () => {
     const finished = calcFinishedTokRate(baseTurn);
     expect(finished?.estimated).toBe(false);
     expect(finished?.rate).toBeCloseTo(70, 1);
-
-    // 实时流式速率：仅单块大段推送不显示虚高速率；多块流式剔除起点突推后准确计算
-    const burstOnly: TurnEntry = {
-      ...baseTurn,
-      state: "live",
-      streamSamples: [{ ts: 2_000_000, tokens: 1500 }],
-    };
-    expect(calcLiveTokRate(burstOnly, 2_000_100)).toBeNull();
-
-    const steadyStream: TurnEntry = {
-      ...baseTurn,
-      state: "live",
-      streamSamples: [
-        { ts: 2_000_000, tokens: 800 },
-        { ts: 2_000_500, tokens: 40 },
-        { ts: 2_001_000, tokens: 40 },
-      ],
-    };
-    expect(calcLiveTokRate(steadyStream, 2_001_000)).toBeCloseTo(80, 1);
   });
 
   it("tool_finished 回填启动时为空的搜索词，且 ToolCard 正确剥离双引号外壳与展示运行占位", () => {

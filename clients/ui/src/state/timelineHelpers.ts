@@ -211,7 +211,6 @@ export function rollbackTurn(turn: TurnEntry, kind: "think" | "text", chars: num
     ...turn,
     parts,
     lastStreamAt: null,
-    streamSamples: [],
     ...(carry
       ? {
           pendingRollback: { ...debt, [kind]: debt[kind] + remaining },

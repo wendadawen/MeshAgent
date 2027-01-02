@@ -1,4 +1,4 @@
-// 离线缓存原生 IndexedDB 存储后端：含连接意外关闭后自愈、精细错误分级与 clearAll 串行防 onblocked。
+// 离线缓存原生 IndexedDB 存储后端：含连接意外关闭后自愈与精细错误分级。
 
 import {
   CACHE_DB_NAME,
@@ -32,7 +32,6 @@ export interface OfflineCacheBackend {
   deleteTimeline(key: string): Promise<void>;
   deleteShell(hubId: string): Promise<void>;
   deleteHub(hubId: string): Promise<void>;
-  clearAll(): Promise<void>;
 }
 
 const noop = async () => undefined;
@@ -45,7 +44,6 @@ export const NOOP_BACKEND: OfflineCacheBackend = {
   deleteTimeline: noop,
   deleteShell: noop,
   deleteHub: noop,
-  clearAll: noop,
 };
 
 function requestToPromise<T>(req: IDBRequest<T>): Promise<T> {
@@ -232,7 +230,6 @@ export function createIndexedDbBackend(
   const idb = factory ?? readGlobalIndexedDb();
   if (!idb) return NOOP_BACKEND;
   let dbPromise: Promise<IDBDatabase | null> | null = null;
-  let clearPromise: Promise<void> | null = null;
   let activeDb: IDBDatabase | null = null;
   let disabled = false;
 
@@ -252,7 +249,7 @@ export function createIndexedDbBackend(
       }
       throw err;
     }
-    if (clearPromise || dbPromise !== ownedPromise) {
+    if (dbPromise !== ownedPromise) {
       db.close();
       return null;
     }
@@ -271,7 +268,6 @@ export function createIndexedDbBackend(
     db: IDBDatabase | null;
     owned: Promise<IDBDatabase | null> | null;
   }> => {
-    while (clearPromise) await clearPromise;
     if (disabled) return { db: null, owned: null };
     if (!dbPromise) {
       let pending!: Promise<IDBDatabase | null>;
@@ -286,12 +282,12 @@ export function createIndexedDbBackend(
             if (PERMANENT_DISABLE_ERRORS.has(name)) disabled = true;
             return null;
           }
-          if (clearPromise || dbPromise !== pending) {
+          if (dbPromise !== pending) {
             if (dbPromise === pending) dbPromise = null;
             return null;
           }
           await deleteDatabase(idb, dbName, openTimeoutMs);
-          if (clearPromise || dbPromise !== pending) {
+          if (dbPromise !== pending) {
             if (dbPromise === pending) dbPromise = null;
             return null;
           }
@@ -420,28 +416,5 @@ export function createIndexedDbBackend(
           }
         }
       }),
-    clearAll: async () => {
-      // 独立 clearPromise 串行化删库，ensureDb 在其结束后自动续开，防丢写与 deleteDatabase onblocked。
-      const prevClear = clearPromise;
-      let clearing!: Promise<void>;
-      clearing = Promise.resolve().then(async () => {
-        try {
-          if (prevClear) await prevClear.catch(() => undefined);
-          const prevDb = dbPromise;
-          dbPromise = null;
-          const db = prevDb ? await prevDb.catch(() => null) : null;
-          if (db) {
-            if (activeDb === db) activeDb = null;
-            db.close();
-          }
-          await deleteDatabase(idb, dbName, openTimeoutMs);
-        } finally {
-          disabled = false;
-          if (clearPromise === clearing) clearPromise = null;
-        }
-      });
-      clearPromise = clearing;
-      await clearing;
-    },
   };
 }

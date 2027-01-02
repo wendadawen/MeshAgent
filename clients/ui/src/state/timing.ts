@@ -2,7 +2,7 @@
 
 import type { TurnInference } from "../protocol";
 import { estimateTokens, toolDuration } from "../lib/format";
-import type { Part, StreamSample, TurnEntry, TurnTimingData } from "./types";
+import type { Part, TurnEntry, TurnTimingData } from "./types";
 
 /** 单轮协议最多保留的逐次推理步数上限（与协议 MAX_TURN_INFERENCES 一致）。 */
 export const MAX_TURN_INFERENCES = 64;
@@ -13,8 +13,6 @@ const INFERENCE_MIN_STREAM_MS = 300;
 
 /** 两个吐字增量块间隔超过该阈值时视为经历工具/审批空窗，不计入活跃生成耗时。 */
 const STREAM_GAP_MAX_MS = 2000;
-/** 流式实时速度滑动窗口长度（毫秒）。 */
-const SPEED_WINDOW_MS = 2500;
 
 export const EMPTY_TIMING: TurnTimingData = {
   firstOutputAt: null,
@@ -62,50 +60,34 @@ function mergeRanges(ranges: TimeRange[]): TimeRange[] {
   return out;
 }
 
-/** 增量记录有效流式块，复用既有 genMs / genEstTokens / 滑窗速率口径。 */
+/** 增量记录有效流式块，累计 genMs / genEstTokens 与首输出锚点。 */
 export function recordStreamTiming(
   turn: TurnEntry,
   ts: number,
   visibleDelta: string,
   hasNonWhitespace: boolean,
-  owned?: StreamSample[],
-): Pick<TurnEntry, "genMs" | "genEstTokens" | "lastStreamAt" | "streamSamples" | "timing"> {
+): Pick<TurnEntry, "genMs" | "genEstTokens" | "lastStreamAt" | "timing"> {
   const prev = turn.timing ?? EMPTY_TIMING;
   if (!visibleDelta || (prev.firstOutputAt === null && !hasNonWhitespace)) {
     return {
       genMs: turn.genMs,
       genEstTokens: turn.genEstTokens,
       lastStreamAt: turn.lastStreamAt,
-      streamSamples: turn.streamSamples,
       timing: prev,
     };
   }
   const est = estimateTokens(visibleDelta);
   const clockBackward = turn.lastStreamAt !== null && ts < turn.lastStreamAt;
   const deltaMs = turn.lastStreamAt !== null && !clockBackward ? ts - turn.lastStreamAt : 0;
-  // 同毫秒突发块（deltaMs === 0）仍属活跃生成流，需累计估算 token；时钟回拨则重置滑窗防未来时间戳卡死。
+  // 同毫秒突发块（deltaMs === 0）仍属活跃生成流，需累计估算 token；时钟回拨时不计入耗时。
   const inBurst = turn.lastStreamAt !== null && !clockBackward && deltaMs <= STREAM_GAP_MAX_MS;
   const addMs = inBurst && deltaMs > 0 ? deltaMs : 0;
   const addTokens = inBurst ? est : 0;
-  const prior = turn.streamSamples;
-  const hasFutureSample = prior.length > 0 && prior[prior.length - 1]!.ts > ts;
-  let samples: StreamSample[];
-  if (clockBackward || hasFutureSample) {
-    samples = prior === owned ? prior : [];
-    samples.length = 0;
-  } else {
-    let from = 0;
-    while (from < prior.length && prior[from]!.ts < ts - SPEED_WINDOW_MS) from++;
-    samples = prior === owned ? prior : prior.slice(from);
-    if (samples === prior && from) samples.splice(0, from);
-  }
-  if (est > 0) samples.push({ ts, tokens: est });
   const isFirst = prev.firstOutputAt === null;
   return {
     genMs: turn.genMs + addMs,
     genEstTokens: turn.genEstTokens + addTokens,
     lastStreamAt: ts,
-    streamSamples: samples,
     timing: {
       firstOutputAt: isFirst ? ts : prev.firstOutputAt,
       firstEstTokens: isFirst ? est : prev.firstEstTokens,
@@ -368,37 +350,4 @@ export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated:
     return Number.isFinite(rate) && rate > 0.2 ? { rate, estimated: true } : null;
   }
   return null;
-}
-
-/** 进行中实时吐字速率：剔除窗口起点首块未计时突推，仅以最后单调段内的增量 token 除以真实时间跨度。 */
-export function calcLiveTokRate(turn: TurnEntry, now: number): number | null {
-  const samples = turn.streamSamples;
-  if (!Number.isFinite(now) || samples.length < 2) return null;
-  const last = samples[samples.length - 1];
-  if (!last || !Number.isFinite(last.ts) || now - last.ts > 3000 || last.ts > now + 1000) {
-    return null;
-  }
-  // 历史样本若残留时钟回拨产生的未来时间戳，仅取尾部最后一次单调上升且在窗口内的段。
-  let startIdx = 0;
-  for (let i = samples.length - 1; i > 0; i -= 1) {
-    const prev = samples[i - 1]!;
-    const cur = samples[i]!;
-    if (!Number.isFinite(prev.ts) || prev.ts > cur.ts || now - prev.ts > SPEED_WINDOW_MS + 3000) {
-      startIdx = i;
-      break;
-    }
-  }
-  if (samples.length - startIdx < 2) return null;
-  const first = samples[startIdx]!;
-  const sampleSpanMs = last.ts - first.ts;
-  if (sampleSpanMs < 400) return null;
-  let sum = 0;
-  for (let i = startIdx + 1; i < samples.length; i += 1) {
-    const tok = samples[i]?.tokens ?? 0;
-    if (Number.isFinite(tok) && tok > 0) sum += tok;
-  }
-  if (sum < 2) return null;
-  const spanMs = Math.max(sampleSpanMs, now - first.ts);
-  const rate = sum / (spanMs / 1000);
-  return Number.isFinite(rate) && rate > 0.2 ? rate : null;
 }

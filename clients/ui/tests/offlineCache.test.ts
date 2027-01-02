@@ -17,7 +17,6 @@ import {
 } from "../src/state/offlineCacheCodec";
 import {
   cancelAllCacheWrites,
-  clearAllOfflineCache,
   clearHubOfflineCache,
   flushOfflineCacheWrites,
   readShellCache,
@@ -228,19 +227,13 @@ describe("Phase 4-C3: IndexedDB 离线缓存、损坏自愈与冷启水合保护
   });
 
   it("防抖写排程捕获代际且 flush 同步入队阻断复活；codec 校验新字段且 collabModel/drafts 防原型键", async () => {
-    // 1. 排程防抖写后立即 clearHubOfflineCache / clearAllOfflineCache，旧数据不得复活
+    // 1. 排程防抖写后立即 clearHubOfflineCache，旧数据不得复活
     const s1 = sess("s1", "旧会话");
     scheduleShellCacheWrite("hub-deb", [s1], "s1");
     const flushP = flushOfflineCacheWrites();
     const clearP = clearHubOfflineCache("hub-deb");
     await Promise.all([flushP, clearP]);
     expect(await readShellCache("hub-deb")).toBeNull();
-
-    scheduleShellCacheWrite("hub-all", [s1], "s1");
-    const flushAllP = flushOfflineCacheWrites();
-    const clearAllP = clearAllOfflineCache();
-    await Promise.all([flushAllP, clearAllP]);
-    expect(await readShellCache("hub-all")).toBeNull();
 
     // 2. isValidShellSnapshot 校验 cwd/model/parent_id 安全键
     const makeShell = (session: unknown) => ({

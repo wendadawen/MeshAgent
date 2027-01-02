@@ -105,11 +105,6 @@ export type Part =
 
 type TurnState = "live" | "done" | "stopped" | "error";
 
-export interface StreamSample {
-  ts: number;
-  tokens: number;
-}
-
 /** 回合首输出锚点与流式块计数（支持跨页合并，缺数据时留空）。 */
 export interface TurnTimingData {
   firstOutputAt: number | null;
@@ -168,8 +163,6 @@ export interface TurnEntry {
   genEstTokens: number;
   /** 最近一次收到流式吐字增量块的时间戳（用于累计活跃吐字耗时）。 */
   lastStreamAt: number | null;
-  /** 最近 2.5 秒的滑动窗口吐字样本（用于实时 `~tok/s` 速度显示）。 */
-  streamSamples: StreamSample[];
   /** 回合性能观测锚点（可选，兼容历史构造的测试对象）。 */
   timing?: TurnTimingData;
   /** 跨页保留原始回滚顺序，不能按通道重排。 */
@@ -284,7 +277,7 @@ export type WorkspaceReturnTarget =
 export interface FileOpenRequest {
   sessionId: string;
   path: string;
-  kind?: "file" | "dir" | "search";
+  kind?: "file" | "dir";
   line?: number;
   endLine?: number;
   initialDiff?: boolean;

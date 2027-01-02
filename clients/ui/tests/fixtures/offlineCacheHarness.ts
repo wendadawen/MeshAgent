@@ -67,7 +67,6 @@ export function createMemoryOfflineCacheBackend(): OfflineCacheBackend & {
       shells.delete(h);
       for (const k of Array.from(timelines.keys())) if (k.startsWith(`${h}\0`)) timelines.delete(k);
     },
-    clearAll: async () => (shells.clear(), timelines.clear()),
   };
 }
 

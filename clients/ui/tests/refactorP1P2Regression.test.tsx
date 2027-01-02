@@ -33,7 +33,7 @@ import * as workspace from "../src/state/workspace";
 import { useSingleImagePicker } from "../src/views/composer/composerImages";
 import { SettingsView } from "../src/views/settings/SettingsView";
 import { useGitBranchDiff } from "../src/views/workspace/useGitBranchDiff";
-import { createTestBridge, testConnectedState, testHub } from "./fixtures/bridge";
+import { testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testEnvelope, testSession, testTurnFinished } from "./fixtures/domain";
 
 afterEach(() => {
