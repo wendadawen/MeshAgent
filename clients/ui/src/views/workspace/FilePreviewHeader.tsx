@@ -11,7 +11,7 @@ import {
 import type { ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, InlineStepper } from "../../components/controls";
-import { MenuItem, Popover } from "../../components/overlays";
+import { MenuItem, MenuTitle, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
 import { useIsLocalHub } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
@@ -240,7 +240,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             nameSlot={props.isFullscreen ? undefined : props.switcher}
             onSelectDir={props.isExternal ? undefined : props.onSelectDir}
           />
-          {props.gitStatus && !props.isExternal && !props.deleted ? (
+          {props.gitStatus && !props.isExternal && !props.deleted && !(narrow && diffStats) ? (
             <span
               className={styles.gitChip}
               data-git={props.gitStatus}
@@ -262,7 +262,7 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
             <span className={styles.previewStatDel}>−{diffStats.removed}</span>
           ) : null}
         </span>
-      ) : metaText ? (
+      ) : metaText && !narrow ? (
         <span className={styles.previewMeta} data-preview-meta="">
           {metaText}
         </span>
@@ -315,6 +315,8 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               onDismiss={dismissMore}
             >
               <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
+                {/* 手机顶栏把宽度留给路径，行数和大小放这里。 */}
+                {narrow && metaText ? <MenuTitle>{metaText}</MenuTitle> : null}
                 {props.canDiff && props.viewMode !== "diff" ? (
                   <MenuItem
                     icon="branch"

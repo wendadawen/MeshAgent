@@ -295,13 +295,13 @@ export function calcTurnLlmMs(turn: TurnEntry): number {
 }
 
 /**
- * 已完成回合生成速率（TPS）：
+ * 回合生成速率（TPS），执行中与完成后同一口径：
  * 1. 驱动完整上报逐次推理流式耗时（如 Claude `message_start -> message_stop`）时，
  *    直接用各步纯解码输出与耗时求和，天然剔除每步首字等待与工具耗时；
  * 2. 仅有整轮 `usage.output_tokens` 时，在扣除工具耗时后的模型耗时上，进一步扣除精确观测到的首步 TTFT；
  * 3. 无 `usage` 时退回流式文本估算。
  */
-export function calcFinishedTokRate(turn: TurnEntry): { rate: number; estimated: boolean } | null {
+export function calcTokRate(turn: TurnEntry): { rate: number; estimated: boolean } | null {
   // 明细截断后只能用完整主会话观测，不能把子代理的输出计入分子。
   const totals = turn.usage?.inference_totals;
   const inferences = totals ? [totals] : turn.usage?.inferences;

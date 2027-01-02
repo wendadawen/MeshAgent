@@ -23,7 +23,7 @@ import { applyTimelineBatch, forgetTimelines } from "../src/state/timelineCache"
 import { appendStream, reconcilePending, rollbackTurn } from "../src/state/timelineHelpers";
 import {
   EMPTY_TIMING,
-  calcFinishedTokRate,
+  calcTokRate,
   calcTurnTiming,
   recordStreamTiming,
 } from "../src/state/timing";
@@ -366,12 +366,12 @@ describe("timelineCache、timeline 与 timing 回归", () => {
     });
     const shortStep = { ...zeroInf, output_tokens: 200, stream_ms: 50 };
     expect(
-      calcFinishedTokRate({ ...fallbackTurn, usage: mkUsage(200, { inferences: [shortStep] }) })
+      calcTokRate({ ...fallbackTurn, usage: mkUsage(200, { inferences: [shortStep] }) })
         ?.rate,
     ).toBe(100);
-    expect(calcFinishedTokRate(fallbackTurn)).toEqual({ rate: 40, estimated: false });
+    expect(calcTokRate(fallbackTurn)).toEqual({ rate: 40, estimated: false });
     expect(
-      calcFinishedTokRate(
+      calcTokRate(
         baseTurn({ state: "done", durationMs: 1000, usage: mkUsage(Number.NaN) }),
       ),
     ).toBeNull();

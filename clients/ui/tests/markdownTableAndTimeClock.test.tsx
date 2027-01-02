@@ -317,7 +317,7 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
     expect(singleView.container.textContent).not.toContain("本轮");
     singleView.unmount();
 
-    // 2) 多步回合在工具之后再次思考：思考头显示当前段 2:52，页脚显示整轮 12:41
+    // 2) 多步回合在工具之后再次思考：思考头显示当前段 2:52，页脚显示整轮 12m41s
     const multiStepTl = foldEvents(
       [
         testEnvelope(1, session.id, { type: "turn_started", turn_id: "t2", kind: "chat" }, base),
@@ -368,6 +368,6 @@ describe("相对时间精准调度与会话流零重绘隔离", () => {
       />,
     );
     expect(multiView.container.textContent).toContain("· 2:52");
-    expect(multiView.container.textContent).toContain("本轮 12:41");
+    expect(multiView.container.textContent).toContain("本轮 12m41s");
   });
 });

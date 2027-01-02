@@ -469,6 +469,8 @@ function CollaborationTabInner(props: {
       >
         <ParentFamilyRow
           session={session}
+          kids={children}
+          metadataOnly={metadataOnly}
           current={activeSessionId === session.id}
           minimal={props.minimal}
           onSelect={selectSession}

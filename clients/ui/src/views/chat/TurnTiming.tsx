@@ -22,7 +22,7 @@ import {
 } from "../../lib/format";
 import {
   MAX_TURN_INFERENCES,
-  calcFinishedTokRate,
+  calcTokRate,
   calcTurnInferences,
   calcTurnTiming,
   formatStreamMs,
@@ -121,7 +121,7 @@ export const TurnMetricsInline = memo(function TurnMetricsInline(props: {
   const { turn } = props;
   const stripRef = useRef<HTMLDivElement>(null);
   useFitMetrics(stripRef);
-  const rate = calcFinishedTokRate(turn);
+  const rate = calcTokRate(turn);
   const ttft = calcTurnTiming(turn).ttft;
   const hasTtft = ttft.value !== null;
   const ttftText = formatTtft(ttft);

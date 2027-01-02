@@ -9,7 +9,7 @@ import { addUsage } from "../src/state/timelineHelpers";
 import {
   MAX_TURN_INFERENCES,
   calcTurnInferences,
-  calcFinishedTokRate,
+  calcTokRate,
   calcTurnTiming,
   formatTtft,
 } from "../src/state/timing";
@@ -402,7 +402,7 @@ describe("turn timing", () => {
       />,
     );
     expect(container.textContent).not.toContain("TTFT");
-    expect(container.textContent).toMatch(/\d+:\d{2}/);
+    expect(container.textContent).toMatch(/\d+(s|m\d{2}s|h\d{2}m|y\+)/);
   });
 
   it("累计 TurnUsage 时只汇总令牌、不拼接逐次推理明细", () => {
@@ -619,7 +619,7 @@ describe("turn timing", () => {
         inference_totals: { steps: 65, output_tokens: 1650, stream_ms: 42000 },
       },
     };
-    expect(calcFinishedTokRate(longTurn)?.rate).toBeCloseTo(1650 / 42);
+    expect(calcTokRate(longTurn)?.rate).toBeCloseTo(1650 / 42);
     expect(calcTurnInferences(longTurn)).toMatchObject({ total: 65, capped: true });
     const exact = usage(9000, 640, { inferences: many.slice(0, MAX_TURN_INFERENCES) });
     expect(calcTurnInferences({ ...cappedTurn, usage: exact }).capped).toBe(false);

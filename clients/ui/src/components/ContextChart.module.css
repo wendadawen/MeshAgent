@@ -46,35 +46,12 @@
 
 .meta {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px 8px;
+  justify-content: flex-end;
   margin-bottom: 2px;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
   font-variant-numeric: tabular-nums;
   line-height: 1.25;
-}
-
-.thresholdLegend {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  color: var(--color-warn-fg);
-}
-
-.thresholdSwatch {
-  display: inline-block;
-  flex: none;
-  width: 12px;
-  border-top: 1.5px dashed var(--color-warn);
-}
-
-.thresholdHint {
-  min-width: 0;
-  color: var(--color-text-4);
 }
 
 .canvas {

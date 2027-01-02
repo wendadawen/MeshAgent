@@ -6,12 +6,12 @@ import { Button, CopyButton } from "../../components/controls";
 import { send } from "../../state/actions";
 import { errorLine, errorText } from "../../state/errors";
 import { resumeQueue } from "../../state/sessionOps";
-import { compactDuration, fullTime, tick } from "../../lib/format";
+import { compactDuration, formatTokRate, fullTime, tick } from "../../lib/format";
 import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { assistantReplyText } from "../../state/timelineHelpers";
-import { calcTurnInferences } from "../../state/timing";
+import { calcTokRate, calcTurnInferences } from "../../state/timing";
 import type { ProviderKind, TurnEntry } from "../../state/types";
 import { copyQuietly } from "../../state/ui";
 import { useNow } from "../hooks";
@@ -50,6 +50,8 @@ function sumMergedWaitMs(turn: TurnEntry, now: number): number {
 const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; active?: boolean }) {
   const { turn } = props;
   const now = useNow(props.active === false ? null : 1000);
+  // 速度只随计时跳动换值，不跟着每个增量抖。
+  const rate = useMemo(() => calcTokRate(turn), [now]);
   const waiting = turn.parts.find(
     (p) =>
       (p.kind === "approval" && !p.cancelled && p.decision === null) ||
@@ -77,7 +79,8 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
   }
   const waited = sumMergedWaitMs(turn, now);
   const thinkingTail = tail?.kind === "think";
-  const elapsed = tick(Math.max(0, now - turn.ts - waited));
+  const elapsed = compactDuration(Math.max(1000, now - turn.ts - waited));
+  const steps = turn.parts.filter((p) => p.kind === "tool").length;
   return (
     <div className={styles.footWrap}>
       <div className={`${styles.foot} ${styles.footLive}`}>
@@ -87,7 +90,16 @@ const LiveTurnFooter = memo(function LiveTurnFooter(props: { turn: TurnEntry; ac
           ) : (
             <Icon name="spin" size={12} spin className={styles.run} />
           )}
-          <span className={layout.truncate}>{thinkingTail ? `本轮 ${elapsed}` : elapsed}</span>
+          <span className={layout.truncate}>
+            {thinkingTail ? `本轮 ${elapsed}` : elapsed}
+            {rate !== null ? (
+              <>
+                {" · "}
+                <span className={styles.rate}>{formatTokRate(rate.rate, rate.estimated)}</span>
+              </>
+            ) : null}
+            {steps > 0 ? ` · ${steps} 步` : null}
+          </span>
         </span>
       </div>
     </div>

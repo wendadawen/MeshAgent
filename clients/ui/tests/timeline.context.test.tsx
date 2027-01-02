@@ -12,7 +12,7 @@ import {
   prependOlderEvents,
   seedSessionStats,
 } from "../src/state/timeline";
-import { calcFinishedTokRate, calcTurnLlmMs } from "../src/state/timing";
+import { calcTokRate, calcTurnLlmMs } from "../src/state/timing";
 import { calcTurnTiming } from "../src/state/timing";
 import type { TurnEntry } from "../src/state/types";
 import { contextPercent, TopBar } from "../src/views/chat/TopBar";
@@ -384,7 +384,7 @@ describe("timeline contextHistory & cross-page stitching", () => {
       calcTurnLlmMs(testTurn({ key: "bad", parts: [], state: "done", durationMs: Number.NaN })),
     ).toBe(0);
     expect(calcTurnLlmMs(baseTurn)).toBe(100_000);
-    const finished = calcFinishedTokRate(baseTurn);
+    const finished = calcTokRate(baseTurn);
     expect(finished?.estimated).toBe(false);
     expect(finished?.rate).toBeCloseTo(70, 1);
   });

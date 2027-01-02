@@ -1,11 +1,11 @@
-// 协作列表行：整行点击进入对话；首行标题与时间，次行模型名或出错原因，停止只在桌面悬停时出现。
+// 协作列表行：整行点击进入对话；首行标题与时间，次行模型名或出错原因（右侧栏只留出错与待处理原因），停止只在桌面悬停时出现。
 
 import { memo } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import type { CollabChild } from "../../protocol";
 import { canInterruptChild, childState, type ChildState } from "../../state/collabModel";
-import { compactDuration, modelLabel, titleOf } from "../../lib/format";
+import { compactDuration, modelLabel, relCompact, titleOf } from "../../lib/format";
 import { sessionById } from "../../state/sessionIndex";
 import { useModels } from "../../state/selectors";
 import { useMesh } from "../../state/store";
@@ -40,7 +40,9 @@ const ChildElapsed = memo(function ChildElapsed(props: {
   const { child, state, active } = props;
   const lastTurn = child.turns.at(-1);
   const isLive = state === "running" || state === "waiting" || state === "preparing";
-  const now = useNow(active && isLive && lastTurn ? 1000 : null);
+  const now = useNow(
+    active && lastTurn ? (isLive ? 1000 : state === "done" ? 30_000 : null) : null,
+  );
   if (!lastTurn) return null;
   let label: string | null = null;
   if (isLive) {
@@ -56,16 +58,36 @@ const ChildElapsed = memo(function ChildElapsed(props: {
   ) {
     label = compactDuration(lastTurn.finished_at - lastTurn.created_at);
   }
-  return label ? <span className={styles.elapsed}>{label}</span> : null;
+  const ago =
+    state === "done" && lastTurn.finished_at ? `${relCompact(lastTurn.finished_at, now)} 前` : null;
+  if (!label && !ago) return null;
+  return (
+    <span className={styles.elapsed}>
+      {ago ? (
+        <>
+          {label ? <span className={styles.took}>{label} · </span> : null}
+          {ago}
+        </>
+      ) : (
+        label
+      )}
+    </span>
+  );
 });
 
 export const ParentFamilyRow = memo(function ParentFamilyRow(props: {
   session: Session;
+  kids: readonly CollabChild[];
+  metadataOnly: boolean;
   current: boolean;
   minimal?: boolean;
   onSelect: (sessionId: string) => void;
 }) {
   const { session, current, minimal, onSelect } = props;
+  const states = props.kids.map((child) => resolveChildState(child, props.metadataOnly));
+  const count = (...wanted: ChildState[]) => states.filter((s) => wanted.includes(s)).length;
+  const waiting = count("waiting");
+  const running = count("running", "preparing");
   const dotCls =
     session.status === "running"
       ? `${styles.railDot} ${styles.railDotActive}`
@@ -98,7 +120,18 @@ export const ParentFamilyRow = memo(function ParentFamilyRow(props: {
             {session.unread && !current ? (
               <span className={styles.unreadDot} aria-label="未读" title="未读" />
             ) : null}
-            <span className={styles.parentTag}>主会话</span>
+            {states.length > 0 ? (
+              <span className={styles.parentStats}>
+                {waiting > 0 ? (
+                  <>
+                    <span className={styles.warn}>{waiting} 待处理</span>
+                    {" · "}
+                  </>
+                ) : null}
+                {running > 0 ? `${running} 运行中 · ` : null}
+                完成 {count("done")}/{states.length}
+              </span>
+            ) : null}
           </span>
         </button>
       </div>
@@ -122,6 +155,7 @@ export const ChildRow = memo(function ChildRow(props: {
   const { child, parent, minimal, current } = props;
   const models = useModels(child.provider);
   const unread = useMesh((s) => Boolean(sessionById(s.sessions, child.child_id)?.unread));
+  const pending = useMesh((s) => sessionById(s.sessions, child.child_id)?.pending_summary);
   const state = resolveChildState(child, props.metadataOnly);
   const title = child.title || "未命名协作";
   const error = state === "error" ? child.turns.at(-1)?.error?.trim() : undefined;
@@ -135,6 +169,8 @@ export const ChildRow = memo(function ChildRow(props: {
     .filter(Boolean)
     .join(" · ");
   const dotCls = DOT_CLASS[state] ? `${styles.railDot} ${DOT_CLASS[state]}` : styles.railDot;
+  const reason = error ?? (state === "waiting" ? pending : undefined);
+  const subLine = minimal ? reason : (error ?? sub);
 
   return (
     <li
@@ -152,7 +188,7 @@ export const ChildRow = memo(function ChildRow(props: {
           type="button"
           className={minimal ? `${styles.childBtn} ${styles.childBtnMinimal}` : styles.childBtn}
           aria-current={current ? "page" : undefined}
-          title={error ?? (minimal ? `${title} · ${sub}` : undefined)}
+          title={reason ?? (minimal ? `${title} · ${sub}` : undefined)}
           disabled={!props.canOpen}
           onClick={() => props.onOpenChild(child.child_id)}
         >
@@ -170,11 +206,11 @@ export const ChildRow = memo(function ChildRow(props: {
               <ChildElapsed child={child} state={state} active={props.pageActive} />
             )}
           </span>
-          {minimal ? null : (
+          {subLine ? (
             <span className={error ? `${styles.childSub} ${styles.error}` : styles.childSub}>
-              {error ?? sub}
+              {subLine}
             </span>
-          )}
+          ) : null}
         </button>
         {canInterruptChild(parent, child) ? (
           <IconButton
