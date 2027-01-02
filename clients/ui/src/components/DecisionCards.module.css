@@ -23,7 +23,6 @@
 
 .head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
   font-size: var(--fs-ui);
@@ -47,7 +46,12 @@
 }
 
 .chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   padding: 1px 7px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border-radius: var(--radius-xs);
   background: var(--color-active);
   font-family: var(--font-mono);
@@ -57,9 +61,12 @@
 
 .source,
 .sourceBtn {
-  display: inline-block;
+  /* 先压缩来源名，右侧的收起箭头始终留在同一行。 */
+  flex: 0 1 auto;
+  width: max-content;
+  min-width: 0;
   max-width: 220px;
-  padding: 1px var(--space-2);
+  padding: 1px 0;
   border-radius: var(--radius-xs);
   font-size: var(--fs-sm);
   color: var(--color-text-3);

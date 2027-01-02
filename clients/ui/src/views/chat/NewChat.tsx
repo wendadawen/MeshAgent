@@ -314,6 +314,7 @@ export function NewChat(props: {
     />
   ) : providers.length ? (
     <div className={styles.status}>
+      <p>没有可用的 Agent</p>
       <Button variant="primary" onClick={() => openSettings("agents")}>
         去设置
       </Button>
@@ -346,7 +347,7 @@ export function NewChat(props: {
         </header>
       ) : null}
 
-      <div className={styles.layout}>
+      <div className={styles.layout} data-empty={choice ? undefined : ""}>
         <div className={styles.stage} data-toast-anchor="">
           {choice ? (
             <div className={styles.dirBar}>

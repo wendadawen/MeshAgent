@@ -159,6 +159,9 @@
 }
 
 .status {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-4);
   text-align: center;
   font-size: var(--fs-sm);
   color: var(--color-text-3);
@@ -166,7 +169,7 @@
 
 @media (max-width: 959px) {
   /* 窄屏 AppShell 主容器已统一适配底部安全区，留出与 ChatView 一致的四边阴影净空。 */
-  .layout {
+  .layout:not([data-empty]) {
     justify-content: flex-end;
     padding: var(--space-2) var(--space-4) var(--space-4);
   }
