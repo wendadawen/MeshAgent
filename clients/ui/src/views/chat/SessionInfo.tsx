@@ -17,7 +17,6 @@ import {
   modelLabel,
   modelParams,
   relAgo,
-  tailPath,
   titleOf,
   tokens,
   VENDOR_NAME,
@@ -27,8 +26,9 @@ import { isBusy, useModels, useSession } from "../../state/selectors";
 import { useMesh } from "../../state/store";
 import { EMPTY_TIMELINE } from "../../state/timeline";
 import type { Session } from "../../state/types";
-import { copyText, openWorkspaceTab } from "../../state/ui";
+import { openWorkspaceTab } from "../../state/ui";
 import { useNow } from "../hooks";
+import { SessionPath } from "./SessionPath";
 import { contextPercent, contextText } from "./TopBar";
 import styles from "./ChatView.module.css";
 
@@ -272,15 +272,7 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
         <div className={styles.ur}>
           <span>目录</span>
           {session.cwd ? (
-            <button
-              type="button"
-              className={styles.upath}
-              title={session.cwd}
-              onClick={() => copyText(session.cwd!, "已复制路径")}
-            >
-              <span>{tailPath(session.cwd)}</span>
-              <Icon name="copy" size={12} />
-            </button>
+            <SessionPath cwd={session.cwd} className={styles.infoPath} />
           ) : (
             <b>无项目</b>
           )}

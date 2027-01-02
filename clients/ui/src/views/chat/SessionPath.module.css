@@ -1,0 +1,39 @@
+.track {
+  /* 只占标题剩下的空间，标题不为路径让位；最少露出末尾目录名。 */
+  flex: 1 0 64px;
+  max-width: max-content;
+  overflow-x: auto;
+  border-radius: var(--radius-sm);
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+
+.path {
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--color-text-3);
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .track::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .path:hover {
+    background: var(--color-hover);
+    color: var(--color-text);
+  }
+}
+
+/* 对话顶栏很窄时只留最后一段目录名，不整个消失。 */
+@container (max-width: 480px) {
+  .parents {
+    display: none;
+  }
+}

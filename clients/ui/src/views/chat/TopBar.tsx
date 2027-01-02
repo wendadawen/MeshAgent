@@ -8,17 +8,18 @@ import { Popover } from "../../components/overlays";
 import { goBack, markSessionRead, rename, selectSession } from "../../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { clearNotificationTarget } from "../../state/notificationTarget";
-import { limit, safeBidiText, tailPath, titleOf, tokens } from "../../lib/format";
+import { limit, safeBidiText, titleOf, tokens } from "../../lib/format";
 import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
 import { useTriageSummary } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
-import { copyText, togglePanel } from "../../state/ui";
+import { togglePanel } from "../../state/ui";
 import { useDismiss } from "../hooks";
 import { toneOf } from "../sidebar/SessionRow";
 import { SessionInfo } from "./SessionInfo";
+import { SessionPath } from "./SessionPath";
 import styles from "./TopBar.module.css";
 
 /** 上限为 0 表示尚未接入，只显示已用量；负数或非有限数值均钳制保护。 */
@@ -217,8 +218,6 @@ export const TopBar = memo(
     const commitHubId = hubId;
     const rawSessionTitle = titleOf(session);
     const safeSessionTitle = safeBidiText(rawSessionTitle);
-    const safeCwd = session.cwd ? safeBidiText(session.cwd) : null;
-    const safeCwdTail = session.cwd ? safeBidiText(tailPath(session.cwd, 3)) : null;
 
     return (
       <header className={styles.top} onPointerDownCapture={markVisibleRead}>
@@ -276,16 +275,7 @@ export const TopBar = memo(
             cancelTick={cancelTitleTick}
             onEditingChange={setEditingTitle}
           />
-          {safeCwd && safeCwdTail ? (
-            <button
-              type="button"
-              className={styles.path}
-              title={safeCwd}
-              onClick={() => copyText(session.cwd!, "已复制路径")}
-            >
-              <bdi>{safeCwdTail}</bdi>
-            </button>
-          ) : null}
+          {session.cwd ? <SessionPath cwd={session.cwd} className={styles.path} /> : null}
         </div>
 
         <div className={styles.right}>
