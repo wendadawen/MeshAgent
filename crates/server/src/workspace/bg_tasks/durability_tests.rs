@@ -52,6 +52,7 @@ async fn shutdown_then_sibling_commit_preserves_timer_across_first_new_submissio
                 exit_code: Some(0),
                 persist: true,
                 wake: false,
+                log_note: None,
             },
         )
         .await;
@@ -150,6 +151,7 @@ async fn busy_backlog_is_sent_once_without_results_already_read() {
             exit_code: Some(0),
             persist: true,
             wake: true,
+            log_note: None,
         };
         let ctx = TaskCtx {
             session_id: "s1",
@@ -648,7 +650,14 @@ async fn wake_slots_reserved_before_acceptance_never_evict_promises() {
 async fn shutdown_persists_drained_command_output() {
     let data = TestDir::new("shutdown-log");
     let h = RecoveryHarness::open(data.path());
-    let (task, _) = ManagedTask::new(BgTaskKind::Command, None, "命令".into(), None, None, None);
+    let (task, _) = ManagedTask::new(
+        BgTaskKind::Command,
+        None,
+        "命令".into(),
+        Some(4242),
+        Some("boot-1".into()),
+        None,
+    );
     h.mgr
         .persist_and_insert_with_slot("s1", task.clone(), None, delivery::PendingDriver::Noop)
         .await
@@ -672,6 +681,16 @@ async fn shutdown_persists_drained_command_output() {
     shutdown(&h.mgr).await;
     let saved = &snapshot(&data).tasks[0];
     assert!(saved.log.contains("最终输出"));
+    assert!(saved.log.contains("Hub 重启中断"));
     assert_eq!(saved.status, BgTaskStatus::Stopped);
+    assert_eq!(saved.pid, None);
+    assert_eq!(saved.pid_start, None);
+    assert_eq!(task.snapshot().pid, None);
     assert!(saved.wake_pending.is_some());
+    assert!(
+        TaskEnd::from_command(CommandOutcome::Cancelled, false)
+            .log_note
+            .is_none(),
+        "手动取消命令不应写入重启中断说明"
+    );
 }

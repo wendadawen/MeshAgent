@@ -10,11 +10,12 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::workspace::bg_tasks::clock::now_ms;
-use crate::workspace::bg_tasks::recovery::format_timer_wake_message;
+use crate::workspace::bg_tasks::recovery::{SHUTDOWN_LOG_NOTE, format_timer_wake_message};
 use crate::workspace::bg_tasks::retention::{Retention, retention};
 pub(super) use crate::workspace::bg_tasks::retention::{
-    SpawnReservations, SpawnSlotGuard, build_updated_snapshot, check_capacity_locked,
-    check_text_limit, prune_finished_locked, prune_persisted_tasks, retain_recent,
+    SnapshotUpdate, SpawnReservations, SpawnSlotGuard, build_updated_snapshot,
+    check_capacity_locked, check_text_limit, prune_finished_locked, prune_persisted_tasks,
+    retain_recent,
 };
 use crate::workspace::bg_tasks::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask, ResumeTicket};
 use crate::workspace::bg_util::{LogBuf, clean_name, format_elapsed, short_task_id};
@@ -158,7 +159,11 @@ impl ManagedTask {
             kind: self.kind,
             command: self.command.clone(),
             status: guard.status,
-            pid: guard.pid,
+            pid: if guard.status == BgTaskStatus::Running && !guard.shutdown_exit {
+                guard.pid
+            } else {
+                None
+            },
             pid_start: self.pid_start.clone(),
             exit_code: guard.exit_code,
             started_at: self.started_at,
@@ -289,7 +294,11 @@ impl ManagedTask {
             } else {
                 guard.status
             },
-            pid: guard.pid,
+            pid: if guard.status == BgTaskStatus::Running && !guard.shutdown_exit {
+                guard.pid
+            } else {
+                None
+            },
             exit_code: guard.exit_code,
             started_at: self.started_at,
             finished_at: guard.finished_at,
@@ -377,32 +386,36 @@ pub(super) async fn take_and_cancel_session(
     })
 }
 
-/// 任务驱动协程收尾时的终态意图：目标状态、是否落盘覆盖、是否需要唤醒所属会话。
+/// 任务驱动协程收尾时的终态意图：目标状态、是否落盘覆盖、是否需要唤醒所属会话，以及停机附注。
 pub(super) struct TaskEnd {
     pub(super) status: BgTaskStatus,
     pub(super) exit_code: Option<i32>,
-    /// 停机收尾不覆盖落盘的 Running 状态，交由下次启动核实。
+    /// 定时器停机不覆盖落盘的 Running 状态，交由下次启动按原定时间恢复或补发。
     pub(super) persist: bool,
     pub(super) wake: bool,
+    pub(super) log_note: Option<&'static str>,
 }
 
 impl TaskEnd {
     pub(super) fn from_command(outcome: CommandOutcome, notify_on_finish: bool) -> Self {
         let wake = notify_on_finish && !matches!(outcome, CommandOutcome::Cancelled);
-        let (status, exit_code, persist) = match outcome {
-            CommandOutcome::Cancelled => (BgTaskStatus::Stopped, None, true),
-            CommandOutcome::Shutdown => (BgTaskStatus::Stopped, None, true),
-            CommandOutcome::Exited(Ok(st)) if st.success() => {
-                (BgTaskStatus::Completed, st.code(), true)
+        let (status, exit_code, persist, log_note) = match outcome {
+            CommandOutcome::Cancelled => (BgTaskStatus::Stopped, None, true, None),
+            CommandOutcome::Shutdown => {
+                (BgTaskStatus::Stopped, None, true, Some(SHUTDOWN_LOG_NOTE))
             }
-            CommandOutcome::Exited(Ok(st)) => (BgTaskStatus::Failed, st.code(), true),
-            CommandOutcome::Exited(Err(_)) => (BgTaskStatus::Failed, None, true),
+            CommandOutcome::Exited(Ok(st)) if st.success() => {
+                (BgTaskStatus::Completed, st.code(), true, None)
+            }
+            CommandOutcome::Exited(Ok(st)) => (BgTaskStatus::Failed, st.code(), true, None),
+            CommandOutcome::Exited(Err(_)) => (BgTaskStatus::Failed, None, true, None),
         };
         Self {
             status,
             exit_code,
             persist,
             wake,
+            log_note,
         }
     }
 
@@ -418,6 +431,7 @@ impl TaskEnd {
             exit_code: None,
             persist,
             wake,
+            log_note: None,
         }
     }
 }

@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use mesh_protocol::{BgTaskKind, BgTaskStatus};
 
-use super::store::{MAX_SNAPSHOT_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot};
+use super::store::{
+    MAX_PERSISTED_LOG_BYTES, MAX_SNAPSHOT_BYTES, PersistedTask, SNAPSHOT_VERSION, SessionSnapshot,
+};
 use super::task::{
     MAX_FINISHED_PER_SESSION, MAX_PENDING_WAKE_PER_SESSION, MAX_RUNNING_PER_SESSION, ManagedTask,
     SessionTasks,
@@ -202,24 +204,48 @@ fn mark_recent(keep: &mut [bool], mut entries: Vec<(i64, usize)>, limit: Option<
     }
 }
 
+pub(super) struct SnapshotUpdate<'a> {
+    pub(super) status: BgTaskStatus,
+    pub(super) exit_code: Option<i32>,
+    pub(super) finished_at: i64,
+    pub(super) wake_pending: Option<String>,
+    pub(super) log_note: Option<&'a str>,
+}
+
 pub(super) fn build_updated_snapshot(
     session_id: &str,
     bucket: &SessionTasks,
     target: &Arc<ManagedTask>,
-    status: BgTaskStatus,
-    exit_code: Option<i32>,
-    finished_at: i64,
-    wake_pending: Option<String>,
+    update: SnapshotUpdate<'_>,
 ) -> SessionSnapshot {
     let mut tasks = Vec::with_capacity(bucket.items.len());
     let mut updated_target = None;
     for item in &bucket.items {
         let mut rec = item.to_persisted();
         if Arc::ptr_eq(item, target) {
-            rec.status = status;
-            rec.wake_pending = wake_pending.clone();
-            rec.exit_code = exit_code;
-            rec.finished_at = Some(finished_at);
+            rec.status = update.status;
+            if update.status != BgTaskStatus::Running {
+                rec.pid = None;
+                rec.pid_start = None;
+            }
+            rec.wake_pending = update.wake_pending.clone();
+            rec.exit_code = update.exit_code;
+            rec.finished_at = Some(update.finished_at);
+            if let Some(line) = update.log_note {
+                if !rec.log.is_empty() && !rec.log.ends_with('\n') {
+                    rec.log.push('\n');
+                }
+                rec.log.push_str(line);
+                if !line.ends_with('\n') {
+                    rec.log.push('\n');
+                }
+                let (tail, truncated) =
+                    crate::util::truncate_utf8_tail(&rec.log, MAX_PERSISTED_LOG_BYTES);
+                if truncated {
+                    rec.log = tail.to_owned();
+                    rec.log_truncated = true;
+                }
+            }
             updated_target = Some(rec);
         } else {
             tasks.push(rec);

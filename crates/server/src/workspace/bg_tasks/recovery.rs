@@ -21,6 +21,8 @@ use crate::workspace::bg_tasks::task::{
 };
 use crate::workspace::bg_util::format_elapsed;
 
+pub(super) const SHUTDOWN_LOG_NOTE: &str =
+    "[Hub 重启中断] Hub 停止时结束了该命令，未自动重新执行。";
 pub(super) const INTERRUPTED_LOG_NOTE: &str =
     "[Hub 重启中断] 进程归属无法核实，已标记中断，未自动重新执行。";
 pub(super) const REAPED_LOG_NOTE: &str =

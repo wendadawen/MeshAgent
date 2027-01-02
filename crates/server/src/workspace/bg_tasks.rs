@@ -31,8 +31,8 @@ use self::store::{
 #[cfg(test)]
 use self::task::MAX_FINISHED_PER_SESSION;
 use self::task::{
-    CommandOutcome, ManagedTask, SessionTasks, SpawnReservations, SpawnSlotGuard, TaskEnd,
-    TimerOutcome, build_updated_snapshot, check_capacity_locked, check_text_limit,
+    CommandOutcome, ManagedTask, SessionTasks, SnapshotUpdate, SpawnReservations, SpawnSlotGuard,
+    TaskEnd, TimerOutcome, build_updated_snapshot, check_capacity_locked, check_text_limit,
     prune_finished_locked, spawn_log_pump, take_and_cancel_session, wait_cancelled,
 };
 
