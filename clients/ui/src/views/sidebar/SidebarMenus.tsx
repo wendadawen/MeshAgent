@@ -3,7 +3,7 @@
 import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
-import { Button, StatusDot } from "../../components/controls";
+import { Button, IconButton, StatusDot } from "../../components/controls";
 import { MenuItem, MenuSep, MenuTitle, Popover, useNarrowSheet } from "../../components/overlays";
 import { answer, decide, selectSession } from "../../state/actions";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
@@ -242,18 +242,19 @@ export function InboxMenu() {
   if (items.length === 0) return null;
   return (
     <div className={styles.anchor} ref={ref}>
-      <button
-        type="button"
+      <IconButton
+        title="待处理"
+        aria-label={`待处理 ${items.length}`}
+        active={open}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? inboxId : undefined}
         className={styles.inbox}
         onClick={() => setOpen((v) => !v)}
       >
-        <Icon name="inbox" size={15} className={styles.inboxIco} />
-        待处理
+        <Icon name="inbox" size={16} />
         <span className={styles.badge}>{items.length}</span>
-      </button>
+      </IconButton>
       {open ? (
         <InboxPopover
           key={hubId ?? "none"}

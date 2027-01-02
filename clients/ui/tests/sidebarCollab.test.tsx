@@ -201,17 +201,8 @@ describe("侧栏主会话视图与父归档整体确认", () => {
 
     // 现有「待处理」入口唯一且可直批子会话工具审批，不新增第二个收件箱
     await waitFor(() => expect(invokeSpy).toHaveBeenCalledWith({ type: "list_pending" }));
-    await waitFor(() => {
-      const btns = Array.from(view.container.querySelectorAll("button")).filter((b) =>
-        b.textContent?.includes("待处理"),
-      );
-      expect(btns).toHaveLength(1);
-    });
-    const inboxBtns = Array.from(view.container.querySelectorAll("button")).filter((b) =>
-      b.textContent?.includes("待处理"),
-    );
-    expect(inboxBtns).toHaveLength(1);
-    fireEvent.click(inboxBtns[0]!);
+    const inboxBtn = await view.findByRole("button", { name: "待处理 1" });
+    fireEvent.click(inboxBtn);
     const allowBtn = Array.from(document.body.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "允许",
     );
