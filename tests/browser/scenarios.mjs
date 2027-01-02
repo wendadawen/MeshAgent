@@ -1,4 +1,4 @@
-import { scrolling, box, anchor, paint, readUp } from "./scroll.mjs";
+import { scrolling, box, anchor, paint, readUp, bottom, swipe, steady } from "./scroll.mjs";
 import assert from "node:assert/strict";
 import { run } from "./harness.mjs";
 const row = (p, title) => p.locator(`[data-session-id][title="${title}"]`);
@@ -41,7 +41,7 @@ async function network(d, m, gate) {
       type: "respond_question",
       session_id: q.session_id,
       question_id: q.id,
-      answer: "离线确认",
+      answer: [{ item_id: q.items[0].id, option_ids: [], text: "离线确认" }],
     });
     await requested;
   });
@@ -75,6 +75,8 @@ async function child(d, gate) {
     .getByText(/model=mock-fast/)
     .waitFor();
   assert.equal(await composer(p).inputValue(), draft);
+  // 忙碌时有草稿只显示插话，清空后才是停止。
+  await composer(p).fill("");
   await button(p, "停止当前执行").click();
   await button(p, "发送").waitFor();
 }
@@ -167,6 +169,46 @@ async function decisions(d) {
     .waitFor();
   await button(p, "发送").waitFor();
 }
+async function touchScroll(m) {
+  const p = m.page;
+  // 会话列表是虚拟的，上一场景把它滚到了后面。
+  const list = await box(p.locator("[data-session-id]").first());
+  await list.evaluate((e) => (e.scrollTop = 0));
+  await open(p, "长对话");
+  await p.getByText(/^全部结束/).waitFor();
+  const el = await box(p.getByText(/^全部结束/));
+  await bottom(p, el);
+  // 从底部连续上滑，途中虚拟窗口会换挂消息。
+  for (let i = 0; i < 6; i++) await swipe(p, el);
+  // 甩到离加载线不远处，再滑一次：手指还按着时，更早的历史插到上方。
+  const release = m.hold("get_session_history");
+  await el.evaluate((e) => (e.scrollTop = e.clientHeight * 1.5 + 100));
+  await paint(p);
+  const height = await el.evaluate((e) => e.scrollHeight);
+  await swipe(p, el, async () => {
+    await p.getByText("加载更早消息…").waitFor({ state: "attached" });
+    release();
+    await p.getByText("加载更早消息…").waitFor({ state: "detached" });
+    await paint(p);
+  });
+  assert.ok((await el.evaluate((e) => e.scrollHeight)) > height);
+  return el;
+}
+async function sendWhileReading(m, el) {
+  const p = m.page;
+  const before = await anchor(el);
+  const finished = m.wait("turn_finished");
+  await send(p, "上翻时发的消息");
+  await finished;
+  await button(p, "发送").waitFor();
+  await paint(p);
+  await steady(el, before);
+  await p.getByRole("button", { name: /回到底部|查看新消息/ }).click();
+  await bottom(p, el);
+  await turn(p)
+    .getByText(/model=mock-fast.*上翻时发的消息/)
+    .waitFor();
+}
 await run(async (d, m, gate) => {
   console.log("1 · 流式断网与接续");
   await network(d, m, gate);
@@ -181,4 +223,8 @@ await run(async (d, m, gate) => {
   await navigate(m);
   console.log("6 · 提问和审批");
   await decisions(d);
+  console.log("7 · 手机触摸上滑");
+  const reading = await touchScroll(m);
+  console.log("8 · 上翻时发消息");
+  await sendWhileReading(m, reading);
 });
