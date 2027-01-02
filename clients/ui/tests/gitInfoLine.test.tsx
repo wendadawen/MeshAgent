@@ -132,3 +132,42 @@ describe("GitTab 提交页信息行", () => {
     expect(screen.getByRole("tab", { selected: true }).textContent).toContain("对比");
   });
 });
+
+describe("GitTab 对比页信息行", () => {
+  beforeEach(() => {
+    resetMeshState({ hubId: "hub-1", connection: testConnectedState("hub-1", "Hub 1") });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("基线、提交数差与总增删，「提交 N」默认收起、展开才按范围读取", async () => {
+    const graph = vi
+      .spyOn(workspace, "loadGitGraph")
+      .mockImplementation(async (_sid, _limit, _branch, _search, baseRef) => ({
+        branch: BRANCH,
+        dirty_files: [],
+        branches,
+        commits: baseRef ? [commit("c", "甲")] : [],
+      }));
+    vi.spyOn(workspace, "loadGitCompare").mockResolvedValue(compared);
+    vi.spyOn(workspace, "loadGitCommit").mockResolvedValue({
+      ...commit("c", "甲"),
+      files: [{ path: "in-commit.ts", status: "M", additions: 1, deletions: 0 }],
+      diff: "",
+      truncated: false,
+    });
+    const { container } = render(<GitTab session={testSession({ id: "s1", cwd: "/repo" })} />);
+    fireEvent.click(await screen.findByRole("tab", { name: /^对比/ }));
+    expect(line(container)).toBe("←main多 42 个提交 · 少 3 个+24726−15990");
+    expect(graph).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /^提交\s*42$/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /提交 c/ }));
+    expect(graph).toHaveBeenLastCalledWith("s1", 80, null, null, "main");
+    expect(await screen.findByTitle("in-commit.ts")).toBeTruthy();
+    // 仍在对比页，改动文件树照旧在下面。
+    expect(screen.getByRole("tab", { selected: true }).textContent).toContain("对比");
+    expect(screen.getByTitle("src/a.ts")).toBeTruthy();
+  });
+});

@@ -4,10 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { paneErrorText } from "./fileReviewHelpers";
 import { useMesh } from "../../state/store";
-import type { GitCompare, GitBranchInfo, GitFileChange } from "../../state/types";
-import { loadGitCompare } from "../../state/workspace";
+import type { GitBranchInfo, GitCommitInfo, GitCompare, GitFileChange } from "../../state/types";
+import { loadGitCompare, loadGitGraph } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
-import { buildCompareBaseGroups } from "./gitGraph";
+import { buildCompareBaseGroups, layoutGitGraph } from "./gitGraph";
 
 const MAX_COMPARE_CACHE = 24;
 const FULL_DIFF_CACHE_KEY = "\0__ALL__";
@@ -31,6 +31,55 @@ export interface CompareDiffView {
   truncated: boolean;
 }
 
+const COMMIT_PAGE = 80;
+const MAX_COMMITS = 200;
+
+/** 「对比」页多出来的提交：展开分组时才读，摘要刷新或换基线后跟着重读。 */
+function useCompareCommits(sessionId: string, summary: GitCompare | null) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(COMMIT_PAGE);
+  const [retryTick, setRetryTick] = useState(0);
+  const [loaded, setLoaded] = useState<{ base: string; commits: GitCommitInfo[] } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const base = summary?.base_ref ?? null;
+  const total = summary?.commit_count ?? 0;
+
+  useEffect(() => {
+    if (!open || !base || total === 0) return;
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    loadGitGraph(sessionId, limit, null, null, base)
+      .then((res) => {
+        if (alive) setLoaded({ base, commits: res.commits });
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(paneErrorText(err));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, open, summary, base, total, limit, retryTick]);
+
+  const commits = loaded && loaded.base === base ? loaded.commits : null;
+  const rows = useMemo(() => layoutGitGraph(commits ?? []), [commits]);
+  return {
+    open,
+    toggle: () => setOpen((v) => !v),
+    total,
+    rows,
+    loading,
+    error,
+    retry: () => setRetryTick((n) => n + 1),
+    hasMore: rows.length >= limit && limit < MAX_COMMITS && rows.length < total,
+    loadMore: () => setLimit((n) => Math.min(MAX_COMMITS, n + 60)),
+  };
+}
+
 export function useGitCompare(opts: {
   sessionId: string;
   active: boolean;
@@ -50,6 +99,7 @@ export function useGitCompare(opts: {
   const [diffErr, setDiffErr] = useState<string | null>(null);
 
   const guard = useHubSlotGuard<"summary" | "diff">();
+  const commits = useCompareCommits(sessionId, summary);
   const cacheRef = useRef<Map<string, { diff: string; truncated: boolean }>>(new Map());
   const onClearOtherRef = useRef(onClearOtherDiffs);
   onClearOtherRef.current = onClearOtherDiffs;
@@ -225,6 +275,7 @@ export function useGitCompare(opts: {
     baseGroups,
     selectBase,
     summary,
+    commits,
     files,
     totals,
     loadingSummary,

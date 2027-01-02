@@ -1,6 +1,6 @@
-// Git 提交拓扑轨道、「对比」页改动清单与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
+// Git 提交拓扑轨道、「对比」页内容与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
 
-import { memo, useMemo } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { SearchableSelect, type SelectGroup } from "../../components/SearchableSelect";
 import { IconButton } from "../../components/controls";
@@ -8,7 +8,7 @@ import { relAgo } from "../../lib/format";
 import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { PaneError } from "./fileReviewHelpers";
-import { LineStats } from "./GitInfoLine";
+import { GitInfoLine, LineStats } from "./GitInfoLine";
 import {
   GitChangedFileTree,
   useGitFileList,
@@ -113,7 +113,7 @@ export const CommitContinuationRail = memo(function CommitContinuationRail({
   );
 });
 
-/** 「对比」页：首行是对比基准与增删总数，跟着列表滑走。 */
+/** 「对比」页：信息行是对比基准、提交数差与增删总数，下面是多出来的提交和改动文件树。 */
 export const GitCompareList = memo(function GitCompareList(props: {
   sessionId: string;
   baseRef: string | null;
@@ -121,61 +121,71 @@ export const GitCompareList = memo(function GitCompareList(props: {
   onSelectBase: (base: string) => void;
   list: GitFileList;
   totalCount: number;
+  ahead: number;
+  behind: number;
   truncated?: boolean;
   totals: { additions: number; deletions: number };
   repoPrefix?: string;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  /** 「提交 N」分组。 */
+  commits: ReactNode;
 }) {
-  const { baseRef, baseGroups, totalCount, totals, loading, error } = props;
+  const { baseRef, baseGroups, totalCount, ahead, behind, totals, loading, error } = props;
+  const counts = [
+    ahead > 0 ? `多 ${ahead} 个提交` : "",
+    behind > 0 ? `少 ${behind} 个${ahead > 0 ? "" : "提交"}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
-    <div className={styles.changeList} data-compare-box="">
-      <div className={styles.baseRow}>
-        <span className={styles.baseArrow} aria-hidden="true">
-          ←
+    <>
+      <GitInfoLine
+        end={
+          props.truncated ? (
+            <span>部分统计</span>
+          ) : loading ? null : (
+            <LineStats additions={totals.additions} deletions={totals.deletions} />
+          )
+        }
+      >
+        <span className={styles.base}>
+          <span aria-hidden="true">←</span>
+          {baseRef && baseGroups.length > 0 ? (
+            <span className={styles.baseSelect}>
+              <SearchableSelect
+                value={baseRef}
+                groups={baseGroups}
+                title={`基准分支：${baseRef}`}
+                sheetTitle="选择基准分支"
+                wrapOptions
+                searchPlaceholder="搜索分支…"
+                emptyText="没有匹配的分支"
+                onChange={props.onSelectBase}
+              />
+            </span>
+          ) : null}
         </span>
-        {baseRef && baseGroups.length > 0 ? (
-          <div className={styles.baseSelect}>
-            <SearchableSelect
-              value={baseRef}
-              groups={baseGroups}
-              title={`基准分支：${baseRef}`}
-              sheetTitle="选择基准分支"
-              wide
-              wrapOptions
-              searchPlaceholder="搜索分支…"
-              emptyText="没有匹配的分支"
-              onChange={props.onSelectBase}
-            />
-          </div>
-        ) : null}
-        {props.truncated ? <span className={styles.baseNote}>部分统计</span> : null}
-        {!loading && !props.truncated && (totals.additions > 0 || totals.deletions > 0) ? (
-          <span className={styles.stats}>
-            {totals.additions > 0 ? (
-              <span className={styles.statAdd}>+{totals.additions}</span>
-            ) : null}
-            {totals.deletions > 0 ? (
-              <span className={styles.statDel}>-{totals.deletions}</span>
-            ) : null}
-          </span>
-        ) : null}
+        {counts ? <span>{counts}</span> : null}
+      </GitInfoLine>
+      <div className={styles.changeList} data-compare-box="">
+        {error ? null : props.commits}
+        {loading && totalCount === 0 ? (
+          <div className={styles.emptyFiles}>正在计算…</div>
+        ) : error ? (
+          <PaneError text={error} onRetry={props.onRetry} />
+        ) : totalCount === 0 ? (
+          <div className={styles.emptyFiles}>暂无改动</div>
+        ) : (
+          <GitChangedFileTree
+            sessionId={props.sessionId}
+            list={props.list}
+            repoPrefix={props.repoPrefix}
+          />
+        )}
       </div>
-      {loading && totalCount === 0 ? (
-        <div className={styles.emptyFiles}>正在计算…</div>
-      ) : error ? (
-        <PaneError text={error} onRetry={props.onRetry} />
-      ) : totalCount === 0 ? (
-        <div className={styles.emptyFiles}>暂无改动</div>
-      ) : (
-        <GitChangedFileTree
-          sessionId={props.sessionId}
-          list={props.list}
-          repoPrefix={props.repoPrefix}
-        />
-      )}
-    </div>
+    </>
   );
 });
 

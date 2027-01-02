@@ -294,13 +294,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   /** 切页时右侧只留属于新页的差异：新列表里有同一个文件就接着看，没有就清空。 */
   const switchView = (next: GitSubView) => {
     setSubView(next);
-    // 在「对比」里点开的提交不在当前提交图里时，不带到「提交」页顶部。
-    if (next === "commits" && effectiveView === "compare" && !expandedInGraph) {
+    // 在「对比」里点开的提交不在当前提交图里时，离开后不带到「提交」页顶部。
+    if (effectiveView === "compare" && next !== "compare" && !expandedInGraph) {
       git.setExpandedSha(null);
     }
     const path = dirtyPath ?? git.activeFileDiff?.path ?? comparePath;
     if (!showingSub || next === effectiveView) return;
-    const commit = git.expandedSha ? git.commitDetails.get(git.expandedSha) : undefined;
+    // 不带走的提交，也不接着看它的差异。
+    const leftBehind = effectiveView === "compare" && !expandedInGraph;
+    const commit =
+      git.expandedSha && !leftBehind ? git.commitDetails.get(git.expandedSha) : undefined;
     const sameDirty = git.dirtyFiles.find((f) => f.path === path);
     closeCompare();
     git.clearSubDiffs();
@@ -593,6 +596,46 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               </>
             ) : effectiveView === "compare" ? (
               <GitCompareList
+                ahead={compare.summary?.commit_count ?? 0}
+                behind={compare.summary?.behind_count ?? 0}
+                commits={
+                  compare.commits.total > 0 ? (
+                    <GitGroup
+                      label="提交"
+                      count={compare.commits.total}
+                      open={compare.commits.open}
+                      onToggle={compare.commits.toggle}
+                    >
+                      <GitCommitList
+                        sessionId={session.id}
+                        git={git}
+                        rows={compare.commits.rows}
+                        split={splitGit}
+                        now={now}
+                        onSelectFile={selectCommitFile}
+                      >
+                        {compare.commits.error ? (
+                          <PaneError
+                            text={compare.commits.error}
+                            onRetry={git.connected ? compare.commits.retry : undefined}
+                          />
+                        ) : compare.commits.loading ? (
+                          <LoadingSpin />
+                        ) : compare.commits.hasMore ? (
+                          <div className={styles.moreBar}>
+                            <button
+                              type="button"
+                              className={styles.moreLink}
+                              onClick={compare.commits.loadMore}
+                            >
+                              加载更多
+                            </button>
+                          </div>
+                        ) : null}
+                      </GitCommitList>
+                    </GitGroup>
+                  ) : null
+                }
                 sessionId={session.id}
                 baseRef={compare.baseRef}
                 baseGroups={compare.baseGroups}

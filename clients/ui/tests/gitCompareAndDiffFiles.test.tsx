@@ -98,8 +98,8 @@ describe("GitTab 对比改动独立切页", () => {
     const box = container.querySelector("[data-compare-box]") as HTMLElement;
     expect(box).not.toBeNull();
     expect(within(box).queryByPlaceholderText("筛选文件")).toBeNull();
-    expect(within(box).getByText("+17")).toBeTruthy();
-    expect(within(box).getAllByText("-3").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("+17")).toBeTruthy();
+    expect(screen.getAllByText("−3").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(await screen.findByTitle("src/auth.ts"));
     await waitFor(() => expect(container.textContent).toContain("+from main -> src/auth.ts"));
     expect(screen.getByText("1 / 2")).toBeTruthy();
@@ -108,7 +108,7 @@ describe("GitTab 对比改动独立切页", () => {
     expect(screen.getByText("2 / 2")).toBeTruthy();
 
     fireEvent.click(screen.getByTitle("返回"));
-    fireEvent.click(within(box).getByRole("button", { name: "main" }));
+    fireEvent.click(screen.getByRole("button", { name: "main" }));
     fireEvent.click(await screen.findByRole("option", { name: "release/v2" }));
     await screen.findByTitle("src/release.ts");
     expect(compareSpy).toHaveBeenCalledWith("s-branch", {
