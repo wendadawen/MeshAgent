@@ -2,7 +2,7 @@
 
 import { memo } from "react";
 import { Icon } from "../../components/Icon";
-import { memorySize } from "../../lib/format";
+import { formatBytes } from "../../lib/format";
 import type { SessionProcessEntry } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { cpuText, shortProcessName, validListeningPorts } from "./TaskItemRow";
@@ -103,7 +103,7 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
                         {shortProcessName(p.command)}
                       </span>
                       <span className={styles.procMetric}>
-                        {cpuText(p.cpu_percent_tenths)} · {memorySize(p.memory_bytes)}
+                        {cpuText(p.cpu_percent_tenths)} · {formatBytes(p.memory_bytes)}
                       </span>
                     </button>
                     {!p.is_root ? (

@@ -13,7 +13,7 @@ import {
   formatCacheSummary,
   fullTime,
   idleCountdownText,
-  memorySize,
+  formatBytes,
   modelLabel,
   modelParams,
   relAgo,
@@ -234,7 +234,7 @@ function SessionInfoBody(props: { session: Session; onClose?: () => void }) {
           <>
             <Row label="资源">
               <span className={styles.mono}>
-                {proc.pid !== null ? `PID ${proc.pid}` : "—"} · {memorySize(proc.memory_bytes)}
+                {proc.pid !== null ? `PID ${proc.pid}` : "—"} · {formatBytes(proc.memory_bytes)}
               </span>
             </Row>
             <Row label="闲置">

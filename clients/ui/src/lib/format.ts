@@ -360,26 +360,19 @@ export function version(raw: string | null): string {
   return clean;
 }
 
-/** 格式化文件与日志字节数（B / KB / MB）。 */
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes)) return "0 B";
-  const b = Math.round(Math.max(0, bytes));
-  if (b < 1024) return `${b} B`;
-  // 先按 0.1 KB 舍入后再判进位，避免出现 "1024.0 KB"。
-  const kb = Math.round((b / 1024) * 10) / 10;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/** 内存占用「142 MB / 1.2 GB」 */
-export function memorySize(bytes: number | null): string {
-  if (bytes === null || !Number.isFinite(bytes) || bytes <= 0) return "—";
-  const mb = bytes / (1024 * 1024);
-  const roundedMb = Math.round(mb);
-  if (roundedMb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
-  const kb = Math.max(1, Math.round(bytes / 1024));
-  if (kb >= 1024) return `${Math.max(1, roundedMb)} MB`;
-  return `${kb} KB`;
+/** 字节数：「512 B / 1.5 KB / 142 MB / 2.8 GB」；未知为「—」。 */
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes)) return "—";
+  let value = Math.max(0, bytes);
+  let unit = 0;
+  const units = ["B", "KB", "MB", "GB"] as const;
+  const shown = () => (unit === 0 || value >= 100 ? Math.round(value) : Math.round(value * 10) / 10);
+  // 按舍入后的值判进位，避免出现「1024 KB」。
+  while (shown() >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${shown()} ${units[unit]}`;
 }
 
 /** 上下文窗口档位展示标签（如 `200k` → `200K`，`1m` → `1M`）。 */

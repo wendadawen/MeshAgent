@@ -5,7 +5,7 @@ import { Icon, VendorMark } from "../../components/Icon";
 import { useKeyedLock } from "../../components/asyncHooks";
 import { Button, StatusDot } from "../../components/controls";
 import { selectSession } from "../../state/actions";
-import { idleCountdownText, memorySize, modelLabel, titleOf, VENDOR_NAME } from "../../lib/format";
+import { idleCountdownText, formatBytes, modelLabel, titleOf, VENDOR_NAME } from "../../lib/format";
 import { refreshProcesses, sleepSession, wakeSession } from "../../state/hubActions";
 import { isStatusBusy } from "../../state/types";
 import { useMesh } from "../../state/store";
@@ -27,7 +27,7 @@ function ProcIdleMeta(props: {
   const meta = [
     props.providerLabel,
     props.pid !== null ? `PID ${props.pid}` : null,
-    `内存 ${memorySize(props.memoryBytes)}`,
+    `内存 ${formatBytes(props.memoryBytes)}`,
     idleCountdownText(props.status, props.lastActiveAt, now, props.idleMinutes, "dot"),
   ]
     .filter(Boolean)

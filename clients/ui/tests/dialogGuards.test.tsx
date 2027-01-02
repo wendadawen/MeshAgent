@@ -179,7 +179,7 @@ describe("TurnFooter / StorageCard / McpPage / useConfirmAction / useShellShortc
     vi.spyOn(hubStorage, "cleanupHubStorage").mockReturnValue(gate.promise);
 
     const view = render(<StorageCard online />);
-    await waitFor(() => expect(screen.getByText("1.0 KB")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("1 KB")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "清理" }));
     expect(screen.getByRole("button", { name: "清理中…" })).toBeTruthy();
 
