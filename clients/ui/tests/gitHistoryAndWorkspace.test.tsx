@@ -301,7 +301,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
     await findByRole("img", { name: "已停止" });
   });
 
-  it("主会话汇总子任务，重名任务的停止与日志精确路由；进程树未展开时不扫描", async () => {
+  it("主会话汇总子任务，重名任务的停止与日志精确路由；进程树折叠态仅预读一次", async () => {
     const session = useMesh.getState().sessions[0]!;
     const child = { ...session, id: "child", title: "独立子会话", parent_id: session.id };
     useMesh.setState({ sessions: [session, child] });
@@ -313,7 +313,7 @@ describe("工作区套件、提问卡片与服务日志", () => {
       const owner = (await view.findAllByText("独立子会话"))[0];
       const row = owner?.parentElement?.parentElement?.parentElement;
       if (!row) throw new Error("任务缺少来源");
-      expect(tree).not.toHaveBeenCalled();
+      expect(tree).toHaveBeenCalledExactlyOnceWith(session.id);
       fireEvent.click(within(row).getByText("监控发布流水线"));
       await waitFor(() => expect(logs).toHaveBeenCalledWith("child", "bg-demo01"));
       fireEvent.click(within(row).getByRole("button", { name: "停止" }));
