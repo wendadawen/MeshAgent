@@ -13,11 +13,14 @@ use crate::workspace::git_diff_filter::{
     SingleFilePathspec, filter_sensitive_diff, parse_commit_files, resolve_single_file_pathspec,
     with_repo_paths,
 };
+use crate::workspace::git_file_diff::{UNTRACKED_COUNT_BUDGET, count_untracked_lines};
 use crate::workspace::traits::{GitGraphData, WorkspaceError};
 
 #[path = "git_graph_parse.rs"]
 mod parse;
-use parse::{MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, parse_commits, parse_track_counts};
+use parse::{
+    MAX_DIFF_BYTES as PARSED_MAX_DIFF_BYTES, apply_numstat, parse_commits, parse_track_counts,
+};
 pub(super) use parse::{parse_status_files_z, truncate_diff, validate_ref_name, validate_sha};
 
 const MAX_COMMITS_LIMIT: u32 = 200;
@@ -81,6 +84,7 @@ pub(super) async fn load_git_graph(
     limit: u32,
     branch: Option<&str>,
     search: Option<&str>,
+    base_ref: Option<&str>,
 ) -> Result<GitGraphData, WorkspaceError> {
     let max_n = limit.clamp(1, MAX_COMMITS_LIMIT).to_string();
     let Some(repo_root) = resolve_repo_root(dir).await? else {
@@ -105,38 +109,63 @@ pub(super) async fn load_git_graph(
     }
     let clean_search = search.map(str::trim).filter(|s| !s.is_empty());
 
-    let mut args: Vec<String> = vec!["log".into(), "--decorate=short".into()];
-    if let Some(b) = clean_branch {
-        args.push(b.to_owned());
-    } else {
-        args.push("--exclude=refs/stash".into());
-        args.push("--all".into());
+    let scope: Vec<String> = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => {
+            let base = validate_ref_name(base)?;
+            vec![format!("{base}..{}", clean_branch.unwrap_or("HEAD"))]
+        }
+        None => match clean_branch {
+            Some(b) => vec![b.to_owned()],
+            None => vec!["--exclude=refs/stash".into(), "--all".into()],
+        },
+    };
+    let scope: Vec<&str> = scope.iter().map(String::as_str).collect();
+    let grep = clean_search.map(|q| format!("--grep={q}"));
+    let mut log_args = [&["log"], scope.as_slice(), &["--topo-order", "-n", &max_n]].concat();
+    if let Some(grep) = grep.as_deref() {
+        log_args.extend(["--regexp-ignore-case", "--fixed-strings", grep]);
     }
-    args.push("--topo-order".into());
-    args.push("-n".into());
-    args.push(max_n);
-    if let Some(q) = clean_search {
-        args.push("--regexp-ignore-case".into());
-        args.push("--fixed-strings".into());
-        args.push(format!("--grep={q}"));
-    }
-    args.push(GRAPH_LOG_FORMAT.into());
-    args.push("--".into());
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut unpushed_args = log_args.clone();
+    unpushed_args.extend(["--format=%H", "--not", "--remotes", "--"]);
+    log_args.extend(["--decorate=short", GRAPH_LOG_FORMAT, "--"]);
+    let count_args = [&["rev-list", "--count"], scope.as_slice(), &["--"]].concat();
 
-    // 并发执行 status / branch / log，降低大仓库打开与刷新延迟。
-    let (status_res, branch_res, log_res) = tokio::join!(
+    let unstaged_args = ["diff", "--no-ext-diff", "-M", "--numstat", "-z", "--"];
+    let staged_args = [
+        "diff",
+        "--no-ext-diff",
+        "--cached",
+        "-M",
+        "--numstat",
+        "-z",
+        "--",
+    ];
+
+    // 各项查询并发执行，降低大仓库打开与刷新延迟。
+    let (status_res, branch_res, log_res, unstaged_res, staged_res, unpushed_res, count_res) = tokio::join!(
         super::git::status(&repo_root),
         run_git(
             &repo_root,
             &[
                 "branch",
                 "-a",
-                "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)",
+                "--format=%(HEAD)\t%(refname:short)\t%(objectname:short)\t%(refname)\t%(upstream:track)\t%(upstream:short)",
             ],
         ),
-        run_git(&repo_root, &arg_refs),
+        run_git(&repo_root, &log_args),
+        run_git(&repo_root, &unstaged_args),
+        run_git(&repo_root, &staged_args),
+        run_git(&repo_root, &unpushed_args),
+        run_git(&repo_root, &count_args),
     );
+    // 增删数读不到时只缺数字，不影响改动清单。
+    let numstat = |res: Result<String, WorkspaceError>| {
+        res.unwrap_or_else(|err| {
+            tracing::warn!("读取 Git 改动行数失败: {err}");
+            String::new()
+        })
+    };
+    let (unstaged_numstat, staged_numstat) = (numstat(unstaged_res), numstat(staged_res));
     let status_out = status_res?;
     let modules = super::git::module_changes(&repo_root, data_dir, "").await?;
     let repo_prefix = repo_relative_prefix_async(&repo_root, dir)
@@ -146,6 +175,12 @@ pub(super) async fn load_git_graph(
     let dirty_files = with_repo_paths(&repo_root, data_dir, move |paths| {
         let mut files = parse_status_files_z(&status_out, paths);
         files.extend(parse_status_files_z(&modules, paths));
+        apply_numstat(&mut files, false, &unstaged_numstat);
+        apply_numstat(&mut files, true, &staged_numstat);
+        let mut budget = UNTRACKED_COUNT_BUDGET;
+        for file in files.iter_mut().filter(|f| f.status == "?") {
+            file.additions = count_untracked_lines(paths, &file.path, &mut budget).unwrap_or(0);
+        }
         files
     })
     .await?;
@@ -160,6 +195,7 @@ pub(super) async fn load_git_graph(
     };
 
     let mut current_branch = None;
+    let mut detached_sha = None;
     let mut branches = Vec::new();
     for line in branch_out.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -170,6 +206,10 @@ pub(super) async fn load_git_graph(
         let name = parts[1].trim();
         let full_ref = parts[3].trim();
         let track = parts.get(4).copied().unwrap_or("");
+        // 分离 HEAD 时这一行的引用名是一段说明文字而不是 `refs/…`。
+        if head == "*" && !full_ref.starts_with("refs/") {
+            detached_sha = Some(parts[2].trim().to_owned());
+        }
         if name.is_empty()
             || !full_ref.starts_with("refs/")
             || name.ends_with("/HEAD")
@@ -183,12 +223,18 @@ pub(super) async fn load_git_graph(
             current_branch = Some(name.to_owned());
         }
         let (ahead, behind) = parse_track_counts(track);
+        let upstream = parts
+            .get(5)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && track.trim() != "[gone]")
+            .map(ToOwned::to_owned);
         branches.push(GitBranchInfo {
             name: name.to_owned(),
             current,
             remote,
             ahead,
             behind,
+            upstream,
         });
     }
 
@@ -213,14 +259,29 @@ pub(super) async fn load_git_graph(
                 repo_prefix,
                 dirty_files,
                 dirty_dirs,
+                detached_sha,
                 branches,
                 commits: Vec::new(),
+                total_commits: 0,
             });
         }
         Err(err) => return Err(err),
     };
 
     let mut commits = parse_commits(&log_out);
+    // 未推送一次查完；查不到时只缺空心点，不影响提交列表。
+    let unpushed = unpushed_res.unwrap_or_else(|err| {
+        tracing::warn!("读取 Git 未推送提交失败: {err}");
+        String::new()
+    });
+    let unpushed: std::collections::HashSet<&str> = unpushed.lines().collect();
+    for commit in &mut commits {
+        commit.unpushed = unpushed.contains(commit.sha.as_str());
+    }
+    let total_commits = count_res
+        .ok()
+        .and_then(|out| out.trim().parse().ok())
+        .unwrap_or(0);
     // 若搜索词像哈希前缀但 `--grep` 未命中提交信息，限定 `^{commit}` 补做精确匹配（兼容 SHA-256 64 位哈希，拒绝 blob/tree）。
     if commits.is_empty()
         && let Some(q) = clean_search
@@ -256,6 +317,20 @@ pub(super) async fn load_git_graph(
                 found.clear();
             }
         }
+        if let Some(commit) = found.first_mut() {
+            let args = [
+                "rev-list",
+                "-n",
+                "1",
+                &commit.sha,
+                "--not",
+                "--remotes",
+                "--",
+            ];
+            commit.unpushed = run_git(&repo_root, &args)
+                .await
+                .is_ok_and(|out| !out.trim().is_empty());
+        }
         commits = found;
     }
 
@@ -264,8 +339,10 @@ pub(super) async fn load_git_graph(
         repo_prefix,
         dirty_files,
         dirty_dirs,
+        detached_sha,
         branches,
         commits,
+        total_commits,
     })
 }
 

@@ -3,4 +3,8 @@
 /**
  * Git 分支简要信息（含本地与远程分支，以及相对上游的领先/落后提交数）。
  */
-export type GitBranchInfo = { name: string, current: boolean, remote: boolean, ahead: number, behind: number, };
+export type GitBranchInfo = { name: string, current: boolean, remote: boolean, ahead: number, behind: number, 
+/**
+ * 上游分支名；没有上游或上游已删除时省略。
+ */
+upstream?: string, };

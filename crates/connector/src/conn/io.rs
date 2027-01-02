@@ -101,7 +101,7 @@ pub(super) fn can_retry(command: &mesh_protocol::Command) -> bool {
             | WorkspaceSearchFiles { .. }
             | WorkspaceGitGraph { .. }
             | WorkspaceGitDiff { .. }
-            | WorkspaceGitBranchDiff { .. }
+            | WorkspaceGitCompare { .. }
     )
 }
 

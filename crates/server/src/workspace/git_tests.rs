@@ -32,7 +32,7 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> TestRes {
     std::fs::write(root.join("dirty.txt"), "untracked")?;
 
     let ops = LocalGitOps::with_data_dir(PathBuf::new());
-    let graph = ops.git_graph(root, 20, None, None).await?;
+    let graph = ops.git_graph(root, 20, None, None, None).await?;
     assert!(!graph.branches.is_empty());
     assert_eq!(graph.dirty_files.len(), 1);
     assert_eq!(graph.dirty_files[0].path, "dirty.txt");
@@ -57,13 +57,13 @@ async fn git_graph_and_commit_detail_work_on_real_repo() -> TestRes {
     // 同一仓库的提交在筛选分支上不可达时，哈希搜索也不能越过分支范围。
     let prefix = &head.sha[..12];
     assert!(
-        ops.git_graph(root, 20, Some("HEAD~1"), Some(prefix))
+        ops.git_graph(root, 20, Some("HEAD~1"), Some(prefix), None)
             .await?
             .commits
             .is_empty()
     );
     assert_eq!(
-        ops.git_graph(root, 20, Some("HEAD"), Some(prefix))
+        ops.git_graph(root, 20, Some("HEAD"), Some(prefix), None)
             .await?
             .commits
             .len(),
@@ -305,7 +305,7 @@ async fn commit_detail_by_path_reads_tail_file_past_truncation_and_blocks_hub_in
 
     // 当 data_dir 与仓库路径重合时，仅拦截 Hub 内部 secrets，不拦截用户 .env。
     let ops = LocalGitOps::with_data_dir(root.to_path_buf());
-    let graph = ops.git_graph(root, 10, None, None).await?;
+    let graph = ops.git_graph(root, 10, None, None, None).await?;
     let head = graph
         .commits
         .first()

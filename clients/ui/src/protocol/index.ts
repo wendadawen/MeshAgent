@@ -59,7 +59,7 @@ export type { FileContent } from "./generated/FileContent";
 export type { FileEntry } from "./generated/FileEntry";
 export type { FileLines } from "./generated/FileLines";
 export type { FileSearchMatch } from "./generated/FileSearchMatch";
-export type { GitBranchDiff } from "./generated/GitBranchDiff";
+export type { GitCompare } from "./generated/GitCompare";
 export type { GitBranchInfo } from "./generated/GitBranchInfo";
 export type { GitCommitDetail } from "./generated/GitCommitDetail";
 export type { GitCommitInfo } from "./generated/GitCommitInfo";

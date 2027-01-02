@@ -398,6 +398,7 @@ async fn fixes_v50_router_guards_archived_workspace_redeem_and_limits() -> TestR
             limit: None,
             branch: None,
             search: None,
+            base_ref: None,
         },
         Command::WorkspaceGitDiff {
             session_id: archived.id.clone(),

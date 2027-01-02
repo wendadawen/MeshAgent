@@ -1,11 +1,12 @@
-// Git 变更文件目录树渲染组件：未提交改动、分支总改动与提交详情共用，支持按目录折叠、大列表默认收起与一键全部折叠/展开。
+// Git 变更文件目录树渲染组件：未提交改动、对比改动与提交详情共用，支持按目录折叠、大列表默认收起与一键全部折叠/展开。
 
 import { useCallback, useMemo, useState } from "react";
 import { Icon } from "../../components/Icon";
-import { IconButton, Tag } from "../../components/controls";
+import { IconButton } from "../../components/controls";
 import { openWorkspaceFile } from "../../state/ui";
 import { repoPathToWorkspacePath } from "./fileReviewHelpers";
 import { gitStatusLabel, resolveGitTargetPath, sanitizeBidiDisplay } from "./filesTreeHelpers";
+import { LineStats } from "./GitInfoLine";
 import { buildGitFileTree, collectGitTreeDirKeys, type GitFileTreeNode } from "./gitFileTree";
 import styles from "./GitCommitDetail.module.css";
 
@@ -111,7 +112,6 @@ export function GitChangedFileTree(props: {
       const f = node.item;
       const safePath = sanitizeBidiDisplay(f.path);
       const safeName = sanitizeBidiDisplay(node.name);
-      const hasStats = (f.additions ?? 0) > 0 || (f.deletions ?? 0) > 0;
       return (
         <div key={node.key} className={styles.fileRowWrap}>
           <button
@@ -133,17 +133,7 @@ export function GitChangedFileTree(props: {
                 <bdi>{safeName}</bdi>
               </span>
             </span>
-            {f.staged ? <Tag accent>暂存</Tag> : null}
-            {hasStats ? (
-              <span className={styles.fileStat}>
-                {(f.additions ?? 0) > 0 ? (
-                  <span className={styles.statAdd}>+{f.additions}</span>
-                ) : null}
-                {(f.deletions ?? 0) > 0 ? (
-                  <span className={styles.statDel}>-{f.deletions}</span>
-                ) : null}
-              </span>
-            ) : null}
+            <LineStats additions={f.additions} deletions={f.deletions} />
           </button>
           {f.canOpenFile !== false ? (
             <span className={styles.rowActions}>

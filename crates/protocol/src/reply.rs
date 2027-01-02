@@ -14,8 +14,8 @@ use crate::model::{
     Session, SessionProcessInfo, SessionSearchHit, SessionStats,
 };
 use crate::workspace::{
-    BgTaskInfo, FileChunk, FileContent, FileEntry, FileLines, FileSearchMatch, GitBranchDiff,
-    GitBranchInfo, GitCommitDetail, GitCommitInfo, GitDiffCommitRef, GitDiffSource, GitStatusFile,
+    BgTaskInfo, FileChunk, FileContent, FileEntry, FileLines, FileSearchMatch, GitBranchInfo,
+    GitCommitDetail, GitCommitInfo, GitCompare, GitDiffCommitRef, GitDiffSource, GitStatusFile,
     RemoteBrowserSnapshot, SessionProcessEntry,
 };
 
@@ -159,8 +159,15 @@ pub enum Reply {
         )]
         #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
         dirty_dirs: Vec<String>,
+        /// 分离 HEAD 时当前提交的短哈希。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        detached_sha: Option<String>,
         branches: Vec<GitBranchInfo>,
         commits: Vec<GitCommitInfo>,
+        /// 所看范围的提交总数，不受条数上限与搜索影响。
+        #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+        total_commits: u32,
     },
     WorkspaceGitDiff {
         diff: String,
@@ -186,7 +193,7 @@ pub enum Reply {
         commit: Option<GitDiffCommitRef>,
     },
     WorkspaceGitCommit(GitCommitDetail),
-    WorkspaceGitBranchDiff(GitBranchDiff),
+    WorkspaceGitCompare(GitCompare),
     SessionProcessTree {
         processes: Vec<SessionProcessEntry>,
     },
@@ -308,8 +315,10 @@ impl fmt::Debug for Reply {
                 repo_prefix,
                 dirty_files,
                 dirty_dirs,
+                detached_sha,
                 branches,
                 commits,
+                total_commits,
             } => fmt_reply_struct!(
                 f,
                 "WorkspaceGitGraph",
@@ -317,8 +326,10 @@ impl fmt::Debug for Reply {
                 repo_prefix,
                 dirty_files,
                 dirty_dirs,
+                detached_sha,
                 branches,
-                commits
+                commits,
+                total_commits
             ),
             Self::WorkspaceGitDiff {
                 diff,
@@ -338,9 +349,7 @@ impl fmt::Debug for Reply {
                 commit
             ),
             Self::WorkspaceGitCommit(v) => f.debug_tuple("WorkspaceGitCommit").field(v).finish(),
-            Self::WorkspaceGitBranchDiff(v) => {
-                f.debug_tuple("WorkspaceGitBranchDiff").field(v).finish()
-            }
+            Self::WorkspaceGitCompare(v) => f.debug_tuple("WorkspaceGitCompare").field(v).finish(),
             Self::SessionProcessTree { processes } => {
                 fmt_reply_struct!(f, "SessionProcessTree", processes)
             }

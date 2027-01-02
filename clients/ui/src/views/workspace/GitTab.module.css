@@ -62,23 +62,54 @@
   padding: 0 8px;
 }
 
-/* 当前分支是列表的第一行灰字，跟着提交一起滑走。 */
-.branchRow {
-  flex: none;
+/* 分支选择器是信息行里的一段灰字。 */
+.branchPick {
   min-width: 0;
-  padding: 0 8px;
+  max-width: 100%;
 }
 
-.branchRow button[aria-haspopup="listbox"] {
+.branchPick button[aria-haspopup="listbox"] {
   width: auto;
   max-width: 100%;
-  height: 26px;
-  padding: 0 4px;
-  border-radius: var(--radius-sm);
+  height: 22px;
+  gap: 3px;
+  padding: 0;
+  border-radius: var(--radius-xs);
   background: transparent;
   box-shadow: none;
-  font-size: var(--fs-sm);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--color-text-2);
+}
+
+.compareLink {
+  min-width: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  color: inherit;
+}
+
+/* 列表里的分组行：组名加条数，可折叠。 */
+.group {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: var(--fs-2xs);
+  text-align: left;
   color: var(--color-text-3);
+}
+
+.groupCount {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .subTabs {
@@ -91,7 +122,11 @@
 
 .subTab {
   display: inline-flex;
+  flex: none;
+  justify-content: center;
   align-items: center;
+  /* 定宽放得下「1.6k」，条数变化时页签不挪位。 */
+  min-width: 6.5em;
   gap: 5px;
   height: 26px;
   padding: 0 8px;
@@ -194,12 +229,33 @@
   color: var(--color-text-3);
 }
 
-.commitText {
+/* 标题和作者只露出一行：作者放不下就整个换到看不见的第二行。 */
+.commitHead {
+  display: flex;
   flex: 1;
+  flex-wrap: wrap;
+  column-gap: 6px;
   min-width: 0;
+  max-height: 20px;
+  overflow: hidden;
+}
+
+.commitText {
+  max-width: 100%;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.commitAuthor {
+  flex: none;
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  color: var(--color-text-4);
+}
+
+.commitRowOpen .commitHead {
+  max-height: none;
 }
 
 .commitRowOpen .commitText {
@@ -276,6 +332,10 @@
   gap: 5px;
 }
 
+[data-split-git="true"] .commitHead {
+  max-height: 18px;
+}
+
 [data-split-git="true"] .expandedWrap {
   gap: 5px;
   padding-inline: 4px 4px;
@@ -330,7 +390,8 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .commitRow:hover {
+  .commitRow:hover,
+  .group:hover {
     background: var(--color-hover);
   }
 
@@ -342,6 +403,10 @@
   .subTabOn:hover {
     background: var(--color-surface-sub);
     color: var(--color-text);
+  }
+
+  .compareLink:hover {
+    color: var(--color-accent);
   }
 
   .moreLink:hover {
@@ -358,13 +423,17 @@
     min-block-size: 36px;
   }
 
+  .group {
+    min-height: 32px;
+  }
+
   .subTab {
     height: 32px;
     padding: 0 10px;
     font-size: var(--fs-ui);
   }
 
-  .branchRow button[aria-haspopup="listbox"] {
-    height: 32px;
+  .branchPick button[aria-haspopup="listbox"] {
+    height: 28px;
   }
 }

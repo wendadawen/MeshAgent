@@ -32,7 +32,7 @@ import { clearComposerInsert, insertToComposer, resetComposerInserts } from "../
 import * as workspace from "../src/state/workspace";
 import { useSingleImagePicker } from "../src/views/composer/composerImages";
 import { SettingsView } from "../src/views/settings/SettingsView";
-import { useGitBranchDiff } from "../src/views/workspace/useGitBranchDiff";
+import { useGitCompare } from "../src/views/workspace/useGitCompare";
 import { testConnectedState, testHub } from "./fixtures/bridge";
 import { resetMeshState, testEnvelope, testSession, testTurnFinished } from "./fixtures/domain";
 
@@ -140,12 +140,13 @@ describe("P1 Bug 修复回归", () => {
     expect(onFile).not.toHaveBeenCalled();
   });
 
-  it("Bug #7: useGitBranchDiff 在刷新 graphTick 或断连时同步关闭当前分支 Diff", async () => {
-    vi.spyOn(workspace, "loadGitBranchDiff").mockImplementation(async (_sid, opts) => ({
+  it("Bug #7: useGitCompare 在刷新 graphTick 或断连时同步关闭当前分支 Diff", async () => {
+    vi.spyOn(workspace, "loadGitCompare").mockImplementation(async (_sid, opts) => ({
       base_ref: "main",
       current_branch: "feat/a",
       merge_base: "abc1234",
       commit_count: 1,
+      behind_count: 0,
       files: [{ path: "a.ts", status: "M", additions: 1, deletions: 0 }],
       diff: opts?.includeDiff ? "@@ -1 +1 @@\n-a\n+b\n" : "",
       truncated: false,
@@ -158,7 +159,7 @@ describe("P1 Bug 修复回归", () => {
 
     const { result, rerender } = renderHook(
       ({ graphTick }: { graphTick: number }) =>
-        useGitBranchDiff({
+        useGitCompare({
           sessionId: "s1",
           active: true,
           graphTick,

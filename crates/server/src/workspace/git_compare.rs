@@ -1,20 +1,19 @@
-//! 分支总改动 Diff（`merge-base` 至当前工作区）：包含已提交、暂存、未暂存与未跟踪新文件的全量净改动。
+//! 对比 Diff（`merge-base` 至当前工作区）：包含已提交、暂存、未暂存与未跟踪新文件的全量净改动。
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
 use std::path::Path;
 
-use mesh_protocol::{GitBranchDiff, GitFileChange};
+use mesh_protocol::{GitCompare, GitFileChange};
 
-use super::file_content::decode_text_preview;
 use super::files::{ensure_safe_rel_path, to_slash_path};
 use super::git::{
     resolve_repo_root, run_git, run_git_bounded, run_git_stdout, run_single_file_full_diff,
 };
 use super::git_diff_filter::{parse_commit_files, with_repo_paths};
 use super::git_file_diff::{
-    append_untracked, build_untracked_preview, collect_tainted_staged_targets,
-    collect_untracked_paths, resolve_worktree_pathspec_from_status, strip_tainted_diff_sections,
+    UNTRACKED_COUNT_BUDGET, append_untracked, build_untracked_preview,
+    collect_tainted_staged_targets, collect_untracked_paths, count_untracked_lines,
+    resolve_worktree_pathspec_from_status, strip_tainted_diff_sections,
     verify_staged_rename_safety,
 };
 use super::git_graph::{check_diff_path, filtered_diff, push_single_file_args, validate_ref_name};
@@ -138,6 +137,16 @@ fn is_default_name(name: &str, local_default: Option<&str>, remote_default: Opti
         || STANDARD_DEFAULT_NAMES.contains(&name)
 }
 
+/// `base...HEAD` 两边各自独有的提交数：`(落后, 领先)`。
+async fn left_right_count(repo_root: &Path, base: &str) -> Option<(u32, u32)> {
+    let range = format!("{base}...HEAD");
+    let out = run_git_stdout(repo_root, &["rev-list", "--left-right", "--count", &range])
+        .await
+        .ok()?;
+    let mut parts = out.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 /// 智能探测「切出来的分支」：
 /// 1) 当前分支 reflog 的 `branch: Created from <src>` 真实切出记录；
 /// 2) 若当前即默认主分支，优先对比上游追踪分支（如 `origin/main`）；
@@ -237,19 +246,7 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
             break;
         }
         checked += 1;
-        let range = format!("{cand}...HEAD");
-        let Ok(out) = run_git(repo_root, &["rev-list", "--left-right", "--count", &range]).await
-        else {
-            continue;
-        };
-        if !out.ok {
-            continue;
-        }
-        let mut parts = out.stdout.split_whitespace();
-        let (Some(b_str), Some(a_str)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let (Ok(behind), Ok(ahead)) = (b_str.parse::<u32>(), a_str.parse::<u32>()) else {
+        let Some((behind, ahead)) = left_right_count(repo_root, &cand).await else {
             continue;
         };
         // 严格过滤由当前分支切出的下游子分支（HEAD 是其真祖先）。
@@ -266,16 +263,16 @@ async fn detect_base_ref(repo_root: &Path, current_branch: Option<&str>) -> Opti
     best.map(|(_, name)| name)
 }
 
-fn empty_branch_diff(
+fn empty_compare(
     current_branch: Option<String>,
     base_ref: Option<String>,
-    commit_count: u32,
     note: impl Into<String>,
-) -> GitBranchDiff {
-    GitBranchDiff {
+) -> GitCompare {
+    GitCompare {
         current_branch,
         base_ref,
-        commit_count,
+        commit_count: 0,
+        behind_count: 0,
         files: Vec::new(),
         diff: String::new(),
         truncated: false,
@@ -283,27 +280,7 @@ fn empty_branch_diff(
     }
 }
 
-fn count_untracked_lines(
-    paths: &super::git_diff_filter::RepoPaths,
-    rel: &str,
-    budget: &mut usize,
-) -> Option<u32> {
-    if *budget == 0 {
-        return None;
-    }
-    let file = paths.worktree_file(rel)?;
-    let limit = (*budget).min(16 * 1024 * 1024);
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-    *budget = budget.saturating_sub(bytes.len().max(1));
-    if bytes.len() > limit {
-        return None;
-    }
-    let (text, _, _) = decode_text_preview(bytes, limit, 0);
-    u32::try_from(text.lines().count()).ok()
-}
-
-async fn load_single_file_branch_diff(
+async fn load_single_file_compare_diff(
     repo_root: &Path,
     data_dir: &Path,
     merge_base: &str,
@@ -338,7 +315,7 @@ async fn load_single_file_branch_diff(
     run_single_file_full_diff(repo_root, data_dir, &args).await
 }
 
-async fn load_full_branch_diff(
+async fn load_full_compare_diff(
     repo_root: &Path,
     data_dir: &Path,
     merge_base: &str,
@@ -381,13 +358,13 @@ async fn load_full_branch_diff(
 }
 
 /// 读取当前分支相对切出/指定基线分支（`merge-base` 至当前工作区）的总体净改动。
-pub(super) async fn load_git_branch_diff(
+pub(super) async fn load_git_compare(
     dir: &Path,
     data_dir: &Path,
     base_ref: Option<&str>,
     path: Option<&str>,
     include_diff: bool,
-) -> Result<GitBranchDiff, WorkspaceError> {
+) -> Result<GitCompare, WorkspaceError> {
     let clean_path = path
         .filter(|s| !s.is_empty())
         .map(|raw| {
@@ -398,7 +375,7 @@ pub(super) async fn load_git_branch_diff(
         })
         .transpose()?;
     let Some(repo_root) = resolve_repo_root(dir).await? else {
-        return Ok(empty_branch_diff(None, None, 0, "当前目录不是 Git 仓库"));
+        return Ok(empty_compare(None, None, "当前目录不是 Git 仓库"));
     };
 
     let current_branch = read_current_branch(&repo_root).await;
@@ -407,40 +384,38 @@ pub(super) async fn load_git_branch_diff(
         None => detect_base_ref(&repo_root, current_branch.as_deref()).await,
     };
     let Some(base) = resolved_base else {
-        return Ok(empty_branch_diff(
+        return Ok(empty_compare(
             current_branch,
             None,
-            0,
             "未找到可对比的基线分支",
         ));
     };
 
-    let merge_base = match run_git_stdout(&repo_root, &["merge-base", &base, "HEAD"]).await {
+    let merge_base_args = ["merge-base", &base, "HEAD"];
+    let (merge_base_res, counts) = tokio::join!(
+        run_git_stdout(&repo_root, &merge_base_args),
+        left_right_count(&repo_root, &base),
+    );
+    let merge_base = match merge_base_res {
         Ok(out) if !out.trim().is_empty() => out.trim().to_owned(),
         _ => {
-            return Ok(empty_branch_diff(
+            return Ok(empty_compare(
                 current_branch,
                 Some(base.clone()),
-                0,
                 format!("无法定位与 {base} 的共同基线"),
             ));
         }
     };
-
-    let count_range = format!("{merge_base}..HEAD");
-    let commit_count = run_git_stdout(&repo_root, &["rev-list", "--count", &count_range])
-        .await
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let (behind_count, commit_count) = counts.unwrap_or_default();
 
     if let Some(p) = clean_path.as_deref() {
         let (diff, truncated) =
-            load_single_file_branch_diff(&repo_root, data_dir, &merge_base, p).await?;
-        return Ok(GitBranchDiff {
+            load_single_file_compare_diff(&repo_root, data_dir, &merge_base, p).await?;
+        return Ok(GitCompare {
             current_branch,
             base_ref: Some(base),
             commit_count,
+            behind_count,
             files: Vec::new(),
             diff,
             truncated,
@@ -451,15 +426,16 @@ pub(super) async fn load_git_branch_diff(
     if include_diff {
         let untracked = collect_untracked_paths(&repo_root, data_dir).await?;
         let (diff, diff_capped) =
-            load_full_branch_diff(&repo_root, data_dir, &merge_base, untracked).await?;
+            load_full_compare_diff(&repo_root, data_dir, &merge_base, untracked).await?;
         let note = diff
             .trim()
             .is_empty()
             .then(|| format!("相对 {base} 暂无改动"));
-        return Ok(GitBranchDiff {
+        return Ok(GitCompare {
             current_branch,
             base_ref: Some(base),
             commit_count,
+            behind_count,
             files: Vec::new(),
             diff,
             truncated: diff_capped,
@@ -497,7 +473,7 @@ pub(super) async fn load_git_branch_diff(
     let (files, partial) = with_repo_paths(&repo_root, data_dir, move |paths| {
         let mut list = parse_commit_files(paths, &status_out, &numstat_out);
         let existing: HashSet<String> = list.iter().map(|f| f.path.clone()).collect();
-        let mut budget = 32 * 1024 * 1024;
+        let mut budget = UNTRACKED_COUNT_BUDGET;
         let mut partial = false;
         for rel in untracked {
             if existing.contains(&rel) {
@@ -519,10 +495,11 @@ pub(super) async fn load_git_branch_diff(
     .await?;
 
     let note = files.is_empty().then(|| format!("相对 {base} 暂无改动"));
-    Ok(GitBranchDiff {
+    Ok(GitCompare {
         current_branch,
         base_ref: Some(base),
         commit_count,
+        behind_count,
         files,
         diff: String::new(),
         truncated: partial || status_capped || numstat_capped,
@@ -531,5 +508,5 @@ pub(super) async fn load_git_branch_diff(
 }
 
 #[cfg(test)]
-#[path = "git_branch_diff_tests.rs"]
+#[path = "git_compare_tests.rs"]
 mod tests;

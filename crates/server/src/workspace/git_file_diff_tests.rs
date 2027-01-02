@@ -205,7 +205,7 @@ async fn subdir_cwd_resolves_same_name_deleted_files_and_annotates_single_file_s
     assert!(deleted_diff.diff.contains("-goodbye-line"));
 
     // 3) git_graph 在子目录会话下返回 repo_prefix = Some("sub")。
-    let graph = ops.git_graph(&sub, 10, None, None).await?;
+    let graph = ops.git_graph(&sub, 10, None, None, None).await?;
     assert_eq!(graph.repo_prefix.as_deref(), Some("sub"));
 
     // 4) 单文件读取直出实时 Git 状态与仓库根路径（不依赖目录树是否展开），且敏感文件保持空白。

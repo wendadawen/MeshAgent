@@ -121,7 +121,7 @@ pub(super) fn is_heavy_read_command(command: &mesh_protocol::Command) -> bool {
             | C::WorkspaceGitGraph { .. }
             | C::WorkspaceGitDiff { .. }
             | C::WorkspaceGitCommit { .. }
-            | C::WorkspaceGitBranchDiff { .. }
+            | C::WorkspaceGitCompare { .. }
             | C::WebRemoteSnapshot { .. }
             | C::ReadServerLog { .. }
             | C::BgTaskLog { .. }

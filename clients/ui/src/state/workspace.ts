@@ -7,7 +7,7 @@ import type {
   FileEntry,
   FileLines,
   FileSearchMatch,
-  GitBranchDiff,
+  GitCompare,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,
@@ -29,8 +29,10 @@ export interface GitGraphResult {
   repo_prefix?: string;
   dirty_files: GitStatusFile[];
   dirty_dirs?: string[];
+  detached_sha?: string;
   branches: GitBranchInfo[];
   commits: GitCommitInfo[];
+  total_commits?: number;
 }
 
 interface GitDiffResult {
@@ -115,9 +117,17 @@ export async function loadGitGraph(
   limit = 80,
   branch: string | null = null,
   search: string | null = null,
+  baseRef?: string,
 ): Promise<GitGraphResult> {
   const reply = await call(
-    { type: "workspace_git_graph", session_id: sessionId, limit, branch, search },
+    {
+      type: "workspace_git_graph",
+      session_id: sessionId,
+      limit,
+      branch,
+      search,
+      ...(baseRef ? { base_ref: baseRef } : {}),
+    },
     "workspace_git_graph",
   );
   return {
@@ -125,8 +135,10 @@ export async function loadGitGraph(
     repo_prefix: reply.repo_prefix,
     dirty_files: reply.dirty_files ?? [],
     dirty_dirs: reply.dirty_dirs ?? [],
+    detached_sha: reply.detached_sha,
     branches: reply.branches,
     commits: reply.commits,
+    total_commits: reply.total_commits,
   };
 }
 
@@ -174,19 +186,19 @@ export async function loadGitCommit(
   return detail;
 }
 
-export async function loadGitBranchDiff(
+export async function loadGitCompare(
   sessionId: string,
   opts: { baseRef?: string | null; path?: string; includeDiff?: boolean } = {},
-): Promise<GitBranchDiff> {
+): Promise<GitCompare> {
   const { type: _, ...detail } = await call(
     {
-      type: "workspace_git_branch_diff",
+      type: "workspace_git_compare",
       session_id: sessionId,
       base_ref: opts.baseRef ?? null,
       ...(opts.path ? { path: opts.path } : {}),
       ...(opts.includeDiff ? { include_diff: true } : {}),
     },
-    "workspace_git_branch_diff",
+    "workspace_git_compare",
   );
   return detail;
 }

@@ -1,23 +1,28 @@
 // 工作区「Git」标签页：窄屏单栏下钻，宽屏（≥760px）自动切为仿 VS Code「左紧凑提交图谱 + 右实时对照 Diff」双栏工作台。
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useAutoLoadOnScroll, useMinWidth } from "../../components/asyncHooks";
 import { Icon } from "../../components/Icon";
 import { IconButton } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
 import { SearchableSelect } from "../../components/SearchableSelect";
-import { relAgo, relCompact } from "../../lib/format";
+import { tokens } from "../../lib/format";
 import { SIZE, usePrefs } from "../../state/prefs";
 import type { GitBranchInfo, Session } from "../../state/types";
 import { useDismiss, useNow, useSplitPaneDrag } from "../hooks";
 import { FilterInput } from "../../components/FilterInput";
-import {
-  CommitContinuationRail,
-  CommitRail,
-  GitBranchDiffBox,
-  GitCommitFilesPanel,
-} from "./GitCommitDetail";
+import { GitCompareList, GitCommitFilesPanel } from "./GitCommitDetail";
+import { GitCommitError, GitCommitList } from "./GitCommitList";
 import { LoadingSpin, PaneError } from "./fileReviewHelpers";
+import { GitBranchName, GitInfoLine, GitSyncState, LineStats } from "./GitInfoLine";
 import {
   GitChangedFileTree,
   useGitFileList,
@@ -25,8 +30,8 @@ import {
   type GitFileList,
 } from "./GitChangedFileTree";
 import { GitCommitDetailPane, GitDirtyDiffPane } from "./GitDiffPanes";
-import { compactCommitRefs } from "./gitGraph";
-import { useGitBranchDiff } from "./useGitBranchDiff";
+import { CURRENT_BRANCH_VALUE } from "./gitGraph";
+import { compareText, useGitCompare } from "./useGitCompare";
 import { fileDiffKey, useGitTabState } from "./useGitTabState";
 import detailStyles from "./GitCommitDetail.module.css";
 import styles from "./GitTab.module.css";
@@ -36,12 +41,36 @@ const SPLIT_GIT_MIN_WIDTH = 760;
 const DIFF_SAFE_MIN_WIDTH = 340;
 const EMPTY_BRANCHES: readonly GitBranchInfo[] = [];
 
-type GitSubView = "commits" | "dirty" | "branch";
+type GitSubView = "commits" | "dirty" | "compare";
+
+function GitGroup(props: {
+  label: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <button
+        type="button"
+        className={styles.group}
+        aria-expanded={props.open}
+        onClick={props.onToggle}
+      >
+        <Icon name={props.open ? "chevD" : "chevR"} size={11} />
+        <span>{props.label}</span>
+        <span className={styles.groupCount}>{props.count}</span>
+      </button>
+      {props.open ? props.children : null}
+    </>
+  );
+}
 
 /** Git 页唯一的「⋯」：当前切页用得到的低频操作都收在这里。 */
 function GitMoreMenu(props: {
   active: boolean;
-  list: GitFileList | null;
+  lists: readonly GitFileList[];
   onOpenAll?: () => void;
   onSearch?: () => void;
   refreshDisabled: boolean;
@@ -58,7 +87,12 @@ function GitMoreMenu(props: {
     close();
     run();
   };
-  const { list, onOpenAll, onSearch } = props;
+  const { onOpenAll, onSearch } = props;
+  const lists = props.lists.filter((l) => l.toggleAll);
+  const allCollapsed = lists.every((l) => l.allCollapsed);
+  const toggleAll = () => {
+    for (const list of lists) if (list.allCollapsed === allCollapsed) list.toggleAll?.();
+  };
   return (
     <div className={detailStyles.moreAnchor} ref={anchorRef}>
       <IconButton
@@ -77,11 +111,11 @@ function GitMoreMenu(props: {
             {onOpenAll ? (
               <MenuItem icon="diff" label="查看全部差异" onClick={pick(onOpenAll)} />
             ) : null}
-            {list?.toggleAll ? (
+            {lists.length > 0 ? (
               <MenuItem
                 icon="collapseAll"
-                label={list.allCollapsed ? "展开全部目录" : "折叠全部目录"}
-                onClick={pick(list.toggleAll)}
+                label={allCollapsed ? "展开全部目录" : "折叠全部目录"}
+                onClick={pick(toggleAll)}
               />
             ) : null}
             {onSearch ? <MenuItem icon="search" label="搜索提交" onClick={pick(onSearch)} /> : null}
@@ -101,9 +135,9 @@ function GitMoreMenu(props: {
 export function GitTab(props: { session: Session; active?: boolean }) {
   const { session, active = true } = props;
   const now = useNow(active ? 60_000 : null);
-  const closeBranchDiffRef = useRef<() => void>(() => undefined);
-  const git = useGitTabState(session, active, () => closeBranchDiffRef.current());
-  const branchDiff = useGitBranchDiff({
+  const closeCompareDiffRef = useRef<() => void>(() => undefined);
+  const git = useGitTabState(session, active, () => closeCompareDiffRef.current());
+  const compare = useGitCompare({
     sessionId: session.id,
     active,
     graphTick: git.graphTick,
@@ -111,7 +145,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
     branches: git.graph?.branches ?? EMPTY_BRANCHES,
     onClearOtherDiffs: git.clearSubDiffs,
   });
-  closeBranchDiffRef.current = branchDiff.closeDiff;
+  closeCompareDiffRef.current = compare.closeDiff;
   const setPrefs = usePrefs((s) => s.set);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -122,18 +156,22 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [subView, setSubView] = useState<GitSubView | null>(null);
 
-  const dirtyCount = git.dirtyFiles.length;
+  // 同一文件暂存与未暂存各有一条，页签按文件数算。
+  const dirtyCount = useMemo(
+    () => new Set(git.dirtyFiles.map((f) => f.path)).size,
+    [git.dirtyFiles],
+  );
   const graphReady = git.graph !== null;
   // 首次读到仓库时定下默认页：有未提交改动先看改动，之后只随用户切换。
   useEffect(() => {
     if (graphReady) setSubView((cur) => cur ?? (dirtyCount > 0 ? "dirty" : "commits"));
   }, [graphReady, dirtyCount]);
   const effectiveView: GitSubView =
-    (subView === "dirty" && dirtyCount === 0) || (subView === "branch" && !branchDiff.visible)
+    (subView === "dirty" && dirtyCount === 0) || (subView === "compare" && !compare.visible)
       ? "commits"
       : (subView ?? (dirtyCount > 0 ? "dirty" : "commits"));
   // 三个切页共用一个滚动区，各记各的位置。
-  const viewTopRef = useRef<Record<GitSubView, number>>({ dirty: 0, commits: 0, branch: 0 });
+  const viewTopRef = useRef<Record<GitSubView, number>>({ dirty: 0, commits: 0, compare: 0 });
   useLayoutEffect(() => {
     if (listRef.current) listRef.current.scrollTop = viewTopRef.current[effectiveView];
   }, [effectiveView]);
@@ -156,8 +194,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   // 外部（对话或文件预览）点提交 SHA 跳入 Git 时，自动切回「提交」页展示展开详情。
   useEffect(() => {
-    if (git.expandedSha) setSubView("commits");
-  }, [git.expandedSha]);
+    if (git.commitRequestTick > 0) setSubView("commits");
+  }, [git.commitRequestTick]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -185,16 +223,16 @@ export function GitTab(props: { session: Session; active?: boolean }) {
   const activeDiffEntry = git.activeFileDiff
     ? git.fileDiffCache.get(fileDiffKey(git.activeFileDiff.sha, git.activeFileDiff.path))
     : undefined;
-  const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff || branchDiff.activeDiff);
-  const branchFileIdx =
-    branchDiff.activeDiff && branchDiff.activeDiff.path !== null
-      ? branchDiff.files.findIndex((f) => f.path === branchDiff.activeDiff?.path)
+  const showingSub = Boolean(git.dirtyDiff || git.activeFileDiff || compare.activeDiff);
+  const compareFileIdx =
+    compare.activeDiff && compare.activeDiff.path !== null
+      ? compare.files.findIndex((f) => f.path === compare.activeDiff?.path)
       : -1;
-  const canStepBranch =
-    branchDiff.activeDiff !== null &&
-    branchDiff.activeDiff.path !== null &&
-    branchDiff.files.length >= 2 &&
-    branchFileIdx >= 0;
+  const canStepCompare =
+    compare.activeDiff !== null &&
+    compare.activeDiff.path !== null &&
+    compare.files.length >= 2 &&
+    compareFileIdx >= 0;
   const dirtyIdx =
     git.dirtyDiff && git.dirtyDiff.path !== null
       ? git.dirtyFiles.findIndex(
@@ -221,16 +259,9 @@ export function GitTab(props: { session: Session; active?: boolean }) {
 
   const toggleSidebar = () => setSidebarOpen((v) => !v);
 
-  const commitErrorFor = (sha: string) => {
-    const failed = git.commitError;
-    return failed?.sha === sha ? (
-      <PaneError text={failed.text} onRetry={() => void git.openCommit(sha, failed.file)} />
-    ) : null;
-  };
-
   const openDirty = git.openDirtyDiff;
-  const openBranch = branchDiff.openDiff;
-  const closeBranch = branchDiff.closeDiff;
+  const openCompare = compare.openDiff;
+  const closeCompare = compare.closeDiff;
   const dirtyPath = git.dirtyDiff?.path;
   const dirtyStaged = Boolean(git.dirtyDiff?.staged);
   const dirtyItems = useMemo<GitChangedFileItem[]>(
@@ -240,46 +271,97 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         path: f.path,
         status: f.status,
         staged: f.staged,
+        additions: f.additions,
+        deletions: f.deletions,
         selected: dirtyPath === f.path && dirtyStaged === Boolean(f.staged),
         onSelect: () => {
-          closeBranch();
+          closeCompare();
           void openDirty(f);
         },
       })),
-    [git.dirtyFiles, dirtyPath, dirtyStaged, closeBranch, openDirty],
+    [git.dirtyFiles, dirtyPath, dirtyStaged, closeCompare, openDirty],
   );
-  const branchPath = branchDiff.activeDiff?.path;
-  const branchItems = useMemo<GitChangedFileItem[]>(
+  const comparePath = compare.activeDiff?.path;
+  const compareItems = useMemo<GitChangedFileItem[]>(
     () =>
-      branchDiff.files.map((f) => ({
+      compare.files.map((f) => ({
         key: f.path,
         path: f.path,
         status: f.status,
         additions: f.additions,
         deletions: f.deletions,
-        selected: branchPath === f.path,
+        selected: comparePath === f.path,
         canOpenFile: f.status !== "D",
-        onSelect: () => void openBranch(f.path),
+        onSelect: () => void openCompare(f.path),
       })),
-    [branchDiff.files, branchPath, openBranch],
+    [compare.files, comparePath, openCompare],
   );
   /** 切页时右侧只留属于新页的差异：新列表里有同一个文件就接着看，没有就清空。 */
   const switchView = (next: GitSubView) => {
     setSubView(next);
-    const path = dirtyPath ?? git.activeFileDiff?.path ?? branchPath;
+    // 在「对比」里点开的提交不在当前提交图里时，离开后不带到「提交」页顶部。
+    if (effectiveView === "compare" && next !== "compare" && !expandedInGraph) {
+      git.setExpandedSha(null);
+    }
+    const path = dirtyPath ?? git.activeFileDiff?.path ?? comparePath;
     if (!showingSub || next === effectiveView) return;
-    const commit = git.expandedSha ? git.commitDetails.get(git.expandedSha) : undefined;
+    // 不带走的提交，也不接着看它的差异。
+    const leftBehind = effectiveView === "compare" && !expandedInGraph;
+    const commit =
+      git.expandedSha && !leftBehind ? git.commitDetails.get(git.expandedSha) : undefined;
     const sameDirty = git.dirtyFiles.find((f) => f.path === path);
-    closeBranch();
+    closeCompare();
     git.clearSubDiffs();
     if (next === "dirty" && sameDirty) void openDirty(sameDirty);
-    else if (next === "branch" && path && branchDiff.files.some((f) => f.path === path))
-      void openBranch(path);
+    else if (next === "compare" && path && compare.files.some((f) => f.path === path))
+      void openCompare(path);
     else if (next === "commits" && path && commit?.files.some((f) => f.path === path))
       git.fetchSingleFileDiff(commit.sha, path);
   };
-  const dirtyList = useGitFileList(dirtyItems, session.id);
-  const branchList = useGitFileList(branchItems, branchDiff.baseRef ?? "");
+  const stagedItems = useMemo(() => dirtyItems.filter((f) => f.staged), [dirtyItems]);
+  const unstagedItems = useMemo(() => dirtyItems.filter((f) => !f.staged), [dirtyItems]);
+  const stagedList = useGitFileList(stagedItems, session.id);
+  const unstagedList = useGitFileList(unstagedItems, session.id);
+  const dirtyGroups = [
+    { label: "已暂存", items: stagedItems, list: stagedList },
+    { label: "未暂存", items: unstagedItems, list: unstagedList },
+  ].filter((g) => g.items.length > 0);
+  const [closedGroups, setClosedGroups] = useState<ReadonlySet<string>>(new Set());
+  const toggleGroup = (label: string) =>
+    setClosedGroups((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(label)) next.add(label);
+      return next;
+    });
+  const dirtyTotals = useMemo(
+    () =>
+      git.dirtyFiles.reduce(
+        (sum, f) => ({
+          additions: sum.additions + (f.additions ?? 0),
+          deletions: sum.deletions + (f.deletions ?? 0),
+        }),
+        { additions: 0, deletions: 0 },
+      ),
+    [git.dirtyFiles],
+  );
+  const currentBranch = git.graph?.branches.find((b) => b.current && !b.remote);
+  const headName = git.graph?.branch ?? git.graph?.detached_sha;
+  const viewedBranch = git.graph?.branches.find(
+    (b) => !b.remote && b.name === git.activeBranchValue,
+  );
+  // 只在看当前分支时和基线比；基线就是自己的上游时，↑↓ 已经说清楚了。
+  const viewingCurrent =
+    git.selectedBranch === CURRENT_BRANCH_VALUE || git.selectedBranch === currentBranch?.name;
+  const aheadText =
+    viewingCurrent && compare.visible && compare.summary?.base_ref !== currentBranch?.upstream
+      ? compareText(compare.summary)
+      : null;
+  const compareList = useGitFileList(compareItems, compare.baseRef ?? "");
+
+  const selectCommitFile = (sha: string, path: string) => {
+    compare.closeDiff();
+    git.fetchSingleFileDiff(sha, path);
+  };
 
   const diffPane = git.dirtyDiff ? (
     <GitDirtyDiffPane
@@ -337,34 +419,34 @@ export function GitTab(props: { session: Session; active?: boolean }) {
         git.fetchSingleFileDiff(git.activeFileDiff.sha, git.activeFileDiff.path);
       }}
     />
-  ) : branchDiff.activeDiff ? (
+  ) : compare.activeDiff ? (
     <GitDirtyDiffPane
       sessionId={session.id}
-      title={branchDiff.activeDiff.title}
-      path={branchDiff.activeDiff.path}
+      title={compare.activeDiff.title}
+      path={compare.activeDiff.path}
       repoPrefix={git.graph?.repo_prefix}
-      diff={branchDiff.activeDiff.diff}
-      truncated={branchDiff.activeDiff.truncated}
-      loading={branchDiff.loadingDiff}
-      error={branchDiff.diffErr}
-      fileIndex={canStepBranch ? branchFileIdx : undefined}
-      fileCount={canStepBranch ? branchDiff.files.length : undefined}
+      diff={compare.activeDiff.diff}
+      truncated={compare.activeDiff.truncated}
+      loading={compare.loadingDiff}
+      error={compare.diffErr}
+      fileIndex={canStepCompare ? compareFileIdx : undefined}
+      fileCount={canStepCompare ? compare.files.length : undefined}
       embeddedInSplit={splitGit}
       sidebarOpen={sidebarOpen}
       onToggleSidebar={splitGit ? toggleSidebar : undefined}
       onStepFile={
-        canStepBranch
+        canStepCompare
           ? (delta) => {
-              const next = branchDiff.files[branchFileIdx + delta];
-              if (next) void branchDiff.openDiff(next.path);
+              const next = compare.files[compareFileIdx + delta];
+              if (next) void compare.openDiff(next.path);
             }
           : undefined
       }
       onRetry={() => {
-        if (!branchDiff.activeDiff) return;
-        void branchDiff.openDiff(branchDiff.activeDiff.path);
+        if (!compare.activeDiff) return;
+        void compare.openDiff(compare.activeDiff.path);
       }}
-      onClose={branchDiff.closeDiff}
+      onClose={compare.closeDiff}
     />
   ) : null;
 
@@ -386,9 +468,27 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               {graphReady
                 ? (
                     [
-                      { id: "dirty", label: "改动", show: dirtyCount > 0, count: dirtyCount },
-                      { id: "commits", label: "提交", show: true, count: 0 },
-                      { id: "branch", label: "分支", show: branchDiff.visible, count: 0 },
+                      {
+                        id: "dirty",
+                        label: "改动",
+                        show: dirtyCount > 0,
+                        count: dirtyCount,
+                        unit: "个文件",
+                      },
+                      {
+                        id: "commits",
+                        label: "提交",
+                        show: true,
+                        count: git.graph?.total_commits ?? 0,
+                        unit: "个",
+                      },
+                      {
+                        id: "compare",
+                        label: "对比",
+                        show: compare.visible,
+                        count: compare.files.length,
+                        unit: "个文件",
+                      },
                     ] as const
                   )
                     .filter((t) => t.show)
@@ -398,6 +498,8 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         type="button"
                         role="tab"
                         aria-selected={effectiveView === t.id}
+                        title={t.count > 0 ? `${t.label} ${t.count} ${t.unit}` : undefined}
+                        aria-label={t.count > 0 ? `${t.label} ${t.count} ${t.unit}` : undefined}
                         className={
                           effectiveView === t.id
                             ? `${styles.subTab} ${styles.subTabOn}`
@@ -406,28 +508,30 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         onClick={() => switchView(t.id)}
                       >
                         <span>{t.label}</span>
-                        {t.count > 0 ? <span className={styles.subTabCount}>{t.count}</span> : null}
+                        {t.count > 0 ? (
+                          <span className={styles.subTabCount}>{tokens(t.count)}</span>
+                        ) : null}
                       </button>
                     ))
                 : null}
             </div>
             <GitMoreMenu
               active={active && !hideSidebar}
-              list={
+              lists={
                 effectiveView === "dirty"
-                  ? dirtyList
-                  : effectiveView === "branch"
-                    ? branchList
-                    : null
+                  ? dirtyGroups.map((g) => g.list)
+                  : effectiveView === "compare"
+                    ? [compareList]
+                    : []
               }
               onOpenAll={
                 effectiveView === "dirty"
                   ? () => {
-                      closeBranch();
+                      closeCompare();
                       void openDirty(null);
                     }
-                  : effectiveView === "branch" && branchDiff.files.length > 0
-                    ? () => void openBranch(null)
+                  : effectiveView === "compare" && compare.files.length > 0
+                    ? () => void openCompare(null)
                     : undefined
               }
               onSearch={effectiveView === "commits" ? () => setSearchOpen(true) : undefined}
@@ -476,44 +580,128 @@ export function GitTab(props: { session: Session; active?: boolean }) {
               />
             ) : null}
             {effectiveView === "dirty" ? (
-              <div className={detailStyles.changeList} data-dirty-files-box="">
-                <GitChangedFileTree
-                  sessionId={session.id}
-                  list={dirtyList}
-                  repoPrefix={git.graph?.repo_prefix}
-                />
-              </div>
-            ) : effectiveView === "branch" ? (
-              <GitBranchDiffBox
+              <>
+                <GitInfoLine
+                  end={
+                    <LineStats
+                      additions={dirtyTotals.additions}
+                      deletions={dirtyTotals.deletions}
+                    />
+                  }
+                >
+                  {headName ? <GitBranchName name={headName} /> : null}
+                  <GitSyncState branch={currentBranch} />
+                  {stagedItems.length > 0 && unstagedItems.length === 0 ? (
+                    <span>已暂存</span>
+                  ) : null}
+                </GitInfoLine>
+                <div className={detailStyles.changeList} data-dirty-files-box="">
+                  {dirtyGroups.map((g) => {
+                    const tree = (
+                      <GitChangedFileTree
+                        key={g.label}
+                        sessionId={session.id}
+                        list={g.list}
+                        repoPrefix={git.graph?.repo_prefix}
+                      />
+                    );
+                    return dirtyGroups.length < 2 ? (
+                      tree
+                    ) : (
+                      <GitGroup
+                        key={g.label}
+                        label={g.label}
+                        count={g.items.length}
+                        open={!closedGroups.has(g.label)}
+                        onToggle={() => toggleGroup(g.label)}
+                      >
+                        {tree}
+                      </GitGroup>
+                    );
+                  })}
+                </div>
+              </>
+            ) : effectiveView === "compare" ? (
+              <GitCompareList
+                ahead={compare.summary?.commit_count ?? 0}
+                behind={compare.summary?.behind_count ?? 0}
+                commits={
+                  compare.commits.total > 0 ? (
+                    <GitGroup
+                      label="提交"
+                      count={compare.commits.total}
+                      open={compare.commits.open}
+                      onToggle={compare.commits.toggle}
+                    >
+                      <GitCommitList
+                        sessionId={session.id}
+                        git={git}
+                        rows={compare.commits.rows}
+                        split={splitGit}
+                        now={now}
+                        onSelectFile={selectCommitFile}
+                      >
+                        {compare.commits.error ? (
+                          <PaneError
+                            text={compare.commits.error}
+                            onRetry={git.connected ? compare.commits.retry : undefined}
+                          />
+                        ) : compare.commits.loading ? (
+                          <LoadingSpin />
+                        ) : compare.commits.hasMore ? (
+                          <div className={styles.moreBar}>
+                            <button
+                              type="button"
+                              className={styles.moreLink}
+                              onClick={compare.commits.loadMore}
+                            >
+                              加载更多
+                            </button>
+                          </div>
+                        ) : null}
+                      </GitCommitList>
+                    </GitGroup>
+                  ) : null
+                }
                 sessionId={session.id}
-                baseRef={branchDiff.baseRef}
-                baseGroups={branchDiff.baseGroups}
-                onSelectBase={branchDiff.selectBase}
-                list={branchList}
-                totalCount={branchDiff.files.length}
-                totals={branchDiff.totals}
-                truncated={branchDiff.summary?.truncated}
+                baseRef={compare.baseRef}
+                baseGroups={compare.baseGroups}
+                onSelectBase={compare.selectBase}
+                list={compareList}
+                totalCount={compare.files.length}
+                totals={compare.totals}
+                truncated={compare.summary?.truncated}
                 repoPrefix={git.graph?.repo_prefix}
-                loading={branchDiff.loadingSummary}
-                error={branchDiff.summaryErr}
-                onRetry={branchDiff.retrySummary}
+                loading={compare.loadingSummary}
+                error={compare.summaryErr}
+                onRetry={compare.retrySummary}
               />
             ) : (
               <>
                 {graphReady ? (
-                  <div className={styles.branchRow}>
-                    <SearchableSelect
-                      value={git.activeBranchValue}
-                      groups={git.branchGroups}
-                      icon="branch"
-                      sheetTitle="切换分支"
-                      wide
-                      wrapOptions
-                      searchPlaceholder="搜索分支…"
-                      emptyText="没有匹配的分支"
-                      onChange={git.selectBranch}
-                    />
-                  </div>
+                  <GitInfoLine>
+                    <div className={styles.branchPick}>
+                      <SearchableSelect
+                        value={git.activeBranchValue}
+                        groups={git.branchGroups}
+                        sheetTitle="切换分支"
+                        wrapOptions
+                        searchPlaceholder="搜索分支…"
+                        emptyText="没有匹配的分支"
+                        onChange={git.selectBranch}
+                      />
+                    </div>
+                    <GitSyncState branch={viewedBranch} />
+                    {aheadText ? (
+                      <button
+                        type="button"
+                        className={styles.compareLink}
+                        onClick={() => switchView("compare")}
+                      >
+                        {aheadText}
+                      </button>
+                    ) : null}
+                  </GitInfoLine>
                 ) : null}
                 {standaloneDetail ? (
                   <GitCommitFilesPanel
@@ -527,17 +715,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         : null
                     }
                     standalone
-                    onSelectFile={(path) => {
-                      branchDiff.closeDiff();
-                      git.fetchSingleFileDiff(standaloneDetail.sha, path);
-                    }}
+                    onSelectFile={(path) => selectCommitFile(standaloneDetail.sha, path)}
                     onClose={() => git.setExpandedSha(null)}
                   />
                 ) : git.expandedSha && !expandedInGraph ? (
                   git.loadingCommitSha === git.expandedSha ? (
                     <div className={chrome.paneEmpty}>正在加载提交文件…</div>
                   ) : (
-                    commitErrorFor(git.expandedSha)
+                    <GitCommitError git={git} sha={git.expandedSha} />
                   )
                 ) : null}
 
@@ -548,101 +733,14 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                     <div className={chrome.paneEmpty}>暂无提交记录</div>
                   )
                 ) : (
-                  <div className={styles.commitCard}>
-                    {git.rows.map((row) => {
-                      const { commit } = row;
-                      const age = relAgo(commit.timestamp, now);
-                      const summary = [commit.short_sha, commit.author, age].join(" · ");
-                      const isExpanded = git.expandedSha === commit.sha;
-                      const expandedDetail = isExpanded
-                        ? git.commitDetails.get(commit.sha)
-                        : undefined;
-                      const compactRefs = compactCommitRefs(commit.refs);
-                      // 宽屏左栏已由顶栏标明当前分支，行内仅在存在其他分支或标签时展示，避免长分支名挤碎提交标题。
-                      const inlineRef =
-                        splitGit && compactRefs.length > 0
-                          ? (compactRefs.find(
-                              (r) =>
-                                r.label !== git.activeBranchValue &&
-                                r.label !== `HEAD -> ${git.activeBranchValue}`,
-                            ) ?? null)
-                          : null;
-                      return (
-                        <div key={commit.sha} className={styles.commitItem}>
-                          <button
-                            type="button"
-                            className={
-                              isExpanded
-                                ? `${styles.commitRow} ${styles.commitRowOpen}`
-                                : styles.commitRow
-                            }
-                            aria-expanded={isExpanded}
-                            title={[commit.message, summary, ...commit.refs].join("\n")}
-                            onClick={() => void git.openCommit(commit.sha, undefined, true)}
-                          >
-                            <CommitRail row={row} compact={splitGit} />
-                            <div className={styles.commitContent}>
-                              <div className={styles.commitMain}>
-                                <span className={styles.commitText}>{commit.message}</span>
-                                {inlineRef ? (
-                                  <span className={styles.refInline} title={inlineRef.title}>
-                                    {inlineRef.label}
-                                  </span>
-                                ) : null}
-                                <span className={styles.commitAge}>
-                                  {relCompact(commit.timestamp, now)}
-                                </span>
-                              </div>
-                              {!splitGit && compactRefs.length > 0 ? (
-                                <div className={styles.refRow}>
-                                  {compactRefs.map((ref) => (
-                                    <span
-                                      key={ref.key}
-                                      className={styles.refPill}
-                                      title={ref.title}
-                                    >
-                                      <span className={styles.refPillText}>{ref.label}</span>
-                                      {ref.remote ? (
-                                        <span className={styles.refPillRemote}>{ref.remote}</span>
-                                      ) : null}
-                                    </span>
-                                  ))}
-                                </div>
-                              ) : null}
-                            </div>
-                          </button>
-
-                          {isExpanded ? (
-                            <div className={styles.expandedWrap}>
-                              <CommitContinuationRail row={row} />
-                              {expandedDetail ? (
-                                <GitCommitFilesPanel
-                                  sessionId={session.id}
-                                  detail={expandedDetail}
-                                  repoPrefix={git.graph?.repo_prefix}
-                                  now={now}
-                                  compact={splitGit}
-                                  rowSubject={commit.message}
-                                  selectedFile={
-                                    git.activeFileDiff?.sha === expandedDetail.sha
-                                      ? git.activeFileDiff.path
-                                      : null
-                                  }
-                                  onSelectFile={(path) => {
-                                    branchDiff.closeDiff();
-                                    git.fetchSingleFileDiff(expandedDetail.sha, path);
-                                  }}
-                                />
-                              ) : git.loadingCommitSha === commit.sha ? (
-                                <div className={styles.expandedLoading}>正在读取变更文件…</div>
-                              ) : (
-                                commitErrorFor(commit.sha)
-                              )}
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                  <GitCommitList
+                    sessionId={session.id}
+                    git={git}
+                    rows={git.rows}
+                    split={splitGit}
+                    now={now}
+                    onSelectFile={selectCommitFile}
+                  >
                     {hasMoreCommits ? (
                       <div ref={moreSentinelRef} className={styles.moreBar}>
                         {git.loading ? (
@@ -667,7 +765,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
                         )}
                       </div>
                     ) : null}
-                  </div>
+                  </GitCommitList>
                 )}
               </>
             )}

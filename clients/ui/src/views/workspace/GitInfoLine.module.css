@@ -1,0 +1,74 @@
+/* 三个子页签下面同一位置、同一样式的分支信息行。 */
+
+.line {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 10px;
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 14px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
+.end {
+  display: inline-flex;
+  flex: none;
+  gap: 8px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.nums {
+  display: inline-flex;
+  flex: none;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.name {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-text-2);
+}
+
+.nameFull {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.stats {
+  display: inline-flex;
+  flex: none;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.add {
+  color: var(--color-ok-fg);
+}
+
+.del {
+  color: var(--color-err-fg);
+}
+
+@media (max-width: 959px), (pointer: coarse) {
+  .line {
+    min-height: 30px;
+  }
+}

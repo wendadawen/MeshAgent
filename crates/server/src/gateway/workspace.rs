@@ -196,19 +196,22 @@ pub(super) async fn git_graph(
     limit: Option<u32>,
     branch: Option<&str>,
     search: Option<&str>,
+    base_ref: Option<&str>,
 ) -> Result<Reply, ErrorPayload> {
     let root = session_root_dir(state, session_id).await?;
     let data = state
         .git
-        .git_graph(&root, limit.unwrap_or(80), branch, search)
+        .git_graph(&root, limit.unwrap_or(80), branch, search, base_ref)
         .await?;
     Ok(Reply::WorkspaceGitGraph {
         current_branch: data.current_branch,
         repo_prefix: data.repo_prefix,
         dirty_files: data.dirty_files,
         dirty_dirs: data.dirty_dirs,
+        detached_sha: data.detached_sha,
         branches: data.branches,
         commits: data.commits,
+        total_commits: data.total_commits,
     })
 }
 
@@ -240,7 +243,7 @@ pub(super) async fn git_commit(
     Ok(Reply::WorkspaceGitCommit(detail))
 }
 
-pub(super) async fn git_branch_diff(
+pub(super) async fn git_compare(
     state: &AppState,
     session_id: &str,
     base_ref: Option<&str>,
@@ -250,9 +253,9 @@ pub(super) async fn git_branch_diff(
     let root = session_root_dir(state, session_id).await?;
     let detail = state
         .git
-        .git_branch_diff(&root, base_ref, path, include_diff)
+        .git_compare(&root, base_ref, path, include_diff)
         .await?;
-    Ok(Reply::WorkspaceGitBranchDiff(detail))
+    Ok(Reply::WorkspaceGitCompare(detail))
 }
 
 pub(super) async fn session_process_tree(

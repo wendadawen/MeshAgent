@@ -1,18 +1,29 @@
-// Git 分支总改动状态 Hook：自动探测切出分支并加载切出点至工作区的全量净改动清单与按需单文件/全量 Diff。
+// Git 对比改动状态 Hook：自动探测切出分支并加载切出点至工作区的全量净改动清单与按需单文件/全量 Diff。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
 import { paneErrorText } from "./fileReviewHelpers";
 import { useMesh } from "../../state/store";
-import type { GitBranchDiff, GitBranchInfo, GitFileChange } from "../../state/types";
-import { loadGitBranchDiff } from "../../state/workspace";
+import type { GitBranchInfo, GitCommitInfo, GitCompare, GitFileChange } from "../../state/types";
+import { loadGitCompare, loadGitGraph } from "../../state/workspace";
 import { useHubSlotGuard } from "../hooks";
-import { buildCompareBaseGroups } from "./gitGraph";
+import { buildCompareBaseGroups, layoutGitGraph } from "./gitGraph";
 
-const MAX_BRANCH_DIFF_CACHE = 24;
+const MAX_COMPARE_CACHE = 24;
 const FULL_DIFF_CACHE_KEY = "\0__ALL__";
 
-export interface BranchDiffView {
+/** 当前分支和基线差多少个提交；没差别返回 null。 */
+export function compareText(summary: GitCompare | null): string | null {
+  if (!summary?.base_ref) return null;
+  const { base_ref: base, commit_count: ahead, behind_count: behind = 0 } = summary;
+  if (ahead > 0) {
+    const less = behind > 0 ? ` · 少 ${behind} 个` : "";
+    return `比 ${base} 多 ${ahead} 个提交${less}`;
+  }
+  return behind > 0 ? `比 ${base} 少 ${behind} 个提交` : null;
+}
+
+export interface CompareDiffView {
   baseRef: string;
   title: string;
   path: string | null;
@@ -20,7 +31,56 @@ export interface BranchDiffView {
   truncated: boolean;
 }
 
-export function useGitBranchDiff(opts: {
+const COMMIT_PAGE = 80;
+const MAX_COMMITS = 200;
+
+/** 「对比」页多出来的提交：展开分组时才读，摘要刷新或换基线后跟着重读。 */
+function useCompareCommits(sessionId: string, summary: GitCompare | null) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(COMMIT_PAGE);
+  const [retryTick, setRetryTick] = useState(0);
+  const [loaded, setLoaded] = useState<{ base: string; commits: GitCommitInfo[] } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const base = summary?.base_ref ?? null;
+  const total = summary?.commit_count ?? 0;
+
+  useEffect(() => {
+    if (!open || !base || total === 0) return;
+    let alive = true;
+    setLoading(true);
+    setError(null);
+    loadGitGraph(sessionId, limit, null, null, base)
+      .then((res) => {
+        if (alive) setLoaded({ base, commits: res.commits });
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(paneErrorText(err));
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, open, summary, base, total, limit, retryTick]);
+
+  const commits = loaded && loaded.base === base ? loaded.commits : null;
+  const rows = useMemo(() => layoutGitGraph(commits ?? []), [commits]);
+  return {
+    open,
+    toggle: () => setOpen((v) => !v),
+    total,
+    rows,
+    loading,
+    error,
+    retry: () => setRetryTick((n) => n + 1),
+    hasMore: rows.length >= limit && limit < MAX_COMMITS && rows.length < total,
+    loadMore: () => setLimit((n) => Math.min(MAX_COMMITS, n + 60)),
+  };
+}
+
+export function useGitCompare(opts: {
   sessionId: string;
   active: boolean;
   graphTick: number;
@@ -31,14 +91,15 @@ export function useGitBranchDiff(opts: {
   const { sessionId, active, graphTick, currentBranch, branches, onClearOtherDiffs } = opts;
   const connected = useMesh((s) => s.connection.state === "connected");
   const [manualBase, setManualBase] = useState<string | null>(null);
-  const [summary, setSummary] = useState<GitBranchDiff | null>(null);
+  const [summary, setSummary] = useState<GitCompare | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [summaryErr, setSummaryErr] = useState<string | null>(null);
-  const [activeDiff, setActiveDiff] = useState<BranchDiffView | null>(null);
+  const [activeDiff, setActiveDiff] = useState<CompareDiffView | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [diffErr, setDiffErr] = useState<string | null>(null);
 
   const guard = useHubSlotGuard<"summary" | "diff">();
+  const commits = useCompareCommits(sessionId, summary);
   const cacheRef = useRef<Map<string, { diff: string; truncated: boolean }>>(new Map());
   const onClearOtherRef = useRef(onClearOtherDiffs);
   onClearOtherRef.current = onClearOtherDiffs;
@@ -58,7 +119,7 @@ export function useGitBranchDiff(opts: {
       setLoadingSummary(true);
       setSummaryErr(null);
       try {
-        const res = await loadGitBranchDiff(sessionId, {
+        const res = await loadGitCompare(sessionId, {
           baseRef: baseOverride,
           includeDiff: false,
         });
@@ -82,7 +143,7 @@ export function useGitBranchDiff(opts: {
     setLoadingDiff(false);
   }, [guard]);
 
-  // 切换会话、断连或图谱刷新时同步关闭分支 Diff、作废在途请求并重拉分支总改动摘要。
+  // 切换会话、断连或图谱刷新时同步关闭对比 Diff、作废在途请求并重拉对比改动摘要。
   useEffect(() => {
     cacheRef.current.clear();
     closeDiff();
@@ -165,7 +226,7 @@ export function useGitBranchDiff(opts: {
       setDiffErr(null);
       setActiveDiff({ baseRef: base, title, path: filePath, diff: "", truncated: false });
       try {
-        const res = await loadGitBranchDiff(sessionId, {
+        const res = await loadGitCompare(sessionId, {
           baseRef: base,
           path: filePath ?? undefined,
           includeDiff: filePath === null,
@@ -174,7 +235,7 @@ export function useGitBranchDiff(opts: {
         const cache = cacheRef.current;
         cache.delete(cacheKey);
         cache.set(cacheKey, { diff: res.diff, truncated: res.truncated });
-        while (cache.size > MAX_BRANCH_DIFF_CACHE) {
+        while (cache.size > MAX_COMPARE_CACHE) {
           const oldest = cache.keys().next().value;
           if (oldest === undefined) break;
           cache.delete(oldest);
@@ -214,6 +275,7 @@ export function useGitBranchDiff(opts: {
     baseGroups,
     selectBase,
     summary,
+    commits,
     files,
     totals,
     loadingSummary,

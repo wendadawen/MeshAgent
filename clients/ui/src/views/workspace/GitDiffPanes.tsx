@@ -264,9 +264,7 @@ function GitDiffPaneBase(props: GitDiffPaneBaseProps) {
       </div>
       <div ref={bodyRef} className={styles.detailBody}>
         {truncated ? (
-          <div className={`${styles.sectionLabel} ${styles.detailTruncated}`}>
-            改动太多，只显示了前面一部分
-          </div>
+          <div className={styles.detailTruncated}>改动太多，只显示了前面一部分</div>
         ) : null}
         {loading && !diff ? (
           <LoadingSpin />

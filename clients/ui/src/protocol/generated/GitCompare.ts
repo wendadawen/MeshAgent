@@ -4,15 +4,19 @@ import type { GitFileChange } from "./GitFileChange";
 /**
  * 当前分支相对基线分支（切出点 `merge-base` 至当前工作区）的总体净改动。
  */
-export type GitBranchDiff = { current_branch: string | null, 
+export type GitCompare = { current_branch: string | null, 
 /**
  * 实际对比的基线分支名（手动指定或自动探测切出分支）。
  */
 base_ref: string | null, 
 /**
- * 当前分支领先切出点的已提交笔数。
+ * 当前分支比基线多出的提交数。
  */
 commit_count: number, 
+/**
+ * 基线上有而当前分支没有的提交数。
+ */
+behind_count: number, 
 /**
  * 按文件聚合的净改动清单（含已提交、暂存、未暂存与未跟踪新文件）。
  */

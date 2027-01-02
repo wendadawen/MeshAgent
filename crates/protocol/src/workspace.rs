@@ -133,6 +133,10 @@ pub struct GitBranchInfo {
     pub ahead: u32,
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub behind: u32,
+    /// 上游分支名；没有上游或上游已删除时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub upstream: Option<String>,
 }
 
 /// 工作区未提交改动条目（供 Git 标签只读列表与点击查看 diff）。
@@ -143,6 +147,13 @@ pub struct GitStatusFile {
     /// 变更状态标识（如 `M` / `A` / `D` / `R` / `?`）。
     pub status: String,
     pub staged: bool,
+    /// 这一侧的增删行数；二进制文件两项都为 0。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub additions: u32,
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub deletions: u32,
 }
 
 /// Git 提交图单个节点（按拓扑顺序返回，含父提交列表与分支/标签引用）。
@@ -157,6 +168,14 @@ pub struct GitCommitInfo {
     pub timestamp: i64,
     pub message: String,
     pub refs: Vec<String>,
+    /// 任何远端分支都到不了它，即还没有推送。
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        deserialize_with = "crate::serde_util::null_as_default"
+    )]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub unpushed: bool,
 }
 
 /// 单次提交改动的文件统计项。
@@ -236,13 +255,16 @@ pub struct GitCommitDetail {
 /// 当前分支相对基线分支（切出点 `merge-base` 至当前工作区）的总体净改动。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS))]
-pub struct GitBranchDiff {
+pub struct GitCompare {
     pub current_branch: Option<String>,
     /// 实际对比的基线分支名（手动指定或自动探测切出分支）。
     pub base_ref: Option<String>,
-    /// 当前分支领先切出点的已提交笔数。
+    /// 当前分支比基线多出的提交数。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub commit_count: u32,
+    /// 基线上有而当前分支没有的提交数。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub behind_count: u32,
     /// 按文件聚合的净改动清单（含已提交、暂存、未暂存与未跟踪新文件）。
     pub files: Vec<GitFileChange>,
     /// 有界 unified diff（按需返回单文件或全量净改动）。

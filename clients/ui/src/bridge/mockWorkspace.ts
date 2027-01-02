@@ -146,13 +146,23 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         return {
           type: "workspace_git_graph",
           current_branch: "main",
-          dirty_files: [{ path: DIRTY_PATH, status: "M", staged: false }],
+          dirty_files: [
+            { path: DIRTY_PATH, status: "M", staged: false, additions: 1, deletions: 0 },
+          ],
           dirty_dirs: ["crates", "crates/server", "crates/server/src"],
           branches: [
-            { name: "main", current: true, remote: false, ahead: 0, behind: 0 },
+            {
+              name: "main",
+              current: true,
+              remote: false,
+              ahead: 0,
+              behind: 0,
+              upstream: "origin/main",
+            },
             { name: "origin/main", current: false, remote: true, ahead: 0, behind: 0 },
           ],
           commits,
+          total_commits: commits.length,
         };
       }
       case "workspace_git_diff": {
@@ -179,7 +189,7 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           diff: "",
           truncated: false,
         };
-      case "workspace_git_branch_diff": {
+      case "workspace_git_compare": {
         const base = command.base_ref || "origin/main";
         const files = [
           { path: DIRTY_PATH, status: "M", additions: 14, deletions: 3 },
@@ -187,20 +197,22 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
         ];
         if (command.path) {
           return {
-            type: "workspace_git_branch_diff",
+            type: "workspace_git_compare",
             current_branch: "main",
             base_ref: base,
             commit_count: 1,
+            behind_count: 0,
             files: [],
             diff: `--- a/${command.path}\n+++ b/${command.path}\n@@ -1 +1,2 @@\n //! Hub\n+println!("branch net change");\n`,
             truncated: false,
           };
         }
         return {
-          type: "workspace_git_branch_diff",
+          type: "workspace_git_compare",
           current_branch: "main",
           base_ref: base,
           commit_count: 1,
+          behind_count: 0,
           files: command.include_diff ? [] : files,
           diff: command.include_diff
             ? `--- a/${DIRTY_PATH}\n+++ b/${DIRTY_PATH}\n@@ -1 +1,2 @@\n //! Hub\n+println!("branch net change");\n`

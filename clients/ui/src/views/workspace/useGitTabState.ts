@@ -67,6 +67,8 @@ export function useGitTabState(
   const [graph, setGraph] = useState<GitGraphResult | null>(null);
   const [graphTick, setGraphTick] = useState(0);
   const [loading, setLoading] = useState(false);
+  /** 外部跳转到某个提交的次数，页面据此切到「提交」页。 */
+  const [commitRequestTick, setCommitRequestTick] = useState(0);
   const [loadError, setLoadError] = useState<{ text: string; retry: boolean } | null>(null);
   const [commitError, setCommitError] = useState<{
     sha: string;
@@ -411,6 +413,7 @@ export function useGitTabState(
   useEffect(() => {
     if (!gitCommitRequest || gitCommitRequest.sessionId !== session.id) return;
     clearGitCommitRequest(gitCommitRequest.tick);
+    setCommitRequestTick((n) => n + 1);
     commitReturnToRef.current = null;
     closeDirtyDiff();
     dismissActiveFileDiff();
@@ -480,8 +483,8 @@ export function useGitTabState(
     [graph],
   );
   const branchGroups = useMemo(
-    () => buildBranchGroups(graph?.branches ?? [], currentBranchName),
-    [graph?.branches, currentBranchName],
+    () => buildBranchGroups(graph?.branches ?? [], currentBranchName ?? graph?.detached_sha),
+    [graph?.branches, graph?.detached_sha, currentBranchName],
   );
   const activeBranchValue =
     selectedBranch === CURRENT_BRANCH_VALUE &&
@@ -566,6 +569,7 @@ export function useGitTabState(
     connected,
     graph,
     graphTick,
+    commitRequestTick,
     loading,
     loadError,
     commitError,

@@ -3,4 +3,8 @@
 /**
  * Git 提交图单个节点（按拓扑顺序返回，含父提交列表与分支/标签引用）。
  */
-export type GitCommitInfo = { sha: string, short_sha: string, parents: Array<string>, author: string, timestamp: number, message: string, refs: Array<string>, };
+export type GitCommitInfo = { sha: string, short_sha: string, parents: Array<string>, author: string, timestamp: number, message: string, refs: Array<string>, 
+/**
+ * 任何远端分支都到不了它，即还没有推送。
+ */
+unpushed?: boolean, };

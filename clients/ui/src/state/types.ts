@@ -26,7 +26,7 @@ export type {
   FileContent,
   FileEntry,
   FileSearchMatch,
-  GitBranchDiff,
+  GitCompare,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitInfo,

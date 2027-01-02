@@ -53,28 +53,23 @@
   paint-order: stroke;
 }
 
-.merge {
+.hollow {
   fill: var(--color-bg);
   stroke: currentColor;
-  stroke-width: 1.45;
+  stroke-width: 1.5;
+}
+
+.core {
+  fill: currentColor;
+}
+
+.coreHole {
+  fill: var(--color-bg);
 }
 
 .changeList {
   flex: none;
   padding: 2px 8px 8px;
-}
-
-.baseRow {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 28px;
-  font-size: var(--fs-sm);
-  color: var(--color-text-3);
-}
-
-.baseNote {
-  flex: none;
 }
 
 .expandedPanel {
@@ -109,6 +104,12 @@
   white-space: nowrap;
 }
 
+.expandedCount {
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--color-text-3);
+}
+
 .emptyFiles {
   padding: 6px 2px;
   font-size: var(--fs-sm);
@@ -137,7 +138,11 @@
 
 .detailTruncated {
   flex: none;
+  margin: 2px 0;
   padding: 6px 12px 0;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--color-text-3);
 }
 
 .moreAnchor {
@@ -145,43 +150,31 @@
   flex: none;
 }
 
-.baseArrow {
-  flex: none;
-  padding: 0 2px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  color: var(--color-text-4);
+/* 「← 基线」是信息行里的一段灰字。 */
+.base {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .baseSelect {
-  flex: 0 1 auto;
   min-width: 0;
-  max-width: 170px;
-  overflow: hidden;
 }
 
 .baseSelect button[aria-haspopup="listbox"] {
-  height: 24px;
-  padding: 0 5px;
+  width: auto;
+  max-width: 100%;
+  height: 22px;
+  gap: 3px;
+  padding: 0;
   border-radius: var(--radius-xs);
   background: transparent;
   box-shadow: none;
   font-family: var(--font-mono);
   font-size: var(--fs-2xs);
-  font-weight: 500;
-  color: var(--color-text);
-}
-
-.stats {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  margin-left: 4px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  color: var(--color-text-2);
 }
 
 .dirNode {
@@ -249,26 +242,6 @@
   color: var(--color-text);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.sectionLabel {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 2px 0;
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  color: var(--color-text-3);
-}
-
-.totalStats {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
 }
 
 .fileList {
@@ -344,24 +317,6 @@
   white-space: nowrap;
 }
 
-.fileStat {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-}
-
-.statAdd {
-  color: var(--color-ok-fg);
-}
-
-.statDel {
-  color: var(--color-err-fg);
-}
-
 .fileRowWrap {
   display: flex;
   align-items: center;
@@ -421,7 +376,6 @@
 @media (max-width: 959px), (hover: none), (pointer: coarse) {
   .baseSelect button[aria-haspopup="listbox"] {
     height: 28px;
-    font-size: var(--fs-sm);
   }
 
   .dirRow {

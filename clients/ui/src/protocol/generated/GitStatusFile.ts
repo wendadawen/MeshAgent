@@ -7,4 +7,8 @@ export type GitStatusFile = { path: string,
 /**
  * 变更状态标识（如 `M` / `A` / `D` / `R` / `?`）。
  */
-status: string, staged: boolean, };
+status: string, staged: boolean, 
+/**
+ * 这一侧的增删行数；二进制文件两项都为 0。
+ */
+additions?: number, deletions?: number, };

@@ -1,6 +1,6 @@
-// Git 提交拓扑轨道、「分支」页改动清单与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
+// Git 提交拓扑轨道、「对比」页内容与就地展开的提交详情面板（差异详情视图见 GitDiffPanes.tsx）。
 
-import { memo, useMemo } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { SearchableSelect, type SelectGroup } from "../../components/SearchableSelect";
 import { IconButton } from "../../components/controls";
@@ -8,6 +8,7 @@ import { relAgo } from "../../lib/format";
 import type { GitCommitDetail as GitCommitDetailData } from "../../state/types";
 import { copyText } from "../../state/ui";
 import { PaneError } from "./fileReviewHelpers";
+import { GitInfoLine, LineStats } from "./GitInfoLine";
 import {
   GitChangedFileTree,
   useGitFileList,
@@ -45,6 +46,8 @@ export const CommitRail = memo(function CommitRail({
   const width = row.columns * LANE_W;
   const x = laneX(row.lane);
   const merge = row.commit.parents.length > 1;
+  // 实心是已推送，空心是还没推送；合并提交多一个反色的圆心。
+  const hollow = Boolean(row.commit.unpushed);
   const baseH = compact ? 28 : RAIL_BASE_H;
   const nodeY = compact ? 14 : RAIL_NODE_Y;
   const bottomExtensions = useMemo(() => collectOutgoingLanes(row.edges), [row.edges]);
@@ -76,9 +79,11 @@ export const CommitRail = memo(function CommitRail({
             cx={x}
             cy={nodeY}
             r={merge ? (compact ? 4 : 4.5) : compact ? 3.5 : 4}
-            className={merge ? styles.merge : styles.node}
+            className={hollow ? styles.hollow : styles.node}
           />
-          {merge ? <circle cx={x} cy={nodeY} r={1.8} fill="currentColor" /> : null}
+          {merge ? (
+            <circle cx={x} cy={nodeY} r={1.6} className={hollow ? styles.core : styles.coreHole} />
+          ) : null}
         </g>
       </svg>
       <svg className={styles.railSizer} width={width} height={1} />
@@ -108,69 +113,79 @@ export const CommitContinuationRail = memo(function CommitContinuationRail({
   );
 });
 
-/** 「分支」页：首行是对比基准与增删总数，跟着列表滑走。 */
-export const GitBranchDiffBox = memo(function GitBranchDiffBox(props: {
+/** 「对比」页：信息行是对比基准、提交数差与增删总数，下面是多出来的提交和改动文件树。 */
+export const GitCompareList = memo(function GitCompareList(props: {
   sessionId: string;
   baseRef: string | null;
   baseGroups: SelectGroup[];
   onSelectBase: (base: string) => void;
   list: GitFileList;
   totalCount: number;
+  ahead: number;
+  behind: number;
   truncated?: boolean;
   totals: { additions: number; deletions: number };
   repoPrefix?: string;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  /** 「提交 N」分组。 */
+  commits: ReactNode;
 }) {
-  const { baseRef, baseGroups, totalCount, totals, loading, error } = props;
+  const { baseRef, baseGroups, totalCount, ahead, behind, totals, loading, error } = props;
+  const counts = [
+    ahead > 0 ? `多 ${ahead} 个提交` : "",
+    behind > 0 ? `少 ${behind} 个${ahead > 0 ? "" : "提交"}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
-    <div className={styles.changeList} data-branch-diff-box="">
-      <div className={styles.baseRow}>
-        <span className={styles.baseArrow} aria-hidden="true">
-          ←
+    <>
+      <GitInfoLine
+        end={
+          props.truncated ? (
+            <span>部分统计</span>
+          ) : loading ? null : (
+            <LineStats additions={totals.additions} deletions={totals.deletions} />
+          )
+        }
+      >
+        <span className={styles.base}>
+          <span aria-hidden="true">←</span>
+          {baseRef && baseGroups.length > 0 ? (
+            <span className={styles.baseSelect}>
+              <SearchableSelect
+                value={baseRef}
+                groups={baseGroups}
+                title={`基准分支：${baseRef}`}
+                sheetTitle="选择基准分支"
+                wrapOptions
+                searchPlaceholder="搜索分支…"
+                emptyText="没有匹配的分支"
+                onChange={props.onSelectBase}
+              />
+            </span>
+          ) : null}
         </span>
-        {baseRef && baseGroups.length > 0 ? (
-          <div className={styles.baseSelect}>
-            <SearchableSelect
-              value={baseRef}
-              groups={baseGroups}
-              title={`基准分支：${baseRef}`}
-              sheetTitle="选择基准分支"
-              wide
-              wrapOptions
-              searchPlaceholder="搜索分支…"
-              emptyText="没有匹配的分支"
-              onChange={props.onSelectBase}
-            />
-          </div>
-        ) : null}
-        {props.truncated ? <span className={styles.baseNote}>部分统计</span> : null}
-        {!loading && !props.truncated && (totals.additions > 0 || totals.deletions > 0) ? (
-          <span className={styles.stats}>
-            {totals.additions > 0 ? (
-              <span className={styles.statAdd}>+{totals.additions}</span>
-            ) : null}
-            {totals.deletions > 0 ? (
-              <span className={styles.statDel}>-{totals.deletions}</span>
-            ) : null}
-          </span>
-        ) : null}
+        {counts ? <span>{counts}</span> : null}
+      </GitInfoLine>
+      <div className={styles.changeList} data-compare-box="">
+        {error ? null : props.commits}
+        {loading && totalCount === 0 ? (
+          <div className={styles.emptyFiles}>正在计算…</div>
+        ) : error ? (
+          <PaneError text={error} onRetry={props.onRetry} />
+        ) : totalCount === 0 ? (
+          <div className={styles.emptyFiles}>暂无改动</div>
+        ) : (
+          <GitChangedFileTree
+            sessionId={props.sessionId}
+            list={props.list}
+            repoPrefix={props.repoPrefix}
+          />
+        )}
       </div>
-      {loading && totalCount === 0 ? (
-        <div className={styles.emptyFiles}>正在计算…</div>
-      ) : error ? (
-        <PaneError text={error} onRetry={props.onRetry} />
-      ) : totalCount === 0 ? (
-        <div className={styles.emptyFiles}>暂无改动</div>
-      ) : (
-        <GitChangedFileTree
-          sessionId={props.sessionId}
-          list={props.list}
-          repoPrefix={props.repoPrefix}
-        />
-      )}
-    </div>
+    </>
   );
 });
 
@@ -182,21 +197,11 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
   now: number;
   selectedFile?: string | null;
   standalone?: boolean;
-  compact?: boolean;
   rowSubject?: string;
   onSelectFile: (path: string) => void;
   onClose?: () => void;
 }) {
-  const {
-    sessionId,
-    detail,
-    repoPrefix,
-    now,
-    selectedFile,
-    standalone,
-    compact = false,
-    rowSubject,
-  } = props;
+  const { sessionId, detail, repoPrefix, now, selectedFile, standalone, rowSubject } = props;
   const extraMessage = useMemo(() => {
     const full = detail.message.trim();
     if (!full) return "";
@@ -253,16 +258,11 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
         <span className={styles.expandedAuthor}>
           {detail.author} · {relAgo(detail.timestamp, now)}
         </span>
-        {compact && !standalone && (totals.additions > 0 || totals.deletions > 0) ? (
-          <span className={styles.totalStats}>
-            {totals.additions > 0 ? (
-              <span className={styles.statAdd}>+{totals.additions}</span>
-            ) : null}
-            {totals.deletions > 0 ? (
-              <span className={styles.statDel}>-{totals.deletions}</span>
-            ) : null}
-          </span>
-        ) : null}
+        <span className={styles.expandedCount}>
+          {detail.truncated ? "部分 " : ""}
+          {detail.files.length} 个文件
+        </span>
+        <LineStats additions={totals.additions} deletions={totals.deletions} />
         {standalone && props.onClose ? (
           <IconButton size="sm" title="收起提交" onClick={props.onClose}>
             <Icon name="x" size={12} />
@@ -271,24 +271,6 @@ export const GitCommitFilesPanel = memo(function GitCommitFilesPanel(props: {
       </div>
 
       {extraMessage ? <div className={styles.detailMsg}>{extraMessage}</div> : null}
-
-      {!compact || standalone ? (
-        <div className={styles.sectionLabel}>
-          <span>
-            {detail.truncated ? "部分改动" : "修改了"} {detail.files.length} 个文件
-          </span>
-          {totals.additions > 0 || totals.deletions > 0 ? (
-            <span className={styles.totalStats}>
-              {totals.additions > 0 ? (
-                <span className={styles.statAdd}>+{totals.additions}</span>
-              ) : null}
-              {totals.deletions > 0 ? (
-                <span className={styles.statDel}>-{totals.deletions}</span>
-              ) : null}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
 
       {detail.files.length === 0 ? (
         <div className={styles.emptyFiles}>本次提交无文件变更</div>

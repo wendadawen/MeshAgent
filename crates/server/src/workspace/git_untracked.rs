@@ -21,6 +21,30 @@ pub(in crate::workspace) async fn collect_untracked_paths(
     Ok(paths)
 }
 
+/// 一次刷新里数未跟踪文件行数最多读这么多字节。
+pub(in crate::workspace) const UNTRACKED_COUNT_BUDGET: usize = 32 * 1024 * 1024;
+
+/// 数未跟踪文本文件的行数（二进制记 0）；超出单文件上限或剩余预算返回 `None`。
+pub(in crate::workspace) fn count_untracked_lines(
+    paths: &crate::workspace::git_diff_filter::RepoPaths,
+    rel: &str,
+    budget: &mut usize,
+) -> Option<u32> {
+    if *budget == 0 {
+        return None;
+    }
+    let file = paths.worktree_file(rel)?;
+    let limit = (*budget).min(16 * 1024 * 1024);
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    *budget = budget.saturating_sub(bytes.len().max(1));
+    if bytes.len() > limit {
+        return None;
+    }
+    let (text, _, _) = decode_text_preview(bytes, limit, 0);
+    u32::try_from(text.lines().count()).ok()
+}
+
 /// 按 `max_bytes` 预算构建未跟踪文本文件的合成 Diff：先按预算写入正文并统计实际行数，
 /// 再拼装 `@@ -0,0 +1,<written_lines> @@` hunk 头，确保声明行数与实际正文严格一致。
 pub(super) fn format_untracked_synthetic_diff(
