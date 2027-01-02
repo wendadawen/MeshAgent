@@ -375,14 +375,13 @@
   min-width: 0;
 }
 
+/* 鼠标悬停才出现；手机从差异页的「⋯」打开文件。 */
 .rowActions {
-  display: inline-flex;
+  display: none;
   flex: none;
-  align-items: center;
-  gap: 2px;
 }
 
-/* 宽屏分栏模式下进一步收紧行距，桌面端悬停时展开右侧快捷图标。 */
+/* 宽屏分栏模式下进一步收紧行距。 */
 [data-split-git="true"] .expandedPanel {
   gap: 4px;
   margin: 0 0 4px;
@@ -412,27 +411,9 @@
     color: var(--color-text);
   }
 
-  .rowActions {
-    opacity: 0;
-    transition: opacity 0.12s var(--ease);
-  }
-
   .fileRowWrap:hover .rowActions,
   .fileRowWrap:focus-within .rowActions {
-    opacity: 1;
-  }
-
-  [data-split-git="true"] .rowActions {
-    width: 0;
-    overflow: hidden;
-    pointer-events: none;
-  }
-
-  [data-split-git="true"] .fileRowWrap:hover .rowActions,
-  [data-split-git="true"] .fileRowWrap:focus-within .rowActions {
-    width: auto;
-    overflow: visible;
-    pointer-events: auto;
+    display: inline-flex;
   }
 }
 
