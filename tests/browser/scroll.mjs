@@ -87,7 +87,7 @@ export async function scrolling(d, m, send) {
     type: "respond_question",
     session_id: q.session_id,
     question_id: q.id,
-    answer: "继续",
+    answer: [{ item_id: q.items[0].id, option_ids: [], text: "继续" }],
   });
   await p.getByRole("button", { name: "发送", exact: true }).waitFor();
   await paint(p);

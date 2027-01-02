@@ -40,7 +40,7 @@ async function network(d, m, gate) {
       type: "respond_question",
       session_id: q.session_id,
       question_id: q.id,
-      answer: "离线确认",
+      answer: [{ item_id: q.items[0].id, option_ids: [], text: "离线确认" }],
     });
     await requested;
   });
