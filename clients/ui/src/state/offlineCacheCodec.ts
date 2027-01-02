@@ -378,6 +378,8 @@ function isValidSessionItem(v: unknown): boolean {
     isFiniteNum(v.context_limit) &&
     isNullOrFiniteNum(v.auto_compact_threshold) &&
     isBool(v.process_alive) &&
+    Number.isFinite(v.active_bg_tasks) &&
+    Number.isFinite(v.running_commands) &&
     isNullOrStr(v.pending_summary) &&
     isFiniteNum(v.created_at) &&
     isFiniteNum(v.updated_at) &&

@@ -228,6 +228,12 @@ pub struct Session {
     /// 当前会话在 Hub 后台是否持有存活的常驻 CLI 子进程（纯运行态，不落盘）。
     #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
     pub process_alive: bool,
+    /// 未结束的后台命令、待触发定时器与待送达结果的总数（纯运行态，不落盘）。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub active_bg_tasks: u32,
+    /// 其中正在运行、Hub 重启会中断的后台命令数（纯运行态，不落盘）。
+    #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
+    pub running_commands: u32,
     /// 当前会话待处理审批或提问的一句话摘要（纯运行态，供侧栏与收件箱快速辨识，不落盘）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]

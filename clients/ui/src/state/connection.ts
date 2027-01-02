@@ -39,7 +39,7 @@ import * as localHub from "./localHub";
 import { clearAllPendingModels } from "./modelSwitch";
 import * as notifyNav from "./notificationTarget";
 import { bindActiveSessionSync, bindNotifyPrefs, bindNotifyToastCleanup } from "./notify";
-import { clearDispatchedChildren, markParentsCollabDirty } from "./ingest";
+import { clearDispatchedChildren } from "./ingest";
 import { cancelAllCacheWrites, clearHubOfflineCache } from "./offlineCache";
 import { usePrefs, bindSystemThemeSync } from "./prefs";
 import { clearQuestionDraftsForHub } from "./questionDrafts";
@@ -162,13 +162,6 @@ export function startConnection(b: ClientBridge): () => void {
     if (isEphemeralWorkspaceEvent(event.envelope)) {
       batcher.flushIfPending();
       emitWorkspaceEvent(event.envelope);
-      if (event.envelope.session_id) {
-        markParentsCollabDirty(useMesh, [event.envelope.session_id]);
-        const activeId = useMesh.getState().activeId;
-        if (activeId && useMesh.getState().collabDirty[activeId]) {
-          void refreshCollabIfDirty(activeId, rpc.currentHubEpoch());
-        }
-      }
       return;
     }
     batcher.enqueue(event.hubId, event.envelope);

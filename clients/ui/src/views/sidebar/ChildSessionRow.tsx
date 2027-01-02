@@ -3,7 +3,6 @@
 import { memo, useCallback, useContext, useEffect, useRef } from "react";
 import { Icon } from "../../components/Icon";
 import { StatusDot, type DotTone } from "../../components/controls";
-import type { CollabChild } from "../../protocol";
 import { tick, titleOf } from "../../lib/format";
 import type { Session } from "../../state/types";
 import { useNow } from "../hooks";
@@ -73,21 +72,12 @@ function childPriority(session: Session, bgTaskCount: number): number {
 /** 仅筛出需要用户感知或正在查看的未归档子代理，已结清且已读的自动收敛不撑乱侧栏。 */
 export function selectVisibleSidebarChildren(
   sessions: readonly Session[],
-  collabs: Readonly<Record<string, readonly CollabChild[]>>,
   activeId: string | null,
 ): Map<string, SidebarChildItem[]> {
-  const bgByChild = new Map<string, number>();
-  for (const list of Object.values(collabs)) {
-    for (const c of list) {
-      if (!c.archived && (c.active_bg_tasks ?? 0) > 0) {
-        bgByChild.set(c.child_id, c.active_bg_tasks ?? 0);
-      }
-    }
-  }
   const byParent = new Map<string, SidebarChildItem[]>();
   for (const s of sessions) {
     if (s.archived || !s.parent_id) continue;
-    const bgTaskCount = bgByChild.get(s.id) ?? 0;
+    const bgTaskCount = s.active_bg_tasks;
     const shouldShow =
       s.id === activeId ||
       s.status === "waiting_approval" ||

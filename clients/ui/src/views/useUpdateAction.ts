@@ -3,11 +3,11 @@
 import { useEffect, useState } from "react";
 import type { InstallUpdateOptions, LocalHubStatus, UpdateState } from "../bridge/interface";
 import { isOnThisMachine } from "../state/localHub";
+import { runningWorkOf, type RunningWork } from "../state/sessionIndex";
 import { useMesh } from "../state/store";
 import {
   cancelDeferredUpdate,
   checkForUpdates,
-  countActiveSessions,
   installUpdate,
   isInstallNotAppliedError,
   useUpdater,
@@ -96,32 +96,27 @@ function readUpdateProtocolVersion(update: UpdateState): number | null {
   return null;
 }
 
-/** 计算本机 Hub 重启会中断的活跃工作数（直连本机且已拉会话时采用实时 WS 会话数，绝不混入远端 Hub 或陈旧快照）。 */
+/** 本机 Hub 重启会中断的工作：正连着本机就用实时会话，否则用本机 Hub 自己写的快照，不混入远端 Hub。 */
 export function resolveLocalActiveWork(params: {
   online: boolean;
   isLocalHubActive: boolean;
   hasLoadedSessions: boolean;
-  liveActiveSessions: number;
+  live: RunningWork;
   localHub: Pick<LocalHubStatus, "supported" | "running" | "activeSessions" | "activeBgTasks">;
 }): { sessionWork: number; bgTasks: number; activeWork: number; localSessionsBusy: number } {
-  const { online, isLocalHubActive, hasLoadedSessions, liveActiveSessions, localHub } = params;
-  const bgTasks = localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
-  const liveLocal = isLocalHubActive && online;
-  const sessionWork = liveLocal
-    ? hasLoadedSessions
-      ? liveActiveSessions
-      : Math.max(liveActiveSessions, localHub.running ? (localHub.activeSessions ?? 0) : 0)
+  const { online, isLocalHubActive, hasLoadedSessions, live, localHub } = params;
+  const useLive = (isLocalHubActive && online && hasLoadedSessions) || !localHub.supported;
+  const sessionWork = useLive
+    ? live.sessions
     : localHub.running
       ? (localHub.activeSessions ?? 0)
-      : !localHub.supported
-        ? liveActiveSessions
-        : 0;
-  const localSessionsBusy = isLocalHubActive ? sessionWork : 0;
+      : 0;
+  const bgTasks = useLive ? live.commands : localHub.running ? (localHub.activeBgTasks ?? 0) : 0;
   return {
     sessionWork,
     bgTasks,
     activeWork: sessionWork + bgTasks,
-    localSessionsBusy,
+    localSessionsBusy: isLocalHubActive ? sessionWork : 0,
   };
 }
 
@@ -133,7 +128,7 @@ export function useUpdateAction() {
   const actionPhase = useUpdater((s) => s.actionPhase);
   const online = useMesh((s) => s.connection.state === "connected");
   const hasLoadedSessions = useMesh((s) => s.sessions.length > 0);
-  const activeCount = useMesh((s) => countActiveSessions(s.sessions));
+  const live = useMesh((s) => runningWorkOf(s.sessions));
   const localHub = useMesh((s) => s.localHub);
   const isLocalHubActive = useMesh((s) => {
     const cur = s.hubs.find((h) => h.hubId === s.hubId);
@@ -146,7 +141,7 @@ export function useUpdateAction() {
     online,
     isLocalHubActive,
     hasLoadedSessions,
-    liveActiveSessions: activeCount,
+    live,
     localHub,
   });
 
@@ -269,7 +264,6 @@ export function useUpdateAction() {
     isUiHotUpdate,
     checking,
     installing,
-    activeCount,
     activeWork,
     canPreserveLocalHub,
     canDeferUntilIdle,

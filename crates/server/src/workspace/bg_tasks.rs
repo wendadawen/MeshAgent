@@ -73,6 +73,15 @@ pub struct BackgroundTaskManager {
     stopping: watch::Sender<bool>,
 }
 
+/// 单个会话的后台负载。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BgLoad {
+    /// 未结束的命令、待触发定时器与待送达结果。
+    pub(crate) active: usize,
+    /// 其中 Hub 重启会中断的运行中命令。
+    pub(crate) commands: usize,
+}
+
 impl BackgroundTaskManager {
     pub fn new(ephemeral_tx: broadcast::Sender<EventEnvelope>, data_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
@@ -159,30 +168,32 @@ impl BackgroundTaskManager {
         count
     }
 
-    /// 批量统计指定会话列表当前活跃中的后台命令、待触发定时器与在途启动名额数（供协作视图判断值守态）。
-    pub async fn active_task_counts_for_sessions(
+    /// 批量统计指定会话的后台负载（含在途启动名额）。
+    pub(crate) async fn loads<'a>(
         &self,
-        session_ids: &[String],
-    ) -> HashMap<String, u32> {
-        if session_ids.is_empty() {
-            return HashMap::new();
-        }
+        session_ids: impl Iterator<Item = &'a str>,
+    ) -> HashMap<String, BgLoad> {
         let guard = self.tasks.lock().await;
-        let mut out = HashMap::new();
-        for sid in session_ids {
-            let running = guard.get(sid).map_or(0, |bucket| {
-                bucket
-                    .items
-                    .iter()
-                    .filter(|task| task.is_running() || task.pending().is_some())
-                    .count()
-            });
-            let total = running.saturating_add(self.reserved_spawns.count(sid));
-            if total > 0 {
-                out.insert(sid.clone(), u32::try_from(total).unwrap_or(u32::MAX));
-            }
-        }
-        out
+        session_ids
+            .filter_map(|sid| {
+                let starting = self.reserved_spawns.count(sid);
+                let mut load = BgLoad {
+                    active: starting,
+                    commands: starting,
+                };
+                for task in guard.get(sid).iter().flat_map(|bucket| &bucket.items) {
+                    let running = task.is_running();
+                    load.active += usize::from(running || task.pending().is_some());
+                    load.commands += usize::from(running && task.kind == BgTaskKind::Command);
+                }
+                (load.active > 0).then(|| (sid.to_owned(), load))
+            })
+            .collect()
+    }
+
+    /// 订阅任务变化；事件只带会话编号，负载由订阅方另行读取。
+    pub(crate) fn subscribe_changes(&self) -> broadcast::Receiver<EventEnvelope> {
+        self.ephemeral_tx.subscribe()
     }
 
     pub(super) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {

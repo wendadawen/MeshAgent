@@ -19,9 +19,7 @@ import { ensureSyntaxLanguage, isSyntaxLanguageReady } from "../src/components/s
 import { useVirtualWindow } from "../src/components/useVirtualWindow";
 import { alertBatch } from "../src/state/alertBatch";
 import { getFileScroll, saveFileScroll, useCodeReader } from "../src/state/codeReader";
-import { startConnection } from "../src/state/connection";
 import { createEventBatcher } from "../src/state/connectionBatch";
-import { markParentsCollabDirty } from "../src/state/ingest";
 import { clearAllPendingSends } from "../src/state/pendingSends";
 import {
   patchQuestionDraft,
@@ -31,7 +29,6 @@ import {
 import { useMesh } from "../src/state/store";
 import { EMPTY_TIMELINE } from "../src/state/timeline";
 import { clearComposerInsert, insertToComposer, resetComposerInserts } from "../src/state/ui";
-import * as collabRefresh from "../src/state/collabRefresh";
 import { initUpdater, onUpdateEvent, stopUpdater, useUpdater } from "../src/state/updater";
 import * as workspace from "../src/state/workspace";
 import { useSingleImagePicker } from "../src/views/composer/composerImages";
@@ -50,61 +47,6 @@ afterEach(() => {
 });
 
 describe("P1 Bug 修复回归", () => {
-  it("Bug #1: 单条 bg_tasks_changed 绕过批处理时仍标脏父会话 collabDirty 并触发协作刷新", async () => {
-    const parent = testSession({ id: "parent-1", status: "idle" });
-    const child = testSession({ id: "child-1", parent_id: "parent-1", status: "running" });
-    const refreshSpy = vi.spyOn(collabRefresh, "refreshCollabIfDirty").mockResolvedValue(undefined);
-    const { bridge, emit } = createTestBridge({
-      listHubs: async () => [testHub("h1", "H1")],
-      getHubState: async () => testConnectedState("h1", "H1"),
-      invoke: async (_hubId, cmd) => {
-        if (cmd.type === "list_sessions") return { type: "sessions", sessions: [parent, child] };
-        return { type: "ok" };
-      },
-    });
-    resetMeshState({
-      hubId: "h1",
-      hubs: [testHub("h1", "H1")],
-      connection: testConnectedState("h1", "H1"),
-      sessions: [parent, child],
-      activeId: "parent-1",
-      timelines: {
-        "parent-1": { ...EMPTY_TIMELINE, loaded: true, lastSeq: 1, firstSeq: 1 },
-      },
-    });
-
-    const stop = startConnection(bridge);
-    try {
-      await waitFor(() => expect(useMesh.getState().connection.state).toBe("connected"));
-      useMesh.setState({
-        sessions: [parent, child],
-        activeId: "parent-1",
-        timelines: {
-          "parent-1": { ...EMPTY_TIMELINE, loaded: true, lastSeq: 1, firstSeq: 1 },
-        },
-      });
-      emit({
-        kind: "envelope",
-        hubId: "h1",
-        envelope: testEnvelope(0, "child-1", { type: "bg_tasks_changed" }),
-      });
-      await waitFor(() => expect(refreshSpy).toHaveBeenCalledWith("parent-1", expect.any(Number)));
-      expect(useMesh.getState().collabDirty["parent-1"]).toBe(true);
-    } finally {
-      stop();
-    }
-
-    resetMeshState({
-      activeId: "parent-1",
-      sessions: [parent, child],
-      timelines: {
-        "parent-1": { ...EMPTY_TIMELINE, loaded: true, lastSeq: 1, firstSeq: 1 },
-      },
-    });
-    expect(markParentsCollabDirty(useMesh, new Set(["child-1"]))).toEqual(["parent-1"]);
-    expect(useMesh.getState().collabDirty["parent-1"]).toBe(true);
-  });
-
   it("Bug #2 + Perf #5: ErrorBoundary resetKey 健康态保活不重挂、出错后切 resetKey 自动恢复；窄屏设置返回清空 settingsPage", () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     let mounts = 0;

@@ -254,6 +254,8 @@ async fn bug_333_337_338_356_358_915_920_921_storage_fixes() -> TestResult {
             context_limit: 0,
             auto_compact_threshold: None,
             process_alive: false,
+            active_bg_tasks: 0,
+            running_commands: 0,
             pending_summary: None,
             unread: false,
             pinned_at: None,

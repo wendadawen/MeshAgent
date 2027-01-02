@@ -207,7 +207,7 @@ describe("设置页、MCP、本机重启与更新文案", () => {
       hubs: [testHub("h1", "Remote")],
       sessions: [],
       localHub: {
-        supported: false,
+        supported: true,
         running: true,
         pairingCode: null,
         activeSessions: 0,

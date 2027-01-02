@@ -229,9 +229,9 @@ impl Engine {
             .await
     }
 
+    /// 补上不落盘的运行态字段。调用方持有会话提交锁，读到的后台负载才不会晚于后续更新发出。
     pub(super) async fn enrich_session(&self, session: &mut Session) {
-        let policies = self.auto_compact.read().await;
-        crate::sessions::telemetry::apply_auto_compact_threshold(session, &policies);
+        self.enrich_sessions(std::slice::from_mut(session)).await;
     }
 
     pub(super) async fn enrich(&self, mut session: Session) -> Session {
@@ -240,9 +240,27 @@ impl Engine {
     }
 
     pub(super) async fn enrich_sessions(&self, sessions: &mut [Session]) {
-        let policies = self.auto_compact.read().await;
+        {
+            let policies = self.auto_compact.read().await;
+            for session in &mut *sessions {
+                crate::sessions::telemetry::apply_auto_compact_threshold(session, &policies);
+            }
+        }
+        let Some(tasks) = self.background.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let loads = tasks
+            .loads(
+                sessions
+                    .iter()
+                    .filter(|s| !s.archived)
+                    .map(|s| s.id.as_str()),
+            )
+            .await;
         for session in sessions {
-            crate::sessions::telemetry::apply_auto_compact_threshold(session, &policies);
+            let load = loads.get(&session.id).copied().unwrap_or_default();
+            session.active_bg_tasks = u32::try_from(load.active).unwrap_or(u32::MAX);
+            session.running_commands = u32::try_from(load.commands).unwrap_or(u32::MAX);
         }
     }
 }

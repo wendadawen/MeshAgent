@@ -12,7 +12,7 @@ import { limit, safeBidiText, tailPath, titleOf, tokens } from "../../lib/format
 import { usePrefs } from "../../state/prefs";
 import { useSession } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
-import { useTriageSummary } from "../../state/triage";
+import { attentionOf, useTriageSummary } from "../../state/triage";
 import { useMesh } from "../../state/store";
 import type { Session } from "../../state/types";
 import { copyText, setNarrowView, togglePanel } from "../../state/ui";
@@ -209,17 +209,7 @@ export const TopBar = memo(
     const hasParent = Boolean(parent);
     const parentTitle = parent ? safeBidiText(titleOf(parent)) : "";
     const parentBackTitle = parent ? `返回主会话：${parentTitle}` : "返回主会话";
-    const parentTone: DotTone = !parent
-      ? "idle"
-      : parent.status === "waiting_approval"
-        ? "waiting"
-        : parent.status === "running"
-          ? "running"
-          : parent.status === "error" && !parent.archived
-            ? "error"
-            : parent.unread && !parent.archived
-              ? "unread"
-              : "idle";
+    const parentTone: DotTone = parent ? attentionOf(parent, false) : "idle";
     const commitHubId = hubId;
     const rawSessionTitle = titleOf(session);
     const safeSessionTitle = safeBidiText(rawSessionTitle);

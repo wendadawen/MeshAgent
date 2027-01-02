@@ -360,3 +360,56 @@ async fn collab_snapshot_and_session_detail_populate_child_active_bg_tasks() -> 
     state.bg_tasks.shutdown().await;
     Ok(())
 }
+
+/// 子会话值守定时器或后台命令时，不打开父会话也能从会话列表和推送里看到；结束后随即归零。
+#[tokio::test]
+async fn background_load_is_carried_by_the_session_itself() -> Result<(), String> {
+    let (dir, state) = test_app_state().await?;
+    let parent = new_test_session(&state).await;
+    let child = new_test_child(&state, &parent.id).await;
+    let mut events = state.sessions.subscribe();
+    let mut next = async |want: (u32, u32)| {
+        crate::gateway::tests::within(async {
+            loop {
+                if let Ok(env) = events.recv().await
+                    && let Event::SessionUpdated { session } = env.event
+                    && session.id == child.id
+                    && (session.active_bg_tasks, session.running_commands) == want
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+    };
+    let listed = async || {
+        let all = state.sessions.list_sessions(true).await.unwrap_or_default();
+        let found = all.iter().find(|s| s.id == child.id);
+        found.map(|s| (s.active_bg_tasks, s.running_commands))
+    };
+    let timer = state
+        .bg_tasks
+        .schedule_timer(&child.id, None, 3600, "稍后汇报".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    next((1, 0)).await;
+    assert_eq!(listed().await, Some((1, 0)));
+    let command = state
+        .bg_tasks
+        .spawn_command(&child.id, dir.path.clone(), None, "sleep 600".into(), false)
+        .await
+        .map_err(|e| e.to_string())?;
+    next((2, 1)).await;
+    assert_eq!(listed().await, Some((2, 1)));
+    for id in [&command.id, &timer.id] {
+        state
+            .bg_tasks
+            .stop(&child.id, id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    next((0, 0)).await;
+    assert_eq!(listed().await, Some((0, 0)));
+    state.bg_tasks.shutdown().await;
+    Ok(())
+}

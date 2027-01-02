@@ -133,6 +133,8 @@ fn original_and_reordered_keys_match_event_deserialize_for_all_variants()
         context_limit: 4096,
         auto_compact_threshold: None,
         process_alive: false,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 1,
         updated_at: 2,

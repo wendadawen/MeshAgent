@@ -70,6 +70,8 @@ fn oversized_queue_images_are_never_silently_cleared() {
                 context_limit: 0,
                 auto_compact_threshold: None,
                 process_alive: false,
+                active_bg_tasks: 0,
+                running_commands: 0,
                 pending_summary: None,
                 created_at: 1,
                 updated_at: 1,

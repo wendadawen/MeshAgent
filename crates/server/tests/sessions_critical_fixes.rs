@@ -250,6 +250,8 @@ fn seed_session(id: &str, parent_id: Option<&str>, status: SessionStatus) -> Ses
         context_limit: 0,
         auto_compact_threshold: None,
         process_alive: true,
+        active_bg_tasks: 0,
+        running_commands: 0,
         pending_summary: None,
         created_at: 10,
         updated_at: 10,

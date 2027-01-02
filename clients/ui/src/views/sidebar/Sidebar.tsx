@@ -9,6 +9,7 @@ import { archive, openNewChat, selectSession } from "../../state/actions";
 import { capabilities } from "../../state/connection";
 import { isInteractive } from "../../state/reconnectGrace";
 import { sessionById } from "../../state/sessionIndex";
+import { runningWorkOf } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import { openDialog, openSettings } from "../../state/ui";
 import { QuotaStrip } from "./QuotaStrip";
@@ -262,9 +263,7 @@ export function Sidebar(props: { narrow: boolean; active?: boolean; onCollapse: 
 
 function SidebarFooter(props: { online: boolean }) {
   const settingsOpen = useMesh((s) => s.mode === "settings");
-  const aliveCount = useMesh((s) =>
-    s.sessions.reduce((count, session) => count + (session.process_alive ? 1 : 0), 0),
-  );
+  const running = useMesh((s) => runningWorkOf(s.sessions).total);
   return (
     <div className={styles.foot}>
       <button
@@ -276,18 +275,18 @@ function SidebarFooter(props: { online: boolean }) {
         <Icon name="gear" size={16} />
         设置
       </button>
-      {aliveCount > 0 ? (
+      {running > 0 ? (
         <button
           type="button"
           className={styles.procBtn}
           disabled={!props.online}
-          title={`${aliveCount} 个后台进程`}
+          title={`${running} 个会话或后台命令运行中`}
           onClick={() => {
             if (props.online) openSettings("host");
           }}
         >
           <StatusDot tone="online" />
-          <span>{aliveCount} 进程</span>
+          <span>{running} 运行中</span>
         </button>
       ) : null}
     </div>

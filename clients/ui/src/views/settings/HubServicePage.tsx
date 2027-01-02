@@ -16,7 +16,7 @@ import { currentHubEpoch, isHubEpoch } from "../../state/rpc";
 import { useHubStatus } from "../../state/selectors";
 import { toast, useMesh } from "../../state/store";
 import { copyText } from "../../state/ui";
-import { countActiveSessions } from "../../state/updater";
+import { runningWorkOf } from "../../state/sessionIndex";
 import { cleanupHubStorage, loadHubStorage } from "../../state/workspace";
 import { useConfirmAction, useHubActionLock, useModalBack } from "../hooks";
 import { formatActiveWorkNote, resolveLocalActiveWork } from "../useUpdateAction";
@@ -149,7 +149,7 @@ export function HubServicePage() {
   const busy = useMesh((s) => s.localHubBusy);
   const localHub = useMesh((s) => s.localHub);
   const hasLoadedSessions = useMesh((s) => s.sessions.length > 0);
-  const activeSessionCount = useMesh((s) => countActiveSessions(s.sessions));
+  const live = useMesh((s) => runningWorkOf(s.sessions));
   const hubName = useMesh((s) => s.hubName);
   const idleMinutes = useMesh((s) => s.idleMinutes);
   const { current, online, localStopped, localOutdated, meta, tone: dotTone } = useHubStatus();
@@ -164,7 +164,7 @@ export function HubServicePage() {
     online,
     isLocalHubActive: isLocal,
     hasLoadedSessions,
-    liveActiveSessions: activeSessionCount,
+    live,
     localHub,
   });
   const [editingName, setEditingName] = useState(false);

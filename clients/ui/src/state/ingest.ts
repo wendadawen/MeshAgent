@@ -218,34 +218,6 @@ export function runRestoreSessionList(
   }
 }
 
-/** 按后台任务变更的子会话集合标脏对应父会话的协作快照，返回本次标脏的父会话 ID 列表。 */
-export function markParentsCollabDirty(
-  store: StoreApi<MeshState>,
-  sessionIds: Iterable<string>,
-): string[] {
-  const cur = store.getState();
-  const dirtyParents: string[] = [];
-  for (const sid of sessionIds) {
-    const parentId = cur.sessions.find((x) => x.id === sid)?.parent_id;
-    if (
-      parentId &&
-      !cur.collabDirty[parentId] &&
-      !dirtyParents.includes(parentId) &&
-      (parentId in cur.collabs || cur.activeId === parentId)
-    ) {
-      dirtyParents.push(parentId);
-    }
-  }
-  if (dirtyParents.length > 0) {
-    store.setState((s) => {
-      const nextDirty = { ...s.collabDirty };
-      for (const pid of dirtyParents) nextDirty[pid] = true;
-      return { collabDirty: nextDirty };
-    });
-  }
-  return dirtyParents;
-}
-
 /** 把一批实时事件合并进仓库，返回其中值得提醒用户的动静。 */
 export function runIngest(
   store: StoreApi<MeshState>,
@@ -256,16 +228,13 @@ export function runIngest(
   const alerts: Alert[] = [];
   if (batch.length === 0) return alerts;
   const regular: EventEnvelope[] = [];
-  const bgChangedSessions = new Set<string>();
   for (const env of batch) {
     if (isEphemeralWorkspaceEvent(env)) {
       emitWorkspaceEvent(env);
-      if (env.session_id) bgChangedSessions.add(env.session_id);
     } else {
       regular.push(env);
     }
   }
-  if (bgChangedSessions.size > 0) markParentsCollabDirty(store, bgChangedSessions);
   if (regular.length === 0) return alerts;
   const activeHubId = store.getState().hubId;
   const arrived = new Map<string, EventEnvelope[]>();
