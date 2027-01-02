@@ -65,8 +65,16 @@ const TRANSIENT: &[&str] = &[
     "service unavailable",
     "gateway timeout",
     "timed out",
-    "timeout",
-    "deadline",
+    "request timeout",
+    "read timeout",
+    "connect timeout",
+    "connection timeout",
+    "timeout exceeded",
+    "idle timeout",
+    "premature close",
+    "断流",
+    "pre-commit deadline",
+    "deadline exceeded",
     "etimedout",
     "econnreset",
     "econnrefused",
@@ -194,6 +202,10 @@ mod tests {
             ),
             (RateLimited, "HTTP 429: Too Many Requests"),
             (TurnFailed, "API Error: Connection error."),
+            (
+                TurnFailed,
+                "API Error: Stream idle timeout - partial response received",
+            ),
         ];
         for (code, detail) in resume {
             assert!(
