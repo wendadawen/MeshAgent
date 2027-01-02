@@ -322,6 +322,14 @@ export function useChatScroll(options: ChatScrollOptions) {
     if (key && applyPosition(el, flow.current, key, now.at, edge)) refresh(el);
   }, [entries, firstSeq, refresh]);
 
+  // 跳进还没挂载的区域时，滚动那一刻量到的只是占位；挂载出来后补记读到哪里。
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    if (el && opened.current && !follow.current) {
+      reading.current = capturePosition(el, flow.current);
+    }
+  }, [start, end]);
+
   // 搜索与通知定位：先把目标挂载出来，再滚过去，随后进入阅读。
   const { notificationTarget, activeMatchKey } = options;
   const search = activeMatchKey
