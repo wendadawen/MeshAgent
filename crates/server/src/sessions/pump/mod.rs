@@ -16,10 +16,8 @@ pub(in crate::sessions) use decisions::{
     sync_pending_summary,
 };
 use decisions::{on_approval, on_question};
-pub(in crate::sessions) use lifecycle::on_turn_finished;
-use lifecycle::{
-    apply_external_id, commit_turn, on_driver_closed, on_process_state, on_session_reset,
-};
+use lifecycle::{apply_external_id, on_driver_closed, on_process_state, on_session_reset};
+pub(in crate::sessions) use lifecycle::{commit_turn, on_turn_finished};
 
 use crate::sessions::SessionError;
 use crate::sessions::engine::{self, Engine};
@@ -214,6 +212,15 @@ async fn handle_event(
     ) {
         crate::sessions::turn::confirm_delivery(engine, live, None).await;
     }
+    // 审批和提问也算本轮已有进展，自动继续时不能重投原消息。
+    if matches!(
+        &event,
+        DriverEvent::QuestionRequested { .. } | DriverEvent::ApprovalRequested { .. }
+    ) && let Some(turn) = live.inner.lock().await.current_turn.as_mut()
+    {
+        turn.produced = true;
+        turn.input = None;
+    }
     match event {
         DriverEvent::InputAccepted { turn_id } => {
             crate::sessions::turn::confirm_delivery(engine, live, Some(&turn_id)).await;
@@ -301,6 +308,14 @@ async fn handle_event(
 }
 
 async fn relay(engine: &Engine, live: &LiveSession, event: Event) -> Result<(), SessionError> {
+    if matches!(
+        event,
+        Event::TextDelta { .. } | Event::ThinkingDelta { .. } | Event::ToolStarted { .. }
+    ) && let Some(turn) = live.inner.lock().await.current_turn.as_mut()
+    {
+        turn.produced = true;
+        turn.input = None;
+    }
     engine::publish(engine, Some(&live.id), event).await?;
     Ok(())
 }

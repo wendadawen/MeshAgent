@@ -406,7 +406,7 @@ async fn bug767_and_bug888_restart_recovery_updates_idle_queue_and_recovers_tail
     }
 
     let since_seq = store.latest_seq().await?;
-    let mut reset_ids = store.reset_busy_sessions(500).await?;
+    let mut reset_ids = store.reset_busy_sessions(500, &[]).await?;
     reset_ids.sort();
     assert_eq!(reset_ids, ["child-busy", "parent-busy"]);
     let child = store

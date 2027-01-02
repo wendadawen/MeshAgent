@@ -147,10 +147,26 @@ impl SessionManager {
         let live = self.live_for(session_id).await?;
         live.touch().await;
         let _action = live.action.lock().await;
-        let (busy, is_top_level, has_work) = {
+        let waiting = {
             let state = live.inner.lock().await;
+            state
+                .waiting_resume()
+                .then(|| state.turn_id().map(str::to_owned))
+                .flatten()
+        };
+        if let Some(turn_id) = waiting {
+            crate::sessions::resume::resume_locked(&self.engine, &live, &turn_id).await?;
+            if !live.inner.lock().await.is_queue_held() {
+                return Ok(());
+            }
+        }
+        let (busy, is_top_level, has_work) = {
+            let mut state = live.inner.lock().await;
             if state.session.archived {
                 return Err(SessionError::Archived);
+            }
+            if !is_busy(state.session.status) {
+                state.consecutive_failures = 0;
             }
             (
                 is_busy(state.session.status),

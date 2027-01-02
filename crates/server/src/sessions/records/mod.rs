@@ -399,17 +399,27 @@ impl SessionManager {
             ),
             None => (raw_effort, raw_fast, raw_thinking, raw_tier),
         };
-        self.apply_model_locked(
-            &live,
-            ResolvedModel {
-                model: model.to_owned(),
-                effort: next_effort,
-                fast: next_fast,
-                thinking: next_thinking,
-                context_tier: next_tier,
-            },
-        )
-        .await
+        // 选了同一套参数不算切换，不打断自动继续。
+        let changed = model_changed
+            || next_effort != current.effort
+            || next_fast != current.fast
+            || next_thinking != current.thinking
+            || next_tier != current.context_tier;
+        let ended = changed && crate::sessions::resume::end_wait(&self.engine, &live).await?;
+        let result = self
+            .apply_model_locked(
+                &live,
+                ResolvedModel {
+                    model: model.to_owned(),
+                    effort: next_effort,
+                    fast: next_fast,
+                    thinking: next_thinking,
+                    context_tier: next_tier,
+                },
+            )
+            .await;
+        self.settle_ended_wait(&live, ended).await?;
+        result
     }
 
     pub async fn rename_session(

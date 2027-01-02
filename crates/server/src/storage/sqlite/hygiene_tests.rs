@@ -245,7 +245,7 @@ async fn hygiene_detaches_healthy_children_and_prunes_orphan_blobs() -> Result<(
     assert!(c_path.is_file(), "健康子会话附件必须保留");
 
     // 模拟下次启动恢复：健康子会话因已解除失效 parent_id，不得被误归档。
-    let _ = store.reset_busy_sessions(300).await?;
+    let _ = store.reset_busy_sessions(300, &[]).await?;
     let reloaded = store.get_session("child-ok").await?.expect("child exists");
     assert_eq!(reloaded.parent_id, None);
     assert!(!reloaded.archived);

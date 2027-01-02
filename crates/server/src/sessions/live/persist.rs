@@ -49,7 +49,7 @@ impl LiveSession {
                 state.pending_questions.clear();
                 state.in_flight_deferred_answers.clear();
                 state.gate = QueueGate::Open;
-                state.consecutive_agent_exits = 0;
+                state.consecutive_failures = 0;
                 state.session.archived = true;
                 state.session.pinned_at = None;
                 state.session.status = SessionStatus::Idle;
@@ -249,7 +249,7 @@ impl LiveSession {
     ) {
         let (finish_state, broadcast_held, idle_err_snapshot) = {
             let mut state = self.inner.lock().await;
-            if state.cold_launching() {
+            if state.cold_launching() || state.waiting_resume() {
                 (None, false, None)
             } else if state.current_turn.is_some() {
                 let broadcast_held = state.hold_if_nonempty();
@@ -350,8 +350,10 @@ impl LiveSession {
                 .dispatched()
                 .then(|| state.session.parent_id.clone())
                 .flatten();
-            state
-                .finish_turn_state(false, true)
+            // 等待中的回合原样留在库里，下次启动接回。
+            (!state.waiting_resume())
+                .then(|| state.finish_turn_state(false, true))
+                .flatten()
                 .map(|finished| (finished, collab_parent))
         };
         if let Some((finished, collab_parent)) = finish_state {

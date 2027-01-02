@@ -261,8 +261,8 @@ pub(crate) async fn prepare_sessions(
     node_name: String,
 ) -> Result<SettingsService, ServerError> {
     let now = crate::util::now_ms();
-    let reset_ids = store
-        .reset_busy_sessions(now)
+    let reset_ids = sessions
+        .recover_busy_sessions(now)
         .await
         .map_err(|err| ServerError::Storage(err.to_string()))?;
     if !reset_ids.is_empty() {

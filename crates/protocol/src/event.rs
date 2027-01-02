@@ -102,6 +102,13 @@ pub enum Event {
         #[serde(default, deserialize_with = "crate::serde_util::null_as_default")]
         kind: TurnKind,
     },
+    /// 上游临时故障：本轮不结束，Hub 在 `resume_at`（Unix 毫秒）自动继续；为空表示已开始继续。
+    AutoContinue {
+        turn_id: String,
+        #[serde(default)]
+        #[cfg_attr(test, ts(type = "number | null"))]
+        resume_at: Option<i64>,
+    },
     /// 助手正文流式增量。
     TextDelta { text: String },
     /// 模型思考过程流式增量。

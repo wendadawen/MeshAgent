@@ -119,6 +119,7 @@ pub(super) fn event_type_name(event: &Event) -> Option<&'static str> {
         Event::UserSteered { .. } => "user_steered",
         Event::QueueUpdated { .. } => "queue_updated",
         Event::TurnStarted { .. } => "turn_started",
+        Event::AutoContinue { .. } => "auto_continue",
         Event::TextDelta { .. } => "text_delta",
         Event::ThinkingDelta { .. } => "thinking_delta",
         Event::StreamRollback { .. } => "stream_rollback",

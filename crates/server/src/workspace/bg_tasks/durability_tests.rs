@@ -375,6 +375,7 @@ async fn restore_delivers_overdue_in_background_and_skips_closed_or_stopping() -
         log: String::new(),
         log_truncated: false,
         wake_pending: None,
+        resume: None,
     };
     write_snapshot(data.path(), "s-slow", vec![overdue_rec("tmr-slow")]);
     write_snapshot(data.path(), "s-closed", vec![overdue_rec("tmr-closed")]);

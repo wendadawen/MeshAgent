@@ -82,8 +82,9 @@ pub(in crate::sessions) struct LiveState {
     pub applied_auto_compact: Option<String>,
     /// 当前存活驱动启动时实际传入的 Claude Prompt Cache TTL 参数。
     pub applied_claude_cache_ttl: Option<mesh_protocol::ClaudeCacheTtlConfig>,
-    /// 连续驱动异常退出（`AgentExited`）次数：成功回合清零，第 2 次起熔断搁置排队。
-    pub consecutive_agent_exits: u32,
+    /// 连续失败次数（含自动继续的每一次）：成功或用户重新发起时清零。
+    /// 决定下次自动继续的等待时间；进程退出或执行失败到第 2 次起搁置排队。
+    pub consecutive_failures: u32,
     /// 正在冷启动/执行或已排队等待投递的异步提问回答（`question_id -> turn_id 或 queue_id`），防重复提交双重发射。
     pub in_flight_deferred_answers: HashMap<String, String>,
 }
@@ -169,8 +170,8 @@ impl LiveState {
             let stopping = turn.interrupting && self.gate != QueueGate::Promoting;
             match code {
                 Some(ErrorCode::AgentExited | ErrorCode::TurnFailed) => {
-                    self.consecutive_agent_exits = self.consecutive_agent_exits.saturating_add(1);
-                    stopping || self.consecutive_agent_exits >= 2
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    stopping || self.consecutive_failures >= 2
                 }
                 Some(ErrorCode::InvalidInput | ErrorCode::Unsupported) => stopping,
                 _ => true,
@@ -195,7 +196,7 @@ impl LiveState {
             .flatten();
         self.pending.clear();
         if done {
-            self.consecutive_agent_exits = 0;
+            self.consecutive_failures = 0;
         }
         // 异步轮次型提问（如 Codex `request_user_input_async`、Agy `ask_question`）不属于单轮阻塞 RPC，
         // 仅在消息真实投递或归档时关闭，非关联轮次失败/打断或冷启动提前打断均不得静默清空。
@@ -354,7 +355,7 @@ impl LiveSession {
                 mcp_dirty: false,
                 applied_auto_compact: None,
                 applied_claude_cache_ttl: None,
-                consecutive_agent_exits: 0,
+                consecutive_failures: 0,
                 in_flight_deferred_answers: HashMap::new(),
             }),
             persist_gate: Mutex::new(0),

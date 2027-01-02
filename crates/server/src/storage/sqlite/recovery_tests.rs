@@ -50,7 +50,7 @@ async fn reset_busy_sessions_persists_recovery_event_in_same_transaction() -> Re
     let store = SqliteStore::open_in_memory().await?;
     seed_busy_with_running_turn(&store).await?;
 
-    let mut ids = store.reset_busy_sessions(500).await?;
+    let mut ids = store.reset_busy_sessions(500, &[]).await?;
     ids.sort();
     assert_eq!(ids, ["a", "b"]);
     for id in ["a", "b"] {
@@ -85,7 +85,7 @@ async fn reset_busy_sessions_persists_recovery_event_in_same_transaction() -> Re
     assert_eq!(turn.map(|t| t.status), Some(CollabTurnStatus::Interrupted));
 
     // 幂等：无忙碌会话时不再写事件。
-    assert!(store.reset_busy_sessions(900).await?.is_empty());
+    assert!(store.reset_busy_sessions(900, &[]).await?.is_empty());
     assert_eq!(events_of(&store, "a").await?.len(), 2);
     Ok(())
 }
@@ -119,7 +119,7 @@ async fn reset_busy_sessions_enqueues_recovered_turn_for_fts_search() -> Result<
             .is_empty()
     );
 
-    assert_eq!(store.reset_busy_sessions(777).await?, vec!["s-rec"]);
+    assert_eq!(store.reset_busy_sessions(777, &[]).await?, vec!["s-rec"]);
     let hits = store
         .search_sessions("CRASH_RECOVERY_INDEXED_TOKEN", false, Some(5))
         .await?;
@@ -141,7 +141,7 @@ async fn reset_busy_sessions_rolls_back_everything_when_event_write_fails() -> R
     .await
     .map_err(query_err)?;
 
-    assert!(store.reset_busy_sessions(500).await.is_err());
+    assert!(store.reset_busy_sessions(500, &[]).await.is_err());
     for (id, status) in [
         ("a", SessionStatus::Running),
         ("b", SessionStatus::WaitingApproval),

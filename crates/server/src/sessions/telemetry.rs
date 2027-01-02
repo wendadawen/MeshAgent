@@ -37,6 +37,13 @@ pub(super) struct ActiveTurn {
     /// 本轮启动时记录的工作区 Git `HEAD` 提交哈希（供收尾检测本轮是否产生新提交）。
     pub git_base_sha: Option<String>,
     pub receipts: Vec<String>,
+    /// 上游临时故障后等待自动继续。
+    pub waiting: bool,
+    /// 本轮是否已有正文、思考或工具输出。
+    pub produced: bool,
+    /// 已投递给驱动的输入，无输出时自动继续原样重投。
+    pub input: Option<mesh_providers::TurnInput>,
+    pub user_msg_seq: Option<u64>,
     started_at: Instant,
     wait_started_at: Option<Instant>,
     wait_accumulated_ms: u64,
@@ -66,6 +73,10 @@ impl ActiveTurn {
                 ..CompactTurnState::default()
             }),
             receipts: Vec::new(),
+            waiting: false,
+            produced: false,
+            input: None,
+            user_msg_seq: None,
             answering_question_id: None,
             answer: None,
             handoff: None,

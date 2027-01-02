@@ -243,6 +243,7 @@ async fn direct_chat_uses_no_slot_and_timer_must_reacquire() -> TestResult {
     })
     .await?;
     let notice = crate::workspace::BgWakeNotice {
+        resume: None,
         session_id: cid.clone(),
         dispatch_id: Some(source.turn_id),
         message: "到点".into(),
@@ -305,7 +306,9 @@ async fn recovery_keeps_exact_completed_child_and_interrupts_only_open_turns() -
     h.store
         .test_collab_sql("UPDATE collab_turns SET status='running',end_seq=NULL,finished_at=NULL")
         .await?;
-    h.store.reset_busy_sessions(crate::util::now_ms()).await?;
+    h.store
+        .reset_busy_sessions(crate::util::now_ms(), &[])
+        .await?;
     let result = h
         .store
         .get_collab_turn(&pid, &cid, None)

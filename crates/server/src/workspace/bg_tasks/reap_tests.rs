@@ -35,6 +35,7 @@ fn stale_cmd(id: &str, pid: u32, pid_start: Option<String>) -> PersistedTask {
         log: String::new(),
         log_truncated: false,
         wake_pending: None,
+        resume: None,
     }
 }
 

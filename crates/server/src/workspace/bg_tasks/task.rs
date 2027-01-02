@@ -16,7 +16,7 @@ pub(super) use crate::workspace::bg_tasks::retention::{
     SpawnReservations, SpawnSlotGuard, build_updated_snapshot, check_capacity_locked,
     check_text_limit, prune_finished_locked, prune_persisted_tasks, retain_recent,
 };
-use crate::workspace::bg_tasks::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask};
+use crate::workspace::bg_tasks::store::{MAX_PERSISTED_LOG_BYTES, PersistedTask, ResumeTicket};
 use crate::workspace::bg_util::{LogBuf, clean_name, format_elapsed, short_task_id};
 use crate::workspace::keep_awake::{KeepAwake, KeepAwakeGuard};
 
@@ -33,6 +33,7 @@ pub(super) struct TaskState {
     pub(super) log: LogBuf,
     pub(super) dispatch_id: Option<String>,
     pub(super) wake_pending: Option<String>,
+    pub(super) resume: Option<ResumeTicket>,
     // 停机仅让驱动退出；持久态和保留策略仍按 Running 处理。
     shutdown_exit: bool,
     // 运行期间持有防休眠租约；进入终态、停机或析构时自动释放。
@@ -91,6 +92,7 @@ impl ManagedTask {
                 log: LogBuf::default(),
                 dispatch_id: None,
                 wake_pending: None,
+                resume: None,
                 shutdown_exit: false,
                 awake_guard: None,
             }),
@@ -133,6 +135,7 @@ impl ManagedTask {
                 log,
                 dispatch_id: record.dispatch_id,
                 wake_pending,
+                resume: record.resume,
                 shutdown_exit: false,
                 awake_guard: None,
             }),
@@ -165,6 +168,7 @@ impl ManagedTask {
             log_truncated,
             dispatch_id: guard.dispatch_id.clone(),
             wake_pending: guard.wake_pending.clone(),
+            resume: guard.resume.clone(),
         }
     }
 

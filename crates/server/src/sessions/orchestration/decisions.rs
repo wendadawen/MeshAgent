@@ -400,7 +400,13 @@ impl SessionManager {
                 .map(|_| ());
         }
         if is_deferred {
-            if is_busy(live.inner.lock().await.session.status) {
+            // 回答即用户发话：结束自动继续；仍有排队消息时排到队尾。
+            let ended = crate::sessions::resume::end_wait(&self.engine, &live).await?;
+            let queued = {
+                let state = live.inner.lock().await;
+                is_busy(state.session.status) || (ended && !state.queue.is_empty())
+            };
+            if queued {
                 {
                     let state = live.inner.lock().await;
                     check_queue_enqueue_budget(&state.queue, answer.len(), 0)?;
@@ -432,6 +438,7 @@ impl SessionManager {
                     Some(question_id),
                 )
                 .await?;
+                self.settle_ended_wait(&live, ended).await?;
             } else {
                 let spec = TurnSpec::chat(answer, Vec::new(), is_top_level)
                     .with_answering_question(question_id);

@@ -247,6 +247,9 @@ pub(super) async fn reserve_turn(
                 state.session.title = title;
             }
             state.current_turn = Some(active_turn);
+            if queued_id.is_none() {
+                state.consecutive_failures = 0;
+            }
             if let Some(id) = queued_id {
                 state.queue.retain(|m| m.id != id);
             }

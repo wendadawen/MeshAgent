@@ -28,7 +28,7 @@ mod web_remote;
 mod web_upload;
 
 pub use bg_mcp::{BG_MCP_NAME, BgMcpServer, is_safe_bg_tool, run_bg_mcp};
-pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice};
+pub use bg_tasks::{BackgroundTaskManager, BgWakeNotice, ResumeTicket};
 pub use files::LocalFileSystem;
 pub use git::LocalGitOps;
 pub use traits::{DirListing, GitDiffQuery, GitDiffResult, GitGraphData, WorkspaceError};

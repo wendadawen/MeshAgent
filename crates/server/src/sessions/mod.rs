@@ -13,6 +13,7 @@ mod prompt;
 mod pump;
 mod queue_state;
 mod records;
+mod resume;
 mod telemetry;
 mod turn;
 
@@ -24,6 +25,8 @@ mod flow_recovery_tests;
 mod flow_tests;
 #[cfg(test)]
 mod rest_fixes_tests;
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 

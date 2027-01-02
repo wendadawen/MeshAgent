@@ -107,16 +107,32 @@ pub(super) async fn deliver(
             .filter(|t| t.id == turn_id)
             .ok_or_else(|| ProviderError::Process("轮次已结束".into()))?;
         active.handoff = handoff_commit;
-        active.answer = raw_text.map(|text| (text, actor));
+        // 自动继续重投时本次不带回答，保留本轮尚未确认的那一条。
+        if let Some(text) = raw_text {
+            active.answer = Some((text, actor));
+        }
         Some(turn_id)
     } else {
         None
     };
+    let images = input.images;
+    if let Some(turn) = live.inner.lock().await.current_turn.as_mut() {
+        if user_msg_seq.is_some() {
+            turn.user_msg_seq = user_msg_seq;
+        }
+        if !turn.produced {
+            turn.input = Some(TurnInput {
+                delivery_id: None,
+                text: text.clone(),
+                images: images.clone(),
+            });
+        }
+    }
     driver
         .send_turn(TurnInput {
             delivery_id,
             text,
-            images: input.images,
+            images,
         })
         .await
 }

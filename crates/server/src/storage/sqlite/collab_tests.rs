@@ -390,8 +390,8 @@ async fn auto_continue_paused_and_restart_preserve_unhandled_terminal_turns()
     // 模拟 Hub 重启：即使 sessions 全是 Idle，也必须闭合遗留 Running 轮次，
     // 重启中断同步标为已处理（已带 handled_at 的不覆写），重复调用幂等，保留已有未处理终态和暂停标记。
     let reopened = SqliteStore::open(dir.path()).await?;
-    assert!(reopened.reset_busy_sessions(900).await?.is_empty());
-    assert!(reopened.reset_busy_sessions(950).await?.is_empty());
+    assert!(reopened.reset_busy_sessions(900, &[]).await?.is_empty());
+    assert!(reopened.reset_busy_sessions(950, &[]).await?.is_empty());
     assert!(reopened.is_auto_continue_paused("p1").await?);
     let _post_empty = append_text(&reopened, "c-empty", "after-restart").await?;
 

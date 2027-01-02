@@ -294,6 +294,38 @@ async fn launch(
     Ok(Launched { collab: saved })
 }
 
+/// 自动继续：沿用原轮次编号重新拉起并投递。
+pub(super) fn redeliver(
+    engine: &Engine,
+    live: &Arc<LiveSession>,
+    kind: TurnKind,
+    turn_id: String,
+    input: TurnInput,
+    user_msg_seq: Option<u64>,
+    collab: Option<CollabTurn>,
+) {
+    let actor = if collab.is_some() {
+        DecisionActor::ParentSession
+    } else {
+        DecisionActor::Human
+    };
+    let pending = PendingTurn {
+        kind,
+        turn_id,
+        user_msg_seq,
+        turn_started_seq: None,
+        answering_question_id: None,
+        actor,
+        input,
+        collab,
+    };
+    tokio::spawn(complete_cold_turn(
+        engine.clone(),
+        Arc::clone(live),
+        pending,
+    ));
+}
+
 /// 冷启动后台流程：预热驱动后在 `action` 锁内投递；期间被打断（轮次已变）则放弃投递。
 fn complete_cold_turn(
     engine: Engine,
@@ -324,7 +356,8 @@ fn complete_cold_turn(
             }
             if let Some(active) = state.current_turn.as_mut() {
                 active.initializing = None;
-                active.git_base_sha = git_base_sha;
+                // 自动继续保留本轮最初的提交锚点。
+                active.git_base_sha = active.git_base_sha.take().or(git_base_sha);
             }
             state.driver.clone()
         };

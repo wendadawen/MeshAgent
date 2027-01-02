@@ -28,6 +28,7 @@ fn finished_cmd_record(id: &str, started_at: i64, finished_at: i64) -> Persisted
         log: format!("log-{id}\n"),
         log_truncated: false,
         wake_pending: None,
+        resume: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn timer_record(
         log: String::new(),
         log_truncated: false,
         wake_pending: None,
+        resume: None,
     }
 }
 
@@ -370,6 +372,7 @@ async fn restart_at_history_cap_keeps_interrupted_cmd_skips_cancelled_and_orders
             log: "step 1 ok\n".into(),
             log_truncated: false,
             wake_pending: None,
+            resume: None,
         },
         timer_record(
             "tmr-overdue-mix",

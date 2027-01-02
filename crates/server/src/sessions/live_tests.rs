@@ -366,7 +366,7 @@ async fn consecutive_agent_exits_circuit_breaks_queue_on_second_crash_and_resets
     let live = m.live_for(&s.id).await?;
     {
         let st = live.inner.lock().await;
-        assert_eq!(st.consecutive_agent_exits, 2);
+        assert_eq!(st.consecutive_failures, 2);
         assert_eq!(st.gate, QueueGate::Held);
         assert_eq!(st.queue.len(), 1);
         assert_eq!(st.queue[0].text, "SPARED_3");
@@ -387,7 +387,7 @@ async fn consecutive_agent_exits_circuit_breaks_queue_on_second_crash_and_resets
         matches!(e.event, Event::TurnFinished { ok: true, .. })
     })
     .await?;
-    assert_eq!(live.inner.lock().await.consecutive_agent_exits, 0);
+    assert_eq!(live.inner.lock().await.consecutive_failures, 0);
     m.shutdown_all().await;
     Ok(())
 }

@@ -7,7 +7,7 @@ use sqlx::{FromRow, Row, Sqlite, Transaction};
 
 use super::SqliteStore;
 use super::attachments::encode_for_storage;
-use super::codec::{SESSION_COLS, SessionRow, insert_prepared_event, query_err};
+use super::codec::{SESSION_COLS, SessionRow, codec_err, insert_prepared_event, query_err};
 use super::collab::close_running_turns;
 use super::search::set_meta_tx;
 use crate::storage::StoreError;
@@ -182,7 +182,16 @@ async fn emit_queue_and_pending_cleanup(
 impl SqliteStore {
     /// 启动恢复：在单个 `BEGIN IMMEDIATE` 事务内复位忙碌会话、逐行容错解码 `RETURNING`（单条坏行不拖垮其余健康会话）、
     /// 落盘中断收尾事件、搁置队列并清理待处理审批提问、同步落库 `SessionUpdated(Idle)` 并闭合运行中协作轮次。
-    pub async fn reset_busy_sessions(&self, now: i64) -> Result<Vec<String>, StoreError> {
+    /// `waiting` 是仍在等待自动继续的 `(会话, 轮次)`，原样保留。
+    pub async fn reset_busy_sessions(
+        &self,
+        now: i64,
+        waiting: &[(String, String)],
+    ) -> Result<Vec<String>, StoreError> {
+        let kept_sessions: Vec<&str> = waiting.iter().map(|(sid, _)| sid.as_str()).collect();
+        let kept_turns: Vec<&str> = waiting.iter().map(|(_, turn)| turn.as_str()).collect();
+        let kept_sessions_json = serde_json::to_string(&kept_sessions).map_err(codec_err)?;
+        let kept_turns_json = serde_json::to_string(&kept_turns).map_err(codec_err)?;
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -223,10 +232,12 @@ impl SqliteStore {
 
         let update_sql = format!(
             "UPDATE sessions SET status = 'idle', updated_at = ? \
-             WHERE status IN ('running', 'waiting_approval') RETURNING {SESSION_COLS}"
+             WHERE status IN ('running', 'waiting_approval') \
+               AND id NOT IN (SELECT value FROM json_each(?2)) RETURNING {SESSION_COLS}"
         );
         let rows = sqlx::query(&update_sql)
             .bind(now)
+            .bind(&kept_sessions_json)
             .fetch_all(&mut *tx)
             .await
             .map_err(query_err)?;
@@ -257,7 +268,8 @@ impl SqliteStore {
 
         let mut envelopes = Vec::with_capacity(recovered.len());
         let mut ids = Vec::with_capacity(recovered.len());
-        let mut handled_set = HashSet::with_capacity(recovered.len());
+        let mut handled_set: HashSet<String> =
+            kept_sessions.iter().map(|id| (*id).to_owned()).collect();
         for (id, session_opt) in recovered {
             let tail:Option<String>=sqlx::query_scalar(
               "SELECT payload_json FROM events WHERE session_id=? AND event_type IN ('turn_started','turn_finished') ORDER BY seq DESC LIMIT 1")
@@ -388,7 +400,7 @@ impl SqliteStore {
             }
         }
 
-        close_running_turns(&mut tx, None, now).await?;
+        close_running_turns(&mut tx, None, &kept_turns_json, now).await?;
         let new_watermark: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM events")
             .fetch_one(&mut *tx)
             .await
