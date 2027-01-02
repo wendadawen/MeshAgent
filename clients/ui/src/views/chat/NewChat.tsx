@@ -5,7 +5,7 @@ import { Icon } from "../../components/Icon";
 import { Button, IconButton, StatusDot } from "../../components/controls";
 import { Dialog, MenuItem, MenuSep } from "../../components/overlays";
 import { goBack, startChat } from "../../state/actions";
-import { baseName, homePath } from "../../lib/format";
+import { baseName, homePath, safeBidiText } from "../../lib/format";
 import type { ErrorCode } from "../../protocol";
 import { toError } from "../../state/errors";
 import { listDirs } from "../../state/hubActions";
@@ -19,6 +19,7 @@ import { Composer } from "../composer/Composer";
 import { DirPicker } from "../dialogs/DirPicker";
 import { useModalBack } from "../hooks";
 import { PressMenu } from "../sidebar/PressMenu";
+import { LowQuota } from "../sidebar/QuotaStrip";
 import styles from "./NewChat.module.css";
 
 const PERMANENT_PATH_ERRORS: ReadonlySet<ErrorCode> = new Set([
@@ -203,7 +204,11 @@ export function NewChat(props: {
   // 校验中、待校验或已确认有效目录时均禁止视作「无项目」（避免 3s 静默重连期间误建 cwd: null）。
   const effectiveNoDir = !validatingDir && !dir && !awaitingInitialCheck;
   const activeDir = dir ?? validatingDir ?? (awaitingInitialCheck ? initial : null);
-  const projectLabel = effectiveNoDir || !activeDir ? "无项目" : baseName(activeDir);
+  const projectLabel = effectiveNoDir || !activeDir ? "无项目" : safeBidiText(homePath(activeDir));
+  // 末段单独成块：放不下时只省略中间的上级目录，同名目录靠前缀区分。
+  const leaf = effectiveNoDir || !activeDir ? "" : safeBidiText(baseName(activeDir));
+  const parents =
+    leaf && projectLabel.endsWith(`/${leaf}`) ? projectLabel.slice(0, -leaf.length - 1) : "";
   const menuDirs = useMemo(() => {
     const recent = new Set(sessions.flatMap((s) => (s.cwd && !s.parent_id ? [s.cwd] : [])));
     const dirs = dir && !recent.has(dir) ? [dir, ...recent] : [...recent];
@@ -367,7 +372,16 @@ export function NewChat(props: {
                     size={15}
                     spin={Boolean(validatingDir)}
                   />
-                  <span className={styles.dirName}>{projectLabel}</span>
+                  <span className={styles.dirName}>
+                    {parents ? (
+                      <>
+                        <span className={styles.dirParents}>{parents}</span>
+                        <span className={styles.dirLeaf}>/{leaf}</span>
+                      </>
+                    ) : (
+                      <span className={styles.dirLeaf}>{projectLabel}</span>
+                    )}
+                  </span>
                   <Icon name="chevD" size={12} />
                 </button>
                 {menuOpen ? (
@@ -417,6 +431,7 @@ export function NewChat(props: {
                   </button>
                 </span>
               ) : null}
+              <LowQuota provider={choice.provider} />
             </div>
           ) : null}
           {composerNode}

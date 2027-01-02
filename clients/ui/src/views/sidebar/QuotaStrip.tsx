@@ -13,7 +13,14 @@ import {
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, ProgressBar } from "../../components/controls";
 import { Popover, useNarrowSheet } from "../../components/overlays";
-import { clock, formatResetIn, normalizeQuotaPercent, VENDOR_NAME } from "../../lib/format";
+import {
+  clock,
+  dayLabel,
+  formatResetIn,
+  normalizeQuotaPercent,
+  relCompact,
+  VENDOR_NAME,
+} from "../../lib/format";
 import { currentHubEpoch, isHubEpoch } from "../../state/connection";
 import { refreshQuotas } from "../../state/hubActions";
 import { useMesh } from "../../state/store";
@@ -125,6 +132,24 @@ function fallbackSummary(q: ProviderQuota): string {
 const ZERO_AT = 5;
 const LOW_AT = 20;
 
+/** 只在所选 Agent 额度低于 20% 时露出的一行小字；数据由常驻的侧栏额度条拉取。 */
+export function LowQuota(props: { provider: ProviderKind }) {
+  const quota = providerQuota(useMesh((s) => s.quotas.find((q) => q.provider === props.provider)));
+  const low = quota !== null && quota.remaining < LOW_AT;
+  const now = useNow(low ? 30_000 : null);
+  if (!low) return null;
+  const tone = quota.remaining <= ZERO_AT ? styles.pctErr : styles.pctWarn;
+  const meta = quotaMeta(quota, now);
+  return (
+    <span
+      className={`${styles.lowQuota} ${tone}`}
+      title={quotaTitle(VENDOR_NAME[props.provider], quota, now)}
+    >
+      {meta ? `${quota.remaining}% · ${meta}` : `${quota.remaining}%`}
+    </span>
+  );
+}
+
 /** 一个额度一行：名称 | 剩余条 | 百分比 | 重置倒计时，各家同列对齐。 */
 function QuotaRow(props: { bucket: QuotaBucket; now: number }) {
   const { bucket: b, now } = props;
@@ -220,10 +245,14 @@ export function QuotaPopover() {
 const MAIN_PROVIDERS: readonly ProviderKind[] = ["codex", "agy", "claude"];
 const WEEK_DURATION_MINS = 10_080;
 const FIVE_HOUR_DURATION_MINS = 300;
+const MONTH_MIN_MINS = 28 * 1_440;
+const MONTH_MAX_MINS = 31 * 1_440;
 const WEEKLY_ID_RE = /(?:^|[_-])(?:7d|seven_day|weekly)(?:$|[_-])/i;
 const WEEKLY_LABEL_RE = /(?:7\s*天|周额度|每周|weekly|\b7d\b)/i;
 const FIVE_HOUR_ID_RE = /(?:^|[_-])(?:5h|five_hour)(?:$|[_-])/i;
 const FIVE_HOUR_LABEL_RE = /(?:5\s*小时|five\s*hour|\b5h\b)/i;
+const MONTHLY_ID_RE = /(?:^|[_-])monthly(?:$|[_-])/i;
+const MONTHLY_LABEL_RE = /(?:本月|每月|月度|30\s*天|monthly)/i;
 
 function isWeeklyBucket(b: QuotaBucket): boolean {
   if (b.window_duration_mins != null) return b.window_duration_mins === WEEK_DURATION_MINS;
@@ -237,49 +266,92 @@ function isFiveHourBucket(b: QuotaBucket): boolean {
   return FIVE_HOUR_LABEL_RE.test(b.label);
 }
 
-function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket[] {
-  const weekly = buckets.filter((b) => b.remaining_percent !== null && isWeeklyBucket(b));
-  if (weekly.length > 0) return weekly;
-  return buckets.filter(
-    (b) =>
-      b.remaining_percent !== null &&
-      !isFiveHourBucket(b) &&
-      b.id !== "monthly_spend" &&
-      (b.window_duration_mins == null || b.window_duration_mins > FIVE_HOUR_DURATION_MINS),
-  );
-}
-
-interface StripEntry {
-  provider: ProviderKind;
-  remaining: number | null;
-  label: string;
-}
-
-/** 一家厂商在总览里显示的剩余百分比：有总额度看总额度，只有互相独立的模型池时看剩余最多的一池。 */
-function stripRemaining(buckets: readonly QuotaBucket[]): number | null {
-  const byScope = new Map<string, number>();
-  for (const b of pickStripBuckets(buckets)) {
-    const pct = normalizeQuotaPercent(b.remaining_percent);
-    if (pct === null) continue;
-    const scope = b.scope ?? "global";
-    byScope.set(scope, Math.min(pct, byScope.get(scope) ?? 100));
+function quotaPeriod(b: QuotaBucket): string | null {
+  const mins = b.window_duration_mins;
+  if (typeof mins === "number" && Number.isFinite(mins) && mins > 0) {
+    if (mins >= MONTH_MIN_MINS && mins <= MONTH_MAX_MINS) return "本月";
+    if (mins >= 1_440 && mins % 1_440 === 0) return `${mins / 1_440}天`;
+    if (mins >= 60 && mins % 60 === 0) return `${mins / 60}小时`;
+    if (mins > 1_440) return `${Math.round(mins / 1_440)}天`;
+    if (mins > 60) return `${Math.round(mins / 60)}小时`;
+    return `${Math.round(mins)}分`;
   }
-  if (byScope.size === 0) return null;
-  return byScope.get("global") ?? Math.max(...byScope.values());
+  if (isFiveHourBucket(b)) return "5小时";
+  if (isWeeklyBucket(b)) return "7天";
+  if ((b.id && MONTHLY_ID_RE.test(b.id)) || MONTHLY_LABEL_RE.test(b.label)) return "本月";
+  return null;
 }
 
-/** 提炼三家主厂商（Codex / Antigravity / Claude）的周额度剩余（排除 5 小时窗口）。 */
-export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]): StripEntry[] {
+/** 总览看 5 小时窗与 7 天窗；两者都没有的套餐（如纯月度）看其余窗口。 */
+function pickStripBuckets(buckets: readonly QuotaBucket[]): readonly QuotaBucket[] {
+  const known = buckets.filter((b) => b.remaining_percent !== null);
+  const windows = known.filter((b) => isWeeklyBucket(b) || isFiveHourBucket(b));
+  if (windows.length > 0) return windows;
+  return known.filter((b) => b.id !== "monthly_spend");
+}
+
+export interface TightQuota {
+  remaining: number;
+  label: string;
+  period: string | null;
+  resetsAt: number | null;
+}
+
+/** 一家厂商显示的额度：同一池内取最紧的窗口；有总额度看总额度，只有互相独立的模型池时看剩余最多的一池。 */
+function tightestQuota(buckets: readonly QuotaBucket[]): TightQuota | null {
+  const byScope = new Map<string, TightQuota>();
+  for (const b of pickStripBuckets(buckets)) {
+    const remaining = normalizeQuotaPercent(b.remaining_percent);
+    if (remaining === null) continue;
+    const scope = b.scope ?? "global";
+    const prev = byScope.get(scope);
+    if (!prev || remaining < prev.remaining) {
+      byScope.set(scope, {
+        remaining,
+        label: b.label,
+        period: quotaPeriod(b),
+        resetsAt: b.resets_at,
+      });
+    }
+  }
+  const pools = [...byScope.values()].sort((a, b) => b.remaining - a.remaining);
+  return byScope.get("global") ?? pools[0] ?? null;
+}
+
+export function providerQuota(q: ProviderQuota | undefined): TightQuota | null {
+  return q && (q.logged_in || q.stale) ? tightestQuota(q.buckets) : null;
+}
+
+/** 额度周期与刷新倒计时，如「7天 · 3d后」「5小时 · 2h后」；缺哪项就不写哪项。 */
+export function quotaMeta(quota: TightQuota, now: number): string {
+  const rel =
+    quota.resetsAt !== null && quota.resetsAt > now ? relCompact(now, quota.resetsAt) : null;
+  const reset = rel && rel !== "—" ? rel : null;
+  if (quota.period && reset) return `${quota.period} · ${reset}后`;
+  if (quota.period) return quota.period;
+  if (reset) return `${reset}后刷新`;
+  return "";
+}
+
+/** 悬停提示：厂商全称、额度项全称、剩余百分比与具体刷新时刻。 */
+export function quotaTitle(vendor: string, quota: TightQuota, now: number): string {
+  const base = `${vendor} ${quota.label}剩余 ${quota.remaining}%`;
+  if (quota.resetsAt !== null && quota.resetsAt > now) {
+    const at = dayLabel(quota.resetsAt, now);
+    if (at !== "—") return `${base} · ${at} 刷新`;
+  }
+  return base;
+}
+
+/** 提炼三家主厂商（Codex / Antigravity / Claude）的额度。 */
+export function summarizeQuotaStrip(quotas: readonly ProviderQuota[]) {
   const onlyMock = quotas.length === 1 && quotas[0]?.provider === "mock";
   const targets: readonly ProviderKind[] = onlyMock ? ["mock"] : MAIN_PROVIDERS;
-  return targets.map((provider) => {
-    const q = quotas.find((x) => x.provider === provider);
-    return {
-      provider,
-      remaining: q && (q.logged_in || q.stale) ? stripRemaining(q.buckets) : null,
-      label: VENDOR_NAME[provider],
-    };
-  });
+  return targets.map((provider) => ({
+    provider,
+    quota: providerQuota(quotas.find((x) => x.provider === provider)),
+    label: VENDOR_NAME[provider],
+  }));
 }
 
 export const QuotaStrip = memo(function QuotaStrip() {
@@ -303,6 +375,7 @@ export const QuotaStrip = memo(function QuotaStrip() {
   }, [visible]);
 
   const entries = useMemo(() => summarizeQuotaStrip(quotas), [quotas]);
+  const now = useNow(entries.some((e) => e.quota?.resetsAt != null) ? 30_000 : null);
   if (!visible) return null;
 
   return (
@@ -319,38 +392,36 @@ export const QuotaStrip = memo(function QuotaStrip() {
         >
           <span className={styles.grid}>
             {entries.map((entry) => {
-              const toneCls =
-                entry.remaining === null
-                  ? styles.pctMuted
-                  : entry.remaining <= ZERO_AT
-                    ? styles.pctErr
-                    : entry.remaining <= LOW_AT
-                      ? styles.pctWarn
-                      : "";
+              const quota = entry.quota;
+              const meta = quota ? quotaMeta(quota, now) : "";
+              const toneCls = !quota
+                ? styles.pctMuted
+                : quota.remaining <= ZERO_AT
+                  ? styles.pctErr
+                  : quota.remaining <= LOW_AT
+                    ? styles.pctWarn
+                    : "";
               return (
                 <span
                   key={entry.provider}
                   className={styles.cell}
-                  title={
-                    entry.remaining !== null
-                      ? `${entry.label} 周额度剩余 ${entry.remaining}%`
-                      : `${entry.label} 暂无周额度`
-                  }
+                  title={quota ? quotaTitle(entry.label, quota, now) : `${entry.label} 暂无额度`}
                 >
                   <span className={styles.cellTop}>
                     <VendorMark kind={entry.provider} />
                     <span className={`${styles.stripPct} ${toneCls}`}>
-                      {entry.remaining !== null ? `${entry.remaining}%` : "—"}
+                      {quota ? `${quota.remaining}%` : "—"}
                     </span>
                   </span>
                   <span className={styles.meterWrap}>
                     <ProgressBar
-                      percent={entry.remaining ?? 0}
+                      percent={quota?.remaining ?? 0}
                       variant="thin"
                       warnAt={LOW_AT}
                       tone="remaining"
                     />
                   </span>
+                  {meta ? <span className={styles.cellMeta}>{meta}</span> : null}
                 </span>
               );
             })}

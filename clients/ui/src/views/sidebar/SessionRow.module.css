@@ -125,7 +125,15 @@
   display: inline-flex;
   flex: none;
   align-items: center;
+  gap: 6px;
   order: 3;
+}
+
+.bg {
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-4);
+  white-space: nowrap;
 }
 
 .vendorWrap {
@@ -283,6 +291,14 @@
 
 .childMore {
   gap: 4px;
+}
+
+.childMoreText {
+  min-width: 0;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .childMoreIco {

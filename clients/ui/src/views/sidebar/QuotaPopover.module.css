@@ -153,9 +153,9 @@
 .cell {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
-  padding: 5px 6px;
+  padding: 5px 5px;
   overflow: hidden;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -193,6 +193,17 @@
   white-space: nowrap;
 }
 
+.cellMeta {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  color: var(--color-text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pctWarn {
   color: var(--color-warn-fg);
 }
@@ -203,6 +214,14 @@
 
 .pctMuted {
   color: var(--color-text-4);
+}
+
+.lowQuota {
+  flex: none;
+  margin-left: auto;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .pop {
@@ -219,7 +238,7 @@
   }
 
   .cell {
-    gap: 6px;
+    gap: 5px;
     padding: 6px 8px;
   }
 

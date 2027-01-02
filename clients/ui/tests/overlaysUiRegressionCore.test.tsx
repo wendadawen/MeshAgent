@@ -217,7 +217,7 @@ describe("额度钳位、基础控件、格式化与虚拟窗口回归", () => {
         ],
       },
     ]);
-    expect(summary.find((x) => x.provider === "codex")?.remaining).toBe(100);
+    expect(summary.find((x) => x.provider === "codex")?.quota?.remaining).toBe(100);
 
     const pbView = render(<ProgressBar percent={Number.NaN} variant="thin" warnAt={80} />);
     expect(pbView.container.querySelectorAll("rect")[1]!.getAttribute("width")).toBe("0");

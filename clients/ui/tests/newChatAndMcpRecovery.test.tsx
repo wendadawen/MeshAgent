@@ -65,7 +65,7 @@ describe("NewChat 目录校验与快捷切换保护", () => {
         onExpand={vi.fn()}
       />,
     );
-    expect(dirLabel()).toBe("项目目录：A");
+    expect(dirLabel()).toBe("项目目录：/repo/A");
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(true);
 
     act(() => {
@@ -239,7 +239,7 @@ describe("NewChat 目录校验与快捷切换保护", () => {
       await Promise.resolve();
     });
     expect(listSpy).toHaveBeenCalledTimes(4);
-    expect(dirLabel()).toBe("项目目录：A");
+    expect(dirLabel()).toBe("项目目录：/repo/A");
     expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
     expect((screen.getByTitle("发送") as HTMLButtonElement).disabled).toBe(false);
   });
