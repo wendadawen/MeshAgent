@@ -1,5 +1,6 @@
 // 纯展示结构化 Diff 视图：语法高亮、行内词级差异、旧/新双栏行号、横滑贴左、左右对照虚拟滚动、Diff 内搜索与整文件展示。
 
+import { MAX_SEARCH_LOAD_BYTES } from "../lib/utils";
 import {
   memo,
   useCallback,
@@ -147,6 +148,7 @@ export const DiffLines = memo(function DiffLines(props: {
   const {
     filling,
     total,
+    size,
     text: source,
     showLines,
   } = useDiffSource(isPane && blocks.length === 1 ? blocks[0]! : null, readSource, truncated);
@@ -305,8 +307,17 @@ export const DiffLines = memo(function DiffLines(props: {
     scrollerRef: rootRef,
   });
 
-  // 露出来的行优先读；正在查找时把其余的也陆续读完，命中数才准。
-  const searchAll = search.searchOpen && search.query !== "";
+  // 露出来的行优先读；正在查找时把其余的也陆续读完，命中数才准，特别大的文件只查已读部分。
+  const searching = search.searchOpen && search.query !== "";
+  const searchAll = searching && (size ?? 0) <= MAX_SEARCH_LOAD_BYTES;
+  const unread = useMemo(
+    () =>
+      searching &&
+      filling &&
+      (total === null ||
+        Boolean(blockItems[0]?.some((it) => it.line.fill && !source.has(it.line.newLine!)))),
+    [searching, filling, total, blockItems, source],
+  );
   useEffect(() => {
     if (!filling) return;
     if (searchAll || (!isSplit && !useUnifiedLayout)) {
@@ -484,7 +495,7 @@ export const DiffLines = memo(function DiffLines(props: {
           clearable
           query={search.query}
           total={search.total}
-          truncated={search.truncated}
+          truncated={search.truncated || unread}
           activeIndex={search.activeIndex}
           focusTick={search.focusTick}
           placeholder="查找 Diff…"

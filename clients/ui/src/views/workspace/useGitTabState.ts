@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BACK_PRIORITY, registerBackHandler } from "../../state/back";
-import { errorLine, toError } from "../../state/errors";
+import { toError } from "../../state/errors";
 import { useMesh } from "../../state/store";
 import type {
   GitCommitDetail,
@@ -78,6 +78,8 @@ export function useGitTabState(
   const [limit, setLimit] = useState(80);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [dirtyDiff, setDirtyDiff] = useState<{
+    /** 打开时点的那一项，重试照它重读；`null` 为全部改动。 */
+    file: GitStatusFile | null;
     title: string;
     path: string | null;
     staged: boolean;
@@ -117,6 +119,9 @@ export function useGitTabState(
   const prevLimitRef = useRef<{ from: number; to: number; query: string; branch: string } | null>(
     null,
   );
+  // 翻页由 loadMore 自己发请求；下面的 effect 不跟着 limit 变，失败回退时才不会多读一次。
+  const limitRef = useRef(limit);
+  limitRef.current = limit;
 
   const clearSearchTimer = useCallback(() => {
     if (searchTimerRef.current !== null) {
@@ -203,7 +208,7 @@ export function useGitTabState(
     }
     if (!searchText) {
       clearSearchTimer();
-      void reload(selectedBranch, "", limit);
+      void reload(selectedBranch, "", limitRef.current);
       return () => {
         guard.invalidate("graph");
         setLoading(false);
@@ -212,14 +217,14 @@ export function useGitTabState(
     clearSearchTimer();
     searchTimerRef.current = window.setTimeout(() => {
       searchTimerRef.current = null;
-      void reload(selectedBranch, searchText, limit);
+      void reload(selectedBranch, searchText, limitRef.current);
     }, 220);
     return () => {
       clearSearchTimer();
       guard.invalidate("graph");
       setLoading(false);
     };
-  }, [reload, selectedBranch, searchText, limit, connected, session.cwd, guard, clearSearchTimer]);
+  }, [reload, selectedBranch, searchText, connected, session.cwd, guard, clearSearchTimer]);
 
   const changeSearch = useCallback((text: string) => {
     setLoadMoreError(null);
@@ -229,14 +234,12 @@ export function useGitTabState(
   const loadMore = useCallback(() => {
     if (!connected || loading) return;
     setLoadMoreError(null);
-    setLimit((n) => {
-      const next = Math.min(200, n + 60);
-      if (next !== n) {
-        prevLimitRef.current = { from: n, to: next, query: searchText, branch: selectedBranch };
-      }
-      return next;
-    });
-  }, [connected, loading, searchText, selectedBranch]);
+    const next = Math.min(200, limit + 60);
+    if (next === limit) return;
+    prevLimitRef.current = { from: limit, to: next, query: searchText, branch: selectedBranch };
+    setLimit(next);
+    void reload(selectedBranch, searchText, next);
+  }, [connected, loading, limit, searchText, selectedBranch, reload]);
 
   const closeDirtyDiff = useCallback(() => {
     guard.invalidate("dirty");
@@ -287,7 +290,7 @@ export function useGitTabState(
           }
         } catch (err) {
           if (fileAlive()) {
-            setFileDiffErr(errorLine(err) || "加载该文件 Diff 失败，可点击重试");
+            setFileDiffErr(paneErrorText(err));
           }
         } finally {
           if (fileAlive()) setLoadingFileDiff(false);
@@ -428,6 +431,7 @@ export function useGitTabState(
       const alive = guard.begin("dirty");
       // 先进详情页再等内容，列表不插入加载行，返回时位置不动。
       const view = {
+        file,
         title: file ? file.path : "全部未提交改动",
         path: file?.path ?? null,
         staged: Boolean(file?.staged),
@@ -571,7 +575,6 @@ export function useGitTabState(
     searchText,
     setSearchText: changeSearch,
     limit,
-    setLimit,
     loadMore,
     loadMoreError,
     dirtyDiff,

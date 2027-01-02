@@ -120,7 +120,9 @@ export function createMockWorkspaceHandler(deps: MockWorkspaceDeps) {
           type: "file_lines",
           start: command.start,
           total: lines.length,
+          size: new TextEncoder().encode(content).length,
           lines: lines.slice(command.start - 1),
+          clipped: false,
         };
       }
       case "workspace_search_files": {

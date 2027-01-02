@@ -435,7 +435,9 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
       .mockImplementation(async (_sid, _version, start) => ({
         start,
         total: all.length,
+        size: 5_000_000,
         lines: all.slice(start - 1, start + 999),
+        clipped: false,
       }));
     const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
     try {
@@ -471,13 +473,32 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     }
   });
 
+  it("向下滚动后面板重绘，切会话再切回仍停在原处", async () => {
+    vi.spyOn(workspace, "listWorkspaceFiles").mockResolvedValue({ path: "", entries: [] });
+    vi.spyOn(workspace, "readWorkspaceFile").mockResolvedValue(makeFile("notes.md", "# hello"));
+
+    openWorkspaceFile(session.id, "notes.md");
+    const view = render(<FilesTab session={session} />);
+    await view.findByText("hello");
+    const wrap = () => view.container.querySelector<HTMLElement>("[data-view-scroll]")!;
+    wrap().scrollTop = 120;
+    fireEvent.scroll(wrap());
+    // 切到别的工作区标签页只是重绘，不能把记下的位置清掉。
+    view.rerender(<FilesTab session={session} active={false} />);
+    view.rerender(<FilesTab session={{ ...session, id: "s-other" }} />);
+    view.rerender(<FilesTab session={session} />);
+    await waitFor(() => expect(wrap().scrollTop).toBe(120));
+  });
+
   it("一行就有几兆的文件：已读到的部分不变少，行尾标明没读完，后面的行照常接上", async () => {
     const head = "x".repeat(4000);
     const file = { ...makeFile("min.js", head), size: 5_000_000, truncated: true };
     vi.spyOn(workspace, "readWorkspaceLines").mockResolvedValue({
       start: 1,
       total: 2,
+      size: 5_000_000,
       lines: [`${"x".repeat(1000)}…`, "end"],
+      clipped: true,
     });
     const { result } = renderHook(() =>
       useMoreLines(
@@ -490,6 +511,8 @@ describe("FilesTab 双栏工作台、多文件标签栏与符号搜索联动", (
     await waitFor(() => expect(result.current.hasMore).toBe(false));
     expect(result.current.failed).toBe(false);
     expect(result.current.lines).toEqual([`${head}…`, "end"]);
+    // 界面上的内容不完整，顶栏据此不提供「复制全文」。
+    expect(result.current.clipped).toBe(true);
   });
 
   it("窄栏从对话或目录树打开文件，内容没到之前不露出目录树，返回后目录树不留选中底", async () => {

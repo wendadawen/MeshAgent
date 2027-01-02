@@ -447,13 +447,16 @@ export function HtmlDoubleBuffer(props: {
       postToFrame(frame, { type: "mesh-preview-theme", theme: themeRef.current });
     }
 
+    // 首帧和待切换的帧走同一条恢复通道。
+    const { x, y } = scrollRef.current;
+    const restore = x > 0 || y > 0;
+    if (restore) sendToSlot(slotIdx, { type: "mesh-preview-restore-scroll", x, y });
+
     const pending = matchPending(slotIdx, key);
     if (!pending) return;
     pending.loaded = true;
 
-    const { x, y } = scrollRef.current;
-    if (x > 0 || y > 0) {
-      sendToSlot(slotIdx, { type: "mesh-preview-restore-scroll", x, y });
+    if (restore) {
       pending.scrollTimer = setTimeout(() => {
         scheduleTwoRafSwap(slotIdx, key);
       }, SCROLL_RESTORE_WAIT_MS);

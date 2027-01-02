@@ -1,5 +1,6 @@
 // 文件预览渲染器：HTML 安全沙箱预览、Markdown（含本地插图与内链跳转）、PDF、图片/SVG、CSV 表格、JSON 格式化、源码行号定位与全屏阅读。
 
+import { MAX_SEARCH_LOAD_BYTES } from "../../lib/utils";
 import {
   lazy,
   Suspense,
@@ -50,7 +51,6 @@ import { VirtualCodeLines } from "./VirtualCodeLines";
 import styles from "./FilesTab.module.css";
 import chrome from "./workspaceChrome.module.css";
 
-const MAX_SEARCH_LOAD_BYTES = 32 * 1024 * 1024;
 const PdfPreview = lazy(() => import("./PdfPreview"));
 
 export function FilePreviewPane(props: {
@@ -140,7 +140,6 @@ export function FilePreviewPane(props: {
         : "source";
 
   const [resumeView] = useState(props.resumeView);
-  const resumePathRef = useRef(file.path);
   const [viewMode, setViewMode] = useState<FileViewMode>(
     () => resumeView?.mode ?? resolveInitialMode(),
   );
@@ -153,11 +152,15 @@ export function FilePreviewPane(props: {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const canSplitDiff = useMinWidth(rootRef, 620);
   useResumeScroll(rootRef, resumeView && resumeView.mode !== "source" ? resumeView.top : undefined);
-  const { onViewChange } = props;
+  const onViewChangeRef = useRef(props.onViewChange);
+  onViewChangeRef.current = props.onViewChange;
+  // 只在换文件或换视图时重置记下的位置，平时以滚动事件为准。
+  const restingRef = useRef(`${resumeView?.mode}\0${file.path}`);
   useEffect(() => {
-    const resting = resumeView?.mode === viewMode && resumePathRef.current === file.path;
-    onViewChange?.({ mode: viewMode, top: resting ? resumeView.top : 0 });
-  }, [onViewChange, viewMode, resumeView, file.path]);
+    const resting = restingRef.current === `${viewMode}\0${file.path}`;
+    if (!resting) restingRef.current = "";
+    onViewChangeRef.current?.({ mode: viewMode, top: resting ? (resumeView?.top ?? 0) : 0 });
+  }, [viewMode, resumeView, file.path]);
   const mdRootRef = useRef<HTMLDivElement | null>(null);
   const prevTargetLineRef = useRef(targetLine);
   const prevJumpTickRef = useRef(props.jumpTick);
@@ -186,7 +189,13 @@ export function FilePreviewPane(props: {
     () => (isBinary ? [] : displayedSource.split(/\r?\n/)),
     [isBinary, displayedSource],
   );
-  const { lines, hasMore, failed: moreFailed, more } = useMoreLines(sessionId, file, headLines);
+  const {
+    lines,
+    hasMore,
+    clipped,
+    failed: moreFailed,
+    more,
+  } = useMoreLines(sessionId, file, headLines);
 
   const switchToSourceMode = useCallback(() => setViewMode("source"), []);
   const handleRecordLine = useCallback(
@@ -413,7 +422,7 @@ export function FilePreviewPane(props: {
       data-pane-detail={props.embeddedInSplit ? undefined : ""}
       onScrollCapture={(e) => {
         const el = e.target as HTMLElement;
-        if ("viewScroll" in el.dataset) onViewChange?.({ mode: viewMode, top: el.scrollTop });
+        if ("viewScroll" in el.dataset) props.onViewChange?.({ mode: viewMode, top: el.scrollTop });
       }}
       className={ctrl.isFullscreen ? `${chrome.root} ${styles.fullscreen}` : chrome.root}
       data-fullscreen-overlay={ctrl.isFullscreen || undefined}
@@ -427,7 +436,7 @@ export function FilePreviewPane(props: {
         filePath={file.path}
         binary={isBinary}
         truncated={file.truncated && !isBinary && effectiveViewMode === "preview"}
-        canCopyAll={!hasMore}
+        canCopyAll={!hasMore && !clipped}
         size={file.size}
         isExternal={isExternal}
         deleted={props.deleted}
@@ -559,7 +568,7 @@ export function FilePreviewPane(props: {
             active={active}
             refreshTick={refreshTick}
             initialTop={resumeView?.mode === "preview" ? resumeView.top : 0}
-            onScrollTop={(top) => onViewChange?.({ mode: viewMode, top })}
+            onScrollTop={(top) => props.onViewChange?.({ mode: viewMode, top })}
             onOpenExternal={handleOpenPreviewExternal}
             onCopyLink={handleCopyPreviewLink}
             onOpenLocal={handleOpenPreviewLocal}

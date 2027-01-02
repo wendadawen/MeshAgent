@@ -292,7 +292,7 @@ export function GitTab(props: { session: Session; active?: boolean }) {
       truncated={git.dirtyDiff.truncated}
       loading={git.loadingDirty}
       error={git.dirtyErr}
-      onRetry={() => void git.openDirtyDiff(git.dirtyFiles[dirtyIdx] ?? null)}
+      onRetry={() => void git.openDirtyDiff(git.dirtyDiff?.file ?? null)}
       fileIndex={canStepDirty ? dirtyIdx : undefined}
       fileCount={canStepDirty ? git.dirtyFiles.length : undefined}
       embeddedInSplit={splitGit}

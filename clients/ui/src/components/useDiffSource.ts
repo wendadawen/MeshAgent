@@ -18,6 +18,7 @@ const EMPTY: SourceText = new Map();
 interface State {
   block: DiffFileBlock | null;
   total: number | null;
+  size: number | null;
   text: SourceText;
   failed: boolean;
 }
@@ -27,7 +28,7 @@ export function useDiffSource(
   read: ReadSource | undefined,
   truncated: boolean,
 ) {
-  const fresh: State = { block, total: null, text: EMPTY, failed: false };
+  const fresh: State = { block, total: null, size: null, text: EMPTY, failed: false };
   const [stored, setState] = useState<State>(fresh);
   const state = stored.block === block ? stored : fresh;
   const wanted = useMemo(
@@ -53,12 +54,18 @@ export function useDiffSource(
       const settle = (page: SourcePage | null) => {
         if (!mountedRef.current) return;
         setState((prev) => {
-          const base: State =
-            prev.block === block ? prev : { block, total: null, text: EMPTY, failed: false };
+          const base: State = prev.block === block ? prev : { ...fresh, block };
           if (!page || !sourceMatches(block, page)) return { ...base, failed: true };
           const text = new Map(base.text);
           page.lines.forEach((line, i) => text.set(page.start + i, line));
-          return { block, total: base.total ?? page.total, text, failed: base.failed };
+          const { total = null, size = null } = base;
+          return {
+            block,
+            total: total ?? page.total,
+            size: size ?? page.size,
+            text,
+            failed: base.failed,
+          };
         });
       };
       void source(start).then(settle, () => settle(null));
@@ -88,5 +95,5 @@ export function useDiffSource(
     [filling, state.text, state.total, load, block],
   );
 
-  return { filling, total: state.total, text: state.text, showLines };
+  return { filling, total: state.total, size: state.size, text: state.text, showLines };
 }
