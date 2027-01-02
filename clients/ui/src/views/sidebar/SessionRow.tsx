@@ -14,7 +14,7 @@ import {
 import { Icon, VendorMark } from "../../components/Icon";
 import { IconButton, StatusDot, type DotTone } from "../../components/controls";
 import { MenuItem, Popover } from "../../components/overlays";
-import { fullTime, relShort, safeBidiText, tick, titleOf, VENDOR_NAME } from "../../lib/format";
+import { fullTime, relCompact, safeBidiText, tick, titleOf, VENDOR_NAME } from "../../lib/format";
 import { escapeCssIdent } from "../../lib/utils";
 import { attentionOf, type SessionAttention } from "../../state/triage";
 import type { Session } from "../../state/types";
@@ -137,7 +137,7 @@ function RowTail(props: {
     </span>
   ) : (
     <span className={styles.time} title={fullTime(props.updatedAt)}>
-      {relShort(props.updatedAt, now)}
+      {relCompact(props.updatedAt, now)}
     </span>
   );
 }

@@ -35,10 +35,8 @@
 }
 
 .mark {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--vc) 14%, transparent);
+  width: 16px;
+  height: 16px;
 }
 
 .tile {
@@ -54,17 +52,4 @@
   border-radius: 14px;
   background: var(--color-surface-sub);
   box-shadow: 0 0 0 1px var(--color-line);
-}
-
-@media (max-width: 959px) {
-  .mark {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-  }
-
-  .mark .vendorGlyph {
-    width: 16px;
-    height: 16px;
-  }
 }

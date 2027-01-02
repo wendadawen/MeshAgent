@@ -76,7 +76,7 @@ describe("Hub 置顶同步、移动端侧栏菜单与 T2 通知收敛", () => {
     expect(idx2).toBeLessThan(idx1);
     expect(idx1).toBeLessThan(idx3);
     // 相对时间保留在 DOM 中供移动端展示
-    expect(view.container.textContent).toContain("1 小时");
+    expect(view.container.textContent).toContain("1h");
 
     const moreButtons = view.container.querySelectorAll('button[title="更多操作"]');
     expect(moreButtons.length).toBe(3);

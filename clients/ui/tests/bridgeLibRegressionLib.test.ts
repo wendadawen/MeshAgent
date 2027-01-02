@@ -51,7 +51,6 @@ import {
   parseSafeHttpUrl,
   relAgo,
   relCompact,
-  relShort,
   sliceUtf16Safe,
   tailPath,
   tick,
@@ -238,15 +237,10 @@ describe("format 时间、数值、SemVer、URL、路径与 UTF-16 边界", () =
     const twoCalDaysAgo = new Date(2026, 5, 8, 23, 0, 0).getTime();
     const afterMidnight = new Date(2026, 5, 10, 1, 0, 0).getTime();
     expect(relAgo(twoCalDaysAgo, afterMidnight)).toBe("2 天前");
-    expect(relShort(twoCalDaysAgo, afterMidnight)).toBe("2 天");
     expect(relAgo(Date.UTC(2026, 0, 1, 0, 10), Date.UTC(2026, 0, 1, 0, 10) + 89_400_000)).not.toBe(
       "2 天前",
     );
-    expect(
-      relShort(Date.UTC(2026, 0, 1, 0, 10), Date.UTC(2026, 0, 1, 0, 10) + 89_400_000),
-    ).not.toBe("2 天");
     expect(relAgo(Number.NaN, afterMidnight)).toBe("—");
-    expect(relShort(Number.MAX_SAFE_INTEGER, afterMidnight)).toBe("—");
   });
 
   it("SemVer 预发布与大数比较、数值进位、URL/路径安全校验、标签展示与 sliceUtf16Safe", () => {

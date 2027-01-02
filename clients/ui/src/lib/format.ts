@@ -84,22 +84,6 @@ export function nextRelAgoDelayMs(ts: number, now: number): number | null {
   return Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(50, nextBoundary - rawAge + 50));
 }
 
-/** 侧栏行尾：「刚刚 / 3 分钟 / 2 小时 / 昨天 / 4 天 / 2 个月」 */
-export function relShort(ts: number, now: number): string {
-  const d = toValidDate(ts);
-  const n = toValidDate(now);
-  if (!d || !n) return "—";
-  const s = (now - ts) / 1000;
-  if (!Number.isFinite(s) || s < 60) return "刚刚";
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时`;
-  const daysAgo = calendarDaysAgo(d, n);
-  if (daysAgo <= 0) return `${Math.max(1, Math.floor(s / 3600))} 小时`;
-  if (daysAgo === 1) return "昨天";
-  if (daysAgo < 30) return `${daysAgo} 天`;
-  return `${Math.floor(daysAgo / 30)} 个月`;
-}
-
 /** 极简紧凑相对时间：「<1m / 3m / 2h / 4d / 2mo」 */
 export function relCompact(ts: number, now: number): string {
   if (!toValidDate(ts) || !toValidDate(now)) return "—";
