@@ -33,6 +33,7 @@ import {
   useUpdater,
 } from "../src/state/updater";
 import { AppShell } from "../src/views/AppShell";
+import { Dialogs } from "../src/views/dialogs/AddHubDialog";
 import { ConnBanner, UpdateBanner } from "../src/views/UpdateBanner";
 import { AboutPage } from "../src/views/settings/AboutPage";
 import { useUpdateAction } from "../src/views/useUpdateAction";
@@ -494,6 +495,35 @@ describe("更新横幅、状态机、ConnBanner 与 Vite 构建插件", () => {
       }),
     );
     expect(hook.result.current.errorMessage).toBe("下载安装更新失败：磁盘已满");
+  });
+
+  it("凭证失效时横幅给出重新配对，本机 Hub 可在弹窗里一键连回", () => {
+    vi.spyOn(connectionMod, "capabilities").mockReturnValue(testCaps({ canStartLocalHub: true }));
+    useMesh.setState({
+      hubId: "h1",
+      hubName: "办公机",
+      hubs: [testHub("h1", "办公机")],
+      dialog: null,
+      localHub: {
+        supported: true,
+        running: true,
+        pairingCode: null,
+        nodeId: "h1",
+        canQuickConnect: true,
+      },
+      connection: { state: "disconnected", reason: { code: "unauthorized", detail: "" } },
+    });
+    render(
+      <>
+        <ConnBanner />
+        <Dialogs />
+      </>,
+    );
+    expect(screen.getByText("办公机 需要重新配对")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重新连接" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重新配对" }));
+    expect(screen.getByRole("dialog", { name: "添加 Hub" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "一键连接" })).toBeTruthy();
   });
 
   it("ConnBanner 显式断连提供重连按钮，且正式版高于同号预发布版检出 localOutdated", async () => {

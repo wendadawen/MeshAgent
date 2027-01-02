@@ -9,6 +9,7 @@ import { Dialog, useRegisterOverlayMask } from "../../components/overlays";
 import { dismissToast, toast, useMesh } from "../../state/store";
 import { capabilities, refreshLocalHub, requestCamera } from "../../state/connection";
 import { addHub, connectLocalHub } from "../../state/hubActions";
+import { useNeedsRepair } from "../../state/selectors";
 import { closeDialog } from "../../state/ui";
 import { useModalBack } from "../hooks";
 import styles from "./Dialogs.module.css";
@@ -31,13 +32,15 @@ export function AddHubDialog(props: { initialScan?: boolean }) {
   const canScan = capabilities().canScanQr;
   const localHub = useMesh((s) => s.localHub);
   const hubs = useMesh((s) => s.hubs);
+  const currentHubId = useMesh((s) => s.hubId);
+  const needsRepair = useNeedsRepair();
   const localNodeId = localHub.nodeId ?? null;
   const showQuickConnect =
     capabilities().canStartLocalHub &&
     localHub.running &&
     Boolean(localHub.canQuickConnect) &&
     Boolean(localNodeId) &&
-    !hubs.some((h) => h.hubId === localNodeId);
+    (!hubs.some((h) => h.hubId === localNodeId) || (needsRepair && currentHubId === localNodeId));
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);

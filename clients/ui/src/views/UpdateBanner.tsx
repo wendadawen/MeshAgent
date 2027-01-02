@@ -7,9 +7,10 @@ import { Button, IconButton, ProgressBar } from "../components/controls";
 import { refreshLocalHub } from "../state/connection";
 import { errorText, reportError } from "../state/errors";
 import { setHubNetwork, startHub, switchHub, upgradeLocalHub } from "../state/hubActions";
-import { useHubStatus } from "../state/selectors";
+import { useHubStatus, useNeedsRepair } from "../state/selectors";
 import { useMesh } from "../state/store";
 import { checkForUpdates, dismissUpdateBanner, useUpdater } from "../state/updater";
+import { openDialog } from "../state/ui";
 import { InterruptDialog } from "./InterruptDialog";
 import { useLocalWork, useUpdateAction } from "./useUpdateAction";
 import styles from "./Banner.module.css";
@@ -50,6 +51,7 @@ function ConnBannerBody() {
   const hubName = useMesh((s) => s.hubName);
   const busy = useMesh((s) => s.localHubBusy);
   const { localStopped, current } = useHubStatus();
+  const needsRepair = useNeedsRepair();
   const lock = useSubmitLock(reportError);
 
   if (busy || connection.state === "connected" || connection.state === "connecting") return null;
@@ -59,9 +61,20 @@ function ConnBannerBody() {
     </Button>
   );
   if (localStopped) {
+    // 还没有 Hub 时由页面中央的「启动 Hub」负责，不在两处说同一件事。
+    if (!current) return null;
     return (
       <Banner tone="warn" icon="power" text="Hub 已停止">
         {button("启动", "启动中…", startHub)}
+      </Banner>
+    );
+  }
+  if (needsRepair) {
+    return (
+      <Banner tone="warn" icon="alert" text={`${hubName} 需要重新配对`}>
+        <Button size="xs" variant="link" onClick={() => openDialog({ kind: "addHub", scan: true })}>
+          重新配对
+        </Button>
       </Banner>
     );
   }
