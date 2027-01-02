@@ -11,7 +11,7 @@ import {
 import type { ReactNode } from "react";
 import { Icon } from "../../components/Icon";
 import { IconButton, InlineStepper } from "../../components/controls";
-import { MenuItem, MenuTitle, Popover } from "../../components/overlays";
+import { MenuItem, Popover } from "../../components/overlays";
 import { canOpenWorkspaceEditor, openWorkspaceEditor } from "../../state/connection";
 import { useIsLocalHub } from "../../state/selectors";
 import { sessionById } from "../../state/sessionIndex";
@@ -35,6 +35,9 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
   binary: boolean;
   truncated: boolean;
   size: number;
+  lineCount?: number;
+  hasMoreLines?: boolean;
+  diffStats?: { added: number; removed: number } | null;
   isExternal: boolean;
   deleted?: boolean;
   gitStatus?: string;
@@ -163,6 +166,24 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
       ? "返回上一文件"
       : (props.backTitle ?? "返回文件树");
 
+  const metaText =
+    props.viewMode === "diff" || props.deleted
+      ? null
+      : [
+          !props.binary && props.lineCount !== undefined && props.lineCount > 0
+            ? `${props.lineCount}${props.hasMoreLines ? "+" : ""} 行`
+            : null,
+          props.size > 0 ? formatBytes(props.size) : null,
+        ]
+          .filter(Boolean)
+          .join(" · ") || null;
+  const diffStats =
+    props.viewMode === "diff" &&
+    props.diffStats &&
+    (props.diffStats.added > 0 || props.diffStats.removed > 0)
+      ? props.diffStats
+      : null;
+
   return (
     <div className={chrome.detailHead} data-detail-head="">
       {!showTreeToggle || props.showSplitBack ? (
@@ -232,6 +253,20 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
         </>
       )}
       {props.truncated ? <span className={chrome.miniChip}>已截断</span> : null}
+      {diffStats ? (
+        <span className={styles.previewMeta} data-preview-meta="">
+          {diffStats.added > 0 ? (
+            <span className={styles.previewStatAdd}>+{diffStats.added}</span>
+          ) : null}
+          {diffStats.removed > 0 ? (
+            <span className={styles.previewStatDel}>−{diffStats.removed}</span>
+          ) : null}
+        </span>
+      ) : metaText ? (
+        <span className={styles.previewMeta} data-preview-meta="">
+          {metaText}
+        </span>
+      ) : null}
       <div className={styles.previewActions}>
         {showReviewNav && review && props.onStepReview ? (
           <InlineStepper
@@ -280,7 +315,6 @@ export const FilePreviewHeader = memo(function FilePreviewHeader(props: {
               onDismiss={dismissMore}
             >
               <div ref={menuRef} role="menu" aria-label="文件操作" onKeyDown={handleMenuKeyDown}>
-                {props.deleted ? null : <MenuTitle>{formatBytes(props.size)}</MenuTitle>}
                 {props.canDiff && props.viewMode !== "diff" ? (
                   <MenuItem
                     icon="branch"

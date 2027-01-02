@@ -2,6 +2,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { DiffLines } from "../../components/DiffLines";
+import { parseUnifiedDiff } from "../../components/diffParser";
 import { Button } from "../../components/controls";
 import { errorText, toError } from "../../state/errors";
 import { isAbsoluteFilePath } from "../../state/linkRouter";
@@ -72,6 +73,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
   searchFocusTick?: number;
   onEmptyAutoFallback?: () => void;
   onSwitchToSource?: () => void;
+  onDiffStatsChange?: (stats: { added: number; removed: number } | null) => void;
   refreshTick: number;
 }) {
   const {
@@ -91,6 +93,7 @@ export const FileDiffView = memo(function FileDiffView(props: {
     searchFocusTick,
     onEmptyAutoFallback,
     onSwitchToSource,
+    onDiffStatsChange,
     refreshTick,
   } = props;
   const workspacePath = path;
@@ -256,6 +259,23 @@ export const FileDiffView = memo(function FileDiffView(props: {
     refreshTick,
     retryTick,
   ]);
+
+  const diffStats = useMemo(() => {
+    if (!state.loaded || state.error || !state.diff.trim()) return null;
+    let added = 0;
+    let removed = 0;
+    for (const block of parseUnifiedDiff(state.diff, workspacePath)) {
+      added += block.added;
+      removed += block.removed;
+    }
+    return added > 0 || removed > 0 ? { added, removed } : null;
+  }, [state.loaded, state.error, state.diff, workspacePath]);
+
+  useEffect(() => {
+    onDiffStatsChange?.(diffStats);
+  }, [diffStats, onDiffStatsChange]);
+
+  useEffect(() => () => onDiffStatsChange?.(null), [onDiffStatsChange]);
 
   const readSource = useMemo(() => {
     if (deleted) return undefined;

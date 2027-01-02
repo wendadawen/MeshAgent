@@ -146,6 +146,7 @@ export function FilePreviewPane(props: {
   );
   const [diffAutoOpened, setDiffAutoOpened] = useState(Boolean(props.initialDiff && canDiff));
   const [diffFallbackNotice, setDiffFallbackNotice] = useState(false);
+  const [diffStats, setDiffStats] = useState<{ added: number; removed: number } | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [prettyJson, setPrettyJson] = useState(false);
   const [menuDemand, setMenuDemand] = useState(false);
@@ -236,6 +237,7 @@ export function FilePreviewPane(props: {
     setOutlineJump(null);
     setDiffAutoOpened(Boolean(props.initialDiff && canDiff));
     setDiffFallbackNotice(false);
+    setDiffStats(null);
     setViewMode(resolveInitialMode());
   }, [
     fileScopeKey,
@@ -415,6 +417,9 @@ export function FilePreviewPane(props: {
       ? Math.max(activeTargetLine, safeEndLine ?? activeTargetLine)
       : 0;
 
+  const lineCount =
+    isBinary || props.deleted || (displayedSource.length === 0 && !hasMore) ? 0 : lines.length;
+
   return (
     <div
       ref={rootRef}
@@ -439,6 +444,9 @@ export function FilePreviewPane(props: {
         truncated={file.truncated && !isBinary && effectiveViewMode === "preview"}
         canCopyAll={!hasMore && !clipped}
         size={file.size}
+        lineCount={lineCount}
+        hasMoreLines={hasMore}
+        diffStats={effectiveViewMode === "diff" ? diffStats : null}
         isExternal={isExternal}
         deleted={props.deleted}
         gitStatus={gitStatus}
@@ -536,6 +544,7 @@ export function FilePreviewPane(props: {
           searchFocusTick={ctrl.searchFocusTick}
           onEmptyAutoFallback={handleEmptyDiffFallback}
           onSwitchToSource={handleSwitchToSource}
+          onDiffStatsChange={setDiffStats}
           refreshTick={refreshTick}
         />
       ) : inlinePdf && file.data_base64 ? (

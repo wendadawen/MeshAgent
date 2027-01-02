@@ -54,6 +54,12 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
     isRemoteHub = false,
   } = props;
 
+  const totalMemoryBytes = visibleProcs.reduce(
+    (sum, p) => sum + (Number.isFinite(p.memory_bytes) && p.memory_bytes > 0 ? p.memory_bytes : 0),
+    0,
+  );
+  const summaryPorts = validListeningPorts(visibleProcs.flatMap((p) => p.listening_ports ?? []));
+
   return (
     <div className={styles.card}>
       <button
@@ -63,9 +69,19 @@ export const ProcessTreeCard = memo(function ProcessTreeCard(props: {
         className={styles.treeToggle}
       >
         <Icon name={treeOpen ? "chevD" : "chevR"} size={13} />
-        <span>进程</span>
-        {treeOpen && visibleProcs.length > 0 ? (
-          <span className={styles.sectionCount}>{visibleProcs.length}</span>
+        <span className={styles.treeLabel}>进程</span>
+        {visibleProcs.length > 0 ? (
+          <span className={styles.sectionMeta}>
+            <span className={styles.sectionCount}>{visibleProcs.length}</span>
+            {totalMemoryBytes > 0 ? (
+              <span className={styles.sectionStat}>· {formatBytes(totalMemoryBytes)}</span>
+            ) : null}
+            {summaryPorts.length > 0 ? (
+              <span className={styles.sectionPorts}>
+                · {summaryPorts.map((port) => `:${port}`).join(" ")}
+              </span>
+            ) : null}
+          </span>
         ) : null}
       </button>
 

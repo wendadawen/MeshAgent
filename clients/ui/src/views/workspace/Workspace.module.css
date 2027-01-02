@@ -95,6 +95,12 @@
   color: var(--color-text);
 }
 
+.tabCount {
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-3);
+}
+
 .tabSep {
   flex: none;
   width: 1px;

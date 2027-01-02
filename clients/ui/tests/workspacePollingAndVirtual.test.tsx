@@ -82,31 +82,37 @@ describe("TasksTab 运行中任务日志轮询与清理", () => {
     expect(view.getByText("最新输出")).toBeTruthy();
   });
 
-  it("进程展开期间每 5 秒更新一次，读取失败写在列表位置，收起后停止", async () => {
+  it("进程进入任务页预读一次但不轮询，展开期间每 5 秒更新一次，读取失败写在列表位置，收起后停止", async () => {
     vi.spyOn(workspace, "listBgTasks").mockResolvedValue([]);
     const tree = vi
       .spyOn(workspace, "listSessionProcessTree")
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
       .mockRejectedValueOnce({ code: "io_error", detail: "ps 失败" })
       .mockResolvedValue([]);
     const view = render(<TasksTab session={session} />);
     await flushMicrotasks();
+    expect(tree).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(tree).toHaveBeenCalledTimes(1);
 
     fireEvent.click(view.getByRole("button", { name: "进程" }));
     await flushMicrotasks();
-    expect(tree).toHaveBeenCalledTimes(1);
+    expect(tree).toHaveBeenCalledTimes(2);
 
     await act(() => vi.advanceTimersByTimeAsync(5000));
-    expect(tree).toHaveBeenCalledTimes(2);
+    expect(tree).toHaveBeenCalledTimes(3);
     expect(view.getByRole("alert").textContent).toContain("ps 失败");
     expect(useMesh.getState().toasts).toHaveLength(0);
 
     await act(() => vi.advanceTimersByTimeAsync(5000));
     expect(view.queryByRole("alert")).toBeNull();
+    expect(tree).toHaveBeenCalledTimes(4);
 
     fireEvent.click(view.getByRole("button", { name: "进程" }));
     await act(() => vi.advanceTimersByTimeAsync(15_000));
-    expect(tree).toHaveBeenCalledTimes(3);
+    expect(tree).toHaveBeenCalledTimes(4);
   });
 
   it("展开运行中任务日志后按周期拉取最新输出，任务结束后自动停止轮询", async () => {

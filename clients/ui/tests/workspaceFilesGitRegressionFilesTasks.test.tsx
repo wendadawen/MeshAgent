@@ -511,4 +511,90 @@ describe("TasksTab、TaskLog、taskHelpers 与 Workspace 标签语义回归", ()
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
     expect(container.querySelector('[class*="tabStrip"]')?.contains(tablist)).toBe(true);
   });
+
+  it("工作区任务标签显示活跃数，已结束折叠行显示失败数与结束时间，进程折叠行预显摘要", async () => {
+    const now = Date.now();
+    const parent = testSession({ id: "s-main", cwd: "/repo", active_bg_tasks: 2 });
+    const child = testSession({
+      id: "s-child",
+      parent_id: "s-main",
+      cwd: "/repo",
+      active_bg_tasks: 1,
+    });
+    useMesh.setState({
+      mode: "chat",
+      sessions: [parent, child],
+      activeId: "s-main",
+      panels: { "s-main": { open: true, tab: "tasks" } },
+    });
+    vi.spyOn(workspace, "listBgTasks").mockImplementation(async (sid) =>
+      sid === "s-main"
+        ? [
+            testTask({
+              id: "h1",
+              name: "完成构建",
+              status: "completed",
+              exit_code: 0,
+              started_at: now - 14 * 60_000,
+              finished_at: now - 12 * 60_000,
+            }),
+            testTask({
+              id: "h2",
+              name: "单测失败",
+              status: "failed",
+              exit_code: 1,
+              started_at: now - 10 * 60_000,
+              finished_at: now - 9 * 60_000,
+            }),
+            testTask({
+              id: "h3",
+              name: "打包失败",
+              status: "failed",
+              exit_code: 2,
+              started_at: now - 5 * 60_000,
+              finished_at: now - 5 * 60_000 + 30_000,
+            }),
+          ]
+        : [],
+    );
+    vi.spyOn(workspace, "listSessionProcessTree").mockResolvedValue([
+      {
+        pid: 101,
+        ppid: 1,
+        command: "node dev.js",
+        cpu_percent_tenths: 12,
+        memory_bytes: 200 * 1024 * 1024,
+        elapsed: "10m",
+        is_root: false,
+        listening_ports: [5202],
+      },
+      {
+        pid: 102,
+        ppid: 101,
+        command: "vite --port 5202",
+        cpu_percent_tenths: 5,
+        memory_bytes: 426 * 1024 * 1024,
+        elapsed: "9m",
+        is_root: false,
+        listening_ports: [5202],
+      },
+    ]);
+
+    render(<Workspace narrow={false} />);
+    expect(screen.getByRole("tab", { name: "任务 3" })).toBeTruthy();
+
+    const histBtn = await screen.findByRole("button", { name: /已结束/ });
+    expect(histBtn.textContent).toContain("已结束");
+    expect(histBtn.textContent).toContain("3");
+    expect(histBtn.textContent).toContain("2 失败");
+
+    const procBtn = await screen.findByRole("button", { name: /626 MB/ });
+    expect(procBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(procBtn.textContent).toContain("2");
+    expect(procBtn.textContent).toContain("626 MB");
+    expect(procBtn.textContent).toContain(":5202");
+
+    fireEvent.click(histBtn);
+    expect(screen.getByText("2m00s · 12m 前")).toBeTruthy();
+  });
 });

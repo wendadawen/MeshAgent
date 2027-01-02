@@ -113,9 +113,13 @@ export function Row(props: {
   );
 }
 
-export function Value(props: { children: ReactNode; tone?: "ok" | "off" }) {
+export function Value(props: { children: ReactNode; tone?: "ok" | "off"; title?: string }) {
   const tone = props.tone === "ok" ? styles.ok : props.tone === "off" ? styles.off : "";
-  return <span className={`${styles.value} ${tone}`}>{props.children}</span>;
+  return (
+    <span className={`${styles.value} ${tone}`} title={props.title}>
+      {props.children}
+    </span>
+  );
 }
 
 /** 列表末尾的「添加」。 */

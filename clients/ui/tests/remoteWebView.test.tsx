@@ -110,8 +110,9 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
     });
     expect(snapshotCalls).toHaveLength(1);
     expect(snapshotCalls[0]?.session_id).toBe("s1");
-    // 单标签只显示标题，不展示切换行。
+    // 单标签显示标题与下方小字网址，不展示切换行。
     expect(screen.getByText("文档中心")).toBeTruthy();
+    expect(screen.getByText("docs.example.com/guide")).toBeTruthy();
     expect(screen.queryByRole("tablist", { name: "远程网页标签" })).toBeNull();
 
     // 切到「文件」标签后不再继续拉取。
@@ -202,8 +203,9 @@ describe("RemoteWebView 与移动端 Workspace 网页入口", () => {
       expect(img.src).toBe("data:image/jpeg;base64,RkFNRTE=");
     });
     expect(screen.getByRole("tablist", { name: "远程网页标签" })).toBeTruthy();
-    // 多标签只显示标签行，不再重复一行标题。
+    // 多标签只显示标签行与当前页网址，不再重复一行标题。
     expect(screen.getAllByText("标签一")).toHaveLength(1);
+    expect(screen.getByText("one.example.com")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "标签二" }));
     await waitFor(() => expect(snapshotCalls.at(-1)?.tab_id).toBe("tab-2"));

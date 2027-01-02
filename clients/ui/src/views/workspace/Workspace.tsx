@@ -14,7 +14,7 @@ import {
 } from "../../state/desktopBrowser";
 import { usePrefs } from "../../state/prefs";
 import { useActiveSession, useIsRemoteHub } from "../../state/selectors";
-import { countChildrenByParent, sessionById } from "../../state/sessionIndex";
+import { countChildrenByParent, sessionById, sessionGroups } from "../../state/sessionIndex";
 import { useMesh } from "../../state/store";
 import type { PanelState, PanelTab, Session } from "../../state/types";
 import {
@@ -84,6 +84,13 @@ const Panel = memo(
     const childCount = useMesh((s) =>
       Math.max(s.collabs[rootId]?.length ?? 0, countChildrenByParent(s.sessions, rootId)),
     );
+    const activeBgTaskCount = useMesh((s) => {
+      let total = sessionById(s.sessions, session.id)?.active_bg_tasks ?? 0;
+      for (const childId of sessionGroups(s.sessions).children.get(session.id) ?? []) {
+        total += sessionById(s.sessions, childId)?.active_bg_tasks ?? 0;
+      }
+      return total;
+    });
     const caps = capabilities();
     const isRemoteHub = useIsRemoteHub();
     const canNativeBrowser = caps.canNativeBrowser && !isRemoteHub;
@@ -164,6 +171,12 @@ const Panel = memo(
                   onClick={() => selectTab(session.id, id)}
                 >
                   {label}
+                  {id === "tasks" && activeBgTaskCount > 0 ? (
+                    <>
+                      {" "}
+                      <span className={styles.tabCount}>{activeBgTaskCount}</span>
+                    </>
+                  ) : null}
                 </button>
               ))}
             </div>

@@ -108,8 +108,19 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
 
   const runningTasks = useMemo(() => bgTasks.filter(isActiveTask), [bgTasks]);
   const historyTasks = useMemo(() => bgTasks.filter((t) => !isActiveTask(t)), [bgTasks]);
+  const failedHistoryCount = useMemo(
+    () => historyTasks.filter((t) => t.status === "failed").length,
+    [historyTasks],
+  );
   const runningBgCount = runningTasks.length;
-  const now = useNow(active && runningBgCount > 0 ? 1000 : null);
+  const nowInterval = !active
+    ? null
+    : runningBgCount > 0
+      ? 1000
+      : showHistory && historyTasks.length > 0
+        ? 30_000
+        : null;
+  const now = useNow(nowInterval);
 
   // 仅在正在查看的运行中任务结束时自动展开「已结束」，不覆盖用户随后手动折叠的选择。
   const openInHistory = Boolean(openKey && historyTasks.some((t) => t.key === openKey));
@@ -134,6 +145,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   ownersRef.current = owners;
   const treeOpenRef = useRef(treeOpen);
   treeOpenRef.current = treeOpen;
+  const hasFetchedProcsRef = useRef(false);
   const snapshotRef = useRef<OwnedBgTask[]>([]);
   const liveRef = useRef({
     confirmArmed,
@@ -255,7 +267,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   );
 
   const refreshTree = useCallback(async () => {
-    if (!treeOpen || !connected) return;
+    if (!connected) return;
     const alive = guard.begin("tree");
     try {
       const processes = await listSessionProcessTree(session.id);
@@ -270,15 +282,29 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       // 定时读取失败写在列表位置，避免每轮都弹提示。
       if (alive()) setProcError(paneErrorText(err));
     }
-  }, [session.id, connected, treeOpen, disarmMissing, guard]);
+  }, [session.id, connected, disarmMissing, guard]);
 
   liveRef.current.refresh = refresh;
   liveRef.current.refreshOwner = refreshOwner;
   liveRef.current.refreshTree = refreshTree;
 
-  // 展开期间定时读取进程列表，上一轮返回后才排下一轮；失活或收起时作废在途回包。
+  // 进入任务页先读一次预显折叠摘要；展开后才持续按 5 秒轮询，收起或切离立即停止。
   useEffect(() => {
-    if (!active || !treeOpen) return;
+    if (!active || !connected) {
+      hasFetchedProcsRef.current = false;
+      guard.invalidate("tree");
+      return;
+    }
+    if (!treeOpen) {
+      if (!hasFetchedProcsRef.current) {
+        hasFetchedProcsRef.current = true;
+        void refreshTree();
+      }
+      return () => {
+        guard.invalidate("tree");
+      };
+    }
+    hasFetchedProcsRef.current = true;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
@@ -291,7 +317,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       clearTimeout(timer);
       guard.invalidate("tree");
     };
-  }, [active, treeOpen, refreshTree, guard]);
+  }, [active, connected, treeOpen, refreshTree, guard]);
 
   useEffect(() => {
     if (!active) {
@@ -343,7 +369,6 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
   const toggleTree = useCallback(() => {
     if (treeOpenRef.current) {
       guard.invalidate("tree");
-      setProcs(null);
       setProcError(null);
       setExpandedPids([]);
       setShowInternal(false);
@@ -458,7 +483,7 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
       <TaskItemRow
         key={task.key}
         task={task}
-        now={task.status === "running" || task.finished_at === null ? now : 0}
+        now={now}
         active={active}
         connected={connected}
         readOnly={archived}
@@ -493,8 +518,14 @@ function TasksPane(props: { session: Session; connected: boolean; active: boolea
               className={styles.treeToggle}
             >
               <Icon name={showHistory ? "chevD" : "chevR"} size={13} />
-              <span>已结束</span>
+              <span className={styles.treeLabel}>已结束</span>
               <span className={styles.sectionCount}>{historyTasks.length}</span>
+              {failedHistoryCount > 0 ? (
+                <>
+                  <span className={styles.sectionSep}>·</span>
+                  <span className={styles.sectionErr}>{failedHistoryCount} 失败</span>
+                </>
+              ) : null}
             </button>
             {showHistory ? (
               <div className={styles.rows}>{historyTasks.map(renderTaskItem)}</div>

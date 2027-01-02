@@ -6,7 +6,7 @@ import { EditableText } from "../../components/EditableText";
 import { Icon } from "../../components/Icon";
 import { Button, Select, StatusDot } from "../../components/controls";
 import { Dialog } from "../../components/overlays";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, homePath } from "../../lib/format";
 import type { HubStorageStats } from "../../protocol";
 import * as conn from "../../state/connection";
 import { reportError } from "../../state/errors";
@@ -96,6 +96,7 @@ export function StorageCard(props: { online: boolean }) {
   };
 
   const cleaning = cleanupLock.busy;
+  const cleanableBytes = stats ? stats.browser_cache_bytes + stats.browser_output_bytes : null;
   return (
     <>
       <Group title="存储" />
@@ -127,6 +128,9 @@ export function StorageCard(props: { online: boolean }) {
           </div>
         ) : null}
         <Row label="缓存">
+          {cleanableBytes !== null && cleanableBytes > 0 ? (
+            <Value>{formatBytes(cleanableBytes)}</Value>
+          ) : null}
           <Button
             size="xs"
             variant="link"
@@ -281,7 +285,11 @@ export function HubServicePage() {
             if (canOpenLocal) conn.openLocalPath(server.data_dir);
             else void copyText(server.data_dir, "已复制路径");
           }}
-        />
+        >
+          {server?.data_dir ? (
+            <Value title={server.data_dir}>{homePath(server.data_dir)}</Value>
+          ) : null}
+        </Row>
         <Row label="日志" disabled={!online} onClick={() => setLogOpen(true)} />
       </Card>
       <ProcessCard online={online} />
