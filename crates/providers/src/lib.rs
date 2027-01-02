@@ -33,6 +33,7 @@ pub(crate) mod stdio;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod traits;
+mod transient;
 
 pub use agy::AgyDriver;
 pub use auto_compact::{
@@ -47,3 +48,4 @@ pub use traits::{
     DriverEvent, DriverProcessStatus, DriverSession, ProviderError, ProviderQuotaSnapshot,
     SessionDriver, SessionLaunchSpec, TurnInput,
 };
+pub use transient::{Transient, transient_failure};
