@@ -1,4 +1,4 @@
-import { scrolling, box, anchor, paint, readUp, bottom, swipe, steady } from "./scroll.mjs";
+import { scrolling, box, anchor, paint, readUp, bottom, slide, swipe, steady } from "./scroll.mjs";
 import assert from "node:assert/strict";
 import { run } from "./harness.mjs";
 const row = (p, title) => p.locator(`[data-session-id][title="${title}"]`);
@@ -267,6 +267,50 @@ async function sendWhileReading(m, el) {
     .waitFor();
   await p.locator("header").getByRole("button", { name: "返回", exact: true }).click();
 }
+// 手机横滑：跟手切页、半途反悔、快甩、行操作；从首页开始，回到首页。
+async function gestures(m) {
+  const p = m.page;
+  const at = (view) => p.locator(`[data-view="${view}"]:not([data-swipe])`).waitFor();
+  const list = await box(p.locator("[data-session-id]").first());
+  await list.evaluate((e) => (e.scrollTop = 0));
+  await open(p, "文件导航");
+  await at("chat");
+  await slide(p, 60, 130);
+  await at("chat");
+  await slide(p, 60, 340, {
+    // 手指还按着，底下的首页必须已经露出来，不能等切页动画的延迟。
+    halfway: async () => {
+      await paint(p);
+      const side = await p
+        .locator("aside")
+        .first()
+        .evaluate((e) => getComputedStyle(e).visibility);
+      assert.equal(side, "visible");
+    },
+  });
+  await at("list");
+  await open(p, "文件导航");
+  await slide(p, 60, 135, { gap: 0.01 });
+  await at("list");
+  await open(p, "文件导航");
+  await slide(p, 340, 60);
+  await at("panel");
+  await slide(p, 60, 340);
+  await at("chat");
+  await slide(p, 60, 340);
+  await at("list");
+
+  const target = row(p, "文件导航");
+  const spot = await target.boundingBox();
+  const y = spot.y + spot.height / 2;
+  await slide(p, 300, 170, { y });
+  const pin = target.getByRole("button", { name: "置顶", exact: true });
+  await pin.waitFor();
+  // 露出时点别的行只是收起，不会误进会话。
+  await p.locator('[data-session-id]:not([title="文件导航"]) [data-row-main]').first().click();
+  await pin.waitFor({ state: "hidden" });
+  await at("list");
+}
 // 翻出旧消息后切走再回来，内容与阅读位置都不变。
 async function history(link) {
   const p = link.page;
@@ -342,8 +386,10 @@ await run(async (d, m, gate) => {
   const reading = await touchScroll(m);
   console.log("9 · 上翻时发消息");
   await sendWhileReading(m, reading);
-  console.log("10 · 翻出的旧消息");
+  console.log("10 · 手机横滑");
+  await gestures(m);
+  console.log("11 · 翻出的旧消息");
   await history(d);
-  console.log("11 · 重启后草稿");
+  console.log("12 · 重启后草稿");
   for (const link of [d, m]) await restart(link);
 });

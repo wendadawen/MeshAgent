@@ -2,6 +2,7 @@
 
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
+import { Icon } from "../components/Icon";
 import { Lightbox, Toasts } from "../components/overlays";
 import { goBack } from "../state/actions";
 import { BACK_PRIORITY, registerBackHandler } from "../state/back";
@@ -16,6 +17,7 @@ import { popNativeBrowserOverlay, pushNativeBrowserOverlay } from "../state/desk
 import { downloadFile } from "../state/downloads";
 import { PANEL_WIDTH_MAX, SIZE, usePrefs } from "../state/prefs";
 import { sessionById } from "../state/sessionIndex";
+import { recordVisit, resetTrail } from "../state/sessionTrail";
 import { dismissToast, useMesh } from "../state/store";
 import { recordMruSession, resetMruSessions } from "../state/triage";
 import { closeDialog, openLightbox, setNarrowView } from "../state/ui";
@@ -25,6 +27,7 @@ import { Dialogs } from "./dialogs/AddHubDialog";
 import { clamp, useDragSize, useModalBack, useNarrow } from "./hooks";
 import { QuickSwitcher } from "./sidebar/QuickSwitcher";
 import { Sidebar } from "./sidebar/Sidebar";
+import { useSwipeNav } from "./useSwipeNav";
 import { useShellShortcuts } from "./useShellShortcuts";
 import { QuickFileOpen } from "./workspace/QuickFileOpen";
 import styles from "./AppShell.module.css";
@@ -105,6 +108,7 @@ export function AppShell() {
   const [quickOpen, setQuickOpen] = useState(false);
   const [quickFileOpen, setQuickFileOpen] = useState(false);
   const appRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const sideRef = useRef<HTMLElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -138,6 +142,7 @@ export function AppShell() {
 
   useEffect(() => {
     resetMruSessions();
+    resetTrail();
     if (hubId) pruneCodeReaderHubs(hubId);
     hydratedPanelRef.current = false;
     setQuickOpen(false);
@@ -146,6 +151,7 @@ export function AppShell() {
 
   useEffect(() => {
     recordMruSession(activeId);
+    recordVisit(activeId);
     setQuickFileOpen(false);
   }, [activeId]);
 
@@ -221,6 +227,9 @@ export function AppShell() {
   const effectiveView = !hasActiveSession && view === "panel" ? "list" : view;
   const panelActive = narrow ? effectiveView === "panel" : panelLayoutOpen;
   const modalOpen = dialog !== null || lightbox !== null || quickOpen || quickFileOpen;
+  // 桥接就绪前平台未知，按渲染时的值绑定。
+  const platform = capabilities().platform;
+  useSwipeNav(stageRef, appRef, { narrow, trackpad: platform === "macos", disabled: modalOpen });
   const browserOverlayOpen = modalOpen || mode !== "chat";
   const panelShown = !modalOpen && panelActive;
 
@@ -372,7 +381,6 @@ export function AppShell() {
     setCollapsed(false);
   }, []);
 
-  const platform = capabilities().platform;
   const [fullScreen, setFullScreen] = useState(getWindowFullScreen);
 
   useEffect(() => {
@@ -422,7 +430,10 @@ export function AppShell() {
           <UpdateBanner />
         </div>
       ) : null}
-      <div className={styles.stage}>
+      <div ref={stageRef} className={styles.stage}>
+        <span className={styles.cue} aria-hidden="true">
+          <Icon name="back" size={22} />
+        </span>
         <aside ref={sideRef} tabIndex={-1} className={styles.side} inert={!sideShown}>
           <div className={styles.sideIn}>
             <ErrorBoundary key={`side:${hubId ?? "none"}`}>

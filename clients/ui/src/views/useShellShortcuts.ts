@@ -1,4 +1,4 @@
-// 应用骨架全局键盘快捷键 Hook（从 AppShell.tsx 拆出保持单文件精简）：会话乒乓、Mod+K 快切、Mod+P 快开文件、待处理跳转与布局操作。
+// 应用骨架全局键盘快捷键 Hook（从 AppShell.tsx 拆出保持单文件精简）：会话乒乓、Mod+K 快切、Mod+P 快开文件、待处理跳转、后退前进与布局操作。
 
 import { useEffect, type Dispatch, type SetStateAction } from "react";
 import { isEditableTarget, isNativeImeEvent } from "../components/keys";
@@ -6,9 +6,11 @@ import { openNewChat, selectSession } from "../state/actions";
 import { capabilities } from "../state/connection";
 import { isInteractive } from "../state/reconnectGrace";
 import { sessionById } from "../state/sessionIndex";
+import { stepTrail } from "../state/sessionTrail";
 import { useMesh } from "../state/store";
 import { getNextTriageSession, getPingPongTarget } from "../state/triage";
 import { openSettings, togglePanelMaximized } from "../state/ui";
+import { navigateBack } from "./useSwipeNav";
 
 export function useShellShortcuts(opts: {
   narrow: boolean;
@@ -129,7 +131,14 @@ export function useShellShortcuts(opts: {
       }
 
       if (!mod || e.shiftKey || e.altKey) return;
-      if (key === "n" && s.hubId && isInteractive(s) && !s.dialog && !s.lightbox) {
+      // 按物理键位认，中文输入法下方括号会变成【】。
+      if (e.code === "BracketLeft" || e.code === "BracketRight") {
+        if (s.dialog || s.lightbox) return;
+        e.preventDefault();
+        const inPanel = Boolean(document.activeElement?.closest("[data-workspace-panel]"));
+        if (e.code === "BracketLeft") navigateBack(narrow, inPanel);
+        else stepTrail(1);
+      } else if (key === "n" && s.hubId && isInteractive(s) && !s.dialog && !s.lightbox) {
         e.preventDefault();
         openNewChat();
       } else if (

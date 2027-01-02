@@ -370,7 +370,7 @@ export const SessionRow = memo(function SessionRow(props: {
       </button>
       {hasActions ? (
         <>
-          <span className={styles.acts}>
+          <span className={styles.acts} data-row-acts="">
             {canPin ? (
               <IconButton
                 size="row"

@@ -359,6 +359,42 @@
   }
 }
 
+/* 手机左滑露出的操作：行内容跟着手指让开，按钮从右边露出来。 */
+@media (max-width: 959px) {
+  .row[data-swiping],
+  .row[data-swiped] {
+    overflow: clip;
+  }
+  .rowMain {
+    transition: transform 0.2s var(--ease-spring);
+  }
+  .row[data-swiping] .rowMain,
+  .row[data-swiped] .rowMain {
+    transform: translateX(var(--row-x, 0));
+  }
+  .row[data-swiping] .rowMain {
+    transition: none;
+  }
+  .row[data-swiping] .acts,
+  .row[data-swiped] .acts {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    gap: 0;
+    clip-path: inset(0 0 0 calc(100% + var(--row-x, 0px)));
+  }
+  .row .acts button {
+    width: 60px;
+    height: 100%;
+    color: var(--color-text-2);
+  }
+  .row .acts .pinOn {
+    color: var(--color-accent);
+  }
+}
+
 @media (max-width: 959px) {
   .row {
     height: 48px;

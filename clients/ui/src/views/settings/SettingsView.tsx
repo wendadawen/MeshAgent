@@ -69,28 +69,21 @@ export function SettingsView(props: { narrow: boolean }) {
     setAgent(null);
   }, [requested]);
 
-  const navStateRef = useRef({ agent, page });
-  navStateRef.current = { agent, page };
-
   const leaveSubPage = useCallback(() => {
     lastSyncedPageRef.current = null;
     useMesh.setState({ settingsPage: null });
     setPage(null);
   }, []);
 
+  const inSubPage = agent !== null || (props.narrow && page !== null);
   useEffect(() => {
+    if (!inSubPage) return;
     return registerBackHandler(() => {
-      if (navStateRef.current.agent) {
-        setAgent(null);
-        return true;
-      }
-      if (props.narrow && navStateRef.current.page) {
-        leaveSubPage();
-        return true;
-      }
-      return false;
+      if (agent !== null) setAgent(null);
+      else leaveSubPage();
+      return true;
     }, BACK_PRIORITY.view);
-  }, [props.narrow, leaveSubPage]);
+  }, [inSubPage, agent, leaveSubPage]);
 
   // 尚未取得当前 Link 身份前不暴露依赖配对身份的 Hub 管理页；仅同机 Hub 已停止时保留「Hub 服务」以支持本机启动。
   // 切 Hub 握手或重连期间暂不踢出已打开的子页。

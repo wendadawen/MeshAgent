@@ -26,6 +26,17 @@ export function registerBackHandler(
   };
 }
 
+/** 返回时是否先在当前页内退一层（文件预览、差异、设置子页、搜索栏等），而不是切页。 */
+export const hasInnerBack = () => stack.some((item) => item.priority > BACK_PRIORITY.shell);
+
+/** 只退当前页内的一层，不关浮层也不切页。 */
+export function dispatchViewBack(): boolean {
+  return stack
+    .filter((item) => item.priority === BACK_PRIORITY.view)
+    .sort((a, b) => b.id - a.id)
+    .some((item) => item.handler());
+}
+
 function isPopoverAboveDialog(pop: Element, topDialog: Element): boolean {
   // 兼容 mobileSheet 等外层挂载 data-mesh-popover 包裹 role="dialog" 的结构（V50-337），以及弹窗内嵌浮层。
   if (topDialog.contains(pop) || pop.contains(topDialog)) return true;

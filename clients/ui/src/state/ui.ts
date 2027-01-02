@@ -123,6 +123,11 @@ export function togglePanel(sessionId: string, narrow: boolean) {
     .set(nextOpen ? { panelExpanded: true } : { panelExpanded: false, panelMaximized: false });
 }
 
+/** 手机左滑时先在旁边挂好工作区，滑过去就能看到内容；切不切过去等松手再定。 */
+export function openPanelBehind(sessionId: string) {
+  updatePanel(sessionId, (p) => (p.open ? p : { ...p, open: true }));
+}
+
 /** 切换桌面端右侧工作区最大化；若尚未展开则自动展开并最大化。 */
 export function togglePanelMaximized(sessionId: string) {
   const prevOpen = ownGet(useMesh.getState().panels, sessionId)?.open ?? DEFAULT_PANEL.open;

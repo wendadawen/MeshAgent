@@ -8,6 +8,24 @@ export async function box(item) {
     throw new Error("未找到滚动区");
   });
 }
+/** 手指从 `from` 横滑到 `to`，`halfway` 在滑到一半、手指还按着时执行；`gap` 为每步间隔（秒），决定快慢。 */
+export async function slide(p, from, to, { y = 400, gap = 0.06, halfway } = {}) {
+  const cdp = await p.context().newCDPSession(p);
+  let timestamp = Date.now() / 1000;
+  const touch = (type, x) =>
+    cdp.send("Input.dispatchTouchEvent", {
+      type,
+      timestamp: (timestamp += gap),
+      touchPoints: x === undefined ? [] : [{ x, y }],
+    });
+  await touch("touchStart", from);
+  for (let i = 1; i <= 6; i++) {
+    await touch("touchMove", from + ((to - from) * i) / 6);
+    if (i === 3) await halfway?.();
+  }
+  await touch("touchEnd");
+  await cdp.detach();
+}
 export async function paint(p) {
   await p.evaluate(
     () =>

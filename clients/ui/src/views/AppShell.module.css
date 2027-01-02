@@ -410,6 +410,79 @@
     visibility 0s;
 }
 
+@property --swipe-x {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --swipe-p {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --cue-p {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+/* 横滑跟手：位置由手指决定，松手后交回上面的切页动画。 */
+.app[data-narrow][data-swipe][data-view] :is(.side, .main, .panel) {
+  transition: none;
+}
+
+/* 两页底色相同，滑动时靠一道浅影分出前后。 */
+.app[data-swipe="back"][data-view="chat"] .main,
+.app[data-swipe="back"][data-view="panel"] .panel,
+.app[data-swipe="next"] .panel {
+  box-shadow: var(--shadow-stage);
+}
+
+.app[data-swipe="back"][data-view="chat"] .side {
+  transform: translateX(calc(-24% * (1 - var(--swipe-p, 0))));
+  opacity: var(--swipe-p, 0);
+  visibility: visible;
+}
+
+.app[data-swipe][data-view="chat"]:not([data-swipe="next"]) .main,
+.app[data-swipe][data-view="panel"] .panel {
+  transform: translateX(var(--swipe-x, 0));
+}
+
+.app[data-swipe="back"][data-view="panel"] .main {
+  visibility: visible;
+}
+
+.app[data-swipe="next"] .panel {
+  transform: translateX(calc(100% + var(--swipe-x, 0px)));
+  visibility: visible;
+}
+
+/* 触控板横滑时从边缘浮现的箭头，无底无框。 */
+.cue {
+  position: absolute;
+  top: 50%;
+  left: 20px;
+  z-index: var(--z-drag);
+  display: none;
+  color: var(--color-text);
+  opacity: var(--cue-p, 0);
+  pointer-events: none;
+  transform: translate(calc((var(--cue-p, 0) - 1) * 16px), -50%);
+}
+
+.app[data-cue] .cue {
+  display: inline-flex;
+}
+
+.app[data-cue="next"] .cue {
+  right: 20px;
+  left: auto;
+  transform: translate(calc((1 - var(--cue-p, 0)) * 16px), -50%) scaleX(-1);
+}
+
 /* 子预览全屏覆盖时解除面板裁切与堆叠上下文限制，让 position: fixed 覆满视口且不压过 body Portal 浮层。 */
 .app[data-panel] .panel[data-fullscreen-child],
 .app[data-narrow] .panel[data-fullscreen-child] {
